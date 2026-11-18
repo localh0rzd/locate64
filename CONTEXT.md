@@ -34,6 +34,10 @@ _Avoid_: database file, cache
 An immutable snapshot identifier of an Index, produced by each update.
 _Avoid_: revision, generation, ETag
 
+**Folder size**:
+The total size of all Entries under a directory that the viewer can see, derived from the Index rather than stored in it.
+_Avoid_: directory size, du size, disk usage
+
 **Update**:
 A scan that produces a new Index version of a Database.
 _Avoid_: refresh, reindex, sync
@@ -71,6 +75,18 @@ _Avoid_: offline search, client search
 **Streaming mode**:
 Server search that switches to sending Hits as they are found, with sorting done on the client, once a Query exceeds the time threshold.
 _Avoid_: live results
+
+**Ranked order**:
+The default order of Hits: exact name matches first, then prefix matches, then substring matches, ties broken by path.
+_Avoid_: relevance, score, best match
+
+**Start panel**:
+What the search window shows before a Query is entered: recent History, Saved searches, a syntax cheat sheet and Source status.
+_Avoid_: home screen, dashboard, welcome page
+
+**Action bar**:
+The slim bar of file actions (open, open folder, copy path, …) shown while Hits are selected.
+_Avoid_: toolbar (which is the Query/filter row), selection bar
 
 **Saved search**:
 A named Query with its view settings, stored locally or in the user's Server account.

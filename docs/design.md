@@ -66,13 +66,13 @@ web/                Svelte web UI, embedded into the server binary
 |---|---|
 | name | NFC-normalized; stored with original casing |
 | parent | Reference to the parent directory Entry (tree; directory names are not repeated) |
-| size | u64 |
+| size | u64. Files only; a directory's total is the derived **Folder size** (below) |
 | mtime | i64, ns precision where available |
 | btime | Optional (birth time: Windows/macOS, `statx` on Linux where supported) |
 | type | file / directory / symlink |
 | flags | hidden, system, readonly, symlink |
 
-Not stored: atime, owner, mode.
+Not stored: atime, owner, mode, inode numbers.
 
 ### Scanning
 
@@ -85,6 +85,9 @@ Not stored: atime, owner, mode.
 
 - Columns, memory-mappable, in **stable path order** (depth-first, sorted by name). Parent references are positions in that order, not volatile IDs, so a local change only moves nearby bytes. This is what makes chunked sync efficient (ADR-0004).
 - Name blob: all names back to back, with an offset column. An optional **Folded-name** column exists when the Database has a Transform.
+- **Folder size** is a derived column, never stored in an Export or synced (ADR-0010). It is one backwards pass over the size column in path order, each Entry adding its size to its parent: O(n), roughly 20–50 ms for 10M Entries natively. It is computed wherever an Index is loaded: after an Update, after a sync, and when the server builds each Rule set's Export, so totals only ever include Entries the Rule set can see. Native local Databases may cache it in the local Index file.
+  - Counts apparent size (file length), not allocated blocks. Symlinks count as 0 and are never followed. Excluded subtrees and other filesystems are not indexed and so not counted. Hard links are counted once per link. The UI calls it "indexed size" in tooltips so it is not mistaken for `du`.
+  - The same pass also yields a per-folder Entry count.
 - Search is a **multi-threaded SIMD scan** of the name blob; there is no auxiliary index (ADR-0003). Target: 10M Entries in under 100 ms natively; roughly 100–300 ms single-threaded in WASM. 100M+ Entries is a stretch goal and may need sharding.
 
 ### Text matching
@@ -106,7 +109,7 @@ One grammar, parsed in the core and shared by every client. GUI and web filter w
 
 - **Bare terms** match the name: substring by default; `*`/`?` wildcards turn the term into a whole-name glob. A term that contains a path separator matches the full path.
 - Terms are **ANDed**. `-term` negates. `OR` and parentheses group alternatives.
-- Modifiers (initial set): `path:`, `ext:`, `type:file|dir|link`, `size:` (`>`, `<`, ranges, units), `modified:` / `created:` (dates, ranges, relative like `7d`), `regex:`, `case:`, `fold:off`, `db:`, `source:`.
+- Modifiers (initial set): `path:`, `ext:`, `type:file|dir|link`, `size:` (`>`, `<`, ranges, units; matches files, or folders by Folder size when combined with `type:dir`), `modified:` / `created:` (dates, ranges, relative like `7d`), `regex:`, `case:`, `fold:off`, `db:`, `source:`.
 - Case-insensitive by default.
 
 ---
@@ -177,6 +180,33 @@ One grammar, parsed in the core and shared by every client. GUI and web filter w
 - **Views:** Details (sortable columns), List, Thumbnail grid (adjustable size) and a Preview pane, remembered per Database or Saved search.
 - **Localization:** Fluent catalogs shared between GUI and web; English and German at launch.
 - **Accessibility:** keyboard-first navigation everywhere. Screen-reader support is best effort, not a v1 requirement.
+
+### Search window
+
+Agreed in design session, 2026-11-19. The GUI and the web app share one layout; native-only and web-only parts are marked. Settings (Databases, Roots, Transforms, Servers, Remap rules, schedules) are a separate window, reached via ⚙ / Tools.
+
+- **Style:** dense content in a modern shell — a compact table with filter chips, not a card layout. One search per window (no tabs in v1). Light/dark follows the OS, with an override.
+- **Header (web only):** Server name, User menu (API tokens, account Saved searches, sign out), language picker. On native these items live in each Server's ⋯ menu in the sidebar.
+- **Query field:**
+  - Searches as you type (~150 ms debounce) for local Databases and Synced indexes; Server search runs on a typing pause or Enter.
+  - Autocomplete for modifiers; History dropdown (↓ or Ctrl+H); ☆ saves the current search.
+- **Filter chips:** Type, Size, Modified, Ext, plus "+ filter" for Created, Path, Regex, Case, Fold. Sync is two-way: a chip writes its modifier into the Query, and a typed modifier lights up its chip. A modifier a chip cannot represent (e.g. inside an `OR` group) shows the chip as "custom".
+- **View switcher:** segmented Details | List | Thumbnails at the right of the toolbar (Ctrl+1/2/3); a size slider appears in Thumbnails view.
+- **Sidebar** (collapsible, Ctrl+B):
+  - Sources tree: each Server with its Databases. Every row has a checkbox, health and "last synced" state, Update progress and a ⋯ menu.
+  - Web: a per-Database "search locally" toggle that shows the Export size before downloading and never syncs automatically on metered connections.
+  - Saved searches below the Sources.
+- **Results:**
+  - Details columns: Name (with icon), Path, Size (Folder size for folders; sorting by Size mixes folders and files), Modified, Source (shown only when more than one Source is active). Optional: Created, Ext, Type, Flags. Path shows the remapped path when a Remap rule matches, with the Published path in a tooltip.
+  - **Ranked order** by default; clicking a column header switches to a plain column sort.
+  - In Streaming mode, Hits are inserted in sorted position, but the row in view or selected stays anchored; a "↑ N new above" pill jumps to the top.
+  - Matched text is highlighted in Name and Path. A Hit that matched only through its Folded name gets a ≈ marker, with the Folded name in a tooltip.
+- **Start panel** when there is no Query: recent History, Saved searches, a syntax cheat sheet and Source status.
+- **Action bar** on selection, alongside the context menu: Open, Open folder, Copy path, Open with ▸ (native); Download, `locate64://` link (web). File actions are greyed out, with a tooltip, when no Remap rule reaches a local path; Copy path always works.
+- **Preview pane:** right side; for a folder it shows "Folder · N Entries · Folder size"; toggled by Space or a toolbar button, resizable, remembered per Database or Saved search.
+- **Status bar:** Hit count ("1M+ — refine your Query" when capped), time taken, selection count and total size (folders count with their Folder size); during Streaming mode, progress and Cancel (or Esc); Source-health warnings, e.g. "1 Source unreachable — showing Synced index from 2 h ago" (also shown as an icon in the sidebar).
+- **Keyboard:** typing anywhere goes to the Query; ↓ moves into the results, Esc goes back (or cancels a Stream). In results: Enter opens, Ctrl+Enter opens the containing folder, Ctrl+C copies path(s), Space toggles Preview, Shift+F10 / Menu key opens the context menu. Ctrl+L focuses the Query, Ctrl+S saves the search. On macOS, Ctrl becomes Cmd.
+- **Mobile web:** Query field, a sideways-scrolling chip row, and results as two-line rows (name + icon; path · size · date). No Details table on phones. Sources and Preview open as sheets; the Action bar sticks to the bottom.
 
 ### CLI
 
