@@ -1,0 +1,123 @@
+# locate64
+
+A cross-platform file-name search tool in the spirit of locate32: it indexes file names together with sizes and timestamps, and searches that index from a CLI, a native GUI, or a web app — either locally or against a server.
+
+## Language
+
+### Indexing
+
+**Database**:
+A named, independently updated collection of Entries covering one or more Roots.
+_Avoid_: catalog, volume, db file
+
+**Root**:
+A directory tree that a Database scans, together with its exclusions.
+_Avoid_: share, mount, location
+
+**Scan path**:
+The path under which the indexer actually reads a Root (e.g. inside a container).
+_Avoid_: real path, internal path
+
+**Published path**:
+The path under which a Root's Entries are shown to users and from which Remap rules start.
+_Avoid_: display path, external path, host path
+
+**Entry**:
+One indexed file, directory or symlink with its name, size, timestamps and flags.
+_Avoid_: record, item, file (when the indexed metadata is meant)
+
+**Index**:
+The stored, searchable form of a Database at one Index version.
+_Avoid_: database file, cache
+
+**Index version**:
+An immutable snapshot identifier of an Index, produced by each update.
+_Avoid_: revision, generation, ETag
+
+**Update**:
+A scan that produces a new Index version of a Database.
+_Avoid_: refresh, reindex, sync
+
+**Transform**:
+An ICU text transform (e.g. accent folding, transliteration) configured per Database and applied to names at Update time.
+_Avoid_: normalization (which is always-on NFC + case folding), filter
+
+**Folded name**:
+An Entry's name after the Database's Transform has been applied.
+_Avoid_: alias, ascii name
+
+### Searching
+
+**Query**:
+A text expression in the shared query language, e.g. `*.mkv size:>1G -sample`.
+_Avoid_: search string, filter
+
+**Hit**:
+An Entry that matches a Query.
+_Avoid_: result (for a single match), match
+
+**Source**:
+Where Hits come from: a local Database or a Database on a Server.
+_Avoid_: backend, provider
+
+**Server search**:
+A Query evaluated by the Server, which returns Hits.
+_Avoid_: remote search
+
+**Local search**:
+A Query evaluated by a client against a Synced index.
+_Avoid_: offline search, client search
+
+**Streaming mode**:
+Server search that switches to sending Hits as they are found, with sorting done on the client, once a Query exceeds the time threshold.
+_Avoid_: live results
+
+**Saved search**:
+A named Query with its view settings, stored locally or in the user's Server account.
+_Avoid_: bookmark, favorite
+
+### Distribution
+
+**Server**:
+A `locate64 serve` instance that hosts Databases for Users over HTTP.
+_Avoid_: daemon, host
+
+**Chunk**:
+A content-addressed piece of a serialized Index (or of its Folded names).
+_Avoid_: block, segment, shard
+
+**Chunk list**:
+The ordered list of Chunk hashes that makes up one Export at one Index version.
+_Avoid_: manifest, index file
+
+**Export**:
+The serialized Index that a particular Rule set is allowed to see.
+_Avoid_: dump, download
+
+**Synced index**:
+A client's locally reconstructed copy of an Export, assembled from Chunks.
+_Avoid_: mirror, replica, cache
+
+### Access
+
+**User**:
+An account on a Server; one User is the Admin with full rights.
+_Avoid_: account, login
+
+**Access rule**:
+A per-Database allow or deny rule for a subtree, granting a Permission to a User.
+_Avoid_: ACL, filter, restriction
+
+**Rule set**:
+The effective combination of Access rules that applies to a User for a Database.
+_Avoid_: profile, policy
+
+**Permission**:
+Either `metadata` (may see Entries) or `content` (may also fetch thumbnails, previews and file bytes).
+_Avoid_: role, right
+
+### Client-side paths
+
+**Remap rule**:
+A client-defined prefix substitution from a Published path to the path where the client can reach the same file.
+_Avoid_: mapping, alias, mount rule

@@ -1,0 +1,245 @@
+# locate64 — Design
+
+Status: agreed in design session, 2026-11-18. Vocabulary follows [CONTEXT.md](../CONTEXT.md). Key trade-offs are recorded in [docs/adr/](adr/).
+
+locate64 is a cross-platform successor to locate32: a file-name index that also records sizes and timestamps, searchable from a CLI, a native GUI and a web app — locally, against a Server, or against a Synced index of a Server's Database.
+
+---
+
+## 1. Scope
+
+### Platforms
+
+| Component | Windows | macOS | Linux x86-64 | Linux ARM64 | FreeBSD |
+|---|---|---|---|---|---|
+| CLI (`locate64`) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Server (`locate64 serve`) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| GUI (`locate64-gui`) | ✓ | ✓ | ✓ | — | — |
+| Web app | any modern browser (incl. mobile) |
+
+No native mobile apps.
+
+### v1 features
+
+- Name search with wildcards and regex; path search.
+- Filters: size, modified time, created (birth) time, file/directory, extension.
+- Multiple Databases, each with Roots and exclusions.
+- Scheduled Updates.
+- Sortable results; Details / List / Thumbnail grid views and a Preview pane.
+- Local history and Saved searches.
+- Server with Users, Access rules, Server search, Streaming mode and chunked Index sync.
+- Optional per-Database ICU Transform.
+
+### Later / out of scope
+
+- **After v1:** live content search ("grep the Hits"); change-journal / watcher based incremental Updates (NTFS USN/MFT, FSEvents, fanotify); Linux service menus (KDE, Thunar) and macOS Services in the context menu; optional trigram index for native clients.
+- **Out of scope:** indexed full-text search; locate32 database import; Office document previews; native mobile apps.
+
+---
+
+## 2. Architecture
+
+Everything is written in **Rust** around one core crate (ADR-0001).
+
+```
+crates/
+  locate64-core     Index format, scanner, query parser/engine, Transforms,
+                    Rule-set filtering, chunking/sync, Remap rules
+  locate64-cli      `locate64` binary: update, search, serve, remote …
+  locate64-server   HTTP API, auth, scheduler, thumbnails (linked into the CLI binary)
+  locate64-gui      Slint desktop app (`locate64-gui`)
+  locate64-wasm     core compiled to wasm32 for the web app's Web Worker
+web/                Svelte web UI, embedded into the server binary
+```
+
+- **Binaries:** `locate64` (CLI and `serve`) and `locate64-gui`. Both can use local Databases, one or more Servers, or both at once.
+- **Licence:** core crates are MIT OR Apache-2.0. The GUI uses Slint under its royalty-free licence (or GPLv3).
+- **GUI toolkit:** Slint (ADR-0002). The web UI is a separate, thin Svelte app; logic lives in the core.
+
+---
+
+## 3. Index
+
+### Entry fields
+
+| Field | Notes |
+|---|---|
+| name | NFC-normalized; stored with original casing |
+| parent | Reference to the parent directory Entry (tree; directory names are not repeated) |
+| size | u64 |
+| mtime | i64, ns precision where available |
+| btime | Optional (birth time: Windows/macOS, `statx` on Linux where supported) |
+| type | file / directory / symlink |
+| flags | hidden, system, readonly, symlink |
+
+Not stored: atime, owner, mode.
+
+### Scanning
+
+- Periodic full rescans using a parallel directory walker (ADR-0009). The format and engine still accept incremental change sets, so watcher/journal backends can be added later.
+- Symlinks are recorded, never followed. By default each Root stays on one filesystem; per-Database options can change both.
+- Exclusions: glob patterns per Root.
+- The Update writes the new Index version into a separate file and swaps it in atomically; running searches keep the previous version mapped.
+
+### Layout
+
+- Columns, memory-mappable, in **stable path order** (depth-first, sorted by name). Parent references are positions in that order, not volatile IDs, so a local change only moves nearby bytes. This is what makes chunked sync efficient (ADR-0004).
+- Name blob: all names back to back, with an offset column. An optional **Folded-name** column exists when the Database has a Transform.
+- Search is a **multi-threaded SIMD scan** of the name blob; there is no auxiliary index (ADR-0003). Target: 10M Entries in under 100 ms natively; roughly 100–300 ms single-threaded in WASM. 100M+ Entries is a stretch goal and may need sharding.
+
+### Text matching
+
+- Always on: Unicode case folding (unless `case:` is used) and NFC normalization, at Update time and at query time.
+- Optional **Transform** per Database (ADR-0008): presets *accent folding* (Latin → ASCII) and *transliteration* (any script → Latin → ASCII); custom transform IDs for power users, limited to the transforms compiled into the build.
+- The Transform runs at Update time and fills the Folded-name column. Query terms get the same Transform. By default a term matches the original **or** the Folded name; `fold:off` turns this off for a Query.
+- Changing a Database's Transform requires a full Update.
+
+---
+
+## 4. Query language
+
+One grammar, parsed in the core and shared by every client. GUI and web filter widgets only edit the Query string. CLI flags are shorthand that get translated into it.
+
+```
+*.mkv size:>1G modified:2024 path:/srv/media -sample
+```
+
+- **Bare terms** match the name: substring by default; `*`/`?` wildcards turn the term into a whole-name glob. A term that contains a path separator matches the full path.
+- Terms are **ANDed**. `-term` negates. `OR` and parentheses group alternatives.
+- Modifiers (initial set): `path:`, `ext:`, `type:file|dir|link`, `size:` (`>`, `<`, ranges, units), `modified:` / `created:` (dates, ranges, relative like `7d`), `regex:`, `case:`, `fold:off`, `db:`, `source:`.
+- Case-insensitive by default.
+
+---
+
+## 5. Server
+
+### Configuration and scheduling
+
+- State lives in SQLite under the data directory: Users, Access rules, Databases, Roots, schedules, Saved searches.
+- `locate64 serve --config seed.toml` seeds state declaratively. Every key also has a `LOCATE64_*` environment variable.
+- Desktop and standalone setups use a TOML config, which the GUI edits.
+- The Server runs Updates with its own scheduler. On the desktop, the installer offers to register an OS timer (systemd user timer, Task Scheduler or launchd) that runs `locate64 update`.
+
+### Users and access
+
+- On first run, the server creates the **Admin**, who has full rights.
+- Authentication:
+  - built-in Users (argon2id passwords, session cookies for the web, API tokens for CLI/GUI);
+  - optionally OIDC or a trusted auth header (e.g. Authelia or Authentik forward-auth). The header is honoured only from **trusted proxies**.
+- **Access rules** apply per Database. Each grants a Permission (`metadata` or `content`) on a subtree, as **allow** or **deny**; deny wins. Access can also be granted or withheld for a whole Database.
+- A User sees no ancestor directories outside their allowed subtrees.
+- Every request is checked against the Rule set: search, Export, thumbnail, preview and download.
+
+### Server search API
+
+- Versioned JSON API under `/api/v1`. The CLI, GUI and web use the same API.
+- Default mode: the server sorts all Hits and returns pages (1,000 per page) with a total count.
+- **Streaming mode** (ADR-0005): if evaluating a Query takes longer than a threshold (configurable, default 1 s), the response switches to **NDJSON**:
+  - a header line, then batches of Hits, then a trailer with totals;
+  - the client sorts as Hits arrive;
+  - cancelling means closing the request (AbortController; on HTTP/2 this resets only that stream).
+- Hit cap: configurable, default 1M. Beyond it the response reports "1M+, refine your Query".
+- **Narrowing locally:** if the previous result was complete (not capped) and the new Query only narrows it, the client filters the Hits it already has without asking the server.
+- Push events ("Index updated", Update progress) use **SSE**.
+- Streaming responses send `X-Accel-Buffering: no`. The docs give proxy settings (e.g. Caddy `flush_interval -1`).
+
+### Content access
+
+- Requires the `content` Permission.
+- **Thumbnails:** generated on the server and cached on disk with LRU eviction (default cap 1 GB). Images use pure-Rust decoders. Video frames use ffmpeg if it's present (detected at runtime).
+- **Previews:** text/code (first N KB), PDF, archive listings, images, and audio/video via HTTP range requests.
+- **Downloads:** with range support.
+- Content is read via the Scan path. Published paths are translated back only on the server (ADR-0006).
+
+### Export and sync
+
+- For each Index version and each distinct Rule set, the server builds an **Export**: the Index with everything the Rule set hides filtered out. It is cached per Rule set, so Users with identical rules share it (ADR-0007).
+- Each Export is serialized in stable path order and split into **Chunks** of about 64 KiB, using content-defined boundaries from a rolling hash (ADR-0004).
+  - Chunks are zstd-compressed and addressed by hash.
+  - They are served as immutable, cacheable resources.
+  - The **Chunk list** for an Index version tells a client which Chunks to fetch; it fetches only the ones it doesn't have.
+- Folded names form a **separate Chunk stream**, so clients can skip them.
+- Chunks unused by the last N Index versions are garbage-collected.
+
+---
+
+## 6. Clients
+
+### Common
+
+- **Sources:** local Databases and any number of Servers. Hits from all of them are merged into one list with a Source column and a Source filter.
+- **Synced indexes:** the client keeps the Chunk store in a cache directory (native) or OPFS (browser). Synced indexes stay searchable while the Server is unreachable, with "last synced" shown.
+- **Remap rules** are an ordered list of prefix substitutions (first match wins), stored on the client.
+  - A Server may offer suggested defaults.
+  - Path separators are converted automatically when the target looks like a Windows path (`\\host\share`, `X:\`).
+  - They apply to Published paths only.
+- **History** is kept locally. **Saved searches** are stored locally and can optionally be stored in the User's Server account, which shares them across clients.
+- **Views:** Details (sortable columns), List, Thumbnail grid (adjustable size) and a Preview pane, remembered per Database or Saved search.
+- **Localization:** Fluent catalogs shared between GUI and web; English and German at launch.
+- **Accessibility:** keyboard-first navigation everywhere. Screen-reader support is best effort, not a v1 requirement.
+
+### CLI
+
+- `locate64 update [db…]`, `locate64 search <query>` (plus convenience flags), `locate64 serve`, and `locate64 remote …` (login, sync, search against a Server).
+- Output formats: plain paths (`-0` for NUL-separated), columns, and JSON/NDJSON.
+
+### GUI (Slint)
+
+- **Actions:** open, open containing folder, copy path(s), drag out to other apps.
+- **Context menu:** the app's own menu on every OS, including **Open with ▸** (the OS's registered handlers: `SHAssocEnumHandlers`, gio/`mimeapps.list`, `LSCopyApplicationURLsForURL`). On Windows, the full Explorer `IContextMenu` is also available as a submenu or on Shift+right-click. Linux service menus and macOS Services come after v1.
+- **Remote Hits** are remapped. File actions are enabled only if the remapped path exists locally.
+- **Icons:** the OS's file-type icons (`SHGetFileInfo`, `NSWorkspace`, freedesktop icon theme + MIME), with the bundled set as fallback.
+- **Thumbnails:**
+  - Hits from a Server with `content` Permission: always use the Server's thumbnails.
+  - Local disks: OS thumbnail systems first (`IShellItemImageFactory`, QuickLook, freedesktop thumbnail cache and thumbnailers), with the built-in generator as fallback.
+  - Network filesystems (detected via `statfs`, `GetDriveType`, `MNT_LOCAL`):
+    - generate locally only for files ≤ 16 MB (configurable per mount), with concurrency of 2;
+    - never call OS thumbnailers that may read whole files;
+    - a "slow link" toggle turns local generation off.
+
+### Web app (Svelte)
+
+- Embedded in the server binary and served under an optional base path.
+- Server search by default. A per-Database **"search locally"** toggle shows the Export size before downloading. It never downloads automatically on metered connections (`navigator.connection.saveData` / effective type).
+- Local search runs `locate64-wasm` in a Web Worker against the OPFS Chunk store.
+- **Open:** copy the remapped path, or use a `locate64://` link, a protocol the native GUI registers.
+- Previews use the browser's own media players and pdf.js. The bundled icon set is always used.
+
+---
+
+## 7. Deployment
+
+### Bare metal
+
+- TLS is built in (rustls) and uses cert/key files.
+- If no certificate is configured, the server generates a **self-signed certificate** on first run and prints its fingerprint. Native clients pin it on first use.
+- `--insecure-http` allows plain HTTP for LAN or proxy setups.
+- No built-in ACME.
+
+### Docker
+
+- Multi-arch image (amd64, arm64) on GHCR: a static musl binary on a distroless base. A `-ffmpeg` tag adds video thumbnails.
+- Image defaults:
+  - `LOCATE64_TLS=off`
+  - `LOCATE64_TRUSTED_PROXIES=172.16.0.0/12`
+  - `LOCATE64_BASE_PATH` for hosting under a subpath (unset = root)
+- Volumes:
+  - `/config` for SQLite, the Chunk store and the thumbnail cache;
+  - Roots mounted read-only under `/data/...`, with the Published path set to the host or NAS path.
+- `PUID`/`PGID`, a `/healthz` endpoint and a Docker `HEALTHCHECK`.
+- Example `compose.yaml` files:
+  - **Traefik:** labels, plus an optional forward-auth middleware;
+  - **Caddy:** `reverse_proxy` + `flush_interval -1`.
+
+### Releases
+
+- GitHub releases (static binaries for every target), Homebrew and Scoop.
+- Other channels are left to the community.
+
+---
+
+## 8. Open risks
+
+- **ICU4X transliteration is experimental.** As of 2026-11-18 it lives in `icu_experimental` 0.7.0 (`icu_experimental::transliterate::Transliterator`), and its API is explicitly unstable. Transforms are selected by BCP-47 T-extension locale, e.g. `und-t-und-latn-d0-ascii`, rather than legacy IDs like `Latin-ASCII`. Coverage of `Any-Latin`-style transliteration and the WASM data size are **not yet verified**. Mitigation: hide it behind a `Transform` trait in the core, pin the crate version, and verify both before committing to the transliteration preset (ADR-0008).
+- **WASM scan speed** on 10M Entries depends on the browser's SIMD support. Benchmark early.
+- **The Export cache can grow** with many distinct Rule sets. Monitor it and cap it with LRU eviction.
