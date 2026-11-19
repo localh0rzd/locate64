@@ -3,12 +3,16 @@
 //! The host feeds it [`SearchWindowEvent`]s, reads the [`ViewState`] and drains
 //! [`SearchWindowCommand`]s to execute. Time only enters as events.
 
+mod chips;
+
 use crate::hit::Hit;
 pub use crate::message::{Message, MessageArg};
 use crate::query::{Query, QueryErrorKind};
 use crate::search::{Direction, Order, SortKey, compare_hits, hit_fold_key};
 use std::cmp::Ordering;
 use std::sync::Arc;
+
+pub use chips::{Chip, ChipState, ChipView};
 
 /// Typing pause before a local search starts.
 const LOCAL_DEBOUNCE_MS: u32 = 150;
@@ -170,6 +174,20 @@ pub enum SearchWindowEvent {
     ColumnAdded(Column),
     /// An optional column was removed; the default columns cannot be removed.
     ColumnRemoved(Column),
+    /// A chip was set: write its modifier into the Query. An empty value
+    /// clears it; `Case` and `Fold` ignore the value.
+    ChipSet {
+        /// The chip.
+        chip: Chip,
+        /// The modifier's value text, unquoted.
+        value: String,
+    },
+    /// A chip was cleared: remove its modifier from the Query.
+    ChipCleared(Chip),
+    /// "+ filter" added a chip (Created, Path, Regex, Case or Fold) to the row.
+    FilterChipAdded(Chip),
+    /// The cursor in the Query field moved, as a character offset.
+    CursorMoved(usize),
     /// How long ago a Source's Synced index was last synced; `None` if it has none.
     LastSyncedChanged {
         /// The Source.
@@ -412,6 +430,16 @@ pub struct ViewState {
     pub show_source_column: bool,
     /// Status-bar count; `None` in the Start panel and until the current search returns.
     pub status: Option<Message>,
+    /// Cursor in the Query field, as a character offset. Chip edits keep it
+    /// at the same place in the text.
+    pub cursor: usize,
+    /// The chips shown: Type, Size, Modified and Ext always, the others once
+    /// added with "+ filter" or while the Query has their modifier.
+    pub chips: Vec<ChipView>,
+    /// What "+ filter" still offers.
+    pub filter_menu: Vec<Chip>,
+    /// Set when a "custom" chip was edited: it is edited in the Query.
+    pub chip_notice: Option<Message>,
     /// The Sources sidebar.
     pub sidebar: Sidebar,
     /// Source-health warnings for the status bar, mirrored by the sidebar rows.
@@ -533,6 +561,13 @@ pub struct SearchWindow {
     sort: Order,
     /// The optional columns shown, in the order they were added.
     optional_columns: Vec<Column>,
+    /// Cursor in `typed`, in characters.
+    cursor: usize,
+    /// Chips added with "+ filter" that may be empty.
+    added_chips: Vec<Chip>,
+    /// Why the last chip edit did nothing; cleared by the next chip event,
+    /// cursor move or Query edit.
+    chip_notice: Option<Message>,
 }
 
 impl SearchWindow {
@@ -570,6 +605,9 @@ impl SearchWindow {
             server_pause_scheduled: false,
             sort: Order::Ranked,
             optional_columns: Vec::new(),
+            cursor: 0,
+            added_chips: Vec::new(),
+            chip_notice: None,
         }
     }
 
@@ -578,6 +616,7 @@ impl SearchWindow {
         match event {
             SearchWindowEvent::QueryChanged(text) => {
                 self.query_error = None;
+                self.chip_notice = None;
                 let parsed = if text.trim().is_empty() {
                     Query::parse("")
                 } else {
@@ -589,6 +628,7 @@ impl SearchWindow {
                         // Keep the previous search, its Hits and its timers.
                         self.query_error = Some(query_error_message(&text, &error));
                         self.typed = text;
+                        self.clamp_cursor();
                         return;
                     }
                 };
@@ -599,6 +639,7 @@ impl SearchWindow {
                 self.server_pause_scheduled = false;
                 self.typed = text.clone();
                 self.query = text;
+                self.clamp_cursor();
                 for pos in 0..self.sources.len() {
                     self.cancel_in_flight(pos);
                     self.sources[pos].local_in_flight = false;
@@ -739,6 +780,34 @@ impl SearchWindow {
                     self.set_sort(Order::Ranked);
                 }
             }
+            SearchWindowEvent::ChipSet { chip, value } => {
+                if chip != Chip::Case && chip != Chip::Fold && value.trim().is_empty() {
+                    return self.send(SearchWindowEvent::ChipCleared(chip));
+                }
+                self.chip_notice = None;
+                self.edit_chip(chip, &value, |text, parsed, cursor| {
+                    chips::set(text, parsed, chip, &value, cursor)
+                });
+            }
+            SearchWindowEvent::ChipCleared(chip) => {
+                self.chip_notice = None;
+                if self.edit_chip(chip, "", |text, parsed, cursor| {
+                    chips::clear(text, parsed, chip, cursor)
+                }) {
+                    self.added_chips.retain(|c| *c != chip);
+                }
+            }
+            SearchWindowEvent::FilterChipAdded(chip) => {
+                self.chip_notice = None;
+                if !chip.is_always_shown() && !self.added_chips.contains(&chip) {
+                    self.added_chips.push(chip);
+                }
+            }
+            SearchWindowEvent::CursorMoved(cursor) => {
+                self.chip_notice = None;
+                self.cursor = cursor;
+                self.clamp_cursor();
+            }
             SearchWindowEvent::LastSyncedChanged { source, age_secs } => {
                 if let Some(pos) = self.position_of(&source) {
                     self.sources[pos].last_synced_age_secs = age_secs;
@@ -873,9 +942,82 @@ impl SearchWindow {
                 None
             },
             query_error: self.query_error.clone(),
+            cursor: self.cursor,
+            chips: self.shown_chips(),
+            filter_menu: Chip::ALL
+                .into_iter()
+                .filter(|c| !self.chip_is_shown(*c))
+                .collect(),
+            chip_notice: self.chip_notice.clone(),
             status,
             warning: self.warning(),
             sidebar: self.sidebar(),
+        }
+    }
+
+    fn chip_state(&self, chip: Chip) -> ChipState {
+        chips::project(&self.parsed, chip)
+    }
+
+    fn chip_is_shown(&self, chip: Chip) -> bool {
+        chip.is_always_shown()
+            || self.added_chips.contains(&chip)
+            || self.chip_state(chip) != ChipState::Unset
+    }
+
+    fn shown_chips(&self) -> Vec<ChipView> {
+        Chip::ALL
+            .into_iter()
+            .filter(|c| self.chip_is_shown(*c))
+            .map(|chip| ChipView {
+                chip,
+                state: self.chip_state(chip),
+            })
+            .collect()
+    }
+
+    fn clamp_cursor(&mut self) {
+        self.cursor = self.cursor.min(self.typed.chars().count());
+    }
+
+    /// Runs a chip edit on the last good Query and sends the result as if
+    /// typed. Refused while the text is malformed (the chips show the last
+    /// good Query, not the text), for "custom" chips and when the edit would
+    /// make the Query malformed. Returns whether the edit was applied or
+    /// there was nothing to change.
+    fn edit_chip(
+        &mut self,
+        chip: Chip,
+        value: &str,
+        edit: impl FnOnce(&str, &Query, usize) -> chips::Outcome,
+    ) -> bool {
+        if self.query_error.is_some() {
+            return false;
+        }
+        let notice = |id, value: Option<&str>| Message {
+            id,
+            args: [("chip", chip.as_str())]
+                .into_iter()
+                .chain(value.map(|v| ("value", v)))
+                .map(|(k, v)| (k, MessageArg::Text(v.to_string())))
+                .collect(),
+        };
+        match edit(&self.query, &self.parsed, self.cursor) {
+            chips::Outcome::Applied { text, cursor } => {
+                self.send(SearchWindowEvent::QueryChanged(text));
+                self.cursor = cursor;
+                self.clamp_cursor();
+                true
+            }
+            chips::Outcome::Unchanged => true,
+            chips::Outcome::Custom => {
+                self.chip_notice = Some(notice("chip-custom-edit-in-query", None));
+                false
+            }
+            chips::Outcome::Invalid => {
+                self.chip_notice = Some(notice("chip-invalid-value", Some(value)));
+                false
+            }
         }
     }
 
