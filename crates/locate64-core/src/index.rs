@@ -295,6 +295,9 @@ pub struct Index {
     /// Derived at load, never serialized: per Entry, the sum of file sizes
     /// beneath it and the number of Entries beneath it (0 for non-directories).
     folder_totals: Vec<FolderTotals>,
+    /// The name of the Database this Index belongs to, reported on its Hits.
+    /// Not part of the stored format: the caller that opens the Index knows it.
+    database: Option<String>,
 }
 
 /// Derived totals for one directory.
@@ -438,7 +441,19 @@ impl Index {
             case_folded_names,
             case_folded_offsets,
             folder_totals,
+            database: None,
         })
+    }
+
+    /// Tags this Index with its Database's name, which its Hits then carry.
+    pub fn with_database(mut self, name: impl Into<String>) -> Index {
+        self.database = Some(name.into());
+        self
+    }
+
+    /// The Database name set by [`Index::with_database`].
+    pub fn database(&self) -> Option<&str> {
+        self.database.as_deref()
     }
 
     pub fn len(&self) -> usize {
@@ -498,6 +513,55 @@ impl Index {
         self.join_path(i, Index::stored_case_folded)
     }
 
+    fn parent(&self, i: usize) -> Option<usize> {
+        Some(self.parents[i])
+            .filter(|&p| p != NO_PARENT)
+            .map(|p| p as usize)
+    }
+
+    /// Orders two Entries by case-folded Published path, segment by segment
+    /// (the same shape as the Index's own path order), without building
+    /// either path: ancestors are walked through the folded name column.
+    pub(crate) fn compare_folded_paths(&self, a: usize, b: usize) -> std::cmp::Ordering {
+        use std::cmp::Ordering::Equal;
+        let depth = |mut i: usize| {
+            let mut d = 0;
+            while let Some(p) = self.parent(i) {
+                i = p;
+                d += 1;
+            }
+            d
+        };
+        let (depth_a, depth_b) = (depth(a), depth(b));
+        let (mut x, mut y) = (a, b);
+        for _ in depth_b..depth_a {
+            x = self.parents[x] as usize;
+        }
+        for _ in depth_a..depth_b {
+            y = self.parents[y] as usize;
+        }
+        // The segment pair closest to the root that differs decides.
+        let mut decided = Equal;
+        while x != y {
+            let (sx, sy) = (self.stored_case_folded(x), self.stored_case_folded(y));
+            // A Root's stored name is its whole Published path.
+            let order = if self.parent(x).is_none() && self.parent(y).is_none() {
+                path_order(sx, sy)
+            } else {
+                sx.cmp(sy)
+            };
+            if order != Equal {
+                decided = order;
+            }
+            match (self.parent(x), self.parent(y)) {
+                (Some(px), Some(py)) => (x, y) = (px, py),
+                _ => break,
+            }
+        }
+        // Equal so far: an ancestor precedes its descendants.
+        decided.then(depth_a.cmp(&depth_b))
+    }
+
     pub(crate) fn mtime(&self, i: usize) -> i64 {
         self.mtimes[i]
     }
@@ -517,8 +581,13 @@ impl Index {
     }
 
     pub(crate) fn entry(&self, i: usize) -> Entry {
+        self.entry_with_path(i, self.published_path(i))
+    }
+
+    /// Entry `i` with its Published path already built by the caller.
+    pub(crate) fn entry_with_path(&self, i: usize, published_path: String) -> Entry {
         Entry {
-            published_path: self.published_path(i),
+            published_path,
             kind: self.kinds[i],
             size: self.sizes[i],
             mtime: self.mtimes[i],

@@ -99,7 +99,8 @@ fn size_scope_follows_a_positive_type_dir_in_the_same_and_or_enclosing_groups() 
     // Group inside the AND inherits folder scope.
     assert_eq!(
         run("type:dir (size:>1G OR mid)"),
-        ["/r", "/r/big", "/r/mid"]
+        // /r/mid is an exact name match, so Ranked order puts it first.
+        ["/r/mid", "/r", "/r/big"]
     );
     // type:dir inside a group still scopes its siblings.
     assert_eq!(run("(type:dir size:>1G)"), ["/r", "/r/big"]);

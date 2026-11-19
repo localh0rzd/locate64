@@ -4,11 +4,13 @@
 
 **Blocked by:** 01, 02; external prerequisite: `.scratch/folder-size/issues/01` (Folder size and Entry count on directory Hits)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Exact matches precede prefix matches, which precede substring matches; ties are ordered by path
-- [ ] Glob and regex Hits rank as substring
-- [ ] Each column sort works in both directions and is stable and deterministic
-- [ ] Sorting by size mixes folders (by Folder size) and files
-- [ ] Match ranges in name and path cover exactly the matched text
-- [ ] Limit returns the first N in the requested order; count-only returns the total without materialising Hits
+- [x] Exact matches precede prefix matches, which precede substring matches; ties are ordered by path
+- [x] Glob and regex Hits rank as substring
+- [x] Each column sort works in both directions and is stable and deterministic
+- [x] Sorting by size mixes folders (by Folder size) and files
+- [x] Match ranges in name and path cover exactly the matched text
+- [x] Limit returns the first N in the requested order; count-only returns the total without materialising Hits
+
+Note: the matched-via-Folded-name flag and Folded name in the Hit shape are delivered by ticket 07.

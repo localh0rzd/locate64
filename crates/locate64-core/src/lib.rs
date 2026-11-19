@@ -17,7 +17,7 @@ mod text;
 mod update;
 
 pub use config::{Config, ConfigError, DatabaseDef, RootDef, TransformPreset};
-pub use hit::Hit;
+pub use hit::{Hit, RankClass};
 pub use index::{
     BuildError, BuiltIndex, Entry, EntryFlags, EntryKind, Index, IndexBuilder, LoadError,
 };
@@ -27,6 +27,6 @@ pub use query::{
 };
 #[cfg(feature = "native")]
 pub use scanner::{ErrorReport, PathError, ScanError, ScanResult, scan};
-pub use search::SearchContext;
+pub use search::{Direction, Order, SearchContext, SearchOptions, SortKey};
 #[cfg(feature = "native")]
 pub use update::{UpdateError, UpdateReport, default_data_dir, index_path, update};

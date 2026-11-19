@@ -1,4 +1,27 @@
 use crate::index::{Entry, EntryFlags, EntryKind, FolderTotals, last_segment};
+use std::ops::Range;
+
+/// How well a Hit's name matches the Query, the primary key of Ranked order.
+/// Variants are ordered best first. Globs, regexes and Queries without a name
+/// term (only path terms or modifiers) rank as `Substring`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RankClass {
+    /// The whole name equals a term.
+    Exact,
+    /// The name starts with a term.
+    Prefix,
+    #[default]
+    Substring,
+}
+
+/// What the search engine adds to an Entry to make a Hit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HitExtras {
+    pub(crate) database: Option<String>,
+    pub(crate) rank_class: RankClass,
+    pub(crate) name_ranges: Vec<Range<usize>>,
+    pub(crate) path_ranges: Vec<Range<usize>>,
+}
 
 /// An Entry that matches a Query: the public view every client renders.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7,16 +30,43 @@ pub struct Hit {
     name: String,
     /// Directories only.
     folder: Option<FolderTotals>,
+    extras: HitExtras,
 }
 
 impl Hit {
-    pub(crate) fn new(entry: Entry, folder: Option<FolderTotals>) -> Hit {
+    pub(crate) fn new(entry: Entry, folder: Option<FolderTotals>, extras: HitExtras) -> Hit {
         let name = last_segment(&entry.published_path).to_string();
         Hit {
             entry,
             name,
             folder,
+            extras,
         }
+    }
+
+    /// The name of the Database the Hit comes from, when the Index was tagged
+    /// with one ([`crate::Index::with_database`]).
+    pub fn database(&self) -> Option<&str> {
+        self.extras.database.as_deref()
+    }
+
+    /// The Hit's Ranked-order class.
+    pub fn rank_class(&self) -> RankClass {
+        self.extras.rank_class
+    }
+
+    /// Byte ranges of the matched text in [`Hit::name`], sorted and
+    /// non-overlapping. Folding can change text length, so a range covers
+    /// whole original characters (a match on `ss` highlights `ß`).
+    pub fn name_match_ranges(&self) -> &[Range<usize>] {
+        &self.extras.name_ranges
+    }
+
+    /// Byte ranges of the matched text in [`Hit::published_path`], sorted and
+    /// non-overlapping. Name matches are included, shifted to where the name
+    /// sits at the end of the path.
+    pub fn path_match_ranges(&self) -> &[Range<usize>] {
+        &self.extras.path_ranges
     }
 
     /// The Published path.

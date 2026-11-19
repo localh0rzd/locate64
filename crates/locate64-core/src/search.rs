@@ -1,8 +1,11 @@
-use crate::hit::Hit;
+use crate::hit::{Hit, HitExtras, RankClass};
 use crate::index::{EntryKind, Index};
-use crate::query::{Expr, ModifierValue, Query, Term, TermKind};
+use crate::query::{Expr, ModifierValue, Query, RegexPattern, Term, TermKind};
+use crate::text::FoldedText;
 use std::borrow::Cow;
 use std::cell::OnceCell;
+use std::cmp::Ordering;
+use std::ops::Range;
 
 /// What a search needs from outside the Index. Keeping it explicit lets tests
 /// (and callers that cache results) fix the clock.
@@ -25,19 +28,197 @@ impl SearchContext {
     }
 }
 
+/// The column a search can be sorted by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortKey {
+    /// Case-folded name, then the name as stored.
+    Name,
+    /// Case-folded Published path, then the path as stored.
+    Path,
+    /// File size; Folder size for directories; 0 for symlinks.
+    Size,
+    Modified,
+    /// Birth time. Entries without one sort before all others ascending (and
+    /// so after them descending).
+    Created,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Ascending,
+    Descending,
+}
+
+/// The order of the Hits a search returns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Order {
+    /// Exact < prefix < substring name matches, then Published path.
+    #[default]
+    Ranked,
+    /// A stable sort by one column. Entries with equal keys are ordered by
+    /// Index position (path order) ascending, in either direction.
+    By(SortKey, Direction),
+}
+
+/// How a search returns its Hits: the request, as opposed to
+/// [`SearchContext`], which is what the search needs from the environment.
+/// New options are added as builder methods with a default that keeps today's
+/// behaviour, so existing callers keep working.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchOptions {
+    order: Order,
+    limit: Option<usize>,
+}
+
+impl SearchOptions {
+    /// Ranked order, no limit.
+    pub fn new() -> SearchOptions {
+        SearchOptions::default()
+    }
+
+    pub fn order(mut self, order: Order) -> SearchOptions {
+        self.order = order;
+        self
+    }
+
+    /// Shorthand for `order(Order::By(key, direction))`.
+    pub fn sort_by(self, key: SortKey, direction: Direction) -> SearchOptions {
+        self.order(Order::By(key, direction))
+    }
+
+    /// Returns only the first `n` Hits in the requested order.
+    pub fn limit(mut self, n: usize) -> SearchOptions {
+        self.limit = Some(n);
+        self
+    }
+}
+
+/// What a matching Entry is ordered by, computed while matching so that no
+/// text is built before the limit is applied. Every key compared in one
+/// search is the same variant; text keys are compared lazily from the Index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Key {
+    Rank(RankClass),
+    Number(u64),
+    Time(Option<i64>),
+    /// `SortKey::Name` and `SortKey::Path`: compared through the Index.
+    Text,
+}
+
+/// A matching Entry: its position in the Index (which is path order, and so
+/// the final tie-breaker) and its key.
+struct Matched {
+    i: usize,
+    key: Key,
+}
+
 impl Index {
-    /// Evaluates a Query against the system clock, returning Hits in path order.
+    /// Evaluates a Query against the system clock, returning every Hit in
+    /// Ranked order.
     #[cfg(feature = "native")]
     pub fn search(&self, query: &Query) -> Vec<Hit> {
         self.search_with(query, &SearchContext::system_clock())
     }
 
-    /// Evaluates a Query, returning Hits in path order.
+    /// Evaluates a Query, returning every Hit in Ranked order.
     pub fn search_with(&self, query: &Query, ctx: &SearchContext) -> Vec<Hit> {
+        self.search_with_options(query, ctx, &SearchOptions::default())
+    }
+
+    /// Evaluates a Query, returning Hits in the requested order, at most the
+    /// requested limit.
+    pub fn search_with_options(
+        &self,
+        query: &Query,
+        ctx: &SearchContext,
+        options: &SearchOptions,
+    ) -> Vec<Hit> {
+        let mut matched: Vec<Matched> = (0..self.len())
+            .filter_map(|i| {
+                let key = match options.order {
+                    Order::Ranked => Key::Rank(query.match_rank(self, i, ctx)?),
+                    Order::By(sort, _) => query
+                        .matches(self, i, ctx)
+                        .then(|| self.sort_key(sort, i))?,
+                };
+                Some(Matched { i, key })
+            })
+            .collect();
+        let compare = |a: &Matched, b: &Matched| self.compare(options.order, a, b);
+        match options.limit {
+            Some(n) if n < matched.len() => {
+                if n > 0 {
+                    matched.select_nth_unstable_by(n, compare);
+                }
+                matched.truncate(n);
+            }
+            _ => {}
+        }
+        matched.sort_by(compare);
+        matched
+            .into_iter()
+            .map(|m| {
+                let rank = match m.key {
+                    Key::Rank(rank) => rank,
+                    _ => query.match_rank(self, m.i, ctx).unwrap_or_default(),
+                };
+                let path = self.published_path(m.i);
+                let (name_ranges, path_ranges) = query.match_ranges(self, m.i, &path, ctx);
+                let extras = HitExtras {
+                    database: self.database().map(str::to_string),
+                    rank_class: rank,
+                    name_ranges,
+                    path_ranges,
+                };
+                Hit::new(
+                    self.entry_with_path(m.i, path),
+                    self.folder_totals(m.i),
+                    extras,
+                )
+            })
+            .collect()
+    }
+
+    /// The number of Hits, without building any.
+    pub fn count_with(&self, query: &Query, ctx: &SearchContext) -> usize {
         (0..self.len())
             .filter(|&i| query.matches(self, i, ctx))
-            .map(|i| Hit::new(self.entry(i), self.folder_totals(i)))
-            .collect()
+            .count()
+    }
+
+    fn sort_key(&self, key: SortKey, i: usize) -> Key {
+        match key {
+            SortKey::Name | SortKey::Path => Key::Text,
+            SortKey::Size => Key::Number(match self.kind(i) {
+                EntryKind::File => self.size(i),
+                EntryKind::Dir => self.folder_totals(i).map_or(0, |t| t.size),
+                EntryKind::Link => 0,
+            }),
+            SortKey::Modified => Key::Time(Some(self.mtime(i))),
+            SortKey::Created => Key::Time(self.btime(i)),
+        }
+    }
+
+    /// A total order: the requested key, then Index position (path order).
+    fn compare(&self, order: Order, a: &Matched, b: &Matched) -> Ordering {
+        let primary = match order {
+            Order::Ranked => a.key.cmp(&b.key),
+            Order::By(key, direction) => {
+                let ascending = match key {
+                    SortKey::Name => self
+                        .case_folded_name(a.i)
+                        .cmp(self.case_folded_name(b.i))
+                        .then_with(|| self.name(a.i).cmp(self.name(b.i))),
+                    SortKey::Path => self.compare_folded_paths(a.i, b.i),
+                    _ => a.key.cmp(&b.key),
+                };
+                match direction {
+                    Direction::Ascending => ascending,
+                    Direction::Descending => ascending.reverse(),
+                }
+            }
+        };
+        primary.then(a.i.cmp(&b.i))
     }
 }
 
@@ -73,12 +254,14 @@ fn glob_match(pattern: &[char], text: &[char], stop_at_slash: bool) -> bool {
 /// A path glob: anchored when it starts with `/`, else matching a suffix of
 /// the path that starts at a segment boundary.
 fn path_glob_match(pattern: &[char], path: &[char]) -> bool {
-    if pattern.first() == Some(&'/') {
-        return glob_match(pattern, path, true);
-    }
-    (0..path.len())
-        .filter(|&i| i == 0 || path[i - 1] == '/')
-        .any(|i| glob_match(pattern, &path[i..], true))
+    path_glob_starts(pattern, path).any(|i| glob_match(pattern, &path[i..], true))
+}
+
+/// Where a path glob may start matching: the start of the path when the glob
+/// is anchored (starts with `/`), else every segment boundary.
+fn path_glob_starts<'a>(pattern: &'a [char], path: &'a [char]) -> impl Iterator<Item = usize> + 'a {
+    let anchored = pattern.first() == Some(&'/');
+    (0..path.len()).filter(move |&i| i == 0 || (!anchored && path[i - 1] == '/'))
 }
 
 fn contains_chars(haystack: &[char], needle: &[char]) -> bool {
@@ -139,13 +322,19 @@ impl<'a> Candidate<'a> {
     }
 }
 
-fn term_matches(t: &Term, c: &Candidate) -> bool {
+/// The pattern a term matches with, and whether it is case-sensitive.
+fn term_pattern<'t>(t: &'t Term, c: &Candidate) -> (&'t [char], bool) {
     let sensitive = t.is_case_sensitive() || c.case_all;
     let pattern = if sensitive {
         t.exact()
     } else {
         t.case_folded()
     };
+    (pattern, sensitive)
+}
+
+fn term_matches(t: &Term, c: &Candidate) -> bool {
+    let (pattern, sensitive) = term_pattern(t, c);
     match t.kind() {
         TermKind::Substring => contains_chars(c.name.chars(sensitive), pattern),
         TermKind::Glob => glob_match(pattern, c.name.chars(sensitive), false),
@@ -229,12 +418,177 @@ fn expr_matches(e: &Expr, c: &Candidate, dir_scope: bool) -> bool {
     }
 }
 
+/// A leaf of the Query that a Candidate satisfies in a positive position.
+enum Satisfied<'q> {
+    Term(&'q Term),
+    Regex(&'q RegexPattern),
+}
+
+/// Keep in sync with `rank_of`: both walk the matched part of the Query.
+/// Collects the Term and `regex:` leaves that account for a match. A leaf
+/// counts only when every enclosing node also matches, and never under `-`.
+fn satisfied<'q>(e: &'q Expr, c: &Candidate, dir_scope: bool, out: &mut Vec<Satisfied<'q>>) {
+    if !expr_matches(e, c, dir_scope) {
+        return;
+    }
+    match e {
+        Expr::Term(t) => out.push(Satisfied::Term(t)),
+        Expr::Modifier(m) => match m.parsed() {
+            ModifierValue::Case(Some(t)) => out.push(Satisfied::Term(t)),
+            ModifierValue::Regex(r) => out.push(Satisfied::Regex(r)),
+            _ => {}
+        },
+        Expr::Not { .. } => {}
+        Expr::And { operands, .. } => {
+            let scope = dir_scope || scopes_to_dirs(e);
+            operands.iter().for_each(|e| satisfied(e, c, scope, out));
+        }
+        Expr::Or { alternatives, .. } => {
+            alternatives
+                .iter()
+                .for_each(|e| satisfied(e, c, dir_scope, out));
+        }
+        Expr::Group { inner, .. } => satisfied(inner, c, dir_scope, out),
+    }
+}
+
+fn term_rank(t: &Term, c: &Candidate) -> RankClass {
+    if t.kind() != TermKind::Substring {
+        return RankClass::Substring;
+    }
+    let (pattern, sensitive) = term_pattern(t, c);
+    let name = c.name.chars(sensitive);
+    if name == pattern {
+        RankClass::Exact
+    } else if name.starts_with(pattern) {
+        RankClass::Prefix
+    } else {
+        RankClass::Substring
+    }
+}
+
+/// Sorts byte ranges and merges overlapping or touching ones.
+fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        match merged.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+    merged
+}
+
+/// Entry text as comparison chars, with the map from char positions back to
+/// byte ranges of the original text.
+struct TextView<'a> {
+    text: &'a str,
+    chars: Vec<char>,
+    map: ViewMap,
+}
+
+enum ViewMap {
+    /// Case-sensitive: chars are the original chars; byte offset per char,
+    /// plus the text length.
+    Exact(Vec<usize>),
+    Folded(FoldedText),
+}
+
+impl<'a> TextView<'a> {
+    fn new(text: &'a str, sensitive: bool) -> Self {
+        if sensitive {
+            let mut offsets: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
+            offsets.push(text.len());
+            TextView {
+                text,
+                chars: text.chars().collect(),
+                map: ViewMap::Exact(offsets),
+            }
+        } else {
+            let mut folded = FoldedText::new(text);
+            TextView {
+                text,
+                chars: std::mem::take(&mut folded.chars),
+                map: ViewMap::Folded(folded),
+            }
+        }
+    }
+
+    /// Byte range in the original text of chars `start..end`.
+    fn range(&self, start: usize, end: usize) -> Range<usize> {
+        match &self.map {
+            ViewMap::Exact(offsets) => offsets[start]..offsets[end],
+            ViewMap::Folded(f) => f.original_range(start, end),
+        }
+    }
+
+    /// Every non-overlapping occurrence of `pattern`.
+    fn find_all(&self, pattern: &[char]) -> Vec<Range<usize>> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while !pattern.is_empty() && i + pattern.len() <= self.chars.len() {
+            if self.chars[i..i + pattern.len()] == *pattern {
+                out.push(self.range(i, i + pattern.len()));
+                i += pattern.len();
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// A whole-name glob match covers the entire name.
+    fn glob(&self, pattern: &[char]) -> Option<Range<usize>> {
+        (!self.text.is_empty() && glob_match(pattern, &self.chars, false))
+            .then_some(0..self.text.len())
+    }
+
+    /// A path glob covers from the segment the match starts at to the end.
+    fn path_glob(&self, pattern: &[char]) -> Option<Range<usize>> {
+        path_glob_starts(pattern, &self.chars)
+            .find(|&i| glob_match(pattern, &self.chars[i..], true))
+            .map(|i| self.range(i, i + 1).start..self.text.len())
+    }
+}
+
+/// The part of each range that lies at or after `offset`, moved by `-offset`.
+fn project_into_tail(ranges: &[Range<usize>], offset: usize) -> Vec<Range<usize>> {
+    ranges
+        .iter()
+        .filter(|r| r.end > offset)
+        .map(|r| r.start.max(offset) - offset..r.end - offset)
+        .collect()
+}
+
+/// Keep in sync with `satisfied`: both walk the matched part of the Query.
+/// Best class among the name terms in the matched part of `e`. `e` must
+/// already match; `OR` alternatives that do not are skipped.
+fn rank_of(e: &Expr, c: &Candidate, dir_scope: bool) -> Option<RankClass> {
+    match e {
+        Expr::Term(t) => Some(term_rank(t, c)),
+        Expr::Modifier(m) => match m.parsed() {
+            ModifierValue::Case(Some(t)) => Some(term_rank(t, c)),
+            ModifierValue::Regex(_) => Some(RankClass::Substring),
+            _ => None,
+        },
+        Expr::Not { .. } => None,
+        Expr::And { operands, .. } => {
+            let scope = dir_scope || scopes_to_dirs(e);
+            operands.iter().filter_map(|e| rank_of(e, c, scope)).min()
+        }
+        Expr::Or { alternatives, .. } => alternatives
+            .iter()
+            .filter(|e| expr_matches(e, c, dir_scope))
+            .filter_map(|e| rank_of(e, c, dir_scope))
+            .min(),
+        Expr::Group { inner, .. } => rank_of(inner, c, dir_scope),
+    }
+}
+
 impl Query {
-    pub(crate) fn matches(&self, index: &Index, i: usize, ctx: &SearchContext) -> bool {
-        let Some(expr) = self.expr() else {
-            return true;
-        };
-        let candidate = Candidate {
+    fn candidate<'a>(&self, index: &'a Index, i: usize, ctx: &'a SearchContext) -> Candidate<'a> {
+        Candidate {
             index,
             ctx,
             i,
@@ -245,7 +599,85 @@ impl Query {
                 Cow::Borrowed(index.case_folded_name(i)),
             ),
             path: OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn matches(&self, index: &Index, i: usize, ctx: &SearchContext) -> bool {
+        let Some(expr) = self.expr() else {
+            return true;
         };
-        expr_matches(expr, &candidate, false)
+        expr_matches(expr, &self.candidate(index, i, ctx), false)
+    }
+
+    /// `None` when Entry `i` does not match; otherwise its Ranked-order class
+    /// (the best among its name terms, `Substring` when there are none).
+    pub(crate) fn match_rank(
+        &self,
+        index: &Index,
+        i: usize,
+        ctx: &SearchContext,
+    ) -> Option<RankClass> {
+        let Some(expr) = self.expr() else {
+            return Some(RankClass::default());
+        };
+        let c = self.candidate(index, i, ctx);
+        expr_matches(expr, &c, false).then(|| rank_of(expr, &c, false).unwrap_or_default())
+    }
+
+    fn satisfied_leaves<'q>(&'q self, c: &Candidate) -> Vec<Satisfied<'q>> {
+        let mut out = Vec::new();
+        if let Some(expr) = self.expr() {
+            satisfied(expr, c, false, &mut out);
+        }
+        out
+    }
+
+    /// Match ranges in the name and in the Published path `path` of Entry `i`.
+    /// Name matches appear in the path, and path matches that reach into the
+    /// name appear in the name.
+    pub(crate) fn match_ranges(
+        &self,
+        index: &Index,
+        i: usize,
+        path: &str,
+        ctx: &SearchContext,
+    ) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+        let c = self.candidate(index, i, ctx);
+        let name = index.name(i);
+        let name_offset = path.len() - name.len();
+        let (mut name_ranges, mut path_ranges) = (Vec::new(), Vec::new());
+        for leaf in self.satisfied_leaves(&c) {
+            match leaf {
+                Satisfied::Term(t) => {
+                    let (pattern, sensitive) = term_pattern(t, &c);
+                    match t.kind() {
+                        TermKind::Substring => {
+                            name_ranges.extend(TextView::new(name, sensitive).find_all(pattern))
+                        }
+                        TermKind::Glob => {
+                            name_ranges.extend(TextView::new(name, sensitive).glob(pattern))
+                        }
+                        TermKind::Path if t.has_wildcards() => {
+                            path_ranges.extend(TextView::new(path, sensitive).path_glob(pattern))
+                        }
+                        TermKind::Path => {
+                            path_ranges.extend(TextView::new(path, sensitive).find_all(pattern))
+                        }
+                    }
+                }
+                Satisfied::Regex(r) if r.matches_path() => {
+                    path_ranges.extend(r.match_ranges(path, c.case_all))
+                }
+                Satisfied::Regex(r) => name_ranges.extend(r.match_ranges(name, c.case_all)),
+            }
+        }
+        name_ranges.extend(project_into_tail(&path_ranges, name_offset));
+        let name_ranges = merge_ranges(name_ranges);
+        path_ranges.extend(
+            name_ranges
+                .iter()
+                .map(|r| r.start + name_offset..r.end + name_offset),
+        );
+        (name_ranges, merge_ranges(path_ranges))
     }
 }

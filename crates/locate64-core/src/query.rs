@@ -582,6 +582,20 @@ impl RegexPattern {
             self.insensitive.is_match(text)
         }
     }
+
+    /// Byte ranges of the non-empty matches in `text`.
+    pub(crate) fn match_ranges(&self, text: &str, case_sensitive: bool) -> Vec<Range<usize>> {
+        let regex = if case_sensitive {
+            &self.sensitive
+        } else {
+            &self.insensitive
+        };
+        regex
+            .find_iter(text)
+            .map(|m| m.range())
+            .filter(|r| !r.is_empty())
+            .collect()
+    }
 }
 
 impl PartialEq for RegexPattern {
