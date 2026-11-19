@@ -174,8 +174,65 @@ fn chunk_ranges(len: usize, chunk: usize) -> impl Iterator<Item = Range<usize>> 
     (0..len.div_ceil(chunk)).map(move |c| c * chunk..((c + 1) * chunk).min(len))
 }
 
+/// The best `limit` of the matching Entries pushed (all of them without a
+/// limit), without keeping every one: the buffer is cut back to `limit`
+/// (`keep_best`) whenever it holds twice that, or 16 for a limit under 8, and
+/// an Entry no better than the worst one kept at the last cut is dropped on
+/// arrival. The order is total (key, then Index position), so what is kept is
+/// the same as sorting everything and cutting.
+struct BestN<F: FnMut(&Matched, &Matched) -> Ordering> {
+    limit: Option<usize>,
+    items: Vec<Matched>,
+    compare: F,
+    /// The worst of the best `limit` at the last cut: everything pushed
+    /// later must beat it.
+    worst: Option<Matched>,
+}
+
+impl<F: FnMut(&Matched, &Matched) -> Ordering> BestN<F> {
+    fn new(limit: Option<usize>, compare: F) -> Self {
+        BestN {
+            limit,
+            items: Vec::new(),
+            compare,
+            worst: None,
+        }
+    }
+
+    fn push(&mut self, m: Matched) {
+        let Some(n) = self.limit else {
+            self.items.push(m);
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        if let Some(worst) = &self.worst
+            && (self.compare)(&m, worst) != Ordering::Less
+        {
+            return;
+        }
+        self.items.push(m);
+        // Saturating: a limit near `usize::MAX` never cuts, and finishes in
+        // `finish` with nothing to drop.
+        if self.items.len() >= n.max(8).saturating_mul(2) {
+            keep_best(&mut self.items, n, &mut self.compare);
+            let compare = &mut self.compare;
+            self.worst = self.items.iter().copied().max_by(|a, b| compare(a, b));
+        }
+    }
+
+    fn finish(mut self) -> Vec<Matched> {
+        if let Some(n) = self.limit {
+            keep_best(&mut self.items, n, &mut self.compare);
+        }
+        self.items
+    }
+}
+
 /// A matching Entry: its position in the Index (which is path order, and so
 /// the final tie-breaker) and its key.
+#[derive(Clone, Copy)]
 struct Matched {
     i: usize,
     key: Key,
@@ -224,6 +281,7 @@ impl Index {
             needles: &needles,
             prefilter: &prefilter,
             and_order: &and_order,
+            rankless: query.expr().is_none_or(|e| !has_rank_leaf(e)),
         };
         let mut matched = self.scan_matches(query, ctx, options, plan, mode, chunk);
         let compare = |a: &Matched, b: &Matched| self.compare(options.order, a, b);
@@ -291,6 +349,7 @@ impl Index {
             needles: &needles,
             prefilter: &prefilter,
             and_order: &and_order,
+            rankless: query.expr().is_none_or(|e| !has_rank_leaf(e)),
         };
         map_chunks(self.len(), mode, chunk, |range| {
             // A clone per chunk gives each thread its own regex cache pool.
@@ -318,23 +377,25 @@ impl Index {
     ) -> Vec<Matched> {
         map_chunks(self.len(), mode, chunk, |range| {
             let query = query.clone();
-            let mut matched: Vec<Matched> = plan
-                .prefilter
-                .survivors(self, range)
-                .filter_map(|i| {
-                    let key = match options.order {
-                        Order::Ranked => Key::Rank(query.match_rank(self, i, ctx, plan)?),
-                        Order::By(sort, _) => query
-                            .matches(self, i, ctx, plan)
-                            .then(|| self.sort_key(sort, i))?,
-                    };
-                    Some(Matched { i, key })
-                })
-                .collect();
-            if let Some(n) = options.limit {
-                keep_best(&mut matched, n, |a, b| self.compare(options.order, a, b));
+            let mut best = BestN::new(options.limit, |a: &Matched, b: &Matched| {
+                self.compare(options.order, a, b)
+            });
+            for i in plan.prefilter.survivors(self, range) {
+                let key = match options.order {
+                    Order::Ranked => match query.match_rank(self, i, ctx, plan) {
+                        Some(rank) => Key::Rank(rank),
+                        None => continue,
+                    },
+                    Order::By(sort, _) => {
+                        if !query.matches(self, i, ctx, plan) {
+                            continue;
+                        }
+                        self.sort_key(sort, i)
+                    }
+                };
+                best.push(Matched { i, key });
             }
-            matched
+            best.finish()
         })
         .into_iter()
         .flatten()
@@ -542,7 +603,6 @@ struct Candidate<'a> {
     index: &'a Index,
     ctx: &'a SearchContext,
     i: usize,
-    kind: EntryKind,
     /// A bare `case:` applies to the whole Query.
     case_all: bool,
     /// The Folded name, when the Query's terms can match it.
@@ -985,6 +1045,9 @@ struct Plan<'p> {
     needles: &'p TermNeedles,
     prefilter: &'p Prefilter,
     and_order: &'p AndOrder,
+    /// The Query has no leaf that ranks (a term or a regex): every Hit has
+    /// the default rank, so `rank_of` need not walk the Query per Hit.
+    rankless: bool,
 }
 
 fn term_matches(t: &Term, c: &Candidate) -> bool {
@@ -1152,7 +1215,7 @@ fn expr_matches(e: &Expr, c: &Candidate, dir_scope: bool) -> bool {
     match e {
         Expr::Term(t) => term_matches(t, c),
         Expr::Modifier(m) => match m.parsed() {
-            ModifierValue::Type(k) => *k == c.kind,
+            ModifierValue::Type(k) => *k == c.index.kind(c.i),
             ModifierValue::Path(p) => p.matches(c.path_text(c.case_all), c.case_all),
             // Reads only the case-folded name, the form the prefilter already
             // brought into cache.
@@ -1164,7 +1227,7 @@ fn expr_matches(e: &Expr, c: &Candidate, dir_scope: bool) -> bool {
                 .index
                 .btime(c.i)
                 .is_some_and(|t| range.contains(t, c.ctx.now)),
-            ModifierValue::Size(range) => match c.kind {
+            ModifierValue::Size(range) => match c.index.kind(c.i) {
                 EntryKind::File => range.contains(c.index.size(c.i)),
                 EntryKind::Dir if dir_scope => c
                     .index
@@ -1448,6 +1511,22 @@ fn project_into_tail(ranges: &[Range<usize>], offset: usize) -> Vec<Range<usize>
         .collect()
 }
 
+/// Whether `e` holds a leaf `rank_of` can give a class: a term, a `case:`
+/// term or a regex, anywhere. Keep in sync with `rank_of`.
+fn has_rank_leaf(e: &Expr) -> bool {
+    match e {
+        Expr::Term(_) => true,
+        Expr::Modifier(m) => matches!(
+            m.parsed(),
+            ModifierValue::Case(Some(_)) | ModifierValue::Regex(_)
+        ),
+        Expr::Not { operand, .. } => has_rank_leaf(operand),
+        Expr::And { operands, .. } => operands.iter().any(has_rank_leaf),
+        Expr::Or { alternatives, .. } => alternatives.iter().any(has_rank_leaf),
+        Expr::Group { inner, .. } => has_rank_leaf(inner),
+    }
+}
+
 /// Keep in sync with `satisfied`: both walk the matched part of the Query.
 /// Best class among the name terms in the matched part of `e`. `e` must
 /// already match; `OR` alternatives that do not are skipped.
@@ -1496,7 +1575,6 @@ impl Query {
             index,
             ctx,
             i,
-            kind: index.kind(i),
             case_all: self.is_case_sensitive(),
             folded_name: OnceCell::new(),
             folds: plan.folds,
@@ -1529,6 +1607,9 @@ impl Query {
             return Some(RankClass::default());
         };
         let c = self.candidate(index, i, ctx, plan);
+        if plan.rankless {
+            return expr_matches(expr, &c, false).then(RankClass::default);
+        }
         expr_matches(expr, &c, false).then(|| rank_of(expr, &c, false).unwrap_or_default())
     }
 
@@ -1631,8 +1712,8 @@ mod scan_tests {
             published_path: path,
             kind,
             size: (n as u64 * 7919) % 1000,
-            mtime: (n as i64 * 31) % 50,
-            btime: n.is_multiple_of(3).then_some(n as i64 % 9),
+            mtime: (n as i64 * 31) % 50 * 20_000,
+            btime: n.is_multiple_of(3).then_some(n as i64 % 9 * 50_000),
             flags: EntryFlags::default(),
         };
         b.add(entry("/data".into(), EntryKind::Dir, 0));
@@ -1862,6 +1943,22 @@ mod scan_tests {
             "regex:\\.\u{30c}x",
             "regex:j.x",
             "case: regex:AT",
+            "size:>500",
+            "type:file size:100..400",
+            "type:dir size:>100000",
+            "size:>100000 type:dir",
+            "type:dir size:<150000 notes",
+            "-type:dir report",
+            "type:file -size:>500 pdf",
+            "size:>800 OR type:dir",
+            "size:>900 OR modified:1970-01-03",
+            "modified:1970-01-02..1970-01-05 ext:pdf",
+            "created:1970-01-02..1970-01-04",
+            "-created:1970-01-02..1970-01-04 type:file",
+            "type:dir -size:>125000",
+            "(type:dir size:>100000) | report",
+            "case: type:file size:>100 Movie",
+            "ext:jpg,png size:>200 modified:1970-01-02..1970-01-09 -backup type:file",
         ];
         for transform in [false, true] {
             let index = synthetic_index(transform);
@@ -1877,6 +1974,7 @@ mod scan_tests {
                     needles: &needles,
                     prefilter: &none,
                     and_order: &and_order,
+                    rankless: false,
                 };
                 let brute: Vec<String> = (0..index.len())
                     .filter(|&i| query.matches(&index, i, &ctx, plan))
@@ -2012,6 +2110,22 @@ mod scan_tests {
             "regex:^[a-m].*-1\\d\\.",
             "regex:^(report|notes)-\\d+\\.(pdf|txt)$",
             "regex:movie|\\p{Lu}t\\p{Lu} size:>100",
+            "size:>500",
+            "type:file size:100..400",
+            "type:dir size:>100000",
+            "size:>100000 type:dir",
+            "type:dir size:<150000 notes",
+            "-type:dir report",
+            "type:file -size:>500 pdf",
+            "size:>800 OR type:dir",
+            "size:>900 OR modified:1970-01-03",
+            "modified:1970-01-02..1970-01-05 ext:pdf",
+            "created:1970-01-02..1970-01-04",
+            "-created:1970-01-02..1970-01-04 type:file",
+            "type:dir -size:>125000",
+            "(type:dir size:>100000) | report",
+            "case: type:file size:>100 Movie",
+            "ext:jpg,png size:>200 modified:1970-01-02..1970-01-09 -backup type:file",
             "ext:pdf|jpg size:>500",
             "case:Movie",
             "ete",
@@ -2030,6 +2144,10 @@ mod scan_tests {
         ];
         let folded_queries = [
             "regex:caf|ete",
+            "size:>500 cafe",
+            "type:dir size:>100000 ete",
+            "-size:>500 ete",
+            "ext:jpg,png size:>200 modified:1970-01-02..1970-01-09 -backup type:file",
             "report",
             "ete",
             "cafe",
@@ -2074,7 +2192,7 @@ mod scan_tests {
                     if order == Order::Ranked && q == "cafe" && transform {
                         assert!(all.iter().any(|h| h.matched_only_via_folded_name()));
                     }
-                    for limit in [0, 1, 10, 500] {
+                    for limit in [0, 1, 3, 10, 500, 1 << 63, usize::MAX] {
                         let limited = options.limit(limit);
                         let expected = &all[..limit.min(all.len())];
                         let ctxt = format!("{q:?} {order:?} {limit} transform={transform}");

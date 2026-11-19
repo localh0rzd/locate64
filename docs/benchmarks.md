@@ -125,13 +125,13 @@ Same machine as above, `--release`, 14 threads, `--quick`, 10M Entries. **The ma
 | Index | Query | step | before | after | Target < 100 ms |
 |---|---|---|---|---|---|
 | plain | regex `^(IMG\|Screenshot)[_-]\d{4}` | count | 148 ms | 86 ms | met |
-| plain | regex | top 100 | 149 ms | 120 ms | **missed** under this load (68 ms in a quieter run) |
-| plain | modifiers `ext:jpg,png size:>10M modified:>2018-01 -backup type:file` | count | 99 ms | 111 ms | **missed** (borderline; 96 ms in a quieter run) |
-| plain | modifiers | top 100 | 115 ms | 137 ms | **missed** |
-| Transform | regex | count | 336 ms (load average 34) | 93 ms | met (barely, under load) |
+| plain | regex | top 100 | 149 ms | 120 ms | **missed** under this load (68 ms in a quieter run; see the final numbers below) |
+| plain | modifiers `ext:jpg,png size:>10M modified:>2018-01 -backup type:file` | count | 99 ms | 111 ms | **missed** (see the final numbers below) |
+| plain | modifiers | top 100 | 115 ms | 137 ms | **missed** (see the final numbers below) |
+| Transform | regex | count | 336 ms (load average 34) | 93 ms | met (barely; see the final numbers below) |
 | Transform | regex | top 100 | 353 ms | 87 ms | met |
-| Transform | modifiers | count | 192 ms (load average 34) | 124 ms | **missed** |
-| Transform | modifiers | top 100 | 193 ms | 131 ms | **missed** |
+| Transform | modifiers | count | 192 ms (load average 34) | 124 ms | **missed** (see the final numbers below) |
+| Transform | modifiers | top 100 | 193 ms | 131 ms | **missed** (see the final numbers below) |
 | Transform | folded `eclair` / `eclair*.pdf` / `eclair draft` | count | 67 ms (`eclair`) | 72 / 85 / 59 ms | met |
 
 Isolating the cost-ordered AND (ticket 15 had path-last only): single-threaded, 1M Entries, count, best of 30 runs per query, HEAD 2b1f509 (built from a git worktree) against this ticket's tree, run alternately, load average 11-13 (so the HEAD figures swing by up to 1.6x between runs):
@@ -147,11 +147,29 @@ The change is not slower on the modifiers Query (the 10M 14-thread rows above re
 
 The cleaner comparison is single-threaded, 1M Entries (`RAYON_NUM_THREADS=1`, `--quick`, count): regex 60 ms to about 17-20 ms on the plain Index, and 123 ms to about 13-14 ms on the Transform Index (the Transform Index was 2x the plain one on a regex-only Query before, not slower after).
 
-Modifier-heavy Queries are **still over 100 ms** at 10M on 14 threads (about 110-137 ms plain, 124-131 ms Transform in the runs above), so the target is not met for them on this machine in this state. What is known:
+### Column prefilter tried, bounded top-N kept (ticket 16, final step)
 
-- Single-threaded 10M count: the modifiers Query takes about 260-290 ms of CPU, so 14 threads should give far less than 100 ms; the speedup measured here is only about 2.6x on 14 threads (3x at 8; the CPU is 2 P-cores + 8 E-cores and the machine was loaded). Whole-scan Queries (`type:file`: 112 ms to 38 ms on 8 threads) scale the same way, so it is the machine, not a serial part of the search (checked: `map_chunks` has none).
-- The CPU is in the `ext:` probes (two passes over the case-folded blob plus marking 165 Entries per 1,000) and the full match of those candidates (about 40-80 ns each), then `-backup` and the column checks on 112 Entries per 1,000. Column passes (`size:`, `type:`, dates) as bitmaps would cut the candidates the full match sees by about a third (165k to 112k per 1M Entries), about 10% of the single-threaded time. That was judged not worth a second copy of the column predicates (the `size:` of a directory is its Folder size under `type:dir`) for a 10% gain, so no column prefilter was added.
-- The top 100 step is 20-25 ms above the count: every matching Entry is collected as a `Matched` per chunk and the best 100 selected afterwards.
+**Column prefilter: built, measured, removed.** `size:`, `type:`, `modified:` and `created:` were made `Required::Column` bitmap filters (one shared `column_matches` function for the per-Entry match and the filter, `dir_scope` tracked exactly as `expr_matches` does so `type:dir size:` used Folder sizes, `-type:` and `-size:` kept as negated columns), applied to the bits the name probes left, with brute-force and equivalence tests over them. It made the Query slower, so it was removed (the extra tests over modifier Queries stay, plain and Transform):
+
+- 10M Entries, 14 threads, best of 10, plain, modifiers Query count: HEAD 29-36 ms, with the column filter 44-45 ms (and top 100 39-43 ms against 54-56 ms), in two alternating pairs. The filter tests the same columns that the full match then tests again for the survivors, so it only saves the Entries it rejects (165k to 112k per 1M) and adds a second pass over the sparse candidates; column-only Queries (`type:file`, `type:dir size:>1G`) were also 10-15% slower at 1M single-thread when the filter ran alone, so it was limited to Queries that have a name probe, which did not change the verdict.
+- Transform runs were too noisy (load average 30) to separate the two.
+
+**Bounded top-N: kept.** Per scan range, the matching Entries are kept in a buffer that is cut back to `limit` (the same `keep_best` selection the final cut uses) whenever it holds twice that, or 16 for a limit under 8, and an Entry no better than the worst one kept at the last cut is dropped on arrival, instead of collecting every matching Entry and selecting afterwards. The order is total (key, then Index position), so Hits and ties are identical; the equivalence test (all orders, limits 0, 1, 3, 10, 500, 2^63 and `usize::MAX`, parallel against sequential) covers it (the doubling saturates, so a huge `--limit` never overflows). Two more changes sit in the same step: a Query with no term or regex leaf (so every Hit has the default rank) skips the per-Hit `rank_of` walk, and the unused `Candidate.kind` field was removed (the kind is read from the Index where it is needed).
+
+**How the best-of-N numbers below were produced:** `crates/locate64-core/examples/best_of.rs`, checked in. `cargo run --release -p locate64-core --example best_of -- '<Query>;<Query>'`, with `LOCATE64_BENCH_TRANSFORM=1` for the Transform Index, `LOCATE64_BENCH_REPS=15` (the fastest of 15 `count_with` and 15 ranked top 100 runs per Query), 10M Entries, 14 threads. Two runs per Index, load average 23-26 (a loaded machine). Earlier "HEAD against after" tables in this section came from a throwaway copy of this harness (best of 10, runs alternated between a HEAD worktree build and the working tree).
+
+Final, 10M Entries, best of 15, two runs each (ms):
+
+| Index | Query | count | top 100 | Target < 100 ms |
+|---|---|---|---|---|
+| plain | regex `^(IMG\|Screenshot)[_-]\d{4}` | 27 / 27 | 30 / 29 | met |
+| plain | modifiers `ext:jpg,png size:>10M modified:>2018-01 -backup type:file` | 31 / 34 | 38 / 43 | met |
+| plain | `size:>10M modified:>2018-01 type:file` (7.2M Hits, no name probe) | 59 / 59 | 69 / 72 | met |
+| Transform | regex | 28 / 27 | 33 / 32 | met |
+| Transform | modifiers | 46 / 42 | 62 / 51 | met |
+| Transform | `size:>10M modified:>2018-01 type:file` | 60 / 58 | 78 / 65 | met |
+
+Before the rank change (same harness, first run) the last Query's top 100 read 112 / 112 ms plain and 110 / 107 ms Transform, i.e. over 100 ms; with the bounded top-N alone it was still about 55 ms above its count, which is the cost of the per-Hit `rank_of` walk of its three modifiers. The criterion run before it (load average 26, mean not best): plain regex 22 / 27 ms, modifiers 45 / 59 ms, Transform regex 27 / 29 ms, modifiers 60 / 88 ms. The earlier criterion rows in the first table of this section (modifiers 111-137 ms plain, 124-131 ms Transform) are higher than every best-of-N reading, plain or Transform, here. **The cause of those readings is not known**: they were taken under load averages of 10-38, which would explain it, but no run isolated that, and criterion `--quick` reports a mean, not a best. All of the ticket's rows (regex and modifiers, plain and Transform) read under 100 ms best-of-N.
 
 ## Update throughput
 

@@ -9,7 +9,7 @@ Hits and their order stay identical (the parallel/sequential equivalence test an
 
 **Blocked by:** 13, 15
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Regex and modifier benches over 10M Entries, plain and Transform, recorded against < 100 ms (regex met on both Indexes; modifier-heavy Queries are still over 100 ms at 10M, see `docs/benchmarks.md`)
+- [x] Regex and modifier benches over 10M Entries, plain and Transform, recorded against < 100 ms (best of 15, every regex and modifier row, including `size:>10M modified:>2018-01 type:file` on the Transform Index (top 100 65-78 ms), is under 100 ms; see `docs/benchmarks.md`)
 - [x] Hits and order identical for all existing tests
