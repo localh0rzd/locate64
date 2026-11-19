@@ -17,6 +17,9 @@ pub const QUERIES: &[(&str, &str)] = &[
         "ext:jpg,png size:>10M modified:>2018-01 -backup type:file",
     ),
     ("path", "/Photos /projects draft"),
+    ("path_modifier", "path:Photos draft"),
+    // Nothing cheap to run first: every Entry builds its path.
+    ("path_only", "path:Photos"),
 ];
 
 /// Extra Queries for a Transform Index (`synthetic_bytes_with_transform`): `eclair` matches the

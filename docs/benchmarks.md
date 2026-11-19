@@ -53,7 +53,7 @@ How it got there:
 - Per scan range (32768 Entries), one `memchr::memmem` pass over the range's slice of the name blob (case-folded or exact, as the term needs) marks the Entries that hold the literal; a match is mapped back to an Entry through the offsets column, a match that spans two names is rejected (the search resumes one byte later, so a real match inside the next name is not hidden), and an extension (`ext:`) must end the name. The ANDed positive name terms, `case:` terms and `ext:` values become a candidate bitmap; only candidates get the full per-Entry match, which is unchanged, so Hits and their order are too. A Root's slot holds its whole Published path, so a Root can be a candidate without matching in its last segment; the full match rejects it.
 - With a Transform the same pass runs over the Folded-name blob and the two bitmaps are ORed. The per-Entry Folded-name match no longer builds a `Vec<char>` (about 470 ns per Entry before): substring uses `memmem` on the `&str`, glob matches over bytes.
 - A glob is prefiltered on its longest literal (`IMG*.jpg` looks for `.jpg`) and matched over `&str` bytes, not `Vec<char>`.
-- The path Query got faster as a side effect (4.6 s to 0.3 s) because its plain term `draft` is now prefiltered; the path terms themselves still build every candidate's full path. Ticket 15.
+- The path Query got faster as a side effect (4.6 s to 0.3 s) because its plain term `draft` is now prefiltered; the path terms themselves still built every candidate's full path (fixed by ticket 15, below).
 
 What is still over 100 ms, and why:
 
@@ -73,6 +73,40 @@ Before this ticket (ticket 11 numbers, plain Index, 14 threads, `--quick`):
 | substring `report`, size descending, top 100 | | 129 ms |
 
 The ticket 11 run was noisier on the last two Query rows; the original `ext:jpg|png` and `Photos projects/ draft` Queries matched nothing (see the wasm section), so those rows were re-measured with the corrected shared list.
+
+## Path matching cost (ticket local-index-core/15)
+
+`path:` and path terms used to build both the Published path and the case-folded path of every Entry that reached them (one `format!` per ancestor, recursively). Now: AND operands that need the path (path terms, `path:`, a regex that matches paths) are evaluated after the others, so name terms, `ext:`, `size:` and `type:` reject most Entries first; the path is built only in the form the Query compares in (two lazy cells, plus lazy char vectors for path globs); `join_path` is iterative and writes into one pre-sized buffer. Hits and their order are unchanged (the whole suite, including the parallel/sequential equivalence test, passes; `tests/path_matching.rs` adds operand-order and deep-path cases). Reusing the previous Entry's parent path within a chunk was not done: after the first two changes it is not the bottleneck.
+
+Native, plain Index, `--quick`, same machine as above (not idle, about +-20%). The bench list gained `path:Photos draft` (`path_modifier`) and `path:Photos` (`path_only`: no cheap operand, so every Entry builds its path) next to `/Photos /projects draft` (`path`). Before = HEAD 340cd85 (the same bench run against a `git archive` copy of it); after = this ticket, measured after the review fixes (the AND order is computed once per search, `join_path` collects the ancestors once).
+
+Single thread (`RAYON_NUM_THREADS=1`, 1M Entries), the per-Entry cost the ticket names:
+
+| Query | step | before | after | speedup |
+|---|---|---|---|---|
+| `path:Photos` (path built for every Entry) | count | 1.76 s (1.76 us/Entry) | 129 ms (0.13 us/Entry) | 13.6x |
+| `path:Photos` | top 100 | 1.78 s | 173 ms | 10x |
+| `/Photos /projects draft` | count | 152 ms | 20.8 ms | 7.3x |
+| `/Photos /projects draft` | top 100 | 124 ms | 31 ms | 4.0x |
+| `path:Photos draft` | count | 137 ms | 23.4 ms | 5.8x |
+| `path:Photos draft` | top 100 | 155 ms | 24.7 ms | 6.3x |
+
+(The ticket's 2.7 us/Entry was measured under heavier load in ticket 12's review; this run's 1.76 us is the same code on a quieter moment. `path:Photos` over 1M Entries has no name term at all, so it is the pure path-building case.)
+
+14 threads:
+
+| Entries | Query | step | before | after | speedup |
+|---|---|---|---|---|---|
+| 1M | `/Photos /projects draft` | count | 43 ms | 5.3 ms | 8.2x |
+| 1M | `/Photos /projects draft` | top 100 | 42 ms | 8.1 ms | 5.2x |
+| 1M | `path:Photos draft` | count | 39 ms | 6.2 ms | 6.3x |
+| 1M | `path:Photos draft` | top 100 | 41 ms | 7.7 ms | 5.3x |
+| 10M | `/Photos /projects draft` | count | 376 ms | 70 ms | 5.4x |
+| 10M | `/Photos /projects draft` | top 100 | 454 ms | 73 ms | 6.2x |
+| 10M | `path:Photos draft` | count | 460 ms | 57 ms | 8.1x |
+| 10M | `path:Photos draft` | top 100 | 402 ms | 64 ms | 6.3x |
+
+Both path Queries with a cheap operand now meet the < 100 ms target at 10M. `path:Photos` alone (no cheap operand) takes about 460 ms at 10M on 14 threads after the ticket (not measured before at 10M; about 1.76 us x 10M / 14 threads would have been about 1.3 s): it still builds a path per Entry, now one allocation each. The wasm single-thread path numbers were not re-measured.
 
 ## Update throughput
 
@@ -154,15 +188,15 @@ After ticket local-index-core/13 (name-blob scan), same machine, harness, Index 
 | glob `IMG*.jpg` | 41,428 | 151 ms | 123 ms | 3.1 s / 2.7 s | met |
 | regex `^(IMG\|Screenshot)[_-]\d{4}` | 496,453 | 628 ms | 612 ms | 1.8 s / 1.3 s | **missed** (no literal prefilter) |
 | modifiers `ext:jpg,png size:>10M modified:>2018-01 -backup type:file` | 1,126,899 | 604 ms | 425 ms | 1.5 s / 1.4 s (with `ext:jpg`, 562,993 Hits) | **missed** |
-| path `/Photos /projects draft` | 121,281 | 1.3 s | 1.4 s | 38 s / 35 s (with `path:Photos draft`) | **missed** (path matching, ticket 15) |
+| path `/Photos /projects draft` | 121,281 | 1.3 s | 1.4 s | 38 s / 35 s (with `path:Photos draft`) | **missed** (before ticket 15; see "Path matching cost") |
 
-So the substring and glob Queries now sit inside the 100-300 ms wasm target on a single thread, as ADR-0003 estimated; regex, modifier-heavy and path Queries do not, and for those the remaining gap needs the regex prefilter, the path ticket and/or Web Workers in the web client. `Index::load` took 12-13 s (it was 29 s on the first run; the machine was less loaded).
+So the substring and glob Queries now sit inside the 100-300 ms wasm target on a single thread, as ADR-0003 estimated; regex, modifier-heavy and path Queries do not, and for those the remaining gap needs the regex prefilter, the path-matching work of ticket 15 (done natively, not re-measured under wasm) and/or Web Workers in the web client. `Index::load` took 12-13 s (it was 29 s on the first run; the machine was less loaded).
 
 Reading the first table (before ticket 13):
 
 - The target is **not met**: plain Queries take 1.0-1.8 s at 10M in wasm, about 3.3-6x over the 300 ms upper bound (10-18x over 100 ms). Wasm is about 1.2-1.9x slower than the same single thread natively, so the gap is mostly the single thread, not wasm: natively one thread takes 0.8-1.3 s too, and the 10M native figures above (115-150 ms) need 14 threads. 100-300 ms in the browser means the follow-up scan work (whole-blob `memmem` prefilter, Folded-name `memmem`, glob prefilter) and/or Web Workers over disjoint scan ranges, not a different wasm setup. Extrapolating linearly: 1M Entries is about 0.1-0.2 s in wasm (measured at 1M without simd128: substring 113 ms, regex 157 ms).
 - Two Queries of the first table matched nothing, so those rows timed a scan with no Hits. `ext:jpg|png` was a query mistake: `ext:` takes commas (`ext:jpg,png`). `Photos projects/ draft` has two plain terms, which are name terms ANDed on the same name, and no name contains both. Both now live in one shared list (`benches/synthetic/mod.rs`) used by the native bench and the wasm example: `ext:jpg,png ...` and the path Query `/Photos /projects draft`. The wasm table above was measured with `ext:jpg` and `path:Photos draft`, so its last two rows are not the shared list's text.
-- `path:` is a hot spot, not a wasm problem: about 3 us per Entry natively on one thread, 30 s at 10M. Whatever builds the full path for each Entry is far slower than the name scan. Follow-up needed.
+- `path:` is a hot spot, not a wasm problem: about 3 us per Entry natively on one thread, 30 s at 10M. Whatever builds the full path for each Entry is far slower than the name scan. Fixed natively by ticket 15 (see "Path matching cost"); the wasm figure above is from before it.
 - 4 GB is not a limit at this size: 532 MB of bytes plus the loaded Index fit.
 
 ### SIMD in the browser

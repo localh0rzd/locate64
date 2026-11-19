@@ -8,7 +8,7 @@
 
 **Blocked by:** 12
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `path:` and path-term Queries benchmarked before/after at 1M and 10M
-- [ ] Hits and order identical for all existing tests and the parallel/sequential equivalence test
+- [x] `path:` and path-term Queries benchmarked before/after at 1M and 10M
+- [x] Hits and order identical for all existing tests and the parallel/sequential equivalence test

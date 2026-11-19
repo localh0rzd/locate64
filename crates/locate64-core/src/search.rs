@@ -218,10 +218,12 @@ impl Index {
         let folds = query.term_folds(self);
         let needles = TermNeedles::collect(query);
         let prefilter = Prefilter::new(query, &folds, &needles);
+        let and_order = AndOrder::collect(query);
         let plan = Plan {
             folds: &folds,
             needles: &needles,
             prefilter: &prefilter,
+            and_order: &and_order,
         };
         let mut matched = self.scan_matches(query, ctx, options, plan, mode, chunk);
         let compare = |a: &Matched, b: &Matched| self.compare(options.order, a, b);
@@ -283,10 +285,12 @@ impl Index {
         let folds = query.term_folds(self);
         let needles = TermNeedles::collect(query);
         let prefilter = Prefilter::new(query, &folds, &needles);
+        let and_order = AndOrder::collect(query);
         let plan = Plan {
             folds: &folds,
             needles: &needles,
             prefilter: &prefilter,
+            and_order: &and_order,
         };
         map_chunks(self.len(), mode, chunk, |range| {
             // A clone per chunk gives each thread its own regex cache pool.
@@ -512,23 +516,15 @@ fn contains_text(haystack: &str, needle: &memchr::memmem::Finder<'_>) -> bool {
     needle.find(haystack.as_bytes()).is_some()
 }
 
-/// A piece of Entry text (name or path) in both comparison forms, with the
-/// char vectors the matchers use built at most once.
+/// A piece of Entry text (a name) in both comparison forms.
 struct ComparableText<'a> {
     exact: Cow<'a, str>,
     case_folded: Cow<'a, str>,
-    exact_chars: OnceCell<Vec<char>>,
-    case_folded_chars: OnceCell<Vec<char>>,
 }
 
 impl<'a> ComparableText<'a> {
     fn new(exact: Cow<'a, str>, case_folded: Cow<'a, str>) -> Self {
-        ComparableText {
-            exact,
-            case_folded,
-            exact_chars: OnceCell::new(),
-            case_folded_chars: OnceCell::new(),
-        }
+        ComparableText { exact, case_folded }
     }
 
     fn text(&self, sensitive: bool) -> &str {
@@ -536,16 +532,6 @@ impl<'a> ComparableText<'a> {
             &self.exact
         } else {
             &self.case_folded
-        }
-    }
-
-    fn chars(&self, sensitive: bool) -> &[char] {
-        if sensitive {
-            self.exact_chars
-                .get_or_init(|| self.exact.chars().collect())
-        } else {
-            self.case_folded_chars
-                .get_or_init(|| self.case_folded.chars().collect())
         }
     }
 }
@@ -566,7 +552,14 @@ struct Candidate<'a> {
     folded_differs: bool,
     folds: &'a TermFolds,
     needles: &'a TermNeedles,
-    path: OnceCell<ComparableText<'a>>,
+    and_order: &'a AndOrder,
+    /// The Published path and its case-folded form, each built on first use:
+    /// a Query needs only the form its path terms compare in, and most need
+    /// neither.
+    path_exact: OnceCell<String>,
+    path_folded: OnceCell<String>,
+    path_exact_chars: OnceCell<Vec<char>>,
+    path_folded_chars: OnceCell<Vec<char>>,
 }
 
 impl<'a> Candidate<'a> {
@@ -591,13 +584,24 @@ impl<'a> Candidate<'a> {
         }
     }
 
-    fn path(&self) -> &ComparableText<'a> {
-        self.path.get_or_init(|| {
-            ComparableText::new(
-                Cow::Owned(self.index.published_path(self.i)),
-                Cow::Owned(self.index.case_folded_path(self.i)),
-            )
-        })
+    /// The Published path in the comparison form `sensitive` asks for.
+    fn path_text(&self, sensitive: bool) -> &str {
+        if sensitive {
+            self.path_exact
+                .get_or_init(|| self.index.published_path(self.i))
+        } else {
+            self.path_folded
+                .get_or_init(|| self.index.case_folded_path(self.i))
+        }
+    }
+
+    fn path_chars(&self, sensitive: bool) -> &[char] {
+        let (cell, text) = if sensitive {
+            (&self.path_exact_chars, self.path_text(true))
+        } else {
+            (&self.path_folded_chars, self.path_text(false))
+        };
+        cell.get_or_init(|| text.chars().collect())
     }
 }
 
@@ -935,6 +939,7 @@ struct Plan<'p> {
     folds: &'p TermFolds,
     needles: &'p TermNeedles,
     prefilter: &'p Prefilter,
+    and_order: &'p AndOrder,
 }
 
 fn term_matches(t: &Term, c: &Candidate) -> bool {
@@ -947,10 +952,8 @@ fn term_matches_original(t: &Term, c: &Candidate) -> bool {
     match t.kind() {
         TermKind::Substring => contains_text(c.index_name(p.sensitive), &p.needle.finder),
         TermKind::Glob => glob_match_str(&p.needle.text, c.index_name(p.sensitive), false),
-        TermKind::Path if t.has_wildcards() => {
-            path_glob_match(p.chars, c.path().chars(p.sensitive))
-        }
-        TermKind::Path => contains_text(c.path().text(p.sensitive), &p.needle.finder),
+        TermKind::Path if t.has_wildcards() => path_glob_match(p.chars, c.path_chars(p.sensitive)),
+        TermKind::Path => contains_text(c.path_text(p.sensitive), &p.needle.finder),
     }
 }
 
@@ -996,6 +999,83 @@ fn is_type_dir(e: &Expr) -> bool {
     }
 }
 
+/// Whether evaluating `e` can build the Entry's path: path terms, `path:` and
+/// a regex that matches paths, anywhere inside it.
+fn needs_path(e: &Expr) -> bool {
+    match e {
+        Expr::Term(t) => t.kind() == TermKind::Path,
+        Expr::Modifier(m) => match m.parsed() {
+            ModifierValue::Path(_) => true,
+            ModifierValue::Regex(r) => r.matches_path(),
+            ModifierValue::Case(Some(t)) => t.kind() == TermKind::Path,
+            ModifierValue::Case(None)
+            | ModifierValue::Ext(_)
+            | ModifierValue::Type(_)
+            | ModifierValue::Size(_)
+            | ModifierValue::Modified(_)
+            | ModifierValue::Created(_)
+            | ModifierValue::FoldOff
+            | ModifierValue::Db(_)
+            | ModifierValue::Source(_) => false,
+        },
+        Expr::Not { operand, .. } => needs_path(operand),
+        Expr::And { operands, .. } => operands.iter().any(needs_path),
+        Expr::Or { alternatives, .. } => alternatives.iter().any(needs_path),
+        Expr::Group { inner, .. } => needs_path(inner),
+    }
+}
+
+/// The evaluation order of the AND nodes whose operands mix path-needing and
+/// other ones, computed once per search: the others go first, because
+/// building a path costs far more than any name, column or extension check,
+/// and an AND is the same whichever operand fails first. Keyed by the node's
+/// source range, so it also holds for the per-chunk clones of the Query. A
+/// range names one AND node: an AND has two or more operands, each a single
+/// unary item (term, modifier, `-` or group, never a bare AND), so an AND
+/// nested in another sits inside a group (the parentheses widen its range) or
+/// is an `OR` alternative (a sibling range), never the same range. An AND
+/// with no mix has no entry and runs in written order.
+#[derive(Default)]
+struct AndOrder(HashMap<u64, Vec<usize>, BuildHasherDefault<StartHasher>>);
+
+impl AndOrder {
+    fn collect(query: &Query) -> AndOrder {
+        let mut order = AndOrder::default();
+        if let Some(expr) = query.expr() {
+            order.walk(expr);
+        }
+        order
+    }
+
+    fn walk(&mut self, e: &Expr) {
+        match e {
+            Expr::Term(_) | Expr::Modifier(_) => {}
+            Expr::Not { operand, .. } => self.walk(operand),
+            Expr::And { operands, range } => {
+                let (path, cheap): (Vec<usize>, Vec<usize>) =
+                    (0..operands.len()).partition(|&k| needs_path(&operands[k]));
+                if !path.is_empty() && !cheap.is_empty() {
+                    self.0.insert(Self::key(range), [cheap, path].concat());
+                }
+                operands.iter().for_each(|e| self.walk(e));
+            }
+            Expr::Or { alternatives, .. } => alternatives.iter().for_each(|e| self.walk(e)),
+            Expr::Group { inner, .. } => self.walk(inner),
+        }
+    }
+
+    fn key(range: &Range<usize>) -> u64 {
+        (range.start as u64) << 32 | range.end as u64
+    }
+
+    fn get(&self, range: &Range<usize>) -> Option<&[usize]> {
+        if self.0.is_empty() {
+            return None;
+        }
+        self.0.get(&Self::key(range)).map(Vec::as_slice)
+    }
+}
+
 /// `dir_scope`: a `size:` here matches directories by Folder size. It is set
 /// by a positive `type:dir` among the operands of an enclosing AND (and
 /// inherited by everything nested in that AND, including under `-` and `OR`);
@@ -1005,14 +1085,7 @@ fn expr_matches(e: &Expr, c: &Candidate, dir_scope: bool) -> bool {
         Expr::Term(t) => term_matches(t, c),
         Expr::Modifier(m) => match m.parsed() {
             ModifierValue::Type(k) => *k == c.kind,
-            ModifierValue::Path(p) => {
-                let path = c.path();
-                if c.case_all {
-                    p.matches(&path.exact, true)
-                } else {
-                    p.matches(&path.case_folded, false)
-                }
-            }
+            ModifierValue::Path(p) => p.matches(c.path_text(c.case_all), c.case_all),
             ModifierValue::Ext(exts) => name_extension(&c.name().case_folded)
                 .is_some_and(|ext| exts.iter().any(|e| e == ext)),
             ModifierValue::Modified(range) => range.contains(c.index.mtime(c.i), c.ctx.now),
@@ -1034,7 +1107,7 @@ fn expr_matches(e: &Expr, c: &Candidate, dir_scope: bool) -> bool {
             ModifierValue::Source(name) => name.eq_ignore_ascii_case("local"),
             ModifierValue::Regex(r) => {
                 let text = if r.matches_path() {
-                    &c.path().exact
+                    c.path_text(true)
                 } else {
                     &c.name().exact
                 };
@@ -1042,9 +1115,16 @@ fn expr_matches(e: &Expr, c: &Candidate, dir_scope: bool) -> bool {
             }
         },
         Expr::Not { operand, .. } => !expr_matches(operand, c, dir_scope),
-        Expr::And { operands, .. } => {
+        Expr::And { operands, range } => {
             let scope = dir_scope || scopes_to_dirs(e);
-            operands.iter().all(|e| expr_matches(e, c, scope))
+            match c.and_order.get(range) {
+                // The length check keeps a stale or colliding order from
+                // skipping operands or indexing out of bounds.
+                Some(order) if order.len() == operands.len() => {
+                    order.iter().all(|&k| expr_matches(&operands[k], c, scope))
+                }
+                _ => operands.iter().all(|e| expr_matches(e, c, scope)),
+            }
         }
         Expr::Or { alternatives, .. } => alternatives.iter().any(|e| expr_matches(e, c, dir_scope)),
         Expr::Group { inner, .. } => expr_matches(inner, c, dir_scope),
@@ -1358,7 +1438,11 @@ impl Query {
             folded_differs: index.folded_differs(i),
             folds: plan.folds,
             needles: plan.needles,
-            path: OnceCell::new(),
+            and_order: plan.and_order,
+            path_exact: OnceCell::new(),
+            path_folded: OnceCell::new(),
+            path_exact_chars: OnceCell::new(),
+            path_folded_chars: OnceCell::new(),
         }
     }
 
@@ -1628,10 +1712,12 @@ mod scan_tests {
                 let needles = TermNeedles::collect(&query);
                 // No prefilter: every Entry is matched one by one.
                 let none = Prefilter(Vec::new());
+                let and_order = AndOrder::collect(&query);
                 let plan = Plan {
                     folds: &folds,
                     needles: &needles,
                     prefilter: &none,
+                    and_order: &and_order,
                 };
                 let brute: Vec<String> = (0..index.len())
                     .filter(|&i| query.matches(&index, i, &ctx, plan))

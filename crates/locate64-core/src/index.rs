@@ -954,19 +954,30 @@ impl Index {
         }
     }
 
+    /// The path of Entry `i` built from `stored` segments, Root first, joined
+    /// by `/` (none is added when the path so far already ends with one, as
+    /// with a Root of `/`). The ancestors are collected once, then the
+    /// result is written into one pre-sized `String`.
     fn join_path<'a>(&'a self, i: usize, stored: fn(&'a Index, usize) -> &'a str) -> String {
-        let own = stored(self, i);
-        match self.parents[i] {
-            NO_PARENT => own.to_string(),
-            p => {
-                let parent = self.join_path(p as usize, stored);
-                if parent.ends_with('/') {
-                    format!("{parent}{own}")
-                } else {
-                    format!("{parent}/{own}")
-                }
+        let mut chain = Vec::with_capacity(16);
+        let mut total = 0;
+        let mut node = i;
+        loop {
+            chain.push(node);
+            total += stored(self, node).len() + 1;
+            match self.parents[node] {
+                NO_PARENT => break,
+                p => node = p as usize,
             }
         }
+        let mut out = String::with_capacity(total);
+        for (depth, &node) in chain.iter().rev().enumerate() {
+            if depth > 0 && !out.ends_with('/') {
+                out.push('/');
+            }
+            out.push_str(stored(self, node));
+        }
+        out
     }
 
     pub(crate) fn published_path(&self, i: usize) -> String {
