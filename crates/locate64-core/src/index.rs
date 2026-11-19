@@ -661,7 +661,13 @@ impl Index {
 
     /// The last path segment (`/` for the filesystem root).
     pub(crate) fn name(&self, i: usize) -> &str {
-        last_segment(self.stored_name_or_root_path(i))
+        let stored = self.stored_name_or_root_path(i);
+        // Only a Root stores a path; every other stored name is one segment.
+        if self.parents[i] == NO_PARENT {
+            last_segment(stored)
+        } else {
+            stored
+        }
     }
 
     fn stored_case_folded(&self, i: usize) -> &str {
@@ -671,7 +677,12 @@ impl Index {
 
     /// The case-folded name (see [`crate::text::case_fold`]).
     pub(crate) fn case_folded_name(&self, i: usize) -> &str {
-        last_segment(self.stored_case_folded(i))
+        let stored = self.stored_case_folded(i);
+        if self.parents[i] == NO_PARENT {
+            last_segment(stored)
+        } else {
+            stored
+        }
     }
 
     fn join_path<'a>(&'a self, i: usize, stored: fn(&'a Index, usize) -> &'a str) -> String {

@@ -4,9 +4,13 @@
 
 **Blocked by:** 04, 07
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Benchmarks for substring, glob, regex and modifier-heavy Queries over 10M Entries
-- [ ] Results recorded against the < 100 ms native target
-- [ ] Update throughput benchmark on a large synthetic tree
-- [ ] Hits and their order are identical to the single-threaded path for all existing tests
+- [x] Benchmarks for substring, glob, regex and modifier-heavy Queries over 10M Entries
+- [x] Results recorded against the < 100 ms native target
+- [x] Update throughput benchmark on a large synthetic tree
+- [x] Hits and their order are identical to the single-threaded path for all existing tests
+
+## Comments
+
+2026-11-19: Closed with the ADR-0003 < 100 ms target still **missed** (≈115–150 ms substring/regex/modifiers, ≈400 ms glob at 10M on a loaded 14-thread laptop; see `docs/benchmarks.md`). The parallel path is verified to give identical Hits and order. Remaining work: `13-search-target-blob-scan.md` (search target) and `14-update-and-load-cost.md` (build/load cost).

@@ -97,6 +97,9 @@ pub struct Term {
     exact: Vec<char>,
     /// NFC text after Unicode case folding.
     case_folded: Vec<char>,
+    /// Decided once at parse time; the search reads it for every Entry.
+    kind: TermKind,
+    wildcards: bool,
     case_sensitive: bool,
 }
 
@@ -116,13 +119,7 @@ impl Term {
     }
 
     pub fn kind(&self) -> TermKind {
-        if self.text.contains('/') {
-            TermKind::Path
-        } else if self.has_wildcards() {
-            TermKind::Glob
-        } else {
-            TermKind::Substring
-        }
+        self.kind
     }
 
     /// Whether this term was marked `case:` (a bare `case:` elsewhere in the
@@ -140,7 +137,7 @@ impl Term {
     }
 
     pub(crate) fn has_wildcards(&self) -> bool {
-        !self.quoted && self.text.contains(['*', '?'])
+        self.wildcards
     }
 }
 
@@ -1061,14 +1058,24 @@ fn span(items: &[Expr]) -> Range<usize> {
 }
 
 fn term(text: String, quoted: bool, range: Range<usize>, case_sensitive: bool) -> Term {
-    let exact = nfc(&text).chars().collect();
-    let case_folded = case_fold(&text).chars().collect();
+    let exact_text = nfc(&text);
+    let case_folded_text = case_fold(&text);
+    let wildcards = !quoted && text.contains(['*', '?']);
+    let kind = if text.contains('/') {
+        TermKind::Path
+    } else if wildcards {
+        TermKind::Glob
+    } else {
+        TermKind::Substring
+    };
     Term {
         text,
         quoted,
         range,
-        exact,
-        case_folded,
+        exact: exact_text.chars().collect(),
+        case_folded: case_folded_text.chars().collect(),
+        kind,
+        wildcards,
         case_sensitive,
     }
 }
