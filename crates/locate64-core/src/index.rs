@@ -177,7 +177,7 @@ pub(crate) fn parent_path(path: &str) -> Option<&str> {
     Some(if head.is_empty() { "/" } else { head })
 }
 
-fn is_ancestor(ancestor: &str, path: &str) -> bool {
+pub(crate) fn is_ancestor(ancestor: &str, path: &str) -> bool {
     path.len() > ancestor.len()
         && path.starts_with(ancestor)
         && (ancestor.ends_with('/') || path.as_bytes()[ancestor.len()] == b'/')

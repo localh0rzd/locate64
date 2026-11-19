@@ -11,6 +11,7 @@ mod hit;
 mod index;
 mod query;
 mod regex_literals;
+mod rules;
 #[cfg(feature = "native")]
 mod scanner;
 mod search;
@@ -31,6 +32,7 @@ pub use query::{
     DateRange, Expr, Modifier, ModifierName, ModifierValue, PathFilter, Query, QueryError,
     RegexPattern, SizeRange, Term, TermKind,
 };
+pub use rules::{InvalidRulePath, RuleSet};
 #[cfg(feature = "native")]
 pub use scanner::{ErrorReport, PathError, ScanError, ScanResult, scan};
 pub use search::{Direction, Order, SearchContext, SearchOptions, SortKey};
