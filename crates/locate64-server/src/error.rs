@@ -1,0 +1,69 @@
+//! The shared JSON error shape: `{code, message_id, args, status}`; Query
+//! errors add a top-level `position`.
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde_json::{Value, json};
+
+pub struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    args: Value,
+    position: Option<usize>,
+}
+
+impl ApiError {
+    pub fn new(status: StatusCode, code: &'static str) -> ApiError {
+        ApiError {
+            status,
+            code,
+            args: json!({}),
+            position: None,
+        }
+    }
+
+    pub fn with_args(mut self, args: Value) -> ApiError {
+        self.args = args;
+        self
+    }
+
+    pub fn at_position(mut self, position: usize) -> ApiError {
+        self.position = Some(position);
+        self
+    }
+
+    pub fn unauthenticated() -> ApiError {
+        ApiError::new(StatusCode::UNAUTHORIZED, "unauthenticated")
+    }
+
+    pub fn invalid_request() -> ApiError {
+        ApiError::new(StatusCode::BAD_REQUEST, "invalid_request")
+    }
+
+    pub fn not_found() -> ApiError {
+        ApiError::new(StatusCode::NOT_FOUND, "not_found")
+    }
+
+    pub fn method_not_allowed() -> ApiError {
+        ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
+    }
+
+    pub fn internal() -> ApiError {
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let mut body = json!({
+            "code": self.code,
+            "message_id": format!("error-{}", self.code.replace('_', "-")),
+            "args": self.args,
+            "status": self.status.as_u16(),
+        });
+        if let Some(p) = self.position {
+            body["position"] = json!(p);
+        }
+        (self.status, Json(body)).into_response()
+    }
+}

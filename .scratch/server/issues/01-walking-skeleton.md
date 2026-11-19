@@ -4,12 +4,12 @@
 
 **Blocked by:** None; external prerequisite: the core Index, Query and Hits from `.scratch/local-index-core/` (at least issues 01 and 04)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The Server starts in-process on an ephemeral port with a temp SQLite state directory
-- [ ] Seeding creates the Admin with the given password and registers a Database from a fixture Index
-- [ ] Sign-in with the right password succeeds; a wrong one fails
-- [ ] Search returns Hits in Ranked order with the same fields as local Hits, and Published paths only
-- [ ] Requests without auth get a 401 in the shared JSON error shape (`code`, `message_id`, `args`, `status`)
-- [ ] `/healthz` works without auth
-- [ ] Tests use only HTTP; they never read SQLite or internal state
+- [x] The Server starts in-process on an ephemeral port with a temp SQLite state directory
+- [x] Seeding creates the Admin with the given password and registers a Database from a fixture Index
+- [x] Sign-in with the right password succeeds; a wrong one fails
+- [x] Search returns Hits in Ranked order with the same fields as local Hits, and Published paths only
+- [x] Requests without auth get a 401 in the shared JSON error shape (`code`, `message_id`, `args`, `status`)
+- [x] `/healthz` works without auth
+- [x] Tests use only HTTP; they never read SQLite or internal state

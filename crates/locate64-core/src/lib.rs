@@ -10,6 +10,7 @@ mod databases;
 #[cfg(feature = "native")]
 mod fsutil;
 mod hit;
+mod hit_json;
 mod index;
 mod query;
 mod regex_literals;
@@ -22,9 +23,10 @@ mod transform;
 #[cfg(feature = "native")]
 mod update;
 
-pub use config::{Config, ConfigError, DatabaseDef, RootDef, TransformPreset};
+pub use config::{Config, ConfigError, DatabaseDef, RootDef, TransformPreset, valid_database_name};
 pub use databases::{CountResults, Databases, SearchResults, SearchWarning};
 pub use hit::{Hit, RankClass};
+pub use hit_json::HitJson;
 pub use index::{
     BuildError, BuiltIndex, Entry, EntryFlags, EntryKind, FolderSizePass, Index, IndexBuilder,
     LoadError,

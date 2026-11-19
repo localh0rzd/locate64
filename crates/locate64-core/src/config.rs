@@ -198,7 +198,9 @@ pub struct Config {
     databases: Vec<DatabaseDef>,
 }
 
-fn valid_database_name(name: &str) -> bool {
+/// Whether `name` is a valid Database name: letters, digits, `_`, `-` and
+/// `.`, not starting with `.`. Names become file names in the data directory.
+pub fn valid_database_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .chars()

@@ -84,12 +84,23 @@ impl Databases {
     /// recorded as such rather than failing the others.
     #[cfg(feature = "native")]
     pub fn open(data_dir: &std::path::Path, config: &crate::Config) -> Databases {
+        Databases::open_named(data_dir, config.databases().iter().map(|d| d.name()))
+    }
+
+    /// Like [`Databases::open`] for Databases known only by name, in the
+    /// given order.
+    #[cfg(feature = "native")]
+    pub fn open_named<N: AsRef<str>>(
+        data_dir: &std::path::Path,
+        names: impl IntoIterator<Item = N>,
+    ) -> Databases {
         use crate::index::{OpenError, open_index};
-        config.databases().iter().fold(Databases::new(), |set, db| {
-            match open_index(data_dir, db.name()) {
-                Ok(index) => set.with_index(db.name(), index),
-                Err(OpenError::NoIndex) => set.with_never_updated(db.name()),
-                Err(e) => set.with_unreadable(db.name(), e.to_string()),
+        names.into_iter().fold(Databases::new(), |set, name| {
+            let name = name.as_ref();
+            match open_index(data_dir, name) {
+                Ok(index) => set.with_index(name, index),
+                Err(OpenError::NoIndex) => set.with_never_updated(name),
+                Err(e) => set.with_unreadable(name, e.to_string()),
             }
         })
     }
