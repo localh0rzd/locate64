@@ -12,7 +12,7 @@ Hits and their order stay identical (the ticket 11 equivalence test must keep pa
 
 **Status:** done
 
-- [ ] Substring, glob, regex and modifier-heavy benches over 10M Entries recorded against < 100 ms
-- [ ] Folded-name matching is a blob scan, benchmarked on a Transform Index
-- [ ] Hits and order identical to before for all existing tests
-- [ ] (Non-gating) Re-run `examples/wasm_bench` and record against the 100–300 ms wasm target from ticket 12 (1.0–1.8 s at 10M before this ticket); the remaining wasm gap likely needs Web Workers in the web client
+- [x] Substring, glob, regex and modifier-heavy benches over 10M Entries recorded against < 100 ms
+- [x] Folded-name matching is a blob scan, benchmarked on a Transform Index
+- [x] Hits and order identical to before for all existing tests
+- [x] (Non-gating) Re-run `examples/wasm_bench` and record against the 100–300 ms wasm target from ticket 12 (1.0–1.8 s at 10M before this ticket); the remaining wasm gap likely needs Web Workers in the web client
