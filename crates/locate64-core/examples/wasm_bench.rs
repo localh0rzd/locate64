@@ -1,11 +1,11 @@
-//! Single-threaded search timings, built for wasm32-wasip1 (see
+//! Single-threaded search timings and the Folder size pass, built for wasm32-wasip1 (see
 //! `docs/benchmarks.md`). The Index is generated natively, then loaded from
 //! bytes by the wasm build:
 //!
 //! ```text
 //! cargo run --release -p locate64-core --example wasm_bench -- gen 10000000 /tmp/ten-million.l64
-//! cargo run --release -p locate64-core --example wasm_bench --target wasm32-wasip1 \
-//!     --no-default-features -- run /tmp/ten-million.l64
+//! LOCATE64_WASM_PREOPEN=/tmp cargo run --release -p locate64-core --example wasm_bench \
+//!     --target wasm32-wasip1 --no-default-features -- run /ten-million.l64
 //! ```
 //!
 //! Without `native` the engine scans sequentially. Built natively it also
@@ -42,6 +42,27 @@ fn run(path: &str) {
         "loaded {} Entries in {:.1?}",
         index.len(),
         started.elapsed()
+    );
+    // The Folder size pass alone (design.md §8 target: 20-50 ms natively).
+    // Each result is kept until after the timing, like the criterion bench's
+    // large-drop: the free of the 160 MB totals is not part of a load.
+    let mut kept = Vec::new();
+    let mut times: Vec<Duration> = (0..5)
+        .map(|_| {
+            let started = Instant::now();
+            let pass = std::hint::black_box(index.folder_size_pass_for_bench().expect("pass runs"));
+            let elapsed = started.elapsed();
+            drop(std::mem::replace(&mut kept, vec![pass]));
+            elapsed
+        })
+        .collect();
+    times.sort();
+    println!(
+        "{:<20} {:>9} Entries  min {:>7.1?}  median {:>7.1?}",
+        "folder_size_pass",
+        index.len(),
+        times[0],
+        times[2]
     );
     let ctx = SearchContext { now: 1_700_000_000 };
     for (name, text) in synthetic::QUERIES {

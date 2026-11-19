@@ -50,3 +50,9 @@ name = "build_load"
 harness = false
 test = false
 required-features = ["native"]
+
+[[bench]]
+name = "folder_size"
+harness = false
+test = false
+required-features = ["native"]

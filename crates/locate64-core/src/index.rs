@@ -473,6 +473,10 @@ fn valid_offsets(offsets: &[u32], names: &str) -> bool {
         && offsets.iter().all(|&o| names.is_char_boundary(o as usize))
 }
 
+/// The output of one Folder size pass; opaque, for the benchmarks only.
+#[doc(hidden)]
+pub struct FolderSizePass(#[allow(dead_code)] Vec<FolderTotals>);
+
 /// Derived totals for one directory.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FolderTotals {
@@ -1079,6 +1083,15 @@ impl Index {
 
     pub(crate) fn size(&self, i: usize) -> u64 {
         self.sizes[i]
+    }
+
+    /// Re-runs the Folder size pass over this Index's columns, exactly the
+    /// work a load does, and returns its totals untouched. Only for the
+    /// benchmarks (`docs/benchmarks.md`), which time the pass alone, natively
+    /// and under wasm32; they drop the result outside the timed region.
+    #[doc(hidden)]
+    pub fn folder_size_pass_for_bench(&self) -> Result<FolderSizePass, LoadError> {
+        derive_folder_totals(&self.parents, &self.kinds, &self.sizes).map(FolderSizePass)
     }
 
     /// Derived `FolderTotals` for a directory; `None` otherwise.

@@ -26,7 +26,8 @@ pub use config::{Config, ConfigError, DatabaseDef, RootDef, TransformPreset};
 pub use databases::{CountResults, Databases, SearchResults, SearchWarning};
 pub use hit::{Hit, RankClass};
 pub use index::{
-    BuildError, BuiltIndex, Entry, EntryFlags, EntryKind, Index, IndexBuilder, LoadError,
+    BuildError, BuiltIndex, Entry, EntryFlags, EntryKind, FolderSizePass, Index, IndexBuilder,
+    LoadError,
 };
 #[cfg(feature = "native")]
 pub use index::{OpenError, open_index};

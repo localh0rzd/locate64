@@ -4,8 +4,8 @@
 
 **Blocked by:** 01 (Folder size and Entry count on directory Hits)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Native benchmark for the pass at 10M Entries, with results recorded against the 20–50 ms target
-- [ ] The pass builds for wasm32, and a WASM benchmark at 10M Entries runs and records its result
-- [ ] How to run both benchmarks is documented
+- [x] Native benchmark for the pass at 10M Entries, with results recorded against the 20–50 ms target
+- [x] The pass builds for wasm32, and a WASM benchmark at 10M Entries runs and records its result
+- [x] How to run both benchmarks is documented

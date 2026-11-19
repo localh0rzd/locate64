@@ -6,6 +6,7 @@ Not pass/fail. `cargo test` never runs the heavy runs: all benches are `test = f
 cargo bench -p locate64-core --bench search       # LOCATE64_BENCH_ENTRIES (default 10_000_000)
 cargo bench -p locate64-core --bench update       # LOCATE64_BENCH_FILES   (default 200_000)
 cargo bench -p locate64-core --bench build_load   # LOCATE64_BENCH_ENTRIES (default 1_000_000), LOCATE64_BENCH_TRANSFORM=1
+cargo bench -p locate64-core --bench folder_size  # LOCATE64_BENCH_ENTRIES (default 10_000_000); the wasm run is below
 ```
 
 Add `-- --quick` for a fast, rougher pass (used for the numbers below).
@@ -287,3 +288,39 @@ cargo test -p locate64-core --no-default-features --target wasm32-wasip1
 ```
 
 `.cargo/config.toml` makes `scripts/wasm-runner.mjs` (Node's WASI) the runner for that target. The runner preopens the crate directory (or `$LOCATE64_WASM_PREOPEN`) as `/` with read and write access for the guest; that is not a sandbox. Panics abort on wasip1, so the first failing test stops that test binary and later tests in it do not run. To regenerate the committed Index fixtures that the wasm test loads: `LOCATE64_REGENERATE_FIXTURES=1 cargo test -p locate64-core --test wasm_fixture`.
+
+## Folder size pass at 10M Entries (ticket folder-size/07; native target 20-50 ms)
+
+The pass (`derive_folder_totals`, one backwards sweep over the parent, kind and size columns) runs on every `Index::load` and on every `Index::open` that misses the Folder size cache (ticket 06), and always under wasm. The benches time it alone: load the Index once, then re-run the pass over its columns through the `#[doc(hidden)] Index::folder_size_pass_for_bench` hook. The timed body is exactly `derive_folder_totals`, including its allocation of the 10M-element totals vector (160 MB, 16 bytes per Entry), as a load does. The result is dropped outside the timed region (criterion `iter_with_large_drop`; the wasm example keeps each result until after the timing), because a load does not free it.
+
+- Date: 2026-11-19
+- CPU: Intel Core Ultra 5 235U, 14 hardware threads, 30 GB RAM. The pass is single-threaded in every build (no rayon), so thread count does not matter. Load average 2-4 from other apps: noisy, about +-20%.
+- Index: the same 10,000,000 synthetic Entries as the search benches (about 1 in 40 a directory, up to 9 levels deep).
+- Native: `--release`, criterion's **full configuration** (20 samples, 10 s; not `-- --quick`).
+- Wasm: `wasm32-wasip1`, `--release --no-default-features`, Node v26.13.0 (V8) via `scripts/wasm-runner.mjs`; best and median of 5 runs after `Index::load`. Not a browser.
+
+| Build | Pass at 10M Entries | Against the native target of 20-50 ms |
+|---|---|---|
+| native | 90 ms (criterion 88-93 ms; the example built natively, one thread: min 86 ms, median 92 ms) | **missed**, about 2-4.5x over |
+| wasm | median 30.6 ms (min 29.6 ms) | measured against the native target: inside it |
+| wasm + simd128 | median 30.7 ms (min 30.3 ms) | measured against the native target: inside it |
+
+The 20-50 ms target is for native only; the wasm figures are given against it for reference. Wasm is faster than native here, which is unexpected: the pass is a random-access scatter into the 160 MB totals vector and cache misses should cost the same in both. A likely cause is the allocation (native `vec![FolderTotals::default(); n]` page-faults 160 MB of fresh memory on every run; wasm linear memory is already mapped after the first run). That is a hypothesis, not measured: see ticket folder-size/13 (`.scratch/folder-size/issues/13-folder-size-pass-native-cost.md`). Ticket 06's cache avoids the pass natively for a local Index, so the miss matters for the first open after an Update and for Synced and Export loads. No optimization was done in ticket 07.
+
+(An earlier run of this section timed a second sweep over the totals and the drop of the vector as well: native 110 ms, wasm 48-50 ms. Those numbers are superseded.)
+
+How to run:
+
+```
+# Native
+cargo bench -p locate64-core --bench folder_size          # add -- --quick for a rough pass
+
+# Wasm (needs the wasm32-wasip1 target and Node 22+; see "Running the wasm tests and benchmark")
+cargo run --release -p locate64-core --example wasm_bench -- gen 10000000 /tmp/ten-million.l64
+LOCATE64_WASM_PREOPEN=/tmp cargo run --release -p locate64-core --example wasm_bench \
+    --target wasm32-wasip1 --no-default-features -- run /ten-million.l64
+# the `folder_size_pass` line comes first, before the search Queries
+# add RUSTFLAGS="-C target-feature=+simd128" for the simd128 build
+```
+
+The pass is built and exercised for wasm32 by every `Index::load` in the existing wasm32-wasip1 test suite.
