@@ -4,6 +4,8 @@
 #[allow(unexpected_cfgs)]
 mod common;
 
+mod support;
+
 use locate64_server::{RunningServer, Seed, SeedDatabase, Server, ServerOptions, StartError};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -51,13 +53,9 @@ impl Running {
             .unwrap()
     }
 
+    /// Signs in with a session cookie and creates an API token with it.
     async fn token(&self, password: &str) -> String {
-        let r = self.sign_in(password).await;
-        assert_eq!(r.status(), 200);
-        r.json::<Value>().await.unwrap()["token"]
-            .as_str()
-            .unwrap()
-            .to_string()
+        support::api_token_for(&self.http, &self.url(""), "admin", password, "test").await
     }
 
     async fn set_admin_password(&self, token: &str, password: &str) -> reqwest::Response {

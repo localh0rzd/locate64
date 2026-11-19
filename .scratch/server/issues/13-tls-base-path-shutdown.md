@@ -12,3 +12,4 @@
 - [ ] With a base path, every route works under it and not at the root
 - [ ] An NDJSON stream and its cancel work over HTTP/2
 - [ ] Shutdown during an Update leaves the previous Index version intact and usable after restart
+- [ ] Under TLS the session cookie carries `Secure` (deferred from 03; see the NOTE at the cookie builder)

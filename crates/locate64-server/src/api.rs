@@ -1,16 +1,21 @@
 //! The `/api/v1` routes and `/healthz`.
+use crate::auth::{
+    AuthUser, Credential, MAX_NAME_CHARS, SESSION_LIFETIME, random_token, session_cookie_header,
+};
+use crate::clock::Clock;
 use crate::error::ApiError;
-use crate::store::{Store, StoreError};
-use axum::extract::{FromRequest, FromRequestParts, Request, State};
+use crate::ratelimit::SignInLimiter;
+use crate::store::{Store, StoreError, hash_secret};
+use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, Path, Request, State};
 use axum::http::{StatusCode, header, request::Parts};
-use axum::routing::{get, post};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use locate64_core::{Databases, Query, SearchContext, SearchOptions, SearchWarning};
-use rand::RngExt;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -19,19 +24,13 @@ use std::time::SystemTime;
 const PAGE_SIZE: usize = 1000;
 
 pub struct AppState {
-    store: Store,
+    pub(crate) store: Store,
     data_dir: PathBuf,
-    /// Placeholder: bearer tokens held in memory, token -> user name. The
-    /// persistent, hashed sessions and API tokens of server/03 replace it.
-    tokens: Mutex<HashMap<String, String>>,
+    pub(crate) clock: Arc<dyn Clock>,
+    sign_in_limiter: SignInLimiter,
     loaded: Mutex<Option<Loaded>>,
     /// The one-time token that sets the Admin's password; present until used.
     setup_token: Mutex<Option<String>>,
-}
-
-pub fn random_token() -> String {
-    let bytes: [u8; 32] = rand::rng().random();
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Compares without stopping at the first difference.
@@ -87,11 +86,17 @@ fn stamp(path: &std::path::Path) -> Option<FileStamp> {
 }
 
 impl AppState {
-    pub fn new(store: Store, data_dir: PathBuf, setup_token: Option<String>) -> Arc<AppState> {
+    pub fn new(
+        store: Store,
+        data_dir: PathBuf,
+        setup_token: Option<String>,
+        clock: Arc<dyn Clock>,
+    ) -> Arc<AppState> {
         Arc::new(AppState {
             store,
             data_dir,
-            tokens: Mutex::new(HashMap::new()),
+            clock,
+            sign_in_limiter: SignInLimiter::default(),
             loaded: Mutex::new(None),
             setup_token: Mutex::new(setup_token),
         })
@@ -134,7 +139,10 @@ type Shared = State<Arc<AppState>>;
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
-        .route("/api/v1/session", post(sign_in))
+        .route("/api/v1/session", post(sign_in).delete(sign_out))
+        .route("/api/v1/user", get(current_user))
+        .route("/api/v1/tokens", get(list_tokens).post(create_token))
+        .route("/api/v1/tokens/{id}", delete(revoke_token))
         .route("/api/v1/search", post(search))
         .route("/api/v1/setup/admin-password", post(set_admin_password))
         .route("/api/v1/admin/databases", get(admin_databases))
@@ -154,31 +162,6 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ApiJson<T> {
             .await
             .map(|Json(v)| ApiJson(v))
             .map_err(|_| ApiError::invalid_request())
-    }
-}
-
-/// The signed-in user. Extracted from the request head, so it runs (and
-/// fails with the shared 401) before any body is read.
-struct AuthUser {
-    username: String,
-}
-
-impl FromRequestParts<Arc<AppState>> for AuthUser {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, app: &Arc<AppState>) -> Result<Self, ApiError> {
-        let token = parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split_once(' '))
-            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-            .map(|(_, token)| token.trim())
-            .ok_or_else(ApiError::unauthenticated)?;
-        let username = app.tokens.lock().unwrap().get(token).cloned();
-        username
-            .map(|username| AuthUser { username })
-            .ok_or_else(ApiError::unauthenticated)
     }
 }
 
@@ -206,8 +189,22 @@ struct SignIn {
 
 async fn sign_in(
     State(app): Shared,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     ApiJson(body): ApiJson<SignIn>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
+    // before the name is used as a limiter key
+    if body.username.chars().count() > MAX_NAME_CHARS {
+        return Err(ApiError::invalid_request());
+    }
+    let now = app.clock.now();
+    let attempt = app
+        .sign_in_limiter
+        .begin(&body.username, peer.ip(), now)
+        .map_err(|retry_after| {
+            ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts")
+                .with_args(json!({"retry_after": retry_after}))
+                .with_retry_after(retry_after)
+        })?;
     let store_app = app.clone();
     let user = tokio::task::spawn_blocking(move || {
         store_app
@@ -222,12 +219,92 @@ async fn sign_in(
             "invalid_credentials",
         ));
     };
-    let token = random_token();
-    app.tokens
-        .lock()
-        .unwrap()
-        .insert(token.clone(), username.clone());
-    Ok(Json(json!({"token": token, "username": username})))
+    app.sign_in_limiter.succeeded(attempt);
+    app.store.purge_expired_sessions(now)?;
+    let secret = random_token();
+    app.store
+        .create_session(&username, &hash_secret(&secret), now + SESSION_LIFETIME)?;
+    Ok((
+        [(
+            header::SET_COOKIE,
+            session_cookie_header(&secret, SESSION_LIFETIME),
+        )],
+        Json(json!({"username": username})),
+    )
+        .into_response())
+}
+
+/// Ends the session the request's cookie belongs to. An API token has no
+/// session to end: that is a 400 (revoke the token instead).
+async fn sign_out(State(app): Shared, user: AuthUser) -> Result<Response, ApiError> {
+    let Credential::Session(secret) = user.credential else {
+        return Err(ApiError::invalid_request());
+    };
+    app.store.delete_session(&hash_secret(&secret))?;
+    Ok((
+        StatusCode::NO_CONTENT,
+        [(header::SET_COOKIE, session_cookie_header("", 0))],
+    )
+        .into_response())
+}
+
+async fn current_user(State(app): Shared, user: AuthUser) -> Result<Json<Value>, ApiError> {
+    let is_admin = app.store.is_admin(&user.username)?;
+    Ok(Json(
+        json!({"username": user.username, "is_admin": is_admin}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct NewToken {
+    name: String,
+}
+
+/// Creates an API token; its value is shown here, once.
+async fn create_token(
+    State(app): Shared,
+    user: AuthUser,
+    ApiJson(body): ApiJson<NewToken>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let name = body.name.trim();
+    if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
+        return Err(ApiError::invalid_request());
+    }
+    let secret = format!("l64_{}", random_token());
+    let info =
+        app.store
+            .create_api_token(&user.username, name, &hash_secret(&secret), app.clock.now())?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "id": info.id,
+            "name": info.name,
+            "created": info.created,
+            "token": secret,
+        })),
+    ))
+}
+
+async fn list_tokens(State(app): Shared, user: AuthUser) -> Result<Json<Value>, ApiError> {
+    let tokens: Vec<Value> = app
+        .store
+        .list_api_tokens(&user.username)?
+        .into_iter()
+        .map(|t| json!({"id": t.id, "name": t.name, "created": t.created}))
+        .collect();
+    Ok(Json(Value::Array(tokens)))
+}
+
+async fn revoke_token(
+    State(app): Shared,
+    user: AuthUser,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    if app.store.delete_api_token(&user.username, id)? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::not_found())
+    }
 }
 
 #[derive(Deserialize)]
@@ -369,19 +446,21 @@ mod tests {
         let store = Store::open(&dir.join("state.sqlite3")).unwrap();
         store.insert_user_for_test("admin", true);
         store.insert_user_for_test("kid", false);
-        let app = AppState::new(store, dir.clone(), None);
-        app.tokens
-            .lock()
-            .unwrap()
-            .insert("kid-token".into(), "kid".into());
-        app.tokens
-            .lock()
-            .unwrap()
-            .insert("admin-token".into(), "admin".into());
+        store
+            .create_api_token("kid", "t", &hash_secret("kid-token"), 0)
+            .unwrap();
+        store
+            .create_api_token("admin", "t", &hash_secret("admin-token"), 0)
+            .unwrap();
+        let app = AppState::new(store, dir.clone(), None, Arc::new(crate::SystemClock));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, router(app)).await;
+            let _ = axum::serve(
+                listener,
+                router(app).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
         let get = |token: &'static str| {
             reqwest::Client::new()

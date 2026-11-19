@@ -32,8 +32,21 @@ pub fn hash_password(password: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
+/// The hash under which a session or API token secret is stored.
+pub fn hash_secret(secret: &str) -> String {
+    use sha2::{Digest, Sha256};
+    crate::auth::to_hex(&Sha256::digest(secret.as_bytes()))
+}
+
+/// An API token as listed: never its value.
+pub struct TokenInfo {
+    pub id: i64,
+    pub name: String,
+    pub created: u64,
+}
+
 /// The latest schema version (`PRAGMA user_version`).
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// Brings the database up to [`SCHEMA_VERSION`] in one immediate
 /// transaction (so two starts cannot migrate at once); the version is read
@@ -61,10 +74,12 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     if version < 2 {
         // Nullable password (the Admin exists before it has one), and the
         // Database definitions.
-        // NOTE: nothing references `users` yet, so a plain rebuild is safe.
-        // Once tables do (server/03), a rebuild must follow SQLite's 12-step
-        // recipe: `PRAGMA foreign_keys = OFF` outside the transaction, and
-        // `PRAGMA foreign_key_check` before commit.
+        // NOTE: nothing referenced `users` yet at this version (and no
+        // table of a later version exists when this step runs), so a plain
+        // rebuild is safe. A later rebuild of `users` (sessions and
+        // api_tokens reference it, with foreign keys ON) must follow
+        // SQLite's 12-step recipe: `PRAGMA foreign_keys = OFF` outside the
+        // transaction, and `PRAGMA foreign_key_check` before commit.
         tx.execute_batch(
             "CREATE TABLE users_new (
                  name TEXT PRIMARY KEY,
@@ -79,6 +94,26 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
              ALTER TABLE databases ADD COLUMN one_filesystem INTEGER NOT NULL DEFAULT 1;
              ALTER TABLE databases ADD COLUMN roots TEXT NOT NULL DEFAULT '[]';
              PRAGMA user_version = 2;",
+        )?;
+    }
+    if version < 3 {
+        // Sessions and API tokens, kept only as SHA-256 hashes of their
+        // (high-entropy, random) secrets. They follow their User: deleting
+        // one revokes them, renaming one carries them over.
+        tx.execute_batch(
+            "CREATE TABLE sessions (
+                 hash TEXT PRIMARY KEY,
+                 username TEXT NOT NULL REFERENCES users(name) ON DELETE CASCADE ON UPDATE CASCADE,
+                 expires INTEGER NOT NULL
+             );
+             CREATE TABLE api_tokens (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 username TEXT NOT NULL REFERENCES users(name) ON DELETE CASCADE ON UPDATE CASCADE,
+                 name TEXT NOT NULL,
+                 hash TEXT NOT NULL UNIQUE,
+                 created INTEGER NOT NULL
+             );
+             PRAGMA user_version = 3;",
         )?;
     }
     tx.commit()?;
@@ -105,6 +140,8 @@ pub struct StoredDatabase {
 impl Store {
     pub fn open(path: &Path) -> Result<Store, StoreError> {
         let mut conn = Connection::open(path)?;
+        // per connection, and a no-op inside a transaction, so before migrating
+        conn.pragma_update(None, "foreign_keys", true)?;
         migrate(&mut conn)?;
         let dummy_hash = hash_password("dummy password for unknown users").map_err(StoreError)?;
         Ok(Store {
@@ -286,5 +323,150 @@ impl Store {
             .query_map([], |r| r.get(0))?
             .collect::<Result<Vec<String>, _>>()?;
         Ok(names)
+    }
+
+    pub fn create_session(
+        &self,
+        user: &str,
+        secret_hash: &str,
+        expires: u64,
+    ) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO sessions (hash, username, expires) VALUES (?1, ?2, ?3)",
+            params![secret_hash, user, expires as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The user of a live (unexpired) session.
+    pub fn session_user(&self, secret_hash: &str, now: u64) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT username FROM sessions WHERE hash = ?1 AND expires > ?2",
+                params![secret_hash, now as i64],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn purge_expired_sessions(&self, now: u64) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "DELETE FROM sessions WHERE expires <= ?1",
+            params![now as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_session(&self, secret_hash: &str) -> Result<(), StoreError> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM sessions WHERE hash = ?1", params![secret_hash])?;
+        Ok(())
+    }
+
+    pub fn create_api_token(
+        &self,
+        user: &str,
+        name: &str,
+        secret_hash: &str,
+        now: u64,
+    ) -> Result<TokenInfo, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO api_tokens (username, name, hash, created) VALUES (?1, ?2, ?3, ?4)",
+            params![user, name, secret_hash, now as i64],
+        )?;
+        Ok(TokenInfo {
+            id: conn.last_insert_rowid(),
+            name: name.to_string(),
+            created: now,
+        })
+    }
+
+    pub fn api_token_user(&self, secret_hash: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT username FROM api_tokens WHERE hash = ?1",
+                params![secret_hash],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn list_api_tokens(&self, user: &str) -> Result<Vec<TokenInfo>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, name, created FROM api_tokens WHERE username = ?1 ORDER BY id")?;
+        let tokens = stmt
+            .query_map(params![user], |r| {
+                Ok(TokenInfo {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    created: r.get::<_, i64>(2)? as u64,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(tokens)
+    }
+
+    /// Revokes one of `user`'s tokens; `false` when they have no such token.
+    pub fn delete_api_token(&self, user: &str, id: i64) -> Result<bool, StoreError> {
+        let n = self.conn.lock().unwrap().execute(
+            "DELETE FROM api_tokens WHERE id = ?1 AND username = ?2",
+            params![id, user],
+        )?;
+        Ok(n == 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store_with_kid() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.sqlite3")).unwrap();
+        store.insert_user_for_test("kid", false);
+        store
+            .create_session("kid", &hash_secret("s"), 1000)
+            .unwrap();
+        store
+            .create_api_token("kid", "t", &hash_secret("t"), 0)
+            .unwrap();
+        (dir, store)
+    }
+
+    fn exec(store: &Store, sql: &str) {
+        store.conn.lock().unwrap().execute(sql, []).unwrap();
+    }
+
+    #[test]
+    fn deleting_a_user_revokes_their_sessions_and_tokens() {
+        let (_dir, store) = store_with_kid();
+        assert!(store.session_user(&hash_secret("s"), 0).unwrap().is_some());
+        exec(&store, "DELETE FROM users WHERE name = 'kid'");
+        assert_eq!(store.session_user(&hash_secret("s"), 0).unwrap(), None);
+        assert_eq!(store.api_token_user(&hash_secret("t")).unwrap(), None);
+    }
+
+    #[test]
+    fn renaming_a_user_carries_their_sessions_and_tokens_over() {
+        let (_dir, store) = store_with_kid();
+        exec(&store, "UPDATE users SET name = 'child' WHERE name = 'kid'");
+        assert_eq!(
+            store.session_user(&hash_secret("s"), 0).unwrap().as_deref(),
+            Some("child")
+        );
+        assert_eq!(
+            store.api_token_user(&hash_secret("t")).unwrap().as_deref(),
+            Some("child")
+        );
     }
 }

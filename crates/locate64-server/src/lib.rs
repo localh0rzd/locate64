@@ -1,10 +1,14 @@
 //! The locate64 Server: hosts Databases over the `/api/v1` JSON API.
 
 mod api;
+mod auth;
+mod clock;
 mod error;
+mod ratelimit;
 mod seed;
 mod store;
 
+pub use clock::{Clock, ManualClock, SystemClock};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -147,6 +151,14 @@ impl Drop for RunningServer {
 
 impl Server {
     pub async fn start(options: ServerOptions) -> Result<RunningServer, StartError> {
+        Server::start_with_clock(options, Arc::new(SystemClock)).await
+    }
+
+    /// Starts a Server whose sessions and rate limits read `clock`.
+    pub async fn start_with_clock(
+        options: ServerOptions,
+        clock: Arc<dyn Clock>,
+    ) -> Result<RunningServer, StartError> {
         std::fs::create_dir_all(&options.data_dir).map_err(|e| {
             StartError::Io(std::io::Error::new(
                 e.kind(),
@@ -170,11 +182,16 @@ impl Server {
         {
             None
         } else {
-            let token = api::random_token();
+            let token = auth::random_token();
             log(&format!("Admin setup token (one-time): {token}"));
             Some(token)
         };
-        let app = api::router(api::AppState::new(store, options.data_dir, setup_token));
+        let app = api::router(api::AppState::new(
+            store,
+            options.data_dir,
+            setup_token,
+            clock,
+        ));
         let listener = tokio::net::TcpListener::bind(options.bind)
             .await
             .map_err(|e| {
@@ -185,7 +202,11 @@ impl Server {
             })?;
         let addr = listener.local_addr()?;
         let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
         Ok(RunningServer { addr, task })
     }

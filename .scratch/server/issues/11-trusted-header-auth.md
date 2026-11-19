@@ -10,3 +10,4 @@
 - [ ] The same header from any other address is ignored (request treated as unauthenticated)
 - [ ] Auto-creation on first sign-in works when enabled and is refused when disabled
 - [ ] Header Users are subject to their Access rules
+- [ ] The sign-in rate limiter (from 03) keys addresses on the client address resolved through trusted proxies, not the proxy's peer IP, and groups IPv6 addresses by /64

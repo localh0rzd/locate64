@@ -10,6 +10,7 @@ pub struct ApiError {
     code: &'static str,
     args: Value,
     position: Option<usize>,
+    retry_after: Option<u64>,
 }
 
 impl ApiError {
@@ -19,11 +20,18 @@ impl ApiError {
             code,
             args: json!({}),
             position: None,
+            retry_after: None,
         }
     }
 
     pub fn with_args(mut self, args: Value) -> ApiError {
         self.args = args;
+        self
+    }
+
+    /// Adds a `Retry-After` header (seconds).
+    pub fn with_retry_after(mut self, seconds: u64) -> ApiError {
+        self.retry_after = Some(seconds);
         self
     }
 
@@ -64,6 +72,12 @@ impl IntoResponse for ApiError {
         if let Some(p) = self.position {
             body["position"] = json!(p);
         }
-        (self.status, Json(body)).into_response()
+        let mut response = (self.status, Json(body)).into_response();
+        if let Some(seconds) = self.retry_after {
+            response
+                .headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, seconds.into());
+        }
+        response
     }
 }
