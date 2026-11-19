@@ -4,12 +4,12 @@
 
 **Blocked by:** None; external prerequisite: the core Index and Query from `.scratch/local-index-core/issues/00` (fixture tree → Index → Query → Hits) must exist
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The model has a small public API: construct with Sources and platform inputs, send events, read view state, drain host commands
-- [ ] Typing emits a ~150 ms debounce request for local Sources; "debounce elapsed" emits a local-search command
-- [ ] Hits come back in Ranked order (exact, prefix, substring, ties by path) as visible rows
-- [ ] An empty Query puts the view state in Start-panel mode; clearing the Query returns to it
-- [ ] Results tagged with a stale generation id are ignored
-- [ ] User-facing text in the view state is Fluent message ids + arguments, not rendered strings
-- [ ] Tests drive time only through events; no real sleeps
+- [x] The model has a small public API: construct with Sources and platform inputs, send events, read view state, drain host commands
+- [x] Typing emits a ~150 ms debounce request for local Sources; "debounce elapsed" emits a local-search command
+- [x] Hits come back in Ranked order (exact, prefix, substring, ties by path) as visible rows
+- [x] An empty Query puts the view state in Start-panel mode; clearing the Query returns to it
+- [x] Results tagged with a stale generation id are ignored
+- [x] User-facing text in the view state is Fluent message ids + arguments, not rendered strings
+- [x] Tests drive time only through events; no real sleeps

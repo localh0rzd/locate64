@@ -18,6 +18,7 @@ mod rules;
 #[cfg(feature = "native")]
 mod scanner;
 mod search;
+pub mod search_window;
 mod text;
 mod transform;
 #[cfg(feature = "native")]
