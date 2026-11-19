@@ -4,6 +4,7 @@ mod cli;
 mod output;
 mod query_text;
 mod search_cmd;
+mod serve_cmd;
 mod update_cmd;
 
 use clap::Parser;
@@ -84,10 +85,12 @@ fn load_env(cli: &Cli) -> Result<Env, Failure> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let result = load_env(&cli).and_then(|env| match &cli.command {
-        Command::Update(args) => update_cmd::run(&env, args),
-        Command::Search(args) => search_cmd::run(&env, args),
-    });
+    let result = match &cli.command {
+        // the Server's `--config` is its optional seed file, not the local config
+        Command::Serve => serve_cmd::run(&cli),
+        Command::Update(args) => load_env(&cli).and_then(|env| update_cmd::run(&env, args)),
+        Command::Search(args) => load_env(&cli).and_then(|env| search_cmd::run(&env, args)),
+    };
     match result {
         Ok(code) => ExitCode::from(code),
         Err(Failure(message)) => {

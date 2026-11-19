@@ -14,3 +14,7 @@
 - [ ] Disabled Users can't sign in or use tokens
 - [ ] Non-Admins get 403 on User and Access-rule endpoints
 - [ ] The effective Rule-set preview matches what the User actually sees
+
+## Comments
+
+- From server/02: seeding Users and Access rules (story 3) is not done yet; the seed reconcile in `seed.rs`/`store.rs` should also seed them here. `the_admin_searches_every_database` (tests/first_run.rs) is trivially true until restricting rules exist; re-check Admin bypass once they do.

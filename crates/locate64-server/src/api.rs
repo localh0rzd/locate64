@@ -25,6 +25,34 @@ pub struct AppState {
     /// persistent, hashed sessions and API tokens of server/03 replace it.
     tokens: Mutex<HashMap<String, String>>,
     loaded: Mutex<Option<Loaded>>,
+    /// The one-time token that sets the Admin's password; present until used.
+    setup_token: Mutex<Option<String>>,
+}
+
+pub fn random_token() -> String {
+    let bytes: [u8; 32] = rand::rng().random();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Compares without stopping at the first difference.
+fn same_secret(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
+}
+
+/// Compares `given` with the setup token and, on a match, spends it, all
+/// under one lock so that concurrent requests cannot both succeed.
+fn take_setup_token(slot: &Mutex<Option<String>>, given: &str) -> bool {
+    let mut slot = slot.lock().unwrap();
+    if slot.as_deref().is_some_and(|t| same_secret(t, given)) {
+        *slot = None;
+        true
+    } else {
+        false
+    }
 }
 
 /// The opened Indexes, kept until a Database's Index file changes.
@@ -59,12 +87,13 @@ fn stamp(path: &std::path::Path) -> Option<FileStamp> {
 }
 
 impl AppState {
-    pub fn new(store: Store, data_dir: PathBuf) -> Arc<AppState> {
+    pub fn new(store: Store, data_dir: PathBuf, setup_token: Option<String>) -> Arc<AppState> {
         Arc::new(AppState {
             store,
             data_dir,
             tokens: Mutex::new(HashMap::new()),
             loaded: Mutex::new(None),
+            setup_token: Mutex::new(setup_token),
         })
     }
 
@@ -107,6 +136,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/healthz", get(|| async { "ok" }))
         .route("/api/v1/session", post(sign_in))
         .route("/api/v1/search", post(search))
+        .route("/api/v1/setup/admin-password", post(set_admin_password))
+        .route("/api/v1/admin/databases", get(admin_databases))
         .fallback(|| async { ApiError::not_found() })
         .method_not_allowed_fallback(|| async { ApiError::method_not_allowed() })
         .with_state(state)
@@ -129,8 +160,6 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ApiJson<T> {
 /// The signed-in user. Extracted from the request head, so it runs (and
 /// fails with the shared 401) before any body is read.
 struct AuthUser {
-    // Unused until the per-User Access rules of server/03 and server/04.
-    #[allow(dead_code)]
     username: String,
 }
 
@@ -150,6 +179,22 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
         username
             .map(|username| AuthUser { username })
             .ok_or_else(ApiError::unauthenticated)
+    }
+}
+
+/// The signed-in Admin; any other User is refused with 403.
+struct AdminUser;
+
+impl FromRequestParts<Arc<AppState>> for AdminUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<AppState>) -> Result<Self, ApiError> {
+        let user = AuthUser::from_request_parts(parts, app).await?;
+        if app.store.is_admin(&user.username)? {
+            Ok(AdminUser)
+        } else {
+            Err(ApiError::new(StatusCode::FORBIDDEN, "forbidden"))
+        }
     }
 }
 
@@ -177,13 +222,79 @@ async fn sign_in(
             "invalid_credentials",
         ));
     };
-    let bytes: [u8; 32] = rand::rng().random();
-    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let token = random_token();
     app.tokens
         .lock()
         .unwrap()
         .insert(token.clone(), username.clone());
     Ok(Json(json!({"token": token, "username": username})))
+}
+
+#[derive(Deserialize)]
+struct SetAdminPassword {
+    token: String,
+    password: String,
+}
+
+fn invalid_setup_token() -> ApiError {
+    ApiError::new(StatusCode::FORBIDDEN, "invalid_setup_token")
+}
+
+/// First run: the holder of the one-time setup token chooses the Admin's
+/// password, once.
+async fn set_admin_password(
+    State(app): Shared,
+    ApiJson(body): ApiJson<SetAdminPassword>,
+) -> Result<StatusCode, ApiError> {
+    if body.password.is_empty() {
+        return Err(ApiError::invalid_request());
+    }
+    if !take_setup_token(&app.setup_token, &body.token) {
+        return Err(invalid_setup_token());
+    }
+    // From here on the token is spent; give it back if the write fails.
+    let restore = |app: &AppState| *app.setup_token.lock().unwrap() = Some(body.token.clone());
+    let password = body.password.clone();
+    let hash = tokio::task::spawn_blocking(move || crate::store::hash_password(&password))
+        .await
+        .ok()
+        .and_then(Result::ok);
+    let Some(hash) = hash else {
+        restore(&app);
+        return Err(ApiError::internal());
+    };
+    match app.store.set_admin_password_if_unset(&hash) {
+        Ok(true) => {}
+        Ok(false) => return Err(invalid_setup_token()),
+        Err(e) => {
+            restore(&app);
+            return Err(e.into());
+        }
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The stored definition of every Database, Scan paths included, so Admin
+/// only (ADR-0006). The user-facing list is server/05.
+async fn admin_databases(State(app): Shared, _admin: AdminUser) -> Result<Json<Value>, ApiError> {
+    let databases: Vec<Value> = app
+        .store
+        .database_definitions()?
+        .into_iter()
+        .map(|d| {
+            json!({
+                "name": d.name,
+                "transform": d.transform,
+                "one_filesystem": d.one_filesystem,
+                "roots": d.roots.iter().map(|r| json!({
+                    "scan_path": r.scan_path.display().to_string(),
+                    "published_path": r.published_path,
+                    "exclude": r.exclude,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    Ok(Json(Value::Array(databases)))
 }
 
 #[derive(Deserialize)]
@@ -243,4 +354,47 @@ fn run_search(app: &AppState, text: &str) -> Result<Value, ApiError> {
         "complete": results.warnings.is_empty(),
         "warnings": results.warnings.iter().map(warning_json).collect::<Vec<_>>(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// There is no way to create a non-Admin User through the API yet
+    /// (server/04), so this one test builds one in the store.
+    #[tokio::test]
+    async fn admin_databases_is_forbidden_for_a_non_admin_user() {
+        let dir = std::env::temp_dir().join(format!("l64-api-test-{}", random_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("state.sqlite3")).unwrap();
+        store.insert_user_for_test("admin", true);
+        store.insert_user_for_test("kid", false);
+        let app = AppState::new(store, dir.clone(), None);
+        app.tokens
+            .lock()
+            .unwrap()
+            .insert("kid-token".into(), "kid".into());
+        app.tokens
+            .lock()
+            .unwrap()
+            .insert("admin-token".into(), "admin".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(app)).await;
+        });
+        let get = |token: &'static str| {
+            reqwest::Client::new()
+                .get(format!("http://{addr}/api/v1/admin/databases"))
+                .bearer_auth(token)
+                .send()
+        };
+        let kid = get("kid-token").await.unwrap();
+        assert_eq!(kid.status(), 403);
+        let body: Value = kid.json().await.unwrap();
+        assert_eq!(body["code"], "forbidden");
+        assert_eq!(get("admin-token").await.unwrap().status(), 200);
+        task.abort();
+        std::fs::remove_dir_all(dir).ok();
+    }
 }

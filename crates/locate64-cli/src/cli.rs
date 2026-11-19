@@ -6,10 +6,13 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(name = "locate64", version, about = "Fast file-name search")]
 pub struct Cli {
-    /// Config file (default: <config dir>/locate64/config.toml)
+    /// Config file (default: <config dir>/locate64/config.toml); for `serve`,
+    /// the optional seed file, with no default
     #[arg(long, global = true, value_name = "FILE")]
     pub config: Option<PathBuf>,
-    /// Directory holding the Index files (default: <data dir>/locate64)
+    /// Directory holding the Index files (default: <data dir>/locate64); for
+    /// `serve`, the directory holding the Server's state and Indexes
+    /// (default: <data dir>/locate64/server)
     #[arg(long, global = true, value_name = "DIR")]
     pub data_dir: Option<PathBuf>,
     #[command(subcommand)]
@@ -25,6 +28,14 @@ pub enum Command {
         after_help = "A Query that starts with `-` goes after `--`, e.g. `locate64 search -- -tmp`."
     )]
     Search(SearchArgs),
+    /// Run a Server hosting Databases over HTTP
+    ///
+    /// `--config` names an optional seed file (TOML); every setting can also
+    /// come from a `LOCATE64_*` environment variable, which wins over the
+    /// file. `--data-dir` wins over both. Without any of them the Server keeps
+    /// its state in `<data dir>/locate64/server`, apart from the Index files
+    /// of `locate64 update`.
+    Serve,
 }
 
 #[derive(Args)]

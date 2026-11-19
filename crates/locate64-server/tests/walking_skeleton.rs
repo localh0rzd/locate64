@@ -28,6 +28,7 @@ fn database(name: &str, index_source: Option<PathBuf>) -> SeedDatabase {
     SeedDatabase {
         name: name.into(),
         index_source,
+        ..SeedDatabase::default()
     }
 }
 
@@ -39,9 +40,10 @@ async fn try_start(
         data_dir: state.path().join("server"),
         bind: "127.0.0.1:0".parse().unwrap(),
         seed: Seed {
-            admin_password: ADMIN_PASSWORD.into(),
+            admin_password: Some(ADMIN_PASSWORD.into()),
             databases,
         },
+        log: None,
     })
     .await
 }

@@ -47,3 +47,259 @@ pub fn install_indexes(seed: &Seed, data_dir: &Path) -> Result<(), StartError> {
     }
     Ok(())
 }
+
+fn seed_error(entity: &str, problem: impl std::fmt::Display) -> StartError {
+    StartError::Seed {
+        entity: entity.into(),
+        problem: problem.to_string(),
+    }
+}
+
+/// The part of an environment variable name that identifies a Database:
+/// upper case, every character outside letters and digits becomes `_`.
+fn env_key(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+fn take_string(
+    table: &mut toml::Table,
+    key: &str,
+    env_name: &str,
+    env: Env,
+) -> Result<Option<String>, StartError> {
+    let from_file = match table.remove(key) {
+        None => None,
+        Some(toml::Value::String(s)) => Some(s),
+        Some(_) => return Err(seed_error("seed file", format!("`{key}` must be a string"))),
+    };
+    Ok(env(env_name).or(from_file))
+}
+
+fn parse_bool(entity: &str, text: &str) -> Result<bool, StartError> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(seed_error(entity, "expected `true` or `false`")),
+    }
+}
+
+/// Applies the `LOCATE64_DATABASE_<NAME>_*` variables of one Database to its
+/// table of the seed file (created when the file does not define it).
+fn apply_database_env(databases: &mut toml::Table, name: &str, env: Env) -> Result<(), StartError> {
+    let key = env_key(name);
+    let var = |suffix: &str| format!("LOCATE64_DATABASE_{key}_{suffix}");
+    let roots = env(&var("ROOTS"));
+    let exclude = env(&var("EXCLUDE"));
+    let transform = env(&var("TRANSFORM"));
+    let one_fs = env(&var("ONE_FILESYSTEM"));
+    let db = databases
+        .entry(name)
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| seed_error(&format!("database `{name}`"), "must be a table"))?;
+    if let Some(text) = roots {
+        // `scan[=published]` entries separated by `;`
+        let list = text
+            .split(';')
+            .filter(|e| !e.trim().is_empty())
+            .map(|entry| {
+                let mut t = toml::Table::new();
+                match entry.split_once('=') {
+                    Some((scan, published)) => {
+                        t.insert("scan_path".into(), scan.trim().into());
+                        t.insert("published_path".into(), published.trim().into());
+                    }
+                    None => {
+                        t.insert("scan_path".into(), entry.trim().into());
+                    }
+                }
+                toml::Value::Table(t)
+            })
+            .collect();
+        db.insert("roots".into(), toml::Value::Array(list));
+    }
+    if let Some(text) = exclude {
+        if !matches!(db.get("roots"), Some(toml::Value::Array(r)) if !r.is_empty()) {
+            return Err(seed_error(
+                &format!("database `{name}`"),
+                format!("{} is set but the database has no roots", var("EXCLUDE")),
+            ));
+        }
+        let globs: Vec<toml::Value> = text
+            .split(',')
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+            .map(|g| g.into())
+            .collect();
+        if let Some(toml::Value::Array(roots)) = db.get_mut("roots") {
+            for r in roots.iter_mut().filter_map(|r| r.as_table_mut()) {
+                r.insert("exclude".into(), toml::Value::Array(globs.clone()));
+            }
+        }
+    }
+    if let Some(t) = transform {
+        db.insert("transform".into(), t.into());
+    }
+    if let Some(b) = one_fs {
+        db.insert(
+            "one_filesystem".into(),
+            parse_bool(&format!("database `{name}`"), &b)?.into(),
+        );
+    }
+    Ok(())
+}
+
+fn entity_of(e: &locate64_core::ConfigError) -> (String, String) {
+    use locate64_core::ConfigError::*;
+    match e {
+        Syntax(msg) => ("seed file".into(), msg.clone()),
+        Invalid {
+            database,
+            root: None,
+            problem,
+        } => (format!("database `{database}`"), problem.clone()),
+        Invalid {
+            database,
+            root: Some(root),
+            problem,
+        } => (
+            format!("database `{database}`, root `{root}`"),
+            problem.clone(),
+        ),
+    }
+}
+
+/// Resolves the Server's settings from an optional seed file and the
+/// environment; a variable beats the file's value for the same setting.
+///
+/// - `LOCATE64_DATA_DIR` / `data_dir`, `LOCATE64_BIND` / `bind`,
+///   `LOCATE64_ADMIN_PASSWORD` / `admin_password`;
+/// - `LOCATE64_DATABASES`: comma-separated names of Databases to define or
+///   override, besides those in the file (`[databases.<name>]`);
+/// - per Database, with `<NAME>` upper-cased and non-alphanumerics as `_`:
+///   `LOCATE64_DATABASE_<NAME>_ROOTS` (`scan[=published]` entries separated
+///   by `;`, replaces the file's roots; so `=` and `;` cannot appear in
+///   paths given this way, use the seed file for such paths), `_EXCLUDE` (comma-separated globs
+///   for every root), `_TRANSFORM`, `_ONE_FILESYSTEM`.
+///
+/// The Database part is validated by the core `Config`.
+///
+/// An empty variable counts as unset. `_EXCLUDE` applies to every Root of
+/// the Database, so per-Root exclusions can only be set in the seed file.
+pub fn resolve(
+    seed_toml: Option<&str>,
+    raw_env: Env,
+    data_dir_override: Option<std::path::PathBuf>,
+) -> Result<crate::ServerOptions, StartError> {
+    let env: Env = &|k| raw_env(k).filter(|v| !v.is_empty());
+    let mut table: toml::Table = match seed_toml {
+        Some(text) => text
+            .parse()
+            .map_err(|e: toml::de::Error| seed_error("seed file", e.message()))?,
+        None => toml::Table::new(),
+    };
+    let data_dir = take_string(&mut table, "data_dir", "LOCATE64_DATA_DIR", env)?;
+    let bind = take_string(&mut table, "bind", "LOCATE64_BIND", env)?;
+    let admin_password = take_string(&mut table, "admin_password", "LOCATE64_ADMIN_PASSWORD", env)?;
+
+    let data_dir = match data_dir_override.or(data_dir.map(std::path::PathBuf::from)) {
+        Some(d) => d,
+        // a subdirectory, so the Server's state never mixes with the Index
+        // files of `locate64 update`
+        None => locate64_core::default_data_dir()
+            .map(|d| d.join("server"))
+            .ok_or_else(|| {
+                seed_error(
+                    "LOCATE64_DATA_DIR",
+                    "no data directory configured and no default is known",
+                )
+            })?,
+    };
+    let bind_source = if env("LOCATE64_BIND").is_some() {
+        "LOCATE64_BIND"
+    } else {
+        "seed file `bind`"
+    };
+    let bind = bind.as_deref().unwrap_or("127.0.0.1:8080");
+    let bind = bind.parse().map_err(|_| {
+        seed_error(
+            bind_source,
+            format!("`{bind}` is not a socket address like 127.0.0.1:8080"),
+        )
+    })?;
+
+    let mut databases = match table.remove("databases") {
+        None => toml::Table::new(),
+        Some(toml::Value::Table(t)) => t,
+        Some(_) => return Err(seed_error("seed file", "`databases` must be a table")),
+    };
+    let mut names: Vec<String> = databases.keys().cloned().collect();
+    for extra in env("LOCATE64_DATABASES")
+        .iter()
+        .flat_map(|l| l.split(','))
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        if !names.iter().any(|n| n == extra) {
+            names.push(extra.to_string());
+        }
+    }
+    for (i, name) in names.iter().enumerate() {
+        if let Some(other) = names[..i].iter().find(|o| env_key(o) == env_key(name)) {
+            return Err(seed_error(
+                &format!("databases `{other}` and `{name}`"),
+                format!(
+                    "both map to the environment variables LOCATE64_DATABASE_{}_*",
+                    env_key(name)
+                ),
+            ));
+        }
+    }
+    for name in &names {
+        apply_database_env(&mut databases, name, env)?;
+    }
+    table.insert("databases".into(), toml::Value::Table(databases));
+    let config = locate64_core::Config::parse(&table.to_string()).map_err(|e| {
+        let (entity, problem) = entity_of(&e);
+        seed_error(&entity, problem)
+    })?;
+
+    let databases = config
+        .databases()
+        .iter()
+        .map(|d| crate::SeedDatabase {
+            name: d.name().to_string(),
+            index_source: None,
+            roots: d
+                .roots()
+                .iter()
+                .map(|r| crate::SeedRoot {
+                    scan_path: r.scan_path().to_path_buf(),
+                    published_path: r.published_path().to_string(),
+                    exclude: r.exclude().to_vec(),
+                })
+                .collect(),
+            transform: d.transform_id().map(str::to_string),
+            one_filesystem: d.one_filesystem(),
+        })
+        .collect();
+    Ok(crate::ServerOptions {
+        data_dir,
+        bind,
+        seed: crate::Seed {
+            admin_password: admin_password.filter(|p| !p.is_empty()),
+            databases,
+        },
+        log: None,
+    })
+}

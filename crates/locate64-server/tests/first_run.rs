@@ -1,0 +1,642 @@
+//! First run, seeding and environment variables, seen only through the
+//! public start-up entry points and HTTP.
+#[path = "../../locate64-core/tests/common/mod.rs"]
+#[allow(unexpected_cfgs)]
+mod common;
+
+use locate64_server::{RunningServer, Seed, SeedDatabase, Server, ServerOptions, StartError};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// Captures what the Server logs.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<String>>>);
+
+impl Log {
+    fn sink(&self) -> Arc<dyn Fn(&str) + Send + Sync> {
+        let lines = self.0.clone();
+        Arc::new(move |l: &str| lines.lock().unwrap().push(l.to_string()))
+    }
+
+    /// The one-time setup token, when one was printed.
+    fn setup_token(&self) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|l| l.contains("setup token"))
+            .map(|l| l.split_whitespace().last().unwrap().to_string())
+    }
+}
+
+struct Running {
+    server: RunningServer,
+    http: reqwest::Client,
+    log: Log,
+}
+
+impl Running {
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.server.addr())
+    }
+
+    async fn sign_in(&self, password: &str) -> reqwest::Response {
+        self.http
+            .post(self.url("/api/v1/session"))
+            .json(&json!({"username": "admin", "password": password}))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn token(&self, password: &str) -> String {
+        let r = self.sign_in(password).await;
+        assert_eq!(r.status(), 200);
+        r.json::<Value>().await.unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn set_admin_password(&self, token: &str, password: &str) -> reqwest::Response {
+        self.http
+            .post(self.url("/api/v1/setup/admin-password"))
+            .json(&json!({"token": token, "password": password}))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn databases(&self, password: &str) -> Value {
+        let token = self.token(password).await;
+        let r = self
+            .http
+            .get(self.url("/api/v1/admin/databases"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        r.json().await.unwrap()
+    }
+
+    async fn search_total(&self, password: &str, query: &str) -> (u64, Value) {
+        let token = self.token(password).await;
+        let body: Value = self
+            .http
+            .post(self.url("/api/v1/search"))
+            .bearer_auth(token)
+            .json(&json!({"query": query}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        (body["total"].as_u64().unwrap(), body)
+    }
+}
+
+fn options(data_dir: &Path, seed: Seed) -> ServerOptions {
+    ServerOptions {
+        data_dir: data_dir.to_path_buf(),
+        bind: "127.0.0.1:0".parse().unwrap(),
+        seed,
+        log: None,
+    }
+}
+
+async fn start(mut options: ServerOptions) -> Result<Running, StartError> {
+    let log = Log::default();
+    options.log = Some(log.sink());
+    let server = Server::start(options).await?;
+    Ok(Running {
+        server,
+        http: reqwest::Client::new(),
+        log,
+    })
+}
+
+fn env(pairs: &[(&str, String)]) -> impl Fn(&str) -> Option<String> + use<> {
+    let map: HashMap<String, String> = pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect();
+    move |k| map.get(k).cloned()
+}
+
+fn toml_path(p: &Path) -> String {
+    p.display().to_string()
+}
+
+fn sample_index(dir: &Path, name: &str, paths: &[&str]) -> PathBuf {
+    let path = dir.join(format!("{name}.l64"));
+    let entries: Vec<_> = paths.iter().map(|p| common::file(p, 1, 1)).collect();
+    std::fs::write(&path, common::bytes_of(entries, None)).unwrap();
+    path
+}
+
+#[tokio::test]
+async fn without_an_admin_password_a_one_time_setup_token_sets_it_exactly_once() {
+    let state = tempfile::tempdir().unwrap();
+    let s = start(options(state.path(), Seed::default())).await.unwrap();
+    let token = s.log.setup_token().expect("a setup token is logged");
+
+    // no default password exists
+    assert_eq!(s.sign_in("").await.status(), 401);
+    assert_eq!(s.sign_in("admin").await.status(), 401);
+
+    let wrong = s.set_admin_password("not-the-token", "pw-one").await;
+    assert_eq!(wrong.status(), 403);
+    assert_eq!(
+        wrong.json::<Value>().await.unwrap()["code"],
+        "invalid_setup_token"
+    );
+    assert_eq!(s.sign_in("pw-one").await.status(), 401);
+
+    assert_eq!(s.set_admin_password(&token, "pw-one").await.status(), 204);
+    assert_eq!(s.sign_in("pw-one").await.status(), 200);
+
+    // the token is spent
+    let again = s.set_admin_password(&token, "pw-two").await;
+    assert_eq!(again.status(), 403);
+    assert_eq!(s.sign_in("pw-two").await.status(), 401);
+    assert_eq!(s.sign_in("pw-one").await.status(), 200);
+}
+
+#[tokio::test]
+async fn an_empty_password_is_refused_and_does_not_spend_the_token() {
+    let state = tempfile::tempdir().unwrap();
+    let s = start(options(state.path(), Seed::default())).await.unwrap();
+    let token = s.log.setup_token().unwrap();
+    assert_eq!(s.set_admin_password(&token, "").await.status(), 400);
+    assert_eq!(s.set_admin_password(&token, "pw").await.status(), 204);
+}
+
+#[tokio::test]
+async fn after_setup_a_restart_prints_no_token_and_keeps_the_password() {
+    let state = tempfile::tempdir().unwrap();
+    {
+        let s = start(options(state.path(), Seed::default())).await.unwrap();
+        let token = s.log.setup_token().unwrap();
+        assert_eq!(s.set_admin_password(&token, "chosen").await.status(), 204);
+    }
+    let s = start(options(state.path(), Seed::default())).await.unwrap();
+    assert_eq!(s.log.setup_token(), None);
+    assert_eq!(s.sign_in("chosen").await.status(), 200);
+}
+
+#[tokio::test]
+async fn a_restart_before_setup_issues_a_fresh_token_and_the_old_one_stops_working() {
+    let state = tempfile::tempdir().unwrap();
+    let old = {
+        let s = start(options(state.path(), Seed::default())).await.unwrap();
+        s.log.setup_token().unwrap()
+    };
+    let s = start(options(state.path(), Seed::default())).await.unwrap();
+    let new = s.log.setup_token().unwrap();
+    assert_ne!(old, new);
+    assert_eq!(s.set_admin_password(&old, "pw").await.status(), 403);
+    assert_eq!(s.set_admin_password(&new, "pw").await.status(), 204);
+}
+
+#[tokio::test]
+async fn a_seeded_admin_password_needs_no_setup_step() {
+    let state = tempfile::tempdir().unwrap();
+    let seed = Seed {
+        admin_password: Some("seeded".into()),
+        ..Seed::default()
+    };
+    let s = start(options(state.path(), seed)).await.unwrap();
+    assert_eq!(s.log.setup_token(), None);
+    assert_eq!(s.sign_in("seeded").await.status(), 200);
+    // the setup endpoint is closed
+    assert_eq!(s.set_admin_password("anything", "x").await.status(), 403);
+}
+
+#[tokio::test]
+async fn an_environment_admin_password_works_without_setup_and_beats_the_seed_file() {
+    let state = tempfile::tempdir().unwrap();
+    let vars = env(&[
+        ("LOCATE64_DATA_DIR", toml_path(state.path())),
+        ("LOCATE64_BIND", "127.0.0.1:0".into()),
+        ("LOCATE64_ADMIN_PASSWORD", "from-env".into()),
+    ]);
+    let opts = ServerOptions::resolve(Some("admin_password = 'from-file'"), &vars).unwrap();
+    let s = start(opts).await.unwrap();
+    assert_eq!(s.log.setup_token(), None);
+    assert_eq!(s.sign_in("from-env").await.status(), 200);
+    assert_eq!(s.sign_in("from-file").await.status(), 401);
+}
+
+#[tokio::test]
+async fn the_seed_file_alone_can_set_everything() {
+    let state = tempfile::tempdir().unwrap();
+    let seed = format!(
+        "data_dir = '{}'\nbind = '127.0.0.1:0'\nadmin_password = 'filepw'\n\
+         [databases.shares]\none_filesystem = false\ntransform = 'accent-folding'\n\
+         [[databases.shares.roots]]\nscan_path = '/mnt/a'\npublished_path = '/srv/a'\nexclude = ['*.tmp']\n",
+        toml_path(&state.path().join("data"))
+    );
+    let opts = ServerOptions::resolve(Some(&seed), &env(&[])).unwrap();
+    let s = start(opts).await.unwrap();
+    assert_eq!(s.sign_in("filepw").await.status(), 200);
+    assert_eq!(
+        s.databases("filepw").await,
+        json!([{
+            "name": "shares",
+            "transform": "und-t-und-latn-d0-ascii",
+            "one_filesystem": false,
+            "roots": [{"scan_path": "/mnt/a", "published_path": "/srv/a", "exclude": ["*.tmp"]}],
+        }])
+    );
+}
+
+#[tokio::test]
+async fn environment_variables_replace_or_override_each_seed_setting() {
+    let state = tempfile::tempdir().unwrap();
+    let file = "admin_password = 'pw'\n\
+        [databases.shares]\ntransform = 'accent-folding'\n\
+        [[databases.shares.roots]]\nscan_path = '/mnt/a'\npublished_path = '/srv/a'\n\
+        [databases.kept]\n[[databases.kept.roots]]\nscan_path = '/mnt/k'\n";
+    let vars = env(&[
+        ("LOCATE64_DATA_DIR", toml_path(state.path())),
+        ("LOCATE64_BIND", "127.0.0.1:0".into()),
+        // replaces the roots of a file-defined database, overrides its transform
+        (
+            "LOCATE64_DATABASE_SHARES_ROOTS",
+            "/mnt/b=/srv/b;/mnt/c".into(),
+        ),
+        ("LOCATE64_DATABASE_SHARES_TRANSFORM", "none".into()),
+        ("LOCATE64_DATABASE_SHARES_EXCLUDE", "*.tmp,cache".into()),
+        // defines a database that is not in the file
+        ("LOCATE64_DATABASES", "extra,my-db".into()),
+        ("LOCATE64_DATABASE_EXTRA_ROOTS", "/mnt/x".into()),
+        ("LOCATE64_DATABASE_EXTRA_ONE_FILESYSTEM", "false".into()),
+        ("LOCATE64_DATABASE_MY_DB_ROOTS", "/mnt/m".into()),
+    ]);
+    let opts = ServerOptions::resolve(Some(file), &vars).unwrap();
+    let s = start(opts).await.unwrap();
+    let dbs = s.databases("pw").await;
+    let by_name = |n: &str| {
+        dbs.as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == n)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        by_name("shares"),
+        json!({
+            "name": "shares", "transform": null, "one_filesystem": true,
+            "roots": [
+                {"scan_path": "/mnt/b", "published_path": "/srv/b", "exclude": ["*.tmp", "cache"]},
+                {"scan_path": "/mnt/c", "published_path": "/mnt/c", "exclude": ["*.tmp", "cache"]},
+            ],
+        })
+    );
+    assert_eq!(by_name("kept")["roots"][0]["scan_path"], "/mnt/k");
+    assert_eq!(by_name("extra")["one_filesystem"], false);
+    assert_eq!(by_name("extra")["roots"][0]["scan_path"], "/mnt/x");
+    assert_eq!(by_name("my-db")["roots"][0]["scan_path"], "/mnt/m");
+    assert_eq!(dbs.as_array().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn data_dir_and_bind_come_from_the_environment_or_the_seed_file() {
+    let state = tempfile::tempdir().unwrap();
+    let data = state.path().join("env-data");
+    let vars = env(&[
+        ("LOCATE64_DATA_DIR", toml_path(&data)),
+        ("LOCATE64_BIND", "127.0.0.1:0".into()),
+    ]);
+    let file = "data_dir = '/definitely/not/used'\nbind = '10.255.255.255:1'\n";
+    let opts = ServerOptions::resolve(Some(file), &vars).unwrap();
+    let s = start(opts).await.unwrap();
+    assert!(data.join("state.sqlite3").exists());
+    assert!(s.server.addr().ip().is_loopback());
+}
+
+#[tokio::test]
+async fn the_seed_file_alone_can_set_data_dir_and_bind() {
+    let state = tempfile::tempdir().unwrap();
+    let data = state.path().join("file-data");
+    let file = format!(
+        "data_dir = '{}'\nbind = '127.0.0.1:0'\nadmin_password = 'pw'\n",
+        toml_path(&data)
+    );
+    let s = start(ServerOptions::resolve(Some(&file), &env(&[])).unwrap())
+        .await
+        .unwrap();
+    assert!(data.join("state.sqlite3").exists());
+    assert_eq!(s.sign_in("pw").await.status(), 200);
+}
+
+#[tokio::test]
+async fn an_empty_environment_variable_counts_as_unset() {
+    let state = tempfile::tempdir().unwrap();
+    let vars = env(&[
+        ("LOCATE64_DATA_DIR", toml_path(state.path())),
+        ("LOCATE64_BIND", "".into()),
+        ("LOCATE64_ADMIN_PASSWORD", "".into()),
+    ]);
+    let file = "admin_password = 'from-file'\nbind = '127.0.0.1:0'\n";
+    let s = start(ServerOptions::resolve(Some(file), &vars).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(s.sign_in("from-file").await.status(), 200);
+}
+
+#[test]
+fn database_names_that_share_environment_variables_are_refused() {
+    let vars = env(&[
+        ("LOCATE64_DATA_DIR", "/tmp/x".into()),
+        ("LOCATE64_DATABASES", "my_db".into()),
+    ]);
+    let file = "[databases.my-db]\n[[databases.my-db.roots]]\nscan_path = '/a'\n";
+    let r = ServerOptions::resolve(Some(file), &vars);
+    assert_seed_error(r, "my-db", "my_db");
+}
+
+#[test]
+fn a_bad_bind_names_where_it_came_from() {
+    let vars = env(&[("LOCATE64_DATA_DIR", "/tmp/x".into())]);
+    assert_seed_error(
+        ServerOptions::resolve(Some("bind = 'nonsense'"), &vars),
+        "seed file `bind`",
+        "address",
+    );
+}
+
+#[tokio::test]
+async fn a_server_01_state_store_is_migrated_in_place() {
+    use argon2::PasswordHasher;
+    let state = tempfile::tempdir().unwrap();
+    let data = state.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let hash = argon2::Argon2::default()
+        .hash_password(b"old-password")
+        .unwrap()
+        .to_string();
+    {
+        // the schema exactly as server/01 created it (no user_version)
+        let conn = rusqlite::Connection::open(data.join("state.sqlite3")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE users (
+                 name TEXT PRIMARY KEY,
+                 password_hash TEXT NOT NULL,
+                 is_admin INTEGER NOT NULL
+             );
+             CREATE TABLE databases (name TEXT PRIMARY KEY);
+             INSERT INTO databases (name) VALUES ('legacy');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO users (name, password_hash, is_admin) VALUES ('admin', ?1, 1)",
+            [&hash],
+        )
+        .unwrap();
+    }
+    let s = start(options(&data, Seed::default())).await.unwrap();
+    assert_eq!(s.log.setup_token(), None);
+    assert_eq!(s.sign_in("old-password").await.status(), 200);
+    assert_eq!(
+        s.databases("old-password").await,
+        json!([{"name": "legacy", "transform": null, "one_filesystem": true, "roots": []}])
+    );
+}
+
+#[tokio::test]
+async fn a_state_store_from_a_newer_server_is_refused() {
+    let state = tempfile::tempdir().unwrap();
+    rusqlite::Connection::open(state.path().join("state.sqlite3"))
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 99;")
+        .unwrap();
+    match start(options(state.path(), Seed::default())).await {
+        Err(e) => assert!(e.to_string().contains("99"), "{e}"),
+        Ok(_) => panic!("a newer store was accepted"),
+    }
+}
+
+#[test]
+fn exclude_without_roots_is_refused() {
+    let vars = env(&[
+        ("LOCATE64_DATA_DIR", "/tmp/x".into()),
+        ("LOCATE64_DATABASES", "docs".into()),
+        ("LOCATE64_DATABASE_DOCS_EXCLUDE", "*.tmp".into()),
+    ]);
+    assert_seed_error(ServerOptions::resolve(None, &vars), "docs", "no roots");
+}
+
+#[tokio::test]
+async fn a_data_dir_override_beats_the_environment_and_the_file() {
+    let state = tempfile::tempdir().unwrap();
+    let chosen = state.path().join("chosen");
+    let vars = env(&[
+        ("LOCATE64_DATA_DIR", "/definitely/not/used".into()),
+        ("LOCATE64_BIND", "127.0.0.1:0".into()),
+    ]);
+    let opts = ServerOptions::resolve_with_data_dir(None, &vars, Some(chosen.clone())).unwrap();
+    let _s = start(opts).await.unwrap();
+    assert!(chosen.join("state.sqlite3").exists());
+}
+
+#[tokio::test]
+async fn startup_io_errors_say_what_failed() {
+    let state = tempfile::tempdir().unwrap();
+    let file = state.path().join("a-file");
+    std::fs::write(&file, "x").unwrap();
+    match start(options(&file.join("sub"), Seed::default())).await {
+        Err(e) => assert!(
+            e.to_string().contains("cannot create data directory"),
+            "{e}"
+        ),
+        Ok(_) => panic!("started"),
+    }
+    let first = start(options(&state.path().join("one"), Seed::default()))
+        .await
+        .unwrap();
+    let mut second = options(&state.path().join("two"), Seed::default());
+    second.bind = first.server.addr();
+    match start(second).await {
+        Err(e) => assert!(e.to_string().contains("cannot listen on"), "{e}"),
+        Ok(_) => panic!("started"),
+    }
+}
+
+fn assert_seed_error(r: Result<ServerOptions, StartError>, entity: &str, problem: &str) {
+    match r {
+        Err(e @ StartError::Seed { .. }) => {
+            let text = e.to_string();
+            assert!(text.contains(entity), "{text}");
+            assert!(text.contains(problem), "{text}");
+        }
+        Err(e) => panic!("wrong error: {e}"),
+        Ok(_) => panic!("invalid config was accepted"),
+    }
+}
+
+#[test]
+fn invalid_config_is_a_startup_error_naming_the_entity_and_the_problem() {
+    let vars = env(&[("LOCATE64_DATA_DIR", "/tmp/x".into())]);
+    let resolve = |file: &str| ServerOptions::resolve(Some(file), &vars);
+
+    // bad Root
+    assert_seed_error(
+        resolve("[databases.docs]\n[[databases.docs.roots]]\nscan_path = 'relative/dir'\n"),
+        "docs",
+        "absolute",
+    );
+    // unknown Transform
+    assert_seed_error(
+        resolve(
+            "[databases.docs]\ntransform = 'klingon'\n[[databases.docs.roots]]\nscan_path = '/a'\n",
+        ),
+        "docs",
+        "klingon",
+    );
+    // not TOML
+    assert_seed_error(resolve("databases = = ="), "seed", "");
+    // a database with a bad name
+    assert_seed_error(
+        resolve("[databases.'../x']\n[[databases.'../x'.roots]]\nscan_path = '/a'\n"),
+        "../x",
+        "name",
+    );
+    // the same checks apply to settings that come from the environment
+    let vars = env(&[
+        ("LOCATE64_DATA_DIR", "/tmp/x".into()),
+        ("LOCATE64_DATABASES", "docs".into()),
+        ("LOCATE64_DATABASE_DOCS_ROOTS", "not-absolute".into()),
+    ]);
+    assert_seed_error(ServerOptions::resolve(None, &vars), "docs", "absolute");
+    let vars = env(&[
+        ("LOCATE64_DATA_DIR", "/tmp/x".into()),
+        ("LOCATE64_BIND", "nonsense".into()),
+    ]);
+    assert_seed_error(
+        ServerOptions::resolve(None, &vars),
+        "LOCATE64_BIND",
+        "address",
+    );
+}
+
+#[tokio::test]
+async fn applying_the_same_seed_twice_changes_nothing_and_edits_are_applied() {
+    let state = tempfile::tempdir().unwrap();
+    let data = state.path().join("data");
+    let seed_text = |root: &str, pw: &str| {
+        format!(
+            "admin_password = '{pw}'\n[databases.shares]\n[[databases.shares.roots]]\nscan_path = '{root}'\n"
+        )
+    };
+    let vars = env(&[
+        ("LOCATE64_DATA_DIR", toml_path(&data)),
+        ("LOCATE64_BIND", "127.0.0.1:0".into()),
+    ]);
+    let first = {
+        let s = start(ServerOptions::resolve(Some(&seed_text("/mnt/a", "pw1")), &vars).unwrap())
+            .await
+            .unwrap();
+        s.databases("pw1").await
+    };
+    let s = start(ServerOptions::resolve(Some(&seed_text("/mnt/a", "pw1")), &vars).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(s.databases("pw1").await, first);
+    assert_eq!(first.as_array().unwrap().len(), 1);
+    drop(s);
+
+    // editing the seeded entities updates them
+    let s = start(ServerOptions::resolve(Some(&seed_text("/mnt/b", "pw2")), &vars).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(s.sign_in("pw1").await.status(), 401);
+    let dbs = s.databases("pw2").await;
+    assert_eq!(dbs.as_array().unwrap().len(), 1);
+    assert_eq!(dbs[0]["roots"][0]["scan_path"], "/mnt/b");
+}
+
+#[tokio::test]
+async fn reseeding_does_not_replace_an_index_an_update_has_since_made_newer() {
+    // the install-only-when-absent rule from the walking skeleton still holds
+    let fixtures = tempfile::tempdir().unwrap();
+    let a = sample_index(fixtures.path(), "a", &["/x/one.txt"]);
+    let b = sample_index(fixtures.path(), "b", &["/x/one.txt", "/x/two.txt"]);
+    let state = tempfile::tempdir().unwrap();
+    let seed = |src: PathBuf| Seed {
+        admin_password: Some("pw".into()),
+        databases: vec![SeedDatabase {
+            name: "main".into(),
+            index_source: Some(src),
+            ..SeedDatabase::default()
+        }],
+    };
+    let s = start(options(state.path(), seed(a.clone()))).await.unwrap();
+    assert_eq!(s.search_total("pw", "*.txt").await.0, 1);
+    drop(s);
+    let s = start(options(state.path(), seed(b))).await.unwrap();
+    assert_eq!(s.search_total("pw", "*.txt").await.0, 1);
+}
+
+#[tokio::test]
+async fn the_admin_searches_every_database() {
+    let fixtures = tempfile::tempdir().unwrap();
+    let a = sample_index(fixtures.path(), "a", &["/a/alpha.txt"]);
+    let b = sample_index(fixtures.path(), "b", &["/b/beta.txt"]);
+    let c = sample_index(fixtures.path(), "c", &["/c/gamma.txt"]);
+    let state = tempfile::tempdir().unwrap();
+    let databases = [("one", a), ("two", b), ("three", c)]
+        .into_iter()
+        .map(|(n, p)| SeedDatabase {
+            name: n.into(),
+            index_source: Some(p),
+            ..SeedDatabase::default()
+        })
+        .collect();
+    let seed = Seed {
+        admin_password: Some("pw".into()),
+        databases,
+    };
+    let s = start(options(state.path(), seed)).await.unwrap();
+    let (total, body) = s.search_total("pw", "*.txt").await;
+    assert_eq!(total, 3);
+    let mut dbs: Vec<&str> = body["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["database"].as_str().unwrap())
+        .collect();
+    dbs.sort();
+    assert_eq!(dbs, ["one", "three", "two"]);
+}
+
+#[tokio::test]
+async fn corrupt_stored_roots_are_an_error_not_an_empty_list() {
+    let state = tempfile::tempdir().unwrap();
+    let seed = Seed {
+        admin_password: Some("pw".into()),
+        databases: vec![SeedDatabase {
+            name: "main".into(),
+            ..SeedDatabase::default()
+        }],
+    };
+    let s = start(options(state.path(), seed)).await.unwrap();
+    rusqlite::Connection::open(state.path().join("state.sqlite3"))
+        .unwrap()
+        .execute("UPDATE databases SET roots = 'not json'", [])
+        .unwrap();
+    let token = s.token("pw").await;
+    let r = s
+        .http
+        .get(s.url("/api/v1/admin/databases"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 500);
+}

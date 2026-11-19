@@ -13,3 +13,7 @@
 - [ ] Update history shows time, Entries, errors and duration
 - [ ] Searches during an Update return the old Index version's Hits; afterwards, the new
 - [ ] A missing Root fails the Update and the previous Index version keeps serving
+
+## Comments
+
+- From server/02: seeding schedules (story 3) belongs here; extend the seed reconcile and its `LOCATE64_*` variables to cover them.

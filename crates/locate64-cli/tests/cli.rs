@@ -646,3 +646,79 @@ fn a_closed_stdout_pipe_does_not_panic() {
         assert_ne!(out.status.code(), Some(101), "{args:?}: {}", stderr(&out));
     }
 }
+
+#[test]
+fn serve_fails_cleanly_on_an_invalid_seed() {
+    let dir = TempDir::new().unwrap();
+    let seed = dir.path().join("seed.toml");
+    fs::write(
+        &seed,
+        "[databases.docs]\n[[databases.docs.roots]]\nscan_path = 'relative'\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_locate64"))
+        .arg("--config")
+        .arg(&seed)
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .arg("serve")
+        .env_remove("LOCATE64_DATA_DIR")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("error:") && err.contains("docs"), "{err}");
+}
+
+#[test]
+fn serve_starts_from_the_environment_alone_and_answers_healthz() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let dir = TempDir::new().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_locate64"))
+        .arg("serve")
+        .env("LOCATE64_DATA_DIR", dir.path())
+        .env("LOCATE64_BIND", "127.0.0.1:0")
+        .env("LOCATE64_ADMIN_PASSWORD", "pw")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    lines.read_line(&mut line).unwrap();
+    let addr = line.trim().rsplit("http://").next().unwrap().to_string();
+    let mut tcp = std::net::TcpStream::connect(&addr).unwrap();
+    tcp.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut reply = String::new();
+    tcp.read_to_string(&mut reply).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200"), "{line} / {reply}");
+}
+
+#[test]
+fn serve_defaults_to_its_own_subdirectory_of_the_data_dir() {
+    use std::io::{BufRead, BufReader};
+    let dir = TempDir::new().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_locate64"))
+        .arg("serve")
+        .env("XDG_DATA_HOME", dir.path())
+        .env("LOCATE64_BIND", "127.0.0.1:0")
+        .env("LOCATE64_ADMIN_PASSWORD", "pw")
+        .env_remove("LOCATE64_DATA_DIR")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stderr.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // `locate64 update` writes its Index files directly in <data dir>/locate64
+    assert!(
+        dir.path().join("locate64/server/state.sqlite3").exists(),
+        "{line}"
+    );
+    assert!(!dir.path().join("locate64/state.sqlite3").exists());
+}
