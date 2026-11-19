@@ -174,6 +174,7 @@ impl Databases {
             e.for_each_modifier(&mut |m| match m.parsed() {
                 ModifierValue::Db(name) if result.is_ok() && !self.knows(name) => {
                     result = Err(QueryError {
+                        kind: crate::QueryErrorKind::Other,
                         message: format!("unknown database `{name}`"),
                         position: m.value_position(),
                     });

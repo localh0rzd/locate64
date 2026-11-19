@@ -245,7 +245,8 @@ pub struct SizeRange {
 }
 
 fn size_err<T>(what: &str, position: usize) -> Result<T, QueryError> {
-    err(
+    err_kind(
+        QueryErrorKind::InvalidSize,
         format!("invalid size: {what} (expected e.g. `>1G`, `<10K`, `1M..10M`)"),
         position,
     )
@@ -413,7 +414,8 @@ pub struct DateRange {
 }
 
 fn date_err<T>(what: &str, position: usize) -> Result<T, QueryError> {
-    err(
+    err_kind(
+        QueryErrorKind::InvalidDate,
         format!(
             "invalid date: {what} (expected e.g. `2024`, `2024-03-15`, `>2024-03`, `7d`, `<2w`, `2024-03..2024-06`)"
         ),
@@ -671,8 +673,22 @@ impl Modifier {
 /// A malformed Query, with the byte position of the problem.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryError {
+    pub kind: QueryErrorKind,
     pub message: String,
     pub position: usize,
+}
+
+/// What went wrong in a malformed Query, for UIs that word the error themselves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryErrorKind {
+    UnclosedParen,
+    EmptyParens,
+    UnterminatedQuote,
+    InvalidSize,
+    InvalidDate,
+    InvalidRegex,
+    /// Any other problem; `message` explains it.
+    Other,
 }
 
 impl std::fmt::Display for QueryError {
@@ -693,7 +709,16 @@ struct Parser<'a> {
 }
 
 fn err<T>(message: impl Into<String>, position: usize) -> Result<T, QueryError> {
+    err_kind(QueryErrorKind::Other, message, position)
+}
+
+fn err_kind<T>(
+    kind: QueryErrorKind,
+    message: impl Into<String>,
+    position: usize,
+) -> Result<T, QueryError> {
     Err(QueryError {
+        kind,
         message: message.into(),
         position,
     })
@@ -822,7 +847,7 @@ impl<'a> Parser<'a> {
                 let inner = self.parse_or()?;
                 self.skip_ws();
                 if self.peek() != Some(')') {
-                    return err("unclosed `(`", start);
+                    return err_kind(QueryErrorKind::UnclosedParen, "unclosed `(`", start);
                 }
                 self.pos += 1;
                 match inner {
@@ -830,7 +855,7 @@ impl<'a> Parser<'a> {
                         inner: Box::new(e),
                         range: start..self.pos,
                     }),
-                    None => err("empty parentheses", start),
+                    None => err_kind(QueryErrorKind::EmptyParens, "empty parentheses", start),
                 }
             }
             '-' if self
@@ -867,7 +892,13 @@ impl<'a> Parser<'a> {
         let mut chars = self.src[start + 1..].char_indices();
         let end = loop {
             match chars.next() {
-                None => return err("unterminated quote", start),
+                None => {
+                    return err_kind(
+                        QueryErrorKind::UnterminatedQuote,
+                        "unterminated quote",
+                        start,
+                    );
+                }
                 Some((i, '"')) => break start + 1 + i + 1,
                 Some((_, '\\')) => {
                     let rest = chars.as_str();
@@ -1029,7 +1060,11 @@ impl<'a> Parser<'a> {
                             .rev()
                             .find_map(|l| l.strip_prefix("error: "))
                             .unwrap_or(text.lines().next().unwrap_or("syntax error"));
-                        return err(format!("invalid regex: {reason}"), value_pos);
+                        return err_kind(
+                            QueryErrorKind::InvalidRegex,
+                            format!("invalid regex: {reason}"),
+                            value_pos,
+                        );
                     }
                 }
             }

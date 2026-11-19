@@ -344,3 +344,19 @@ fn fold_off_is_a_query_wide_switch_like_a_bare_case() {
     assert!(err("a -fold:off").0.contains("whole Query"));
     assert!(err("a OR fold:off").0.contains("whole Query"));
 }
+
+#[test]
+fn query_errors_carry_their_kind() {
+    use locate64_core::QueryErrorKind as K;
+    for (text, kind) in [
+        ("(a", K::UnclosedParen),
+        ("()", K::EmptyParens),
+        ("\"a", K::UnterminatedQuote),
+        ("size:abc", K::InvalidSize),
+        ("modified:zzz", K::InvalidDate),
+        ("regex:(", K::InvalidRegex),
+        ("a OR", K::Other),
+    ] {
+        assert_eq!(Query::parse(text).unwrap_err().kind, kind, "{text}");
+    }
+}

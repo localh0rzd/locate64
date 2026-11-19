@@ -73,7 +73,8 @@ fn debounce_elapsed_emits_a_local_search_command() {
         [Cmd::RunLocalSearch {
             generation,
             source: home(),
-            query: "report".into()
+            query: "report".into(),
+            parsed: Query::parse("report").unwrap()
         }]
     );
 }
@@ -88,6 +89,7 @@ fn hits_are_shown_in_ranked_order() {
     hits.reverse(); // the model, not the host, owns the order
     w.send(Ev::LocalHitsReceived {
         generation,
+        capped: false,
         source: home(),
         hits,
     });
@@ -114,6 +116,7 @@ fn an_empty_query_shows_the_start_panel_and_clearing_returns_to_it() {
     let generation = type_and_debounce(&mut w, "report");
     w.send(Ev::LocalHitsReceived {
         generation,
+        capped: false,
         source: home(),
         hits: run(&index, "report"),
     });
@@ -135,6 +138,7 @@ fn results_of_an_older_generation_are_dropped() {
     assert_ne!(old, new);
     w.send(Ev::LocalHitsReceived {
         generation: old,
+        capped: false,
         source: home(),
         hits: run(&index, "report"),
     });
@@ -144,6 +148,7 @@ fn results_of_an_older_generation_are_dropped() {
 
     w.send(Ev::LocalHitsReceived {
         generation: new,
+        capped: false,
         source: home(),
         hits: run(&index, "z"),
     });
@@ -173,6 +178,7 @@ fn user_facing_text_is_a_fluent_message_id_with_arguments() {
     let generation = type_and_debounce(&mut w, "report");
     w.send(Ev::LocalHitsReceived {
         generation,
+        capped: false,
         source: home(),
         hits: run(&index, "report"),
     });
@@ -192,6 +198,7 @@ fn equal_hits_from_two_sources_stay_in_source_order() {
     for (id, index) in [("b", &b), ("a", &a)] {
         w.send(Ev::LocalHitsReceived {
             generation,
+            capped: false,
             source: SourceId::new(id),
             hits: run(index, "report"),
         });
@@ -225,6 +232,7 @@ fn hits_for_an_unknown_source_are_ignored() {
     let generation = type_and_debounce(&mut w, "report");
     w.send(Ev::LocalHitsReceived {
         generation,
+        capped: false,
         source: SourceId::new("nope"),
         hits: run(&fixture(), "report"),
     });
@@ -239,6 +247,7 @@ fn previous_rows_stay_while_the_next_search_is_pending() {
     let generation = type_and_debounce(&mut w, "report");
     w.send(Ev::LocalHitsReceived {
         generation,
+        capped: false,
         source: home(),
         hits: run(&index, "report"),
     });
@@ -314,7 +323,8 @@ fn server_search_starts_only_on_the_typing_pause_not_per_keystroke() {
         [Cmd::RunLocalSearch {
             generation: g1,
             source: home(),
-            query: "r".into()
+            query: "r".into(),
+            parsed: Query::parse("r").unwrap()
         }],
         "local runs after 150 ms, Server does not"
     );
@@ -352,7 +362,8 @@ fn enter_starts_server_search_at_once_and_the_later_timers_do_not_repeat_it() {
     assert!(cmds.contains(&Cmd::RunLocalSearch {
         generation: g,
         source: home(),
-        query: "report".into()
+        query: "report".into(),
+        parsed: Query::parse("report").unwrap()
     }));
     w.send(Ev::DebounceElapsed { generation: g });
     w.send(Ev::ServerPauseElapsed { generation: g });
@@ -405,6 +416,7 @@ fn local_hits_show_first_and_server_hits_join_in_one_ranked_list() {
     let (g, _) = type_text(&mut w, "report");
     w.send(Ev::LocalHitsReceived {
         generation: g,
+        capped: false,
         source: home(),
         hits: run(&index, "report")[..1].to_vec(),
     });
@@ -440,6 +452,7 @@ fn the_same_file_from_two_sources_stays_two_hits() {
     let (g, _) = type_text(&mut w, "z");
     w.send(Ev::LocalHitsReceived {
         generation: g,
+        capped: false,
         source: home(),
         hits: run(&index, "z"),
     });
@@ -474,6 +487,7 @@ fn unchecking_a_source_removes_its_hits_and_stops_searching_it() {
     let (g, _) = type_text(&mut w, "z");
     w.send(Ev::LocalHitsReceived {
         generation: g,
+        capped: false,
         source: home(),
         hits: run(&index, "z"),
     });
@@ -514,7 +528,7 @@ fn a_capped_server_result_is_reflected_in_the_status_bar() {
 }
 
 #[test]
-fn the_status_count_is_the_servers_total_when_the_first_page_is_partial_and_capped() {
+fn the_cap_is_the_servers_total_when_the_first_page_is_partial_and_capped() {
     let index = fixture();
     let all = run(&index, "report");
     let mut w = mixed();
@@ -522,6 +536,7 @@ fn the_status_count_is_the_servers_total_when_the_first_page_is_partial_and_capp
     w.send(Ev::ServerPauseElapsed { generation: g });
     w.send(Ev::LocalHitsReceived {
         generation: g,
+        capped: false,
         source: home(),
         hits: all[..2].to_vec(),
     });
@@ -533,7 +548,7 @@ fn the_status_count_is_the_servers_total_when_the_first_page_is_partial_and_capp
     assert_eq!(w.view().rows.len(), 5);
     let status = w.view().status.unwrap();
     assert_eq!(status.id, "status-hit-count-capped");
-    assert_eq!(status.args, [("count", MessageArg::Number(1_000_002))]);
+    assert_eq!(status.args, [("cap", MessageArg::Number(1_000_000))]);
 }
 
 #[test]
@@ -544,6 +559,7 @@ fn there_is_no_final_count_while_a_server_search_is_scheduled_or_running() {
     w.send(Ev::DebounceElapsed { generation: g });
     w.send(Ev::LocalHitsReceived {
         generation: g,
+        capped: false,
         source: home(),
         hits: run(&index, "report"),
     });
@@ -636,6 +652,7 @@ fn there_is_no_count_while_a_started_local_search_has_not_answered() {
     assert_eq!(w.view().status, None, "local Hits still outstanding");
     w.send(Ev::LocalHitsReceived {
         generation: g,
+        capped: false,
         source: home(),
         hits: run(&index, "report"),
     });
@@ -734,6 +751,7 @@ fn answered() -> (SearchWindow, u64, Index) {
     w.send(Ev::ServerPauseElapsed { generation: g });
     w.send(Ev::LocalHitsReceived {
         generation: g,
+        capped: false,
         source: home(),
         hits: run(&index, "report"),
     });
@@ -786,7 +804,8 @@ fn rechecking_a_local_source_searches_only_that_source_and_shows_its_new_hits() 
         [Cmd::RunLocalSearch {
             generation: g,
             source: home(),
-            query: "report".into()
+            query: "report".into(),
+            parsed: Query::parse("report").unwrap()
         }]
     );
     assert!(
@@ -795,6 +814,7 @@ fn rechecking_a_local_source_searches_only_that_source_and_shows_its_new_hits() 
     );
     w.send(Ev::LocalHitsReceived {
         generation: g,
+        capped: false,
         source: home(),
         hits: run(&index, "report"),
     });
@@ -847,7 +867,8 @@ fn index_updated_refreshes_only_that_database() {
         [Cmd::RunLocalSearch {
             generation: g,
             source: home(),
-            query: "report".into()
+            query: "report".into(),
+            parsed: Query::parse("report").unwrap()
         }]
     );
 }
@@ -898,6 +919,7 @@ fn a_failing_server_search_keeps_other_hits_and_warns_in_status_bar_and_sidebar(
     let g = typed_and_started(&mut w, "report");
     w.send(Ev::LocalHitsReceived {
         generation: g,
+        capped: false,
         source: home(),
         hits: run(&index, "report"),
     });
@@ -937,17 +959,20 @@ fn an_unreachable_source_with_a_synced_index_falls_back_to_it_and_the_warning_gi
         [Cmd::RunLocalSearch {
             generation: g,
             source: srv(),
-            query: "report".into()
+            query: "report".into(),
+            parsed: Query::parse("report").unwrap()
         }]
     );
     assert!(w.view().status.is_none(), "the fallback is still running");
     w.send(Ev::LocalHitsReceived {
         generation: g,
+        capped: false,
         source: home(),
         hits: vec![],
     });
     w.send(Ev::LocalHitsReceived {
         generation: g,
+        capped: false,
         source: srv(),
         hits: run(&index, "report"),
     });
@@ -990,7 +1015,8 @@ fn later_searches_use_the_synced_index_while_the_server_stays_unreachable() {
     assert!(cmds.contains(&Cmd::RunLocalSearch {
         generation: g2,
         source: srv(),
-        query: "reports".into()
+        query: "reports".into(),
+        parsed: Query::parse("reports").unwrap()
     }));
     assert!(
         !cmds
@@ -1136,6 +1162,7 @@ fn an_index_updated_during_a_local_search_refreshes_when_it_answers() {
     assert!(w.drain_commands().is_empty());
     w.send(Ev::LocalHitsReceived {
         generation: g,
+        capped: false,
         source: home(),
         hits: vec![],
     });
@@ -1144,7 +1171,8 @@ fn an_index_updated_during_a_local_search_refreshes_when_it_answers() {
         [Cmd::RunLocalSearch {
             generation: g,
             source: home(),
-            query: "report".into()
+            query: "report".into(),
+            parsed: Query::parse("report").unwrap()
         }]
     );
 }
@@ -1232,6 +1260,7 @@ fn a_server_back_during_its_synced_fallback_is_searched_after_the_fallback_answe
     assert!(w.drain_commands().is_empty(), "not while the fallback runs");
     w.send(Ev::LocalHitsReceived {
         generation: g,
+        capped: false,
         source: srv(),
         hits: vec![],
     });
@@ -1296,6 +1325,7 @@ fn a_hit_row_names_its_source_for_the_source_column() {
     let hits = run(&index_of(vec![file("/a", 1, 1)]), "a");
     w.send(Ev::LocalHitsReceived {
         generation: gen_,
+        capped: false,
         source: SourceId::new("home"),
         hits: hits.clone(),
     });
@@ -1315,4 +1345,262 @@ fn a_hit_row_names_its_source_for_the_source_column() {
         .collect();
     names.sort();
     assert_eq!(names, ["home", "media (srv.test)"]);
+}
+
+// ---- status bar, Hit cap and malformed Queries (search-window/02) ----
+
+fn show_local_hits(w: &mut SearchWindow, text: &str, hits: Vec<Hit>, capped: bool) -> u64 {
+    let generation = type_and_debounce(w, text);
+    w.drain_commands();
+    w.send(Ev::LocalHitsReceived {
+        generation,
+        source: home(),
+        hits,
+        capped,
+    });
+    generation
+}
+
+#[test]
+fn a_capped_local_result_shows_the_capped_status_and_is_not_complete() {
+    let index = fixture();
+    let mut w = window();
+    show_local_hits(&mut w, "report", run(&index, "report"), true);
+    let v = w.view();
+    let status = v.status.unwrap();
+    assert_eq!(status.id, "status-hit-count-capped");
+    assert_eq!(status.args, [("cap", MessageArg::Number(10_000))]);
+    assert!(!v.complete);
+}
+
+#[test]
+fn an_uncapped_result_is_complete() {
+    let index = fixture();
+    let mut w = window();
+    show_local_hits(&mut w, "report", run(&index, "report"), false);
+    let v = w.view();
+    assert_eq!(v.status.unwrap().id, "status-hit-count");
+    assert!(v.complete);
+}
+
+#[test]
+fn the_time_taken_is_the_slowest_sources_reported_time() {
+    let index = fixture();
+    let mut w = SearchWindow::new(
+        vec![Source::local("home"), Source::local("work")],
+        Platform::default(),
+    );
+    let g = type_and_debounce(&mut w, "report");
+    assert_eq!(w.view().elapsed_ms, None);
+    for (id, ms) in [("home", 12), ("work", 30)] {
+        w.send(Ev::SearchTimed {
+            generation: g,
+            source: SourceId::new(id),
+            elapsed_ms: ms,
+        });
+        w.send(Ev::LocalHitsReceived {
+            generation: g,
+            source: SourceId::new(id),
+            hits: run(&index, "report"),
+            capped: false,
+        });
+    }
+    assert_eq!(w.view().elapsed_ms, Some(30));
+}
+
+#[test]
+fn a_stale_timing_is_ignored() {
+    let mut w = window();
+    let old = type_and_debounce(&mut w, "report");
+    type_and_debounce(&mut w, "reports");
+    w.send(Ev::SearchTimed {
+        generation: old,
+        source: home(),
+        elapsed_ms: 5,
+    });
+    assert_eq!(w.view().elapsed_ms, None);
+}
+
+#[test]
+fn a_malformed_query_shows_an_error_and_keeps_the_previous_hits() {
+    let index = fixture();
+    let mut w = window();
+    show_local_hits(&mut w, "report", run(&index, "report"), false);
+    let before = row_paths(&w);
+    w.drain_commands();
+    w.send(Ev::QueryChanged("report (".into()));
+    let v = w.view();
+    assert_eq!(v.query, "report (");
+    let error = v.query_error.expect("parse error");
+    assert_eq!(error.id, "query-error-unclosed-paren");
+    assert_eq!(error.args, [("position", MessageArg::Number(7))]);
+    assert_eq!(row_paths(&w), before);
+    assert!(v.status.is_some(), "the previous status stays");
+    assert!(w.drain_commands().is_empty(), "no search for a bad Query");
+}
+
+#[test]
+fn a_bad_size_value_is_a_query_error_and_fixing_it_clears_the_error() {
+    let index = fixture();
+    let mut w = window();
+    show_local_hits(&mut w, "report", run(&index, "report"), false);
+    w.send(Ev::QueryChanged("report size:abc".into()));
+    assert!(w.view().query_error.is_some());
+    w.send(Ev::QueryChanged("reports".into()));
+    assert_eq!(w.view().query_error, None);
+    assert!(matches!(
+        w.drain_commands().last(),
+        Some(Cmd::ScheduleDebounce { .. })
+    ));
+}
+
+#[test]
+fn clearing_a_malformed_query_returns_to_the_start_panel_without_error() {
+    let mut w = window();
+    w.send(Ev::QueryChanged("(".into()));
+    assert!(w.view().query_error.is_some());
+    w.send(Ev::QueryChanged("".into()));
+    let v = w.view();
+    assert_eq!(v.query_error, None);
+    assert_eq!(v.mode, Mode::StartPanel);
+}
+
+#[test]
+fn zero_hits_say_no_hits_and_name_the_searched_sources() {
+    let mut w = SearchWindow::new(
+        vec![
+            Source::local("home"),
+            Source::server("m", "srv.test", "media"),
+        ],
+        Platform::default(),
+    );
+    w.send(Ev::SourceToggled {
+        source: SourceId::new("m"),
+        checked: false,
+    });
+    show_local_hits(&mut w, "zzz", vec![], false);
+    let notice = w.view().notice.expect("notice");
+    assert_eq!(notice.id, "notice-no-hits");
+    assert_eq!(
+        notice.args,
+        [("sources", MessageArg::List(vec!["home".into()]))]
+    );
+}
+
+#[test]
+fn no_notice_while_the_search_is_pending_or_hits_exist() {
+    let index = fixture();
+    let mut w = window();
+    type_and_debounce(&mut w, "report");
+    assert_eq!(w.view().notice, None);
+    let g = w.view(); // keep the borrow checker simple
+    drop(g);
+    show_local_hits(&mut w, "report", run(&index, "report"), false);
+    assert_eq!(w.view().notice, None);
+}
+
+#[test]
+fn with_no_source_checked_the_window_says_so() {
+    let mut w = window();
+    w.send(Ev::SourceToggled {
+        source: home(),
+        checked: false,
+    });
+    w.send(Ev::QueryChanged("report".into()));
+    assert_eq!(w.view().notice.unwrap().id, "notice-no-source-selected");
+}
+
+#[test]
+fn without_any_source_the_window_says_no_databases() {
+    let mut w = SearchWindow::new(vec![], Platform::default());
+    w.send(Ev::QueryChanged("report".into()));
+    assert_eq!(w.view().notice.unwrap().id, "notice-no-databases");
+}
+
+#[test]
+fn the_start_panel_has_no_notice() {
+    assert_eq!(window().view().notice, None);
+}
+
+#[test]
+fn an_unfinished_search_is_not_complete_and_neither_is_the_start_panel() {
+    let index = fixture();
+    let mut w = window();
+    assert!(!w.view().complete, "start panel");
+    let g = type_and_debounce(&mut w, "report");
+    assert!(!w.view().complete, "pending");
+    w.send(Ev::LocalHitsReceived {
+        generation: g,
+        source: home(),
+        hits: run(&index, "report"),
+        capped: false,
+    });
+    assert!(w.view().complete);
+}
+
+#[test]
+fn no_hits_names_only_sources_that_answered() {
+    let mut w = mixed();
+    let (g, _) = type_text(&mut w, "zzz");
+    w.send(Ev::DebounceElapsed { generation: g });
+    w.send(Ev::ServerPauseElapsed { generation: g });
+    w.send(Ev::LocalHitsReceived {
+        generation: g,
+        source: home(),
+        hits: vec![],
+        capped: false,
+    });
+    w.send(Ev::ServerSearchFailed {
+        generation: g,
+        source: srv(),
+    });
+    assert_eq!(
+        w.view().notice.unwrap().args,
+        [("sources", MessageArg::List(vec!["home".into()]))]
+    );
+}
+
+#[test]
+fn a_timing_arriving_first_does_not_clear_the_previous_hits() {
+    let index = fixture();
+    let mut w = window();
+    show_local_hits(&mut w, "report", run(&index, "report"), false);
+    let before = row_paths(&w);
+    let g = type_and_debounce(&mut w, "reports");
+    w.send(Ev::SearchTimed {
+        generation: g,
+        source: home(),
+        elapsed_ms: 3,
+    });
+    assert_eq!(row_paths(&w), before);
+    w.send(Ev::LocalHitsReceived {
+        generation: g,
+        source: home(),
+        hits: run(&index, "reports"),
+        capped: false,
+    });
+    assert_eq!(w.view().elapsed_ms, Some(3));
+}
+
+#[test]
+fn query_error_positions_count_characters_not_bytes() {
+    let mut w = window();
+    w.send(Ev::QueryChanged("\u{fc}\u{fc} (a".into()));
+    let error = w.view().query_error.unwrap();
+    assert_eq!(error.id, "query-error-unclosed-paren");
+    assert_eq!(error.args, [("position", MessageArg::Number(3))]);
+}
+
+#[test]
+fn query_errors_have_a_message_id_per_kind() {
+    for (text, id) in [
+        ("size:abc", "query-error-invalid-size"),
+        ("modified:zzz", "query-error-invalid-date"),
+        ("\"abc", "query-error-unterminated-quote"),
+        ("()", "query-error-empty-parens"),
+    ] {
+        let mut w = window();
+        w.send(Ev::QueryChanged(text.into()));
+        assert_eq!(w.view().query_error.expect(text).id, id, "{text}");
+    }
 }

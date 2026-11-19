@@ -46,7 +46,7 @@ pub use index::{
 pub use index::{OpenError, open_index};
 pub use query::{
     DateRange, Expr, Modifier, ModifierName, ModifierValue, PathFilter, Query, QueryError,
-    RegexPattern, SizeRange, Term, TermKind,
+    QueryErrorKind, RegexPattern, SizeRange, Term, TermKind,
 };
 pub use rules::{FilterError, InvalidRulePath, RulePath, RuleSet};
 #[cfg(feature = "native")]

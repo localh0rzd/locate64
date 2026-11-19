@@ -320,7 +320,8 @@ fn a_malformed_hit_is_skipped_but_the_next_page_offset_still_counts_it() {
         &events[1],
         Ev::ServerPageReceived { offset: 2, .. }
     ));
-    assert!(matches!(&events[2], Ev::ServerSearchFinished { .. }));
+    assert!(matches!(&events[2], Ev::SearchTimed { .. }));
+    assert!(matches!(&events[3], Ev::ServerSearchFinished { .. }));
 }
 
 #[test]
@@ -358,7 +359,11 @@ fn cancelling_a_newer_generation_also_abandons_older_ones() {
     let mut events = Vec::new();
     s.run(3, &id, "q", &mut |e| events.push(e));
     s.run(6, &id, "q", &mut |e| events.push(e));
-    assert_eq!(events.len(), 2, "only generation 6 ran: page and finish");
+    assert_eq!(
+        events.len(),
+        3,
+        "only generation 6 ran: page, time and finish"
+    );
 }
 
 #[test]

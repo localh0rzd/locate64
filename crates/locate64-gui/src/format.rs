@@ -29,15 +29,13 @@ pub fn row_cells(row: &Row) -> RowCells {
 }
 
 /// The message shown in place of the table, if any. "No Hits" only appears
-/// once the current search has returned; a Config without Databases says so.
-// TODO(search-window/02): "No Databases configured" moves into the model.
-// TODO(search-window/02,14): this text moves into a model message.
-pub fn empty_state_text(view: &ViewState, source_count: usize) -> Option<&'static str> {
-    match view.mode {
-        Mode::StartPanel => Some("Type to search"),
-        Mode::Results if source_count == 0 => Some("No Databases configured"),
-        Mode::Results if view.rows.is_empty() && view.status.is_some() => Some("No Hits"),
-        Mode::Results => None,
+/// once the current search has returned.
+// TODO(search-window/14): the Start panel's content replaces this text.
+pub fn empty_state_text(view: &ViewState) -> Option<String> {
+    match (&view.notice, view.mode) {
+        (Some(notice), _) => Some(message_text(notice)),
+        (None, Mode::StartPanel) => Some("Type to search".into()),
+        (None, Mode::Results) => None,
     }
 }
 
@@ -123,8 +121,39 @@ fn arg_text(args: &[(&'static str, MessageArg)], name: &str) -> String {
     match args.iter().find(|(n, _)| *n == name) {
         Some((_, MessageArg::Number(n))) => n.to_string(),
         Some((_, MessageArg::Text(t))) => t.clone(),
+        Some((_, MessageArg::List(items))) => items.join(", "),
         None => String::new(),
     }
+}
+
+fn arg_number(args: &[(&'static str, MessageArg)], name: &str) -> u64 {
+    match args.iter().find(|(n, _)| *n == name) {
+        Some((_, MessageArg::Number(n))) => *n,
+        _ => 0,
+    }
+}
+
+/// A count such as `1M` or `10k`; exact below 1000 or when not round.
+fn compact_count(n: u64) -> String {
+    if n >= 1_000_000 && n.is_multiple_of(1_000_000) {
+        format!("{}M", n / 1_000_000)
+    } else if n >= 1000 && n.is_multiple_of(1000) {
+        format!("{}k", n / 1000)
+    } else {
+        n.to_string()
+    }
+}
+
+/// English text of a Query error message.
+fn query_error_text(message: &Message) -> String {
+    let at = arg_number(&message.args, "position") + 1;
+    let what = match message.id {
+        "query-error-unclosed-paren" => "Unclosed parenthesis".to_string(),
+        "query-error-empty-parens" => "Empty parentheses".to_string(),
+        "query-error-unterminated-quote" => "Unterminated quote".to_string(),
+        _ => arg_text(&message.args, "detail"),
+    };
+    format!("{what} at character {at}")
 }
 
 /// English text of a model message.
@@ -146,6 +175,15 @@ pub fn message_text(message: &Message) -> String {
                 "{count} {sources} unreachable \u{2014} showing Synced index from {age} {unit} ago"
             )
         }
+        "notice-no-databases" => "No Databases configured".into(),
+        "notice-no-source-selected" => "No Source selected".into(),
+        "notice-no-hits" => format!("No Hits in {}", arg_text(&message.args, "sources")),
+        id if id.starts_with("query-error") => query_error_text(message),
+        "status-hit-count" => format!("{count} Hits"),
+        "status-hit-count-capped" => format!(
+            "{}+ Hits \u{2014} refine your Query",
+            compact_count(arg_number(&message.args, "cap"))
+        ),
         "sidebar-last-synced" => format!("synced {age} {unit} ago"),
         "settings-servers-error-invalid-url" => "Not a valid http(s) URL.".into(),
         "settings-servers-error-invalid-credentials" => "Wrong user name or password.".into(),

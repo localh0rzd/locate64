@@ -318,6 +318,18 @@ impl ServerSearcher {
                 capped,
             }
         };
+        let started = std::time::Instant::now();
+        let finish = |emit: &mut dyn FnMut(SearchWindowEvent)| {
+            emit(SearchWindowEvent::SearchTimed {
+                generation,
+                source: source.clone(),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            });
+            emit(SearchWindowEvent::ServerSearchFinished {
+                generation,
+                source: source.clone(),
+            });
+        };
         let fail = |emit: &mut dyn FnMut(SearchWindowEvent)| {
             if !self.is_cancelled(generation, source) {
                 emit(SearchWindowEvent::ServerSearchFailed {
@@ -345,10 +357,7 @@ impl ServerSearcher {
                 }) => body,
                 Ok(Response { status: 400, .. }) if next_offset == 0 => {
                     emit(page_event(0, Vec::new(), 0, false));
-                    emit(SearchWindowEvent::ServerSearchFinished {
-                        generation,
-                        source: source.clone(),
-                    });
+                    finish(emit);
                     return;
                 }
                 // TODO: a 401 (revoked token) is not told apart from an unreachable Server yet.
@@ -368,10 +377,7 @@ impl ServerSearcher {
             next_offset += count;
             let result_id = body["result_id"].as_str();
             let Some(id) = result_id.filter(|_| count > 0 && next_offset < total) else {
-                emit(SearchWindowEvent::ServerSearchFinished {
-                    generation,
-                    source: source.clone(),
-                });
+                finish(emit);
                 return;
             };
             request = Request::new(

@@ -1,7 +1,8 @@
+use locate64_core::search_window::LOCAL_HIT_LIMIT;
 use locate64_core::search_window::{
     Mode, Platform, SearchWindow, SearchWindowCommand as Cmd, SearchWindowEvent as Ev, SourceId,
 };
-use locate64_core::{Config, update};
+use locate64_core::{Config, Query, update};
 use locate64_gui::LocalSearcher;
 use locate64_gui::format::{empty_state_text, row_cells};
 
@@ -40,8 +41,14 @@ fn settle(w: &mut SearchWindow, searcher: &LocalSearcher) {
             Cmd::RunLocalSearch {
                 generation,
                 source,
-                query,
-            } => searcher.run(generation, &source, &query),
+                parsed,
+                ..
+            } => {
+                for event in searcher.run(generation, &source, &parsed) {
+                    w.send(event);
+                }
+                None
+            }
             // This host has only local Sources.
             Cmd::ScheduleServerPause { .. }
             | Cmd::StartServerSearch { .. }
@@ -108,13 +115,19 @@ fn no_hits_message_waits_for_the_search_to_return() {
     let s = setup(true);
     let searcher = LocalSearcher::open(s.data.path(), &s.config);
     let mut w = window(&searcher);
-    assert_eq!(empty_state_text(&w.view(), 1), Some("Type to search"));
+    assert_eq!(
+        empty_state_text(&w.view()).as_deref(),
+        Some("Type to search")
+    );
 
     w.send(Ev::QueryChanged("nomatchatall".into()));
-    assert_eq!(empty_state_text(&w.view(), 1), None, "search still pending");
+    assert_eq!(empty_state_text(&w.view()), None, "search still pending");
 
     settle(&mut w, &searcher);
-    assert_eq!(empty_state_text(&w.view(), 1), Some("No Hits"));
+    assert_eq!(
+        empty_state_text(&w.view()).as_deref(),
+        Some("No Hits in home")
+    );
 }
 
 #[test]
@@ -123,8 +136,9 @@ fn a_superseded_search_is_not_run() {
     let searcher = LocalSearcher::open(s.data.path(), &s.config);
     let source = SourceId::new("home");
     searcher.supersede_before(2);
-    assert!(searcher.run(1, &source, "report").is_none());
-    assert!(searcher.run(2, &source, "report").is_some());
+    let query = Query::parse("report").unwrap();
+    assert!(searcher.run(1, &source, &query).is_empty());
+    assert!(!searcher.run(2, &source, &query).is_empty());
 }
 
 #[test]
@@ -136,7 +150,43 @@ fn a_config_without_databases_says_so_when_typing() {
     let mut w = window(&searcher);
     w.send(Ev::QueryChanged("report".into()));
     assert_eq!(
-        empty_state_text(&w.view(), searcher.sources().len()),
+        empty_state_text(&w.view()).as_deref(),
         Some("No Databases configured")
     );
+}
+
+#[test]
+fn a_local_search_reports_its_time_before_its_hits() {
+    let s = setup(true);
+    let searcher = LocalSearcher::open(s.data.path(), &s.config);
+    let events = searcher.run(1, &SourceId::new("home"), &Query::parse("report").unwrap());
+    assert!(matches!(
+        events.as_slice(),
+        [
+            Ev::SearchTimed { .. },
+            Ev::LocalHitsReceived { capped: false, .. }
+        ]
+    ));
+}
+
+#[test]
+fn a_local_result_over_the_limit_is_truncated_and_flagged_capped() {
+    let tree = tempfile::tempdir().unwrap();
+    for i in 0..=LOCAL_HIT_LIMIT {
+        std::fs::write(tree.path().join(format!("f{i}.txt")), "").unwrap();
+    }
+    let data = tempfile::tempdir().unwrap();
+    let config = Config::parse(&format!(
+        "[databases.home]\n[[databases.home.roots]]\nscan_path = '{}'\n",
+        tree.path().display()
+    ))
+    .unwrap();
+    update(config.database("home").unwrap(), data.path()).unwrap();
+    let searcher = LocalSearcher::open(data.path(), &config);
+    let events = searcher.run(1, &SourceId::new("home"), &Query::parse("txt").unwrap());
+    let Some(Ev::LocalHitsReceived { hits, capped, .. }) = events.last() else {
+        panic!("expected the Hits");
+    };
+    assert_eq!(hits.len(), LOCAL_HIT_LIMIT);
+    assert!(capped);
 }

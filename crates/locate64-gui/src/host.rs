@@ -1,14 +1,9 @@
-use locate64_core::search_window::{SearchWindowEvent, Source, SourceId};
+use locate64_core::search_window::{LOCAL_HIT_LIMIT, SearchWindowEvent, Source, SourceId};
 use locate64_core::{Config, Databases, Query, SearchContext, SearchOptions};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Upper bound on Hits one local search returns to the window. The model
-/// clones and orders every held Hit on each view, so this keeps that bounded.
-// TODO(search-window/02,03): the cap must move into the model, with a capped
-// flag on `LocalHitsReceived`, before the status bar or sorting ship.
-const LOCAL_HIT_LIMIT: usize = 10_000;
+use std::time::Instant;
 
 /// Searches the local Databases of a Config, one Source per Database.
 pub struct LocalSearcher {
@@ -54,41 +49,49 @@ impl LocalSearcher {
         self.latest.load(Ordering::SeqCst) > generation
     }
 
-    /// Runs one local search. Returns `None` when a newer search superseded it
-    /// (before or while it ran). A Query that does not parse, a Database
-    /// without a usable Index, or a panic in the search yields no Hits (Query
-    /// errors and warnings come with the status-bar ticket).
-    pub fn run(
-        &self,
-        generation: u64,
-        source: &SourceId,
-        query: &str,
-    ) -> Option<SearchWindowEvent> {
+    /// Runs one local search and returns its events: `SearchTimed`, then
+    /// `LocalHitsReceived`. Empty when a newer search superseded it (before or
+    /// while it ran). A Database without a usable Index, or a panic in the
+    /// search, yields no Hits.
+    pub fn run(&self, generation: u64, source: &SourceId, query: &Query) -> Vec<SearchWindowEvent> {
         if self.is_stale(generation) {
-            return None;
+            return Vec::new();
         }
-        let hits =
-            catch_unwind(AssertUnwindSafe(|| self.search(source, query))).unwrap_or_else(|_| {
-                eprintln!("locate64-gui: search for `{query}` panicked");
+        let started = Instant::now();
+        let mut hits = catch_unwind(AssertUnwindSafe(|| self.search(source, query)))
+            .unwrap_or_else(|_| {
+                eprintln!("locate64-gui: local search of {} panicked", source.as_str());
                 Vec::new()
             });
-        (!self.is_stale(generation)).then(|| SearchWindowEvent::LocalHitsReceived {
-            generation,
-            source: source.clone(),
-            hits,
-        })
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if self.is_stale(generation) {
+            return Vec::new();
+        }
+        let capped = hits.len() > LOCAL_HIT_LIMIT;
+        hits.truncate(LOCAL_HIT_LIMIT);
+        vec![
+            SearchWindowEvent::SearchTimed {
+                generation,
+                source: source.clone(),
+                elapsed_ms,
+            },
+            SearchWindowEvent::LocalHitsReceived {
+                generation,
+                source: source.clone(),
+                hits,
+                capped,
+            },
+        ]
     }
 
-    fn search(&self, source: &SourceId, query: &str) -> Vec<locate64_core::Hit> {
+    fn search(&self, source: &SourceId, query: &Query) -> Vec<locate64_core::Hit> {
         let databases = self.databases.iter().find(|(id, _)| id == source);
-        Query::parse(query)
-            .ok()
-            .zip(databases)
-            .and_then(|(query, (_, dbs))| {
+        databases
+            .and_then(|(_, dbs)| {
                 dbs.search(
-                    &query,
+                    query,
                     &SearchContext::system_clock(),
-                    &SearchOptions::new().limit(LOCAL_HIT_LIMIT),
+                    &SearchOptions::new().limit(LOCAL_HIT_LIMIT + 1),
                 )
                 .ok()
             })

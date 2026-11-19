@@ -209,3 +209,15 @@ fn the_new_settings_failures_have_text() {
             .starts_with("settings-")
     );
 }
+
+#[test]
+fn the_capped_status_shows_the_cap_compactly() {
+    let capped = |cap| {
+        message_text(&Message {
+            id: "status-hit-count-capped",
+            args: vec![("cap", MessageArg::Number(cap))],
+        })
+    };
+    assert_eq!(capped(1_000_000), "1M+ Hits \u{2014} refine your Query");
+    assert_eq!(capped(10_000), "10k+ Hits \u{2014} refine your Query");
+}

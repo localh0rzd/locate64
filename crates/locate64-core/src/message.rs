@@ -7,6 +7,8 @@ pub enum MessageArg {
     Number(u64),
     /// Plain text.
     Text(String),
+    /// A list of plain texts; the renderer joins them.
+    List(Vec<String>),
 }
 
 /// A Fluent message id with arguments; the UI renders it.

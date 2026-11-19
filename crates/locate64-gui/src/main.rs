@@ -65,7 +65,7 @@ fn dispatch(event: SearchWindowEvent) {
         app.window.send(event);
         let view = app.window.view();
         if let Some(ui) = app.ui.upgrade() {
-            let message = empty_state_text(&view, view.sidebar.rows.len());
+            let message = empty_state_text(&view);
             ui.set_show_message(message.is_some());
             ui.set_message(message.unwrap_or_default().into());
             ui.set_show_source_column(view.show_source_column);
@@ -115,12 +115,16 @@ fn dispatch(event: SearchWindowEvent) {
             SearchWindowCommand::RunLocalSearch {
                 generation,
                 source,
-                query,
+                parsed,
+                ..
             } => {
                 let searcher = searcher.clone();
                 std::thread::spawn(move || {
-                    if let Some(event) = searcher.run(generation, &source, &query) {
-                        let _ = slint::invoke_from_event_loop(move || dispatch(event));
+                    let events = searcher.run(generation, &source, &parsed);
+                    if !events.is_empty() {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            events.into_iter().for_each(dispatch);
+                        });
                     }
                 });
             }

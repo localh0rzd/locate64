@@ -5,6 +5,7 @@
 
 use crate::hit::Hit;
 pub use crate::message::{Message, MessageArg};
+use crate::query::{Query, QueryErrorKind};
 use crate::search::{Order, compare_hits};
 use std::sync::Arc;
 
@@ -12,6 +13,10 @@ use std::sync::Arc;
 const LOCAL_DEBOUNCE_MS: u32 = 150;
 /// Typing pause before a Server search starts.
 const SERVER_PAUSE_MS: u32 = 400;
+/// Most Hits one local search may hand to the window: a performance cap of
+/// the host, not a limit of the Index. Hosts search for this many plus one,
+/// to learn whether the result was capped.
+pub const LOCAL_HIT_LIMIT: usize = 10_000;
 
 /// Identifies a Source within one search window.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -181,12 +186,26 @@ pub enum SearchWindowEvent {
         generation: u64,
         /// The Source that was searched.
         source: SourceId,
-        /// Its Hits, in any order.
+        /// Its Hits, in any order, at most [`LOCAL_HIT_LIMIT`].
         hits: Vec<Hit>,
+        /// Whether more than [`LOCAL_HIT_LIMIT`] Hits matched and the rest were dropped.
+        capped: bool,
+    },
+    /// How long a Source's search took, as measured by the host.
+    SearchTimed {
+        /// Search counter of the request that started the search (not an Index version).
+        generation: u64,
+        /// The searched Source.
+        source: SourceId,
+        /// Milliseconds the Source's search itself took, from the host starting
+        /// it to its last answer. Excludes the typing debounce and Server pause.
+        elapsed_ms: u64,
     },
 }
 
 /// A side effect the host should perform.
+// RunLocalSearch carries the parsed Query; commands are short-lived.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SearchWindowCommand {
     /// Send `DebounceElapsed` back after `delay_ms`.
@@ -227,6 +246,8 @@ pub enum SearchWindowCommand {
         source: SourceId,
         /// The Query text.
         query: String,
+        /// The same Query, parsed once by the model.
+        parsed: Query,
     },
 }
 
@@ -318,6 +339,17 @@ pub struct ViewState {
     pub sidebar: Sidebar,
     /// Source-health warnings for the status bar, mirrored by the sidebar rows.
     pub warning: Option<Message>,
+    /// Search time of the current search: the slowest Source's own search,
+    /// excluding the typing debounce and Server pause. Once reported.
+    pub elapsed_ms: Option<u64>,
+    /// `true` once the current search has answered and its result is not
+    /// capped; `false` while pending, in the Start panel, or when capped.
+    pub complete: bool,
+    /// Inline parse error of the typed Query; the previous Hits stay shown.
+    pub query_error: Option<Message>,
+    /// A message shown in place of the list: no Databases, no Source selected
+    /// or no Hits.
+    pub notice: Option<Message>,
 }
 
 /// One Source with everything the window holds for it.
@@ -332,6 +364,8 @@ struct SourceState {
     total: u64,
     /// The Server capped the current result.
     capped: bool,
+    /// (search generation, milliseconds) of this Source's last reported search.
+    elapsed: Option<(u64, u64)>,
     /// Generation of a Server search started and not yet finished.
     in_flight_generation: Option<u64>,
     /// A local search was started for the current Query and has not answered.
@@ -360,6 +394,31 @@ impl SourceState {
     }
 }
 
+/// The inline error for a Query that does not parse: a message id per kind,
+/// with the position counted in characters.
+fn query_error_message(text: &str, error: &crate::query::QueryError) -> Message {
+    let mut cut = error.position.min(text.len());
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let position = text[..cut].chars().count() as u64;
+    let detail = || ("detail", MessageArg::Text(error.message.clone()));
+    let (id, with_detail) = match error.kind {
+        QueryErrorKind::UnclosedParen => ("query-error-unclosed-paren", false),
+        QueryErrorKind::EmptyParens => ("query-error-empty-parens", false),
+        QueryErrorKind::UnterminatedQuote => ("query-error-unterminated-quote", false),
+        QueryErrorKind::InvalidSize => ("query-error-invalid-size", true),
+        QueryErrorKind::InvalidDate => ("query-error-invalid-date", true),
+        QueryErrorKind::InvalidRegex => ("query-error-invalid-regex", true),
+        QueryErrorKind::Other => ("query-error", true),
+    };
+    let mut args = vec![("position", MessageArg::Number(position))];
+    if with_detail {
+        args.push(detail());
+    }
+    Message { id, args }
+}
+
 /// Splits an age into a whole number and a unit, for Fluent.
 fn age_args(secs: u64) -> [(&'static str, MessageArg); 2] {
     let (age, unit) = match secs {
@@ -376,7 +435,14 @@ fn age_args(secs: u64) -> [(&'static str, MessageArg); 2] {
 /// The search-window model.
 pub struct SearchWindow {
     sources: Vec<SourceState>,
+    /// The last Query that parsed: what searches run.
     query: String,
+    /// `query`, parsed.
+    parsed: Query,
+    /// The text as typed, possibly malformed.
+    typed: String,
+    /// Parse error of `typed`, if any.
+    query_error: Option<Message>,
     /// Per-search counter, bumped on every Query edit.
     generation: u64,
     /// Search counter the held Hits belong to.
@@ -402,6 +468,7 @@ impl SearchWindow {
                     hits: Vec::new(),
                     total: 0,
                     capped: false,
+                    elapsed: None,
                     in_flight_generation: None,
                     local_in_flight: false,
                     health: SourceHealth::Reachable,
@@ -411,6 +478,9 @@ impl SearchWindow {
                 })
                 .collect(),
             query: String::new(),
+            parsed: Query::parse("").expect("the empty Query parses"),
+            typed: String::new(),
+            query_error: None,
             generation: 0,
             hits_generation: None,
             commands: Vec::new(),
@@ -425,10 +495,27 @@ impl SearchWindow {
     pub fn send(&mut self, event: SearchWindowEvent) {
         match event {
             SearchWindowEvent::QueryChanged(text) => {
+                self.query_error = None;
+                let parsed = if text.trim().is_empty() {
+                    Query::parse("")
+                } else {
+                    Query::parse(&text)
+                };
+                let parsed = match parsed {
+                    Ok(parsed) => parsed,
+                    Err(error) => {
+                        // Keep the previous search, its Hits and its timers.
+                        self.query_error = Some(query_error_message(&text, &error));
+                        self.typed = text;
+                        return;
+                    }
+                };
+                self.parsed = parsed;
                 self.generation += 1;
                 self.local_started = false;
                 self.server_started = false;
                 self.server_pause_scheduled = false;
+                self.typed = text.clone();
                 self.query = text;
                 for pos in 0..self.sources.len() {
                     self.cancel_in_flight(pos);
@@ -564,13 +651,27 @@ impl SearchWindow {
                 generation,
                 source,
                 hits,
+                capped,
             } => {
                 if let Some(pos) = self.accept_result(generation, &source) {
                     let state = &mut self.sources[pos];
                     state.total = hits.len() as u64;
                     state.hits = hits;
+                    state.capped = capped;
                     state.local_in_flight = false;
                     self.rerun_if_refresh_pending(pos);
+                }
+            }
+            SearchWindowEvent::SearchTimed {
+                generation,
+                source,
+                elapsed_ms,
+            } => {
+                // Not an answer: it must not discard the previous Hits.
+                if self.is_current(generation)
+                    && let Some(pos) = self.position_of(&source)
+                {
+                    self.sources[pos].elapsed = Some((generation, elapsed_ms));
                 }
             }
         }
@@ -607,6 +708,14 @@ impl SearchWindow {
         });
         let checked = || self.sources.iter().filter(|s| s.checked);
         let capped = checked().any(|s| s.capped);
+        // The largest cap among capped Sources: the local limit, or the Server's total.
+        let cap = checked()
+            .filter(|s| s.capped)
+            .map(|s| match s.source.kind {
+                SourceKind::Local => LOCAL_HIT_LIMIT as u64,
+                SourceKind::Server => s.total,
+            })
+            .max();
         // Local Sources count their Hits; Servers report their own total.
         let count: u64 = checked()
             .map(|s| match s.source.kind {
@@ -621,10 +730,14 @@ impl SearchWindow {
                 } else {
                     "status-hit-count"
                 },
-                args: vec![("count", MessageArg::Number(count))],
+                args: vec![match cap {
+                    Some(cap) => ("cap", MessageArg::Number(cap)),
+                    None => ("count", MessageArg::Number(count)),
+                }],
             });
+        let rows_empty = rows.is_empty();
         ViewState {
-            query: self.query.clone(),
+            query: self.typed.clone(),
             mode: if start {
                 Mode::StartPanel
             } else {
@@ -632,10 +745,46 @@ impl SearchWindow {
             },
             show_source_column: checked().count() > 1,
             rows: rows.into_iter().map(|(_, r)| r).collect(),
+            notice: self.notice(start, rows_empty, status.is_some()),
+            complete: status.is_some() && !capped,
+            elapsed_ms: if status.is_some() {
+                checked()
+                    .filter_map(|s| s.elapsed.filter(|(g, _)| *g == self.generation))
+                    .map(|(_, ms)| ms)
+                    .max()
+            } else {
+                None
+            },
+            query_error: self.query_error.clone(),
             status,
             warning: self.warning(),
             sidebar: self.sidebar(),
         }
+    }
+
+    /// The message that replaces the list, if any.
+    fn notice(&self, start: bool, no_rows: bool, answered: bool) -> Option<Message> {
+        if start {
+            return None;
+        }
+        if self.sources.is_empty() {
+            return Some(Message::plain("notice-no-databases"));
+        }
+        let names: Vec<&SourceState> = self.sources.iter().filter(|s| s.checked).collect();
+        if names.is_empty() {
+            return Some(Message::plain("notice-no-source-selected"));
+        }
+        // Sources that failed to answer are left out; one served from its
+        // Synced index did answer.
+        let answered_names: Vec<String> = names
+            .iter()
+            .filter(|s| s.health == SourceHealth::Reachable || s.last_synced_age_secs.is_some())
+            .map(|s| s.column_name.to_string())
+            .collect();
+        (no_rows && answered).then(|| Message {
+            id: "notice-no-hits",
+            args: vec![("sources", MessageArg::List(answered_names))],
+        })
     }
 
     fn sidebar(&self) -> Sidebar {
@@ -793,6 +942,7 @@ impl SearchWindow {
             generation: self.generation,
             source: self.sources[pos].source.id.clone(),
             query: self.query.clone(),
+            parsed: self.parsed.clone(),
         });
     }
 
