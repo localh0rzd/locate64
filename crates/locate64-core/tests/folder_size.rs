@@ -65,6 +65,8 @@ fn symlinks_count_zero_size_but_one_entry() {
             kind: EntryKind::Link,
             size: 999,
             mtime: 3,
+            btime: None,
+            flags: Default::default(),
         },
     ]);
     assert_eq!(folder(&index, "/r"), (Some(10), Some(2)));

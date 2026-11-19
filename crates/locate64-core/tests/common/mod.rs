@@ -9,6 +9,8 @@ pub fn file(path: &str, size: u64, mtime: i64) -> Entry {
         kind: EntryKind::File,
         size,
         mtime,
+        btime: None,
+        flags: Default::default(),
     }
 }
 
@@ -18,6 +20,8 @@ pub fn dir(path: &str, mtime: i64) -> Entry {
         kind: EntryKind::Dir,
         size: 0,
         mtime,
+        btime: None,
+        flags: Default::default(),
     }
 }
 
@@ -27,6 +31,8 @@ pub fn link(path: &str, mtime: i64) -> Entry {
         kind: EntryKind::Link,
         size: 0,
         mtime,
+        btime: None,
+        flags: Default::default(),
     }
 }
 

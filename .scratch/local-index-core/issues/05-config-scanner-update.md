@@ -4,13 +4,13 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Config validation errors name the Database, Root and problem
-- [ ] A temp tree's files, dirs and symlinks are all searchable after an Update, with correct size, mtime, type and flags
-- [ ] Symlinks (including a symlink loop) are recorded and never followed
-- [ ] Exclusion globs remove matching subtrees
-- [ ] With the default, a Root does not cross into another filesystem (test where the platform allows; skip otherwise)
-- [ ] Hits show the Published path when it differs from the Scan path
-- [ ] An unreadable subdirectory is counted in the error report while the Update succeeds
-- [ ] btime is present where the OS provides it and absent otherwise
+- [x] Config validation errors name the Database, Root and problem
+- [x] A temp tree's files, dirs and symlinks are all searchable after an Update, with correct size, mtime, type and flags
+- [x] Symlinks (including a symlink loop) are recorded and never followed
+- [x] Exclusion globs remove matching subtrees
+- [x] With the default, a Root does not cross into another filesystem (test where the platform allows; skip otherwise)
+- [x] Hits show the Published path when it differs from the Scan path
+- [x] An unreadable subdirectory is counted in the error report while the Update succeeds
+- [x] btime is present where the OS provides it and absent otherwise

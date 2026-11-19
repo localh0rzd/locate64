@@ -1,4 +1,4 @@
-use crate::index::{Entry, EntryKind, FolderTotals, last_segment};
+use crate::index::{Entry, EntryFlags, EntryKind, FolderTotals, last_segment};
 
 /// An Entry that matches a Query: the public view every client renders.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,5 +53,14 @@ impl Hit {
     /// Modified time in seconds since the Unix epoch.
     pub fn mtime(&self) -> i64 {
         self.entry.mtime
+    }
+
+    /// Birth time in seconds since the Unix epoch; `None` where the OS did not provide one.
+    pub fn btime(&self) -> Option<i64> {
+        self.entry.btime
+    }
+
+    pub fn flags(&self) -> EntryFlags {
+        self.entry.flags
     }
 }

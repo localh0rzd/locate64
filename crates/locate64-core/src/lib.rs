@@ -1,16 +1,30 @@
 //! Core of locate64: Index format, Query parser and search engine.
 //!
-//! This crate is free of OS-specific dependencies so that it can also be
-//! compiled to WASM (ADR-0001).
+//! The Index reader, Query parser and search engine are free of OS-specific
+//! code so that they also compile to WASM (ADR-0001). Everything that touches
+//! the filesystem (Scanner, Update, mmap, platform directories) sits behind
+//! the `native` feature, which is on by default.
 
+mod config;
 mod hit;
 mod index;
 mod query;
+#[cfg(feature = "native")]
+mod scanner;
 mod search;
 mod text;
+#[cfg(feature = "native")]
+mod update;
 
+pub use config::{Config, ConfigError, DatabaseDef, RootDef, TransformPreset};
 pub use hit::Hit;
-pub use index::{BuildError, BuiltIndex, Entry, EntryKind, Index, IndexBuilder, LoadError};
+pub use index::{
+    BuildError, BuiltIndex, Entry, EntryFlags, EntryKind, Index, IndexBuilder, LoadError,
+};
 pub use query::{
     Expr, Modifier, ModifierName, ModifierValue, Query, QueryError, RegexPattern, Term, TermKind,
 };
+#[cfg(feature = "native")]
+pub use scanner::{ErrorReport, PathError, ScanError, ScanResult, scan};
+#[cfg(feature = "native")]
+pub use update::{UpdateError, UpdateReport, default_data_dir, index_path, update};

@@ -156,6 +156,8 @@ fn an_entry_whose_parent_directory_is_missing_is_rejected() {
         kind: EntryKind::File,
         size: 1,
         mtime: 1,
+        btime: None,
+        flags: Default::default(),
     });
     assert_eq!(
         b.build().unwrap_err(),

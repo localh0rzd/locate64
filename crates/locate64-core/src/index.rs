@@ -29,6 +29,33 @@ impl EntryKind {
     }
 }
 
+/// Per-Entry flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EntryFlags {
+    pub hidden: bool,
+    pub system: bool,
+    pub readonly: bool,
+    pub symlink: bool,
+}
+
+impl EntryFlags {
+    fn to_byte(self) -> u8 {
+        u8::from(self.hidden)
+            | u8::from(self.system) << 1
+            | u8::from(self.readonly) << 2
+            | u8::from(self.symlink) << 3
+    }
+
+    fn from_byte(b: u8) -> Option<Self> {
+        (b & !0b1111 == 0).then_some(EntryFlags {
+            hidden: b & 1 != 0,
+            system: b & 2 != 0,
+            readonly: b & 4 != 0,
+            symlink: b & 8 != 0,
+        })
+    }
+}
+
 /// One indexed file, directory or symlink, identified by its Published path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -38,6 +65,9 @@ pub struct Entry {
     pub size: u64,
     /// Modified time in seconds since the Unix epoch.
     pub mtime: i64,
+    /// Birth time in seconds since the Unix epoch, where the OS provides it.
+    pub btime: Option<i64>,
+    pub flags: EntryFlags,
 }
 
 /// Collects Entries (in any order) and serializes them into an Index.
@@ -83,11 +113,13 @@ impl std::fmt::Display for BuildError {
 impl std::error::Error for BuildError {}
 
 const MAGIC: &[u8; 4] = b"L64I";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
+/// Stored in the btime column for Entries without a birth time.
+const NO_BTIME: i64 = i64::MIN;
 const NO_PARENT: u32 = u32::MAX;
 
 /// Strips trailing slashes, except for the filesystem root `/` itself.
-fn normalise(path: &str) -> &str {
+pub(crate) fn normalise(path: &str) -> &str {
     let trimmed = path.trim_end_matches('/');
     if trimmed.is_empty() && path.starts_with('/') {
         "/"
@@ -101,7 +133,7 @@ fn path_order(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// The path of the directory that directly contains `path`, if it has one.
-fn parent_path(path: &str) -> Option<&str> {
+pub(crate) fn parent_path(path: &str) -> Option<&str> {
     let (head, _) = path.rsplit_once('/')?;
     Some(if head.is_empty() { "/" } else { head })
 }
@@ -219,6 +251,10 @@ impl IndexBuilder {
         for (e, _) in &self.entries {
             out.extend_from_slice(&e.mtime.to_le_bytes());
         }
+        for (e, _) in &self.entries {
+            out.extend_from_slice(&e.btime.unwrap_or(NO_BTIME).to_le_bytes());
+        }
+        out.extend(self.entries.iter().map(|(e, _)| e.flags.to_byte()));
         for o in &offsets {
             out.extend_from_slice(&o.to_le_bytes());
         }
@@ -248,6 +284,8 @@ pub struct Index {
     kinds: Vec<EntryKind>,
     sizes: Vec<u64>,
     mtimes: Vec<i64>,
+    btimes: Vec<i64>,
+    flags: Vec<EntryFlags>,
     offsets: Vec<u32>,
     names: String,
     /// Derived at load, never serialized: `names` after NFC + Unicode case
@@ -337,6 +375,13 @@ impl<'a> Reader<'a> {
         self.column(n, i64::from_le_bytes)
     }
 
+    fn flags_column(&mut self, n: usize) -> Result<Vec<EntryFlags>, LoadError> {
+        self.column(n, |[b]| EntryFlags::from_byte(b))?
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or(LoadError("bad entry flags"))
+    }
+
     fn kind_column(&mut self, n: usize) -> Result<Vec<EntryKind>, LoadError> {
         self.column(n, |[b]| EntryKind::from_byte(b))?
             .into_iter()
@@ -359,6 +404,8 @@ impl Index {
         let kinds = r.kind_column(n)?;
         let sizes = r.u64_column(n)?;
         let mtimes = r.i64_column(n)?;
+        let btimes = r.i64_column(n)?;
+        let flags = r.flags_column(n)?;
         let offsets = r.u32_column(n + 1)?;
         let names = String::from_utf8(r.0.to_vec()).map_err(|_| LoadError("names not utf-8"))?;
         let valid_offsets = offsets.windows(2).all(|w| w[0] <= w[1])
@@ -384,6 +431,8 @@ impl Index {
             kinds,
             sizes,
             mtimes,
+            btimes,
+            flags,
             offsets,
             names,
             case_folded_names,
@@ -460,11 +509,27 @@ impl Index {
             kind: self.kinds[i],
             size: self.sizes[i],
             mtime: self.mtimes[i],
+            btime: Some(self.btimes[i]).filter(|&b| b != NO_BTIME),
+            flags: self.flags[i],
         }
     }
 
     /// All Entries, in stable path order.
     pub fn entries(&self) -> Vec<Entry> {
         (0..self.len()).map(|i| self.entry(i)).collect()
+    }
+}
+
+#[cfg(feature = "native")]
+impl Index {
+    /// Opens a stored Index through a memory map.
+    pub fn open(path: impl AsRef<std::path::Path>) -> std::io::Result<Index> {
+        let file = std::fs::File::open(path)?;
+        // SAFETY: Index files are only ever replaced by renaming a new file
+        // over them, never modified in place, so the mapping stays valid.
+        let map = unsafe { memmap2::Mmap::map(&file)? };
+        // Temporary: `load` copies the columns out of the map. The mapping
+        // only pays off once the reader works zero-copy.
+        Index::load(&map[..]).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 }
