@@ -1,0 +1,66 @@
+# Roadmap: fastest path to a working Server and desktop GUI
+
+Cross-feature build order. Pick tickets top to bottom; each one's own `Blocked by:` still holds (this order respects them). Ticket files keep their numbers; only the order changes.
+
+"GUI" here means the Slint desktop app (`locate64-gui`). The Svelte web app (search-window/17) comes after milestone 4.
+
+**Growing tickets.** search-window/16 and settings-window/16 say they "can start on 01 and grow alongside". Each listed pass of them renders only what the model provides so far. The ticket keeps `Status: ready-for-agent` until its last pass, and each pass appends a note under `## Comments` saying what it now renders.
+
+## Milestone 1: first desktop GUI over a local Index
+
+1. server/01: Server walking skeleton (in progress)
+2. search-window/01: model walking skeleton (type, debounce, local Hits)
+3. **search-window/16, pass 1**: create `locate64-gui`. A Slint window with the Query field and results table over the local Databases from the existing Config. No chips, sidebar or Preview yet.
+
+Result: `locate64 update` + the GUI gives a usable local search window.
+
+## Milestone 2: a Server you can actually run
+
+4. server/02: first run, idempotent seeding, `LOCATE64_*` env vars
+5. server/03: sessions, API tokens, CSRF, rate limiting
+6. server/04: Access rules enforced in search
+7. server/06: paged search
+8. server/05: Databases list and admin API
+9. server/08: scheduler and manual Updates
+
+Result: a self-hosted Server that starts from a seed file, indexes on a schedule and answers authenticated paged searches over plain HTTP (behind a reverse proxy for TLS).
+
+## Milestone 3: GUI talks to the Server
+
+10. settings-window/01: settings model walking skeleton
+11. settings-window/06: add Server, sign in, keychain token
+12. search-window/06: Server search on pause/Enter, merged with local Hits
+13. search-window/09: Sources sidebar and health
+14. **search-window/16, pass 2**: render Server Hits, Source column, sidebar
+15. **settings-window/16, pass 1**: Settings window with the Servers section
+
+Result: the desktop GUI searches local Databases and a Server together.
+
+## Milestone 4: GUI you can live in
+
+16. search-window/02: status bar and Query errors
+17. search-window/03: column sort
+18. search-window/04: filter chips
+19. search-window/10: match highlight and Folded marker
+20. search-window/11: selection and Action bar
+21. desktop-integration/01: open, reveal, copy (Linux)
+22. **search-window/16, pass 3**: status bar, sorting, chips, highlight, Action bar
+23. settings-window/02: config lifecycle
+24. settings-window/03: Databases and Roots
+25. **settings-window/16, pass 2**: Databases section
+26. desktop-integration/03: existence checks
+27. search-window/05: autocomplete and history
+
+## Milestone 5: deployable Server
+
+28. server/07: Streaming mode
+29. search-window/07: streaming mode in the window
+30. search-window/12: keyboard model (needs 07 and 11)
+31. server/13: TLS, self-signed first run, base path, graceful shutdown
+32. packaging-deployment/04: Docker image and healthcheck
+33. packaging-deployment/05: PUID/PGID
+34. packaging-deployment/01: `locate64 schedule` for systemd
+
+## After that
+
+Everything else in blocker order, roughly: the rest of server (09, 10, 11, 12, 14, 15), folder-size/09–12, the rest of search-window (08, 13, 14, 15, 16 final, 17), settings-window, desktop-integration, export-sync, content-access, packaging-deployment.
