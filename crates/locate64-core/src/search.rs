@@ -8,7 +8,7 @@ impl Index {
     pub fn search(&self, query: &Query) -> Vec<Hit> {
         (0..self.len())
             .filter(|&i| query.matches(self, i))
-            .map(|i| Hit::new(self.entry(i)))
+            .map(|i| Hit::new(self.entry(i), self.folder_totals(i)))
             .collect()
     }
 }

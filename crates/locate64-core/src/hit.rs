@@ -1,16 +1,22 @@
-use crate::index::{Entry, EntryKind, last_segment};
+use crate::index::{Entry, EntryKind, FolderTotals, last_segment};
 
 /// An Entry that matches a Query: the public view every client renders.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
     entry: Entry,
     name: String,
+    /// Directories only.
+    folder: Option<FolderTotals>,
 }
 
 impl Hit {
-    pub(crate) fn new(entry: Entry) -> Hit {
+    pub(crate) fn new(entry: Entry, folder: Option<FolderTotals>) -> Hit {
         let name = last_segment(&entry.published_path).to_string();
-        Hit { entry, name }
+        Hit {
+            entry,
+            name,
+            folder,
+        }
     }
 
     /// The Published path.
@@ -30,6 +36,18 @@ impl Hit {
     /// Size in bytes for files; `None` for other types.
     pub fn size(&self) -> Option<u64> {
         (self.entry.kind == EntryKind::File).then_some(self.entry.size)
+    }
+
+    /// Folder size in bytes (apparent size of every Entry beneath the
+    /// directory, at any depth); `None` for files and symlinks.
+    pub fn folder_size(&self) -> Option<u64> {
+        self.folder.map(|t| t.size)
+    }
+
+    /// Number of Entries beneath the directory at any depth, excluding the
+    /// directory itself; `None` for files and symlinks.
+    pub fn entry_count(&self) -> Option<u64> {
+        self.folder.map(|t| t.entry_count)
     }
 
     /// Modified time in seconds since the Unix epoch.

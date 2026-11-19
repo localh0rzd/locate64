@@ -205,6 +205,48 @@ pub struct Index {
     mtimes: Vec<i64>,
     offsets: Vec<u32>,
     names: String,
+    /// Derived at load, never serialized: per Entry, the sum of file sizes
+    /// beneath it and the number of Entries beneath it (0 for non-directories).
+    folder_totals: Vec<FolderTotals>,
+}
+
+/// Derived totals for one directory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FolderTotals {
+    pub(crate) size: u64,
+    pub(crate) entry_count: u64,
+}
+
+/// One backwards pass in path order: every parent precedes its children, so
+/// by the time an Entry is visited its own totals are final and can be added
+/// to its parent. Symlinks and directories contribute no size of their own.
+fn derive_folder_totals(
+    parents: &[u32],
+    kinds: &[EntryKind],
+    sizes: &[u64],
+) -> Result<Vec<FolderTotals>, LoadError> {
+    let overflow = || LoadError("folder size overflow");
+    let mut totals = vec![FolderTotals::default(); kinds.len()];
+    for i in (0..kinds.len()).rev() {
+        let p = parents[i];
+        if p == NO_PARENT {
+            continue;
+        }
+        let own = match kinds[i] {
+            EntryKind::File => sizes[i],
+            EntryKind::Dir => totals[i].size,
+            EntryKind::Link => 0,
+        };
+        let child_count = totals[i].entry_count;
+        let parent = &mut totals[p as usize];
+        parent.size = parent.size.checked_add(own).ok_or_else(overflow)?;
+        parent.entry_count = parent
+            .entry_count
+            .checked_add(1)
+            .and_then(|c| c.checked_add(child_count))
+            .ok_or_else(overflow)?;
+    }
+    Ok(totals)
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -280,6 +322,7 @@ impl Index {
         if !valid_offsets || !valid_parents {
             return Err(LoadError("inconsistent columns"));
         }
+        let folder_totals = derive_folder_totals(&parents, &kinds, &sizes)?;
         Ok(Index {
             parents,
             kinds,
@@ -287,6 +330,7 @@ impl Index {
             mtimes,
             offsets,
             names,
+            folder_totals,
         })
     }
 
@@ -326,6 +370,11 @@ impl Index {
                 }
             }
         }
+    }
+
+    /// Derived `FolderTotals` for a directory; `None` otherwise.
+    pub(crate) fn folder_totals(&self, i: usize) -> Option<FolderTotals> {
+        (self.kinds[i] == EntryKind::Dir).then(|| self.folder_totals[i])
     }
 
     pub(crate) fn entry(&self, i: usize) -> Entry {

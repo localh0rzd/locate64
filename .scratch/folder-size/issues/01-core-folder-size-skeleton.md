@@ -4,14 +4,14 @@
 
 **Blocked by:** None; external prerequisite: `.scratch/local-index-core/issues/00` (core walking skeleton)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Directory Hits expose Folder size and Entry count through the same public Hit view as file `size`; file and symlink Hits don't carry them
-- [ ] Folder size includes all Entries at any depth beneath the folder
-- [ ] A Root's top directory shows the total of the whole Root
-- [ ] An empty directory has Folder size 0 and Entry count 0
-- [ ] Symlinks count as 0 size and are not followed
-- [ ] Hard links are counted once per link (each Entry adds its own size)
-- [ ] Entry count includes files, directories and symlinks at any depth, excluding the folder itself
-- [ ] Size is apparent file length (as recorded in the Entry)
-- [ ] Tests go only through the core public API (Query in, Hits out) and don't inspect the derived column layout
+- [x] Directory Hits expose Folder size and Entry count through the same public Hit view as file `size`; file and symlink Hits don't carry them
+- [x] Folder size includes all Entries at any depth beneath the folder
+- [x] A Root's top directory shows the total of the whole Root
+- [x] An empty directory has Folder size 0 and Entry count 0
+- [x] Symlinks count as 0 size and are not followed
+- [x] Hard links are counted once per link (each Entry adds its own size)
+- [x] Entry count includes files, directories and symlinks at any depth, excluding the folder itself
+- [x] Size is apparent file length (as recorded in the Entry)
+- [x] Tests go only through the core public API (Query in, Hits out) and don't inspect the derived column layout
