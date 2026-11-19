@@ -276,3 +276,19 @@ fn path_sort_orders_roots_segment_wise() {
         ["/srv/a/c", "/srv/a b"]
     );
 }
+
+#[test]
+fn ranked_order_ignores_folder_size() {
+    // Two exact-name folders: /a/x is tiny, /b/x holds a huge file. Ranked order
+    // stays by rank then path, whichever folder is larger.
+    let idx = index_of([
+        dir("/a", 1),
+        dir("/a/x", 1),
+        file("/a/x/f", 1, 1),
+        dir("/b", 1),
+        dir("/b/x", 1),
+        file("/b/x/f", 1_000_000_000, 1),
+    ]);
+    let hits = idx.search_with(&Query::parse("type:dir x").unwrap(), &CTX);
+    assert_eq!(paths(&hits), ["/a/x", "/b/x"]);
+}

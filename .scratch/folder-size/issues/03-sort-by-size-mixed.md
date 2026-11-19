@@ -4,8 +4,8 @@
 
 **Blocked by:** 01 (Folder size and Entry count on directory Hits)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Sort by Size, ascending and descending, interleaves folders and files by their effective size
-- [ ] Ranked order is unaffected by Folder size
-- [ ] Tested through the core API with a fixture tree mixing large folders and large files
+- [x] Sort by Size, ascending and descending, interleaves folders and files by their effective size
+- [x] Ranked order is unaffected by Folder size
+- [x] Tested through the core API with a fixture tree mixing large folders and large files
