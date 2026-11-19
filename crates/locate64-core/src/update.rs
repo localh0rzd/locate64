@@ -1,7 +1,9 @@
 //! Update: scan a Database and store the new Index on disk.
 //!
-//! Native only. The Index is written to a temporary file and renamed into
-//! place, so readers never see a partial file.
+//! Native only. An Update holds an exclusive per-Database lock (`<db>.lock`),
+//! writes the Index to a temporary file and renames it into place, so readers
+//! never see a partial file and keep the Index they already opened. Search
+//! never takes the lock.
 
 use crate::config::DatabaseDef;
 use crate::index::{BuildError, IndexBuilder};
@@ -39,6 +41,10 @@ pub enum UpdateError {
     Scan(ScanError),
     Build(BuildError),
     Io(std::io::Error),
+    /// The data directory or lock file could not be used.
+    Lock(std::io::Error),
+    /// Another Update of the same Database holds the lock (and `wait` was off).
+    Locked,
 }
 
 impl std::fmt::Display for UpdateError {
@@ -47,6 +53,8 @@ impl std::fmt::Display for UpdateError {
             UpdateError::Scan(e) => e.fmt(f),
             UpdateError::Build(e) => write!(f, "cannot build index: {e}"),
             UpdateError::Io(e) => write!(f, "cannot write index: {e}"),
+            UpdateError::Lock(e) => write!(f, "cannot lock database: {e}"),
+            UpdateError::Locked => write!(f, "another update of this database is running"),
         }
     }
 }
@@ -63,22 +71,93 @@ pub fn index_path(data_dir: &Path, database: &str) -> PathBuf {
     data_dir.join(format!("{database}.l64"))
 }
 
+/// Where a Database's Update lock lives inside `data_dir`.
+pub fn lock_path(data_dir: &Path, database: &str) -> PathBuf {
+    data_dir.join(format!("{database}.lock"))
+}
+
+/// How an Update behaves.
+#[derive(Debug, Default, Clone)]
+pub struct UpdateOptions {
+    wait: bool,
+}
+
+impl UpdateOptions {
+    /// Wait for a running Update of the same Database instead of failing
+    /// with [`UpdateError::Locked`].
+    pub fn wait(mut self, wait: bool) -> Self {
+        self.wait = wait;
+        self
+    }
+}
+
+/// A fresh opaque Index version: time, process id and a counter, mixed.
+fn new_index_version() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(nanos);
+    h.write_u32(std::process::id());
+    h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    h.finish()
+}
+
 /// Scans the Database's Roots and stores a new Index in `data_dir`.
+/// Fails with [`UpdateError::Locked`] if another Update is running.
 pub fn update(db: &DatabaseDef, data_dir: &Path) -> Result<UpdateReport, UpdateError> {
+    update_with(db, data_dir, &UpdateOptions::default())
+}
+
+/// [`update`] with options.
+pub fn update_with(
+    db: &DatabaseDef,
+    data_dir: &Path,
+    options: &UpdateOptions,
+) -> Result<UpdateReport, UpdateError> {
+    std::fs::create_dir_all(data_dir).map_err(UpdateError::Lock)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path(data_dir, db.name()))
+        .map_err(UpdateError::Lock)?;
+    // Released when `lock` is dropped, including on every error path.
+    if options.wait {
+        fs4::FileExt::lock(&lock).map_err(UpdateError::Lock)?;
+    } else {
+        fs4::FileExt::try_lock(&lock).map_err(|e| match e {
+            fs4::TryLockError::WouldBlock => UpdateError::Locked,
+            fs4::TryLockError::Error(e) => UpdateError::Lock(e),
+        })?;
+    }
+
+    // Under the lock, any temp file is debris from an interrupted Update.
+    let final_path = index_path(data_dir, db.name());
+    let tmp_path = final_path.with_extension("l64.tmp");
+    let _ = std::fs::remove_file(&tmp_path);
+
     let scanned = scan(db).map_err(UpdateError::Scan)?;
     let scanned_entries = scanned.entries.len();
-    let mut builder = IndexBuilder::new();
+    let mut builder = IndexBuilder::new().version(new_index_version());
     for e in scanned.entries {
         builder.add(e);
     }
     let built = builder.build_report().map_err(UpdateError::Build)?;
 
-    std::fs::create_dir_all(data_dir).map_err(UpdateError::Io)?;
-    let final_path = index_path(data_dir, db.name());
-    let tmp_path = final_path.with_extension("l64.tmp");
     let write = || {
-        std::fs::write(&tmp_path, &built.bytes)?;
-        std::fs::rename(&tmp_path, &final_path)
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(&built.bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp_path, &final_path)?;
+        #[cfg(unix)]
+        std::fs::File::open(data_dir)?.sync_all()?;
+        Ok::<(), std::io::Error>(())
     };
     write().map_err(|e| {
         let _ = std::fs::remove_file(&tmp_path);

@@ -4,12 +4,12 @@
 
 **Blocked by:** 05
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] A reader opened before an Update still sees the old Hits after it; a newly opened reader sees the new ones
-- [ ] Two successive Updates produce different Index versions
-- [ ] An interrupted Update (simulated failure mid-write) leaves the previous Index usable and no stray temp files after the next run
-- [ ] A missing Root fails that Database and keeps its previous Index version
-- [ ] A concurrent second Update is refused without wait, and runs after the first with wait
-- [ ] Search never takes the lock
-- [ ] Querying a Database that has never been updated returns a distinct "no Index" error
+- [x] A reader opened before an Update still sees the old Hits after it; a newly opened reader sees the new ones
+- [x] Two successive Updates produce different Index versions
+- [x] An interrupted Update (simulated failure mid-write) leaves the previous Index usable and no stray temp files after the next run
+- [x] A missing Root fails that Database and keeps its previous Index version
+- [x] A concurrent second Update is refused without wait, and runs after the first with wait
+- [x] Search never takes the lock
+- [x] Querying a Database that has never been updated returns a distinct "no Index" error

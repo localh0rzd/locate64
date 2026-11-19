@@ -21,6 +21,8 @@ pub use hit::{Hit, RankClass};
 pub use index::{
     BuildError, BuiltIndex, Entry, EntryFlags, EntryKind, Index, IndexBuilder, LoadError,
 };
+#[cfg(feature = "native")]
+pub use index::{OpenError, open_index};
 pub use query::{
     DateRange, Expr, Modifier, ModifierName, ModifierValue, PathFilter, Query, QueryError,
     RegexPattern, SizeRange, Term, TermKind,
@@ -29,4 +31,7 @@ pub use query::{
 pub use scanner::{ErrorReport, PathError, ScanError, ScanResult, scan};
 pub use search::{Direction, Order, SearchContext, SearchOptions, SortKey};
 #[cfg(feature = "native")]
-pub use update::{UpdateError, UpdateReport, default_data_dir, index_path, update};
+pub use update::{
+    UpdateError, UpdateOptions, UpdateReport, default_data_dir, index_path, lock_path, update,
+    update_with,
+};

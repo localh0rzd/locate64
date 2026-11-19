@@ -73,6 +73,8 @@ pub struct Entry {
 /// Collects Entries (in any order) and serializes them into an Index.
 #[derive(Default)]
 pub struct IndexBuilder {
+    /// Opaque Index version stored in the header.
+    version: u64,
     /// Entries with their Published path NFC-normalized, each paired with the
     /// path as added (minus trailing slashes).
     entries: Vec<(Entry, String)>,
@@ -113,7 +115,7 @@ impl std::fmt::Display for BuildError {
 impl std::error::Error for BuildError {}
 
 const MAGIC: &[u8; 4] = b"L64I";
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 /// Stored in the btime column for Entries without a birth time.
 const NO_BTIME: i64 = i64::MIN;
 const NO_PARENT: u32 = u32::MAX;
@@ -155,6 +157,14 @@ pub(crate) fn last_segment(path: &str) -> &str {
 impl IndexBuilder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the opaque Index version stored in the header. 0 (the default)
+    /// means "unversioned".
+    /// Update picks a fresh one for every Index it writes.
+    pub fn version(mut self, version: u64) -> Self {
+        self.version = version;
+        self
     }
 
     pub fn add(&mut self, mut entry: Entry) {
@@ -240,6 +250,7 @@ impl IndexBuilder {
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.version.to_le_bytes());
         out.extend_from_slice(&(n as u32).to_le_bytes());
         for p in &parents {
             out.extend_from_slice(&p.to_le_bytes());
@@ -280,6 +291,7 @@ impl std::error::Error for LoadError {}
 
 /// A loaded Index. Entries are held in stable path order.
 pub struct Index {
+    version: u64,
     parents: Vec<u32>,
     kinds: Vec<EntryKind>,
     sizes: Vec<u64>,
@@ -355,6 +367,10 @@ impl<'a> Reader<'a> {
         Ok(self.u32_column(1)?[0])
     }
 
+    fn u64(&mut self) -> Result<u64, LoadError> {
+        Ok(self.u64_column(1)?[0])
+    }
+
     fn column<const W: usize, T>(
         &mut self,
         n: usize,
@@ -402,6 +418,7 @@ impl Index {
         if r.u32()? != FORMAT_VERSION {
             return Err(LoadError("unsupported format version"));
         }
+        let version = r.u64()?;
         let n = r.u32()? as usize;
         let parents = r.u32_column(n)?;
         let kinds = r.kind_column(n)?;
@@ -430,6 +447,7 @@ impl Index {
         }
         case_folded_offsets.push(case_folded_names.len() as u32);
         Ok(Index {
+            version,
             parents,
             kinds,
             sizes,
@@ -454,6 +472,11 @@ impl Index {
     /// The Database name set by [`Index::with_database`].
     pub fn database(&self) -> Option<&str> {
         self.database.as_deref()
+    }
+
+    /// The opaque Index version written by the Update that produced this Index.
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     pub fn len(&self) -> usize {
@@ -602,16 +625,52 @@ impl Index {
     }
 }
 
+/// Why a stored Index could not be opened.
+#[cfg(feature = "native")]
+#[derive(Debug)]
+pub enum OpenError {
+    /// The file does not exist: the Database has never been updated.
+    NoIndex,
+    Io(std::io::Error),
+    Invalid(LoadError),
+}
+
+#[cfg(feature = "native")]
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenError::NoIndex => write!(f, "no index: the database has never been updated"),
+            OpenError::Io(e) => write!(f, "cannot read index: {e}"),
+            OpenError::Invalid(e) => e.fmt(f),
+        }
+    }
+}
+
+#[cfg(feature = "native")]
+impl std::error::Error for OpenError {}
+
 #[cfg(feature = "native")]
 impl Index {
-    /// Opens a stored Index through a memory map.
-    pub fn open(path: impl AsRef<std::path::Path>) -> std::io::Result<Index> {
-        let file = std::fs::File::open(path)?;
+    /// Opens a stored Index through a memory map. Never takes the Update lock.
+    pub fn open(path: impl AsRef<std::path::Path>) -> Result<Index, OpenError> {
+        let file = std::fs::File::open(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => OpenError::NoIndex,
+            _ => OpenError::Io(e),
+        })?;
+        // TODO: once readers go zero-copy, renaming a new Index over a mapped
+        // file fails on Windows; Update will need another swap strategy there.
         // SAFETY: Index files are only ever replaced by renaming a new file
         // over them, never modified in place, so the mapping stays valid.
-        let map = unsafe { memmap2::Mmap::map(&file)? };
+        let map = unsafe { memmap2::Mmap::map(&file) }.map_err(OpenError::Io)?;
         // Temporary: `load` copies the columns out of the map. The mapping
         // only pays off once the reader works zero-copy.
-        Index::load(&map[..]).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        Index::load(&map[..]).map_err(OpenError::Invalid)
     }
+}
+
+/// Opens the stored Index of `database` in `data_dir`, tagged with its name.
+/// Takes no lock. A never-updated Database yields [`OpenError::NoIndex`].
+#[cfg(feature = "native")]
+pub fn open_index(data_dir: &std::path::Path, database: &str) -> Result<Index, OpenError> {
+    Index::open(crate::update::index_path(data_dir, database)).map(|i| i.with_database(database))
 }
