@@ -1,8 +1,9 @@
 use locate64_core::settings_window::{
-    DatabaseRowId, FieldId, MessageArg, Platform, SettingsWindow, SettingsWindowCommand as Cmd,
-    SettingsWindowEvent as Ev,
+    ConnectionFailure, ConnectionInfo, ConnectionStatus, DatabaseRowId, FieldId, MessageArg,
+    Platform, RevokeFailure, Secret, SettingsWindow, SettingsWindowCommand as Cmd,
+    SettingsWindowEvent as Ev, SignInFailure,
 };
-use locate64_core::{Config, ConfigError};
+use locate64_core::{Config, ConfigError, TokenStorage};
 
 const DOC: &str = r#"# my locate64 config
 future_key = "kept"
@@ -178,4 +179,759 @@ fn renaming_works_when_databases_is_an_inline_table() {
         Some("/m")
     );
     assert!(config.database("media").is_none());
+}
+
+// ---- Servers: add, sign in, sign out, connection test, remove ----
+
+const URL: &str = "https://nas.example:8443";
+
+fn platform(keychain: bool) -> Platform {
+    Platform {
+        keychain,
+        ..Platform::default()
+    }
+}
+
+fn with_keychain(keychain: bool) -> SettingsWindow {
+    SettingsWindow::new(DOC, platform(keychain)).unwrap()
+}
+
+fn sign_in_to(w: &mut SettingsWindow, url: &str, password: &str) {
+    w.send(Ev::SignInSubmitted {
+        url: url.into(),
+        username: "alice".into(),
+        password: Secret::new(password),
+    });
+}
+
+fn sign_in(w: &mut SettingsWindow, password: &str) {
+    sign_in_to(w, URL, password);
+}
+
+fn signed_in_with(w: &mut SettingsWindow, token_id: i64, token: &str) {
+    w.send(Ev::SignInSucceeded {
+        url: URL.into(),
+        username: "alice".into(),
+        token_id,
+        token: Secret::new(token),
+    });
+}
+
+fn signed_in(w: &mut SettingsWindow) {
+    signed_in_with(w, 7, "l64_secret");
+}
+
+/// A model with Server `URL` signed in (token 7) and no commands pending.
+fn connected(keychain: bool) -> SettingsWindow {
+    let mut w = with_keychain(keychain);
+    sign_in(&mut w, "pw");
+    signed_in(&mut w);
+    w.drain_commands();
+    w
+}
+
+fn storage(keychain: bool) -> TokenStorage {
+    if keychain {
+        TokenStorage::Keychain
+    } else {
+        TokenStorage::File
+    }
+}
+
+fn config_text(cmds: &[Cmd]) -> String {
+    match cmds.last() {
+        Some(Cmd::WriteConfig { text }) => text.clone(),
+        other => panic!("expected a config write last, got {other:?}"),
+    }
+}
+
+#[test]
+fn only_the_sign_in_command_carries_the_password() {
+    let mut w = with_keychain(true);
+    sign_in(&mut w, "hunter2");
+    let cmds = w.drain_commands();
+    assert_eq!(
+        cmds,
+        [Cmd::SignIn {
+            url: URL.into(),
+            username: "alice".into(),
+            password: Secret::new("hunter2"),
+            token_name: "locate64".into(),
+        }]
+    );
+    assert!(w.view().server_sign_in_pending);
+
+    signed_in(&mut w);
+    let cmds = w.drain_commands();
+    assert!(matches!(
+        cmds.as_slice(),
+        [Cmd::StoreSecret { .. }, Cmd::WriteConfig { .. }]
+    ));
+    assert!(!config_text(&cmds).contains("hunter2"));
+    assert!(!w.view().server_sign_in_pending);
+}
+
+#[test]
+fn secrets_do_not_show_in_debug_output() {
+    let mut w = with_keychain(true);
+    sign_in(&mut w, "hunter2");
+    let cmds = w.drain_commands();
+    assert!(!format!("{cmds:?}").contains("hunter2"));
+    assert!(format!("{cmds:?}").contains("***"));
+    signed_in(&mut w);
+    assert!(!format!("{:?}", w.drain_commands()).contains("l64_secret"));
+}
+
+#[test]
+fn the_token_name_includes_the_device_name_when_given() {
+    let mut w = SettingsWindow::new(
+        DOC,
+        Platform {
+            device_name: Some("laptop".into()),
+            ..platform(true)
+        },
+    )
+    .unwrap();
+    sign_in(&mut w, "p");
+    let cmds = w.drain_commands();
+    let [Cmd::SignIn { token_name, .. }] = cmds.as_slice() else {
+        panic!("expected sign-in");
+    };
+    assert_eq!(token_name, "locate64 (laptop)");
+}
+
+#[test]
+fn successful_sign_in_stores_the_token_in_the_keychain_and_writes_the_server_entry() {
+    let mut w = with_keychain(true);
+    sign_in(&mut w, "hunter2");
+    w.drain_commands();
+    signed_in(&mut w);
+    let cmds = w.drain_commands();
+    assert_eq!(cmds.len(), 2);
+    assert_eq!(
+        cmds[0],
+        Cmd::StoreSecret {
+            url: URL.into(),
+            secret: Secret::new("l64_secret"),
+            storage: TokenStorage::Keychain,
+        }
+    );
+    let text = config_text(&cmds);
+    assert!(text.starts_with(DOC.trim_end()), "existing text preserved");
+    assert!(text.contains(&format!("[servers.\"{URL}\"]")));
+    assert!(text.contains("username = \"alice\""));
+    assert!(text.contains("token_id = 7"));
+    assert!(text.contains("token_storage = \"keychain\""));
+    assert!(!text.contains("l64_secret") && !text.contains("hunter2"));
+    let servers = Config::parse(&text).unwrap().servers().to_vec();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].token_id, Some(7));
+    let view = w.view();
+    assert_eq!(view.servers.len(), 1);
+    assert_eq!(view.servers[0].url, URL);
+    assert_eq!(view.servers[0].username, "alice");
+    assert!(view.servers[0].signed_in);
+    assert_eq!(view.token_storage_note, None);
+}
+
+#[test]
+fn without_a_keychain_the_token_goes_to_the_file_and_the_form_says_so_from_the_start() {
+    let mut w = with_keychain(false);
+    assert_eq!(
+        w.view().token_storage_note.map(|m| m.id),
+        Some("settings-servers-token-in-file")
+    );
+    sign_in(&mut w, "hunter2");
+    w.drain_commands();
+    signed_in(&mut w);
+    let cmds = w.drain_commands();
+    assert_eq!(
+        cmds[0],
+        Cmd::StoreSecret {
+            url: URL.into(),
+            secret: Secret::new("l64_secret"),
+            storage: TokenStorage::File,
+        }
+    );
+    let text = config_text(&cmds);
+    assert!(text.contains("token_storage = \"file\""));
+    assert!(!text.contains("l64_secret"));
+}
+
+#[test]
+fn a_failed_sign_in_shows_the_reason_and_writes_nothing() {
+    for (reason, id) in [
+        (
+            SignInFailure::InvalidCredentials,
+            "settings-servers-error-invalid-credentials",
+        ),
+        (
+            SignInFailure::TooManyAttempts { retry_after: 30 },
+            "settings-servers-error-too-many-attempts",
+        ),
+        (
+            SignInFailure::Unreachable,
+            "settings-servers-error-unreachable",
+        ),
+        (SignInFailure::ServerError, "settings-servers-error-server"),
+    ] {
+        let mut w = with_keychain(true);
+        sign_in(&mut w, "wrong");
+        w.drain_commands();
+        w.send(Ev::SignInFailed { reason });
+        assert!(w.drain_commands().is_empty());
+        let view = w.view();
+        assert!(!view.server_sign_in_pending);
+        assert_eq!(view.server_sign_in_error.map(|m| m.id), Some(id));
+        assert!(view.servers.is_empty());
+    }
+}
+
+#[test]
+fn the_url_is_validated_and_normalised_on_submit() {
+    for bad in [
+        "",
+        "nas.example",
+        "ftp://nas.example",
+        "https://",
+        "https:// x",
+        "http:///path",
+    ] {
+        let mut w = with_keychain(true);
+        sign_in_to(&mut w, bad, "pw");
+        assert!(w.drain_commands().is_empty(), "{bad:?}");
+        let view = w.view();
+        assert_eq!(
+            view.server_url_error.map(|m| m.id),
+            Some("settings-servers-error-invalid-url"),
+            "{bad:?}"
+        );
+        assert!(!view.server_sign_in_pending);
+    }
+    let mut w = with_keychain(true);
+    sign_in_to(&mut w, "HTTPS://NAS.Example:8443/", "pw");
+    let cmds = w.drain_commands();
+    let [Cmd::SignIn { url, .. }] = cmds.as_slice() else {
+        panic!("expected sign-in");
+    };
+    assert_eq!(url, URL);
+    assert_eq!(w.view().server_url_error, None);
+}
+
+#[test]
+fn unexpected_events_are_ignored() {
+    let mut w = with_keychain(true);
+    // a result with nothing pending
+    signed_in(&mut w);
+    assert!(w.drain_commands().is_empty());
+    assert!(w.view().servers.is_empty());
+    // a second submit while one is pending
+    sign_in(&mut w, "first");
+    assert_eq!(w.drain_commands().len(), 1);
+    sign_in(&mut w, "second");
+    assert!(w.drain_commands().is_empty());
+    // a result for a different URL
+    w.send(Ev::SignInSucceeded {
+        url: "https://other.example".into(),
+        username: "alice".into(),
+        token_id: 1,
+        token: Secret::new("t"),
+    });
+    assert!(w.drain_commands().is_empty());
+    assert!(w.view().server_sign_in_pending);
+    // unknown URLs for test and result
+    w.send(Ev::TestConnectionRequested {
+        url: "https://other.example".into(),
+    });
+    w.send(Ev::ConnectionTested {
+        url: "https://other.example".into(),
+        result: Err(ConnectionFailure::Unreachable),
+    });
+    assert!(w.drain_commands().is_empty());
+    // a revoke result with nothing pending
+    w.send(Ev::TokenRevoked {
+        url: URL.into(),
+        token_id: 7,
+        result: Ok(()),
+    });
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn connection_test_shows_reachability_version_and_user() {
+    let mut w = connected(true);
+
+    w.send(Ev::TestConnectionRequested { url: URL.into() });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::TestConnection {
+            url: URL.into(),
+            storage: TokenStorage::Keychain
+        }]
+    );
+    assert_eq!(w.view().servers[0].connection, ConnectionStatus::Testing);
+
+    let info = ConnectionInfo {
+        version: Some("0.3.1".into()),
+        username: "alice".into(),
+    };
+    w.send(Ev::ConnectionTested {
+        url: URL.into(),
+        result: Ok(info.clone()),
+    });
+    assert_eq!(
+        w.view().servers[0].connection,
+        ConnectionStatus::Reachable(info)
+    );
+
+    w.send(Ev::TestConnectionRequested { url: URL.into() });
+    w.drain_commands();
+    w.send(Ev::ConnectionTested {
+        url: URL.into(),
+        result: Err(ConnectionFailure::Unreachable),
+    });
+    assert_eq!(
+        w.view().servers[0].connection,
+        ConnectionStatus::Failed(ConnectionFailure::Unreachable)
+    );
+}
+
+#[test]
+fn removing_a_server_asks_revokes_then_cleans_up_once_the_revoke_is_answered() {
+    for keychain in [true, false] {
+        for delete_synced in [false, true] {
+            let mut w = connected(keychain);
+            w.send(Ev::RemoveServerRequested { url: URL.into() });
+            assert!(w.drain_commands().is_empty(), "nothing before confirmation");
+            assert_eq!(w.view().pending_server_removal.as_deref(), Some(URL));
+
+            w.send(Ev::RemoveServerConfirmed {
+                delete_synced_indexes: delete_synced,
+            });
+            assert_eq!(
+                w.drain_commands(),
+                [Cmd::RevokeToken {
+                    url: URL.into(),
+                    token_id: 7,
+                    storage: storage(keychain)
+                }]
+            );
+            assert_eq!(w.view().pending_server_removal, None);
+            assert_eq!(w.view().server_leaving.as_deref(), Some(URL));
+            assert_eq!(w.view().servers.len(), 1, "still there until revoked");
+
+            w.send(Ev::TokenRevoked {
+                url: URL.into(),
+                token_id: 7,
+                result: Ok(()),
+            });
+            let cmds = w.drain_commands();
+            let mut expected = vec![Cmd::DeleteSecret {
+                url: URL.into(),
+                storage: storage(keychain),
+            }];
+            if delete_synced {
+                expected.push(Cmd::DeleteSyncedIndexes { url: URL.into() });
+            }
+            assert_eq!(&cmds[..expected.len()], expected.as_slice());
+            assert_eq!(cmds.len(), expected.len() + 1);
+            assert_eq!(config_text(&cmds), DOC);
+            let view = w.view();
+            assert!(view.servers.is_empty());
+            assert_eq!(view.server_leaving, None);
+        }
+    }
+}
+
+#[test]
+fn the_removal_confirmation_can_be_cancelled() {
+    let mut w = connected(true);
+    w.send(Ev::RemoveServerRequested { url: URL.into() });
+    w.send(Ev::RemoveServerCancelled);
+    assert_eq!(w.view().pending_server_removal, None);
+    w.send(Ev::RemoveServerConfirmed {
+        delete_synced_indexes: true,
+    });
+    assert!(w.drain_commands().is_empty());
+    assert_eq!(w.view().servers.len(), 1);
+}
+
+#[test]
+fn signing_out_revokes_and_deletes_the_secret_but_keeps_the_entry_and_synced_indexes() {
+    let mut w = connected(true);
+    w.send(Ev::SignOutRequested { url: URL.into() });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::RevokeToken {
+            url: URL.into(),
+            token_id: 7,
+            storage: TokenStorage::Keychain
+        }]
+    );
+    w.send(Ev::TokenRevoked {
+        url: URL.into(),
+        token_id: 7,
+        result: Ok(()),
+    });
+    let cmds = w.drain_commands();
+    assert_eq!(
+        cmds[0],
+        Cmd::DeleteSecret {
+            url: URL.into(),
+            storage: TokenStorage::Keychain
+        }
+    );
+    assert_eq!(cmds.len(), 2, "no synced-index deletion");
+    let text = config_text(&cmds);
+    let servers = Config::parse(&text).unwrap().servers().to_vec();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].username, "alice");
+    assert_eq!(servers[0].token_id, None);
+    assert!(!text.contains("token_id"));
+    let view = w.view();
+    assert_eq!(view.servers.len(), 1);
+    assert!(!view.servers[0].signed_in);
+}
+
+#[test]
+fn a_failed_revoke_is_shown_and_can_be_skipped() {
+    for remove in [false, true] {
+        let mut w = connected(true);
+        if remove {
+            w.send(Ev::RemoveServerRequested { url: URL.into() });
+            w.send(Ev::RemoveServerConfirmed {
+                delete_synced_indexes: true,
+            });
+        } else {
+            w.send(Ev::SignOutRequested { url: URL.into() });
+        }
+        w.drain_commands();
+        w.send(Ev::TokenRevoked {
+            url: URL.into(),
+            token_id: 7,
+            result: Err(RevokeFailure::Unreachable),
+        });
+        assert!(w.drain_commands().is_empty(), "nothing is cleaned up yet");
+        let view = w.view();
+        assert_eq!(
+            view.server_revoke_error.map(|m| m.id),
+            Some("settings-servers-error-revoke-failed")
+        );
+        assert_eq!(view.servers.len(), 1);
+
+        w.send(Ev::ProceedWithoutRevoking);
+        let cmds = w.drain_commands();
+        assert!(!cmds.iter().any(|c| matches!(c, Cmd::RevokeToken { .. })));
+        assert!(matches!(cmds[0], Cmd::DeleteSecret { .. }));
+        assert_eq!(
+            cmds.iter()
+                .any(|c| matches!(c, Cmd::DeleteSyncedIndexes { .. })),
+            remove
+        );
+        let view = w.view();
+        assert_eq!(view.server_revoke_error, None);
+        assert_eq!(view.server_leaving, None);
+        assert_eq!(view.servers.len(), usize::from(!remove));
+    }
+}
+
+#[test]
+fn cancelling_after_a_failed_revoke_abandons_the_sign_out() {
+    let mut w = connected(true);
+    w.send(Ev::SignOutRequested { url: URL.into() });
+    w.drain_commands();
+    w.send(Ev::TokenRevoked {
+        url: URL.into(),
+        token_id: 7,
+        result: Err(RevokeFailure::ServerError),
+    });
+    w.send(Ev::RemoveServerCancelled);
+    let view = w.view();
+    assert_eq!(view.server_leaving, None);
+    assert_eq!(view.server_revoke_error, None);
+    assert!(view.servers[0].signed_in);
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn signing_in_again_revokes_the_old_token_before_replacing_it() {
+    let mut w = connected(true);
+    sign_in(&mut w, "pw");
+    w.drain_commands();
+    signed_in_with(&mut w, 8, "l64_new");
+    let cmds = w.drain_commands();
+    assert_eq!(
+        cmds[0],
+        Cmd::RevokeToken {
+            url: URL.into(),
+            token_id: 7,
+            storage: TokenStorage::Keychain
+        }
+    );
+    assert!(matches!(cmds[1], Cmd::StoreSecret { .. }));
+    let text = config_text(&cmds);
+    assert!(text.contains("token_id = 8") && !text.contains("token_id = 7"));
+    assert_eq!(Config::parse(&text).unwrap().servers().len(), 1);
+}
+
+#[test]
+fn signing_in_to_a_signed_out_server_sends_no_revoke() {
+    let mut w = connected(true);
+    w.send(Ev::SignOutRequested { url: URL.into() });
+    w.send(Ev::TokenRevoked {
+        url: URL.into(),
+        token_id: 7,
+        result: Ok(()),
+    });
+    w.drain_commands();
+    sign_in(&mut w, "pw");
+    w.drain_commands();
+    signed_in_with(&mut w, 9, "l64_again");
+    let cmds = w.drain_commands();
+    assert!(!cmds.iter().any(|c| matches!(c, Cmd::RevokeToken { .. })));
+    assert!(config_text(&cmds).contains("token_id = 9"));
+}
+
+#[test]
+fn servers_can_be_added_to_an_inline_servers_table() {
+    let doc = format!("servers = {{ \"http://old\" = {{ username = \"bob\" }} }}\n{DOC}");
+    let mut w = SettingsWindow::new(&doc, platform(true)).unwrap();
+    sign_in(&mut w, "pw");
+    w.drain_commands();
+    signed_in(&mut w);
+    let text = config_text(&w.drain_commands());
+    let servers = Config::parse(&text).unwrap().servers().to_vec();
+    assert_eq!(servers.len(), 2);
+    assert!(
+        servers
+            .iter()
+            .any(|s| s.url == URL && s.token_id == Some(7))
+    );
+    assert!(servers.iter().any(|s| s.url == "http://old"));
+}
+
+#[test]
+fn signing_in_leaves_unapplied_database_edits_unapplied() {
+    let mut w = connected(true);
+    let id = row(&w, "media");
+    rename(&mut w, id, "movies");
+    sign_in_to(&mut w, "https://other.example", "pw");
+    w.drain_commands();
+    w.send(Ev::SignInSucceeded {
+        url: "https://other.example".into(),
+        username: "alice".into(),
+        token_id: 3,
+        token: Secret::new("t"),
+    });
+    let text = config_text(&w.drain_commands());
+    assert!(text.contains("databases.media") && !text.contains("movies"));
+    let view = w.view();
+    assert!(view.dirty);
+    assert_eq!(view.databases[0].name, "movies");
+
+    w.send(Ev::Apply);
+    let text = config_text(&w.drain_commands());
+    assert!(text.contains("databases.movies"));
+    assert_eq!(Config::parse(&text).unwrap().servers().len(), 2);
+}
+
+const OTHER: &str = "https://other.example";
+
+fn sign_in_other(w: &mut SettingsWindow) {
+    sign_in_to(w, OTHER, "pw");
+    w.send(Ev::SignInSucceeded {
+        url: OTHER.into(),
+        username: "alice".into(),
+        token_id: 3,
+        token: Secret::new("t"),
+    });
+    w.drain_commands();
+}
+
+fn servers_of(w: &SettingsWindow) -> Vec<(String, bool)> {
+    w.view()
+        .servers
+        .iter()
+        .map(|s| (s.url.clone(), s.signed_in))
+        .collect()
+}
+
+#[test]
+fn one_server_operation_runs_at_a_time() {
+    // a removal confirmation cannot overwrite a sign-out in progress
+    let mut w = connected(true);
+    sign_in_other(&mut w);
+    w.send(Ev::SignOutRequested { url: URL.into() });
+    w.drain_commands();
+    w.send(Ev::RemoveServerRequested { url: OTHER.into() });
+    assert_eq!(w.view().pending_server_removal, None);
+    w.send(Ev::RemoveServerConfirmed {
+        delete_synced_indexes: true,
+    });
+    assert!(w.drain_commands().is_empty());
+    w.send(Ev::TokenRevoked {
+        url: URL.into(),
+        token_id: 7,
+        result: Ok(()),
+    });
+    w.drain_commands();
+    assert_eq!(
+        servers_of(&w),
+        [(URL.to_string(), false), (OTHER.to_string(), true)]
+    );
+
+    // and a sign-out cannot start while a removal awaits confirmation
+    let mut w = connected(true);
+    sign_in_other(&mut w);
+    w.send(Ev::RemoveServerRequested { url: OTHER.into() });
+    w.send(Ev::SignOutRequested { url: URL.into() });
+    w.send(Ev::RemoveServerRequested { url: URL.into() });
+    assert!(w.drain_commands().is_empty());
+    assert_eq!(w.view().pending_server_removal.as_deref(), Some(OTHER));
+    w.send(Ev::RemoveServerConfirmed {
+        delete_synced_indexes: false,
+    });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::RevokeToken {
+            url: OTHER.into(),
+            token_id: 3,
+            storage: TokenStorage::Keychain
+        }]
+    );
+}
+
+#[test]
+fn signing_in_is_refused_while_the_same_server_is_being_left() {
+    let mut w = connected(true);
+    w.send(Ev::SignOutRequested { url: URL.into() });
+    w.drain_commands();
+    sign_in(&mut w, "pw");
+    assert!(w.drain_commands().is_empty());
+    assert!(!w.view().server_sign_in_pending);
+    w.send(Ev::TokenRevoked {
+        url: URL.into(),
+        token_id: 7,
+        result: Ok(()),
+    });
+    w.drain_commands();
+    sign_in(&mut w, "pw");
+    assert_eq!(w.drain_commands().len(), 1, "allowed once idle");
+}
+
+#[test]
+fn sign_out_is_refused_while_a_sign_in_is_pending() {
+    let mut w = connected(true);
+    sign_in_to(&mut w, OTHER, "pw");
+    w.drain_commands();
+    w.send(Ev::SignOutRequested { url: URL.into() });
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn cancel_does_not_abandon_a_revoke_that_is_still_running() {
+    let mut w = connected(true);
+    w.send(Ev::SignOutRequested { url: URL.into() });
+    w.drain_commands();
+    w.send(Ev::RemoveServerCancelled);
+    assert_eq!(w.view().server_leaving.as_deref(), Some(URL));
+    w.send(Ev::TokenRevoked {
+        url: URL.into(),
+        token_id: 7,
+        result: Ok(()),
+    });
+    assert!(matches!(w.drain_commands()[0], Cmd::DeleteSecret { .. }));
+    assert!(!w.view().servers[0].signed_in);
+}
+
+#[test]
+fn a_revoke_answer_for_another_token_is_ignored() {
+    let mut w = connected(true);
+    w.send(Ev::SignOutRequested { url: URL.into() });
+    w.drain_commands();
+    w.send(Ev::TokenRevoked {
+        url: URL.into(),
+        token_id: 99,
+        result: Ok(()),
+    });
+    assert!(w.drain_commands().is_empty());
+    assert_eq!(w.view().server_leaving.as_deref(), Some(URL));
+}
+
+#[test]
+fn signing_in_again_with_another_storage_deletes_the_old_secret() {
+    let doc = format!(
+        "{DOC}\n[servers.\"{URL}\"]\nusername = \"alice\"\ntoken_id = 7\ntoken_storage = \"file\"\n"
+    );
+    let mut w = SettingsWindow::new(&doc, platform(true)).unwrap();
+    sign_in(&mut w, "pw");
+    w.drain_commands();
+    signed_in_with(&mut w, 8, "new");
+    let cmds = w.drain_commands();
+    assert_eq!(
+        cmds[0],
+        Cmd::RevokeToken {
+            url: URL.into(),
+            token_id: 7,
+            storage: TokenStorage::File
+        }
+    );
+    assert!(matches!(
+        cmds[1],
+        Cmd::StoreSecret {
+            storage: TokenStorage::Keychain,
+            ..
+        }
+    ));
+    assert_eq!(
+        cmds[2],
+        Cmd::DeleteSecret {
+            url: URL.into(),
+            storage: TokenStorage::File
+        }
+    );
+}
+
+#[test]
+fn connection_results_are_accepted_only_while_testing_a_signed_in_server() {
+    let info = ConnectionInfo {
+        version: None,
+        username: "alice".into(),
+    };
+    let mut w = connected(true);
+    w.send(Ev::ConnectionTested {
+        url: URL.into(),
+        result: Ok(info.clone()),
+    });
+    assert_eq!(w.view().servers[0].connection, ConnectionStatus::Untested);
+
+    w.send(Ev::TestConnectionRequested { url: URL.into() });
+    w.send(Ev::SignOutRequested { url: URL.into() });
+    w.send(Ev::TokenRevoked {
+        url: URL.into(),
+        token_id: 7,
+        result: Ok(()),
+    });
+    w.drain_commands();
+    w.send(Ev::ConnectionTested {
+        url: URL.into(),
+        result: Ok(info),
+    });
+    assert_eq!(w.view().servers[0].connection, ConnectionStatus::Untested);
+}
+
+#[test]
+fn servers_show_and_old_tokens_are_revoked_even_when_a_database_is_invalid() {
+    let doc = format!(
+        "{DOC}\n[databases.bad]\ntransform = \"bogus\"\n\n[servers.\"{URL}\"]\nusername = \"alice\"\ntoken_id = 7\n"
+    );
+    let mut w = SettingsWindow::new(&doc, platform(true)).unwrap();
+    assert_eq!(servers_of(&w), [(URL.to_string(), true)]);
+    sign_in(&mut w, "pw");
+    w.drain_commands();
+    signed_in_with(&mut w, 8, "new");
+    assert!(matches!(
+        w.drain_commands()[0],
+        Cmd::RevokeToken { token_id: 7, .. }
+    ));
 }

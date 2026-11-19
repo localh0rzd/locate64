@@ -105,6 +105,17 @@ async fn healthz_answers_without_auth() {
 }
 
 #[tokio::test]
+async fn version_is_public_and_reports_the_server_version() {
+    let h = Harness::start().await;
+    let r = h.http.get(h.url("/api/v1/version")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"version": env!("CARGO_PKG_VERSION")})
+    );
+}
+
+#[tokio::test]
 async fn sign_in_succeeds_with_the_right_password_and_fails_with_a_wrong_one() {
     let h = Harness::start().await;
     assert_eq!(h.sign_in(ADMIN_PASSWORD).await.status(), 200);

@@ -1,4 +1,4 @@
-use locate64_core::{Config, TransformPreset};
+use locate64_core::{Config, TokenStorage, TransformPreset};
 
 const VALID: &str = r#"
 [databases.media]
@@ -201,4 +201,45 @@ fn a_compiled_in_custom_transform_id_is_accepted() {
     let db = config.database("m").unwrap();
     assert_eq!(db.transform(), TransformPreset::Custom);
     assert_eq!(db.transform_id(), Some("de-t-de-d0-ascii"));
+}
+
+#[test]
+fn servers_are_parsed_with_their_token_state() {
+    let c = Config::parse(
+        r#"
+[servers."https://nas.example:8443"]
+username = "alice"
+token_id = 7
+token_storage = "file"
+
+[servers."http://home"]
+username = "bob"
+"#,
+    )
+    .unwrap();
+    let s = c.servers();
+    assert_eq!(s.len(), 2);
+    assert_eq!(s[0].url, "http://home");
+    assert_eq!(s[0].username, "bob");
+    assert_eq!(s[0].token_id, None);
+    assert_eq!(s[0].token_storage, TokenStorage::Keychain);
+    assert_eq!(s[1].url, "https://nas.example:8443");
+    assert_eq!(s[1].token_id, Some(7));
+    assert_eq!(s[1].token_storage, TokenStorage::File);
+}
+
+#[test]
+fn bad_server_entries_are_config_errors() {
+    for bad in [
+        "[servers.\"http://h\"]\nusername = \"a\"\ntoken_storage = \"floppy\"\n",
+        "[servers.\"http://h\"]\ntoken_id = 1\n",
+    ] {
+        assert!(Config::parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn unknown_server_keys_are_tolerated() {
+    let c = Config::parse("[servers.\"http://h\"]\nusername = \"a\"\nfingerprint = \"x\"\n");
+    assert_eq!(c.unwrap().servers().len(), 1);
 }

@@ -6,12 +6,99 @@
 //! and unknown keys survive; validation is the core [`Config`] module's.
 
 pub use crate::message::{Message, MessageArg};
-use crate::{Config, ConfigError};
+use crate::{Config, ConfigError, ServerDef, TokenStorage};
 use toml_edit::{DocumentMut, Item};
 
-/// Platform inputs. Empty for now; later issues add native/web, Admin, etc.
+/// The API token name used when the host gives no device name.
+pub const DEFAULT_TOKEN_NAME: &str = "locate64";
+
+/// Platform inputs. Later issues add native/web, Admin, etc.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Platform {}
+pub struct Platform {
+    /// Whether the host has an OS keychain to store API tokens in.
+    pub keychain: bool,
+    /// A name for this device, shown in the Server's token list.
+    pub device_name: Option<String>,
+}
+
+/// A password or API token: `Debug` never shows it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    /// Wraps a secret value.
+    pub fn new(value: impl Into<String>) -> Secret {
+        Secret(value.into())
+    }
+
+    /// The secret itself; only for the host's I/O.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("***")
+    }
+}
+
+/// Why a sign-in failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SignInFailure {
+    /// The Server rejected the user name or password.
+    InvalidCredentials,
+    /// Too many attempts; try again after this many seconds.
+    TooManyAttempts {
+        /// Seconds until the next attempt is allowed.
+        retry_after: u64,
+    },
+    /// The Server could not be reached.
+    Unreachable,
+    /// The Server answered with an error or something unexpected.
+    ServerError,
+}
+
+/// Why revoking an API token failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RevokeFailure {
+    /// The Server could not be reached.
+    Unreachable,
+    /// The Server answered with an error.
+    ServerError,
+}
+
+/// Why a connection test failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectionFailure {
+    /// The Server could not be reached.
+    Unreachable,
+    /// The Server answered but rejected the stored token.
+    Unauthorized,
+}
+
+/// What a successful connection test found out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectionInfo {
+    /// The Server's version; `None` for Servers without `/api/v1/version`.
+    pub version: Option<String>,
+    /// The User the stored token belongs to.
+    pub username: String,
+}
+
+/// The state of a Server's connection test.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ConnectionStatus {
+    /// Not tested yet.
+    #[default]
+    Untested,
+    /// A test is running.
+    Testing,
+    /// The Server answered.
+    Reachable(ConnectionInfo),
+    /// The test failed.
+    Failed(ConnectionFailure),
+}
 
 /// Opaque identity of a Database row, stable across edits and Applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -38,6 +125,74 @@ pub enum SettingsWindowEvent {
     Apply,
     /// Discard the edits since the last Apply.
     Cancel,
+    /// The user submitted the add-Server form.
+    SignInSubmitted {
+        /// The Server's base URL, as typed.
+        url: String,
+        /// The User name.
+        username: String,
+        /// The password; only ever forwarded in [`SettingsWindowCommand::SignIn`].
+        password: Secret,
+    },
+    /// The host exchanged the password for an API token.
+    SignInSucceeded {
+        /// The Server's base URL, as in the `SignIn` command.
+        url: String,
+        /// The signed-in User.
+        username: String,
+        /// The API token's id, for revoking it later.
+        token_id: i64,
+        /// The API token's value.
+        token: Secret,
+    },
+    /// The sign-in did not succeed.
+    SignInFailed {
+        /// Why.
+        reason: SignInFailure,
+    },
+    /// The user asked to test a Server's connection.
+    TestConnectionRequested {
+        /// The Server's base URL.
+        url: String,
+    },
+    /// The host's connection test finished.
+    ConnectionTested {
+        /// The Server's base URL.
+        url: String,
+        /// What it found.
+        result: Result<ConnectionInfo, ConnectionFailure>,
+    },
+    /// The user asked to remove a Server (asks for confirmation).
+    RemoveServerRequested {
+        /// The Server's base URL.
+        url: String,
+    },
+    /// The user confirmed the pending removal.
+    RemoveServerConfirmed {
+        /// Whether to also delete the Server's Synced indexes.
+        delete_synced_indexes: bool,
+    },
+    /// The user backed out of the removal confirmation, or abandoned a
+    /// sign-out / removal whose revoke failed.
+    RemoveServerCancelled,
+    /// The user asked to sign out of a Server (keeps the entry and Synced indexes).
+    SignOutRequested {
+        /// The Server's base URL.
+        url: String,
+    },
+    /// The host's answer to `RevokeToken`. The host answers every
+    /// `RevokeToken`; answers matching no revoke the model waits for are
+    /// ignored. A token the Server no longer knows (404) counts as `Ok`.
+    TokenRevoked {
+        /// The Server's base URL.
+        url: String,
+        /// The id of the token that was revoked.
+        token_id: i64,
+        /// Whether the revoke worked.
+        result: Result<(), RevokeFailure>,
+    },
+    /// After a failed revoke, sign out / remove anyway.
+    ProceedWithoutRevoking,
 }
 
 /// A side effect the host should perform.
@@ -48,6 +203,77 @@ pub enum SettingsWindowCommand {
         /// The whole TOML document.
         text: String,
     },
+    /// Sign in (`POST /api/v1/session`, which sets a session cookie), then
+    /// create an API token named `token_name` (`POST /api/v1/tokens`, which
+    /// needs the cookie and an `X-Locate64-Csrf` header) and end the session
+    /// (`DELETE /api/v1/session`, same headers). Answer with `SignInSucceeded`
+    /// or `SignInFailed`.
+    SignIn {
+        /// The Server's base URL, normalised.
+        url: String,
+        /// The User name.
+        username: String,
+        /// The password: carried by this command and no other.
+        password: Secret,
+        /// The name for the new API token.
+        token_name: String,
+    },
+    /// Store the API token (in the OS keychain or the `0600` token file).
+    StoreSecret {
+        /// The Server's base URL (the entry's key).
+        url: String,
+        /// The API token.
+        secret: Secret,
+        /// Where to put it.
+        storage: TokenStorage,
+    },
+    /// Delete the stored API token.
+    DeleteSecret {
+        /// The Server's base URL.
+        url: String,
+        /// Where it is kept.
+        storage: TokenStorage,
+    },
+    /// Test reachability and the User with the stored token: `GET
+    /// /api/v1/version` (public; absent on older Servers, then the version is
+    /// unknown) and `GET /api/v1/user`. Answer with `ConnectionTested`.
+    TestConnection {
+        /// The Server's base URL.
+        url: String,
+        /// Where the token is kept.
+        storage: TokenStorage,
+    },
+    /// Revoke an API token (`DELETE /api/v1/tokens/{id}`), authenticating
+    /// with the stored token. Do this before any `StoreSecret` or
+    /// `DeleteSecret` that follows. Always answer with `TokenRevoked`; when
+    /// the revoke was issued because of a repeated sign-in the model ignores
+    /// the answer.
+    RevokeToken {
+        /// The Server's base URL.
+        url: String,
+        /// The id of the token to revoke.
+        token_id: i64,
+        /// Where the token used to authenticate is kept.
+        storage: TokenStorage,
+    },
+    /// Delete every Synced index of this Server.
+    DeleteSyncedIndexes {
+        /// The Server's base URL.
+        url: String,
+    },
+}
+
+/// One Server of the Servers section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerView {
+    /// The Server's base URL.
+    pub url: String,
+    /// The User signed in as (or last signed in as).
+    pub username: String,
+    /// Whether the Server has an API token.
+    pub signed_in: bool,
+    /// The last connection test.
+    pub connection: ConnectionStatus,
 }
 
 /// One Database row of the Databases section.
@@ -72,6 +298,23 @@ pub struct ViewState {
     pub dirty: bool,
     /// Whether Apply would do something (dirty and valid).
     pub apply_enabled: bool,
+    /// Servers in URL order.
+    pub servers: Vec<ServerView>,
+    /// A sign-in is waiting for the host.
+    pub server_sign_in_pending: bool,
+    /// Why the last sign-in failed.
+    pub server_sign_in_error: Option<Message>,
+    /// What is wrong with the URL of the last submit.
+    pub server_url_error: Option<Message>,
+    /// Shown on the add-Server form when there is no keychain, so tokens go
+    /// to a file.
+    pub token_storage_note: Option<Message>,
+    /// The Server whose removal awaits confirmation.
+    pub pending_server_removal: Option<String>,
+    /// The Server being signed out of or removed, waiting for its revoke.
+    pub server_leaving: Option<String>,
+    /// Why that revoke failed; offer "proceed anyway".
+    pub server_revoke_error: Option<Message>,
 }
 
 struct DatabaseDraft {
@@ -87,11 +330,44 @@ pub struct SettingsWindow {
     applied: DocumentMut,
     databases: Vec<DatabaseDraft>,
     commands: Vec<SettingsWindowCommand>,
+    /// The Servers of `applied`, parsed from its `[servers]` table alone.
+    server_defs: Vec<ServerDef>,
+    keychain: bool,
+    token_name: String,
+    connections: Vec<(String, ConnectionStatus)>,
+    /// The (normalised) URL of the sign-in the host is working on.
+    sign_in_pending: Option<String>,
+    sign_in_error: Option<Message>,
+    url_error: Option<Message>,
+    /// The Server whose removal awaits confirmation.
+    pending_removal: Option<String>,
+    leaving: Option<Leaving>,
+}
+
+#[derive(Clone, Copy)]
+enum LeaveKind {
+    SignOut,
+    Remove { delete_synced_indexes: bool },
+}
+
+/// A sign-out or removal in progress.
+struct Leaving {
+    url: String,
+    kind: LeaveKind,
+    /// The token being revoked.
+    token_id: Option<i64>,
+    revoke_failed: bool,
+}
+
+impl Leaving {
+    fn matches(&self, url: &str, token_id: i64) -> bool {
+        self.url == url && self.token_id == Some(token_id)
+    }
 }
 
 impl SettingsWindow {
     /// A model over the config document `config_text`.
-    pub fn new(config_text: &str, _platform: Platform) -> Result<SettingsWindow, ConfigError> {
+    pub fn new(config_text: &str, platform: Platform) -> Result<SettingsWindow, ConfigError> {
         let applied: DocumentMut = config_text
             .parse()
             .map_err(|e: toml_edit::TomlError| ConfigError::Syntax(e.to_string()))?;
@@ -105,9 +381,21 @@ impl SettingsWindow {
             })
             .collect();
         Ok(SettingsWindow {
+            server_defs: parse_servers(&applied),
             applied,
             databases,
             commands: Vec::new(),
+            keychain: platform.keychain,
+            token_name: match platform.device_name.as_deref().map(str::trim) {
+                Some(d) if !d.is_empty() => format!("{DEFAULT_TOKEN_NAME} ({d})"),
+                _ => DEFAULT_TOKEN_NAME.to_string(),
+            },
+            connections: Vec::new(),
+            sign_in_pending: None,
+            sign_in_error: None,
+            url_error: None,
+            pending_removal: None,
+            leaving: None,
         })
     }
 
@@ -132,6 +420,7 @@ impl SettingsWindow {
                     text: doc.to_string(),
                 });
                 self.applied = doc;
+                self.server_defs = parse_servers(&self.applied);
                 for d in &mut self.databases {
                     d.applied = d.name.clone();
                 }
@@ -141,7 +430,235 @@ impl SettingsWindow {
                     d.name = d.applied.clone();
                 }
             }
+            SettingsWindowEvent::SignInSubmitted {
+                url,
+                username,
+                password,
+            } => self.sign_in_submitted(&url, username, password),
+            SettingsWindowEvent::SignInSucceeded {
+                url,
+                username,
+                token_id,
+                token,
+            } => self.sign_in_succeeded(url, &username, token_id, token),
+            SettingsWindowEvent::SignInFailed { reason } => {
+                if self.sign_in_pending.take().is_some() {
+                    self.sign_in_error = Some(sign_in_failure_message(reason));
+                }
+            }
+            SettingsWindowEvent::TestConnectionRequested { url } => {
+                let Some(server) = self.signed_in_server(&url) else {
+                    return;
+                };
+                self.set_connection(&url, ConnectionStatus::Testing);
+                self.commands.push(SettingsWindowCommand::TestConnection {
+                    url,
+                    storage: server.token_storage,
+                });
+            }
+            SettingsWindowEvent::ConnectionTested { url, result } => {
+                let testing = self
+                    .connections
+                    .iter()
+                    .any(|(u, c)| *u == url && *c == ConnectionStatus::Testing);
+                if !testing || self.signed_in_server(&url).is_none() {
+                    return;
+                }
+                let status = match result {
+                    Ok(info) => ConnectionStatus::Reachable(info),
+                    Err(failure) => ConnectionStatus::Failed(failure),
+                };
+                self.set_connection(&url, status);
+            }
+            SettingsWindowEvent::RemoveServerRequested { url } => {
+                if !self.busy() && self.server(&url).is_some() {
+                    self.pending_removal = Some(url);
+                }
+            }
+            SettingsWindowEvent::RemoveServerConfirmed {
+                delete_synced_indexes,
+            } => {
+                if self.sign_in_pending.is_none()
+                    && self.leaving.is_none()
+                    && let Some(url) = self.pending_removal.take()
+                {
+                    self.start_leaving(
+                        url,
+                        LeaveKind::Remove {
+                            delete_synced_indexes,
+                        },
+                    );
+                }
+            }
+            SettingsWindowEvent::RemoveServerCancelled => {
+                self.pending_removal = None;
+                if self.leaving.as_ref().is_some_and(|l| l.revoke_failed) {
+                    self.leaving = None;
+                }
+            }
+            SettingsWindowEvent::SignOutRequested { url } => {
+                if !self.busy() && self.server(&url).is_some() {
+                    self.start_leaving(url, LeaveKind::SignOut);
+                }
+            }
+            SettingsWindowEvent::TokenRevoked {
+                url,
+                token_id,
+                result,
+            } => match (&mut self.leaving, result) {
+                (Some(l), Ok(())) if l.matches(&url, token_id) => self.finish_leaving(),
+                (Some(l), Err(_)) if l.matches(&url, token_id) => l.revoke_failed = true,
+                _ => {}
+            },
+            SettingsWindowEvent::ProceedWithoutRevoking => {
+                if self.leaving.as_ref().is_some_and(|l| l.revoke_failed) {
+                    self.finish_leaving();
+                }
+            }
         }
+    }
+
+    fn sign_in_submitted(&mut self, url: &str, username: String, password: Secret) {
+        if self.busy() {
+            return;
+        }
+        self.sign_in_error = None;
+        let Some(url) = normalise_server_url(url) else {
+            self.url_error = Some(Message::plain("settings-servers-error-invalid-url"));
+            return;
+        };
+        self.url_error = None;
+        self.sign_in_pending = Some(url.clone());
+        self.commands.push(SettingsWindowCommand::SignIn {
+            url,
+            username,
+            password,
+            token_name: self.token_name.clone(),
+        });
+    }
+
+    fn sign_in_succeeded(&mut self, url: String, username: &str, token_id: i64, token: Secret) {
+        if self.sign_in_pending.as_deref() != Some(url.as_str()) {
+            return;
+        }
+        self.sign_in_pending = None;
+        // the old token goes first: the host authenticates the revoke with
+        // the secret that StoreSecret is about to replace
+        if let Some(old) = self.server(&url)
+            && let Some(old_id) = old.token_id
+        {
+            self.commands.push(SettingsWindowCommand::RevokeToken {
+                url: url.clone(),
+                token_id: old_id,
+                storage: old.token_storage,
+            });
+        }
+        let storage = if self.keychain {
+            TokenStorage::Keychain
+        } else {
+            TokenStorage::File
+        };
+        self.commands.push(SettingsWindowCommand::StoreSecret {
+            url: url.clone(),
+            secret: token,
+            storage,
+        });
+        if let Some(old) = self.server(&url)
+            && old.token_storage != storage
+        {
+            self.commands.push(SettingsWindowCommand::DeleteSecret {
+                url: url.clone(),
+                storage: old.token_storage,
+            });
+        }
+        set_server(&mut self.applied, &url, username, Some(token_id), storage);
+        self.connections.retain(|(u, _)| *u != url);
+        self.write_applied();
+    }
+
+    fn start_leaving(&mut self, url: String, kind: LeaveKind) {
+        let Some(server) = self.server(&url) else {
+            return;
+        };
+        let token_id = server.token_id;
+        let storage = server.token_storage;
+        self.leaving = Some(Leaving {
+            url: url.clone(),
+            kind,
+            token_id,
+            revoke_failed: false,
+        });
+        match token_id {
+            Some(token_id) => self.commands.push(SettingsWindowCommand::RevokeToken {
+                url,
+                token_id,
+                storage,
+            }),
+            None => self.finish_leaving(),
+        }
+    }
+
+    /// The revoke is done (or skipped): clean up and write the config.
+    fn finish_leaving(&mut self) {
+        let Some(leaving) = self.leaving.take() else {
+            return;
+        };
+        let url = leaving.url;
+        let Some(storage) = self.server(&url).map(|s| s.token_storage) else {
+            return;
+        };
+        self.commands.push(SettingsWindowCommand::DeleteSecret {
+            url: url.clone(),
+            storage,
+        });
+        match leaving.kind {
+            LeaveKind::Remove {
+                delete_synced_indexes,
+            } => {
+                if delete_synced_indexes {
+                    self.commands
+                        .push(SettingsWindowCommand::DeleteSyncedIndexes { url: url.clone() });
+                }
+                remove_server(&mut self.applied, &url);
+            }
+            LeaveKind::SignOut => clear_token(&mut self.applied, &url),
+        }
+        self.connections.retain(|(u, _)| *u != url);
+        self.write_applied();
+    }
+
+    /// The Servers of the last applied document.
+    fn servers(&self) -> Vec<ServerDef> {
+        self.server_defs.clone()
+    }
+
+    fn server(&self, url: &str) -> Option<ServerDef> {
+        self.server_defs.iter().find(|s| s.url == url).cloned()
+    }
+
+    /// Whether a Server operation is under way: sign-in, removal
+    /// confirmation, or sign-out / removal.
+    fn busy(&self) -> bool {
+        self.sign_in_pending.is_some() || self.pending_removal.is_some() || self.leaving.is_some()
+    }
+
+    fn signed_in_server(&self, url: &str) -> Option<ServerDef> {
+        self.server(url).filter(|s| s.token_id.is_some())
+    }
+
+    fn set_connection(&mut self, url: &str, status: ConnectionStatus) {
+        match self.connections.iter_mut().find(|(u, _)| u == url) {
+            Some((_, s)) => *s = status,
+            None => self.connections.push((url.to_string(), status)),
+        }
+    }
+
+    /// Writes the last applied document (without unapplied edits).
+    fn write_applied(&mut self) {
+        self.server_defs = parse_servers(&self.applied);
+        self.commands.push(SettingsWindowCommand::WriteConfig {
+            text: self.applied.to_string(),
+        });
     }
 
     /// Takes the side effects queued since the last call.
@@ -167,6 +684,33 @@ impl SettingsWindow {
             form_errors: problems.form,
             dirty: self.dirty(),
             apply_enabled,
+            servers: self
+                .servers()
+                .into_iter()
+                .map(|s| ServerView {
+                    signed_in: s.token_id.is_some(),
+                    connection: self
+                        .connections
+                        .iter()
+                        .find(|(u, _)| *u == s.url)
+                        .map(|(_, c)| c.clone())
+                        .unwrap_or_default(),
+                    url: s.url,
+                    username: s.username,
+                })
+                .collect(),
+            server_sign_in_pending: self.sign_in_pending.is_some(),
+            server_sign_in_error: self.sign_in_error.clone(),
+            server_url_error: self.url_error.clone(),
+            token_storage_note: (!self.keychain)
+                .then_some(Message::plain("settings-servers-token-in-file")),
+            pending_server_removal: self.pending_removal.clone(),
+            server_leaving: self.leaving.as_ref().map(|l| l.url.clone()),
+            server_revoke_error: self
+                .leaving
+                .as_ref()
+                .filter(|l| l.revoke_failed)
+                .map(|_| Message::plain("settings-servers-error-revoke-failed")),
         }
     }
 
@@ -265,5 +809,107 @@ fn rename_databases(doc: &mut DocumentMut, all: &[DatabaseDraft], kept: &[&Datab
     }
     for (name, item) in entries {
         table.insert(&name, item);
+    }
+}
+
+/// Adds or updates a Server entry in place.
+fn set_server(
+    doc: &mut DocumentMut,
+    url: &str,
+    username: &str,
+    token_id: Option<i64>,
+    storage: TokenStorage,
+) {
+    let root = doc.as_table_mut();
+    if root.get("servers").is_none() {
+        let mut t = toml_edit::Table::new();
+        t.set_implicit(true);
+        root.insert("servers", Item::Table(t));
+    }
+    let Some(servers) = root.get_mut("servers").and_then(Item::as_table_like_mut) else {
+        return;
+    };
+    if servers.get(url).is_none() {
+        servers.insert(url, Item::Table(toml_edit::Table::new()));
+    }
+    let Some(entry) = servers.get_mut(url).and_then(Item::as_table_like_mut) else {
+        return;
+    };
+    entry.insert("username", toml_edit::value(username));
+    match token_id {
+        Some(id) => {
+            entry.insert("token_id", toml_edit::value(id));
+        }
+        None => {
+            entry.remove("token_id");
+        }
+    }
+    entry.insert("token_storage", toml_edit::value(storage.as_str()));
+}
+
+/// Marks a Server signed out: the entry stays, its token id goes.
+fn clear_token(doc: &mut DocumentMut, url: &str) {
+    if let Some(entry) = doc
+        .get_mut("servers")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|t| t.get_mut(url))
+        .and_then(Item::as_table_like_mut)
+    {
+        entry.remove("token_id");
+    }
+}
+
+fn remove_server(doc: &mut DocumentMut, url: &str) {
+    let Some(servers) = doc.get_mut("servers").and_then(Item::as_table_like_mut) else {
+        return;
+    };
+    servers.remove(url);
+    if servers.is_empty() {
+        doc.remove("servers");
+    }
+}
+
+/// `http`/`https` URL with a host (lowercased) and no user info, without
+/// trailing slashes; `None` if it is not one.
+fn normalise_server_url(input: &str) -> Option<String> {
+    let input = input.trim();
+    let (scheme, rest) = input.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..host_end];
+    if host.is_empty()
+        || host.starts_with(':')
+        || host.contains('@')
+        || rest.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let url = format!(
+        "{scheme}://{}{}",
+        host.to_ascii_lowercase(),
+        &rest[host_end..]
+    );
+    Some(url.trim_end_matches('/').to_string())
+}
+
+/// The Servers in `doc`'s `[servers]` table; none when that table is bad.
+fn parse_servers(doc: &DocumentMut) -> Vec<ServerDef> {
+    Config::parse_servers(&doc.to_string()).unwrap_or_default()
+}
+
+fn sign_in_failure_message(reason: SignInFailure) -> Message {
+    match reason {
+        SignInFailure::InvalidCredentials => {
+            Message::plain("settings-servers-error-invalid-credentials")
+        }
+        SignInFailure::TooManyAttempts { retry_after } => Message {
+            id: "settings-servers-error-too-many-attempts",
+            args: vec![("retry_after", MessageArg::Number(retry_after))],
+        },
+        SignInFailure::Unreachable => Message::plain("settings-servers-error-unreachable"),
+        SignInFailure::ServerError => Message::plain("settings-servers-error-server"),
     }
 }

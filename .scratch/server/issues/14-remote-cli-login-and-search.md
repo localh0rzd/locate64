@@ -14,3 +14,4 @@
 ## Comments
 
 - From 03: sign-in (`POST /api/v1/session`) returns only a session cookie, no token. `remote login` must sign in, then `POST /api/v1/tokens {name}` with that cookie plus a non-empty `X-Locate64-Csrf` header, and store the returned token.
+- From settings-window/06: the client-side `[servers."<url>"]` schema lives in core `Config` (`ServerDef`, `TokenStorage`, `Config::servers()` / `parse_servers`); reuse it for `remote login`.

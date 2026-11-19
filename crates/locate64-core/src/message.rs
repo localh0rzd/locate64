@@ -17,3 +17,13 @@ pub struct Message {
     /// Named arguments.
     pub args: Vec<(&'static str, MessageArg)>,
 }
+
+impl Message {
+    /// A message without arguments.
+    pub fn plain(id: &'static str) -> Message {
+        Message {
+            id,
+            args: Vec::new(),
+        }
+    }
+}

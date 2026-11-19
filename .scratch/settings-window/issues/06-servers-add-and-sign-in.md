@@ -4,9 +4,13 @@
 
 **Blocked by:** 01; external prerequisite: `.scratch/server/issues/03` (tokens)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The password never appears in any command other than the sign-in call, nor in the written config
-- [ ] Successful sign-in emits a store-secret command and writes the Server entry
-- [ ] No-keychain input stores to the file and shows the note
-- [ ] Remove emits revoke, delete-secret, and (after confirmation) delete-Synced-index commands
+- [x] The password never appears in any command other than the sign-in call, nor in the written config
+- [x] Successful sign-in emits a store-secret command and writes the Server entry
+- [x] No-keychain input stores to the file and shows the note
+- [x] Remove emits revoke, delete-secret, and (after confirmation) delete-Synced-index commands
+
+## Comments
+
+- Done at model level (`settings_window.rs`; `[servers]` schema in core `Config`, `Config::parse_servers`). One Server operation (sign-in, sign-out, remove) runs at a time; revokes are answered with `TokenRevoked { url, token_id }` before secrets are deleted. Server gained public `GET /api/v1/version`. Host side (keychain backends, HTTP calls, `0600` token file) is NOT wired into `locate64-gui`; that moves to settings-window/16.

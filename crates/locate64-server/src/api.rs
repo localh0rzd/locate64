@@ -223,6 +223,10 @@ pub(crate) type Shared = State<Arc<AppState>>;
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .route(
+            "/api/v1/version",
+            get(|| async { Json(json!({"version": env!("CARGO_PKG_VERSION")})) }),
+        )
         .route("/api/v1/session", post(sign_in).delete(sign_out))
         .route("/api/v1/user", get(current_user))
         .route("/api/v1/tokens", get(list_tokens).post(create_token))

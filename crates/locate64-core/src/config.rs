@@ -91,6 +91,60 @@ impl std::error::Error for ConfigError {}
 struct RawConfig {
     #[serde(default)]
     databases: BTreeMap<String, RawDatabase>,
+    #[serde(default)]
+    servers: BTreeMap<String, RawServer>,
+}
+
+#[derive(Deserialize)]
+struct RawServersOnly {
+    #[serde(default)]
+    servers: BTreeMap<String, RawServer>,
+}
+
+/// Unknown keys are tolerated, unlike in Databases: later client versions
+/// add Server keys (certificate pins, sync options) and a newer client's
+/// config must not break an older one.
+#[derive(Deserialize)]
+struct RawServer {
+    username: String,
+    token_id: Option<i64>,
+    #[serde(default)]
+    token_storage: TokenStorage,
+}
+
+/// Where a Server's API token is kept.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TokenStorage {
+    /// The OS keychain.
+    #[default]
+    Keychain,
+    /// A `0600` file in the config directory.
+    File,
+}
+
+impl TokenStorage {
+    /// The value written to the config file.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Keychain => "keychain",
+            Self::File => "file",
+        }
+    }
+}
+
+/// A Server the client knows, from the `[servers]` table. Its API token is
+/// not in the config; see [`TokenStorage`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerDef {
+    /// The Server's base URL.
+    pub url: String,
+    /// The User signed in as.
+    pub username: String,
+    /// The id of the API token, `None` once signed out.
+    pub token_id: Option<i64>,
+    /// Where the token is kept.
+    pub token_storage: TokenStorage,
 }
 
 #[derive(Deserialize)]
@@ -197,6 +251,7 @@ impl DatabaseDef {
 #[derive(Clone, Debug)]
 pub struct Config {
     databases: Vec<DatabaseDef>,
+    servers: Vec<ServerDef>,
 }
 
 /// Whether `name` is a valid Database name: letters, digits, `_`, `-` and
@@ -263,7 +318,21 @@ impl Config {
             .into_iter()
             .map(|(name, db)| validate_database(name, db))
             .collect::<Result<_, _>>()?;
-        Ok(Config { databases })
+        let servers = server_defs(raw.servers);
+        Ok(Config { databases, servers })
+    }
+
+    /// The Servers of `toml_text` alone, in URL order, whether or not the
+    /// Databases are valid.
+    pub fn parse_servers(toml_text: &str) -> Result<Vec<ServerDef>, ConfigError> {
+        let raw: RawServersOnly =
+            toml::from_str(toml_text).map_err(|e| ConfigError::Syntax(e.to_string()))?;
+        Ok(server_defs(raw.servers))
+    }
+
+    /// The Servers, in URL order.
+    pub fn servers(&self) -> &[ServerDef] {
+        &self.servers
     }
 
     pub fn databases(&self) -> &[DatabaseDef] {
@@ -273,6 +342,17 @@ impl Config {
     pub fn database(&self, name: &str) -> Option<&DatabaseDef> {
         self.databases.iter().find(|d| d.name == name)
     }
+}
+
+fn server_defs(raw: BTreeMap<String, RawServer>) -> Vec<ServerDef> {
+    raw.into_iter()
+        .map(|(url, s)| ServerDef {
+            url,
+            username: s.username,
+            token_id: s.token_id,
+            token_storage: s.token_storage,
+        })
+        .collect()
 }
 
 fn validate_database(name: String, raw: RawDatabase) -> Result<DatabaseDef, ConfigError> {

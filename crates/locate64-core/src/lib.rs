@@ -28,7 +28,10 @@ mod transform;
 mod update;
 
 pub use civil::{CivilTime, civil_from_unix};
-pub use config::{Config, ConfigError, DatabaseDef, RootDef, TransformPreset, valid_database_name};
+pub use config::{
+    Config, ConfigError, DatabaseDef, RootDef, ServerDef, TokenStorage, TransformPreset,
+    valid_database_name,
+};
 #[cfg(feature = "native")]
 pub use config::{ConfigLoadError, default_config_path};
 pub use databases::{CountResults, Databases, SearchResults, SearchWarning};
