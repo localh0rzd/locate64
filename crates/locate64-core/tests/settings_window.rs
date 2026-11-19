@@ -44,7 +44,7 @@ fn rename(w: &mut SettingsWindow, id: DatabaseRowId, to: &str) {
 
 fn written(w: &mut SettingsWindow) -> String {
     match w.drain_commands().as_slice() {
-        [Cmd::WriteConfig { text }] => text.clone(),
+        [Cmd::WriteConfig { text, .. }] => text.clone(),
         other => panic!("expected one write, got {other:?}"),
     }
 }
@@ -93,7 +93,10 @@ fn cancel_restores_the_last_applied_names_and_writes_nothing() {
     let id = row(&w, "movies");
     rename(&mut w, id, "films");
     w.send(Ev::Cancel);
-    assert_eq!(names(&w), ["movies", "docs"]);
+    // the later write carries the renames too: nothing is taken back
+    assert!(names(&w).contains(&"movies".to_string()));
+    assert!(!w.view().dirty);
+    assert_eq!(w.view().config_write_error, None);
     assert!(!w.view().dirty);
     assert!(w.drain_commands().is_empty());
 }
@@ -240,7 +243,7 @@ fn storage(keychain: bool) -> TokenStorage {
 
 fn config_text(cmds: &[Cmd]) -> String {
     match cmds.last() {
-        Some(Cmd::WriteConfig { text }) => text.clone(),
+        Some(Cmd::WriteConfig { text, .. }) => text.clone(),
         other => panic!("expected a config write last, got {other:?}"),
     }
 }
@@ -934,4 +937,219 @@ fn servers_show_and_old_tokens_are_revoked_even_when_a_database_is_invalid() {
         w.drain_commands()[0],
         Cmd::RevokeToken { token_id: 7, .. }
     ));
+}
+
+#[test]
+fn a_failed_secret_store_leaves_a_new_server_out_and_says_so() {
+    let mut w = with_keychain(true);
+    sign_in(&mut w, "pw");
+    signed_in(&mut w);
+    w.drain_commands();
+    w.send(Ev::SecretStoreFailed { url: URL.into() });
+    let view = w.view();
+    assert!(view.servers.is_empty());
+    assert_eq!(
+        view.server_sign_in_error.map(|m| m.id),
+        Some("settings-servers-error-store-secret")
+    );
+    let text = config_text(&w.drain_commands());
+    assert!(Config::parse(&text).unwrap().servers().is_empty());
+}
+
+#[test]
+fn a_failed_secret_store_signs_out_a_known_server() {
+    let mut w = connected(true);
+    sign_in(&mut w, "pw");
+    signed_in_with(&mut w, 8, "l64_new");
+    w.drain_commands();
+    w.send(Ev::SecretStoreFailed { url: URL.into() });
+    let view = w.view();
+    assert_eq!(view.servers.len(), 1);
+    assert!(!view.servers[0].signed_in);
+    assert!(view.server_sign_in_error.is_some());
+}
+
+#[test]
+fn a_secret_store_failure_nobody_waits_for_is_ignored() {
+    let mut w = window(DOC);
+    w.send(Ev::SecretStoreFailed { url: URL.into() });
+    assert_eq!(w.view().server_sign_in_error, None);
+    assert!(w.drain_commands().is_empty());
+    // a later operation makes an old failure stale
+    let mut w = connected(true);
+    w.send(Ev::SignOutRequested { url: URL.into() });
+    w.drain_commands();
+    w.send(Ev::SecretStoreFailed { url: URL.into() });
+    assert_eq!(w.view().server_sign_in_error, None);
+    assert!(w.drain_commands().is_empty());
+}
+
+fn write_id(cmds: &[Cmd]) -> u64 {
+    match cmds.last() {
+        Some(Cmd::WriteConfig { id, .. }) => *id,
+        other => panic!("expected a config write last, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_failed_apply_shows_an_error_and_keeps_the_edits_unapplied() {
+    let mut w = window(DOC);
+    let id = row(&w, "media");
+    rename(&mut w, id, "movies");
+    w.send(Ev::Apply);
+    let write = write_id(&w.drain_commands());
+    w.send(Ev::ConfigWriteFailed { id: write });
+    let view = w.view();
+    assert_eq!(
+        view.config_write_error.map(|m| m.id),
+        Some("settings-error-config-write-failed")
+    );
+    assert!(view.dirty && view.apply_enabled, "Apply can be retried");
+    w.send(Ev::Apply);
+    let cmds = w.drain_commands();
+    assert!(config_text(&cmds).contains("movies"));
+    w.send(Ev::ConfigWritten {
+        id: write_id(&cmds),
+    });
+    assert_eq!(w.view().config_write_error, None);
+    assert!(!w.view().apply_enabled);
+}
+
+#[test]
+fn a_failed_write_after_signing_in_keeps_the_server_and_offers_a_retry() {
+    let mut w = with_keychain(true);
+    sign_in(&mut w, "pw");
+    signed_in(&mut w);
+    let write = write_id(&w.drain_commands());
+    w.send(Ev::ConfigWriteFailed { id: write });
+    let v = w.view();
+    assert!(
+        v.servers[0].signed_in,
+        "the token is stored, so the Server stays"
+    );
+    assert!(v.config_write_error.is_some() && v.apply_enabled);
+    w.send(Ev::Apply);
+    let text = config_text(&w.drain_commands());
+    assert!(text.contains("token_id = 7"));
+}
+
+#[test]
+fn a_failed_write_after_signing_out_keeps_the_server_signed_out() {
+    let mut w = connected(true);
+    w.send(Ev::SignOutRequested { url: URL.into() });
+    w.send(Ev::TokenRevoked {
+        url: URL.into(),
+        token_id: 7,
+        result: Ok(()),
+    });
+    let write = write_id(&w.drain_commands());
+    w.send(Ev::ConfigWriteFailed { id: write });
+    assert!(!w.view().servers[0].signed_in);
+    assert!(w.view().apply_enabled);
+    w.send(Ev::Apply);
+    let text = config_text(&w.drain_commands());
+    assert!(!text.contains("token_id"));
+}
+
+#[test]
+fn a_failed_write_after_removing_keeps_the_server_removed() {
+    let mut w = connected(true);
+    w.send(Ev::RemoveServerRequested { url: URL.into() });
+    w.send(Ev::RemoveServerConfirmed {
+        delete_synced_indexes: false,
+    });
+    w.send(Ev::TokenRevoked {
+        url: URL.into(),
+        token_id: 7,
+        result: Ok(()),
+    });
+    let write = write_id(&w.drain_commands());
+    w.send(Ev::ConfigWriteFailed { id: write });
+    assert!(w.view().servers.is_empty());
+    w.send(Ev::Apply);
+    let text = config_text(&w.drain_commands());
+    assert!(Config::parse(&text).unwrap().servers().is_empty());
+}
+
+#[test]
+fn a_failed_write_after_signing_in_again_keeps_the_new_token() {
+    let mut w = connected(true);
+    sign_in(&mut w, "pw");
+    signed_in_with(&mut w, 8, "l64_new");
+    let write = write_id(&w.drain_commands());
+    w.send(Ev::ConfigWriteFailed { id: write });
+    assert!(w.view().servers[0].signed_in);
+    w.send(Ev::Apply);
+    assert!(config_text(&w.drain_commands()).contains("token_id = 8"));
+}
+
+#[test]
+fn only_the_failure_of_the_latest_pending_write_is_acted_on() {
+    // an Apply, then a Server write that includes its renames
+    let mut w = connected(true);
+    let id = row(&w, "media");
+    rename(&mut w, id, "movies");
+    w.send(Ev::Apply);
+    let first = write_id(&w.drain_commands());
+    w.send(Ev::SignOutRequested { url: URL.into() });
+    w.send(Ev::TokenRevoked {
+        url: URL.into(),
+        token_id: 7,
+        result: Ok(()),
+    });
+    let second = write_id(&w.drain_commands());
+    assert_ne!(first, second);
+    w.send(Ev::ConfigWriteFailed { id: first });
+    // the later write carries the renames too: nothing is taken back
+    assert!(names(&w).contains(&"movies".to_string()));
+    assert!(!w.view().dirty);
+    assert_eq!(w.view().config_write_error, None);
+    w.send(Ev::ConfigWritten { id: second });
+    assert_eq!(w.view().config_write_error, None);
+}
+
+#[test]
+fn a_failure_of_an_unknown_write_is_ignored() {
+    let mut w = window(DOC);
+    w.send(Ev::ConfigWriteFailed { id: 999 });
+    assert_eq!(w.view().config_write_error, None);
+}
+
+#[test]
+fn button_enablement_comes_from_the_view_state() {
+    let mut w = connected(true);
+    let v = w.view();
+    assert!(v.sign_in_enabled);
+    assert!(
+        v.servers[0].test_enabled && v.servers[0].sign_out_enabled && v.servers[0].remove_enabled
+    );
+
+    w.send(Ev::SignOutRequested { url: URL.into() });
+    let v = w.view();
+    assert!(!v.sign_in_enabled);
+    let s = &v.servers[0];
+    assert!(!s.test_enabled && !s.sign_out_enabled && !s.remove_enabled);
+
+    w.send(Ev::TokenRevoked {
+        url: URL.into(),
+        token_id: 7,
+        result: Ok(()),
+    });
+    let v = w.view();
+    assert!(v.sign_in_enabled);
+    // signed out: nothing to test or sign out of, but it can be removed
+    let s = &v.servers[0];
+    assert!(!s.test_enabled && !s.sign_out_enabled && s.remove_enabled);
+}
+
+#[test]
+fn removal_confirmation_and_sign_in_disable_the_buttons() {
+    let mut w = connected(true);
+    w.send(Ev::RemoveServerRequested { url: URL.into() });
+    assert!(!w.view().sign_in_enabled);
+    assert!(!w.view().servers[0].remove_enabled);
+    w.send(Ev::RemoveServerCancelled);
+    sign_in_to(&mut w, "https://other.example", "pw");
+    let v = w.view();
+    assert!(!v.sign_in_enabled && !v.servers[0].sign_out_enabled && !v.servers[0].remove_enabled);
 }

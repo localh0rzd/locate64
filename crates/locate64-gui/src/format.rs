@@ -4,6 +4,7 @@ use locate64_core::civil_from_unix;
 use locate64_core::search_window::{
     Message, MessageArg, Mode, Row, Sidebar, SourceHealth, SourceId, ViewState,
 };
+use locate64_core::settings_window::{ConnectionFailure, ConnectionStatus};
 
 /// The text cells of one result row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,6 +147,68 @@ pub fn message_text(message: &Message) -> String {
             )
         }
         "sidebar-last-synced" => format!("synced {age} {unit} ago"),
+        "settings-servers-error-invalid-url" => "Not a valid http(s) URL.".into(),
+        "settings-servers-error-invalid-credentials" => "Wrong user name or password.".into(),
+        "settings-servers-error-too-many-attempts" => format!(
+            "Too many attempts. Try again in {} seconds.",
+            arg_text(&message.args, "retry_after")
+        ),
+        "settings-servers-error-unreachable" => "Server unreachable.".into(),
+        "settings-servers-error-server" => "The Server answered with an error.".into(),
+        "settings-servers-error-revoke-failed" => {
+            "Could not revoke the API token on the Server.".into()
+        }
+        "settings-servers-token-in-file" => {
+            "No OS keychain: the API token is kept in a private file.".into()
+        }
+        "settings-error-duplicate-database-name" => format!(
+            "Another Database is already named \"{}\".",
+            arg_text(&message.args, "name")
+        ),
+        "settings-servers-error-store-secret" => {
+            "The API token could not be stored, so you are not signed in.".into()
+        }
+        "settings-error-config-write-failed" => {
+            "The config file could not be written. Nothing was saved.".into()
+        }
+        "settings-error-config-invalid" => arg_text(&message.args, "problem"),
         other => other.to_string(),
+    }
+}
+
+/// One line about a Server's connection test; empty before any test.
+// TODO(settings-window/16 later pass): Fluent catalogs.
+pub fn connection_text(status: &ConnectionStatus) -> String {
+    match status {
+        ConnectionStatus::Untested => String::new(),
+        ConnectionStatus::Testing => "Testing\u{2026}".into(),
+        ConnectionStatus::Reachable(info) => match &info.version {
+            Some(v) => format!("Connected as {} (Server {v})", info.username),
+            None => format!("Connected as {}", info.username),
+        },
+        ConnectionStatus::Failed(ConnectionFailure::Unreachable) => "Server unreachable".into(),
+        ConnectionStatus::Failed(ConnectionFailure::Unauthorized) => {
+            "Sign-in expired: sign in again".into()
+        }
+    }
+}
+
+/// The title of a Server row in Settings.
+pub fn server_title(url: &str, username: &str, signed_in: bool) -> String {
+    let signed_out = if signed_in { "" } else { " - signed out" };
+    format!("{url} ({username}){signed_out}")
+}
+
+/// The question of the removal confirmation.
+pub fn remove_prompt(url: &str) -> String {
+    format!("Remove {url}?")
+}
+
+/// The label of the add-Server form's submit button.
+pub fn sign_in_button_text(pending: bool) -> &'static str {
+    if pending {
+        "Signing in\u{2026}"
+    } else {
+        "Sign in"
     }
 }

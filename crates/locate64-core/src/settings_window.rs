@@ -194,6 +194,24 @@ pub enum SettingsWindowEvent {
     },
     /// After a failed revoke, sign out / remove anyway.
     ProceedWithoutRevoking,
+    /// The host could not write the config file. A failed Apply is taken back;
+    /// after a failed Server change the model keeps its state and Apply
+    /// retries the write.
+    ConfigWriteFailed {
+        /// The `id` of the `WriteConfig` command.
+        id: u64,
+    },
+    /// The host wrote the config file.
+    ConfigWritten {
+        /// The `id` of the `WriteConfig` command.
+        id: u64,
+    },
+    /// The host could not store the API token of the sign-in that just
+    /// succeeded: the Server is left (or put) signed out.
+    SecretStoreFailed {
+        /// The Server's base URL.
+        url: String,
+    },
 }
 
 /// A side effect the host should perform.
@@ -201,6 +219,8 @@ pub enum SettingsWindowEvent {
 pub enum SettingsWindowCommand {
     /// Write the config file (atomically) with this document.
     WriteConfig {
+        /// Identifies the write in `ConfigWritten` / `ConfigWriteFailed`.
+        id: u64,
         /// The whole TOML document.
         text: String,
     },
@@ -275,6 +295,12 @@ pub struct ServerView {
     pub signed_in: bool,
     /// The last connection test.
     pub connection: ConnectionStatus,
+    /// Whether "Test connection" can be used now.
+    pub test_enabled: bool,
+    /// Whether "Sign out" can be used now.
+    pub sign_out_enabled: bool,
+    /// Whether "Remove" can be used now.
+    pub remove_enabled: bool,
 }
 
 /// One Database row of the Databases section.
@@ -316,6 +342,10 @@ pub struct ViewState {
     pub server_leaving: Option<String>,
     /// Why that revoke failed; offer "proceed anyway".
     pub server_revoke_error: Option<Message>,
+    /// Whether the add-Server form can be submitted now.
+    pub sign_in_enabled: bool,
+    /// Why the last config write failed.
+    pub config_write_error: Option<Message>,
 }
 
 struct DatabaseDraft {
@@ -343,6 +373,26 @@ pub struct SettingsWindow {
     /// The Server whose removal awaits confirmation.
     pending_removal: Option<String>,
     leaving: Option<Leaving>,
+    /// The last sign-in whose token the host is storing: the URL and whether
+    /// the Server was already known.
+    storing: Option<(String, bool)>,
+    /// Config writes the host has not answered yet, oldest first.
+    pending_writes: Vec<PendingWrite>,
+    next_write_id: u64,
+    write_error: Option<Message>,
+}
+
+/// A `WriteConfig` in flight. An Apply remembers the state before it, to go
+/// back to if it fails; Server changes have side effects that already
+/// happened, so they are never taken back.
+struct PendingWrite {
+    id: u64,
+    before_apply: Option<Snapshot>,
+}
+
+struct Snapshot {
+    applied: DocumentMut,
+    names: Vec<(DatabaseRowId, String)>,
 }
 
 #[derive(Clone, Copy)]
@@ -397,6 +447,10 @@ impl SettingsWindow {
             url_error: None,
             pending_removal: None,
             leaving: None,
+            storing: None,
+            pending_writes: Vec::new(),
+            next_write_id: 1,
+            write_error: None,
         })
     }
 
@@ -414,12 +468,11 @@ impl SettingsWindow {
             SettingsWindowEvent::Apply => {
                 let doc = self.edited_document();
                 let problems = self.validate(&doc);
-                if !self.dirty() || problems.any() {
+                if !(self.dirty() || self.write_error.is_some()) || problems.any() {
                     return;
                 }
-                self.commands.push(SettingsWindowCommand::WriteConfig {
-                    text: doc.to_string(),
-                });
+                let before = self.snapshot();
+                self.push_write(doc.to_string(), Some(before));
                 self.applied = doc;
                 self.server_defs = parse_servers(&self.applied);
                 for d in &mut self.databases {
@@ -516,6 +569,18 @@ impl SettingsWindow {
                     self.finish_leaving();
                 }
             }
+            SettingsWindowEvent::ConfigWritten { id } => {
+                let Some(i) = self.pending_writes.iter().position(|w| w.id == id) else {
+                    return;
+                };
+                // the answers come in order: older ones are as good as answered
+                self.pending_writes.drain(..=i);
+                if self.pending_writes.is_empty() {
+                    self.write_error = None;
+                }
+            }
+            SettingsWindowEvent::ConfigWriteFailed { id } => self.config_write_failed(id),
+            SettingsWindowEvent::SecretStoreFailed { url } => self.secret_store_failed(&url),
         }
     }
 
@@ -524,6 +589,7 @@ impl SettingsWindow {
             return;
         }
         self.sign_in_error = None;
+        self.storing = None;
         let Some(url) = normalise_server_url(url) else {
             self.url_error = Some(Message::plain("settings-servers-error-invalid-url"));
             return;
@@ -543,6 +609,7 @@ impl SettingsWindow {
             return;
         }
         self.sign_in_pending = None;
+        self.storing = Some((url.clone(), self.server(&url).is_some()));
         // the old token goes first: the host authenticates the revoke with
         // the secret that StoreSecret is about to replace
         if let Some(old) = self.server(&url)
@@ -577,7 +644,65 @@ impl SettingsWindow {
         self.write_applied();
     }
 
+    fn secret_store_failed(&mut self, url: &str) {
+        let Some((stored_url, existed)) = self.storing.take() else {
+            return;
+        };
+        if stored_url != url || self.server(url).is_none() {
+            return;
+        }
+        if existed {
+            clear_token(&mut self.applied, url);
+        } else {
+            remove_server(&mut self.applied, url);
+        }
+        self.connections.retain(|(u, _)| u != url);
+        self.sign_in_error = Some(Message::plain("settings-servers-error-store-secret"));
+        self.write_applied();
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            applied: self.applied.clone(),
+            names: self
+                .databases
+                .iter()
+                .map(|d| (d.id, d.applied.clone()))
+                .collect(),
+        }
+    }
+
+    fn push_write(&mut self, text: String, before_apply: Option<Snapshot>) {
+        let id = self.next_write_id;
+        self.next_write_id += 1;
+        self.pending_writes.push(PendingWrite { id, before_apply });
+        self.commands
+            .push(SettingsWindowCommand::WriteConfig { id, text });
+    }
+
+    fn config_write_failed(&mut self, id: u64) {
+        let Some(i) = self.pending_writes.iter().position(|w| w.id == id) else {
+            return;
+        };
+        let failed = self.pending_writes.remove(i);
+        // a later write carries this one's state too: it decides
+        if i < self.pending_writes.len() {
+            return;
+        }
+        if let Some(before) = failed.before_apply {
+            self.applied = before.applied;
+            for d in &mut self.databases {
+                if let Some((_, name)) = before.names.iter().find(|(id, _)| *id == d.id) {
+                    d.applied = name.clone();
+                }
+            }
+            self.server_defs = parse_servers(&self.applied);
+        }
+        self.write_error = Some(Message::plain("settings-error-config-write-failed"));
+    }
+
     fn start_leaving(&mut self, url: String, kind: LeaveKind) {
+        self.storing = None;
         let Some(server) = self.server(&url) else {
             return;
         };
@@ -657,9 +782,7 @@ impl SettingsWindow {
     /// Writes the last applied document (without unapplied edits).
     fn write_applied(&mut self) {
         self.server_defs = parse_servers(&self.applied);
-        self.commands.push(SettingsWindowCommand::WriteConfig {
-            text: self.applied.to_string(),
-        });
+        self.push_write(self.applied.to_string(), None);
     }
 
     /// Takes the side effects queued since the last call.
@@ -670,7 +793,7 @@ impl SettingsWindow {
     /// The current view state.
     pub fn view(&self) -> ViewState {
         let problems = self.validate(&self.edited_document());
-        let apply_enabled = self.dirty() && !problems.any();
+        let apply_enabled = (self.dirty() || self.write_error.is_some()) && !problems.any();
         ViewState {
             databases: self
                 .databases
@@ -690,6 +813,9 @@ impl SettingsWindow {
                 .into_iter()
                 .map(|s| ServerView {
                     signed_in: s.token_id.is_some(),
+                    test_enabled: s.token_id.is_some() && self.leaving.is_none(),
+                    sign_out_enabled: s.token_id.is_some() && !self.busy(),
+                    remove_enabled: !self.busy(),
                     connection: self
                         .connections
                         .iter()
@@ -712,6 +838,8 @@ impl SettingsWindow {
                 .as_ref()
                 .filter(|l| l.revoke_failed)
                 .map(|_| Message::plain("settings-servers-error-revoke-failed")),
+            sign_in_enabled: !self.busy(),
+            config_write_error: self.write_error.clone(),
         }
     }
 

@@ -5,9 +5,9 @@ use locate64_core::search_window::{
     SourceKind,
 };
 use locate64_core::{Config, TokenStorage};
+use locate64_gui::secrets::SecretStore;
 use locate64_gui::server::{
-    FileTokenStore, Method, Request, Response, ServerSearcher, TokenStore, Transport,
-    server_source_id,
+    Method, Request, Response, ServerSearcher, TokenStore, Transport, server_source_id,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -26,7 +26,15 @@ struct FakeServer {
 
 impl FakeServer {
     fn on(&self, method: Method, path: &str, body: Value) -> &Self {
-        self.reply(method, path, Ok(Response { status: 200, body }))
+        self.reply(
+            method,
+            path,
+            Ok(Response {
+                status: 200,
+                body,
+                cookie: None,
+            }),
+        )
     }
     fn reply(&self, method: Method, path: &str, r: Result<Response, String>) -> &Self {
         self.script.lock().unwrap().push((method, path.into(), r));
@@ -231,6 +239,7 @@ fn a_query_the_server_rejects_finishes_with_no_hits() {
         Ok(Response {
             status: 400,
             body: json!({"error": "invalid_query"}),
+            cookie: None,
         }),
     );
     let s = searcher(&fake);
@@ -244,7 +253,7 @@ fn a_query_the_server_rejects_finishes_with_no_hits() {
 #[test]
 fn token_files_are_read_only_for_file_storage() {
     let dir = tempfile::tempdir().unwrap();
-    let store = FileTokenStore::new(dir.path().to_path_buf());
+    let store = SecretStore::new(dir.path().to_path_buf(), None);
     std::fs::create_dir_all(dir.path().join("tokens")).unwrap();
     std::fs::write(locate64_core::token_file_path(dir.path(), URL), "abc\n").unwrap();
     assert_eq!(store.token(URL, TokenStorage::File), Some("abc".into()));
@@ -325,6 +334,7 @@ fn a_rejected_token_currently_reads_as_an_unreachable_server() {
         Ok(Response {
             status: 401,
             body: Value::Null,
+            cookie: None,
         }),
     );
     assert!(matches!(
@@ -357,4 +367,28 @@ fn source_ids_use_the_normalised_url() {
         server_source_id("HTTP://Srv.Test/", "media"),
         server_source_id("http://srv.test", "media")
     );
+}
+
+#[test]
+fn a_requests_debug_output_hides_its_credentials() {
+    let r = Request::new(Method::Post, "http://h/x".into(), std::time::Duration::ZERO)
+        .bearer("l64_secret")
+        .cookie(Some("locate64_session=sess"))
+        .json(json!({"password": "hunter2"}));
+    let text = format!("{r:?}");
+    for secret in ["l64_secret", "sess", "hunter2"] {
+        assert!(!text.contains(secret), "{text}");
+    }
+    assert!(text.contains("http://h/x"));
+}
+
+#[test]
+fn the_session_cookie_is_picked_by_name() {
+    use locate64_gui::server::session_cookie;
+    let cookies = [
+        "other=1; Path=/",
+        "locate64_session=abc; HttpOnly; Max-Age=5",
+    ];
+    assert_eq!(session_cookie(cookies), Some("locate64_session=abc".into()));
+    assert_eq!(session_cookie(["other=1"]), None);
 }

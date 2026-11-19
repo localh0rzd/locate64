@@ -5,10 +5,9 @@
 //! network.
 
 use locate64_core::search_window::{SearchWindowEvent, Source, SourceId};
-use locate64_core::{Config, Hit, TokenStorage, WireHit, normalise_server_url, token_file_path};
+use locate64_core::{Config, Hit, TokenStorage, WireHit, normalise_server_url};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -17,19 +16,90 @@ use std::time::Duration;
 pub enum Method {
     Get,
     Post,
+    Delete,
 }
 
 /// One authenticated request to a Server.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Request {
     pub method: Method,
     /// The Server's base URL joined with the path, e.g. `http://h/api/v1/search`.
     pub url: String,
-    /// The API token, sent as a bearer token.
+    /// The API token, sent as a bearer token; empty sends none.
     pub token: String,
     pub body: Option<Value>,
+    /// A session cookie (`name=value`) to send, for the sign-in flow.
+    pub cookie: Option<String>,
+    /// Extra headers, such as `X-Locate64-Csrf`.
+    pub headers: Vec<(String, String)>,
     /// Gives up on the whole request after this long.
     pub timeout: Duration,
+}
+
+impl Request {
+    /// A request without credentials or body.
+    pub fn new(method: Method, url: String, timeout: Duration) -> Request {
+        Request {
+            method,
+            url,
+            token: String::new(),
+            body: None,
+            cookie: None,
+            headers: Vec::new(),
+            timeout,
+        }
+    }
+
+    /// Authenticates with an API token.
+    pub fn bearer(mut self, token: &str) -> Request {
+        self.token = token.to_string();
+        self
+    }
+
+    /// Sends a JSON body.
+    pub fn json(mut self, body: Value) -> Request {
+        self.body = Some(body);
+        self
+    }
+
+    /// Sends a session cookie (`name=value`).
+    pub fn cookie(mut self, cookie: Option<&str>) -> Request {
+        self.cookie = cookie.map(str::to_string);
+        self
+    }
+
+    /// Adds a header.
+    pub fn header(mut self, name: &str, value: &str) -> Request {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+}
+
+/// Shows the request without its token, cookie or body.
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("method", &self.method)
+            .field("url", &self.url)
+            .field("token", &(!self.token.is_empty()).then_some("***"))
+            .field("cookie", &self.cookie.as_ref().map(|_| "***"))
+            .field("body", &self.body.as_ref().map(|_| "***"))
+            .field(
+                "headers",
+                &self.headers.iter().map(|(n, _)| n).collect::<Vec<_>>(),
+            )
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+/// The `name=value` of the Server's session cookie among `Set-Cookie` values.
+pub fn session_cookie<'a>(set_cookies: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    set_cookies
+        .into_iter()
+        .filter_map(|v| v.split(';').next())
+        .find(|pair| pair.starts_with("locate64_session="))
+        .map(str::to_string)
 }
 
 /// Time allowed to list a Server's Databases at startup.
@@ -42,6 +112,8 @@ pub const SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct Response {
     pub status: u16,
     pub body: Value,
+    /// The `name=value` part of a `Set-Cookie` the Server sent.
+    pub cookie: Option<String>,
 }
 
 /// Sends requests; `Err` means the Server could not be reached.
@@ -75,17 +147,39 @@ impl Transport for HttpTransport {
         let builder = match request.method {
             Method::Get => self.client.get(&request.url),
             Method::Post => self.client.post(&request.url),
+            Method::Delete => self.client.delete(&request.url),
         }
-        .timeout(request.timeout)
-        .bearer_auth(&request.token);
+        .timeout(request.timeout);
+        let mut builder = if request.token.is_empty() {
+            builder
+        } else {
+            builder.bearer_auth(&request.token)
+        };
+        if let Some(cookie) = &request.cookie {
+            builder = builder.header(reqwest::header::COOKIE, cookie);
+        }
+        for (name, value) in &request.headers {
+            builder = builder.header(name, value);
+        }
         let builder = match &request.body {
             Some(body) => builder.json(body),
             None => builder,
         };
         let response = builder.send().map_err(|e| e.to_string())?;
         let status = response.status().as_u16();
+        let cookie = session_cookie(
+            response
+                .headers()
+                .get_all(reqwest::header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok()),
+        );
         let body = response.json().unwrap_or(Value::Null);
-        Ok(Response { status, body })
+        Ok(Response {
+            status,
+            body,
+            cookie,
+        })
     }
 }
 
@@ -93,31 +187,6 @@ impl Transport for HttpTransport {
 pub trait TokenStore {
     /// The API token stored for the Server at `url`.
     fn token(&self, url: &str, storage: TokenStorage) -> Option<String>;
-}
-
-/// Reads the `0600` token files of [`token_file_path`]. The OS keychain
-/// backends are not implemented yet: such tokens are not found.
-// TODO(settings-window/16): keychain backends and the writer of these files.
-pub struct FileTokenStore {
-    config_dir: PathBuf,
-}
-
-impl FileTokenStore {
-    /// Token files live under `config_dir`, the directory of the loaded config file.
-    pub fn new(config_dir: PathBuf) -> FileTokenStore {
-        FileTokenStore { config_dir }
-    }
-}
-
-impl TokenStore for FileTokenStore {
-    fn token(&self, url: &str, storage: TokenStorage) -> Option<String> {
-        if storage != TokenStorage::File {
-            return None;
-        }
-        let text = std::fs::read_to_string(token_file_path(&self.config_dir, url)).ok()?;
-        let token = text.trim();
-        (!token.is_empty()).then(|| token.to_string())
-    }
 }
 
 struct Conn {
@@ -159,14 +228,16 @@ impl ServerSearcher {
             else {
                 continue;
             };
-            let request = Request {
-                method: Method::Get,
-                url: endpoint(&def.url, "/api/v1/databases"),
-                token: token.clone(),
-                body: None,
-                timeout: DISCOVERY_TIMEOUT,
-            };
-            let Ok(Response { status: 200, body }) = transport.send(&request) else {
+            let request = Request::new(
+                Method::Get,
+                endpoint(&def.url, "/api/v1/databases"),
+                DISCOVERY_TIMEOUT,
+            )
+            .bearer(&token);
+            let Ok(Response {
+                status: 200, body, ..
+            }) = transport.send(&request)
+            else {
                 continue;
             };
             let conn = conns.len();
@@ -255,13 +326,13 @@ impl ServerSearcher {
                 });
             }
         };
-        let mut request = Request {
-            method: Method::Post,
-            url: endpoint(&conn.url, "/api/v1/search"),
-            token: conn.token.clone(),
-            body: Some(json!({"query": query, "databases": [s.database]})),
-            timeout: SEARCH_TIMEOUT,
-        };
+        let mut request = Request::new(
+            Method::Post,
+            endpoint(&conn.url, "/api/v1/search"),
+            SEARCH_TIMEOUT,
+        )
+        .bearer(&conn.token)
+        .json(json!({"query": query, "databases": [s.database]}));
         let mut next_offset = 0u64;
         loop {
             let reply = self.transport.send(&request);
@@ -269,7 +340,9 @@ impl ServerSearcher {
                 return;
             }
             let body = match reply {
-                Ok(Response { status: 200, body }) => body,
+                Ok(Response {
+                    status: 200, body, ..
+                }) => body,
                 Ok(Response { status: 400, .. }) if next_offset == 0 => {
                     emit(page_event(0, Vec::new(), 0, false));
                     emit(SearchWindowEvent::ServerSearchFinished {
@@ -301,21 +374,20 @@ impl ServerSearcher {
                 });
                 return;
             };
-            request = Request {
-                method: Method::Get,
-                url: format!(
+            request = Request::new(
+                Method::Get,
+                format!(
                     "{}?offset={next_offset}",
                     endpoint(&conn.url, &format!("/api/v1/search/{id}"))
                 ),
-                token: conn.token.clone(),
-                body: None,
-                timeout: SEARCH_TIMEOUT,
-            };
+                SEARCH_TIMEOUT,
+            )
+            .bearer(&conn.token);
         }
     }
 }
 
-fn endpoint(base: &str, path: &str) -> String {
+pub fn endpoint(base: &str, path: &str) -> String {
     format!("{}{path}", base.trim_end_matches('/'))
 }
 

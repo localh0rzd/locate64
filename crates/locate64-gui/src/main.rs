@@ -6,7 +6,8 @@ use locate64_core::search_window::{
 use locate64_core::search_window::{Source, SourceId};
 use locate64_gui::LocalSearcher;
 use locate64_gui::format::{empty_state_text, message_text, row_cells, sidebar_lines};
-use locate64_gui::server::{FileTokenStore, HttpTransport, ServerSearcher};
+use locate64_gui::secrets::{SecretStore, system_keychain};
+use locate64_gui::server::{HttpTransport, ServerSearcher};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -14,6 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 slint::include_modules!();
+
+mod settings_app;
 
 /// Rows are built on demand from the model's Hits, so the table is virtualised
 /// by the ListView: only visible rows become widgets or `RowData`.
@@ -160,7 +163,7 @@ struct Args {
     data_dir: Option<PathBuf>,
 }
 
-fn load(args: Args) -> Result<(Config, PathBuf, PathBuf), String> {
+fn load(args: Args) -> Result<(Config, PathBuf, PathBuf, PathBuf), String> {
     let config_path = args
         .config
         .or_else(locate64_core::default_config_path)
@@ -175,18 +178,19 @@ fn load(args: Args) -> Result<(Config, PathBuf, PathBuf), String> {
         .map(PathBuf::from)
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or_else(|| PathBuf::from("."));
-    Ok((config, data_dir, config_dir))
+    Ok((config, data_dir, config_dir, config_path))
 }
 
 fn main() -> Result<(), slint::PlatformError> {
     let args = Args::parse();
     let ui = MainWindow::new()?;
     match load(args) {
-        Ok((config, data_dir, config_dir)) => {
+        Ok((config, data_dir, config_dir, config_path)) => {
+            let secrets = Arc::new(SecretStore::new(config_dir, system_keychain()));
             let searcher = Arc::new(LocalSearcher::open(&data_dir, &config));
             let servers = Arc::new(ServerSearcher::discover(
                 &config,
-                &FileTokenStore::new(config_dir),
+                &*secrets,
                 Box::new(HttpTransport::new()),
             ));
             let sources: Vec<Source> = searcher
@@ -209,6 +213,18 @@ fn main() -> Result<(), slint::PlatformError> {
                     checked,
                 })
             });
+            // Servers added in Settings appear in the sidebar after a restart.
+            let notify_ui = ui.as_weak();
+            let env = settings_app::Environment {
+                config_path,
+                secrets,
+                notify: Box::new(move |message| {
+                    if let Some(ui) = notify_ui.upgrade() {
+                        ui.set_notice(message.into());
+                    }
+                }),
+            };
+            ui.on_open_settings(move || settings_app::open(&env));
             ui.on_sidebar_toggled(|| dispatch(SearchWindowEvent::SidebarToggled));
             ui.on_query_edited(|text| dispatch(SearchWindowEvent::QueryChanged(text.into())));
             dispatch(SearchWindowEvent::QueryChanged(String::new()));

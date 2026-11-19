@@ -1,0 +1,141 @@
+import { LineEdit, CheckBox, Button, ScrollView } from "std-widgets.slint";
+
+export struct DatabaseRowData {
+    name: string,
+    error: string,
+}
+
+export struct ServerRowData {
+    url: string,
+    title: string,
+    status: string,
+    test-enabled: bool,
+    sign-out-enabled: bool,
+    remove-enabled: bool,
+}
+
+export component SettingsWindow inherits Window {
+    title: "locate64 Settings";
+    preferred-width: 640px;
+    preferred-height: 560px;
+
+    in property <[DatabaseRowData]> databases;
+    in property <string> form-errors;
+    in property <bool> apply-enabled;
+    in property <[ServerRowData]> servers;
+    in property <string> sign-in-error;
+    in property <string> url-error;
+    in property <string> token-note;
+    in property <string> pending-removal;
+    in property <string> revoke-error;
+    in property <string> config-error;
+    in property <bool> sign-in-enabled;
+    in property <string> remove-prompt;
+    in property <string> sign-in-label;
+
+    callback database-edited(int, string);
+    callback apply();
+    callback cancel();
+    callback sign-in(string, string, string);
+    callback test-connection(string);
+    callback sign-out(string);
+    callback remove-server(string);
+    callback remove-confirmed(bool);
+    callback remove-cancelled();
+    callback proceed-without-revoking();
+
+    ScrollView {
+        VerticalLayout {
+            padding: 12px;
+            spacing: 10px;
+            alignment: start;
+
+            Text { text: "Databases"; font-weight: 700; }
+            for db[i] in root.databases : VerticalLayout {
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: "Name"; vertical-alignment: center; }
+                    LineEdit {
+                        text: db.name;
+                        edited(t) => { root.database-edited(i, t); }
+                    }
+                }
+                if db.error != "" : Text { text: db.error; color: #c0392b; wrap: word-wrap; }
+            }
+            if root.form-errors != "" : Text { text: root.form-errors; color: #c0392b; wrap: word-wrap; }
+            if root.config-error != "" : Text { text: root.config-error; color: #c0392b; wrap: word-wrap; }
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: end;
+                Button { text: "Cancel"; clicked => { root.cancel(); } }
+                Button { text: "Apply"; enabled: root.apply-enabled; primary: true; clicked => { root.apply(); } }
+            }
+
+            Text { text: "Servers"; font-weight: 700; }
+            for server in root.servers : VerticalLayout {
+                spacing: 2px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: server.title;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    Button {
+                        text: "Test";
+                        enabled: server.test-enabled;
+                        clicked => { root.test-connection(server.url); }
+                    }
+                    Button {
+                        text: "Sign out";
+                        enabled: server.sign-out-enabled;
+                        clicked => { root.sign-out(server.url); }
+                    }
+                    Button {
+                        text: "Remove";
+                        enabled: server.remove-enabled;
+                        clicked => { root.remove-server(server.url); }
+                    }
+                }
+                if server.status != "" : Text { text: server.status; font-size: 11px; }
+            }
+
+            if root.pending-removal != "" : VerticalLayout {
+                spacing: 4px;
+                Text { text: root.remove-prompt; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Button { text: "Remove"; clicked => { root.remove-confirmed(false); } }
+                    Button { text: "Remove and delete Synced indexes"; clicked => { root.remove-confirmed(true); } }
+                    Button { text: "Keep"; clicked => { root.remove-cancelled(); } }
+                }
+            }
+            if root.revoke-error != "" : VerticalLayout {
+                spacing: 4px;
+                Text { text: root.revoke-error; color: #c0392b; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Button { text: "Proceed anyway"; clicked => { root.proceed-without-revoking(); } }
+                    Button { text: "Keep"; clicked => { root.remove-cancelled(); } }
+                }
+            }
+
+            Text { text: "Add a Server"; font-weight: 700; }
+            url-field := LineEdit { placeholder-text: "http://server.example"; }
+            if root.url-error != "" : Text { text: root.url-error; color: #c0392b; }
+            user-field := LineEdit { placeholder-text: "User name"; }
+            password-field := LineEdit { placeholder-text: "Password"; input-type: password; }
+            if root.token-note != "" : Text { text: root.token-note; font-size: 11px; wrap: word-wrap; }
+            if root.sign-in-error != "" : Text { text: root.sign-in-error; color: #c0392b; wrap: word-wrap; }
+            Button {
+                text: root.sign-in-label;
+                enabled: root.sign-in-enabled;
+                clicked => {
+                    root.sign-in(url-field.text, user-field.text, password-field.text);
+                    password-field.text = "";
+                }
+            }
+        }
+    }
+}

@@ -121,3 +121,91 @@ fn model_messages_render_as_english() {
         "1 Source unreachable \u{2014} showing Synced index from 2 hours ago"
     );
 }
+
+#[test]
+fn settings_messages_have_english_text() {
+    use locate64_core::settings_window::{Message, MessageArg};
+    assert_eq!(
+        message_text(&Message::plain(
+            "settings-servers-error-invalid-credentials"
+        )),
+        "Wrong user name or password."
+    );
+    assert_eq!(
+        message_text(&Message {
+            id: "settings-servers-error-too-many-attempts",
+            args: vec![("retry_after", MessageArg::Number(30))],
+        }),
+        "Too many attempts. Try again in 30 seconds."
+    );
+    assert_eq!(
+        message_text(&Message {
+            id: "settings-error-duplicate-database-name",
+            args: vec![("name", MessageArg::Text("media".into()))],
+        }),
+        "Another Database is already named \"media\"."
+    );
+    assert_eq!(
+        message_text(&Message {
+            id: "settings-error-config-invalid",
+            args: vec![("problem", MessageArg::Text("bad root".into()))],
+        }),
+        "bad root"
+    );
+}
+
+#[test]
+fn a_connection_status_reads_as_a_line() {
+    use locate64_core::settings_window::{ConnectionFailure, ConnectionInfo, ConnectionStatus};
+    use locate64_gui::format::connection_text;
+    assert_eq!(connection_text(&ConnectionStatus::Untested), "");
+    assert_eq!(
+        connection_text(&ConnectionStatus::Testing),
+        "Testing\u{2026}"
+    );
+    let info = |version: Option<&str>| {
+        ConnectionStatus::Reachable(ConnectionInfo {
+            version: version.map(str::to_string),
+            username: "ann".into(),
+        })
+    };
+    assert_eq!(
+        connection_text(&info(Some("1.2.3"))),
+        "Connected as ann (Server 1.2.3)"
+    );
+    assert_eq!(connection_text(&info(None)), "Connected as ann");
+    assert_eq!(
+        connection_text(&ConnectionStatus::Failed(ConnectionFailure::Unreachable)),
+        "Server unreachable"
+    );
+    assert_eq!(
+        connection_text(&ConnectionStatus::Failed(ConnectionFailure::Unauthorized)),
+        "Sign-in expired: sign in again"
+    );
+}
+
+#[test]
+fn settings_composed_texts() {
+    use locate64_gui::format::{remove_prompt, server_title, sign_in_button_text};
+    assert_eq!(server_title("http://h", "ann", true), "http://h (ann)");
+    assert_eq!(
+        server_title("http://h", "ann", false),
+        "http://h (ann) - signed out"
+    );
+    assert_eq!(remove_prompt("http://h"), "Remove http://h?");
+    assert_eq!(sign_in_button_text(false), "Sign in");
+    assert_eq!(sign_in_button_text(true), "Signing in\u{2026}");
+}
+
+#[test]
+fn the_new_settings_failures_have_text() {
+    use locate64_core::settings_window::Message;
+    assert!(
+        !message_text(&Message::plain("settings-servers-error-store-secret"))
+            .starts_with("settings-")
+    );
+    assert!(
+        !message_text(&Message::plain("settings-error-config-write-failed"))
+            .starts_with("settings-")
+    );
+}

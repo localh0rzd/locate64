@@ -16,6 +16,8 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4.6.8", features = ["derive"] }
+gethostname = "1.1.0"
+keyring-core = "1"
 locate64-core = { path = "../locate64-core" }
 # Plain HTTP only until Server TLS lands (server/13); the Server is expected behind a reverse proxy.
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json"] }
@@ -32,6 +34,9 @@ slint-build = "=1.19.0"
 # (see `cargo tree -i fontique`) and must be bumped together with `slint`.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 fontique = { version = "=0.12.0", features = ["fontconfig-dlopen"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

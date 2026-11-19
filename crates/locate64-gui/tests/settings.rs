@@ -1,0 +1,591 @@
+//! The Settings host: executes the settings model's commands against a
+//! scripted fake Server and an in-memory keychain.
+
+use locate64_core::TokenStorage;
+use locate64_core::settings_window::{
+    ConnectionFailure, ConnectionInfo, Platform, RevokeFailure, Secret, SettingsWindow,
+    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, SignInFailure,
+};
+use locate64_gui::secrets::{Keychain, SecretStore};
+use locate64_gui::server::{Method, Request, Response, TokenStore, Transport};
+use locate64_gui::settings::SettingsHost;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+const URL: &str = "http://srv.test";
+
+type Script = Vec<(Method, String, Result<Response, String>)>;
+
+#[derive(Clone, Default)]
+struct FakeServer {
+    script: Arc<Mutex<Script>>,
+    seen: Arc<Mutex<Vec<Request>>>,
+}
+
+impl FakeServer {
+    fn reply(&self, method: Method, path: &str, status: u16, body: Value) -> &Self {
+        self.script.lock().unwrap().push((
+            method,
+            path.into(),
+            Ok(Response {
+                status,
+                body,
+                cookie: None,
+            }),
+        ));
+        self
+    }
+    fn session(&self, cookie: &str) -> &Self {
+        self.script.lock().unwrap().push((
+            Method::Post,
+            "/api/v1/session".into(),
+            Ok(Response {
+                status: 200,
+                body: json!({"username": "ann"}),
+                cookie: Some(cookie.into()),
+            }),
+        ));
+        self
+    }
+    fn seen(&self) -> Vec<Request> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl Transport for FakeServer {
+    fn send(&self, request: &Request) -> Result<Response, String> {
+        self.seen.lock().unwrap().push(request.clone());
+        let path = request.url.strip_prefix(URL).unwrap_or(&request.url);
+        self.script
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, p, _)| *m == request.method && p == path)
+            .map(|(_, _, r)| r.clone())
+            .unwrap_or(Err("connection refused".into()))
+    }
+}
+
+#[derive(Clone, Default)]
+struct MemoryKeychain(Arc<Mutex<HashMap<String, String>>>);
+
+impl Keychain for MemoryKeychain {
+    fn get(&self, url: &str) -> Result<Option<String>, String> {
+        Ok(self.0.lock().unwrap().get(url).cloned())
+    }
+    fn set(&self, url: &str, secret: &str) -> Result<(), String> {
+        self.0.lock().unwrap().insert(url.into(), secret.into());
+        Ok(())
+    }
+    fn delete(&self, url: &str) -> Result<(), String> {
+        self.0.lock().unwrap().remove(url);
+        Ok(())
+    }
+}
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    server: FakeServer,
+    keychain: MemoryKeychain,
+    host: SettingsHost,
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let server = FakeServer::default();
+    let keychain = MemoryKeychain::default();
+    let secrets = SecretStore::new(dir.path().into(), Some(Box::new(keychain.clone())));
+    let host = SettingsHost::new(
+        Box::new(server.clone()),
+        Arc::new(secrets),
+        dir.path().join("config.toml"),
+    );
+    Fixture {
+        dir,
+        server,
+        keychain,
+        host,
+    }
+}
+
+fn sign_in_cmd() -> Cmd {
+    Cmd::SignIn {
+        url: URL.into(),
+        username: "ann".into(),
+        password: Secret::new("hunter2"),
+        token_name: "locate64".into(),
+    }
+}
+
+fn signed_in_fixture() -> Fixture {
+    let f = fixture();
+    f.keychain.set(URL, "l64_tok").unwrap();
+    f
+}
+
+#[test]
+fn sign_in_exchanges_the_password_for_a_token_and_ends_the_session() {
+    let f = fixture();
+    f.server.session("l64_session=abc");
+    f.server.reply(
+        Method::Post,
+        "/api/v1/tokens",
+        201,
+        json!({"id": 5, "name": "locate64", "token": "l64_new"}),
+    );
+    f.server
+        .reply(Method::Delete, "/api/v1/session", 204, Value::Null);
+
+    let events = f.host.execute(sign_in_cmd());
+
+    assert_eq!(
+        events,
+        vec![Ev::SignInSucceeded {
+            url: URL.into(),
+            username: "ann".into(),
+            token_id: 5,
+            token: Secret::new("l64_new"),
+        }]
+    );
+    let seen = f.server.seen();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(
+        seen[0].body,
+        Some(json!({"username": "ann", "password": "hunter2"}))
+    );
+    assert_eq!(seen[0].token, "");
+    assert_eq!(seen[1].url, "http://srv.test/api/v1/tokens");
+    assert_eq!(seen[1].body, Some(json!({"name": "locate64"})));
+    assert_eq!(seen[1].cookie.as_deref(), Some("l64_session=abc"));
+    assert!(
+        seen[1]
+            .headers
+            .iter()
+            .any(|(n, v)| n == "X-Locate64-Csrf" && !v.is_empty())
+    );
+    assert_eq!(seen[2].method, Method::Delete);
+    assert_eq!(seen[2].cookie.as_deref(), Some("l64_session=abc"));
+    assert!(seen[2].headers.iter().any(|(n, _)| n == "X-Locate64-Csrf"));
+}
+
+fn failure_of(f: &Fixture) -> SignInFailure {
+    match f.host.execute(sign_in_cmd()).as_slice() {
+        [Ev::SignInFailed { reason }] => reason.clone(),
+        other => panic!("expected one failure, got {other:?}"),
+    }
+}
+
+#[test]
+fn sign_in_failures_are_told_apart() {
+    let f = fixture();
+    assert_eq!(failure_of(&f), SignInFailure::Unreachable);
+
+    let f = fixture();
+    f.server.reply(
+        Method::Post,
+        "/api/v1/session",
+        401,
+        json!({"code": "invalid_credentials"}),
+    );
+    assert_eq!(failure_of(&f), SignInFailure::InvalidCredentials);
+
+    let f = fixture();
+    f.server.reply(
+        Method::Post,
+        "/api/v1/session",
+        429,
+        json!({"code": "too_many_attempts", "args": {"retry_after": 30}}),
+    );
+    assert_eq!(
+        failure_of(&f),
+        SignInFailure::TooManyAttempts { retry_after: 30 }
+    );
+
+    let f = fixture();
+    f.server
+        .reply(Method::Post, "/api/v1/session", 500, Value::Null);
+    assert_eq!(failure_of(&f), SignInFailure::ServerError);
+
+    // the token could not be created
+    let f = fixture();
+    f.server.session("l64_session=abc");
+    f.server
+        .reply(Method::Post, "/api/v1/tokens", 500, Value::Null);
+    f.server
+        .reply(Method::Delete, "/api/v1/session", 204, Value::Null);
+    assert_eq!(failure_of(&f), SignInFailure::ServerError);
+    // and the session was still ended
+    assert_eq!(f.server.seen().last().unwrap().method, Method::Delete);
+}
+
+#[test]
+fn secrets_go_to_the_keychain_or_a_private_file() {
+    let f = fixture();
+    f.host.execute(Cmd::StoreSecret {
+        url: URL.into(),
+        secret: Secret::new("k"),
+        storage: TokenStorage::Keychain,
+    });
+    f.host.execute(Cmd::StoreSecret {
+        url: URL.into(),
+        secret: Secret::new("f"),
+        storage: TokenStorage::File,
+    });
+    assert_eq!(f.keychain.get(URL).unwrap().as_deref(), Some("k"));
+    let file = locate64_core::token_file_path(f.dir.path(), URL);
+    assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), "f");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    f.host.execute(Cmd::DeleteSecret {
+        url: URL.into(),
+        storage: TokenStorage::Keychain,
+    });
+    f.host.execute(Cmd::DeleteSecret {
+        url: URL.into(),
+        storage: TokenStorage::File,
+    });
+    assert_eq!(f.keychain.get(URL).unwrap(), None);
+    assert!(!file.exists());
+}
+
+#[test]
+fn the_token_store_reads_keychain_and_file_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let keychain = MemoryKeychain::default();
+    keychain.set(URL, "from-keychain").unwrap();
+    let store = SecretStore::new(dir.path().into(), Some(Box::new(keychain)));
+    assert_eq!(
+        store.token(URL, TokenStorage::Keychain).as_deref(),
+        Some("from-keychain")
+    );
+    assert_eq!(store.token(URL, TokenStorage::File), None);
+
+    let no_keychain = SecretStore::new(dir.path().into(), None);
+    assert_eq!(no_keychain.token(URL, TokenStorage::Keychain), None);
+}
+
+fn tested(f: &Fixture) -> Result<ConnectionInfo, ConnectionFailure> {
+    match f
+        .host
+        .execute(Cmd::TestConnection {
+            url: URL.into(),
+            storage: TokenStorage::Keychain,
+        })
+        .as_slice()
+    {
+        [Ev::ConnectionTested { url, result }] => {
+            assert_eq!(url, URL);
+            result.clone()
+        }
+        other => panic!("expected one answer, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_connection_test_reports_version_and_user() {
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Get,
+        "/api/v1/version",
+        200,
+        json!({"version": "1.2.3"}),
+    );
+    f.server.reply(
+        Method::Get,
+        "/api/v1/user",
+        200,
+        json!({"username": "ann", "is_admin": false}),
+    );
+    assert_eq!(
+        tested(&f),
+        Ok(ConnectionInfo {
+            version: Some("1.2.3".into()),
+            username: "ann".into()
+        })
+    );
+    assert_eq!(f.server.seen()[1].token, "l64_tok");
+}
+
+#[test]
+fn a_connection_test_copes_with_old_servers_and_failures() {
+    // no /api/v1/version: the version is unknown
+    let f = signed_in_fixture();
+    f.server
+        .reply(Method::Get, "/api/v1/version", 404, Value::Null);
+    f.server
+        .reply(Method::Get, "/api/v1/user", 200, json!({"username": "ann"}));
+    assert_eq!(tested(&f).unwrap().version, None);
+
+    // rejected token
+    let f = signed_in_fixture();
+    f.server
+        .reply(Method::Get, "/api/v1/version", 200, json!({"version": "1"}));
+    f.server
+        .reply(Method::Get, "/api/v1/user", 401, Value::Null);
+    assert_eq!(tested(&f), Err(ConnectionFailure::Unauthorized));
+
+    // missing token
+    let f = fixture();
+    f.server
+        .reply(Method::Get, "/api/v1/version", 200, json!({"version": "1"}));
+    assert_eq!(tested(&f), Err(ConnectionFailure::Unauthorized));
+
+    // down
+    let f = signed_in_fixture();
+    assert_eq!(tested(&f), Err(ConnectionFailure::Unreachable));
+}
+
+fn revoked(f: &Fixture) -> Result<(), RevokeFailure> {
+    match f
+        .host
+        .execute(Cmd::RevokeToken {
+            url: URL.into(),
+            token_id: 5,
+            storage: TokenStorage::Keychain,
+        })
+        .as_slice()
+    {
+        [
+            Ev::TokenRevoked {
+                url,
+                token_id,
+                result,
+            },
+        ] => {
+            assert_eq!((url.as_str(), *token_id), (URL, 5));
+            result.clone()
+        }
+        other => panic!("expected one answer, got {other:?}"),
+    }
+}
+
+#[test]
+fn revoking_a_token_treats_not_found_as_done() {
+    let f = signed_in_fixture();
+    f.server
+        .reply(Method::Delete, "/api/v1/tokens/5", 204, Value::Null);
+    assert_eq!(revoked(&f), Ok(()));
+    assert_eq!(f.server.seen()[0].token, "l64_tok");
+
+    let f = signed_in_fixture();
+    f.server
+        .reply(Method::Delete, "/api/v1/tokens/5", 404, Value::Null);
+    assert_eq!(revoked(&f), Ok(()));
+
+    let f = signed_in_fixture();
+    f.server
+        .reply(Method::Delete, "/api/v1/tokens/5", 500, Value::Null);
+    assert_eq!(revoked(&f), Err(RevokeFailure::ServerError));
+
+    let f = signed_in_fixture();
+    assert_eq!(revoked(&f), Err(RevokeFailure::Unreachable));
+
+    // nothing stored to authenticate with: still answered
+    let f = fixture();
+    assert_eq!(revoked(&f), Err(RevokeFailure::ServerError));
+}
+
+#[test]
+fn write_config_replaces_the_config_file_and_acknowledges() {
+    let f = fixture();
+    assert_eq!(
+        f.host.execute(Cmd::WriteConfig {
+            id: 4,
+            text: "z = 0\n".into()
+        }),
+        vec![Ev::ConfigWritten { id: 4 }]
+    );
+    f.host.execute(Cmd::WriteConfig {
+        id: 1,
+        text: "a = 1\n".into(),
+    });
+    f.host.execute(Cmd::WriteConfig {
+        id: 1,
+        text: "b = 2\n".into(),
+    });
+    assert_eq!(
+        std::fs::read_to_string(f.dir.path().join("config.toml")).unwrap(),
+        "b = 2\n"
+    );
+}
+
+/// Feeds events to the model and runs its commands until it is quiet.
+fn settle(model: &mut SettingsWindow, host: &SettingsHost, event: Ev) {
+    model.send(event);
+    loop {
+        let commands = model.drain_commands();
+        if commands.is_empty() {
+            return;
+        }
+        for c in commands {
+            for e in host.execute(c) {
+                model.send(e);
+            }
+        }
+    }
+}
+
+#[test]
+fn adding_then_signing_out_of_a_server_walks_through_the_model() {
+    let f = fixture();
+    f.server.session("l64_session=abc");
+    f.server.reply(
+        Method::Post,
+        "/api/v1/tokens",
+        201,
+        json!({"id": 5, "token": "l64_new"}),
+    );
+    f.server
+        .reply(Method::Delete, "/api/v1/session", 204, Value::Null);
+    f.server
+        .reply(Method::Delete, "/api/v1/tokens/5", 204, Value::Null);
+    let mut model = SettingsWindow::new(
+        "",
+        Platform {
+            keychain: true,
+            device_name: None,
+        },
+    )
+    .unwrap();
+
+    settle(
+        &mut model,
+        &f.host,
+        Ev::SignInSubmitted {
+            url: "http://SRV.test/".into(),
+            username: "ann".into(),
+            password: Secret::new("hunter2"),
+        },
+    );
+    let view = model.view();
+    assert_eq!(view.servers.len(), 1);
+    assert!(view.servers[0].signed_in);
+    assert_eq!(f.keychain.get(URL).unwrap().as_deref(), Some("l64_new"));
+    let config = std::fs::read_to_string(f.dir.path().join("config.toml")).unwrap();
+    assert!(config.contains("token_id = 5"), "{config}");
+    assert!(!config.contains("l64_new"));
+
+    settle(
+        &mut model,
+        &f.host,
+        Ev::SignOutRequested { url: URL.into() },
+    );
+    assert!(!model.view().servers[0].signed_in);
+    assert_eq!(f.keychain.get(URL).unwrap(), None);
+}
+
+#[derive(Clone, Default)]
+struct BrokenKeychain;
+
+impl Keychain for BrokenKeychain {
+    fn get(&self, _: &str) -> Result<Option<String>, String> {
+        Err("locked".into())
+    }
+    fn set(&self, _: &str, _: &str) -> Result<(), String> {
+        Err("locked".into())
+    }
+    fn delete(&self, _: &str) -> Result<(), String> {
+        Err("locked".into())
+    }
+}
+
+#[test]
+fn a_failed_config_write_is_reported_to_the_model() {
+    let f = fixture();
+    // the config path is a directory, so it cannot be replaced by a file
+    std::fs::create_dir(f.dir.path().join("config.toml")).unwrap();
+    assert_eq!(
+        f.host.execute(Cmd::WriteConfig {
+            id: 1,
+            text: "a = 1\n".into(),
+        }),
+        vec![Ev::ConfigWriteFailed { id: 1 }]
+    );
+}
+
+#[test]
+fn a_failed_secret_store_is_reported_and_the_minted_token_revoked() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = FakeServer::default();
+    let host = SettingsHost::new(
+        Box::new(server.clone()),
+        Arc::new(SecretStore::new(
+            dir.path().into(),
+            Some(Box::new(BrokenKeychain)),
+        )),
+        dir.path().join("config.toml"),
+    );
+    server.session("locate64_session=abc");
+    server.reply(
+        Method::Post,
+        "/api/v1/tokens",
+        201,
+        json!({"id": 5, "token": "l64_new"}),
+    );
+    server.reply(Method::Delete, "/api/v1/session", 204, Value::Null);
+    server.reply(Method::Delete, "/api/v1/tokens/5", 204, Value::Null);
+    host.execute(sign_in_cmd());
+    let events = host.execute(Cmd::StoreSecret {
+        url: URL.into(),
+        secret: Secret::new("l64_new"),
+        storage: TokenStorage::Keychain,
+    });
+    assert_eq!(events, vec![Ev::SecretStoreFailed { url: URL.into() }]);
+    let last = server.seen().pop().unwrap();
+    assert_eq!(
+        (last.method, last.url.as_str()),
+        (Method::Delete, "http://srv.test/api/v1/tokens/5")
+    );
+    assert_eq!(last.token, "l64_new");
+}
+
+#[test]
+fn a_user_lookup_that_fails_without_a_401_is_not_a_sign_in_problem() {
+    let f = signed_in_fixture();
+    f.server
+        .reply(Method::Get, "/api/v1/version", 200, json!({"version": "1"}));
+    f.server
+        .reply(Method::Get, "/api/v1/user", 500, Value::Null);
+    assert_eq!(tested(&f), Err(ConnectionFailure::Unreachable));
+}
+
+#[test]
+fn only_a_missing_config_file_reads_as_empty() {
+    use locate64_gui::settings::read_config_text;
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        read_config_text(&dir.path().join("none.toml")),
+        Ok(String::new())
+    );
+    // a directory cannot be read as a file
+    assert!(read_config_text(dir.path()).is_err());
+    std::fs::write(dir.path().join("c.toml"), "x = 1\n").unwrap();
+    assert_eq!(
+        read_config_text(&dir.path().join("c.toml")),
+        Ok("x = 1\n".into())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn write_config_keeps_the_files_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture();
+    let path = f.dir.path().join("config.toml");
+    std::fs::write(&path, "a = 1\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    f.host.execute(Cmd::WriteConfig {
+        id: 1,
+        text: "b = 2\n".into(),
+    });
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
