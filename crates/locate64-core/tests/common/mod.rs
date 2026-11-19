@@ -36,13 +36,21 @@ pub fn link(path: &str, mtime: i64) -> Entry {
     }
 }
 
-/// Builds an Index from Entries (in any order), serializes it and loads it back.
-pub fn index_of(entries: impl IntoIterator<Item = Entry>) -> Index {
+/// The serialized Index for Entries (in any order), optionally with a Transform ID.
+pub fn bytes_of(entries: impl IntoIterator<Item = Entry>, transform: Option<&str>) -> Vec<u8> {
     let mut builder = IndexBuilder::new();
+    if let Some(id) = transform {
+        builder = builder.transform_id(id);
+    }
     for e in entries {
         builder.add(e);
     }
-    Index::load(builder.build().expect("builds")).expect("index loads")
+    builder.build().expect("builds")
+}
+
+/// Builds an Index from Entries (in any order), serializes it and loads it back.
+pub fn index_of(entries: impl IntoIterator<Item = Entry>) -> Index {
+    Index::load(bytes_of(entries, None)).expect("index loads")
 }
 
 /// A small media/docs tree used by many tests.
@@ -64,4 +72,19 @@ pub fn paths(hits: &[locate64_core::Hit]) -> Vec<String> {
     hits.iter()
         .map(|h| h.published_path().to_string())
         .collect()
+}
+
+/// Without `native` there is no `Index::search` (it reads the system clock),
+/// so these tests search with a fixed clock instead. With `native`, the
+/// inherent `Index::search` is used and this trait is never reached.
+#[cfg(not(feature = "native"))]
+pub trait SearchWithFixedClock {
+    fn search(&self, query: &locate64_core::Query) -> Vec<locate64_core::Hit>;
+}
+
+#[cfg(not(feature = "native"))]
+impl SearchWithFixedClock for Index {
+    fn search(&self, query: &locate64_core::Query) -> Vec<locate64_core::Hit> {
+        self.search_with(query, &locate64_core::SearchContext { now: 1_700_000_000 })
+    }
 }

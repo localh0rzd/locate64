@@ -1,0 +1,3 @@
+# Tests and benches for wasm32-wasip1 run under Node's WASI (Node 22+).
+[target.wasm32-wasip1]
+runner = "scripts/wasm-runner.mjs"

@@ -4,8 +4,12 @@
 
 **Blocked by:** 07, 11
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The core builds for wasm32 with native-only parts gated off
-- [ ] An Index written natively, loaded from bytes in wasm, returns the same Hits for the same Queries
-- [ ] Benchmark recorded against the 100–300 ms single-threaded target, noting browser SIMD support
+- [x] The core builds for wasm32 with native-only parts gated off
+- [x] An Index written natively, loaded from bytes in wasm, returns the same Hits for the same Queries
+- [x] Benchmark recorded against the 100–300 ms single-threaded target, noting browser SIMD support
+
+## Comments
+
+2026-11-19: Closed with the 100–300 ms wasm target still **missed** (≈1.0–1.8 s at 10M Entries; see `docs/benchmarks.md`). Remaining work is tracked in `13-search-target-blob-scan.md` and `15-path-matching-cost.md`.
