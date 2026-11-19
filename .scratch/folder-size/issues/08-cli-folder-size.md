@@ -4,8 +4,8 @@
 
 **Blocked by:** 02 (`type:dir size:` filters folders by Folder size); external prerequisite: `locate64 search` with columns and JSON/NDJSON output must exist
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Columns output shows Folder size in the size column for directories
-- [ ] JSON/NDJSON output adds Folder size and Entry count fields for directory Hits
-- [ ] `locate64 search 'type:dir size:>1G'` returns big folders
+- [x] Columns output shows Folder size in the size column for directories
+- [x] JSON/NDJSON output adds Folder size and Entry count fields for directory Hits
+- [x] `locate64 search 'type:dir size:>1G'` returns big folders

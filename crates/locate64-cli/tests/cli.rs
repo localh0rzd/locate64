@@ -355,6 +355,11 @@ fn json_and_ndjson_carry_every_hit_field() {
     assert!(objs.iter().all(|o| keys(o) == expected_keys));
 
     // Directories carry Folder size and Entry count.
+    let out = env.run(&["search", "--json", "type:dir sub"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let dir = &v.as_array().unwrap()[0];
+    assert_eq!(dir["folder_size"], 10);
+    assert_eq!(dir["entry_count"], 1);
     let out = env.run(&["search", "--ndjson", "type:dir sub"]);
     let dir: serde_json::Value =
         serde_json::from_str(stdout(&out).lines().next().unwrap()).unwrap();
@@ -375,6 +380,30 @@ fn columns_show_size_modified_and_path() {
     assert_eq!(cols[1].len(), 10, "date: {}", cols[1]);
     assert_eq!(cols[2].len(), 8, "time: {}", cols[2]);
     assert!(cols[3].ends_with("/movie.mkv"));
+}
+
+#[test]
+fn columns_show_folder_size_in_the_size_column_for_directories() {
+    let env = Env::new();
+    populate(&env);
+    env.write_config_and_update();
+    let out = env.run(&["search", "--columns", "type:dir sub"]);
+    let line = stdout(&out);
+    assert_eq!(line.lines().count(), 1, "{line}");
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(cols[0], "10");
+    assert!(cols[3].ends_with("/sub"), "{line}");
+}
+
+#[test]
+fn type_dir_size_filters_folders_by_folder_size() {
+    let env = Env::new();
+    populate(&env);
+    env.write_config_and_update();
+    // Wiring only; matching semantics are tested in core. The Root's top
+    // directory (Folder size 3012) is the only folder over 1K.
+    assert_eq!(found(&env, &["search", "type:dir size:>1K"]), [""]);
+    assert!(found(&env, &["search", "type:dir size:>1G"]).is_empty());
 }
 
 #[test]
