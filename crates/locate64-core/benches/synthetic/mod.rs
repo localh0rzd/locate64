@@ -19,6 +19,14 @@ pub const QUERIES: &[(&str, &str)] = &[
     ("path", "/Photos /projects draft"),
 ];
 
+/// Extra Queries for a Transform Index (`synthetic_bytes_with_transform`): `eclair` matches the
+/// Folded name of `Éclair...` only, so it exercises Folded-name matching.
+pub const TRANSFORM_QUERIES: &[(&str, &str)] = &[
+    ("folded_substring", "eclair"),
+    ("folded_glob", "eclair*.pdf"),
+    ("folded_and_plain", "eclair draft"),
+];
+
 /// A tiny deterministic generator (xorshift64*), so every run builds the same Index.
 struct Rng(u64);
 
@@ -67,8 +75,20 @@ const DIRS: &[&str] = &[
 /// A tree about 1 Entry in 40 of which is a directory, up to 9 levels deep,
 /// with file names of 8-30 bytes: roughly a home directory or file server.
 pub fn synthetic_bytes(entries: usize) -> Vec<u8> {
+    synthetic_bytes_with(entries, None)
+}
+
+/// [`synthetic_bytes`] with accent folding, so every Entry has a Folded name.
+pub fn synthetic_bytes_with_transform(entries: usize) -> Vec<u8> {
+    synthetic_bytes_with(entries, Some("und-t-und-latn-d0-ascii"))
+}
+
+fn synthetic_bytes_with(entries: usize, transform: Option<&str>) -> Vec<u8> {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut builder = IndexBuilder::new();
+    if let Some(id) = transform {
+        builder = builder.transform_id(id);
+    }
     let dir = |path: String| Entry {
         published_path: path,
         kind: EntryKind::Dir,

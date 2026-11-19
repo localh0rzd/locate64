@@ -217,9 +217,11 @@ impl Index {
     ) -> Vec<Hit> {
         let folds = query.term_folds(self);
         let needles = TermNeedles::collect(query);
+        let prefilter = Prefilter::new(query, &folds, &needles);
         let plan = Plan {
             folds: &folds,
             needles: &needles,
+            prefilter: &prefilter,
         };
         let mut matched = self.scan_matches(query, ctx, options, plan, mode, chunk);
         let compare = |a: &Matched, b: &Matched| self.compare(options.order, a, b);
@@ -280,14 +282,19 @@ impl Index {
     ) -> usize {
         let folds = query.term_folds(self);
         let needles = TermNeedles::collect(query);
+        let prefilter = Prefilter::new(query, &folds, &needles);
         let plan = Plan {
             folds: &folds,
             needles: &needles,
+            prefilter: &prefilter,
         };
         map_chunks(self.len(), mode, chunk, |range| {
             // A clone per chunk gives each thread its own regex cache pool.
             let query = query.clone();
-            range.filter(|&i| query.matches(self, i, ctx, plan)).count()
+            plan.prefilter
+                .survivors(self, range)
+                .filter(|&i| query.matches(self, i, ctx, plan))
+                .count()
         })
         .into_iter()
         .sum()
@@ -307,7 +314,9 @@ impl Index {
     ) -> Vec<Matched> {
         map_chunks(self.len(), mode, chunk, |range| {
             let query = query.clone();
-            let mut matched: Vec<Matched> = range
+            let mut matched: Vec<Matched> = plan
+                .prefilter
+                .survivors(self, range)
                 .filter_map(|i| {
                     let key = match options.order {
                         Order::Ranked => Key::Rank(query.match_rank(self, i, ctx, plan)?),
@@ -440,6 +449,50 @@ fn glob_match(pattern: &[char], text: &[char], stop_at_slash: bool) -> bool {
     pattern[p..].iter().all(|&c| c == '*')
 }
 
+/// [`glob_match`] over UTF-8 bytes, allocating nothing. `*` and `?` are ASCII,
+/// so they never occur inside a multi-byte char; `?` and a `*` backtrack step
+/// whole chars; literal bytes are compared in lockstep, which is a char
+/// comparison because both sides are valid UTF-8 at char boundaries.
+fn glob_match_str(pattern: &str, text: &str, stop_at_slash: bool) -> bool {
+    let (pattern, text) = (pattern.as_bytes(), text.as_bytes());
+    let ok = |b: u8| !(stop_at_slash && b == b'/');
+    // Length of the char starting with lead byte `b`.
+    let width = |b: u8| match b {
+        0..=0x7F => 1,
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        _ => 4,
+    };
+    let (mut p, mut t) = (0, 0);
+    let mut backtrack: Option<(usize, usize)> = None;
+    while t < text.len() {
+        match pattern.get(p) {
+            Some(b'*') => {
+                backtrack = Some((p, t));
+                p += 1;
+            }
+            Some(b'?') if ok(text[t]) => {
+                p += 1;
+                t += width(text[t]);
+            }
+            Some(&c) if c != b'?' && c == text[t] => {
+                p += 1;
+                t += 1;
+            }
+            _ => match backtrack {
+                Some((bp, bt)) if ok(text[bt]) => {
+                    let next = bt + width(text[bt]);
+                    backtrack = Some((bp, next));
+                    p = bp + 1;
+                    t = next;
+                }
+                _ => return false,
+            },
+        }
+    }
+    pattern[p..].iter().all(|&c| c == b'*')
+}
+
 /// A path glob: anchored when it starts with `/`, else matching a suffix of
 /// the path that starts at a segment boundary.
 fn path_glob_match(pattern: &[char], path: &[char]) -> bool {
@@ -457,10 +510,6 @@ fn path_glob_starts<'a>(pattern: &'a [char], path: &'a [char]) -> impl Iterator<
 /// the SIMD `memmem` can stand in for a scan over `char`s.
 fn contains_text(haystack: &str, needle: &memchr::memmem::Finder<'_>) -> bool {
     needle.find(haystack.as_bytes()).is_some()
-}
-
-fn contains_chars(haystack: &[char], needle: &[char]) -> bool {
-    needle.is_empty() || haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 /// A piece of Entry text (name or path) in both comparison forms, with the
@@ -628,6 +677,8 @@ impl TermNeedles {
         needles
     }
 
+    /// Keep in sync with `Prefilter::collect` and `TermFolds::collect`: all
+    /// three visit the Query's term-bearing nodes.
     fn walk(&mut self, e: &Expr) {
         match e {
             Expr::Term(t) => self.add(t),
@@ -659,12 +710,231 @@ impl TermNeedles {
     }
 }
 
+/// A literal that a name must contain for a term to match it.
+struct Probe {
+    finder: memchr::memmem::Finder<'static>,
+    /// The literal must end the name (an extension).
+    at_end: bool,
+}
+
+impl Probe {
+    /// `None` when the pattern has no literal to look for (`*`, `?*`).
+    fn new(pattern: &str, glob: bool) -> Option<Probe> {
+        let literal = if glob {
+            // Longest run between wildcards; the first of equals.
+            pattern.split(['*', '?']).fold(
+                "",
+                |best, run| if run.len() > best.len() { run } else { best },
+            )
+        } else {
+            pattern
+        };
+        (!literal.is_empty()).then(|| Probe {
+            finder: memchr::memmem::Finder::new(literal.as_bytes()).into_owned(),
+            at_end: false,
+        })
+    }
+
+    /// `.ext` at the end of a case-folded name.
+    fn extension(ext: &str) -> Probe {
+        Probe {
+            finder: memchr::memmem::Finder::new(format!(".{ext}").as_bytes()).into_owned(),
+            at_end: true,
+        }
+    }
+
+    /// Sets bit `k` of `bits` for each Entry `range.start + k` whose own slot
+    /// of `blob` holds the literal. One `memmem` pass over the scan range's
+    /// slice of the blob; matches are mapped back to Entries through `offsets`.
+    fn mark(&self, blob: &str, offsets: &[u32], range: &Range<usize>, bits: &mut [u64]) {
+        let offs = &offsets[range.start..=range.end];
+        let base = offs[0] as usize;
+        let slice = &blob.as_bytes()[base..offs[offs.len() - 1] as usize];
+        let len = self.finder.needle().len();
+        let (mut pos, mut k) = (0, 0);
+        while pos < slice.len() {
+            let Some(found) = self.finder.find(&slice[pos..]) else {
+                break;
+            };
+            let at = pos + found;
+            // The Entry whose slot holds byte `at` (empty slots are skipped).
+            k += offs[k..].partition_point(|&o| o as usize - base <= at) - 1;
+            let end = offs[k + 1] as usize - base;
+            if at + len <= end && (!self.at_end || at + len == end) {
+                bits[k / 64] |= 1 << (k % 64);
+                pos = end;
+            } else {
+                // Spans an Entry boundary: not a match, but one may start
+                // inside this Entry after `at`.
+                pos = at + 1;
+            }
+        }
+    }
+}
+
+/// A name term that every Hit must satisfy, as the blob literals it can be
+/// satisfied by: in the name, or in the Folded name when the Query has one.
+struct RequiredTerm {
+    /// Whether the term compares exact (case-sensitive) or case-folded text,
+    /// which picks the blob to look in.
+    sensitive: bool,
+    original: Probe,
+    folded: Option<Probe>,
+}
+
+/// A necessary condition for a Query to match, evaluated for a whole scan range
+/// with `memmem` over the name blob before any Entry is looked at: the ANDed
+/// positive name terms (a glob through its longest literal). It never admits
+/// a non-Hit's absence: every Hit is a candidate; a candidate still has to
+/// pass the full match.
+struct Prefilter(Vec<Required>);
+
+enum Required {
+    Term(Box<RequiredTerm>),
+    /// `ext:` alternatives, in the case-folded name blob.
+    Extension(Vec<Probe>),
+}
+
+impl Prefilter {
+    fn new(query: &Query, folds: &TermFolds, needles: &TermNeedles) -> Prefilter {
+        let mut terms = Vec::new();
+        if let Some(expr) = query.expr() {
+            Self::collect(
+                expr,
+                query.is_case_sensitive(),
+                (folds, needles),
+                &mut terms,
+            );
+        }
+        Prefilter(terms)
+    }
+
+    /// Only conjunctions are followed: an OR or a negation says nothing
+    /// about which Entries can match.
+    ///
+    /// Keep in sync with `TermNeedles::walk` and `TermFolds::collect`: all
+    /// three visit the Query's term-bearing nodes, so adding a modifier that
+    /// carries a term means changing all three.
+    fn collect(
+        e: &Expr,
+        case_all: bool,
+        plan: (&TermFolds, &TermNeedles),
+        out: &mut Vec<Required>,
+    ) {
+        match e {
+            Expr::Term(t) => Self::add(t, case_all, plan, out),
+            Expr::Modifier(m) => match m.parsed() {
+                ModifierValue::Case(Some(t)) => Self::add(t, case_all, plan, out),
+                ModifierValue::Ext(exts) if !exts.is_empty() => out.push(Required::Extension(
+                    exts.iter().map(|e| Probe::extension(e)).collect(),
+                )),
+                _ => {}
+            },
+            Expr::And { operands, .. } => operands
+                .iter()
+                .for_each(|e| Self::collect(e, case_all, plan, out)),
+            Expr::Group { inner, .. } => Self::collect(inner, case_all, plan, out),
+            Expr::Not { .. } | Expr::Or { .. } => {}
+        }
+    }
+
+    fn add(t: &Term, case_all: bool, plan: (&TermFolds, &TermNeedles), out: &mut Vec<Required>) {
+        let glob = match t.kind() {
+            TermKind::Substring => false,
+            TermKind::Glob => true,
+            // Path terms match the path, which is not in the name blob.
+            TermKind::Path => return,
+        };
+        let sensitive = t.is_case_sensitive() || case_all;
+        let (folds, all_needles) = plan;
+        let needles = all_needles.get(t);
+        let original = if sensitive {
+            &needles.exact
+        } else {
+            &needles.case_folded
+        };
+        let Some(original) = Probe::new(&original.text, glob) else {
+            return;
+        };
+        let folded = match folds.get(t) {
+            Some(f) => match Probe::new(&f.needle(sensitive).text, glob) {
+                Some(probe) => Some(probe),
+                // The Folded-name side matches everything: no filter.
+                None => return,
+            },
+            None => None,
+        };
+        out.push(Required::Term(Box::new(RequiredTerm {
+            sensitive,
+            original,
+            folded,
+        })));
+    }
+
+    /// The Entries of `range` that may match, in Index order; all of them
+    /// when the Query has nothing to prefilter on.
+    fn survivors(&self, index: &Index, range: Range<usize>) -> Survivors {
+        if self.0.is_empty() || range.is_empty() {
+            return Survivors::All(range);
+        }
+        let words = range.len().div_ceil(64);
+        let mut all = vec![u64::MAX; words];
+        let mut term_bits = vec![0u64; words];
+        for required in &self.0 {
+            term_bits.fill(0);
+            match required {
+                Required::Term(term) => {
+                    let (blob, offsets) = index.name_blob(term.sensitive);
+                    term.original.mark(blob, offsets, &range, &mut term_bits);
+                    if let (Some(probe), Some((blob, offsets))) =
+                        (&term.folded, index.folded_blob(term.sensitive))
+                    {
+                        probe.mark(blob, offsets, &range, &mut term_bits);
+                    }
+                }
+                Required::Extension(probes) => {
+                    let (blob, offsets) = index.name_blob(false);
+                    for probe in probes {
+                        probe.mark(blob, offsets, &range, &mut term_bits);
+                    }
+                }
+            }
+            all.iter_mut().zip(&term_bits).for_each(|(a, b)| *a &= b);
+        }
+        let mut list = Vec::new();
+        for (w, mut word) in all.into_iter().enumerate() {
+            while word != 0 {
+                list.push(range.start + w * 64 + word.trailing_zeros() as usize);
+                word &= word - 1;
+            }
+        }
+        Survivors::Some(list.into_iter())
+    }
+}
+
+enum Survivors {
+    All(Range<usize>),
+    Some(std::vec::IntoIter<usize>),
+}
+
+impl Iterator for Survivors {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        match self {
+            Survivors::All(r) => r.next(),
+            Survivors::Some(it) => it.next(),
+        }
+    }
+}
+
 /// Everything a search derives from the Query and the Index once, before
 /// the per-Entry loop.
 #[derive(Clone, Copy)]
 struct Plan<'p> {
     folds: &'p TermFolds,
     needles: &'p TermNeedles,
+    prefilter: &'p Prefilter,
 }
 
 fn term_matches(t: &Term, c: &Candidate) -> bool {
@@ -676,7 +946,7 @@ fn term_matches_original(t: &Term, c: &Candidate) -> bool {
     let p = term_pattern(t, c);
     match t.kind() {
         TermKind::Substring => contains_text(c.index_name(p.sensitive), &p.needle.finder),
-        TermKind::Glob => glob_match(p.chars, c.name().chars(p.sensitive), false),
+        TermKind::Glob => glob_match_str(&p.needle.text, c.index_name(p.sensitive), false),
         TermKind::Path if t.has_wildcards() => {
             path_glob_match(p.chars, c.path().chars(p.sensitive))
         }
@@ -691,15 +961,16 @@ fn term_matches_folded(t: &Term, c: &Candidate) -> bool {
         return false;
     };
     let p = term_pattern(t, c);
-    let pattern = folded.chars(p.sensitive);
+    let pattern = folded.needle(p.sensitive);
     // An unchanged name matched by an unchanged pattern repeats the original
     // match, which the caller has already tried.
-    if !c.folded_differs && pattern == p.chars {
+    if !c.folded_differs && pattern.text == p.needle.text {
         return false;
     }
+    let text = name.text(p.sensitive);
     match t.kind() {
-        TermKind::Substring => contains_chars(name.chars(p.sensitive), pattern),
-        TermKind::Glob => glob_match(pattern, name.chars(p.sensitive), false),
+        TermKind::Substring => contains_text(text, &pattern.finder),
+        TermKind::Glob => glob_match_str(&pattern.text, text, false),
         TermKind::Path => false,
     }
 }
@@ -782,12 +1053,12 @@ fn expr_matches(e: &Expr, c: &Candidate, dir_scope: bool) -> bool {
 
 /// A Term run through the Index's Transform, in both comparison forms.
 struct FoldedPattern {
-    exact: Vec<char>,
-    case_folded: Vec<char>,
+    exact: Needle,
+    case_folded: Needle,
 }
 
 impl FoldedPattern {
-    fn chars(&self, sensitive: bool) -> &[char] {
+    fn needle(&self, sensitive: bool) -> &Needle {
         if sensitive {
             &self.exact
         } else {
@@ -812,6 +1083,8 @@ impl TermFolds {
         self.0.get(&t.range().start)
     }
 
+    /// Keep in sync with `Prefilter::collect` and `TermNeedles::walk`: all
+    /// three visit the Query's term-bearing nodes.
     fn collect(&mut self, e: &Expr, transform: Option<&dyn Transform>) {
         match e {
             Expr::Term(t) => self.add(t, transform),
@@ -847,8 +1120,8 @@ impl TermFolds {
         self.0.insert(
             t.range().start,
             FoldedPattern {
-                exact: folded.chars().collect(),
-                case_folded: case_fold(&folded).chars().collect(),
+                case_folded: Needle::new(case_fold(&folded)),
+                exact: Needle::new(folded),
             },
         );
     }
@@ -908,8 +1181,8 @@ fn term_rank(t: &Term, c: &Candidate) -> RankClass {
         .then(|| {
             let folded = c.folds.get(t)?;
             Some(name_class(
-                c.folded_name.as_ref()?.chars(p.sensitive),
-                folded.chars(p.sensitive),
+                c.folded_name.as_ref()?.text(p.sensitive),
+                &folded.needle(p.sensitive).text,
             ))
         })
         .flatten();
@@ -920,7 +1193,7 @@ fn term_rank(t: &Term, c: &Candidate) -> RankClass {
         .unwrap_or(RankClass::Substring)
 }
 
-fn name_class(name: &[char], pattern: &[char]) -> RankClass {
+fn name_class(name: &str, pattern: &str) -> RankClass {
     if name == pattern {
         RankClass::Exact
     } else if name.starts_with(pattern) {
@@ -1233,6 +1506,256 @@ mod scan_tests {
         Index::load(b.build().unwrap()).unwrap()
     }
 
+    fn names_index(names: &[&str], transform: bool) -> Index {
+        let mut b = IndexBuilder::new();
+        if transform {
+            b = b.transform_id("und-t-und-latn-d0-ascii");
+        }
+        let entry = |path: String, kind| Entry {
+            published_path: path,
+            kind,
+            size: 1,
+            mtime: 1,
+            btime: None,
+            flags: EntryFlags::default(),
+        };
+        b.add(entry("/d".into(), EntryKind::Dir));
+        for n in names {
+            b.add(entry(format!("/d/{n}"), EntryKind::File));
+        }
+        Index::load(b.build().unwrap()).unwrap()
+    }
+
+    /// The Entries the name-blob prefilter keeps for `q`, by name.
+    fn kept(index: &Index, q: &str) -> Vec<String> {
+        let query = Query::parse(q).unwrap();
+        let folds = query.term_folds(index);
+        let needles = TermNeedles::collect(&query);
+        Prefilter::new(&query, &folds, &needles)
+            .survivors(index, 0..index.len())
+            .map(|i| index.name(i).to_string())
+            .collect()
+    }
+
+    #[test]
+    fn prefilter_keeps_only_entries_whose_own_name_holds_the_term() {
+        // "xa" + "bx" sit side by side in the blob: "ab" spans the boundary.
+        // "a" + "aa": the match at the boundary must not hide the one inside "aa".
+        let index = names_index(&["xa", "bx", "ab", "a", "aa", "zzz"], false);
+        assert_eq!(kept(&index, "ab"), ["ab"]);
+        assert_eq!(kept(&index, "aa"), ["aa"]);
+        // Case-insensitive terms look in the case-folded blob, `case:` ones in the exact one.
+        let index = names_index(&["REPORT", "Report", "report"], false);
+        assert_eq!(kept(&index, "rEpOrT"), ["REPORT", "Report", "report"]);
+        assert_eq!(kept(&index, "case:report"), ["report"]);
+    }
+
+    #[test]
+    fn prefilter_ands_terms_and_leaves_alternatives_and_negations_alone() {
+        let index = names_index(&["ab-cd", "ab", "cd", "xy"], false);
+        assert_eq!(kept(&index, "ab cd"), ["ab-cd"]);
+        assert_eq!(kept(&index, "ab OR cd").len(), 5, "OR is not prefiltered");
+        assert_eq!(
+            kept(&index, "-ab").len(),
+            5,
+            "a negation is not prefiltered"
+        );
+        // A glob is prefiltered on its longest literal.
+        assert_eq!(kept(&index, "a?-c*"), ["ab-cd"]);
+    }
+
+    #[test]
+    fn prefilter_keeps_entries_whose_name_ends_with_an_extension() {
+        let index = names_index(
+            &["a.jpg", "a.jpgx", "b.png", "jpg", "x.", "x.JPG", "y"],
+            false,
+        );
+        // "x." + "jpg" side by side hold ".jpg" across a boundary; "a.jpgx" does not end with it.
+        assert_eq!(kept(&index, "ext:jpg,png"), ["a.jpg", "b.png", "x.JPG"]);
+        // Several required parts are ANDed, here the extension and a name term.
+        assert_eq!(kept(&index, "ext:jpg,png a"), ["a.jpg"]);
+    }
+
+    #[test]
+    fn prefilter_looks_in_the_folded_names_too() {
+        let index = names_index(&["caf\u{e9}", "cafe", "tea"], true);
+        // "cafe" matches the plain name "cafe" and the Folded name of "café".
+        assert_eq!(kept(&index, "cafe"), ["cafe", "caf\u{e9}"]);
+        assert_eq!(kept(&index, "fold:off cafe"), ["cafe"]);
+    }
+
+    /// The prefilter is a necessary condition only: counting through it gives
+    /// the count of matching every Entry one by one.
+    #[test]
+    fn prefiltered_count_equals_matching_every_entry() {
+        let ctx = SearchContext { now: 1000 };
+        let queries = [
+            "report",
+            "re*rt",
+            "rep ort",
+            "re?ort-1",
+            "*.pdf",
+            "*-1?.*",
+            "ete",
+            "cafe",
+            "case:Movie",
+            "case:movie",
+            "case: Movie",
+            "naive",
+            "na?ve",
+            "na*e-1",
+            "notes.txt",
+            "photo OR x",
+            "-report mkv",
+            "x",
+            "xx",
+            "9",
+            "pdf mkv",
+            "r?port*pdf",
+            "fold:off cafe",
+            "(report | notes) pdf",
+            "nomatchatall",
+            "ext:pdf",
+            "ext:PDF,jpg size:>500",
+            "ext:txt notes",
+            "ext:rs -report",
+        ];
+        for transform in [false, true] {
+            let index = synthetic_index(transform);
+            for q in queries {
+                let query = Query::parse(q).unwrap();
+                let folds = query.term_folds(&index);
+                let needles = TermNeedles::collect(&query);
+                // No prefilter: every Entry is matched one by one.
+                let none = Prefilter(Vec::new());
+                let plan = Plan {
+                    folds: &folds,
+                    needles: &needles,
+                    prefilter: &none,
+                };
+                let brute: Vec<String> = (0..index.len())
+                    .filter(|&i| query.matches(&index, i, &ctx, plan))
+                    .map(|i| index.published_path(i))
+                    .collect();
+                let mut brute = brute;
+                brute.sort();
+                let options =
+                    SearchOptions::new().order(Order::By(SortKey::Path, Direction::Ascending));
+                for chunk in [100, index.len()] {
+                    let hits =
+                        index.search_scanned(&query, &ctx, &options, ScanMode::Sequential, chunk);
+                    // Both sides sorted bytewise: the Hit list is in path order
+                    // (checked by the equivalence test), this checks membership.
+                    let mut paths: Vec<String> = hits
+                        .iter()
+                        .map(|h| h.published_path().to_string())
+                        .collect();
+                    paths.sort();
+                    assert_eq!(
+                        paths, brute,
+                        "{q:?} scan range {chunk} transform={transform}"
+                    );
+                    assert_eq!(
+                        index.count_scanned(&query, &ctx, ScanMode::Sequential, chunk),
+                        brute.len(),
+                        "count {q:?} scan range {chunk} transform={transform}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_root_is_a_candidate_only_through_its_last_segment() {
+        // The Root's slot in the blob holds "/home/x": "home" is in the slot but
+        // not in the name "x", so the Root must not be a Hit (the full match decides).
+        let mut b = IndexBuilder::new();
+        let entry = |path: &str, kind| Entry {
+            published_path: path.into(),
+            kind,
+            size: 1,
+            mtime: 1,
+            btime: None,
+            flags: EntryFlags::default(),
+        };
+        b.add(entry("/home/x", EntryKind::Dir));
+        b.add(entry("/home/x/home.txt", EntryKind::File));
+        let index = Index::load(b.build().unwrap()).unwrap();
+        let ctx = SearchContext { now: 1000 };
+        let hits = |q: &str| -> Vec<String> {
+            index
+                .search_scanned(
+                    &Query::parse(q).unwrap(),
+                    &ctx,
+                    &SearchOptions::new(),
+                    ScanMode::Sequential,
+                    1,
+                )
+                .iter()
+                .map(|h| h.published_path().to_string())
+                .collect()
+        };
+        assert_eq!(hits("home"), ["/home/x/home.txt"]);
+        assert_eq!(hits("x"), ["/home/x", "/home/x/home.txt"]);
+        assert_eq!(hits("ext:txt"), ["/home/x/home.txt"]);
+    }
+
+    #[test]
+    fn a_bare_case_modifier_makes_the_prefiltered_terms_case_sensitive() {
+        let index = names_index(&["Report", "report", "REPORT"], false);
+        assert_eq!(kept(&index, "case: report"), ["report"]);
+        assert_eq!(kept(&index, "case: Report"), ["Report"]);
+        assert_eq!(kept(&index, "report"), ["REPORT", "Report", "report"]);
+    }
+
+    #[test]
+    fn str_glob_agrees_with_the_char_glob() {
+        let patterns = [
+            "*",
+            "?",
+            "a*",
+            "*a",
+            "a?c",
+            "*\u{e9}*",
+            "?\u{e9}",
+            "\u{e9}?",
+            "a*b*c",
+            "??",
+            "*/?",
+            "a/*",
+            "",
+            "*\u{1F600}",
+        ];
+        let texts = [
+            "",
+            "a",
+            "abc",
+            "a\u{e9}c",
+            "\u{e9}",
+            "\u{e9}\u{e9}",
+            "x\u{e9}",
+            "a/b",
+            "a/bc",
+            "\u{1F600}",
+            "a\u{1F600}",
+            "aXbYc",
+            "b/c",
+        ];
+        for p in patterns {
+            for t in texts {
+                for slash in [false, true] {
+                    let (pc, tc): (Vec<char>, Vec<char>) =
+                        (p.chars().collect(), t.chars().collect());
+                    assert_eq!(
+                        glob_match_str(p, t, slash),
+                        glob_match(&pc, &tc, slash),
+                        "{p:?} {t:?} {slash}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn parallel_scan_gives_the_same_hits_in_the_same_order_as_sequential() {
         let ctx = SearchContext { now: 1000 };
@@ -1251,6 +1774,11 @@ mod scan_tests {
             "dir3/ photo",
             "type:dir",
             "report | notes modified:<2000",
+            "report OR notes modified:<2000",
+            "re*rt-1? pdf",
+            "?o?e",
+            "*",
+            "na?ve",
             "nomatchatall",
         ];
         let folded_queries = [

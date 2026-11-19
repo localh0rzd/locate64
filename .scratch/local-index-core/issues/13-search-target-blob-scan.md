@@ -10,7 +10,7 @@ Hits and their order stay identical (the ticket 11 equivalence test must keep pa
 
 **Blocked by:** 11, 12
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] Substring, glob, regex and modifier-heavy benches over 10M Entries recorded against < 100 ms
 - [ ] Folded-name matching is a blob scan, benchmarked on a Transform Index

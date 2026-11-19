@@ -636,6 +636,26 @@ impl Index {
         ))
     }
 
+    /// The name column as one blob (exact, or NFC + case-folded) with its
+    /// offsets. A Root's slot holds its whole Published path.
+    pub(crate) fn name_blob(&self, sensitive: bool) -> (&str, &[u32]) {
+        if sensitive {
+            (&self.names, &self.offsets)
+        } else {
+            (&self.case_folded_names, &self.case_folded_offsets)
+        }
+    }
+
+    /// [`Index::name_blob`] for the Folded-name column; `None` without a Transform.
+    pub(crate) fn folded_blob(&self, sensitive: bool) -> Option<(&str, &[u32])> {
+        let f = self.folded.as_ref()?;
+        Some(if sensitive {
+            (&f.names, &f.offsets)
+        } else {
+            (&f.case_folded_names, &f.case_folded_offsets)
+        })
+    }
+
     /// The opaque Index version written by the Update that produced this Index.
     pub fn version(&self) -> u64 {
         self.version

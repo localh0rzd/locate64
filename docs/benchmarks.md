@@ -11,41 +11,67 @@ Add `-- --quick` for a fast, rougher pass (used for the numbers below).
 
 ## Search over 10M Entries (ADR-0003 target: < 100 ms natively)
 
+Current numbers (ticket local-index-core/13, name-blob scan). The numbers from before that ticket are kept below for comparison.
+
 - Date: 2026-11-19
 - CPU: Intel Core Ultra 5 235U, 14 hardware threads (`nproc` = 14), 30 GB RAM
 - Build: `--release`, rayon default thread count (14), `--quick`
-- Load: the machine was **not idle** (load average about 6-9 from a browser, an editor and a conferencing app), so treat every number as pessimistic and noisy (about +-20%).
-- Index: 10,000,000 synthetic Entries, deterministic (fixed-seed xorshift), about 1 in 40 a directory, up to 9 levels deep, names of 8-30 bytes, mixed case and a few non-ASCII stems. Built in memory with `IndexBuilder` and loaded with `Index::load`.
-- Build + load took 250 s. That time is `IndexBuilder::build` and `Index::load`, which are the product's Update and open path, not the bench's own generator. Peak memory was not re-measured at 10M; a review measured about 435 bytes per Entry at 3M (so roughly 4 GB at 10M, to be confirmed). Use `LOCATE64_BENCH_ENTRIES=2000000` on a smaller machine.
+- Load: the machine was **not idle** (load average about 6-15 from a browser, an editor and a conferencing app), so treat every number as pessimistic and noisy (about +-20%).
+- Index: 10,000,000 synthetic Entries, deterministic (fixed-seed xorshift), about 1 in 40 a directory, up to 9 levels deep, names of 8-30 bytes, mixed case and a few non-ASCII stems. Built in memory with `IndexBuilder` and loaded with `Index::load`. Build + load took about 105 s without a Transform and **about 1,700 s with one** (the ICU4X transliteration of every name at build, roughly 150 us per Entry; not a search cost).
 - "count" is `count_with`; "top100" is `search_with_options` with `limit(100)` in Ranked order.
+
+Plain Index (`cargo bench -p locate64-core --bench search`):
 
 | Query | count | top 100 | Target < 100 ms |
 |---|---|---|---|
-| substring `report` | 117 ms | 125 ms | missed |
-| substring `holiday_Éclair` (no Hits) | 115 ms | 113 ms | missed |
-| glob `IMG*.jpg` | 397 ms | 418 ms | missed |
-| regex `^(IMG\|Screenshot)[_-]\d{4}` | 131 ms | 138 ms | missed |
-| modifiers `ext:jpg,png size:>10M modified:>2018-01 -backup type:file` (re-run, see below) | 186 ms | 203 ms | missed |
-| path terms `/Photos /projects draft` (re-run, see below) | 4.57 s | 5.0 s | missed |
-| substring `report`, size descending, top 100 | | 129 ms | missed |
+| substring `report` | 17 ms | 29 ms | met |
+| substring `holiday_Éclair` (no Hits) | 6.0 ms | 6.4 ms | met |
+| glob `IMG*.jpg` | 33 ms | 37 ms | met |
+| regex `^(IMG\|Screenshot)[_-]\d{4}` | 132 ms | 145 ms | **missed** |
+| modifiers `ext:jpg,png size:>10M modified:>2018-01 -backup type:file` | 93 ms | 108 ms | count met, top 100 missed (borderline) |
+| path terms `/Photos /projects draft` | 306 ms | 331 ms | **missed** |
+| substring `report`, size descending, top 100 | | 34 ms | met |
 
-Re-run of the two corrected rows (10M Entries, `--quick`, 14 threads, later the same day): the original `ext:jpg|png` and `Photos projects/ draft` Queries matched nothing (see the wasm section for why), so their old numbers (142/149 ms and 135/126 ms) timed an empty scan and are replaced. The modifier row now has Hits and the path row now runs real path matching, which takes about 4.6 s at 10M: path Queries are far slower than name Queries (follow-up). That re-run was noisier than the rest (load average up to about 12, and criterion reported +26-38% on the modifier row against the previous run, which had no Hits), so read it as rough.
+Transform (accent-folded) Index, same 10M Entries, so every Entry has a Folded name (`LOCATE64_BENCH_TRANSFORM=1 cargo bench -p locate64-core --bench search`; this pass has three more Queries whose Hits come from Folded names):
 
-For reference, the first run of this ticket (before the review fixes) measured 165 / 186 / 584 / 960 / 255 / 181 ms for count on the same Queries; the regex and modifier gains come mostly from per-chunk regex clones, avoiding `last_segment` on non-Root names and no longer re-running the search for rank.
+| Query | count | top 100 | Target < 100 ms |
+|---|---|---|---|
+| substring `report` | 51 ms | 62 ms | met |
+| substring `holiday_Éclair` (no Hits) | 11 ms | 12 ms | met |
+| glob `IMG*.jpg` | 68 ms | 72 ms | met |
+| regex `^(IMG\|Screenshot)[_-]\d{4}` | 193 ms | 203 ms | **missed** |
+| modifiers (as above) | 120 ms | 138 ms | **missed** |
+| path terms `/Photos /projects draft` | 333 ms | 348 ms | **missed** |
+| folded substring `eclair` (matches Folded names only) | 50 ms | 62 ms | met |
+| folded glob `eclair*.pdf` | 46 ms | 49 ms | met |
+| `eclair draft` (Folded and plain terms) | 44 ms | 47 ms | met |
+| substring `report`, size descending, top 100 | | 52 ms | met |
 
-## Reading the result
+How it got there:
 
-The scan is parallel (rayon chunks of 32768 Entries) and literal substrings use `memchr::memmem` with searchers built once per search. The 10M target is **not met** on this machine; plain substring, regex and modifier Queries are now about 115-150 ms, glob about 400 ms.
+- Per scan range (32768 Entries), one `memchr::memmem` pass over the range's slice of the name blob (case-folded or exact, as the term needs) marks the Entries that hold the literal; a match is mapped back to an Entry through the offsets column, a match that spans two names is rejected (the search resumes one byte later, so a real match inside the next name is not hidden), and an extension (`ext:`) must end the name. The ANDed positive name terms, `case:` terms and `ext:` values become a candidate bitmap; only candidates get the full per-Entry match, which is unchanged, so Hits and their order are too. A Root's slot holds its whole Published path, so a Root can be a candidate without matching in its last segment; the full match rejects it.
+- With a Transform the same pass runs over the Folded-name blob and the two bitmaps are ORed. The per-Entry Folded-name match no longer builds a `Vec<char>` (about 470 ns per Entry before): substring uses `memmem` on the `&str`, glob matches over bytes.
+- A glob is prefiltered on its longest literal (`IMG*.jpg` looks for `.jpg`) and matched over `&str` bytes, not `Vec<char>`.
+- The path Query got faster as a side effect (4.6 s to 0.3 s) because its plain term `draft` is now prefiltered; the path terms themselves still build every candidate's full path. Ticket 15.
 
-Where the per-Entry time went (measured):
+What is still over 100 ms, and why:
 
-- `last_segment` on every name: about 35 ns per Entry (now only for Roots).
-- Fixed overhead of one `memmem` call on a short name: about 31 ns per Entry.
-- Glob matching builds a `Vec<char>` per Entry: about 400 ns per Entry. This is the glob row above.
-- One `Regex` shared across threads contended on its cache pool (now cloned per chunk).
-- `Candidate` setup is only about 20 ns.
+- Regex: no literal prefilter. The Index is searched with the case-insensitive regex on the exact name, one `is_match` per Entry (about 65 ns single-threaded). A required-literal prefilter would need `regex-syntax` literal extraction and case variants; not done here.
+- Modifiers on the Transform Index (120 ms) and top 100 on the plain one (108 ms): after the `ext:` bitmap the rest is per-Entry column checks on about 17% of Entries. The Transform Index is about 1.3x slower than the plain one on the same Query, which is mostly memory traffic (twice the name data) and a noisier moment (load average 15 during that pass).
 
-Follow-up tickets cover reaching the < 100 ms target (a whole-blob `memmem` prefilter, Folded-name `memmem`, a glob literal prefilter) and the build/load cost of `IndexBuilder::build` / `Index::load`.
+Before this ticket (ticket 11 numbers, plain Index, 14 threads, `--quick`):
+
+| Query | count | top 100 |
+|---|---|---|
+| substring `report` | 117 ms | 125 ms |
+| substring `holiday_Éclair` (no Hits) | 115 ms | 113 ms |
+| glob `IMG*.jpg` | 397 ms | 418 ms |
+| regex `^(IMG\|Screenshot)[_-]\d{4}` | 131 ms | 138 ms |
+| modifiers (corrected Query, see the wasm section) | 186 ms | 203 ms |
+| path terms `/Photos /projects draft` | 4.57 s | 5.0 s |
+| substring `report`, size descending, top 100 | | 129 ms |
+
+The ticket 11 run was noisier on the last two Query rows; the original `ext:jpg|png` and `Photos projects/ draft` Queries matched nothing (see the wasm section), so those rows were re-measured with the corrected shared list.
 
 ## Update throughput
 
@@ -72,9 +98,22 @@ Follow-up tickets cover reaching the < 100 ms target (a whole-blob `memmem` pref
 | modifiers `ext:jpg size:>10M modified:>2018-01 -backup type:file` | 562,993 | 1.5 s | 1.4 s | 1.1 s | missed |
 | modifier `path:Photos draft` | 286,319 | 38 s | 35 s | 30 s | missed |
 
-Reading it:
+After ticket local-index-core/13 (name-blob scan), same machine, harness, Index (regenerated, same generator) and Node; load average about 8-15. Median of 3 timed runs; this run used the shared Query list, so the last two rows are the shared list's text (`ext:jpg,png ...`, `/Photos /projects draft`), not the ones of the table above:
 
-- The target is **not met**: plain Queries take 1.0-1.8 s at 10M in wasm, about 3.3-6x over the 300 ms upper bound (10-18x over 100 ms). Wasm is about 1.2-1.9x slower than the same single thread natively, so the gap is mostly the single thread, not wasm: natively one thread takes 0.8-1.3 s too, and the 10M native figures above (115-150 ms) need 14 threads. 100-300 ms in the browser means the follow-up scan work (whole-blob `memmem` prefilter, Folded-name `memmem`, glob prefilter) and/or Web Workers over disjoint chunks, not a different wasm setup. Extrapolating linearly: 1M Entries is about 0.1-0.2 s in wasm (measured at 1M without simd128: substring 113 ms, regex 157 ms).
+| Query | Hits | wasm | wasm + simd128 | Before (wasm / + simd128) | Target 100-300 ms |
+|---|---|---|---|---|---|
+| substring `report` | 652,361 | 279 ms | 118 ms | 1.5 s / 1.0 s | met (in range; simd128 at the low end) |
+| substring `holiday_Éclair` (no Hits) | 0 | 44 ms | 24 ms | 1.0 s / 0.91 s | met |
+| glob `IMG*.jpg` | 41,428 | 151 ms | 123 ms | 3.1 s / 2.7 s | met |
+| regex `^(IMG\|Screenshot)[_-]\d{4}` | 496,453 | 628 ms | 612 ms | 1.8 s / 1.3 s | **missed** (no literal prefilter) |
+| modifiers `ext:jpg,png size:>10M modified:>2018-01 -backup type:file` | 1,126,899 | 604 ms | 425 ms | 1.5 s / 1.4 s (with `ext:jpg`, 562,993 Hits) | **missed** |
+| path `/Photos /projects draft` | 121,281 | 1.3 s | 1.4 s | 38 s / 35 s (with `path:Photos draft`) | **missed** (path matching, ticket 15) |
+
+So the substring and glob Queries now sit inside the 100-300 ms wasm target on a single thread, as ADR-0003 estimated; regex, modifier-heavy and path Queries do not, and for those the remaining gap needs the regex prefilter, the path ticket and/or Web Workers in the web client. `Index::load` took 12-13 s (it was 29 s on the first run; the machine was less loaded).
+
+Reading the first table (before ticket 13):
+
+- The target is **not met**: plain Queries take 1.0-1.8 s at 10M in wasm, about 3.3-6x over the 300 ms upper bound (10-18x over 100 ms). Wasm is about 1.2-1.9x slower than the same single thread natively, so the gap is mostly the single thread, not wasm: natively one thread takes 0.8-1.3 s too, and the 10M native figures above (115-150 ms) need 14 threads. 100-300 ms in the browser means the follow-up scan work (whole-blob `memmem` prefilter, Folded-name `memmem`, glob prefilter) and/or Web Workers over disjoint scan ranges, not a different wasm setup. Extrapolating linearly: 1M Entries is about 0.1-0.2 s in wasm (measured at 1M without simd128: substring 113 ms, regex 157 ms).
 - Two Queries of the first table matched nothing, so those rows timed a scan with no Hits. `ext:jpg|png` was a query mistake: `ext:` takes commas (`ext:jpg,png`). `Photos projects/ draft` has two plain terms, which are name terms ANDed on the same name, and no name contains both. Both now live in one shared list (`benches/synthetic/mod.rs`) used by the native bench and the wasm example: `ext:jpg,png ...` and the path Query `/Photos /projects draft`. The wasm table above was measured with `ext:jpg` and `path:Photos draft`, so its last two rows are not the shared list's text.
 - `path:` is a hot spot, not a wasm problem: about 3 us per Entry natively on one thread, 30 s at 10M. Whatever builds the full path for each Entry is far slower than the name scan. Follow-up needed.
 - 4 GB is not a limit at this size: 532 MB of bytes plus the loaded Index fit.
