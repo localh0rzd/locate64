@@ -22,10 +22,11 @@ pub use index::{
     BuildError, BuiltIndex, Entry, EntryFlags, EntryKind, Index, IndexBuilder, LoadError,
 };
 pub use query::{
-    Expr, Modifier, ModifierName, ModifierValue, Query, QueryError, RegexPattern, SizeRange, Term,
-    TermKind,
+    DateRange, Expr, Modifier, ModifierName, ModifierValue, PathFilter, Query, QueryError,
+    RegexPattern, SizeRange, Term, TermKind,
 };
 #[cfg(feature = "native")]
 pub use scanner::{ErrorReport, PathError, ScanError, ScanResult, scan};
+pub use search::SearchContext;
 #[cfg(feature = "native")]
 pub use update::{UpdateError, UpdateReport, default_data_dir, index_path, update};

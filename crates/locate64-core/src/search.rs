@@ -4,11 +4,38 @@ use crate::query::{Expr, ModifierValue, Query, Term, TermKind};
 use std::borrow::Cow;
 use std::cell::OnceCell;
 
+/// What a search needs from outside the Index. Keeping it explicit lets tests
+/// (and callers that cache results) fix the clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchContext {
+    /// The current time in seconds since the Unix epoch, the reference point
+    /// of relative `modified:` / `created:` values.
+    pub now: i64,
+}
+
+impl SearchContext {
+    /// A context using the system clock (the time is read here, once).
+    /// Not available without `native`: `SystemTime::now` panics on wasm32.
+    #[cfg(feature = "native")]
+    pub fn system_clock() -> SearchContext {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        SearchContext { now }
+    }
+}
+
 impl Index {
-    /// Evaluates a Query, returning Hits in path order.
+    /// Evaluates a Query against the system clock, returning Hits in path order.
+    #[cfg(feature = "native")]
     pub fn search(&self, query: &Query) -> Vec<Hit> {
+        self.search_with(query, &SearchContext::system_clock())
+    }
+
+    /// Evaluates a Query, returning Hits in path order.
+    pub fn search_with(&self, query: &Query, ctx: &SearchContext) -> Vec<Hit> {
         (0..self.len())
-            .filter(|&i| query.matches(self, i))
+            .filter(|&i| query.matches(self, i, ctx))
             .map(|i| Hit::new(self.entry(i), self.folder_totals(i)))
             .collect()
     }
@@ -92,6 +119,7 @@ impl<'a> ComparableText<'a> {
 /// so) and the Index holds their case-folded forms, derived at load.
 struct Candidate<'a> {
     index: &'a Index,
+    ctx: &'a SearchContext,
     i: usize,
     kind: EntryKind,
     /// A bare `case:` applies to the whole Query.
@@ -126,6 +154,13 @@ fn term_matches(t: &Term, c: &Candidate) -> bool {
     }
 }
 
+/// The extension of a name: the text after its last `.`, unless that dot
+/// starts the name (a dotfile has no extension) or ends it.
+fn name_extension(name: &str) -> Option<&str> {
+    let dot = name.rfind('.').filter(|&d| d > 0)?;
+    Some(&name[dot + 1..]).filter(|e| !e.is_empty())
+}
+
 /// Whether an AND's operands include a positive `type:dir`.
 fn scopes_to_dirs(e: &Expr) -> bool {
     matches!(e, Expr::And { operands, .. } if operands.iter().any(is_type_dir))
@@ -149,6 +184,22 @@ fn expr_matches(e: &Expr, c: &Candidate, dir_scope: bool) -> bool {
         Expr::Term(t) => term_matches(t, c),
         Expr::Modifier(m) => match m.parsed() {
             ModifierValue::Type(k) => *k == c.kind,
+            ModifierValue::Path(p) => {
+                let path = c.path();
+                if c.case_all {
+                    p.matches(&path.exact, true)
+                } else {
+                    p.matches(&path.case_folded, false)
+                }
+            }
+            ModifierValue::Ext(exts) => {
+                name_extension(&c.name.case_folded).is_some_and(|ext| exts.iter().any(|e| e == ext))
+            }
+            ModifierValue::Modified(range) => range.contains(c.index.mtime(c.i), c.ctx.now),
+            ModifierValue::Created(range) => c
+                .index
+                .btime(c.i)
+                .is_some_and(|t| range.contains(t, c.ctx.now)),
             ModifierValue::Size(range) => match c.kind {
                 EntryKind::File => range.contains(c.index.size(c.i)),
                 EntryKind::Dir if dir_scope => c
@@ -179,12 +230,13 @@ fn expr_matches(e: &Expr, c: &Candidate, dir_scope: bool) -> bool {
 }
 
 impl Query {
-    pub(crate) fn matches(&self, index: &Index, i: usize) -> bool {
+    pub(crate) fn matches(&self, index: &Index, i: usize, ctx: &SearchContext) -> bool {
         let Some(expr) = self.expr() else {
             return true;
         };
         let candidate = Candidate {
             index,
+            ctx,
             i,
             kind: index.kind(i),
             case_all: self.is_case_sensitive(),

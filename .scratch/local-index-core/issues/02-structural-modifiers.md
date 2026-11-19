@@ -4,13 +4,13 @@
 
 **Blocked by:** 01; external prerequisite: `.scratch/folder-size/issues/02` (`type:dir size:` filters folders by Folder size)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `path:` restricts Hits to the given subtree or path substring
-- [ ] `ext:mkv` and `ext:mkv,mp4` match by extension, case-insensitively
-- [ ] `type:file`, `type:dir`, `type:link` each return only that type
-- [ ] `size:>1G`, `size:<10K`, `size:1M..10M` work with every unit; `size:` alone never returns folders
-- [ ] `modified:2024`, `modified:2024-03..2024-06`, `modified:7d`, `modified:<2w` work; relative values are evaluated against an injectable "now" in tests
-- [ ] `created:` excludes Entries with no birth time instead of erroring
-- [ ] Malformed sizes and dates are parse errors with positions
-- [ ] Modifiers combine with negation and `OR`
+- [x] `path:` restricts Hits to the given subtree or path substring
+- [x] `ext:mkv` and `ext:mkv,mp4` match by extension, case-insensitively
+- [x] `type:file`, `type:dir`, `type:link` each return only that type
+- [x] `size:>1G`, `size:<10K`, `size:1M..10M` work with every unit; `size:` alone never returns folders
+- [x] `modified:2024`, `modified:2024-03..2024-06`, `modified:7d`, `modified:<2w` work; relative values are evaluated against an injectable "now" in tests
+- [x] `created:` excludes Entries with no birth time instead of erroring
+- [x] Malformed sizes and dates are parse errors with positions
+- [x] Modifiers combine with negation and `OR`

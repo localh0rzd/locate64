@@ -261,16 +261,16 @@ fn modifier_without_value_or_with_bad_type_value_is_an_error() {
 
 #[test]
 fn modifiers_not_yet_evaluable_are_rejected_not_ignored() {
-    assert_eq!(err("a created:>1G").1, 2);
-    let (msg, pos) = err("ext:x");
+    assert_eq!(err("a db:x").1, 2);
+    let (msg, pos) = err("fold:off");
     assert_eq!(
         (msg.as_str(), pos),
-        ("modifier `ext` is not supported yet", 0)
+        ("modifier `fold` is not supported yet", 0)
     );
-    let (msg, pos) = err("a Path:x");
+    let (msg, pos) = err("a Source:x");
     assert_eq!(
         (msg.as_str(), pos),
-        ("modifier `path` is not supported yet", 2)
+        ("modifier `source` is not supported yet", 2)
     );
 }
 

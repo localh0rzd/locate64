@@ -173,11 +173,18 @@ impl ModifierName {
     }
 
     /// Whether the search engine can evaluate this modifier yet.
-    /// (Others arrive with local-index-core tickets 02, 07 and 09.)
+    /// (Others arrive with local-index-core tickets 07 and 09.)
     fn is_evaluable(self) -> bool {
         matches!(
             self,
-            ModifierName::Type | ModifierName::Size | ModifierName::Case | ModifierName::Regex
+            ModifierName::Path
+                | ModifierName::Ext
+                | ModifierName::Type
+                | ModifierName::Size
+                | ModifierName::Modified
+                | ModifierName::Created
+                | ModifierName::Case
+                | ModifierName::Regex
         )
     }
 }
@@ -185,8 +192,13 @@ impl ModifierName {
 /// A modifier's value, parsed and validated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModifierValue {
+    Path(PathFilter),
+    /// Case-folded extensions, without the dot.
+    Ext(Vec<String>),
     Type(EntryKind),
     Size(SizeRange),
+    Modified(DateRange),
+    Created(DateRange),
     /// `case:term` carries the case-sensitive term; a bare `case:` carries
     /// `None` and makes the whole Query case-sensitive.
     Case(Option<Term>),
@@ -296,6 +308,245 @@ impl SizeRange {
             .ok()
             .and_then(|n| n.checked_mul(multiplier))
             .map_or_else(|| size_err(&format!("`{text}` is too large"), at), Ok)
+    }
+}
+
+/// A `path:` value. One that starts with `/` (or a drive such as `C:/`)
+/// selects a subtree: the directory itself and everything beneath it
+/// (a trailing `/` is ignored). Anything else is a substring of the Published
+/// path. Both compare case-insensitively, or exactly under a bare `case:`;
+/// there are no wildcards.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathFilter {
+    subtree: bool,
+    /// NFC text, original casing (subtree form: without trailing `/`).
+    exact: String,
+    /// NFC text after case folding (same trailing-`/` treatment).
+    case_folded: String,
+}
+
+impl PathFilter {
+    fn parse(value: &str) -> PathFilter {
+        let b = value.as_bytes();
+        let subtree = value.starts_with('/')
+            || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/');
+        let text = if subtree {
+            value.trim_end_matches('/')
+        } else {
+            value
+        };
+        PathFilter {
+            subtree,
+            exact: nfc(text),
+            case_folded: case_fold(text),
+        }
+    }
+
+    /// Whether this selects a subtree rather than a substring.
+    pub fn is_subtree(&self) -> bool {
+        self.subtree
+    }
+
+    /// `path` is the Published path, in the form chosen by `case_sensitive`.
+    pub(crate) fn matches(&self, path: &str, case_sensitive: bool) -> bool {
+        let needle = if case_sensitive {
+            &self.exact
+        } else {
+            &self.case_folded
+        };
+        if !self.subtree {
+            return path.contains(needle.as_str());
+        }
+        path.strip_prefix(needle.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    }
+}
+
+/// One end of a [`DateRange`], inclusive, in seconds since the Unix epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Edge {
+    At(i64),
+    /// `now + offset`.
+    Rel(i64),
+}
+
+impl Edge {
+    fn resolve(self, now: i64) -> i64 {
+        match self {
+            Edge::At(t) => t,
+            Edge::Rel(offset) => now.saturating_add(offset),
+        }
+    }
+
+    fn shift(self, by: i64) -> Edge {
+        match self {
+            Edge::At(t) => Edge::At(t.saturating_add(by)),
+            Edge::Rel(o) => Edge::Rel(o.saturating_add(by)),
+        }
+    }
+}
+
+/// A `modified:` / `created:` value: an inclusive time range whose ends may
+/// depend on "now" (relative values). Times are UTC, with one-second
+/// resolution.
+///
+/// Forms: a date (`2024`, `2024-03`, `2024-03-15`, meaning that whole UTC
+/// year, month or day), a relative age (`N` + `h`, `d` or `w`), each with an
+/// optional `>`, `>=`, `<`, `<=`, or `A..B` with both ends required.
+///
+/// - A date with `>` / `<` compares whole periods: `>2024-03` is after the
+///   end of March, `<2024-03` before its start, `>=` / `<=` include it.
+/// - A relative value is an age: bare `7d` and `<=7d` mean "at most 7 days
+///   old" (including future times), `<7d` younger than, `>7d` older than,
+///   `>=7d` at least that old.
+/// - In a range both ends are inclusive and whole periods: `2024-03..2024-06`
+///   runs from the start of March to the end of June. Ends are written
+///   oldest first (`14d..7d`) and may mix dates and relative values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DateRange {
+    lo: Option<Edge>,
+    hi: Option<Edge>,
+}
+
+fn date_err<T>(what: &str, position: usize) -> Result<T, QueryError> {
+    err(
+        format!(
+            "invalid date: {what} (expected e.g. `2024`, `2024-03-15`, `>2024-03`, `7d`, `<2w`, `2024-03..2024-06`)"
+        ),
+        position,
+    )
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// A single value: its first and last instant.
+struct Point {
+    first: Edge,
+    last: Edge,
+}
+
+impl Point {
+    fn parse(text: &str, at: usize) -> Result<Point, QueryError> {
+        let digits_end = text
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(text.len());
+        let (digits, unit) = text.split_at(digits_end);
+        let seconds = match unit.to_ascii_lowercase().as_str() {
+            "h" => Some(3600),
+            "d" => Some(86_400),
+            "w" => Some(604_800),
+            _ => None,
+        };
+        if let (Some(unit_secs), false) = (seconds, digits.is_empty()) {
+            let age = digits
+                .parse::<i64>()
+                .ok()
+                .and_then(|n| n.checked_mul(unit_secs))
+                .filter(|&a| a < i64::MAX / 2);
+            let Some(age) = age else {
+                return date_err(&format!("`{text}` is too large"), at);
+            };
+            return Ok(Point {
+                first: Edge::Rel(-age),
+                last: Edge::Rel(-age),
+            });
+        }
+        let parts: Vec<&str> = text.split('-').collect();
+        let shape_ok = parts.len() <= 3
+            && parts
+                .iter()
+                .zip([4, 2, 2])
+                .all(|(p, len)| p.len() == len && p.bytes().all(|b| b.is_ascii_digit()));
+        if !shape_ok {
+            return date_err(&format!("`{text}` is not a date or a relative age"), at);
+        }
+        let num = |i: usize| parts.get(i).map(|p| p.parse::<i64>().unwrap());
+        let y = num(0).unwrap();
+        let (m, d) = (num(1), num(2));
+        if m.is_some_and(|m| !(1..=12).contains(&m)) {
+            return date_err(&format!("`{text}` has no such month"), at);
+        }
+        if let (Some(m), Some(d)) = (m, d)
+            && !(1..=days_in_month(y, m)).contains(&d)
+        {
+            return date_err(&format!("`{text}` has no such day"), at);
+        }
+        let start = days_from_civil(y, m.unwrap_or(1), d.unwrap_or(1));
+        let next = match (m, d) {
+            (None, _) => days_from_civil(y + 1, 1, 1),
+            (Some(12), None) => days_from_civil(y + 1, 1, 1),
+            (Some(m), None) => days_from_civil(y, m + 1, 1),
+            (Some(_), Some(_)) => start + 1,
+        };
+        Ok(Point {
+            first: Edge::At(start * 86_400),
+            last: Edge::At(next * 86_400 - 1),
+        })
+    }
+}
+
+impl DateRange {
+    /// Whether `time` lies in the range, given the current time `now`.
+    pub fn contains(&self, time: i64, now: i64) -> bool {
+        self.lo.is_none_or(|e| e.resolve(now) <= time)
+            && self.hi.is_none_or(|e| time <= e.resolve(now))
+    }
+
+    /// `base` is the byte offset of `text` in the Query, for error positions.
+    fn parse(text: &str, base: usize) -> Result<DateRange, QueryError> {
+        if let Some((a, b)) = text.split_once("..") {
+            let lo = Point::parse(a, base)?.first;
+            let hi = Point::parse(b, base + a.len() + 2)?.last;
+            let inverted = match (lo, hi) {
+                (Edge::At(x), Edge::At(y)) | (Edge::Rel(x), Edge::Rel(y)) => x > y,
+                _ => false,
+            };
+            if inverted {
+                return date_err("range start is later than its end", base);
+            }
+            return Ok(DateRange {
+                lo: Some(lo),
+                hi: Some(hi),
+            });
+        }
+        let (cmp, rest) = Cmp::split(text);
+        let p = Point::parse(rest, base + text.len() - rest.len())?;
+        let (lo, hi) = (Some(p.first), Some(p.last));
+        let (lo, hi) = if matches!(p.first, Edge::Rel(_)) {
+            // The value is an age, so "younger" means a later time.
+            match cmp {
+                Cmp::Eq | Cmp::Le => (lo, None),
+                Cmp::Lt => (lo.map(|e| e.shift(1)), None),
+                Cmp::Gt => (None, hi.map(|e| e.shift(-1))),
+                Cmp::Ge => (None, hi),
+            }
+        } else {
+            match cmp {
+                Cmp::Eq => (lo, hi),
+                Cmp::Gt => (hi.map(|e| e.shift(1)), None),
+                Cmp::Ge => (lo, None),
+                Cmp::Lt => (None, lo.map(|e| e.shift(-1))),
+                Cmp::Le => (None, hi),
+            }
+        };
+        Ok(DateRange { lo, hi })
     }
 }
 
@@ -678,6 +929,22 @@ impl<'a> Parser<'a> {
                 }
             }),
             ModifierName::Size => ModifierValue::Size(SizeRange::parse(&value, value_pos)?),
+            ModifierName::Modified => ModifierValue::Modified(DateRange::parse(&value, value_pos)?),
+            ModifierName::Created => ModifierValue::Created(DateRange::parse(&value, value_pos)?),
+            ModifierName::Path => ModifierValue::Path(PathFilter::parse(&value)),
+            ModifierName::Ext => {
+                let mut exts = Vec::new();
+                let mut at = value_pos;
+                for item in value.split(',') {
+                    let ext = item.strip_prefix('.').unwrap_or(item);
+                    if ext.is_empty() {
+                        return err("empty extension (expected e.g. `ext:mkv,mp4`)", at);
+                    }
+                    exts.push(case_fold(ext));
+                    at += item.len() + 1;
+                }
+                ModifierValue::Ext(exts)
+            }
             ModifierName::Case => {
                 if value.is_empty() {
                     if self.peek() == Some('(') {

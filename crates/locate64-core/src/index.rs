@@ -498,6 +498,15 @@ impl Index {
         self.join_path(i, Index::stored_case_folded)
     }
 
+    pub(crate) fn mtime(&self, i: usize) -> i64 {
+        self.mtimes[i]
+    }
+
+    /// Birth time, where the OS provided one.
+    pub(crate) fn btime(&self, i: usize) -> Option<i64> {
+        Some(self.btimes[i]).filter(|&b| b != NO_BTIME)
+    }
+
     pub(crate) fn size(&self, i: usize) -> u64 {
         self.sizes[i]
     }
@@ -513,7 +522,7 @@ impl Index {
             kind: self.kinds[i],
             size: self.sizes[i],
             mtime: self.mtimes[i],
-            btime: Some(self.btimes[i]).filter(|&b| b != NO_BTIME),
+            btime: self.btime(i),
             flags: self.flags[i],
         }
     }
