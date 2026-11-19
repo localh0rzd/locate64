@@ -567,6 +567,10 @@ pub struct RegexPattern {
     source: String,
     insensitive: Regex,
     sensitive: Regex,
+    /// Case-folded literals such that every matched name's case-folded form
+    /// contains one of them; `None` for a
+    /// path regex or one without a usable literal.
+    literals: Option<Vec<String>>,
 }
 
 impl RegexPattern {
@@ -577,6 +581,12 @@ impl RegexPattern {
     /// Whether the pattern is matched against the path rather than the name.
     pub fn matches_path(&self) -> bool {
         self.source.contains('/')
+    }
+
+    /// See [`crate::regex_literals::required_literals`]: for the name-blob
+    /// prefilter, which is only sound for the name, so never for a path regex.
+    pub(crate) fn required_literals(&self) -> Option<&[String]> {
+        self.literals.as_deref()
     }
 
     pub(crate) fn is_match(&self, text: &str, case_sensitive: bool) -> bool {
@@ -993,8 +1003,9 @@ impl<'a> Parser<'a> {
                 ModifierValue::FoldOff
             }
             ModifierName::Regex => {
+                let pattern = nfc(&value);
                 let build = |case_insensitive| {
-                    RegexBuilder::new(&nfc(&value))
+                    RegexBuilder::new(&pattern)
                         .case_insensitive(case_insensitive)
                         .build()
                 };
@@ -1003,6 +1014,11 @@ impl<'a> Parser<'a> {
                         source: value.clone(),
                         insensitive,
                         sensitive,
+                        literals: if value.contains('/') {
+                            None
+                        } else {
+                            crate::regex_literals::required_literals(&pattern)
+                        },
                     }),
                     (Err(e), _) | (_, Err(e)) => {
                         // The regex crate renders a multi-line message; its

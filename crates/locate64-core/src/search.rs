@@ -545,11 +545,8 @@ struct Candidate<'a> {
     kind: EntryKind,
     /// A bare `case:` applies to the whole Query.
     case_all: bool,
-    name: OnceCell<ComparableText<'a>>,
     /// The Folded name, when the Query's terms can match it.
-    folded_name: Option<ComparableText<'a>>,
-    /// Whether the Folded name differs from the name.
-    folded_differs: bool,
+    folded_name: OnceCell<Option<ComparableText<'a>>>,
     folds: &'a TermFolds,
     needles: &'a TermNeedles,
     and_order: &'a AndOrder,
@@ -563,15 +560,28 @@ struct Candidate<'a> {
 }
 
 impl<'a> Candidate<'a> {
-    /// Built on first use: a Query of only structural modifiers never reads
-    /// the name.
-    fn name(&self) -> &ComparableText<'a> {
-        self.name.get_or_init(|| {
-            ComparableText::new(
-                Cow::Borrowed(self.index.name(self.i)),
-                Cow::Borrowed(self.index.case_folded_name(self.i)),
-            )
-        })
+    /// The Folded name, read on first use and only when the Query has a
+    /// foldable term: looking an Entry's up costs a few memory accesses.
+    fn folded_name(&self) -> Option<&ComparableText<'a>> {
+        self.folded_name
+            .get_or_init(|| {
+                if self.folds.is_empty() {
+                    return None;
+                }
+                let index = self.index;
+                index.folded_name(self.i).map(|exact| {
+                    ComparableText::new(
+                        Cow::Borrowed(exact),
+                        Cow::Borrowed(index.case_folded_folded_name(self.i).unwrap_or_default()),
+                    )
+                })
+            })
+            .as_ref()
+    }
+
+    /// Whether the Entry has a Folded name that differs from its name.
+    fn folded_differs(&self) -> bool {
+        !self.folds.is_empty() && self.index.folded_differs(self.i)
     }
 
     /// The name in the comparison form `sensitive` asks for, without
@@ -739,6 +749,14 @@ impl Probe {
         })
     }
 
+    /// The text `literal` anywhere in a name.
+    fn literal(literal: &str) -> Probe {
+        Probe {
+            finder: memchr::memmem::Finder::new(literal.as_bytes()).into_owned(),
+            at_end: false,
+        }
+    }
+
     /// `.ext` at the end of a case-folded name.
     fn extension(ext: &str) -> Probe {
         Probe {
@@ -756,24 +774,41 @@ impl Probe {
         let slice = &blob.as_bytes()[base..offs[offs.len() - 1] as usize];
         let len = self.finder.needle().len();
         let (mut pos, mut k) = (0, 0);
-        while pos < slice.len() {
-            let Some(found) = self.finder.find(&slice[pos..]) else {
-                break;
-            };
-            let at = pos + found;
-            // The Entry whose slot holds byte `at` (empty slots are skipped).
-            k += offs[k..].partition_point(|&o| o as usize - base <= at) - 1;
-            let end = offs[k + 1] as usize - base;
-            if at + len <= end && (!self.at_end || at + len == end) {
-                bits[k / 64] |= 1 << (k % 64);
-                pos = end;
-            } else {
-                // Spans an Entry boundary: not a match, but one may start
-                // inside this Entry after `at`.
-                pos = at + 1;
+        // One iterator per run of matches: restarting `find` for each costs
+        // more than the search between two matches.
+        'restart: while pos < slice.len() {
+            for found in self.finder.find_iter(&slice[pos..]) {
+                let at = pos + found;
+                // The Entry whose slot holds byte `at` (empty slots are skipped).
+                k = last_slot_at_or_before(offs, base, k, at);
+                let end = offs[k + 1] as usize - base;
+                if at + len <= end && (!self.at_end || at + len == end) {
+                    bits[k / 64] |= 1 << (k % 64);
+                } else {
+                    // Spans an Entry boundary, or is not at the end: not a
+                    // match, but one may start inside it (the iterator would
+                    // skip those, being non-overlapping).
+                    pos = at + 1;
+                    continue 'restart;
+                }
             }
+            break;
         }
     }
+}
+
+/// The last slot `j >= from` whose start (`offs[j] - base`) is at or before
+/// byte `at`; slot `from` must be one. Matches come in increasing order and
+/// are usually a few slots apart, so this gallops from `from` instead of
+/// binary-searching the whole rest of the range.
+fn last_slot_at_or_before(offs: &[u32], base: usize, from: usize, at: usize) -> usize {
+    let (mut lo, mut step) = (from, 1);
+    while lo + step < offs.len() && offs[lo + step] as usize - base <= at {
+        lo += step;
+        step *= 2;
+    }
+    let hi = (lo + step).min(offs.len());
+    lo + offs[lo..hi].partition_point(|&o| o as usize - base <= at) - 1
 }
 
 /// A name term that every Hit must satisfy, as the blob literals it can be
@@ -795,8 +830,9 @@ struct Prefilter(Vec<Required>);
 
 enum Required {
     Term(Box<RequiredTerm>),
-    /// `ext:` alternatives, in the case-folded name blob.
-    Extension(Vec<Probe>),
+    /// Literals of which a name holds at least one, in the case-folded name
+    /// blob: `ext:` alternatives, and the required literals of a `regex:`.
+    AnyOf(Vec<Probe>),
 }
 
 impl Prefilter {
@@ -829,9 +865,18 @@ impl Prefilter {
             Expr::Term(t) => Self::add(t, case_all, plan, out),
             Expr::Modifier(m) => match m.parsed() {
                 ModifierValue::Case(Some(t)) => Self::add(t, case_all, plan, out),
-                ModifierValue::Ext(exts) if !exts.is_empty() => out.push(Required::Extension(
+                ModifierValue::Ext(exts) if !exts.is_empty() => out.push(Required::AnyOf(
                     exts.iter().map(|e| Probe::extension(e)).collect(),
                 )),
+                // The regex matches the exact name; the literals are folded
+                // from its case-insensitive form, so they hold for both modes.
+                ModifierValue::Regex(r) => {
+                    if let Some(literals) = r.required_literals() {
+                        out.push(Required::AnyOf(
+                            literals.iter().map(|l| Probe::literal(l)).collect(),
+                        ));
+                    }
+                }
                 _ => {}
             },
             Expr::And { operands, .. } => operands
@@ -896,7 +941,7 @@ impl Prefilter {
                         probe.mark(blob, offsets, &range, &mut term_bits);
                     }
                 }
-                Required::Extension(probes) => {
+                Required::AnyOf(probes) => {
                     let (blob, offsets) = index.name_blob(false);
                     for probe in probes {
                         probe.mark(blob, offsets, &range, &mut term_bits);
@@ -960,16 +1005,20 @@ fn term_matches_original(t: &Term, c: &Candidate) -> bool {
 /// The Transform of the term against the Folded name. Path terms never match
 /// Folded names.
 fn term_matches_folded(t: &Term, c: &Candidate) -> bool {
-    let (Some(name), Some(folded)) = (&c.folded_name, c.folds.get(t)) else {
+    let Some(folded) = c.folds.get(t) else {
         return false;
     };
     let p = term_pattern(t, c);
     let pattern = folded.needle(p.sensitive);
     // An unchanged name matched by an unchanged pattern repeats the original
-    // match, which the caller has already tried.
-    if !c.folded_differs && pattern.text == p.needle.text {
+    // match, which the caller has already tried. Checked before the Folded
+    // name is read: most Entries are unchanged.
+    if !c.folded_differs() && pattern.text == p.needle.text {
         return false;
     }
+    let Some(name) = c.folded_name() else {
+        return false;
+    };
     let text = name.text(p.sensitive);
     match t.kind() {
         TermKind::Substring => contains_text(text, &pattern.finder),
@@ -999,42 +1048,61 @@ fn is_type_dir(e: &Expr) -> bool {
     }
 }
 
-/// Whether evaluating `e` can build the Entry's path: path terms, `path:` and
-/// a regex that matches paths, anywhere inside it.
-fn needs_path(e: &Expr) -> bool {
+/// What evaluating `e` for one Entry costs, cheapest first: reading a column
+/// (`type:`, `size:`, dates), looking at the name (terms, `ext:`, a name
+/// regex), building the Entry's path (path terms, `path:` and a regex that
+/// matches paths). A compound costs as much as its dearest part.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Cost {
+    Column,
+    Name,
+    Path,
+}
+
+fn term_cost(t: &Term) -> Cost {
+    match t.kind() {
+        TermKind::Path => Cost::Path,
+        _ => Cost::Name,
+    }
+}
+
+fn cost(e: &Expr) -> Cost {
     match e {
-        Expr::Term(t) => t.kind() == TermKind::Path,
+        Expr::Term(t) => term_cost(t),
         Expr::Modifier(m) => match m.parsed() {
-            ModifierValue::Path(_) => true,
-            ModifierValue::Regex(r) => r.matches_path(),
-            ModifierValue::Case(Some(t)) => t.kind() == TermKind::Path,
+            ModifierValue::Path(_) => Cost::Path,
+            ModifierValue::Regex(r) if r.matches_path() => Cost::Path,
+            ModifierValue::Regex(_) | ModifierValue::Ext(_) => Cost::Name,
+            ModifierValue::Case(Some(t)) => term_cost(t),
             ModifierValue::Case(None)
-            | ModifierValue::Ext(_)
             | ModifierValue::Type(_)
             | ModifierValue::Size(_)
             | ModifierValue::Modified(_)
             | ModifierValue::Created(_)
             | ModifierValue::FoldOff
             | ModifierValue::Db(_)
-            | ModifierValue::Source(_) => false,
+            | ModifierValue::Source(_) => Cost::Column,
         },
-        Expr::Not { operand, .. } => needs_path(operand),
-        Expr::And { operands, .. } => operands.iter().any(needs_path),
-        Expr::Or { alternatives, .. } => alternatives.iter().any(needs_path),
-        Expr::Group { inner, .. } => needs_path(inner),
+        Expr::Not { operand, .. } => cost(operand),
+        Expr::And { operands, .. } => operands.iter().map(cost).max().unwrap_or(Cost::Column),
+        Expr::Or { alternatives, .. } => {
+            alternatives.iter().map(cost).max().unwrap_or(Cost::Column)
+        }
+        Expr::Group { inner, .. } => cost(inner),
     }
 }
 
-/// The evaluation order of the AND nodes whose operands mix path-needing and
-/// other ones, computed once per search: the others go first, because
-/// building a path costs far more than any name, column or extension check,
-/// and an AND is the same whichever operand fails first. Keyed by the node's
+/// The evaluation order of the AND nodes whose operands differ in [`Cost`],
+/// computed once per search: the cheapest go first (a column check before a
+/// name check before building a path, which costs far more than either), and
+/// operands of equal cost keep their written order. An AND is the same
+/// whichever operand fails first. Keyed by the node's
 /// source range, so it also holds for the per-chunk clones of the Query. A
 /// range names one AND node: an AND has two or more operands, each a single
 /// unary item (term, modifier, `-` or group, never a bare AND), so an AND
 /// nested in another sits inside a group (the parentheses widen its range) or
 /// is an `OR` alternative (a sibling range), never the same range. An AND
-/// with no mix has no entry and runs in written order.
+/// whose operands are already in cost order has no entry.
 #[derive(Default)]
 struct AndOrder(HashMap<u64, Vec<usize>, BuildHasherDefault<StartHasher>>);
 
@@ -1052,10 +1120,10 @@ impl AndOrder {
             Expr::Term(_) | Expr::Modifier(_) => {}
             Expr::Not { operand, .. } => self.walk(operand),
             Expr::And { operands, range } => {
-                let (path, cheap): (Vec<usize>, Vec<usize>) =
-                    (0..operands.len()).partition(|&k| needs_path(&operands[k]));
-                if !path.is_empty() && !cheap.is_empty() {
-                    self.0.insert(Self::key(range), [cheap, path].concat());
+                let mut order: Vec<usize> = (0..operands.len()).collect();
+                order.sort_by_key(|&k| cost(&operands[k]));
+                if order.iter().enumerate().any(|(k, &o)| k != o) {
+                    self.0.insert(Self::key(range), order);
                 }
                 operands.iter().for_each(|e| self.walk(e));
             }
@@ -1086,8 +1154,11 @@ fn expr_matches(e: &Expr, c: &Candidate, dir_scope: bool) -> bool {
         Expr::Modifier(m) => match m.parsed() {
             ModifierValue::Type(k) => *k == c.kind,
             ModifierValue::Path(p) => p.matches(c.path_text(c.case_all), c.case_all),
-            ModifierValue::Ext(exts) => name_extension(&c.name().case_folded)
-                .is_some_and(|ext| exts.iter().any(|e| e == ext)),
+            // Reads only the case-folded name, the form the prefilter already
+            // brought into cache.
+            ModifierValue::Ext(exts) => {
+                name_extension(c.index_name(false)).is_some_and(|ext| exts.iter().any(|e| e == ext))
+            }
             ModifierValue::Modified(range) => range.contains(c.index.mtime(c.i), c.ctx.now),
             ModifierValue::Created(range) => c
                 .index
@@ -1109,7 +1180,7 @@ fn expr_matches(e: &Expr, c: &Candidate, dir_scope: bool) -> bool {
                 let text = if r.matches_path() {
                     c.path_text(true)
                 } else {
-                    &c.name().exact
+                    c.index_name(true)
                 };
                 r.is_match(text, c.case_all)
             }
@@ -1261,7 +1332,7 @@ fn term_rank(t: &Term, c: &Candidate) -> RankClass {
         .then(|| {
             let folded = c.folds.get(t)?;
             Some(name_class(
-                c.folded_name.as_ref()?.text(p.sensitive),
+                c.folded_name()?.text(p.sensitive),
                 &folded.needle(p.sensitive).text,
             ))
         })
@@ -1427,15 +1498,7 @@ impl Query {
             i,
             kind: index.kind(i),
             case_all: self.is_case_sensitive(),
-            name: OnceCell::new(),
-            folded_name: match (plan.folds.is_empty(), index.folded_name(i)) {
-                (false, Some(exact)) => Some(ComparableText::new(
-                    Cow::Borrowed(exact),
-                    Cow::Borrowed(index.case_folded_folded_name(i).unwrap_or_default()),
-                )),
-                _ => None,
-            },
-            folded_differs: index.folded_differs(i),
+            folded_name: OnceCell::new(),
             folds: plan.folds,
             needles: plan.needles,
             and_order: plan.and_order,
@@ -1545,7 +1608,19 @@ mod scan_tests {
     /// Folded names.
     fn synthetic_index(transform: bool) -> Index {
         let stems = [
-            "report", "Movie", "notes", "ÉTÉ", "Café", "backup", "photo", "x", "naïve",
+            "report",
+            "Movie",
+            "notes",
+            "ÉTÉ",
+            "Café",
+            "backup",
+            "photo",
+            "x",
+            "naïve",
+            // Marks that compose with the letter before them once case-folded.
+            "aJ\u{30c}x",
+            "AT\u{308}x",
+            "J\u{30c}x",
         ];
         let exts = ["pdf", "mkv", "txt", "jpg", "rs"];
         let mut b = IndexBuilder::new();
@@ -1668,6 +1743,68 @@ mod scan_tests {
         assert_eq!(kept(&index, "fold:off cafe"), ["cafe"]);
     }
 
+    /// The order the root AND of `q` is evaluated in.
+    fn and_order(q: &str) -> Option<Vec<usize>> {
+        let query = Query::parse(q).unwrap();
+        let Some(Expr::And { range, .. }) = query.expr() else {
+            panic!("{q:?} is not an AND");
+        };
+        AndOrder::collect(&query).get(range).map(<[usize]>::to_vec)
+    }
+
+    #[test]
+    fn and_operands_run_cheapest_first_column_then_name_then_path() {
+        // size:, type: and modified: read a column; ext:, terms and regex read the name.
+        assert_eq!(
+            and_order("ext:jpg size:>1 -backup type:file"),
+            Some(vec![1, 3, 0, 2])
+        );
+        assert_eq!(and_order("/Photos draft size:>1"), Some(vec![2, 1, 0]));
+        assert_eq!(
+            and_order("regex:a (size:>1 | draft) type:file"),
+            Some(vec![2, 0, 1]),
+            "a group costs its dearest alternative"
+        );
+        // Already cheapest first, or alike in cost: written order.
+        assert_eq!(and_order("size:>1 type:file report"), None);
+        assert_eq!(and_order("report ext:jpg"), None);
+    }
+
+    #[test]
+    fn prefilter_looks_for_the_literals_of_a_regex_in_the_case_folded_names() {
+        let index = names_index(
+            &[
+                "IMG_0001.jpg",
+                "img-9",
+                "Screenshot_1",
+                "my.img",
+                "notes",
+                "IM",
+            ],
+            false,
+        );
+        // Case variants come from the case-folded blob; the literals lose their last
+        // character (so `im`, which `IM` holds); the regex decides later.
+        assert_eq!(
+            kept(&index, r"regex:^(IMG|Screenshot)[_-]\d{4}"),
+            ["IM", "IMG_0001.jpg", "Screenshot_1", "img-9", "my.img"]
+        );
+        // A literal inside the pattern, and a bare `case:` (the sensitive regex
+        // matches a subset of what the insensitive one does).
+        assert_eq!(kept(&index, r"case: regex:notes\d*"), ["notes"]);
+        // ANDed with a name term; no literal, an OR and a negation prefilter nothing.
+        assert_eq!(kept(&index, r"regex:img\d ext:jpg"), ["IMG_0001.jpg"]);
+        assert_eq!(
+            kept(&index, r"regex:\d+").len(),
+            7,
+            "no literal: a full scan"
+        );
+        assert_eq!(kept(&index, r"regex:notes OR regex:img").len(), 7);
+        assert_eq!(kept(&index, r"-regex:notes").len(), 7);
+        // A regex that matches paths is not looked up in the name blob.
+        assert_eq!(kept(&index, r"regex:/d/notes").len(), 7);
+    }
+
     /// The prefilter is a necessary condition only: counting through it gives
     /// the count of matching every Entry one by one.
     #[test]
@@ -1703,6 +1840,28 @@ mod scan_tests {
             "ext:PDF,jpg size:>500",
             "ext:txt notes",
             "ext:rs -report",
+            "regex:^(report|notes)-\\d+",
+            "regex:\\.(pdf|jpg)$",
+            "regex:ete|caf",
+            "regex:\\p{Lu}t\\p{Lu}",
+            "regex:naïve",
+            "regex:(?-i)Movie",
+            "case: regex:movie",
+            "regex:movie\\d* pdf",
+            "regex:report OR regex:photo",
+            "-regex:report",
+            "regex:/dir3/rep",
+            "regex:x",
+            "regex:\\d+",
+            "regex:aj",
+            "regex:^aj",
+            "regex:aJ.x",
+            "regex:(?-i)aJ",
+            "regex:at",
+            "regex:AT.x",
+            "regex:\\.\u{30c}x",
+            "regex:j.x",
+            "case: regex:AT",
         ];
         for transform in [false, true] {
             let index = synthetic_index(transform);
@@ -1851,6 +2010,8 @@ mod scan_tests {
             "re*rt",
             "-report mkv",
             "regex:^[a-m].*-1\\d\\.",
+            "regex:^(report|notes)-\\d+\\.(pdf|txt)$",
+            "regex:movie|\\p{Lu}t\\p{Lu} size:>100",
             "ext:pdf|jpg size:>500",
             "case:Movie",
             "ete",
@@ -1868,6 +2029,7 @@ mod scan_tests {
             "nomatchatall",
         ];
         let folded_queries = [
+            "regex:caf|ete",
             "report",
             "ete",
             "cafe",

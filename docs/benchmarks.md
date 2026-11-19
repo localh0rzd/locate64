@@ -57,7 +57,7 @@ How it got there:
 
 What is still over 100 ms, and why:
 
-- Regex: no literal prefilter. The Index is searched with the case-insensitive regex on the exact name, one `is_match` per Entry (about 65 ns single-threaded). A required-literal prefilter would need `regex-syntax` literal extraction and case variants; not done here.
+- Regex (fixed in ticket 16, see "Regex and modifier cost"): there was no literal prefilter. The Index was searched with the case-insensitive regex on the exact name, one `is_match` per Entry (about 65 ns single-threaded). A required-literal prefilter would need `regex-syntax` literal extraction and case variants; not done here.
 - Modifiers on the Transform Index (120 ms) and top 100 on the plain one (108 ms): after the `ext:` bitmap the rest is per-Entry column checks on about 17% of Entries. The Transform Index is about 1.3x slower than the plain one on the same Query, which is mostly memory traffic (twice the name data) and a noisier moment (load average 15 during that pass).
 
 Before this ticket (ticket 11 numbers, plain Index, 14 threads, `--quick`):
@@ -107,6 +107,51 @@ Single thread (`RAYON_NUM_THREADS=1`, 1M Entries), the per-Entry cost the ticket
 | 10M | `path:Photos draft` | top 100 | 402 ms | 64 ms | 6.3x |
 
 Both path Queries with a cheap operand now meet the < 100 ms target at 10M. `path:Photos` alone (no cheap operand) takes about 460 ms at 10M on 14 threads after the ticket (not measured before at 10M; about 1.76 us x 10M / 14 threads would have been about 1.3 s): it still builds a path per Entry, now one allocation each. The wasm single-thread path numbers were not re-measured.
+
+## Regex and modifier cost (ticket local-index-core/16)
+
+What changed:
+
+- **Regex prefilter.** At parse time a `regex:` pattern (one that does not match paths, i.e. has no `/`) gets its required literals from `regex-syntax` (`hir::literal::Extractor`, `src/regex_literals.rs`): prefix and suffix literals of the whole pattern and prefix literals of every tail of a top-level concatenation (`.*report\d+` is found through the tail that starts at `r`), parsed case-insensitively, so `IMG` is eight literals and `Screenshot` is 1,024 before they are case-folded, de-duplicated and cut (next point) to `im`, `screensho`. Literals are folded with the same `case_fold` as the name blob. Each literal is also cut to the part no neighbouring character can change: the name blob is NFC after folding, so a combining mark next to a literal can compose with its last starter (`J` + U+030C becomes U+01F0, and `regex:aj` must still find `aJ\u{30c}x`), or a starter before it with its first character. So the literal loses its last starter and what follows, and its leading non-starters and characters that compose backwards; a literal left under 2 bytes gives no prefilter (`regex:aj` is a full scan). Cut literals cost a little selectivity (`repor` for `report`). One probe of the case-folded blob covers both case modes (the case-sensitive regex matches a subset of what the insensitive one does; the Kelvin sign and long s fold to ASCII). More than 8 literals, or a pattern some branch of which has none (`.*`, `\d+`, `a|`) give no prefilter and stay a full scan. They are ANDed with the other required terms like an `ext:` list (any one of the literals), inside AND only (not under `OR` or `-`). A regex never matches Folded names, so only the name blob is probed. The unit test checks, for a pattern list and a list of nasty names, that every name the regex matches (both case modes) has a folded name holding one of the literals.
+- **AND operands run cheapest first by cost class**: a column check (`type:`, `size:`, dates), then a name check (terms, `ext:`, name regex), then anything that builds the path. This generalizes ticket 15's path-last order; equal-cost operands keep their written order.
+- **Transform Index, Folded-name pass.** The Candidate used to read the Folded name, its case-folded form and the "differs" flag of every Entry that reached the full match, even when the Query had no term to compare with it (a regex-only Query): which is why a regex-only Query took 123 ms on the Transform Index against 60 ms on the plain one at 1M Entries on one thread. They are now read on first use, and `term_matches_folded` checks "differs" (one `bool`) before it reads the Folded name at all, so an unchanged name and an unchanged term (the usual case) never touch the Folded columns. A Query with no foldable term (regex, `ext:`, `size:`) does no Folded-name work, per Entry or in the prefilter.
+- `Prefilter::mark` gallops from the previous slot to find the Entry of a match (instead of a binary search over the rest of the range) and uses one `find_iter` per run of matches.
+- Smaller: `ext:` and the name regex read the case-folded / exact name straight from the Index instead of building a `ComparableText` (two name lookups).
+
+Hits and their order are unchanged: the prefilter brute-force test (count and Hits with the prefilter against matching every Entry, plain and Transform Index, chunk sizes 100 and whole) and the parallel/sequential equivalence test (all orders) gained regex Queries (alternations, a literal in the middle, `\p{Lu}`, `(?-i)`, `case:`, OR, `-regex:`, a path regex, no-literal ones), and `cargo test --all-targets` plus the `wasm32-wasip1` tests pass.
+
+Same machine as above, `--release`, 14 threads, `--quick`, 10M Entries. **The machine was far from idle: load average 10-28 (browser, editor, conferencing app) during these runs, 30-38 for the last regex re-run (after the literals were cut, see above), whose 10M regex rows are therefore the pessimistic ones (the earlier 67 / 68 / 71 / 77 ms came from a quieter run with the uncut literals)**, so single numbers move by up to 2x between runs (the same 10M plain `substring` count read 12, 26 and 33 ms in this session). "Before" is HEAD 2b1f509 in the same session; "after" is this ticket. The after figures are from the final runs, the before ones from the first.
+
+| Index | Query | step | before | after | Target < 100 ms |
+|---|---|---|---|---|---|
+| plain | regex `^(IMG\|Screenshot)[_-]\d{4}` | count | 148 ms | 86 ms | met |
+| plain | regex | top 100 | 149 ms | 120 ms | **missed** under this load (68 ms in a quieter run) |
+| plain | modifiers `ext:jpg,png size:>10M modified:>2018-01 -backup type:file` | count | 99 ms | 111 ms | **missed** (borderline; 96 ms in a quieter run) |
+| plain | modifiers | top 100 | 115 ms | 137 ms | **missed** |
+| Transform | regex | count | 336 ms (load average 34) | 93 ms | met (barely, under load) |
+| Transform | regex | top 100 | 353 ms | 87 ms | met |
+| Transform | modifiers | count | 192 ms (load average 34) | 124 ms | **missed** |
+| Transform | modifiers | top 100 | 193 ms | 131 ms | **missed** |
+| Transform | folded `eclair` / `eclair*.pdf` / `eclair draft` | count | 67 ms (`eclair`) | 72 / 85 / 59 ms | met |
+
+Isolating the cost-ordered AND (ticket 15 had path-last only): single-threaded, 1M Entries, count, best of 30 runs per query, HEAD 2b1f509 (built from a git worktree) against this ticket's tree, run alternately, load average 11-13 (so the HEAD figures swing by up to 1.6x between runs):
+
+| Index | Query | HEAD | this ticket |
+|---|---|---|---|
+| plain | modifiers | 64 / 40 ms | 39 / 36 ms |
+| Transform | modifiers | 68 / 61 ms | 42 / 34 ms |
+| plain | regex | 79 / 52 ms | 20 / 17 ms |
+| Transform | regex | 110 / 117 ms | 13 / 14 ms |
+
+The change is not slower on the modifiers Query (the 10M 14-thread rows above reading higher than before were load noise, not a regression), so the three-level cost order stays. This comparison covers the whole ticket, not the order alone.
+
+The cleaner comparison is single-threaded, 1M Entries (`RAYON_NUM_THREADS=1`, `--quick`, count): regex 60 ms to about 17-20 ms on the plain Index, and 123 ms to about 13-14 ms on the Transform Index (the Transform Index was 2x the plain one on a regex-only Query before, not slower after).
+
+Modifier-heavy Queries are **still over 100 ms** at 10M on 14 threads (about 110-137 ms plain, 124-131 ms Transform in the runs above), so the target is not met for them on this machine in this state. What is known:
+
+- Single-threaded 10M count: the modifiers Query takes about 260-290 ms of CPU, so 14 threads should give far less than 100 ms; the speedup measured here is only about 2.6x on 14 threads (3x at 8; the CPU is 2 P-cores + 8 E-cores and the machine was loaded). Whole-scan Queries (`type:file`: 112 ms to 38 ms on 8 threads) scale the same way, so it is the machine, not a serial part of the search (checked: `map_chunks` has none).
+- The CPU is in the `ext:` probes (two passes over the case-folded blob plus marking 165 Entries per 1,000) and the full match of those candidates (about 40-80 ns each), then `-backup` and the column checks on 112 Entries per 1,000. Column passes (`size:`, `type:`, dates) as bitmaps would cut the candidates the full match sees by about a third (165k to 112k per 1M Entries), about 10% of the single-threaded time. That was judged not worth a second copy of the column predicates (the `size:` of a directory is its Folder size under `type:dir`) for a 10% gain, so no column prefilter was added.
+- The top 100 step is 20-25 ms above the count: every matching Entry is collected as a `Matched` per chunk and the best 100 selected afterwards.
 
 ## Update throughput
 

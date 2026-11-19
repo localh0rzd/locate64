@@ -11,5 +11,5 @@ Hits and their order stay identical (the parallel/sequential equivalence test an
 
 **Status:** ready-for-agent
 
-- [ ] Regex and modifier benches over 10M Entries, plain and Transform, recorded against < 100 ms
-- [ ] Hits and order identical for all existing tests
+- [ ] Regex and modifier benches over 10M Entries, plain and Transform, recorded against < 100 ms (regex met on both Indexes; modifier-heavy Queries are still over 100 ms at 10M, see `docs/benchmarks.md`)
+- [x] Hits and order identical for all existing tests

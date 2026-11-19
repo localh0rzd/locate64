@@ -10,6 +10,7 @@ mod databases;
 mod hit;
 mod index;
 mod query;
+mod regex_literals;
 #[cfg(feature = "native")]
 mod scanner;
 mod search;
