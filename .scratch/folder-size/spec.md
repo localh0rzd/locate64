@@ -41,7 +41,7 @@ Every directory Hit carries a **Folder size**: the total size of all Entries und
 25. As a web user doing Local search, I want Folder size computed in the browser after loading the Synced index, so that it works the same as on native.
 26. As a web user, I want the Folder size pass to be fast enough not to visibly delay the first search, so that loading a Synced index stays responsive.
 27. As a native user with a large local Database (10M Entries), I want the Folder size pass to take tens of milliseconds, so that opening an Index stays instant.
-28. As a native user, I want Folder size optionally cached in my local Index file, so that it doesn't need recomputing every time I open the Database.
+28. As a native user, I want Folder size optionally cached next to my local Index file, so that it doesn't need recomputing every time I open the Database.
 29. As a native user, I want a cached Folder size to be recomputed whenever the Index version changes, so that a stale cache is never shown.
 30. As a CLI user, I want `locate64 search` columns output to show Folder size for directories, so that I can use it in the terminal.
 31. As a CLI user, I want JSON/NDJSON output to include Folder size and Entry count for directory Hits, so that scripts can use them.
@@ -63,7 +63,7 @@ Every directory Hit carries a **Folder size**: the total size of all Entries und
 - **Derived, never stored in an Export or synced** (ADR-0010). It is not part of the Chunk stream and not in the Chunk list. A file change therefore dirties only the Chunk that holds that file, preserving ADR-0004.
 - **Algorithm:** one backwards pass over Entries in stable path order. Each Entry adds its own size (files: file length; directories: their accumulated Folder size; symlinks: 0) and an Entry count of 1 plus its own accumulated count to its parent, located via the positional parent reference. O(n) time, one u64 and one count per directory. Target ~20–50 ms for 10M Entries natively.
 - **When it runs:** wherever an Index is loaded — after an Update, after a sync (native and WASM), and on the Server when it builds each Rule set's Export. Because it runs on the filtered Export, totals only ever include Entries that Rule set can see (ADR-0007). Server search for a User reads Folder size from that User's Rule-set view, never from the unfiltered Index.
-- **Native cache:** native local Databases may persist the derived columns in the local Index file, keyed to the Index version; a mismatch triggers recomputation. Synced indexes and Exports never carry it.
+- **Native cache:** native local Databases may persist the derived columns in a file next to the local Index file, keyed to the Index version; a mismatch triggers recomputation. Synced indexes and Exports never carry it.
 - **Counting rules:** apparent size (file length), not allocated blocks. Symlinks are 0 and not followed. Excluded subtrees and other filesystems are not indexed and so not counted. Hard links are counted once per link (no inode column; ADR-0010 rejected `du`-style dedup for v1). The UI labels the value "indexed size" in tooltips.
 - **Query language:** `size:` keeps its existing meaning (files only). Combined with `type:dir`, it matches directories by Folder size, with the same operators, ranges and units. The parser and engine live in core and are shared by every client.
 - **Sorting:** sorting by Size uses Folder size for directories and size for files, in one order. Ranked order is unaffected.

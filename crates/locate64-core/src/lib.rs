@@ -7,6 +7,8 @@
 
 mod config;
 mod databases;
+#[cfg(feature = "native")]
+mod fsutil;
 mod hit;
 mod index;
 mod query;

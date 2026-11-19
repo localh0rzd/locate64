@@ -413,6 +413,19 @@ impl std::fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
+/// Where an Index's Folder size totals came from when it was loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TotalsSource {
+    Cached,
+    Derived,
+}
+
+/// The result of loading an Index.
+struct Loaded {
+    index: Index,
+    totals: TotalsSource,
+}
+
 /// A loaded Index. Entries are held in stable path order.
 pub struct Index {
     version: u64,
@@ -765,7 +778,17 @@ impl FoldedColumn {
 
 impl Index {
     pub fn load(bytes: impl AsRef<[u8]>) -> Result<Index, LoadError> {
-        let mut r = Reader(bytes.as_ref());
+        Index::load_with(bytes.as_ref(), |_, _| None).map(|l| l.index)
+    }
+
+    /// Loads an Index, using `cached_totals(version, kinds)` instead of the
+    /// derivation pass when it returns the totals for exactly that Index.
+    /// Reports where the totals came from.
+    fn load_with(
+        bytes: &[u8],
+        cached_totals: impl FnOnce(u64, &[EntryKind]) -> Option<Vec<FolderTotals>>,
+    ) -> Result<Loaded, LoadError> {
+        let mut r = Reader(bytes);
         if r.take(4)? != MAGIC {
             return Err(LoadError("bad magic"));
         }
@@ -818,9 +841,15 @@ impl Index {
         if !offsets_ok || !valid_parents {
             return Err(LoadError("inconsistent columns"));
         }
-        let folder_totals = derive_folder_totals(&parents, &kinds, &sizes)?;
+        let (folder_totals, totals) = match cached_totals(version, &kinds) {
+            Some(t) => (t, TotalsSource::Cached),
+            None => (
+                derive_folder_totals(&parents, &kinds, &sizes)?,
+                TotalsSource::Derived,
+            ),
+        };
         let (case_folded_names, case_folded_offsets) = case_fold_column(&names, &offsets);
-        Ok(Index {
+        let index = Index {
             version,
             parents,
             kinds,
@@ -836,7 +865,8 @@ impl Index {
             transform_id,
             folded,
             database: None,
-        })
+        };
+        Ok(Loaded { index, totals })
     }
 
     /// Tags this Index with its Database's name, which its Hits then carry.
@@ -1104,8 +1134,13 @@ impl std::error::Error for OpenError {}
 
 #[cfg(feature = "native")]
 impl Index {
-    /// Opens a stored Index through a memory map. Never takes the Update lock.
+    /// Opens the stored Index of a local Database through a memory map. Never
+    /// takes the Update lock. To skip the Folder size pass on later opens it
+    /// keeps the derived totals in a sidecar file next to `path`, written on a
+    /// best-effort basis (see the cache notes below); a stale or damaged
+    /// sidecar is ignored and recomputed.
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Index, OpenError> {
+        let path = path.as_ref();
         let file = std::fs::File::open(path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => OpenError::NoIndex,
             _ => OpenError::Io(e),
@@ -1115,10 +1150,129 @@ impl Index {
         // SAFETY: Index files are only ever replaced by renaming a new file
         // over them, never modified in place, so the mapping stays valid.
         let map = unsafe { memmap2::Mmap::map(&file) }.map_err(OpenError::Io)?;
-        // Temporary: `load` copies the columns out of the map. The mapping
+        let cache_path = totals_cache_path(path);
+        // Temporary: loading copies the columns out of the map. The mapping
         // only pays off once the reader works zero-copy.
-        Index::load(&map[..]).map_err(OpenError::Invalid)
+        let Loaded { index, totals } = Index::load_with(&map[..], |version, kinds| {
+            read_totals_cache(&cache_path, version, kinds)
+        })
+        .map_err(OpenError::Invalid)?;
+        if totals == TotalsSource::Derived && index.version != 0 {
+            // Best effort: a missing cache only costs a recomputation.
+            write_totals_cache(
+                &cache_path,
+                index.version,
+                &index.kinds,
+                &index.folder_totals,
+            );
+        }
+        Ok(index)
     }
+}
+
+// The Folder size cache (native, local Databases only).
+//
+// The derived Folder size and Entry count of every directory are kept in a
+// sidecar file next to the local Index file, so reopening skips the
+// derivation pass. The sidecar is keyed to the Index version and Entry count
+// and holds one row per directory in path order, followed by a checksum of
+// everything before it. It is never part of the Index bytes, so Exports and
+// Synced indexes cannot carry it. Anything unexpected (missing, other
+// version, other length, bad checksum, damage) reads as no cache and the
+// totals are derived instead. Unversioned Indexes (version 0) are not cached.
+// Writes go through `atomic_write`, so concurrent writers each replace the
+// whole file and a reader never sees a mixture.
+
+#[cfg(feature = "native")]
+const TOTALS_MAGIC: &[u8; 4] = b"L64F";
+
+/// The sidecar of the Index file at `index_path`.
+#[cfg(feature = "native")]
+pub(crate) fn totals_cache_path(index_path: &std::path::Path) -> std::path::PathBuf {
+    crate::fsutil::with_suffix(index_path, ".totals")
+}
+
+fn dir_count(kinds: &[EntryKind]) -> usize {
+    kinds.iter().filter(|&&k| k == EntryKind::Dir).count()
+}
+
+/// FNV-1a over `bytes`; enough to catch truncation and flipped bytes.
+#[cfg(feature = "native")]
+fn checksum(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// The cached totals for the Index of `version` with Entries of `kinds`, as
+/// one value per Entry (zero for non-directories), or `None` if there is no
+/// cache for exactly that Index.
+#[cfg(feature = "native")]
+fn read_totals_cache(
+    path: &std::path::Path,
+    version: u64,
+    kinds: &[EntryKind],
+) -> Option<Vec<FolderTotals>> {
+    let bytes = std::fs::read(path).ok()?;
+    let dirs = dir_count(kinds);
+    let (head, tail) = bytes.split_at_checked(bytes.len().checked_sub(8)?)?;
+    if checksum(head) != u64::from_le_bytes(tail.try_into().ok()?) {
+        return None;
+    }
+    let mut r = Reader(head);
+    if r.take(4).ok()? != TOTALS_MAGIC
+        || r.u64().ok()? != version
+        || r.u32().ok()? as usize != kinds.len()
+        || r.u32().ok()? as usize != dirs
+    {
+        return None;
+    }
+    let body = r.take(dirs.checked_mul(16)?).ok()?;
+    if !r.0.is_empty() {
+        return None;
+    }
+    let mut rows = body.as_chunks::<16>().0.iter();
+    Some(
+        kinds
+            .iter()
+            .map(|&k| {
+                let row = if k == EntryKind::Dir {
+                    rows.next()
+                } else {
+                    None
+                };
+                row.map_or_else(FolderTotals::default, |c| FolderTotals {
+                    size: u64::from_le_bytes(c[..8].try_into().unwrap()),
+                    entry_count: u64::from_le_bytes(c[8..].try_into().unwrap()),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Writes the sidecar; failure is ignored, as the cache is optional.
+#[cfg(feature = "native")]
+fn write_totals_cache(
+    path: &std::path::Path,
+    version: u64,
+    kinds: &[EntryKind],
+    totals: &[FolderTotals],
+) {
+    let dirs = dir_count(kinds);
+    let mut out = Vec::with_capacity(20 + dirs * 16 + 8);
+    out.extend_from_slice(TOTALS_MAGIC);
+    out.extend_from_slice(&version.to_le_bytes());
+    out.extend_from_slice(&(kinds.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(dirs as u32).to_le_bytes());
+    for (k, t) in kinds.iter().zip(totals) {
+        if *k == EntryKind::Dir {
+            out.extend_from_slice(&t.size.to_le_bytes());
+            out.extend_from_slice(&t.entry_count.to_le_bytes());
+        }
+    }
+    let sum = checksum(&out);
+    out.extend_from_slice(&sum.to_le_bytes());
+    let _ = crate::fsutil::atomic_write(path, &out);
 }
 
 /// Opens the stored Index of `database` in `data_dir`, tagged with its name.

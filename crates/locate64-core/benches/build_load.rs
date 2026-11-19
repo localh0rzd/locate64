@@ -53,7 +53,8 @@ fn main() {
 
     let mut input: Vec<Entry> = Vec::with_capacity(entries);
     synthetic::for_each_synthetic(entries, |e| input.push(e));
-    let mut builder = IndexBuilder::new();
+    // Versioned, so the native Folder size cache applies to the opens below.
+    let mut builder = IndexBuilder::new().version(1);
     if transform {
         builder = builder.transform_id(synthetic::BENCH_TRANSFORM_ID);
     }
@@ -101,6 +102,7 @@ fn main() {
 fn load_only(path: &str, entries: usize) {
     let before = rss_kb("VmRSS:").unwrap_or(0);
     let started = Instant::now();
+    // First open: no cache yet, so the Folder size pass runs and the cache is written.
     let index = Index::open(path).expect("loads");
     let secs = started.elapsed().as_secs_f64();
     let peak = rss_kb("VmHWM:").unwrap_or(0);
@@ -113,4 +115,13 @@ fn load_only(path: &str, entries: usize) {
         kept as f64 / 1024.0,
         before as f64 / 1024.0
     );
+    drop(index);
+    // Second open: served from the cache.
+    let started = Instant::now();
+    let cached = Index::open(path).expect("loads from the cache");
+    println!(
+        "reopen {:8.2} s  (Index::open with the Folder size cache; the first open above derived it)",
+        started.elapsed().as_secs_f64()
+    );
+    assert_eq!(cached.len(), entries);
 }

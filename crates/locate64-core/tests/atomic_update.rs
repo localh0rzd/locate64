@@ -180,3 +180,30 @@ fn searches_keep_the_indexs_transform_after_a_config_change_until_the_next_updat
     update(without.database("test").unwrap(), s.data.path()).unwrap();
     assert!(hits("cafe").is_empty());
 }
+
+#[test]
+fn updating_a_database_leaves_files_of_a_database_with_a_dotted_name_alone() {
+    let tree = TempDir::new().unwrap();
+    fs::write(tree.path().join("a.txt"), "x").unwrap();
+    let data = TempDir::new().unwrap();
+    let config = Config::parse(&format!(
+        "[databases.db]\n[[databases.db.roots]]\nscan_path = '{r}'\n\
+         [databases.'db.l64.tmp']\n[[databases.'db.l64.tmp'.roots]]\nscan_path = '{r}'\n",
+        r = tree.path().display()
+    ))
+    .unwrap();
+    update(config.database("db.l64.tmp").unwrap(), data.path()).unwrap();
+    // Opening writes whatever cache it keeps for the dotted Database.
+    open_index(data.path(), "db.l64.tmp").unwrap();
+    let before: Vec<_> = fs::read_dir(data.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n != "db.lock" && n != "db.l64")
+        .collect();
+    update(config.database("db").unwrap(), data.path()).unwrap();
+    for name in &before {
+        assert!(data.path().join(name).exists(), "{name:?} was removed");
+    }
+    let idx = open_index(data.path(), "db.l64.tmp").unwrap();
+    assert_eq!(idx.search(&Query::parse("a.txt").unwrap()).len(), 1);
+}

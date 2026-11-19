@@ -137,8 +137,8 @@ pub fn update_with(
 
     // Under the lock, any temp file is debris from an interrupted Update.
     let final_path = index_path(data_dir, db.name());
-    let tmp_path = final_path.with_extension("l64.tmp");
-    let _ = std::fs::remove_file(&tmp_path);
+    crate::fsutil::remove_tmp_debris(&final_path);
+    crate::fsutil::remove_tmp_debris(&crate::index::totals_cache_path(&final_path));
 
     let scanned = scan(db).map_err(UpdateError::Scan)?;
     let scanned_entries = scanned.entries.len();
@@ -152,21 +152,7 @@ pub fn update_with(
     }
     let built = builder.build_report().map_err(UpdateError::Build)?;
 
-    let write = || {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&tmp_path)?;
-        f.write_all(&built.bytes)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp_path, &final_path)?;
-        #[cfg(unix)]
-        std::fs::File::open(data_dir)?.sync_all()?;
-        Ok::<(), std::io::Error>(())
-    };
-    write().map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
-        UpdateError::Io(e)
-    })?;
+    crate::fsutil::atomic_write(&final_path, &built.bytes).map_err(UpdateError::Io)?;
 
     Ok(UpdateReport {
         entries: scanned_entries - built.dropped_collisions,
