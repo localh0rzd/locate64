@@ -5,6 +5,7 @@
 //! the filesystem (Scanner, Update, mmap, platform directories) sits behind
 //! the `native` feature, which is on by default.
 
+mod civil;
 mod config;
 mod databases;
 #[cfg(feature = "native")]
@@ -24,7 +25,10 @@ mod transform;
 #[cfg(feature = "native")]
 mod update;
 
+pub use civil::{CivilTime, civil_from_unix};
 pub use config::{Config, ConfigError, DatabaseDef, RootDef, TransformPreset, valid_database_name};
+#[cfg(feature = "native")]
+pub use config::{ConfigLoadError, default_config_path};
 pub use databases::{CountResults, Databases, SearchResults, SearchWarning};
 pub use hit::{Hit, RankClass};
 pub use hit_json::HitJson;

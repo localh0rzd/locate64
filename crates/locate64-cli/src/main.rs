@@ -59,15 +59,10 @@ fn shell_word(p: &std::path::Path) -> String {
 fn load_env(cli: &Cli) -> Result<Env, Failure> {
     let config_path = match &cli.config {
         Some(p) => p.clone(),
-        None => dirs::config_dir()
-            .ok_or_else(|| Failure("cannot determine the config directory; use --config".into()))?
-            .join("locate64")
-            .join("config.toml"),
+        None => locate64_core::default_config_path()
+            .ok_or_else(|| Failure("cannot determine the config directory; use --config".into()))?,
     };
-    let text = std::fs::read_to_string(&config_path)
-        .map_err(|e| Failure(format!("cannot read config {}: {e}", config_path.display())))?;
-    let config =
-        Config::parse(&text).map_err(|e| Failure(format!("{}: {e}", config_path.display())))?;
+    let config = Config::load(&config_path)?;
     let data_dir = match &cli.data_dir {
         Some(p) => p.clone(),
         None => locate64_core::default_data_dir()

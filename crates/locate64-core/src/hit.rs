@@ -103,6 +103,11 @@ impl Hit {
         (self.entry.kind == EntryKind::File).then_some(self.entry.size)
     }
 
+    /// The size a table shows: the file size, or the folder size for directories.
+    pub fn display_size(&self) -> Option<u64> {
+        self.size().or(self.folder_size())
+    }
+
     /// Folder size in bytes (apparent size of every Entry beneath the
     /// directory, at any depth); `None` for files and symlinks.
     pub fn folder_size(&self) -> Option<u64> {

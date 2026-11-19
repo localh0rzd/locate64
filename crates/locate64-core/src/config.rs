@@ -208,7 +208,52 @@ pub fn valid_database_name(name: &str) -> bool {
         && !name.starts_with('.')
 }
 
+/// Why a config file could not be loaded.
+#[cfg(feature = "native")]
+#[derive(Debug)]
+pub struct ConfigLoadError {
+    path: std::path::PathBuf,
+    cause: LoadCause,
+}
+
+#[cfg(feature = "native")]
+#[derive(Debug)]
+enum LoadCause {
+    Read(std::io::Error),
+    Parse(ConfigError),
+}
+
+#[cfg(feature = "native")]
+impl std::fmt::Display for ConfigLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.cause {
+            LoadCause::Read(e) => write!(f, "cannot read config {}: {e}", self.path.display()),
+            LoadCause::Parse(e) => write!(f, "{}: {e}", self.path.display()),
+        }
+    }
+}
+
+#[cfg(feature = "native")]
+impl std::error::Error for ConfigLoadError {}
+
+/// Where the config lives by default: `<config dir>/locate64/config.toml`.
+#[cfg(feature = "native")]
+pub fn default_config_path() -> Option<std::path::PathBuf> {
+    dirs::config_dir().map(|d| d.join("locate64").join("config.toml"))
+}
+
 impl Config {
+    /// Reads and parses the config file at `path`.
+    #[cfg(feature = "native")]
+    pub fn load(path: &std::path::Path) -> Result<Config, ConfigLoadError> {
+        let fail = |cause| ConfigLoadError {
+            path: path.to_path_buf(),
+            cause,
+        };
+        let text = std::fs::read_to_string(path).map_err(|e| fail(LoadCause::Read(e)))?;
+        Config::parse(&text).map_err(|e| fail(LoadCause::Parse(e)))
+    }
+
     pub fn parse(toml_text: &str) -> Result<Config, ConfigError> {
         let raw: RawConfig =
             toml::from_str(toml_text).map_err(|e| ConfigError::Syntax(e.to_string()))?;
