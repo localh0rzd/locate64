@@ -4,9 +4,9 @@
 
 **Blocked by:** 04, 05
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Hits from two Databases are merged into one correctly ordered list, each tagged with its Database
-- [ ] `db:` restricts to that Database; an unknown name is an error with position
-- [ ] `source:local` parses and has no effect locally; other `source:` values are reported as unavailable
-- [ ] A never-updated Database among updated ones is reported without blocking Hits from the others
+- [x] Hits from two Databases are merged into one correctly ordered list, each tagged with its Database
+- [x] `db:` restricts to that Database; an unknown name is an error with position
+- [x] `source:local` parses and has no effect locally; other `source:` values are reported as unavailable
+- [x] A never-updated Database among updated ones is reported without blocking Hits from the others

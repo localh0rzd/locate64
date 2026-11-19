@@ -139,7 +139,7 @@ pub(crate) fn normalise(path: &str) -> &str {
     }
 }
 
-fn path_order(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn path_order(a: &str, b: &str) -> std::cmp::Ordering {
     a.split('/').cmp(b.split('/'))
 }
 

@@ -1,5 +1,5 @@
 use crate::hit::{Hit, HitExtras, RankClass};
-use crate::index::{EntryKind, Index};
+use crate::index::{EntryKind, Index, path_order};
 use crate::query::{Expr, ModifierValue, Query, RegexPattern, Term, TermKind};
 use crate::text::{FoldedText, case_fold, nfc};
 use crate::transform::Transform;
@@ -81,6 +81,14 @@ impl SearchOptions {
     pub fn order(mut self, order: Order) -> SearchOptions {
         self.order = order;
         self
+    }
+
+    pub(crate) fn requested_order(&self) -> Order {
+        self.order
+    }
+
+    pub(crate) fn requested_limit(&self) -> Option<usize> {
+        self.limit
     }
 
     /// Shorthand for `order(Order::By(key, direction))`.
@@ -200,11 +208,11 @@ impl Index {
     fn sort_key(&self, key: SortKey, i: usize) -> Key {
         match key {
             SortKey::Name | SortKey::Path => Key::Text,
-            SortKey::Size => Key::Number(match self.kind(i) {
-                EntryKind::File => self.size(i),
-                EntryKind::Dir => self.folder_totals(i).map_or(0, |t| t.size),
-                EntryKind::Link => 0,
-            }),
+            SortKey::Size => Key::Number(effective_size(
+                self.kind(i),
+                self.size(i),
+                self.folder_totals(i).map(|t| t.size),
+            )),
             SortKey::Modified => Key::Time(Some(self.mtime(i))),
             SortKey::Created => Key::Time(self.btime(i)),
         }
@@ -231,6 +239,53 @@ impl Index {
         };
         primary.then(a.i.cmp(&b.i))
     }
+}
+
+/// The size a Size sort uses: file size; Folder size for directories; 0 for
+/// symlinks.
+fn effective_size(kind: EntryKind, size: u64, folder_size: Option<u64>) -> u64 {
+    match kind {
+        EntryKind::File => size,
+        EntryKind::Dir => folder_size.unwrap_or(0),
+        EntryKind::Link => 0,
+    }
+}
+
+/// The text a merge compares for `order`, computed once per Hit: the
+/// case-folded name or Published path for `Name` and `Path` sorts, else empty.
+pub(crate) fn hit_fold_key(order: Order, hit: &Hit) -> String {
+    match order {
+        Order::By(SortKey::Name, _) => case_fold(hit.name()),
+        Order::By(SortKey::Path, _) => case_fold(hit.published_path()),
+        _ => String::new(),
+    }
+}
+
+/// [`Index::compare`] for Hits of different Indexes: the requested key, then
+/// exact Published path (Index position is path order). `fold_a`/`fold_b` come
+/// from [`hit_fold_key`]. Keep in sync with `Index::sort_key`/`compare`.
+pub(crate) fn compare_hits(order: Order, a: &Hit, fold_a: &str, b: &Hit, fold_b: &str) -> Ordering {
+    let primary = match order {
+        Order::Ranked => a.rank_class().cmp(&b.rank_class()),
+        Order::By(key, direction) => {
+            let ascending = match key {
+                SortKey::Name => fold_a.cmp(fold_b).then_with(|| a.name().cmp(b.name())),
+                SortKey::Path => path_order(fold_a, fold_b),
+                SortKey::Size => hit_size(a).cmp(&hit_size(b)),
+                SortKey::Modified => a.mtime().cmp(&b.mtime()),
+                SortKey::Created => a.btime().cmp(&b.btime()),
+            };
+            match direction {
+                Direction::Ascending => ascending,
+                Direction::Descending => ascending.reverse(),
+            }
+        }
+    };
+    primary.then_with(|| path_order(a.published_path(), b.published_path()))
+}
+
+fn hit_size(h: &Hit) -> u64 {
+    effective_size(h.kind(), h.size().unwrap_or(0), h.folder_size())
 }
 
 /// Whole-string glob match: `*` is any run of characters, `?` exactly one.
@@ -440,6 +495,8 @@ fn expr_matches(e: &Expr, c: &Candidate, dir_scope: bool) -> bool {
             },
             ModifierValue::Case(Some(t)) => term_matches(t, c),
             ModifierValue::Case(None) | ModifierValue::FoldOff => true,
+            ModifierValue::Db(name) => c.index.database() == Some(name.as_str()),
+            ModifierValue::Source(name) => name.eq_ignore_ascii_case("local"),
             ModifierValue::Regex(r) => {
                 let text = if r.matches_path() {
                     &c.path().exact

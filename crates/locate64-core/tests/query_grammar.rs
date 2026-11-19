@@ -260,13 +260,10 @@ fn modifier_without_value_or_with_bad_type_value_is_an_error() {
 }
 
 #[test]
-fn modifiers_not_yet_evaluable_are_rejected_not_ignored() {
-    assert_eq!(err("a db:x").1, 2);
-    let (msg, pos) = err("a Source:x");
-    assert_eq!(
-        (msg.as_str(), pos),
-        ("modifier `source` is not supported yet", 2)
-    );
+fn db_and_source_modifiers_parse_and_need_a_value() {
+    assert!(Query::parse("a db:home source:local").is_ok());
+    assert_eq!(err("a db:").1, 5);
+    assert_eq!(err("a Source: x").1, 9);
 }
 
 #[test]

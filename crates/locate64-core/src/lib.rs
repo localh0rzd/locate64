@@ -6,6 +6,7 @@
 //! the `native` feature, which is on by default.
 
 mod config;
+mod databases;
 mod hit;
 mod index;
 mod query;
@@ -18,6 +19,7 @@ mod transform;
 mod update;
 
 pub use config::{Config, ConfigError, DatabaseDef, RootDef, TransformPreset};
+pub use databases::{CountResults, Databases, SearchResults, SearchWarning};
 pub use hit::{Hit, RankClass};
 pub use index::{
     BuildError, BuiltIndex, Entry, EntryFlags, EntryKind, Index, IndexBuilder, LoadError,

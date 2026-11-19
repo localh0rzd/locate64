@@ -44,6 +44,19 @@ pub enum Expr {
 }
 
 impl Expr {
+    /// Calls `f` for every modifier in the tree, in source order.
+    pub(crate) fn for_each_modifier(&self, f: &mut impl FnMut(&Modifier)) {
+        match self {
+            Expr::Term(_) => {}
+            Expr::Modifier(m) => f(m),
+            Expr::Not { operand: e, .. } | Expr::Group { inner: e, .. } => e.for_each_modifier(f),
+            Expr::And { operands: es, .. }
+            | Expr::Or {
+                alternatives: es, ..
+            } => es.iter().for_each(|e| e.for_each_modifier(f)),
+        }
+    }
+
     /// The byte range of this node in the Query text.
     pub fn range(&self) -> Range<usize> {
         match self {
@@ -173,23 +186,6 @@ impl ModifierName {
     pub fn as_str(self) -> &'static str {
         Self::ALL.iter().find(|(m, _)| *m == self).unwrap().1
     }
-
-    /// Whether the search engine can evaluate this modifier yet.
-    /// (`db:` and `source:` arrive with local-index-core ticket 09.)
-    fn is_evaluable(self) -> bool {
-        matches!(
-            self,
-            ModifierName::Path
-                | ModifierName::Ext
-                | ModifierName::Type
-                | ModifierName::Size
-                | ModifierName::Modified
-                | ModifierName::Created
-                | ModifierName::Case
-                | ModifierName::Regex
-                | ModifierName::Fold
-        )
-    }
 }
 
 /// A modifier's value, parsed and validated.
@@ -208,6 +204,12 @@ pub enum ModifierValue {
     Regex(RegexPattern),
     /// `fold:off`: makes the whole Query ignore Folded names.
     FoldOff,
+    /// `db:name`: only Hits from that Database. The parser cannot know which
+    /// names exist; [`crate::Databases::check`] does.
+    Db(String),
+    /// `source:name`: only Hits from that Source. `local` (any casing) is the
+    /// only Source there is today and has no effect.
+    Source(String),
 }
 
 /// A comparison operator in front of a modifier value.
@@ -619,6 +621,7 @@ pub struct Modifier {
     range: Range<usize>,
     name_range: Range<usize>,
     value_range: Range<usize>,
+    value_pos: usize,
     parsed: ModifierValue,
 }
 
@@ -645,6 +648,11 @@ impl Modifier {
     /// The name, without the colon.
     pub fn name_range(&self) -> Range<usize> {
         self.name_range.clone()
+    }
+
+    /// Where the value text starts: just inside the opening quote if quoted.
+    pub fn value_position(&self) -> usize {
+        self.value_pos
     }
 
     /// The value, including quotes when quoted.
@@ -909,12 +917,6 @@ impl<'a> Parser<'a> {
                 start,
             );
         };
-        if !name.is_evaluable() {
-            return err(
-                format!("modifier `{}` is not supported yet", name.as_str()),
-                start,
-            );
-        }
         self.pos = name_range.end + 1;
         let value_start = self.pos;
         let (value, value_range) = if self.peek() == Some('"') {
@@ -1018,7 +1020,8 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            _ => unreachable!("only evaluable modifiers get this far"),
+            ModifierName::Db => ModifierValue::Db(value.clone()),
+            ModifierName::Source => ModifierValue::Source(value.clone()),
         };
         Ok(Expr::Modifier(Modifier {
             name,
@@ -1026,6 +1029,7 @@ impl<'a> Parser<'a> {
             range: start..self.pos,
             name_range,
             value_range,
+            value_pos,
             parsed,
         }))
     }
