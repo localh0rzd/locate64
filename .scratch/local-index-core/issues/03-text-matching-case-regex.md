@@ -4,11 +4,11 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] An NFD name and an NFC term (and vice versa) match
-- [ ] Non-ASCII case folding works (`ÄRGER` finds `ärger`, `straße` vs `STRASSE` per Unicode full folding)
-- [ ] Hits display names with their original casing
-- [ ] `case:` makes `README` and `readme` distinct
-- [ ] `regex:` matches names, and paths when the pattern contains a separator
-- [ ] An invalid regex gives an error with position
+- [x] An NFD name and an NFC term (and vice versa) match
+- [x] Non-ASCII case folding works (`ÄRGER` finds `ärger`, `straße` vs `STRASSE` per Unicode full folding)
+- [x] Hits display names with their original casing
+- [x] `case:` makes `README` and `readme` distinct
+- [x] `regex:` matches names, and paths when the pattern contains a separator
+- [x] An invalid regex gives an error with position

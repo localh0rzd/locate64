@@ -1,5 +1,7 @@
 //! The Index: its in-memory builder, the serialized format and its reader.
 
+use crate::text::{case_fold, nfc};
+
 /// The type of an [`Entry`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryKind {
@@ -41,7 +43,18 @@ pub struct Entry {
 /// Collects Entries (in any order) and serializes them into an Index.
 #[derive(Default)]
 pub struct IndexBuilder {
-    entries: Vec<Entry>,
+    /// Entries with their Published path NFC-normalized, each paired with the
+    /// path as added (minus trailing slashes).
+    entries: Vec<(Entry, String)>,
+}
+
+/// A serialized Index and what happened while building it.
+#[derive(Debug)]
+pub struct BuiltIndex {
+    pub bytes: Vec<u8>,
+    /// Entries dropped because their path, after NFC normalization, equals
+    /// that of an earlier-added Entry with a differently spelled path.
+    pub dropped_collisions: usize,
 }
 
 /// Why a set of Entries cannot be built into an Index.
@@ -113,30 +126,59 @@ impl IndexBuilder {
     }
 
     pub fn add(&mut self, mut entry: Entry) {
-        entry.published_path = normalise(&entry.published_path).to_string();
-        self.entries.push(entry);
+        let raw = normalise(&entry.published_path).to_string();
+        entry.published_path = nfc(&raw);
+        self.entries.push((entry, raw));
     }
 
     /// Sorts into stable path order (depth-first, by name) and serializes.
     ///
     /// Every Entry that has an ancestor in the set must also have its direct
     /// parent in the set; Entries without any ancestor are Roots.
-    pub fn build(mut self) -> Result<Vec<u8>, BuildError> {
+    ///
+    /// Paths that are equal only after NFC normalization (NFC and NFD
+    /// spellings side by side) keep the first Entry added and drop the rest;
+    /// see [`IndexBuilder::build_report`]. Exactly identical paths are an error.
+    pub fn build(self) -> Result<Vec<u8>, BuildError> {
+        self.build_report().map(|b| b.bytes)
+    }
+
+    /// Like [`IndexBuilder::build`], also reporting dropped NFC collisions.
+    pub fn build_report(mut self) -> Result<BuiltIndex, BuildError> {
+        // Stable sort: among equal paths, the first-added Entry comes first.
         self.entries
-            .sort_by(|a, b| path_order(&a.published_path, &b.published_path));
+            .sort_by(|a, b| path_order(&a.0.published_path, &b.0.published_path));
+        let mut dropped_collisions = 0;
+        let mut kept: Vec<(Entry, String)> = Vec::with_capacity(self.entries.len());
+        // Raw spellings seen in the current group of NFC-equal paths.
+        let mut group_spellings: Vec<String> = Vec::new();
+        for (entry, raw) in std::mem::take(&mut self.entries) {
+            if kept
+                .last()
+                .is_some_and(|(prev, _)| prev.published_path == entry.published_path)
+            {
+                if group_spellings.contains(&raw) {
+                    return Err(BuildError::DuplicatePath {
+                        published_path: raw,
+                    });
+                }
+                group_spellings.push(raw);
+                dropped_collisions += 1;
+                continue;
+            }
+            group_spellings.clear();
+            group_spellings.push(raw.clone());
+            kept.push((entry, raw));
+        }
+        self.entries = kept;
         let n = self.entries.len();
         let mut parents = Vec::with_capacity(n);
         let mut names: Vec<u8> = Vec::new();
         let mut offsets: Vec<u32> = Vec::with_capacity(n + 1);
         // Stack of (position, path) of the current chain of ancestors.
         let mut stack: Vec<(u32, &str)> = Vec::new();
-        for (pos, e) in self.entries.iter().enumerate() {
+        for (pos, (e, _)) in self.entries.iter().enumerate() {
             let path = e.published_path.as_str();
-            if pos > 0 && self.entries[pos - 1].published_path == path {
-                return Err(BuildError::DuplicatePath {
-                    published_path: path.to_string(),
-                });
-            }
             while stack.last().is_some_and(|&(_, p)| !is_ancestor(p, path)) {
                 stack.pop();
             }
@@ -170,18 +212,21 @@ impl IndexBuilder {
         for p in &parents {
             out.extend_from_slice(&p.to_le_bytes());
         }
-        out.extend(self.entries.iter().map(|e| e.kind.to_byte()));
-        for e in &self.entries {
+        out.extend(self.entries.iter().map(|(e, _)| e.kind.to_byte()));
+        for (e, _) in &self.entries {
             out.extend_from_slice(&e.size.to_le_bytes());
         }
-        for e in &self.entries {
+        for (e, _) in &self.entries {
             out.extend_from_slice(&e.mtime.to_le_bytes());
         }
         for o in &offsets {
             out.extend_from_slice(&o.to_le_bytes());
         }
         out.extend_from_slice(&names);
-        Ok(out)
+        Ok(BuiltIndex {
+            bytes: out,
+            dropped_collisions,
+        })
     }
 }
 
@@ -205,6 +250,10 @@ pub struct Index {
     mtimes: Vec<i64>,
     offsets: Vec<u32>,
     names: String,
+    /// Derived at load, never serialized: `names` after NFC + Unicode case
+    /// folding, with its own offsets (folding can change byte lengths).
+    case_folded_names: String,
+    case_folded_offsets: Vec<u32>,
     /// Derived at load, never serialized: per Entry, the sum of file sizes
     /// beneath it and the number of Entries beneath it (0 for non-directories).
     folder_totals: Vec<FolderTotals>,
@@ -323,6 +372,13 @@ impl Index {
             return Err(LoadError("inconsistent columns"));
         }
         let folder_totals = derive_folder_totals(&parents, &kinds, &sizes)?;
+        let mut case_folded_names = String::new();
+        let mut case_folded_offsets = Vec::with_capacity(n + 1);
+        for w in offsets.windows(2) {
+            case_folded_offsets.push(case_folded_names.len() as u32);
+            case_folded_names.push_str(&case_fold(&names[w[0] as usize..w[1] as usize]));
+        }
+        case_folded_offsets.push(case_folded_names.len() as u32);
         Ok(Index {
             parents,
             kinds,
@@ -330,6 +386,8 @@ impl Index {
             mtimes,
             offsets,
             names,
+            case_folded_names,
+            case_folded_offsets,
             folder_totals,
         })
     }
@@ -357,19 +415,38 @@ impl Index {
         last_segment(self.stored_name_or_root_path(i))
     }
 
-    pub(crate) fn published_path(&self, i: usize) -> String {
-        let stored = self.stored_name_or_root_path(i);
+    fn stored_case_folded(&self, i: usize) -> &str {
+        &self.case_folded_names
+            [self.case_folded_offsets[i] as usize..self.case_folded_offsets[i + 1] as usize]
+    }
+
+    /// The case-folded name (see [`crate::text::case_fold`]).
+    pub(crate) fn case_folded_name(&self, i: usize) -> &str {
+        last_segment(self.stored_case_folded(i))
+    }
+
+    fn join_path<'a>(&'a self, i: usize, stored: fn(&'a Index, usize) -> &'a str) -> String {
+        let own = stored(self, i);
         match self.parents[i] {
-            NO_PARENT => stored.to_string(),
+            NO_PARENT => own.to_string(),
             p => {
-                let parent = self.published_path(p as usize);
+                let parent = self.join_path(p as usize, stored);
                 if parent.ends_with('/') {
-                    format!("{parent}{stored}")
+                    format!("{parent}{own}")
                 } else {
-                    format!("{parent}/{stored}")
+                    format!("{parent}/{own}")
                 }
             }
         }
+    }
+
+    pub(crate) fn published_path(&self, i: usize) -> String {
+        self.join_path(i, Index::stored_name_or_root_path)
+    }
+
+    /// The Published path, case-folded.
+    pub(crate) fn case_folded_path(&self, i: usize) -> String {
+        self.join_path(i, Index::stored_case_folded)
     }
 
     /// Derived `FolderTotals` for a directory; `None` otherwise.

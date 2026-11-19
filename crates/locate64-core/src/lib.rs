@@ -7,7 +7,10 @@ mod hit;
 mod index;
 mod query;
 mod search;
+mod text;
 
 pub use hit::Hit;
-pub use index::{BuildError, Entry, EntryKind, Index, IndexBuilder, LoadError};
-pub use query::{Expr, Modifier, ModifierName, ModifierValue, Query, QueryError, Term, TermKind};
+pub use index::{BuildError, BuiltIndex, Entry, EntryKind, Index, IndexBuilder, LoadError};
+pub use query::{
+    Expr, Modifier, ModifierName, ModifierValue, Query, QueryError, RegexPattern, Term, TermKind,
+};

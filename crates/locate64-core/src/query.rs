@@ -1,4 +1,6 @@
 use crate::index::EntryKind;
+use crate::text::{case_fold, nfc};
+use regex::{Regex, RegexBuilder};
 use std::ops::Range;
 
 /// A parsed Query: an optional expression tree with byte ranges into the
@@ -8,6 +10,8 @@ use std::ops::Range;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Query {
     expr: Option<Expr>,
+    /// A bare `case:` appeared: every term is compared case-sensitively.
+    case_sensitive: bool,
 }
 
 /// A node of the Query AST. Every node knows its byte range in the source.
@@ -74,7 +78,11 @@ pub struct Term {
     text: String,
     quoted: bool,
     range: Range<usize>,
-    lowered: Vec<char>,
+    /// NFC text, original casing.
+    exact: Vec<char>,
+    /// NFC text after Unicode case folding.
+    case_folded: Vec<char>,
+    case_sensitive: bool,
 }
 
 impl Term {
@@ -102,8 +110,18 @@ impl Term {
         }
     }
 
-    pub(crate) fn lowered(&self) -> &[char] {
-        &self.lowered
+    /// Whether this term was marked `case:` (a bare `case:` elsewhere in the
+    /// Query makes every term case-sensitive; see [`Query::is_case_sensitive`]).
+    pub fn is_case_sensitive(&self) -> bool {
+        self.case_sensitive
+    }
+
+    pub(crate) fn exact(&self) -> &[char] {
+        &self.exact
+    }
+
+    pub(crate) fn case_folded(&self) -> &[char] {
+        &self.case_folded
     }
 
     pub(crate) fn has_wildcards(&self) -> bool {
@@ -155,9 +173,12 @@ impl ModifierName {
     }
 
     /// Whether the search engine can evaluate this modifier yet.
-    /// (Others arrive with local-index-core tickets 02, 03, 07 and 09.)
+    /// (Others arrive with local-index-core tickets 02, 07 and 09.)
     fn is_evaluable(self) -> bool {
-        matches!(self, ModifierName::Type)
+        matches!(
+            self,
+            ModifierName::Type | ModifierName::Case | ModifierName::Regex
+        )
     }
 }
 
@@ -165,7 +186,53 @@ impl ModifierName {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModifierValue {
     Type(EntryKind),
+    /// `case:term` carries the case-sensitive term; a bare `case:` carries
+    /// `None` and makes the whole Query case-sensitive.
+    Case(Option<Term>),
+    Regex(RegexPattern),
 }
+
+/// A validated `regex:` pattern, compiled for both case modes. Matched
+/// against the name, or against the Published path when the pattern contains
+/// a path separator.
+///
+/// The pattern is NFC-normalized before compiling (`as_str` keeps the text as
+/// typed). Limitation: case-insensitive matching is the regex engine's simple
+/// one-to-one case mapping, not Unicode full case folding, so `regex:strasse`
+/// does not match `straße`; use a plain term for that.
+#[derive(Clone, Debug)]
+pub struct RegexPattern {
+    source: String,
+    insensitive: Regex,
+    sensitive: Regex,
+}
+
+impl RegexPattern {
+    pub fn as_str(&self) -> &str {
+        &self.source
+    }
+
+    /// Whether the pattern is matched against the path rather than the name.
+    pub fn matches_path(&self) -> bool {
+        self.source.contains('/')
+    }
+
+    pub(crate) fn is_match(&self, text: &str, case_sensitive: bool) -> bool {
+        if case_sensitive {
+            self.sensitive.is_match(text)
+        } else {
+            self.insensitive.is_match(text)
+        }
+    }
+}
+
+impl PartialEq for RegexPattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
+    }
+}
+
+impl Eq for RegexPattern {}
 
 /// A `name:value` modifier.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -227,6 +294,8 @@ impl std::error::Error for QueryError {}
 struct Parser<'a> {
     src: &'a str,
     pos: usize,
+    /// Set when a bare `case:` is parsed.
+    case_all: bool,
 }
 
 fn err<T>(message: impl Into<String>, position: usize) -> Result<T, QueryError> {
@@ -252,6 +321,42 @@ impl<'a> Parser<'a> {
         self.src[from..]
             .find(|c: char| c.is_whitespace() || c == '(' || c == ')')
             .map_or(self.src.len(), |i| from + i)
+    }
+
+    /// End of an unquoted `regex:` value starting at `from`: whitespace, or a
+    /// `)` that has no matching `(` inside the value. A backslash escapes the
+    /// next character, and parentheses inside a `[...]` character class
+    /// (including nested classes and the leading `]` / `^]` forms) don't count.
+    fn regex_value_end(&self, from: usize) -> usize {
+        let mut depth = 0usize;
+        let mut class_depth = 0usize;
+        // Just after a class's `[` or `[^`, where a `]` is a literal.
+        let mut class_open = false;
+        let mut chars = self.src[from..].char_indices().peekable();
+        while let Some((i, c)) = chars.next() {
+            if c.is_whitespace() {
+                return from + i;
+            }
+            let was_class_open = std::mem::take(&mut class_open);
+            match c {
+                '\\' => {
+                    chars.next();
+                }
+                '[' => {
+                    class_depth += 1;
+                    class_open = true;
+                    // `[^` keeps a following `]` literal, like `[`.
+                    chars.next_if(|&(_, n)| n == '^');
+                }
+                ']' if class_depth > 0 && !was_class_open => class_depth -= 1,
+                _ if class_depth > 0 => {}
+                '(' => depth += 1,
+                ')' if depth == 0 => return from + i,
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+        self.src.len()
     }
 
     /// If an unquoted `OR` keyword is next, its range.
@@ -283,6 +388,9 @@ impl<'a> Parser<'a> {
             return Ok(current);
         }
         alts.extend(current);
+        if let Some(pos) = alts.iter().find_map(bare_case) {
+            return err(BARE_CASE_MISUSE, pos);
+        }
         let range = span(&alts);
         Ok(Some(Expr::Or {
             alternatives: alts,
@@ -339,6 +447,9 @@ impl<'a> Parser<'a> {
             {
                 self.pos += 1;
                 let inner = self.parse_unary()?;
+                if let Some(pos) = bare_case(&inner) {
+                    return err(BARE_CASE_MISUSE, pos);
+                }
                 Ok(Expr::Not {
                     operand: Box::new(inner),
                     range: start..self.pos,
@@ -346,7 +457,7 @@ impl<'a> Parser<'a> {
             }
             '"' => {
                 let (text, range) = self.parse_quoted()?;
-                Ok(Expr::Term(term(text, true, range)))
+                Ok(Expr::Term(term(text, true, range, false)))
             }
             _ => self.parse_word(),
         }
@@ -405,6 +516,7 @@ impl<'a> Parser<'a> {
             self.src[start..end].to_string(),
             false,
             start..end,
+            false,
         )))
     }
 
@@ -429,11 +541,15 @@ impl<'a> Parser<'a> {
         let (value, value_range) = if self.peek() == Some('"') {
             self.parse_quoted()?
         } else {
-            let end = self.word_end(value_start);
+            let end = if name == ModifierName::Regex {
+                self.regex_value_end(value_start)
+            } else {
+                self.word_end(value_start)
+            };
             self.pos = end;
             (self.src[value_start..end].to_string(), value_start..end)
         };
-        if value.is_empty() {
+        if value.is_empty() && name != ModifierName::Case {
             return err(
                 format!("modifier `{}:` needs a value", name.as_str()),
                 value_start,
@@ -451,6 +567,51 @@ impl<'a> Parser<'a> {
                     );
                 }
             }),
+            ModifierName::Case => {
+                if value.is_empty() {
+                    if self.peek() == Some('(') {
+                        return err(
+                            "`case:` takes a term, or stands alone to make the whole Query case-sensitive",
+                            value_start,
+                        );
+                    }
+                    self.case_all = true;
+                    ModifierValue::Case(None)
+                } else {
+                    let quoted = self.src[value_range.clone()].starts_with('"');
+                    ModifierValue::Case(Some(term(
+                        value.clone(),
+                        quoted,
+                        value_range.clone(),
+                        true,
+                    )))
+                }
+            }
+            ModifierName::Regex => {
+                let build = |case_insensitive| {
+                    RegexBuilder::new(&nfc(&value))
+                        .case_insensitive(case_insensitive)
+                        .build()
+                };
+                match (build(true), build(false)) {
+                    (Ok(insensitive), Ok(sensitive)) => ModifierValue::Regex(RegexPattern {
+                        source: value.clone(),
+                        insensitive,
+                        sensitive,
+                    }),
+                    (Err(e), _) | (_, Err(e)) => {
+                        // The regex crate renders a multi-line message; its
+                        // last `error:` line is the explanation.
+                        let text = e.to_string();
+                        let reason = text
+                            .lines()
+                            .rev()
+                            .find_map(|l| l.strip_prefix("error: "))
+                            .unwrap_or(text.lines().next().unwrap_or("syntax error"));
+                        return err(format!("invalid regex: {reason}"), value_range.start);
+                    }
+                }
+            }
             _ => unreachable!("only evaluable modifiers get this far"),
         };
         Ok(Expr::Modifier(Modifier {
@@ -464,26 +625,47 @@ impl<'a> Parser<'a> {
     }
 }
 
+const BARE_CASE_MISUSE: &str =
+    "a bare `case:` applies to the whole Query and cannot be negated or used in an `OR`";
+
+/// The position of a bare `case:` that is `e` itself or an AND item or group
+/// content of it.
+fn bare_case(e: &Expr) -> Option<usize> {
+    match e {
+        Expr::Modifier(m) if matches!(m.parsed(), ModifierValue::Case(None)) => {
+            Some(m.range().start)
+        }
+        Expr::And { operands, .. } => operands.iter().find_map(bare_case),
+        Expr::Group { inner, .. } => bare_case(inner),
+        _ => None,
+    }
+}
+
 /// The range from the start of the first item to the end of the last.
 fn span(items: &[Expr]) -> Range<usize> {
     items[0].range().start..items[items.len() - 1].range().end
 }
 
-fn term(text: String, quoted: bool, range: Range<usize>) -> Term {
-    // TODO: plain lowercasing is temporary; ticket 03 replaces it with NFC +
-    // Unicode case folding.
-    let lowered = text.to_lowercase().chars().collect();
+fn term(text: String, quoted: bool, range: Range<usize>, case_sensitive: bool) -> Term {
+    let exact = nfc(&text).chars().collect();
+    let case_folded = case_fold(&text).chars().collect();
     Term {
         text,
         quoted,
         range,
-        lowered,
+        exact,
+        case_folded,
+        case_sensitive,
     }
 }
 
 impl Query {
     pub fn parse(input: &str) -> Result<Query, QueryError> {
-        let mut parser = Parser { src: input, pos: 0 };
+        let mut parser = Parser {
+            src: input,
+            pos: 0,
+            case_all: false,
+        };
         let expr = parser.parse_or()?;
         parser.skip_ws();
         if parser.peek().is_some() {
@@ -492,7 +674,15 @@ impl Query {
                 parser.pos,
             );
         }
-        Ok(Query { expr })
+        Ok(Query {
+            expr,
+            case_sensitive: parser.case_all,
+        })
+    }
+
+    /// Whether a bare `case:` makes every term and regex case-sensitive.
+    pub fn is_case_sensitive(&self) -> bool {
+        self.case_sensitive
     }
 
     /// The root of the AST; `None` for an empty Query.

@@ -1,6 +1,7 @@
 use crate::hit::Hit;
 use crate::index::{EntryKind, Index};
 use crate::query::{Expr, ModifierValue, Query, Term, TermKind};
+use std::borrow::Cow;
 use std::cell::OnceCell;
 
 impl Index {
@@ -57,33 +58,71 @@ fn contains_chars(haystack: &[char], needle: &[char]) -> bool {
     needle.is_empty() || haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// One Entry under evaluation; lowercased text is computed at most once.
+/// A piece of Entry text (name or path) in both comparison forms, with the
+/// char vectors the matchers use built at most once.
+struct ComparableText<'a> {
+    exact: Cow<'a, str>,
+    case_folded: Cow<'a, str>,
+    exact_chars: OnceCell<Vec<char>>,
+    case_folded_chars: OnceCell<Vec<char>>,
+}
+
+impl<'a> ComparableText<'a> {
+    fn new(exact: Cow<'a, str>, case_folded: Cow<'a, str>) -> Self {
+        ComparableText {
+            exact,
+            case_folded,
+            exact_chars: OnceCell::new(),
+            case_folded_chars: OnceCell::new(),
+        }
+    }
+
+    fn chars(&self, sensitive: bool) -> &[char] {
+        if sensitive {
+            self.exact_chars
+                .get_or_init(|| self.exact.chars().collect())
+        } else {
+            self.case_folded_chars
+                .get_or_init(|| self.case_folded.chars().collect())
+        }
+    }
+}
+
+/// One Entry under evaluation. Names and paths are NFC (the Index stores them
+/// so) and the Index holds their case-folded forms, derived at load.
 struct Candidate<'a> {
     index: &'a Index,
     i: usize,
     kind: EntryKind,
-    name: Vec<char>,
-    path: OnceCell<Vec<char>>,
+    /// A bare `case:` applies to the whole Query.
+    case_all: bool,
+    name: ComparableText<'a>,
+    path: OnceCell<ComparableText<'a>>,
 }
 
-impl Candidate<'_> {
-    fn path(&self) -> &[char] {
+impl<'a> Candidate<'a> {
+    fn path(&self) -> &ComparableText<'a> {
         self.path.get_or_init(|| {
-            self.index
-                .published_path(self.i)
-                .to_lowercase()
-                .chars()
-                .collect()
+            ComparableText::new(
+                Cow::Owned(self.index.published_path(self.i)),
+                Cow::Owned(self.index.case_folded_path(self.i)),
+            )
         })
     }
 }
 
 fn term_matches(t: &Term, c: &Candidate) -> bool {
+    let sensitive = t.is_case_sensitive() || c.case_all;
+    let pattern = if sensitive {
+        t.exact()
+    } else {
+        t.case_folded()
+    };
     match t.kind() {
-        TermKind::Substring => contains_chars(&c.name, t.lowered()),
-        TermKind::Glob => glob_match(t.lowered(), &c.name, false),
-        TermKind::Path if t.has_wildcards() => path_glob_match(t.lowered(), c.path()),
-        TermKind::Path => contains_chars(c.path(), t.lowered()),
+        TermKind::Substring => contains_chars(c.name.chars(sensitive), pattern),
+        TermKind::Glob => glob_match(pattern, c.name.chars(sensitive), false),
+        TermKind::Path if t.has_wildcards() => path_glob_match(pattern, c.path().chars(sensitive)),
+        TermKind::Path => contains_chars(c.path().chars(sensitive), pattern),
     }
 }
 
@@ -92,6 +131,16 @@ fn expr_matches(e: &Expr, c: &Candidate) -> bool {
         Expr::Term(t) => term_matches(t, c),
         Expr::Modifier(m) => match m.parsed() {
             ModifierValue::Type(k) => *k == c.kind,
+            ModifierValue::Case(Some(t)) => term_matches(t, c),
+            ModifierValue::Case(None) => true,
+            ModifierValue::Regex(r) => {
+                let text = if r.matches_path() {
+                    &c.path().exact
+                } else {
+                    &c.name.exact
+                };
+                r.is_match(text, c.case_all)
+            }
         },
         Expr::Not { operand, .. } => !expr_matches(operand, c),
         Expr::And { operands, .. } => operands.iter().all(|e| expr_matches(e, c)),
@@ -105,14 +154,15 @@ impl Query {
         let Some(expr) = self.expr() else {
             return true;
         };
-        // TODO: lowercasing every name per search is temporary. It goes away
-        // once Folded names and Unicode case folding are stored at Update
-        // time (local-index-core tickets 03/07, ADR-0003).
         let candidate = Candidate {
             index,
             i,
             kind: index.kind(i),
-            name: index.name(i).to_lowercase().chars().collect(),
+            case_all: self.is_case_sensitive(),
+            name: ComparableText::new(
+                Cow::Borrowed(index.name(i)),
+                Cow::Borrowed(index.case_folded_name(i)),
+            ),
             path: OnceCell::new(),
         };
         expr_matches(expr, &candidate)
