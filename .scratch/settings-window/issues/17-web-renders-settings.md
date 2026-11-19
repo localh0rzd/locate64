@@ -1,0 +1,10 @@
+# 17: Web UI renders the settings model
+
+**What to build:** The Svelte settings page renders the model (through `locate64-wasm`) and executes its commands (web storage, storage estimate, Server calls). No logic in the UI.
+
+**Blocked by:** 01, 10–15 (can start on 01 and grow alongside)
+
+**Status:** ready-for-agent
+
+- [ ] Web sections render and edit, including the Admin section for an Admin
+- [ ] Remap rules persist across reloads in browser storage

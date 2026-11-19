@@ -1,0 +1,12 @@
+# 14: `locate64 remote login` and `remote search`
+
+**What to build:** The CLI's Server commands (story 19): `remote login <url>` signs in, creates an API token and stores it per Server in the client config (pinning the self-signed fingerprint on first use when the Server has no trusted certificate); `remote search <query>` runs a Server search with the same flags and output formats as local `search` (plain, `-0`, columns, JSON, NDJSON) and exit codes, consuming paged or Streaming responses transparently. Tested end-to-end against an in-process Server.
+
+**Blocked by:** 07, 13; external prerequisite: `.scratch/local-index-core/issues/10` (CLI search flags and output formats)
+
+**Status:** ready-for-agent
+
+- [ ] `remote login` stores a token; later `remote search` uses it; a revoked token gives a clear sign-in prompt
+- [ ] First connection to a self-signed Server shows the fingerprint and pins it; a changed certificate is refused
+- [ ] Output and exit codes match local `search` for the same fixture
+- [ ] A Streaming response produces correctly sorted output

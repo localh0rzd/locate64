@@ -1,0 +1,12 @@
+# 11: Trusted auth header from trusted proxies
+
+**What to build:** Forward-auth support (stories 24–26). When configured, a named header (e.g. `Remote-User`) identifies the User, but only if the peer address is in the trusted-proxy list (default for Docker `172.16.0.0/12`). Unknown header Users are created on first sign-in if the Admin allowed it, otherwise refused. Access rules apply to them as to any User.
+
+**Blocked by:** 04
+
+**Status:** ready-for-agent
+
+- [ ] The header from a trusted proxy address authenticates the User
+- [ ] The same header from any other address is ignored (request treated as unauthenticated)
+- [ ] Auto-creation on first sign-in works when enabled and is refused when disabled
+- [ ] Header Users are subject to their Access rules
