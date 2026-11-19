@@ -1,0 +1,112 @@
+//! Command-line surface.
+use crate::output::Format;
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "locate64", version, about = "Fast file-name search")]
+pub struct Cli {
+    /// Config file (default: <config dir>/locate64/config.toml)
+    #[arg(long, global = true, value_name = "FILE")]
+    pub config: Option<PathBuf>,
+    /// Directory holding the Index files (default: <data dir>/locate64)
+    #[arg(long, global = true, value_name = "DIR")]
+    pub data_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Rescan Databases and write new Index versions
+    Update(UpdateArgs),
+    /// Search the Databases with a Query
+    #[command(
+        after_help = "A Query that starts with `-` goes after `--`, e.g. `locate64 search -- -tmp`."
+    )]
+    Search(SearchArgs),
+}
+
+#[derive(Args)]
+pub struct UpdateArgs {
+    /// Databases to update (default: all)
+    pub databases: Vec<String>,
+    /// Wait for a running Update of the same Database instead of failing
+    #[arg(long)]
+    pub wait: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum SortArg {
+    Name,
+    Path,
+    Size,
+    Modified,
+    Created,
+}
+
+#[derive(Args)]
+#[command(group(ArgGroup::new("format").args(["nul", "columns", "json", "ndjson"])))]
+pub struct SearchArgs {
+    /// Query text (see the query language); convenience flags are ANDed to it
+    #[arg(value_name = "QUERY")]
+    pub query: Option<String>,
+    /// Only these extensions (repeatable or comma-separated)
+    #[arg(long, value_name = "EXT")]
+    pub ext: Vec<String>,
+    /// Only files, dirs or links
+    #[arg(long = "type", value_name = "file|dir|link")]
+    pub kind: Option<String>,
+    /// Size filter, e.g. `>1G` or `1M..10M` (repeatable)
+    #[arg(long, value_name = "SIZE")]
+    pub size: Vec<String>,
+    /// Modified-time filter, e.g. `>2024-01-01` or `<7d` (repeatable)
+    #[arg(long, value_name = "WHEN")]
+    pub modified: Vec<String>,
+    /// Only these Databases (repeatable)
+    #[arg(long, value_name = "NAME")]
+    pub db: Vec<String>,
+    /// Compare case-sensitively
+    #[arg(short = 'i', long = "case")]
+    pub case: bool,
+    /// Sort by a column instead of Ranked order
+    #[arg(long, value_enum)]
+    pub sort: Option<SortArg>,
+    /// Reverse the sort direction (e.g. largest or newest first)
+    #[arg(long, requires = "sort")]
+    pub reverse: bool,
+    /// Stop after this many Hits
+    #[arg(short = 'n', long, value_name = "N")]
+    pub limit: Option<usize>,
+    /// Print only the number of Hits
+    #[arg(
+        long,
+        conflicts_with_all = ["limit", "sort", "reverse", "nul", "columns", "json", "ndjson"]
+    )]
+    pub count: bool,
+    /// Separate paths with NUL instead of newline
+    #[arg(short = '0', long = "null")]
+    pub nul: bool,
+    /// Print size, modified time and path
+    #[arg(long)]
+    pub columns: bool,
+    /// Print one JSON array with every Hit field (`path` is the Published path)
+    #[arg(long)]
+    pub json: bool,
+    /// Print one JSON object per line with every Hit field (`path` is the Published path)
+    #[arg(long)]
+    pub ndjson: bool,
+}
+
+impl SearchArgs {
+    /// The chosen output format; the `format` group allows at most one flag.
+    pub fn format(&self) -> Format {
+        match (self.nul, self.columns, self.json, self.ndjson) {
+            (true, ..) => Format::Nul,
+            (_, true, ..) => Format::Columns,
+            (_, _, true, _) => Format::Json,
+            (_, _, _, true) => Format::Ndjson,
+            _ => Format::Plain,
+        }
+    }
+}

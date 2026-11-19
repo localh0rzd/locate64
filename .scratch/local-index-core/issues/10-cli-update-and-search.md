@@ -4,12 +4,12 @@
 
 **Blocked by:** 06, 09
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `update` with and without Database names; non-zero exit when one fails; `--wait` behaviour
-- [ ] Each convenience flag produces the same Hits as the equivalent Query text
-- [ ] `-0` output survives names containing newlines
-- [ ] `--json`/`--ndjson` include every Hit field
-- [ ] Exit codes 0 / 1 / 2
-- [ ] A "no Index" Database suggests running `locate64 update`
-- [ ] Parse errors print the Query with a caret at the error position
+- [x] `update` with and without Database names; non-zero exit when one fails; `--wait` behaviour
+- [x] Each convenience flag produces the same Hits as the equivalent Query text
+- [x] `-0` output survives names containing newlines
+- [x] `--json`/`--ndjson` include every Hit field
+- [x] Exit codes 0 / 1 / 2
+- [x] A "no Index" Database suggests running `locate64 update`
+- [x] Parse errors print the Query with a caret at the error position

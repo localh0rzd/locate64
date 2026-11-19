@@ -1,0 +1,619 @@
+//! End-to-end: the built `locate64` binary against a temp config and tree.
+//! Matching semantics are covered in core; these check wiring only.
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use tempfile::TempDir;
+
+struct Env {
+    tree: TempDir,
+    data: TempDir,
+    cfg: TempDir,
+}
+
+impl Env {
+    fn new() -> Env {
+        Env {
+            tree: TempDir::new().unwrap(),
+            data: TempDir::new().unwrap(),
+            cfg: TempDir::new().unwrap(),
+        }
+    }
+
+    fn root(&self) -> PathBuf {
+        self.tree.path().to_path_buf()
+    }
+
+    fn config_path(&self) -> PathBuf {
+        self.cfg.path().join("config.toml")
+    }
+
+    /// One Database per `(name, root)`.
+    fn write_config(&self, dbs: &[(&str, &Path)]) {
+        let text: String = dbs
+            .iter()
+            .map(|(name, root)| {
+                format!(
+                    "[databases.'{name}']\n[[databases.'{name}'.roots]]\nscan_path = '{}'\n",
+                    root.display()
+                )
+            })
+            .collect();
+        fs::write(self.config_path(), text).unwrap();
+    }
+
+    /// The binary with this Env's `--config` and `--data-dir`, plus `args`.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_locate64"));
+        c.arg("--config")
+            .arg(self.config_path())
+            .arg("--data-dir")
+            .arg(self.data.path())
+            .args(args);
+        c
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn write_config_and_update(&self) {
+        self.write_config(&[("main", &self.root())]);
+        let out = self.run(&["update"]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    }
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+/// Search output lines with the tree root stripped, in output order.
+fn lines(env: &Env, o: &Output) -> Vec<String> {
+    let root = env.root().to_str().unwrap().to_string();
+    stdout(o)
+        .lines()
+        .map(|l| l.strip_prefix(&root).unwrap_or(l).to_string())
+        .collect()
+}
+
+fn populate(env: &Env) {
+    let r = env.root();
+    fs::create_dir(r.join("sub")).unwrap();
+    fs::write(r.join("movie.mkv"), vec![0u8; 3000]).unwrap();
+    fs::write(r.join("note.txt"), b"hi").unwrap();
+    fs::write(r.join("sub/clip.mkv"), vec![0u8; 10]).unwrap();
+}
+
+#[test]
+fn update_then_search_prints_plain_paths_and_exits_0() {
+    let env = Env::new();
+    populate(&env);
+    env.write_config(&[("main", &env.root())]);
+
+    let up = env.run(&["update"]);
+    assert_eq!(up.status.code(), Some(0), "{}", stderr(&up));
+    assert!(stdout(&up).contains("main"), "{}", stdout(&up));
+
+    let out = env.run(&["search", "mkv"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(lines(&env, &out), ["/movie.mkv", "/sub/clip.mkv"]);
+}
+
+#[test]
+fn search_without_hits_exits_1() {
+    let env = Env::new();
+    populate(&env);
+    env.write_config_and_update();
+    let out = env.run(&["search", "nothing-matches-this"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+}
+
+#[test]
+fn update_named_database_only_touches_that_database() {
+    let env = Env::new();
+    populate(&env);
+    let other = TempDir::new().unwrap();
+    fs::write(other.path().join("other.mkv"), b"x").unwrap();
+    env.write_config(&[("main", &env.root()), ("other", other.path())]);
+
+    let up = env.run(&["update", "other"]);
+    assert_eq!(up.status.code(), Some(0), "{}", stderr(&up));
+
+    let out = env.run(&["search", "mkv"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out).lines().count(), 1);
+    // `main` was never updated: the user is told how to fix that.
+    assert!(stderr(&out).contains("main"));
+    assert!(
+        stderr(&out).contains("locate64 update main"),
+        "{}",
+        stderr(&out)
+    );
+    // The hint repeats the paths the user gave.
+    assert!(
+        stderr(&out).contains(&format!("--config {}", env.config_path().display())),
+        "{}",
+        stderr(&out)
+    );
+    assert!(stderr(&out).contains("--data-dir"), "{}", stderr(&out));
+}
+
+#[test]
+fn update_exits_non_zero_when_a_database_fails_but_updates_the_others() {
+    let env = Env::new();
+    populate(&env);
+    let missing = env.root().join("does-not-exist");
+    env.write_config(&[("bad", &missing), ("main", &env.root())]);
+
+    let up = env.run(&["update"]);
+    assert_eq!(up.status.code(), Some(2));
+    assert!(stderr(&up).contains("bad"), "{}", stderr(&up));
+
+    let out = env.run(&["search", "db:main mkv"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+}
+
+#[test]
+fn update_of_an_unknown_database_is_an_error() {
+    let env = Env::new();
+    env.write_config(&[("main", &env.root())]);
+    let up = env.run(&["update", "nope"]);
+    assert_eq!(up.status.code(), Some(2));
+    assert!(stderr(&up).contains("nope"));
+}
+
+#[test]
+fn update_refuses_while_locked_unless_wait_is_given() {
+    let env = Env::new();
+    populate(&env);
+    env.write_config(&[("main", &env.root())]);
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(locate64_core::lock_path(env.data.path(), "main"))
+        .unwrap();
+    fs4::FileExt::lock(&lock).unwrap();
+
+    let refused = env.run(&["update"]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(stderr(&refused).contains("running"), "{}", stderr(&refused));
+
+    let mut waiting = env
+        .command(&["update", "--wait"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // There is no event to wait on for "still blocked": give the child time
+    // to reach the lock, then check it has not finished.
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    assert!(waiting.try_wait().unwrap().is_none(), "should still wait");
+    drop(lock);
+    assert_eq!(waiting.wait().unwrap().code(), Some(0));
+}
+
+/// Search output as a sorted list of root-relative paths.
+fn found(env: &Env, args: &[&str]) -> Vec<String> {
+    let out = env.run(args);
+    assert!(
+        matches!(out.status.code(), Some(0 | 1)),
+        "{args:?}: {}",
+        stderr(&out)
+    );
+    let mut l = lines(env, &out);
+    l.sort();
+    l
+}
+
+#[test]
+fn each_convenience_flag_gives_the_same_hits_as_the_equivalent_query_text() {
+    let env = Env::new();
+    populate(&env);
+    env.write_config_and_update();
+    // (flag args, equivalent Query text, expected number of Hits)
+    let cases: &[(&[&str], &str, usize)] = &[
+        (&["--ext", "mkv"], "ext:mkv", 2),
+        (&["--ext", "mkv", "--ext", "txt"], "ext:mkv,txt", 3),
+        (&["--type", "dir"], "type:dir", 2),
+        (&["--size", ">1K"], "size:>1K", 1),
+        (&["--modified", "<1d"], "modified:<1d", 5),
+        (&["--db", "main", "--ext", "txt"], "db:main ext:txt", 1),
+        (&["--case", "note"], "case: note", 1),
+        (&["--case", "NOTE"], "case: NOTE", 0),
+        (&["-i", "NOTE"], "case: NOTE", 0),
+        (&["--ext", "mkv", "clip"], "clip ext:mkv", 1),
+        // The user's Query stays whole when flags are ANDed to it.
+        (
+            &["--ext", "mkv", "clip OR note"],
+            "(clip OR note) ext:mkv",
+            1,
+        ),
+    ];
+    for (flags, equivalent, expected) in cases {
+        let mut args = vec!["search"];
+        args.extend_from_slice(flags);
+        let flagged = found(&env, &args);
+        let plain = found(&env, &["search", equivalent]);
+        assert_eq!(flagged, plain, "{flags:?} vs {equivalent}");
+        assert_eq!(flagged.len(), *expected, "{flags:?}");
+    }
+}
+
+#[test]
+fn flag_values_with_spaces_quotes_and_backslashes_are_quoted_in_the_translated_query() {
+    let env = Env::new();
+    let r = env.root();
+    fs::write(r.join("a.my ext"), b"x").unwrap();
+    fs::write(r.join("b.say\"hi\""), b"x").unwrap();
+    fs::write(r.join("c.back\\slash"), b"x").unwrap();
+    fs::write(r.join("d.plain"), b"x").unwrap();
+    env.write_config_and_update();
+
+    for (ext, expected) in [
+        ("my ext", "/a.my ext"),
+        ("say\"hi\"", "/b.say\"hi\""),
+        ("back\\slash", "/c.back\\slash"),
+    ] {
+        let out = env.run(&["search", "--ext", ext]);
+        assert_eq!(out.status.code(), Some(0), "{ext}: {}", stderr(&out));
+        assert_eq!(lines(&env, &out), [expected], "{ext}");
+    }
+}
+
+#[test]
+fn several_db_flags_are_alternatives() {
+    let env = Env::new();
+    populate(&env);
+    let other = TempDir::new().unwrap();
+    fs::write(other.path().join("other.txt"), b"x").unwrap();
+    let third = TempDir::new().unwrap();
+    fs::write(third.path().join("third.txt"), b"x").unwrap();
+    env.write_config(&[
+        ("main", &env.root()),
+        ("other", other.path()),
+        ("third", third.path()),
+    ]);
+    assert_eq!(env.run(&["update"]).status.code(), Some(0));
+    let out = env.run(&["search", "--db", "other", "--db", "main", "txt"]);
+    assert_eq!(stdout(&out).lines().count(), 2, "{}", stdout(&out));
+    assert!(!stdout(&out).contains("third"));
+}
+
+#[test]
+fn nul_output_survives_names_with_newlines() {
+    let env = Env::new();
+    fs::write(env.root().join("two\nlines.txt"), b"x").unwrap();
+    fs::write(env.root().join("plain.txt"), b"x").unwrap();
+    env.write_config_and_update();
+    let out = env.run(&["search", "-0", "txt"]);
+    assert_eq!(out.status.code(), Some(0));
+    let names: Vec<&[u8]> = out.stdout.split(|b| *b == 0).collect();
+    // Trailing separator leaves one empty slice.
+    assert_eq!(names.len(), 3);
+    assert_eq!(names[2], b"");
+    let root = env.root().to_str().unwrap().to_string();
+    let mut got: Vec<String> = names[..2]
+        .iter()
+        .map(|n| String::from_utf8(n.to_vec()).unwrap().replace(&root, ""))
+        .collect();
+    got.sort();
+    assert_eq!(got, ["/plain.txt", "/two\nlines.txt"]);
+}
+
+#[test]
+fn json_and_ndjson_carry_every_hit_field() {
+    let env = Env::new();
+    populate(&env);
+    env.write_config_and_update();
+    let expected_keys = [
+        "btime",
+        "database",
+        "entry_count",
+        "flags",
+        "folded_name",
+        "folder_size",
+        "matched_via_folded_name",
+        "mtime",
+        "name",
+        "name_match_ranges",
+        "path",
+        "path_match_ranges",
+        "rank_class",
+        "size",
+        "type",
+    ];
+    let keys = |v: &serde_json::Value| -> Vec<String> {
+        let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    };
+
+    let out = env.run(&["search", "--json", "movie"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let hit = &v.as_array().unwrap()[0];
+    assert_eq!(keys(hit), expected_keys);
+    assert_eq!(hit["name"], "movie.mkv");
+    assert_eq!(hit["database"], "main");
+    assert_eq!(hit["type"], "file");
+    assert_eq!(hit["size"], 3000);
+    assert_eq!(hit["name_match_ranges"], serde_json::json!([[0, 5]]));
+    assert_eq!(hit["rank_class"], "prefix");
+    assert_eq!(hit["flags"]["hidden"], false);
+
+    let out = env.run(&["search", "--ndjson", "mkv"]);
+    let objs: Vec<serde_json::Value> = stdout(&out)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(objs.len(), 2);
+    assert!(objs.iter().all(|o| keys(o) == expected_keys));
+
+    // Directories carry Folder size and Entry count.
+    let out = env.run(&["search", "--ndjson", "type:dir sub"]);
+    let dir: serde_json::Value =
+        serde_json::from_str(stdout(&out).lines().next().unwrap()).unwrap();
+    assert_eq!(dir["size"], serde_json::Value::Null);
+    assert_eq!(dir["folder_size"], 10);
+    assert_eq!(dir["entry_count"], 1);
+}
+
+#[test]
+fn columns_show_size_modified_and_path() {
+    let env = Env::new();
+    populate(&env);
+    env.write_config_and_update();
+    let out = env.run(&["search", "--columns", "movie"]);
+    let line = stdout(&out);
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(cols[0], "3000");
+    assert_eq!(cols[1].len(), 10, "date: {}", cols[1]);
+    assert_eq!(cols[2].len(), 8, "time: {}", cols[2]);
+    assert!(cols[3].ends_with("/movie.mkv"));
+}
+
+#[test]
+fn sort_reverse_limit_and_count() {
+    let env = Env::new();
+    populate(&env);
+    env.write_config_and_update();
+    let out = env.run(&["search", "mkv", "--sort", "size", "--reverse", "-n", "1"]);
+    assert_eq!(lines(&env, &out), ["/movie.mkv"]);
+    let out = env.run(&["search", "mkv", "--sort", "size"]);
+    assert_eq!(lines(&env, &out), ["/sub/clip.mkv", "/movie.mkv"]);
+
+    let out = env.run(&["search", "mkv", "--count"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "2\n");
+    let out = env.run(&["search", "zzz", "--count"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "0\n");
+}
+
+#[test]
+fn reverse_without_sort_is_a_usage_error() {
+    let env = Env::new();
+    env.write_config_and_update();
+    assert_eq!(
+        env.run(&["search", "x", "--reverse"]).status.code(),
+        Some(2)
+    );
+}
+
+#[test]
+fn parse_errors_print_the_query_with_a_caret_and_exit_2() {
+    let env = Env::new();
+    populate(&env);
+    env.write_config_and_update();
+    let out = env.run(&["search", "movie size:>1Q"]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = stderr(&out);
+    let query_line = err.lines().find(|l| l.contains("movie size:>1Q")).unwrap();
+    let caret_line = err.lines().find(|l| l.trim() == "^").unwrap();
+    // The caret sits under the byte of the bad size.
+    let at = query_line.find("1Q").unwrap();
+    assert!(
+        (at..=at + 1).contains(&caret_line.find('^').unwrap()),
+        "{err}"
+    );
+
+    // With flags, the caret still points into the user's own text.
+    let out = env.run(&["search", "(movie", "--ext", "mkv"]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = stderr(&out);
+    let query_line = err.lines().find(|l| l.contains("(movie")).unwrap();
+    assert!(!query_line.contains("ext:"), "{err}");
+    let caret_line = err.lines().find(|l| l.trim() == "^").unwrap();
+    assert_eq!(caret_line.find('^'), query_line.find('('), "{err}");
+
+    // An unbalanced `)` cannot swallow or escape the flag clauses.
+    let out = env.run(&["search", "a) (b", "--ext", "mkv"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+}
+
+#[test]
+fn bad_flag_values_and_unknown_databases_exit_2() {
+    let env = Env::new();
+    populate(&env);
+    env.write_config_and_update();
+    assert_eq!(
+        env.run(&["search", "--type", "banana"]).status.code(),
+        Some(2)
+    );
+    assert_eq!(env.run(&["search", "--db", "nope"]).status.code(), Some(2));
+}
+
+#[test]
+fn missing_config_exits_2() {
+    let env = Env::new();
+    let out = env.run(&["search", "x"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("config"));
+}
+
+/// The caret line's column in the error output, and the echoed Query line.
+fn caret_of(out: &Output) -> (usize, String) {
+    let err = stderr(out);
+    let lines: Vec<&str> = err.lines().collect();
+    let i = lines.iter().position(|l| l.trim() == "^").expect(&err);
+    (lines[i].find('^').unwrap(), lines[i - 1].to_string())
+}
+
+#[test]
+fn caret_column_counts_display_width() {
+    let env = Env::new();
+    env.write_config_and_update();
+    // Baseline: two-column prefix, the bad size starts after `size:>`.
+    let (ascii, _) = caret_of(&env.run(&["search", "ab size:>1Q"]));
+    // Wide characters take two columns each.
+    let (wide, line) = caret_of(&env.run(&["search", "\u{65e5} size:>1Q"]));
+    assert_eq!(wide, ascii, "{line}");
+    // A combining mark takes none.
+    let (combining, line) = caret_of(&env.run(&["search", "a\u{301} size:>1Q"]));
+    assert_eq!(combining, ascii - 1, "{line}");
+    // Absolute: 2 indent + 9 (`ab size:>`) display columns.
+    assert_eq!(ascii, 2 + 9);
+}
+
+#[test]
+fn control_characters_in_the_query_echo_as_spaces() {
+    let env = Env::new();
+    env.write_config_and_update();
+    let out = env.run(&["search", "a\tb\n(c"]);
+    assert_eq!(out.status.code(), Some(2));
+    let (col, line) = caret_of(&out);
+    assert_eq!(line, "  a b (c");
+    assert_eq!(col, 2 + 4);
+}
+
+#[test]
+fn a_query_starting_with_a_hyphen_is_a_query_not_a_flag() {
+    let env = Env::new();
+    populate(&env);
+    fs::write(env.root().join("other.txt"), b"x").unwrap();
+    env.write_config_and_update();
+    let out = env.run(&["search", "--ext", "txt", "--", "-note txt"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(lines(&env, &out), ["/other.txt"]);
+    // `-n` still sets the limit, also in the attached form.
+    let out = env.run(&["search", "-n", "1", "mkv"]);
+    assert_eq!(stdout(&out).lines().count(), 1, "{}", stderr(&out));
+    let out = env.run(&["search", "-n1", "mkv"]);
+    assert_eq!(stdout(&out).lines().count(), 1, "{}", stderr(&out));
+}
+
+#[test]
+fn a_misspelt_flag_is_a_usage_error_not_a_query() {
+    let env = Env::new();
+    populate(&env);
+    env.write_config_and_update();
+    let out = env.run(&["search", "--sort", "size", "--revrse"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stdout(&out).is_empty());
+}
+
+#[test]
+fn search_with_no_configured_databases_says_so() {
+    let env = Env::new();
+    fs::write(env.config_path(), "").unwrap();
+    let out = env.run(&["search", "x"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("the config defines no databases"));
+}
+
+#[test]
+fn no_usable_index_exits_2_but_a_searched_index_keeps_0_and_1() {
+    let env = Env::new();
+    populate(&env);
+    let other = TempDir::new().unwrap();
+    fs::write(other.path().join("other.txt"), b"x").unwrap();
+    env.write_config(&[("main", &env.root()), ("other", other.path())]);
+
+    // Nothing updated yet.
+    let out = env.run(&["search", "x"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("locate64 update"));
+    assert_eq!(env.run(&["search", "x", "--count"]).status.code(), Some(2));
+
+    assert_eq!(env.run(&["update", "other"]).status.code(), Some(0));
+    // `main` still has no Index: a warning, but `other` is searched.
+    let hit = env.run(&["search", "other"]);
+    assert_eq!(hit.status.code(), Some(0));
+    assert!(stderr(&hit).contains("locate64 update main"));
+    assert_eq!(env.run(&["search", "zzz"]).status.code(), Some(1));
+    // Restricted to the Database without an Index.
+    assert_eq!(
+        env.run(&["search", "x", "--db", "main"]).status.code(),
+        Some(2)
+    );
+    assert_eq!(
+        env.run(&["search", "other", "--db", "other"]).status.code(),
+        Some(0)
+    );
+}
+
+#[test]
+fn count_carries_its_warnings() {
+    let env = Env::new();
+    populate(&env);
+    let other = TempDir::new().unwrap();
+    fs::write(other.path().join("other.txt"), b"x").unwrap();
+    env.write_config(&[("main", &env.root()), ("other", other.path())]);
+    assert_eq!(env.run(&["update", "other"]).status.code(), Some(0));
+    let out = env.run(&["search", "txt", "--count"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "1\n");
+    assert!(
+        stderr(&out).contains("locate64 update main"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn count_conflicts_with_limit_sort_and_formats() {
+    let env = Env::new();
+    env.write_config_and_update();
+    for extra in [&["-n", "1"][..], &["--sort", "size"], &["--json"], &["-0"]] {
+        let mut args = vec!["search", "x", "--count"];
+        args.extend_from_slice(extra);
+        assert_eq!(env.run(&args).status.code(), Some(2), "{extra:?}");
+    }
+}
+
+#[test]
+fn update_dedupes_database_names() {
+    let env = Env::new();
+    populate(&env);
+    env.write_config(&[("main", &env.root())]);
+    let out = env.run(&["update", "main", "main"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out).matches("updating main").count(), 1);
+}
+
+#[test]
+fn a_closed_stdout_pipe_does_not_panic() {
+    let env = Env::new();
+    populate(&env);
+    env.write_config_and_update();
+    for args in [
+        &["search", "mkv", "--count"][..],
+        &["search", "mkv"],
+        &["update"],
+    ] {
+        let mut child = env
+            .command(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        let out = child.wait_with_output().unwrap();
+        assert_ne!(out.status.code(), Some(101), "{args:?}: {}", stderr(&out));
+    }
+}

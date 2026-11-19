@@ -1,0 +1,103 @@
+//! The `locate64` command line: a thin layer over `locate64-core`.
+//! It has no matching logic; flags are translated into Query text.
+mod cli;
+mod output;
+mod query_text;
+mod search_cmd;
+mod update_cmd;
+
+use clap::Parser;
+use cli::{Cli, Command};
+use locate64_core::Config;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+/// Exit status for errors (0 = Hits, 1 = no Hits, as in `grep`).
+const EXIT_ERROR: u8 = 2;
+
+/// A failure to report on stderr, exiting with status 2.
+pub(crate) struct Failure(pub String);
+
+impl<E: std::fmt::Display> From<E> for Failure {
+    fn from(e: E) -> Failure {
+        Failure(e.to_string())
+    }
+}
+
+pub(crate) struct Env {
+    pub config: Config,
+    pub data_dir: PathBuf,
+    /// The `--config`/`--data-dir` the user passed, as text to repeat in hints.
+    pub hint_flags: String,
+}
+
+/// Writes to stdout, treating a closed pipe (`| head`) as a quiet stop.
+pub(crate) fn emit(
+    f: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
+) -> Result<(), Failure> {
+    use std::io::Write;
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    match f(&mut out).and_then(|()| out.flush()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+fn shell_word(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy();
+    let plain = !s.is_empty()
+        && !s.starts_with('~')
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || "/._-+=:,@%~".contains(c));
+    if plain {
+        s.into_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn load_env(cli: &Cli) -> Result<Env, Failure> {
+    let config_path = match &cli.config {
+        Some(p) => p.clone(),
+        None => dirs::config_dir()
+            .ok_or_else(|| Failure("cannot determine the config directory; use --config".into()))?
+            .join("locate64")
+            .join("config.toml"),
+    };
+    let text = std::fs::read_to_string(&config_path)
+        .map_err(|e| Failure(format!("cannot read config {}: {e}", config_path.display())))?;
+    let config =
+        Config::parse(&text).map_err(|e| Failure(format!("{}: {e}", config_path.display())))?;
+    let data_dir = match &cli.data_dir {
+        Some(p) => p.clone(),
+        None => locate64_core::default_data_dir()
+            .ok_or_else(|| Failure("cannot determine the data directory; use --data-dir".into()))?,
+    };
+    let mut hint_flags = String::new();
+    if let Some(p) = &cli.config {
+        hint_flags += &format!(" --config {}", shell_word(p));
+    }
+    if let Some(p) = &cli.data_dir {
+        hint_flags += &format!(" --data-dir {}", shell_word(p));
+    }
+    Ok(Env {
+        config,
+        data_dir,
+        hint_flags,
+    })
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let result = load_env(&cli).and_then(|env| match &cli.command {
+        Command::Update(args) => update_cmd::run(&env, args),
+        Command::Search(args) => search_cmd::run(&env, args),
+    });
+    match result {
+        Ok(code) => ExitCode::from(code),
+        Err(Failure(message)) => {
+            eprintln!("error: {message}");
+            ExitCode::from(EXIT_ERROR)
+        }
+    }
+}
