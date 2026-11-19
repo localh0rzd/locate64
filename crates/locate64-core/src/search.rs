@@ -52,6 +52,29 @@ pub enum Direction {
     Descending,
 }
 
+impl Direction {
+    /// The `direction` value of the Server API: `asc` or `desc`.
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Direction::Ascending => "asc",
+            Direction::Descending => "desc",
+        }
+    }
+}
+
+impl SortKey {
+    /// The `sort` value of the Server API for this column.
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            SortKey::Name => "name",
+            SortKey::Path => "path",
+            SortKey::Size => "size",
+            SortKey::Modified => "modified",
+            SortKey::Created => "created",
+        }
+    }
+}
+
 /// The order of the Hits a search returns.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Order {

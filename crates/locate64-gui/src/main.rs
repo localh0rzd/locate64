@@ -116,11 +116,13 @@ fn dispatch(event: SearchWindowEvent) {
                 generation,
                 source,
                 parsed,
+                order,
                 ..
             } => {
                 let searcher = searcher.clone();
+                searcher.supersede_before(generation);
                 std::thread::spawn(move || {
-                    let events = searcher.run(generation, &source, &parsed);
+                    let events = searcher.run(generation, &source, &parsed, order);
                     if !events.is_empty() {
                         let _ = slint::invoke_from_event_loop(move || {
                             events.into_iter().for_each(dispatch);
@@ -140,10 +142,11 @@ fn dispatch(event: SearchWindowEvent) {
                 generation,
                 source,
                 query,
+                order,
             } => {
                 let servers = servers.clone();
                 std::thread::spawn(move || {
-                    servers.run(generation, &source, &query, &mut |event| {
+                    servers.run(generation, &source, &query, order, &mut |event| {
                         let _ = slint::invoke_from_event_loop(move || dispatch(event));
                     });
                 });

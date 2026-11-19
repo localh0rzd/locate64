@@ -4,7 +4,7 @@ use locate64_core::search_window::{
     Platform, SearchWindow, SearchWindowCommand as Cmd, SearchWindowEvent as Ev, SourceHealth,
     SourceKind,
 };
-use locate64_core::{Config, TokenStorage};
+use locate64_core::{Config, Direction, Order, SortKey, TokenStorage};
 use locate64_gui::secrets::SecretStore;
 use locate64_gui::server::{
     Method, Request, Response, ServerSearcher, TokenStore, Transport, server_source_id,
@@ -112,7 +112,8 @@ fn settle(w: &mut SearchWindow, s: &ServerSearcher) {
                 generation,
                 source,
                 query,
-            } => s.run(generation, &source, &query, &mut |e| events.push(e)),
+                order,
+            } => s.run(generation, &source, &query, order, &mut |e| events.push(e)),
             Cmd::CancelServerSearch { generation, source } => s.cancel(generation, &source),
             Cmd::RunLocalSearch { .. } => {}
         }
@@ -190,7 +191,7 @@ fn a_typing_pause_fetches_every_page_and_shows_server_hits_with_the_source_colum
     let search = &fake.seen()[1];
     assert_eq!(
         search.body,
-        Some(json!({"query": "mkv", "databases": ["media"]}))
+        Some(json!({"query": "mkv", "databases": ["media"], "sort": "ranked"}))
     );
     assert_eq!(search.token, "tok123");
     assert_eq!(fake.seen().len(), 3, "databases, first page, second page");
@@ -225,7 +226,7 @@ fn a_cancelled_search_emits_nothing() {
     let id = server_source_id(URL, "media");
     s.cancel(4, &id);
     let mut events = Vec::new();
-    s.run(4, &id, "a", &mut |e| events.push(e));
+    s.run(4, &id, "a", Order::Ranked, &mut |e| events.push(e));
     assert!(events.is_empty());
 }
 
@@ -264,9 +265,13 @@ fn token_files_are_read_only_for_file_storage() {
 fn run_events(fake: &FakeServer, generation: u64) -> Vec<Ev> {
     let s = searcher(fake);
     let mut events = Vec::new();
-    s.run(generation, &server_source_id(URL, "media"), "q", &mut |e| {
-        events.push(e)
-    });
+    s.run(
+        generation,
+        &server_source_id(URL, "media"),
+        "q",
+        Order::Ranked,
+        &mut |e| events.push(e),
+    );
     events
 }
 
@@ -357,8 +362,8 @@ fn cancelling_a_newer_generation_also_abandons_older_ones() {
     let id = server_source_id(URL, "media");
     s.cancel(5, &id);
     let mut events = Vec::new();
-    s.run(3, &id, "q", &mut |e| events.push(e));
-    s.run(6, &id, "q", &mut |e| events.push(e));
+    s.run(3, &id, "q", Order::Ranked, &mut |e| events.push(e));
+    s.run(6, &id, "q", Order::Ranked, &mut |e| events.push(e));
     assert_eq!(
         events.len(),
         3,
@@ -396,4 +401,47 @@ fn the_session_cookie_is_picked_by_name() {
     ];
     assert_eq!(session_cookie(cookies), Some("locate64_session=abc".into()));
     assert_eq!(session_cookie(["other=1"]), None);
+}
+
+#[test]
+fn a_column_order_goes_to_the_server_as_sort_and_direction() {
+    for (order, sort, direction) in [
+        (
+            Order::By(SortKey::Size, Direction::Descending),
+            "size",
+            "desc",
+        ),
+        (
+            Order::By(SortKey::Name, Direction::Ascending),
+            "name",
+            "asc",
+        ),
+        (
+            Order::By(SortKey::Path, Direction::Ascending),
+            "path",
+            "asc",
+        ),
+        (
+            Order::By(SortKey::Modified, Direction::Descending),
+            "modified",
+            "desc",
+        ),
+        (
+            Order::By(SortKey::Created, Direction::Ascending),
+            "created",
+            "asc",
+        ),
+    ] {
+        let fake = FakeServer::default();
+        fake.on(Method::Get, "/api/v1/databases", databases(&["media"]));
+        fake.on(Method::Post, "/api/v1/search", page("r1", 0, vec![], 0));
+        let s = searcher(&fake);
+        s.run(1, &server_source_id(URL, "media"), "q", order, &mut |_| {});
+        assert_eq!(
+            fake.seen()[1].body,
+            Some(
+                json!({"query": "q", "databases": ["media"], "sort": sort, "direction": direction})
+            )
+        );
+    }
 }

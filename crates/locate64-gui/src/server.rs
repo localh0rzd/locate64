@@ -5,7 +5,7 @@
 //! network.
 
 use locate64_core::search_window::{SearchWindowEvent, Source, SourceId};
-use locate64_core::{Config, Hit, TokenStorage, WireHit, normalise_server_url};
+use locate64_core::{Config, Hit, Order, TokenStorage, WireHit, normalise_server_url};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -302,6 +302,7 @@ impl ServerSearcher {
         generation: u64,
         source: &SourceId,
         query: &str,
+        order: Order,
         emit: &mut dyn FnMut(SearchWindowEvent),
     ) {
         let Some(s) = self.sources.iter().find(|s| &s.id == source) else {
@@ -344,7 +345,7 @@ impl ServerSearcher {
             SEARCH_TIMEOUT,
         )
         .bearer(&conn.token)
-        .json(json!({"query": query, "databases": [s.database]}));
+        .json(search_body(query, &s.database, order));
         let mut next_offset = 0u64;
         loop {
             let reply = self.transport.send(&request);
@@ -406,4 +407,18 @@ fn normal_url(url: &str) -> String {
 /// local Databases.
 pub fn server_source_id(server_url: &str, database: &str) -> SourceId {
     SourceId::new(format!("{database}@{}", normal_url(server_url)))
+}
+
+/// The body of `POST /api/v1/search`: `sort` is `ranked` or a column name, and
+/// `direction` (`asc` or `desc`) accompanies a column.
+fn search_body(query: &str, database: &str, order: Order) -> Value {
+    let mut body = json!({"query": query, "databases": [database]});
+    match order {
+        Order::Ranked => body["sort"] = json!("ranked"),
+        Order::By(key, direction) => {
+            body["sort"] = json!(key.wire_name());
+            body["direction"] = json!(direction.wire_name());
+        }
+    }
+    body
 }

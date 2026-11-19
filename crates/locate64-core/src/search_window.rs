@@ -6,7 +6,8 @@
 use crate::hit::Hit;
 pub use crate::message::{Message, MessageArg};
 use crate::query::{Query, QueryErrorKind};
-use crate::search::{Order, compare_hits};
+use crate::search::{Direction, Order, SortKey, compare_hits, hit_fold_key};
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 /// Typing pause before a local search starts.
@@ -161,6 +162,14 @@ pub enum SearchWindowEvent {
     },
     /// The sidebar was collapsed or expanded (Ctrl+B).
     SidebarToggled,
+    /// A column header was clicked: sort by it, ascending first, then reversing.
+    ColumnClicked(Column),
+    /// Back to Ranked order.
+    SortReset,
+    /// An optional column (Created, Ext, Type, Flags) was added to Details.
+    ColumnAdded(Column),
+    /// An optional column was removed; the default columns cannot be removed.
+    ColumnRemoved(Column),
     /// How long ago a Source's Synced index was last synced; `None` if it has none.
     LastSyncedChanged {
         /// The Source.
@@ -230,6 +239,8 @@ pub enum SearchWindowCommand {
         source: SourceId,
         /// The Query text.
         query: String,
+        /// The order to return the Hits in.
+        order: Order,
     },
     /// Abandon a Server search that a newer one superseded.
     CancelServerSearch {
@@ -248,7 +259,69 @@ pub enum SearchWindowCommand {
         query: String,
         /// The same Query, parsed once by the model.
         parsed: Query,
+        /// The order to return the Hits in (applied before the host's limit).
+        order: Order,
     },
+}
+
+/// A Details column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Column {
+    /// The name, with its icon.
+    Name,
+    /// The remapped path.
+    Path,
+    /// File size, or Folder size for directories.
+    Size,
+    /// Modified time.
+    Modified,
+    /// Birth time (optional).
+    Created,
+    /// File extension (optional).
+    Ext,
+    /// Entry type (optional).
+    Type,
+    /// Entry flags (optional).
+    Flags,
+}
+
+/// The Details columns every window shows.
+const DEFAULT_COLUMNS: [Column; 4] = [Column::Name, Column::Path, Column::Size, Column::Modified];
+
+impl Column {
+    /// Whether the column is shown by default and cannot be removed.
+    pub fn is_default(self) -> bool {
+        DEFAULT_COLUMNS.contains(&self)
+    }
+
+    /// The core sort key of the column; `None` for columns that cannot be sorted.
+    pub fn sort_key(self) -> Option<SortKey> {
+        match self {
+            Column::Name => Some(SortKey::Name),
+            Column::Path => Some(SortKey::Path),
+            Column::Size => Some(SortKey::Size),
+            Column::Modified => Some(SortKey::Modified),
+            Column::Created => Some(SortKey::Created),
+            Column::Ext | Column::Type | Column::Flags => None,
+        }
+    }
+}
+
+/// Compares two Hits of the same Query in `order`, the way core search does:
+/// the key, then Published path. For paged results, Streaming insertion and
+/// narrowing.
+///
+/// This builds the case-folded keys of both Hits on every call, so it suits a
+/// single insertion; sorting a whole list should compute the keys once with
+/// `view()`'s approach instead of calling this per comparison.
+pub fn compare_hits_by(order: Order, a: &Hit, b: &Hit) -> Ordering {
+    compare_hits(
+        order,
+        a,
+        &hit_fold_key(order, a),
+        b,
+        &hit_fold_key(order, b),
+    )
 }
 
 /// What the window shows in its main area.
@@ -331,6 +404,10 @@ pub struct ViewState {
     pub mode: Mode,
     /// Visible rows, in display order.
     pub rows: Vec<Row>,
+    /// How the rows are ordered.
+    pub sort: Order,
+    /// The Details columns, in display order (the Source column is separate).
+    pub columns: Vec<Column>,
     /// Whether the Source column is shown (more than one Source checked).
     pub show_source_column: bool,
     /// Status-bar count; `None` in the Start panel and until the current search returns.
@@ -453,6 +530,9 @@ pub struct SearchWindow {
     sidebar_collapsed: bool,
     /// A Server-search pause timer is scheduled for the current Query.
     server_pause_scheduled: bool,
+    sort: Order,
+    /// The optional columns shown, in the order they were added.
+    optional_columns: Vec<Column>,
 }
 
 impl SearchWindow {
@@ -488,6 +568,8 @@ impl SearchWindow {
             server_started: false,
             sidebar_collapsed: false,
             server_pause_scheduled: false,
+            sort: Order::Ranked,
+            optional_columns: Vec::new(),
         }
     }
 
@@ -626,6 +708,37 @@ impl SearchWindow {
                 }
             }
             SearchWindowEvent::SidebarToggled => self.sidebar_collapsed = !self.sidebar_collapsed,
+            SearchWindowEvent::ColumnClicked(column) => {
+                let Some(key) = column.sort_key() else {
+                    return;
+                };
+                if !self.shown_columns().contains(&column) {
+                    return;
+                }
+                self.set_sort(match self.sort {
+                    Order::By(k, Direction::Ascending) if k == key => {
+                        Order::By(key, Direction::Descending)
+                    }
+                    _ => Order::By(key, Direction::Ascending),
+                });
+            }
+            SearchWindowEvent::SortReset => self.set_sort(Order::Ranked),
+            SearchWindowEvent::ColumnAdded(column) => {
+                if !column.is_default() && !self.optional_columns.contains(&column) {
+                    self.optional_columns.push(column);
+                }
+            }
+            SearchWindowEvent::ColumnRemoved(column) => {
+                let had = self.optional_columns.contains(&column);
+                self.optional_columns.retain(|c| *c != column);
+                if had
+                    && column
+                        .sort_key()
+                        .is_some_and(|k| matches!(self.sort, Order::By(sorted, _) if sorted == k))
+                {
+                    self.set_sort(Order::Ranked);
+                }
+            }
             SearchWindowEvent::LastSyncedChanged { source, age_secs } => {
                 if let Some(pos) = self.position_of(&source) {
                     self.sources[pos].last_synced_age_secs = age_secs;
@@ -685,7 +798,8 @@ impl SearchWindow {
     /// The current view state.
     pub fn view(&self) -> ViewState {
         let start = self.is_start_panel();
-        let mut rows: Vec<(usize, Row)> = self
+        let order = self.sort;
+        let mut rows: Vec<(usize, String, Row)> = self
             .sources
             .iter()
             .enumerate()
@@ -694,6 +808,7 @@ impl SearchWindow {
                 state.hits.iter().map(move |hit| {
                     (
                         pos,
+                        hit_fold_key(order, hit),
                         Row {
                             source: state.source.id.clone(),
                             hit: hit.clone(),
@@ -703,8 +818,8 @@ impl SearchWindow {
                 })
             })
             .collect();
-        rows.sort_by(|(pa, a), (pb, b)| {
-            compare_hits(Order::Ranked, &a.hit, "", &b.hit, "").then(pa.cmp(pb))
+        rows.sort_by(|(pa, fa, a), (pb, fb, b)| {
+            compare_hits(order, &a.hit, fa, &b.hit, fb).then(pa.cmp(pb))
         });
         let checked = || self.sources.iter().filter(|s| s.checked);
         let capped = checked().any(|s| s.capped);
@@ -743,8 +858,10 @@ impl SearchWindow {
             } else {
                 Mode::Results
             },
+            sort: self.sort,
+            columns: self.shown_columns(),
             show_source_column: checked().count() > 1,
-            rows: rows.into_iter().map(|(_, r)| r).collect(),
+            rows: rows.into_iter().map(|(_, _, r)| r).collect(),
             notice: self.notice(start, rows_empty, status.is_some()),
             complete: status.is_some() && !capped,
             elapsed_ms: if status.is_some() {
@@ -760,6 +877,43 @@ impl SearchWindow {
             warning: self.warning(),
             sidebar: self.sidebar(),
         }
+    }
+
+    fn shown_columns(&self) -> Vec<Column> {
+        DEFAULT_COLUMNS
+            .into_iter()
+            .chain(self.optional_columns.iter().copied())
+            .collect()
+    }
+
+    /// Changes the order. A capped result holds only the Hits the search
+    /// returned in the old order, and a search still running would answer in
+    /// it, so both are searched again in the new one, starting at once like
+    /// Enter; a complete result is just re-sorted when the view is built.
+    fn set_sort(&mut self, sort: Order) {
+        if sort == self.sort {
+            return;
+        }
+        self.sort = sort;
+        if self.is_start_panel()
+            || !self
+                .sources
+                .iter()
+                .any(|s| s.checked && (s.capped || s.is_searching()))
+        {
+            return;
+        }
+        self.generation += 1;
+        self.server_pause_scheduled = false;
+        for pos in 0..self.sources.len() {
+            self.cancel_in_flight(pos);
+            self.sources[pos].local_in_flight = false;
+        }
+        // Previous rows stay until the new search answers.
+        self.local_started = false;
+        self.server_started = false;
+        self.start_local();
+        self.start_server();
     }
 
     /// The message that replaces the list, if any.
@@ -943,6 +1097,7 @@ impl SearchWindow {
             source: self.sources[pos].source.id.clone(),
             query: self.query.clone(),
             parsed: self.parsed.clone(),
+            order: self.sort,
         });
     }
 
@@ -956,6 +1111,7 @@ impl SearchWindow {
             generation: self.generation,
             source: self.sources[pos].source.id.clone(),
             query: self.query.clone(),
+            order: self.sort,
         });
     }
 

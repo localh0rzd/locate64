@@ -71,6 +71,7 @@ fn debounce_elapsed_emits_a_local_search_command() {
     assert_eq!(
         w.drain_commands(),
         [Cmd::RunLocalSearch {
+            order: locate64_core::Order::Ranked,
             generation,
             source: home(),
             query: "report".into(),
@@ -321,6 +322,7 @@ fn server_search_starts_only_on_the_typing_pause_not_per_keystroke() {
     assert_eq!(
         cmds,
         [Cmd::RunLocalSearch {
+            order: locate64_core::Order::Ranked,
             generation: g1,
             source: home(),
             query: "r".into(),
@@ -332,6 +334,7 @@ fn server_search_starts_only_on_the_typing_pause_not_per_keystroke() {
     assert_eq!(
         w.drain_commands(),
         [Cmd::StartServerSearch {
+            order: locate64_core::Order::Ranked,
             generation: g1,
             source: srv(),
             query: "r".into()
@@ -355,11 +358,13 @@ fn enter_starts_server_search_at_once_and_the_later_timers_do_not_repeat_it() {
     w.send(Ev::EnterPressed);
     let cmds = w.drain_commands();
     assert!(cmds.contains(&Cmd::StartServerSearch {
+        order: locate64_core::Order::Ranked,
         generation: g,
         source: srv(),
         query: "report".into()
     }));
     assert!(cmds.contains(&Cmd::RunLocalSearch {
+        order: locate64_core::Order::Ranked,
         generation: g,
         source: home(),
         query: "report".into(),
@@ -780,6 +785,7 @@ fn rechecking_a_server_source_searches_only_that_source() {
     assert_eq!(
         w.drain_commands(),
         [Cmd::StartServerSearch {
+            order: locate64_core::Order::Ranked,
             generation: g,
             source: srv(),
             query: "report".into()
@@ -802,6 +808,7 @@ fn rechecking_a_local_source_searches_only_that_source_and_shows_its_new_hits() 
     assert_eq!(
         w.drain_commands(),
         [Cmd::RunLocalSearch {
+            order: locate64_core::Order::Ranked,
             generation: g,
             source: home(),
             query: "report".into(),
@@ -856,6 +863,7 @@ fn index_updated_refreshes_only_that_database() {
     assert_eq!(
         w.drain_commands(),
         [Cmd::StartServerSearch {
+            order: locate64_core::Order::Ranked,
             generation: g,
             source: srv(),
             query: "report".into()
@@ -865,6 +873,7 @@ fn index_updated_refreshes_only_that_database() {
     assert_eq!(
         w.drain_commands(),
         [Cmd::RunLocalSearch {
+            order: locate64_core::Order::Ranked,
             generation: g,
             source: home(),
             query: "report".into(),
@@ -957,6 +966,7 @@ fn an_unreachable_source_with_a_synced_index_falls_back_to_it_and_the_warning_gi
     assert_eq!(
         w.drain_commands(),
         [Cmd::RunLocalSearch {
+            order: locate64_core::Order::Ranked,
             generation: g,
             source: srv(),
             query: "report".into(),
@@ -1013,6 +1023,7 @@ fn later_searches_use_the_synced_index_while_the_server_stays_unreachable() {
     w.send(Ev::ServerPauseElapsed { generation: g2 });
     let cmds = w.drain_commands();
     assert!(cmds.contains(&Cmd::RunLocalSearch {
+        order: locate64_core::Order::Ranked,
         generation: g2,
         source: srv(),
         query: "reports".into(),
@@ -1098,6 +1109,7 @@ fn rechecking_a_server_after_typing_while_it_was_unchecked_schedules_its_pause()
     assert_eq!(
         w.drain_commands(),
         [Cmd::StartServerSearch {
+            order: locate64_core::Order::Ranked,
             generation: g,
             source: srv(),
             query: "report".into()
@@ -1142,6 +1154,7 @@ fn an_index_updated_during_a_running_search_refreshes_when_it_answers() {
     assert_eq!(
         w.drain_commands(),
         [Cmd::StartServerSearch {
+            order: locate64_core::Order::Ranked,
             generation: g,
             source: srv(),
             query: "report".into()
@@ -1169,6 +1182,7 @@ fn an_index_updated_during_a_local_search_refreshes_when_it_answers() {
     assert_eq!(
         w.drain_commands(),
         [Cmd::RunLocalSearch {
+            order: locate64_core::Order::Ranked,
             generation: g,
             source: home(),
             query: "report".into(),
@@ -1192,6 +1206,7 @@ fn a_source_turning_reachable_again_is_searched_again() {
     assert_eq!(
         w.drain_commands(),
         [Cmd::StartServerSearch {
+            order: locate64_core::Order::Ranked,
             generation: g,
             source: srv(),
             query: "report".into()
@@ -1267,6 +1282,7 @@ fn a_server_back_during_its_synced_fallback_is_searched_after_the_fallback_answe
     assert_eq!(
         w.drain_commands(),
         [Cmd::StartServerSearch {
+            order: locate64_core::Order::Ranked,
             generation: g,
             source: srv(),
             query: "report".into()

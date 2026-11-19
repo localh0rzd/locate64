@@ -2,7 +2,7 @@ use locate64_core::search_window::LOCAL_HIT_LIMIT;
 use locate64_core::search_window::{
     Mode, Platform, SearchWindow, SearchWindowCommand as Cmd, SearchWindowEvent as Ev, SourceId,
 };
-use locate64_core::{Config, Query, update};
+use locate64_core::{Config, Direction, Order, Query, SortKey, update};
 use locate64_gui::LocalSearcher;
 use locate64_gui::format::{empty_state_text, row_cells};
 
@@ -42,9 +42,10 @@ fn settle(w: &mut SearchWindow, searcher: &LocalSearcher) {
                 generation,
                 source,
                 parsed,
+                order,
                 ..
             } => {
-                for event in searcher.run(generation, &source, &parsed) {
+                for event in searcher.run(generation, &source, &parsed, order) {
                     w.send(event);
                 }
                 None
@@ -137,8 +138,8 @@ fn a_superseded_search_is_not_run() {
     let source = SourceId::new("home");
     searcher.supersede_before(2);
     let query = Query::parse("report").unwrap();
-    assert!(searcher.run(1, &source, &query).is_empty());
-    assert!(!searcher.run(2, &source, &query).is_empty());
+    assert!(searcher.run(1, &source, &query, Order::Ranked).is_empty());
+    assert!(!searcher.run(2, &source, &query, Order::Ranked).is_empty());
 }
 
 #[test]
@@ -159,7 +160,12 @@ fn a_config_without_databases_says_so_when_typing() {
 fn a_local_search_reports_its_time_before_its_hits() {
     let s = setup(true);
     let searcher = LocalSearcher::open(s.data.path(), &s.config);
-    let events = searcher.run(1, &SourceId::new("home"), &Query::parse("report").unwrap());
+    let events = searcher.run(
+        1,
+        &SourceId::new("home"),
+        &Query::parse("report").unwrap(),
+        Order::Ranked,
+    );
     assert!(matches!(
         events.as_slice(),
         [
@@ -183,10 +189,42 @@ fn a_local_result_over_the_limit_is_truncated_and_flagged_capped() {
     .unwrap();
     update(config.database("home").unwrap(), data.path()).unwrap();
     let searcher = LocalSearcher::open(data.path(), &config);
-    let events = searcher.run(1, &SourceId::new("home"), &Query::parse("txt").unwrap());
+    let events = searcher.run(
+        1,
+        &SourceId::new("home"),
+        &Query::parse("txt").unwrap(),
+        Order::Ranked,
+    );
     let Some(Ev::LocalHitsReceived { hits, capped, .. }) = events.last() else {
         panic!("expected the Hits");
     };
     assert_eq!(hits.len(), LOCAL_HIT_LIMIT);
     assert!(capped);
+}
+
+#[test]
+fn local_search_returns_hits_in_the_requested_order() {
+    let s = setup(true);
+    std::fs::write(s._tree.path().join("report-big.txt"), "xxxxx").unwrap();
+    update(s.config.database("home").unwrap(), s.data.path()).unwrap();
+    let searcher = LocalSearcher::open(s.data.path(), &s.config);
+    let source = SourceId::new("home");
+    let query = Query::parse("report").unwrap();
+    let names = |order| {
+        let events = searcher.run(1, &source, &query, order);
+        let Some(Ev::LocalHitsReceived { hits, .. }) = events.into_iter().last() else {
+            panic!("hits expected");
+        };
+        hits.iter()
+            .map(|h| h.name().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(Order::By(SortKey::Size, Direction::Descending)),
+        ["report-big.txt", "report.txt"]
+    );
+    assert_eq!(
+        names(Order::By(SortKey::Size, Direction::Ascending)),
+        ["report.txt", "report-big.txt"]
+    );
 }
