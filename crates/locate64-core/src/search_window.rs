@@ -33,14 +33,17 @@ impl SourceId {
 pub struct Source {
     id: SourceId,
     kind: SourceKind,
+    /// The Server's name, for grouping its Databases; `None` for local Sources.
+    server: Option<String>,
 }
 
 /// Where a Source is searched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceKind {
-    /// A local Database or Synced index, searched by Local search.
+    /// A local Database, searched by Local search.
     Local,
-    /// A Database on a Server, searched by Server search.
+    /// A Database on a Server, searched by Server search (or by Local search of
+    /// its Synced index while the Server is unreachable).
     Server,
 }
 
@@ -50,14 +53,16 @@ impl Source {
         Source {
             id: SourceId::new(id),
             kind: SourceKind::Local,
+            server: None,
         }
     }
 
     /// A Database on a Server, searched by Server search.
-    pub fn server(id: impl Into<String>) -> Source {
+    pub fn server(id: impl Into<String>, server: impl Into<String>) -> Source {
         Source {
             id: SourceId::new(id),
             kind: SourceKind::Server,
+            server: Some(server.into()),
         }
     }
 }
@@ -111,6 +116,43 @@ pub enum SearchWindowEvent {
         source: SourceId,
         /// Its new state.
         checked: bool,
+    },
+    /// A Server search failed: the Source could not be reached.
+    ServerSearchFailed {
+        /// Search counter of the request that started the search (not an Index version).
+        generation: u64,
+        /// The Server Source.
+        source: SourceId,
+    },
+    /// A Source's reachability was learned outside a search. The host probes
+    /// unreachable Sources; going from `Unreachable` to `Reachable` re-runs the
+    /// search for that Source.
+    SourceHealthChanged {
+        /// The Source.
+        source: SourceId,
+        /// Its health.
+        health: SourceHealth,
+    },
+    /// The sidebar was collapsed or expanded (Ctrl+B).
+    SidebarToggled,
+    /// How long ago a Source's Synced index was last synced; `None` if it has none.
+    LastSyncedChanged {
+        /// The Source.
+        source: SourceId,
+        /// Age in seconds.
+        age_secs: Option<u64>,
+    },
+    /// An Update of a Source's Database made progress; `None` when it is not updating.
+    UpdateProgressChanged {
+        /// The Source.
+        source: SourceId,
+        /// Progress, 0 to 100.
+        percent: Option<u8>,
+    },
+    /// "Index updated" arrived for a Source's Database: refresh its Hits.
+    IndexUpdated {
+        /// The Source.
+        source: SourceId,
     },
     /// A local search finished.
     LocalHitsReceived {
@@ -185,6 +227,43 @@ pub struct Row {
     pub hit: Hit,
 }
 
+/// Whether a Source can be reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceHealth {
+    /// The Source answers.
+    Reachable,
+    /// The Source failed to answer.
+    Unreachable,
+}
+
+/// One sidebar row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceRow {
+    /// The Source.
+    pub source: SourceId,
+    /// Whether it is a local Database or a Server's.
+    pub kind: SourceKind,
+    /// Whether its Hits are included.
+    pub checked: bool,
+    /// Whether it can be reached.
+    pub health: SourceHealth,
+    /// "Last synced" (`age`, `age_unit`), if it has a Synced index.
+    pub last_synced: Option<Message>,
+    /// The Server's name, for grouping; `None` for local Sources.
+    pub server: Option<String>,
+    /// Update progress, 0 to 100, while its Database is updating.
+    pub update_progress: Option<u8>,
+}
+
+/// The Sources sidebar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sidebar {
+    /// Whether the sidebar is collapsed.
+    pub collapsed: bool,
+    /// One row per Source.
+    pub rows: Vec<SourceRow>,
+}
+
 /// Everything a UI renders.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewState {
@@ -198,6 +277,10 @@ pub struct ViewState {
     pub show_source_column: bool,
     /// Status-bar count; `None` in the Start panel and until the current search returns.
     pub status: Option<Message>,
+    /// The Sources sidebar.
+    pub sidebar: Sidebar,
+    /// Source-health warnings for the status bar, mirrored by the sidebar rows.
+    pub warning: Option<Message>,
 }
 
 /// One Source with everything the window holds for it.
@@ -214,6 +297,11 @@ struct SourceState {
     in_flight_generation: Option<u64>,
     /// A local search was started for the current Query and has not answered.
     local_in_flight: bool,
+    health: SourceHealth,
+    last_synced_age_secs: Option<u64>,
+    update_progress: Option<u8>,
+    /// "Index updated" arrived while a search of this Source was running.
+    refresh_pending: bool,
 }
 
 impl SourceState {
@@ -222,6 +310,28 @@ impl SourceState {
         self.total = 0;
         self.capped = false;
     }
+
+    fn is_searching(&self) -> bool {
+        self.in_flight_generation.is_some() || self.local_in_flight
+    }
+
+    /// Whether searches go to its Synced index because the Server is down.
+    fn falls_back_to_synced(&self) -> bool {
+        self.health == SourceHealth::Unreachable && self.last_synced_age_secs.is_some()
+    }
+}
+
+/// Splits an age into a whole number and a unit, for Fluent.
+fn age_args(secs: u64) -> [(&'static str, MessageArg); 2] {
+    let (age, unit) = match secs {
+        0..3600 => (secs / 60, "minutes"),
+        3600..86_400 => (secs / 3600, "hours"),
+        _ => (secs / 86_400, "days"),
+    };
+    [
+        ("age", MessageArg::Number(age)),
+        ("age_unit", MessageArg::Text(unit.into())),
+    ]
 }
 
 /// The search-window model.
@@ -235,6 +345,9 @@ pub struct SearchWindow {
     commands: Vec<SearchWindowCommand>,
     local_started: bool,
     server_started: bool,
+    sidebar_collapsed: bool,
+    /// A Server-search pause timer is scheduled for the current Query.
+    server_pause_scheduled: bool,
 }
 
 impl SearchWindow {
@@ -251,6 +364,10 @@ impl SearchWindow {
                     capped: false,
                     in_flight_generation: None,
                     local_in_flight: false,
+                    health: SourceHealth::Reachable,
+                    last_synced_age_secs: None,
+                    update_progress: None,
+                    refresh_pending: false,
                 })
                 .collect(),
             query: String::new(),
@@ -259,6 +376,8 @@ impl SearchWindow {
             commands: Vec::new(),
             local_started: false,
             server_started: false,
+            sidebar_collapsed: false,
+            server_pause_scheduled: false,
         }
     }
 
@@ -269,6 +388,7 @@ impl SearchWindow {
                 self.generation += 1;
                 self.local_started = false;
                 self.server_started = false;
+                self.server_pause_scheduled = false;
                 self.query = text;
                 for pos in 0..self.sources.len() {
                     self.cancel_in_flight(pos);
@@ -284,11 +404,7 @@ impl SearchWindow {
                         delay_ms: LOCAL_DEBOUNCE_MS,
                     });
                     if self.active(SourceKind::Server).next().is_some() {
-                        self.commands
-                            .push(SearchWindowCommand::ScheduleServerPause {
-                                generation: self.generation,
-                                delay_ms: SERVER_PAUSE_MS,
-                            });
+                        self.schedule_server_pause();
                     }
                 }
             }
@@ -320,6 +436,7 @@ impl SearchWindow {
                     return;
                 };
                 let state = &mut self.sources[pos];
+                state.health = SourceHealth::Reachable;
                 if offset == 0 {
                     state.hits = hits;
                 } else if offset == state.hits.len() as u64 {
@@ -332,18 +449,74 @@ impl SearchWindow {
             }
             SearchWindowEvent::ServerSearchFinished { generation, source } => {
                 if let Some(pos) = self.accept_result(generation, &source) {
-                    let state = &mut self.sources[pos];
-                    if state.in_flight_generation == Some(generation) {
-                        state.in_flight_generation = None;
-                    }
+                    self.finish_in_flight(pos, generation);
+                    self.rerun_if_refresh_pending(pos);
                 }
             }
             SearchWindowEvent::SourceToggled { source, checked } => {
                 if let Some(pos) = self.position_of(&source) {
+                    let was_checked = self.sources[pos].checked;
                     self.sources[pos].checked = checked;
                     if !checked {
                         self.cancel_in_flight(pos);
                         self.sources[pos].local_in_flight = false;
+                        self.sources[pos].clear_result();
+                        self.sources[pos].refresh_pending = false;
+                    } else if !was_checked {
+                        self.search_source_if_started(pos);
+                        let is_server = self.sources[pos].source.kind == SourceKind::Server;
+                        if is_server && !self.is_start_panel() && !self.server_started {
+                            self.schedule_server_pause();
+                        }
+                    }
+                }
+            }
+            SearchWindowEvent::ServerSearchFailed { generation, source } => {
+                if let Some(pos) = self.accept_result(generation, &source) {
+                    self.finish_in_flight(pos, generation);
+                    let state = &mut self.sources[pos];
+                    state.refresh_pending = false;
+                    state.health = SourceHealth::Unreachable;
+                    if state.falls_back_to_synced() {
+                        state.clear_result();
+                        self.run_local(pos);
+                    }
+                }
+            }
+            SearchWindowEvent::SourceHealthChanged { source, health } => {
+                if let Some(pos) = self.position_of(&source) {
+                    let was = std::mem::replace(&mut self.sources[pos].health, health);
+                    if was == SourceHealth::Unreachable
+                        && health == SourceHealth::Reachable
+                        && self.sources[pos].checked
+                    {
+                        if self.sources[pos].is_searching() {
+                            self.sources[pos].refresh_pending = true;
+                        } else {
+                            self.search_source_if_started(pos);
+                        }
+                    }
+                }
+            }
+            SearchWindowEvent::SidebarToggled => self.sidebar_collapsed = !self.sidebar_collapsed,
+            SearchWindowEvent::LastSyncedChanged { source, age_secs } => {
+                if let Some(pos) = self.position_of(&source) {
+                    self.sources[pos].last_synced_age_secs = age_secs;
+                }
+            }
+            SearchWindowEvent::UpdateProgressChanged { source, percent } => {
+                if let Some(pos) = self.position_of(&source) {
+                    self.sources[pos].update_progress = percent.map(|p| p.min(100));
+                }
+            }
+            SearchWindowEvent::IndexUpdated { source } => {
+                if let Some(pos) = self.position_of(&source)
+                    && self.sources[pos].checked
+                {
+                    if self.sources[pos].is_searching() {
+                        self.sources[pos].refresh_pending = true;
+                    } else {
+                        self.search_source_if_started(pos);
                     }
                 }
             }
@@ -353,8 +526,11 @@ impl SearchWindow {
                 hits,
             } => {
                 if let Some(pos) = self.accept_result(generation, &source) {
-                    self.sources[pos].hits = hits;
-                    self.sources[pos].local_in_flight = false;
+                    let state = &mut self.sources[pos];
+                    state.total = hits.len() as u64;
+                    state.hits = hits;
+                    state.local_in_flight = false;
+                    self.rerun_if_refresh_pending(pos);
                 }
             }
         }
@@ -416,7 +592,54 @@ impl SearchWindow {
             show_source_column: checked().count() > 1,
             rows: rows.into_iter().map(|(_, r)| r).collect(),
             status,
+            warning: self.warning(),
+            sidebar: Sidebar {
+                collapsed: self.sidebar_collapsed,
+                rows: self
+                    .sources
+                    .iter()
+                    .map(|s| SourceRow {
+                        source: s.source.id.clone(),
+                        kind: s.source.kind,
+                        checked: s.checked,
+                        health: s.health,
+                        last_synced: s.last_synced_age_secs.map(|secs| Message {
+                            id: "sidebar-last-synced",
+                            args: age_args(secs).into(),
+                        }),
+                        server: s.source.server.clone(),
+                        update_progress: s.update_progress,
+                    })
+                    .collect(),
+            },
         }
+    }
+
+    /// The warning for the checked Sources that are unreachable, if any.
+    fn warning(&self) -> Option<Message> {
+        let down: Vec<&SourceState> = self
+            .sources
+            .iter()
+            .filter(|s| s.checked && s.health == SourceHealth::Unreachable)
+            .collect();
+        if down.is_empty() {
+            return None;
+        }
+        let mut args = vec![("count", MessageArg::Number(down.len() as u64))];
+        let ages: Option<Vec<u64>> = down.iter().map(|s| s.last_synced_age_secs).collect();
+        Some(match ages.and_then(|ages| ages.into_iter().max()) {
+            Some(age) => {
+                args.extend(age_args(age));
+                Message {
+                    id: "warning-sources-unreachable-synced",
+                    args,
+                }
+            }
+            None => Message {
+                id: "warning-sources-unreachable",
+                args,
+            },
+        })
     }
 
     /// Checked Sources of one kind, as (position, state).
@@ -478,12 +701,7 @@ impl SearchWindow {
         self.local_started = true;
         let started: Vec<_> = self.active(SourceKind::Local).map(|(pos, _)| pos).collect();
         for pos in started {
-            self.sources[pos].local_in_flight = true;
-            self.commands.push(SearchWindowCommand::RunLocalSearch {
-                generation: self.generation,
-                source: self.sources[pos].source.id.clone(),
-                query: self.query.clone(),
-            });
+            self.run_local(pos);
         }
     }
 
@@ -497,12 +715,72 @@ impl SearchWindow {
             .map(|(pos, _)| pos)
             .collect();
         for pos in started {
-            self.sources[pos].in_flight_generation = Some(self.generation);
-            self.commands.push(SearchWindowCommand::StartServerSearch {
-                generation: self.generation,
-                source: self.sources[pos].source.id.clone(),
-                query: self.query.clone(),
-            });
+            self.run_server(pos);
+        }
+    }
+
+    fn run_local(&mut self, pos: usize) {
+        self.sources[pos].local_in_flight = true;
+        self.commands.push(SearchWindowCommand::RunLocalSearch {
+            generation: self.generation,
+            source: self.sources[pos].source.id.clone(),
+            query: self.query.clone(),
+        });
+    }
+
+    fn run_server(&mut self, pos: usize) {
+        if self.sources[pos].falls_back_to_synced() {
+            // Fall back to the Synced index while the Server stays unreachable.
+            return self.run_local(pos);
+        }
+        self.sources[pos].in_flight_generation = Some(self.generation);
+        self.commands.push(SearchWindowCommand::StartServerSearch {
+            generation: self.generation,
+            source: self.sources[pos].source.id.clone(),
+            query: self.query.clone(),
+        });
+    }
+
+    /// Searches one checked Source for the current Query, if searches of its
+    /// kind have already started (otherwise the pending timer covers it) and
+    /// it is not already being searched.
+    fn search_source_if_started(&mut self, pos: usize) {
+        if self.is_start_panel() {
+            return;
+        }
+        let state = &self.sources[pos];
+        if state.is_searching() {
+            return;
+        }
+        match state.source.kind {
+            SourceKind::Local if self.local_started => self.run_local(pos),
+            SourceKind::Server if self.server_started => self.run_server(pos),
+            _ => {}
+        }
+    }
+
+    fn schedule_server_pause(&mut self) {
+        if !self.server_pause_scheduled {
+            self.server_pause_scheduled = true;
+            self.commands
+                .push(SearchWindowCommand::ScheduleServerPause {
+                    generation: self.generation,
+                    delay_ms: SERVER_PAUSE_MS,
+                });
+        }
+    }
+
+    /// Marks the Server search of `generation` as no longer running.
+    fn finish_in_flight(&mut self, pos: usize, generation: u64) {
+        let state = &mut self.sources[pos];
+        if state.in_flight_generation == Some(generation) {
+            state.in_flight_generation = None;
+        }
+    }
+
+    fn rerun_if_refresh_pending(&mut self, pos: usize) {
+        if std::mem::take(&mut self.sources[pos].refresh_pending) {
+            self.search_source_if_started(pos);
         }
     }
 

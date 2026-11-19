@@ -4,11 +4,15 @@
 
 **Blocked by:** 06
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Sidebar rows show checked state, health, last synced and Update progress
-- [ ] Unchecking removes that Source's Hits; checking emits a search for it only
-- [ ] "Index updated" triggers a refresh for that Database
-- [ ] A failing Source leaves other Hits in place and produces a warning in status bar and sidebar
-- [ ] Synced-index fallback shows its "last synced" age in the warning
-- [ ] Sidebar collapsed state is part of the view state (Ctrl+B)
+- [x] Sidebar rows show checked state, health, last synced and Update progress
+- [x] Unchecking removes that Source's Hits; checking emits a search for it only
+- [x] "Index updated" triggers a refresh for that Database
+- [x] A failing Source leaves other Hits in place and produces a warning in status bar and sidebar
+- [x] Synced-index fallback shows its "last synced" age in the warning
+- [x] Sidebar collapsed state is part of the view state (Ctrl+B)
+
+## Comments
+
+- Implemented in the search-window model. Ctrl+B is modelled as the `SidebarToggled` event; the key mapping belongs to ticket 12. Ages reach the UI as Fluent args `age` + `age_unit`. A Source updated or coming back Reachable mid-search is re-run once its in-flight answer arrives (`refresh_pending`).

@@ -1,8 +1,8 @@
 mod common;
 use common::*;
 use locate64_core::search_window::{
-    MessageArg, Mode, Platform, SearchWindow, SearchWindowCommand as Cmd, SearchWindowEvent as Ev,
-    Source, SourceId,
+    Message, MessageArg, Mode, Platform, SearchWindow, SearchWindowCommand as Cmd,
+    SearchWindowEvent as Ev, Source, SourceId,
 };
 use locate64_core::{Hit, Index, Query};
 
@@ -257,7 +257,7 @@ fn the_start_panel_has_no_status() {
 
 fn mixed() -> SearchWindow {
     SearchWindow::new(
-        vec![Source::local("home"), Source::server("srv")],
+        vec![Source::local("home"), Source::server("srv", "Work")],
         Platform::default(),
     )
 }
@@ -586,21 +586,24 @@ fn unchecking_a_source_with_a_running_server_search_cancels_it() {
             source: srv()
         }]
     );
+    // The cancelled search is not cancelled twice; only the re-check's search is.
     w.send(Ev::SourceToggled {
         source: srv(),
         checked: true,
     });
+    w.drain_commands();
     let (_, cmds) = type_text(&mut w, "reports");
-    assert!(
-        !cmds
-            .iter()
-            .any(|c| matches!(c, Cmd::CancelServerSearch { .. }))
+    assert_eq!(
+        cmds.iter()
+            .filter(|c| matches!(c, Cmd::CancelServerSearch { .. }))
+            .count(),
+        1
     );
 }
 
 #[test]
 fn a_server_only_search_that_finishes_with_no_pages_shows_a_count_of_zero() {
-    let mut w = SearchWindow::new(vec![Source::server("srv")], Platform::default());
+    let mut w = SearchWindow::new(vec![Source::server("srv", "Work")], Platform::default());
     let (g, _) = type_text(&mut w, "nothing");
     w.send(Ev::ServerPauseElapsed { generation: g });
     assert_eq!(w.view().status, None);
@@ -633,5 +636,605 @@ fn there_is_no_count_while_a_started_local_search_has_not_answered() {
     assert_eq!(
         w.view().status.unwrap().args,
         [("count", MessageArg::Number(14))]
+    );
+}
+
+// ---- Sources sidebar and health (search-window/09) ----
+
+use locate64_core::search_window::{SourceHealth, SourceKind};
+
+fn row_of(w: &SearchWindow, id: &SourceId) -> locate64_core::search_window::SourceRow {
+    w.view()
+        .sidebar
+        .rows
+        .into_iter()
+        .find(|r| &r.source == id)
+        .expect("a sidebar row")
+}
+
+#[test]
+fn the_sidebar_lists_every_source_with_checked_state_and_health() {
+    let mut w = mixed();
+    let rows = w.view().sidebar.rows;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[0].source.clone(), rows[0].kind),
+        (home(), SourceKind::Local)
+    );
+    assert_eq!(
+        (rows[1].source.clone(), rows[1].kind),
+        (srv(), SourceKind::Server)
+    );
+    assert!(
+        rows.iter()
+            .all(|r| r.checked && r.health == SourceHealth::Reachable)
+    );
+    assert!(
+        rows.iter()
+            .all(|r| r.last_synced.is_none() && r.update_progress.is_none())
+    );
+    w.send(Ev::SourceToggled {
+        source: srv(),
+        checked: false,
+    });
+    assert!(!row_of(&w, &srv()).checked);
+}
+
+#[test]
+fn sidebar_rows_show_last_synced_and_update_progress() {
+    let mut w = mixed();
+    w.send(Ev::LastSyncedChanged {
+        source: srv(),
+        age_secs: Some(7200),
+    });
+    w.send(Ev::UpdateProgressChanged {
+        source: home(),
+        percent: Some(40),
+    });
+    assert_eq!(
+        row_of(&w, &srv()).last_synced,
+        Some(Message {
+            id: "sidebar-last-synced",
+            args: vec![
+                ("age", MessageArg::Number(2)),
+                ("age_unit", MessageArg::Text("hours".into()))
+            ]
+        })
+    );
+    assert_eq!(row_of(&w, &home()).update_progress, Some(40));
+    w.send(Ev::UpdateProgressChanged {
+        source: home(),
+        percent: None,
+    });
+    assert_eq!(row_of(&w, &home()).update_progress, None);
+}
+
+#[test]
+fn collapsing_the_sidebar_is_part_of_the_view_state() {
+    let mut w = mixed();
+    assert!(!w.view().sidebar.collapsed);
+    w.send(Ev::SidebarToggled);
+    assert!(w.view().sidebar.collapsed);
+    w.send(Ev::SidebarToggled);
+    assert!(!w.view().sidebar.collapsed);
+}
+
+/// A mixed window with both Sources answered for "report".
+fn answered() -> (SearchWindow, u64, Index) {
+    let index = fixture();
+    let mut w = mixed();
+    let (g, _) = type_text(&mut w, "report");
+    w.send(Ev::DebounceElapsed { generation: g });
+    w.send(Ev::ServerPauseElapsed { generation: g });
+    w.send(Ev::LocalHitsReceived {
+        generation: g,
+        source: home(),
+        hits: run(&index, "report"),
+    });
+    w.send(page(g, 0, run(&index, "report"), false));
+    w.send(Ev::ServerSearchFinished {
+        generation: g,
+        source: srv(),
+    });
+    w.drain_commands();
+    (w, g, index)
+}
+
+#[test]
+fn rechecking_a_server_source_searches_only_that_source() {
+    let (mut w, g, _) = answered();
+    w.send(Ev::SourceToggled {
+        source: srv(),
+        checked: false,
+    });
+    assert!(w.view().rows.iter().all(|r| r.source == home()));
+    w.drain_commands();
+    w.send(Ev::SourceToggled {
+        source: srv(),
+        checked: true,
+    });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::StartServerSearch {
+            generation: g,
+            source: srv(),
+            query: "report".into()
+        }]
+    );
+}
+
+#[test]
+fn rechecking_a_local_source_searches_only_that_source_and_shows_its_new_hits() {
+    let (mut w, g, index) = answered();
+    w.send(Ev::SourceToggled {
+        source: home(),
+        checked: false,
+    });
+    w.drain_commands();
+    w.send(Ev::SourceToggled {
+        source: home(),
+        checked: true,
+    });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::RunLocalSearch {
+            generation: g,
+            source: home(),
+            query: "report".into()
+        }]
+    );
+    assert!(
+        w.view().rows.iter().all(|r| r.source == srv()),
+        "no stale home Hits"
+    );
+    w.send(Ev::LocalHitsReceived {
+        generation: g,
+        source: home(),
+        hits: run(&index, "report"),
+    });
+    assert!(w.view().rows.iter().any(|r| r.source == home()));
+}
+
+#[test]
+fn checking_a_source_with_no_query_or_a_pending_search_emits_nothing() {
+    let mut w = mixed();
+    w.send(Ev::SourceToggled {
+        source: srv(),
+        checked: false,
+    });
+    w.send(Ev::SourceToggled {
+        source: srv(),
+        checked: true,
+    });
+    assert!(w.drain_commands().is_empty());
+    let (_g, _) = type_text(&mut w, "report");
+    w.drain_commands();
+    w.send(Ev::SourceToggled {
+        source: srv(),
+        checked: false,
+    });
+    w.send(Ev::SourceToggled {
+        source: srv(),
+        checked: true,
+    });
+    assert!(
+        w.drain_commands().is_empty(),
+        "the pending timers will cover it"
+    );
+}
+
+#[test]
+fn index_updated_refreshes_only_that_database() {
+    let (mut w, g, _) = answered();
+    w.send(Ev::IndexUpdated { source: srv() });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::StartServerSearch {
+            generation: g,
+            source: srv(),
+            query: "report".into()
+        }]
+    );
+    w.send(Ev::IndexUpdated { source: home() });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::RunLocalSearch {
+            generation: g,
+            source: home(),
+            query: "report".into()
+        }]
+    );
+}
+
+#[test]
+fn index_updated_of_an_unchecked_source_or_without_a_query_does_nothing() {
+    let (mut w, _, _) = answered();
+    w.send(Ev::SourceToggled {
+        source: srv(),
+        checked: false,
+    });
+    w.drain_commands();
+    w.send(Ev::IndexUpdated { source: srv() });
+    assert!(w.drain_commands().is_empty());
+    let mut fresh = mixed();
+    fresh.send(Ev::IndexUpdated { source: home() });
+    assert!(fresh.drain_commands().is_empty());
+}
+
+#[test]
+fn a_refresh_replaces_that_sources_hits_and_keeps_the_others() {
+    let (mut w, g, index) = answered();
+    let before = w.view().rows.len();
+    w.send(Ev::IndexUpdated { source: srv() });
+    w.send(page(g, 0, run(&index, "report")[..2].to_vec(), false));
+    let rows = w.view().rows;
+    assert_eq!(rows.iter().filter(|r| r.source == srv()).count(), 2);
+    assert_eq!(
+        rows.iter().filter(|r| r.source == home()).count(),
+        before - 7
+    );
+}
+
+// ---- Source health ----
+
+fn typed_and_started(w: &mut SearchWindow, text: &str) -> u64 {
+    let (g, _) = type_text(w, text);
+    w.send(Ev::DebounceElapsed { generation: g });
+    w.send(Ev::ServerPauseElapsed { generation: g });
+    w.drain_commands();
+    g
+}
+
+#[test]
+fn a_failing_server_search_keeps_other_hits_and_warns_in_status_bar_and_sidebar() {
+    let index = fixture();
+    let mut w = mixed();
+    let g = typed_and_started(&mut w, "report");
+    w.send(Ev::LocalHitsReceived {
+        generation: g,
+        source: home(),
+        hits: run(&index, "report"),
+    });
+    w.send(Ev::ServerSearchFailed {
+        generation: g,
+        source: srv(),
+    });
+    let v = w.view();
+    assert_eq!(v.rows.len(), 7, "the home Hits stay");
+    assert_eq!(row_of(&w, &srv()).health, SourceHealth::Unreachable);
+    assert_eq!(row_of(&w, &home()).health, SourceHealth::Reachable);
+    let warning = v.warning.as_ref().expect("a warning");
+    assert_eq!(warning.id, "warning-sources-unreachable");
+    assert_eq!(warning.args, [("count", MessageArg::Number(1))]);
+    assert!(v.status.is_some(), "the search is no longer pending");
+    assert!(
+        w.drain_commands().is_empty(),
+        "no synced index, no fallback"
+    );
+}
+
+#[test]
+fn an_unreachable_source_with_a_synced_index_falls_back_to_it_and_the_warning_gives_its_age() {
+    let index = fixture();
+    let mut w = mixed();
+    w.send(Ev::LastSyncedChanged {
+        source: srv(),
+        age_secs: Some(7200),
+    });
+    let g = typed_and_started(&mut w, "report");
+    w.send(Ev::ServerSearchFailed {
+        generation: g,
+        source: srv(),
+    });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::RunLocalSearch {
+            generation: g,
+            source: srv(),
+            query: "report".into()
+        }]
+    );
+    assert!(w.view().status.is_none(), "the fallback is still running");
+    w.send(Ev::LocalHitsReceived {
+        generation: g,
+        source: home(),
+        hits: vec![],
+    });
+    w.send(Ev::LocalHitsReceived {
+        generation: g,
+        source: srv(),
+        hits: run(&index, "report"),
+    });
+    let v = w.view();
+    assert_eq!(v.rows.len(), 7);
+    assert_eq!(
+        v.status.as_ref().unwrap().args,
+        [("count", MessageArg::Number(7))],
+        "counted from the Synced index"
+    );
+    let warning = v.warning.as_ref().unwrap();
+    assert_eq!(warning.id, "warning-sources-unreachable-synced");
+    assert_eq!(
+        warning.args,
+        [
+            ("count", MessageArg::Number(1)),
+            ("age", MessageArg::Number(2)),
+            ("age_unit", MessageArg::Text("hours".into()))
+        ]
+    );
+}
+
+#[test]
+fn later_searches_use_the_synced_index_while_the_server_stays_unreachable() {
+    let mut w = mixed();
+    w.send(Ev::LastSyncedChanged {
+        source: srv(),
+        age_secs: Some(60),
+    });
+    let g = typed_and_started(&mut w, "report");
+    w.send(Ev::ServerSearchFailed {
+        generation: g,
+        source: srv(),
+    });
+    w.drain_commands();
+    let (g2, _) = type_text(&mut w, "reports");
+    w.send(Ev::DebounceElapsed { generation: g2 });
+    w.send(Ev::ServerPauseElapsed { generation: g2 });
+    let cmds = w.drain_commands();
+    assert!(cmds.contains(&Cmd::RunLocalSearch {
+        generation: g2,
+        source: srv(),
+        query: "reports".into()
+    }));
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, Cmd::StartServerSearch { .. }))
+    );
+}
+
+#[test]
+fn a_server_answering_again_clears_the_warning() {
+    let mut w = mixed();
+    let g = typed_and_started(&mut w, "report");
+    w.send(Ev::ServerSearchFailed {
+        generation: g,
+        source: srv(),
+    });
+    assert!(w.view().warning.is_some());
+    w.send(Ev::SourceHealthChanged {
+        source: srv(),
+        health: SourceHealth::Reachable,
+    });
+    assert!(w.view().warning.is_none());
+    assert_eq!(row_of(&w, &srv()).health, SourceHealth::Reachable);
+}
+
+#[test]
+fn an_unchecked_unreachable_source_raises_no_warning_but_keeps_its_sidebar_health() {
+    let mut w = mixed();
+    w.send(Ev::SourceHealthChanged {
+        source: srv(),
+        health: SourceHealth::Unreachable,
+    });
+    assert!(w.view().warning.is_some());
+    w.send(Ev::SourceToggled {
+        source: srv(),
+        checked: false,
+    });
+    assert!(w.view().warning.is_none());
+    assert_eq!(row_of(&w, &srv()).health, SourceHealth::Unreachable);
+}
+
+#[test]
+fn a_stale_failure_is_ignored() {
+    let mut w = mixed();
+    let g = typed_and_started(&mut w, "report");
+    type_text(&mut w, "reports");
+    w.send(Ev::ServerSearchFailed {
+        generation: g,
+        source: srv(),
+    });
+    assert_eq!(row_of(&w, &srv()).health, SourceHealth::Reachable);
+}
+
+#[test]
+fn rechecking_a_server_after_typing_while_it_was_unchecked_schedules_its_pause() {
+    let mut w = mixed();
+    w.send(Ev::SourceToggled {
+        source: srv(),
+        checked: false,
+    });
+    let (g, cmds) = type_text(&mut w, "report");
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, Cmd::ScheduleServerPause { .. }))
+    );
+    w.send(Ev::SourceToggled {
+        source: srv(),
+        checked: true,
+    });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::ScheduleServerPause {
+            generation: g,
+            delay_ms: 400
+        }]
+    );
+    w.send(Ev::ServerPauseElapsed { generation: g });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::StartServerSearch {
+            generation: g,
+            source: srv(),
+            query: "report".into()
+        }]
+    );
+}
+
+#[test]
+fn a_server_row_carries_its_servers_label_so_databases_group_under_it() {
+    let w = SearchWindow::new(
+        vec![
+            Source::local("home"),
+            Source::server("work-a", "Work"),
+            Source::server("work-b", "Work"),
+        ],
+        Platform::default(),
+    );
+    let labels: Vec<_> = w
+        .view()
+        .sidebar
+        .rows
+        .into_iter()
+        .map(|r| r.server)
+        .collect();
+    assert_eq!(
+        labels,
+        [None, Some("Work".to_string()), Some("Work".to_string())]
+    );
+}
+
+#[test]
+fn an_index_updated_during_a_running_search_refreshes_when_it_answers() {
+    let mut w = mixed();
+    let g = typed_and_started(&mut w, "report");
+    w.send(Ev::IndexUpdated { source: srv() });
+    assert!(w.drain_commands().is_empty(), "not restarted while running");
+    w.send(page(g, 0, vec![], false));
+    w.send(Ev::ServerSearchFinished {
+        generation: g,
+        source: srv(),
+    });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::StartServerSearch {
+            generation: g,
+            source: srv(),
+            query: "report".into()
+        }]
+    );
+    w.send(Ev::ServerSearchFinished {
+        generation: g,
+        source: srv(),
+    });
+    assert!(w.drain_commands().is_empty(), "refreshed once");
+}
+
+#[test]
+fn an_index_updated_during_a_local_search_refreshes_when_it_answers() {
+    let mut w = mixed();
+    let g = typed_and_started(&mut w, "report");
+    w.send(Ev::IndexUpdated { source: home() });
+    assert!(w.drain_commands().is_empty());
+    w.send(Ev::LocalHitsReceived {
+        generation: g,
+        source: home(),
+        hits: vec![],
+    });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::RunLocalSearch {
+            generation: g,
+            source: home(),
+            query: "report".into()
+        }]
+    );
+}
+
+#[test]
+fn a_source_turning_reachable_again_is_searched_again() {
+    let (mut w, g, _) = answered();
+    w.send(Ev::SourceHealthChanged {
+        source: srv(),
+        health: SourceHealth::Unreachable,
+    });
+    assert!(w.drain_commands().is_empty());
+    w.send(Ev::SourceHealthChanged {
+        source: srv(),
+        health: SourceHealth::Reachable,
+    });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::StartServerSearch {
+            generation: g,
+            source: srv(),
+            query: "report".into()
+        }]
+    );
+    w.send(Ev::SourceHealthChanged {
+        source: srv(),
+        health: SourceHealth::Reachable,
+    });
+    assert!(w.drain_commands().is_empty(), "only on the change");
+}
+
+#[test]
+fn ages_are_bucketed_into_minutes_hours_or_days() {
+    let mut w = mixed();
+    let cases = [
+        (59, 0, "minutes"),
+        (120, 2, "minutes"),
+        (3600, 1, "hours"),
+        (86_399, 23, "hours"),
+        (172_800, 2, "days"),
+    ];
+    for (secs, age, unit) in cases {
+        w.send(Ev::LastSyncedChanged {
+            source: srv(),
+            age_secs: Some(secs),
+        });
+        assert_eq!(
+            row_of(&w, &srv()).last_synced.unwrap().args,
+            [
+                ("age", MessageArg::Number(age)),
+                ("age_unit", MessageArg::Text(unit.into()))
+            ],
+            "{secs}s"
+        );
+    }
+}
+
+#[test]
+fn update_progress_is_clamped_to_100() {
+    let mut w = mixed();
+    w.send(Ev::UpdateProgressChanged {
+        source: home(),
+        percent: Some(250),
+    });
+    assert_eq!(row_of(&w, &home()).update_progress, Some(100));
+}
+
+#[test]
+fn a_server_back_during_its_synced_fallback_is_searched_after_the_fallback_answers() {
+    let mut w = mixed();
+    w.send(Ev::LastSyncedChanged {
+        source: srv(),
+        age_secs: Some(60),
+    });
+    let g = typed_and_started(&mut w, "report");
+    w.send(Ev::ServerSearchFailed {
+        generation: g,
+        source: srv(),
+    });
+    w.drain_commands();
+    w.send(Ev::SourceHealthChanged {
+        source: srv(),
+        health: SourceHealth::Reachable,
+    });
+    assert!(w.drain_commands().is_empty(), "not while the fallback runs");
+    w.send(Ev::LocalHitsReceived {
+        generation: g,
+        source: srv(),
+        hits: vec![],
+    });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::StartServerSearch {
+            generation: g,
+            source: srv(),
+            query: "report".into()
+        }]
     );
 }
