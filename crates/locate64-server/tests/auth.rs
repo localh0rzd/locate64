@@ -29,10 +29,9 @@ impl Harness {
         let state = tempfile::tempdir().unwrap();
         let clock = Arc::new(ManualClock::new(1_800_000_000));
         let server = Server::start_with_clock(
-            ServerOptions {
-                data_dir: state.path().join("server"),
-                bind: "127.0.0.1:0".parse().unwrap(),
-                seed: Seed {
+            ServerOptions::new(
+                state.path().join("server"),
+                Seed {
                     admin_password: Some(PASSWORD.into()),
                     databases: vec![SeedDatabase {
                         name: "main".into(),
@@ -41,8 +40,7 @@ impl Harness {
                     }],
                     ..Seed::default()
                 },
-                log: None,
-            },
+            ),
             clock.clone(),
         )
         .await

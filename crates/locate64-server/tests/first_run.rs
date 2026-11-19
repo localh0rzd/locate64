@@ -98,12 +98,7 @@ impl Running {
 }
 
 fn options(data_dir: &Path, seed: Seed) -> ServerOptions {
-    ServerOptions {
-        data_dir: data_dir.to_path_buf(),
-        bind: "127.0.0.1:0".parse().unwrap(),
-        seed,
-        log: None,
-    }
+    ServerOptions::new(data_dir.to_path_buf(), seed)
 }
 
 async fn start(mut options: ServerOptions) -> Result<Running, StartError> {

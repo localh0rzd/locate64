@@ -48,6 +48,15 @@ impl ApiError {
         ApiError::new(StatusCode::BAD_REQUEST, "invalid_request")
     }
 
+    pub fn unknown_database(name: &str) -> ApiError {
+        ApiError::new(StatusCode::BAD_REQUEST, "unknown_database")
+            .with_args(json!({"database": name}))
+    }
+
+    pub fn result_expired() -> ApiError {
+        ApiError::new(StatusCode::GONE, "result_expired")
+    }
+
     pub fn not_found() -> ApiError {
         ApiError::new(StatusCode::NOT_FOUND, "not_found")
     }

@@ -6,6 +6,7 @@ mod auth;
 mod clock;
 mod error;
 mod ratelimit;
+mod results;
 mod seed;
 mod store;
 
@@ -27,9 +28,52 @@ pub struct ServerOptions {
     pub seed: Seed,
     /// `None` logs to stderr.
     pub log: Option<LogSink>,
+    pub search: SearchSettings,
+}
+
+/// Limits of Server search.
+///
+/// Worst-case memory of kept results is about `max_stored_hits` Hits (a few
+/// hundred bytes each) whatever the number of searches.
+#[derive(Clone, Debug)]
+pub struct SearchSettings {
+    /// Hits kept per search; a result with more is cut and marked capped.
+    pub max_hits: usize,
+    /// How long a result stays available for later pages, counted from its
+    /// creation: reading a page does not extend it.
+    pub result_ttl: std::time::Duration,
+    /// Hits held by all kept results together. When a new result does not
+    /// fit, the least recently read results are dropped first; a result
+    /// bigger than the whole budget answers its first page but is not kept.
+    /// Resolved settings require `max_stored_hits >= max_hits`, so that a
+    /// result is only unkept when built in code with a smaller budget.
+    pub max_stored_hits: usize,
+}
+
+impl Default for SearchSettings {
+    fn default() -> Self {
+        SearchSettings {
+            max_hits: 1_000_000,
+            result_ttl: std::time::Duration::from_secs(300),
+            max_stored_hits: 2_000_000,
+        }
+    }
 }
 
 impl ServerOptions {
+    /// Options for `data_dir` and `seed` that listen on an ephemeral
+    /// loopback port with default settings and no log output; meant for
+    /// tests, which override the fields they care about.
+    pub fn new(data_dir: PathBuf, seed: Seed) -> ServerOptions {
+        ServerOptions {
+            data_dir,
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            seed,
+            log: Some(Arc::new(|_: &str| {})),
+            search: SearchSettings::default(),
+        }
+    }
+
     /// Builds the options from an optional seed file's text and environment
     /// variables (`env` looks one up; pass `|k| std::env::var(k).ok()`).
     /// Each setting is taken from its `LOCATE64_*` variable when set, else
@@ -222,6 +266,7 @@ impl Server {
             setup_token,
             clock,
             log,
+            &options.search,
         ));
         let listener = tokio::net::TcpListener::bind(options.bind)
             .await

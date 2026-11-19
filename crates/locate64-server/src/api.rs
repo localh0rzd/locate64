@@ -8,13 +8,17 @@ use crate::auth::{
 use crate::clock::Clock;
 use crate::error::ApiError;
 use crate::ratelimit::SignInLimiter;
+use crate::results::{ResultStore, StoredResult, VisibleSet};
 use crate::store::{Store, StoreError, UserChange, UserChanged, hash_secret, valid_user_name};
 use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, Path, Request, State};
 use axum::http::{StatusCode, header, request::Parts};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
-use locate64_core::{Databases, FilterError, Query, SearchContext, SearchOptions, SearchWarning};
+use locate64_core::{
+    Databases, Direction, FilterError, Order, Query, SearchContext, SearchOptions, SearchWarning,
+    SortKey,
+};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -26,9 +30,6 @@ use std::time::SystemTime;
 /// How many filtered views are kept; the least recently used go first.
 const VIEW_CACHE_CAPACITY: usize = 64;
 
-/// Hits per page of a Server search.
-const PAGE_SIZE: usize = 1000;
-
 pub struct AppState {
     pub(crate) store: Store,
     data_dir: PathBuf,
@@ -37,6 +38,8 @@ pub struct AppState {
     loaded: Mutex<Option<Loaded>>,
     /// Filtered views by (Database, Index version, Rule set).
     views: ViewCache,
+    results: ResultStore,
+    max_hits: usize,
     /// The one-time token that sets the Admin's password; present until used.
     setup_token: Mutex<Option<String>>,
 }
@@ -100,6 +103,7 @@ impl AppState {
         setup_token: Option<String>,
         clock: Arc<dyn Clock>,
         log: crate::LogSink,
+        settings: &crate::SearchSettings,
     ) -> Arc<AppState> {
         Arc::new(AppState {
             store,
@@ -108,6 +112,8 @@ impl AppState {
             sign_in_limiter: SignInLimiter::default(),
             loaded: Mutex::new(None),
             views: ViewCache::new(VIEW_CACHE_CAPACITY, log),
+            results: ResultStore::new(settings.result_ttl, settings.max_stored_hits),
+            max_hits: settings.max_hits,
             setup_token: Mutex::new(setup_token),
         })
     }
@@ -146,11 +152,7 @@ impl From<FilterError> for ApiError {
 
 impl AppState {
     /// What `username` may see of each Database; hidden ones are absent.
-    fn visibility_of(
-        &self,
-        username: &str,
-        databases: &[String],
-    ) -> Result<std::collections::HashMap<String, Visibility>, ApiError> {
+    fn visibility_of(&self, username: &str, databases: &[String]) -> Result<VisibleSet, ApiError> {
         Ok(effective_all(&self.store, username, databases)?
             .into_iter()
             .filter(|(_, e)| e.visibility != Visibility::Hidden)
@@ -158,16 +160,31 @@ impl AppState {
             .collect())
     }
 
-    /// The Databases as `username` sees them: hidden ones omitted, the rest
-    /// replaced by the cached view of their Rule set.
-    fn databases_for(&self, username: &str) -> Result<Arc<Databases>, ApiError> {
+    /// The Databases as `username` sees them (hidden ones omitted, the rest
+    /// replaced by the cached view of their Rule set), limited to the
+    /// Databases in `only` when given.
+    /// A name that is unknown or hidden from `username` is refused the same
+    /// way, so a request cannot probe for hidden Databases. Also returns what
+    /// the User may see of each Database kept.
+    fn databases_selected(
+        &self,
+        username: &str,
+        only: Option<&[String]>,
+    ) -> Result<(Arc<Databases>, VisibleSet), ApiError> {
         let (all, names) = self.databases()?;
-        let visibility = self.visibility_of(username, &names)?;
-        if names
-            .iter()
-            .all(|n| visibility.get(n) == Some(&Visibility::Full))
+        let mut visibility = self.visibility_of(username, &names)?;
+        if let Some(only) = only {
+            if let Some(bad) = only.iter().find(|n| !visibility.contains_key(*n)) {
+                return Err(ApiError::unknown_database(bad));
+            }
+            visibility.retain(|n, _| only.contains(n));
+        }
+        if only.is_none()
+            && names
+                .iter()
+                .all(|n| visibility.get(n) == Some(&Visibility::Full))
         {
-            return Ok(all);
+            return Ok((all, visibility));
         }
         let restricted = all.restricted(
             |name| visibility.contains_key(name),
@@ -178,7 +195,7 @@ impl AppState {
                 Some(Visibility::Hidden) | None => Err(ApiError::internal()),
             },
         )?;
-        Ok(Arc::new(restricted))
+        Ok((Arc::new(restricted), visibility))
     }
 }
 
@@ -198,6 +215,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/tokens", get(list_tokens).post(create_token))
         .route("/api/v1/tokens/{id}", delete(revoke_token))
         .route("/api/v1/search", post(search))
+        .route("/api/v1/search/{id}", get(search_page))
         .route("/api/v1/setup/admin-password", post(set_admin_password))
         .route("/api/v1/admin/databases", get(admin_databases))
         .route("/api/v1/users", get(list_users).post(create_user))
@@ -583,8 +601,7 @@ fn checked_rule(app: &AppState, user: &str, body: RuleBody) -> Result<Rule, ApiE
         return Err(admin_protected());
     }
     if !app.store.database_exists(&body.database)? {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "unknown_database")
-            .with_args(json!({"database": body.database})));
+        return Err(ApiError::unknown_database(&body.database));
     }
     Ok(Rule {
         database: body.database,
@@ -684,8 +701,7 @@ fn preview(app: &AppState, name: &str, only: Option<&str>) -> Result<Value, ApiE
     if let Some(o) = only
         && names.is_empty()
     {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "unknown_database")
-            .with_args(json!({"database": o})));
+        return Err(ApiError::unknown_database(o));
     }
     let mut effective = effective_all(&app.store, name, &names)?;
     let (databases, _) = app.databases()?;
@@ -716,9 +732,65 @@ fn preview(app: &AppState, name: &str, only: Option<&str>) -> Result<Value, ApiE
     Ok(Value::Array(out))
 }
 
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum SortColumn {
+    Ranked,
+    Name,
+    Path,
+    Size,
+    Modified,
+    Created,
+}
+
+#[derive(Deserialize, Clone, Copy, Default)]
+enum SortDirection {
+    #[default]
+    #[serde(rename = "asc")]
+    Ascending,
+    #[serde(rename = "desc")]
+    Descending,
+}
+
 #[derive(Deserialize)]
 struct SearchRequest {
     query: String,
+    /// Databases to search; all that the User can see when absent.
+    databases: Option<Vec<String>>,
+    /// `ranked` (the default when absent), `name`, `path`, `size`,
+    /// `modified` or `created`.
+    #[serde(default = "ranked")]
+    sort: SortColumn,
+    /// `asc` (the default) or `desc`; ignored in Ranked order.
+    #[serde(default)]
+    direction: SortDirection,
+}
+
+fn ranked() -> SortColumn {
+    SortColumn::Ranked
+}
+
+impl SearchRequest {
+    fn order(&self) -> Order {
+        let direction = match self.direction {
+            SortDirection::Ascending => Direction::Ascending,
+            SortDirection::Descending => Direction::Descending,
+        };
+        let key = match self.sort {
+            SortColumn::Ranked => return Order::Ranked,
+            SortColumn::Name => SortKey::Name,
+            SortColumn::Path => SortKey::Path,
+            SortColumn::Size => SortKey::Size,
+            SortColumn::Modified => SortKey::Modified,
+            SortColumn::Created => SortKey::Created,
+        };
+        Order::By(key, direction)
+    }
+}
+
+#[derive(Deserialize)]
+struct PageParams {
+    offset: Option<usize>,
 }
 
 async fn search(
@@ -726,10 +798,36 @@ async fn search(
     user: AuthUser,
     ApiJson(req): ApiJson<SearchRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    tokio::task::spawn_blocking(move || run_search(&app, &user.username, &req.query))
+    tokio::task::spawn_blocking(move || run_search(&app, &user.username, &req))
         .await
         .map_err(|_| ApiError::internal())?
         .map(Json)
+}
+
+/// A later page of a result: `GET /api/v1/search/{id}?offset=N`.
+async fn search_page(
+    State(app): Shared,
+    user: AuthUser,
+    Path(id): Path<String>,
+    axum::extract::Query(params): axum::extract::Query<PageParams>,
+) -> Result<Json<Value>, ApiError> {
+    let offset = params.offset.unwrap_or(0);
+    tokio::task::spawn_blocking(move || {
+        let result = app
+            .results
+            .get(&id, &user.username, app.clock.now())
+            .ok_or_else(ApiError::result_expired)?;
+        // rule changes apply to the next request, also to a kept result
+        let names: Vec<String> = result.visibility.keys().cloned().collect();
+        if app.visibility_of(&user.username, &names)? != result.visibility {
+            app.results.remove(&id);
+            return Err(ApiError::result_expired());
+        }
+        result.page(&id, offset).map_err(|_| ApiError::internal())
+    })
+    .await
+    .map_err(|_| ApiError::internal())?
+    .map(Json)
 }
 
 fn warning_json(w: &SearchWarning) -> Value {
@@ -746,33 +844,52 @@ fn warning_json(w: &SearchWarning) -> Value {
     }
 }
 
-fn run_search(app: &AppState, username: &str, text: &str) -> Result<Value, ApiError> {
+fn run_search(app: &AppState, username: &str, req: &SearchRequest) -> Result<Value, ApiError> {
     let bad_query = |e: locate64_core::QueryError| {
         ApiError::new(StatusCode::BAD_REQUEST, "invalid_query")
             .with_args(json!({"problem": e.message}))
             .at_position(e.position)
     };
-    let query = Query::parse(text).map_err(bad_query)?;
-    let databases = app.databases_for(username)?;
+    let order = req.order();
+    let query = Query::parse(&req.query).map_err(bad_query)?;
+    if req.databases.as_ref().is_some_and(Vec::is_empty) {
+        return Err(ApiError::invalid_request());
+    }
+    let (databases, visibility) = app.databases_selected(username, req.databases.as_deref())?;
     let ctx = SearchContext::system_clock();
-    // Core offers no count-and-page in one pass, so the Query is evaluated
-    // twice (count, then the first page).
-    let total = databases.count(&query, &ctx).map_err(bad_query)?.count;
+    // one more than the cap tells whether the cap cut anything off
     let results = databases
-        .search(&query, &ctx, &SearchOptions::new().limit(PAGE_SIZE))
+        .search(
+            &query,
+            &ctx,
+            &SearchOptions::new()
+                .order(order)
+                .limit(app.max_hits.saturating_add(1)),
+        )
         .map_err(bad_query)?;
-    let hits = results
-        .hits
-        .iter()
-        .map(|h| serde_json::to_value(h.json_view()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| ApiError::internal())?;
-    Ok(json!({
-        "hits": hits,
-        "total": total,
-        "complete": results.warnings.is_empty(),
-        "warnings": results.warnings.iter().map(warning_json).collect::<Vec<_>>(),
-    }))
+    let capped = results.hits.len() > app.max_hits;
+    let mut hits = results.hits;
+    hits.truncate(app.max_hits);
+    let index_versions: serde_json::Map<String, Value> = databases
+        .indexes()
+        .filter_map(|i| Some((i.database()?.to_string(), json!(i.version()))))
+        .collect();
+    let id = random_token();
+    let result = StoredResult {
+        owner: username.to_string(),
+        total: hits.len(),
+        hits,
+        capped,
+        warnings: results.warnings.iter().map(warning_json).collect(),
+        index_versions: Value::Object(index_versions),
+        visibility,
+    };
+    let mut page = result.page(&id, 0).map_err(|_| ApiError::internal())?;
+    if !app.results.insert(id, result, app.clock.now()) {
+        // too big to keep: there are no later pages to ask for
+        page["result_id"] = Value::Null;
+    }
+    Ok(page)
 }
 
 #[cfg(test)]
@@ -800,6 +917,7 @@ mod tests {
             None,
             Arc::new(crate::SystemClock),
             Arc::new(|_: &str| {}),
+            &crate::SearchSettings::default(),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

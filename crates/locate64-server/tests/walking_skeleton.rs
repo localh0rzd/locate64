@@ -38,16 +38,14 @@ async fn try_start(
     databases: Vec<SeedDatabase>,
     state: &tempfile::TempDir,
 ) -> Result<RunningServer, StartError> {
-    Server::start(ServerOptions {
-        data_dir: state.path().join("server"),
-        bind: "127.0.0.1:0".parse().unwrap(),
-        seed: Seed {
+    Server::start(ServerOptions::new(
+        state.path().join("server"),
+        Seed {
             admin_password: Some(ADMIN_PASSWORD.into()),
             databases,
             ..Seed::default()
         },
-        log: None,
-    })
+    ))
     .await
 }
 

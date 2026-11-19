@@ -4,11 +4,11 @@
 
 **Blocked by:** 04
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Ranked order and each column sort match local search on the same fixture
-- [ ] Pages of 1,000 with a correct total; page N is consistent with page 1
-- [ ] After an Update, old result ids still serve their pinned pages until the TTL, then return "result expired"
-- [ ] Multiple Databases merge into one ordered result
-- [ ] A low configured cap returns the capped flag and "1M+"-style totals; otherwise the result is marked complete
-- [ ] A malformed Query returns a structured error with position
+- [x] Ranked order and each column sort match local search on the same fixture
+- [x] Pages of 1,000 with a correct total; page N is consistent with page 1
+- [x] After an Update, old result ids still serve their pinned pages until the TTL, then return "result expired"
+- [x] Multiple Databases merge into one ordered result
+- [x] A low configured cap returns the capped flag and "1M+"-style totals; otherwise the result is marked complete
+- [x] A malformed Query returns a structured error with position

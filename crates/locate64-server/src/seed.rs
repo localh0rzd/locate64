@@ -283,11 +283,40 @@ fn take_users(table: &mut toml::Table) -> Result<Vec<crate::SeedUser>, StartErro
     Ok(out)
 }
 
+/// A positive whole number from the seed file or its variable.
+fn take_count(
+    table: &mut toml::Table,
+    key: &str,
+    env_name: &str,
+    env: Env,
+) -> Result<Option<u64>, StartError> {
+    let (entity, text) = match (env(env_name), table.remove(key)) {
+        (Some(v), _) => (env_name.to_string(), v),
+        (None, Some(toml::Value::Integer(n))) => (format!("seed file `{key}`"), n.to_string()),
+        (None, Some(_)) => {
+            return Err(seed_error(
+                "seed file",
+                format!("`{key}` must be a whole number"),
+            ));
+        }
+        (None, None) => return Ok(None),
+    };
+    match text.trim().parse::<u64>() {
+        Ok(n) if n > 0 => Ok(Some(n)),
+        _ => Err(seed_error(&entity, "expected a positive whole number")),
+    }
+}
+
 /// Resolves the Server's settings from an optional seed file and the
 /// environment; a variable beats the file's value for the same setting.
 ///
 /// - `LOCATE64_DATA_DIR` / `data_dir`, `LOCATE64_BIND` / `bind`,
 ///   `LOCATE64_ADMIN_PASSWORD` / `admin_password`;
+/// - `LOCATE64_MAX_HITS` / `max_hits` (Hits kept per search, default 1000000),
+///   `LOCATE64_RESULT_TTL_SECONDS` / `result_ttl_seconds` (how long a search
+///   result stays available for later pages, default 300),
+///   `LOCATE64_MAX_STORED_HITS` / `max_stored_hits` (Hits held by all kept
+///   results together, default 2000000);
 /// - `LOCATE64_DATABASES`: comma-separated names of Databases to define or
 ///   override, besides those in the file (`[databases.<name>]`);
 /// - per Database, with `<NAME>` upper-cased and non-alphanumerics as `_`:
@@ -315,6 +344,37 @@ pub fn resolve(
     let data_dir = take_string(&mut table, "data_dir", "LOCATE64_DATA_DIR", env)?;
     let bind = take_string(&mut table, "bind", "LOCATE64_BIND", env)?;
     let admin_password = take_string(&mut table, "admin_password", "LOCATE64_ADMIN_PASSWORD", env)?;
+
+    let mut search = crate::SearchSettings::default();
+    if let Some(n) = take_count(&mut table, "max_hits", "LOCATE64_MAX_HITS", env)? {
+        search.max_hits = usize::try_from(n).unwrap_or(usize::MAX);
+    }
+    if let Some(n) = take_count(
+        &mut table,
+        "result_ttl_seconds",
+        "LOCATE64_RESULT_TTL_SECONDS",
+        env,
+    )? {
+        search.result_ttl = std::time::Duration::from_secs(n);
+    }
+
+    if let Some(n) = take_count(
+        &mut table,
+        "max_stored_hits",
+        "LOCATE64_MAX_STORED_HITS",
+        env,
+    )? {
+        search.max_stored_hits = usize::try_from(n).unwrap_or(usize::MAX);
+    }
+    if search.max_stored_hits < search.max_hits {
+        return Err(seed_error(
+            "max_stored_hits",
+            format!(
+                "{} is below max_hits ({}), so a capped result could never be kept for later pages",
+                search.max_stored_hits, search.max_hits
+            ),
+        ));
+    }
 
     let data_dir = match data_dir_override.or(data_dir.map(std::path::PathBuf::from)) {
         Some(d) => d,
@@ -407,5 +467,6 @@ pub fn resolve(
             users,
         },
         log: None,
+        search,
     })
 }

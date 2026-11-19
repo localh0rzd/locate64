@@ -73,14 +73,9 @@ async fn harness_seeded(users: impl FnOnce(&Seed) -> Vec<locate64_server::SeedUs
     let fixtures = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let seed = seed_with(users, fixtures.path());
-    let server = Server::start(ServerOptions {
-        data_dir: state.path().to_path_buf(),
-        bind: "127.0.0.1:0".parse().unwrap(),
-        seed,
-        log: Some(std::sync::Arc::new(|_: &str| {})),
-    })
-    .await
-    .unwrap();
+    let server = Server::start(ServerOptions::new(state.path().to_path_buf(), seed))
+        .await
+        .unwrap();
     let http = reqwest::Client::new();
     let base = format!("http://{}", server.addr());
     let admin = support::api_token_for(&http, &base, "admin", "pw", "t").await;
@@ -293,7 +288,9 @@ async fn users_with_identical_rules_get_identical_results_and_other_rules_other_
     let ra = h.search(&a, "type:dir").await;
     let rb = h.search(&b, "type:dir").await;
     let rc = h.search(&c, "type:dir").await;
-    assert_eq!(ra, rb);
+    // each response carries its own result id
+    assert_eq!(ra["hits"], rb["hits"]);
+    assert_eq!(ra["total"], rb["total"]);
     assert_eq!(total(&ra), 1);
     assert_eq!(hit(&ra, "/r/pub")["folder_size"], 10);
     assert_eq!(hit(&rc, "/r/pub")["folder_size"], 1010);
@@ -595,12 +592,7 @@ async fn reseeding_makes_a_seeded_users_rules_match_the_seed_without_duplicates(
     let run = |users: Vec<locate64_server::SeedUser>| {
         let mut seed = seed_with(|_| Vec::new(), fixtures.path());
         seed.users = users;
-        ServerOptions {
-            data_dir: state.path().to_path_buf(),
-            bind: "127.0.0.1:0".parse().unwrap(),
-            seed,
-            log: Some(std::sync::Arc::new(|_: &str| {})),
-        }
+        ServerOptions::new(state.path().to_path_buf(), seed)
     };
     let rules_after = |server: locate64_server::RunningServer| async move {
         let http = reqwest::Client::new();
@@ -729,14 +721,9 @@ async fn restart(
 ) {
     let mut seed = seed_with(|_| Vec::new(), fixtures);
     seed.users = users;
-    let server = Server::start(ServerOptions {
-        data_dir: state.to_path_buf(),
-        bind: "127.0.0.1:0".parse().unwrap(),
-        seed,
-        log: Some(std::sync::Arc::new(|_: &str| {})),
-    })
-    .await
-    .unwrap();
+    let server = Server::start(ServerOptions::new(state.to_path_buf(), seed))
+        .await
+        .unwrap();
     let http = reqwest::Client::new();
     let base = format!("http://{}", server.addr());
     let admin = support::api_token_for(&http, &base, "admin", "pw", "t").await;
