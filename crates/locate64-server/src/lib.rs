@@ -1,5 +1,6 @@
 //! The locate64 Server: hosts Databases over the `/api/v1` JSON API.
 
+mod access;
 mod api;
 mod auth;
 mod clock;
@@ -8,6 +9,7 @@ mod ratelimit;
 mod seed;
 mod store;
 
+pub use access::{Effect, Permission};
 pub use clock::{Clock, ManualClock, SystemClock};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -61,6 +63,34 @@ pub struct Seed {
     /// setup token is printed when the Admin has no password yet.
     pub admin_password: Option<String>,
     pub databases: Vec<SeedDatabase>,
+    /// Users with their Access rules. What a seeded User states (password,
+    /// `disabled`, `rules`) is made to match the seed on every start; what it
+    /// leaves out is left alone.
+    pub users: Vec<SeedUser>,
+}
+
+/// A User to register.
+#[derive(Clone, Debug)]
+pub struct SeedUser {
+    pub name: String,
+    /// Without one the User cannot sign in (until an Admin sets one).
+    pub password: Option<String>,
+    /// `None` leaves the stored flag alone; a stated value wins on every
+    /// start, even over a change made through the API.
+    pub disabled: Option<bool>,
+    /// `None` leaves the stored rules alone; a stated list (even an empty
+    /// one) replaces them on every start.
+    pub rules: Option<Vec<SeedRule>>,
+}
+
+/// An Access rule of a seeded User.
+#[derive(Clone, Debug)]
+pub struct SeedRule {
+    pub database: String,
+    /// A Published path, or `None` for the whole Database.
+    pub path: Option<String>,
+    pub effect: Effect,
+    pub permission: Permission,
 }
 
 /// A Root of a seeded Database.
@@ -172,10 +202,10 @@ impl Server {
         let store = store::Store::open(&options.data_dir.join("state.sqlite3"))
             .map_err(|e| StartError::Store(e.0))?;
         seed::install_indexes(&options.seed, &options.data_dir)?;
-        store.seed(&options.seed)?;
         let log: LogSink = options
             .log
             .unwrap_or_else(|| Arc::new(|line: &str| eprintln!("{line}")));
+        store.seed(&options.seed, &log)?;
         let setup_token = if store
             .admin_has_password()
             .map_err(|e| StartError::Store(e.0))?
@@ -191,6 +221,7 @@ impl Server {
             options.data_dir,
             setup_token,
             clock,
+            log,
         ));
         let listener = tokio::net::TcpListener::bind(options.bind)
             .await

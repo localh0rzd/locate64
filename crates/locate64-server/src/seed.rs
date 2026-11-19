@@ -26,6 +26,27 @@ pub fn validate(seed: &Seed) -> Result<(), StartError> {
             return Err(invalid(entity, "the index source is not a file"));
         }
     }
+    for user in &seed.users {
+        let entity = format!("user `{}`", user.name);
+        if !crate::store::valid_user_name(&user.name) {
+            return Err(invalid(
+                entity,
+                "the name must be 1 to 200 characters, without surrounding spaces",
+            ));
+        }
+        if user.name == crate::store::ADMIN {
+            return Err(invalid(
+                entity,
+                "`admin` is the Admin's name, not a seedable User",
+            ));
+        }
+        for rule in user.rules.iter().flatten() {
+            if let Some(path) = &rule.path {
+                crate::access::normalise_path(path)
+                    .map_err(|e| invalid(entity.clone(), &e.to_string()))?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -70,6 +91,20 @@ fn env_key(name: &str) -> String {
 }
 
 type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// A string from a table of the seed file, for `entity` (no environment
+/// variable involved).
+fn take_file_string(
+    table: &mut toml::Table,
+    key: &str,
+    entity: &str,
+) -> Result<Option<String>, StartError> {
+    match table.remove(key) {
+        None => Ok(None),
+        Some(toml::Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(seed_error(entity, format!("`{key}` must be a string"))),
+    }
+}
 
 fn take_string(
     table: &mut toml::Table,
@@ -179,6 +214,75 @@ fn entity_of(e: &locate64_core::ConfigError) -> (String, String) {
     }
 }
 
+/// `[users.<name>]` tables of the seed file: `password`, `disabled`, and
+/// `[[users.<name>.rules]]` with `database`, optional `path` (a Published
+/// path; absent means the whole Database), `effect` (`allow` or `deny`,
+/// default `allow`) and `permission` (`metadata` or `content`, default
+/// `metadata`).
+fn take_users(table: &mut toml::Table) -> Result<Vec<crate::SeedUser>, StartError> {
+    use crate::{Effect, Permission, SeedRule, SeedUser};
+    let users = match table.remove("users") {
+        None => return Ok(Vec::new()),
+        Some(toml::Value::Table(t)) => t,
+        Some(_) => return Err(seed_error("seed file", "`users` must be a table")),
+    };
+    let mut out = Vec::new();
+    for (name, value) in users {
+        let entity = format!("user `{name}`");
+        let toml::Value::Table(mut t) = value else {
+            return Err(seed_error(&entity, "must be a table"));
+        };
+        let password = take_file_string(&mut t, "password", &entity)?.filter(|p| !p.is_empty());
+        let disabled = match t.remove("disabled") {
+            None => None,
+            Some(toml::Value::Boolean(b)) => Some(b),
+            Some(_) => return Err(seed_error(&entity, "`disabled` must be true or false")),
+        };
+        let rules = match t.remove("rules") {
+            None => None,
+            Some(toml::Value::Array(list)) => {
+                let mut rules = Vec::new();
+                for rule in list {
+                    let toml::Value::Table(mut r) = rule else {
+                        return Err(seed_error(&entity, "each rule must be a table"));
+                    };
+                    let database = take_file_string(&mut r, "database", &entity)?
+                        .ok_or_else(|| seed_error(&entity, "a rule needs a `database`"))?;
+                    let path = take_file_string(&mut r, "path", &entity)?;
+                    let effect = match take_file_string(&mut r, "effect", &entity)?.as_deref() {
+                        None => Effect::Allow,
+                        Some(e) => Effect::parse(e).ok_or_else(|| {
+                            seed_error(&entity, "`effect` must be `allow` or `deny`")
+                        })?,
+                    };
+                    let permission =
+                        match take_file_string(&mut r, "permission", &entity)?.as_deref() {
+                            None => Permission::Metadata,
+                            Some(p) => Permission::parse(p).ok_or_else(|| {
+                                seed_error(&entity, "`permission` must be `metadata` or `content`")
+                            })?,
+                        };
+                    rules.push(SeedRule {
+                        database,
+                        path,
+                        effect,
+                        permission,
+                    });
+                }
+                Some(rules)
+            }
+            Some(_) => return Err(seed_error(&entity, "`rules` must be an array of tables")),
+        };
+        out.push(SeedUser {
+            name,
+            password,
+            disabled,
+            rules,
+        });
+    }
+    Ok(out)
+}
+
 /// Resolves the Server's settings from an optional seed file and the
 /// environment; a variable beats the file's value for the same setting.
 ///
@@ -238,6 +342,7 @@ pub fn resolve(
         )
     })?;
 
+    let users = take_users(&mut table)?;
     let mut databases = match table.remove("databases") {
         None => toml::Table::new(),
         Some(toml::Value::Table(t)) => t,
@@ -299,6 +404,7 @@ pub fn resolve(
         seed: crate::Seed {
             admin_password: admin_password.filter(|p| !p.is_empty()),
             databases,
+            users,
         },
         log: None,
     })

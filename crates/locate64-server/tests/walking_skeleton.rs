@@ -44,6 +44,7 @@ async fn try_start(
         seed: Seed {
             admin_password: Some(ADMIN_PASSWORD.into()),
             databases,
+            ..Seed::default()
         },
         log: None,
     })

@@ -39,6 +39,7 @@ impl Harness {
                         index_source: Some(sample),
                         ..SeedDatabase::default()
                     }],
+                    ..Seed::default()
                 },
                 log: None,
             },

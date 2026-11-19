@@ -5,6 +5,7 @@ use crate::hit::Hit;
 use crate::index::Index;
 use crate::query::{ModifierValue, Query, QueryError};
 use crate::search::{SearchContext, SearchOptions, compare_hits, hit_fold_key};
+use std::sync::Arc;
 
 /// Something worth telling the user that did not stop a search.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +36,7 @@ pub struct CountResults {
 }
 
 /// Why a configured Database has no Index to search.
+#[derive(Clone)]
 enum Cause {
     NeverUpdated,
     Unreadable(String),
@@ -44,7 +46,7 @@ enum Cause {
 /// plus Databases that are configured but have no usable Index.
 #[derive(Default)]
 pub struct Databases {
-    loaded: Vec<Index>,
+    loaded: Vec<Arc<Index>>,
     unavailable: Vec<(String, Cause)>,
 }
 
@@ -57,8 +59,47 @@ impl Databases {
     /// and Hits carry. Order matters only as the last tie-breaker between
     /// Hits with the same key and Published path.
     pub fn with_index(mut self, database: impl Into<String>, index: Index) -> Databases {
-        self.loaded.push(index.with_database(database));
+        self.loaded.push(Arc::new(index.with_database(database)));
         self
+    }
+
+    /// Adds an Index that is shared with others (a cached filtered view) and
+    /// already carries its Database's name.
+    pub fn with_shared_index(mut self, index: Arc<Index>) -> Databases {
+        self.loaded.push(index);
+        self
+    }
+
+    /// These Databases as one viewer sees them: Databases for which
+    /// `visible(name)` is false are left out entirely (not even as warnings
+    /// or as a known `db:` name), and each remaining Index is replaced by
+    /// `view(index)`.
+    pub fn restricted<E>(
+        &self,
+        visible: impl Fn(&str) -> bool,
+        mut view: impl FnMut(&Arc<Index>) -> Result<Arc<Index>, E>,
+    ) -> Result<Databases, E> {
+        let loaded = self
+            .loaded
+            .iter()
+            .filter(|i| i.database().is_some_and(&visible))
+            .map(&mut view)
+            .collect::<Result<Vec<_>, E>>()?;
+        let unavailable = self
+            .unavailable
+            .iter()
+            .filter(|(n, _)| visible(n))
+            .cloned()
+            .collect();
+        Ok(Databases {
+            loaded,
+            unavailable,
+        })
+    }
+
+    /// The loaded Indexes, in order.
+    pub fn indexes(&self) -> impl Iterator<Item = &Arc<Index>> {
+        self.loaded.iter()
     }
 
     /// Records a configured Database that has no Index yet.

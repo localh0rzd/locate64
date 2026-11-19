@@ -1,17 +1,20 @@
 //! The `/api/v1` routes and `/healthz`.
+use crate::access::{
+    Effect, Permission, Rule, ViewCache, Visibility, effective_all, normalise_path,
+};
 use crate::auth::{
     AuthUser, Credential, MAX_NAME_CHARS, SESSION_LIFETIME, random_token, session_cookie_header,
 };
 use crate::clock::Clock;
 use crate::error::ApiError;
 use crate::ratelimit::SignInLimiter;
-use crate::store::{Store, StoreError, hash_secret};
+use crate::store::{Store, StoreError, UserChange, UserChanged, hash_secret, valid_user_name};
 use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, Path, Request, State};
 use axum::http::{StatusCode, header, request::Parts};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
-use locate64_core::{Databases, Query, SearchContext, SearchOptions, SearchWarning};
+use locate64_core::{Databases, FilterError, Query, SearchContext, SearchOptions, SearchWarning};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -19,6 +22,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
+
+/// How many filtered views are kept; the least recently used go first.
+const VIEW_CACHE_CAPACITY: usize = 64;
 
 /// Hits per page of a Server search.
 const PAGE_SIZE: usize = 1000;
@@ -29,6 +35,8 @@ pub struct AppState {
     pub(crate) clock: Arc<dyn Clock>,
     sign_in_limiter: SignInLimiter,
     loaded: Mutex<Option<Loaded>>,
+    /// Filtered views by (Database, Index version, Rule set).
+    views: ViewCache,
     /// The one-time token that sets the Admin's password; present until used.
     setup_token: Mutex<Option<String>>,
 }
@@ -91,6 +99,7 @@ impl AppState {
         data_dir: PathBuf,
         setup_token: Option<String>,
         clock: Arc<dyn Clock>,
+        log: crate::LogSink,
     ) -> Arc<AppState> {
         Arc::new(AppState {
             store,
@@ -98,13 +107,14 @@ impl AppState {
             clock,
             sign_in_limiter: SignInLimiter::default(),
             loaded: Mutex::new(None),
+            views: ViewCache::new(VIEW_CACHE_CAPACITY, log),
             setup_token: Mutex::new(setup_token),
         })
     }
 
     /// The Databases to search, reopened only when an Index file was
     /// replaced (an Update swaps the file atomically).
-    fn databases(&self) -> Result<Arc<Databases>, StoreError> {
+    fn databases(&self) -> Result<(Arc<Databases>, Vec<String>), StoreError> {
         let names = self.store.database_names()?;
         let signature: Vec<_> = names
             .iter()
@@ -117,14 +127,58 @@ impl AppState {
         if let Some(l) = loaded.as_ref()
             && l.signature == signature
         {
-            return Ok(l.databases.clone());
+            return Ok((l.databases.clone(), names));
         }
         let databases = Arc::new(Databases::open_named(&self.data_dir, &names));
         *loaded = Some(Loaded {
             signature,
             databases: databases.clone(),
         });
-        Ok(databases)
+        Ok((databases, names))
+    }
+}
+
+impl From<FilterError> for ApiError {
+    fn from(_: FilterError) -> Self {
+        ApiError::internal()
+    }
+}
+
+impl AppState {
+    /// What `username` may see of each Database; hidden ones are absent.
+    fn visibility_of(
+        &self,
+        username: &str,
+        databases: &[String],
+    ) -> Result<std::collections::HashMap<String, Visibility>, ApiError> {
+        Ok(effective_all(&self.store, username, databases)?
+            .into_iter()
+            .filter(|(_, e)| e.visibility != Visibility::Hidden)
+            .map(|(d, e)| (d, e.visibility))
+            .collect())
+    }
+
+    /// The Databases as `username` sees them: hidden ones omitted, the rest
+    /// replaced by the cached view of their Rule set.
+    fn databases_for(&self, username: &str) -> Result<Arc<Databases>, ApiError> {
+        let (all, names) = self.databases()?;
+        let visibility = self.visibility_of(username, &names)?;
+        if names
+            .iter()
+            .all(|n| visibility.get(n) == Some(&Visibility::Full))
+        {
+            return Ok(all);
+        }
+        let restricted = all.restricted(
+            |name| visibility.contains_key(name),
+            |index| match index.database().and_then(|n| visibility.get(n)) {
+                Some(Visibility::Restricted(rules)) => Ok(self.views.view(index, rules)?),
+                Some(Visibility::Full) => Ok(index.clone()),
+                // `visible` lets only Databases with a visibility through
+                Some(Visibility::Hidden) | None => Err(ApiError::internal()),
+            },
+        )?;
+        Ok(Arc::new(restricted))
     }
 }
 
@@ -146,6 +200,17 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/search", post(search))
         .route("/api/v1/setup/admin-password", post(set_admin_password))
         .route("/api/v1/admin/databases", get(admin_databases))
+        .route("/api/v1/users", get(list_users).post(create_user))
+        .route(
+            "/api/v1/users/{name}",
+            patch(change_user).delete(delete_user),
+        )
+        .route("/api/v1/users/{name}/rules", get(list_rules).post(add_rule))
+        .route(
+            "/api/v1/users/{name}/rules/{id}",
+            put(replace_rule).delete(delete_rule),
+        )
+        .route("/api/v1/users/{name}/effective-rules", get(effective_rules))
         .fallback(|| async { ApiError::not_found() })
         .method_not_allowed_fallback(|| async { ApiError::method_not_allowed() })
         .with_state(state)
@@ -374,6 +439,283 @@ async fn admin_databases(State(app): Shared, _admin: AdminUser) -> Result<Json<V
     Ok(Json(Value::Array(databases)))
 }
 
+fn admin_protected() -> ApiError {
+    ApiError::new(StatusCode::CONFLICT, "admin_protected")
+}
+
+fn user_json(u: &crate::store::UserInfo) -> Value {
+    json!({"name": u.name, "is_admin": u.is_admin, "disabled": u.disabled})
+}
+
+async fn list_users(State(app): Shared, _admin: AdminUser) -> Result<Json<Value>, ApiError> {
+    let users: Vec<Value> = app.store.list_users()?.iter().map(user_json).collect();
+    Ok(Json(Value::Array(users)))
+}
+
+#[derive(Deserialize)]
+struct NewUser {
+    name: String,
+    password: String,
+}
+
+async fn hash_in_background(password: String) -> Result<String, ApiError> {
+    tokio::task::spawn_blocking(move || crate::store::hash_password(&password))
+        .await
+        .map_err(|_| ApiError::internal())?
+        .map_err(|_| ApiError::internal())
+}
+
+async fn create_user(
+    State(app): Shared,
+    _admin: AdminUser,
+    ApiJson(body): ApiJson<NewUser>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if !valid_user_name(&body.name) || body.password.is_empty() {
+        return Err(ApiError::invalid_request());
+    }
+    let hash = hash_in_background(body.password).await?;
+    if !app.store.create_user(&body.name, &hash)? {
+        return Err(ApiError::new(StatusCode::CONFLICT, "user_exists"));
+    }
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"name": body.name, "is_admin": false, "disabled": false})),
+    ))
+}
+
+#[derive(Deserialize)]
+struct UserPatch {
+    name: Option<String>,
+    disabled: Option<bool>,
+    password: Option<String>,
+}
+
+async fn change_user(
+    State(app): Shared,
+    _admin: AdminUser,
+    Path(name): Path<String>,
+    ApiJson(body): ApiJson<UserPatch>,
+) -> Result<Json<Value>, ApiError> {
+    if body.name.as_deref().is_some_and(|n| !valid_user_name(n))
+        || body.password.as_deref().is_some_and(str::is_empty)
+    {
+        return Err(ApiError::invalid_request());
+    }
+    if app.store.is_admin(&name)? && (body.name.is_some() || body.disabled == Some(true)) {
+        return Err(admin_protected());
+    }
+    let password_hash = match body.password {
+        Some(p) => Some(hash_in_background(p).await?),
+        None => None,
+    };
+    let change = UserChange {
+        new_name: body.name.clone(),
+        disabled: body.disabled,
+        password_hash,
+    };
+    match app.store.change_user(&name, &change)? {
+        UserChanged::Done => {}
+        UserChanged::NotFound => return Err(ApiError::not_found()),
+        UserChanged::NameTaken => return Err(ApiError::new(StatusCode::CONFLICT, "user_exists")),
+    }
+    let current = body.name.unwrap_or(name);
+    let user = app
+        .store
+        .list_users()?
+        .into_iter()
+        .find(|u| u.name == current)
+        .ok_or_else(ApiError::internal)?;
+    Ok(Json(user_json(&user)))
+}
+
+async fn delete_user(
+    State(app): Shared,
+    _admin: AdminUser,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    if app.store.is_admin(&name)? {
+        return Err(admin_protected());
+    }
+    if app.store.delete_user(&name)? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::not_found())
+    }
+}
+
+#[derive(Deserialize)]
+struct RuleBody {
+    database: String,
+    /// A Published path; absent for the whole Database.
+    path: Option<String>,
+    effect: String,
+    permission: Option<String>,
+}
+
+fn rule_json(id: i64, r: &Rule) -> Value {
+    json!({
+        "id": id,
+        "database": r.database,
+        "path": r.path,
+        "effect": r.effect.as_str(),
+        "permission": r.permission.as_str(),
+    })
+}
+
+/// Checks a rule's body against the stored Databases and path rules.
+fn checked_rule(app: &AppState, user: &str, body: RuleBody) -> Result<Rule, ApiError> {
+    let effect = Effect::parse(&body.effect).ok_or_else(ApiError::invalid_request)?;
+    let permission = match body.permission.as_deref() {
+        None => Permission::Metadata,
+        Some(p) => Permission::parse(p).ok_or_else(ApiError::invalid_request)?,
+    };
+    let path = body
+        .path
+        .as_deref()
+        .map(normalise_path)
+        .transpose()
+        .map_err(|_| ApiError::invalid_request())?;
+    if !app.store.user_exists(user)? {
+        return Err(ApiError::not_found());
+    }
+    if app.store.is_admin(user)? {
+        // the Admin sees everything whatever the rules say
+        return Err(admin_protected());
+    }
+    if !app.store.database_exists(&body.database)? {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "unknown_database")
+            .with_args(json!({"database": body.database})));
+    }
+    Ok(Rule {
+        database: body.database,
+        path,
+        effect,
+        permission,
+    })
+}
+
+async fn list_rules(
+    State(app): Shared,
+    _admin: AdminUser,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    if !app.store.user_exists(&name)? {
+        return Err(ApiError::not_found());
+    }
+    let rules: Vec<Value> = app
+        .store
+        .rules_of(&name)?
+        .iter()
+        .map(|r| rule_json(r.id, &r.rule))
+        .collect();
+    Ok(Json(Value::Array(rules)))
+}
+
+async fn add_rule(
+    State(app): Shared,
+    _admin: AdminUser,
+    Path(name): Path<String>,
+    ApiJson(body): ApiJson<RuleBody>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let rule = checked_rule(&app, &name, body)?;
+    let id = app
+        .store
+        .add_rule(&name, &rule)?
+        .ok_or_else(ApiError::not_found)?;
+    Ok((StatusCode::CREATED, Json(rule_json(id, &rule))))
+}
+
+async fn replace_rule(
+    State(app): Shared,
+    _admin: AdminUser,
+    Path((name, id)): Path<(String, i64)>,
+    ApiJson(body): ApiJson<RuleBody>,
+) -> Result<Json<Value>, ApiError> {
+    let rule = checked_rule(&app, &name, body)?;
+    if app.store.replace_rule(&name, id, &rule)? {
+        Ok(Json(rule_json(id, &rule)))
+    } else {
+        Err(ApiError::not_found())
+    }
+}
+
+async fn delete_rule(
+    State(app): Shared,
+    _admin: AdminUser,
+    Path((name, id)): Path<(String, i64)>,
+) -> Result<StatusCode, ApiError> {
+    if app.store.delete_rule(&name, id)? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::not_found())
+    }
+}
+
+#[derive(Deserialize)]
+struct PreviewQuery {
+    database: Option<String>,
+}
+
+/// What `name` can see of each Database (or of one): the effective Rule set
+/// and how many Entries it leaves visible, computed on the same filtered
+/// views that searches use.
+async fn effective_rules(
+    State(app): Shared,
+    _admin: AdminUser,
+    Path(name): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<PreviewQuery>,
+) -> Result<Json<Value>, ApiError> {
+    tokio::task::spawn_blocking(move || preview(&app, &name, q.database.as_deref()))
+        .await
+        .map_err(|_| ApiError::internal())?
+        .map(Json)
+}
+
+fn preview(app: &AppState, name: &str, only: Option<&str>) -> Result<Value, ApiError> {
+    if !app.store.user_exists(name)? {
+        return Err(ApiError::not_found());
+    }
+    let names: Vec<String> = app
+        .store
+        .database_names()?
+        .into_iter()
+        .filter(|n| only.is_none_or(|o| o == n))
+        .collect();
+    if let Some(o) = only
+        && names.is_empty()
+    {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "unknown_database")
+            .with_args(json!({"database": o})));
+    }
+    let mut effective = effective_all(&app.store, name, &names)?;
+    let (databases, _) = app.databases()?;
+    let mut out = Vec::new();
+    for db in names {
+        let e = effective.remove(&db).ok_or_else(ApiError::internal)?;
+        let index = databases
+            .indexes()
+            .find(|i| i.database() == Some(db.as_str()));
+        let entries = match (&e.visibility, index) {
+            (Visibility::Hidden, _) => Some(0),
+            (_, None) => None,
+            (Visibility::Full, Some(i)) => Some(i.len()),
+            (Visibility::Restricted(rules), Some(i)) => Some(app.views.view(i, rules)?.len()),
+        };
+        out.push(json!({
+            "database": db,
+            "access": match e.visibility {
+                Visibility::Hidden => "none",
+                Visibility::Full => "full",
+                Visibility::Restricted(_) => "restricted",
+            },
+            "allow": e.allow.iter().map(|(p, perm)| json!({"path": p, "permission": perm.as_str()})).collect::<Vec<_>>(),
+            "deny": e.deny,
+            "entries": entries,
+        }));
+    }
+    Ok(Value::Array(out))
+}
+
 #[derive(Deserialize)]
 struct SearchRequest {
     query: String,
@@ -381,10 +723,10 @@ struct SearchRequest {
 
 async fn search(
     State(app): Shared,
-    _user: AuthUser,
+    user: AuthUser,
     ApiJson(req): ApiJson<SearchRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    tokio::task::spawn_blocking(move || run_search(&app, &req.query))
+    tokio::task::spawn_blocking(move || run_search(&app, &user.username, &req.query))
         .await
         .map_err(|_| ApiError::internal())?
         .map(Json)
@@ -404,14 +746,14 @@ fn warning_json(w: &SearchWarning) -> Value {
     }
 }
 
-fn run_search(app: &AppState, text: &str) -> Result<Value, ApiError> {
+fn run_search(app: &AppState, username: &str, text: &str) -> Result<Value, ApiError> {
     let bad_query = |e: locate64_core::QueryError| {
         ApiError::new(StatusCode::BAD_REQUEST, "invalid_query")
             .with_args(json!({"problem": e.message}))
             .at_position(e.position)
     };
     let query = Query::parse(text).map_err(bad_query)?;
-    let databases = app.databases()?;
+    let databases = app.databases_for(username)?;
     let ctx = SearchContext::system_clock();
     // Core offers no count-and-page in one pass, so the Query is evaluated
     // twice (count, then the first page).
@@ -437,8 +779,8 @@ fn run_search(app: &AppState, text: &str) -> Result<Value, ApiError> {
 mod tests {
     use super::*;
 
-    /// There is no way to create a non-Admin User through the API yet
-    /// (server/04), so this one test builds one in the store.
+    /// Builds the non-Admin User directly in the store, so this stays a
+    /// check of the Admin extractor alone.
     #[tokio::test]
     async fn admin_databases_is_forbidden_for_a_non_admin_user() {
         let dir = std::env::temp_dir().join(format!("l64-api-test-{}", random_token()));
@@ -452,7 +794,13 @@ mod tests {
         store
             .create_api_token("admin", "t", &hash_secret("admin-token"), 0)
             .unwrap();
-        let app = AppState::new(store, dir.clone(), None, Arc::new(crate::SystemClock));
+        let app = AppState::new(
+            store,
+            dir.clone(),
+            None,
+            Arc::new(crate::SystemClock),
+            Arc::new(|_: &str| {}),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {

@@ -1,4 +1,5 @@
 //! The state store: SQLite under the data directory.
+use crate::access::{Effect, Permission, Rule, StoredRule, normalise_path};
 use crate::{Seed, StartError};
 use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -25,6 +26,11 @@ impl From<rusqlite::Error> for StoreError {
 
 pub const ADMIN: &str = "admin";
 
+/// A User name: 1 to 200 characters, no surrounding spaces.
+pub fn valid_user_name(name: &str) -> bool {
+    !name.is_empty() && name.trim() == name && name.chars().count() <= crate::auth::MAX_NAME_CHARS
+}
+
 pub fn hash_password(password: &str) -> Result<String, String> {
     Argon2::default()
         .hash_password(password.as_bytes())
@@ -45,8 +51,29 @@ pub struct TokenInfo {
     pub created: u64,
 }
 
+/// A User as listed.
+pub struct UserInfo {
+    pub name: String,
+    pub is_admin: bool,
+    pub disabled: bool,
+}
+
+/// What to change on a User; `None` leaves a field alone.
+#[derive(Default)]
+pub struct UserChange {
+    pub new_name: Option<String>,
+    pub disabled: Option<bool>,
+    pub password_hash: Option<String>,
+}
+
+pub enum UserChanged {
+    Done,
+    NotFound,
+    NameTaken,
+}
+
 /// The latest schema version (`PRAGMA user_version`).
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// Brings the database up to [`SCHEMA_VERSION`] in one immediate
 /// transaction (so two starts cannot migrate at once); the version is read
@@ -116,6 +143,23 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
              PRAGMA user_version = 3;",
         )?;
     }
+    if version < 4 {
+        // Disabled Users, and Access rules. A NULL path is a rule on the
+        // whole Database. Rules follow their User like sessions do.
+        tx.execute_batch(
+            "ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0;
+             CREATE TABLE access_rules (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 username TEXT NOT NULL REFERENCES users(name) ON DELETE CASCADE ON UPDATE CASCADE,
+                 database TEXT NOT NULL,
+                 path TEXT,
+                 effect TEXT NOT NULL CHECK (effect IN ('allow', 'deny')),
+                 permission TEXT NOT NULL CHECK (permission IN ('metadata', 'content'))
+             );
+             CREATE INDEX access_rules_by_user ON access_rules (username);
+             PRAGMA user_version = 4;",
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -137,6 +181,86 @@ pub struct StoredDatabase {
     pub roots: Vec<StoredRoot>,
 }
 
+fn user_exists_in(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    Ok(conn
+        .query_row("SELECT 1 FROM users WHERE name = ?1", params![name], |_| {
+            Ok(())
+        })
+        .optional()?
+        .is_some())
+}
+
+fn database_exists_in(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM databases WHERE name = ?1",
+            params![name],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// Disables a User and deletes their sessions and API tokens, so enabling
+/// them again does not revive either.
+fn disable_user(conn: &Connection, name: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE users SET disabled = 1 WHERE name = ?1",
+        params![name],
+    )?;
+    conn.execute("DELETE FROM sessions WHERE username = ?1", params![name])?;
+    conn.execute("DELETE FROM api_tokens WHERE username = ?1", params![name])?;
+    Ok(())
+}
+
+/// Inserts a rule for an existing User; 0 rows when there is no such User.
+fn insert_rule(conn: &Connection, user: &str, rule: &Rule) -> rusqlite::Result<usize> {
+    conn.execute(
+        "INSERT INTO access_rules (username, database, path, effect, permission)
+         SELECT name, ?2, ?3, ?4, ?5 FROM users WHERE name = ?1",
+        params![
+            user,
+            rule.database,
+            rule.path,
+            rule.effect.as_str(),
+            rule.permission.as_str()
+        ],
+    )
+}
+
+fn rules_in(conn: &Connection, user: &str) -> Result<Vec<StoredRule>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, database, path, effect, permission FROM access_rules
+         WHERE username = ?1 ORDER BY id",
+    )?;
+    let rows = stmt
+        .query_map(params![user], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(id, database, path, effect, permission)| {
+            Ok(StoredRule {
+                id,
+                rule: Rule {
+                    database,
+                    path,
+                    effect: Effect::parse(&effect)
+                        .ok_or_else(|| StoreError(format!("corrupt effect `{effect}`")))?,
+                    permission: Permission::parse(&permission)
+                        .ok_or_else(|| StoreError(format!("corrupt permission `{permission}`")))?,
+                },
+            })
+        })
+        .collect()
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Store, StoreError> {
         let mut conn = Connection::open(path)?;
@@ -153,11 +277,19 @@ impl Store {
     /// Idempotent reconcile of the seed into the store: what the seed
     /// defines is made to match, what it leaves out is left alone.
     ///
+    /// A seeded User's `disabled` flag and `rules` are reconciled only when
+    /// the seed states them: a stated value wins on every start (so an Admin's
+    /// later change through the API is reverted by the next restart), an
+    /// absent one leaves the stored state alone. Changes are logged.
+    ///
+    /// Renaming a seed-defined User through the API makes the next start
+    /// create the seed's original name again (the renamed User stays too).
+    ///
     /// Note for the Admin password: while a seeded or environment password
     /// is configured, it is re-applied on every start, so a later password
     /// change through the API is reverted by the next restart. Remove the
     /// seeded password to let the stored one stand.
-    pub fn seed(&self, seed: &Seed) -> Result<(), StartError> {
+    pub fn seed(&self, seed: &Seed, log: &crate::LogSink) -> Result<(), StartError> {
         let store_err = |e: rusqlite::Error| StartError::Store(e.to_string());
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -209,6 +341,109 @@ impl Store {
                 params![db.name, db.transform, db.one_filesystem, roots],
             )
             .map_err(store_err)?;
+        }
+        for user in &seed.users {
+            let entity = format!("user `{}`", user.name);
+            conn.execute(
+                "INSERT OR IGNORE INTO users (name, password_hash, is_admin) VALUES (?1, NULL, 0)",
+                params![user.name],
+            )
+            .map_err(store_err)?;
+            if let Some(disabled) = user.disabled {
+                let current: bool = conn
+                    .query_row(
+                        "SELECT disabled FROM users WHERE name = ?1",
+                        params![user.name],
+                        |r| r.get(0),
+                    )
+                    .map_err(store_err)?;
+                if current != disabled {
+                    if disabled {
+                        disable_user(&conn, &user.name).map_err(store_err)?;
+                    } else {
+                        conn.execute(
+                            "UPDATE users SET disabled = 0 WHERE name = ?1",
+                            params![user.name],
+                        )
+                        .map_err(store_err)?;
+                    }
+                    log(&format!(
+                        "seed: user `{}` is now {}",
+                        user.name,
+                        if disabled { "disabled" } else { "enabled" }
+                    ));
+                }
+            }
+            if let Some(password) = &user.password {
+                let current: Option<String> = conn
+                    .query_row(
+                        "SELECT password_hash FROM users WHERE name = ?1",
+                        params![user.name],
+                        |r| r.get(0),
+                    )
+                    .map_err(store_err)?;
+                let unchanged = current.as_deref().is_some_and(|h| {
+                    Argon2::default()
+                        .verify_password(password.as_bytes(), h)
+                        .is_ok()
+                });
+                if !unchanged {
+                    let hash = hash_password(password).map_err(|problem| StartError::Seed {
+                        entity: entity.clone(),
+                        problem,
+                    })?;
+                    conn.execute(
+                        "UPDATE users SET password_hash = ?2 WHERE name = ?1",
+                        params![user.name, hash],
+                    )
+                    .map_err(store_err)?;
+                }
+            }
+            // the seed defines the User's rules only when it has a `rules` key
+            let Some(rules) = &user.rules else {
+                continue;
+            };
+            let mut wanted = Vec::new();
+            for rule in rules {
+                let known = database_exists_in(&conn, &rule.database).map_err(store_err)?;
+                if !known {
+                    return Err(StartError::Seed {
+                        entity,
+                        problem: format!("a rule names the unknown database `{}`", rule.database),
+                    });
+                }
+                let path = rule
+                    .path
+                    .as_deref()
+                    .map(normalise_path)
+                    .transpose()
+                    .map_err(|e| StartError::Seed {
+                        entity: entity.clone(),
+                        problem: e.to_string(),
+                    })?;
+                wanted.push(Rule {
+                    database: rule.database.clone(),
+                    path,
+                    effect: rule.effect,
+                    permission: rule.permission,
+                });
+            }
+            let stored = rules_in(&conn, &user.name).map_err(|e| StartError::Store(e.0))?;
+            if stored.iter().map(|r| &r.rule).ne(wanted.iter()) {
+                conn.execute(
+                    "DELETE FROM access_rules WHERE username = ?1",
+                    params![user.name],
+                )
+                .map_err(store_err)?;
+                for rule in &wanted {
+                    insert_rule(&conn, &user.name, rule).map_err(store_err)?;
+                }
+                log(&format!(
+                    "seed: the rules of user `{}` were changed to match the seed ({} rules)",
+                    user.name,
+                    wanted.len()
+                ));
+            }
         }
         Ok(())
     }
@@ -263,6 +498,123 @@ impl Store {
             .collect()
     }
 
+    pub fn user_exists(&self, name: &str) -> Result<bool, StoreError> {
+        Ok(user_exists_in(&self.conn.lock().unwrap(), name)?)
+    }
+
+    pub fn list_users(&self) -> Result<Vec<UserInfo>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT name, is_admin, disabled FROM users ORDER BY rowid")?;
+        let users = stmt
+            .query_map([], |r| {
+                Ok(UserInfo {
+                    name: r.get(0)?,
+                    is_admin: r.get(1)?,
+                    disabled: r.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(users)
+    }
+
+    /// Creates a (non-Admin) User; `false` when the name is taken.
+    pub fn create_user(&self, name: &str, password_hash: &str) -> Result<bool, StoreError> {
+        let n = self.conn.lock().unwrap().execute(
+            "INSERT OR IGNORE INTO users (name, password_hash, is_admin) VALUES (?1, ?2, 0)",
+            params![name, password_hash],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Changes a User in one transaction.
+    pub fn change_user(&self, name: &str, change: &UserChange) -> Result<UserChanged, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        if !user_exists_in(&tx, name)? {
+            return Ok(UserChanged::NotFound);
+        }
+        if let Some(disabled) = change.disabled {
+            if disabled {
+                disable_user(&tx, name)?;
+            } else {
+                tx.execute(
+                    "UPDATE users SET disabled = 0 WHERE name = ?1",
+                    params![name],
+                )?;
+            }
+        }
+        if let Some(hash) = &change.password_hash {
+            tx.execute(
+                "UPDATE users SET password_hash = ?2 WHERE name = ?1",
+                params![name, hash],
+            )?;
+        }
+        if let Some(new_name) = &change.new_name
+            && new_name != name
+        {
+            if user_exists_in(&tx, new_name)? {
+                return Ok(UserChanged::NameTaken);
+            }
+            tx.execute(
+                "UPDATE users SET name = ?2 WHERE name = ?1",
+                params![name, new_name],
+            )?;
+        }
+        tx.commit()?;
+        Ok(UserChanged::Done)
+    }
+
+    /// Deletes a User with their sessions, tokens and rules.
+    pub fn delete_user(&self, name: &str) -> Result<bool, StoreError> {
+        let n = self
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM users WHERE name = ?1", params![name])?;
+        Ok(n == 1)
+    }
+
+    /// The User's Access rules, in creation order.
+    pub fn rules_of(&self, user: &str) -> Result<Vec<StoredRule>, StoreError> {
+        rules_in(&self.conn.lock().unwrap(), user)
+    }
+
+    /// Adds a rule for `user`; `None` when there is no such User.
+    pub fn add_rule(&self, user: &str, rule: &Rule) -> Result<Option<i64>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let n = insert_rule(&conn, user, rule)?;
+        Ok((n == 1).then(|| conn.last_insert_rowid()))
+    }
+
+    /// Replaces one of `user`'s rules; `false` when they have no such rule.
+    pub fn replace_rule(&self, user: &str, id: i64, rule: &Rule) -> Result<bool, StoreError> {
+        let n = self.conn.lock().unwrap().execute(
+            "UPDATE access_rules SET database = ?3, path = ?4, effect = ?5, permission = ?6
+             WHERE id = ?2 AND username = ?1",
+            params![
+                user,
+                id,
+                rule.database,
+                rule.path,
+                rule.effect.as_str(),
+                rule.permission.as_str()
+            ],
+        )?;
+        Ok(n == 1)
+    }
+
+    pub fn delete_rule(&self, user: &str, id: i64) -> Result<bool, StoreError> {
+        let n = self.conn.lock().unwrap().execute(
+            "DELETE FROM access_rules WHERE id = ?2 AND username = ?1",
+            params![user, id],
+        )?;
+        Ok(n == 1)
+    }
+
+    pub fn database_exists(&self, name: &str) -> Result<bool, StoreError> {
+        Ok(database_exists_in(&self.conn.lock().unwrap(), name)?)
+    }
+
     pub fn is_admin(&self, user: &str) -> Result<bool, StoreError> {
         Ok(self
             .conn
@@ -300,14 +652,15 @@ impl Store {
             .lock()
             .unwrap()
             .query_row(
-                "SELECT name, password_hash FROM users WHERE name = ?1",
+                "SELECT name, CASE WHEN disabled = 0 THEN password_hash END FROM users WHERE name = ?1",
                 params![user],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
         let (name, hash) = match &row {
             Some((n, Some(h))) => (Some(n), h.as_str()),
-            // no such user, or one without a password: nothing can match
+            // no such user, a disabled one, or one without a password:
+            // nothing can match
             Some((_, None)) | None => (None, self.dummy_hash.as_str()),
         };
         let ok = Argon2::default()
@@ -345,7 +698,8 @@ impl Store {
             .lock()
             .unwrap()
             .query_row(
-                "SELECT username FROM sessions WHERE hash = ?1 AND expires > ?2",
+                "SELECT username FROM sessions JOIN users ON users.name = sessions.username
+                 WHERE sessions.hash = ?1 AND sessions.expires > ?2 AND users.disabled = 0",
                 params![secret_hash, now as i64],
                 |r| r.get(0),
             )
@@ -393,7 +747,8 @@ impl Store {
             .lock()
             .unwrap()
             .query_row(
-                "SELECT username FROM api_tokens WHERE hash = ?1",
+                "SELECT username FROM api_tokens JOIN users ON users.name = api_tokens.username
+                 WHERE api_tokens.hash = ?1 AND users.disabled = 0",
                 params![secret_hash],
                 |r| r.get(0),
             )

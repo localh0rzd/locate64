@@ -573,6 +573,7 @@ async fn reseeding_does_not_replace_an_index_an_update_has_since_made_newer() {
             index_source: Some(src),
             ..SeedDatabase::default()
         }],
+        ..Seed::default()
     };
     let s = start(options(state.path(), seed(a.clone()))).await.unwrap();
     assert_eq!(s.search_total("pw", "*.txt").await.0, 1);
@@ -599,6 +600,7 @@ async fn the_admin_searches_every_database() {
     let seed = Seed {
         admin_password: Some("pw".into()),
         databases,
+        ..Seed::default()
     };
     let s = start(options(state.path(), seed)).await.unwrap();
     let (total, body) = s.search_total("pw", "*.txt").await;
@@ -622,6 +624,7 @@ async fn corrupt_stored_roots_are_an_error_not_an_empty_list() {
             name: "main".into(),
             ..SeedDatabase::default()
         }],
+        ..Seed::default()
     };
     let s = start(options(state.path(), seed)).await.unwrap();
     rusqlite::Connection::open(state.path().join("state.sqlite3"))
