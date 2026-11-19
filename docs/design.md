@@ -109,7 +109,8 @@ One grammar, parsed in the core and shared by every client. GUI and web filter w
 
 - **Bare terms** match the name: substring by default; `*`/`?` wildcards turn the term into a whole-name glob. A term that contains a path separator matches the full path.
 - Terms are **ANDed**. `-term` negates. `OR` and parentheses group alternatives.
-- Modifiers (initial set): `path:`, `ext:`, `type:file|dir|link`, `size:` (`>`, `<`, ranges, units; matches files, or folders by Folder size when combined with `type:dir`), `modified:` / `created:` (dates, ranges, relative like `7d`), `regex:`, `case:`, `fold:off`, `db:`, `source:`.
+- Modifiers (initial set): `path:`, `ext:`, `type:file|dir|link`, `size:` (see below), `modified:` / `created:` (dates, ranges, relative like `7d`), `regex:`, `case:`, `fold:off`, `db:`, `source:`.
+- `size:` grammar: `N` (exact), `>N`, `<N`, `>=N`, `<=N`, or an inclusive range `A..B` (both ends required, `A <= B`). `N` is digits with an optional unit `K`, `M`, `G` or `T` (case-insensitive, binary multiples: `K` = 1024); a bare number is bytes. No other unit spellings (`GB`, `KiB`) and no decimals; a bad value is a parse error positioned at the offending bound. By default `size:` matches files only (never folders or symlinks). It matches folders by Folder size when a positive `type:dir` is among the operands of the same or an enclosing AND (a parenthesised group counts: `(type:dir foo) size:>1G`). The scope is inherited by everything nested in that AND, including `-size:` and `OR` groups; `OR` alternatives are scoped independently (`(type:dir size:>1G) OR size:>10M` is files-only on the right), and a negated `-type:dir` never scopes its siblings.
 - Case-insensitive by default.
 
 ---

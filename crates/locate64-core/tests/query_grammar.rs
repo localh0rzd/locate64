@@ -261,7 +261,7 @@ fn modifier_without_value_or_with_bad_type_value_is_an_error() {
 
 #[test]
 fn modifiers_not_yet_evaluable_are_rejected_not_ignored() {
-    assert_eq!(err("a size:>1G").1, 2);
+    assert_eq!(err("a created:>1G").1, 2);
     let (msg, pos) = err("ext:x");
     assert_eq!(
         (msg.as_str(), pos),

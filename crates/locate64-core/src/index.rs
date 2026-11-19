@@ -498,6 +498,10 @@ impl Index {
         self.join_path(i, Index::stored_case_folded)
     }
 
+    pub(crate) fn size(&self, i: usize) -> u64 {
+        self.sizes[i]
+    }
+
     /// Derived `FolderTotals` for a directory; `None` otherwise.
     pub(crate) fn folder_totals(&self, i: usize) -> Option<FolderTotals> {
         (self.kinds[i] == EntryKind::Dir).then(|| self.folder_totals[i])

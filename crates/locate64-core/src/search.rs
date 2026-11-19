@@ -126,11 +126,37 @@ fn term_matches(t: &Term, c: &Candidate) -> bool {
     }
 }
 
-fn expr_matches(e: &Expr, c: &Candidate) -> bool {
+/// Whether an AND's operands include a positive `type:dir`.
+fn scopes_to_dirs(e: &Expr) -> bool {
+    matches!(e, Expr::And { operands, .. } if operands.iter().any(is_type_dir))
+}
+
+/// Whether `e` is a positive `type:dir`, or a group holding one in an AND.
+fn is_type_dir(e: &Expr) -> bool {
+    match e {
+        Expr::Modifier(m) => matches!(m.parsed(), ModifierValue::Type(EntryKind::Dir)),
+        Expr::Group { inner, .. } => is_type_dir(inner) || scopes_to_dirs(inner),
+        _ => false,
+    }
+}
+
+/// `dir_scope`: a `size:` here matches directories by Folder size. It is set
+/// by a positive `type:dir` among the operands of an enclosing AND (and
+/// inherited by everything nested in that AND, including under `-` and `OR`);
+/// `OR` alternatives and negated `type:dir` never set it for their siblings.
+fn expr_matches(e: &Expr, c: &Candidate, dir_scope: bool) -> bool {
     match e {
         Expr::Term(t) => term_matches(t, c),
         Expr::Modifier(m) => match m.parsed() {
             ModifierValue::Type(k) => *k == c.kind,
+            ModifierValue::Size(range) => match c.kind {
+                EntryKind::File => range.contains(c.index.size(c.i)),
+                EntryKind::Dir if dir_scope => c
+                    .index
+                    .folder_totals(c.i)
+                    .is_some_and(|t| range.contains(t.size)),
+                _ => false,
+            },
             ModifierValue::Case(Some(t)) => term_matches(t, c),
             ModifierValue::Case(None) => true,
             ModifierValue::Regex(r) => {
@@ -142,10 +168,13 @@ fn expr_matches(e: &Expr, c: &Candidate) -> bool {
                 r.is_match(text, c.case_all)
             }
         },
-        Expr::Not { operand, .. } => !expr_matches(operand, c),
-        Expr::And { operands, .. } => operands.iter().all(|e| expr_matches(e, c)),
-        Expr::Or { alternatives, .. } => alternatives.iter().any(|e| expr_matches(e, c)),
-        Expr::Group { inner, .. } => expr_matches(inner, c),
+        Expr::Not { operand, .. } => !expr_matches(operand, c, dir_scope),
+        Expr::And { operands, .. } => {
+            let scope = dir_scope || scopes_to_dirs(e);
+            operands.iter().all(|e| expr_matches(e, c, scope))
+        }
+        Expr::Or { alternatives, .. } => alternatives.iter().any(|e| expr_matches(e, c, dir_scope)),
+        Expr::Group { inner, .. } => expr_matches(inner, c, dir_scope),
     }
 }
 
@@ -165,6 +194,6 @@ impl Query {
             ),
             path: OnceCell::new(),
         };
-        expr_matches(expr, &candidate)
+        expr_matches(expr, &candidate, false)
     }
 }

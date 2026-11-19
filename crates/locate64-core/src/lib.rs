@@ -22,7 +22,8 @@ pub use index::{
     BuildError, BuiltIndex, Entry, EntryFlags, EntryKind, Index, IndexBuilder, LoadError,
 };
 pub use query::{
-    Expr, Modifier, ModifierName, ModifierValue, Query, QueryError, RegexPattern, Term, TermKind,
+    Expr, Modifier, ModifierName, ModifierValue, Query, QueryError, RegexPattern, SizeRange, Term,
+    TermKind,
 };
 #[cfg(feature = "native")]
 pub use scanner::{ErrorReport, PathError, ScanError, ScanResult, scan};

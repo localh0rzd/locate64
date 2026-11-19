@@ -177,7 +177,7 @@ impl ModifierName {
     fn is_evaluable(self) -> bool {
         matches!(
             self,
-            ModifierName::Type | ModifierName::Case | ModifierName::Regex
+            ModifierName::Type | ModifierName::Size | ModifierName::Case | ModifierName::Regex
         )
     }
 }
@@ -186,10 +186,117 @@ impl ModifierName {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModifierValue {
     Type(EntryKind),
+    Size(SizeRange),
     /// `case:term` carries the case-sensitive term; a bare `case:` carries
     /// `None` and makes the whole Query case-sensitive.
     Case(Option<Term>),
     Regex(RegexPattern),
+}
+
+/// A comparison operator in front of a modifier value.
+#[derive(Clone, Copy)]
+enum Cmp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+}
+
+impl Cmp {
+    /// Splits a leading operator off `text`; no operator means `Eq`.
+    fn split(text: &str) -> (Cmp, &str) {
+        const OPS: [(&str, Cmp); 4] = [
+            ("<=", Cmp::Le),
+            (">=", Cmp::Ge),
+            ("<", Cmp::Lt),
+            (">", Cmp::Gt),
+        ];
+        OPS.iter()
+            .find_map(|&(op, cmp)| text.strip_prefix(op).map(|rest| (cmp, rest)))
+            .unwrap_or((Cmp::Eq, text))
+    }
+}
+
+/// A `size:` value as an inclusive byte range. Units are binary multiples
+/// (`K` = 1024) and only `K`, `M`, `G`, `T` (case-insensitive) exist; a bare
+/// number is bytes. Accepted forms: `N`, `>N`, `<N`, `>=N`, `<=N` and `A..B`
+/// (inclusive both ends).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SizeRange {
+    min: u64,
+    max: u64,
+}
+
+fn size_err<T>(what: &str, position: usize) -> Result<T, QueryError> {
+    err(
+        format!("invalid size: {what} (expected e.g. `>1G`, `<10K`, `1M..10M`)"),
+        position,
+    )
+}
+
+impl SizeRange {
+    /// Whether `bytes` lies in the range. Used for file size, and for Folder
+    /// size when the `size:` is scoped to directories.
+    pub fn contains(&self, bytes: u64) -> bool {
+        self.min <= bytes && bytes <= self.max
+    }
+
+    /// `base` is the byte offset of `text` in the Query, for error positions.
+    fn parse(text: &str, base: usize) -> Result<SizeRange, QueryError> {
+        if let Some((lo, hi)) = text.split_once("..") {
+            let min = Self::bytes(lo, base)?;
+            let max = Self::bytes(hi, base + lo.len() + 2)?;
+            if min > max {
+                return size_err("range start is larger than its end", base);
+            }
+            return Ok(SizeRange { min, max });
+        }
+        let (cmp, rest) = Cmp::split(text);
+        let n = Self::bytes(rest, base + text.len() - rest.len())?;
+        // An unreachable bound (`<0`, `>` the largest u64) is an empty range.
+        let empty = SizeRange { min: 1, max: 0 };
+        Ok(match cmp {
+            Cmp::Lt => n
+                .checked_sub(1)
+                .map_or(empty, |max| SizeRange { min: 0, max }),
+            Cmp::Le => SizeRange { min: 0, max: n },
+            Cmp::Gt => n
+                .checked_add(1)
+                .map_or(empty, |min| SizeRange { min, max: u64::MAX }),
+            Cmp::Ge => SizeRange {
+                min: n,
+                max: u64::MAX,
+            },
+            Cmp::Eq => SizeRange { min: n, max: n },
+        })
+    }
+
+    /// One bound such as `10G`, found at byte offset `at` in the Query.
+    fn bytes(text: &str, at: usize) -> Result<u64, QueryError> {
+        let digits_end = text
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(text.len());
+        let (digits, unit) = text.split_at(digits_end);
+        if digits.is_empty() {
+            return size_err(&format!("`{text}` has no number"), at);
+        }
+        let multiplier: u64 = match unit.to_ascii_lowercase().as_str() {
+            "" => 1,
+            "k" => 1 << 10,
+            "m" => 1 << 20,
+            "g" => 1 << 30,
+            "t" => 1 << 40,
+            _ => {
+                return size_err(&format!("unknown unit in `{text}` (use K, M, G or T)"), at);
+            }
+        };
+        digits
+            .parse::<u64>()
+            .ok()
+            .and_then(|n| n.checked_mul(multiplier))
+            .map_or_else(|| size_err(&format!("`{text}` is too large"), at), Ok)
+    }
 }
 
 /// A validated `regex:` pattern, compiled for both case modes. Matched
@@ -555,6 +662,9 @@ impl<'a> Parser<'a> {
                 value_start,
             );
         }
+        // Where the value text starts: just inside the opening quote if quoted.
+        let value_pos =
+            value_range.start + usize::from(self.src[value_range.clone()].starts_with('"'));
         let parsed = match name {
             ModifierName::Type => ModifierValue::Type(match value.to_ascii_lowercase().as_str() {
                 "file" => EntryKind::File,
@@ -563,10 +673,11 @@ impl<'a> Parser<'a> {
                 _ => {
                     return err(
                         format!("unknown type `{value}` (expected file, dir or link)"),
-                        value_range.start,
+                        value_pos,
                     );
                 }
             }),
+            ModifierName::Size => ModifierValue::Size(SizeRange::parse(&value, value_pos)?),
             ModifierName::Case => {
                 if value.is_empty() {
                     if self.peek() == Some('(') {
@@ -608,7 +719,7 @@ impl<'a> Parser<'a> {
                             .rev()
                             .find_map(|l| l.strip_prefix("error: "))
                             .unwrap_or(text.lines().next().unwrap_or("syntax error"));
-                        return err(format!("invalid regex: {reason}"), value_range.start);
+                        return err(format!("invalid regex: {reason}"), value_pos);
                     }
                 }
             }

@@ -4,10 +4,10 @@
 
 **Blocked by:** 01 (Folder size and Entry count on directory Hits)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `type:dir size:>X` returns only folders whose Folder size is greater than X
-- [ ] Ranges and units work, e.g. `type:dir size:10G..50G`
-- [ ] `type:dir size:<1K` finds empty and near-empty folders
-- [ ] `size:>X` without `type:dir` still returns files only, never folders
-- [ ] Tested through the core API with fixture trees
+- [x] `type:dir size:>X` returns only folders whose Folder size is greater than X
+- [x] Ranges and units work, e.g. `type:dir size:10G..50G`
+- [x] `type:dir size:<1K` finds empty and near-empty folders
+- [x] `size:>X` without `type:dir` still returns files only, never folders
+- [x] Tested through the core API with fixture trees
