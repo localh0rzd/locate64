@@ -1,6 +1,6 @@
 //! The serializable view of a Hit shared by the CLI and the Server.
 use crate::hit::{Hit, HitExtras, RankClass};
-use crate::index::{Entry, EntryFlags, EntryKind, FolderTotals};
+use crate::index::{Entry, EntryFlags, EntryKind, FolderTotals, last_segment};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
@@ -92,13 +92,26 @@ impl From<WireHit> for Hit {
             .folder_size
             .zip(w.entry_count)
             .map(|(size, entry_count)| FolderTotals { size, entry_count });
-        let ranges = |r: Vec<[usize; 2]>| r.into_iter().map(|[a, b]| a..b).collect();
+        // A Server's ranges are untrusted: keep only those that slice `text`.
+        let ranges = |r: Vec<[usize; 2]>, text: &str| -> Vec<std::ops::Range<usize>> {
+            r.into_iter()
+                .filter(|&[a, b]| {
+                    a <= b
+                        && b <= text.len()
+                        && text.is_char_boundary(a)
+                        && text.is_char_boundary(b)
+                })
+                .map(|[a, b]| a..b)
+                .collect()
+        };
+        let name_ranges = ranges(w.name_match_ranges, last_segment(&entry.published_path));
+        let path_ranges = ranges(w.path_match_ranges, &entry.published_path);
         let extras = HitExtras {
             database: w.database,
             rank_class: w.rank_class,
             folded_name: w.folded_name,
-            name_ranges: ranges(w.name_match_ranges),
-            path_ranges: ranges(w.path_match_ranges),
+            name_ranges,
+            path_ranges,
         };
         Hit::new(entry, folder, extras)
     }

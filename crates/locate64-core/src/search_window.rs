@@ -8,10 +8,15 @@ mod chips;
 use crate::hit::Hit;
 pub use crate::message::{Message, MessageArg};
 use crate::query::{Query, QueryErrorKind};
+use crate::remap::remap_path;
 use crate::search::{Direction, Order, SortKey, compare_hits, hit_fold_key};
+use crate::server_token::normalise_server_url;
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
+pub use crate::remap::RemapRule;
 pub use chips::{Chip, ChipState, ChipView};
 
 /// Typing pause before a local search starts.
@@ -105,6 +110,15 @@ pub struct Platform {}
 /// Something that happened, reported by the host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SearchWindowEvent {
+    /// A Server's Remap rules were loaded or edited, in priority order (the
+    /// first rule that matches a Published path wins, ADR-0006). They apply
+    /// to Hits of that Server's Sources only; local Hits are never remapped.
+    RemapRulesChanged {
+        /// The Server, as in [`Source::server`] (URL form is normalised on both sides).
+        server: String,
+        /// The rules, replacing that Server's earlier ones.
+        rules: Vec<RemapRule>,
+    },
     /// The Query text was edited.
     QueryChanged(String),
     /// A debounce timer requested earlier has elapsed.
@@ -282,6 +296,11 @@ pub enum SearchWindowCommand {
     },
 }
 
+/// The key Remap rules are stored under: the Server URL, normalised.
+fn server_key(server: &str) -> String {
+    normalise_server_url(server).unwrap_or_else(|| server.to_string())
+}
+
 /// A Details column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Column {
@@ -358,6 +377,15 @@ pub struct Row {
     pub source: SourceId,
     /// The Hit.
     pub hit: Hit,
+    /// The Path column text: for a Server Hit, the Published path remapped by
+    /// the Server's Remap rules (unchanged when no rule matches); for a local
+    /// Hit, the path as indexed. Renderers read everything else (the name's
+    /// match ranges, the Published path for a tooltip, the Folded name for the
+    /// ≈ marker) from `hit`.
+    pub path: String,
+    /// Byte ranges of the Query terms in `path`, for highlighting. Text
+    /// replaced by a Remap rule is not highlighted.
+    pub path_ranges: Vec<Range<usize>>,
     /// The Source's readable name for the Source column, e.g. `media (srv.test)`.
     pub source_name: Arc<str>,
 }
@@ -568,6 +596,8 @@ pub struct SearchWindow {
     /// Why the last chip edit did nothing; cleared by the next chip event,
     /// cursor move or Query edit.
     chip_notice: Option<Message>,
+    /// Remap rules per Server (keyed by its normalised URL), first match wins.
+    remap_rules: HashMap<String, Vec<RemapRule>>,
 }
 
 impl SearchWindow {
@@ -608,12 +638,16 @@ impl SearchWindow {
             cursor: 0,
             added_chips: Vec::new(),
             chip_notice: None,
+            remap_rules: HashMap::new(),
         }
     }
 
     /// Feeds one event to the model.
     pub fn send(&mut self, event: SearchWindowEvent) {
         match event {
+            SearchWindowEvent::RemapRulesChanged { server, rules } => {
+                self.remap_rules.insert(server_key(&server), rules);
+            }
             SearchWindowEvent::QueryChanged(text) => {
                 self.query_error = None;
                 self.chip_notice = None;
@@ -875,12 +909,39 @@ impl SearchWindow {
             .filter(|(_, state)| state.checked)
             .flat_map(|(pos, state)| {
                 state.hits.iter().map(move |hit| {
+                    let (path, prefix) = match (&state.source.server, state.source.kind) {
+                        (Some(server), SourceKind::Server) => {
+                            self.remap_rules.get(&server_key(server))
+                        }
+                        _ => None,
+                    }
+                    .map_or_else(
+                        || (hit.published_path().to_string(), None),
+                        |rules| remap_path(rules, hit.published_path()),
+                    );
+                    let path_ranges = hit
+                        .path_match_ranges()
+                        .iter()
+                        .filter_map(|r| match prefix {
+                            None => Some(r.clone()),
+                            Some(p) => {
+                                // Text the rule replaced is no longer shown.
+                                let start = r.start.max(p.published_len);
+                                (start < r.end).then(|| {
+                                    start - p.published_len + p.target_len
+                                        ..r.end - p.published_len + p.target_len
+                                })
+                            }
+                        })
+                        .collect();
                     (
                         pos,
                         hit_fold_key(order, hit),
                         Row {
                             source: state.source.id.clone(),
                             hit: hit.clone(),
+                            path,
+                            path_ranges,
                             source_name: state.column_name.clone(),
                         },
                     )

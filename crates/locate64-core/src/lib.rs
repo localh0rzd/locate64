@@ -16,6 +16,7 @@ mod index;
 mod message;
 mod query;
 mod regex_literals;
+mod remap;
 mod rules;
 #[cfg(feature = "native")]
 mod scanner;
@@ -48,6 +49,7 @@ pub use query::{
     DateRange, Expr, Modifier, ModifierName, ModifierValue, PathFilter, Query, QueryError,
     QueryErrorKind, RegexPattern, SizeRange, Term, TermKind,
 };
+pub use remap::{RemapRule, RemappedPrefix, remap_path};
 pub use rules::{FilterError, InvalidRulePath, RulePath, RuleSet};
 #[cfg(feature = "native")]
 pub use scanner::{ErrorReport, PathError, ScanError, ScanResult, scan};
