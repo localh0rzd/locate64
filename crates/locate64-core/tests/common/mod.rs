@@ -48,6 +48,15 @@ pub fn bytes_of(entries: impl IntoIterator<Item = Entry>, transform: Option<&str
     builder.build().expect("builds")
 }
 
+/// Like `bytes_of`, stamping the given Index version into the header.
+pub fn bytes_of_version(entries: impl IntoIterator<Item = Entry>, version: u64) -> Vec<u8> {
+    let mut builder = IndexBuilder::new().version(version);
+    for e in entries {
+        builder.add(e);
+    }
+    builder.build().expect("builds")
+}
+
 /// Builds an Index from Entries (in any order), serializes it and loads it back.
 pub fn index_of(entries: impl IntoIterator<Item = Entry>) -> Index {
     Index::load(bytes_of(entries, None)).expect("index loads")
