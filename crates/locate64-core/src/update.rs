@@ -71,6 +71,14 @@ pub fn index_path(data_dir: &Path, database: &str) -> PathBuf {
     data_dir.join(format!("{database}.l64"))
 }
 
+/// The files that make up a Database's stored Index: the Index file and the
+/// sidecar of derived totals beside it.
+pub fn index_files(data_dir: &Path, database: &str) -> [PathBuf; 2] {
+    let index = index_path(data_dir, database);
+    let totals = crate::index::totals_cache_path(&index);
+    [index, totals]
+}
+
 /// Where a Database's Update lock lives inside `data_dir`.
 pub fn lock_path(data_dir: &Path, database: &str) -> PathBuf {
     data_dir.join(format!("{database}.lock"))

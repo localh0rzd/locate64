@@ -240,7 +240,7 @@ async fn the_seed_file_alone_can_set_everything() {
         s.databases("filepw").await,
         json!([{
             "name": "shares",
-            "transform": "und-t-und-latn-d0-ascii",
+            "transform": "und-t-und-latn-d0-ascii", "schedule": null, "remap_suggestions": [],
             "one_filesystem": false,
             "roots": [{"scan_path": "/mnt/a", "published_path": "/srv/a", "exclude": ["*.tmp"]}],
         }])
@@ -284,7 +284,7 @@ async fn environment_variables_replace_or_override_each_seed_setting() {
     assert_eq!(
         by_name("shares"),
         json!({
-            "name": "shares", "transform": null, "one_filesystem": true,
+            "name": "shares", "transform": null, "schedule": null, "remap_suggestions": [], "one_filesystem": true,
             "roots": [
                 {"scan_path": "/mnt/b", "published_path": "/srv/b", "exclude": ["*.tmp", "cache"]},
                 {"scan_path": "/mnt/c", "published_path": "/mnt/c", "exclude": ["*.tmp", "cache"]},
@@ -398,7 +398,7 @@ async fn a_server_01_state_store_is_migrated_in_place() {
     assert_eq!(s.sign_in("old-password").await.status(), 200);
     assert_eq!(
         s.databases("old-password").await,
-        json!([{"name": "legacy", "transform": null, "one_filesystem": true, "roots": []}])
+        json!([{"name": "legacy", "transform": null, "one_filesystem": true, "roots": [], "schedule": null, "remap_suggestions": []}])
     );
 }
 

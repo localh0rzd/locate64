@@ -93,6 +93,21 @@ impl RuleSet {
     pub fn permits(&self, path: &str) -> bool {
         self.allow.iter().any(|r| r.covers(path)) && !self.deny.iter().any(|r| r.covers(path))
     }
+
+    /// Whether a prefix `path` (NFC) concerns what these rules show: it lies
+    /// inside an allowed subtree, or is an ancestor of one (so a rule about
+    /// the share's top reaches whoever sees part of it), and no deny covers
+    /// it. Unlike [`RuleSet::permits`] this admits ancestors, so it is for
+    /// matching path prefixes (suggested Remap rules), not Entries.
+    pub fn concerns_prefix(&self, path: &str) -> bool {
+        let denied = |p: &str| self.deny.iter().any(|r| r.covers(p));
+        !denied(path)
+            && self
+                .allow
+                .iter()
+                .filter(|a| !denied(&a.0))
+                .any(|a| a.covers(path) || is_ancestor(path, &a.0))
+    }
 }
 
 impl Index {
@@ -153,6 +168,42 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prefix_concerns_a_rule_set_inside_or_above_an_allow_unless_denied() {
+        let rules = RuleSet::new()
+            .allow("/r/pub")
+            .unwrap()
+            .deny("/r/pub/secret")
+            .unwrap();
+        for (path, expected) in [
+            ("/r/pub", true),
+            ("/r/pub/a", true),
+            ("/r", true),
+            ("/", true),
+            ("/r/top", false),
+            ("/other", false),
+            ("/r/pub/secret", false),
+            ("/r/pub/secret/x", false),
+        ] {
+            assert_eq!(rules.concerns_prefix(path), expected, "{path}");
+        }
+        let denied_top = RuleSet::new().allow("/r/pub").unwrap().deny("/r").unwrap();
+        assert!(!denied_top.concerns_prefix("/r"));
+        assert!(!denied_top.concerns_prefix("/r/pub"));
+        // an allow that a deny wipes out shows nothing, ancestors included
+        assert!(!denied_top.concerns_prefix("/"));
+        let wiped = RuleSet::new().allow("/a/b").unwrap().deny("/a/b").unwrap();
+        assert!(!wiped.concerns_prefix("/a"));
+        assert!(!wiped.concerns_prefix("/a/b"));
+        // a sibling that merely shares leading characters is not related
+        let pub_only = RuleSet::new().allow("/r/pub").unwrap();
+        assert!(!pub_only.concerns_prefix("/r/pubx"));
+        assert!(!pub_only.concerns_prefix("/r/pu"));
+        let whole = RuleSet::new().allow("/").unwrap();
+        assert!(whole.concerns_prefix("/"));
+        assert!(whole.concerns_prefix("/anything/at/all"));
+    }
 
     #[test]
     fn rule_paths_with_empty_dot_or_dotdot_segments_are_refused() {

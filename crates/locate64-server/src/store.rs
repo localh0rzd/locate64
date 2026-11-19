@@ -73,7 +73,7 @@ pub enum UserChanged {
 }
 
 /// The latest schema version (`PRAGMA user_version`).
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 /// Brings the database up to [`SCHEMA_VERSION`] in one immediate
 /// transaction (so two starts cannot migrate at once); the version is read
@@ -160,6 +160,14 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
              PRAGMA user_version = 4;",
         )?;
     }
+    if version < 5 {
+        // Update schedule and suggested Remap rules (JSON) per Database.
+        tx.execute_batch(
+            "ALTER TABLE databases ADD COLUMN schedule TEXT;
+             ALTER TABLE databases ADD COLUMN remap_suggestions TEXT NOT NULL DEFAULT '[]';
+             PRAGMA user_version = 5;",
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -173,12 +181,72 @@ pub struct StoredRoot {
     pub exclude: Vec<String>,
 }
 
+/// A suggested Remap rule (ADR-0006): a prefix of a Published path and the
+/// path where the Admin suggests clients reach the same files. Only
+/// Published paths are stored.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredRemap {
+    pub from: String,
+    pub to: String,
+}
+
 /// A Database definition as persisted.
 pub struct StoredDatabase {
     pub name: String,
     pub transform: Option<String>,
     pub one_filesystem: bool,
     pub roots: Vec<StoredRoot>,
+    /// The Update schedule as the Admin wrote it, e.g. `every 6h`.
+    pub schedule: Option<String>,
+    pub remap_suggestions: Vec<StoredRemap>,
+}
+
+const DATABASE_COLUMNS: &str =
+    "name, transform, one_filesystem, roots, schedule, remap_suggestions";
+
+fn database_row(r: &rusqlite::Row) -> rusqlite::Result<StoredDatabase> {
+    let name: String = r.get(0)?;
+    let corrupt = |what: &str, e: serde_json::Error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            format!("corrupt {what} stored for database `{name}`: {e}").into(),
+        )
+    };
+    let roots: String = r.get(3)?;
+    let remap: String = r.get(5)?;
+    Ok(StoredDatabase {
+        transform: r.get(1)?,
+        one_filesystem: r.get(2)?,
+        roots: serde_json::from_str(&roots).map_err(|e| corrupt("roots", e))?,
+        schedule: r.get(4)?,
+        remap_suggestions: serde_json::from_str(&remap).map_err(|e| corrupt("remap rules", e))?,
+        name,
+    })
+}
+
+fn database_in(conn: &Connection, name: &str) -> Result<Option<StoredDatabase>, StoreError> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {DATABASE_COLUMNS} FROM databases WHERE name = ?1"),
+            params![name],
+            database_row,
+        )
+        .optional()?)
+}
+
+fn write_database(conn: &Connection, db: &StoredDatabase) -> Result<usize, StoreError> {
+    let roots = serde_json::to_string(&db.roots).map_err(|e| StoreError(e.to_string()))?;
+    let remap =
+        serde_json::to_string(&db.remap_suggestions).map_err(|e| StoreError(e.to_string()))?;
+    Ok(conn.execute(
+        "INSERT INTO databases (name, transform, one_filesystem, roots, schedule, remap_suggestions)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(name) DO UPDATE SET transform = excluded.transform,
+             one_filesystem = excluded.one_filesystem, roots = excluded.roots,
+             schedule = excluded.schedule, remap_suggestions = excluded.remap_suggestions",
+        params![db.name, db.transform, db.one_filesystem, roots, db.schedule, remap],
+    )?)
 }
 
 fn user_exists_in(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
@@ -470,32 +538,64 @@ impl Store {
     /// Every Database's definition, in registration order.
     pub fn database_definitions(&self) -> Result<Vec<StoredDatabase>, StoreError> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT name, transform, one_filesystem, roots FROM databases ORDER BY rowid",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {DATABASE_COLUMNS} FROM databases ORDER BY rowid"
+        ))?;
         let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, bool>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?
+            .query_map([], database_row)?
             .collect::<Result<Vec<_>, _>>()?;
-        rows.into_iter()
-            .map(|(name, transform, one_filesystem, roots)| {
-                let roots = serde_json::from_str(&roots).map_err(|e| {
-                    StoreError(format!("corrupt roots stored for database `{name}`: {e}"))
-                })?;
-                Ok(StoredDatabase {
-                    name,
-                    transform,
-                    one_filesystem,
-                    roots,
-                })
-            })
-            .collect()
+        Ok(rows)
+    }
+
+    pub fn database_definition(&self, name: &str) -> Result<Option<StoredDatabase>, StoreError> {
+        database_in(&self.conn.lock().unwrap(), name)
+    }
+
+    /// Registers a new Database; `false` when the name is taken.
+    pub fn create_database(&self, db: &StoredDatabase) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        if database_exists_in(&conn, &db.name)? {
+            return Ok(false);
+        }
+        write_database(&conn, db)?;
+        Ok(true)
+    }
+
+    /// Reads, changes and writes one Database's definition in one
+    /// transaction. `None` when there is no such Database; the change is
+    /// kept only when `change` succeeds. Returns the stored definition.
+    pub fn change_database<E>(
+        &self,
+        name: &str,
+        change: impl FnOnce(&mut StoredDatabase) -> Result<(), E>,
+    ) -> Result<Option<Result<StoredDatabase, E>>, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let Some(mut db) = database_in(&tx, name)? else {
+            return Ok(None);
+        };
+        match change(&mut db) {
+            Ok(()) => {
+                write_database(&tx, &db)?;
+                tx.commit()?;
+                Ok(Some(Ok(db)))
+            }
+            Err(e) => Ok(Some(Err(e))),
+        }
+    }
+
+    /// Deletes a Database definition and the Access rules that name it, so a
+    /// later Database of the same name starts without them.
+    pub fn delete_database(&self, name: &str) -> Result<bool, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM access_rules WHERE database = ?1",
+            params![name],
+        )?;
+        let n = tx.execute("DELETE FROM databases WHERE name = ?1", params![name])?;
+        tx.commit()?;
+        Ok(n == 1)
     }
 
     pub fn user_exists(&self, name: &str) -> Result<bool, StoreError> {

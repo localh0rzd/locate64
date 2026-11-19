@@ -4,6 +4,7 @@ mod access;
 mod api;
 mod auth;
 mod clock;
+mod definitions;
 mod error;
 mod ratelimit;
 mod results;
@@ -249,6 +250,7 @@ impl Server {
         let log: LogSink = options
             .log
             .unwrap_or_else(|| Arc::new(|line: &str| eprintln!("{line}")));
+        api::sweep_tombstones(&options.data_dir, &log);
         store.seed(&options.seed, &log)?;
         let setup_token = if store
             .admin_has_password()

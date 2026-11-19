@@ -53,6 +53,19 @@ impl ApiError {
             .with_args(json!({"database": name}))
     }
 
+    /// A body whose fields were rejected: `args.errors` lists each field
+    /// with the problem found.
+    pub fn invalid_fields(
+        code: &'static str,
+        errors: Vec<crate::definitions::FieldError>,
+    ) -> ApiError {
+        let errors: Vec<Value> = errors
+            .into_iter()
+            .map(|e| json!({"field": e.field, "problem": e.problem}))
+            .collect();
+        ApiError::new(StatusCode::BAD_REQUEST, code).with_args(json!({"errors": errors}))
+    }
+
     pub fn result_expired() -> ApiError {
         ApiError::new(StatusCode::GONE, "result_expired")
     }

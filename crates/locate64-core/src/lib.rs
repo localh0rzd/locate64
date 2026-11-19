@@ -48,6 +48,6 @@ pub use scanner::{ErrorReport, PathError, ScanError, ScanResult, scan};
 pub use search::{Direction, Order, SearchContext, SearchOptions, SortKey};
 #[cfg(feature = "native")]
 pub use update::{
-    UpdateError, UpdateOptions, UpdateReport, default_data_dir, index_path, lock_path, update,
-    update_with,
+    UpdateError, UpdateOptions, UpdateReport, default_data_dir, index_files, index_path, lock_path,
+    update, update_with,
 };

@@ -17,3 +17,7 @@
 ## Comments
 
 - From server/02: seeding schedules (story 3) belongs here; extend the seed reconcile and its `LOCATE64_*` variables to cover them.
+- From server/05: `GET /api/v1/databases` derives `update_state` (`idle`/`never_updated`/`unreadable`) and `last_updated` (Index file mtime) from the Index file as a stopgap. Switch both to Update history here and add `running`/`failed` states (additive under v1). The `transform` shown is the definition's, which can differ from the one the current Index was built with after a PUT; consider reporting the built-with Transform. Schedules are stored per Database (only `every <n>m|h|d` accepted) but nothing consumes them yet.
+- From server/05: paged results (ResultStore) aren't invalidated when a Database is deleted or its Index version changes; non-Admins lose them via the visibility re-check, but the Admin keeps reading pages until TTL. Index-version invalidation belongs here.
+- From server/05: Roots are addressed by position (`roots/{index}`), so two concurrent Admin edits can hit the wrong Root; `change_roots` runs several `Config::parse` probes under the global store mutex. Both acceptable for now; revisit if multi-Admin editing matters.
+- From server/05: schedules accept only `every <n>m|h|d` (n capped); story 42 asks for "cron-like or interval", so add cron parsing here. Also `api.rs` has grown large (auth, users, search, Database admin); consider moving Database/Remap handlers into their own module when adding Update endpoints.

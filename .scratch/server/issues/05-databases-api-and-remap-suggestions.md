@@ -4,13 +4,13 @@
 
 **Blocked by:** 04
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The list includes only visible Databases with the listed fields; Entry count reflects the User's view
-- [ ] A hidden Database's name never appears in any response for that User
-- [ ] Admin can create, edit and delete Databases and Roots; invalid ones are rejected with field-level errors
-- [ ] Scan paths never appear in non-Admin responses
-- [ ] Suggested Remap rules can be set by the Admin and read by Users who can see the Database
+- [x] The list includes only visible Databases with the listed fields; Entry count reflects the User's view
+- [x] A hidden Database's name never appears in any response for that User
+- [x] Admin can create, edit and delete Databases and Roots; invalid ones are rejected with field-level errors
+- [x] Scan paths never appear in non-Admin responses
+- [x] Suggested Remap rules can be set by the Admin and read by Users who can see the Database
 
 ## Comments
 
