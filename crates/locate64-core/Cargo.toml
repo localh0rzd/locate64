@@ -1,0 +1,9 @@
+[package]
+name = "locate64-core"
+description = "Index format, query parser and search engine shared by all locate64 clients"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

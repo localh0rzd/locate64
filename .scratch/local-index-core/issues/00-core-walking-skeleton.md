@@ -4,11 +4,11 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] A test helper builds an Index from an in-memory tree of Entries (files, directories, symlinks with size and mtime), and later issues can reuse it
-- [ ] The Index stores Entries in stable path order with positional parent references, and loading it back gives the same Entries
-- [ ] A bare term returns the Hits whose name contains it, case-insensitively
-- [ ] `type:file`, `type:dir` and `type:link` restrict Hits to that Entry type, alone or with a bare term
-- [ ] File Hits expose Published path, name, type and `size` through a public Hit view
-- [ ] Tests go only through the core public API (Query in, Hits out) and don't inspect the column layout
+- [x] A test helper builds an Index from an in-memory tree of Entries (files, directories, symlinks with size and mtime), and later issues can reuse it
+- [x] The Index stores Entries in stable path order with positional parent references, and loading it back gives the same Entries
+- [x] A bare term returns the Hits whose name contains it, case-insensitively
+- [x] `type:file`, `type:dir` and `type:link` restrict Hits to that Entry type, alone or with a bare term
+- [x] File Hits expose Published path, name, type and `size` through a public Hit view
+- [x] Tests go only through the core public API (Query in, Hits out) and don't inspect the column layout

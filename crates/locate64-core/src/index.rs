@@ -1,0 +1,344 @@
+//! The Index: its in-memory builder, the serialized format and its reader.
+
+/// The type of an [`Entry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Dir,
+    Link,
+}
+
+impl EntryKind {
+    fn to_byte(self) -> u8 {
+        match self {
+            EntryKind::File => 0,
+            EntryKind::Dir => 1,
+            EntryKind::Link => 2,
+        }
+    }
+
+    fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            0 => Some(EntryKind::File),
+            1 => Some(EntryKind::Dir),
+            2 => Some(EntryKind::Link),
+            _ => None,
+        }
+    }
+}
+
+/// One indexed file, directory or symlink, identified by its Published path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub published_path: String,
+    pub kind: EntryKind,
+    /// Files only; 0 for directories and symlinks.
+    pub size: u64,
+    /// Modified time in seconds since the Unix epoch.
+    pub mtime: i64,
+}
+
+/// Collects Entries (in any order) and serializes them into an Index.
+#[derive(Default)]
+pub struct IndexBuilder {
+    entries: Vec<Entry>,
+}
+
+/// Why a set of Entries cannot be built into an Index.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BuildError {
+    /// The Entry's parent directory is not in the set (but one of its
+    /// ancestors is).
+    MissingParent { published_path: String },
+    /// The same Published path was added more than once.
+    DuplicatePath { published_path: String },
+}
+
+impl std::fmt::Display for BuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BuildError::MissingParent { published_path } => {
+                write!(f, "parent directory of `{published_path}` is missing")
+            }
+            BuildError::DuplicatePath { published_path } => {
+                write!(f, "`{published_path}` was added more than once")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BuildError {}
+
+const MAGIC: &[u8; 4] = b"L64I";
+const FORMAT_VERSION: u32 = 1;
+const NO_PARENT: u32 = u32::MAX;
+
+/// Strips trailing slashes, except for the filesystem root `/` itself.
+fn normalise(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() && path.starts_with('/') {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+fn path_order(a: &str, b: &str) -> std::cmp::Ordering {
+    a.split('/').cmp(b.split('/'))
+}
+
+/// The path of the directory that directly contains `path`, if it has one.
+fn parent_path(path: &str) -> Option<&str> {
+    let (head, _) = path.rsplit_once('/')?;
+    Some(if head.is_empty() { "/" } else { head })
+}
+
+fn is_ancestor(ancestor: &str, path: &str) -> bool {
+    path.len() > ancestor.len()
+        && path.starts_with(ancestor)
+        && (ancestor.ends_with('/') || path.as_bytes()[ancestor.len()] == b'/')
+}
+
+pub(crate) fn last_segment(path: &str) -> &str {
+    if path == "/" {
+        path
+    } else {
+        path.rsplit('/').next().unwrap_or(path)
+    }
+}
+
+impl IndexBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add(&mut self, mut entry: Entry) {
+        entry.published_path = normalise(&entry.published_path).to_string();
+        self.entries.push(entry);
+    }
+
+    /// Sorts into stable path order (depth-first, by name) and serializes.
+    ///
+    /// Every Entry that has an ancestor in the set must also have its direct
+    /// parent in the set; Entries without any ancestor are Roots.
+    pub fn build(mut self) -> Result<Vec<u8>, BuildError> {
+        self.entries
+            .sort_by(|a, b| path_order(&a.published_path, &b.published_path));
+        let n = self.entries.len();
+        let mut parents = Vec::with_capacity(n);
+        let mut names: Vec<u8> = Vec::new();
+        let mut offsets: Vec<u32> = Vec::with_capacity(n + 1);
+        // Stack of (position, path) of the current chain of ancestors.
+        let mut stack: Vec<(u32, &str)> = Vec::new();
+        for (pos, e) in self.entries.iter().enumerate() {
+            let path = e.published_path.as_str();
+            if pos > 0 && self.entries[pos - 1].published_path == path {
+                return Err(BuildError::DuplicatePath {
+                    published_path: path.to_string(),
+                });
+            }
+            while stack.last().is_some_and(|&(_, p)| !is_ancestor(p, path)) {
+                stack.pop();
+            }
+            offsets.push(names.len() as u32);
+            match stack.last() {
+                Some(&(ppos, p)) => {
+                    if parent_path(path) != Some(p) {
+                        return Err(BuildError::MissingParent {
+                            published_path: path.to_string(),
+                        });
+                    }
+                    parents.push(ppos);
+                    names.extend_from_slice(last_segment(path).as_bytes());
+                }
+                None => {
+                    parents.push(NO_PARENT);
+                    // Roots store their full Published path.
+                    names.extend_from_slice(path.as_bytes());
+                }
+            }
+            if e.kind == EntryKind::Dir {
+                stack.push((pos as u32, path));
+            }
+        }
+        offsets.push(names.len() as u32);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&(n as u32).to_le_bytes());
+        for p in &parents {
+            out.extend_from_slice(&p.to_le_bytes());
+        }
+        out.extend(self.entries.iter().map(|e| e.kind.to_byte()));
+        for e in &self.entries {
+            out.extend_from_slice(&e.size.to_le_bytes());
+        }
+        for e in &self.entries {
+            out.extend_from_slice(&e.mtime.to_le_bytes());
+        }
+        for o in &offsets {
+            out.extend_from_slice(&o.to_le_bytes());
+        }
+        out.extend_from_slice(&names);
+        Ok(out)
+    }
+}
+
+/// The bytes are not a valid Index.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LoadError(&'static str);
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "invalid index: {}", self.0)
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+/// A loaded Index. Entries are held in stable path order.
+pub struct Index {
+    parents: Vec<u32>,
+    kinds: Vec<EntryKind>,
+    sizes: Vec<u64>,
+    mtimes: Vec<i64>,
+    offsets: Vec<u32>,
+    names: String,
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], LoadError> {
+        if self.0.len() < n {
+            return Err(LoadError("truncated"));
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Ok(a)
+    }
+
+    fn u32(&mut self) -> Result<u32, LoadError> {
+        Ok(self.u32_column(1)?[0])
+    }
+
+    fn column<const W: usize, T>(
+        &mut self,
+        n: usize,
+        f: impl Fn([u8; W]) -> T,
+    ) -> Result<Vec<T>, LoadError> {
+        let len = n.checked_mul(W).ok_or(LoadError("too large"))?;
+        let (chunks, rest) = self.take(len)?.as_chunks::<W>();
+        debug_assert!(rest.is_empty());
+        Ok(chunks.iter().map(|&b| f(b)).collect())
+    }
+
+    fn u32_column(&mut self, n: usize) -> Result<Vec<u32>, LoadError> {
+        self.column(n, u32::from_le_bytes)
+    }
+
+    fn u64_column(&mut self, n: usize) -> Result<Vec<u64>, LoadError> {
+        self.column(n, u64::from_le_bytes)
+    }
+
+    fn i64_column(&mut self, n: usize) -> Result<Vec<i64>, LoadError> {
+        self.column(n, i64::from_le_bytes)
+    }
+
+    fn kind_column(&mut self, n: usize) -> Result<Vec<EntryKind>, LoadError> {
+        self.column(n, |[b]| EntryKind::from_byte(b))?
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or(LoadError("bad entry type"))
+    }
+}
+
+impl Index {
+    pub fn load(bytes: impl AsRef<[u8]>) -> Result<Index, LoadError> {
+        let mut r = Reader(bytes.as_ref());
+        if r.take(4)? != MAGIC {
+            return Err(LoadError("bad magic"));
+        }
+        if r.u32()? != FORMAT_VERSION {
+            return Err(LoadError("unsupported format version"));
+        }
+        let n = r.u32()? as usize;
+        let parents = r.u32_column(n)?;
+        let kinds = r.kind_column(n)?;
+        let sizes = r.u64_column(n)?;
+        let mtimes = r.i64_column(n)?;
+        let offsets = r.u32_column(n + 1)?;
+        let names = String::from_utf8(r.0.to_vec()).map_err(|_| LoadError("names not utf-8"))?;
+        let valid_offsets = offsets.windows(2).all(|w| w[0] <= w[1])
+            && offsets.last().is_some_and(|&l| l as usize == names.len())
+            && offsets.iter().all(|&o| names.is_char_boundary(o as usize));
+        let valid_parents = parents
+            .iter()
+            .enumerate()
+            .all(|(i, &p)| p == NO_PARENT || (p as usize) < i);
+        if !valid_offsets || !valid_parents {
+            return Err(LoadError("inconsistent columns"));
+        }
+        Ok(Index {
+            parents,
+            kinds,
+            sizes,
+            mtimes,
+            offsets,
+            names,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.kinds.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.kinds.is_empty()
+    }
+
+    pub(crate) fn kind(&self, i: usize) -> EntryKind {
+        self.kinds[i]
+    }
+
+    /// The name column value: a child's last segment, but a Root's full
+    /// Published path.
+    fn stored_name_or_root_path(&self, i: usize) -> &str {
+        &self.names[self.offsets[i] as usize..self.offsets[i + 1] as usize]
+    }
+
+    /// The last path segment (`/` for the filesystem root).
+    pub(crate) fn name(&self, i: usize) -> &str {
+        last_segment(self.stored_name_or_root_path(i))
+    }
+
+    fn published_path(&self, i: usize) -> String {
+        let stored = self.stored_name_or_root_path(i);
+        match self.parents[i] {
+            NO_PARENT => stored.to_string(),
+            p => {
+                let parent = self.published_path(p as usize);
+                if parent.ends_with('/') {
+                    format!("{parent}{stored}")
+                } else {
+                    format!("{parent}/{stored}")
+                }
+            }
+        }
+    }
+
+    pub(crate) fn entry(&self, i: usize) -> Entry {
+        Entry {
+            published_path: self.published_path(i),
+            kind: self.kinds[i],
+            size: self.sizes[i],
+            mtime: self.mtimes[i],
+        }
+    }
+
+    /// All Entries, in stable path order.
+    pub fn entries(&self) -> Vec<Entry> {
+        (0..self.len()).map(|i| self.entry(i)).collect()
+    }
+}
