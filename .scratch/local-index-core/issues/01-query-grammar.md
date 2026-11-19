@@ -4,13 +4,13 @@
 
 **Blocked by:** 00
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Bare term matches as a substring of the name; `*.mkv` matches whole names only (not `foo.mkv.part`)
-- [ ] A term with a path separator matches the full Published path
-- [ ] AND, `-term`, `OR` and nested parentheses evaluate correctly
-- [ ] Quoted terms match spaces and syntax characters literally
-- [ ] `OR`/`or` and `Type:`/`type:` are accepted alike
-- [ ] The public AST gives the byte range of every term and modifier
-- [ ] Unbalanced parentheses, a dangling `OR`, an unknown modifier and an unterminated quote each give an error with position
-- [ ] Tests go only through the core public API (Query in, Hits or error out)
+- [x] Bare term matches as a substring of the name; `*.mkv` matches whole names only (not `foo.mkv.part`)
+- [x] A term with a path separator matches the full Published path
+- [x] AND, `-term`, `OR` and nested parentheses evaluate correctly
+- [x] Quoted terms match spaces and syntax characters literally
+- [x] `OR`/`or` and `Type:`/`type:` are accepted alike
+- [x] The public AST gives the byte range of every term and modifier
+- [x] Unbalanced parentheses, a dangling `OR`, an unknown modifier and an unterminated quote each give an error with position
+- [x] Tests go only through the core public API (Query in, Hits or error out)

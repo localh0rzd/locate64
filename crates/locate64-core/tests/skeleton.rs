@@ -168,7 +168,6 @@ fn an_entry_whose_parent_directory_is_missing_is_rejected() {
 #[test]
 fn names_never_contain_a_slash() {
     let index = index_of([dir("/data", 1), dir("/data/x", 1), file("/data/x/y", 1, 1)]);
-    assert!(run(&index, "x/").is_empty());
     for h in index.search(&Query::parse("").unwrap()) {
         assert!(!h.name().contains('/'));
     }

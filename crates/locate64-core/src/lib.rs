@@ -10,4 +10,4 @@ mod search;
 
 pub use hit::Hit;
 pub use index::{BuildError, Entry, EntryKind, Index, IndexBuilder, LoadError};
-pub use query::{Query, QueryError};
+pub use query::{Expr, Modifier, ModifierName, ModifierValue, Query, QueryError, Term, TermKind};

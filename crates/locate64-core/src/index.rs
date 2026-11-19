@@ -313,7 +313,7 @@ impl Index {
         last_segment(self.stored_name_or_root_path(i))
     }
 
-    fn published_path(&self, i: usize) -> String {
+    pub(crate) fn published_path(&self, i: usize) -> String {
         let stored = self.stored_name_or_root_path(i);
         match self.parents[i] {
             NO_PARENT => stored.to_string(),
