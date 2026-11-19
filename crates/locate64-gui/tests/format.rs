@@ -13,3 +13,111 @@ fn modified_time_is_shown_in_utc() {
     assert_eq!(modified_text(0), "1970-01-01 00:00");
     assert_eq!(modified_text(1_700_000_000), "2023-11-14 22:13");
 }
+
+use locate64_core::search_window::{
+    Message, MessageArg, Platform, SearchWindow, SearchWindowEvent as Ev, Source, SourceHealth,
+    SourceId,
+};
+use locate64_gui::format::{SidebarLine, message_text, sidebar_lines};
+
+fn mixed() -> SearchWindow {
+    SearchWindow::new(
+        vec![
+            Source::local("home"),
+            Source::server("media@http://a", "http://a", "media"),
+            Source::server("docs@http://a", "http://a", "docs"),
+            Source::server("x@http://b", "http://b", "x"),
+        ],
+        Platform::default(),
+    )
+}
+
+fn texts(lines: &[SidebarLine]) -> Vec<(bool, String)> {
+    lines
+        .iter()
+        .map(|l| (l.is_header, l.text.clone()))
+        .collect()
+}
+
+#[test]
+fn sidebar_groups_rows_under_their_server_label() {
+    let w = mixed();
+    let lines = sidebar_lines(&w.view().sidebar);
+    assert_eq!(
+        texts(&lines),
+        vec![
+            (true, "Local".to_string()),
+            (false, "home".to_string()),
+            (true, "http://a".to_string()),
+            (false, "media".to_string()),
+            (false, "docs".to_string()),
+            (true, "http://b".to_string()),
+            (false, "x".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn sidebar_row_carries_checkbox_health_and_detail_text() {
+    let mut w = mixed();
+    let media = SourceId::new("media@http://a");
+    w.send(Ev::SourceToggled {
+        source: media.clone(),
+        checked: false,
+    });
+    w.send(Ev::SourceHealthChanged {
+        source: media.clone(),
+        health: SourceHealth::Unreachable,
+    });
+    w.send(Ev::LastSyncedChanged {
+        source: media.clone(),
+        age_secs: Some(7200),
+    });
+    w.send(Ev::UpdateProgressChanged {
+        source: media.clone(),
+        percent: Some(40),
+    });
+    let lines = sidebar_lines(&w.view().sidebar);
+    let line = lines.iter().find(|l| l.text == "media").unwrap();
+    assert_eq!(line.source, Some(media));
+    assert!(!line.checked);
+    assert!(line.unreachable);
+    assert_eq!(line.detail, "synced 2 hours ago, updating 40%");
+}
+
+#[test]
+fn sidebar_row_without_detail_has_empty_detail() {
+    let lines = sidebar_lines(&mixed().view().sidebar);
+    assert_eq!(lines[1].detail, "");
+    assert!(lines[1].checked && !lines[1].unreachable);
+}
+
+#[test]
+fn model_messages_render_as_english() {
+    let m = |id, args| Message { id, args };
+    assert_eq!(
+        message_text(&m(
+            "warning-sources-unreachable",
+            vec![("count", MessageArg::Number(2))]
+        )),
+        "2 Sources unreachable"
+    );
+    assert_eq!(
+        message_text(&m(
+            "warning-sources-unreachable",
+            vec![("count", MessageArg::Number(1))]
+        )),
+        "1 Source unreachable"
+    );
+    assert_eq!(
+        message_text(&m(
+            "warning-sources-unreachable-synced",
+            vec![
+                ("count", MessageArg::Number(1)),
+                ("age", MessageArg::Number(2)),
+                ("age_unit", MessageArg::Text("hours".into())),
+            ]
+        )),
+        "1 Source unreachable \u{2014} showing Synced index from 2 hours ago"
+    );
+}

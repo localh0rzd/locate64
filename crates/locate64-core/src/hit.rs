@@ -4,7 +4,20 @@ use std::ops::Range;
 /// How well a Hit's name matches the Query, the primary key of Ranked order.
 /// Variants are ordered best first. Globs, regexes and Queries without a name
 /// term (only path terms or modifiers) rank as `Substring`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum RankClass {
     /// The whole name equals a term.
     Exact,

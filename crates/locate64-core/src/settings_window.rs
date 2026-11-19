@@ -6,6 +6,7 @@
 //! and unknown keys survive; validation is the core [`Config`] module's.
 
 pub use crate::message::{Message, MessageArg};
+use crate::server_token::normalise_server_url;
 use crate::{Config, ConfigError, ServerDef, TokenStorage};
 use toml_edit::{DocumentMut, Item};
 
@@ -867,32 +868,6 @@ fn remove_server(doc: &mut DocumentMut, url: &str) {
     if servers.is_empty() {
         doc.remove("servers");
     }
-}
-
-/// `http`/`https` URL with a host (lowercased) and no user info, without
-/// trailing slashes; `None` if it is not one.
-fn normalise_server_url(input: &str) -> Option<String> {
-    let input = input.trim();
-    let (scheme, rest) = input.split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return None;
-    }
-    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let host = &rest[..host_end];
-    if host.is_empty()
-        || host.starts_with(':')
-        || host.contains('@')
-        || rest.chars().any(char::is_whitespace)
-    {
-        return None;
-    }
-    let url = format!(
-        "{scheme}://{}{}",
-        host.to_ascii_lowercase(),
-        &rest[host_end..]
-    );
-    Some(url.trim_end_matches('/').to_string())
 }
 
 /// The Servers in `doc`'s `[servers]` table; none when that table is bad.

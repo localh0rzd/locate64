@@ -1,7 +1,9 @@
 //! What the results table and empty state show, as plain text.
 
 use locate64_core::civil_from_unix;
-use locate64_core::search_window::{Mode, Row, ViewState};
+use locate64_core::search_window::{
+    Message, MessageArg, Mode, Row, Sidebar, SourceHealth, SourceId, ViewState,
+};
 
 /// The text cells of one result row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -10,6 +12,8 @@ pub struct RowCells {
     pub path: String,
     pub size: String,
     pub modified: String,
+    /// The Source column's text.
+    pub source: String,
 }
 
 /// The cells the table shows for a row.
@@ -19,6 +23,7 @@ pub fn row_cells(row: &Row) -> RowCells {
         path: row.hit.published_path().to_string(),
         size: size_text(row.hit.display_size()),
         modified: modified_text(row.hit.mtime()),
+        source: row.source_name.to_string(),
     }
 }
 
@@ -62,4 +67,85 @@ pub fn modified_text(unix_seconds: i64) -> String {
         "{:04}-{:02}-{:02} {:02}:{:02}",
         t.year, t.month, t.day, t.hour, t.minute
     )
+}
+
+/// One line of the Sources sidebar: a group header or a Source row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SidebarLine {
+    /// A header names a group (local Databases or one Server); it has no checkbox.
+    pub is_header: bool,
+    /// The group name or the Source's Database name.
+    pub text: String,
+    /// The Source a row's checkbox toggles; `None` for headers.
+    pub source: Option<SourceId>,
+    pub checked: bool,
+    /// Shows the unreachable icon.
+    pub unreachable: bool,
+    /// "synced 2 hours ago, updating 40%"; empty when neither applies.
+    pub detail: String,
+}
+
+/// The sidebar's groups flattened into lines: a header per group, then its rows.
+pub fn sidebar_lines(sidebar: &Sidebar) -> Vec<SidebarLine> {
+    let mut lines = Vec::new();
+    for group in &sidebar.groups {
+        lines.push(SidebarLine {
+            is_header: true,
+            text: group.server.clone().unwrap_or_else(|| "Local".to_string()),
+            source: None,
+            checked: false,
+            unreachable: false,
+            detail: String::new(),
+        });
+        for row in &group.rows {
+            let mut detail = Vec::new();
+            if let Some(m) = &row.last_synced {
+                detail.push(message_text(m));
+            }
+            if let Some(p) = row.update_progress {
+                detail.push(format!("updating {p}%"));
+            }
+            lines.push(SidebarLine {
+                is_header: false,
+                text: row.display_name.clone(),
+                source: Some(row.source.clone()),
+                checked: row.checked,
+                unreachable: row.health == SourceHealth::Unreachable,
+                detail: detail.join(", "),
+            });
+        }
+    }
+    lines
+}
+
+fn arg_text(args: &[(&'static str, MessageArg)], name: &str) -> String {
+    match args.iter().find(|(n, _)| *n == name) {
+        Some((_, MessageArg::Number(n))) => n.to_string(),
+        Some((_, MessageArg::Text(t))) => t.clone(),
+        None => String::new(),
+    }
+}
+
+/// English text of a model message.
+// TODO(search-window/16 later pass): replace with the shared Fluent catalogs.
+pub fn message_text(message: &Message) -> String {
+    let count = arg_text(&message.args, "count");
+    let sources = if count == "1" { "Source" } else { "Sources" };
+    let age = arg_text(&message.args, "age");
+    let unit = arg_text(&message.args, "age_unit");
+    let unit = if age == "1" {
+        unit.trim_end_matches('s')
+    } else {
+        &unit
+    };
+    match message.id {
+        "warning-sources-unreachable" => format!("{count} {sources} unreachable"),
+        "warning-sources-unreachable-synced" => {
+            format!(
+                "{count} {sources} unreachable \u{2014} showing Synced index from {age} {unit} ago"
+            )
+        }
+        "sidebar-last-synced" => format!("synced {age} {unit} ago"),
+        other => other.to_string(),
+    }
 }

@@ -6,6 +6,7 @@
 use crate::hit::Hit;
 pub use crate::message::{Message, MessageArg};
 use crate::search::{Order, compare_hits};
+use std::sync::Arc;
 
 /// Typing pause before a local search starts.
 const LOCAL_DEBOUNCE_MS: u32 = 150;
@@ -35,6 +36,19 @@ pub struct Source {
     kind: SourceKind,
     /// The Server's name, for grouping its Databases; `None` for local Sources.
     server: Option<String>,
+    /// The Database's own name, as the sidebar shows it.
+    display_name: String,
+}
+
+impl Source {
+    /// The name the Source column shows: the Database name, with the Server
+    /// in brackets for a Server's Database.
+    fn column_name(&self) -> String {
+        match &self.server {
+            Some(server) => format!("{} ({server})", self.display_name),
+            None => self.display_name.clone(),
+        }
+    }
 }
 
 /// Where a Source is searched.
@@ -50,19 +64,26 @@ pub enum SourceKind {
 impl Source {
     /// A local Database Source with the given id.
     pub fn local(id: impl Into<String>) -> Source {
+        let id = SourceId::new(id);
         Source {
-            id: SourceId::new(id),
             kind: SourceKind::Local,
             server: None,
+            display_name: id.as_str().to_string(),
+            id,
         }
     }
 
     /// A Database on a Server, searched by Server search.
-    pub fn server(id: impl Into<String>, server: impl Into<String>) -> Source {
+    pub fn server(
+        id: impl Into<String>,
+        server: impl Into<String>,
+        display_name: impl Into<String>,
+    ) -> Source {
         Source {
             id: SourceId::new(id),
             kind: SourceKind::Server,
             server: Some(server.into()),
+            display_name: display_name.into(),
         }
     }
 }
@@ -225,6 +246,8 @@ pub struct Row {
     pub source: SourceId,
     /// The Hit.
     pub hit: Hit,
+    /// The Source's readable name for the Source column, e.g. `media (srv.test)`.
+    pub source_name: Arc<str>,
 }
 
 /// Whether a Source can be reached.
@@ -251,6 +274,8 @@ pub struct SourceRow {
     pub last_synced: Option<Message>,
     /// The Server's name, for grouping; `None` for local Sources.
     pub server: Option<String>,
+    /// The Database's name as the sidebar shows it.
+    pub display_name: String,
     /// Update progress, 0 to 100, while its Database is updating.
     pub update_progress: Option<u8>,
 }
@@ -260,7 +285,19 @@ pub struct SourceRow {
 pub struct Sidebar {
     /// Whether the sidebar is collapsed.
     pub collapsed: bool,
-    /// One row per Source.
+    /// One row per Source, in the order the Sources were given.
+    pub rows: Vec<SourceRow>,
+    /// The same rows grouped for display: local Databases first, then one
+    /// group per Server in the order its first Source was given.
+    pub groups: Vec<SidebarGroup>,
+}
+
+/// A group of sidebar rows under one heading.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SidebarGroup {
+    /// The Server's name; `None` for the local Databases.
+    pub server: Option<String>,
+    /// The group's rows.
     pub rows: Vec<SourceRow>,
 }
 
@@ -287,6 +324,8 @@ pub struct ViewState {
 struct SourceState {
     source: Source,
     checked: bool,
+    /// Name for the Source column.
+    column_name: Arc<str>,
     /// Hits received for the current search.
     hits: Vec<Hit>,
     /// Hits the Server reports in all; only meaningful for Server Sources.
@@ -357,6 +396,7 @@ impl SearchWindow {
             sources: sources
                 .into_iter()
                 .map(|source| SourceState {
+                    column_name: source.column_name().into(),
                     source,
                     checked: true,
                     hits: Vec::new(),
@@ -556,6 +596,7 @@ impl SearchWindow {
                         Row {
                             source: state.source.id.clone(),
                             hit: hit.clone(),
+                            source_name: state.column_name.clone(),
                         },
                     )
                 })
@@ -593,25 +634,52 @@ impl SearchWindow {
             rows: rows.into_iter().map(|(_, r)| r).collect(),
             status,
             warning: self.warning(),
-            sidebar: Sidebar {
-                collapsed: self.sidebar_collapsed,
-                rows: self
-                    .sources
-                    .iter()
-                    .map(|s| SourceRow {
-                        source: s.source.id.clone(),
-                        kind: s.source.kind,
-                        checked: s.checked,
-                        health: s.health,
-                        last_synced: s.last_synced_age_secs.map(|secs| Message {
-                            id: "sidebar-last-synced",
-                            args: age_args(secs).into(),
-                        }),
-                        server: s.source.server.clone(),
-                        update_progress: s.update_progress,
-                    })
-                    .collect(),
-            },
+            sidebar: self.sidebar(),
+        }
+    }
+
+    fn sidebar(&self) -> Sidebar {
+        let rows: Vec<SourceRow> = self
+            .sources
+            .iter()
+            .map(|s| SourceRow {
+                source: s.source.id.clone(),
+                kind: s.source.kind,
+                checked: s.checked,
+                health: s.health,
+                last_synced: s.last_synced_age_secs.map(|secs| Message {
+                    id: "sidebar-last-synced",
+                    args: age_args(secs).into(),
+                }),
+                server: s.source.server.clone(),
+                display_name: s.source.display_name.clone(),
+                update_progress: s.update_progress,
+            })
+            .collect();
+        let mut groups: Vec<SidebarGroup> = vec![SidebarGroup {
+            server: None,
+            rows: Vec::new(),
+        }];
+        for row in &rows {
+            let at = match groups.iter().position(|g| g.server == row.server) {
+                Some(at) => at,
+                None => {
+                    groups.push(SidebarGroup {
+                        server: row.server.clone(),
+                        rows: Vec::new(),
+                    });
+                    groups.len() - 1
+                }
+            };
+            groups[at].rows.push(row.clone());
+        }
+        if groups[0].rows.is_empty() {
+            groups.remove(0);
+        }
+        Sidebar {
+            collapsed: self.sidebar_collapsed,
+            rows,
+            groups,
         }
     }
 

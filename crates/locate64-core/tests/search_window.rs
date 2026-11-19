@@ -257,7 +257,10 @@ fn the_start_panel_has_no_status() {
 
 fn mixed() -> SearchWindow {
     SearchWindow::new(
-        vec![Source::local("home"), Source::server("srv", "Work")],
+        vec![
+            Source::local("home"),
+            Source::server("srv", "Work", "media"),
+        ],
         Platform::default(),
     )
 }
@@ -603,7 +606,10 @@ fn unchecking_a_source_with_a_running_server_search_cancels_it() {
 
 #[test]
 fn a_server_only_search_that_finishes_with_no_pages_shows_a_count_of_zero() {
-    let mut w = SearchWindow::new(vec![Source::server("srv", "Work")], Platform::default());
+    let mut w = SearchWindow::new(
+        vec![Source::server("srv", "Work", "media")],
+        Platform::default(),
+    );
     let (g, _) = type_text(&mut w, "nothing");
     w.send(Ev::ServerPauseElapsed { generation: g });
     assert_eq!(w.view().status, None);
@@ -1078,8 +1084,8 @@ fn a_server_row_carries_its_servers_label_so_databases_group_under_it() {
     let w = SearchWindow::new(
         vec![
             Source::local("home"),
-            Source::server("work-a", "Work"),
-            Source::server("work-b", "Work"),
+            Source::server("work-a", "Work", "a"),
+            Source::server("work-b", "Work", "b"),
         ],
         Platform::default(),
     );
@@ -1237,4 +1243,76 @@ fn a_server_back_during_its_synced_fallback_is_searched_after_the_fallback_answe
             query: "report".into()
         }]
     );
+}
+
+#[test]
+fn the_sidebar_groups_local_sources_first_then_one_group_per_server() {
+    let w = SearchWindow::new(
+        vec![
+            Source::server("a@x", "http://x", "a"),
+            Source::local("home"),
+            Source::server("b@y", "http://y", "b"),
+            Source::server("c@x", "http://x", "c"),
+        ],
+        Platform::default(),
+    );
+    let groups = w.view().sidebar.groups;
+    let shape: Vec<(Option<&str>, Vec<&str>)> = groups
+        .iter()
+        .map(|g| {
+            (
+                g.server.as_deref(),
+                g.rows.iter().map(|r| r.display_name.as_str()).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        vec![
+            (None, vec!["home"]),
+            (Some("http://x"), vec!["a", "c"]),
+            (Some("http://y"), vec!["b"]),
+        ]
+    );
+}
+
+#[test]
+fn a_hit_row_names_its_source_for_the_source_column() {
+    let mut w = SearchWindow::new(
+        vec![
+            Source::local("home"),
+            Source::server("m@s", "srv.test", "media"),
+        ],
+        Platform::default(),
+    );
+    let sid = SourceId::new("m@s");
+    w.send(Ev::QueryChanged("a".into()));
+    let gen_ = match w.drain_commands().as_slice() {
+        [Cmd::ScheduleDebounce { generation, .. }, ..] => *generation,
+        other => panic!("{other:?}"),
+    };
+    w.send(Ev::DebounceElapsed { generation: gen_ });
+    w.send(Ev::ServerPauseElapsed { generation: gen_ });
+    let hits = run(&index_of(vec![file("/a", 1, 1)]), "a");
+    w.send(Ev::LocalHitsReceived {
+        generation: gen_,
+        source: SourceId::new("home"),
+        hits: hits.clone(),
+    });
+    w.send(Ev::ServerPageReceived {
+        generation: gen_,
+        source: sid,
+        offset: 0,
+        hits,
+        total: 1,
+        capped: false,
+    });
+    let mut names: Vec<String> = w
+        .view()
+        .rows
+        .iter()
+        .map(|r| r.source_name.to_string())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["home", "media (srv.test)"]);
 }

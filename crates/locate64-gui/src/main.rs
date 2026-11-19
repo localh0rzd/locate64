@@ -3,8 +3,10 @@ use locate64_core::Config;
 use locate64_core::search_window::{
     Platform, Row, SearchWindow, SearchWindowCommand, SearchWindowEvent,
 };
+use locate64_core::search_window::{Source, SourceId};
 use locate64_gui::LocalSearcher;
-use locate64_gui::format::{empty_state_text, row_cells};
+use locate64_gui::format::{empty_state_text, message_text, row_cells, sidebar_lines};
+use locate64_gui::server::{FileTokenStore, HttpTransport, ServerSearcher};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -31,6 +33,7 @@ impl slint::Model for RowsModel {
             path: cells.path.into(),
             size: cells.size.into(),
             modified: cells.modified.into(),
+            source: cells.source.into(),
         })
     }
 
@@ -42,6 +45,7 @@ impl slint::Model for RowsModel {
 struct App {
     window: SearchWindow,
     searcher: Arc<LocalSearcher>,
+    servers: Arc<ServerSearcher>,
     ui: slint::Weak<MainWindow>,
 }
 
@@ -52,18 +56,47 @@ thread_local! {
 /// Feeds one event to the model, renders, and executes the commands it emits.
 /// Must run on the UI thread.
 fn dispatch(event: SearchWindowEvent) {
-    let (commands, searcher) = APP.with(|app| {
+    let (commands, searcher, servers) = APP.with(|app| {
         let mut app = app.borrow_mut();
         let app = app.as_mut().expect("app is initialised");
         app.window.send(event);
         let view = app.window.view();
         if let Some(ui) = app.ui.upgrade() {
-            let message = empty_state_text(&view, app.searcher.sources().len());
+            let message = empty_state_text(&view, view.sidebar.rows.len());
             ui.set_show_message(message.is_some());
             ui.set_message(message.unwrap_or_default().into());
+            ui.set_show_source_column(view.show_source_column);
+            ui.set_sidebar_collapsed(view.sidebar.collapsed);
+            let lines: Vec<SidebarLineData> = sidebar_lines(&view.sidebar)
+                .into_iter()
+                .map(|l| SidebarLineData {
+                    is_header: l.is_header,
+                    text: l.text.into(),
+                    source: l
+                        .source
+                        .map(|s| s.as_str().to_string())
+                        .unwrap_or_default()
+                        .into(),
+                    checked: l.checked,
+                    unreachable: l.unreachable,
+                    detail: l.detail.into(),
+                })
+                .collect();
+            ui.set_sidebar(slint::ModelRc::from(Rc::new(slint::VecModel::from(lines))));
+            ui.set_warning(
+                view.warning
+                    .as_ref()
+                    .map(message_text)
+                    .unwrap_or_default()
+                    .into(),
+            );
             ui.set_rows(slint::ModelRc::from(Rc::new(RowsModel(view.rows))));
         }
-        (app.window.drain_commands(), app.searcher.clone())
+        (
+            app.window.drain_commands(),
+            app.searcher.clone(),
+            app.servers.clone(),
+        )
     });
     for command in commands {
         match command {
@@ -88,10 +121,29 @@ fn dispatch(event: SearchWindowEvent) {
                     }
                 });
             }
-            // This window only has local Sources, so it never asks for these.
-            SearchWindowCommand::ScheduleServerPause { .. }
-            | SearchWindowCommand::StartServerSearch { .. }
-            | SearchWindowCommand::CancelServerSearch { .. } => {}
+            SearchWindowCommand::ScheduleServerPause {
+                generation,
+                delay_ms,
+            } => {
+                slint::Timer::single_shot(Duration::from_millis(delay_ms.into()), move || {
+                    dispatch(SearchWindowEvent::ServerPauseElapsed { generation });
+                });
+            }
+            SearchWindowCommand::StartServerSearch {
+                generation,
+                source,
+                query,
+            } => {
+                let servers = servers.clone();
+                std::thread::spawn(move || {
+                    servers.run(generation, &source, &query, &mut |event| {
+                        let _ = slint::invoke_from_event_loop(move || dispatch(event));
+                    });
+                });
+            }
+            SearchWindowCommand::CancelServerSearch { generation, source } => {
+                servers.cancel(generation, &source);
+            }
         }
     }
 }
@@ -108,7 +160,7 @@ struct Args {
     data_dir: Option<PathBuf>,
 }
 
-fn load(args: Args) -> Result<(Config, PathBuf), String> {
+fn load(args: Args) -> Result<(Config, PathBuf, PathBuf), String> {
     let config_path = args
         .config
         .or_else(locate64_core::default_config_path)
@@ -118,23 +170,46 @@ fn load(args: Args) -> Result<(Config, PathBuf), String> {
         .data_dir
         .or_else(locate64_core::default_data_dir)
         .ok_or("cannot determine the data directory; use --data-dir")?;
-    Ok((config, data_dir))
+    let config_dir = config_path
+        .parent()
+        .map(PathBuf::from)
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("."));
+    Ok((config, data_dir, config_dir))
 }
 
 fn main() -> Result<(), slint::PlatformError> {
     let args = Args::parse();
     let ui = MainWindow::new()?;
     match load(args) {
-        Ok((config, data_dir)) => {
+        Ok((config, data_dir, config_dir)) => {
             let searcher = Arc::new(LocalSearcher::open(&data_dir, &config));
-            let window = SearchWindow::new(searcher.sources(), Platform::default());
+            let servers = Arc::new(ServerSearcher::discover(
+                &config,
+                &FileTokenStore::new(config_dir),
+                Box::new(HttpTransport::new()),
+            ));
+            let sources: Vec<Source> = searcher
+                .sources()
+                .into_iter()
+                .chain(servers.sources())
+                .collect();
+            let window = SearchWindow::new(sources, Platform::default());
             APP.with(|app| {
                 *app.borrow_mut() = Some(App {
                     window,
                     searcher,
+                    servers,
                     ui: ui.as_weak(),
                 })
             });
+            ui.on_source_toggled(|source, checked| {
+                dispatch(SearchWindowEvent::SourceToggled {
+                    source: SourceId::new(source.as_str()),
+                    checked,
+                })
+            });
+            ui.on_sidebar_toggled(|| dispatch(SearchWindowEvent::SidebarToggled));
             ui.on_query_edited(|text| dispatch(SearchWindowEvent::QueryChanged(text.into())));
             dispatch(SearchWindowEvent::QueryChanged(String::new()));
         }

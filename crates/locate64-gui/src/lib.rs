@@ -4,5 +4,6 @@
 
 pub mod format;
 mod host;
+pub mod server;
 
 pub use host::LocalSearcher;

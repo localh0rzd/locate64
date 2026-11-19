@@ -21,6 +21,7 @@ mod rules;
 mod scanner;
 mod search;
 pub mod search_window;
+mod server_token;
 pub mod settings_window;
 mod text;
 mod transform;
@@ -36,7 +37,7 @@ pub use config::{
 pub use config::{ConfigLoadError, default_config_path};
 pub use databases::{CountResults, Databases, SearchResults, SearchWarning};
 pub use hit::{Hit, RankClass};
-pub use hit_json::HitJson;
+pub use hit_json::{HitJson, WireHit};
 pub use index::{
     BuildError, BuiltIndex, Entry, EntryFlags, EntryKind, FolderSizePass, Index, IndexBuilder,
     LoadError,
@@ -51,6 +52,7 @@ pub use rules::{FilterError, InvalidRulePath, RulePath, RuleSet};
 #[cfg(feature = "native")]
 pub use scanner::{ErrorReport, PathError, ScanError, ScanResult, scan};
 pub use search::{Direction, Order, SearchContext, SearchOptions, SortKey};
+pub use server_token::{normalise_server_url, token_file_path};
 #[cfg(feature = "native")]
 pub use update::{
     UpdateError, UpdateOptions, UpdateReport, default_data_dir, index_files, index_path, lock_path,

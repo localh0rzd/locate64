@@ -1,10 +1,20 @@
-import { ListView, LineEdit } from "std-widgets.slint";
+import { ListView, LineEdit, CheckBox, Button } from "std-widgets.slint";
 
 export struct RowData {
     name: string,
     path: string,
     size: string,
     modified: string,
+    source: string,
+}
+
+export struct SidebarLineData {
+    is-header: bool,
+    text: string,
+    source: string,
+    checked: bool,
+    unreachable: bool,
+    detail: string,
 }
 
 export component MainWindow inherits Window {
@@ -15,39 +25,93 @@ export component MainWindow inherits Window {
     in property <[RowData]> rows;
     in property <string> message;
     in property <bool> show-message;
+    in property <[SidebarLineData]> sidebar;
+    in property <bool> sidebar-collapsed;
+    in property <bool> show-source-column;
+    in property <string> warning;
     callback query-edited(string);
+    callback source-toggled(string, bool);
+    callback sidebar-toggled();
 
     init => { input.focus(); }
 
-    VerticalLayout {
+    HorizontalLayout {
         padding: 8px;
-        spacing: 6px;
+        spacing: 8px;
 
-        input := LineEdit {
-            placeholder-text: "Search";
-            edited(t) => { root.query-edited(t); }
+        if !root.sidebar-collapsed : VerticalLayout {
+            width: 220px;
+            spacing: 2px;
+            for line in root.sidebar : HorizontalLayout {
+                spacing: 4px;
+                if line.is-header : Text {
+                    text: line.text;
+                    font-weight: 700;
+                    overflow: elide;
+                }
+                if !line.is-header : CheckBox {
+                    text: line.text;
+                    checked: line.checked;
+                    toggled => { root.source-toggled(line.source, self.checked); }
+                }
+                if !line.is-header && line.unreachable : Text {
+                    text: "\u{26a0}";
+                    color: #c0392b;
+                }
+                if !line.is-header && line.detail != "" : Text {
+                    text: line.detail;
+                    font-size: 10px;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle { vertical-stretch: 1; }
         }
 
-        HorizontalLayout {
-            spacing: 8px;
-            Text { text: "Name"; font-weight: 700; horizontal-stretch: 2; }
-            Text { text: "Path"; font-weight: 700; horizontal-stretch: 4; }
-            Text { text: "Size"; font-weight: 700; width: 90px; horizontal-alignment: right; }
-            Text { text: "Modified"; font-weight: 700; width: 140px; }
-        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 6px;
 
-        if root.show-message : Text {
-            text: root.message;
-            vertical-stretch: 1;
-        }
-        if !root.show-message : ListView {
-            for row in root.rows : HorizontalLayout {
-                height: 22px;
+            HorizontalLayout {
+                spacing: 6px;
+                Button {
+                    text: root.sidebar-collapsed ? "Sources" : "Hide";
+                    clicked => { root.sidebar-toggled(); }
+                }
+                input := LineEdit {
+                    placeholder-text: "Search";
+                    edited(t) => { root.query-edited(t); }
+                }
+            }
+
+            if root.warning != "" : Text {
+                text: "\u{26a0} " + root.warning;
+                color: #c0392b;
+            }
+
+            HorizontalLayout {
                 spacing: 8px;
-                Text { text: row.name; overflow: elide; horizontal-stretch: 2; }
-                Text { text: row.path; overflow: elide; horizontal-stretch: 4; }
-                Text { text: row.size; width: 90px; horizontal-alignment: right; }
-                Text { text: row.modified; width: 140px; }
+                Text { text: "Name"; font-weight: 700; horizontal-stretch: 2; }
+                Text { text: "Path"; font-weight: 700; horizontal-stretch: 4; }
+                if root.show-source-column : Text { text: "Source"; font-weight: 700; width: 140px; }
+                Text { text: "Size"; font-weight: 700; width: 90px; horizontal-alignment: right; }
+                Text { text: "Modified"; font-weight: 700; width: 140px; }
+            }
+
+            if root.show-message : Text {
+                text: root.message;
+                vertical-stretch: 1;
+            }
+            if !root.show-message : ListView {
+                for row in root.rows : HorizontalLayout {
+                    height: 22px;
+                    spacing: 8px;
+                    Text { text: row.name; overflow: elide; horizontal-stretch: 2; }
+                    Text { text: row.path; overflow: elide; horizontal-stretch: 4; }
+                    if root.show-source-column : Text { text: row.source; overflow: elide; width: 140px; }
+                    Text { text: row.size; width: 90px; horizontal-alignment: right; }
+                    Text { text: row.modified; width: 140px; }
+                }
             }
         }
     }

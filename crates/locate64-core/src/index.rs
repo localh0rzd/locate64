@@ -6,7 +6,8 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 /// The type of an [`Entry`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum EntryKind {
     File,
     Dir,
@@ -33,7 +34,8 @@ impl EntryKind {
 }
 
 /// Per-Entry flags.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct EntryFlags {
     pub hidden: bool,
     pub system: bool,

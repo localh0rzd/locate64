@@ -1,7 +1,7 @@
 //! The serializable view of a Hit shared by the CLI and the Server.
-use crate::hit::{Hit, RankClass};
-use crate::index::EntryKind;
-use serde::Serialize;
+use crate::hit::{Hit, HitExtras, RankClass};
+use crate::index::{Entry, EntryFlags, EntryKind, FolderTotals};
+use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
 /// Every Hit field in the JSON shape that the CLI prints and the Server
@@ -12,8 +12,8 @@ pub struct HitJson<'a> {
     path: &'a str,
     name: &'a str,
     #[serde(rename = "type")]
-    kind: &'static str,
-    flags: FlagsJson,
+    kind: EntryKind,
+    flags: EntryFlags,
     size: Option<u64>,
     folder_size: Option<u64>,
     entry_count: Option<u64>,
@@ -23,15 +23,7 @@ pub struct HitJson<'a> {
     path_match_ranges: Vec<[usize; 2]>,
     matched_via_folded_name: bool,
     folded_name: Option<&'a str>,
-    rank_class: &'static str,
-}
-
-#[derive(Serialize)]
-struct FlagsJson {
-    hidden: bool,
-    system: bool,
-    readonly: bool,
-    symlink: bool,
+    rank_class: RankClass,
 }
 
 fn ranges(r: &[Range<usize>]) -> Vec<[usize; 2]> {
@@ -42,22 +34,12 @@ impl Hit {
     /// This Hit as its JSON-serializable view.
     pub fn json_view(&self) -> HitJson<'_> {
         let h = self;
-        let flags = h.flags();
         HitJson {
             database: h.database(),
             path: h.published_path(),
             name: h.name(),
-            kind: match h.kind() {
-                EntryKind::File => "file",
-                EntryKind::Dir => "dir",
-                EntryKind::Link => "link",
-            },
-            flags: FlagsJson {
-                hidden: flags.hidden,
-                system: flags.system,
-                readonly: flags.readonly,
-                symlink: flags.symlink,
-            },
+            kind: h.kind(),
+            flags: h.flags(),
             size: h.size(),
             folder_size: h.folder_size(),
             entry_count: h.entry_count(),
@@ -67,11 +49,57 @@ impl Hit {
             path_match_ranges: ranges(h.path_match_ranges()),
             matched_via_folded_name: h.matched_only_via_folded_name(),
             folded_name: h.folded_name(),
-            rank_class: match h.rank_class() {
-                RankClass::Exact => "exact",
-                RankClass::Prefix => "prefix",
-                RankClass::Substring => "substring",
-            },
+            rank_class: h.rank_class(),
         }
+    }
+}
+
+/// A Hit as received from a Server: the owned, deserializable counterpart of
+/// [`HitJson`]. Convert it with `Hit::from`.
+#[derive(Deserialize)]
+pub struct WireHit {
+    database: Option<String>,
+    path: String,
+    #[serde(rename = "type")]
+    kind: EntryKind,
+    #[serde(default)]
+    flags: EntryFlags,
+    size: Option<u64>,
+    folder_size: Option<u64>,
+    entry_count: Option<u64>,
+    mtime: i64,
+    btime: Option<i64>,
+    #[serde(default)]
+    name_match_ranges: Vec<[usize; 2]>,
+    #[serde(default)]
+    path_match_ranges: Vec<[usize; 2]>,
+    #[serde(default)]
+    folded_name: Option<String>,
+    rank_class: RankClass,
+}
+
+impl From<WireHit> for Hit {
+    fn from(w: WireHit) -> Hit {
+        let entry = Entry {
+            published_path: w.path,
+            kind: w.kind,
+            size: w.size.unwrap_or(0),
+            mtime: w.mtime,
+            btime: w.btime,
+            flags: w.flags,
+        };
+        let folder = w
+            .folder_size
+            .zip(w.entry_count)
+            .map(|(size, entry_count)| FolderTotals { size, entry_count });
+        let ranges = |r: Vec<[usize; 2]>| r.into_iter().map(|[a, b]| a..b).collect();
+        let extras = HitExtras {
+            database: w.database,
+            rank_class: w.rank_class,
+            folded_name: w.folded_name,
+            name_ranges: ranges(w.name_match_ranges),
+            path_ranges: ranges(w.path_match_ranges),
+        };
+        Hit::new(entry, folder, extras)
     }
 }
