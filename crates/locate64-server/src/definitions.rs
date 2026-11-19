@@ -3,7 +3,7 @@
 //! `Config`'s; this module only finds out which field a rejection belongs to.
 use crate::access::normalise_path;
 use crate::store::{StoredRemap, StoredRoot};
-use locate64_core::{Config, ConfigError, RuleSet};
+use locate64_core::{Config, ConfigError, DatabaseDef, RuleSet};
 use serde::Deserialize;
 
 /// One rejected field: a path like `roots[1].scan_path`, and why.
@@ -190,32 +190,28 @@ pub fn check_definition(input: &DefinitionInput) -> Result<Checked, Vec<FieldErr
     })
 }
 
-const MAX_INTERVAL_SECONDS: u64 = 365 * 86_400;
-
-/// An Update schedule: `every <n><unit>` with unit `m`, `h` or `d`.
-/// (Cron expressions are not accepted yet.)
+/// An Update schedule, `every <n>m|h|d` or a five-field cron expression in UTC;
+/// returns it in normal form.
 pub fn check_schedule(text: &str) -> Result<String, FieldError> {
-    let bad = || {
-        field(
-            "schedule",
-            "expected `every <n>m`, `every <n>h` or `every <n>d` (at most 365 days), e.g. `every 6h`",
-        )
-    };
-    let rest = text.trim().strip_prefix("every ").ok_or_else(bad)?.trim();
-    for (unit, seconds) in [("m", 60u64), ("h", 3600), ("d", 86_400)] {
-        if let Some(digits) = rest.strip_suffix(unit) {
-            let n: u64 = digits.parse().map_err(|_| bad())?;
-            // at most a year, so no later arithmetic on the interval overflows
-            if n == 0
-                || n.checked_mul(seconds)
-                    .is_none_or(|s| s > MAX_INTERVAL_SECONDS)
-            {
-                return Err(bad());
-            }
-            return Ok(format!("every {n}{unit}"));
-        }
-    }
-    Err(bad())
+    crate::schedule::Schedule::normalised(text).map_err(|problem| field("schedule", problem))
+}
+
+/// The core Database definition of a stored one, to run an Update with.
+pub fn database_def(db: &crate::store::StoredDatabase) -> Result<DatabaseDef, String> {
+    let roots: Vec<RootInput> = db.roots.iter().map(RootInput::from).collect();
+    let refs: Vec<&RootInput> = roots.iter().collect();
+    let config = Config::parse(&config_text(
+        &db.name,
+        db.transform.as_deref(),
+        db.one_filesystem,
+        &refs,
+    ))
+    .map_err(problem_of)?;
+    config
+        .databases()
+        .first()
+        .cloned()
+        .ok_or_else(|| "the Database has no definition".to_string())
 }
 
 /// A suggested Remap rule as the Admin writes it.

@@ -1,0 +1,1027 @@
+//! Scheduled and manual Updates, the Update history and what searches see
+//! while an Update runs, through `/api/v1`.
+#[path = "../../locate64-core/tests/common/mod.rs"]
+#[allow(unexpected_cfgs)]
+mod common;
+
+mod support;
+
+use locate64_server::{
+    ManualClock, Seed, SeedDatabase, SeedRoot, SeedUser, Server, ServerOptions, UpdateSettings,
+};
+use reqwest::Method;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+/// 2026-01-01 00:00:00 UTC.
+const T0: u64 = 1_767_225_600;
+
+/// Lets a test hold Updates at the point where they are about to scan, and
+/// release them one by one.
+#[derive(Default)]
+struct Gate {
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    /// How many Updates may pass; `None` lets every one through.
+    permits: Option<usize>,
+    entered: Vec<String>,
+}
+
+impl Gate {
+    fn closed() -> Arc<Gate> {
+        let g = Gate::default();
+        g.state.lock().unwrap().permits = Some(0);
+        Arc::new(g)
+    }
+
+    /// The hook to give the Server.
+    fn hook(self: &Arc<Gate>) -> Arc<dyn Fn(&str) + Send + Sync> {
+        let gate = self.clone();
+        Arc::new(move |database: &str| {
+            let mut s = gate.state.lock().unwrap();
+            s.entered.push(database.to_string());
+            gate.changed.notify_all();
+            loop {
+                match s.permits {
+                    None => return,
+                    Some(n) if n > 0 => {
+                        s.permits = Some(n - 1);
+                        return;
+                    }
+                    Some(_) => s = gate.changed.wait(s).unwrap(),
+                }
+            }
+        })
+    }
+
+    fn allow(&self, n: usize) {
+        let mut s = self.state.lock().unwrap();
+        s.permits = Some(s.permits.unwrap_or(0) + n);
+        self.changed.notify_all();
+    }
+
+    fn entered(&self) -> Vec<String> {
+        self.state.lock().unwrap().entered.clone()
+    }
+}
+
+struct Harness {
+    _server: locate64_server::RunningServer,
+    state: tempfile::TempDir,
+    fixtures: tempfile::TempDir,
+    http: reqwest::Client,
+    base: String,
+    admin: String,
+    kid: String,
+    clock: Arc<ManualClock>,
+}
+
+struct Setup {
+    /// (name, schedule) of the Databases; each scans `<fixtures>/<name>`
+    /// (which holds `new.bin`) and starts with an Index holding `old.bin`.
+    databases: Vec<(&'static str, Option<&'static str>)>,
+    settings: UpdateSettings,
+}
+
+impl Setup {
+    fn one() -> Setup {
+        Setup {
+            databases: vec![("main", None)],
+            settings: fast_settings(),
+        }
+    }
+}
+
+fn fast_settings() -> UpdateSettings {
+    UpdateSettings {
+        scheduler_tick: Duration::from_millis(10),
+        ..UpdateSettings::default()
+    }
+}
+
+fn scan_dir(fixtures: &Path, name: &str) -> PathBuf {
+    fixtures.join("scan").join(name)
+}
+
+async fn harness(setup: Setup) -> Harness {
+    let fixtures = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let databases = setup
+        .databases
+        .iter()
+        .map(|(name, schedule)| {
+            let scan = scan_dir(fixtures.path(), name);
+            std::fs::create_dir_all(&scan).unwrap();
+            std::fs::write(scan.join("new.bin"), b"12345").unwrap();
+            let index = fixtures.path().join(format!("{name}.l64"));
+            std::fs::write(
+                &index,
+                common::bytes_of_version(
+                    vec![common::dir("/r", 1), common::file("/r/old.bin", 1, 2)],
+                    11,
+                ),
+            )
+            .unwrap();
+            SeedDatabase {
+                name: name.to_string(),
+                index_source: Some(index),
+                roots: vec![SeedRoot {
+                    scan_path: scan,
+                    published_path: "/r".into(),
+                    exclude: vec![],
+                }],
+                schedule: schedule.map(str::to_string),
+                ..SeedDatabase::default()
+            }
+        })
+        .collect();
+    let clock = Arc::new(ManualClock::new(T0));
+    let server = Server::start_with_clock(
+        ServerOptions {
+            updates: setup.settings,
+            ..ServerOptions::new(
+                state.path().to_path_buf(),
+                Seed {
+                    admin_password: Some("pw".into()),
+                    databases,
+                    users: vec![SeedUser {
+                        name: "kid".into(),
+                        password: Some("kidpw".into()),
+                        disabled: None,
+                        rules: None,
+                    }],
+                },
+            )
+        },
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+    let http = reqwest::Client::new();
+    let base = format!("http://{}", server.addr());
+    let admin = support::api_token_for(&http, &base, "admin", "pw", "t").await;
+    let kid = support::api_token_for(&http, &base, "kid", "kidpw", "t").await;
+    Harness {
+        _server: server,
+        state,
+        fixtures,
+        http,
+        base,
+        admin,
+        kid,
+        clock,
+    }
+}
+
+impl Harness {
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        token: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let mut r = self
+            .http
+            .request(method, format!("{}{path}", self.base))
+            .bearer_auth(token);
+        if let Some(b) = body {
+            r = r.json(&b);
+        }
+        let r = r.send().await.unwrap();
+        let status = r.status().as_u16();
+        let text = r.text().await.unwrap();
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    async fn admin_send(&self, method: Method, path: &str, body: Value) -> (u16, Value) {
+        let body = (!body.is_null()).then_some(body);
+        self.send(method, path, &self.admin, body).await
+    }
+
+    async fn trigger(&self, token: &str, database: &str) -> (u16, Value) {
+        self.send(
+            Method::POST,
+            &format!("/api/v1/admin/databases/{database}/update"),
+            token,
+            None,
+        )
+        .await
+    }
+
+    async fn history(&self, database: &str) -> Vec<Value> {
+        let (s, v) = self
+            .send(
+                Method::GET,
+                &format!("/api/v1/admin/databases/{database}/updates"),
+                &self.admin,
+                None,
+            )
+            .await;
+        assert_eq!(s, 200, "{v}");
+        v.as_array().unwrap().clone()
+    }
+
+    async fn listed(&self, token: &str, database: &str) -> Value {
+        let (s, v) = self
+            .send(Method::GET, "/api/v1/databases", token, None)
+            .await;
+        assert_eq!(s, 200);
+        v.as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == database)
+            .unwrap()
+            .clone()
+    }
+
+    /// The sorted `update_state` of every Database, as the Admin sees them.
+    async fn states(&self) -> Vec<String> {
+        let (_, v) = self
+            .send(Method::GET, "/api/v1/databases", &self.admin, None)
+            .await;
+        let mut states: Vec<String> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["update_state"].as_str().unwrap().to_string())
+            .collect();
+        states.sort();
+        states
+    }
+
+    /// The first page of a kept result, by the Admin.
+    async fn page(&self, id: &str) -> (u16, Value) {
+        self.send(
+            Method::GET,
+            &format!("/api/v1/search/{id}?offset=0"),
+            &self.admin,
+            None,
+        )
+        .await
+    }
+
+    async fn search(&self, token: &str, query: &str) -> Value {
+        let (s, v) = self
+            .send(
+                Method::POST,
+                "/api/v1/search",
+                token,
+                Some(json!({"query": query})),
+            )
+            .await;
+        assert_eq!(s, 200, "{v}");
+        v
+    }
+
+    /// Published paths of the Hits of `query`.
+    async fn hit_paths(&self, token: &str, query: &str) -> Vec<String> {
+        self.search(token, query).await["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["path"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Waits until the Database is no longer queued or running.
+    async fn settled(&self, database: &str) {
+        eventually(|| async {
+            let state = self.listed(&self.admin, database).await["update_state"].clone();
+            state != "running" && state != "queued"
+        })
+        .await;
+    }
+}
+
+/// Polls `condition` until it holds (a few seconds at most).
+async fn eventually<F, Fut>(mut condition: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..1000 {
+        if condition().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the condition never held");
+}
+
+#[tokio::test]
+async fn the_admin_triggers_an_update_that_lands_in_the_history() {
+    let h = harness(Setup::one()).await;
+    h.clock.advance(Duration::from_secs(5));
+    let (s, body) = h.trigger(&h.admin, "main").await;
+    assert_eq!(s, 202, "{body}");
+    h.settled("main").await;
+
+    let history = h.history("main").await;
+    assert_eq!(history.len(), 1);
+    let u = &history[0];
+    assert_eq!(u["state"], "succeeded");
+    assert_eq!(u["trigger"], "manual");
+    assert_eq!(u["started"], T0 + 5);
+    // the scanned Root: the Root directory, `new.bin`
+    assert_eq!(u["entries"], 2);
+    assert_eq!(u["error_count"], 0);
+    assert!(u["duration_ms"].is_u64());
+    assert_eq!(u["errors"], json!([]));
+
+    let listed = h.listed(&h.admin, "main").await;
+    assert_eq!(listed["update_state"], "idle");
+    assert_eq!(listed["last_updated"], T0 + 5);
+    assert_ne!(listed["index_version"], 11);
+}
+
+#[tokio::test]
+async fn only_the_admin_triggers_an_update_or_reads_the_history() {
+    let h = harness(Setup::one()).await;
+    let (s, body) = h.trigger(&h.kid, "main").await;
+    assert_eq!((s, &body["code"]), (403, &json!("forbidden")));
+    let (s, _) = h
+        .send(
+            Method::GET,
+            "/api/v1/admin/databases/main/updates",
+            &h.kid,
+            None,
+        )
+        .await;
+    assert_eq!(s, 403);
+    let (s, _) = h.trigger("not-a-token", "main").await;
+    assert_eq!(s, 401);
+    let (s, _) = h.trigger(&h.admin, "ghost").await;
+    assert_eq!(s, 404);
+    // nothing ran
+    assert!(h.history("main").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_trigger_during_a_running_update_reports_already_running() {
+    let gate = Gate::closed();
+    let h = harness(Setup {
+        settings: UpdateSettings {
+            before_scan: Some(gate.hook()),
+            ..fast_settings()
+        },
+        ..Setup::one()
+    })
+    .await;
+    assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
+    eventually(|| async { gate.entered().len() == 1 }).await;
+    assert_eq!(h.listed(&h.admin, "main").await["update_state"], "running");
+
+    let (s, body) = h.trigger(&h.admin, "main").await;
+    assert_eq!(s, 409);
+    assert_eq!(body["code"], "update_already_running");
+    assert_eq!(body["args"]["database"], "main");
+
+    gate.allow(1);
+    h.settled("main").await;
+    // exactly one Update ran, and a new one is accepted again
+    assert_eq!(h.history("main").await.len(), 1);
+    gate.allow(1);
+    assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
+    h.settled("main").await;
+    assert_eq!(h.history("main").await.len(), 2);
+}
+
+#[tokio::test]
+async fn updates_of_different_databases_respect_the_global_limit() {
+    let gate = Gate::closed();
+    let h = harness(Setup {
+        databases: vec![("a", None), ("b", None), ("c", None)],
+        settings: UpdateSettings {
+            max_concurrent: 2,
+            before_scan: Some(gate.hook()),
+            ..fast_settings()
+        },
+    })
+    .await;
+    for name in ["a", "b", "c"] {
+        assert_eq!(h.trigger(&h.admin, name).await.0, 202);
+    }
+    eventually(|| async { gate.entered().len() == 2 }).await;
+    assert_eq!(h.states().await, ["queued", "running", "running"]);
+    // the third waits for a slot: nothing else got in
+    assert_eq!(gate.entered().len(), 2);
+
+    gate.allow(1);
+    eventually(|| async { gate.entered().len() == 3 }).await;
+    gate.allow(2);
+    for name in ["a", "b", "c"] {
+        h.settled(name).await;
+        assert_eq!(h.history(name).await.len(), 1, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn searches_during_an_update_see_the_old_index_and_afterwards_the_new() {
+    let gate = Gate::closed();
+    let h = harness(Setup {
+        settings: UpdateSettings {
+            before_scan: Some(gate.hook()),
+            ..fast_settings()
+        },
+        ..Setup::one()
+    })
+    .await;
+    assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
+    eventually(|| async { gate.entered().len() == 1 }).await;
+
+    assert_eq!(h.hit_paths(&h.admin, "bin").await, ["/r/old.bin"]);
+    assert_eq!(h.listed(&h.admin, "main").await["index_version"], 11);
+
+    gate.allow(1);
+    h.settled("main").await;
+    assert_eq!(h.hit_paths(&h.admin, "bin").await, ["/r/new.bin"]);
+    assert_ne!(h.listed(&h.admin, "main").await["index_version"], 11);
+}
+
+#[tokio::test]
+async fn paged_results_expire_when_an_update_swaps_in_a_new_index_version() {
+    let h = harness(Setup::one()).await;
+    let first = h.search(&h.admin, "bin").await;
+    let id = first["result_id"].as_str().unwrap().to_string();
+    assert_eq!(h.page(&id).await.0, 200);
+
+    assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
+    h.settled("main").await;
+    let (s, body) = h.page(&id).await;
+    assert_eq!((s, &body["code"]), (410, &json!("result_expired")));
+}
+
+#[tokio::test]
+async fn a_missing_root_fails_the_update_and_the_previous_index_keeps_serving() {
+    let h = harness(Setup::one()).await;
+    std::fs::remove_dir_all(scan_dir(h.fixtures.path(), "main")).unwrap();
+    h.clock.advance(Duration::from_secs(7));
+    assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
+    h.settled("main").await;
+
+    let history = h.history("main").await;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["state"], "failed");
+    assert_eq!(history[0]["started"], T0 + 7);
+    assert_eq!(history[0]["entries"], Value::Null);
+    assert!(!history[0]["failure"].as_str().unwrap().is_empty());
+
+    let listed = h.listed(&h.admin, "main").await;
+    assert_eq!(listed["update_state"], "failed");
+    assert_eq!(listed["index_version"], 11);
+    assert_eq!(h.hit_paths(&h.admin, "bin").await, ["/r/old.bin"]);
+    // the failure message may name the Scan path: Users do not see it
+    assert!(!listed.to_string().contains("scan"));
+
+    // once the Root is back, the next Update succeeds and the state recovers
+    std::fs::create_dir_all(scan_dir(h.fixtures.path(), "main")).unwrap();
+    assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
+    h.settled("main").await;
+    assert_eq!(h.listed(&h.admin, "main").await["update_state"], "idle");
+    assert_eq!(h.history("main").await.len(), 2);
+    assert_eq!(h.history("main").await[0]["state"], "succeeded");
+}
+
+#[tokio::test]
+async fn unreadable_paths_are_counted_in_the_history_and_do_not_fail_the_update() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = harness(Setup::one()).await;
+    let locked = scan_dir(h.fixtures.path(), "main").join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // a superuser reads it anyway: then there is nothing to observe
+    let readable = std::fs::read_dir(&locked).is_ok();
+
+    assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
+    h.settled("main").await;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let u = h.history("main").await.remove(0);
+    assert_eq!(u["state"], "succeeded");
+    if !readable {
+        assert_eq!(u["error_count"], 1);
+        let errors = u["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0]["path"].as_str().unwrap().ends_with("locked"));
+        assert!(errors[0]["message"].is_string());
+    }
+}
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+/// Lets the scheduler look at the clock a few times without anything to
+/// find, to back an assertion that nothing happened.
+async fn a_few_ticks() {
+    tokio::time::sleep(Duration::from_millis(150)).await;
+}
+
+fn definition(h: &Harness, name: &str, schedule: Value) -> Value {
+    json!({
+        "schedule": schedule,
+        "roots": [{"scan_path": scan_dir(h.fixtures.path(), name), "published_path": "/r"}],
+    })
+}
+
+#[tokio::test]
+async fn an_interval_schedule_fires_an_update_when_the_clock_reaches_it() {
+    let h = harness(Setup {
+        databases: vec![("main", Some("every 1h"))],
+        ..Setup::one()
+    })
+    .await;
+    h.clock.advance(59 * MINUTE);
+    a_few_ticks().await;
+    assert!(h.history("main").await.is_empty());
+
+    h.clock.advance(MINUTE);
+    eventually(|| async { h.history("main").await.len() == 1 }).await;
+    let u = &h.history("main").await[0];
+    assert_eq!(u["trigger"], "schedule");
+    assert_eq!(u["state"], "succeeded");
+    assert_eq!(u["started"], T0 + 3600);
+    assert_eq!(h.hit_paths(&h.admin, "bin").await, ["/r/new.bin"]);
+
+    // and again an hour after that, not before
+    h.settled("main").await;
+    h.clock.advance(59 * MINUTE);
+    a_few_ticks().await;
+    assert_eq!(h.history("main").await.len(), 1);
+    h.clock.advance(MINUTE);
+    eventually(|| async { h.history("main").await.len() == 2 }).await;
+}
+
+#[tokio::test]
+async fn a_clock_that_jumps_over_many_periods_fires_one_update() {
+    let h = harness(Setup {
+        databases: vec![("main", Some("every 1h"))],
+        ..Setup::one()
+    })
+    .await;
+    h.clock.advance(10 * 60 * MINUTE);
+    eventually(|| async { !h.history("main").await.is_empty() }).await;
+    h.settled("main").await;
+    a_few_ticks().await;
+    assert_eq!(h.history("main").await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_cron_schedule_fires_at_its_utc_time() {
+    let h = harness(Setup::one()).await;
+    // 03:30 every day; the clock starts at 00:00 UTC
+    let (s, body) = h
+        .admin_send(
+            Method::PUT,
+            "/api/v1/admin/databases/main",
+            definition(&h, "main", json!("30  3 * * *")),
+        )
+        .await;
+    assert_eq!(s, 200, "{body}");
+    assert_eq!(body["schedule"], "30 3 * * *");
+
+    h.clock.advance(209 * MINUTE);
+    a_few_ticks().await;
+    assert!(h.history("main").await.is_empty());
+    h.clock.advance(MINUTE);
+    eventually(|| async { h.history("main").await.len() == 1 }).await;
+    assert_eq!(h.history("main").await[0]["started"], T0 + 210 * 60);
+
+    // the next one is the following day
+    h.settled("main").await;
+    h.clock.advance(24 * 60 * MINUTE - MINUTE);
+    a_few_ticks().await;
+    assert_eq!(h.history("main").await.len(), 1);
+    h.clock.advance(MINUTE);
+    eventually(|| async { h.history("main").await.len() == 2 }).await;
+}
+
+#[tokio::test]
+async fn cron_day_of_week_and_month_fields_are_honoured() {
+    let h = harness(Setup::one()).await;
+    // 2026-01-01 is a Thursday. Mondays (1) at 12:00 in January, February
+    // or March: the first is 2026-01-05.
+    let (s, body) = h
+        .admin_send(
+            Method::PUT,
+            "/api/v1/admin/databases/main",
+            definition(&h, "main", json!("0 12 * 1-3 1")),
+        )
+        .await;
+    assert_eq!(s, 200, "{body}");
+    // 2026-01-05 11:59
+    h.clock
+        .advance(Duration::from_secs(4 * 86_400 + 11 * 3600 + 59 * 60));
+    a_few_ticks().await;
+    assert!(h.history("main").await.is_empty());
+    h.clock.advance(MINUTE);
+    eventually(|| async { h.history("main").await.len() == 1 }).await;
+    assert_eq!(
+        h.history("main").await[0]["started"],
+        T0 + 4 * 86_400 + 12 * 3600
+    );
+}
+
+#[tokio::test]
+async fn changing_or_removing_a_schedule_takes_effect_without_a_restart() {
+    let h = harness(Setup {
+        databases: vec![("main", Some("every 1h"))],
+        ..Setup::one()
+    })
+    .await;
+    // moved to every 2 hours at 00:00: not due after one hour
+    let (s, _) = h
+        .admin_send(
+            Method::PUT,
+            "/api/v1/admin/databases/main",
+            definition(&h, "main", json!("every 2h")),
+        )
+        .await;
+    assert_eq!(s, 200);
+    h.clock.advance(119 * MINUTE);
+    a_few_ticks().await;
+    assert!(h.history("main").await.is_empty());
+    h.clock.advance(MINUTE);
+    eventually(|| async { h.history("main").await.len() == 1 }).await;
+    h.settled("main").await;
+
+    // removed: nothing fires any more
+    let (s, _) = h
+        .admin_send(
+            Method::PUT,
+            "/api/v1/admin/databases/main",
+            definition(&h, "main", Value::Null),
+        )
+        .await;
+    assert_eq!(s, 200);
+    h.clock.advance(100 * 60 * MINUTE);
+    a_few_ticks().await;
+    assert_eq!(h.history("main").await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_due_schedule_skips_a_database_whose_update_is_still_running() {
+    let gate = Gate::closed();
+    let h = harness(Setup {
+        databases: vec![("main", Some("every 1h"))],
+        settings: UpdateSettings {
+            before_scan: Some(gate.hook()),
+            ..fast_settings()
+        },
+    })
+    .await;
+    assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
+    eventually(|| async { gate.entered().len() == 1 }).await;
+    h.clock.advance(60 * MINUTE);
+    a_few_ticks().await;
+    // the schedule was due but not queued behind the running Update
+    gate.allow(1);
+    h.settled("main").await;
+    a_few_ticks().await;
+    assert_eq!(h.history("main").await.len(), 1);
+    assert_eq!(gate.entered().len(), 1);
+}
+
+#[tokio::test]
+async fn invalid_schedules_are_field_errors() {
+    let h = harness(Setup::one()).await;
+    for bad in [
+        "whenever",
+        "* * *",
+        "* * * * * *",
+        "60 * * * *",
+        "* 24 * * *",
+        "* * 0 * *",
+        "* * * 13 *",
+        "* * * * 8",
+        "*/0 * * * *",
+        "5-1 * * * *",
+        "a * * * *",
+        "0 0 31 2 *",
+        "every 0m",
+    ] {
+        let (s, body) = h
+            .admin_send(
+                Method::PUT,
+                "/api/v1/admin/databases/main",
+                definition(&h, "main", json!(bad)),
+            )
+            .await;
+        assert_eq!(s, 400, "{bad}: {body}");
+        assert_eq!(body["args"]["errors"][0]["field"], "schedule", "{bad}");
+    }
+    for good in [
+        "*/15 * * * *",
+        "0 0 1,15 * *",
+        "0 9-17/2 * * 1-5",
+        "0 0 * * 7",
+    ] {
+        let (s, body) = h
+            .admin_send(
+                Method::PUT,
+                "/api/v1/admin/databases/main",
+                definition(&h, "main", json!(good)),
+            )
+            .await;
+        assert_eq!(s, 200, "{good}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_database_cannot_be_deleted_while_its_update_runs() {
+    let gate = Gate::closed();
+    let h = harness(Setup {
+        settings: UpdateSettings {
+            before_scan: Some(gate.hook()),
+            ..fast_settings()
+        },
+        ..Setup::one()
+    })
+    .await;
+    assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
+    eventually(|| async { gate.entered().len() == 1 }).await;
+    let (s, body) = h
+        .admin_send(Method::DELETE, "/api/v1/admin/databases/main", Value::Null)
+        .await;
+    assert_eq!((s, &body["code"]), (409, &json!("update_already_running")));
+    gate.allow(1);
+    h.settled("main").await;
+    let (s, _) = h
+        .admin_send(Method::DELETE, "/api/v1/admin/databases/main", Value::Null)
+        .await;
+    assert_eq!(s, 204);
+}
+
+fn env_of<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+    move |k| {
+        vars.iter()
+            .find(|(name, _)| *name == k)
+            .map(|(_, v)| v.to_string())
+    }
+}
+
+#[test]
+fn schedules_and_the_update_limit_are_seeded_from_the_file_or_variables() {
+    let file = r#"
+max_concurrent_updates = 3
+[databases.main]
+schedule = "30  3 * * *"
+roots = [{ scan_path = "/data", published_path = "/d" }]
+[databases.other]
+roots = [{ scan_path = "/other" }]
+"#;
+    let options =
+        ServerOptions::resolve(Some(file), &env_of(&[("LOCATE64_DATA_DIR", "/x")])).unwrap();
+    assert_eq!(options.updates.max_concurrent, 3);
+    let schedule = |options: &ServerOptions, name: &str| {
+        options
+            .seed
+            .databases
+            .iter()
+            .find(|d| d.name == name)
+            .unwrap()
+            .schedule
+            .clone()
+    };
+    assert_eq!(schedule(&options, "main").as_deref(), Some("30 3 * * *"));
+    assert_eq!(schedule(&options, "other"), None);
+
+    // a variable wins over the file, and can define a Database by itself
+    let vars = [
+        ("LOCATE64_DATA_DIR", "/x"),
+        ("LOCATE64_MAX_CONCURRENT_UPDATES", "1"),
+        ("LOCATE64_DATABASES", "main,extra"),
+        ("LOCATE64_DATABASE_MAIN_SCHEDULE", "every 6h"),
+        ("LOCATE64_DATABASE_EXTRA_ROOTS", "/e"),
+        ("LOCATE64_DATABASE_EXTRA_SCHEDULE", "0 4 * * 1"),
+    ];
+    let options = ServerOptions::resolve(Some(file), &env_of(&vars)).unwrap();
+    assert_eq!(options.updates.max_concurrent, 1);
+    assert_eq!(schedule(&options, "main").as_deref(), Some("every 6h"));
+    assert_eq!(schedule(&options, "extra").as_deref(), Some("0 4 * * 1"));
+}
+
+#[test]
+fn an_invalid_seeded_schedule_is_a_startup_error_naming_the_database() {
+    let bad = r#"
+[databases.main]
+schedule = "sometimes"
+roots = [{ scan_path = "/data" }]
+"#;
+    let err = ServerOptions::resolve(Some(bad), &env_of(&[("LOCATE64_DATA_DIR", "/x")]))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        err.contains("database `main`") && err.contains("schedule"),
+        "{err}"
+    );
+
+    let vars = [
+        ("LOCATE64_DATA_DIR", "/x"),
+        ("LOCATE64_DATABASES", "main"),
+        ("LOCATE64_DATABASE_MAIN_ROOTS", "/data"),
+        ("LOCATE64_DATABASE_MAIN_SCHEDULE", "61 * * * *"),
+    ];
+    let err = ServerOptions::resolve(None, &env_of(&vars))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        err.contains("database `main`") && err.contains("minute"),
+        "{err}"
+    );
+
+    let zero = [
+        ("LOCATE64_DATA_DIR", "/x"),
+        ("LOCATE64_MAX_CONCURRENT_UPDATES", "0"),
+    ];
+    assert!(ServerOptions::resolve(None, &env_of(&zero)).is_err());
+}
+
+#[tokio::test]
+async fn a_seeded_schedule_shows_in_the_definition_and_an_absent_one_leaves_the_stored_one() {
+    let h = harness(Setup {
+        databases: vec![("main", Some("  every   6h "))],
+        ..Setup::one()
+    })
+    .await;
+    let (s, body) = h
+        .admin_send(Method::GET, "/api/v1/admin/databases/main", Value::Null)
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(body["schedule"], "every 6h");
+    // the Admin changes it; a seed that states none (the next start, here
+    // another Server on the same data) keeps the stored one
+    let (s, _) = h
+        .admin_send(
+            Method::PUT,
+            "/api/v1/admin/databases/main",
+            definition(&h, "main", json!("every 2d")),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let restarted = Server::start(ServerOptions::new(
+        h.state.path().to_path_buf(),
+        Seed {
+            admin_password: Some("pw".into()),
+            databases: vec![SeedDatabase {
+                name: "main".into(),
+                roots: vec![SeedRoot {
+                    scan_path: scan_dir(h.fixtures.path(), "main"),
+                    published_path: "/r".into(),
+                    exclude: vec![],
+                }],
+                ..SeedDatabase::default()
+            }],
+            ..Seed::default()
+        },
+    ))
+    .await
+    .unwrap();
+    let (s, body) = h
+        .http
+        .get(format!(
+            "http://{}/api/v1/admin/databases/main",
+            restarted.addr()
+        ))
+        .bearer_auth(&h.admin)
+        .send()
+        .await
+        .map(|r| (r.status().as_u16(), r))
+        .unwrap();
+    assert_eq!(s, 200);
+    assert_eq!(body.json::<Value>().await.unwrap()["schedule"], "every 2d");
+}
+
+/// Starts a second Server on the first one's data, with its own clock.
+async fn restarted(h: &Harness, clock_at: u64) -> locate64_server::RunningServer {
+    Server::start_with_clock(
+        ServerOptions {
+            updates: fast_settings(),
+            ..ServerOptions::new(
+                h.state.path().to_path_buf(),
+                Seed {
+                    admin_password: Some("pw".into()),
+                    databases: vec![SeedDatabase {
+                        name: "main".into(),
+                        roots: vec![SeedRoot {
+                            scan_path: scan_dir(h.fixtures.path(), "main"),
+                            published_path: "/r".into(),
+                            exclude: vec![],
+                        }],
+                        schedule: Some("every 1h".into()),
+                        ..SeedDatabase::default()
+                    }],
+                    ..Seed::default()
+                },
+            )
+        },
+        Arc::new(ManualClock::new(clock_at)),
+    )
+    .await
+    .unwrap()
+}
+
+async fn history_at(h: &Harness, server: &locate64_server::RunningServer) -> Vec<Value> {
+    h.http
+        .get(format!(
+            "http://{}/api/v1/admin/databases/main/updates",
+            server.addr()
+        ))
+        .bearer_auth(&h.admin)
+        .send()
+        .await
+        .unwrap()
+        .json::<Vec<Value>>()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_interval_schedule_counts_from_the_last_scheduled_update_across_a_restart() {
+    let h = harness(Setup {
+        databases: vec![("main", Some("every 1h"))],
+        ..Setup::one()
+    })
+    .await;
+    h.clock.advance(60 * MINUTE);
+    eventually(|| async { h.history("main").await.len() == 1 }).await;
+    h.settled("main").await;
+
+    // the Server restarts two hours after that Update: the next one is
+    // overdue and runs once, not another hour after the start
+    let server = restarted(&h, T0 + 3600 + 7200).await;
+    eventually(|| async { history_at(&h, &server).await.len() == 2 }).await;
+    a_few_ticks().await;
+    let history = history_at(&h, &server).await;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["trigger"], "schedule");
+    assert_eq!(history[0]["started"], T0 + 3600 + 7200);
+}
+
+#[tokio::test]
+async fn a_manual_update_does_not_move_the_schedule_across_a_restart() {
+    let h = harness(Setup {
+        databases: vec![("main", Some("every 1h"))],
+        ..Setup::one()
+    })
+    .await;
+    assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
+    h.settled("main").await;
+    // no scheduled Update has run, so the schedule counts from the start
+    // (as it does in a running Server), not from the manual one
+    let server = restarted(&h, T0 + 7200).await;
+    a_few_ticks().await;
+    assert_eq!(history_at(&h, &server).await.len(), 1);
+}
+
+#[test]
+fn the_update_limit_is_capped() {
+    for (vars, named) in [
+        (
+            vec![
+                ("LOCATE64_DATA_DIR", "/x"),
+                ("LOCATE64_MAX_CONCURRENT_UPDATES", "65"),
+            ],
+            "LOCATE64_MAX_CONCURRENT_UPDATES",
+        ),
+        (
+            vec![
+                ("LOCATE64_DATA_DIR", "/x"),
+                ("LOCATE64_MAX_CONCURRENT_UPDATES", "99999999999999"),
+            ],
+            "LOCATE64_MAX_CONCURRENT_UPDATES",
+        ),
+    ] {
+        let err = ServerOptions::resolve(None, &env_of(&vars))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains(named) && err.contains("64"), "{err}");
+    }
+    let err = ServerOptions::resolve(
+        Some("max_concurrent_updates = 1000"),
+        &env_of(&[("LOCATE64_DATA_DIR", "/x")]),
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(err.contains("max_concurrent_updates"), "{err}");
+    let ok = [
+        ("LOCATE64_DATA_DIR", "/x"),
+        ("LOCATE64_MAX_CONCURRENT_UPDATES", "64"),
+    ];
+    assert_eq!(
+        ServerOptions::resolve(None, &env_of(&ok))
+            .unwrap()
+            .updates
+            .max_concurrent,
+        64
+    );
+}

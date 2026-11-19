@@ -1,0 +1,352 @@
+//! The Update runner: manual and scheduled Updates, at most one per
+//! Database and a global limit on how many run at once.
+use crate::api::AppState;
+use crate::schedule::Schedule;
+use crate::store::{PathProblem, StoredDatabase, Trigger, UpdateOutcome, UpdateRecord};
+use crate::{UpdateHook, UpdateSettings};
+use locate64_core::{UpdateOptions, update_with};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How many unreadable paths an Update's history entry names; the count is
+/// always complete.
+const MAX_RECORDED_ERRORS: usize = 50;
+
+/// What a Database is busy with. A Database has at most one at a time, so
+/// an Update, a delete and a create of the same name exclude each other.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Phase {
+    /// An Update waiting for a free slot under the global limit.
+    Queued,
+    /// An Update scanning.
+    Running,
+    /// An Admin is creating or deleting the Database.
+    Busy,
+}
+
+impl Phase {
+    pub fn name(self) -> &'static str {
+        match self {
+            Phase::Queued => "queued",
+            Phase::Running => "running",
+            Phase::Busy => "busy",
+        }
+    }
+}
+
+type Active = Arc<Mutex<HashMap<String, Phase>>>;
+
+/// Holds a Database's [`Phase`]; dropping it (also when a task panics)
+/// frees the Database.
+pub struct Reservation {
+    active: Active,
+    name: String,
+}
+
+impl Reservation {
+    pub fn running(&self) {
+        self.active
+            .lock()
+            .unwrap()
+            .insert(self.name.clone(), Phase::Running);
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.active.lock().unwrap().remove(&self.name);
+    }
+}
+
+pub enum TriggerError {
+    UnknownDatabase,
+    /// The Database already has an Update queued or running.
+    AlreadyRunning,
+    Store(crate::store::StoreError),
+}
+
+impl From<crate::store::StoreError> for TriggerError {
+    fn from(e: crate::store::StoreError) -> Self {
+        TriggerError::Store(e)
+    }
+}
+
+struct Planned {
+    /// The schedule as stored, to notice when it changed.
+    text: String,
+    schedule: Schedule,
+    next_due: u64,
+}
+
+pub struct Updates {
+    active: Active,
+    slots: Arc<tokio::sync::Semaphore>,
+    planned: Mutex<HashMap<String, Planned>>,
+    before_scan: Option<UpdateHook>,
+}
+
+impl Updates {
+    pub fn new(settings: &UpdateSettings) -> Updates {
+        Updates {
+            active: Arc::new(Mutex::new(HashMap::new())),
+            slots: Arc::new(tokio::sync::Semaphore::new(
+                settings
+                    .max_concurrent
+                    .clamp(1, tokio::sync::Semaphore::MAX_PERMITS),
+            )),
+            planned: Mutex::new(HashMap::new()),
+            before_scan: settings.before_scan.clone(),
+        }
+    }
+
+    /// Where the Database's Update is, when it has one in progress.
+    pub fn phase(&self, database: &str) -> Option<Phase> {
+        self.active.lock().unwrap().get(database).copied()
+    }
+
+    /// Reserves the Database for `phase`; `None` when it is busy already.
+    pub fn try_reserve(&self, name: &str, phase: Phase) -> Option<Reservation> {
+        let mut active = self.active.lock().unwrap();
+        if active.contains_key(name) {
+            return None;
+        }
+        active.insert(name.to_string(), phase);
+        Some(Reservation {
+            active: self.active.clone(),
+            name: name.to_string(),
+        })
+    }
+
+    /// Makes the planned times match the stored schedules: a removed one is
+    /// dropped, a new or changed one is first due one period after `now`.
+    /// With `last_update_of` (at start), an `every` schedule that has not
+    /// changed since the Database's last scheduled Update counts from that
+    /// Update instead, so a restart does not postpone it.
+    pub fn reconcile_schedules(
+        &self,
+        databases: &[StoredDatabase],
+        now: u64,
+        last_update_of: &dyn Fn(&str) -> Option<UpdateRecord>,
+    ) {
+        let mut planned = self.planned.lock().unwrap();
+        planned.retain(|name, _| {
+            databases
+                .iter()
+                .any(|d| &d.name == name && d.schedule.is_some())
+        });
+        for db in databases {
+            let Some(text) = &db.schedule else { continue };
+            if planned.get(&db.name).is_some_and(|p| &p.text == text) {
+                continue;
+            }
+            let Ok(schedule) = Schedule::parse(text) else {
+                continue;
+            };
+            let from_now = schedule.next_after(now);
+            let resumed = match &schedule {
+                Schedule::Every(period) => last_update_of(&db.name)
+                    .filter(|u| u.schedule.as_ref() == Some(text))
+                    .map(|u| u.started.saturating_add(*period)),
+                Schedule::Cron(_) => None,
+            };
+            // the earlier of the two, so a clock that went back cannot push
+            // the first run out
+            let next_due = match (resumed, from_now) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some(next_due) = next_due {
+                planned.insert(
+                    db.name.clone(),
+                    Planned {
+                        text: text.clone(),
+                        schedule,
+                        next_due,
+                    },
+                );
+            }
+        }
+    }
+
+    /// The Databases whose schedule is due at `now`; each is planned for its
+    /// next time after `now`, so a clock that jumped far ahead fires once.
+    fn take_due(&self, now: u64) -> Vec<String> {
+        let mut planned = self.planned.lock().unwrap();
+        let mut due = Vec::new();
+        planned.retain(|name, p| {
+            if p.next_due > now {
+                return true;
+            }
+            due.push(name.clone());
+            match p.schedule.next_after(now) {
+                Some(next) => {
+                    p.next_due = next;
+                    true
+                }
+                None => false,
+            }
+        });
+        due.sort();
+        due
+    }
+}
+
+impl AppState {
+    /// Starts an Update of `name` in the background: it waits for a free
+    /// slot, scans and swaps in the new Index, and records the outcome in the
+    /// history. Refused when the Database has an Update in progress, or an
+    /// Admin is creating or deleting it.
+    pub fn trigger_update(
+        self: &Arc<Self>,
+        name: &str,
+        trigger: Trigger,
+    ) -> Result<Phase, TriggerError> {
+        if !self.store.database_exists(name)? {
+            return Err(TriggerError::UnknownDatabase);
+        }
+        let reservation = self
+            .updates
+            .try_reserve(name, Phase::Queued)
+            .ok_or(TriggerError::AlreadyRunning)?;
+        let app = self.clone();
+        let name = name.to_string();
+        tokio::spawn(async move { run_update(app, name, trigger, reservation).await });
+        Ok(Phase::Queued)
+    }
+
+    /// Plans the stored schedules from now on; called when Databases change,
+    /// so a new schedule counts from the change and not from the next tick.
+    pub fn reconcile_schedules(&self) {
+        self.reconcile_schedules_with(&|_| None);
+    }
+
+    fn reconcile_schedules_with(&self, last_update_of: &dyn Fn(&str) -> Option<UpdateRecord>) {
+        match self.store.database_definitions() {
+            Ok(defs) => self
+                .updates
+                .reconcile_schedules(&defs, self.clock.now(), last_update_of),
+            Err(e) => (self.log)(&format!("scheduler: cannot read the schedules: {}", e.0)),
+        }
+    }
+
+    /// Looks at the clock and starts the Updates that are due.
+    pub fn run_due_updates(self: &Arc<Self>) {
+        self.reconcile_schedules();
+        let now = self.clock.now();
+        for name in self.updates.take_due(now) {
+            match self.trigger_update(&name, Trigger::Schedule) {
+                Ok(_) => {}
+                Err(TriggerError::AlreadyRunning) => (self.log)(&format!(
+                    "scheduled update of `{name}` skipped: one is already in progress"
+                )),
+                Err(TriggerError::UnknownDatabase) => {}
+                Err(TriggerError::Store(e)) => (self.log)(&format!(
+                    "scheduled update of `{name}` not started: {}",
+                    e.0
+                )),
+            }
+        }
+    }
+}
+
+async fn run_update(app: Arc<AppState>, name: String, trigger: Trigger, reservation: Reservation) {
+    // The semaphore is never closed. Both are released on every exit,
+    // including a panic.
+    let _permit = app.updates.slots.clone().acquire_owned().await.ok();
+    reservation.running();
+    let started = app.clock.now();
+    let timer = Instant::now();
+    let schedule = app
+        .store
+        .database_definition(&name)
+        .ok()
+        .flatten()
+        .and_then(|d| d.schedule);
+    (app.log)(&format!("update of `{name}` started ({})", trigger.name()));
+    let worker = {
+        let app = app.clone();
+        let name = name.clone();
+        tokio::task::spawn_blocking(move || scan(&app, &name))
+    };
+    let outcome = worker.await.unwrap_or_else(|_| UpdateOutcome::Failed {
+        why: "the Update stopped unexpectedly".into(),
+    });
+    let record = UpdateRecord {
+        database: name.clone(),
+        started,
+        finished: app.clock.now(),
+        duration_ms: u64::try_from(timer.elapsed().as_millis()).unwrap_or(u64::MAX),
+        trigger,
+        schedule,
+        outcome,
+    };
+    match &record.outcome {
+        UpdateOutcome::Succeeded {
+            entries,
+            error_count,
+            ..
+        } => (app.log)(&format!(
+            "update of `{name}` finished: {entries} entries, {error_count} unreadable paths, {} ms",
+            record.duration_ms
+        )),
+        UpdateOutcome::Failed { why } => (app.log)(&format!("update of `{name}` failed: {why}")),
+    }
+    if let Err(e) = app.store.record_update(&record) {
+        (app.log)(&format!("cannot record the update of `{name}`: {}", e.0));
+    }
+}
+
+/// The blocking part: the core Update. The previous Index stays in place
+/// whenever it fails.
+fn scan(app: &AppState, name: &str) -> UpdateOutcome {
+    if let Some(hook) = &app.updates.before_scan {
+        hook(name);
+    }
+    let def = match app.store.database_definition(name) {
+        Ok(Some(def)) => def,
+        Ok(None) => {
+            return UpdateOutcome::Failed {
+                why: "the Database no longer exists".into(),
+            };
+        }
+        Err(e) => return UpdateOutcome::Failed { why: e.0 },
+    };
+    let def = match crate::definitions::database_def(&def) {
+        Ok(def) => def,
+        Err(why) => return UpdateOutcome::Failed { why },
+    };
+    match update_with(&def, app.data_dir(), &UpdateOptions::default()) {
+        Ok(report) => UpdateOutcome::Succeeded {
+            entries: report.entries() as u64,
+            error_count: report.errors().count() as u64,
+            errors: report
+                .errors()
+                .paths()
+                .iter()
+                .take(MAX_RECORDED_ERRORS)
+                .map(|e| PathProblem {
+                    path: e.path.clone(),
+                    message: e.message.clone(),
+                })
+                .collect(),
+        },
+        Err(e) => UpdateOutcome::Failed { why: e.to_string() },
+    }
+}
+
+/// Runs the scheduler: every `tick` it starts the Updates whose schedule is
+/// due by the Server's clock.
+pub fn spawn_scheduler(app: Arc<AppState>, tick: Duration) -> tokio::task::JoinHandle<()> {
+    // An `every` schedule resumes from the last recorded Update; others are
+    // planned from the start time.
+    app.reconcile_schedules_with(&|name| app.store.last_scheduled_update(name).ok().flatten());
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(tick.max(Duration::from_millis(1)));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            app.run_due_updates();
+        }
+    })
+}

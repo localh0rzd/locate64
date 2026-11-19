@@ -4,15 +4,15 @@
 
 **Blocked by:** 05
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] A schedule fires an Update at the expected (clock-driven) time
-- [ ] Manual trigger works for the Admin and is forbidden for others
-- [ ] Triggering during a running Update reports "already running"
-- [ ] The global concurrency limit is respected across Databases
-- [ ] Update history shows time, Entries, errors and duration
-- [ ] Searches during an Update return the old Index version's Hits; afterwards, the new
-- [ ] A missing Root fails the Update and the previous Index version keeps serving
+- [x] A schedule fires an Update at the expected (clock-driven) time
+- [x] Manual trigger works for the Admin and is forbidden for others
+- [x] Triggering during a running Update reports "already running"
+- [x] The global concurrency limit is respected across Databases
+- [x] Update history shows time, Entries, errors and duration
+- [x] Searches during an Update return the old Index version's Hits; afterwards, the new
+- [x] A missing Root fails the Update and the previous Index version keeps serving
 
 ## Comments
 
@@ -21,3 +21,4 @@
 - From server/05: paged results (ResultStore) aren't invalidated when a Database is deleted or its Index version changes; non-Admins lose them via the visibility re-check, but the Admin keeps reading pages until TTL. Index-version invalidation belongs here.
 - From server/05: Roots are addressed by position (`roots/{index}`), so two concurrent Admin edits can hit the wrong Root; `change_roots` runs several `Config::parse` probes under the global store mutex. Both acceptable for now; revisit if multi-Admin editing matters.
 - From server/05: schedules accept only `every <n>m|h|d` (n capped); story 42 asks for "cron-like or interval", so add cron parsing here. Also `api.rs` has grown large (auth, users, search, Database admin); consider moving Database/Remap handlers into their own module when adding Update endpoints.
+- Done: cron schedules are UTC-only (5-field) alongside `every <n>m|h|d`; the Databases list still reports the definition's Transform, not the built-with one (left as is); seeding with no `schedule` leaves the stored one alone rather than clearing it. A running Update is recorded only when it finishes, so a crash mid-run leaves no history row.

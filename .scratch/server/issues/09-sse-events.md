@@ -10,3 +10,7 @@
 - [ ] A User who can't see a Database receives none of its events
 - [ ] Reconnecting with `Last-Event-ID` replays missed events; a gap beyond the buffer produces a resync event
 - [ ] Keepalives arrive at the configured interval (clock-driven)
+
+## Comments
+
+- From server/08: the Update runner (`updates.rs`, `run_update`) records results but publishes no progress or "Index updated" events yet; hook the event bus in there. `update_state` can be `queued`/`running`/`failed`.

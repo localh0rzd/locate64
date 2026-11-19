@@ -73,7 +73,7 @@ pub enum UserChanged {
 }
 
 /// The latest schema version (`PRAGMA user_version`).
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 /// Brings the database up to [`SCHEMA_VERSION`] in one immediate
 /// transaction (so two starts cannot migrate at once); the version is read
@@ -168,8 +168,106 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
              PRAGMA user_version = 5;",
         )?;
     }
+    if version < 6 {
+        // Update history: one row per finished Update, newest last.
+        tx.execute_batch(
+            "CREATE TABLE updates (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 database TEXT NOT NULL,
+                 started INTEGER NOT NULL,
+                 finished INTEGER NOT NULL,
+                 duration_ms INTEGER NOT NULL,
+                 trigger TEXT NOT NULL,
+                 schedule TEXT,
+                 succeeded INTEGER NOT NULL,
+                 entries INTEGER,
+                 error_count INTEGER NOT NULL,
+                 errors TEXT NOT NULL,
+                 failure TEXT
+             );
+             CREATE INDEX updates_by_database ON updates (database, id);
+             PRAGMA user_version = 6;",
+        )?;
+    }
     tx.commit()?;
     Ok(())
+}
+
+fn to_sql(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn from_sql(v: i64) -> u64 {
+    u64::try_from(v).unwrap_or(0)
+}
+
+/// How many finished Updates of a Database are kept.
+pub const HISTORY_LIMIT: i64 = 100;
+
+/// What started an Update.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Trigger {
+    Manual,
+    Schedule,
+}
+
+impl Trigger {
+    pub fn name(self) -> &'static str {
+        match self {
+            Trigger::Manual => "manual",
+            Trigger::Schedule => "schedule",
+        }
+    }
+
+    fn parse(text: &str) -> Trigger {
+        match text {
+            "schedule" => Trigger::Schedule,
+            "manual" => Trigger::Manual,
+            // The history is informational, so a value this version does
+            // not know (written by another version) is shown as manual
+            // rather than making the history unreadable.
+            _ => Trigger::Manual,
+        }
+    }
+}
+
+/// How an Update ended.
+pub enum UpdateOutcome {
+    Succeeded {
+        /// Entries of the new Index.
+        entries: u64,
+        /// How many paths could not be read (the Update still succeeded).
+        error_count: u64,
+        /// The first of them: Scan path and message.
+        errors: Vec<PathProblem>,
+    },
+    /// The previous Index stayed in place.
+    Failed { why: String },
+}
+
+/// One finished Update, as kept in the history.
+pub struct UpdateRecord {
+    pub database: String,
+    /// Clock seconds when the Update started and finished.
+    pub started: u64,
+    pub finished: u64,
+    pub duration_ms: u64,
+    pub trigger: Trigger,
+    /// The Database's schedule when the Update started.
+    pub schedule: Option<String>,
+    pub outcome: UpdateOutcome,
+}
+
+impl UpdateRecord {
+    pub fn succeeded(&self) -> bool {
+        matches!(self.outcome, UpdateOutcome::Succeeded { .. })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct PathProblem {
+    pub path: String,
+    pub message: String,
 }
 
 /// A Root as persisted (JSON in `databases.roots`). Separate from the
@@ -409,6 +507,20 @@ impl Store {
                 params![db.name, db.transform, db.one_filesystem, roots],
             )
             .map_err(store_err)?;
+            // A seed built in code is checked here; `ServerOptions::resolve`
+            // checks its own earlier, to name the setting at fault.
+            if let Some(schedule) = &db.schedule {
+                let schedule =
+                    crate::definitions::check_schedule(schedule).map_err(|e| StartError::Seed {
+                        entity: format!("database `{}`", db.name),
+                        problem: e.problem,
+                    })?;
+                conn.execute(
+                    "UPDATE databases SET schedule = ?2 WHERE name = ?1",
+                    params![db.name, schedule],
+                )
+                .map_err(store_err)?;
+            }
         }
         for user in &seed.users {
             let entity = format!("user `{}`", user.name);
@@ -593,9 +705,127 @@ impl Store {
             "DELETE FROM access_rules WHERE database = ?1",
             params![name],
         )?;
+        tx.execute("DELETE FROM updates WHERE database = ?1", params![name])?;
         let n = tx.execute("DELETE FROM databases WHERE name = ?1", params![name])?;
         tx.commit()?;
         Ok(n == 1)
+    }
+
+    /// Records a finished Update, if the Database still exists, and keeps
+    /// only the newest [`HISTORY_LIMIT`] of its Updates.
+    pub fn record_update(&self, u: &UpdateRecord) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let (entries, error_count, errors, failure) = match &u.outcome {
+            UpdateOutcome::Succeeded {
+                entries,
+                error_count,
+                errors,
+            } => (Some(*entries), *error_count, errors.as_slice(), None),
+            UpdateOutcome::Failed { why } => (None, 0, &[][..], Some(why.as_str())),
+        };
+        let errors = serde_json::to_string(errors).map_err(|e| StoreError(e.to_string()))?;
+        let n = tx.execute(
+            "INSERT INTO updates (database, started, finished, duration_ms, trigger, schedule,
+                                  succeeded, entries, error_count, errors, failure)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+             WHERE EXISTS (SELECT 1 FROM databases WHERE name = ?1)",
+            params![
+                u.database,
+                to_sql(u.started),
+                to_sql(u.finished),
+                to_sql(u.duration_ms),
+                u.trigger.name(),
+                u.schedule,
+                u.succeeded(),
+                entries.map(to_sql),
+                to_sql(error_count),
+                errors,
+                failure
+            ],
+        )?;
+        if n == 1 {
+            tx.execute(
+                "DELETE FROM updates WHERE database = ?1 AND id NOT IN
+                     (SELECT id FROM updates WHERE database = ?1 ORDER BY id DESC LIMIT ?2)",
+                params![u.database, HISTORY_LIMIT],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The Database's finished Updates, newest first.
+    pub fn update_history(
+        &self,
+        database: &str,
+        limit: usize,
+    ) -> Result<Vec<UpdateRecord>, StoreError> {
+        self.updates_where(database, "", limit)
+    }
+
+    /// The Database's newest finished Update.
+    pub fn last_update(&self, database: &str) -> Result<Option<UpdateRecord>, StoreError> {
+        Ok(self.updates_where(database, "", 1)?.pop())
+    }
+
+    /// The Database's newest Update that a schedule started.
+    pub fn last_scheduled_update(
+        &self,
+        database: &str,
+    ) -> Result<Option<UpdateRecord>, StoreError> {
+        Ok(self
+            .updates_where(database, "AND trigger = 'schedule'", 1)?
+            .pop())
+    }
+
+    /// The Database's newest successful Update.
+    pub fn last_successful_update(
+        &self,
+        database: &str,
+    ) -> Result<Option<UpdateRecord>, StoreError> {
+        Ok(self.updates_where(database, "AND succeeded = 1", 1)?.pop())
+    }
+
+    fn updates_where(
+        &self,
+        database: &str,
+        condition: &str,
+        limit: usize,
+    ) -> Result<Vec<UpdateRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT database, started, finished, duration_ms, trigger, schedule, succeeded,
+                    entries, error_count, errors, failure
+             FROM updates WHERE database = ?1 {condition} ORDER BY id DESC LIMIT ?2"
+        ))?;
+        let rows = stmt
+            .query_map(params![database, limit as i64], |r| {
+                let succeeded: bool = r.get(6)?;
+                let errors: String = r.get(9)?;
+                let outcome = if succeeded {
+                    UpdateOutcome::Succeeded {
+                        entries: from_sql(r.get::<_, Option<i64>>(7)?.unwrap_or(0)),
+                        error_count: from_sql(r.get(8)?),
+                        errors: serde_json::from_str(&errors).unwrap_or_default(),
+                    }
+                } else {
+                    UpdateOutcome::Failed {
+                        why: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                    }
+                };
+                Ok(UpdateRecord {
+                    database: r.get(0)?,
+                    started: from_sql(r.get(1)?),
+                    finished: from_sql(r.get(2)?),
+                    duration_ms: from_sql(r.get(3)?),
+                    trigger: Trigger::parse(&r.get::<_, String>(4)?),
+                    schedule: r.get(5)?,
+                    outcome,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn user_exists(&self, name: &str) -> Result<bool, StoreError> {

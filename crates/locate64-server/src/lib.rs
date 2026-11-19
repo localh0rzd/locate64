@@ -4,12 +4,15 @@ mod access;
 mod api;
 mod auth;
 mod clock;
+mod databases_api;
 mod definitions;
 mod error;
 mod ratelimit;
 mod results;
+mod schedule;
 mod seed;
 mod store;
+mod updates;
 
 pub use access::{Effect, Permission};
 pub use clock::{Clock, ManualClock, SystemClock};
@@ -30,6 +33,35 @@ pub struct ServerOptions {
     /// `None` logs to stderr.
     pub log: Option<LogSink>,
     pub search: SearchSettings,
+    pub updates: UpdateSettings,
+}
+
+/// Called on an Update's worker thread, with the Database's name, once the
+/// Update has a slot and is about to scan.
+pub type UpdateHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// How the Server runs Updates.
+#[derive(Clone)]
+pub struct UpdateSettings {
+    /// Updates running at once across Databases (at least 1); further ones
+    /// wait for a slot. A Database never has more than one.
+    pub max_concurrent: usize,
+    /// How often the scheduler looks at the clock for due schedules.
+    pub scheduler_tick: std::time::Duration,
+    /// For tests only: runs just before each Update scans, so that a test
+    /// can hold Updates at that point. `None` in production.
+    #[doc(hidden)]
+    pub before_scan: Option<UpdateHook>,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        UpdateSettings {
+            max_concurrent: 2,
+            scheduler_tick: std::time::Duration::from_secs(1),
+            before_scan: None,
+        }
+    }
 }
 
 /// Limits of Server search.
@@ -72,6 +104,7 @@ impl ServerOptions {
             seed,
             log: Some(Arc::new(|_: &str| {})),
             search: SearchSettings::default(),
+            updates: UpdateSettings::default(),
         }
     }
 
@@ -158,6 +191,10 @@ pub struct SeedDatabase {
     /// A resolved Transform ID, `None` for no Transform.
     pub transform: Option<String>,
     pub one_filesystem: bool,
+    /// The Update schedule (`every <n>m|h|d` or a five-field UTC cron
+    /// expression). `None` leaves the stored schedule alone; a stated one
+    /// wins on every start, even over a change made through the API.
+    pub schedule: Option<String>,
 }
 
 impl Default for SeedDatabase {
@@ -168,6 +205,7 @@ impl Default for SeedDatabase {
             roots: Vec::new(),
             transform: None,
             one_filesystem: true,
+            schedule: None,
         }
     }
 }
@@ -210,6 +248,7 @@ pub struct Server;
 pub struct RunningServer {
     addr: SocketAddr,
     task: tokio::task::JoinHandle<()>,
+    scheduler: tokio::task::JoinHandle<()>,
 }
 
 impl RunningServer {
@@ -221,6 +260,7 @@ impl RunningServer {
 impl Drop for RunningServer {
     fn drop(&mut self) {
         self.task.abort();
+        self.scheduler.abort();
     }
 }
 
@@ -250,7 +290,7 @@ impl Server {
         let log: LogSink = options
             .log
             .unwrap_or_else(|| Arc::new(|line: &str| eprintln!("{line}")));
-        api::sweep_tombstones(&options.data_dir, &log);
+        databases_api::sweep_tombstones(&options.data_dir, &log);
         store.seed(&options.seed, &log)?;
         let setup_token = if store
             .admin_has_password()
@@ -262,14 +302,16 @@ impl Server {
             log(&format!("Admin setup token (one-time): {token}"));
             Some(token)
         };
-        let app = api::router(api::AppState::new(
+        let state = api::AppState::new(
             store,
             options.data_dir,
             setup_token,
             clock,
             log,
             &options.search,
-        ));
+            &options.updates,
+        );
+        let app = api::router(state.clone());
         let listener = tokio::net::TcpListener::bind(options.bind)
             .await
             .map_err(|e| {
@@ -279,6 +321,7 @@ impl Server {
                 ))
             })?;
         let addr = listener.local_addr()?;
+        let scheduler = updates::spawn_scheduler(state, options.updates.scheduler_tick);
         let task = tokio::spawn(async move {
             let _ = axum::serve(
                 listener,
@@ -286,6 +329,10 @@ impl Server {
             )
             .await;
         });
-        Ok(RunningServer { addr, task })
+        Ok(RunningServer {
+            addr,
+            task,
+            scheduler,
+        })
     }
 }

@@ -90,6 +90,9 @@ fn env_key(name: &str) -> String {
         .collect()
 }
 
+/// The most Updates that may be configured to run at once.
+const MAX_CONCURRENT_UPDATES_LIMIT: u64 = 64;
+
 type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 /// A string from a table of the seed file, for `entity` (no environment
@@ -137,6 +140,7 @@ fn apply_database_env(databases: &mut toml::Table, name: &str, env: Env) -> Resu
     let exclude = env(&var("EXCLUDE"));
     let transform = env(&var("TRANSFORM"));
     let one_fs = env(&var("ONE_FILESYSTEM"));
+    let schedule = env(&var("SCHEDULE"));
     let db = databases
         .entry(name)
         .or_insert_with(|| toml::Value::Table(toml::Table::new()))
@@ -184,6 +188,9 @@ fn apply_database_env(databases: &mut toml::Table, name: &str, env: Env) -> Resu
     }
     if let Some(t) = transform {
         db.insert("transform".into(), t.into());
+    }
+    if let Some(text) = schedule {
+        db.insert("schedule".into(), text.into());
     }
     if let Some(b) = one_fs {
         db.insert(
@@ -323,7 +330,11 @@ fn take_count(
 ///   `LOCATE64_DATABASE_<NAME>_ROOTS` (`scan[=published]` entries separated
 ///   by `;`, replaces the file's roots; so `=` and `;` cannot appear in
 ///   paths given this way, use the seed file for such paths), `_EXCLUDE` (comma-separated globs
-///   for every root), `_TRANSFORM`, `_ONE_FILESYSTEM`.
+///   for every root), `_TRANSFORM`, `_ONE_FILESYSTEM`, `_SCHEDULE`
+///   (`every <n>m|h|d` or a five-field cron expression in UTC; `schedule` in the
+///   file);
+/// - `LOCATE64_MAX_CONCURRENT_UPDATES` / `max_concurrent_updates` (Updates
+///   running at once across Databases, default 2, at most 64).
 ///
 /// The Database part is validated by the core `Config`.
 ///
@@ -374,6 +385,29 @@ pub fn resolve(
                 search.max_stored_hits, search.max_hits
             ),
         ));
+    }
+
+    let mut updates = crate::UpdateSettings::default();
+    if let Some(n) = take_count(
+        &mut table,
+        "max_concurrent_updates",
+        "LOCATE64_MAX_CONCURRENT_UPDATES",
+        env,
+    )? {
+        if n > MAX_CONCURRENT_UPDATES_LIMIT {
+            let setting = if env("LOCATE64_MAX_CONCURRENT_UPDATES").is_some() {
+                "LOCATE64_MAX_CONCURRENT_UPDATES"
+            } else {
+                "max_concurrent_updates"
+            };
+            return Err(seed_error(
+                setting,
+                format!(
+                    "{n} is above the limit of {MAX_CONCURRENT_UPDATES_LIMIT} concurrent Updates"
+                ),
+            ));
+        }
+        updates.max_concurrent = n as usize;
     }
 
     let data_dir = match data_dir_override.or(data_dir.map(std::path::PathBuf::from)) {
@@ -433,6 +467,20 @@ pub fn resolve(
     for name in &names {
         apply_database_env(&mut databases, name, env)?;
     }
+    // `schedule` is the Server's, not the core Database definition's
+    let mut schedules = std::collections::HashMap::new();
+    for (name, db) in databases.iter_mut() {
+        let Some(db) = db.as_table_mut() else {
+            continue;
+        };
+        let entity = format!("database `{name}`");
+        let Some(text) = take_file_string(db, "schedule", &entity)? else {
+            continue;
+        };
+        let text = crate::definitions::check_schedule(&text)
+            .map_err(|e| seed_error(&entity, format!("`schedule`: {}", e.problem)))?;
+        schedules.insert(name.clone(), text);
+    }
     table.insert("databases".into(), toml::Value::Table(databases));
     let config = locate64_core::Config::parse(&table.to_string()).map_err(|e| {
         let (entity, problem) = entity_of(&e);
@@ -456,6 +504,7 @@ pub fn resolve(
                 .collect(),
             transform: d.transform_id().map(str::to_string),
             one_filesystem: d.one_filesystem(),
+            schedule: schedules.get(d.name()).cloned(),
         })
         .collect();
     Ok(crate::ServerOptions {
@@ -468,5 +517,6 @@ pub fn resolve(
         },
         log: None,
         search,
+        updates,
     })
 }

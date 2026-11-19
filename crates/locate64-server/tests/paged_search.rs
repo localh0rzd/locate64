@@ -269,16 +269,12 @@ async fn an_unknown_result_id_is_result_expired() {
 }
 
 #[tokio::test]
-async fn after_an_update_old_result_ids_keep_their_pinned_pages_until_the_ttl_then_expire() {
-    let clock = Arc::new(ManualClock::new(1_000));
-    let settings = SearchSettings {
-        result_ttl: Duration::from_secs(60),
-        ..SearchSettings::default()
-    };
-    let h = harness_with(vec![("main", many_files(1500))], settings, clock.clone()).await;
+async fn after_an_update_old_result_ids_expire_with_a_distinct_error() {
+    let h = harness(vec![("main", many_files(1500))]).await;
     let old = h.search(json!({"query": "f*.dat", "sort": "name"})).await;
     let old_id = old["result_id"].as_str().unwrap().to_string();
     let old_version = old["index_versions"]["main"].clone();
+    assert_eq!(h.page(&old_id, 1000).await.0, 200);
 
     // an Update finishes: the Index now has fewer files, at a new version
     h.update("main", many_files(10), 99);
@@ -287,19 +283,12 @@ async fn after_an_update_old_result_ids_keep_their_pinned_pages_until_the_ttl_th
     assert_eq!(fresh["index_versions"]["main"], 99);
     assert_ne!(fresh["index_versions"]["main"], old_version);
 
-    // the old result still serves its pages from the old Index version
-    clock.advance(Duration::from_secs(30));
-    let (status, page) = h.page(&old_id, 1000).await;
-    assert_eq!(status, 200);
-    assert_eq!(page["total"], 1500);
-    assert_eq!(paths(&page).len(), 500);
-    assert_eq!(page["index_versions"]["main"], old_version);
-
-    // beyond the TTL since creation it is gone, with a distinct error
-    clock.advance(Duration::from_secs(61));
-    let (status, body) = h.page(&old_id, 0).await;
+    // pages never mix Index versions: the old result is over, the new one reads
+    let (status, body) = h.page(&old_id, 1000).await;
     assert_eq!(status, 410);
     assert_eq!(body["code"], "result_expired");
+    let fresh_id = fresh["result_id"].as_str().unwrap();
+    assert_eq!(h.page(fresh_id, 0).await.0, 200);
 }
 
 #[tokio::test]

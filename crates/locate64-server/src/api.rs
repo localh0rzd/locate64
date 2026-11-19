@@ -6,15 +6,10 @@ use crate::auth::{
     AuthUser, Credential, MAX_NAME_CHARS, SESSION_LIFETIME, random_token, session_cookie_header,
 };
 use crate::clock::Clock;
-use crate::definitions::{
-    DefinitionInput, FieldError, RemapInput, RootInput, check_definition, check_remap,
-};
 use crate::error::ApiError;
 use crate::ratelimit::SignInLimiter;
 use crate::results::{ResultStore, StoredResult, VisibleSet};
-use crate::store::{
-    Store, StoreError, StoredDatabase, UserChange, UserChanged, hash_secret, valid_user_name,
-};
+use crate::store::{Store, StoreError, UserChange, UserChanged, hash_secret, valid_user_name};
 use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, Path, Request, State};
 use axum::http::{StatusCode, header, request::Parts};
 use axum::response::{IntoResponse, Response};
@@ -37,7 +32,7 @@ const VIEW_CACHE_CAPACITY: usize = 64;
 
 pub struct AppState {
     pub(crate) store: Store,
-    data_dir: PathBuf,
+    pub(crate) data_dir: PathBuf,
     pub(crate) clock: Arc<dyn Clock>,
     sign_in_limiter: SignInLimiter,
     loaded: Mutex<Option<Loaded>>,
@@ -47,7 +42,8 @@ pub struct AppState {
     max_hits: usize,
     /// The one-time token that sets the Admin's password; present until used.
     setup_token: Mutex<Option<String>>,
-    log: crate::LogSink,
+    pub(crate) log: crate::LogSink,
+    pub(crate) updates: crate::updates::Updates,
 }
 
 /// Compares without stopping at the first difference.
@@ -103,6 +99,10 @@ fn stamp(path: &std::path::Path) -> Option<FileStamp> {
 }
 
 impl AppState {
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
+    }
+
     pub fn new(
         store: Store,
         data_dir: PathBuf,
@@ -110,6 +110,7 @@ impl AppState {
         clock: Arc<dyn Clock>,
         log: crate::LogSink,
         settings: &crate::SearchSettings,
+        updates: &crate::UpdateSettings,
     ) -> Arc<AppState> {
         Arc::new(AppState {
             store,
@@ -122,6 +123,7 @@ impl AppState {
             results: ResultStore::new(settings.result_ttl, settings.max_stored_hits),
             max_hits: settings.max_hits,
             setup_token: Mutex::new(setup_token),
+            updates: crate::updates::Updates::new(updates),
         })
     }
 
@@ -159,7 +161,11 @@ impl From<FilterError> for ApiError {
 
 impl AppState {
     /// What `username` may see of each Database; hidden ones are absent.
-    fn visibility_of(&self, username: &str, databases: &[String]) -> Result<VisibleSet, ApiError> {
+    pub(crate) fn visibility_of(
+        &self,
+        username: &str,
+        databases: &[String],
+    ) -> Result<VisibleSet, ApiError> {
         Ok(effective_all(&self.store, username, databases)?
             .into_iter()
             .filter(|(_, e)| e.visibility != Visibility::Hidden)
@@ -173,7 +179,7 @@ impl AppState {
     /// A name that is unknown or hidden from `username` is refused the same
     /// way, so a request cannot probe for hidden Databases. Also returns what
     /// the User may see of each Database kept.
-    fn databases_selected(
+    pub(crate) fn databases_selected(
         &self,
         username: &str,
         only: Option<&[String]>,
@@ -212,7 +218,7 @@ impl From<StoreError> for ApiError {
     }
 }
 
-type Shared = State<Arc<AppState>>;
+pub(crate) type Shared = State<Arc<AppState>>;
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -224,30 +230,6 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/search", post(search))
         .route("/api/v1/search/{id}", get(search_page))
         .route("/api/v1/setup/admin-password", post(set_admin_password))
-        .route("/api/v1/databases", get(list_databases))
-        .route(
-            "/api/v1/admin/databases",
-            get(admin_databases).post(create_database),
-        )
-        .route(
-            "/api/v1/admin/databases/{name}",
-            get(admin_database)
-                .put(replace_database)
-                .delete(delete_database),
-        )
-        .route("/api/v1/admin/databases/{name}/roots", post(add_root))
-        .route(
-            "/api/v1/admin/databases/{name}/roots/{index}",
-            put(replace_root).delete(delete_root),
-        )
-        .route(
-            "/api/v1/admin/databases/{name}/remap-suggestions",
-            put(set_remap_suggestions),
-        )
-        .route(
-            "/api/v1/databases/{name}/remap-suggestions",
-            get(remap_suggestions),
-        )
         .route("/api/v1/users", get(list_users).post(create_user))
         .route(
             "/api/v1/users/{name}",
@@ -261,11 +243,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/users/{name}/effective-rules", get(effective_rules))
         .fallback(|| async { ApiError::not_found() })
         .method_not_allowed_fallback(|| async { ApiError::method_not_allowed() })
+        .merge(crate::databases_api::routes())
         .with_state(state)
 }
 
 /// A JSON body whose rejection is the shared error shape.
-struct ApiJson<T>(T);
+pub(crate) struct ApiJson<T>(pub(crate) T);
 
 impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ApiJson<T> {
     type Rejection = ApiError;
@@ -279,7 +262,7 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ApiJson<T> {
 }
 
 /// The signed-in Admin; any other User is refused with 403.
-struct AdminUser;
+pub(crate) struct AdminUser;
 
 impl FromRequestParts<Arc<AppState>> for AdminUser {
     type Rejection = ApiError;
@@ -462,427 +445,6 @@ async fn set_admin_password(
         }
     }
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// The Databases `user` can see, with what the User's own view of each
-/// holds. A Database that is hidden from them is absent, name included.
-async fn list_databases(State(app): Shared, user: AuthUser) -> Result<Json<Value>, ApiError> {
-    tokio::task::spawn_blocking(move || {
-        let (databases, visibility) = app.databases_selected(&user.username, None)?;
-        let mut out = Vec::new();
-        for def in app.store.database_definitions()? {
-            if !visibility.contains_key(&def.name) {
-                continue;
-            }
-            let index = databases
-                .indexes()
-                .find(|i| i.database() == Some(def.name.as_str()));
-            let file = locate64_core::index_path(&app.data_dir, &def.name);
-            let modified = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
-            let (state, last_updated) = match (index, modified) {
-                (Some(_), modified) => ("idle", modified),
-                (None, Some(_)) => ("unreadable", None),
-                (None, None) => ("never_updated", None),
-            };
-            out.push(json!({
-                "name": def.name,
-                "index_version": index.map(|i| i.version()),
-                "last_updated": last_updated
-                    .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs()),
-                "entries": index.map_or(0, |i| i.len()),
-                "transform": def.transform,
-                "update_state": state,
-            }));
-        }
-        Ok::<_, ApiError>(Json(Value::Array(out)))
-    })
-    .await
-    .map_err(|_| ApiError::internal())?
-}
-
-fn definition_json(d: &StoredDatabase) -> Value {
-    json!({
-        "name": d.name,
-        "transform": d.transform,
-        "one_filesystem": d.one_filesystem,
-        "schedule": d.schedule,
-        "roots": d.roots.iter().map(|r| json!({
-            "scan_path": r.scan_path.display().to_string(),
-            "published_path": r.published_path,
-            "exclude": r.exclude,
-        })).collect::<Vec<_>>(),
-        "remap_suggestions": d.remap_suggestions,
-    })
-}
-
-/// The stored definition of every Database, Scan paths included, so Admin
-/// only (ADR-0006). Users get [`list_databases`].
-async fn admin_databases(State(app): Shared, _admin: AdminUser) -> Result<Json<Value>, ApiError> {
-    let databases: Vec<Value> = app
-        .store
-        .database_definitions()?
-        .iter()
-        .map(definition_json)
-        .collect();
-    Ok(Json(Value::Array(databases)))
-}
-
-async fn admin_database(
-    State(app): Shared,
-    _admin: AdminUser,
-    Path(name): Path<String>,
-) -> Result<Json<Value>, ApiError> {
-    let db = app
-        .store
-        .database_definition(&name)?
-        .ok_or_else(ApiError::not_found)?;
-    Ok(Json(definition_json(&db)))
-}
-
-/// A Database definition as the Admin sends it.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DatabaseBody {
-    /// Required to create; when given on replace it must match the path.
-    name: Option<String>,
-    transform: Option<String>,
-    #[serde(default = "default_one_filesystem")]
-    one_filesystem: bool,
-    schedule: Option<String>,
-    #[serde(default)]
-    roots: Vec<RootInput>,
-}
-
-fn default_one_filesystem() -> bool {
-    true
-}
-
-impl DatabaseBody {
-    fn input<'a>(&'a self, name: &'a str) -> DefinitionInput<'a> {
-        DefinitionInput {
-            name,
-            transform: self.transform.as_deref(),
-            one_filesystem: self.one_filesystem,
-            schedule: self.schedule.as_deref(),
-            roots: &self.roots,
-        }
-    }
-}
-
-fn database_exists() -> ApiError {
-    ApiError::new(StatusCode::CONFLICT, "database_exists")
-}
-
-/// Where a deleted Database's file waits until the row delete is committed.
-fn tombstone(file: &std::path::Path) -> PathBuf {
-    let mut tomb = file.as_os_str().to_owned();
-    tomb.push(TOMBSTONE_SUFFIX);
-    tomb.into()
-}
-
-const TOMBSTONE_SUFFIX: &str = ".deleted";
-
-/// Removes a file, treating "already gone" as success.
-fn remove_if_exists(file: &std::path::Path) -> std::io::Result<()> {
-    match std::fs::remove_file(file) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
-}
-
-/// Removes the tombstones of deleted Databases left in `data_dir` (by a
-/// crash between moving a file aside and removing it), logging each.
-pub(crate) fn sweep_tombstones(data_dir: &std::path::Path, log: &crate::LogSink) {
-    let Ok(entries) = std::fs::read_dir(data_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(&format!(".l64{TOMBSTONE_SUFFIX}"))
-            || name.ends_with(&format!(".l64.totals{TOMBSTONE_SUFFIX}"))
-        {
-            match std::fs::remove_file(entry.path()) {
-                Ok(()) => log(&format!("removed leftover {name} of a deleted Database")),
-                Err(e) => log(&format!("cannot remove leftover {name}: {e}")),
-            }
-        }
-    }
-}
-
-fn invalid_database(errors: Vec<FieldError>) -> ApiError {
-    ApiError::invalid_fields("invalid_database", errors)
-}
-
-fn definition_or_errors(input: &DefinitionInput) -> Result<StoredDatabase, Vec<FieldError>> {
-    let c = check_definition(input)?;
-    Ok(StoredDatabase {
-        name: input.name.to_string(),
-        transform: c.transform,
-        one_filesystem: input.one_filesystem,
-        roots: c.roots,
-        schedule: c.schedule,
-        remap_suggestions: Vec::new(),
-    })
-}
-
-fn checked_definition(input: &DefinitionInput) -> Result<StoredDatabase, ApiError> {
-    definition_or_errors(input).map_err(invalid_database)
-}
-
-/// Field errors of one submitted Root, named from that Root (`scan_path`)
-/// rather than from the Database's list (`roots[3].scan_path`).
-fn relative_to_root(errors: Vec<FieldError>) -> Vec<FieldError> {
-    errors
-        .into_iter()
-        .map(|mut e| {
-            if let Some((_, rest)) = e
-                .field
-                .strip_prefix("roots[")
-                .and_then(|r| r.split_once("]."))
-            {
-                e.field = rest.to_string();
-            }
-            e
-        })
-        .collect()
-}
-
-async fn create_database(
-    State(app): Shared,
-    _admin: AdminUser,
-    ApiJson(body): ApiJson<DatabaseBody>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let Some(name) = body.name.as_deref() else {
-        return Err(invalid_database(vec![FieldError {
-            field: "name".into(),
-            problem: "a name is required".into(),
-        }]));
-    };
-    let db = checked_definition(&body.input(name))?;
-    if app.store.database_exists(name)? {
-        return Err(database_exists());
-    }
-    // a leftover Index of an earlier Database of this name must not return
-    for file in locate64_core::index_files(&app.data_dir, name) {
-        remove_if_exists(&tombstone(&file)).map_err(|_| ApiError::internal())?;
-        remove_if_exists(&file).map_err(|_| ApiError::internal())?;
-    }
-    if !app.store.create_database(&db)? {
-        return Err(database_exists());
-    }
-    Ok((StatusCode::CREATED, Json(definition_json(&db))))
-}
-
-/// Replaces a Database's definition (Roots, Transform, options, schedule);
-/// its name, Index and suggested Remap rules stay.
-async fn replace_database(
-    State(app): Shared,
-    _admin: AdminUser,
-    Path(name): Path<String>,
-    ApiJson(body): ApiJson<DatabaseBody>,
-) -> Result<Json<Value>, ApiError> {
-    if body.name.as_deref().is_some_and(|n| n != name) {
-        return Err(invalid_database(vec![FieldError {
-            field: "name".into(),
-            problem: "a Database cannot be renamed".into(),
-        }]));
-    }
-    let new = checked_definition(&body.input(&name))?;
-    let db = app
-        .store
-        .change_database(&name, |db| {
-            db.transform = new.transform;
-            db.one_filesystem = new.one_filesystem;
-            db.roots = new.roots;
-            db.schedule = new.schedule;
-            Ok::<_, ApiError>(())
-        })?
-        .ok_or_else(ApiError::not_found)??;
-    Ok(Json(definition_json(&db)))
-}
-
-/// Deletes a Database with its Index and the Access rules that name it.
-async fn delete_database(
-    State(app): Shared,
-    _admin: AdminUser,
-    Path(name): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    if !app.store.database_exists(&name)? {
-        return Err(ApiError::not_found());
-    }
-    // Move the Index files aside first: if that fails nothing has changed,
-    // and once the row is gone the Index cannot come back under that name.
-    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for file in locate64_core::index_files(&app.data_dir, &name) {
-        let tomb = tombstone(&file);
-        match std::fs::rename(&file, &tomb) {
-            Ok(()) => moved.push((file, tomb)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => {
-                undo_moves(&moved, &app.log);
-                return Err(ApiError::internal());
-            }
-        }
-    }
-    match app.store.delete_database(&name) {
-        Ok(true) => {}
-        Ok(false) => {
-            // deleted by someone else meanwhile: the files are no one's
-            discard(&moved, &app.log);
-            return Err(ApiError::not_found());
-        }
-        Err(e) => {
-            undo_moves(&moved, &app.log);
-            return Err(e.into());
-        }
-    }
-    discard(&moved, &app.log);
-    Ok(StatusCode::NO_CONTENT)
-}
-
-fn undo_moves(moved: &[(PathBuf, PathBuf)], log: &crate::LogSink) {
-    for (file, tomb) in moved {
-        if let Err(e) = std::fs::rename(tomb, file) {
-            log(&format!(
-                "cannot restore {} from {}: {e}",
-                file.display(),
-                tomb.display()
-            ));
-        }
-    }
-}
-
-fn discard(moved: &[(PathBuf, PathBuf)], log: &crate::LogSink) {
-    for (_, tomb) in moved {
-        if let Err(e) = std::fs::remove_file(tomb) {
-            log(&format!("cannot remove {}: {e}", tomb.display()));
-        }
-    }
-}
-
-/// Changes a Database's Roots with `change`, checking the result as a whole.
-fn change_roots(
-    app: &AppState,
-    name: &str,
-    change: impl FnOnce(&mut Vec<RootInput>) -> Result<(), ApiError>,
-) -> Result<Json<Value>, ApiError> {
-    let db = app
-        .store
-        .change_database(name, |db| {
-            let mut roots: Vec<RootInput> = db.roots.iter().map(RootInput::from).collect();
-            change(&mut roots)?;
-            let new = definition_or_errors(&DefinitionInput {
-                name,
-                transform: db.transform.as_deref(),
-                one_filesystem: db.one_filesystem,
-                schedule: None,
-                roots: &roots,
-            })
-            .map_err(|e| invalid_database(relative_to_root(e)))?;
-            db.roots = new.roots;
-            Ok::<_, ApiError>(())
-        })?
-        .ok_or_else(ApiError::not_found)??;
-    Ok(Json(definition_json(&db)))
-}
-
-async fn add_root(
-    State(app): Shared,
-    _admin: AdminUser,
-    Path(name): Path<String>,
-    ApiJson(root): ApiJson<RootInput>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let db = change_roots(&app, &name, |roots| {
-        roots.push(root);
-        Ok(())
-    })?;
-    Ok((StatusCode::CREATED, db))
-}
-
-/// Roots are addressed by their position in the Database's list.
-async fn replace_root(
-    State(app): Shared,
-    _admin: AdminUser,
-    Path((name, index)): Path<(String, usize)>,
-    ApiJson(root): ApiJson<RootInput>,
-) -> Result<Json<Value>, ApiError> {
-    change_roots(&app, &name, |roots| {
-        *roots.get_mut(index).ok_or_else(ApiError::not_found)? = root;
-        Ok(())
-    })
-}
-
-async fn delete_root(
-    State(app): Shared,
-    _admin: AdminUser,
-    Path((name, index)): Path<(String, usize)>,
-) -> Result<Json<Value>, ApiError> {
-    change_roots(&app, &name, |roots| {
-        if index >= roots.len() {
-            return Err(ApiError::not_found());
-        }
-        roots.remove(index);
-        Ok(())
-    })
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RemapBody {
-    rules: Vec<RemapInput>,
-}
-
-/// Replaces a Database's suggested Remap rules (ADR-0006).
-async fn set_remap_suggestions(
-    State(app): Shared,
-    _admin: AdminUser,
-    Path(name): Path<String>,
-    ApiJson(body): ApiJson<RemapBody>,
-) -> Result<Json<Value>, ApiError> {
-    let roots = app
-        .store
-        .database_definition(&name)?
-        .ok_or_else(ApiError::not_found)?
-        .roots;
-    let rules = check_remap(&body.rules, &roots)
-        .map_err(|e| ApiError::invalid_fields("invalid_remap_suggestions", e))?;
-    app.store
-        .change_database(&name, |db| {
-            db.remap_suggestions = rules.clone();
-            Ok::<_, ApiError>(())
-        })?
-        .ok_or_else(ApiError::not_found)??;
-    Ok(Json(json!({"database": name, "rules": rules})))
-}
-
-/// The suggested Remap rules of a Database the User can see. A Database that
-/// is hidden from them is as unknown as one that does not exist. A restricted
-/// User gets only the rules about what they may see or its ancestors, so a
-/// rule cannot show them a path outside their area.
-async fn remap_suggestions(
-    State(app): Shared,
-    user: AuthUser,
-    Path(name): Path<String>,
-) -> Result<Json<Value>, ApiError> {
-    let names = app.store.database_names()?;
-    let visibility = app
-        .visibility_of(&user.username, &names)?
-        .remove(&name)
-        .ok_or_else(ApiError::not_found)?;
-    let db = app
-        .store
-        .database_definition(&name)?
-        .ok_or_else(ApiError::not_found)?;
-    let rules: Vec<_> = db
-        .remap_suggestions
-        .into_iter()
-        .filter(|r| match &visibility {
-            Visibility::Restricted(rules) => rules.concerns_prefix(&r.from),
-            _ => true,
-        })
-        .collect();
-    Ok(Json(json!({"database": name, "rules": rules})))
 }
 
 fn admin_protected() -> ApiError {
@@ -1251,11 +813,28 @@ async fn search_page(
             app.results.remove(&id);
             return Err(ApiError::result_expired());
         }
+        // pages never mix Index versions: once an Update (or a delete) has
+        // changed what the result was computed on, it is over
+        let (all, _) = app.databases()?;
+        let mut current = index_versions(&all);
+        current.retain(|name, _| result.visibility.contains_key(name));
+        if Value::Object(current) != result.index_versions {
+            app.results.remove(&id);
+            return Err(ApiError::result_expired());
+        }
         result.page(&id, offset).map_err(|_| ApiError::internal())
     })
     .await
     .map_err(|_| ApiError::internal())?
     .map(Json)
+}
+
+/// The Index version of each Database that has an Index.
+fn index_versions(databases: &Databases) -> serde_json::Map<String, Value> {
+    databases
+        .indexes()
+        .filter_map(|i| Some((i.database()?.to_string(), json!(i.version()))))
+        .collect()
 }
 
 fn warning_json(w: &SearchWarning) -> Value {
@@ -1298,10 +877,7 @@ fn run_search(app: &AppState, username: &str, req: &SearchRequest) -> Result<Val
     let capped = results.hits.len() > app.max_hits;
     let mut hits = results.hits;
     hits.truncate(app.max_hits);
-    let index_versions: serde_json::Map<String, Value> = databases
-        .indexes()
-        .filter_map(|i| Some((i.database()?.to_string(), json!(i.version()))))
-        .collect();
+    let index_versions = index_versions(&databases);
     let id = random_token();
     let result = StoredResult {
         owner: username.to_string(),
@@ -1346,6 +922,7 @@ mod tests {
             Arc::new(crate::SystemClock),
             Arc::new(|_: &str| {}),
             &crate::SearchSettings::default(),
+            &crate::UpdateSettings::default(),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
