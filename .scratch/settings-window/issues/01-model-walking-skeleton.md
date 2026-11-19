@@ -4,9 +4,13 @@
 
 **Blocked by:** None; external prerequisite: `.scratch/local-index-core/issues/05` (Config module)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Renaming a Database and Applying writes a document that keeps comments, key order and unknown keys
-- [ ] A duplicate name shows a field-level Fluent-coded error and Apply is disabled
-- [ ] Cancel restores the last applied values and emits no write
-- [ ] Validation results match what the core Config module reports for the same document
+- [x] Renaming a Database and Applying writes a document that keeps comments, key order and unknown keys
+- [x] A duplicate name shows a field-level Fluent-coded error and Apply is disabled
+- [x] Cancel restores the last applied values and emits no write
+- [x] Validation results match what the core Config module reports for the same document
+
+## Comments
+
+- Done: the model lives in `locate64-core::settings_window` only; no `locate64-wasm` crate exists yet, so "exposed through locate64-wasm" stays open for the web tickets (12/17). Core `Config` now accepts unknown top-level keys (kept strict inside Databases and Roots). Rows are keyed by `DatabaseRowId`. No `.ftl` entries yet for the `settings-error-*` ids.

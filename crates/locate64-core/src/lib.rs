@@ -13,6 +13,7 @@ mod fsutil;
 mod hit;
 mod hit_json;
 mod index;
+mod message;
 mod query;
 mod regex_literals;
 mod rules;
@@ -20,6 +21,7 @@ mod rules;
 mod scanner;
 mod search;
 pub mod search_window;
+pub mod settings_window;
 mod text;
 mod transform;
 #[cfg(feature = "native")]

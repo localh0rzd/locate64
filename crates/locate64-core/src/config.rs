@@ -85,8 +85,9 @@ impl std::fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+/// Unknown top-level keys are allowed: other sections belong to other specs
+/// and hand-added keys must survive Settings.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawConfig {
     #[serde(default)]
     databases: BTreeMap<String, RawDatabase>,

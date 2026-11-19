@@ -115,8 +115,14 @@ one_filesytem = false
 scan_path = "/a"
 "#);
     assert!(e.contains("one_filesytem"), "{e}");
-    let e = err("[databasez.media]\n");
-    assert!(e.contains("databasez"), "{e}");
+}
+
+#[test]
+fn unknown_top_level_keys_are_accepted() {
+    // Other sections (e.g. `[appearance]`) belong to other specs, and
+    // hand-added keys must survive Settings.
+    let config = Config::parse("future_key = 1\n[appearance]\ntheme = \"dark\"\n").unwrap();
+    assert!(config.databases().is_empty());
 }
 
 #[test]

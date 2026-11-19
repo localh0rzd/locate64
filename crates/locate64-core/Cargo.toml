@@ -27,6 +27,7 @@ regex = "1.13.2"
 regex-syntax = "0.8.12"
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.1"
+toml_edit = "0.25.19"
 unicode-normalization = "0.1.26"
 
 [dev-dependencies]

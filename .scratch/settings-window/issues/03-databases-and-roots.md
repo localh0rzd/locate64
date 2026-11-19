@@ -10,3 +10,7 @@
 - [ ] Each invalid input is flagged on its field
 - [ ] Presets insert the listed globs once
 - [ ] Removing a Database emits a delete-Index command only after the user chooses it
+
+## Comments
+
+- From settings-window/01: Config errors reach the model as English text under `settings-error-config-invalid` (`problem` arg), one at a time (Config stops at the first), and Root-level errors are mapped to the Database row. Give Config problems their own codes and add Root-level fields here.
