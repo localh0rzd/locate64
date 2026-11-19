@@ -150,3 +150,33 @@ fn a_database_that_was_never_updated_has_no_index() {
     let err = open_index(s.data.path(), "test").err().unwrap();
     assert!(matches!(err, OpenError::NoIndex), "{err}");
 }
+
+#[test]
+fn searches_keep_the_indexs_transform_after_a_config_change_until_the_next_update() {
+    let s = setup();
+    fs::write(s.tree.path().join("caf\u{e9}.txt"), "x").unwrap();
+    let config = |transform: &str| {
+        Config::parse(&format!(
+            "[databases.test]\ntransform = \"{transform}\"\n[[databases.test.roots]]\nscan_path = '{}'\n",
+            s.tree.path().display()
+        ))
+        .unwrap()
+    };
+    let hits = |q: &str| names(&open_index(s.data.path(), "test").unwrap(), q);
+
+    // Updated without a Transform: `cafe` finds nothing.
+    update(config("none").database("test").unwrap(), s.data.path()).unwrap();
+    assert!(hits("cafe").is_empty());
+
+    // Config now says accent folding, but the Index was built without.
+    let with = config("accent-folding");
+    assert!(hits("cafe").is_empty());
+    update(with.database("test").unwrap(), s.data.path()).unwrap();
+    assert_eq!(hits("cafe"), ["caf\u{e9}.txt"]);
+
+    // Config goes back to none: the Index keeps using the Transform it recorded.
+    let without = config("none");
+    assert_eq!(hits("cafe"), ["caf\u{e9}.txt"]);
+    update(without.database("test").unwrap(), s.data.path()).unwrap();
+    assert!(hits("cafe").is_empty());
+}

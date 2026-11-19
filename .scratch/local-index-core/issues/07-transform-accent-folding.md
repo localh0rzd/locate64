@@ -4,11 +4,11 @@
 
 **Blocked by:** 03, 05
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] With accent folding, `cafe` finds `café`, and `café` still finds `café`
-- [ ] `fold:off` matches original names only
-- [ ] Folded-only Hits carry the flag and the Folded name; other Hits don't
-- [ ] A Database without a Transform has no Folded-name column and behaves as before
-- [ ] After a config change to a different Transform, searches keep using the Index's recorded Transform until the next Update
-- [ ] An unknown or not-compiled-in Transform ID is a config error
+- [x] With accent folding, `cafe` finds `café`, and `café` still finds `café`
+- [x] `fold:off` matches original names only
+- [x] Folded-only Hits carry the flag and the Folded name; other Hits don't
+- [x] A Database without a Transform has no Folded-name column and behaves as before
+- [x] After a config change to a different Transform, searches keep using the Index's recorded Transform until the next Update
+- [x] An unknown or not-compiled-in Transform ID is a config error

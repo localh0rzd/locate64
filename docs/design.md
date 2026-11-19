@@ -93,8 +93,11 @@ Not stored: atime, owner, mode, inode numbers.
 ### Text matching
 
 - Always on: Unicode case folding (unless `case:` is used) and NFC normalization, at Update time and at query time.
-- Optional **Transform** per Database (ADR-0008): presets *accent folding* (Latin → ASCII) and *transliteration* (any script → Latin → ASCII); custom transform IDs for power users, limited to the transforms compiled into the build.
-- The Transform runs at Update time and fills the Folded-name column. Query terms get the same Transform. By default a term matches the original **or** the Folded name; `fold:off` turns this off for a Query.
+- Optional **Transform** per Database (ADR-0008): presets *accent folding* (Latin → ASCII) and *transliteration* (any script → Latin → ASCII; not yet available); custom transform IDs for power users, limited to the transforms compiled into the build.
+- The Transform runs at Update time and fills the Folded-name column. Query terms get the same Transform. By default a term matches the original **or** the Folded name; `fold:off` turns this off for a Query. Query terms are transformed with the Transform recorded in the Index header, not the current config, so a config change takes effect only after the next Update. An Index whose recorded Transform is not compiled into this build still loads; its terms then match Folded names untransformed (case-folded only).
+- A bare `case:` and `fold:off` are query-wide switches: they cannot be negated or used inside an `OR`.
+- Only name terms (bare and glob, including `case:term`) match Folded names. `regex:`, `ext:`, `path:` and path terms (terms containing a separator) match original names and paths only.
+- Hits: a Hit that matched only through its Folded name carries that flag and the Folded name. Highlight ranges always refer to the original name: a Folded-only match highlights nothing in the name, while other terms of the same Query that match the original name are still highlighted. Ranked order takes, per term, the better of its original-name and Folded-name class (a Folded-name match is not demoted).
 - Changing a Database's Transform requires a full Update.
 
 ---

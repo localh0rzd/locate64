@@ -262,11 +262,6 @@ fn modifier_without_value_or_with_bad_type_value_is_an_error() {
 #[test]
 fn modifiers_not_yet_evaluable_are_rejected_not_ignored() {
     assert_eq!(err("a db:x").1, 2);
-    let (msg, pos) = err("fold:off");
-    assert_eq!(
-        (msg.as_str(), pos),
-        ("modifier `fold` is not supported yet", 0)
-    );
     let (msg, pos) = err("a Source:x");
     assert_eq!(
         (msg.as_str(), pos),
@@ -340,4 +335,15 @@ fn open_paren_ends_a_bare_word() {
 #[test]
 fn unknown_modifier_error_hints_at_quoting() {
     assert!(err("foo:bar").0.contains("quote the term"));
+}
+
+#[test]
+fn fold_off_is_a_query_wide_switch_like_a_bare_case() {
+    assert!(Query::parse("cafe fold:off").unwrap().is_fold_off());
+    assert!(Query::parse("FOLD:OFF").unwrap().is_fold_off());
+    assert!(!Query::parse("cafe").unwrap().is_fold_off());
+    assert_eq!(err("a fold:on"), ("`fold:` only accepts `off`".into(), 7));
+    assert_eq!(err("a fold:").1, 7);
+    assert!(err("a -fold:off").0.contains("whole Query"));
+    assert!(err("a OR fold:off").0.contains("whole Query"));
 }

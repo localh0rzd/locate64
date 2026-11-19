@@ -13,6 +13,7 @@ mod query;
 mod scanner;
 mod search;
 mod text;
+mod transform;
 #[cfg(feature = "native")]
 mod update;
 

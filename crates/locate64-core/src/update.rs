@@ -143,6 +143,10 @@ pub fn update_with(
     let scanned = scan(db).map_err(UpdateError::Scan)?;
     let scanned_entries = scanned.entries.len();
     let mut builder = IndexBuilder::new().version(new_index_version());
+    // The Transform in the config now; the Index records it in its header.
+    if let Some(id) = db.transform_id() {
+        builder = builder.transform_id(id);
+    }
     for e in scanned.entries {
         builder.add(e);
     }

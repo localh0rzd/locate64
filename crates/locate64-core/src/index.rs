@@ -1,6 +1,8 @@
 //! The Index: its in-memory builder, the serialized format and its reader.
 
 use crate::text::{case_fold, nfc};
+use crate::transform::{self, Transform};
+use std::rc::Rc;
 
 /// The type of an [`Entry`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +77,8 @@ pub struct Entry {
 pub struct IndexBuilder {
     /// Opaque Index version stored in the header.
     version: u64,
+    /// ID of the Transform that fills the Folded-name column; none by default.
+    transform_id: Option<String>,
     /// Entries with their Published path NFC-normalized, each paired with the
     /// path as added (minus trailing slashes).
     entries: Vec<(Entry, String)>,
@@ -97,6 +101,8 @@ pub enum BuildError {
     MissingParent { published_path: String },
     /// The same Published path was added more than once.
     DuplicatePath { published_path: String },
+    /// The Transform ID is not compiled into this build.
+    UnknownTransform { id: String },
 }
 
 impl std::fmt::Display for BuildError {
@@ -108,6 +114,9 @@ impl std::fmt::Display for BuildError {
             BuildError::DuplicatePath { published_path } => {
                 write!(f, "`{published_path}` was added more than once")
             }
+            BuildError::UnknownTransform { id } => {
+                write!(f, "transform `{id}` is not compiled into this build")
+            }
         }
     }
 }
@@ -115,7 +124,7 @@ impl std::fmt::Display for BuildError {
 impl std::error::Error for BuildError {}
 
 const MAGIC: &[u8; 4] = b"L64I";
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 /// Stored in the btime column for Entries without a birth time.
 const NO_BTIME: i64 = i64::MIN;
 const NO_PARENT: u32 = u32::MAX;
@@ -167,6 +176,15 @@ impl IndexBuilder {
         self
     }
 
+    /// Fills the Folded-name column with the Transform of this ID (see
+    /// [`crate::TransformPreset::id`]) and records the ID in the header.
+    /// Building fails with [`BuildError::UnknownTransform`] if the ID is not
+    /// compiled into this build.
+    pub fn transform_id(mut self, id: impl Into<String>) -> Self {
+        self.transform_id = Some(id.into());
+        self
+    }
+
     pub fn add(&mut self, mut entry: Entry) {
         let raw = normalise(&entry.published_path).to_string();
         entry.published_path = nfc(&raw);
@@ -187,6 +205,13 @@ impl IndexBuilder {
 
     /// Like [`IndexBuilder::build`], also reporting dropped NFC collisions.
     pub fn build_report(mut self) -> Result<BuiltIndex, BuildError> {
+        let transform = match &self.transform_id {
+            Some(id) => Some(
+                transform::transform_for_id(id)
+                    .ok_or_else(|| BuildError::UnknownTransform { id: id.clone() })?,
+            ),
+            None => None,
+        };
         // Stable sort: among equal paths, the first-added Entry comes first.
         self.entries
             .sort_by(|a, b| path_order(&a.0.published_path, &b.0.published_path));
@@ -251,6 +276,9 @@ impl IndexBuilder {
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
         out.extend_from_slice(&self.version.to_le_bytes());
+        let id = self.transform_id.as_deref().unwrap_or("").as_bytes();
+        out.extend_from_slice(&(id.len() as u16).to_le_bytes());
+        out.extend_from_slice(id);
         out.extend_from_slice(&(n as u32).to_le_bytes());
         for p in &parents {
             out.extend_from_slice(&p.to_le_bytes());
@@ -270,6 +298,19 @@ impl IndexBuilder {
             out.extend_from_slice(&o.to_le_bytes());
         }
         out.extend_from_slice(&names);
+        if let Some(t) = &transform {
+            // Folded names mirror the name column (a Root's is its whole path),
+            // with their own offsets: the Transform can change lengths.
+            let mut folded_names = String::new();
+            for w in offsets.windows(2) {
+                out.extend_from_slice(&(folded_names.len() as u32).to_le_bytes());
+                let stored = std::str::from_utf8(&names[w[0] as usize..w[1] as usize])
+                    .expect("names are built from str");
+                folded_names.push_str(&transform::folded(&**t, stored));
+            }
+            out.extend_from_slice(&(folded_names.len() as u32).to_le_bytes());
+            out.extend_from_slice(folded_names.as_bytes());
+        }
         Ok(BuiltIndex {
             bytes: out,
             dropped_collisions,
@@ -307,9 +348,33 @@ pub struct Index {
     /// Derived at load, never serialized: per Entry, the sum of file sizes
     /// beneath it and the number of Entries beneath it (0 for non-directories).
     folder_totals: Vec<FolderTotals>,
+    /// The Transform the Index was built with (from its header, not the
+    /// config), and its Folded names. Both are `None` without a Transform.
+    transform_id: Option<String>,
+    folded: Option<FoldedColumn>,
     /// The name of the Database this Index belongs to, reported on its Hits.
     /// Not part of the stored format: the caller that opens the Index knows it.
     database: Option<String>,
+}
+
+/// The Folded-name column in both comparison forms: as stored, and (derived
+/// at load, like the case-folded names) NFC + case folded, each with its own
+/// offsets.
+struct FoldedColumn {
+    names: String,
+    offsets: Vec<u32>,
+    case_folded_names: String,
+    case_folded_offsets: Vec<u32>,
+    /// Per Entry: whether the Folded name differs from the name.
+    differs: Vec<bool>,
+}
+
+/// Whether `offsets` are non-decreasing, end at `names.len()` and all fall on
+/// char boundaries of `names`.
+fn valid_offsets(offsets: &[u32], names: &str) -> bool {
+    offsets.windows(2).all(|w| w[0] <= w[1])
+        && offsets.last().is_some_and(|&l| l as usize == names.len())
+        && offsets.iter().all(|&o| names.is_char_boundary(o as usize))
 }
 
 /// Derived totals for one directory.
@@ -363,6 +428,10 @@ impl<'a> Reader<'a> {
         Ok(a)
     }
 
+    fn u16(&mut self) -> Result<u16, LoadError> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+
     fn u32(&mut self) -> Result<u32, LoadError> {
         Ok(self.u32_column(1)?[0])
     }
@@ -409,6 +478,36 @@ impl<'a> Reader<'a> {
     }
 }
 
+impl FoldedColumn {
+    fn new(
+        names: String,
+        offsets: Vec<u32>,
+        original: &str,
+        original_offsets: &[u32],
+    ) -> FoldedColumn {
+        let mut case_folded_names = String::new();
+        let mut case_folded_offsets = Vec::with_capacity(offsets.len());
+        for w in offsets.windows(2) {
+            case_folded_offsets.push(case_folded_names.len() as u32);
+            case_folded_names.push_str(&case_fold(&names[w[0] as usize..w[1] as usize]));
+        }
+        case_folded_offsets.push(case_folded_names.len() as u32);
+        let differs = (0..offsets.len() - 1)
+            .map(|i| {
+                let range = |o: &[u32]| o[i] as usize..o[i + 1] as usize;
+                names[range(&offsets)] != original[range(original_offsets)]
+            })
+            .collect();
+        FoldedColumn {
+            differs,
+            names,
+            offsets,
+            case_folded_names,
+            case_folded_offsets,
+        }
+    }
+}
+
 impl Index {
     pub fn load(bytes: impl AsRef<[u8]>) -> Result<Index, LoadError> {
         let mut r = Reader(bytes.as_ref());
@@ -419,6 +518,14 @@ impl Index {
             return Err(LoadError("unsupported format version"));
         }
         let version = r.u64()?;
+        let id_len = r.u16()? as usize;
+        let transform_id = std::str::from_utf8(r.take(id_len)?)
+            .map_err(|_| LoadError("transform id not utf-8"))?
+            .to_string();
+        // The ID may be one this build does not have (a Synced Index from
+        // another build): the Index still loads, and the Transform is only
+        // built, lazily, when a search needs it.
+        let transform_id = Some(transform_id).filter(|id| !id.is_empty());
         let n = r.u32()? as usize;
         let parents = r.u32_column(n)?;
         let kinds = r.kind_column(n)?;
@@ -427,15 +534,33 @@ impl Index {
         let btimes = r.i64_column(n)?;
         let flags = r.flags_column(n)?;
         let offsets = r.u32_column(n + 1)?;
-        let names = String::from_utf8(r.0.to_vec()).map_err(|_| LoadError("names not utf-8"))?;
-        let valid_offsets = offsets.windows(2).all(|w| w[0] <= w[1])
-            && offsets.last().is_some_and(|&l| l as usize == names.len())
-            && offsets.iter().all(|&o| names.is_char_boundary(o as usize));
+        let names_len = offsets.last().copied().unwrap_or(0) as usize;
+        let names = String::from_utf8(r.take(names_len)?.to_vec())
+            .map_err(|_| LoadError("names not utf-8"))?;
+        let folded = if transform_id.is_some() {
+            let folded_offsets = r.u32_column(n + 1)?;
+            let folded_names =
+                String::from_utf8(r.0.to_vec()).map_err(|_| LoadError("folded names not utf-8"))?;
+            if !valid_offsets(&folded_offsets, &folded_names) {
+                return Err(LoadError("inconsistent columns"));
+            }
+            Some(FoldedColumn::new(
+                folded_names,
+                folded_offsets,
+                &names,
+                &offsets,
+            ))
+        } else if !r.0.is_empty() {
+            return Err(LoadError("trailing bytes"));
+        } else {
+            None
+        };
+        let offsets_ok = valid_offsets(&offsets, &names);
         let valid_parents = parents
             .iter()
             .enumerate()
             .all(|(i, &p)| p == NO_PARENT || (p as usize) < i);
-        if !valid_offsets || !valid_parents {
+        if !offsets_ok || !valid_parents {
             return Err(LoadError("inconsistent columns"));
         }
         let folder_totals = derive_folder_totals(&parents, &kinds, &sizes)?;
@@ -459,6 +584,8 @@ impl Index {
             case_folded_names,
             case_folded_offsets,
             folder_totals,
+            transform_id,
+            folded,
             database: None,
         })
     }
@@ -472,6 +599,41 @@ impl Index {
     /// The Database name set by [`Index::with_database`].
     pub fn database(&self) -> Option<&str> {
         self.database.as_deref()
+    }
+
+    /// The ID of the Transform the Index was built with, which Query terms are
+    /// transformed by (whatever the config says now). `None` without one.
+    pub fn transform_id(&self) -> Option<&str> {
+        self.transform_id.as_deref()
+    }
+
+    /// The Index's Transform (cached per thread, see [`transform::transform_for_id`]).
+    pub(crate) fn transform(&self) -> Option<Rc<dyn Transform>> {
+        self.transform_id
+            .as_deref()
+            .and_then(transform::transform_for_id)
+    }
+
+    /// The Folded name (last segment) of Entry `i`, as stored.
+    pub(crate) fn folded_name(&self, i: usize) -> Option<&str> {
+        let f = self.folded.as_ref()?;
+        Some(last_segment(
+            &f.names[f.offsets[i] as usize..f.offsets[i + 1] as usize],
+        ))
+    }
+
+    /// Whether Entry `i` has a Folded name that differs from its name.
+    pub(crate) fn folded_differs(&self, i: usize) -> bool {
+        self.folded.as_ref().is_some_and(|f| f.differs[i])
+    }
+
+    /// The Folded name, NFC and case-folded.
+    pub(crate) fn case_folded_folded_name(&self, i: usize) -> Option<&str> {
+        let f = self.folded.as_ref()?;
+        Some(last_segment(
+            &f.case_folded_names
+                [f.case_folded_offsets[i] as usize..f.case_folded_offsets[i + 1] as usize],
+        ))
     }
 
     /// The opaque Index version written by the Update that produced this Index.

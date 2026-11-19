@@ -158,3 +158,41 @@ published_path = "/mnt/x/"
 "#);
     assert!(e.contains("media") && e.contains("/mnt/x"), "{e}");
 }
+
+#[test]
+fn accent_folding_has_the_icu_transform_id_and_none_has_no_id() {
+    let config = Config::parse(VALID).unwrap();
+    assert_eq!(
+        config.database("media").unwrap().transform_id(),
+        Some("und-t-und-latn-d0-ascii")
+    );
+    assert_eq!(config.database("docs").unwrap().transform_id(), None);
+}
+
+#[test]
+fn a_transform_id_that_is_not_compiled_in_is_a_config_error() {
+    for bad in [
+        "und-t-und-klingon-d0-nope",
+        "not a locale",
+        "transliteration",
+    ] {
+        let e = err(&format!(
+            "[databases.media]\ntransform = \"{bad}\"\n[[databases.media.roots]]\nscan_path = \"/a\"\n"
+        ));
+        assert!(
+            e.contains("media") && e.contains(bad) && e.contains("transform"),
+            "{e}"
+        );
+    }
+}
+
+#[test]
+fn a_compiled_in_custom_transform_id_is_accepted() {
+    let config = Config::parse(
+        "[databases.m]\ntransform = \"de-t-de-d0-ascii\"\n[[databases.m.roots]]\nscan_path = \"/a\"\n",
+    )
+    .unwrap();
+    let db = config.database("m").unwrap();
+    assert_eq!(db.transform(), TransformPreset::Custom);
+    assert_eq!(db.transform_id(), Some("de-t-de-d0-ascii"));
+}

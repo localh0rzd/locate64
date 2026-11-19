@@ -12,6 +12,8 @@ pub struct Query {
     expr: Option<Expr>,
     /// A bare `case:` appeared: every term is compared case-sensitively.
     case_sensitive: bool,
+    /// `fold:off` appeared: terms do not match Folded names.
+    fold_off: bool,
 }
 
 /// A node of the Query AST. Every node knows its byte range in the source.
@@ -173,7 +175,7 @@ impl ModifierName {
     }
 
     /// Whether the search engine can evaluate this modifier yet.
-    /// (Others arrive with local-index-core tickets 07 and 09.)
+    /// (`db:` and `source:` arrive with local-index-core ticket 09.)
     fn is_evaluable(self) -> bool {
         matches!(
             self,
@@ -185,6 +187,7 @@ impl ModifierName {
                 | ModifierName::Created
                 | ModifierName::Case
                 | ModifierName::Regex
+                | ModifierName::Fold
         )
     }
 }
@@ -203,6 +206,8 @@ pub enum ModifierValue {
     /// `None` and makes the whole Query case-sensitive.
     Case(Option<Term>),
     Regex(RegexPattern),
+    /// `fold:off`: makes the whole Query ignore Folded names.
+    FoldOff,
 }
 
 /// A comparison operator in front of a modifier value.
@@ -668,6 +673,8 @@ struct Parser<'a> {
     pos: usize,
     /// Set when a bare `case:` is parsed.
     case_all: bool,
+    /// Set when `fold:off` is parsed.
+    fold_off: bool,
 }
 
 fn err<T>(message: impl Into<String>, position: usize) -> Result<T, QueryError> {
@@ -760,8 +767,8 @@ impl<'a> Parser<'a> {
             return Ok(current);
         }
         alts.extend(current);
-        if let Some(pos) = alts.iter().find_map(bare_case) {
-            return err(BARE_CASE_MISUSE, pos);
+        if let Some(pos) = alts.iter().find_map(query_wide_switch) {
+            return err(QUERY_WIDE_SWITCH_MISUSE, pos);
         }
         let range = span(&alts);
         Ok(Some(Expr::Or {
@@ -819,8 +826,8 @@ impl<'a> Parser<'a> {
             {
                 self.pos += 1;
                 let inner = self.parse_unary()?;
-                if let Some(pos) = bare_case(&inner) {
-                    return err(BARE_CASE_MISUSE, pos);
+                if let Some(pos) = query_wide_switch(&inner) {
+                    return err(QUERY_WIDE_SWITCH_MISUSE, pos);
                 }
                 Ok(Expr::Not {
                     operand: Box::new(inner),
@@ -979,6 +986,13 @@ impl<'a> Parser<'a> {
                     )))
                 }
             }
+            ModifierName::Fold => {
+                if !value.eq_ignore_ascii_case("off") {
+                    return err("`fold:` only accepts `off`", value_pos);
+                }
+                self.fold_off = true;
+                ModifierValue::FoldOff
+            }
             ModifierName::Regex => {
                 let build = |case_insensitive| {
                     RegexBuilder::new(&nfc(&value))
@@ -1017,18 +1031,22 @@ impl<'a> Parser<'a> {
     }
 }
 
-const BARE_CASE_MISUSE: &str =
-    "a bare `case:` applies to the whole Query and cannot be negated or used in an `OR`";
+const QUERY_WIDE_SWITCH_MISUSE: &str = "a bare `case:` or `fold:off` applies to the whole Query and cannot be negated or used in an `OR`";
 
-/// The position of a bare `case:` that is `e` itself or an AND item or group
+/// The position of a bare `case:` or `fold:off` that is `e` itself or an AND item or group
 /// content of it.
-fn bare_case(e: &Expr) -> Option<usize> {
+fn query_wide_switch(e: &Expr) -> Option<usize> {
     match e {
-        Expr::Modifier(m) if matches!(m.parsed(), ModifierValue::Case(None)) => {
+        Expr::Modifier(m)
+            if matches!(
+                m.parsed(),
+                ModifierValue::Case(None) | ModifierValue::FoldOff
+            ) =>
+        {
             Some(m.range().start)
         }
-        Expr::And { operands, .. } => operands.iter().find_map(bare_case),
-        Expr::Group { inner, .. } => bare_case(inner),
+        Expr::And { operands, .. } => operands.iter().find_map(query_wide_switch),
+        Expr::Group { inner, .. } => query_wide_switch(inner),
         _ => None,
     }
 }
@@ -1057,6 +1075,7 @@ impl Query {
             src: input,
             pos: 0,
             case_all: false,
+            fold_off: false,
         };
         let expr = parser.parse_or()?;
         parser.skip_ws();
@@ -1069,12 +1088,18 @@ impl Query {
         Ok(Query {
             expr,
             case_sensitive: parser.case_all,
+            fold_off: parser.fold_off,
         })
     }
 
     /// Whether a bare `case:` makes every term and regex case-sensitive.
     pub fn is_case_sensitive(&self) -> bool {
         self.case_sensitive
+    }
+
+    /// Whether `fold:off` stops terms matching Folded names.
+    pub fn is_fold_off(&self) -> bool {
+        self.fold_off
     }
 
     /// The root of the AST; `None` for an empty Query.

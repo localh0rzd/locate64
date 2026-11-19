@@ -1,10 +1,12 @@
 use crate::hit::{Hit, HitExtras, RankClass};
 use crate::index::{EntryKind, Index};
 use crate::query::{Expr, ModifierValue, Query, RegexPattern, Term, TermKind};
-use crate::text::FoldedText;
+use crate::text::{FoldedText, case_fold, nfc};
+use crate::transform::Transform;
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::ops::Range;
 
 /// What a search needs from outside the Index. Keeping it explicit lets tests
@@ -133,12 +135,13 @@ impl Index {
         ctx: &SearchContext,
         options: &SearchOptions,
     ) -> Vec<Hit> {
+        let folds = query.term_folds(self);
         let mut matched: Vec<Matched> = (0..self.len())
             .filter_map(|i| {
                 let key = match options.order {
-                    Order::Ranked => Key::Rank(query.match_rank(self, i, ctx)?),
+                    Order::Ranked => Key::Rank(query.match_rank(self, i, ctx, &folds)?),
                     Order::By(sort, _) => query
-                        .matches(self, i, ctx)
+                        .matches(self, i, ctx, &folds)
                         .then(|| self.sort_key(sort, i))?,
                 };
                 Some(Matched { i, key })
@@ -160,11 +163,18 @@ impl Index {
             .map(|m| {
                 let rank = match m.key {
                     Key::Rank(rank) => rank,
-                    _ => query.match_rank(self, m.i, ctx).unwrap_or_default(),
+                    _ => query.match_rank(self, m.i, ctx, &folds).unwrap_or_default(),
                 };
                 let path = self.published_path(m.i);
-                let (name_ranges, path_ranges) = query.match_ranges(self, m.i, &path, ctx);
+                let (name_ranges, path_ranges) = query.match_ranges(self, m.i, &path, ctx, &folds);
+                // A Hit matched only through its Folded name when the Query
+                // matches with Folded names but not without them.
+                let folded_only =
+                    !folds.is_empty() && !query.matches(self, m.i, ctx, &TermFolds::default());
                 let extras = HitExtras {
+                    folded_name: folded_only
+                        .then(|| self.folded_name(m.i).map(str::to_string))
+                        .flatten(),
                     database: self.database().map(str::to_string),
                     rank_class: rank,
                     name_ranges,
@@ -181,8 +191,9 @@ impl Index {
 
     /// The number of Hits, without building any.
     pub fn count_with(&self, query: &Query, ctx: &SearchContext) -> usize {
+        let folds = query.term_folds(self);
         (0..self.len())
-            .filter(|&i| query.matches(self, i, ctx))
+            .filter(|&i| query.matches(self, i, ctx, &folds))
             .count()
     }
 
@@ -308,6 +319,11 @@ struct Candidate<'a> {
     /// A bare `case:` applies to the whole Query.
     case_all: bool,
     name: ComparableText<'a>,
+    /// The Folded name, when the Query's terms can match it.
+    folded_name: Option<ComparableText<'a>>,
+    /// Whether the Folded name differs from the name.
+    folded_differs: bool,
+    folds: &'a TermFolds,
     path: OnceCell<ComparableText<'a>>,
 }
 
@@ -334,12 +350,37 @@ fn term_pattern<'t>(t: &'t Term, c: &Candidate) -> (&'t [char], bool) {
 }
 
 fn term_matches(t: &Term, c: &Candidate) -> bool {
+    term_matches_original(t, c) || term_matches_folded(t, c)
+}
+
+/// The term, as typed, against the original name (or path).
+fn term_matches_original(t: &Term, c: &Candidate) -> bool {
     let (pattern, sensitive) = term_pattern(t, c);
     match t.kind() {
         TermKind::Substring => contains_chars(c.name.chars(sensitive), pattern),
         TermKind::Glob => glob_match(pattern, c.name.chars(sensitive), false),
         TermKind::Path if t.has_wildcards() => path_glob_match(pattern, c.path().chars(sensitive)),
         TermKind::Path => contains_chars(c.path().chars(sensitive), pattern),
+    }
+}
+
+/// The Transform of the term against the Folded name. Path terms never match
+/// Folded names.
+fn term_matches_folded(t: &Term, c: &Candidate) -> bool {
+    let (Some(name), Some(folded)) = (&c.folded_name, c.folds.get(t)) else {
+        return false;
+    };
+    let (original, sensitive) = term_pattern(t, c);
+    let pattern = folded.chars(sensitive);
+    // An unchanged name matched by an unchanged pattern repeats the original
+    // match, which the caller has already tried.
+    if !c.folded_differs && pattern == original {
+        return false;
+    }
+    match t.kind() {
+        TermKind::Substring => contains_chars(name.chars(sensitive), pattern),
+        TermKind::Glob => glob_match(pattern, name.chars(sensitive), false),
+        TermKind::Path => false,
     }
 }
 
@@ -398,7 +439,7 @@ fn expr_matches(e: &Expr, c: &Candidate, dir_scope: bool) -> bool {
                 _ => false,
             },
             ModifierValue::Case(Some(t)) => term_matches(t, c),
-            ModifierValue::Case(None) => true,
+            ModifierValue::Case(None) | ModifierValue::FoldOff => true,
             ModifierValue::Regex(r) => {
                 let text = if r.matches_path() {
                     &c.path().exact
@@ -415,6 +456,80 @@ fn expr_matches(e: &Expr, c: &Candidate, dir_scope: bool) -> bool {
         }
         Expr::Or { alternatives, .. } => alternatives.iter().any(|e| expr_matches(e, c, dir_scope)),
         Expr::Group { inner, .. } => expr_matches(inner, c, dir_scope),
+    }
+}
+
+/// A Term run through the Index's Transform, in both comparison forms.
+struct FoldedPattern {
+    exact: Vec<char>,
+    case_folded: Vec<char>,
+}
+
+impl FoldedPattern {
+    fn chars(&self, sensitive: bool) -> &[char] {
+        if sensitive {
+            &self.exact
+        } else {
+            &self.case_folded
+        }
+    }
+}
+
+/// The Query's name terms run through the Transform the Index was built with
+/// (not the current config), keyed by the term's start in the Query. Empty
+/// when the Index has no Transform or the Query says `fold:off`, which turns
+/// Folded-name matching off.
+#[derive(Default)]
+struct TermFolds(HashMap<usize, FoldedPattern>);
+
+impl TermFolds {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn get(&self, t: &Term) -> Option<&FoldedPattern> {
+        self.0.get(&t.range().start)
+    }
+
+    fn collect(&mut self, e: &Expr, transform: Option<&dyn Transform>) {
+        match e {
+            Expr::Term(t) => self.add(t, transform),
+            Expr::Modifier(m) => {
+                if let ModifierValue::Case(Some(t)) = m.parsed() {
+                    self.add(t, transform);
+                }
+            }
+            Expr::Not { operand, .. } => self.collect(operand, transform),
+            Expr::And { operands, .. } => operands.iter().for_each(|e| self.collect(e, transform)),
+            Expr::Or { alternatives, .. } => {
+                alternatives.iter().for_each(|e| self.collect(e, transform))
+            }
+            Expr::Group { inner, .. } => self.collect(inner, transform),
+        }
+    }
+
+    /// Only name terms match Folded names, and only if the Transform leaves
+    /// something to match.
+    fn add(&mut self, t: &Term, transform: Option<&dyn Transform>) {
+        if t.kind() == TermKind::Path {
+            return;
+        }
+        // Without the Transform (an Index from another build) the term is
+        // matched untransformed against the Folded names.
+        let folded = match transform {
+            Some(transform) => crate::transform::folded(transform, t.text()),
+            None => nfc(t.text()),
+        };
+        if folded.is_empty() {
+            return;
+        }
+        self.0.insert(
+            t.range().start,
+            FoldedPattern {
+                exact: folded.chars().collect(),
+                case_folded: case_fold(&folded).chars().collect(),
+            },
+        );
     }
 }
 
@@ -457,7 +572,28 @@ fn term_rank(t: &Term, c: &Candidate) -> RankClass {
         return RankClass::Substring;
     }
     let (pattern, sensitive) = term_pattern(t, c);
-    let name = c.name.chars(sensitive);
+    // The better of the two ways the term can match: the original name, and
+    // the Folded name through the Transform of the term. A Folded-name match
+    // is not demoted.
+    let original =
+        term_matches_original(t, c).then(|| name_class(c.name.chars(sensitive), pattern));
+    let folded = term_matches_folded(t, c)
+        .then(|| {
+            let folded = c.folds.get(t)?;
+            Some(name_class(
+                c.folded_name.as_ref()?.chars(sensitive),
+                folded.chars(sensitive),
+            ))
+        })
+        .flatten();
+    original
+        .into_iter()
+        .chain(folded)
+        .min()
+        .unwrap_or(RankClass::Substring)
+}
+
+fn name_class(name: &[char], pattern: &[char]) -> RankClass {
     if name == pattern {
         RankClass::Exact
     } else if name.starts_with(pattern) {
@@ -587,7 +723,24 @@ fn rank_of(e: &Expr, c: &Candidate, dir_scope: bool) -> Option<RankClass> {
 }
 
 impl Query {
-    fn candidate<'a>(&self, index: &'a Index, i: usize, ctx: &'a SearchContext) -> Candidate<'a> {
+    /// The Query's name terms transformed with the Index's own Transform.
+    fn term_folds(&self, index: &Index) -> TermFolds {
+        let mut folds = TermFolds::default();
+        if let (Some(_), Some(expr), false) =
+            (index.transform_id(), self.expr(), self.is_fold_off())
+        {
+            folds.collect(expr, index.transform().as_deref());
+        }
+        folds
+    }
+
+    fn candidate<'a>(
+        &self,
+        index: &'a Index,
+        i: usize,
+        ctx: &'a SearchContext,
+        folds: &'a TermFolds,
+    ) -> Candidate<'a> {
         Candidate {
             index,
             ctx,
@@ -598,29 +751,39 @@ impl Query {
                 Cow::Borrowed(index.name(i)),
                 Cow::Borrowed(index.case_folded_name(i)),
             ),
+            folded_name: match (folds.is_empty(), index.folded_name(i)) {
+                (false, Some(exact)) => Some(ComparableText::new(
+                    Cow::Borrowed(exact),
+                    Cow::Borrowed(index.case_folded_folded_name(i).unwrap_or_default()),
+                )),
+                _ => None,
+            },
+            folded_differs: index.folded_differs(i),
+            folds,
             path: OnceCell::new(),
         }
     }
 
-    pub(crate) fn matches(&self, index: &Index, i: usize, ctx: &SearchContext) -> bool {
+    fn matches(&self, index: &Index, i: usize, ctx: &SearchContext, folds: &TermFolds) -> bool {
         let Some(expr) = self.expr() else {
             return true;
         };
-        expr_matches(expr, &self.candidate(index, i, ctx), false)
+        expr_matches(expr, &self.candidate(index, i, ctx, folds), false)
     }
 
     /// `None` when Entry `i` does not match; otherwise its Ranked-order class
     /// (the best among its name terms, `Substring` when there are none).
-    pub(crate) fn match_rank(
+    fn match_rank(
         &self,
         index: &Index,
         i: usize,
         ctx: &SearchContext,
+        folds: &TermFolds,
     ) -> Option<RankClass> {
         let Some(expr) = self.expr() else {
             return Some(RankClass::default());
         };
-        let c = self.candidate(index, i, ctx);
+        let c = self.candidate(index, i, ctx, folds);
         expr_matches(expr, &c, false).then(|| rank_of(expr, &c, false).unwrap_or_default())
     }
 
@@ -635,14 +798,15 @@ impl Query {
     /// Match ranges in the name and in the Published path `path` of Entry `i`.
     /// Name matches appear in the path, and path matches that reach into the
     /// name appear in the name.
-    pub(crate) fn match_ranges(
+    fn match_ranges(
         &self,
         index: &Index,
         i: usize,
         path: &str,
         ctx: &SearchContext,
+        folds: &TermFolds,
     ) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
-        let c = self.candidate(index, i, ctx);
+        let c = self.candidate(index, i, ctx, folds);
         let name = index.name(i);
         let name_offset = path.len() - name.len();
         let (mut name_ranges, mut path_ranges) = (Vec::new(), Vec::new());

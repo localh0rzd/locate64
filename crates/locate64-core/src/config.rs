@@ -11,23 +11,43 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// The Transform a Database applies to names at Update time (ADR-0008).
+/// The transliteration preset is reserved: it is not shipped yet, and a
+/// config naming it is rejected.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TransformPreset {
     #[default]
     None,
     AccentFolding,
-    Transliteration,
+    /// A Transform ID compiled into this build; see [`DatabaseDef::transform_id`].
+    Custom,
 }
 
 impl TransformPreset {
-    fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "none" => Some(Self::None),
-            "accent-folding" => Some(Self::AccentFolding),
-            "transliteration" => Some(Self::Transliteration),
-            // Custom Transform IDs are accepted only if compiled in; none are.
-            _ => None,
+    /// The Transform ID of a preset (`None` for no Transform and for
+    /// [`TransformPreset::Custom`], whose ID is the config's own).
+    pub fn id(self) -> Option<&'static str> {
+        match self {
+            Self::AccentFolding => Some("und-t-und-latn-d0-ascii"),
+            Self::None | Self::Custom => Option::None,
         }
+    }
+}
+
+/// Resolves the config's `transform` value to a Transform ID (`None` for no
+/// Transform).
+fn resolve_transform(name: &str) -> Result<Option<String>, String> {
+    match name {
+        "none" => Ok(None),
+        "accent-folding" => Ok(TransformPreset::AccentFolding.id().map(str::to_string)),
+        "transliteration" => {
+            Err("transform `transliteration` is not available in this build".into())
+        }
+        custom => match crate::transform::transform_for_id(custom) {
+            Some(_) => Ok(Some(custom.to_string())),
+            None => Err(format!(
+                "unknown transform `{custom}` (not a preset, and not compiled into this build)"
+            )),
+        },
     }
 }
 
@@ -135,7 +155,8 @@ pub struct DatabaseDef {
     name: String,
     roots: Vec<RootDef>,
     one_filesystem: bool,
-    transform: TransformPreset,
+    /// The single source of truth; [`DatabaseDef::transform`] derives from it.
+    transform_id: Option<String>,
 }
 
 impl DatabaseDef {
@@ -156,7 +177,18 @@ impl DatabaseDef {
     }
 
     pub fn transform(&self) -> TransformPreset {
-        self.transform
+        match self.transform_id.as_deref() {
+            None => TransformPreset::None,
+            Some(id) if Some(id) == TransformPreset::AccentFolding.id() => {
+                TransformPreset::AccentFolding
+            }
+            Some(_) => TransformPreset::Custom,
+        }
+    }
+
+    /// The ID of the Transform an Update applies (`None` without one).
+    pub fn transform_id(&self) -> Option<&str> {
+        self.transform_id.as_deref()
     }
 }
 
@@ -207,16 +239,9 @@ fn validate_database(name: String, raw: RawDatabase) -> Result<DatabaseDef, Conf
             "invalid database name (use letters, digits, `_`, `-` and `.`)".into(),
         ));
     }
-    let transform = match raw.transform.as_deref() {
-        None => TransformPreset::None,
-        Some(t) => TransformPreset::from_name(t).ok_or_else(|| {
-            invalid(
-                None,
-                format!(
-                    "unknown transform `{t}` (expected `none`, `accent-folding` or `transliteration`)"
-                ),
-            )
-        })?,
+    let transform_id = match raw.transform.as_deref() {
+        None => None,
+        Some(t) => resolve_transform(t).map_err(|problem| invalid(None, problem))?,
     };
     if raw.roots.is_empty() {
         return Err(invalid(None, "no roots configured".into()));
@@ -284,6 +309,6 @@ fn validate_database(name: String, raw: RawDatabase) -> Result<DatabaseDef, Conf
         name,
         roots,
         one_filesystem: raw.one_filesystem,
-        transform,
+        transform_id,
     })
 }

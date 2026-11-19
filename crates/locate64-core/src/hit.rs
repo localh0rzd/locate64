@@ -19,6 +19,8 @@ pub enum RankClass {
 pub(crate) struct HitExtras {
     pub(crate) database: Option<String>,
     pub(crate) rank_class: RankClass,
+    /// The Folded name, set only when the Hit matched solely through it.
+    pub(crate) folded_name: Option<String>,
     pub(crate) name_ranges: Vec<Range<usize>>,
     pub(crate) path_ranges: Vec<Range<usize>>,
 }
@@ -53,6 +55,19 @@ impl Hit {
     /// The Hit's Ranked-order class.
     pub fn rank_class(&self) -> RankClass {
         self.extras.rank_class
+    }
+
+    /// Whether the Hit matched only through its Folded name: it would not
+    /// match with `fold:off`. UIs show a ≈ marker for these.
+    pub fn matched_only_via_folded_name(&self) -> bool {
+        self.extras.folded_name.is_some()
+    }
+
+    /// The Folded name of a Hit that [matched only through it](Hit::matched_only_via_folded_name);
+    /// `None` for every other Hit. Name match ranges then cover only what
+    /// matched the original name, which may be nothing.
+    pub fn folded_name(&self) -> Option<&str> {
+        self.extras.folded_name.as_deref()
     }
 
     /// Byte ranges of the matched text in [`Hit::name`], sorted and
