@@ -1,7 +1,8 @@
 //! The Index: its in-memory builder, the serialized format and its reader.
 
-use crate::text::{case_fold, nfc};
+use crate::text::{case_fold_into, nfc_cow};
 use crate::transform::{self, Transform};
+use std::borrow::Cow;
 use std::rc::Rc;
 
 /// The type of an [`Entry`].
@@ -79,9 +80,23 @@ pub struct IndexBuilder {
     version: u64,
     /// ID of the Transform that fills the Folded-name column; none by default.
     transform_id: Option<String>,
-    /// Entries with their Published path NFC-normalized, each paired with the
-    /// path as added (minus trailing slashes).
-    entries: Vec<(Entry, String)>,
+    /// Entries with their Published path NFC-normalized.
+    entries: Vec<Pending>,
+}
+
+/// An added Entry. Its path is NFC; `raw` is the path as added (minus trailing
+/// slashes) and is kept only when that differs, which is rare.
+struct Pending {
+    entry: Entry,
+    /// Boxed to keep the common `None` at two words per Entry.
+    raw: Option<Box<str>>,
+}
+
+impl Pending {
+    /// The spelling the Entry was added with.
+    fn spelling(&self) -> &str {
+        self.raw.as_deref().unwrap_or(&self.entry.published_path)
+    }
 }
 
 /// A serialized Index and what happened while building it.
@@ -139,8 +154,21 @@ pub(crate) fn normalise(path: &str) -> &str {
     }
 }
 
+/// Orders paths segment by segment, so a directory is followed by everything
+/// under it before its next sibling (`a`, `a/b`, `a-b`), which plain byte order
+/// would not do (`-` sorts before `/`).
+///
+/// Equal to comparing `a.split('/')` with `b.split('/')`, but done on bytes: past
+/// the common prefix, `/` (a segment end) sorts below every other byte, and a
+/// path that is a prefix of the other sorts first.
 pub(crate) fn path_order(a: &str, b: &str) -> std::cmp::Ordering {
-    a.split('/').cmp(b.split('/'))
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    // `/` is lowest; every other byte of valid UTF-8 is at most 0xF4, so +1 fits.
+    let key = |c: u8| if c == b'/' { 0 } else { c + 1 };
+    match a.iter().zip(b).position(|(x, y)| x != y) {
+        Some(i) => key(a[i]).cmp(&key(b[i])),
+        None => a.len().cmp(&b.len()),
+    }
 }
 
 /// The path of the directory that directly contains `path`, if it has one.
@@ -186,9 +214,15 @@ impl IndexBuilder {
     }
 
     pub fn add(&mut self, mut entry: Entry) {
-        let raw = normalise(&entry.published_path).to_string();
-        entry.published_path = nfc(&raw);
-        self.entries.push((entry, raw));
+        let trimmed = normalise(&entry.published_path).len();
+        entry.published_path.truncate(trimmed);
+        let normalized = match nfc_cow(&entry.published_path) {
+            Cow::Owned(n) => Some(n),
+            Cow::Borrowed(_) => None,
+        };
+        let raw =
+            normalized.map(|n| std::mem::replace(&mut entry.published_path, n).into_boxed_str());
+        self.entries.push(Pending { entry, raw });
     }
 
     /// Sorts into stable path order (depth-first, by name) and serializes.
@@ -205,51 +239,63 @@ impl IndexBuilder {
 
     /// Like [`IndexBuilder::build`], also reporting dropped NFC collisions.
     pub fn build_report(mut self) -> Result<BuiltIndex, BuildError> {
-        let transform = match &self.transform_id {
-            Some(id) => Some(
-                transform::transform_for_id(id)
-                    .ok_or_else(|| BuildError::UnknownTransform { id: id.clone() })?,
-            ),
-            None => None,
-        };
+        if let Some(id) = &self.transform_id
+            && transform::transform_for_id(id).is_none()
+        {
+            return Err(BuildError::UnknownTransform { id: id.clone() });
+        }
+        let mut entries = std::mem::take(&mut self.entries);
         // Stable sort: among equal paths, the first-added Entry comes first.
-        self.entries
-            .sort_by(|a, b| path_order(&a.0.published_path, &b.0.published_path));
+        let by_path =
+            |a: &Pending, b: &Pending| path_order(&a.entry.published_path, &b.entry.published_path);
+        #[cfg(feature = "native")]
+        {
+            use rayon::slice::ParallelSliceMut;
+            entries.par_sort_by(by_path);
+        }
+        #[cfg(not(feature = "native"))]
+        entries.sort_by(by_path);
+
+        // Drop later spellings of an NFC-equal path, compacting in place.
         let mut dropped_collisions = 0;
-        let mut kept: Vec<(Entry, String)> = Vec::with_capacity(self.entries.len());
-        // Raw spellings seen in the current group of NFC-equal paths.
-        let mut group_spellings: Vec<String> = Vec::new();
-        for (entry, raw) in std::mem::take(&mut self.entries) {
-            if kept
-                .last()
-                .is_some_and(|(prev, _)| prev.published_path == entry.published_path)
+        let mut kept = 0;
+        // Spellings dropped from the current group of NFC-equal paths.
+        let mut group_dropped: Vec<String> = Vec::new();
+        for i in 0..entries.len() {
+            if kept > 0 && entries[kept - 1].entry.published_path == entries[i].entry.published_path
             {
-                if group_spellings.contains(&raw) {
+                let spelling = entries[i].spelling();
+                if spelling == entries[kept - 1].spelling()
+                    || group_dropped.iter().any(|s| s == spelling)
+                {
                     return Err(BuildError::DuplicatePath {
-                        published_path: raw,
+                        published_path: spelling.to_string(),
                     });
                 }
-                group_spellings.push(raw);
+                group_dropped.push(spelling.to_string());
                 dropped_collisions += 1;
                 continue;
             }
-            group_spellings.clear();
-            group_spellings.push(raw.clone());
-            kept.push((entry, raw));
+            group_dropped.clear();
+            entries.swap(kept, i);
+            kept += 1;
         }
-        self.entries = kept;
-        let n = self.entries.len();
+        entries.truncate(kept);
+        let n = entries.len();
+
+        // Parents and name offsets; the names themselves are written straight
+        // into the output below.
         let mut parents = Vec::with_capacity(n);
-        let mut names: Vec<u8> = Vec::new();
         let mut offsets: Vec<u32> = Vec::with_capacity(n + 1);
+        let mut names_len = 0usize;
         // Stack of (position, path) of the current chain of ancestors.
         let mut stack: Vec<(u32, &str)> = Vec::new();
-        for (pos, (e, _)) in self.entries.iter().enumerate() {
-            let path = e.published_path.as_str();
+        for (pos, p) in entries.iter().enumerate() {
+            let path = p.entry.published_path.as_str();
             while stack.last().is_some_and(|&(_, p)| !is_ancestor(p, path)) {
                 stack.pop();
             }
-            offsets.push(names.len() as u32);
+            offsets.push(names_len as u32);
             match stack.last() {
                 Some(&(ppos, p)) => {
                     if parent_path(path) != Some(p) {
@@ -258,64 +304,101 @@ impl IndexBuilder {
                         });
                     }
                     parents.push(ppos);
-                    names.extend_from_slice(last_segment(path).as_bytes());
+                    names_len += last_segment(path).len();
                 }
                 None => {
                     parents.push(NO_PARENT);
                     // Roots store their full Published path.
-                    names.extend_from_slice(path.as_bytes());
+                    names_len += path.len();
                 }
             }
-            if e.kind == EntryKind::Dir {
+            if p.entry.kind == EntryKind::Dir {
                 stack.push((pos as u32, path));
             }
         }
-        offsets.push(names.len() as u32);
+        offsets.push(names_len as u32);
 
-        let mut out = Vec::new();
+        let id = self.transform_id.as_deref().unwrap_or("").as_bytes();
+        let mut out = Vec::with_capacity(
+            4 + 4 + 8 + 2 + id.len() + 4 // header
+                + n * (4 + 1 + 8 + 8 + 8 + 1) // columns
+                + (n + 1) * 4 + names_len // name offsets and names
+                // Folded names are about as long as the names.
+                + if self.transform_id.is_some() { (n + 1) * 4 + names_len } else { 0 },
+        );
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
         out.extend_from_slice(&self.version.to_le_bytes());
-        let id = self.transform_id.as_deref().unwrap_or("").as_bytes();
         out.extend_from_slice(&(id.len() as u16).to_le_bytes());
         out.extend_from_slice(id);
         out.extend_from_slice(&(n as u32).to_le_bytes());
         for p in &parents {
             out.extend_from_slice(&p.to_le_bytes());
         }
-        out.extend(self.entries.iter().map(|(e, _)| e.kind.to_byte()));
-        for (e, _) in &self.entries {
-            out.extend_from_slice(&e.size.to_le_bytes());
+        out.extend(entries.iter().map(|p| p.entry.kind.to_byte()));
+        for p in &entries {
+            out.extend_from_slice(&p.entry.size.to_le_bytes());
         }
-        for (e, _) in &self.entries {
-            out.extend_from_slice(&e.mtime.to_le_bytes());
+        for p in &entries {
+            out.extend_from_slice(&p.entry.mtime.to_le_bytes());
         }
-        for (e, _) in &self.entries {
-            out.extend_from_slice(&e.btime.unwrap_or(NO_BTIME).to_le_bytes());
+        for p in &entries {
+            out.extend_from_slice(&p.entry.btime.unwrap_or(NO_BTIME).to_le_bytes());
         }
-        out.extend(self.entries.iter().map(|(e, _)| e.flags.to_byte()));
+        out.extend(entries.iter().map(|p| p.entry.flags.to_byte()));
         for o in &offsets {
             out.extend_from_slice(&o.to_le_bytes());
         }
-        out.extend_from_slice(&names);
-        if let Some(t) = &transform {
+        let names_start = out.len();
+        for (p, &parent) in entries.iter().zip(&parents) {
+            let path = p.entry.published_path.as_str();
+            let name = if parent == NO_PARENT {
+                path
+            } else {
+                last_segment(path)
+            };
+            out.extend_from_slice(name.as_bytes());
+        }
+        // The paths are no longer needed.
+        drop(entries);
+        drop(parents);
+        if let Some(id) = &self.transform_id {
             // Folded names mirror the name column (a Root's is its whole path),
-            // with their own offsets: the Transform can change lengths.
-            let mut folded_names = String::new();
-            for w in offsets.windows(2) {
-                out.extend_from_slice(&(folded_names.len() as u32).to_le_bytes());
-                let stored = std::str::from_utf8(&names[w[0] as usize..w[1] as usize])
-                    .expect("names are built from str");
-                folded_names.push_str(&transform::folded(&**t, stored));
+            // with their own offsets: the Transform can change lengths. They are
+            // written straight into `out`, after the names they are read from.
+            let names_end = out.len();
+            let plan = NamePlan::new(
+                utf8(&out[names_start..names_end]),
+                &offsets,
+                || transform::transform_for_id(id).expect("transform is known"),
+                |t, name, side| match transform::folded(&**t, name) {
+                    // Unchanged, whether or not the Transform could be skipped.
+                    Cow::Borrowed(_) => false,
+                    Cow::Owned(folded) if folded == name => false,
+                    Cow::Owned(folded) => {
+                        side.push_str(&folded);
+                        true
+                    }
+                },
+            );
+            for o in &plan.offsets {
+                out.extend_from_slice(&o.to_le_bytes());
             }
-            out.extend_from_slice(&(folded_names.len() as u32).to_le_bytes());
-            out.extend_from_slice(folded_names.as_bytes());
+            let folded_start = out.len();
+            out.reserve_exact(plan.total());
+            out.resize(folded_start + plan.total(), 0);
+            let (head, tail) = out.split_at_mut(folded_start);
+            plan.write(utf8(&head[names_start..names_end]), &offsets, |_| {}, tail);
         }
         Ok(BuiltIndex {
             bytes: out,
             dropped_collisions,
         })
     }
+}
+
+fn utf8(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).expect("names are built from str")
 }
 
 /// The bytes are not a valid Index.
@@ -464,18 +547,196 @@ impl<'a> Reader<'a> {
     }
 
     fn flags_column(&mut self, n: usize) -> Result<Vec<EntryFlags>, LoadError> {
-        self.column(n, |[b]| EntryFlags::from_byte(b))?
-            .into_iter()
+        self.take(n)?
+            .iter()
+            .map(|&b| EntryFlags::from_byte(b))
             .collect::<Option<Vec<_>>>()
             .ok_or(LoadError("bad entry flags"))
     }
 
     fn kind_column(&mut self, n: usize) -> Result<Vec<EntryKind>, LoadError> {
-        self.column(n, |[b]| EntryKind::from_byte(b))?
-            .into_iter()
+        self.take(n)?
+            .iter()
+            .map(|&b| EntryKind::from_byte(b))
             .collect::<Option<Vec<_>>>()
             .ok_or(LoadError("bad entry type"))
     }
+}
+
+/// How many names one task maps at a time.
+const NAME_CHUNK: usize = 8192;
+
+/// Maps `f` over `items`, on all threads on native, keeping the order.
+fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
+    #[cfg(feature = "native")]
+    {
+        use rayon::prelude::*;
+        items.par_iter().map(f).collect()
+    }
+    #[cfg(not(feature = "native"))]
+    items.iter().map(f).collect()
+}
+
+/// Runs `f` on every item, on all threads on native.
+fn par_for_each<T: Send>(items: Vec<T>, f: impl Fn(T) + Sync + Send) {
+    #[cfg(feature = "native")]
+    {
+        use rayon::prelude::*;
+        items.into_par_iter().for_each(f);
+    }
+    #[cfg(not(feature = "native"))]
+    items.into_iter().for_each(f);
+}
+
+/// One chunk of names mapped by [`NamePlan`]: the output of the names that are not
+/// plainly copied, and where they are.
+struct ChunkPlan {
+    /// The names `first..first + len` of the column.
+    first: usize,
+    len: usize,
+    /// Their outputs, back to back, for the names listed in `special`.
+    side: String,
+    /// Per special name: its index within the chunk and the end of its output in `side`.
+    special: Vec<(u32, u32)>,
+}
+
+/// A column of names mapped one by one into another column (case folding,
+/// a Transform), planned first and written after, so that the result is built
+/// in one buffer sized once: a name whose output has the length of the name
+/// (ASCII, the usual) is copied straight into place, and only the other names
+/// go through a side string. Chunks run on all threads on native.
+struct NamePlan {
+    chunks: Vec<ChunkPlan>,
+    /// Offsets of the mapped column: one per name, then the total length.
+    offsets: Vec<u32>,
+}
+
+impl NamePlan {
+    /// `map` is called per name with a state made by `init` once per chunk (a
+    /// Transform is not `Send`, so each thread makes its own). It returns `false`
+    /// when the output is the plain copy of the name (`copy` then adjusts it in
+    /// [`NamePlan::write`]), or `true` after appending the output to the string it is given.
+    fn new<S>(
+        names: &str,
+        offsets: &[u32],
+        init: impl Fn() -> S + Sync + Send,
+        map: impl Fn(&mut S, &str, &mut String) -> bool + Sync + Send,
+    ) -> NamePlan {
+        let count = offsets.len().saturating_sub(1);
+        let starts: Vec<usize> = (0..count).step_by(NAME_CHUNK).collect();
+        let parts = par_map(&starts, |&first| {
+            let len = NAME_CHUNK.min(count - first);
+            let mut state = init();
+            let mut side = String::new();
+            let mut special = Vec::new();
+            let mut lens = Vec::with_capacity(len);
+            for k in 0..len {
+                let name = &names[offsets[first + k] as usize..offsets[first + k + 1] as usize];
+                let before = side.len();
+                if map(&mut state, name, &mut side) {
+                    special.push((k as u32, side.len() as u32));
+                    lens.push((side.len() - before) as u32);
+                } else {
+                    lens.push(name.len() as u32);
+                }
+            }
+            (
+                ChunkPlan {
+                    first,
+                    len,
+                    side,
+                    special,
+                },
+                lens,
+            )
+        });
+        let mut out_offsets = Vec::with_capacity(count + 1);
+        let mut total = 0u32;
+        let mut chunks = Vec::with_capacity(parts.len());
+        for (chunk, lens) in parts {
+            for l in lens {
+                out_offsets.push(total);
+                total = total
+                    .checked_add(l)
+                    .expect("a column of names is limited to 4 GiB");
+            }
+            chunks.push(chunk);
+        }
+        out_offsets.push(total);
+        NamePlan {
+            chunks,
+            offsets: out_offsets,
+        }
+    }
+
+    /// Length of the mapped column.
+    fn total(&self) -> usize {
+        self.offsets.last().copied().unwrap_or(0) as usize
+    }
+
+    /// Writes the mapped column into `dest` (`total()` bytes). `names` and
+    /// `offsets` are those given to [`NamePlan::new`]; `copy` is applied to every
+    /// name that `map` left as a plain copy.
+    fn write(
+        &self,
+        names: &str,
+        offsets: &[u32],
+        copy: impl Fn(&mut [u8]) + Sync + Send,
+        dest: &mut [u8],
+    ) {
+        debug_assert_eq!(offsets.len(), self.offsets.len());
+        debug_assert_eq!(dest.len(), self.total());
+        let mut rest = dest;
+        let mut jobs = Vec::with_capacity(self.chunks.len());
+        for chunk in &self.chunks {
+            let bytes =
+                (self.offsets[chunk.first + chunk.len] - self.offsets[chunk.first]) as usize;
+            let (head, tail) = rest.split_at_mut(bytes);
+            jobs.push((chunk, head));
+            rest = tail;
+        }
+        par_for_each(jobs, |(chunk, mut dest)| {
+            let mut specials = chunk.special.iter().peekable();
+            let mut side_start = 0;
+            for k in 0..chunk.len {
+                let i = chunk.first + k;
+                let len = (self.offsets[i + 1] - self.offsets[i]) as usize;
+                let (out, tail) = std::mem::take(&mut dest).split_at_mut(len);
+                dest = tail;
+                if let Some(&(_, end)) = specials.next_if(|&&(at, _)| at as usize == k) {
+                    out.copy_from_slice(&chunk.side.as_bytes()[side_start..end as usize]);
+                    side_start = end as usize;
+                } else {
+                    out.copy_from_slice(
+                        &names.as_bytes()[offsets[i] as usize..offsets[i + 1] as usize],
+                    );
+                    copy(out);
+                }
+            }
+        });
+    }
+}
+
+/// Case-folds every name of a column (see [`case_fold`]): the folded names as one
+/// blob, and their offsets (folding can change byte lengths). `offsets` must be valid
+/// for `names`.
+fn case_fold_column(names: &str, offsets: &[u32]) -> (String, Vec<u32>) {
+    let plan = NamePlan::new(
+        names,
+        offsets,
+        || (),
+        |_, name, side| {
+            // ASCII is the plain copy, lowercased by `write`.
+            !name.is_ascii() && {
+                case_fold_into(side, name);
+                true
+            }
+        },
+    );
+    let mut out = vec![0; plan.total()];
+    plan.write(names, offsets, <[u8]>::make_ascii_lowercase, &mut out);
+    let folded = String::from_utf8(out).expect("folded names are built from str");
+    (folded, plan.offsets)
 }
 
 impl FoldedColumn {
@@ -485,13 +746,7 @@ impl FoldedColumn {
         original: &str,
         original_offsets: &[u32],
     ) -> FoldedColumn {
-        let mut case_folded_names = String::new();
-        let mut case_folded_offsets = Vec::with_capacity(offsets.len());
-        for w in offsets.windows(2) {
-            case_folded_offsets.push(case_folded_names.len() as u32);
-            case_folded_names.push_str(&case_fold(&names[w[0] as usize..w[1] as usize]));
-        }
-        case_folded_offsets.push(case_folded_names.len() as u32);
+        let (case_folded_names, case_folded_offsets) = case_fold_column(&names, &offsets);
         let differs = (0..offsets.len() - 1)
             .map(|i| {
                 let range = |o: &[u32]| o[i] as usize..o[i + 1] as usize;
@@ -564,13 +819,7 @@ impl Index {
             return Err(LoadError("inconsistent columns"));
         }
         let folder_totals = derive_folder_totals(&parents, &kinds, &sizes)?;
-        let mut case_folded_names = String::new();
-        let mut case_folded_offsets = Vec::with_capacity(n + 1);
-        for w in offsets.windows(2) {
-            case_folded_offsets.push(case_folded_names.len() as u32);
-            case_folded_names.push_str(&case_fold(&names[w[0] as usize..w[1] as usize]));
-        }
-        case_folded_offsets.push(case_folded_names.len() as u32);
+        let (case_folded_names, case_folded_offsets) = case_fold_column(&names, &offsets);
         Ok(Index {
             version,
             parents,
@@ -866,4 +1115,47 @@ impl Index {
 #[cfg(feature = "native")]
 pub fn open_index(data_dir: &std::path::Path, database: &str) -> Result<Index, OpenError> {
     Index::open(crate::update::index_path(data_dir, database)).map(|i| i.with_database(database))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `path_order` as it was before it compared bytes.
+    fn split_order(a: &str, b: &str) -> std::cmp::Ordering {
+        a.split('/').cmp(b.split('/'))
+    }
+
+    #[test]
+    fn path_order_equals_segment_wise_comparison() {
+        // Every string of up to 5 chars over an alphabet that has the cases that
+        // matter: the separator, bytes either side of it, NUL, and multi-byte chars.
+        let alphabet = ['/', '-', '.', 'a', 'b', '\0', '\u{e9}', '\u{4e2d}'];
+        let mut all = vec![String::new()];
+        let mut frontier = all.clone();
+        for _ in 0..5 {
+            frontier = frontier
+                .iter()
+                .flat_map(|s| alphabet.iter().map(move |c| format!("{s}{c}")))
+                .collect();
+            all.extend(frontier.iter().cloned());
+        }
+        // A sample of pairs: all pairs would be billions.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize
+        };
+        for _ in 0..300_000 {
+            let (a, b) = (&all[next() % all.len()], &all[next() % all.len()]);
+            assert_eq!(path_order(a, b), split_order(a, b), "{a:?} vs {b:?}");
+        }
+        for a in all.iter().take(400) {
+            for b in all.iter().take(400) {
+                assert_eq!(path_order(a, b), split_order(a, b), "{a:?} vs {b:?}");
+            }
+        }
+    }
 }

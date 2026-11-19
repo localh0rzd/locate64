@@ -43,3 +43,9 @@ name = "update"
 harness = false
 test = false
 required-features = ["native"]
+
+[[bench]]
+name = "build_load"
+harness = false
+test = false
+required-features = ["native"]

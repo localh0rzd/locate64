@@ -1111,7 +1111,7 @@ impl TermFolds {
         // Without the Transform (an Index from another build) the term is
         // matched untransformed against the Folded names.
         let folded = match transform {
-            Some(transform) => crate::transform::folded(transform, t.text()),
+            Some(transform) => crate::transform::folded(transform, t.text()).into_owned(),
             None => nfc(t.text()),
         };
         if folded.is_empty() {

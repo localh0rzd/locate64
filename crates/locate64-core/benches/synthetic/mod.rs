@@ -80,15 +80,24 @@ pub fn synthetic_bytes(entries: usize) -> Vec<u8> {
 
 /// [`synthetic_bytes`] with accent folding, so every Entry has a Folded name.
 pub fn synthetic_bytes_with_transform(entries: usize) -> Vec<u8> {
-    synthetic_bytes_with(entries, Some("und-t-und-latn-d0-ascii"))
+    synthetic_bytes_with(entries, Some(BENCH_TRANSFORM_ID))
 }
 
 fn synthetic_bytes_with(entries: usize, transform: Option<&str>) -> Vec<u8> {
-    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut builder = IndexBuilder::new();
     if let Some(id) = transform {
         builder = builder.transform_id(id);
     }
+    for_each_synthetic(entries, |e| builder.add(e));
+    builder.build().expect("synthetic tree builds")
+}
+
+/// The Transform ID the benches use: accent folding.
+pub const BENCH_TRANSFORM_ID: &str = "und-t-und-latn-d0-ascii";
+
+/// Calls `add` with every Entry of the synthetic tree, in generation order.
+pub fn for_each_synthetic(entries: usize, mut add: impl FnMut(Entry)) {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let dir = |path: String| Entry {
         published_path: path,
         kind: EntryKind::Dir,
@@ -98,7 +107,7 @@ fn synthetic_bytes_with(entries: usize, transform: Option<&str>) -> Vec<u8> {
         flags: EntryFlags::default(),
     };
     let mut dirs: Vec<(String, usize)> = vec![("/data".into(), 1)];
-    builder.add(dir("/data".into()));
+    add(dir("/data".into()));
     for n in 1..entries {
         let (parent, depth) = {
             // Favour recent directories so the tree gets deep as well as wide.
@@ -113,7 +122,7 @@ fn synthetic_bytes_with(entries: usize, transform: Option<&str>) -> Vec<u8> {
         if n % 40 == 0 && depth < 9 {
             let path = format!("{parent}/{}{}", DIRS[rng.below(DIRS.len())], dirs.len());
             dirs.push((path.clone(), depth + 1));
-            builder.add(dir(path));
+            add(dir(path));
         } else {
             let mut name = format!(
                 "{}{}{}",
@@ -124,7 +133,7 @@ fn synthetic_bytes_with(entries: usize, transform: Option<&str>) -> Vec<u8> {
             if rng.below(3) == 0 {
                 name.push_str(&format!("_{}", STEMS[rng.below(STEMS.len())]));
             }
-            builder.add(Entry {
+            add(Entry {
                 published_path: format!("{parent}/{name}.{}", EXTS[rng.below(EXTS.len())]),
                 kind: EntryKind::File,
                 size: rng.next() % (50 << 20),
@@ -134,5 +143,4 @@ fn synthetic_bytes_with(entries: usize, transform: Option<&str>) -> Vec<u8> {
             });
         }
     }
-    builder.build().expect("synthetic tree builds")
 }

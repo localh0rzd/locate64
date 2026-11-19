@@ -1,10 +1,11 @@
 # Benchmarks
 
-Not pass/fail. `cargo test` never runs the heavy runs: both benches are `test = false`, and when `cargo test --all-targets` still invokes them (criterion's test mode, no `--bench` flag) they fall back to a tiny smoke size. Criterion, pinned `=0.8.2`.
+Not pass/fail. `cargo test` never runs the heavy runs: all benches are `test = false`, and when `cargo test --all-targets` still invokes them (criterion's test mode, no `--bench` flag) they fall back to a tiny smoke size. Criterion, pinned `=0.8.2` (except `build_load`, which times single runs itself).
 
 ```
-cargo bench -p locate64-core --bench search   # LOCATE64_BENCH_ENTRIES (default 10_000_000)
-cargo bench -p locate64-core --bench update   # LOCATE64_BENCH_FILES   (default 200_000)
+cargo bench -p locate64-core --bench search       # LOCATE64_BENCH_ENTRIES (default 10_000_000)
+cargo bench -p locate64-core --bench update       # LOCATE64_BENCH_FILES   (default 200_000)
+cargo bench -p locate64-core --bench build_load   # LOCATE64_BENCH_ENTRIES (default 1_000_000), LOCATE64_BENCH_TRANSFORM=1
 ```
 
 Add `-- --quick` for a fast, rougher pass (used for the numbers below).
@@ -80,6 +81,52 @@ The ticket 11 run was noisier on the last two Query rows; the original `ext:jpg|
 | | time | throughput |
 |---|---|---|
 | `update()` on 200k files, `--quick` | about 2.1-2.3 s | about 87,000 Entries/s |
+
+## Build and load cost (ticket local-index-core/14)
+
+`cargo bench -p locate64-core --bench build_load` (`benches/build_load.rs`): over the same synthetic tree as the search bench it times `IndexBuilder::add` (all Entries), `build`, and `Index::open` (memory map, then the copy-out `load`) in a **fresh process**, so the load's memory is not hidden by what the build freed. One run per step, no criterion: a step takes minutes at 10M. Peak memory is the resident-set high-water mark from `/proc` (Linux), reset before each step. "builder peak" is the high-water mark over `add` and `build` together, minus what the input Entries (`Vec<Entry>`, generated before the timing starts) already held.
+
+- Date: 2026-11-19; Intel Core Ultra 5 235U, 14 threads, 30 GB RAM; `--release`.
+- Before = HEAD 30bf38d (the same bench run against a `git archive` copy of it), after = this ticket. The machine was not idle (load average about 3-9, mostly the before runs overlapping other runs), so treat every number as +-20%; the order-of-magnitude differences are far outside that.
+- The 10M Transform build before the ticket took **29 minutes** (1,757 s): measured in full, not extrapolated.
+- The synthetic names are ASCII except for a few `Éclair` stems (about 7% of Entries); a Transform that touches only non-ASCII names is what accent folding is.
+
+| Entries | Transform | step | before | after |
+|---|---|---|---|---|
+| 1M | none | `add` | 1.46 s | 0.07 s |
+| 1M | none | `build` | 4.87 s | 0.66 s |
+| 1M | none | `Index::open` | 0.87 s | 0.06 s |
+| 1M | accent folding | `add` | 1.61 s | 0.05 s |
+| 1M | accent folding | `build` | 172 s | 3.6 s |
+| 1M | accent folding | `Index::open` | 1.96 s | 0.11 s |
+| 10M | none | `add` | 20.1 s | 1.05 s |
+| 10M | none | `build` | 71.5 s | 8.8 s |
+| 10M | none | `Index::open` | 8.8 s | 0.54 s |
+| 10M | accent folding | `add` | 22.6 s | 0.52 s |
+| 10M | accent folding | `build` | 1,757 s | 41 s |
+| 10M | accent folding | `Index::open` | 18.1 s | 0.97 s |
+
+Memory (MB; "kept" is the resident set after `Index::open`, i.e. what a search holds):
+
+| Entries | Transform | builder peak before | builder peak after | `Index::open` peak RSS before / after | kept before / after |
+|---|---|---|---|---|---|
+| 1M | none | 197 MB (207 B/Entry) | 92 MB (96 B/Entry) | 141 / 148 MB | 92 / 95 MB |
+| 1M | accent folding | n/a | 92 MB | 206 / 212 MB | 135 / 139 MB |
+| 10M | none | 1,924 MB (202 B/Entry) | 918 MB (96 B/Entry) | 1,420 / 1,484 MB | 913 / 938 MB |
+| 10M | accent folding | n/a (the old run did not have this metric; `build` alone peaked +1,174 MB over the resident set after `add`, against +763 MB now) | 918 MB | 2,092 / 2,156 MB | 1,365 / 1,394 MB |
+
+What changed:
+
+- `add`: `nfc` of the whole path was a `text.nfc().collect()` on every Entry, plus a clone of the raw path. Now ASCII and `is_nfc_quick` paths are not normalized or copied, and the raw spelling is kept only for the rare path that NFC changed (`Option<Box<str>>`, two words).
+- `build` sort: `split('/')` comparison replaced by a byte comparison with `/` mapped below every other byte (a unit test compares it with the segment-wise order over all strings of up to 5 chars of a nasty alphabet), run as a stable parallel sort on native. No per-Entry sort key is stored: finding the first differing byte of two paths is cheaper than building and holding a key per Entry.
+- `build` memory: the `kept` Vec is gone (collisions are compacted in place), names are written straight into the output (no `names` copy), the output is allocated once at its final size and the paths are dropped before the Folded names are computed.
+- Transform at build: names that are plain ASCII skip the Transform only for IDs on an allowlist of Transforms checked by hand to leave ASCII alone (`und-t-und-latn-d0-ascii`, accent folding, and `und-t-d0-hwidth`; a unit test checks the claim). A Transform cannot be probed for this: `und-pinyin-t-s0-npinyin` rewrites `ma3` and `es-419-fonipa-t-es-fonipa` rewrites `ss`, so any other ID is applied to every name (tests in `tests/transform.rs`). The names that do need the Transform are folded in parallel on native (each worker thread has its own Transform, they are not `Send`), and the Folded blob is written straight into the output. The 10M accent-folding build went from 29 min to 41 s; what is left is the roughly 7% non-ASCII names at about 150 us each across 14 threads.
+- Load: case folding and the Transform fold share one chunked name mapper. It first plans (per name, the output length; only names whose output is not a plain copy, i.e. non-ASCII, go through a small side string), then writes every chunk into one buffer sized once, in parallel on native. ASCII names are lowercased in place with no allocation. Kind and flag columns no longer build an intermediate `Vec<Option<_>>`. The per-Entry `case_fold` allocation was most of the 8.8 s.
+
+What was not done:
+
+- Borrowing columns from the mmap. The format has no alignment guarantee (the header has a variable-length Transform ID and the columns are packed back to back), and `Index` owns its columns, so zero-copy needs an alignment-padded format (a format version bump) and an `Index<'a>`/owning-map redesign. `Index::load` still copies, but `Index::open` drops the map right after, so the resident set after the load ("kept") is the same as before. With the single sized buffer the Transform Index no longer keeps more than before (135 / 139 MB at 1M, 1,365 / 1,394 MB at 10M). The plain Index holds about 2-3% more after the load than before (913 / 938 MB at 10M): the side strings of the non-ASCII names, freed into the worker threads' allocation arenas rather than returned to the system.
+- Peak `Index::open` memory is not lower (plain 1,420 / 1,484 MB at 10M): the map's pages and the columns are both resident at the peak, and the plan's side strings sit on top of that.
 
 ## Search under wasm, single-threaded (ticket local-index-core/12; target 100-300 ms at 10M)
 

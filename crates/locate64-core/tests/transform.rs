@@ -194,3 +194,40 @@ fn an_index_with_a_transform_this_build_lacks_still_loads_and_matches_untransfor
     assert_eq!(search(&index, "CAFE.txt"), ["/d/caf\u{e9}.txt"]);
     assert_eq!(search(&index, "caf\u{e9}"), ["/d/caf\u{e9}.txt"]);
 }
+
+fn search_with_id(id: &str, entries: Vec<Entry>, q: &str) -> Vec<String> {
+    let mut builder = IndexBuilder::new().transform_id(id);
+    for e in entries {
+        builder.add(e);
+    }
+    let index = Index::load(builder.build().expect("builds")).expect("index loads");
+    paths(&index.search(&Query::parse(q).unwrap()))
+}
+
+#[test]
+fn a_transform_that_rewrites_ascii_names_still_folds_them() {
+    // Pinyin turns the tone number into a tone mark: `ma3` is `m\u{1ce}`.
+    let entries = vec![
+        dir("/d", 1),
+        file("/d/ma3.txt", 1, 1),
+        file("/d/other.txt", 1, 1),
+    ];
+    assert_eq!(
+        search_with_id("und-pinyin-t-s0-npinyin", entries, "m\u{1ce}"),
+        ["/d/ma3.txt"]
+    );
+}
+
+#[test]
+fn a_transform_that_rewrites_ascii_in_context_still_folds_them() {
+    // IPA turns the doubled `ss` into one `s`: `mass.txt` is folded to `mas.txt`.
+    let entries = vec![
+        dir("/d", 1),
+        file("/d/mass.txt", 1, 1),
+        file("/d/other.txt", 1, 1),
+    ];
+    assert_eq!(
+        search_with_id("es-419-fonipa-t-es-fonipa", entries, "mas.txt"),
+        ["/d/mass.txt"]
+    );
+}
