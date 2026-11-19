@@ -88,6 +88,10 @@ fn dispatch(event: SearchWindowEvent) {
                     }
                 });
             }
+            // This window only has local Sources, so it never asks for these.
+            SearchWindowCommand::ScheduleServerPause { .. }
+            | SearchWindowCommand::StartServerSearch { .. }
+            | SearchWindowCommand::CancelServerSearch { .. } => {}
         }
     }
 }

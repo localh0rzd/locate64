@@ -42,6 +42,10 @@ fn settle(w: &mut SearchWindow, searcher: &LocalSearcher) {
                 source,
                 query,
             } => searcher.run(generation, &source, &query),
+            // This host has only local Sources.
+            Cmd::ScheduleServerPause { .. }
+            | Cmd::StartServerSearch { .. }
+            | Cmd::CancelServerSearch { .. } => None,
         };
         if let Some(event) = event {
             w.send(event);

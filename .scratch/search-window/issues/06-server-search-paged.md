@@ -4,11 +4,15 @@
 
 **Blocked by:** 01; external prerequisite: the `/api/v1` paged Server search API must exist (tests use scripted fake responses)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Server search is requested only on pause or Enter
-- [ ] A newer search cancels the older one; late pages of the old generation are dropped
-- [ ] Local and Server Hits merge into one ordered list
-- [ ] The same file from two Sources stays as two Hits
-- [ ] Source column visible only with more than one Source checked
-- [ ] A Server cap ("1M+") is reflected in the status bar
+- [x] Server search is requested only on pause or Enter
+- [x] A newer search cancels the older one; late pages of the old generation are dropped
+- [x] Local and Server Hits merge into one ordered list
+- [x] The same file from two Sources stays as two Hits
+- [x] Source column visible only with more than one Source checked
+- [x] A Server cap ("1M+") is reflected in the status bar
+
+## Comments
+
+- Implemented in the search-window model. Server search pause is 400 ms. Re-checking a Source does not re-run its search yet (ticket 09 owns "checking emits a search for it only"). The GUI does not execute Server commands yet (no Server Sources until search-window/16 pass 2).
