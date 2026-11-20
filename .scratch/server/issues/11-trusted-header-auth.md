@@ -11,3 +11,7 @@
 - [ ] Auto-creation on first sign-in works when enabled and is refused when disabled
 - [ ] Header Users are subject to their Access rules
 - [ ] The sign-in rate limiter (from 03) keys addresses on the client address resolved through trusted proxies, not the proxy's peer IP, and groups IPv6 addresses by /64
+
+## Comments
+
+- TODO (from packaging-deployment/04): the Docker image sets `LOCATE64_TRUSTED_PROXIES=172.16.0.0/12` as its default and relies on the Server reading that variable; the Server does not read it yet.

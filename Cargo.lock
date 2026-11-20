@@ -3195,6 +3195,7 @@ dependencies = [
  "fs4",
  "locate64-core",
  "locate64-server",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",

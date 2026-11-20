@@ -8,3 +8,7 @@
 
 - [ ] Each listed topic has a section; commands and snippets in it are copied from the tested examples
 - [ ] The systemd unit passes `systemd-analyze verify` in CI
+
+## Comments
+
+- The >= 30 s Docker stop-timeout documentation stays with this ticket (04 only left a note in the Dockerfile header).

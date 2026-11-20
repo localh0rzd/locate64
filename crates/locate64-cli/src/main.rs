@@ -1,6 +1,7 @@
 //! The `locate64` command line: a thin layer over `locate64-core`.
 //! It has no matching logic; flags are translated into Query text.
 mod cli;
+mod healthcheck_cmd;
 mod output;
 mod query_text;
 mod search_cmd;
@@ -88,6 +89,7 @@ fn main() -> ExitCode {
     let result = match &cli.command {
         // the Server's `--config` is its optional seed file, not the local config
         Command::Serve(args) => serve_cmd::run(&cli, args),
+        Command::Healthcheck(args) => healthcheck_cmd::run(&cli, args),
         Command::Update(args) => load_env(&cli).and_then(|env| update_cmd::run(&env, args)),
         Command::Search(args) => load_env(&cli).and_then(|env| search_cmd::run(&env, args)),
     };

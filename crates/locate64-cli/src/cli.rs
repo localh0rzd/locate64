@@ -36,6 +36,19 @@ pub enum Command {
     /// its state in `<data dir>/locate64/server`, apart from the Index files
     /// of `locate64 update`.
     Serve(ServeArgs),
+    /// Exit 0 if a running Server answers `/healthz`, 1 if not
+    ///
+    /// Without `--url` the address, scheme (TLS setting) and base path come
+    /// from the same `LOCATE64_*` variables as `serve`. A self-signed
+    /// certificate is accepted.
+    Healthcheck(HealthcheckArgs),
+}
+
+#[derive(Args)]
+pub struct HealthcheckArgs {
+    /// Full URL of `/healthz` (default: derived from the Server's settings)
+    #[arg(long, value_name = "URL")]
+    pub url: Option<String>,
 }
 
 #[derive(Args)]

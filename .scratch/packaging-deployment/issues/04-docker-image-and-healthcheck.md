@@ -4,7 +4,7 @@
 
 **Blocked by:** None; external prerequisite: `.scratch/server/issues/13` (TLS, base path, graceful shutdown)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] CI smoke test: with a read-only fixture Root and seed env, the container becomes healthy, sign-in and search work over HTTP
 - [ ] `/config` contents persist across a restart

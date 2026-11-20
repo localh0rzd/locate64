@@ -3,7 +3,9 @@ use crate::Failure;
 use crate::cli::{Cli, ServeArgs};
 use locate64_server::{Server, ServerOptions, Tls};
 
-pub fn run(cli: &Cli, args: &ServeArgs) -> Result<u8, Failure> {
+/// The Server's settings from `--config` (seed file), the `LOCATE64_*`
+/// environment and `--data-dir`; shared with `healthcheck`.
+pub fn server_options(cli: &Cli) -> Result<ServerOptions, Failure> {
     let seed_text = match &cli.config {
         Some(path) => Some(
             std::fs::read_to_string(path)
@@ -11,19 +13,24 @@ pub fn run(cli: &Cli, args: &ServeArgs) -> Result<u8, Failure> {
         ),
         None => None,
     };
-    let mut options = ServerOptions::resolve_with_data_dir(
+    Ok(ServerOptions::resolve_with_data_dir(
         seed_text.as_deref(),
         &|k| std::env::var(k).ok(),
         cli.data_dir.clone(),
-    )?;
+    )?)
+}
+
+/// `http` for plain HTTP, else `https`.
+pub fn scheme(tls: &Tls) -> &'static str {
+    if *tls == Tls::Off { "http" } else { "https" }
+}
+
+pub fn run(cli: &Cli, args: &ServeArgs) -> Result<u8, Failure> {
+    let mut options = server_options(cli)?;
     if args.insecure_http {
         options.tls = Tls::Off;
     }
-    let scheme = if options.tls == Tls::Off {
-        "http"
-    } else {
-        "https"
-    };
+    let scheme = scheme(&options.tls);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;

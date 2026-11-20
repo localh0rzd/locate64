@@ -843,3 +843,103 @@ fn serve_stops_promptly_on_sigterm() {
     };
     assert!(status.success(), "{status:?}");
 }
+
+/// The address in a "listening on <scheme>://<addr>" line.
+fn listening_addr(lines: &[String]) -> String {
+    let last = lines.last().unwrap();
+    last.trim().rsplit("://").next().unwrap().to_string()
+}
+
+fn run_healthcheck(args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_locate64"));
+    c.arg("healthcheck")
+        .args(args)
+        .env_remove("LOCATE64_BIND")
+        .env_remove("LOCATE64_TLS")
+        .env_remove("LOCATE64_BASE_PATH")
+        .env("LOCATE64_DATA_DIR", std::env::temp_dir());
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    c.output().unwrap()
+}
+
+#[test]
+fn healthcheck_exits_0_when_the_server_is_up_and_1_when_not() {
+    let dir = TempDir::new().unwrap();
+    let (mut child, rx) = spawn_serve(dir.path(), &["--insecure-http"], &[]);
+    let addr = listening_addr(&lines_until_listening(&rx));
+    let up = run_healthcheck(&["--url", &format!("http://{addr}/healthz")], &[]);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(up.status.code(), Some(0), "{}", stderr(&up));
+    let down = run_healthcheck(&["--url", &format!("http://{addr}/healthz")], &[]);
+    assert_eq!(down.status.code(), Some(1), "{}", stderr(&down));
+}
+
+#[test]
+fn healthcheck_without_a_url_follows_bind_tls_and_base_path_from_the_environment() {
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port().to_string()
+    };
+    let bind = format!("0.0.0.0:{port}");
+    let dir = TempDir::new().unwrap();
+    let env = [
+        ("LOCATE64_BASE_PATH", "/lc"),
+        ("LOCATE64_BIND", bind.as_str()),
+    ];
+    let (mut child, rx) = spawn_serve(dir.path(), &["--insecure-http"], &env);
+    lines_until_listening(&rx);
+    let up = run_healthcheck(
+        &[],
+        &[
+            ("LOCATE64_TLS", "off"),
+            ("LOCATE64_BASE_PATH", "/lc/"),
+            ("LOCATE64_BIND", &bind),
+        ],
+    );
+    // the base path is missing, so /healthz is a 404
+    let wrong_path = run_healthcheck(&[], &[("LOCATE64_TLS", "off"), ("LOCATE64_BIND", &bind)]);
+    // the Server speaks plain HTTP but the environment says TLS
+    let wrong_tls = run_healthcheck(
+        &[],
+        &[("LOCATE64_BASE_PATH", "/lc"), ("LOCATE64_BIND", &bind)],
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(up.status.code(), Some(0), "{}", stderr(&up));
+    assert_eq!(wrong_path.status.code(), Some(1));
+    assert_eq!(wrong_tls.status.code(), Some(1));
+}
+
+#[test]
+fn healthcheck_accepts_the_self_signed_certificate() {
+    let dir = TempDir::new().unwrap();
+    let (mut child, rx) = spawn_serve(dir.path(), &[], &[]);
+    let addr = listening_addr(&lines_until_listening(&rx));
+    let up = run_healthcheck(&["--url", &format!("https://{addr}/healthz")], &[]);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(up.status.code(), Some(0), "{}", stderr(&up));
+}
+
+#[test]
+fn healthcheck_exits_1_for_unusable_settings_or_a_bad_url() {
+    let bad_bind = run_healthcheck(&[], &[("LOCATE64_BIND", "not-an-address")]);
+    assert_eq!(bad_bind.status.code(), Some(1), "{}", stderr(&bad_bind));
+    assert!(
+        stderr(&bad_bind).starts_with("unhealthy:"),
+        "{}",
+        stderr(&bad_bind)
+    );
+    for url in [
+        "ftp://x/healthz",
+        "http://",
+        "http://[::1/healthz",
+        "http://h:port/",
+    ] {
+        let out = run_healthcheck(&["--url", url], &[]);
+        assert_eq!(out.status.code(), Some(1), "{url}: {}", stderr(&out));
+    }
+}
