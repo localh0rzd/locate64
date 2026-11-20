@@ -3,6 +3,7 @@
 //! is testable headless.
 
 pub mod atomic;
+pub mod desktop;
 pub mod format;
 mod host;
 pub mod rows;

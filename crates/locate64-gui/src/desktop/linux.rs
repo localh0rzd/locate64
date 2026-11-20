@@ -1,0 +1,197 @@
+//! Linux: `xdg-open`, the freedesktop FileManager1 D-Bus service, and the
+//! system clipboard (X11 or Wayland data-control).
+
+use super::{DesktopPlatform, PlatformError};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// The Linux desktop.
+pub struct LinuxPlatform {
+    /// Kept alive: on X11 the clipboard content dies with its owner.
+    clipboard: Mutex<Option<arboard::Clipboard>>,
+}
+
+impl LinuxPlatform {
+    /// A platform using the session's clipboard and D-Bus.
+    pub fn new() -> LinuxPlatform {
+        LinuxPlatform {
+            clipboard: Mutex::new(None),
+        }
+    }
+}
+
+impl Default for LinuxPlatform {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DesktopPlatform for LinuxPlatform {
+    fn open(&self, paths: &[PathBuf]) -> Result<(), PlatformError> {
+        first_error(paths.iter().map(|p| xdg_open(p)))
+    }
+
+    fn reveal(&self, paths: &[PathBuf]) -> Result<(), PlatformError> {
+        let checks: Vec<Result<(), PlatformError>> =
+            paths.iter().map(|p| check_exists(p)).collect();
+        let existing: Vec<PathBuf> = paths
+            .iter()
+            .zip(&checks)
+            .filter(|(_, c)| c.is_ok())
+            .map(|(p, _)| p.clone())
+            .collect();
+        let shown = existing.is_empty() || show_items(&existing).is_ok();
+        // No file manager service (or it refused): open each distinct parent folder once.
+        let fallback = if shown {
+            Ok(())
+        } else {
+            first_error(parent_folders(&existing).iter().map(|p| xdg_open(p)))
+        };
+        first_error(checks.into_iter().chain([fallback]))
+    }
+
+    fn copy_paths(&self, text: &str) -> Result<(), PlatformError> {
+        let mut slot = self.clipboard.lock().map_err(|_| PlatformError::Failed)?;
+        if slot.is_none() {
+            *slot = Some(arboard::Clipboard::new().map_err(|_| PlatformError::Failed)?);
+        }
+        slot.as_mut()
+            .expect("set above")
+            .set_text(text.to_string())
+            .map_err(|_| PlatformError::Failed)
+    }
+}
+
+/// The first error among `results`, after all of them have been produced.
+fn first_error(
+    results: impl IntoIterator<Item = Result<(), PlatformError>>,
+) -> Result<(), PlatformError> {
+    let all: Vec<_> = results.into_iter().collect();
+    all.into_iter().find(|r| r.is_err()).unwrap_or(Ok(()))
+}
+
+/// The parent folders of `paths`, each once, in order of first appearance.
+fn parent_folders(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut parents: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        let parent = path.parent().unwrap_or(path).to_path_buf();
+        if !parents.contains(&parent) {
+            parents.push(parent);
+        }
+    }
+    parents
+}
+
+fn check_exists(path: &Path) -> Result<(), PlatformError> {
+    std::fs::symlink_metadata(path)
+        .map(|_| ())
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => PlatformError::NotFound,
+            std::io::ErrorKind::PermissionDenied => PlatformError::PermissionDenied,
+            _ => PlatformError::Failed,
+        })
+}
+
+/// How long `xdg-open` gets to report an error before it counts as launched.
+const XDG_OPEN_GRACE: Duration = Duration::from_secs(2);
+
+/// Runs `xdg-open`. Some desktops keep it alive until the handler app exits,
+/// so past the grace period the open counts as done and the process is
+/// reaped on a detached thread.
+fn xdg_open(path: &Path) -> Result<(), PlatformError> {
+    check_exists(path)?;
+    let mut child = Command::new("xdg-open")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| PlatformError::NoHandler)?;
+    let deadline = Instant::now() + XDG_OPEN_GRACE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return match status.code() {
+                    Some(0) => Ok(()),
+                    Some(2) => Err(PlatformError::NotFound),
+                    Some(3) => Err(PlatformError::NoHandler),
+                    Some(5) => Err(PlatformError::PermissionDenied),
+                    _ => Err(PlatformError::Failed),
+                };
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Ok(());
+            }
+            Err(_) => return Err(PlatformError::Failed),
+        }
+    }
+}
+
+/// `org.freedesktop.FileManager1.ShowItems`: one call selecting every file.
+fn show_items(paths: &[PathBuf]) -> zbus::Result<()> {
+    let uris: Vec<String> = paths.iter().map(|p| file_uri(p)).collect();
+    let connection = zbus::blocking::Connection::session()?;
+    connection.call_method(
+        Some("org.freedesktop.FileManager1"),
+        "/org/freedesktop/FileManager1",
+        Some("org.freedesktop.FileManager1"),
+        "ShowItems",
+        &(uris, ""),
+    )?;
+    Ok(())
+}
+
+pub(super) fn file_uri(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut uri = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+            uri.push(b as char);
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    uri
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parent_folders_are_deduplicated_in_order() {
+        let paths: Vec<PathBuf> = ["/a/1", "/b/2", "/a/3"].iter().map(PathBuf::from).collect();
+        assert_eq!(
+            parent_folders(&paths),
+            vec![PathBuf::from("/a"), PathBuf::from("/b")]
+        );
+    }
+
+    #[test]
+    fn a_batch_reports_the_first_error_after_trying_everything() {
+        let mut tried = 0;
+        let results = [
+            Err(PlatformError::NotFound),
+            Ok(()),
+            Err(PlatformError::Failed),
+        ]
+        .into_iter()
+        .inspect(|_| tried += 1);
+        assert_eq!(first_error(results), Err(PlatformError::NotFound));
+        assert_eq!(tried, 3);
+    }
+
+    #[test]
+    fn file_uris_percent_encode_everything_but_unreserved_and_slash() {
+        assert_eq!(
+            file_uri(Path::new("/mnt/My Docs/ä#1.txt")),
+            "file:///mnt/My%20Docs/%C3%A4%231.txt"
+        );
+    }
+}

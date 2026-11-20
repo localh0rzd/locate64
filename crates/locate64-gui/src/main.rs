@@ -5,13 +5,14 @@ use locate64_core::search_window::{
 };
 use locate64_core::search_window::{Source, SourceId};
 use locate64_gui::LocalSearcher;
+use locate64_gui::desktop::{ActionHost, HostEvent, NativePlatform, open_many_declined};
 use locate64_gui::format::{empty_state_text, message_text, row_cells, sidebar_lines};
 use locate64_gui::secrets::{SecretStore, system_keychain};
 use locate64_gui::server::{HttpTransport, ServerSearcher};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 slint::include_modules!();
@@ -49,6 +50,8 @@ struct App {
     window: SearchWindow,
     searcher: Arc<LocalSearcher>,
     servers: Arc<ServerSearcher>,
+    /// Feeds the worker thread that executes file commands in order.
+    actions: mpsc::Sender<SearchWindowCommand>,
     ui: slint::Weak<MainWindow>,
 }
 
@@ -59,7 +62,7 @@ thread_local! {
 /// Feeds one event to the model, renders, and executes the commands it emits.
 /// Must run on the UI thread.
 fn dispatch(event: SearchWindowEvent) {
-    let (commands, searcher, servers) = APP.with(|app| {
+    let (commands, searcher, servers, actions) = APP.with(|app| {
         let mut app = app.borrow_mut();
         let app = app.as_mut().expect("app is initialised");
         app.window.send(event);
@@ -99,6 +102,7 @@ fn dispatch(event: SearchWindowEvent) {
             app.window.drain_commands(),
             app.searcher.clone(),
             app.servers.clone(),
+            app.actions.clone(),
         )
     });
     for command in commands {
@@ -154,16 +158,61 @@ fn dispatch(event: SearchWindowEvent) {
             SearchWindowCommand::CancelServerSearch { generation, source } => {
                 servers.cancel(generation, &source);
             }
-            // The GUI sends no selection events yet: rendering is search-window/16
-            // pass 3, and executing these is desktop-integration/01.
-            SearchWindowCommand::CheckPathsExist { .. }
-            | SearchWindowCommand::Open { .. }
+            // The GUI sends no selection events yet (search-window/16 pass 3);
+            // the file commands are executed by the platform layer already.
+            // The existence check is desktop-integration/03.
+            SearchWindowCommand::CheckPathsExist { .. } => {}
+            command @ (SearchWindowCommand::Open { .. }
             | SearchWindowCommand::OpenFolder { .. }
-            | SearchWindowCommand::OpenWith { .. }
-            | SearchWindowCommand::CopyToClipboard { .. }
+            | SearchWindowCommand::CopyToClipboard { .. }) => {
+                // Platform calls can block (D-Bus, a stale network mount), so
+                // the action worker runs them off the UI thread, in order.
+                let _ = actions.send(command);
+            }
+            SearchWindowCommand::OpenWith { .. }
             | SearchWindowCommand::Download { .. }
             | SearchWindowCommand::CopyLink { .. } => {}
         }
+    }
+}
+
+/// Starts the one thread that executes file commands first-in first-out and
+/// posts what to show back to the UI thread.
+fn spawn_action_worker(ui: slint::Weak<MainWindow>) -> mpsc::Sender<SearchWindowCommand> {
+    let (sender, receiver) = mpsc::channel::<SearchWindowCommand>();
+    std::thread::spawn(move || {
+        let mut host = ActionHost::new(NativePlatform::default());
+        for command in receiver {
+            let mut events = host.execute(command);
+            // The "open many" dialog has no UI yet (search-window/16
+            // pass 3), so such an open is declined.
+            for event in &mut events {
+                if let HostEvent::ConfirmOpen { count } = *event {
+                    host.cancel_open();
+                    *event = HostEvent::Error(open_many_declined(count));
+                }
+            }
+            let ui = ui.clone();
+            let _ = slint::invoke_from_event_loop(move || show_host_events(&ui, events));
+        }
+    });
+    sender
+}
+
+/// Shows the first platform-layer error in the notice line; a successful
+/// action clears it.
+fn show_host_events(ui: &slint::Weak<MainWindow>, events: Vec<HostEvent>) {
+    let text = events
+        .iter()
+        .find_map(|e| match e {
+            HostEvent::Error(message) => Some(message_text(message)),
+            // Unreachable until the confirmation dialog exists
+            // (search-window/16 pass 3); the worker declines such opens.
+            HostEvent::ConfirmOpen { .. } => None,
+        })
+        .unwrap_or_default();
+    if let Some(ui) = ui.upgrade() {
+        ui.set_notice(text.into());
     }
 }
 
@@ -220,6 +269,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     window,
                     searcher,
                     servers,
+                    actions: spawn_action_worker(ui.as_weak()),
                     ui: ui.as_weak(),
                 })
             });
@@ -242,7 +292,13 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             ui.on_open_settings(move || settings_app::open(&env));
             ui.on_sidebar_toggled(|| dispatch(SearchWindowEvent::SidebarToggled));
-            ui.on_query_edited(|text| dispatch(SearchWindowEvent::QueryChanged(text.into())));
+            let query_ui = ui.as_weak();
+            ui.on_query_edited(move |text| {
+                if let Some(ui) = query_ui.upgrade() {
+                    ui.set_notice("".into());
+                }
+                dispatch(SearchWindowEvent::QueryChanged(text.into()));
+            });
             dispatch(SearchWindowEvent::QueryChanged(String::new()));
         }
         Err(message) => {

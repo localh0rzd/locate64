@@ -185,6 +185,17 @@ pub fn message_text(message: &Message) -> String {
             compact_count(arg_number(&message.args, "cap"))
         ),
         "sidebar-last-synced" => format!("synced {age} {unit} ago"),
+        "action-error-not-found" => "The file no longer exists.".into(),
+        "action-error-permission-denied" => "Permission denied.".into(),
+        "action-error-no-handler" => "No application is registered to open this file.".into(),
+        "action-error-failed" => "The file could not be opened.".into(),
+        "action-open-many-declined" => {
+            format!(
+                "Not opening {} files at once.",
+                arg_text(&message.args, "count")
+            )
+        }
+        "action-error-copy-failed" => "The clipboard is not available.".into(),
         "settings-servers-error-invalid-url" => "Not a valid http(s) URL.".into(),
         "settings-servers-error-invalid-credentials" => "Wrong user name or password.".into(),
         "settings-servers-error-too-many-attempts" => format!(

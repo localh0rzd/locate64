@@ -36,6 +36,10 @@ slint-build = "=1.19.0"
 fontique = { version = "=0.12.0", features = ["fontconfig-dlopen"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Clipboard (X11, and Wayland data-control; text only, so no image support) and the file manager D-Bus call.
+# zbus is already in the tree through Slint's winit backend; arboard's Wayland feature adds wl-clipboard-rs.
+arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
+zbus = "5.19.0"
 zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
 
 [dev-dependencies]
