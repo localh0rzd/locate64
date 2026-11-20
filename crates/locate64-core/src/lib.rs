@@ -36,7 +36,7 @@ pub use config::{
 };
 #[cfg(feature = "native")]
 pub use config::{ConfigLoadError, default_config_path};
-pub use databases::{CountResults, Databases, SearchResults, SearchWarning};
+pub use databases::{CountResults, Databases, SearchResults, SearchWarning, StreamOutcome};
 pub use hit::{Hit, RankClass};
 pub use hit_json::{HitJson, WireHit};
 pub use index::{

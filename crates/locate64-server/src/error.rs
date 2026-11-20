@@ -70,6 +70,13 @@ impl ApiError {
         ApiError::new(StatusCode::GONE, "result_expired")
     }
 
+    /// The User already has the allowed number of searches running.
+    pub fn too_many_searches(limit: usize) -> ApiError {
+        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_searches")
+            .with_args(json!({"limit": limit}))
+            .with_retry_after(1)
+    }
+
     pub fn not_found() -> ApiError {
         ApiError::new(StatusCode::NOT_FOUND, "not_found")
     }

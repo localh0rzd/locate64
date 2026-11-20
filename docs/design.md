@@ -158,8 +158,12 @@ One grammar, parsed in the core and shared by every client. GUI and web filter w
 - **Streaming mode** (ADR-0005): if evaluating a Query takes longer than a threshold (configurable, default 1 s), the response switches to **NDJSON**:
   - a header line, then batches of Hits, then a trailer with totals;
   - the client sorts as Hits arrive;
-  - cancelling means closing the request (AbortController; on HTTP/2 this resets only that stream).
+  - cancelling means closing the request (AbortController; on HTTP/2 this resets only that stream); the Server stops scanning between scan chunks and frees the User's search slot;
+  - the wire shape (header `{"type":"header","mode":"stream","sort","direction","index_versions"}`, batches `{"type":"hits","hits":[…]}` of at most 1,000 unsorted Hits, trailer `{"type":"trailer","total","capped","complete","warnings"}`) is documented in `crates/locate64-server/src/stream.rs`;
+  - a request field `"stream": false` opts out and always gets JSON pages; a stream that ends without a trailer is incomplete;
+  - a configurable per-User limit on concurrent searches (default 4) is refused with `429 too_many_searches`.
 - Hit cap: configurable, default 1M. Beyond it the response reports "1M+, refine your Query".
+  - In Streaming mode a capped result holds the *first* `max_hits` Hits found, unsorted, not the best `max_hits` as in paged mode (the stream is unsorted, so nothing better is known); the trailer's `capped: true` and `complete: false` flag this.
 - **Narrowing locally:** if the previous result was complete (not capped) and the new Query only narrows it, the client filters the Hits it already has without asking the server.
 - Push events ("Index updated", Update progress) use **SSE**.
 - Streaming responses send `X-Accel-Buffering: no`. The docs give proxy settings (e.g. Caddy `flush_interval -1`).

@@ -10,6 +10,13 @@ use std::time::Duration;
 /// Hits per page of a Server search.
 pub const PAGE_SIZE: usize = 1000;
 
+/// The Hits as the API shows them.
+pub fn hits_json(hits: &[Hit]) -> Result<Vec<Value>, serde_json::Error> {
+    hits.iter()
+        .map(|h| serde_json::to_value(h.json_view()))
+        .collect()
+}
+
 /// What a User may see of each Database.
 pub type VisibleSet = HashMap<String, Visibility>;
 
@@ -40,10 +47,7 @@ impl StoredResult {
     pub fn page(&self, id: &str, offset: usize) -> Result<Value, serde_json::Error> {
         let start = offset.min(self.hits.len());
         let end = start.saturating_add(PAGE_SIZE).min(self.hits.len());
-        let hits = self.hits[start..end]
-            .iter()
-            .map(|h| serde_json::to_value(h.json_view()))
-            .collect::<Result<Vec<_>, _>>()?;
+        let hits = hits_json(&self.hits[start..end])?;
         Ok(json!({
             "result_id": id,
             "offset": start,

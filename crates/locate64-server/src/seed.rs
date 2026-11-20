@@ -299,6 +299,26 @@ fn take_count(
     env_name: &str,
     env: Env,
 ) -> Result<Option<u64>, StartError> {
+    take_whole(table, key, env_name, env, false)
+}
+
+/// A whole number, zero included, from the seed file or its variable.
+fn take_count_or_zero(
+    table: &mut toml::Table,
+    key: &str,
+    env_name: &str,
+    env: Env,
+) -> Result<Option<u64>, StartError> {
+    take_whole(table, key, env_name, env, true)
+}
+
+fn take_whole(
+    table: &mut toml::Table,
+    key: &str,
+    env_name: &str,
+    env: Env,
+    allow_zero: bool,
+) -> Result<Option<u64>, StartError> {
     let (entity, text) = match (env(env_name), table.remove(key)) {
         (Some(v), _) => (env_name.to_string(), v),
         (None, Some(toml::Value::Integer(n))) => (format!("seed file `{key}`"), n.to_string()),
@@ -311,7 +331,8 @@ fn take_count(
         (None, None) => return Ok(None),
     };
     match text.trim().parse::<u64>() {
-        Ok(n) if n > 0 => Ok(Some(n)),
+        Ok(n) if n > 0 || allow_zero => Ok(Some(n)),
+        _ if allow_zero => Err(seed_error(&entity, "expected a whole number")),
         _ => Err(seed_error(&entity, "expected a positive whole number")),
     }
 }
@@ -325,7 +346,13 @@ fn take_count(
 ///   `LOCATE64_RESULT_TTL_SECONDS` / `result_ttl_seconds` (how long a search
 ///   result stays available for later pages, default 300),
 ///   `LOCATE64_MAX_STORED_HITS` / `max_stored_hits` (Hits held by all kept
-///   results together, default 2000000);
+///   results together, default 2000000),
+///   `LOCATE64_STREAM_THRESHOLD_MS` / `stream_threshold_ms` (how long a search
+///   may run before the response becomes an NDJSON stream, default 1000, 0
+///   streams every search that does not opt out),
+///   `LOCATE64_MAX_CONCURRENT_SEARCHES_PER_USER` /
+///   `max_concurrent_searches_per_user` (searches one User may have running
+///   at once, default 4);
 /// - `LOCATE64_DATABASES`: comma-separated names of Databases to define or
 ///   override, besides those in the file (`[databases.<name>]`);
 /// - per Database, with `<NAME>` upper-cased and non-alphanumerics as `_`:
@@ -378,6 +405,22 @@ pub fn resolve(
         env,
     )? {
         search.max_stored_hits = usize::try_from(n).unwrap_or(usize::MAX);
+    }
+    if let Some(n) = take_count_or_zero(
+        &mut table,
+        "stream_threshold_ms",
+        "LOCATE64_STREAM_THRESHOLD_MS",
+        env,
+    )? {
+        search.stream_threshold = std::time::Duration::from_millis(n);
+    }
+    if let Some(n) = take_count(
+        &mut table,
+        "max_concurrent_searches_per_user",
+        "LOCATE64_MAX_CONCURRENT_SEARCHES_PER_USER",
+        env,
+    )? {
+        search.max_concurrent_searches_per_user = usize::try_from(n).unwrap_or(usize::MAX);
     }
     if search.max_stored_hits < search.max_hits {
         return Err(seed_error(

@@ -12,6 +12,7 @@ mod results;
 mod schedule;
 mod seed;
 mod store;
+mod stream;
 mod updates;
 
 pub use access::{Effect, Permission};
@@ -19,6 +20,7 @@ pub use clock::{Clock, ManualClock, SystemClock};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+pub use stream::SearchHook;
 
 /// Where the Server writes operational messages (the setup token, ...).
 /// One call per line.
@@ -81,6 +83,21 @@ pub struct SearchSettings {
     /// Resolved settings require `max_stored_hits >= max_hits`, so that a
     /// result is only unkept when built in code with a smaller budget.
     pub max_stored_hits: usize,
+    /// How long a search may evaluate before the response becomes an NDJSON
+    /// stream (Streaming mode). Zero streams every search that does not opt
+    /// out, which is what tests use.
+    pub stream_threshold: std::time::Duration,
+    /// Searches one User may have running at once (at least 1, counting
+    /// streams until they end); further ones are refused with 429
+    /// `too_many_searches`.
+    pub max_concurrent_searches_per_user: usize,
+    /// For tests only: runs on the thread of a paged evaluation just before
+    /// it scans, with its cancellation token. `None` in production.
+    #[doc(hidden)]
+    pub before_paged_scan: Option<SearchHook>,
+    /// For tests only: like `before_paged_scan`, for a stream's evaluation.
+    #[doc(hidden)]
+    pub before_stream_scan: Option<SearchHook>,
 }
 
 impl Default for SearchSettings {
@@ -89,6 +106,10 @@ impl Default for SearchSettings {
             max_hits: 1_000_000,
             result_ttl: std::time::Duration::from_secs(300),
             max_stored_hits: 2_000_000,
+            stream_threshold: std::time::Duration::from_secs(1),
+            max_concurrent_searches_per_user: 4,
+            before_paged_scan: None,
+            before_stream_scan: None,
         }
     }
 }

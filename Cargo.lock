@@ -3074,6 +3074,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "axum",
+ "futures-core",
  "locate64-core",
  "rand",
  "reqwest",

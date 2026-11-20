@@ -6,6 +6,7 @@ use crate::index::Index;
 use crate::query::{ModifierValue, Query, QueryError};
 use crate::search::{SearchContext, SearchOptions, compare_hits, hit_fold_key};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Something worth telling the user that did not stop a search.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +27,25 @@ pub struct SearchResults {
     /// its Database ([`Hit::database`]).
     pub hits: Vec<Hit>,
     pub warnings: Vec<SearchWarning>,
+}
+
+/// How a streamed search ended. The Hits went to the sink as they were found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamOutcome {
+    pub warnings: Vec<SearchWarning>,
+    /// Hits handed to the sink.
+    pub total: usize,
+    /// The limit cut the stream: there are more Hits than were handed over.
+    pub capped: bool,
+    /// The scan was stopped before it finished, so Hits are missing.
+    pub cancelled: bool,
+}
+
+impl StreamOutcome {
+    /// Every Hit was handed over: nothing capped, cancelled or unsearchable.
+    pub fn complete(&self) -> bool {
+        self.warnings.is_empty() && !self.capped && !self.cancelled
+    }
 }
 
 /// The outcome of counting Hits across several Databases.
@@ -199,40 +219,121 @@ impl Databases {
         ctx: &SearchContext,
         options: &SearchOptions,
     ) -> Result<SearchResults, QueryError> {
+        self.search_inner(query, ctx, options, None)
+            .map(|r| r.expect("a search without a token is never cancelled"))
+    }
+
+    /// Like [`Databases::search`], but gives up with `Ok(None)` once `cancel`
+    /// is set. The token is checked between scan chunks, so the search stops
+    /// promptly even on a huge Index.
+    pub fn search_cancellable(
+        &self,
+        query: &Query,
+        ctx: &SearchContext,
+        options: &SearchOptions,
+        cancel: &AtomicBool,
+    ) -> Result<Option<SearchResults>, QueryError> {
+        self.search_inner(query, ctx, options, Some(cancel))
+    }
+
+    /// Evaluates the Query and hands the Hits to `sink` in batches as they are
+    /// found, in no particular order (the client sorts). At most `limit` Hits
+    /// are handed over; when there are more, the outcome is `capped`. The
+    /// scan stops, with the outcome `cancelled`, once `cancel` is set
+    /// (checked between scan chunks) or `sink` returns `false`; a cancelled
+    /// outcome is never complete.
+    pub fn search_streaming(
+        &self,
+        query: &Query,
+        ctx: &SearchContext,
+        limit: Option<usize>,
+        cancel: &AtomicBool,
+        sink: &mut dyn FnMut(Vec<Hit>) -> bool,
+    ) -> Result<StreamOutcome, QueryError> {
         let warnings = self.check(query)?;
+        let mut total = 0usize;
+        let mut capped = false;
+        let mut cancelled = false;
+        for index in &self.loaded {
+            let room = limit.map_or(usize::MAX, |n| n - total);
+            let finished = index.search_streaming(query, ctx, room, cancel, &mut |mut batch| {
+                let room = limit.map_or(usize::MAX, |n| n - total);
+                if batch.len() > room {
+                    batch.truncate(room);
+                    capped = true;
+                }
+                total += batch.len();
+                if !batch.is_empty() && !sink(batch) {
+                    cancelled = true;
+                    return false;
+                }
+                !capped
+            });
+            if !finished && !capped {
+                cancelled = true;
+            }
+            if capped || cancelled {
+                break;
+            }
+        }
+        Ok(StreamOutcome {
+            warnings,
+            total,
+            capped,
+            cancelled,
+        })
+    }
+
+    fn search_inner(
+        &self,
+        query: &Query,
+        ctx: &SearchContext,
+        options: &SearchOptions,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<SearchResults>, QueryError> {
+        let warnings = self.check(query)?;
+        let search_one = |i: &Index| match cancel {
+            Some(c) => i.search_cancellable(query, ctx, options, c),
+            None => Some(i.search_with_options(query, ctx, options)),
+        };
         // One Index (or none) is already in order.
         if self.loaded.len() <= 1 {
-            let hits = self
-                .loaded
-                .first()
-                .map(|i| i.search_with_options(query, ctx, options))
-                .unwrap_or_default();
-            return Ok(SearchResults { hits, warnings });
+            let hits = match self.loaded.first() {
+                Some(i) => match search_one(i) {
+                    Some(hits) => hits,
+                    None => return Ok(None),
+                },
+                None => Vec::new(),
+            };
+            return Ok(Some(SearchResults { hits, warnings }));
         }
         let order = options.requested_order();
         // The first `limit` Hits overall are among the first `limit` of each
         // Database, so each Index is limited before merging. Folded sort keys
         // are computed once per Hit, not once per comparison.
-        let mut merged: Vec<(String, usize, Hit)> = self
-            .loaded
-            .iter()
-            .enumerate()
-            .flat_map(|(n, index)| {
-                index
-                    .search_with_options(query, ctx, options)
-                    .into_iter()
-                    .map(move |h| (hit_fold_key(order, &h), n, h))
-            })
-            .collect();
+        let mut merged: Vec<(String, usize, Hit)> = Vec::new();
+        for (n, index) in self.loaded.iter().enumerate() {
+            let Some(hits) = search_one(index) else {
+                return Ok(None);
+            };
+            merged.extend(hits.into_iter().map(|h| (hit_fold_key(order, &h), n, h)));
+        }
+        let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+        if cancelled() {
+            return Ok(None);
+        }
         merged
             .sort_by(|(fa, na, a), (fb, nb, b)| compare_hits(order, a, fa, b, fb).then(na.cmp(nb)));
         if let Some(n) = options.requested_limit() {
             merged.truncate(n);
         }
-        Ok(SearchResults {
+        if cancelled() {
+            return Ok(None);
+        }
+        Ok(Some(SearchResults {
             hits: merged.into_iter().map(|(_, _, h)| h).collect(),
             warnings,
-        })
+        }))
     }
 
     /// The number of Hits across every Database, without building any.

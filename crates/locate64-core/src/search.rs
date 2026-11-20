@@ -9,6 +9,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 
 /// What a search needs from outside the Index. Keeping it explicit lets tests
 /// (and callers that cache results) fix the clock.
@@ -143,6 +144,18 @@ enum Key {
 /// small enough to balance across cores.
 const SCAN_CHUNK: usize = 1 << 15;
 
+/// How a scan is run: the iteration strategy, the Entries per chunk and the
+/// token that stops it (checked before each chunk).
+#[derive(Clone, Copy)]
+struct ScanParams<'a> {
+    mode: ScanMode,
+    chunk: usize,
+    cancel: Option<&'a AtomicBool>,
+}
+
+/// Hits built between two looks at the cancellation token.
+const HIT_BUILD_RUN: usize = 4096;
+
 /// How the per-Entry match loop iterates. Only the iteration differs; the
 /// matching predicate is the same code on both paths.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -164,18 +177,27 @@ fn map_chunks<T: Send>(
     chunk: usize,
     f: impl Fn(Range<usize>) -> T + Sync + Send,
 ) -> Vec<T> {
+    map_ranges(chunk_ranges(len, chunk).collect(), mode, f)
+}
+
+/// Runs `f` on each of `ranges`, in order of the ranges.
+fn map_ranges<T: Send>(
+    ranges: Vec<Range<usize>>,
+    mode: ScanMode,
+    f: impl Fn(Range<usize>) -> T + Sync + Send,
+) -> Vec<T> {
     match mode {
-        ScanMode::Sequential => chunk_ranges(len, chunk).map(f).collect(),
+        ScanMode::Sequential => ranges.into_iter().map(f).collect(),
         #[cfg(feature = "native")]
         ScanMode::Parallel => {
             use rayon::prelude::*;
-            chunk_ranges(len, chunk)
-                .collect::<Vec<_>>()
-                .into_par_iter()
-                .map(f)
-                .collect()
+            ranges.into_par_iter().map(f).collect()
         }
     }
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed))
 }
 
 /// Keeps the best `n` of `matched` (in no particular order).
@@ -295,60 +317,170 @@ impl Index {
         mode: ScanMode,
         chunk: usize,
     ) -> Vec<Hit> {
-        let folds = query.term_folds(self);
-        let needles = TermNeedles::collect(query);
-        let prefilter = Prefilter::new(query, &folds, &needles);
-        let and_order = AndOrder::collect(query);
-        let plan = Plan {
-            folds: &folds,
-            needles: &needles,
-            prefilter: &prefilter,
-            and_order: &and_order,
-            rankless: query.expr().is_none_or(|e| !has_rank_leaf(e)),
+        self.search_scanned_cancellable(query, ctx, options, mode, chunk, None)
+            .expect("a search without a token is never cancelled")
+    }
+
+    /// Like `search_with_options`, giving up with `None` once `cancel` is
+    /// set. The token is checked before each scan chunk, so a cancelled search
+    /// stops after the chunks already running.
+    pub(crate) fn search_cancellable(
+        &self,
+        query: &Query,
+        ctx: &SearchContext,
+        options: &SearchOptions,
+        cancel: &AtomicBool,
+    ) -> Option<Vec<Hit>> {
+        self.search_scanned_cancellable(
+            query,
+            ctx,
+            options,
+            ScanMode::default(),
+            SCAN_CHUNK,
+            Some(cancel),
+        )
+    }
+
+    fn search_scanned_cancellable(
+        &self,
+        query: &Query,
+        ctx: &SearchContext,
+        options: &SearchOptions,
+        mode: ScanMode,
+        chunk: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<Vec<Hit>> {
+        let plan_data = PlanData::new(self, query);
+        let plan = plan_data.plan();
+        let params = ScanParams {
+            mode,
+            chunk,
+            cancel,
         };
-        let mut matched = self.scan_matches(query, ctx, options, plan, mode, chunk);
+        let mut matched = self.scan_matches(query, ctx, options, plan, params);
+        if is_cancelled(cancel) {
+            return None;
+        }
         let compare = |a: &Matched, b: &Matched| self.compare(options.order, a, b);
         if let Some(n) = options.limit {
             keep_best(&mut matched, n, compare);
         }
+        if is_cancelled(cancel) {
+            return None;
+        }
         matched.sort_by(compare);
-        matched
-            .into_iter()
-            .map(|m| {
+        // building up to a million Hits takes a while: look at the token
+        // between runs of them
+        let mut hits = Vec::with_capacity(matched.len());
+        for run in matched.chunks(HIT_BUILD_RUN) {
+            if is_cancelled(cancel) {
+                return None;
+            }
+            hits.extend(run.iter().map(|m| {
                 let rank = match m.key {
                     Key::Rank(rank) => rank,
                     _ => query.match_rank(self, m.i, ctx, plan).unwrap_or_default(),
                 };
-                let path = self.published_path(m.i);
-                let (name_ranges, path_ranges) = query.match_ranges(self, m.i, &path, ctx, plan);
-                // A Hit matched only through its Folded name when the Query
-                // matches with Folded names but not without them.
-                let folded_only = !folds.is_empty()
-                    && !query.matches(
-                        self,
-                        m.i,
-                        ctx,
-                        Plan {
-                            folds: &TermFolds::default(),
-                            ..plan
-                        },
-                    );
-                let extras = HitExtras {
-                    folded_name: folded_only
-                        .then(|| self.folded_name(m.i).map(str::to_string))
-                        .flatten(),
-                    database: self.database().map(str::to_string),
-                    rank_class: rank,
-                    name_ranges,
-                    path_ranges,
-                };
-                Hit::new(
-                    self.entry_with_path(m.i, path),
-                    self.folder_totals(m.i),
-                    extras,
-                )
-            })
-            .collect()
+                self.hit_at(query, ctx, plan, m.i, rank)
+            }));
+        }
+        Some(hits)
+    }
+
+    /// The Hit for Entry `i`, which matches with `rank`.
+    fn hit_at(
+        &self,
+        query: &Query,
+        ctx: &SearchContext,
+        plan: Plan<'_>,
+        i: usize,
+        rank: RankClass,
+    ) -> Hit {
+        let path = self.published_path(i);
+        let (name_ranges, path_ranges) = query.match_ranges(self, i, &path, ctx, plan);
+        // A Hit matched only through its Folded name when the Query
+        // matches with Folded names but not without them.
+        let folded_only = !plan.folds.is_empty()
+            && !query.matches(
+                self,
+                i,
+                ctx,
+                Plan {
+                    folds: &TermFolds::default(),
+                    ..plan
+                },
+            );
+        let extras = HitExtras {
+            folded_name: folded_only
+                .then(|| self.folded_name(i).map(str::to_string))
+                .flatten(),
+            database: self.database().map(str::to_string),
+            rank_class: rank,
+            name_ranges,
+            path_ranges,
+        };
+        Hit::new(self.entry_with_path(i, path), self.folder_totals(i), extras)
+    }
+
+    /// Evaluates the Query, handing the Hits to `sink` in batches as they are
+    /// found, in no particular order. Returns `false` when it stopped early:
+    /// `cancel` was set (checked before every scan chunk) or `sink` returned
+    /// `false`. No more than `room + 1` Hits (plus a few from chunks running
+    /// at once) are built per window of chunks, so that a small `room` does
+    /// not build a whole window of Hits only to throw them away; the extra Hit
+    /// tells the caller that the cap cut something off.
+    pub(crate) fn search_streaming(
+        &self,
+        query: &Query,
+        ctx: &SearchContext,
+        room: usize,
+        cancel: &AtomicBool,
+        sink: &mut dyn FnMut(Vec<Hit>) -> bool,
+    ) -> bool {
+        let plan_data = PlanData::new(self, query);
+        let plan = plan_data.plan();
+        // A window of chunks runs at once; its Hits are handed over when all
+        // of it is done.
+        #[cfg(feature = "native")]
+        let window = rayon::current_num_threads().max(1);
+        #[cfg(not(feature = "native"))]
+        let window = 1;
+        let ranges: Vec<Range<usize>> = chunk_ranges(self.len(), SCAN_CHUNK).collect();
+        let mut delivered = 0usize;
+        for group in ranges.chunks(window) {
+            if cancel.load(AtomicOrdering::Relaxed) {
+                return false;
+            }
+            // Hits built in this window, across its chunks
+            let built = AtomicUsize::new(0);
+            let window_room = room.saturating_sub(delivered);
+            let batches = map_ranges(group.to_vec(), ScanMode::default(), |range| {
+                if cancel.load(AtomicOrdering::Relaxed) {
+                    return Vec::new();
+                }
+                let query = query.clone();
+                plan.prefilter
+                    .survivors(self, range)
+                    .filter_map(|i| {
+                        let rank = query.match_rank(self, i, ctx, plan)?;
+                        Some((i, rank))
+                    })
+                    .take_while(|_| built.fetch_add(1, AtomicOrdering::Relaxed) <= window_room)
+                    .map(|(i, rank)| self.hit_at(&query, ctx, plan, i, rank))
+                    .collect::<Vec<Hit>>()
+            });
+            // a cancelled window may be incomplete
+            if cancel.load(AtomicOrdering::Relaxed) {
+                return false;
+            }
+            for batch in batches {
+                delivered += batch.len();
+                if !batch.is_empty() && !sink(batch) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// The number of Hits, without building any.
@@ -363,17 +495,8 @@ impl Index {
         mode: ScanMode,
         chunk: usize,
     ) -> usize {
-        let folds = query.term_folds(self);
-        let needles = TermNeedles::collect(query);
-        let prefilter = Prefilter::new(query, &folds, &needles);
-        let and_order = AndOrder::collect(query);
-        let plan = Plan {
-            folds: &folds,
-            needles: &needles,
-            prefilter: &prefilter,
-            and_order: &and_order,
-            rankless: query.expr().is_none_or(|e| !has_rank_leaf(e)),
-        };
+        let plan_data = PlanData::new(self, query);
+        let plan = plan_data.plan();
         map_chunks(self.len(), mode, chunk, |range| {
             // A clone per chunk gives each thread its own regex cache pool.
             let query = query.clone();
@@ -395,10 +518,16 @@ impl Index {
         ctx: &SearchContext,
         options: &SearchOptions,
         plan: Plan<'_>,
-        mode: ScanMode,
-        chunk: usize,
+        ScanParams {
+            mode,
+            chunk,
+            cancel,
+        }: ScanParams<'_>,
     ) -> Vec<Matched> {
         map_chunks(self.len(), mode, chunk, |range| {
+            if is_cancelled(cancel) {
+                return Vec::new();
+            }
             let query = query.clone();
             let mut best = BestN::new(options.limit, |a: &Matched, b: &Matched| {
                 self.compare(options.order, a, b)
@@ -1056,6 +1185,40 @@ impl Iterator for Survivors {
         match self {
             Survivors::All(r) => r.next(),
             Survivors::Some(it) => it.next(),
+        }
+    }
+}
+
+/// What a [`Plan`] borrows, built once per search.
+struct PlanData {
+    folds: TermFolds,
+    needles: TermNeedles,
+    prefilter: Prefilter,
+    and_order: AndOrder,
+    rankless: bool,
+}
+
+impl PlanData {
+    fn new(index: &Index, query: &Query) -> PlanData {
+        let folds = query.term_folds(index);
+        let needles = TermNeedles::collect(query);
+        let prefilter = Prefilter::new(query, &folds, &needles);
+        PlanData {
+            and_order: AndOrder::collect(query),
+            rankless: query.expr().is_none_or(|e| !has_rank_leaf(e)),
+            folds,
+            needles,
+            prefilter,
+        }
+    }
+
+    fn plan(&self) -> Plan<'_> {
+        Plan {
+            folds: &self.folds,
+            needles: &self.needles,
+            prefilter: &self.prefilter,
+            and_order: &self.and_order,
+            rankless: self.rankless,
         }
     }
 }

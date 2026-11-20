@@ -40,6 +40,11 @@ pub struct AppState {
     views: ViewCache,
     results: ResultStore,
     max_hits: usize,
+    searches: Arc<crate::stream::RunningSearches>,
+    stream_threshold: std::time::Duration,
+    max_searches_per_user: usize,
+    before_paged_scan: Option<crate::SearchHook>,
+    before_stream_scan: Option<crate::SearchHook>,
     /// The one-time token that sets the Admin's password; present until used.
     setup_token: Mutex<Option<String>>,
     pub(crate) log: crate::LogSink,
@@ -122,6 +127,11 @@ impl AppState {
             log,
             results: ResultStore::new(settings.result_ttl, settings.max_stored_hits),
             max_hits: settings.max_hits,
+            searches: Arc::default(),
+            stream_threshold: settings.stream_threshold,
+            max_searches_per_user: settings.max_concurrent_searches_per_user,
+            before_paged_scan: settings.before_paged_scan.clone(),
+            before_stream_scan: settings.before_stream_scan.clone(),
             setup_token: Mutex::new(setup_token),
             updates: crate::updates::Updates::new(updates),
         })
@@ -746,7 +756,7 @@ enum SortDirection {
     Descending,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct SearchRequest {
     query: String,
     /// Databases to search; all that the User can see when absent.
@@ -758,10 +768,30 @@ struct SearchRequest {
     /// `asc` (the default) or `desc`; ignored in Ranked order.
     #[serde(default)]
     direction: SortDirection,
+    /// `false` always gets JSON pages, never an NDJSON stream.
+    #[serde(default = "yes")]
+    stream: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn ranked() -> SortColumn {
     SortColumn::Ranked
+}
+
+impl SortColumn {
+    fn name(self) -> &'static str {
+        match self {
+            SortColumn::Ranked => "ranked",
+            SortColumn::Name => "name",
+            SortColumn::Path => "path",
+            SortColumn::Size => "size",
+            SortColumn::Modified => "modified",
+            SortColumn::Created => "created",
+        }
+    }
 }
 
 impl SearchRequest {
@@ -787,15 +817,164 @@ struct PageParams {
     offset: Option<usize>,
 }
 
+/// `POST /api/v1/search`: the first page of a sorted result or, when the
+/// evaluation outlasts the Streaming threshold, an NDJSON stream (see
+/// [`crate::stream`]).
 async fn search(
     State(app): Shared,
     user: AuthUser,
     ApiJson(req): ApiJson<SearchRequest>,
-) -> Result<Json<Value>, ApiError> {
-    tokio::task::spawn_blocking(move || run_search(&app, &user.username, &req))
-        .await
-        .map_err(|_| ApiError::internal())?
-        .map(Json)
+) -> Result<Response, ApiError> {
+    use crate::stream::CancelOnDrop;
+    let slot = app
+        .searches
+        .acquire(&user.username, app.max_searches_per_user)
+        .ok_or_else(|| ApiError::too_many_searches(app.max_searches_per_user))?;
+    let prepared = {
+        let app = app.clone();
+        let username = user.username.clone();
+        let req = req.clone();
+        tokio::task::spawn_blocking(move || prepare(&app, &username, &req))
+            .await
+            .map_err(|_| ApiError::internal())??
+    };
+    let prepared = Arc::new(prepared);
+
+    // When the request is dropped (the client went away), this stops the
+    // paged evaluation; on the threshold it does so on purpose.
+    let paged_cancel = CancelOnDrop::new();
+    if !req.stream || !app.stream_threshold.is_zero() {
+        let mut paged = {
+            let (app, prepared, slot) = (app.clone(), prepared.clone(), slot.clone());
+            let username = user.username.clone();
+            let token = paged_cancel.token();
+            tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                if let Some(hook) = &app.before_paged_scan {
+                    (hook.0)(&token);
+                }
+                run_paged(&app, &username, &prepared, &token)
+            })
+        };
+        if !req.stream {
+            let page = paged.await.map_err(|_| ApiError::internal())??;
+            return page
+                .map(|p| Json(p).into_response())
+                .ok_or_else(ApiError::internal);
+        }
+        let done = match tokio::time::timeout(app.stream_threshold, &mut paged).await {
+            Ok(done) => done,
+            // Too slow: stop the paged evaluation (it looks at the token
+            // between scan chunks and runs of Hits built, so it ends
+            // promptly) and stream instead. The work done so far is lost:
+            // at most one threshold's worth plus that short wait.
+            Err(_) => {
+                paged_cancel.cancel();
+                paged.await
+            }
+        };
+        // A paged search that finished anyway, in the race with the
+        // threshold, is the answer: its result is already kept.
+        return match done.map_err(|_| ApiError::internal())?? {
+            Some(page) => Ok(Json(page).into_response()),
+            None => Ok(stream_response(app, &req, prepared, slot)),
+        };
+    }
+
+    Ok(stream_response(app, &req, prepared, slot))
+}
+
+/// Starts the stream's evaluation and answers with its body.
+fn stream_response(
+    app: Arc<AppState>,
+    req: &SearchRequest,
+    prepared: Arc<Prepared>,
+    permit: Arc<crate::stream::SearchPermit>,
+) -> Response {
+    use crate::stream::{CancelOnDrop, LineStream, QUEUED_LINES};
+    let (tx, rx) = tokio::sync::mpsc::channel(QUEUED_LINES);
+    let cancel = CancelOnDrop::new();
+    let token = cancel.token();
+    let header_line = json!({
+        "type": "header",
+        "mode": "stream",
+        "sort": req.sort.name(),
+        "direction": match req.direction {
+            SortDirection::Ascending => "asc",
+            SortDirection::Descending => "desc",
+        },
+        "index_versions": prepared.index_versions,
+    });
+    let max_hits = app.max_hits;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        run_stream(&app, &prepared, max_hits, header_line, &tx, &token);
+    });
+    (
+        [
+            (header::CONTENT_TYPE, "application/x-ndjson"),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::HeaderName::from_static("x-accel-buffering"), "no"),
+        ],
+        axum::body::Body::from_stream(LineStream {
+            rx,
+            _cancel: cancel,
+        }),
+    )
+        .into_response()
+}
+
+/// Evaluates the search as a stream: the header, the Hits in batches, the
+/// trailer. Ends early, without a trailer, when the client is gone.
+fn run_stream(
+    app: &AppState,
+    prepared: &Prepared,
+    max_hits: usize,
+    header_line: Value,
+    tx: &tokio::sync::mpsc::Sender<axum::body::Bytes>,
+    cancel: &std::sync::atomic::AtomicBool,
+) {
+    use crate::stream::{BATCH_HITS, line};
+    if tx.blocking_send(line(&header_line)).is_err() {
+        return;
+    }
+    if let Some(hook) = &app.before_stream_scan {
+        (hook.0)(cancel);
+    }
+    let ctx = SearchContext::system_clock();
+    let outcome = prepared.databases.search_streaming(
+        &prepared.query,
+        &ctx,
+        Some(max_hits),
+        cancel,
+        &mut |batch| {
+            for part in batch.chunks(BATCH_HITS) {
+                let Ok(hits) = crate::results::hits_json(part) else {
+                    return false;
+                };
+                if tx
+                    .blocking_send(line(&json!({"type": "hits", "hits": hits})))
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            true
+        },
+    );
+    // a cancelled stream is cut short, never closed with a trailer that
+    // could be taken for the end of a complete result
+    if let Ok(outcome) = outcome
+        && !outcome.cancelled
+    {
+        let _ = tx.blocking_send(line(&json!({
+            "type": "trailer",
+            "total": outcome.total,
+            "capped": outcome.capped,
+            "complete": outcome.complete(),
+            "warnings": outcome.warnings.iter().map(warning_json).collect::<Vec<_>>(),
+        })));
+    }
 }
 
 /// A later page of a result: `GET /api/v1/search/{id}?offset=N`.
@@ -855,33 +1034,68 @@ fn warning_json(w: &SearchWarning) -> Value {
     }
 }
 
-fn run_search(app: &AppState, username: &str, req: &SearchRequest) -> Result<Value, ApiError> {
-    let bad_query = |e: locate64_core::QueryError| {
-        ApiError::new(StatusCode::BAD_REQUEST, "invalid_query")
-            .with_args(json!({"problem": e.message}))
-            .at_position(e.position)
-    };
+/// A search that has passed validation.
+struct Prepared {
+    query: Query,
+    order: Order,
+    databases: Arc<Databases>,
+    visibility: VisibleSet,
+    index_versions: Value,
+}
+
+fn bad_query(e: locate64_core::QueryError) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "invalid_query")
+        .with_args(json!({"problem": e.message}))
+        .at_position(e.position)
+}
+
+/// Checks the request and selects the Databases, so that every failure is a
+/// JSON error before any stream starts.
+fn prepare(app: &AppState, username: &str, req: &SearchRequest) -> Result<Prepared, ApiError> {
     let order = req.order();
     let query = Query::parse(&req.query).map_err(bad_query)?;
     if req.databases.as_ref().is_some_and(Vec::is_empty) {
         return Err(ApiError::invalid_request());
     }
     let (databases, visibility) = app.databases_selected(username, req.databases.as_deref())?;
+    databases.check(&query).map_err(bad_query)?;
+    let index_versions = Value::Object(index_versions(&databases));
+    Ok(Prepared {
+        query,
+        order,
+        databases,
+        visibility,
+        index_versions,
+    })
+}
+
+/// The first page of the sorted result, which is kept for later pages.
+/// `None` when `cancel` was set before the search finished.
+fn run_paged(
+    app: &AppState,
+    username: &str,
+    prepared: &Prepared,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Option<Value>, ApiError> {
     let ctx = SearchContext::system_clock();
     // one more than the cap tells whether the cap cut anything off
-    let results = databases
-        .search(
-            &query,
+    let Some(results) = prepared
+        .databases
+        .search_cancellable(
+            &prepared.query,
             &ctx,
             &SearchOptions::new()
-                .order(order)
+                .order(prepared.order)
                 .limit(app.max_hits.saturating_add(1)),
+            cancel,
         )
-        .map_err(bad_query)?;
+        .map_err(bad_query)?
+    else {
+        return Ok(None);
+    };
     let capped = results.hits.len() > app.max_hits;
     let mut hits = results.hits;
     hits.truncate(app.max_hits);
-    let index_versions = index_versions(&databases);
     let id = random_token();
     let result = StoredResult {
         owner: username.to_string(),
@@ -889,15 +1103,15 @@ fn run_search(app: &AppState, username: &str, req: &SearchRequest) -> Result<Val
         hits,
         capped,
         warnings: results.warnings.iter().map(warning_json).collect(),
-        index_versions: Value::Object(index_versions),
-        visibility,
+        index_versions: prepared.index_versions.clone(),
+        visibility: prepared.visibility.clone(),
     };
     let mut page = result.page(&id, 0).map_err(|_| ApiError::internal())?;
     if !app.results.insert(id, result, app.clock.now()) {
         // too big to keep: there are no later pages to ask for
         page["result_id"] = Value::Null;
     }
-    Ok(page)
+    Ok(Some(page))
 }
 
 #[cfg(test)]
