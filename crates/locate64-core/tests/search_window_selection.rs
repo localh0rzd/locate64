@@ -618,6 +618,7 @@ fn a_new_searchs_results_clear_confirmed_paths_and_check_again() {
     assert!(item(&w, Action::Open).enabled);
     w.send(Ev::QueryChanged("a.txt".into()));
     assert!(checks(&mut w).is_empty());
+    w.send(Ev::DebounceElapsed { generation: 2 });
     answer(&mut w, "home", "a.txt", 2);
     assert!(!item(&w, Action::Open).enabled);
     assert_eq!(checks(&mut w), [vec!["/data/a.txt".to_string()]]);

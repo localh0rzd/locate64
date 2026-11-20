@@ -194,6 +194,16 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
                 }
             }
             SearchWindowCommand::Download { .. } | SearchWindowCommand::CopyLink { .. } => {}
+            // Web-only commands (search-window/17 renders them in the browser);
+            // the native GUI never receives them, as its Platform is not web.
+            // TODO(search-window/16): native sync/Export size host commands
+            // come with export-sync/09.
+            SearchWindowCommand::LookUpExportSize { .. }
+            | SearchWindowCommand::SyncSource { .. }
+            | SearchWindowCommand::CancelSync { .. }
+            | SearchWindowCommand::DiscardSyncedIndex { .. }
+            | SearchWindowCommand::SetLanguage { .. }
+            | SearchWindowCommand::UserMenuAction { .. } => {}
             // TODO(search-window/16 pass 4): persist History.
             SearchWindowCommand::AppendHistory { .. }
             | SearchWindowCommand::ScheduleHistoryPause { .. }

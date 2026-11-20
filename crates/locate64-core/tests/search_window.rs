@@ -419,6 +419,8 @@ fn local_hits_show_first_and_server_hits_join_in_one_ranked_list() {
     let index = fixture();
     let mut w = mixed();
     let (g, _) = type_text(&mut w, "report");
+    w.send(Ev::DebounceElapsed { generation: g });
+    w.send(Ev::ServerPauseElapsed { generation: g });
     w.send(Ev::LocalHitsReceived {
         generation: g,
         capped: false,
@@ -445,6 +447,8 @@ fn later_pages_of_the_same_search_append_to_the_servers_hits() {
     let all = run(&index, "report");
     let mut w = mixed();
     let (g, _) = type_text(&mut w, "report");
+    w.send(Ev::DebounceElapsed { generation: g });
+    w.send(Ev::ServerPauseElapsed { generation: g });
     w.send(page(g, 0, all[..3].to_vec(), false));
     w.send(page(g, 3, all[3..].to_vec(), false));
     assert_eq!(w.view().rows.len(), 7);
@@ -455,6 +459,8 @@ fn the_same_file_from_two_sources_stays_two_hits() {
     let index = fixture();
     let mut w = mixed();
     let (g, _) = type_text(&mut w, "z");
+    w.send(Ev::DebounceElapsed { generation: g });
+    w.send(Ev::ServerPauseElapsed { generation: g });
     w.send(Ev::LocalHitsReceived {
         generation: g,
         capped: false,
@@ -490,6 +496,8 @@ fn unchecking_a_source_removes_its_hits_and_stops_searching_it() {
     let index = fixture();
     let mut w = mixed();
     let (g, _) = type_text(&mut w, "z");
+    w.send(Ev::DebounceElapsed { generation: g });
+    w.send(Ev::ServerPauseElapsed { generation: g });
     w.send(Ev::LocalHitsReceived {
         generation: g,
         capped: false,
@@ -538,6 +546,7 @@ fn the_cap_is_the_servers_total_when_the_first_page_is_partial_and_capped() {
     let all = run(&index, "report");
     let mut w = mixed();
     let (g, _) = type_text(&mut w, "report");
+    w.send(Ev::DebounceElapsed { generation: g });
     w.send(Ev::ServerPauseElapsed { generation: g });
     w.send(Ev::LocalHitsReceived {
         generation: g,
@@ -585,6 +594,8 @@ fn duplicate_and_out_of_order_pages_are_ignored() {
     let all = run(&index, "report");
     let mut w = mixed();
     let (g, _) = type_text(&mut w, "report");
+    w.send(Ev::DebounceElapsed { generation: g });
+    w.send(Ev::ServerPauseElapsed { generation: g });
     w.send(page_of(g, 0, all[..3].to_vec(), 7, false));
     w.send(page_of(g, 5, all[5..].to_vec(), 7, false)); // gap
     assert_eq!(w.view().rows.len(), 3);

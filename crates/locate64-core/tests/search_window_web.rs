@@ -1,0 +1,1190 @@
+//! Web-only behaviour of the search window: the header, the per-Database
+//! "search locally" toggle, sync and metered connections (search-window/15).
+use locate64_core::search_window::{
+    Header, Language, LanguageChoice, Platform, SearchWindow, SearchWindowCommand as Cmd,
+    SearchWindowEvent as Ev, Source, SourceId, SourceRow, SyncConfirmation, SyncTrigger,
+    UserMenuItem,
+};
+
+fn media() -> SourceId {
+    SourceId::new("media")
+}
+
+fn web_platform(metered: bool) -> Platform {
+    Platform {
+        web: true,
+        metered_connection: metered,
+        server_name: Some("Home server".into()),
+        ..Platform::default()
+    }
+}
+
+fn web(metered: bool) -> SearchWindow {
+    SearchWindow::new(
+        vec![
+            Source::server("media", "srv", "Media"),
+            Source::server("docs", "srv", "Docs"),
+        ],
+        web_platform(metered),
+    )
+}
+
+fn row(w: &SearchWindow, id: &SourceId) -> SourceRow {
+    w.view()
+        .sidebar
+        .rows
+        .into_iter()
+        .find(|r| &r.source == id)
+        .expect("row")
+}
+
+fn toggle_on(w: &mut SearchWindow, source: &SourceId) {
+    w.send(Ev::SearchLocallyToggled {
+        source: source.clone(),
+        enabled: true,
+    });
+}
+
+/// Turns "search locally" on and confirms it; a sync was requested.
+fn enable(w: &mut SearchWindow, source: &SourceId) {
+    toggle_on(w, source);
+    w.send(Ev::ExportSizeReceived {
+        source: source.clone(),
+        bytes: 1,
+        stored_bytes: None,
+    });
+    w.send(Ev::SearchLocallyConfirmed {
+        source: source.clone(),
+    });
+    w.drain_commands();
+}
+
+/// A locally searched Database whose sync has finished.
+fn synced(metered: bool) -> SearchWindow {
+    let mut w = web(metered);
+    enable(&mut w, &media());
+    finish_sync(&mut w, &media());
+    w.drain_commands();
+    w
+}
+
+/// The host's report of a finished sync: the swap, then the end.
+fn finish_sync(w: &mut SearchWindow, source: &SourceId) {
+    w.send(Ev::LastSyncedChanged {
+        source: source.clone(),
+        age_secs: Some(0),
+    });
+    w.send(Ev::SyncFinished {
+        source: source.clone(),
+    });
+}
+
+fn syncs(commands: &[Cmd]) -> Vec<(SourceId, SyncTrigger)> {
+    commands
+        .iter()
+        .filter_map(|c| match c {
+            Cmd::SyncSource { source, trigger } => Some((source.clone(), *trigger)),
+            _ => None,
+        })
+        .collect()
+}
+
+// --- header -----------------------------------------------------------
+
+#[test]
+fn the_web_header_has_the_server_name_user_menu_and_language_picker() {
+    let w = web(false);
+    assert_eq!(
+        w.view().header,
+        Some(Header {
+            server_name: Some("Home server".into()),
+            user_menu: vec![
+                UserMenuItem::ApiTokens,
+                UserMenuItem::AccountSavedSearches,
+                UserMenuItem::SignOut,
+            ],
+            languages: vec![
+                LanguageChoice {
+                    language: Language::En,
+                    selected: true
+                },
+                LanguageChoice {
+                    language: Language::De,
+                    selected: false
+                },
+            ],
+        })
+    );
+}
+
+#[test]
+fn native_has_no_header() {
+    let w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+    assert_eq!(w.view().header, None);
+}
+
+#[test]
+fn choosing_a_language_selects_it_and_asks_the_host_to_switch() {
+    let mut w = web(false);
+    w.send(Ev::LanguageChosen(Language::De));
+    let selected: Vec<_> = w
+        .view()
+        .header
+        .unwrap()
+        .languages
+        .into_iter()
+        .filter(|l| l.selected)
+        .map(|l| l.language)
+        .collect();
+    assert_eq!(selected, [Language::De]);
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::SetLanguage {
+            language: Language::De
+        }]
+    );
+}
+
+#[test]
+fn unknown_language_codes_do_not_parse_at_the_host_boundary() {
+    assert_eq!(Language::from_code("de"), Some(Language::De));
+    assert_eq!(Language::from_code("xx"), None);
+    assert_eq!(Language::De.code(), "de");
+}
+
+#[test]
+fn choosing_the_language_already_shown_does_nothing() {
+    let mut w = web(false);
+    w.send(Ev::LanguageChosen(Language::En));
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn the_platform_language_is_the_one_selected_at_start() {
+    let w = SearchWindow::new(
+        vec![],
+        Platform {
+            language: Language::De,
+            ..web_platform(false)
+        },
+    );
+    assert!(w.view().header.unwrap().languages[1].selected);
+}
+
+#[test]
+fn user_menu_items_become_commands() {
+    let mut w = web(false);
+    for item in [
+        UserMenuItem::ApiTokens,
+        UserMenuItem::AccountSavedSearches,
+        UserMenuItem::SignOut,
+    ] {
+        w.send(Ev::UserMenuItemChosen { item, server: None });
+        assert_eq!(
+            w.drain_commands(),
+            [Cmd::UserMenuAction { item, server: None }]
+        );
+    }
+}
+
+#[test]
+fn native_ignores_header_events() {
+    let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+    w.send(Ev::UserMenuItemChosen {
+        item: UserMenuItem::SignOut,
+        server: None,
+    });
+    w.send(Ev::LanguageChosen(Language::De));
+    assert!(w.drain_commands().is_empty());
+}
+
+// --- search locally ---------------------------------------------------
+
+#[test]
+fn only_a_web_servers_databases_have_a_search_locally_toggle() {
+    let w = SearchWindow::new(
+        vec![
+            Source::local("home"),
+            Source::server("media", "srv", "Media"),
+        ],
+        web_platform(false),
+    );
+    let rows = w.view().sidebar.rows;
+    assert!(rows[0].search_locally.is_none(), "local Database");
+    let toggle = rows[1].search_locally.clone().expect("Server Database");
+    assert!(!toggle.enabled);
+
+    let native = SearchWindow::new(
+        vec![Source::server("media", "srv", "Media")],
+        Platform::default(),
+    );
+    assert!(native.view().sidebar.rows[0].search_locally.is_none());
+}
+
+#[test]
+fn turning_search_locally_on_asks_for_the_export_size_and_does_not_sync() {
+    let mut w = web(false);
+    toggle_on(&mut w, &media());
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::LookUpExportSize { source: media() }]
+    );
+    let toggle = row(&w, &media()).search_locally.unwrap();
+    assert_eq!(
+        toggle.confirmation,
+        Some(SyncConfirmation {
+            export_size: None,
+            stored_bytes: None,
+            lookup_failed: false,
+            metered: false,
+        })
+    );
+    assert!(!toggle.syncing);
+}
+
+#[test]
+fn the_export_size_is_shown_and_only_confirming_emits_a_sync() {
+    let mut w = web(false);
+    toggle_on(&mut w, &media());
+    w.drain_commands();
+    w.send(Ev::ExportSizeReceived {
+        source: media(),
+        bytes: 123_456_789,
+        stored_bytes: None,
+    });
+    assert!(
+        w.drain_commands().is_empty(),
+        "the answer alone syncs nothing"
+    );
+    let toggle = row(&w, &media()).search_locally.unwrap();
+    assert_eq!(toggle.confirmation.unwrap().export_size, Some(123_456_789));
+
+    w.send(Ev::SearchLocallyConfirmed { source: media() });
+    assert_eq!(syncs(&w.drain_commands()), [(media(), SyncTrigger::Manual)]);
+    let toggle = row(&w, &media()).search_locally.unwrap();
+    assert!(toggle.enabled);
+    assert!(toggle.syncing);
+    assert_eq!(toggle.confirmation, None);
+}
+
+#[test]
+fn confirming_before_the_export_size_is_known_does_nothing() {
+    let mut w = web(false);
+    toggle_on(&mut w, &media());
+    w.drain_commands();
+    w.send(Ev::SearchLocallyConfirmed { source: media() });
+    assert!(w.drain_commands().is_empty());
+    assert!(
+        row(&w, &media())
+            .search_locally
+            .unwrap()
+            .confirmation
+            .is_some()
+    );
+}
+
+#[test]
+fn a_failed_size_lookup_cannot_be_confirmed_but_can_be_declined() {
+    let mut w = web(false);
+    toggle_on(&mut w, &media());
+    w.drain_commands();
+    w.send(Ev::ExportSizeFailed { source: media() });
+    let confirmation = row(&w, &media())
+        .search_locally
+        .unwrap()
+        .confirmation
+        .unwrap();
+    assert!(confirmation.lookup_failed);
+    w.send(Ev::SearchLocallyConfirmed { source: media() });
+    assert!(w.drain_commands().is_empty());
+    w.send(Ev::SearchLocallyDeclined { source: media() });
+    assert_eq!(row(&w, &media()).search_locally.unwrap().confirmation, None);
+}
+
+#[test]
+fn declining_leaves_the_toggle_off_and_syncs_nothing() {
+    let mut w = web(false);
+    toggle_on(&mut w, &media());
+    w.send(Ev::ExportSizeReceived {
+        source: media(),
+        bytes: 5,
+        stored_bytes: None,
+    });
+    w.drain_commands();
+    w.send(Ev::SearchLocallyDeclined { source: media() });
+    assert!(w.drain_commands().is_empty());
+    let toggle = row(&w, &media()).search_locally.unwrap();
+    assert!(!toggle.enabled);
+    assert_eq!(toggle.confirmation, None);
+}
+
+#[test]
+fn turning_the_toggle_off_while_confirming_closes_the_question() {
+    let mut w = web(false);
+    toggle_on(&mut w, &media());
+    w.drain_commands();
+    w.send(Ev::SearchLocallyToggled {
+        source: media(),
+        enabled: false,
+    });
+    assert_eq!(row(&w, &media()).search_locally.unwrap().confirmation, None);
+    assert!(syncs(&w.drain_commands()).is_empty());
+}
+
+#[test]
+fn search_locally_is_ignored_on_native_and_for_local_databases() {
+    let mut native = SearchWindow::new(
+        vec![Source::server("media", "srv", "Media")],
+        Platform::default(),
+    );
+    toggle_on(&mut native, &media());
+    assert!(native.drain_commands().is_empty());
+
+    let mut w = SearchWindow::new(vec![Source::local("home")], web_platform(false));
+    w.send(Ev::SearchLocallyToggled {
+        source: SourceId::new("home"),
+        enabled: true,
+    });
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn turning_search_locally_off_discards_the_synced_index() {
+    let mut w = synced(false);
+    w.send(Ev::SearchLocallyToggled {
+        source: media(),
+        enabled: false,
+    });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::DiscardSyncedIndex { source: media() }]
+    );
+    let r = row(&w, &media());
+    assert!(!r.search_locally.unwrap().enabled);
+    assert!(r.last_synced.is_none());
+}
+
+#[test]
+fn a_restored_toggle_is_on_without_asking_or_syncing() {
+    let mut w = web(false);
+    w.send(Ev::SearchLocallyRestored {
+        source: media(),
+        age_secs: None,
+    });
+    assert!(w.drain_commands().is_empty());
+    let toggle = row(&w, &media()).search_locally.unwrap();
+    assert!(toggle.enabled);
+    assert_eq!(toggle.confirmation, None);
+}
+
+// --- metered connections ----------------------------------------------
+
+#[test]
+fn a_metered_connection_never_syncs_automatically_but_flags_a_sync_as_available() {
+    let mut w = synced(true);
+    w.send(Ev::IndexUpdated { source: media() });
+    assert!(syncs(&w.drain_commands()).is_empty());
+    assert!(row(&w, &media()).search_locally.unwrap().sync_available);
+}
+
+#[test]
+fn on_a_metered_connection_a_manual_sync_works_and_clears_the_hint() {
+    let mut w = synced(true);
+    w.send(Ev::IndexUpdated { source: media() });
+    w.drain_commands();
+    w.send(Ev::SyncRequested { source: media() });
+    assert_eq!(syncs(&w.drain_commands()), [(media(), SyncTrigger::Manual)]);
+    let toggle = row(&w, &media()).search_locally.unwrap();
+    assert!(toggle.syncing);
+    assert!(!toggle.sync_available);
+}
+
+#[test]
+fn the_confirmation_warns_on_a_metered_connection_and_a_confirmed_sync_still_starts() {
+    let mut w = web(true);
+    toggle_on(&mut w, &media());
+    w.send(Ev::ExportSizeReceived {
+        source: media(),
+        bytes: 9,
+        stored_bytes: None,
+    });
+    let confirmation = row(&w, &media())
+        .search_locally
+        .unwrap()
+        .confirmation
+        .unwrap();
+    assert!(confirmation.metered);
+    w.drain_commands();
+    w.send(Ev::SearchLocallyConfirmed { source: media() });
+    assert_eq!(syncs(&w.drain_commands()), [(media(), SyncTrigger::Manual)]);
+}
+
+#[test]
+fn a_metered_connection_never_starts_a_sync_on_its_own_through_any_event() {
+    let mut w = web(true);
+    let mut all = Vec::new();
+    toggle_on(&mut w, &media());
+    w.send(Ev::SearchLocallyRestored {
+        source: media(),
+        age_secs: None,
+    });
+    w.send(Ev::IndexUpdated { source: media() });
+    w.send(Ev::SyncProgressChanged {
+        source: media(),
+        percent: None,
+    });
+    w.send(Ev::SyncFailed { source: media() });
+    w.send(Ev::LastSyncedChanged {
+        source: media(),
+        age_secs: Some(0),
+    });
+    w.send(Ev::SyncFinished { source: media() });
+    w.send(Ev::IndexUpdated { source: media() });
+    all.extend(w.drain_commands());
+    assert!(syncs(&all).is_empty());
+}
+
+// --- automatic sync on a metered-free connection -----------------------
+
+#[test]
+fn index_updated_syncs_a_locally_searched_database_automatically() {
+    let mut w = synced(false);
+    w.send(Ev::IndexUpdated { source: media() });
+    assert_eq!(
+        syncs(&w.drain_commands()),
+        [(media(), SyncTrigger::Automatic)]
+    );
+}
+
+#[test]
+fn index_updated_does_not_sync_a_database_not_searched_locally() {
+    let mut w = web(false);
+    w.send(Ev::IndexUpdated { source: media() });
+    assert!(syncs(&w.drain_commands()).is_empty());
+}
+
+#[test]
+fn index_updated_during_a_sync_syncs_once_more_after_it() {
+    let mut w = web(false);
+    enable(&mut w, &media());
+    w.send(Ev::IndexUpdated { source: media() });
+    w.send(Ev::IndexUpdated { source: media() });
+    assert!(syncs(&w.drain_commands()).is_empty(), "one sync at a time");
+    finish_sync(&mut w, &media());
+    assert_eq!(
+        syncs(&w.drain_commands()),
+        [(media(), SyncTrigger::Automatic)],
+        "exactly one follow-up"
+    );
+}
+
+#[test]
+fn a_manual_sync_request_while_syncing_is_ignored() {
+    let mut w = web(false);
+    enable(&mut w, &media());
+    w.send(Ev::SyncRequested { source: media() });
+    assert!(syncs(&w.drain_commands()).is_empty());
+}
+
+#[test]
+fn sync_progress_and_failure_reach_the_row() {
+    let mut w = web(false);
+    enable(&mut w, &media());
+    w.send(Ev::SyncProgressChanged {
+        source: media(),
+        percent: Some(40),
+    });
+    assert_eq!(row(&w, &media()).sync_progress, Some(40));
+    w.send(Ev::SyncFailed { source: media() });
+    let r = row(&w, &media());
+    assert_eq!(r.sync_progress, None);
+    let toggle = r.search_locally.unwrap();
+    assert!(toggle.sync_failed && !toggle.syncing);
+    // The failure is cleared by the next sync.
+    w.send(Ev::SyncRequested { source: media() });
+    assert!(!row(&w, &media()).search_locally.unwrap().sync_failed);
+}
+
+// --- local search after sync -------------------------------------------
+
+fn kinds(commands: &[Cmd]) -> Vec<&'static str> {
+    commands
+        .iter()
+        .filter_map(|c| match c {
+            Cmd::ScheduleDebounce { .. } => Some("debounce"),
+            Cmd::ScheduleServerPause { .. } => Some("pause"),
+            Cmd::RunLocalSearch { .. } => Some("local"),
+            Cmd::StartServerSearch { .. } => Some("server"),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_database_not_yet_synced_is_still_searched_on_the_server() {
+    let mut w = web(false);
+    enable(&mut w, &media());
+    w.send(Ev::QueryChanged("txt".into()));
+    let cmds = w.drain_commands();
+    assert!(kinds(&cmds).contains(&"pause"));
+}
+
+#[test]
+fn after_sync_a_database_uses_the_local_debounce_path() {
+    let mut w = SearchWindow::new(
+        vec![Source::server("media", "srv", "Media")],
+        web_platform(false),
+    );
+    enable(&mut w, &media());
+    finish_sync(&mut w, &media());
+    w.drain_commands();
+    w.send(Ev::QueryChanged("txt".into()));
+    let cmds = w.drain_commands();
+    assert_eq!(kinds(&cmds), ["debounce"], "no Server pause for it");
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    let cmds = w.drain_commands();
+    assert_eq!(kinds(&cmds), ["local"]);
+    assert!(matches!(
+        &cmds[0],
+        Cmd::RunLocalSearch { source, .. } if *source == media()
+    ));
+    w.send(Ev::EnterPressed);
+    assert!(
+        kinds(&w.drain_commands()).is_empty(),
+        "Enter starts no Server search"
+    );
+}
+
+#[test]
+fn other_databases_keep_the_server_path() {
+    let mut w = synced(false);
+    w.send(Ev::QueryChanged("txt".into()));
+    let cmds = w.drain_commands();
+    assert_eq!(
+        kinds(&cmds),
+        ["debounce", "pause"],
+        "docs is still on the Server"
+    );
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::ServerPauseElapsed { generation: 1 });
+    let cmds = w.drain_commands();
+    let started: Vec<_> = cmds
+        .iter()
+        .filter_map(|c| match c {
+            Cmd::StartServerSearch { source, .. } => Some(source.as_str().to_string()),
+            Cmd::RunLocalSearch { source, .. } => Some(format!("local:{}", source.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started, ["local:media", "docs"]);
+}
+
+#[test]
+fn a_sync_finishing_mid_search_swaps_the_server_search_for_a_local_one() {
+    let mut w = web(false);
+    enable(&mut w, &media());
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::ServerPauseElapsed { generation: 1 });
+    w.drain_commands();
+    finish_sync(&mut w, &media());
+    let cmds = w.drain_commands();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Cmd::CancelServerSearch { source, .. } if *source == media()
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Cmd::RunLocalSearch { source, .. } if *source == media()
+    )));
+}
+
+#[test]
+fn turning_search_locally_off_returns_to_the_server_path() {
+    let mut w = synced(false);
+    w.send(Ev::SearchLocallyToggled {
+        source: media(),
+        enabled: false,
+    });
+    w.drain_commands();
+    w.send(Ev::QueryChanged("txt".into()));
+    assert_eq!(kinds(&w.drain_commands()), ["debounce", "pause"]);
+}
+
+#[test]
+fn a_finished_resync_refreshes_the_hits_of_the_locally_searched_database() {
+    let mut w = synced(false);
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: media(),
+        hits: vec![],
+        capped: false,
+    });
+    w.send(Ev::IndexUpdated { source: media() });
+    w.drain_commands();
+    finish_sync(&mut w, &media());
+    let cmds = w.drain_commands();
+    let local: Vec<_> = cmds
+        .iter()
+        .filter(|c| matches!(c, Cmd::RunLocalSearch { .. }))
+        .collect();
+    assert_eq!(
+        local.len(),
+        1,
+        "searched again against the new Synced index"
+    );
+}
+
+#[test]
+fn a_ticking_last_synced_age_does_not_search_again() {
+    let mut w = synced(false);
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: media(),
+        hits: vec![],
+        capped: false,
+    });
+    w.drain_commands();
+    w.send(Ev::LastSyncedChanged {
+        source: media(),
+        age_secs: Some(60),
+    });
+    assert!(kinds(&w.drain_commands()).is_empty());
+}
+
+// --- review findings ---------------------------------------------------
+
+fn run_to_answer(w: &mut SearchWindow, generation: u64) {
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation });
+    w.send(Ev::ServerPauseElapsed { generation });
+}
+
+#[test]
+fn a_last_synced_tick_during_a_sync_does_not_end_it() {
+    let mut w = synced(false);
+    w.send(Ev::IndexUpdated { source: media() });
+    assert_eq!(syncs(&w.drain_commands()).len(), 1);
+    w.send(Ev::LastSyncedChanged {
+        source: media(),
+        age_secs: Some(61),
+    });
+    assert!(row(&w, &media()).search_locally.unwrap().syncing);
+    assert!(syncs(&w.drain_commands()).is_empty(), "no second sync");
+    w.send(Ev::IndexUpdated { source: media() });
+    assert!(syncs(&w.drain_commands()).is_empty(), "still one at a time");
+    w.send(Ev::SyncFinished { source: media() });
+    assert_eq!(
+        syncs(&w.drain_commands()),
+        [(media(), SyncTrigger::Automatic)],
+        "the update that arrived meanwhile is synced once"
+    );
+}
+
+#[test]
+fn a_last_synced_tick_after_a_failure_keeps_the_failure() {
+    let mut w = synced(false);
+    w.send(Ev::IndexUpdated { source: media() });
+    w.send(Ev::SyncFailed { source: media() });
+    w.send(Ev::LastSyncedChanged {
+        source: media(),
+        age_secs: Some(120),
+    });
+    assert!(row(&w, &media()).search_locally.unwrap().sync_failed);
+}
+
+#[test]
+fn the_synced_index_swap_and_the_end_of_the_first_sync_search_once_in_either_order() {
+    for swap_first in [true, false] {
+        let mut w = web(false);
+        enable(&mut w, &media());
+        w.send(Ev::QueryChanged("txt".into()));
+        w.send(Ev::DebounceElapsed { generation: 1 });
+        w.send(Ev::ServerPauseElapsed { generation: 1 });
+        w.drain_commands();
+        let swap = Ev::LastSyncedChanged {
+            source: media(),
+            age_secs: Some(0),
+        };
+        let end = Ev::SyncFinished { source: media() };
+        let (a, b) = if swap_first { (swap, end) } else { (end, swap) };
+        w.send(a);
+        w.send(b);
+        let local = w
+            .drain_commands()
+            .into_iter()
+            .filter(|c| matches!(c, Cmd::RunLocalSearch { .. }))
+            .count();
+        assert_eq!(local, 1, "swap_first = {swap_first}");
+    }
+}
+
+#[test]
+fn a_local_answer_for_the_old_path_is_ignored_after_a_same_generation_switch() {
+    let mut w = SearchWindow::new(
+        vec![Source::server("media", "srv", "Media")],
+        web_platform(false),
+    );
+    enable(&mut w, &media());
+    finish_sync(&mut w, &media());
+    w.drain_commands();
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::ServerPauseElapsed { generation: 1 });
+    // The local search is in flight when the toggle goes off.
+    w.send(Ev::SearchLocallyToggled {
+        source: media(),
+        enabled: false,
+    });
+    let cmds = w.drain_commands();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Cmd::StartServerSearch { .. }))
+    );
+    let hit = |p: &str| {
+        locate64_core::Index::load({
+            let mut b = locate64_core::IndexBuilder::new();
+            b.add(locate64_core::Entry {
+                published_path: p.into(),
+                kind: locate64_core::EntryKind::File,
+                size: 1,
+                mtime: 1,
+                btime: None,
+                flags: Default::default(),
+            });
+            b.build().unwrap()
+        })
+        .unwrap()
+        .search(&locate64_core::Query::parse("txt").unwrap())
+    };
+    w.send(Ev::ServerPageReceived {
+        generation: 1,
+        source: media(),
+        offset: 0,
+        hits: hit("/a.txt"),
+        total: 2,
+        capped: false,
+    });
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: media(),
+        hits: hit("/stale.txt"),
+        capped: true,
+    });
+    w.send(Ev::ServerPageReceived {
+        generation: 1,
+        source: media(),
+        offset: 1,
+        hits: hit("/b.txt"),
+        total: 2,
+        capped: false,
+    });
+    w.send(Ev::ServerSearchFinished {
+        generation: 1,
+        source: media(),
+    });
+    let view = w.view();
+    let paths: Vec<_> = view.rows.iter().map(|r| r.hit.published_path()).collect();
+    assert_eq!(paths, ["/a.txt", "/b.txt"]);
+    assert!(view.complete, "the stale answer's cap is not sticky");
+}
+
+#[test]
+fn a_cancelled_server_searchs_failure_after_the_switch_is_ignored() {
+    let mut w = web(false);
+    enable(&mut w, &media());
+    run_to_answer(&mut w, 1);
+    w.drain_commands();
+    finish_sync(&mut w, &media());
+    w.drain_commands();
+    w.send(Ev::ServerSearchFailed {
+        generation: 1,
+        source: media(),
+    });
+    assert!(
+        kinds(&w.drain_commands()).is_empty(),
+        "no duplicate local search"
+    );
+    assert_eq!(
+        row(&w, &media()).health,
+        locate64_core::search_window::SourceHealth::Reachable
+    );
+}
+
+#[test]
+fn a_server_answer_nobody_asked_for_is_ignored() {
+    let mut w = synced(false);
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.drain_commands();
+    w.send(Ev::ServerSearchFailed {
+        generation: 1,
+        source: media(),
+    });
+    assert_eq!(
+        row(&w, &media()).health,
+        locate64_core::search_window::SourceHealth::Reachable
+    );
+}
+
+#[test]
+fn turning_search_locally_off_during_a_sync_cancels_it() {
+    let mut w = web(false);
+    enable(&mut w, &media());
+    w.send(Ev::SearchLocallyToggled {
+        source: media(),
+        enabled: false,
+    });
+    assert_eq!(
+        w.drain_commands(),
+        [
+            Cmd::CancelSync { source: media() },
+            Cmd::DiscardSyncedIndex { source: media() }
+        ]
+    );
+}
+
+#[test]
+fn no_cancel_is_sent_when_no_sync_runs() {
+    let mut w = synced(false);
+    w.send(Ev::SearchLocallyToggled {
+        source: media(),
+        enabled: false,
+    });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::DiscardSyncedIndex { source: media() }]
+    );
+}
+
+#[test]
+fn sync_reports_for_a_database_whose_toggle_is_off_are_ignored() {
+    let mut w = web(false);
+    enable(&mut w, &media());
+    w.send(Ev::SearchLocallyToggled {
+        source: media(),
+        enabled: false,
+    });
+    w.drain_commands();
+    w.send(Ev::SyncProgressChanged {
+        source: media(),
+        percent: Some(50),
+    });
+    w.send(Ev::SyncFailed { source: media() });
+    w.send(Ev::LastSyncedChanged {
+        source: media(),
+        age_secs: Some(0),
+    });
+    w.send(Ev::SyncFinished { source: media() });
+    let r = row(&w, &media());
+    assert_eq!(r.sync_progress, None);
+    assert!(r.last_synced.is_none());
+    let t = r.search_locally.unwrap();
+    assert!(!t.sync_failed && !t.syncing && !t.enabled);
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn re_enabling_during_the_old_sync_cancels_before_starting_one_new_sync() {
+    let mut w = web(false);
+    enable(&mut w, &media());
+    w.send(Ev::SearchLocallyToggled {
+        source: media(),
+        enabled: false,
+    });
+    toggle_on(&mut w, &media());
+    w.send(Ev::ExportSizeReceived {
+        source: media(),
+        bytes: 1,
+        stored_bytes: None,
+    });
+    w.send(Ev::SearchLocallyConfirmed { source: media() });
+    let cmds = w.drain_commands();
+    let cancel = cmds
+        .iter()
+        .position(|c| matches!(c, Cmd::CancelSync { .. }))
+        .expect("cancel");
+    let sync = cmds
+        .iter()
+        .position(|c| matches!(c, Cmd::SyncSource { .. }))
+        .expect("sync");
+    assert!(cancel < sync);
+    assert_eq!(syncs(&cmds).len(), 1);
+}
+
+#[test]
+fn a_metered_change_applies_to_open_confirmations_and_automatic_syncs() {
+    let mut w = web(false);
+    toggle_on(&mut w, &media());
+    w.send(Ev::MeteredConnectionChanged(true));
+    assert!(
+        row(&w, &media())
+            .search_locally
+            .unwrap()
+            .confirmation
+            .unwrap()
+            .metered
+    );
+
+    let mut w = synced(false);
+    w.send(Ev::MeteredConnectionChanged(true));
+    w.send(Ev::IndexUpdated { source: media() });
+    assert!(syncs(&w.drain_commands()).is_empty());
+    assert!(row(&w, &media()).search_locally.unwrap().sync_available);
+
+    // Becoming unmetered starts nothing by itself; the next update does.
+    w.send(Ev::MeteredConnectionChanged(false));
+    assert!(syncs(&w.drain_commands()).is_empty());
+    w.send(Ev::IndexUpdated { source: media() });
+    assert_eq!(
+        syncs(&w.drain_commands()),
+        [(media(), SyncTrigger::Automatic)]
+    );
+}
+
+#[test]
+fn native_server_groups_carry_the_user_menu_and_web_groups_do_not() {
+    let sources = || {
+        vec![
+            Source::local("home"),
+            Source::server("media", "srv", "Media"),
+        ]
+    };
+    let native = SearchWindow::new(sources(), Platform::default());
+    let groups = native.view().sidebar.groups;
+    assert!(groups[0].user_menu.is_empty(), "local Databases");
+    assert_eq!(
+        groups[1].user_menu,
+        [
+            UserMenuItem::ApiTokens,
+            UserMenuItem::AccountSavedSearches,
+            UserMenuItem::SignOut
+        ]
+    );
+    let web = SearchWindow::new(sources(), web_platform(false));
+    assert!(
+        web.view()
+            .sidebar
+            .groups
+            .iter()
+            .all(|g| g.user_menu.is_empty())
+    );
+}
+
+#[test]
+fn native_user_menu_actions_name_their_server_and_unknown_servers_are_ignored() {
+    let mut w = SearchWindow::new(
+        vec![Source::server("media", "srv", "Media")],
+        Platform::default(),
+    );
+    w.send(Ev::UserMenuItemChosen {
+        item: UserMenuItem::SignOut,
+        server: Some("srv".into()),
+    });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::UserMenuAction {
+            item: UserMenuItem::SignOut,
+            server: Some("srv".into())
+        }]
+    );
+    w.send(Ev::UserMenuItemChosen {
+        item: UserMenuItem::SignOut,
+        server: Some("other".into()),
+    });
+    w.send(Ev::UserMenuItemChosen {
+        item: UserMenuItem::SignOut,
+        server: None,
+    });
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn the_confirmation_reports_how_much_is_already_stored() {
+    let mut w = web(false);
+    toggle_on(&mut w, &media());
+    w.send(Ev::ExportSizeReceived {
+        source: media(),
+        bytes: 100,
+        stored_bytes: Some(60),
+    });
+    let c = row(&w, &media())
+        .search_locally
+        .unwrap()
+        .confirmation
+        .unwrap();
+    assert_eq!((c.export_size, c.stored_bytes), (Some(100), Some(60)));
+}
+
+#[test]
+fn restoring_a_toggle_that_changes_no_search_path_searches_nothing() {
+    let mut w = web(false);
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::ServerPauseElapsed { generation: 1 });
+    w.drain_commands();
+    // Enabled but not synced: still the Server path, so no new search.
+    w.send(Ev::SearchLocallyRestored {
+        source: media(),
+        age_secs: None,
+    });
+    assert!(kinds(&w.drain_commands()).is_empty());
+}
+
+#[test]
+fn restoring_an_already_synced_database_moves_it_to_the_local_path() {
+    let mut w = web(false);
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::ServerPauseElapsed { generation: 1 });
+    w.drain_commands();
+    w.send(Ev::SearchLocallyRestored {
+        source: media(),
+        age_secs: Some(5),
+    });
+    let cmds = w.drain_commands();
+    assert!(cmds.iter().any(|c| matches!(c, Cmd::RunLocalSearch { .. })));
+    assert!(row(&w, &media()).last_synced.is_some());
+}
+
+#[test]
+fn a_last_synced_report_before_the_restore_is_ignored_not_trusted() {
+    let mut w = web(false);
+    w.send(Ev::LastSyncedChanged {
+        source: media(),
+        age_secs: Some(5),
+    });
+    assert!(row(&w, &media()).last_synced.is_none());
+}
+
+#[test]
+fn turning_off_a_database_never_synced_does_not_search_again() {
+    let mut w = web(false);
+    enable(&mut w, &media());
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::ServerPauseElapsed { generation: 1 });
+    w.drain_commands();
+    w.send(Ev::SearchLocallyToggled {
+        source: media(),
+        enabled: false,
+    });
+    assert!(kinds(&w.drain_commands()).is_empty());
+}
+
+#[test]
+fn a_path_switch_in_a_failed_sync_does_not_stop_the_next_sync_refreshing() {
+    let mut w = SearchWindow::new(
+        vec![Source::server("media", "srv", "Media")],
+        web_platform(false),
+    );
+    enable(&mut w, &media());
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::ServerPauseElapsed { generation: 1 });
+    // The swap lands, then the sync is reported failed.
+    w.send(Ev::LastSyncedChanged {
+        source: media(),
+        age_secs: Some(0),
+    });
+    w.send(Ev::SyncFailed { source: media() });
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: media(),
+        hits: vec![],
+        capped: false,
+    });
+    w.send(Ev::SyncRequested { source: media() });
+    w.drain_commands();
+    w.send(Ev::SyncFinished { source: media() });
+    let local = w
+        .drain_commands()
+        .into_iter()
+        .filter(|c| matches!(c, Cmd::RunLocalSearch { .. }))
+        .count();
+    assert_eq!(local, 1);
+}
+
+#[test]
+fn index_updated_does_not_search_a_synced_index_that_has_not_changed() {
+    let mut w = synced(false);
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: media(),
+        hits: vec![],
+        capped: false,
+    });
+    w.drain_commands();
+    w.send(Ev::IndexUpdated { source: media() });
+    assert!(kinds(&w.drain_commands()).is_empty());
+}
+
+#[test]
+fn a_failed_size_lookup_is_retried_by_turning_the_toggle_on_again() {
+    let mut w = web(false);
+    toggle_on(&mut w, &media());
+    w.drain_commands();
+    toggle_on(&mut w, &media());
+    assert!(
+        w.drain_commands().is_empty(),
+        "no retry while it is pending"
+    );
+    w.send(Ev::ExportSizeFailed { source: media() });
+    toggle_on(&mut w, &media());
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::LookUpExportSize { source: media() }]
+    );
+    let c = row(&w, &media())
+        .search_locally
+        .unwrap()
+        .confirmation
+        .unwrap();
+    assert!(!c.lookup_failed);
+}
+
+#[test]
+fn a_late_export_size_after_declining_changes_nothing() {
+    let mut w = web(false);
+    toggle_on(&mut w, &media());
+    w.send(Ev::SearchLocallyDeclined { source: media() });
+    w.drain_commands();
+    w.send(Ev::ExportSizeReceived {
+        source: media(),
+        bytes: 5,
+        stored_bytes: None,
+    });
+    w.send(Ev::SearchLocallyConfirmed { source: media() });
+    let t = row(&w, &media()).search_locally.unwrap();
+    assert!(t.confirmation.is_none() && !t.enabled);
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn a_manual_sync_request_after_a_failure_starts_a_sync() {
+    let mut w = web(false);
+    enable(&mut w, &media());
+    w.send(Ev::SyncFailed { source: media() });
+    w.send(Ev::SyncRequested { source: media() });
+    assert_eq!(syncs(&w.drain_commands()), [(media(), SyncTrigger::Manual)]);
+}
+
+#[test]
+fn index_updated_after_a_restore_syncs_automatically() {
+    let mut w = web(false);
+    w.send(Ev::SearchLocallyRestored {
+        source: media(),
+        age_secs: None,
+    });
+    w.send(Ev::IndexUpdated { source: media() });
+    assert_eq!(
+        syncs(&w.drain_commands()),
+        [(media(), SyncTrigger::Automatic)]
+    );
+}

@@ -128,7 +128,14 @@ fn settle(w: &mut SearchWindow, s: &ServerSearcher) {
             | Cmd::ScheduleHistoryPause { .. }
             | Cmd::SaveSearch { .. }
             | Cmd::LoadViewSettings { .. }
-            | Cmd::PersistViewSettings { .. } => {}
+            | Cmd::PersistViewSettings { .. }
+            // TODO(search-window/16): web-only commands, never sent to the native GUI.
+            | Cmd::LookUpExportSize { .. }
+            | Cmd::SyncSource { .. }
+            | Cmd::CancelSync { .. }
+            | Cmd::DiscardSyncedIndex { .. }
+            | Cmd::SetLanguage { .. }
+            | Cmd::UserMenuAction { .. } => {}
         }
         for e in events {
             w.send(e);

@@ -1,0 +1,436 @@
+//! Web-only parts of the search window: the header, the per-Database
+//! "search locally" toggle and the sync it starts.
+//!
+//! The model does no I/O. Looking up the Export size, syncing and discarding
+//! a Synced index are host commands; their answers arrive as events. Sync is
+//! only ever started by the user (a confirmed toggle, or an explicit sync
+//! request), or automatically on "Index updated" for a Database that is
+//! searched locally, and never automatically on a metered connection.
+
+use super::{
+    SearchPath, SearchWindow, SearchWindowCommand, SearchWindowEvent, SourceId, SourceKind,
+    SourceState,
+};
+
+/// The languages the window is available in at launch (Fluent catalogs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Language {
+    /// English.
+    #[default]
+    En,
+    /// German.
+    De,
+}
+
+impl Language {
+    /// Every language, in the picker's order.
+    pub const ALL: [Language; 2] = [Language::En, Language::De];
+
+    /// The Fluent catalog code.
+    pub fn code(self) -> &'static str {
+        match self {
+            Language::En => "en",
+            Language::De => "de",
+        }
+    }
+
+    /// The language of a catalog code, for hosts turning input into events.
+    pub fn from_code(code: &str) -> Option<Language> {
+        Language::ALL.into_iter().find(|l| l.code() == code)
+    }
+}
+
+/// An item of the User menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserMenuItem {
+    /// The User's API tokens.
+    ApiTokens,
+    /// The Saved searches stored in the User's account.
+    AccountSavedSearches,
+    /// End the session.
+    SignOut,
+}
+
+impl UserMenuItem {
+    /// Every item, in menu order.
+    pub const ALL: [UserMenuItem; 3] = [
+        UserMenuItem::ApiTokens,
+        UserMenuItem::AccountSavedSearches,
+        UserMenuItem::SignOut,
+    ];
+}
+
+/// One entry of the language picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LanguageChoice {
+    /// The language.
+    pub language: Language,
+    /// Whether the window is shown in it.
+    pub selected: bool,
+}
+
+/// The web header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Header {
+    /// The Server's name.
+    pub server_name: Option<String>,
+    /// The User menu, in order.
+    pub user_menu: Vec<UserMenuItem>,
+    /// The language picker.
+    pub languages: Vec<LanguageChoice>,
+}
+
+/// Why a sync was started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncTrigger {
+    /// The user asked for it (a confirmed toggle, or "sync now").
+    Manual,
+    /// The model started it on "Index updated"; never on a metered connection.
+    Automatic,
+}
+
+/// The question shown when "search locally" is turned on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncConfirmation {
+    /// The Export size in bytes; `None` until the host has answered.
+    pub export_size: Option<u64>,
+    /// How much of the Export the browser already stores (a re-enabled
+    /// Database), if the host knows.
+    pub stored_bytes: Option<u64>,
+    /// The Export size could not be looked up.
+    pub lookup_failed: bool,
+    /// The connection is metered: the UI warns before the user confirms.
+    pub metered: bool,
+}
+
+/// A Database's "search locally" toggle.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchLocally {
+    /// Whether the Database is searched locally (once it is synced).
+    pub enabled: bool,
+    /// Set while the user is asked to confirm the sync.
+    pub confirmation: Option<SyncConfirmation>,
+    /// A sync is running.
+    pub syncing: bool,
+    /// A new Index version is available and, on a metered connection, was
+    /// not synced automatically.
+    pub sync_available: bool,
+    /// The last sync failed.
+    pub sync_failed: bool,
+}
+
+/// What the window holds for one Source's "search locally".
+#[derive(Clone, Debug, Default)]
+pub(super) struct LocalSync {
+    pub(super) view: SearchLocally,
+    /// "Index updated" arrived during a sync: sync again after it.
+    follow_up: bool,
+    /// The Source moved to its Synced index while this sync ran, which
+    /// already searched it.
+    switched_during_sync: bool,
+}
+
+impl SearchWindow {
+    pub(super) fn header(&self) -> Option<Header> {
+        self.platform.web.then(|| Header {
+            server_name: self.platform.server_name.clone(),
+            user_menu: UserMenuItem::ALL.to_vec(),
+            languages: Language::ALL
+                .into_iter()
+                .map(|language| LanguageChoice {
+                    language,
+                    selected: language == self.platform.language,
+                })
+                .collect(),
+        })
+    }
+
+    /// A Server's ⋯ User menu: native only, as the web header has it.
+    pub(super) fn server_user_menu(&self) -> Vec<UserMenuItem> {
+        if self.platform.web {
+            Vec::new()
+        } else {
+            UserMenuItem::ALL.to_vec()
+        }
+    }
+
+    /// Whether a Source has a "search locally" toggle: web only, for a
+    /// Server's Databases.
+    fn has_toggle(&self, state: &SourceState) -> bool {
+        self.platform.web && state.source.kind == SourceKind::Server
+    }
+
+    /// The toggle of a Source's row.
+    pub(super) fn search_locally_view(&self, state: &SourceState) -> Option<SearchLocally> {
+        self.has_toggle(state)
+            .then(|| state.local_sync.view.clone())
+    }
+
+    /// The position of a Source that has a "search locally" toggle.
+    fn toggle_pos(&self, source: &SourceId) -> Option<usize> {
+        let pos = self.position_of(source)?;
+        self.has_toggle(&self.sources[pos]).then_some(pos)
+    }
+
+    /// Sync and Synced-index reports about a Database whose toggle is off
+    /// are leftovers of a sync that was cancelled or discarded.
+    pub(super) fn ignores_sync_reports(&self, pos: usize) -> bool {
+        let state = &self.sources[pos];
+        self.has_toggle(state) && !state.local_sync.view.enabled
+    }
+
+    pub(super) fn handle_web(&mut self, event: SearchWindowEvent) {
+        use SearchWindowEvent as E;
+        match event {
+            E::LanguageChosen(language) => {
+                if self.platform.web && language != self.platform.language {
+                    self.platform.language = language;
+                    self.commands
+                        .push(SearchWindowCommand::SetLanguage { language });
+                }
+            }
+            E::UserMenuItemChosen { item, server } => {
+                // Web: the header's menu, for the one Server. Native: a
+                // Server's ⋯ menu, for a Server among the Sources.
+                let server = if self.platform.web {
+                    Some(None)
+                } else {
+                    server
+                        .filter(|s| {
+                            self.sources
+                                .iter()
+                                .any(|x| x.source.server.as_ref() == Some(s))
+                        })
+                        .map(Some)
+                };
+                if let Some(server) = server {
+                    self.commands
+                        .push(SearchWindowCommand::UserMenuAction { item, server });
+                }
+            }
+            E::SearchLocallyToggled { source, enabled } => {
+                if let Some(pos) = self.toggle_pos(&source) {
+                    self.toggle_search_locally(pos, enabled);
+                }
+            }
+            E::ExportSizeReceived {
+                source,
+                bytes,
+                stored_bytes,
+            } => {
+                if let Some(pos) = self.toggle_pos(&source)
+                    && let Some(c) = &mut self.sources[pos].local_sync.view.confirmation
+                {
+                    c.export_size = Some(bytes);
+                    c.stored_bytes = stored_bytes;
+                    c.lookup_failed = false;
+                }
+            }
+            E::ExportSizeFailed { source } => {
+                if let Some(pos) = self.toggle_pos(&source)
+                    && let Some(c) = &mut self.sources[pos].local_sync.view.confirmation
+                {
+                    c.export_size = None;
+                    c.lookup_failed = true;
+                }
+            }
+            E::SearchLocallyConfirmed { source } => {
+                if let Some(pos) = self.toggle_pos(&source) {
+                    let view = &mut self.sources[pos].local_sync.view;
+                    if view
+                        .confirmation
+                        .as_ref()
+                        .is_some_and(|c| c.export_size.is_some())
+                    {
+                        view.confirmation = None;
+                        view.enabled = true;
+                        self.start_sync(pos, SyncTrigger::Manual);
+                    }
+                }
+            }
+            E::SearchLocallyDeclined { source } => {
+                if let Some(pos) = self.toggle_pos(&source) {
+                    self.sources[pos].local_sync.view.confirmation = None;
+                }
+            }
+            E::SearchLocallyRestored { source, age_secs } => {
+                if let Some(pos) = self.toggle_pos(&source) {
+                    let was = self.sources[pos].searches_synced_index();
+                    self.sources[pos].last_synced_age_secs = age_secs;
+                    let view = &mut self.sources[pos].local_sync.view;
+                    view.confirmation = None;
+                    view.enabled = true;
+                    if was != self.sources[pos].searches_synced_index() {
+                        self.search_path_changed(pos);
+                    }
+                }
+            }
+            E::SyncRequested { source } => {
+                if let Some(pos) = self.toggle_pos(&source) {
+                    let view = &self.sources[pos].local_sync.view;
+                    if view.enabled && !view.syncing {
+                        self.start_sync(pos, SyncTrigger::Manual);
+                    }
+                }
+            }
+            E::SyncProgressChanged { source, percent } => {
+                if let Some(pos) = self.position_of(&source)
+                    && !self.ignores_sync_reports(pos)
+                {
+                    self.sources[pos].sync_progress = percent.map(|p| p.min(100));
+                }
+            }
+            E::SyncFinished { source } => {
+                if let Some(pos) = self.position_of(&source)
+                    && !self.ignores_sync_reports(pos)
+                {
+                    self.sync_finished(pos);
+                }
+            }
+            E::MeteredConnectionChanged(metered) => {
+                self.platform.metered_connection = metered;
+                for state in &mut self.sources {
+                    if let Some(c) = &mut state.local_sync.view.confirmation {
+                        c.metered = metered;
+                    }
+                }
+            }
+            E::SyncFailed { source } => {
+                if let Some(pos) = self.position_of(&source)
+                    && !self.ignores_sync_reports(pos)
+                {
+                    let state = &mut self.sources[pos];
+                    state.sync_progress = None;
+                    state.local_sync.follow_up = false;
+                    state.local_sync.switched_during_sync = false;
+                    state.local_sync.view.syncing = false;
+                    state.local_sync.view.sync_failed = true;
+                }
+            }
+            _ => debug_assert!(false, "not a web event"),
+        }
+    }
+
+    fn toggle_search_locally(&mut self, pos: usize, enabled: bool) {
+        let metered = self.platform.metered_connection;
+        let id = self.sources[pos].source.id.clone();
+        let sync = &mut self.sources[pos].local_sync;
+        if enabled {
+            if let Some(c) = &mut sync.view.confirmation {
+                // Turning it on again retries a failed lookup.
+                if c.lookup_failed {
+                    c.lookup_failed = false;
+                    self.commands
+                        .push(SearchWindowCommand::LookUpExportSize { source: id });
+                }
+                return;
+            }
+            if sync.view.enabled {
+                return;
+            }
+            sync.view.confirmation = Some(SyncConfirmation {
+                export_size: None,
+                stored_bytes: None,
+                lookup_failed: false,
+                metered,
+            });
+            self.commands
+                .push(SearchWindowCommand::LookUpExportSize { source: id });
+        } else if sync.view.confirmation.take().is_some() {
+            // The question was open: nothing was synced.
+        } else if sync.view.enabled {
+            let was_syncing = sync.view.syncing;
+            let was_local = self.sources[pos].searches_synced_index();
+            let sync = &mut self.sources[pos].local_sync;
+            *sync = LocalSync::default();
+            let state = &mut self.sources[pos];
+            state.sync_progress = None;
+            state.last_synced_age_secs = None;
+            if was_syncing {
+                self.commands
+                    .push(SearchWindowCommand::CancelSync { source: id.clone() });
+            }
+            self.commands
+                .push(SearchWindowCommand::DiscardSyncedIndex { source: id });
+            if was_local {
+                self.search_path_changed(pos);
+            }
+        }
+    }
+
+    fn start_sync(&mut self, pos: usize, trigger: SyncTrigger) {
+        let sync = &mut self.sources[pos].local_sync;
+        sync.view.syncing = true;
+        sync.view.sync_failed = false;
+        sync.view.sync_available = false;
+        sync.follow_up = false;
+        sync.switched_during_sync = false;
+        self.commands.push(SearchWindowCommand::SyncSource {
+            source: self.sources[pos].source.id.clone(),
+            trigger,
+        });
+    }
+
+    /// A newer Index version exists for a Source: sync it if it is searched
+    /// locally, automatically unless the connection is metered.
+    pub(super) fn index_updated_sync(&mut self, pos: usize) {
+        if !self.platform.web || !self.sources[pos].local_sync.view.enabled {
+            return;
+        }
+        if self.sources[pos].local_sync.view.syncing {
+            self.sources[pos].local_sync.follow_up = true;
+        } else {
+            self.sync_or_flag(pos);
+        }
+    }
+
+    /// A sync ended and its Synced index was swapped in: refresh the Hits
+    /// unless the Source switched to searching it meanwhile (that switch
+    /// already searched), and run the follow-up the sync queued.
+    pub(super) fn sync_finished(&mut self, pos: usize) {
+        let sync = &mut self.sources[pos].local_sync;
+        sync.view.syncing = false;
+        sync.view.sync_failed = false;
+        let follow_up = std::mem::take(&mut sync.follow_up);
+        let switched = std::mem::take(&mut sync.switched_during_sync);
+        self.sources[pos].sync_progress = None;
+        if !switched && self.sources[pos].searches_synced_index() {
+            // Its Hits answer the Index version before the swap.
+            self.refresh_source(pos);
+        }
+        if follow_up {
+            self.sync_or_flag(pos);
+        }
+    }
+
+    fn sync_or_flag(&mut self, pos: usize) {
+        if self.platform.metered_connection {
+            self.sources[pos].local_sync.view.sync_available = true;
+        } else {
+            self.start_sync(pos, SyncTrigger::Automatic);
+        }
+    }
+
+    /// A Source switched between Server search and Local search of its Synced
+    /// index: its held Hits are searched again on the other side.
+    pub(super) fn search_path_changed(&mut self, pos: usize) {
+        let state = &mut self.sources[pos];
+        state.narrow.forget();
+        state.refresh_pending = false;
+        state.local_sync.switched_during_sync = state.local_sync.view.syncing;
+        if !state.checked {
+            return;
+        }
+        self.cancel_in_flight(pos);
+        self.sources[pos].local_in_flight = false;
+        self.sources[pos].clear_result();
+        self.hits_revision += 1;
+        if self.is_start_panel() {
+            return;
+        }
+        self.search_source_if_started(pos);
+        if self.sources[pos].search_path() == SearchPath::Server && !self.server_started {
+            self.schedule_server_pause();
+        }
+    }
+}

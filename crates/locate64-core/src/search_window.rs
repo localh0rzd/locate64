@@ -6,6 +6,7 @@
 mod chips;
 mod narrow;
 mod saved;
+mod web;
 
 use crate::hit::Hit;
 pub use crate::message::{Message, MessageArg};
@@ -24,6 +25,9 @@ use narrow::NarrowState;
 pub use saved::{
     CheatSheetEntry, MAX_SAVED_SEARCH_NAME_CHARS, START_PANEL_HISTORY, SavedSearch, SavedSearchKey,
     SavedSearchStore, StartPanel,
+};
+pub use web::{
+    Header, Language, LanguageChoice, SearchLocally, SyncConfirmation, SyncTrigger, UserMenuItem,
 };
 
 /// Typing pause before a local search starts.
@@ -92,8 +96,9 @@ impl Source {
 pub enum SourceKind {
     /// A local Database, searched by Local search.
     Local,
-    /// A Database on a Server, searched by Server search (or by Local search of
-    /// its Synced index while the Server is unreachable).
+    /// A Database on a Server, searched by Server search, or by Local search
+    /// of its Synced index while the Server is unreachable, or (web) while
+    /// "search locally" is on and the Database is synced.
     Server,
 }
 
@@ -124,7 +129,7 @@ impl Source {
     }
 }
 
-/// Platform inputs. Later issues add metered connection and phone layout.
+/// Platform inputs. A later issue adds the phone layout.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Platform {
     /// Running on macOS: Cmd replaces Ctrl in every shortcut, and Ctrl
@@ -135,6 +140,13 @@ pub struct Platform {
     pub web: bool,
     /// The signed-in User has the `content` Permission (web: enables Download).
     pub content_permission: bool,
+    /// The connection is metered (`saveData` or a slow effective type): sync
+    /// is never started automatically (web).
+    pub metered_connection: bool,
+    /// The Server's name, for the web header.
+    pub server_name: Option<String>,
+    /// The language in use.
+    pub language: Language,
 }
 
 /// The identity of a Hit across re-sorts, pages and Streaming batches: its
@@ -471,6 +483,102 @@ pub enum SearchWindowEvent {
         /// What was found for each path.
         results: Vec<(String, PathState)>,
     },
+    /// A language was chosen in the web header's picker. Ignored on native.
+    /// Emits `SetLanguage`. Hosts turn a language code into a [`Language`]
+    /// with [`Language::from_code`].
+    LanguageChosen(Language),
+    /// An item of the User menu was chosen: on web, the header's (`server` is
+    /// `None`, the one Server); on native, a Server's ⋯ menu (`server` is that
+    /// Server's name, as in [`Source::server`], and must be one of the
+    /// Sources'). Otherwise ignored. Emits `UserMenuAction`.
+    UserMenuItemChosen {
+        /// The item.
+        item: UserMenuItem,
+        /// The Server, on native.
+        server: Option<String>,
+    },
+    /// The "search locally" toggle of a Server's Database was switched
+    /// (web only; ignored on native and for local Databases). Turning it on
+    /// asks the host for the Export size (`LookUpExportSize`) and shows a
+    /// confirmation; nothing is synced before `SearchLocallyConfirmed`.
+    /// Turning it off discards the Synced index (`DiscardSyncedIndex`) and
+    /// searches the Server again.
+    SearchLocallyToggled {
+        /// The Source.
+        source: SourceId,
+        /// The toggle's new state.
+        enabled: bool,
+    },
+    /// Answer to `LookUpExportSize`. Ignored unless that Source is awaiting
+    /// confirmation.
+    ExportSizeReceived {
+        /// The Source.
+        source: SourceId,
+        /// The Export size in bytes.
+        bytes: u64,
+        /// How much of it the browser already stores (a re-enabled Database),
+        /// if known.
+        stored_bytes: Option<u64>,
+    },
+    /// The Export size could not be looked up. The confirmation stays, marked
+    /// as failed and not confirmable.
+    ExportSizeFailed {
+        /// The Source.
+        source: SourceId,
+    },
+    /// The user confirmed the sync after seeing the Export size (also on a
+    /// metered connection, where the UI warned first). Ignored unless the size
+    /// is known. Emits a manual `SyncSource`.
+    SearchLocallyConfirmed {
+        /// The Source.
+        source: SourceId,
+    },
+    /// The user declined: the toggle goes back off and nothing is synced.
+    SearchLocallyDeclined {
+        /// The Source.
+        source: SourceId,
+    },
+    /// The host found the Database already searched locally (a Synced index
+    /// from an earlier session): the toggle is on, with no confirmation and
+    /// no sync.
+    SearchLocallyRestored {
+        /// The Source.
+        source: SourceId,
+        /// How long ago its Synced index was last synced, if it has one. Sent
+        /// here, not as `LastSyncedChanged`, which is ignored for a Database
+        /// whose toggle is off (it may report a discarded index).
+        age_secs: Option<u64>,
+    },
+    /// The user asked to sync a locally searched Database now (the "sync
+    /// available" hint). Emits a manual `SyncSource`; ignored while syncing.
+    SyncRequested {
+        /// The Source.
+        source: SourceId,
+    },
+    /// A sync of a Source made progress; `None` when none is running.
+    SyncProgressChanged {
+        /// The Source.
+        source: SourceId,
+        /// Progress, 0 to 100.
+        percent: Option<u8>,
+    },
+    /// A sync failed.
+    SyncFailed {
+        /// The Source.
+        source: SourceId,
+    },
+    /// A sync ended and its Synced index was swapped in. `LastSyncedChanged`
+    /// only reports the age of the Synced index (it also ticks while a sync
+    /// runs), so it never ends a sync.
+    SyncFinished {
+        /// The Source.
+        source: SourceId,
+    },
+    /// The connection became metered or unmetered. Applies to the open
+    /// confirmations and to every later automatic-sync decision. Becoming
+    /// unmetered does not start the syncs that were flagged `sync_available`:
+    /// the user starts them, or the next "Index updated" does.
+    MeteredConnectionChanged(bool),
     /// The Query text was edited.
     QueryChanged(String),
     /// A debounce timer requested earlier has elapsed.
@@ -618,7 +726,10 @@ pub enum SearchWindowEvent {
     FilterChipAdded(Chip),
     /// The cursor in the Query field moved, as a character offset.
     CursorMoved(usize),
-    /// How long ago a Source's Synced index was last synced; `None` if it has none.
+    /// How long ago a Source's Synced index was last synced; `None` if it has
+    /// none. For a web Server Database whose "search locally" toggle is off it
+    /// is ignored (it may report a discarded or cancelled index): the host
+    /// reports an existing one with `SearchLocallyRestored`.
     LastSyncedChanged {
         /// The Source.
         source: SourceId,
@@ -682,6 +793,50 @@ pub enum SearchWindowEvent {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SearchWindowCommand {
+    /// Look up the Database's Export size for the User, from the Server's
+    /// Databases list (export-sync/05), and answer with `ExportSizeReceived`
+    /// or `ExportSizeFailed` (web).
+    LookUpExportSize {
+        /// The Database's Source.
+        source: SourceId,
+    },
+    /// Sync the Database's Synced index from its Server. Progress arrives as
+    /// `SyncProgressChanged`, the end as `SyncFinished` or `SyncFailed`.
+    /// One sync per Source runs at a time.
+    SyncSource {
+        /// The Database's Source.
+        source: SourceId,
+        /// Whether the user asked for it.
+        trigger: SyncTrigger,
+    },
+    /// Abandon the running sync of the Database. Emitted just before
+    /// `DiscardSyncedIndex` when "search locally" is turned off during a sync;
+    /// the host must stop reporting that sync (it also precedes any new
+    /// `SyncSource` of the Database).
+    CancelSync {
+        /// The Database's Source.
+        source: SourceId,
+    },
+    /// Delete the Database's Synced index and its Chunks (web: "search
+    /// locally" turned off).
+    DiscardSyncedIndex {
+        /// The Database's Source.
+        source: SourceId,
+    },
+    /// Switch the window to a language (web header).
+    SetLanguage {
+        /// The language.
+        language: Language,
+    },
+    /// Carry out an item of the web User menu: open the API tokens page or
+    /// the account Saved searches page, or sign out.
+    UserMenuAction {
+        /// The item.
+        item: UserMenuItem,
+        /// The Server it is for: `None` on web (the one Server), the Server's
+        /// name on native.
+        server: Option<String>,
+    },
     /// Read the stored view settings of `database` and answer with
     /// `ViewSettingsLoaded`. Emitted on `Opened` and whenever `database`
     /// becomes the only checked Source (the active scope).
@@ -976,6 +1131,10 @@ pub struct SourceRow {
     pub display_name: String,
     /// Update progress, 0 to 100, while its Database is updating.
     pub update_progress: Option<u8>,
+    /// Sync progress, 0 to 100, while its Synced index is syncing.
+    pub sync_progress: Option<u8>,
+    /// The "search locally" toggle: web only, for a Server's Databases.
+    pub search_locally: Option<SearchLocally>,
 }
 
 /// The Sources sidebar.
@@ -1000,6 +1159,9 @@ pub struct SidebarGroup {
     pub server: Option<String>,
     /// The group's rows.
     pub rows: Vec<SourceRow>,
+    /// The Server's ⋯ User menu on native; empty on web (the header has it)
+    /// and for the local Databases.
+    pub user_menu: Vec<UserMenuItem>,
 }
 
 /// Everything a UI renders.
@@ -1096,6 +1258,17 @@ pub struct ViewState {
     pub save_targets: Vec<SavedSearchStore>,
     /// The Start panel; present exactly in `Mode::StartPanel`.
     pub start_panel: Option<StartPanel>,
+    /// The web header; `None` on native, where its items live in each
+    /// Server's ⋯ menu.
+    pub header: Option<Header>,
+}
+
+/// Which search path serves a Source: the Local one (as-you-type) or the
+/// Server's (on a typing pause or Enter).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchPath {
+    Local,
+    Server,
 }
 
 /// One Source with everything the window holds for it.
@@ -1119,6 +1292,9 @@ struct SourceState {
     health: SourceHealth,
     last_synced_age_secs: Option<u64>,
     update_progress: Option<u8>,
+    sync_progress: Option<u8>,
+    /// The web "search locally" toggle and its sync.
+    local_sync: web::LocalSync,
     /// "Index updated" arrived while a search of this Source was running.
     refresh_pending: bool,
     /// Its Server search is a stream that has not ended.
@@ -1150,6 +1326,22 @@ impl SourceState {
     fn needs_search_on_resort(&self) -> bool {
         self.checked
             && ((self.capped && !self.streamed) || (self.is_searching() && !self.streaming))
+    }
+
+    /// Whether a Synced index the user chose to search locally answers its
+    /// Queries (web "search locally", once synced).
+    fn searches_synced_index(&self) -> bool {
+        self.local_sync.view.enabled && self.last_synced_age_secs.is_some()
+    }
+
+    /// Which search path serves it: a Server's Database whose Synced index is
+    /// searched locally takes the local, as-you-type path.
+    fn search_path(&self) -> SearchPath {
+        if self.searches_synced_index() || self.source.kind == SourceKind::Local {
+            SearchPath::Local
+        } else {
+            SearchPath::Server
+        }
     }
 
     fn is_searching(&self) -> bool {
@@ -1434,6 +1626,8 @@ impl SearchWindow {
                     health: SourceHealth::Reachable,
                     last_synced_age_secs: None,
                     update_progress: None,
+                    sync_progress: None,
+                    local_sync: web::LocalSync::default(),
                     refresh_pending: false,
                     streaming: false,
                     streamed: false,
@@ -1724,6 +1918,19 @@ impl SearchWindow {
             SearchWindowEvent::RemapRulesChanged { server, rules } => {
                 self.remap_rules.insert(server_key(&server), rules);
             }
+            event @ (SearchWindowEvent::LanguageChosen(_)
+            | SearchWindowEvent::UserMenuItemChosen { .. }
+            | SearchWindowEvent::SyncFinished { .. }
+            | SearchWindowEvent::MeteredConnectionChanged(_)
+            | SearchWindowEvent::SearchLocallyToggled { .. }
+            | SearchWindowEvent::ExportSizeReceived { .. }
+            | SearchWindowEvent::ExportSizeFailed { .. }
+            | SearchWindowEvent::SearchLocallyConfirmed { .. }
+            | SearchWindowEvent::SearchLocallyDeclined { .. }
+            | SearchWindowEvent::SearchLocallyRestored { .. }
+            | SearchWindowEvent::SyncRequested { .. }
+            | SearchWindowEvent::SyncProgressChanged { .. }
+            | SearchWindowEvent::SyncFailed { .. }) => self.handle_web(event),
             SearchWindowEvent::QueryChanged(text) => {
                 self.history_open = false;
                 self.context_menu_open = false;
@@ -1767,7 +1974,7 @@ impl SearchWindow {
                         generation: self.generation,
                         delay_ms: LOCAL_DEBOUNCE_MS,
                     });
-                    if self.active(SourceKind::Server).next().is_some() {
+                    if self.active(SearchPath::Server).next().is_some() {
                         self.schedule_server_pause();
                     }
                 }
@@ -1799,6 +2006,9 @@ impl SearchWindow {
                 total,
                 capped,
             } => {
+                if !self.awaits_server(generation, &source) {
+                    return;
+                }
                 let Some(pos) = self.accept_result(generation, &source) else {
                     return;
                 };
@@ -1912,7 +2122,9 @@ impl SearchWindow {
                 self.new_above = 0;
             }
             SearchWindowEvent::ServerSearchFinished { generation, source } => {
-                if let Some(pos) = self.accept_result(generation, &source) {
+                if self.awaits_server(generation, &source)
+                    && let Some(pos) = self.accept_result(generation, &source)
+                {
                     let state = &mut self.sources[pos];
                     if state.in_flight_generation == Some(generation) && !state.streaming {
                         state.narrow.settle_answer(state.refresh_pending);
@@ -1936,7 +2148,7 @@ impl SearchWindow {
                         self.prune_selection();
                     } else if !was_checked {
                         self.search_source_if_started(pos);
-                        let is_server = self.sources[pos].source.kind == SourceKind::Server;
+                        let is_server = self.sources[pos].search_path() == SearchPath::Server;
                         if is_server && !self.is_start_panel() && !self.server_started {
                             self.schedule_server_pause();
                         }
@@ -1944,7 +2156,9 @@ impl SearchWindow {
                 }
             }
             SearchWindowEvent::ServerSearchFailed { generation, source } => {
-                if let Some(pos) = self.accept_result(generation, &source) {
+                if self.awaits_server(generation, &source)
+                    && let Some(pos) = self.accept_result(generation, &source)
+                {
                     self.finish_in_flight(pos, generation);
                     let state = &mut self.sources[pos];
                     state.refresh_pending = false;
@@ -1966,15 +2180,8 @@ impl SearchWindow {
                         // through its Synced index, not narrowed.
                         self.sources[pos].narrow.forget();
                     }
-                    if was == SourceHealth::Unreachable
-                        && health == SourceHealth::Reachable
-                        && self.sources[pos].checked
-                    {
-                        if self.sources[pos].is_searching() {
-                            self.sources[pos].refresh_pending = true;
-                        } else {
-                            self.search_source_if_started(pos);
-                        }
+                    if was == SourceHealth::Unreachable && health == SourceHealth::Reachable {
+                        self.refresh_source(pos);
                     }
                 }
             }
@@ -2037,12 +2244,18 @@ impl SearchWindow {
                 self.clamp_cursor();
             }
             SearchWindowEvent::LastSyncedChanged { source, age_secs } => {
-                if let Some(pos) = self.position_of(&source) {
+                if let Some(pos) = self.position_of(&source)
+                    && !self.ignores_sync_reports(pos)
+                {
                     let was = self.sources[pos].falls_back_to_synced();
+                    let was_local = self.sources[pos].searches_synced_index();
                     self.sources[pos].last_synced_age_secs = age_secs;
                     if was != self.sources[pos].falls_back_to_synced() {
                         // Its Hits come from the other side of the fallback.
                         self.sources[pos].narrow.forget();
+                    }
+                    if was_local != self.sources[pos].searches_synced_index() {
+                        self.search_path_changed(pos);
                     }
                 }
             }
@@ -2055,13 +2268,12 @@ impl SearchWindow {
                 if let Some(pos) = self.position_of(&source) {
                     // Its held Hits are of the old Index version.
                     self.sources[pos].narrow.forget();
-                    if self.sources[pos].checked {
-                        if self.sources[pos].is_searching() {
-                            self.sources[pos].refresh_pending = true;
-                        } else {
-                            self.search_source_if_started(pos);
-                        }
+                    // A Source searched from its Synced index is refreshed when
+                    // its sync finishes, not before the new Index version is in.
+                    if !self.sources[pos].searches_synced_index() {
+                        self.refresh_source(pos);
                     }
+                    self.index_updated_sync(pos);
                 }
             }
             SearchWindowEvent::SuggestionAccepted(text) => {
@@ -2115,7 +2327,9 @@ impl SearchWindow {
                 hits,
                 capped,
             } => {
-                if let Some(pos) = self.accept_result(generation, &source) {
+                if self.awaits_local(&source)
+                    && let Some(pos) = self.accept_result(generation, &source)
+                {
                     self.note_hits(!hits.is_empty());
                     self.hits_revision += 1;
                     let state = &mut self.sources[pos];
@@ -2452,16 +2666,16 @@ impl SearchWindow {
         // The largest cap among capped Sources: the local limit, or the Server's total.
         let cap = checked()
             .filter(|s| s.capped)
-            .map(|s| match s.source.kind {
-                SourceKind::Local => LOCAL_HIT_LIMIT as u64,
-                SourceKind::Server => s.total,
+            .map(|s| match s.search_path() {
+                SearchPath::Local => LOCAL_HIT_LIMIT as u64,
+                SearchPath::Server => s.total,
             })
             .max();
         // Local Sources count their Hits; Servers report their own total.
         let count: u64 = checked()
-            .map(|s| match s.source.kind {
-                SourceKind::Local => s.hits.len() as u64,
-                SourceKind::Server => s.total,
+            .map(|s| match s.search_path() {
+                SearchPath::Local => s.hits.len() as u64,
+                SearchPath::Server => s.total,
             })
             .sum();
         let incomplete = checked().any(|s| s.incomplete);
@@ -2563,6 +2777,7 @@ impl SearchWindow {
             active_saved_search: self.in_use.as_ref().map(|u| u.key.clone()),
             save_targets: self.save_targets(),
             start_panel: self.start_panel(),
+            header: self.header(),
         }
     }
 
@@ -2881,9 +3096,9 @@ impl SearchWindow {
             }
             self.cancel_in_flight(pos);
             self.sources[pos].local_in_flight = false;
-            match self.sources[pos].source.kind {
-                SourceKind::Local => self.run_local(pos),
-                SourceKind::Server => self.run_server(pos),
+            match self.sources[pos].search_path() {
+                SearchPath::Local => self.run_local(pos),
+                SearchPath::Server => self.run_server(pos),
             }
         }
     }
@@ -2929,11 +3144,14 @@ impl SearchWindow {
                 server: s.source.server.clone(),
                 display_name: s.source.display_name.clone(),
                 update_progress: s.update_progress,
+                sync_progress: s.sync_progress,
+                search_locally: self.search_locally_view(s),
             })
             .collect();
         let mut groups: Vec<SidebarGroup> = vec![SidebarGroup {
             server: None,
             rows: Vec::new(),
+            user_menu: Vec::new(),
         }];
         for row in &rows {
             let at = match groups.iter().position(|g| g.server == row.server) {
@@ -2942,6 +3160,7 @@ impl SearchWindow {
                     groups.push(SidebarGroup {
                         server: row.server.clone(),
                         rows: Vec::new(),
+                        user_menu: self.server_user_menu(),
                     });
                     groups.len() - 1
                 }
@@ -2987,11 +3206,11 @@ impl SearchWindow {
     }
 
     /// Checked Sources of one kind, as (position, state).
-    fn active(&self, kind: SourceKind) -> impl Iterator<Item = (usize, &SourceState)> {
+    fn active(&self, path: SearchPath) -> impl Iterator<Item = (usize, &SourceState)> {
         self.sources
             .iter()
             .enumerate()
-            .filter(move |(_, s)| s.source.kind == kind && s.checked)
+            .filter(move |(_, s)| s.search_path() == path && s.checked)
     }
 
     fn position_of(&self, id: &SourceId) -> Option<usize> {
@@ -3001,6 +3220,19 @@ impl SearchWindow {
     /// Whether `generation` is the current, non-empty search.
     fn is_current(&self, generation: u64) -> bool {
         generation == self.generation && !self.is_start_panel()
+    }
+
+    /// Whether a local search of the Source is running: a late answer of one
+    /// the Source's path switch abandoned is not.
+    fn awaits_local(&self, source: &SourceId) -> bool {
+        self.position_of(source)
+            .is_some_and(|pos| self.sources[pos].local_in_flight)
+    }
+
+    /// Whether the Source's Server search of `generation` is running.
+    fn awaits_server(&self, generation: u64, source: &SourceId) -> bool {
+        self.position_of(source)
+            .is_some_and(|pos| self.sources[pos].in_flight_generation == Some(generation))
     }
 
     /// The single guard for incoming results: the position of a known Source,
@@ -3075,7 +3307,7 @@ impl SearchWindow {
 
     /// A Server search for the current Query is waiting to start or still running.
     fn pending(&self) -> bool {
-        let waiting = !self.server_started && self.active(SourceKind::Server).next().is_some();
+        let waiting = !self.server_started && self.active(SearchPath::Server).next().is_some();
         // Unchecking clears both in-flight markers, so no `checked` test is needed.
         waiting
             || self
@@ -3099,7 +3331,7 @@ impl SearchWindow {
             return;
         }
         self.local_started = true;
-        let started: Vec<_> = self.active(SourceKind::Local).map(|(pos, _)| pos).collect();
+        let started: Vec<_> = self.active(SearchPath::Local).map(|(pos, _)| pos).collect();
         for pos in started {
             self.run_local(pos);
         }
@@ -3111,7 +3343,7 @@ impl SearchWindow {
         }
         self.server_started = true;
         let started: Vec<_> = self
-            .active(SourceKind::Server)
+            .active(SearchPath::Server)
             .map(|(pos, _)| pos)
             .collect();
         for pos in started {
@@ -3162,9 +3394,9 @@ impl SearchWindow {
         if state.is_searching() {
             return;
         }
-        match state.source.kind {
-            SourceKind::Local if self.local_started => self.run_local(pos),
-            SourceKind::Server if self.server_started => self.run_server(pos),
+        match state.search_path() {
+            SearchPath::Local if self.local_started => self.run_local(pos),
+            SearchPath::Server if self.server_started => self.run_server(pos),
             _ => {}
         }
     }
@@ -3186,6 +3418,19 @@ impl SearchWindow {
         if state.in_flight_generation == Some(generation) {
             state.in_flight_generation = None;
             state.streaming = false;
+        }
+    }
+
+    /// Searches a checked Source again for the current Query: now, or once its
+    /// running search has answered.
+    fn refresh_source(&mut self, pos: usize) {
+        if !self.sources[pos].checked {
+            return;
+        }
+        if self.sources[pos].is_searching() {
+            self.sources[pos].refresh_pending = true;
+        } else {
+            self.search_source_if_started(pos);
         }
     }
 

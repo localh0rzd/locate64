@@ -66,7 +66,14 @@ fn settle(w: &mut SearchWindow, searcher: &LocalSearcher) {
             | Cmd::ScheduleHistoryPause { .. }
             | Cmd::SaveSearch { .. }
             | Cmd::LoadViewSettings { .. }
-            | Cmd::PersistViewSettings { .. } => None,
+            | Cmd::PersistViewSettings { .. }
+            // TODO(search-window/16): web-only commands, never sent to the native GUI.
+            | Cmd::LookUpExportSize { .. }
+            | Cmd::SyncSource { .. }
+            | Cmd::CancelSync { .. }
+            | Cmd::DiscardSyncedIndex { .. }
+            | Cmd::SetLanguage { .. }
+            | Cmd::UserMenuAction { .. } => None,
         };
         if let Some(event) = event {
             w.send(event);
