@@ -604,7 +604,7 @@ fn unchecking_a_source_with_a_running_server_search_cancels_it() {
         checked: false,
     });
     assert_eq!(
-        w.drain_commands(),
+        searching_commands(&mut w),
         [Cmd::CancelServerSearch {
             generation: g,
             source: srv()
@@ -828,6 +828,15 @@ fn rechecking_a_local_source_searches_only_that_source_and_shows_its_new_hits() 
     assert!(w.view().rows.iter().any(|r| r.source == home()));
 }
 
+/// The queued commands without view-settings requests, which a Source toggle
+/// can add (search-window/13).
+fn searching_commands(w: &mut SearchWindow) -> Vec<Cmd> {
+    w.drain_commands()
+        .into_iter()
+        .filter(|c| !matches!(c, Cmd::LoadViewSettings { .. }))
+        .collect()
+}
+
 #[test]
 fn checking_a_source_with_no_query_or_a_pending_search_emits_nothing() {
     let mut w = mixed();
@@ -839,7 +848,7 @@ fn checking_a_source_with_no_query_or_a_pending_search_emits_nothing() {
         source: srv(),
         checked: true,
     });
-    assert!(w.drain_commands().is_empty());
+    assert!(searching_commands(&mut w).is_empty());
     let (_g, _) = type_text(&mut w, "report");
     w.drain_commands();
     w.send(Ev::SourceToggled {
@@ -851,7 +860,7 @@ fn checking_a_source_with_no_query_or_a_pending_search_emits_nothing() {
         checked: true,
     });
     assert!(
-        w.drain_commands().is_empty(),
+        searching_commands(&mut w).is_empty(),
         "the pending timers will cover it"
     );
 }

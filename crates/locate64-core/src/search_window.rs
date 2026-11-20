@@ -33,6 +33,14 @@ pub const LOCAL_HIT_LIMIT: usize = 10_000;
 /// Most Queries History keeps. Hosts that persist History should cap it at
 /// the same number.
 pub const HISTORY_LIMIT: usize = 100;
+/// Smallest and largest thumbnail size (pixels), and the default.
+pub const MIN_THUMBNAIL_SIZE: u32 = 48;
+pub const MAX_THUMBNAIL_SIZE: u32 = 320;
+pub const DEFAULT_THUMBNAIL_SIZE: u32 = 128;
+/// Smallest and largest Preview pane width (pixels), and the default.
+pub const MIN_PREVIEW_WIDTH: u32 = 200;
+pub const MAX_PREVIEW_WIDTH: u32 = 900;
+pub const DEFAULT_PREVIEW_WIDTH: u32 = 360;
 /// How long a search's Hits must stand before its Query counts as used.
 const HISTORY_PAUSE_MS: u32 = 2000;
 
@@ -214,6 +222,56 @@ pub enum ViewMode {
     Thumbnails,
 }
 
+/// The view settings remembered per Database: what the host stores and hands
+/// back when that Database is the active scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewSettings {
+    /// The results view.
+    pub view: ViewMode,
+    /// The optional Details columns shown, in the order they were added.
+    pub optional_columns: Vec<Column>,
+    /// How the Hits are ordered.
+    pub sort: Order,
+    /// Whether the Preview pane is open.
+    pub preview_open: bool,
+    /// The Preview pane's width in pixels.
+    pub preview_width: u32,
+    /// The thumbnail size in pixels (used in Thumbnails view).
+    pub thumbnail_size: u32,
+}
+
+impl ViewSettings {
+    /// The settings with sizes clamped to their ranges and the optional
+    /// columns de-duplicated and stripped of default columns.
+    pub fn sanitized(mut self) -> ViewSettings {
+        self.preview_width = self
+            .preview_width
+            .clamp(MIN_PREVIEW_WIDTH, MAX_PREVIEW_WIDTH);
+        self.thumbnail_size = self
+            .thumbnail_size
+            .clamp(MIN_THUMBNAIL_SIZE, MAX_THUMBNAIL_SIZE);
+        let mut columns: Vec<Column> = Vec::new();
+        for column in self.optional_columns {
+            ColumnOp::Added(column).apply(&mut columns);
+        }
+        self.optional_columns = columns;
+        self
+    }
+}
+
+impl Default for ViewSettings {
+    fn default() -> ViewSettings {
+        ViewSettings {
+            view: ViewMode::Details,
+            optional_columns: Vec::new(),
+            sort: Order::Ranked,
+            preview_open: false,
+            preview_width: DEFAULT_PREVIEW_WIDTH,
+            thumbnail_size: DEFAULT_THUMBNAIL_SIZE,
+        }
+    }
+}
+
 /// An Action bar / context-menu item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -293,6 +351,31 @@ struct RowData {
 /// Something that happened, reported by the host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SearchWindowEvent {
+    /// The window opened: ask the host for the stored view settings of the
+    /// active Database (see [`SearchWindowCommand::LoadViewSettings`], which a
+    /// change of the active Database emits as well). Hosts send it right
+    /// after constructing the window; until the answer arrives nothing is
+    /// persisted, and the user's changes are kept over the answer.
+    Opened,
+    /// A view was chosen in the view switcher.
+    ViewSwitched(ViewMode),
+    /// The thumbnail size slider moved. Ignored outside Thumbnails view.
+    /// Hosts send it when the drag ends, not per pixel: every change is persisted.
+    ThumbnailSizeChanged(u32),
+    /// The Preview pane was toggled (Space, or the toolbar button).
+    PreviewToggled,
+    /// The Preview pane was resized. Hosts send it when the drag ends, not per
+    /// pixel: every change is persisted.
+    PreviewWidthChanged(u32),
+    /// Answer to [`SearchWindowCommand::LoadViewSettings`]: what is stored for
+    /// the Database, `None` if nothing is (defaults apply). Ignored unless a
+    /// load for that Database is pending (a late or duplicate answer).
+    ViewSettingsLoaded {
+        /// The Database.
+        database: SourceId,
+        /// The stored settings.
+        settings: Option<ViewSettings>,
+    },
     /// A Server's Remap rules were loaded or edited, in priority order (the
     /// first rule that matches a Published path wins, ADR-0006). They apply
     /// to Hits of that Server's Sources only; local Hits are never remapped.
@@ -540,6 +623,21 @@ pub enum SearchWindowEvent {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SearchWindowCommand {
+    /// Read the stored view settings of `database` and answer with
+    /// `ViewSettingsLoaded`. Emitted on `Opened` and whenever `database`
+    /// becomes the only checked Source (the active scope).
+    LoadViewSettings {
+        /// The Database.
+        database: SourceId,
+    },
+    /// Store the view settings of `database`, the active scope. Emitted when
+    /// a view setting changes, never for settings that were just restored.
+    PersistViewSettings {
+        /// The Database.
+        database: SourceId,
+        /// The settings to remember.
+        settings: ViewSettings,
+    },
     /// Check which of these local paths exist and answer with `PathsChecked`
     /// (native). The paths are those of selected Hits: remapped paths of
     /// Server Hits and the as-indexed paths of local Hits.
@@ -909,6 +1007,13 @@ pub struct ViewState {
     pub view_mode: ViewMode,
     /// Whether the Preview pane is open (Space in the results).
     pub preview_open: bool,
+    /// The Preview pane's width in pixels; kept while it is closed.
+    pub preview_width: u32,
+    /// What the open Preview pane shows: the focused Hit, if it is still
+    /// shown. The row carries the Hit's Folder size and Entry count.
+    pub preview_target: Option<Row>,
+    /// The thumbnail size in pixels; present only in Thumbnails view.
+    pub thumbnail_size: Option<u32>,
 }
 
 /// One Source with everything the window holds for it.
@@ -1034,9 +1139,10 @@ pub struct SearchWindow {
     sidebar_collapsed: bool,
     /// A Server-search pause timer is scheduled for the current Query.
     server_pause_scheduled: bool,
-    sort: Order,
-    /// The optional columns shown, in the order they were added.
-    optional_columns: Vec<Column>,
+    /// The view settings in force: view, sort, optional columns, Preview
+    /// pane and thumbnail size. The one copy; what the host remembers per
+    /// Database is a clone of it.
+    settings: ViewSettings,
     /// Cursor in `typed`, in characters.
     cursor: usize,
     /// Chips added with "+ filter" that may be empty.
@@ -1075,14 +1181,150 @@ pub struct SearchWindow {
     /// The Hit the arrow keys move from.
     focused_hit: Option<HitKey>,
     context_menu_open: bool,
-    view_mode: ViewMode,
-    preview_open: bool,
+    /// The Database whose view settings are remembered: the only checked Source.
+    settings_scope: Option<SourceId>,
+    /// The Database a `LoadViewSettings` was asked for and not yet answered.
+    /// Nothing is persisted meanwhile, so settings left over from before the
+    /// scope changed are never written under it.
+    pending_load: Option<SourceId>,
+    /// What the user changed while the load was pending; merged with the
+    /// loaded settings when they arrive.
+    edits_during_load: LoadEdits,
+}
+
+/// A change to the optional columns, kept as an operation so it can be
+/// replayed onto the stored list.
+#[derive(Clone, Copy)]
+enum ColumnOp {
+    Added(Column),
+    Removed(Column),
+}
+
+impl ColumnOp {
+    fn apply(self, columns: &mut Vec<Column>) {
+        match self {
+            ColumnOp::Added(c) => {
+                if !c.is_default() && !columns.contains(&c) {
+                    columns.push(c);
+                }
+            }
+            ColumnOp::Removed(c) => columns.retain(|x| *x != c),
+        }
+    }
+}
+
+/// The user's changes during a pending load: for each setting, its latest
+/// value if the user changed it. The sort counts only when the user chose it.
+#[derive(Default)]
+struct LoadEdits {
+    /// The settings in force when the load began.
+    before: ViewSettings,
+    view: Option<ViewMode>,
+    sort: Option<Order>,
+    preview_open: Option<bool>,
+    preview_width: Option<u32>,
+    thumbnail_size: Option<u32>,
+    /// The optional columns after the user's latest column change.
+    columns: Option<Vec<Column>>,
+}
+
+/// Whether Hits can be sorted by `order` with these optional columns shown.
+fn sortable_with(order: Order, optional: &[Column]) -> bool {
+    match order {
+        Order::Ranked => true,
+        Order::By(key, _) => DEFAULT_COLUMNS
+            .iter()
+            .chain(optional)
+            .any(|c| c.sort_key() == Some(key)),
+    }
+}
+
+/// Notes `after` in `slot` if the event changed it from `before`.
+fn edit<T: PartialEq + Clone>(slot: &mut Option<T>, before: &T, after: &T) {
+    if before != after {
+        *slot = Some(after.clone());
+    }
+}
+
+impl LoadEdits {
+    fn begin(before: ViewSettings) -> LoadEdits {
+        LoadEdits {
+            before,
+            ..LoadEdits::default()
+        }
+    }
+
+    /// Notes what one event changed. `user_sort` is whether the event was a
+    /// sort the user chose, not the fallback to Ranked of a removed column.
+    fn record(&mut self, before: &ViewSettings, after: &ViewSettings, user_sort: bool) {
+        edit(&mut self.view, &before.view, &after.view);
+        if user_sort {
+            edit(&mut self.sort, &before.sort, &after.sort);
+        } else if before.sort != after.sort {
+            // The fallback of a removed column: the sort the user chose is gone.
+            self.sort = None;
+        }
+        edit(
+            &mut self.preview_open,
+            &before.preview_open,
+            &after.preview_open,
+        );
+        edit(
+            &mut self.preview_width,
+            &before.preview_width,
+            &after.preview_width,
+        );
+        edit(
+            &mut self.thumbnail_size,
+            &before.thumbnail_size,
+            &after.thumbnail_size,
+        );
+        edit(
+            &mut self.columns,
+            &before.optional_columns,
+            &after.optional_columns,
+        );
+    }
+
+    /// The loaded settings with the edits laid over them. An edit that ends
+    /// where it started is dropped; the columns change by their net
+    /// difference from the start (removals, then additions); a sort the
+    /// merged columns cannot show keeps the loaded sort. The result is
+    /// sanitized.
+    fn merge(mut self, loaded: ViewSettings) -> ViewSettings {
+        let pre = &self.before;
+        self.view.take_if(|v| *v == pre.view);
+        self.sort.take_if(|v| *v == pre.sort);
+        self.preview_open.take_if(|v| *v == pre.preview_open);
+        self.preview_width.take_if(|v| *v == pre.preview_width);
+        self.thumbnail_size.take_if(|v| *v == pre.thumbnail_size);
+
+        let mut merged = loaded.sanitized();
+        if let Some(after) = &self.columns {
+            for removed in pre.optional_columns.iter().filter(|c| !after.contains(c)) {
+                ColumnOp::Removed(*removed).apply(&mut merged.optional_columns);
+            }
+            for added in after.iter().filter(|c| !pre.optional_columns.contains(c)) {
+                ColumnOp::Added(*added).apply(&mut merged.optional_columns);
+            }
+        }
+        merged.view = self.view.unwrap_or(merged.view);
+        merged.preview_open = self.preview_open.unwrap_or(merged.preview_open);
+        merged.preview_width = self.preview_width.unwrap_or(merged.preview_width);
+        merged.thumbnail_size = self.thumbnail_size.unwrap_or(merged.thumbnail_size);
+        if let Some(sort) = self.sort
+            && sortable_with(sort, &merged.optional_columns)
+        {
+            merged.sort = sort;
+        }
+        merged
+    }
 }
 
 impl SearchWindow {
     /// A window over the given Sources, showing the Start panel.
     pub fn new(sources: Vec<Source>, platform: Platform) -> SearchWindow {
-        SearchWindow {
+        let mut window = SearchWindow {
             sources: sources
                 .into_iter()
                 .map(|source| SourceState {
@@ -1116,8 +1358,7 @@ impl SearchWindow {
             server_started: false,
             sidebar_collapsed: false,
             server_pause_scheduled: false,
-            sort: Order::Ranked,
-            optional_columns: Vec::new(),
+            settings: ViewSettings::default(),
             cursor: 0,
             added_chips: Vec::new(),
             chip_notice: None,
@@ -1139,9 +1380,16 @@ impl SearchWindow {
             selection_touched: false,
             focused_hit: None,
             context_menu_open: false,
-            view_mode: ViewMode::Details,
-            preview_open: false,
+            settings_scope: None,
+            pending_load: None,
+            edits_during_load: LoadEdits::default(),
+        };
+        window.settings_scope = window.current_scope();
+        // Nothing is persisted before the stored settings are known.
+        if let Some(database) = window.settings_scope.clone() {
+            window.begin_load(database);
         }
+        window
     }
 
     /// Feeds one event to the model.
@@ -1152,10 +1400,19 @@ impl SearchWindow {
             E::HitClicked { .. } | E::SelectAll | E::ContextMenuRequested { .. }
         );
         self.selection_touched = false;
+        let answers_load = matches!(event, E::ViewSettingsLoaded { .. });
+        let settings_before = self.settings.clone();
+        let scope_before = self.settings_scope.clone();
+        let user_sort = matches!(event, E::ColumnClicked(_) | E::SortReset);
         let remap_event = matches!(event, E::RemapRulesChanged { .. });
         let revision = self.hits_revision;
         let adopted = self.hits_generation;
         self.handle(event);
+        if self.pending_load.is_some() && !answers_load {
+            self.edits_during_load
+                .record(&settings_before, &self.settings, user_sort);
+        }
+        self.track_view_settings(settings_before, scope_before, answers_load);
         // A key counts as a selection event only if it moved the selection.
         let selection_event = selection_event || self.selection_touched;
         let mut refresh = selection_event || remap_event;
@@ -1179,8 +1436,117 @@ impl SearchWindow {
         }
     }
 
+    /// The Database the remembered view settings belong to: the only checked
+    /// Source, if there is exactly one.
+    fn current_scope(&self) -> Option<SourceId> {
+        let mut checked = self.sources.iter().filter(|s| s.checked);
+        let first = checked.next()?;
+        checked.next().is_none().then(|| first.source.id.clone())
+    }
+
+    /// Starts waiting for the stored settings of `database`.
+    fn begin_load(&mut self, database: SourceId) {
+        self.pending_load = Some(database);
+        self.edits_during_load = LoadEdits::begin(self.settings.clone());
+    }
+
+    /// Asks the host for the stored settings of `database`; edits made since
+    /// the wait began (at construction, say) are kept.
+    fn request_view_settings(&mut self, database: SourceId) {
+        if self.pending_load.as_ref() != Some(&database) {
+            self.begin_load(database.clone());
+        }
+        self.commands
+            .push(SearchWindowCommand::LoadViewSettings { database });
+    }
+
+    fn persist_view_settings(&mut self, database: SourceId) {
+        self.commands
+            .push(SearchWindowCommand::PersistViewSettings {
+                database,
+                settings: self.settings.clone(),
+            });
+    }
+
+    /// After an event: ask for the settings of a newly active Database, or
+    /// persist a change of the current ones (not while a load is pending, and
+    /// not for the answer to a load itself).
+    fn track_view_settings(
+        &mut self,
+        before: ViewSettings,
+        scope_before: Option<SourceId>,
+        answers_load: bool,
+    ) {
+        let scope = self.current_scope();
+        if scope != scope_before {
+            self.settings_scope = scope.clone();
+            self.pending_load = None;
+            if let Some(database) = scope {
+                self.request_view_settings(database);
+            }
+            return;
+        }
+        if self.settings != before
+            && !answers_load
+            && self.pending_load.is_none()
+            && let Some(database) = scope
+        {
+            self.persist_view_settings(database);
+        }
+    }
+
+    /// Makes sanitized `settings` the settings in force, with one `set_sort`
+    /// call; a sort the columns cannot show becomes Ranked.
+    fn apply_view_settings(&mut self, mut settings: ViewSettings) {
+        let sort = std::mem::replace(&mut settings.sort, self.settings.sort);
+        self.settings = settings;
+        let shown = &self.settings.optional_columns;
+        self.set_sort(if sortable_with(sort, shown) {
+            sort
+        } else {
+            Order::Ranked
+        });
+    }
+
+    /// The loaded settings arrived: apply them with the user's changes made
+    /// meanwhile merged in, persisting only if that differs from what is stored.
+    fn settings_loaded(&mut self, settings: ViewSettings) {
+        self.pending_load = None;
+        let edits = std::mem::take(&mut self.edits_during_load);
+        let stored = settings.clone().sanitized();
+        let merged = edits.merge(settings);
+        let changed = merged != stored;
+        self.apply_view_settings(merged);
+        if changed && let Some(database) = self.settings_scope.clone() {
+            self.persist_view_settings(database);
+        }
+    }
+
     fn handle(&mut self, event: SearchWindowEvent) {
         match event {
+            SearchWindowEvent::Opened => {
+                if let Some(database) = self.settings_scope.clone() {
+                    self.request_view_settings(database);
+                }
+            }
+            SearchWindowEvent::ViewSwitched(view) => self.settings.view = view,
+            SearchWindowEvent::ThumbnailSizeChanged(size) => {
+                if self.settings.view == ViewMode::Thumbnails {
+                    self.settings.thumbnail_size =
+                        size.clamp(MIN_THUMBNAIL_SIZE, MAX_THUMBNAIL_SIZE);
+                }
+            }
+            SearchWindowEvent::PreviewToggled => {
+                self.settings.preview_open = !self.settings.preview_open
+            }
+            SearchWindowEvent::PreviewWidthChanged(width) => {
+                self.settings.preview_width = width.clamp(MIN_PREVIEW_WIDTH, MAX_PREVIEW_WIDTH);
+            }
+            SearchWindowEvent::ViewSettingsLoaded { database, settings } => {
+                if self.pending_load.as_ref() == Some(&database) {
+                    self.settings_loaded(settings.unwrap_or_default());
+                }
+            }
             SearchWindowEvent::HitClicked { hit, modifier } => {
                 self.context_menu_open = false;
                 self.click(hit, modifier);
@@ -1355,7 +1721,7 @@ impl SearchWindow {
                 if let Some(anchor) = &anchor {
                     // Rows only arrive, so the anchor only moves down: by the
                     // batch's Hits that sort before it.
-                    let order = self.sort;
+                    let order = self.settings.sort;
                     let anchor_key = hit_fold_key(order, &anchor.hit);
                     let above = hits
                         .iter()
@@ -1502,7 +1868,7 @@ impl SearchWindow {
                 if !self.shown_columns().contains(&column) {
                     return;
                 }
-                self.set_sort(match self.sort {
+                self.set_sort(match self.settings.sort {
                     Order::By(k, Direction::Ascending) if k == key => {
                         Order::By(key, Direction::Descending)
                     }
@@ -1511,18 +1877,11 @@ impl SearchWindow {
             }
             SearchWindowEvent::SortReset => self.set_sort(Order::Ranked),
             SearchWindowEvent::ColumnAdded(column) => {
-                if !column.is_default() && !self.optional_columns.contains(&column) {
-                    self.optional_columns.push(column);
-                }
+                ColumnOp::Added(column).apply(&mut self.settings.optional_columns);
             }
             SearchWindowEvent::ColumnRemoved(column) => {
-                let had = self.optional_columns.contains(&column);
-                self.optional_columns.retain(|c| *c != column);
-                if had
-                    && column
-                        .sort_key()
-                        .is_some_and(|k| matches!(self.sort, Order::By(sorted, _) if sorted == k))
-                {
+                ColumnOp::Removed(column).apply(&mut self.settings.optional_columns);
+                if !sortable_with(self.settings.sort, &self.settings.optional_columns) {
                     self.set_sort(Order::Ranked);
                 }
             }
@@ -1667,7 +2026,7 @@ impl SearchWindow {
 
     /// The rows of the checked Sources, in display order.
     fn ordered_rows(&self) -> Vec<RowData> {
-        let order = self.sort;
+        let order = self.settings.sort;
         let mut rows: Vec<(usize, String, RowData)> = self
             .sources
             .iter()
@@ -1997,6 +2356,14 @@ impl SearchWindow {
                     None => ("count", MessageArg::Number(count)),
                 }],
             });
+        let preview_target = self
+            .settings
+            .preview_open
+            .then(|| {
+                let focused = self.focused_hit.as_ref()?;
+                rows.iter().find(|r| &r.key() == focused).cloned()
+            })
+            .flatten();
         let rows_empty = rows.is_empty();
         let rows_len = rows.len();
         let streaming = (self.hits_generation == Some(self.generation))
@@ -2033,7 +2400,7 @@ impl SearchWindow {
             } else {
                 Mode::Results
             },
-            sort: self.sort,
+            sort: self.settings.sort,
             columns: self.shown_columns(),
             show_source_column: checked().count() > 1,
             rows,
@@ -2063,8 +2430,12 @@ impl SearchWindow {
             context_menu_open: self.context_menu_open,
             focus: self.focus,
             focused_hit: self.focused_hit.clone().filter(|k| shown_keys.contains(k)),
-            view_mode: self.view_mode,
-            preview_open: self.preview_open,
+            view_mode: self.settings.view,
+            preview_open: self.settings.preview_open,
+            preview_width: self.settings.preview_width,
+            preview_target,
+            thumbnail_size: (self.settings.view == ViewMode::Thumbnails)
+                .then_some(self.settings.thumbnail_size),
         }
     }
 
@@ -2127,7 +2498,7 @@ impl SearchWindow {
             }
             Key::Enter if results && command => self.invoke(Action::OpenFolder),
             Key::Enter if results => self.invoke(Action::Open),
-            Key::Space if results && !command => self.preview_open = !self.preview_open,
+            Key::Space if results && !command => self.handle(SearchWindowEvent::PreviewToggled),
             Key::Menu | Key::F10 if results => {
                 let plain_f10 = key == Key::F10 && !modifiers.shift;
                 if !plain_f10 && let Some(hit) = self.focused_hit.clone() {
@@ -2165,9 +2536,9 @@ impl SearchWindow {
                     });
                 }
             }
-            '1' => self.view_mode = ViewMode::Details,
-            '2' => self.view_mode = ViewMode::List,
-            '3' => self.view_mode = ViewMode::Thumbnails,
+            '1' => self.handle(SearchWindowEvent::ViewSwitched(ViewMode::Details)),
+            '2' => self.handle(SearchWindowEvent::ViewSwitched(ViewMode::List)),
+            '3' => self.handle(SearchWindowEvent::ViewSwitched(ViewMode::Thumbnails)),
             // In the Query field these belong to the text field.
             'c' if focus == Focus::Results => self.invoke(Action::CopyPath),
             'a' if focus == Focus::Results => self.handle(SearchWindowEvent::SelectAll),
@@ -2343,7 +2714,7 @@ impl SearchWindow {
     fn shown_columns(&self) -> Vec<Column> {
         DEFAULT_COLUMNS
             .into_iter()
-            .chain(self.optional_columns.iter().copied())
+            .chain(self.settings.optional_columns.iter().copied())
             .collect()
     }
 
@@ -2356,10 +2727,10 @@ impl SearchWindow {
     /// While one is held, the search keeps its generation and only the Sources
     /// that need it are searched again.
     fn set_sort(&mut self, sort: Order) {
-        if sort == self.sort {
+        if sort == self.settings.sort {
             return;
         }
-        self.sort = sort;
+        self.settings.sort = sort;
         self.scroll_top = 0;
         self.new_above = 0;
         if self.is_start_panel() || !self.sources.iter().any(|s| s.needs_search_on_resort()) {
@@ -2636,7 +3007,7 @@ impl SearchWindow {
             source: self.sources[pos].source.id.clone(),
             query: self.query.clone(),
             parsed: self.parsed.clone(),
-            order: self.sort,
+            order: self.settings.sort,
         });
     }
 
@@ -2654,7 +3025,7 @@ impl SearchWindow {
             generation: self.generation,
             source: self.sources[pos].source.id.clone(),
             query: self.query.clone(),
-            order: self.sort,
+            order: self.settings.sort,
         });
     }
 

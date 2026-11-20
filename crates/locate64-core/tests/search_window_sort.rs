@@ -242,9 +242,21 @@ fn removing_the_sorted_column_of_a_capped_result_searches_again_in_ranked_order(
 #[test]
 fn sorting_a_complete_result_does_not_search_again() {
     let mut w = window_with(&fixture(), "report", false);
+    w.send(Ev::Opened);
+    w.send(Ev::ViewSettingsLoaded {
+        database: SourceId::new("home"),
+        settings: None,
+    });
+    w.drain_commands();
     w.send(Ev::ColumnClicked(Column::Size));
     w.send(Ev::SortReset);
-    assert!(w.drain_commands().is_empty());
+    // Only view-settings persistence (search-window/13), no search.
+    let cmds = w.drain_commands();
+    assert_eq!(cmds.len(), 2, "{cmds:?}");
+    assert!(
+        cmds.iter()
+            .all(|c| matches!(c, Cmd::PersistViewSettings { .. }))
+    );
 }
 
 #[test]

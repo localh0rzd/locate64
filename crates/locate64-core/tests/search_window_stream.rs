@@ -21,6 +21,14 @@ fn hits(letters: &[&str]) -> Vec<Hit> {
     index.search(&Query::parse("f-").unwrap())
 }
 
+/// The queued commands without view-settings persistence (search-window/13).
+fn search_commands(w: &mut SearchWindow) -> Vec<Cmd> {
+    w.drain_commands()
+        .into_iter()
+        .filter(|c| !matches!(c, Cmd::PersistViewSettings { .. }))
+        .collect()
+}
+
 fn names(w: &SearchWindow) -> Vec<String> {
     w.view()
         .rows
@@ -336,7 +344,7 @@ fn a_column_click_during_a_stream_resorts_locally_without_touching_the_search() 
     w.send(batch(g, &["0"]));
     w.drain_commands();
     w.send(Ev::ColumnClicked(Column::Name)); // Name ascending to descending
-    assert_eq!(w.drain_commands(), vec![]);
+    assert_eq!(search_commands(&mut w), vec![]);
     let v = w.view();
     assert!(v.streaming.is_some());
     assert_eq!((v.scroll_top, v.new_above), (0, 0));
@@ -352,7 +360,7 @@ fn a_column_click_on_a_capped_stream_result_does_not_search_again() {
     w.send(trailer(g, 2, true, false));
     w.drain_commands();
     w.send(Ev::ColumnClicked(Column::Name));
-    assert_eq!(w.drain_commands(), vec![]);
+    assert_eq!(search_commands(&mut w), vec![]);
     assert_eq!(names(&w), ["f-b", "f-a"]);
 }
 

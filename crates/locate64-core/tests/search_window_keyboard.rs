@@ -517,10 +517,18 @@ fn printable_keys_with_the_panel_focused_go_to_the_query() {
 #[test]
 fn keys_that_do_not_change_the_selection_do_not_recheck_paths() {
     let mut w = window();
+    w.send(Ev::Opened);
+    w.send(Ev::ViewSettingsLoaded {
+        database: SourceId::new("home"),
+        settings: None,
+    });
     press(&mut w, Key::Down, NONE);
     // Left unanswered: a selection event would ask again.
     w.drain_commands();
     press(&mut w, Key::Space, NONE);
     press(&mut w, ch('l'), CTRL);
-    assert!(w.drain_commands().is_empty());
+    // Toggling the Preview is persisted (search-window/13), but asks for no path checks.
+    let cmds = w.drain_commands();
+    assert_eq!(cmds.len(), 1, "{cmds:?}");
+    assert!(matches!(cmds[0], Cmd::PersistViewSettings { .. }));
 }

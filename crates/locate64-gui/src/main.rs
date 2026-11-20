@@ -198,6 +198,11 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
             SearchWindowCommand::AppendHistory { .. }
             | SearchWindowCommand::ScheduleHistoryPause { .. }
             | SearchWindowCommand::SaveSearch { .. } => {}
+            // TODO(search-window/16): store PersistViewSettings per Database,
+            // answer LoadViewSettings with ViewSettingsLoaded, and send
+            // `Opened` once after constructing the window.
+            SearchWindowCommand::LoadViewSettings { .. }
+            | SearchWindowCommand::PersistViewSettings { .. } => {}
         }
     }
 }
