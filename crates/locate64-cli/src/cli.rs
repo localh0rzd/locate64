@@ -35,7 +35,15 @@ pub enum Command {
     /// file. `--data-dir` wins over both. Without any of them the Server keeps
     /// its state in `<data dir>/locate64/server`, apart from the Index files
     /// of `locate64 update`.
-    Serve,
+    Serve(ServeArgs),
+}
+
+#[derive(Args)]
+pub struct ServeArgs {
+    /// Serve plain HTTP, for a LAN or a proxy that terminates TLS (same as
+    /// `LOCATE64_TLS=off`)
+    #[arg(long)]
+    pub insecure_http: bool,
 }
 
 #[derive(Args)]

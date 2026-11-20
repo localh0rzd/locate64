@@ -29,10 +29,20 @@ pub fn random_token() -> String {
 }
 
 /// The `Set-Cookie` value of the session cookie; `max_age` 0 clears it.
-pub fn session_cookie_header(value: &str, max_age: u64) -> HeaderValue {
-    // NOTE: `Secure` is added once the Server terminates TLS (server/13).
+///
+/// `Secure` is set when the Server terminates TLS; behind a proxy that does
+/// it, the browser sees HTTPS but the Server cannot, so it leaves it out.
+/// The cookie is scoped to the base path (`/` when there is none).
+pub fn session_cookie_header(
+    value: &str,
+    max_age: u64,
+    secure: bool,
+    base_path: &str,
+) -> HeaderValue {
+    let path = if base_path.is_empty() { "/" } else { base_path };
+    let secure = if secure { "; Secure" } else { "" };
     HeaderValue::from_str(&format!(
-        "{SESSION_COOKIE}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}"
+        "{SESSION_COOKIE}={value}; Path={path}; HttpOnly; SameSite=Strict{secure}; Max-Age={max_age}"
     ))
     .expect("cookie characters are valid")
 }

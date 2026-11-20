@@ -87,7 +87,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match &cli.command {
         // the Server's `--config` is its optional seed file, not the local config
-        Command::Serve => serve_cmd::run(&cli),
+        Command::Serve(args) => serve_cmd::run(&cli, args),
         Command::Update(args) => load_env(&cli).and_then(|env| update_cmd::run(&env, args)),
         Command::Search(args) => load_env(&cli).and_then(|env| search_cmd::run(&env, args)),
     };

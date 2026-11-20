@@ -4,7 +4,7 @@
 
 **Blocked by:** 07
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] Configured cert/key are used; a client trusting that CA connects
 - [ ] First run without a cert generates one, logs its fingerprint, and reuses it on restart

@@ -11,8 +11,10 @@ mod ratelimit;
 mod results;
 mod schedule;
 mod seed;
+mod serve;
 mod store;
 mod stream;
+mod tls;
 mod updates;
 
 pub use access::{Effect, Permission};
@@ -36,6 +38,60 @@ pub struct ServerOptions {
     pub log: Option<LogSink>,
     pub search: SearchSettings,
     pub updates: UpdateSettings,
+    pub tls: Tls,
+    /// Every route, `/healthz` included, lives under this prefix (`/locate64`);
+    /// empty serves at the root.
+    pub base_path: BasePath,
+    /// How long a shutdown lets requests and Updates finish before it drops
+    /// the requests still open.
+    pub shutdown_grace: std::time::Duration,
+}
+
+/// A validated base path: empty (the root) or `/a/b`, with a leading slash,
+/// no trailing one, and segments of unreserved URL characters only, so that
+/// they cannot be mistaken for route syntax.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BasePath(String);
+
+impl BasePath {
+    /// `locate64/`, `/locate64` and `/locate64/` are all `/locate64`; an
+    /// empty text or `/` is the root. The error says what is wrong.
+    pub fn parse(text: &str) -> Result<BasePath, String> {
+        let trimmed = text.trim().trim_matches('/');
+        for segment in trimmed.split('/').filter(|_| !trimmed.is_empty()) {
+            let ok = !segment.is_empty()
+                && segment
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~'));
+            if !ok {
+                return Err(format!(
+                    "`{text}` is not a base path like /locate64 (letters, digits, `-`, `.`, `_`, `~` between slashes)"
+                ));
+            }
+        }
+        Ok(BasePath(if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!("/{trimmed}")
+        }))
+    }
+
+    /// `""` for the root, else `/a/b`.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// How the Server secures its connections.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Tls {
+    /// Plain HTTP (`--insecure-http`), for a LAN or a TLS-terminating proxy.
+    Off,
+    /// A certificate generated on first run and kept in the data directory;
+    /// its SHA-256 fingerprint is logged on every start.
+    SelfSigned,
+    /// PEM files of the certificate (chain) and its private key.
+    Files { cert: PathBuf, key: PathBuf },
 }
 
 /// Called on an Update's worker thread, with the Database's name, once the
@@ -54,6 +110,10 @@ pub struct UpdateSettings {
     /// can hold Updates at that point. `None` in production.
     #[doc(hidden)]
     pub before_scan: Option<UpdateHook>,
+    /// For tests only: runs once the core Update has returned (its Index is
+    /// written) and before the outcome is recorded. `None` in production.
+    #[doc(hidden)]
+    pub after_write: Option<UpdateHook>,
 }
 
 impl Default for UpdateSettings {
@@ -62,6 +122,7 @@ impl Default for UpdateSettings {
             max_concurrent: 2,
             scheduler_tick: std::time::Duration::from_secs(1),
             before_scan: None,
+            after_write: None,
         }
     }
 }
@@ -126,6 +187,9 @@ impl ServerOptions {
             log: Some(Arc::new(|_: &str| {})),
             search: SearchSettings::default(),
             updates: UpdateSettings::default(),
+            tls: Tls::Off,
+            base_path: BasePath::default(),
+            shutdown_grace: std::time::Duration::from_secs(10),
         }
     }
 
@@ -270,11 +334,36 @@ pub struct RunningServer {
     addr: SocketAddr,
     task: tokio::task::JoinHandle<()>,
     scheduler: tokio::task::JoinHandle<()>,
+    state: Arc<api::AppState>,
+    stop: tokio::sync::watch::Sender<bool>,
+    grace: std::time::Duration,
 }
 
 impl RunningServer {
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Stops accepting connections, cancels in-flight searches and lets
+    /// running Updates finish, each for at most the configured grace period.
+    /// An Update still scanning after that is left behind: Indexes are
+    /// replaced atomically, so the previous Index version stays intact. Updates
+    /// that have not started their scan by now never do.
+    pub async fn shutdown(mut self) {
+        let deadline = tokio::time::Instant::now() + self.grace;
+        self.state.begin_shutdown();
+        self.scheduler.abort();
+        let _ = self.stop.send(true);
+        if tokio::time::timeout_at(deadline, &mut self.task)
+            .await
+            .is_err()
+        {
+            // the grace ran out: drop the connections still open
+            self.task.abort();
+        }
+        while !self.state.updates_idle() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 }
 
@@ -323,16 +412,28 @@ impl Server {
             log(&format!("Admin setup token (one-time): {token}"));
             Some(token)
         };
+        let base_path = options.base_path;
+        let acceptor = tls::acceptor(&options.tls, &options.data_dir, &log)?;
         let state = api::AppState::new(
             store,
-            options.data_dir,
+            options.data_dir.clone(),
             setup_token,
             clock,
             log,
             &options.search,
             &options.updates,
+            api::Deployment {
+                secure_cookies: acceptor.is_some(),
+                base_path: base_path.clone(),
+            },
         );
-        let app = api::router(state.clone());
+        let app = if base_path.as_str().is_empty() {
+            api::router(state.clone())
+        } else {
+            axum::Router::new()
+                .nest(base_path.as_str(), api::router(state.clone()))
+                .fallback(|| async { error::ApiError::not_found() })
+        };
         let listener = tokio::net::TcpListener::bind(options.bind)
             .await
             .map_err(|e| {
@@ -342,18 +443,17 @@ impl Server {
                 ))
             })?;
         let addr = listener.local_addr()?;
-        let scheduler = updates::spawn_scheduler(state, options.updates.scheduler_tick);
-        let task = tokio::spawn(async move {
-            let _ = axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await;
-        });
+        let scheduler = updates::spawn_scheduler(state.clone(), options.updates.scheduler_tick);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let grace = options.shutdown_grace;
+        let task = tokio::spawn(serve::run(listener, acceptor, app, stopped));
         Ok(RunningServer {
             addr,
             task,
             scheduler,
+            state,
+            stop,
+            grace,
         })
     }
 }

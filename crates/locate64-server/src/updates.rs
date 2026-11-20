@@ -84,6 +84,7 @@ pub struct Updates {
     slots: Arc<tokio::sync::Semaphore>,
     planned: Mutex<HashMap<String, Planned>>,
     before_scan: Option<UpdateHook>,
+    after_write: Option<UpdateHook>,
 }
 
 impl Updates {
@@ -97,12 +98,18 @@ impl Updates {
             )),
             planned: Mutex::new(HashMap::new()),
             before_scan: settings.before_scan.clone(),
+            after_write: settings.after_write.clone(),
         }
     }
 
     /// Where the Database's Update is, when it has one in progress.
     pub fn phase(&self, database: &str) -> Option<Phase> {
         self.active.lock().unwrap().get(database).copied()
+    }
+
+    /// Whether no Database is being updated, created or deleted.
+    pub fn is_idle(&self) -> bool {
+        self.active.lock().unwrap().is_empty()
     }
 
     /// Reserves the Database for `phase`; `None` when it is busy already.
@@ -303,6 +310,11 @@ fn scan(app: &AppState, name: &str) -> UpdateOutcome {
     if let Some(hook) = &app.updates.before_scan {
         hook(name);
     }
+    if app.is_shutting_down() {
+        return UpdateOutcome::Failed {
+            why: "the Server is shutting down".into(),
+        };
+    }
     let def = match app.store.database_definition(name) {
         Ok(Some(def)) => def,
         Ok(None) => {
@@ -316,7 +328,11 @@ fn scan(app: &AppState, name: &str) -> UpdateOutcome {
         Ok(def) => def,
         Err(why) => return UpdateOutcome::Failed { why },
     };
-    match update_with(&def, app.data_dir(), &UpdateOptions::default()) {
+    let written = update_with(&def, app.data_dir(), &UpdateOptions::default());
+    if let Some(hook) = &app.updates.after_write {
+        hook(name);
+    }
+    match written {
         Ok(report) => UpdateOutcome::Succeeded {
             entries: report.entries() as u64,
             error_count: report.errors().count() as u64,

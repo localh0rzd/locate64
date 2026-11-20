@@ -49,6 +49,18 @@ pub struct AppState {
     setup_token: Mutex<Option<String>>,
     pub(crate) log: crate::LogSink,
     pub(crate) updates: crate::updates::Updates,
+    deployment: Deployment,
+    shutting_down: std::sync::atomic::AtomicBool,
+    /// Cancellation tokens of the searches in flight, for a shutdown.
+    search_tokens: Mutex<Vec<std::sync::Weak<std::sync::atomic::AtomicBool>>>,
+}
+
+/// How the Server is deployed, as far as responses depend on it.
+pub struct Deployment {
+    /// The session cookie carries `Secure` (the Server terminates TLS).
+    pub secure_cookies: bool,
+    /// The normalised base path (empty or `/a/b`), which scopes the cookie.
+    pub base_path: crate::BasePath,
 }
 
 /// Compares without stopping at the first difference.
@@ -116,6 +128,7 @@ impl AppState {
         log: crate::LogSink,
         settings: &crate::SearchSettings,
         updates: &crate::UpdateSettings,
+        deployment: Deployment,
     ) -> Arc<AppState> {
         Arc::new(AppState {
             store,
@@ -134,7 +147,53 @@ impl AppState {
             before_stream_scan: settings.before_stream_scan.clone(),
             setup_token: Mutex::new(setup_token),
             updates: crate::updates::Updates::new(updates),
+            deployment,
+            shutting_down: std::sync::atomic::AtomicBool::new(false),
+            search_tokens: Mutex::new(Vec::new()),
         })
+    }
+
+    /// From now on no Update starts scanning.
+    /// It also cancels every search in flight.
+    pub fn begin_shutdown(&self) {
+        self.shutting_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for token in self.search_tokens.lock().unwrap().drain(..) {
+            if let Some(token) = token.upgrade() {
+                token.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// A cancellation token for one search: set when it is dropped, and by a
+    /// shutdown (at once when the Server is already shutting down).
+    fn search_cancel(&self) -> crate::stream::CancelOnDrop {
+        let cancel = crate::stream::CancelOnDrop::new();
+        let mut tokens = self.search_tokens.lock().unwrap();
+        tokens.retain(|t| t.strong_count() > 0);
+        tokens.push(Arc::downgrade(&cancel.token()));
+        drop(tokens);
+        if self.is_shutting_down() {
+            cancel.cancel();
+        }
+        cancel
+    }
+
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn updates_idle(&self) -> bool {
+        self.updates.is_idle()
+    }
+
+    fn cookie(&self, value: &str, max_age: u64) -> axum::http::HeaderValue {
+        session_cookie_header(
+            value,
+            max_age,
+            self.deployment.secure_cookies,
+            self.deployment.base_path.as_str(),
+        )
     }
 
     /// The Databases to search, reopened only when an Index file was
@@ -335,10 +394,7 @@ async fn sign_in(
     app.store
         .create_session(&username, &hash_secret(&secret), now + SESSION_LIFETIME)?;
     Ok((
-        [(
-            header::SET_COOKIE,
-            session_cookie_header(&secret, SESSION_LIFETIME),
-        )],
+        [(header::SET_COOKIE, app.cookie(&secret, SESSION_LIFETIME))],
         Json(json!({"username": username})),
     )
         .into_response())
@@ -353,7 +409,7 @@ async fn sign_out(State(app): Shared, user: AuthUser) -> Result<Response, ApiErr
     app.store.delete_session(&hash_secret(&secret))?;
     Ok((
         StatusCode::NO_CONTENT,
-        [(header::SET_COOKIE, session_cookie_header("", 0))],
+        [(header::SET_COOKIE, app.cookie("", 0))],
     )
         .into_response())
 }
@@ -825,7 +881,6 @@ async fn search(
     user: AuthUser,
     ApiJson(req): ApiJson<SearchRequest>,
 ) -> Result<Response, ApiError> {
-    use crate::stream::CancelOnDrop;
     let slot = app
         .searches
         .acquire(&user.username, app.max_searches_per_user)
@@ -842,7 +897,7 @@ async fn search(
 
     // When the request is dropped (the client went away), this stops the
     // paged evaluation; on the threshold it does so on purpose.
-    let paged_cancel = CancelOnDrop::new();
+    let paged_cancel = app.search_cancel();
     if !req.stream || !app.stream_threshold.is_zero() {
         let mut paged = {
             let (app, prepared, slot) = (app.clone(), prepared.clone(), slot.clone());
@@ -891,9 +946,9 @@ fn stream_response(
     prepared: Arc<Prepared>,
     permit: Arc<crate::stream::SearchPermit>,
 ) -> Response {
-    use crate::stream::{CancelOnDrop, LineStream, QUEUED_LINES};
+    use crate::stream::{LineStream, QUEUED_LINES};
     let (tx, rx) = tokio::sync::mpsc::channel(QUEUED_LINES);
-    let cancel = CancelOnDrop::new();
+    let cancel = app.search_cancel();
     let token = cancel.token();
     let header_line = json!({
         "type": "header",
@@ -1141,6 +1196,10 @@ mod tests {
             Arc::new(|_: &str| {}),
             &crate::SearchSettings::default(),
             &crate::UpdateSettings::default(),
+            Deployment {
+                secure_cookies: false,
+                base_path: crate::BasePath::default(),
+            },
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

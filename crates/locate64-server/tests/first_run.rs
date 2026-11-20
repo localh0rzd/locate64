@@ -104,6 +104,8 @@ fn options(data_dir: &Path, seed: Seed) -> ServerOptions {
 async fn start(mut options: ServerOptions) -> Result<Running, StartError> {
     let log = Log::default();
     options.log = Some(log.sink());
+    // these tests talk plain HTTP (a resolved seed defaults to TLS)
+    options.tls = locate64_server::Tls::Off;
     let server = Server::start(options).await?;
     Ok(Running {
         server,

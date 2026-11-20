@@ -678,6 +678,7 @@ fn serve_starts_from_the_environment_alone_and_answers_healthz() {
         .arg("serve")
         .env("LOCATE64_DATA_DIR", dir.path())
         .env("LOCATE64_BIND", "127.0.0.1:0")
+        .env("LOCATE64_TLS", "off")
         .env("LOCATE64_ADMIN_PASSWORD", "pw")
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -721,4 +722,124 @@ fn serve_defaults_to_its_own_subdirectory_of_the_data_dir() {
         "{line}"
     );
     assert!(!dir.path().join("locate64/state.sqlite3").exists());
+}
+
+/// Starts `locate64 serve` with the given extra arguments and environment,
+/// and returns the child with a channel of its stderr lines. The caller must
+/// kill the child.
+fn spawn_serve(
+    dir: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> (std::process::Child, std::sync::mpsc::Receiver<String>) {
+    use std::io::{BufRead, BufReader};
+    let mut command = Command::new(env!("CARGO_BIN_EXE_locate64"));
+    command
+        .arg("serve")
+        .args(args)
+        .env("LOCATE64_DATA_DIR", dir)
+        .env("LOCATE64_BIND", "127.0.0.1:0")
+        .env("LOCATE64_ADMIN_PASSWORD", "pw")
+        .stderr(std::process::Stdio::piped());
+    for (k, v) in env {
+        command.env(k, v);
+    }
+    let mut child = command.spawn().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    (child, rx)
+}
+
+/// The stderr lines up to and including the "listening on" one (waiting at
+/// most 20 seconds in all).
+fn lines_until_listening(rx: &std::sync::mpsc::Receiver<String>) -> Vec<String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut lines = Vec::new();
+    while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+        let Ok(line) = rx.recv_timeout(left) else {
+            break;
+        };
+        let done = line.contains("listening on");
+        lines.push(line);
+        if done {
+            return lines;
+        }
+    }
+    panic!("the Server did not start listening: {lines:?}");
+}
+
+#[test]
+fn serve_with_insecure_http_answers_plain_http() {
+    use std::io::{Read, Write};
+    let dir = TempDir::new().unwrap();
+    let (mut child, rx) = spawn_serve(dir.path(), &["--insecure-http"], &[]);
+    let lines = lines_until_listening(&rx);
+    let listening = lines.last().unwrap();
+    let addr = listening
+        .trim()
+        .rsplit("http://")
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(listening.contains("http://") && !listening.contains("https://"));
+    let mut tcp = std::net::TcpStream::connect(&addr).unwrap();
+    tcp.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    tcp.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut reply = String::new();
+    tcp.read_to_string(&mut reply).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+}
+
+#[test]
+fn serve_without_tls_settings_uses_https_and_prints_the_fingerprint() {
+    let dir = TempDir::new().unwrap();
+    let (mut child, rx) = spawn_serve(dir.path(), &[], &[]);
+    let lines = lines_until_listening(&rx);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("TLS certificate SHA-256 fingerprint: ")),
+        "{lines:?}"
+    );
+    assert!(lines.last().unwrap().contains("https://"), "{lines:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_stops_promptly_on_sigterm() {
+    let dir = TempDir::new().unwrap();
+    let (mut child, rx) = spawn_serve(dir.path(), &["--insecure-http"], &[]);
+    lines_until_listening(&rx);
+    let sent = Command::new("kill")
+        .arg("-TERM")
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("the Server did not stop after SIGTERM");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(status.success(), "{status:?}");
 }

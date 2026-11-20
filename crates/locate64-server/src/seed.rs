@@ -337,6 +337,38 @@ fn take_whole(
     }
 }
 
+/// The TLS setting: `off` serves plain HTTP; `tls_cert` and `tls_key` name
+/// the PEM files to use; with neither, a self-signed certificate is kept in
+/// the data directory.
+fn take_tls(table: &mut toml::Table, env: Env) -> Result<crate::Tls, StartError> {
+    let mode = take_string(table, "tls", "LOCATE64_TLS", env)?;
+    let cert = take_string(table, "tls_cert", "LOCATE64_TLS_CERT", env)?;
+    let key = take_string(table, "tls_key", "LOCATE64_TLS_KEY", env)?;
+    if let Some(mode) = &mode {
+        if mode.trim().eq_ignore_ascii_case("off") {
+            if cert.is_some() || key.is_some() {
+                return Err(seed_error(
+                    "tls",
+                    "`tls` is `off`, so `tls_cert` and `tls_key` would be ignored; remove one side",
+                ));
+            }
+            return Ok(crate::Tls::Off);
+        }
+        return Err(seed_error("tls", format!("`{mode}` is not `off`")));
+    }
+    match (cert, key) {
+        (Some(cert), Some(key)) => Ok(crate::Tls::Files {
+            cert: cert.into(),
+            key: key.into(),
+        }),
+        (None, None) => Ok(crate::Tls::SelfSigned),
+        _ => Err(seed_error(
+            "tls_cert",
+            "`tls_cert` and `tls_key` must be set together",
+        )),
+    }
+}
+
 /// Resolves the Server's settings from an optional seed file and the
 /// environment; a variable beats the file's value for the same setting.
 ///
@@ -363,7 +395,16 @@ fn take_whole(
 ///   (`every <n>m|h|d` or a five-field cron expression in UTC; `schedule` in the
 ///   file);
 /// - `LOCATE64_MAX_CONCURRENT_UPDATES` / `max_concurrent_updates` (Updates
-///   running at once across Databases, default 2, at most 64).
+///   running at once across Databases, default 2, at most 64);
+/// - `LOCATE64_TLS` / `tls` (only `off` is accepted: plain HTTP, for a proxy
+///   or a LAN; unset means TLS), `LOCATE64_TLS_CERT` / `tls_cert` and
+///   `LOCATE64_TLS_KEY` / `tls_key` (PEM files, set together; without them
+///   a self-signed certificate is generated in the data directory and its
+///   fingerprint logged);
+/// - `LOCATE64_BASE_PATH` / `base_path` (a prefix such as `/locate64` for every
+///   route, default none: the root);
+/// - `LOCATE64_SHUTDOWN_GRACE_SECONDS` / `shutdown_grace_seconds` (how long a
+///   shutdown lets requests and Updates finish, default 10).
 ///
 /// The Database part is validated by the core `Config`.
 ///
@@ -453,6 +494,21 @@ pub fn resolve(
             ));
         }
         updates.max_concurrent = n as usize;
+    }
+
+    let tls = take_tls(&mut table, env)?;
+    let base_path = take_string(&mut table, "base_path", "LOCATE64_BASE_PATH", env)?
+        .map(|p| crate::BasePath::parse(&p).map_err(|e| seed_error("base_path", e)))
+        .transpose()?
+        .unwrap_or_default();
+    let mut shutdown_grace = std::time::Duration::from_secs(10);
+    if let Some(n) = take_count_or_zero(
+        &mut table,
+        "shutdown_grace_seconds",
+        "LOCATE64_SHUTDOWN_GRACE_SECONDS",
+        env,
+    )? {
+        shutdown_grace = std::time::Duration::from_secs(n);
     }
 
     let data_dir = match data_dir_override.or(data_dir.map(std::path::PathBuf::from)) {
@@ -555,6 +611,9 @@ pub fn resolve(
     Ok(crate::ServerOptions {
         data_dir,
         bind,
+        tls,
+        base_path,
+        shutdown_grace,
         seed: crate::Seed {
             admin_password: admin_password.filter(|p| !p.is_empty()),
             databases,
