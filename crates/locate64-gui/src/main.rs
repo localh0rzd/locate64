@@ -1,110 +1,117 @@
 use clap::Parser;
 use locate64_core::Config;
 use locate64_core::search_window::{
-    Platform, Row, SearchWindow, SearchWindowCommand, SearchWindowEvent,
+    Platform, SearchWindow, SearchWindowCommand, SearchWindowEvent,
 };
 use locate64_core::search_window::{Source, SourceId};
 use locate64_gui::LocalSearcher;
-use locate64_gui::desktop::{ActionHost, HostEvent, NativePlatform, open_many_declined};
-use locate64_gui::format::{empty_state_text, message_text, row_cells, sidebar_lines};
+use locate64_gui::format::message_text;
+use locate64_gui::render::{
+    QuerySync, byte_to_char, chip_by_name, chip_toggle_event, click_modifier,
+};
 use locate64_gui::secrets::{SecretStore, system_keychain};
 use locate64_gui::server::{HttpTransport, ServerSearcher};
+use present::{Shown, at, cursor_byte, hit_key};
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
+use worker::WorkerMsg;
 
 slint::include_modules!();
 
+mod present;
 mod settings_app;
-
-/// Rows are built on demand from the model's Hits, so the table is virtualised
-/// by the ListView: only visible rows become widgets or `RowData`.
-struct RowsModel(Vec<Row>);
-
-impl slint::Model for RowsModel {
-    type Data = RowData;
-
-    fn row_count(&self) -> usize {
-        self.0.len()
-    }
-
-    fn row_data(&self, i: usize) -> Option<RowData> {
-        let cells = row_cells(self.0.get(i)?);
-        Some(RowData {
-            name: cells.name.into(),
-            path: cells.path.into(),
-            size: cells.size.into(),
-            modified: cells.modified.into(),
-            source: cells.source.into(),
-        })
-    }
-
-    fn model_tracker(&self) -> &dyn slint::ModelTracker {
-        &()
-    }
-}
+mod worker;
 
 struct App {
     window: SearchWindow,
     searcher: Arc<LocalSearcher>,
     servers: Arc<ServerSearcher>,
     /// Feeds the worker thread that executes file commands in order.
-    actions: mpsc::Sender<SearchWindowCommand>,
+    actions: mpsc::Sender<WorkerMsg>,
     ui: slint::Weak<MainWindow>,
+    shown: Shown,
+    /// The Query text and cursor last written to, or taken from, the field.
+    query_sync: QuerySync,
 }
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
 
+/// The main window, while the app exists.
+fn current_ui() -> Option<MainWindow> {
+    APP.with(|app| app.borrow().as_ref().and_then(|a| a.ui.upgrade()))
+}
+
+/// Reads what the last render showed.
+fn shown<R>(f: impl FnOnce(&Shown) -> R) -> R {
+    APP.with(|app| f(&app.borrow().as_ref().expect("app is initialised").shown))
+}
+
+/// The Query field's cursor moved: tell the model and show its chip notice,
+/// without rebuilding the rest of the window (a cursor move changes nothing else).
+fn field_cursor_moved(ui: &MainWindow) {
+    let text = ui.get_query_text();
+    let chars = byte_to_char(text.as_str(), cursor_byte(ui));
+    let notice = APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let app = app.as_mut().expect("app is initialised");
+        app.window.send(SearchWindowEvent::CursorMoved(chars));
+        app.query_sync.adopt(text.as_str(), chars);
+        debug_assert!(
+            app.window.drain_commands().is_empty(),
+            "a cursor move emits no commands"
+        );
+        app.window.view().chip_notice
+    });
+    ui.set_chip_notice(notice.as_ref().map(message_text).unwrap_or_default().into());
+}
+
 /// Feeds one event to the model, renders, and executes the commands it emits.
 /// Must run on the UI thread.
 fn dispatch(event: SearchWindowEvent) {
-    let (commands, searcher, servers, actions) = APP.with(|app| {
+    dispatch_with(event, false);
+}
+
+/// Like `dispatch`, for events the Query field itself reports: the field
+/// already holds the newest text and cursor, so they are not written back.
+fn dispatch_from_field(event: SearchWindowEvent) {
+    dispatch_with(event, true);
+}
+
+fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
+    let (commands, searcher, servers, actions, rendered) = APP.with(|app| {
         let mut app = app.borrow_mut();
         let app = app.as_mut().expect("app is initialised");
         app.window.send(event);
         let view = app.window.view();
-        if let Some(ui) = app.ui.upgrade() {
-            let message = empty_state_text(&view);
-            ui.set_show_message(message.is_some());
-            ui.set_message(message.unwrap_or_default().into());
-            ui.set_show_source_column(view.show_source_column);
-            ui.set_sidebar_collapsed(view.sidebar.collapsed);
-            let lines: Vec<SidebarLineData> = sidebar_lines(&view.sidebar)
-                .into_iter()
-                .map(|l| SidebarLineData {
-                    is_header: l.is_header,
-                    text: l.text.into(),
-                    source: l
-                        .source
-                        .map(|s| s.as_str().to_string())
-                        .unwrap_or_default()
-                        .into(),
-                    checked: l.checked,
-                    unreachable: l.unreachable,
-                    detail: l.detail.into(),
-                })
-                .collect();
-            ui.set_sidebar(slint::ModelRc::from(Rc::new(slint::VecModel::from(lines))));
-            ui.set_warning(
-                view.warning
-                    .as_ref()
-                    .map(message_text)
-                    .unwrap_or_default()
-                    .into(),
-            );
-            ui.set_rows(slint::ModelRc::from(Rc::new(RowsModel(view.rows))));
-        }
+        let now = Shown::of(&view);
+        let chips_changed = now.chips != app.shown.chips;
+        app.shown = now.clone();
+        let push = if from_field {
+            app.query_sync.adopt(&view.query, view.cursor);
+            None
+        } else {
+            app.query_sync.push(&view.query, view.cursor)
+        };
+        let rendered = app
+            .ui
+            .upgrade()
+            .map(|ui| (ui, view, now, push, chips_changed));
         (
             app.window.drain_commands(),
             app.searcher.clone(),
             app.servers.clone(),
             app.actions.clone(),
+            rendered,
         )
     });
+    // Rendering runs outside the borrow: setting properties can call back.
+    if let Some((ui, view, shown, push, chips_changed)) = rendered {
+        present::render(&ui, view, &shown, push, chips_changed);
+    }
     for command in commands {
         match command {
             SearchWindowCommand::ScheduleDebounce {
@@ -158,8 +165,6 @@ fn dispatch(event: SearchWindowEvent) {
             SearchWindowCommand::CancelServerSearch { generation, source } => {
                 servers.cancel(generation, &source);
             }
-            // The GUI sends no selection events yet (search-window/16 pass 3);
-            // the file commands are executed by the platform layer already.
             // The existence check is desktop-integration/03.
             SearchWindowCommand::CheckPathsExist { .. } => {}
             command @ (SearchWindowCommand::Open { .. }
@@ -167,52 +172,21 @@ fn dispatch(event: SearchWindowEvent) {
             | SearchWindowCommand::CopyToClipboard { .. }) => {
                 // Platform calls can block (D-Bus, a stale network mount), so
                 // the action worker runs them off the UI thread, in order.
-                let _ = actions.send(command);
+                let _ = actions.send(WorkerMsg::Command(Box::new(command)));
             }
-            SearchWindowCommand::OpenWith { .. }
-            | SearchWindowCommand::Download { .. }
-            | SearchWindowCommand::CopyLink { .. } => {}
-        }
-    }
-}
-
-/// Starts the one thread that executes file commands first-in first-out and
-/// posts what to show back to the UI thread.
-fn spawn_action_worker(ui: slint::Weak<MainWindow>) -> mpsc::Sender<SearchWindowCommand> {
-    let (sender, receiver) = mpsc::channel::<SearchWindowCommand>();
-    std::thread::spawn(move || {
-        let mut host = ActionHost::new(NativePlatform::default());
-        for command in receiver {
-            let mut events = host.execute(command);
-            // The "open many" dialog has no UI yet (search-window/16
-            // pass 3), so such an open is declined.
-            for event in &mut events {
-                if let HostEvent::ConfirmOpen { count } = *event {
-                    host.cancel_open();
-                    *event = HostEvent::Error(open_many_declined(count));
+            SearchWindowCommand::OpenWith { .. } => {
+                // TODO(desktop-integration/04): the handler submenu.
+                if let Some(ui) = current_ui() {
+                    ui.set_notice(
+                        message_text(&locate64_core::search_window::Message::plain(
+                            "action-open-with-unavailable",
+                        ))
+                        .into(),
+                    );
                 }
             }
-            let ui = ui.clone();
-            let _ = slint::invoke_from_event_loop(move || show_host_events(&ui, events));
+            SearchWindowCommand::Download { .. } | SearchWindowCommand::CopyLink { .. } => {}
         }
-    });
-    sender
-}
-
-/// Shows the first platform-layer error in the notice line; a successful
-/// action clears it.
-fn show_host_events(ui: &slint::Weak<MainWindow>, events: Vec<HostEvent>) {
-    let text = events
-        .iter()
-        .find_map(|e| match e {
-            HostEvent::Error(message) => Some(message_text(message)),
-            // Unreachable until the confirmation dialog exists
-            // (search-window/16 pass 3); the worker declines such opens.
-            HostEvent::ConfirmOpen { .. } => None,
-        })
-        .unwrap_or_default();
-    if let Some(ui) = ui.upgrade() {
-        ui.set_notice(text.into());
     }
 }
 
@@ -269,8 +243,10 @@ fn main() -> Result<(), slint::PlatformError> {
                     window,
                     searcher,
                     servers,
-                    actions: spawn_action_worker(ui.as_weak()),
+                    actions: worker::spawn(ui.as_weak()),
                     ui: ui.as_weak(),
+                    shown: Shown::default(),
+                    query_sync: QuerySync::default(),
                 })
             });
             ui.on_source_toggled(|source, checked| {
@@ -297,7 +273,83 @@ fn main() -> Result<(), slint::PlatformError> {
                 if let Some(ui) = query_ui.upgrade() {
                     ui.set_notice("".into());
                 }
-                dispatch(SearchWindowEvent::QueryChanged(text.into()));
+                dispatch_from_field(SearchWindowEvent::QueryChanged(text.into()));
+                // The model's cursor is stale after an edit: take the field's.
+                if let Some(ui) = query_ui.upgrade() {
+                    field_cursor_moved(&ui);
+                }
+            });
+            let cursor_ui = ui.as_weak();
+            ui.on_query_cursor_moved(move |_| {
+                if let Some(ui) = cursor_ui.upgrade() {
+                    field_cursor_moved(&ui);
+                }
+            });
+            ui.on_header_clicked(|i| {
+                if let Some(column) = shown(|s| at(&s.columns, i)) {
+                    dispatch(SearchWindowEvent::ColumnClicked(column));
+                }
+            });
+            ui.on_column_removed(|i| {
+                if let Some(column) = shown(|s| at(&s.columns, i)) {
+                    dispatch(SearchWindowEvent::ColumnRemoved(column));
+                }
+            });
+            ui.on_column_added(|i| {
+                if let Some(column) = shown(|s| at(&s.addable, i)) {
+                    dispatch(SearchWindowEvent::ColumnAdded(column));
+                }
+            });
+            ui.on_sort_reset(|| dispatch(SearchWindowEvent::SortReset));
+            ui.on_chip_clicked(|name| {
+                if let Some(cell) = shown(|s| s.chip(name.as_str()).cloned()) {
+                    dispatch(chip_toggle_event(&cell));
+                }
+            });
+            ui.on_chip_submitted(|name, value| {
+                if let Some(chip) = chip_by_name(name.as_str()) {
+                    dispatch(SearchWindowEvent::ChipSet {
+                        chip,
+                        value: value.into(),
+                    });
+                }
+            });
+            ui.on_chip_cleared(|name| {
+                if let Some(chip) = chip_by_name(name.as_str()) {
+                    dispatch(SearchWindowEvent::ChipCleared(chip));
+                }
+            });
+            ui.on_filter_added(|name| {
+                if let Some(chip) = chip_by_name(name.as_str()) {
+                    dispatch(SearchWindowEvent::FilterChipAdded(chip));
+                }
+            });
+            ui.on_row_clicked(|source, path, command, shift| {
+                dispatch(SearchWindowEvent::HitClicked {
+                    hit: hit_key(&source, &path),
+                    modifier: click_modifier(command, shift),
+                });
+            });
+            ui.on_row_context(|source, path| {
+                dispatch(SearchWindowEvent::ContextMenuRequested {
+                    hit: hit_key(&source, &path),
+                });
+            });
+            ui.on_context_key(|| {
+                if let Some(hit) = shown(|s| s.first_selected.clone()) {
+                    dispatch(SearchWindowEvent::ContextMenuRequested { hit });
+                }
+            });
+            ui.on_select_all(|| dispatch(SearchWindowEvent::SelectAll));
+            ui.on_action_invoked(|i| {
+                if let Some(action) = shown(|s| at(&s.actions, i)) {
+                    dispatch(SearchWindowEvent::ActionInvoked(action));
+                }
+            });
+            ui.on_context_action_invoked(|i| {
+                if let Some(action) = shown(|s| at(&s.context_actions, i)) {
+                    dispatch(SearchWindowEvent::ActionInvoked(action));
+                }
             });
             dispatch(SearchWindowEvent::QueryChanged(String::new()));
         }

@@ -1,0 +1,416 @@
+//! What the search window draws, as plain data: highlight segments, header and
+//! chip cells, action items and the status line. No window code, so it is
+//! testable headless.
+
+use crate::format::{RowCells, message_text, modified_text, row_cells};
+use locate64_core::Hit;
+use locate64_core::search_window::{
+    Action, ActionItem, Chip, ChipState, ChipView, ClickModifier, Column, HitKey, Mode, Row,
+    SearchWindowEvent, ViewState,
+};
+
+use locate64_core::{Direction, EntryKind, Order};
+use std::ops::Range;
+
+/// A run of text, highlighted or not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HighlightRun {
+    pub text: String,
+    pub highlighted: bool,
+}
+
+/// Splits `text` into runs at the edges of `ranges` (byte ranges). Overlapping
+/// ranges merge; ranges that do not slice `text` are ignored.
+pub fn highlight_segments(text: &str, ranges: &[Range<usize>]) -> Vec<HighlightRun> {
+    let mut valid: Vec<Range<usize>> = ranges
+        .iter()
+        .filter(|r| {
+            r.start < r.end
+                && r.end <= text.len()
+                && text.is_char_boundary(r.start)
+                && text.is_char_boundary(r.end)
+        })
+        .cloned()
+        .collect();
+    valid.sort_by_key(|r| r.start);
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for r in valid {
+        match merged.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+    let mut segments = Vec::new();
+    let mut at = 0;
+    let mut push = |s: &str, highlighted: bool| {
+        if !s.is_empty() {
+            segments.push(HighlightRun {
+                text: s.to_string(),
+                highlighted,
+            });
+        }
+    };
+    for r in merged {
+        push(&text[at..r.start], false);
+        push(&text[r.start..r.end], true);
+        at = r.end;
+    }
+    push(&text[at..], false);
+    segments
+}
+
+/// The character offset of byte offset `byte` in `text` (clamped to the end).
+pub fn byte_to_char(text: &str, byte: usize) -> usize {
+    text.char_indices().take_while(|(i, _)| *i < byte).count()
+}
+
+/// The byte offset of character offset `chars` in `text` (clamped to the end).
+pub fn char_to_byte(text: &str, chars: usize) -> usize {
+    text.char_indices()
+        .nth(chars)
+        .map_or(text.len(), |(i, _)| i)
+}
+
+/// The sort mark of a header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortMark {
+    None,
+    Ascending,
+    Descending,
+}
+
+/// One Details header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeaderCell {
+    pub column: Column,
+    pub label: &'static str,
+    /// Clicking the header sorts by the column.
+    pub sortable: bool,
+    /// The column can be removed from Details.
+    pub removable: bool,
+    pub mark: SortMark,
+}
+
+/// The English name of a column.
+// TODO(search-window/16 later pass): Fluent catalogs.
+pub fn column_label(column: Column) -> &'static str {
+    match column {
+        Column::Name => "Name",
+        Column::Path => "Path",
+        Column::Size => "Size",
+        Column::Modified => "Modified",
+        Column::Created => "Created",
+        Column::Ext => "Ext",
+        Column::Type => "Type",
+        Column::Flags => "Flags",
+    }
+}
+
+/// The headers of `columns`, marking the one `sort` orders by.
+pub fn header_cells(columns: &[Column], sort: Order) -> Vec<HeaderCell> {
+    columns
+        .iter()
+        .map(|&column| {
+            let mark = match (sort, column.sort_key()) {
+                (Order::By(key, direction), Some(k)) if key == k => match direction {
+                    Direction::Ascending => SortMark::Ascending,
+                    Direction::Descending => SortMark::Descending,
+                },
+                _ => SortMark::None,
+            };
+            HeaderCell {
+                column,
+                label: column_label(column),
+                sortable: column.sort_key().is_some(),
+                removable: !column.is_default(),
+                mark,
+            }
+        })
+        .collect()
+}
+
+/// The optional columns the picker can still add.
+pub fn addable_columns(shown: &[Column]) -> Vec<Column> {
+    [Column::Created, Column::Ext, Column::Type, Column::Flags]
+        .into_iter()
+        .filter(|c| !shown.contains(c))
+        .collect()
+}
+
+/// How a chip looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChipKind {
+    Unset,
+    Set,
+    /// The Query holds a modifier the chip cannot represent; edit it there.
+    Custom,
+}
+
+/// One chip of the chip row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChipCell {
+    pub chip: Chip,
+    /// `type`, `size: >1mb`, `case`, `ext: custom`.
+    pub text: String,
+    /// The value to start editing from; empty unless set.
+    pub value: String,
+    pub kind: ChipKind,
+    /// Clicking flips it; there is no value to type (`Case`, `Fold`).
+    pub toggle: bool,
+}
+
+/// The chip row's cells.
+pub fn chip_cells(chips: &[ChipView]) -> Vec<ChipCell> {
+    chips
+        .iter()
+        .map(|view| {
+            let name = view.chip.as_str();
+            let (text, value, kind) = match &view.state {
+                ChipState::Unset => (name.to_string(), String::new(), ChipKind::Unset),
+                ChipState::Set(v) if v.is_empty() => {
+                    (name.to_string(), String::new(), ChipKind::Set)
+                }
+                ChipState::Set(v) => (format!("{name}: {v}"), v.clone(), ChipKind::Set),
+                ChipState::Custom => (format!("{name}: custom"), String::new(), ChipKind::Custom),
+            };
+            ChipCell {
+                chip: view.chip,
+                text,
+                value,
+                kind,
+                toggle: matches!(view.chip, Chip::Case | Chip::Fold),
+            }
+        })
+        .collect()
+}
+
+/// The chip whose modifier name is `name`.
+pub fn chip_by_name(name: &str) -> Option<Chip> {
+    Chip::ALL.into_iter().find(|c| c.as_str() == name)
+}
+
+/// Whether the "back to Ranked" control shows.
+pub fn has_sort_reset(sort: Order) -> bool {
+    sort != Order::Ranked
+}
+
+/// The first selected Hit, which the context-menu key acts on.
+pub fn first_selected_key(rows: &[Row]) -> Option<HitKey> {
+    rows.iter().find(|r| r.selected).map(Row::key)
+}
+
+/// One result row, ready to draw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowView {
+    /// The text cells (the Path cell is the remapped path).
+    pub cells: RowCells,
+    /// The name with its match ranges highlighted.
+    pub name_segments: Vec<HighlightRun>,
+    /// The Path cell with its match ranges highlighted.
+    pub path_segments: Vec<HighlightRun>,
+    /// The Published path, shown as the Path cell's tooltip.
+    pub path_tooltip: String,
+    /// The Folded name, when the Hit has one: a ≈ marker with this tooltip.
+    pub folded_name: Option<String>,
+    /// Texts of the optional columns, in the order of the shown columns.
+    pub extras: Vec<String>,
+    pub selected: bool,
+    /// The Hit identity (`HitKey`) the GUI sends back: the Source ...
+    pub source_id: String,
+    /// ... and the Published path.
+    pub published_path: String,
+}
+
+fn extra_cell(hit: &Hit, column: Column) -> String {
+    match column {
+        Column::Created => hit.btime().map(modified_text).unwrap_or_default(),
+        Column::Ext => hit.ext().unwrap_or_default().to_string(),
+        // TODO(fluent): Type and Flags names.
+        Column::Type => match hit.kind() {
+            EntryKind::File => "file",
+            EntryKind::Dir => "folder",
+            EntryKind::Link => "link",
+        }
+        .to_string(),
+        Column::Flags => {
+            let f = hit.flags();
+            [
+                (f.hidden, "hidden"),
+                (f.system, "system"),
+                (f.readonly, "readonly"),
+                (f.symlink, "symlink"),
+            ]
+            .into_iter()
+            .filter_map(|(on, name)| on.then_some(name))
+            .collect::<Vec<_>>()
+            .join(", ")
+        }
+        Column::Name | Column::Path | Column::Size | Column::Modified => String::new(),
+    }
+}
+
+/// What to draw for `row` under the shown `columns`.
+pub fn row_view(row: &Row, columns: &[Column]) -> RowView {
+    RowView {
+        cells: row_cells(row),
+        name_segments: highlight_segments(row.hit.name(), row.hit.name_match_ranges()),
+        path_segments: highlight_segments(&row.path, &row.path_ranges),
+        path_tooltip: row.hit.published_path().to_string(),
+        folded_name: row.hit.folded_name().map(str::to_string),
+        extras: columns
+            .iter()
+            .filter(|c| !c.is_default())
+            .map(|&c| extra_cell(&row.hit, c))
+            .collect(),
+        selected: row.selected,
+        source_id: row.source.as_str().to_string(),
+        published_path: row.hit.published_path().to_string(),
+    }
+}
+
+/// The status bar's texts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StatusLine {
+    /// "1,234 Hits" or "10k+ Hits - refine your Query"; empty while no result is shown.
+    pub hits: String,
+    /// "..." while the result is not complete (pending or capped), from `ViewState::complete`.
+    pub marker: String,
+    /// "12 ms", the search time; empty while no result is shown.
+    pub elapsed: String,
+    /// "3 selected (1.5 KiB)"; empty when nothing is selected.
+    pub selection: String,
+    /// The inline Query error; empty when the Query is well-formed.
+    pub error: String,
+}
+
+/// The status bar for `view`.
+pub fn status_line(view: &ViewState) -> StatusLine {
+    StatusLine {
+        hits: view.status.as_ref().map(message_text).unwrap_or_default(),
+        // Only a search that is running or capped has a marker, not the Start panel.
+        marker: if view.complete || view.mode != Mode::Results {
+            String::new()
+        } else {
+            "\u{2026}".to_string()
+        },
+        elapsed: view
+            .elapsed_ms
+            .map(|ms| format!("{ms} ms"))
+            .unwrap_or_default(),
+        selection: view
+            .selection_status
+            .as_ref()
+            .map(message_text)
+            .unwrap_or_default(),
+        error: view
+            .query_error
+            .as_ref()
+            .map(message_text)
+            .unwrap_or_default(),
+    }
+}
+
+/// One Action bar or context-menu item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionCell {
+    pub action: Action,
+    pub label: &'static str,
+    pub enabled: bool,
+    /// Why it is disabled; empty when enabled.
+    pub tooltip: String,
+}
+
+/// The items to draw; empty while nothing is selected.
+pub fn action_cells(items: &[ActionItem]) -> Vec<ActionCell> {
+    items
+        .iter()
+        .map(|item| ActionCell {
+            action: item.action,
+            // TODO(fluent): label catalogs.
+            label: match item.action {
+                Action::Open => "Open",
+                Action::OpenFolder => "Open folder",
+                Action::CopyPath => "Copy path",
+                Action::OpenWith => "Open with \u{25b8}",
+                Action::Download => "Download",
+                Action::CopyLink => "Copy link",
+            },
+            enabled: item.enabled,
+            tooltip: item
+                .disabled_reason
+                .as_ref()
+                .map(message_text)
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// The event a click on a toggle chip (`Case`, `Fold`) sends: set when it
+/// is not set, clear when it is.
+pub fn chip_toggle_event(cell: &ChipCell) -> SearchWindowEvent {
+    match cell.kind {
+        ChipKind::Set => SearchWindowEvent::ChipCleared(cell.chip),
+        ChipKind::Unset | ChipKind::Custom => SearchWindowEvent::ChipSet {
+            chip: cell.chip,
+            value: String::new(),
+        },
+    }
+}
+
+/// The click kind for the modifier keys held during a click. `command` is
+/// Ctrl, or Cmd on macOS.
+pub fn click_modifier(command: bool, shift: bool) -> ClickModifier {
+    match (command, shift) {
+        (_, true) => ClickModifier::Range,
+        (true, false) => ClickModifier::Toggle,
+        (false, false) => ClickModifier::Plain,
+    }
+}
+
+/// What to put into the Query field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryFieldUpdate {
+    pub text: String,
+    /// The cursor as a byte offset (what Slint takes).
+    pub cursor_byte: usize,
+}
+
+/// Remembers the (text, cursor) the model last had pushed into, or adopted
+/// from, the Query field, so that the field is written only when the model
+/// itself changed them. It never compares with the field: a queued result must
+/// not undo what the user did to the field since.
+#[derive(Default)]
+pub struct QuerySync {
+    last: Option<(String, usize)>,
+}
+
+impl QuerySync {
+    /// The model now has `text` and `cursor` (characters): what to write into
+    /// the field, if they differ from the last pair seen.
+    pub fn push(&mut self, text: &str, cursor: usize) -> Option<QueryFieldUpdate> {
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|(t, c)| t == text && *c == cursor)
+        {
+            return None;
+        }
+        self.adopt(text, cursor);
+        Some(QueryFieldUpdate {
+            text: text.to_string(),
+            cursor_byte: char_to_byte(text, cursor),
+        })
+    }
+
+    /// The field itself produced `text` and `cursor` (characters), which the
+    /// model now has too: nothing to write back.
+    pub fn adopt(&mut self, text: &str, cursor: usize) {
+        self.last = Some((text.to_string(), cursor));
+    }
+}
+
+/// The question of the "open many" confirmation.
+// TODO(search-window/16 later pass): Fluent catalogs.
+pub fn open_many_prompt(count: usize) -> String {
+    format!("Open {count} items at once?")
+}

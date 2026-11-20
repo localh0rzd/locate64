@@ -3,7 +3,7 @@
 //! The trait knows nothing about Hits, Remap rules or Sources (ADR-0006): the
 //! model has already remapped every path it hands over.
 
-use locate64_core::search_window::{ActionTarget, Message, MessageArg, SearchWindowCommand};
+use locate64_core::search_window::{ActionTarget, Message, SearchWindowCommand};
 use std::path::PathBuf;
 
 #[cfg(target_os = "linux")]
@@ -75,14 +75,6 @@ pub trait DesktopPlatform {
     fn copy_paths(&self, text: &str) -> Result<(), PlatformError>;
 }
 
-/// The Fluent message for an open of `count` Hits that was declined.
-pub fn open_many_declined(count: usize) -> Message {
-    Message {
-        id: "action-open-many-declined",
-        args: vec![("count", MessageArg::Number(count as u64))],
-    }
-}
-
 /// What the host loop asks the window to show.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostEvent {
@@ -91,15 +83,23 @@ pub enum HostEvent {
     /// `count` Hits are about to be opened: ask, then call
     /// [`ActionHost::confirm_open`] or [`ActionHost::cancel_open`].
     ConfirmOpen {
+        /// Names the question; answers carry it back, and an answer to an
+        /// older question is ignored.
+        id: u64,
         /// How many Hits.
         count: usize,
     },
+    /// The question that was up is void (another open replaced it): close its
+    /// dialog without answering.
+    ConfirmDismissed,
 }
 
 /// Maps search-window commands to exactly one platform call each.
 pub struct ActionHost<P> {
     platform: P,
-    pending_open: Option<Vec<PathBuf>>,
+    /// The question being asked: its id and the paths it would open.
+    pending_open: Option<(u64, Vec<PathBuf>)>,
+    next_question: u64,
 }
 
 impl<P: DesktopPlatform> ActionHost<P> {
@@ -108,6 +108,7 @@ impl<P: DesktopPlatform> ActionHost<P> {
         ActionHost {
             platform,
             pending_open: None,
+            next_question: 0,
         }
     }
 
@@ -118,11 +119,18 @@ impl<P: DesktopPlatform> ActionHost<P> {
                 let paths = local_paths(&targets);
                 if paths.len() > OPEN_CONFIRM_THRESHOLD {
                     let count = paths.len();
-                    self.pending_open = Some(paths);
-                    return vec![HostEvent::ConfirmOpen { count }];
+                    self.next_question += 1;
+                    let id = self.next_question;
+                    self.pending_open = Some((id, paths));
+                    return vec![HostEvent::ConfirmOpen { id, count }];
                 }
-                self.pending_open = None;
-                self.open_events(&paths)
+                // A new open replaces a question that is still up.
+                let mut events = Vec::new();
+                if self.pending_open.take().is_some() {
+                    events.push(HostEvent::ConfirmDismissed);
+                }
+                events.extend(self.open_events(&paths));
+                events
             }
             SearchWindowCommand::OpenFolder { targets } => error_events(
                 self.platform.reveal(&local_paths(&targets)),
@@ -138,10 +146,14 @@ impl<P: DesktopPlatform> ActionHost<P> {
     }
 
     /// Opens the Hits a [`HostEvent::ConfirmOpen`] asked about.
-    pub fn confirm_open(&mut self) -> Vec<HostEvent> {
+    pub fn confirm_open(&mut self, id: u64) -> Vec<HostEvent> {
         match self.pending_open.take() {
-            Some(paths) => self.open_events(&paths),
-            None => Vec::new(),
+            Some((pending, paths)) if pending == id => self.open_events(&paths),
+            other => {
+                // An answer to an older question leaves the newer one alone.
+                self.pending_open = other;
+                Vec::new()
+            }
         }
     }
 
@@ -150,8 +162,10 @@ impl<P: DesktopPlatform> ActionHost<P> {
     }
 
     /// Drops the Hits a [`HostEvent::ConfirmOpen`] asked about.
-    pub fn cancel_open(&mut self) {
-        self.pending_open = None;
+    pub fn cancel_open(&mut self, id: u64) {
+        if self.pending_open.as_ref().is_some_and(|(p, _)| *p == id) {
+            self.pending_open = None;
+        }
     }
 }
 

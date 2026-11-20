@@ -9,8 +9,6 @@ use locate64_core::settings_window::{ConnectionFailure, ConnectionStatus};
 /// The text cells of one result row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowCells {
-    pub name: String,
-    pub path: String,
     pub size: String,
     pub modified: String,
     /// The Source column's text.
@@ -20,8 +18,6 @@ pub struct RowCells {
 /// The cells the table shows for a row.
 pub fn row_cells(row: &Row) -> RowCells {
     RowCells {
-        name: row.hit.name().to_string(),
-        path: row.hit.published_path().to_string(),
         size: size_text(row.hit.display_size()),
         modified: modified_text(row.hit.mtime()),
         source: row.source_name.to_string(),
@@ -185,16 +181,37 @@ pub fn message_text(message: &Message) -> String {
             compact_count(arg_number(&message.args, "cap"))
         ),
         "sidebar-last-synced" => format!("synced {age} {unit} ago"),
+        "status-selection" => format!(
+            "{count} selected ({})",
+            size_text(Some(arg_number(&message.args, "size")))
+        ),
+        "chip-custom-edit-in-query" => format!(
+            "The {} filter is custom: edit it in the Query.",
+            arg_text(&message.args, "chip")
+        ),
+        "chip-invalid-value" => format!(
+            "\"{}\" is not a valid value for {}.",
+            arg_text(&message.args, "value"),
+            arg_text(&message.args, "chip")
+        ),
+        "action-disabled-no-remap" => format!(
+            "No Remap rule maps {} to a local path.",
+            arg_text(&message.args, "path")
+        ),
+        "action-disabled-path-missing" => {
+            format!("{} no longer exists.", arg_text(&message.args, "path"))
+        }
+        "action-disabled-path-unreachable" => {
+            format!("{} cannot be reached.", arg_text(&message.args, "path"))
+        }
+        "action-checking-path" => "Checking that the file exists\u{2026}".into(),
+        "action-disabled-no-content-permission" => "Content search permission is needed.".into(),
         "action-error-not-found" => "The file no longer exists.".into(),
         "action-error-permission-denied" => "Permission denied.".into(),
         "action-error-no-handler" => "No application is registered to open this file.".into(),
         "action-error-failed" => "The file could not be opened.".into(),
-        "action-open-many-declined" => {
-            format!(
-                "Not opening {} files at once.",
-                arg_text(&message.args, "count")
-            )
-        }
+        // TODO(desktop-integration/04): the Open with handler submenu.
+        "action-open-with-unavailable" => "Open with is not available yet.".into(),
         "action-error-copy-failed" => "The clipboard is not available.".into(),
         "settings-servers-error-invalid-url" => "Not a valid http(s) URL.".into(),
         "settings-servers-error-invalid-credentials" => "Wrong user name or password.".into(),

@@ -94,8 +94,8 @@ fn typing_then_debounce_then_search_shows_local_hits_as_cells() {
     assert_eq!(view.mode, Mode::Results);
     assert_eq!(view.rows.len(), 1);
     let cells = row_cells(&view.rows[0]);
-    assert_eq!(cells.name, "report.txt");
-    assert!(cells.path.ends_with("/report.txt"));
+    assert_eq!(view.rows[0].hit.name(), "report.txt");
+    assert!(view.rows[0].path.ends_with("/report.txt"));
     assert_eq!(cells.size, "1 B");
 }
 

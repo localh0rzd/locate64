@@ -6,6 +6,7 @@ pub mod atomic;
 pub mod desktop;
 pub mod format;
 mod host;
+pub mod render;
 pub mod rows;
 pub mod secrets;
 pub mod server;

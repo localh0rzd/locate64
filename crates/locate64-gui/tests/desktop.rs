@@ -111,15 +111,24 @@ fn opening_exactly_the_threshold_needs_no_confirmation() {
     assert_eq!(fake.calls.borrow().len(), 1);
 }
 
+/// The id of the question a `ConfirmOpen` asks.
+fn question(events: &[HostEvent]) -> u64 {
+    match events {
+        [HostEvent::ConfirmOpen { id, .. }] => *id,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
 #[test]
 fn opening_more_than_the_threshold_asks_first_and_opens_on_confirm() {
     let (mut host, fake) = host();
     let n = OPEN_CONFIRM_THRESHOLD + 1;
     let events = host.execute(Cmd::Open { targets: many(n) });
-    assert_eq!(events, vec![HostEvent::ConfirmOpen { count: n }]);
+    let id = question(&events);
+    assert_eq!(events, vec![HostEvent::ConfirmOpen { id, count: n }]);
     assert!(fake.calls.borrow().is_empty());
 
-    assert!(host.confirm_open().is_empty());
+    assert!(host.confirm_open(id).is_empty());
     let calls = fake.calls.borrow();
     assert_eq!(calls.len(), 1);
     match &calls[0] {
@@ -131,12 +140,47 @@ fn opening_more_than_the_threshold_asks_first_and_opens_on_confirm() {
 #[test]
 fn a_declined_confirmation_opens_nothing() {
     let (mut host, fake) = host();
-    host.execute(Cmd::Open {
+    let id = question(&host.execute(Cmd::Open {
         targets: many(OPEN_CONFIRM_THRESHOLD + 1),
-    });
-    host.cancel_open();
-    assert!(host.confirm_open().is_empty());
+    }));
+    host.cancel_open(id);
+    assert!(host.confirm_open(id).is_empty());
     assert!(fake.calls.borrow().is_empty());
+}
+
+#[test]
+fn an_answer_to_an_older_question_does_not_touch_the_newer_batch() {
+    let (mut host, fake) = host();
+    let first = question(&host.execute(Cmd::Open {
+        targets: many(OPEN_CONFIRM_THRESHOLD + 1),
+    }));
+    let second = question(&host.execute(Cmd::Open {
+        targets: many(OPEN_CONFIRM_THRESHOLD + 2),
+    }));
+    assert_ne!(first, second);
+    // A late "yes" or "no" to the first question is ignored.
+    assert!(host.confirm_open(first).is_empty());
+    host.cancel_open(first);
+    assert!(fake.calls.borrow().is_empty());
+    assert!(host.confirm_open(second).is_empty());
+    match &fake.calls.borrow()[0] {
+        Call::Open(paths) => assert_eq!(paths.len(), OPEN_CONFIRM_THRESHOLD + 2),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn a_small_open_while_a_question_is_up_dismisses_it() {
+    let (mut host, fake) = host();
+    let id = question(&host.execute(Cmd::Open {
+        targets: many(OPEN_CONFIRM_THRESHOLD + 1),
+    }));
+    let events = host.execute(Cmd::Open { targets: many(1) });
+    assert_eq!(events, vec![HostEvent::ConfirmDismissed]);
+    assert_eq!(fake.calls.borrow().len(), 1);
+    // The dismissed question can no longer open anything.
+    assert!(host.confirm_open(id).is_empty());
+    assert_eq!(fake.calls.borrow().len(), 1);
 }
 
 #[test]

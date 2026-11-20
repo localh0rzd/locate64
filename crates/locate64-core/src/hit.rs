@@ -107,6 +107,12 @@ impl Hit {
         &self.name
     }
 
+    /// The name's extension: the text after its last `.`, unless that dot
+    /// starts the name (a dotfile has none) or ends it. The rule `ext:` uses.
+    pub fn ext(&self) -> Option<&str> {
+        crate::search::name_extension(self.name())
+    }
+
     pub fn kind(&self) -> EntryKind {
         self.entry.kind
     }

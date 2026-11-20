@@ -160,3 +160,14 @@ fn modifier_only_queries_have_no_ranges() {
     let h = hit(vec![file("/x/a.mkv", 1, 1)], "ext:mkv");
     assert!(h.name_match_ranges().is_empty() && h.path_match_ranges().is_empty());
 }
+
+#[test]
+fn hit_ext_follows_the_ext_modifier_rule() {
+    let ext = |path: &str| {
+        let h = hit(vec![dir("/d", 1), file(path, 1, 1)], "a");
+        h.ext().map(str::to_string)
+    };
+    assert_eq!(ext("/d/a.tar.gz").as_deref(), Some("gz"));
+    assert_eq!(ext("/d/.a"), None);
+    assert_eq!(ext("/d/a."), None);
+}
