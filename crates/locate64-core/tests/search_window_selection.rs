@@ -246,6 +246,7 @@ fn web_action_bar_lists_download_and_link_instead_of_file_actions() {
         Platform {
             web: true,
             content_permission: true,
+            ..Platform::default()
         },
         vec![],
     );
@@ -437,6 +438,7 @@ fn download_is_disabled_with_a_reason_without_the_content_permission() {
         Platform {
             web: true,
             content_permission: false,
+            ..Platform::default()
         },
         vec![],
     );
@@ -460,6 +462,7 @@ fn download_and_link_emit_commands_with_permission() {
         Platform {
             web: true,
             content_permission: true,
+            ..Platform::default()
         },
         vec![],
     );

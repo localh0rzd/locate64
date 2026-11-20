@@ -3,8 +3,8 @@
 mod common;
 use common::*;
 use locate64_core::search_window::{
-    ClickModifier, Column, MessageArg, Platform, SearchWindow, SearchWindowCommand as Cmd,
-    SearchWindowEvent as Ev, Source, SourceId,
+    ClickModifier, Column, Key, MessageArg, Modifiers, Platform, SearchWindow,
+    SearchWindowCommand as Cmd, SearchWindowEvent as Ev, Source, SourceId,
 };
 use locate64_core::{Hit, Index, Query};
 
@@ -248,11 +248,17 @@ fn escape_cancels_a_stream_and_does_nothing_otherwise() {
     let (mut w, g) = streaming_window();
     w.send(batch(g, &["a"]));
     w.drain_commands();
-    w.send(Ev::EscapePressed);
+    w.send(Ev::KeyPressed {
+        key: Key::Escape,
+        modifiers: Modifiers::default(),
+    });
     assert_eq!(w.drain_commands().len(), 1);
     assert!(!w.view().complete);
     // Nothing left to cancel.
-    w.send(Ev::EscapePressed);
+    w.send(Ev::KeyPressed {
+        key: Key::Escape,
+        modifiers: Modifiers::default(),
+    });
     assert_eq!(w.drain_commands(), vec![]);
 }
 

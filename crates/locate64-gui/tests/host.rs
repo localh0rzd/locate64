@@ -63,7 +63,8 @@ fn settle(w: &mut SearchWindow, searcher: &LocalSearcher) {
             | Cmd::Download { .. }
             | Cmd::CopyLink { .. }
             | Cmd::AppendHistory { .. }
-            | Cmd::ScheduleHistoryPause { .. } => None,
+            | Cmd::ScheduleHistoryPause { .. }
+            | Cmd::SaveSearch { .. } => None,
         };
         if let Some(event) = event {
             w.send(event);

@@ -109,10 +109,12 @@ impl Source {
     }
 }
 
-/// Platform inputs. Later issues add macOS modifier mapping, metered
-/// connection and phone layout.
+/// Platform inputs. Later issues add metered connection and phone layout.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Platform {
+    /// Running on macOS: Cmd replaces Ctrl in every shortcut, and Ctrl
+    /// chords do nothing.
+    pub macos: bool,
     /// Running in the browser rather than natively. The web Action bar has
     /// Download and a `locate64://` link instead of the file actions.
     pub web: bool,
@@ -149,6 +151,65 @@ pub enum ClickModifier {
     Toggle,
     /// Shift click: select the range from the anchor to this Hit.
     Range,
+}
+
+/// A key, platform-neutral. Letters and digits are `Char` (case does not
+/// matter for shortcuts); Space is its own key because it is a shortcut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    /// A character key.
+    Char(char),
+    /// The Space bar.
+    Space,
+    /// Enter / Return.
+    Enter,
+    /// Esc.
+    Escape,
+    /// Arrow up.
+    Up,
+    /// Arrow down.
+    Down,
+    /// The F10 key.
+    F10,
+    /// The Menu (context-menu) key.
+    Menu,
+}
+
+/// The modifier keys held with a [`Key`]. `meta` is Cmd on macOS.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    /// Ctrl.
+    pub ctrl: bool,
+    /// Shift.
+    pub shift: bool,
+    /// Alt / Option.
+    pub alt: bool,
+    /// Cmd on macOS, the Windows key elsewhere.
+    pub meta: bool,
+}
+
+/// Where keyboard focus is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Focus {
+    /// The Query field.
+    #[default]
+    Query,
+    /// The results list.
+    Results,
+    /// A side panel (the sidebar).
+    Panel,
+}
+
+/// The results view (Ctrl+1/2/3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ViewMode {
+    /// Columns.
+    #[default]
+    Details,
+    /// A compact list.
+    List,
+    /// Large thumbnails.
+    Thumbnails,
 }
 
 /// An Action bar / context-menu item.
@@ -254,6 +315,8 @@ pub enum SearchWindowEvent {
         /// The Hit.
         hit: HitKey,
     },
+    /// The context menu was closed by the host (a click outside, focus lost).
+    ContextMenuDismissed,
     /// An Action bar or context-menu item was chosen. Ignored when disabled.
     ActionInvoked(Action),
     /// Answer to [`SearchWindowCommand::CheckPathsExist`]. The host answers
@@ -335,9 +398,19 @@ pub enum SearchWindowEvent {
     },
     /// The Cancel action of the Streaming status bar was activated.
     StreamCancelRequested,
-    /// Esc was pressed in the results or the Query field: cancels a running
-    /// stream, and does nothing when there is none.
-    EscapePressed,
+    /// A key was pressed. The model maps shortcuts to state changes and
+    /// commands; keys it does not claim (typing in the Query field) are left
+    /// to the host's text field, which reports the edit as `QueryChanged`.
+    /// Esc closes the context menu, then History, then cancels a running
+    /// stream, then returns focus to the Query.
+    KeyPressed {
+        /// The key.
+        key: Key,
+        /// The modifiers held.
+        modifiers: Modifiers,
+    },
+    /// The host moved keyboard focus (a click, Tab).
+    FocusChanged(Focus),
     /// The host scrolled the list. Cheap; it fires on every scroll.
     ScrollPositionChanged {
         /// Index (into the view's `rows`) of the top visible row.
@@ -502,6 +575,12 @@ pub enum SearchWindowCommand {
         /// The selected Hits.
         targets: Vec<ActionTarget>,
     },
+    /// The Save search shortcut (Ctrl+S) was used: save `query` as a Saved
+    /// search. Only emitted for a non-empty, well-formed Query.
+    SaveSearch {
+        /// The Query text.
+        query: String,
+    },
     /// Add `query` to the saved History as its most recent entry: remove an
     /// equal entry, keep at most [`HISTORY_LIMIT`]. Emitted only for Queries
     /// that were used, never for every typed prefix.
@@ -563,6 +642,11 @@ pub enum SearchWindowCommand {
         /// The order to return the Hits in (applied before the host's limit).
         order: Order,
     },
+}
+
+/// Position of the row of the Hit `key` among `rows`.
+fn row_index(rows: &[RowData], key: &HitKey) -> Option<usize> {
+    rows.iter().position(|d| &d.row.key() == key)
 }
 
 /// The key Remap rules are stored under: the Server URL, normalised.
@@ -801,6 +885,16 @@ pub struct ViewState {
     pub actions: Vec<ActionItem>,
     /// Context-menu items: always the same as `actions`.
     pub context_menu: Vec<ActionItem>,
+    /// The context menu is open (Menu key, Shift+F10, or a context-menu request).
+    pub context_menu_open: bool,
+    /// Where keyboard focus is.
+    pub focus: Focus,
+    /// The Hit the arrow keys act from, if it is still shown.
+    pub focused_hit: Option<HitKey>,
+    /// The results view.
+    pub view_mode: ViewMode,
+    /// Whether the Preview pane is open (Space in the results).
+    pub preview_open: bool,
 }
 
 /// One Source with everything the window holds for it.
@@ -958,6 +1052,14 @@ pub struct SearchWindow {
     visible_rows: usize,
     /// Hits a stream inserted above the anchor row since the last jump to the top.
     new_above: u64,
+    focus: Focus,
+    /// The last event changed the selection (reset by every `send`).
+    selection_touched: bool,
+    /// The Hit the arrow keys move from.
+    focused_hit: Option<HitKey>,
+    context_menu_open: bool,
+    view_mode: ViewMode,
+    preview_open: bool,
 }
 
 impl SearchWindow {
@@ -1015,6 +1117,12 @@ impl SearchWindow {
             scroll_top: 0,
             visible_rows: 0,
             new_above: 0,
+            focus: Focus::Query,
+            selection_touched: false,
+            focused_hit: None,
+            context_menu_open: false,
+            view_mode: ViewMode::Details,
+            preview_open: false,
         }
     }
 
@@ -1025,10 +1133,13 @@ impl SearchWindow {
             event,
             E::HitClicked { .. } | E::SelectAll | E::ContextMenuRequested { .. }
         );
+        self.selection_touched = false;
         let remap_event = matches!(event, E::RemapRulesChanged { .. });
         let revision = self.hits_revision;
         let adopted = self.hits_generation;
         self.handle(event);
+        // A key counts as a selection event only if it moved the selection.
+        let selection_event = selection_event || self.selection_touched;
         let mut refresh = selection_event || remap_event;
         // Confirmed paths are only good for the search they were found in.
         if self.hits_generation != adopted {
@@ -1052,16 +1163,37 @@ impl SearchWindow {
 
     fn handle(&mut self, event: SearchWindowEvent) {
         match event {
-            SearchWindowEvent::HitClicked { hit, modifier } => self.click(hit, modifier),
+            SearchWindowEvent::HitClicked { hit, modifier } => {
+                self.context_menu_open = false;
+                self.click(hit, modifier);
+            }
             SearchWindowEvent::SelectAll => {
+                self.context_menu_open = false;
+                self.selection_touched = true;
                 self.selection = self.ordered_rows().iter().map(|d| d.row.key()).collect();
             }
             SearchWindowEvent::ContextMenuRequested { hit } => {
-                if !self.selection.contains(&hit) {
-                    self.click(hit, ClickModifier::Plain);
+                if row_index(&self.ordered_rows(), &hit).is_none() {
+                    return;
                 }
+                if !self.selection.contains(&hit) {
+                    self.click(hit.clone(), ClickModifier::Plain);
+                }
+                self.focused_hit = Some(hit);
+                self.context_menu_open = true;
             }
-            SearchWindowEvent::ActionInvoked(action) => self.invoke(action),
+            SearchWindowEvent::ActionInvoked(action) => {
+                self.context_menu_open = false;
+                self.invoke(action);
+            }
+            SearchWindowEvent::KeyPressed { key, modifiers } => self.key_pressed(key, modifiers),
+            SearchWindowEvent::ContextMenuDismissed => self.context_menu_open = false,
+            SearchWindowEvent::FocusChanged(focus) => {
+                if focus != self.focus {
+                    self.context_menu_open = false;
+                }
+                self.focus = focus;
+            }
             SearchWindowEvent::PathsChecked { results } => {
                 // The batch is the one of the first requested path answered.
                 let batch = results
@@ -1087,6 +1219,8 @@ impl SearchWindow {
             }
             SearchWindowEvent::QueryChanged(text) => {
                 self.history_open = false;
+                self.context_menu_open = false;
+                self.focus = Focus::Query;
                 self.query_error = None;
                 self.chip_notice = None;
                 let parsed = if text.trim().is_empty() {
@@ -1250,14 +1384,8 @@ impl SearchWindow {
                     self.end_stream_incomplete(pos);
                 }
             }
-            SearchWindowEvent::StreamCancelRequested | SearchWindowEvent::EscapePressed => {
-                for pos in 0..self.sources.len() {
-                    if !self.sources[pos].streaming {
-                        continue;
-                    }
-                    self.cancel_in_flight(pos);
-                    self.end_stream_incomplete(pos);
-                }
+            SearchWindowEvent::StreamCancelRequested => {
+                self.cancel_streams();
             }
             SearchWindowEvent::ScrollPositionChanged {
                 top_row,
@@ -1329,7 +1457,12 @@ impl SearchWindow {
                     }
                 }
             }
-            SearchWindowEvent::SidebarToggled => self.sidebar_collapsed = !self.sidebar_collapsed,
+            SearchWindowEvent::SidebarToggled => {
+                self.sidebar_collapsed = !self.sidebar_collapsed;
+                if self.sidebar_collapsed && self.focus == Focus::Panel {
+                    self.focus = Focus::Query;
+                }
+            }
             SearchWindowEvent::ColumnClicked(column) => {
                 let Some(key) = column.sort_key() else {
                     return;
@@ -1577,11 +1710,20 @@ impl SearchWindow {
     }
 
     fn click(&mut self, hit: HitKey, modifier: ClickModifier) {
+        if self.select(hit, modifier) {
+            self.record_history();
+        }
+    }
+
+    /// Applies a click's effect on selection and focus; `false` if the Hit is not shown.
+    fn select(&mut self, hit: HitKey, modifier: ClickModifier) -> bool {
         let rows = self.ordered_rows();
-        let Some(clicked) = rows.iter().position(|d| d.row.key() == hit) else {
-            return;
+        let Some(clicked) = row_index(&rows, &hit) else {
+            return false;
         };
-        self.record_history();
+        self.selection_touched = true;
+        self.focus = Focus::Results;
+        self.focused_hit = Some(hit.clone());
         match modifier {
             ClickModifier::Toggle => {
                 if !self.selection.remove(&hit) {
@@ -1590,10 +1732,7 @@ impl SearchWindow {
                 self.range_anchor = Some(hit);
             }
             ClickModifier::Range => {
-                let anchor = self
-                    .range_anchor
-                    .as_ref()
-                    .and_then(|a| rows.iter().position(|d| &d.row.key() == a));
+                let anchor = self.range_anchor.as_ref().and_then(|a| row_index(&rows, a));
                 match anchor {
                     Some(anchor) => {
                         let (lo, hi) = (anchor.min(clicked), anchor.max(clicked));
@@ -1610,6 +1749,7 @@ impl SearchWindow {
                 self.range_anchor = Some(hit);
             }
         }
+        true
     }
 
     /// Keeps only the selected Hits that are still shown, and forgets the
@@ -1774,6 +1914,7 @@ impl SearchWindow {
     pub fn view(&self) -> ViewState {
         let start = self.is_start_panel();
         let data = self.ordered_rows();
+        let shown_keys: HashSet<HitKey> = data.iter().map(|d| d.row.key()).collect();
         let selected: Vec<&Row> = data.iter().map(|d| &d.row).filter(|r| r.selected).collect();
         let selection = Selection {
             count: selected.len() as u64,
@@ -1879,7 +2020,141 @@ impl SearchWindow {
             sidebar: self.sidebar(),
             suggestions: self.suggestions(),
             history: self.history_open.then(|| self.history.clone()),
+            context_menu_open: self.context_menu_open,
+            focus: self.focus,
+            focused_hit: self.focused_hit.clone().filter(|k| shown_keys.contains(k)),
+            view_mode: self.view_mode,
+            preview_open: self.preview_open,
         }
+    }
+
+    /// Cancels every running stream, keeping the Hits received so far.
+    fn cancel_streams(&mut self) {
+        for pos in 0..self.sources.len() {
+            if !self.sources[pos].streaming {
+                continue;
+            }
+            self.cancel_in_flight(pos);
+            self.end_stream_incomplete(pos);
+        }
+    }
+
+    /// The Ctrl key, or Cmd on macOS, and no other of the two. With Alt held
+    /// too, Ctrl is AltGr (Windows) composing a character, not a shortcut.
+    fn command_modifier(&self, modifiers: Modifiers) -> bool {
+        if modifiers.alt {
+            return false;
+        }
+        if self.platform.macos {
+            modifiers.meta && !modifiers.ctrl
+        } else {
+            modifiers.ctrl && !modifiers.meta
+        }
+    }
+
+    fn key_pressed(&mut self, key: Key, modifiers: Modifiers) {
+        let command = self.command_modifier(modifiers);
+        let results = self.focus == Focus::Results;
+        match key {
+            Key::Escape => {
+                if self.context_menu_open {
+                    self.context_menu_open = false;
+                } else if self.history_open {
+                    self.history_open = false;
+                } else if self.sources.iter().any(|s| s.streaming) {
+                    self.cancel_streams();
+                } else {
+                    self.focus = Focus::Query;
+                }
+            }
+            Key::Down if self.focus == Focus::Query => {
+                if self.history_open {
+                    return; // the dropdown moves its own highlight
+                }
+                if self.typed.trim().is_empty() {
+                    self.handle(SearchWindowEvent::HistoryRequested);
+                } else if !self.is_start_panel() && !self.ordered_rows().is_empty() {
+                    self.focus = Focus::Results;
+                    self.move_focus_hit(0, false);
+                }
+            }
+            Key::Down | Key::Up if results => {
+                let step = if key == Key::Down { 1 } else { -1 };
+                self.move_focus_hit(step, modifiers.shift);
+            }
+            Key::Enter if self.focus == Focus::Query && !command => {
+                self.handle(SearchWindowEvent::EnterPressed);
+            }
+            Key::Enter if results && command => self.invoke(Action::OpenFolder),
+            Key::Enter if results => self.invoke(Action::Open),
+            Key::Space if results && !command => self.preview_open = !self.preview_open,
+            Key::Menu | Key::F10 if results => {
+                let plain_f10 = key == Key::F10 && !modifiers.shift;
+                if !plain_f10 && let Some(hit) = self.focused_hit.clone() {
+                    self.handle(SearchWindowEvent::ContextMenuRequested { hit });
+                }
+            }
+            Key::Char(c) if command => self.shortcut(c.to_ascii_lowercase()),
+            Key::Char(c)
+                if self.focus != Focus::Query
+                    && !modifiers.meta
+                    && (!modifiers.ctrl || modifiers.alt) =>
+            {
+                let mut text = self.typed.clone();
+                text.push(c);
+                let end = text.chars().count();
+                self.replace_query(text, end);
+            }
+            _ => {}
+        }
+    }
+
+    /// A Ctrl+letter/digit shortcut (Cmd on macOS).
+    fn shortcut(&mut self, c: char) {
+        let focus = self.focus;
+        match c {
+            'l' => self.focus = Focus::Query,
+            'b' => self.handle(SearchWindowEvent::SidebarToggled),
+            'h' if focus == Focus::Query => {
+                self.handle(SearchWindowEvent::HistoryRequested);
+            }
+            's' => {
+                if !self.is_start_panel() && self.query_error.is_none() {
+                    self.commands.push(SearchWindowCommand::SaveSearch {
+                        query: self.query.clone(),
+                    });
+                }
+            }
+            '1' => self.view_mode = ViewMode::Details,
+            '2' => self.view_mode = ViewMode::List,
+            '3' => self.view_mode = ViewMode::Thumbnails,
+            // In the Query field these belong to the text field.
+            'c' if focus == Focus::Results => self.invoke(Action::CopyPath),
+            'a' if focus == Focus::Results => self.handle(SearchWindowEvent::SelectAll),
+            _ => {}
+        }
+    }
+
+    /// Moves the focused Hit by `step` rows (0 picks the first when there is
+    /// none) and selects it, or extends the selection from the range anchor.
+    fn move_focus_hit(&mut self, step: isize, extend: bool) {
+        let rows = self.ordered_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let current = self.focused_hit.as_ref().and_then(|k| row_index(&rows, k));
+        let target = match current {
+            Some(i) => i.saturating_add_signed(step).min(rows.len() - 1),
+            None => 0,
+        };
+        let key = rows[target].row.key();
+        drop(rows);
+        let modifier = if extend {
+            ClickModifier::Range
+        } else {
+            ClickModifier::Plain
+        };
+        self.select(key, modifier);
     }
 
     /// The partial modifier being typed: its start (in characters) and text.
@@ -2239,7 +2514,7 @@ impl SearchWindow {
             .range_anchor
             .as_ref()
             .filter(|k| self.selection.contains(k))
-            .and_then(|k| rows.iter().position(|d| &d.row.key() == k))
+            .and_then(|k| row_index(&rows, k))
             .filter(|i| visible.contains(i))
             .or_else(|| {
                 rows.iter()

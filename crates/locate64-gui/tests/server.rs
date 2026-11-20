@@ -125,7 +125,8 @@ fn settle(w: &mut SearchWindow, s: &ServerSearcher) {
             | Cmd::Download { .. }
             | Cmd::CopyLink { .. }
             | Cmd::AppendHistory { .. }
-            | Cmd::ScheduleHistoryPause { .. } => {}
+            | Cmd::ScheduleHistoryPause { .. }
+            | Cmd::SaveSearch { .. } => {}
         }
         for e in events {
             w.send(e);

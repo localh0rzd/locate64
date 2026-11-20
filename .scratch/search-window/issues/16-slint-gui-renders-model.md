@@ -40,3 +40,11 @@
 - New view fields to render: `streaming` (progress message plus Cancel), `scroll_top` (the host must follow it so the anchor row stays put), `new_above` (the "↑ N new above" pill while non-zero).
 - New message ids needing Fluent text: `status-streaming` and `status-hit-count-incomplete`.
 - The GUI host (`crates/locate64-gui/src/server.rs`) must parse NDJSON (header, hits batches, trailer) into those events and detect a cut-off stream (no trailer) as `StreamCutOff`. It does not today, so slow Server searches fail since server/07.
+
+**Pass scope from search-window/12:**
+- `EscapePressed` is gone. Forward every key the window sees as `KeyPressed { key, modifiers }` (`Key::Char` for letters, digits and any other printable character, `Space`, `Enter`, `Escape`, `Up`, `Down`, `F10`, `Menu`; `Modifiers { ctrl, shift, alt, meta }`, `meta` = Cmd on macOS). Set `Platform { macos: true, .. }` on macOS; the model then ignores Ctrl chords and uses Cmd.
+- Do not duplicate shortcut meaning in Slint. While the Query field has focus, still forward the keys, but let the field's own text editing handle printable keys, Ctrl+C and Ctrl+A (the model ignores them there); the host's edit arrives as `QueryChanged`. While the results have focus, a printable key is turned into a Query edit by the model: push `ViewState.query` and `cursor` into the field and move focus there.
+- Report focus changes the model cannot see (clicks, Tab into the sidebar) as `FocusChanged(Focus::{Query, Results, Panel})`, and apply `ViewState.focus` after every event (draw a visible focus ring, story 74). Render `focused_hit` as the keyboard cursor row.
+- Render `context_menu_open` (open the context menu at the focused row when it turns true, close it when false; Esc is handled by the model; when the menu closes by itself (click outside, focus loss) send `ContextMenuDismissed`), `view_mode` (Ctrl+1/2/3 already applied; the switcher should show it) and `preview_open` (Space; the pane itself is search-window/13).
+- Execute `SearchWindowCommand::SaveSearch { query }` (Ctrl+S); it is a no-op in `main.rs` until search-window/14.
+- Replace the Sources/Hide button as the only sidebar control: Ctrl+B arrives as a key and the model toggles `sidebar.collapsed`.

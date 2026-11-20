@@ -1,0 +1,526 @@
+//! Keyboard model of the search window (search-window/12): platform-neutral
+//! key events map to state changes and host commands.
+mod common;
+use common::*;
+use locate64_core::search_window::{
+    Focus, Key, Modifiers, Platform, SearchWindow, SearchWindowCommand as Cmd,
+    SearchWindowEvent as Ev, Source, SourceId, ViewMode,
+};
+use locate64_core::{Index, Query};
+
+fn tree() -> Index {
+    index_of([
+        dir("/data", 1),
+        file("/data/a.txt", 100, 3),
+        file("/data/b.txt", 20, 2),
+        file("/data/c.txt", 3, 1),
+    ])
+}
+
+fn window_on(platform: Platform) -> SearchWindow {
+    let mut w = SearchWindow::new(vec![Source::local("home")], platform);
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: SourceId::new("home"),
+        hits: tree().search(&Query::parse("txt").unwrap()),
+        capped: false,
+    });
+    w.drain_commands();
+    w
+}
+
+fn window() -> SearchWindow {
+    window_on(Platform::default())
+}
+
+fn mac() -> SearchWindow {
+    window_on(Platform {
+        macos: true,
+        ..Platform::default()
+    })
+}
+
+const NONE: Modifiers = Modifiers {
+    ctrl: false,
+    shift: false,
+    alt: false,
+    meta: false,
+};
+const CTRL: Modifiers = Modifiers { ctrl: true, ..NONE };
+const SHIFT: Modifiers = Modifiers {
+    shift: true,
+    ..NONE
+};
+const META: Modifiers = Modifiers { meta: true, ..NONE };
+
+fn press(w: &mut SearchWindow, key: Key, modifiers: Modifiers) {
+    w.send(Ev::KeyPressed { key, modifiers });
+}
+
+fn ch(c: char) -> Key {
+    Key::Char(c)
+}
+
+fn selected(w: &SearchWindow) -> Vec<String> {
+    w.view()
+        .rows
+        .iter()
+        .filter(|r| r.selected)
+        .map(|r| r.hit.name().to_string())
+        .collect()
+}
+
+fn names(w: &SearchWindow) -> Vec<String> {
+    w.view()
+        .rows
+        .iter()
+        .map(|r| r.hit.name().to_string())
+        .collect()
+}
+
+/// The commands the keys caused, without path checks and History bookkeeping.
+fn effects(w: &mut SearchWindow) -> Vec<Cmd> {
+    w.drain_commands()
+        .into_iter()
+        .filter(|c| !matches!(c, Cmd::CheckPathsExist { .. } | Cmd::AppendHistory { .. }))
+        .collect()
+}
+
+/// Moves into the results and answers the existence checks, so Open etc. are enabled.
+fn into_results_with_files_present(w: &mut SearchWindow) {
+    press(w, Key::Down, NONE);
+    for c in w.drain_commands() {
+        if let Cmd::CheckPathsExist { paths } = c {
+            w.send(Ev::PathsChecked {
+                results: paths
+                    .into_iter()
+                    .map(|p| (p, locate64_core::search_window::PathState::Exists))
+                    .collect(),
+            });
+        }
+    }
+    w.drain_commands();
+}
+
+#[test]
+fn down_in_the_query_moves_into_the_results_and_selects_the_first_row() {
+    let mut w = window();
+    assert_eq!(w.view().focus, Focus::Query);
+    press(&mut w, Key::Down, NONE);
+    assert_eq!(w.view().focus, Focus::Results);
+    assert_eq!(selected(&w), vec![names(&w)[0].clone()]);
+}
+
+#[test]
+fn down_in_an_empty_query_opens_history_instead() {
+    let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+    w.send(Ev::HistoryLoaded(vec!["foo".into()]));
+    press(&mut w, Key::Down, NONE);
+    assert_eq!(w.view().history, Some(vec!["foo".to_string()]));
+    assert_eq!(w.view().focus, Focus::Query);
+}
+
+#[test]
+fn ctrl_h_opens_history_in_an_empty_query() {
+    let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+    w.send(Ev::HistoryLoaded(vec!["foo".into()]));
+    press(&mut w, ch('h'), CTRL);
+    assert!(w.view().history.is_some());
+}
+
+#[test]
+fn arrows_move_the_selection_and_shift_arrows_extend_it() {
+    let mut w = window();
+    press(&mut w, Key::Down, NONE);
+    let order = names(&w);
+    press(&mut w, Key::Down, NONE);
+    assert_eq!(selected(&w), vec![order[1].clone()]);
+    press(&mut w, Key::Down, SHIFT);
+    assert_eq!(selected(&w), vec![order[1].clone(), order[2].clone()]);
+    press(&mut w, Key::Up, NONE);
+    assert_eq!(selected(&w), vec![order[1].clone()]);
+    press(&mut w, Key::Up, NONE);
+    press(&mut w, Key::Up, NONE);
+    assert_eq!(selected(&w), vec![order[0].clone()]);
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, Key::Down, NONE);
+    assert_eq!(selected(&w), vec![order[2].clone()]);
+}
+
+#[test]
+fn the_focused_hit_follows_the_arrows() {
+    let mut w = window();
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, Key::Down, NONE);
+    let focused = w.view().focused_hit.expect("a focused Hit");
+    assert_eq!(focused, w.view().rows[1].key());
+}
+
+#[test]
+fn escape_in_the_results_returns_to_the_query() {
+    let mut w = window();
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, Key::Escape, NONE);
+    assert_eq!(w.view().focus, Focus::Query);
+}
+
+#[test]
+fn escape_cancels_a_stream_first_and_then_returns_to_the_query() {
+    let mut w = SearchWindow::new(
+        vec![Source::server("m@a", "a.test", "media")],
+        Platform::default(),
+    );
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::ServerPauseElapsed { generation: 1 });
+    w.send(Ev::StreamStarted {
+        generation: 1,
+        source: SourceId::new("m@a"),
+    });
+    w.send(Ev::StreamBatchReceived {
+        generation: 1,
+        source: SourceId::new("m@a"),
+        hits: tree().search(&Query::parse("txt").unwrap()),
+    });
+    effects(&mut w);
+    press(&mut w, Key::Down, NONE);
+    assert_eq!(w.view().focus, Focus::Results);
+    press(&mut w, Key::Escape, NONE);
+    assert!(w.view().streaming.is_none());
+    assert!(!w.view().complete);
+    assert_eq!(w.view().focus, Focus::Results);
+    press(&mut w, Key::Escape, NONE);
+    assert_eq!(w.view().focus, Focus::Query);
+}
+
+#[test]
+fn escape_closes_history_then_the_context_menu_before_anything_else() {
+    let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+    w.send(Ev::HistoryLoaded(vec!["foo".into()]));
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, Key::Escape, NONE);
+    assert!(w.view().history.is_none());
+
+    let mut w = window();
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, Key::Menu, NONE);
+    assert!(w.view().context_menu_open);
+    press(&mut w, Key::Escape, NONE);
+    assert!(!w.view().context_menu_open);
+    assert_eq!(w.view().focus, Focus::Results);
+}
+
+#[test]
+fn printable_keys_in_the_results_go_to_the_query() {
+    let mut w = window();
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, ch('x'), NONE);
+    let v = w.view();
+    assert_eq!(v.focus, Focus::Query);
+    assert_eq!(v.query, "txtx");
+    assert_eq!(v.cursor, 4);
+    // Shifted letters are printable too.
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, ch('Y'), SHIFT);
+    assert_eq!(w.view().query, "txtxY");
+}
+
+#[test]
+fn printable_keys_in_the_query_are_left_to_the_text_field() {
+    let mut w = window();
+    press(&mut w, ch('x'), NONE);
+    assert_eq!(w.view().query, "txt");
+}
+
+#[test]
+fn enter_opens_and_ctrl_enter_opens_the_folder() {
+    let mut w = window();
+    into_results_with_files_present(&mut w);
+    press(&mut w, Key::Enter, NONE);
+    let cmds = effects(&mut w);
+    assert!(matches!(cmds.as_slice(), [Cmd::Open { targets }] if targets.len() == 1));
+    press(&mut w, Key::Enter, CTRL);
+    let cmds = effects(&mut w);
+    assert!(matches!(cmds.as_slice(), [Cmd::OpenFolder { targets }] if targets.len() == 1));
+}
+
+#[test]
+fn enter_in_the_query_still_starts_the_search_and_opens_nothing() {
+    let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+    w.send(Ev::QueryChanged("txt".into()));
+    effects(&mut w);
+    press(&mut w, Key::Enter, NONE);
+    assert!(
+        effects(&mut w)
+            .iter()
+            .any(|c| matches!(c, Cmd::RunLocalSearch { .. }))
+    );
+}
+
+#[test]
+fn ctrl_c_in_the_results_copies_the_paths_of_the_selected_hits() {
+    let mut w = window();
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, Key::Down, SHIFT);
+    effects(&mut w);
+    press(&mut w, ch('c'), CTRL);
+    let order = names(&w);
+    let cmds = effects(&mut w);
+    let [Cmd::CopyToClipboard { text }] = cmds.as_slice() else {
+        panic!("expected one copy, got {cmds:?}");
+    };
+    assert_eq!(
+        text.lines().collect::<Vec<_>>(),
+        vec![format!("/data/{}", order[0]), format!("/data/{}", order[1])]
+    );
+}
+
+#[test]
+fn ctrl_c_in_the_query_is_left_to_the_text_field() {
+    let mut w = window();
+    press(&mut w, ch('c'), CTRL);
+    assert!(effects(&mut w).is_empty());
+}
+
+#[test]
+fn ctrl_a_in_the_results_selects_all_hits() {
+    let mut w = window();
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, ch('a'), CTRL);
+    assert_eq!(selected(&w).len(), 3);
+}
+
+#[test]
+fn ctrl_l_focuses_the_query_from_anywhere() {
+    let mut w = window();
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, ch('l'), CTRL);
+    assert_eq!(w.view().focus, Focus::Query);
+    w.send(Ev::FocusChanged(Focus::Panel));
+    press(&mut w, ch('l'), CTRL);
+    assert_eq!(w.view().focus, Focus::Query);
+}
+
+#[test]
+fn ctrl_b_toggles_the_sidebar_and_collapsing_it_moves_panel_focus_to_the_query() {
+    let mut w = window();
+    assert!(!w.view().sidebar.collapsed);
+    press(&mut w, ch('b'), CTRL);
+    assert!(w.view().sidebar.collapsed);
+    press(&mut w, ch('b'), CTRL);
+    assert!(!w.view().sidebar.collapsed);
+    w.send(Ev::FocusChanged(Focus::Panel));
+    assert_eq!(w.view().focus, Focus::Panel);
+    press(&mut w, ch('b'), CTRL);
+    assert_eq!(w.view().focus, Focus::Query);
+}
+
+#[test]
+fn ctrl_s_requests_saving_the_current_query() {
+    let mut w = window();
+    press(&mut w, ch('s'), CTRL);
+    assert_eq!(
+        effects(&mut w),
+        vec![Cmd::SaveSearch {
+            query: "txt".into()
+        }]
+    );
+    // Nothing to save in the Start panel.
+    let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+    press(&mut w, ch('s'), CTRL);
+    assert!(effects(&mut w).is_empty());
+}
+
+#[test]
+fn ctrl_1_2_3_switch_views() {
+    let mut w = window();
+    assert_eq!(w.view().view_mode, ViewMode::Details);
+    press(&mut w, ch('2'), CTRL);
+    assert_eq!(w.view().view_mode, ViewMode::List);
+    press(&mut w, ch('3'), CTRL);
+    assert_eq!(w.view().view_mode, ViewMode::Thumbnails);
+    press(&mut w, ch('1'), CTRL);
+    assert_eq!(w.view().view_mode, ViewMode::Details);
+}
+
+#[test]
+fn space_in_the_results_toggles_the_preview_but_not_in_the_query() {
+    let mut w = window();
+    press(&mut w, Key::Space, NONE);
+    assert!(!w.view().preview_open);
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, Key::Space, NONE);
+    assert!(w.view().preview_open);
+    press(&mut w, Key::Space, NONE);
+    assert!(!w.view().preview_open);
+}
+
+#[test]
+fn menu_key_and_shift_f10_open_the_context_menu_for_the_focused_hit() {
+    let mut w = window();
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, Key::Menu, NONE);
+    let v = w.view();
+    assert!(v.context_menu_open);
+    assert!(!v.context_menu.is_empty());
+    press(&mut w, Key::Escape, NONE);
+    assert!(!w.view().context_menu_open);
+    press(&mut w, Key::F10, SHIFT);
+    assert!(w.view().context_menu_open);
+    // Plain F10 does nothing.
+    press(&mut w, Key::Escape, NONE);
+    press(&mut w, Key::F10, NONE);
+    assert!(!w.view().context_menu_open);
+}
+
+#[test]
+fn the_context_menu_needs_a_focused_hit() {
+    let mut w = window();
+    press(&mut w, Key::Menu, NONE);
+    assert!(!w.view().context_menu_open);
+}
+
+#[test]
+fn on_macos_cmd_replaces_ctrl() {
+    let mut w = mac();
+    press(&mut w, Key::Down, NONE);
+    effects(&mut w);
+    press(&mut w, ch('c'), CTRL);
+    assert!(effects(&mut w).is_empty());
+    press(&mut w, ch('c'), META);
+    assert!(matches!(
+        effects(&mut w).as_slice(),
+        [Cmd::CopyToClipboard { .. }]
+    ));
+    press(&mut w, ch('2'), CTRL);
+    assert_eq!(w.view().view_mode, ViewMode::Details);
+    press(&mut w, ch('2'), META);
+    assert_eq!(w.view().view_mode, ViewMode::List);
+    press(&mut w, ch('b'), CTRL);
+    assert!(!w.view().sidebar.collapsed);
+    press(&mut w, ch('b'), META);
+    assert!(w.view().sidebar.collapsed);
+    press(&mut w, ch('l'), META);
+    assert_eq!(w.view().focus, Focus::Query);
+}
+
+#[test]
+fn off_macos_cmd_does_nothing() {
+    let mut w = window();
+    press(&mut w, Key::Down, NONE);
+    effects(&mut w);
+    press(&mut w, ch('c'), META);
+    assert!(effects(&mut w).is_empty());
+    press(&mut w, ch('b'), META);
+    assert!(!w.view().sidebar.collapsed);
+}
+
+#[test]
+fn a_ctrl_chord_is_not_typing_in_the_results() {
+    let mut w = window();
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, ch('q'), CTRL);
+    assert_eq!(w.view().query, "txt");
+    assert_eq!(w.view().focus, Focus::Results);
+}
+
+#[test]
+fn on_macos_ctrl_chords_are_not_typing_either() {
+    let mut w = mac();
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, ch('q'), META);
+    assert_eq!(w.view().query, "txt");
+}
+
+fn with_context_menu() -> SearchWindow {
+    let mut w = window();
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, Key::Menu, NONE);
+    assert!(w.view().context_menu_open);
+    w
+}
+
+#[test]
+fn the_host_can_report_the_context_menu_closed() {
+    let mut w = with_context_menu();
+    w.send(Ev::ContextMenuDismissed);
+    assert!(!w.view().context_menu_open);
+}
+
+#[test]
+fn clicks_focus_changes_and_select_all_close_the_context_menu() {
+    let mut w = with_context_menu();
+    let key = w.view().rows[1].key();
+    w.send(Ev::HitClicked {
+        hit: key,
+        modifier: locate64_core::search_window::ClickModifier::Plain,
+    });
+    assert!(!w.view().context_menu_open);
+    let mut w = with_context_menu();
+    w.send(Ev::FocusChanged(Focus::Query));
+    assert!(!w.view().context_menu_open);
+    let mut w = with_context_menu();
+    w.send(Ev::SelectAll);
+    assert!(!w.view().context_menu_open);
+}
+
+#[test]
+fn altgr_characters_type_instead_of_triggering_shortcuts() {
+    let altgr = Modifiers {
+        ctrl: true,
+        alt: true,
+        ..NONE
+    };
+    let mut w = window();
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, ch('@'), altgr);
+    assert_eq!(w.view().query, "txt@");
+    // AltGr+B is a character, not the sidebar shortcut.
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, ch('b'), altgr);
+    assert!(!w.view().sidebar.collapsed);
+}
+
+#[test]
+fn a_context_menu_request_for_a_hit_no_longer_shown_does_nothing() {
+    let mut w = window();
+    press(&mut w, Key::Down, NONE);
+    // The query changes and results shrink; the old focused Hit is gone.
+    w.send(Ev::QueryChanged("b.txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 2 });
+    w.send(Ev::LocalHitsReceived {
+        generation: 2,
+        source: SourceId::new("home"),
+        hits: tree().search(&Query::parse("b.txt").unwrap()),
+        capped: false,
+    });
+    w.send(Ev::FocusChanged(Focus::Results));
+    let gone = locate64_core::search_window::HitKey::new(SourceId::new("home"), "/data/a.txt");
+    w.send(Ev::ContextMenuRequested { hit: gone });
+    assert!(!w.view().context_menu_open);
+    press(&mut w, Key::Menu, NONE);
+    assert!(!w.view().context_menu_open);
+}
+
+#[test]
+fn printable_keys_with_the_panel_focused_go_to_the_query() {
+    let mut w = window();
+    w.send(Ev::FocusChanged(Focus::Panel));
+    press(&mut w, ch('x'), NONE);
+    assert_eq!(w.view().query, "txtx");
+    assert_eq!(w.view().focus, Focus::Query);
+}
+
+#[test]
+fn keys_that_do_not_change_the_selection_do_not_recheck_paths() {
+    let mut w = window();
+    press(&mut w, Key::Down, NONE);
+    // Left unanswered: a selection event would ask again.
+    w.drain_commands();
+    press(&mut w, Key::Space, NONE);
+    press(&mut w, ch('l'), CTRL);
+    assert!(w.drain_commands().is_empty());
+}
