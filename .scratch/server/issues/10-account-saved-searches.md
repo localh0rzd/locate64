@@ -4,7 +4,7 @@
 
 **Blocked by:** 03
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] Create, list, update and delete work for the signed-in User
 - [ ] Another User (including a non-Admin) can't list, read or modify them

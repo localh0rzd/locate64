@@ -51,6 +51,29 @@ pub struct TokenInfo {
     pub created: u64,
 }
 
+/// An account Saved search; `view_settings` is the JSON text as stored.
+pub struct SavedSearch {
+    pub id: i64,
+    pub name: String,
+    pub query: String,
+    pub view_settings: String,
+    pub created: u64,
+    pub updated: u64,
+}
+
+fn saved_search_row(r: &rusqlite::Row) -> rusqlite::Result<SavedSearch> {
+    Ok(SavedSearch {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        query: r.get(2)?,
+        view_settings: r.get(3)?,
+        created: from_sql(r.get(4)?),
+        updated: from_sql(r.get(5)?),
+    })
+}
+
+const SAVED_SEARCH_COLUMNS: &str = "id, name, query, view_settings, created, updated";
+
 /// A User as listed.
 pub struct UserInfo {
     pub name: String,
@@ -73,7 +96,7 @@ pub enum UserChanged {
 }
 
 /// The latest schema version (`PRAGMA user_version`).
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 /// Brings the database up to [`SCHEMA_VERSION`] in one immediate
 /// transaction (so two starts cannot migrate at once); the version is read
@@ -187,6 +210,23 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
              );
              CREATE INDEX updates_by_database ON updates (database, id);
              PRAGMA user_version = 6;",
+        )?;
+    }
+    if version < 7 {
+        // Account Saved searches; the view settings are an opaque JSON
+        // object kept as text. They follow their User like sessions do.
+        tx.execute_batch(
+            "CREATE TABLE saved_searches (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 username TEXT NOT NULL REFERENCES users(name) ON DELETE CASCADE ON UPDATE CASCADE,
+                 name TEXT NOT NULL,
+                 query TEXT NOT NULL,
+                 view_settings TEXT NOT NULL,
+                 created INTEGER NOT NULL,
+                 updated INTEGER NOT NULL
+             );
+             CREATE INDEX saved_searches_by_user ON saved_searches (username, id);
+             PRAGMA user_version = 7;",
         )?;
     }
     tx.commit()?;
@@ -894,7 +934,7 @@ impl Store {
         Ok(UserChanged::Done)
     }
 
-    /// Deletes a User with their sessions, tokens and rules.
+    /// Deletes a User with their sessions, tokens, rules and Saved searches.
     pub fn delete_user(&self, name: &str) -> Result<bool, StoreError> {
         let n = self
             .conn
@@ -1109,6 +1149,96 @@ impl Store {
         )?;
         Ok(n == 1)
     }
+
+    pub fn create_saved_search(
+        &self,
+        user: &str,
+        name: &str,
+        query: &str,
+        view_settings: &str,
+        now: u64,
+    ) -> Result<SavedSearch, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO saved_searches (username, name, query, view_settings, created, updated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![user, name, query, view_settings, to_sql(now)],
+        )?;
+        Ok(SavedSearch {
+            id: conn.last_insert_rowid(),
+            name: name.to_string(),
+            query: query.to_string(),
+            view_settings: view_settings.to_string(),
+            created: now,
+            updated: now,
+        })
+    }
+
+    /// The User's Saved searches, in creation order.
+    pub fn list_saved_searches(&self, user: &str) -> Result<Vec<SavedSearch>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SAVED_SEARCH_COLUMNS} FROM saved_searches WHERE username = ?1 ORDER BY id"
+        ))?;
+        Ok(stmt
+            .query_map(params![user], saved_search_row)?
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// One of `user`'s Saved searches; `None` when they have no such one.
+    pub fn saved_search(&self, user: &str, id: i64) -> Result<Option<SavedSearch>, StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                &format!(
+                    "SELECT {SAVED_SEARCH_COLUMNS} FROM saved_searches
+                     WHERE id = ?1 AND username = ?2"
+                ),
+                params![id, user],
+                saved_search_row,
+            )
+            .optional()?)
+    }
+
+    /// Replaces the name, Query and view settings of one of `user`'s Saved
+    /// searches; `None` when they have no such one.
+    pub fn update_saved_search(
+        &self,
+        user: &str,
+        id: i64,
+        name: &str,
+        query: &str,
+        view_settings: &str,
+        now: u64,
+    ) -> Result<Option<SavedSearch>, StoreError> {
+        // One lock for the update and the re-read, so a concurrent delete
+        // cannot turn a successful update into a "not found".
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE saved_searches SET name = ?3, query = ?4, view_settings = ?5, updated = ?6
+             WHERE id = ?1 AND username = ?2",
+            params![id, user, name, query, view_settings, to_sql(now)],
+        )?;
+        if n == 0 {
+            return Ok(None);
+        }
+        Ok(Some(conn.query_row(
+            &format!("SELECT {SAVED_SEARCH_COLUMNS} FROM saved_searches WHERE id = ?1"),
+            params![id],
+            saved_search_row,
+        )?))
+    }
+
+    /// Deletes one of `user`'s Saved searches; `false` when they have none.
+    pub fn delete_saved_search(&self, user: &str, id: i64) -> Result<bool, StoreError> {
+        let n = self.conn.lock().unwrap().execute(
+            "DELETE FROM saved_searches WHERE id = ?1 AND username = ?2",
+            params![id, user],
+        )?;
+        Ok(n == 1)
+    }
 }
 
 #[cfg(test)]
@@ -1153,5 +1283,16 @@ mod tests {
             store.api_token_user(&hash_secret("t")).unwrap().as_deref(),
             Some("child")
         );
+    }
+
+    #[test]
+    fn saved_searches_follow_a_user_rename_and_a_delete() {
+        let (_dir, store) = store_with_kid();
+        store.create_saved_search("kid", "n", "q", "{}", 1).unwrap();
+        exec(&store, "UPDATE users SET name = 'child' WHERE name = 'kid'");
+        assert_eq!(store.list_saved_searches("child").unwrap().len(), 1);
+        assert!(store.list_saved_searches("kid").unwrap().is_empty());
+        assert!(store.delete_user("child").unwrap());
+        assert!(store.list_saved_searches("child").unwrap().is_empty());
     }
 }

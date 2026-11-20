@@ -10,6 +10,7 @@ mod error;
 mod events;
 mod ratelimit;
 mod results;
+mod saved_searches;
 mod schedule;
 mod seed;
 mod serve;

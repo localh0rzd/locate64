@@ -3,7 +3,8 @@ use crate::access::{
     Effect, Permission, Rule, ViewCache, Visibility, effective_all, normalise_path,
 };
 use crate::auth::{
-    AuthUser, Credential, MAX_NAME_CHARS, SESSION_LIFETIME, random_token, session_cookie_header,
+    AuthUser, Credential, MAX_NAME_CHARS, SESSION_LIFETIME, checked_name, random_token,
+    session_cookie_header,
 };
 use crate::clock::Clock;
 use crate::error::ApiError;
@@ -346,6 +347,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .fallback(|| async { ApiError::not_found() })
         .method_not_allowed_fallback(|| async { ApiError::method_not_allowed() })
         .merge(crate::databases_api::routes())
+        .merge(crate::saved_searches::routes())
         .with_state(state)
 }
 
@@ -461,10 +463,7 @@ async fn create_token(
     user: AuthUser,
     ApiJson(body): ApiJson<NewToken>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let name = body.name.trim();
-    if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
-        return Err(ApiError::invalid_request());
-    }
+    let name = checked_name(&body.name).ok_or_else(ApiError::invalid_request)?;
     let secret = format!("l64_{}", random_token());
     let info =
         app.store

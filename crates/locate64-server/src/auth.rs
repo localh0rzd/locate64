@@ -19,6 +19,13 @@ pub const SESSION_LIFETIME: u64 = 30 * 86_400;
 /// The longest user name or token name accepted, in characters.
 pub const MAX_NAME_CHARS: usize = 200;
 
+/// A user-chosen name (of a token, a Saved search): trimmed, non-empty and
+/// at most [`MAX_NAME_CHARS`] characters. `None` when it is not acceptable.
+pub fn checked_name(name: &str) -> Option<&str> {
+    let name = name.trim();
+    (!name.is_empty() && name.chars().count() <= MAX_NAME_CHARS).then_some(name)
+}
+
 pub fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
