@@ -84,6 +84,8 @@ struct StubState {
     /// Replaces or (when `null`) removes discovery document fields.
     discovery_patch: Mutex<Map<String, Value>>,
     discovery_down: std::sync::atomic::AtomicBool,
+    /// The token endpoint answers 200 with no `id_token`.
+    token_without_id_token: std::sync::atomic::AtomicBool,
     discovery_hits: std::sync::atomic::AtomicUsize,
     /// Publishes the modulus with a leading zero byte, as some do.
     jwk_leading_zero: std::sync::atomic::AtomicBool,
@@ -240,6 +242,14 @@ async fn token(
     {
         return denied();
     }
+    if s.token_without_id_token
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return (
+            axum::http::StatusCode::OK,
+            Json(json!({"token_type": "Bearer"})),
+        );
+    }
     let id_token = s.mint(&granted);
     (
         axum::http::StatusCode::OK,
@@ -312,6 +322,7 @@ async fn start_stub(
         }),
         discovery_patch: Mutex::default(),
         discovery_down: Default::default(),
+        token_without_id_token: Default::default(),
         discovery_hits: Default::default(),
         jwk_leading_zero: Default::default(),
         jwks_extra: Mutex::default(),
@@ -383,6 +394,7 @@ struct Harness {
     stub: Stub,
     clock: Arc<ManualClock>,
     log: Arc<Mutex<Vec<String>>>,
+    audit: Arc<Mutex<Vec<locate64_server::AuditRecord>>>,
     http: reqwest::Client,
     base: String,
     base_path: &'static str,
@@ -427,10 +439,15 @@ async fn harness(opts: Opts) -> Harness {
     .await;
     let log = Arc::new(Mutex::new(Vec::new()));
     let sink = log.clone();
+    let audit = Arc::new(Mutex::new(Vec::new()));
+    let audit_sink = audit.clone();
     let server = Server::start_with_clock(
         ServerOptions {
             log: Some(Arc::new(move |line: &str| {
                 sink.lock().unwrap().push(line.to_string())
+            })),
+            audit: Some(Arc::new(move |r: &locate64_server::AuditRecord| {
+                audit_sink.lock().unwrap().push(r.clone())
             })),
             base_path: locate64_server::BasePath::parse(opts.base_path).unwrap(),
             oidc: Some(OidcSettings {
@@ -504,6 +521,7 @@ async fn harness(opts: Opts) -> Harness {
         stub,
         clock,
         log,
+        audit,
         http,
         base,
         base_path: opts.base_path,
@@ -1207,6 +1225,165 @@ async fn the_client_secret_and_tokens_never_reach_the_log() {
     assert!(!log.contains(&form["code"]), "{log}");
     assert!(!log.contains(&form["code_verifier"]), "{log}");
     assert!(!log.contains("eyJ"), "no token in the log: {log}");
+}
+
+#[tokio::test]
+async fn oidc_sign_ins_are_audited_without_codes_secrets_or_tokens() {
+    let h = harness(Opts::default()).await;
+    assert_eq!(h.sign_in().await.status(), 200);
+    h.set(|t| t.signer = Signer::Other);
+    assert_eq!(h.sign_in().await.status(), 401);
+    let (_, form) = h
+        .stub
+        .state
+        .last_token_request
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap();
+    let records = h.audit.lock().unwrap().clone();
+    let sign_ins: Vec<_> = records.iter().filter(|r| r.target == "oidc").collect();
+    assert_eq!(sign_ins.len(), 2, "{records:?}");
+    assert_eq!(
+        (sign_ins[0].actor.as_str(), sign_ins[0].target.as_str()),
+        ("alice", "oidc")
+    );
+    assert_eq!(sign_ins[0].outcome, locate64_server::Outcome::Success);
+    assert!(sign_ins[0].client_ip.is_some());
+    assert_eq!(sign_ins[1].outcome, locate64_server::Outcome::Failure);
+    assert!(sign_ins[1].detail.is_some());
+    let text: String = records
+        .iter()
+        .map(|r| format!("{}\n{r:?}\n", r.to_json_line()))
+        .collect();
+    assert!(!text.contains(SECRET), "{text}");
+    assert!(!text.contains(&form["code"]), "{text}");
+    assert!(!text.contains(&form["code_verifier"]), "{text}");
+    assert!(!text.contains("eyJ"), "no token in the audit: {text}");
+}
+
+#[tokio::test]
+async fn an_auto_created_oidc_user_is_audited_once_and_a_refused_name_is_the_actor() {
+    use locate64_server::{ActorKind, Outcome};
+    let h = harness(Opts {
+        auto_create: true,
+        ..Opts::default()
+    })
+    .await;
+    h.claims(json!({"sub": "sub-newcomer"}));
+    assert_eq!(h.sign_in().await.status(), 200);
+    assert_eq!(h.sign_in().await.status(), 200);
+    let created: Vec<_> = h
+        .audit
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.action == "user.create")
+        .cloned()
+        .collect();
+    assert_eq!(created.len(), 1, "{created:?}");
+    assert_eq!(created[0].actor_kind, ActorKind::Oidc);
+    assert_eq!(created[0].target, "sub-newcomer");
+    assert!(created[0].client_ip.is_some());
+
+    // a name the provider proved but the Server refuses is the actor
+    h.claims(json!({"sub": "admin"}));
+    assert_eq!(h.sign_in().await.status(), 403);
+    let records = h.audit.lock().unwrap().clone();
+    let last = records.last().unwrap();
+    assert_eq!(last.outcome, Outcome::Failure);
+    assert_eq!(
+        (last.actor_kind, last.actor.as_str()),
+        (ActorKind::Attempted, "admin")
+    );
+}
+
+#[tokio::test]
+async fn forged_state_and_provider_outages_are_not_audited() {
+    let h = harness(Opts::default()).await;
+    let before = h.audit.lock().unwrap().len();
+    let r = h
+        .http
+        .get(h.url("/api/v1/oidc/callback?state=bogus&code=x"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    assert_eq!(h.audit.lock().unwrap().len(), before);
+    assert!(
+        h.log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("OIDC sign-in refused"))
+    );
+}
+
+#[tokio::test]
+async fn a_provider_that_refuses_the_code_or_sends_no_id_token_is_audited() {
+    use locate64_server::{ActorKind, Outcome};
+    let h = harness(Opts::default()).await;
+    let login = h.begin(None).await;
+    // the token endpoint answers 400 invalid_grant
+    h.stub.state.granted.lock().unwrap().clear();
+    assert_eq!(h.finish(&login).await.status(), 502);
+    let login = h.begin(None).await;
+    h.stub
+        .state
+        .token_without_id_token
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(h.finish(&login).await.status(), 502);
+
+    let failures: Vec<_> = h
+        .audit
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.target == "oidc")
+        .cloned()
+        .collect();
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    for f in &failures {
+        assert_eq!(
+            (f.outcome, f.actor_kind),
+            (Outcome::Failure, ActorKind::Anonymous)
+        );
+        assert!(f.client_ip.is_some());
+    }
+    assert!(failures[0].detail.as_deref().unwrap().contains("400"));
+    assert!(
+        failures[1]
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("no ID token")
+    );
+}
+
+#[tokio::test]
+async fn an_unreachable_provider_is_not_audited() {
+    let h = harness(Opts::default()).await;
+    let before = h.audit.lock().unwrap().len();
+    h.stub
+        .state
+        .discovery_down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = h
+        .http
+        .get(h.url("/api/v1/oidc/login"))
+        .header("x-forwarded-for", "198.51.100.1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 502);
+    assert_eq!(h.audit.lock().unwrap().len(), before);
+    assert!(
+        h.log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("OIDC sign-in refused"))
+    );
 }
 
 #[tokio::test]

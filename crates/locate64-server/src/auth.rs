@@ -1,12 +1,13 @@
 //! Who is making a request: bearer API tokens, session cookies and the CSRF
 //! header, plus the helpers for secrets and the session cookie.
 use crate::api::AppState;
+use crate::audit::{Actor, AuditRecord, Kind, Outcome, Requester};
 use crate::error::ApiError;
 use crate::store::hash_secret;
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts};
 use rand::RngExt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 /// The session cookie's name.
@@ -178,6 +179,24 @@ impl Credential {
 pub struct AuthUser {
     pub username: String,
     pub credential: Credential,
+    /// The client's address (behind a trusted proxy, the one it forwards);
+    /// `None` without connection info.
+    pub client_ip: Option<IpAddr>,
+}
+
+impl AuthUser {
+    /// Who this User is and from where, for records and Updates.
+    pub(crate) fn requester(&self) -> Requester {
+        Requester {
+            actor: Actor::User(self.username.clone()),
+            client_ip: self.client_ip,
+        }
+    }
+
+    /// An audit record of an action by this User, from this address.
+    pub(crate) fn record(&self, app: &AppState, action: &'static str, target: &str) -> AuditRecord {
+        app.record_by(&self.requester(), action, target)
+    }
 }
 
 fn is_safe(method: &Method) -> bool {
@@ -196,14 +215,50 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
 
     async fn from_request_parts(parts: &mut Parts, app: &Arc<AppState>) -> Result<Self, ApiError> {
         let credential = Credential::of(parts, app);
+        let client_ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| app.trusted_proxies().client_ip(c.0.ip(), &parts.headers));
         let username = match &credential {
             Credential::Bearer(token) => app.store.api_token_user(&hash_secret(token))?,
             Credential::Session(secret) => app
                 .store
                 .session_user(&hash_secret(secret), app.clock.now())?,
-            Credential::Header(name) => app
-                .store
-                .external_user(name, app.header_auth().auto_create())?,
+            Credential::Header(name) => {
+                let found = app
+                    .store
+                    .external_user(name, app.header_auth().auto_create())?;
+                if let Some(user) = found.as_ref().filter(|u| u.created) {
+                    app.audit_record(
+                        app.new_record(
+                            Actor::TrustedHeader(user.name.clone()),
+                            "user.create",
+                            &user.name,
+                            Outcome::Success,
+                        )
+                        .maybe_client_ip(client_ip)
+                        .detail("created on first sign-in through the trusted header"),
+                    );
+                }
+                if found.is_none() {
+                    // the proxy vouches for a name that may not sign in:
+                    // one record a minute per name
+                    let key = format!("name:{}", name.to_lowercase());
+                    if app.should_audit(Kind::HeaderSignIn, &[key], 60) {
+                        app.audit_record(
+                            app.new_record(
+                                Actor::TrustedHeader(name.clone()),
+                                "sign_in",
+                                "trusted_header",
+                                Outcome::Failure,
+                            )
+                            .maybe_client_ip(client_ip)
+                            .detail("unknown or disabled User"),
+                        );
+                    }
+                }
+                found.map(|u| u.name)
+            }
             Credential::Refused | Credential::None => None,
         };
         // a browser sends a cookie or the proxy's sign-in along by itself,
@@ -216,6 +271,7 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
             .map(|username| AuthUser {
                 username,
                 credential,
+                client_ip,
             })
             .ok_or_else(ApiError::unauthenticated)
     }

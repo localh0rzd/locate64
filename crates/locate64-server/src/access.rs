@@ -1,6 +1,7 @@
 //! Access rules and the Rule sets they add up to (ADR-0007): per User and
 //! Database, what may be seen, and the cache of filtered views.
 use crate::LogSink;
+use crate::clock::Clock;
 use crate::store::{Store, StoreError};
 use locate64_core::{FilterError, Index, InvalidRulePath, RulePath, RuleSet};
 use std::collections::HashMap;
@@ -191,12 +192,37 @@ type ViewKey = (String, u64, RuleSet);
 
 struct CacheSlots {
     tick: u64,
-    map: HashMap<ViewKey, (u64, Arc<Index>)>,
+    map: HashMap<ViewKey, (u64, Arc<Index>, usize)>,
+    /// Sum of the sizes of the views in `map`.
+    bytes: usize,
     evictions: u64,
+    hits: u64,
+    misses: u64,
+    /// When eviction was last logged, and how many evictions that report
+    /// had not yet covered.
+    last_logged: Option<u64>,
+    unreported: u64,
+}
+
+/// What the view cache holds and has done, for logs and the metrics
+/// endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheStats {
+    pub capacity: usize,
+    pub entries: usize,
+    /// Approximate heap bytes of the cached views ([`Index::heap_size`]).
+    pub bytes: usize,
+    pub evictions: u64,
+    pub hits: u64,
+    pub misses: u64,
 }
 
 /// Filtered views cached by (Database, Index version, Rule set), evicting the
 /// least recently used when full (ADR-0007).
+///
+/// Its size is the open risk of design.md §8: with many distinct Rule sets
+/// the per-Rule-set views (and later Exports, ADR-0007) can grow, so it
+/// reports entries, bytes and evictions through [`ViewCache::stats`].
 ///
 // TODO: the Export builder (Export/sync spec) may want the Export bytes
 // cached alongside the view (ADR-0007).
@@ -204,18 +230,50 @@ pub struct ViewCache {
     capacity: usize,
     entries: Mutex<CacheSlots>,
     log: LogSink,
+    /// Evictions are logged at most this often (the first one at once), with
+    /// the number that happened since the last report.
+    log_interval: u64,
+    clock: Arc<dyn Clock>,
 }
 
 impl ViewCache {
-    pub fn new(capacity: usize, log: LogSink) -> ViewCache {
+    /// `log_interval` is in seconds, read from `clock`.
+    pub fn new(
+        capacity: usize,
+        log: LogSink,
+        clock: Arc<dyn Clock>,
+        log_interval: u64,
+    ) -> ViewCache {
         ViewCache {
             capacity: capacity.max(1),
             log,
+            clock,
+            log_interval,
             entries: Mutex::new(CacheSlots {
                 tick: 0,
                 map: HashMap::new(),
+                bytes: 0,
                 evictions: 0,
+                hits: 0,
+                misses: 0,
+                last_logged: None,
+                unreported: 0,
             }),
+        }
+    }
+
+    /// Also reports evictions that the log interval held back, so a quiet
+    /// cache after a burst does not leave them unreported for long.
+    pub fn stats(&self) -> CacheStats {
+        let mut e = self.entries.lock().unwrap();
+        self.report_evictions(&mut e);
+        CacheStats {
+            capacity: self.capacity,
+            entries: e.map.len(),
+            bytes: e.bytes,
+            evictions: e.evictions,
+            hits: e.hits,
+            misses: e.misses,
         }
     }
 
@@ -231,33 +289,65 @@ impl ViewCache {
             let mut e = self.entries.lock().unwrap();
             e.tick += 1;
             let tick = e.tick;
-            if let Some((used, view)) = e.map.get_mut(&key) {
+            if let Some((used, view, _)) = e.map.get_mut(&key) {
                 *used = tick;
-                return Ok(view.clone());
+                let view = view.clone();
+                e.hits += 1;
+                self.report_evictions(&mut e);
+                return Ok(view);
             }
         }
         // built outside the lock; two racing requests may both build
         let view = Arc::new(index.filtered(rules)?);
+        let size = view.heap_size();
         let mut e = self.entries.lock().unwrap();
         e.tick += 1;
         let tick = e.tick;
-        e.map.insert(key, (tick, view.clone()));
+        e.misses += 1;
+        if let Some((_, _, old)) = e.map.insert(key, (tick, view.clone(), size)) {
+            e.bytes -= old;
+        }
+        e.bytes += size;
         while e.map.len() > self.capacity {
             let oldest = e
                 .map
                 .iter()
-                .min_by_key(|(_, (used, _))| *used)
+                .min_by_key(|(_, (used, _, _))| *used)
                 .map(|(k, _)| k.clone())
                 .expect("the map is not empty");
-            e.map.remove(&oldest);
+            if let Some((_, _, freed)) = e.map.remove(&oldest) {
+                e.bytes -= freed;
+            }
             e.evictions += 1;
-            (self.log)(&format!(
-                "view cache: evicted the least recently used view; {} views kept, {} evictions so far",
-                e.map.len(),
-                e.evictions
-            ));
+            e.unreported += 1;
         }
+        self.report_evictions(&mut e);
         Ok(view)
+    }
+
+    /// Logs the evictions since the last report, unless one was logged
+    /// within the interval. Called on every use of the cache, so evictions
+    /// are never held back for longer than the interval plus the time to
+    /// the next search or metrics read.
+    fn report_evictions(&self, e: &mut CacheSlots) {
+        if e.unreported == 0 {
+            return;
+        }
+        let now = self.clock.now();
+        if e.last_logged
+            .is_some_and(|t| now.saturating_sub(t) < self.log_interval)
+        {
+            return;
+        }
+        e.last_logged = Some(now);
+        (self.log)(&format!(
+            "view cache: evicted {} least recently used views since the last report; {} views ({} bytes) kept, {} evictions in total",
+            e.unreported,
+            e.map.len(),
+            e.bytes,
+            e.evictions
+        ));
+        e.unreported = 0;
     }
 
     #[cfg(test)]
@@ -290,7 +380,12 @@ mod tests {
 
     #[test]
     fn identical_rule_sets_on_one_index_version_share_a_view() {
-        let cache = ViewCache::new(4, Arc::new(|_: &str| {}));
+        let cache = ViewCache::new(
+            4,
+            Arc::new(|_: &str| {}),
+            Arc::new(crate::clock::ManualClock::new(0)),
+            0,
+        );
         let i = index(1);
         let a = cache
             .view(
@@ -314,7 +409,12 @@ mod tests {
 
     #[test]
     fn the_least_recently_used_view_is_evicted_first() {
-        let cache = ViewCache::new(2, Arc::new(|_: &str| {}));
+        let cache = ViewCache::new(
+            2,
+            Arc::new(|_: &str| {}),
+            Arc::new(crate::clock::ManualClock::new(0)),
+            0,
+        );
         let i = index(1);
         let a = cache.view(&i, &allow("/a")).unwrap();
         cache.view(&i, &allow("/b")).unwrap();
@@ -325,6 +425,94 @@ mod tests {
         let before = cache.evictions();
         cache.view(&i, &allow("/b")).unwrap(); // rebuilt, evicts /c
         assert_eq!(cache.evictions(), before + 1);
+    }
+
+    fn logged_cache(
+        capacity: usize,
+        interval: u64,
+    ) -> (
+        ViewCache,
+        Arc<Mutex<Vec<String>>>,
+        Arc<crate::clock::ManualClock>,
+    ) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let log: LogSink = Arc::new(move |l: &str| sink.lock().unwrap().push(l.to_string()));
+        let clock = Arc::new(crate::clock::ManualClock::new(1000));
+        (
+            ViewCache::new(capacity, log, clock.clone(), interval),
+            lines,
+            clock,
+        )
+    }
+
+    const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
+
+    #[test]
+    fn evictions_are_logged_once_per_interval_and_the_rest_follow_on_the_next_use() {
+        let (cache, lines, clock) = logged_cache(1, 60);
+        let i = index(1);
+        for p in ["/a", "/b", "/c", "/d", "/e"] {
+            cache.view(&i, &allow(p)).unwrap();
+        }
+        assert_eq!(cache.evictions(), 4);
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        assert!(lines.lock().unwrap()[0].contains("evicted 1 "));
+
+        // held back inside the interval, reported by a later hit once it
+        // has passed
+        cache.view(&i, &allow("/e")).unwrap();
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        clock.advance(MINUTE);
+        cache.view(&i, &allow("/e")).unwrap();
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains("evicted 3 "), "{}", lines[1]);
+    }
+
+    #[test]
+    fn the_metrics_read_reports_held_back_evictions() {
+        let (cache, lines, clock) = logged_cache(1, 60);
+        let i = index(1);
+        for p in ["/a", "/b", "/c"] {
+            cache.view(&i, &allow(p)).unwrap();
+        }
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        cache.stats();
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        clock.advance(MINUTE);
+        cache.stats();
+        assert_eq!(lines.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn with_no_interval_every_eviction_is_logged() {
+        let (cache, lines, _) = logged_cache(1, 0);
+        let i = index(1);
+        for p in ["/a", "/b", "/c"] {
+            cache.view(&i, &allow(p)).unwrap();
+        }
+        assert_eq!(lines.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn stats_count_entries_bytes_hits_misses_and_evictions() {
+        let (cache, _, _) = logged_cache(2, 0);
+        assert_eq!(cache.stats().bytes, 0);
+        let i = index(1);
+        cache.view(&i, &allow("/a")).unwrap();
+        let one = cache.stats();
+        assert_eq!(
+            (one.entries, one.misses, one.hits, one.capacity),
+            (1, 1, 0, 2)
+        );
+        assert!(one.bytes > 0);
+        cache.view(&i, &allow("/a")).unwrap();
+        cache.view(&i, &allow("/b")).unwrap();
+        cache.view(&i, &allow("/c")).unwrap();
+        let s = cache.stats();
+        assert_eq!((s.entries, s.hits, s.misses, s.evictions), (2, 1, 3, 1));
+        assert!(s.bytes > 0 && s.bytes < 3 * one.bytes + 1);
     }
 
     fn rule(path: Option<&str>, effect: Effect, permission: Permission) -> Rule {

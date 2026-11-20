@@ -2,6 +2,7 @@
 use crate::access::{
     Effect, Permission, Rule, ViewCache, Visibility, effective_all, normalise_path,
 };
+use crate::audit::{Actor, AuditRecord, Kind, Outcome, Requester};
 use crate::auth::{
     AuthUser, Credential, MAX_NAME_CHARS, SESSION_LIFETIME, checked_name, random_token,
     session_cookie_header,
@@ -10,7 +11,9 @@ use crate::clock::Clock;
 use crate::error::ApiError;
 use crate::ratelimit::SignInLimiter;
 use crate::results::{ResultStore, StoredResult, VisibleSet};
-use crate::store::{Store, StoreError, UserChange, UserChanged, hash_secret, valid_user_name};
+use crate::store::{
+    ADMIN, Store, StoreError, UserChange, UserChanged, hash_secret, valid_user_name,
+};
 use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, Path, Request, State};
 use axum::http::{StatusCode, header, request::Parts};
 use axum::response::{IntoResponse, Response};
@@ -29,8 +32,8 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use tokio::sync::watch;
 
-/// How many filtered views are kept; the least recently used go first.
-const VIEW_CACHE_CAPACITY: usize = 64;
+/// Evictions from the view cache are logged at most this often.
+const VIEW_CACHE_LOG_INTERVAL: u64 = 60;
 
 pub struct AppState {
     pub(crate) store: Store,
@@ -50,6 +53,8 @@ pub struct AppState {
     /// The one-time token that sets the Admin's password; present until used.
     setup_token: Mutex<Option<String>>,
     pub(crate) log: crate::LogSink,
+    audit: crate::AuditSink,
+    throttles: crate::audit::Throttles,
     pub(crate) updates: crate::updates::Updates,
     pub(crate) events: crate::events::EventBus,
     pub(crate) event_streams: Arc<crate::stream::PerUserSlots>,
@@ -58,6 +63,12 @@ pub struct AppState {
     shutting_down: std::sync::atomic::AtomicBool,
     /// Cancellation tokens of the searches in flight, for a shutdown.
     search_tokens: Mutex<Vec<std::sync::Weak<std::sync::atomic::AtomicBool>>>,
+}
+
+/// Where the Server writes its operational log and its audit records.
+pub struct Sinks {
+    pub log: crate::LogSink,
+    pub audit: crate::AuditSink,
 }
 
 /// How the Server is deployed, as far as responses depend on it.
@@ -131,24 +142,67 @@ impl AppState {
         &self.data_dir
     }
 
+    /// A record stamped with the Server's time; add the address and detail,
+    /// then hand it to [`AppState::audit_record`].
+    pub(crate) fn new_record(
+        &self,
+        actor: Actor,
+        action: &'static str,
+        target: &str,
+        outcome: Outcome,
+    ) -> AuditRecord {
+        AuditRecord::new(self.clock.now(), actor, action, target, outcome)
+    }
+
+    /// Whether a record of the throttled `kind` should be written now: it
+    /// should when none of `keys` was written within the last `quiet`
+    /// seconds.
+    pub(crate) fn should_audit(&self, kind: Kind, keys: &[String], quiet: u64) -> bool {
+        self.throttles
+            .should_record(kind, keys, self.clock.now(), quiet)
+    }
+
+    /// A success record of an action by `by`, from its address.
+    pub(crate) fn record_by(
+        &self,
+        by: &Requester,
+        action: &'static str,
+        target: &str,
+    ) -> AuditRecord {
+        self.new_record(by.actor.clone(), action, target, Outcome::Success)
+            .maybe_client_ip(by.client_ip)
+    }
+
+    pub(crate) fn audit_record(&self, record: AuditRecord) {
+        (self.audit)(&record);
+    }
+
     pub fn new(
         store: Store,
         setup_token: Option<String>,
         clock: Arc<dyn Clock>,
-        log: crate::LogSink,
+        sinks: Sinks,
         settings: &crate::SearchSettings,
         updates: &crate::UpdateSettings,
         deployment: Deployment,
     ) -> Arc<AppState> {
+        let Sinks { log, audit } = sinks;
         let data_dir = deployment.data_dir.clone();
         Arc::new(AppState {
             store,
             data_dir,
-            clock,
+            clock: clock.clone(),
             sign_in_limiter: SignInLimiter::default(),
             loaded: Mutex::new(None),
-            views: ViewCache::new(VIEW_CACHE_CAPACITY, log.clone()),
+            views: ViewCache::new(
+                settings.view_cache_views,
+                log.clone(),
+                clock.clone(),
+                VIEW_CACHE_LOG_INTERVAL,
+            ),
             log,
+            audit,
+            throttles: Default::default(),
             results: ResultStore::new(settings.result_ttl, settings.max_stored_hits),
             max_hits: settings.max_hits,
             searches: Arc::default(),
@@ -206,7 +260,10 @@ impl AppState {
         let found = match &user.credential {
             Credential::Bearer(token) => self.store.api_token_user(&hash_secret(token)),
             Credential::Session(secret) => self.store.session_user(&hash_secret(secret), now),
-            Credential::Header(name) => self.store.external_user(name, false),
+            Credential::Header(name) => self
+                .store
+                .external_user(name, false)
+                .map(|u| u.map(|u| u.name)),
             Credential::Refused | Credential::None => return false,
         };
         found.ok().flatten().as_deref() == Some(user.username.as_str())
@@ -383,6 +440,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             put(replace_rule).delete(delete_rule),
         )
         .route("/api/v1/users/{name}/effective-rules", get(effective_rules))
+        .route("/api/v1/admin/metrics", get(metrics))
         .fallback(|| async { ApiError::not_found() })
         .method_not_allowed_fallback(|| async { ApiError::method_not_allowed() })
         .merge(crate::databases_api::routes())
@@ -405,8 +463,20 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ApiJson<T> {
     }
 }
 
-/// The signed-in Admin; any other User is refused with 403.
-pub(crate) struct AdminUser;
+/// The signed-in Admin; any other User is refused with 403 (and, at most
+/// once a minute per User, recorded).
+pub(crate) struct AdminUser(pub(crate) AuthUser);
+
+impl AdminUser {
+    pub(crate) fn requester(&self) -> Requester {
+        self.0.requester()
+    }
+
+    /// An audit record of an action by the Admin, from this address.
+    pub(crate) fn record(&self, app: &AppState, action: &'static str, target: &str) -> AuditRecord {
+        self.0.record(app, action, target)
+    }
+}
 
 impl FromRequestParts<Arc<AppState>> for AdminUser {
     type Rejection = ApiError;
@@ -414,8 +484,16 @@ impl FromRequestParts<Arc<AppState>> for AdminUser {
     async fn from_request_parts(parts: &mut Parts, app: &Arc<AppState>) -> Result<Self, ApiError> {
         let user = AuthUser::from_request_parts(parts, app).await?;
         if app.store.is_admin(&user.username)? {
-            Ok(AdminUser)
+            Ok(AdminUser(user))
         } else {
+            // a User probing admin routes is bounded to one record a minute
+            let key = format!("forbidden:{}", user.username);
+            if app.should_audit(Kind::Forbidden, &[key], 60) {
+                app.audit_record(
+                    user.record(app, "forbidden", parts.uri.path())
+                        .outcome(Outcome::Failure),
+                );
+            }
             Err(ApiError::new(StatusCode::FORBIDDEN, "forbidden"))
         }
     }
@@ -444,11 +522,31 @@ async fn sign_in(
         .sign_in_limiter
         .begin(&body.username, client, now)
         .map_err(|retry_after| {
+            // One record per address (an IPv6 /64 counts as one) and one per
+            // name while the block lasts, whatever names or addresses the
+            // flood varies; the first name tried is in the record.
+            let keys = [
+                format!("addr:{}", crate::ratelimit::key_of(client)),
+                format!("name:{}", body.username.to_lowercase()),
+            ];
+            if app.should_audit(Kind::BlockedSignIn, &keys, retry_after) {
+                app.audit_record(
+                    app.new_record(
+                        Actor::Attempted(body.username.clone()),
+                        "sign_in",
+                        "password",
+                        Outcome::RateLimited,
+                    )
+                    .client_ip(client)
+                    .detail(format!("retry after {retry_after} s")),
+                );
+            }
             ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts")
                 .with_args(json!({"retry_after": retry_after}))
                 .with_retry_after(retry_after)
         })?;
     let store_app = app.clone();
+    let tried = body.username.clone();
     let user = tokio::task::spawn_blocking(move || {
         store_app
             .store
@@ -457,6 +555,15 @@ async fn sign_in(
     .await
     .map_err(|_| ApiError::internal())??;
     let Some(username) = user else {
+        app.audit_record(
+            app.new_record(
+                Actor::Attempted(tried),
+                "sign_in",
+                "password",
+                Outcome::Failure,
+            )
+            .client_ip(client),
+        );
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "invalid_credentials",
@@ -467,6 +574,15 @@ async fn sign_in(
     let secret = random_token();
     app.store
         .create_session(&username, &hash_secret(&secret), now + SESSION_LIFETIME)?;
+    app.audit_record(
+        app.new_record(
+            Actor::User(username.clone()),
+            "sign_in",
+            "password",
+            Outcome::Success,
+        )
+        .client_ip(client),
+    );
     Ok((
         [(header::SET_COOKIE, app.cookie(&secret, SESSION_LIFETIME))],
         Json(json!({"username": username})),
@@ -512,6 +628,7 @@ async fn create_token(
     let info =
         app.store
             .create_api_token(&user.username, name, &hash_secret(&secret), app.clock.now())?;
+    app.audit_record(user.record(&app, "token.create", name));
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -539,6 +656,7 @@ async fn revoke_token(
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
     if app.store.delete_api_token(&user.username, id)? {
+        app.audit_record(user.record(&app, "token.revoke", &id.to_string()));
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::not_found())
@@ -559,13 +677,34 @@ fn invalid_setup_token() -> ApiError {
 /// password, once.
 async fn set_admin_password(
     State(app): Shared,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
     ApiJson(body): ApiJson<SetAdminPassword>,
 ) -> Result<StatusCode, ApiError> {
     if body.password.is_empty() {
         return Err(ApiError::invalid_request());
     }
+    let client = app.trusted_proxies().client_ip(peer.ip(), &headers);
+    // the setup endpoint has no rate limit, so wrong tokens are recorded
+    // once a minute per address; never the token
+    let refuse = |app: &AppState| {
+        let key = format!("setup:{}", crate::ratelimit::key_of(client));
+        if app.should_audit(Kind::SetupFailure, &[key], 60) {
+            app.audit_record(
+                app.new_record(
+                    Actor::Anonymous,
+                    "admin_password.set",
+                    ADMIN,
+                    Outcome::Failure,
+                )
+                .client_ip(client)
+                .detail("wrong setup token"),
+            );
+        }
+        invalid_setup_token()
+    };
     if !take_setup_token(&app.setup_token, &body.token) {
-        return Err(invalid_setup_token());
+        return Err(refuse(&app));
     }
     // From here on the token is spent; give it back if the write fails.
     let restore = |app: &AppState| *app.setup_token.lock().unwrap() = Some(body.token.clone());
@@ -580,12 +719,35 @@ async fn set_admin_password(
     };
     match app.store.set_admin_password_if_unset(&hash) {
         Ok(true) => {}
-        Ok(false) => return Err(invalid_setup_token()),
+        Ok(false) => {
+            // a valid token, but the Admin already has a password: said as
+            // it is, and not throttled (the token is spent by it)
+            app.audit_record(
+                app.new_record(
+                    Actor::Anonymous,
+                    "admin_password.set",
+                    ADMIN,
+                    Outcome::Failure,
+                )
+                .client_ip(client)
+                .detail("Admin password already set"),
+            );
+            return Err(invalid_setup_token());
+        }
         Err(e) => {
             restore(&app);
             return Err(e.into());
         }
     }
+    app.audit_record(
+        app.new_record(
+            Actor::System("setup"),
+            "admin_password.set",
+            ADMIN,
+            Outcome::Success,
+        )
+        .client_ip(client),
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -617,7 +779,7 @@ async fn hash_in_background(password: String) -> Result<String, ApiError> {
 
 async fn create_user(
     State(app): Shared,
-    _admin: AdminUser,
+    admin: AdminUser,
     ApiJson(body): ApiJson<NewUser>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     if !valid_user_name(&body.name) || body.password.is_empty() {
@@ -627,6 +789,7 @@ async fn create_user(
     if !app.store.create_user(&body.name, &hash)? {
         return Err(ApiError::new(StatusCode::CONFLICT, "user_exists"));
     }
+    app.audit_record(admin.record(&app, "user.create", &body.name));
     Ok((
         StatusCode::CREATED,
         Json(json!({"name": body.name, "is_admin": false, "disabled": false})),
@@ -642,7 +805,7 @@ struct UserPatch {
 
 async fn change_user(
     State(app): Shared,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path(name): Path<String>,
     ApiJson(body): ApiJson<UserPatch>,
 ) -> Result<Json<Value>, ApiError> {
@@ -654,6 +817,18 @@ async fn change_user(
     if app.store.is_admin(&name)? && (body.name.is_some() || body.disabled == Some(true)) {
         return Err(admin_protected());
     }
+    // which fields change, never their values
+    let mut fields = Vec::new();
+    if body.name.is_some() {
+        fields.push("name");
+    }
+    if body.disabled.is_some() {
+        fields.push("disabled");
+    }
+    if body.password.is_some() {
+        fields.push("password");
+    }
+    let new_name = body.name.clone();
     let password_hash = match body.password {
         Some(p) => Some(hash_in_background(p).await?),
         None => None,
@@ -668,6 +843,14 @@ async fn change_user(
         UserChanged::NotFound => return Err(ApiError::not_found()),
         UserChanged::NameTaken => return Err(ApiError::new(StatusCode::CONFLICT, "user_exists")),
     }
+    // one record, when something changed; never the values
+    if !fields.is_empty() {
+        let mut detail = format!("changed: {}", fields.join(", "));
+        if let Some(new) = &new_name {
+            detail.push_str(&format!("; renamed to {new}"));
+        }
+        app.audit_record(admin.record(&app, "user.change", &name).detail(detail));
+    }
     let current = body.name.unwrap_or(name);
     let user = app
         .store
@@ -680,13 +863,14 @@ async fn change_user(
 
 async fn delete_user(
     State(app): Shared,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     if app.store.is_admin(&name)? {
         return Err(admin_protected());
     }
     if app.store.delete_user(&name)? {
+        app.audit_record(admin.record(&app, "user.delete", &name));
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::not_found())
@@ -743,6 +927,24 @@ fn checked_rule(app: &AppState, user: &str, body: RuleBody) -> Result<Rule, ApiE
     })
 }
 
+/// Records an Access rule that was added, replaced or deleted for `user`.
+fn audit_rule(
+    app: &AppState,
+    admin: &AdminUser,
+    action: &'static str,
+    user: &str,
+    id: i64,
+    rule: &Rule,
+) {
+    app.audit_record(admin.record(app, action, user).detail(format!(
+        "rule {id}: database {} path {} effect {} permission {}",
+        rule.database,
+        rule.path.as_deref().unwrap_or("(whole Database)"),
+        rule.effect.as_str(),
+        rule.permission.as_str()
+    )));
+}
+
 async fn list_rules(
     State(app): Shared,
     _admin: AdminUser,
@@ -762,7 +964,7 @@ async fn list_rules(
 
 async fn add_rule(
     State(app): Shared,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path(name): Path<String>,
     ApiJson(body): ApiJson<RuleBody>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
@@ -771,17 +973,19 @@ async fn add_rule(
         .store
         .add_rule(&name, &rule)?
         .ok_or_else(ApiError::not_found)?;
+    audit_rule(&app, &admin, "rule.add", &name, id, &rule);
     Ok((StatusCode::CREATED, Json(rule_json(id, &rule))))
 }
 
 async fn replace_rule(
     State(app): Shared,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path((name, id)): Path<(String, i64)>,
     ApiJson(body): ApiJson<RuleBody>,
 ) -> Result<Json<Value>, ApiError> {
     let rule = checked_rule(&app, &name, body)?;
     if app.store.replace_rule(&name, id, &rule)? {
+        audit_rule(&app, &admin, "rule.replace", &name, id, &rule);
         Ok(Json(rule_json(id, &rule)))
     } else {
         Err(ApiError::not_found())
@@ -790,14 +994,31 @@ async fn replace_rule(
 
 async fn delete_rule(
     State(app): Shared,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path((name, id)): Path<(String, i64)>,
 ) -> Result<StatusCode, ApiError> {
-    if app.store.delete_rule(&name, id)? {
+    if let Some(rule) = app.store.delete_rule(&name, id)? {
+        audit_rule(&app, &admin, "rule.delete", &name, id, &rule);
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::not_found())
     }
+}
+
+/// Server counters for the Admin; today the Rule-set view cache's, which
+/// can grow with the number of distinct Rule sets (design.md §8).
+async fn metrics(State(app): Shared, _admin: AdminUser) -> Json<Value> {
+    let c = app.views.stats();
+    Json(json!({
+        "view_cache": {
+            "capacity": c.capacity,
+            "entries": c.entries,
+            "bytes": c.bytes,
+            "evictions": c.evictions,
+            "hits": c.hits,
+            "misses": c.misses,
+        }
+    }))
 }
 
 #[derive(Deserialize)]
@@ -1264,7 +1485,10 @@ mod tests {
             store,
             None,
             Arc::new(crate::SystemClock),
-            Arc::new(|_: &str| {}),
+            Sinks {
+                log: Arc::new(|_: &str| {}),
+                audit: Arc::new(|_: &AuditRecord| {}),
+            },
             &crate::SearchSettings::default(),
             &crate::UpdateSettings::default(),
             Deployment {

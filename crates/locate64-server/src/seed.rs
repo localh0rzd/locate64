@@ -520,6 +520,9 @@ fn take_tls(table: &mut toml::Table, env: Env) -> Result<crate::Tls, StartError>
 ///   `LOCATE64_MAX_CONCURRENT_SEARCHES_PER_USER` /
 ///   `max_concurrent_searches_per_user` (searches one User may have running
 ///   at once, default 4),
+///   `LOCATE64_VIEW_CACHE_VIEWS` / `view_cache_views` (filtered views the
+///   Rule-set view cache keeps, default 64, at least 1; its size, entries and
+///   evictions are on `GET /api/v1/admin/metrics`),
 ///   `LOCATE64_SSE_KEEPALIVE_SECONDS` / `sse_keepalive_seconds` (a push-event
 ///   stream silent for this long gets a keepalive comment, default 15, at
 ///   least 1), `LOCATE64_SSE_MAX_STREAMS_PER_USER` /
@@ -591,6 +594,13 @@ fn take_tls(table: &mut toml::Table, env: Env) -> Result<crate::Tls, StartError>
 /// - `LOCATE64_SHUTDOWN_GRACE_SECONDS` / `shutdown_grace_seconds` (how long a
 ///   shutdown lets requests and Updates finish, default 10).
 ///
+/// Audit records (sign-ins, User and Access-rule changes, API tokens,
+/// Updates) are written as one JSON line each to stderr, next to the
+/// operational log; they have no setting here, and carry no secrets.
+/// Trusted-header authentication is per request and is not audited as a
+/// sign-in; only the creation of a User by it is recorded, and a header
+/// that names nobody who may sign in (once a minute per name).
+///
 /// The Database part is validated by the core `Config`.
 ///
 /// An empty variable counts as unset. `_EXCLUDE` applies to every Root of
@@ -647,6 +657,14 @@ pub fn resolve(
         env,
     )? {
         search.max_concurrent_searches_per_user = usize::try_from(n).unwrap_or(usize::MAX);
+    }
+    if let Some(n) = take_count(
+        &mut table,
+        "view_cache_views",
+        "LOCATE64_VIEW_CACHE_VIEWS",
+        env,
+    )? {
+        search.view_cache_views = usize::try_from(n).unwrap_or(usize::MAX);
     }
     let mut events = crate::EventSettings::default();
     if let Some(n) = take_count(
@@ -824,6 +842,7 @@ pub fn resolve(
             users,
         },
         log: None,
+        audit: None,
         search,
         updates,
         events,

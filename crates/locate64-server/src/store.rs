@@ -80,6 +80,13 @@ fn saved_search_row(r: &rusqlite::Row) -> rusqlite::Result<SavedSearch> {
 
 const SAVED_SEARCH_COLUMNS: &str = "id, name, query, view_settings, created, updated";
 
+/// A User an external sign-in resolved to.
+pub struct ExternalUser {
+    pub name: String,
+    /// The sign-in created the User just now.
+    pub created: bool,
+}
+
 /// A User as listed.
 pub struct UserInfo {
     pub name: String,
@@ -902,7 +909,7 @@ impl Store {
         &self,
         name: &str,
         auto_create: bool,
-    ) -> Result<Option<String>, StoreError> {
+    ) -> Result<Option<ExternalUser>, StoreError> {
         let mut conn = self.conn.lock().unwrap();
         let disabled_in = |c: &rusqlite::Connection| -> Result<Option<bool>, StoreError> {
             Ok(c.query_row(
@@ -914,6 +921,7 @@ impl Store {
         };
         // a plain read, so a User who exists costs no write lock
         let mut disabled = disabled_in(&conn)?;
+        let mut created = false;
         if disabled.is_none() && auto_create && valid_user_name(name) {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             disabled = disabled_in(&tx)?;
@@ -923,10 +931,14 @@ impl Store {
                     params![name],
                 )?;
                 disabled = Some(false);
+                created = true;
             }
             tx.commit()?;
         }
-        Ok((disabled == Some(false)).then(|| name.to_string()))
+        Ok((disabled == Some(false)).then(|| ExternalUser {
+            name: name.to_string(),
+            created,
+        }))
     }
 
     /// Creates a (non-Admin) User; `false` when the name is taken.
@@ -1015,12 +1027,18 @@ impl Store {
         Ok(n == 1)
     }
 
-    pub fn delete_rule(&self, user: &str, id: i64) -> Result<bool, StoreError> {
-        let n = self.conn.lock().unwrap().execute(
+    /// Deletes one of `user`'s rules and returns it; `None` when they have
+    /// no such rule.
+    pub fn delete_rule(&self, user: &str, id: i64) -> Result<Option<Rule>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let Some(rule) = rules_in(&conn, user)?.into_iter().find(|r| r.id == id) else {
+            return Ok(None);
+        };
+        let n = conn.execute(
             "DELETE FROM access_rules WHERE id = ?2 AND username = ?1",
             params![user, id],
         )?;
-        Ok(n == 1)
+        Ok((n == 1).then_some(rule.rule))
     }
 
     pub fn database_exists(&self, name: &str) -> Result<bool, StoreError> {

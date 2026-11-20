@@ -268,7 +268,7 @@ fn relative_to_root(errors: Vec<FieldError>) -> Vec<FieldError> {
 
 async fn create_database(
     State(app): Shared,
-    _admin: AdminUser,
+    admin: AdminUser,
     ApiJson(body): ApiJson<DatabaseBody>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let Some(name) = body.name.as_deref() else {
@@ -296,6 +296,7 @@ async fn create_database(
         return Err(database_exists());
     }
     app.reconcile_schedules();
+    app.audit_record(admin.record(&app, "database.create", name));
     Ok((StatusCode::CREATED, Json(definition_json(&db))))
 }
 
@@ -303,7 +304,7 @@ async fn create_database(
 /// its name, Index and suggested Remap rules stay.
 async fn replace_database(
     State(app): Shared,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path(name): Path<String>,
     ApiJson(body): ApiJson<DatabaseBody>,
 ) -> Result<Json<Value>, ApiError> {
@@ -325,13 +326,14 @@ async fn replace_database(
         })?
         .ok_or_else(ApiError::not_found)??;
     app.reconcile_schedules();
+    app.audit_record(admin.record(&app, "database.change", &name));
     Ok(Json(definition_json(&db)))
 }
 
 /// Deletes a Database with its Index and the Access rules that name it.
 async fn delete_database(
     State(app): Shared,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     if !app.store.database_exists(&name)? {
@@ -373,6 +375,7 @@ async fn delete_database(
     }
     discard(&moved, &app.log);
     app.reconcile_schedules();
+    app.audit_record(admin.record(&app, "database.delete", &name));
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -424,7 +427,7 @@ fn change_roots(
 
 async fn add_root(
     State(app): Shared,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path(name): Path<String>,
     ApiJson(root): ApiJson<RootInput>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
@@ -432,34 +435,51 @@ async fn add_root(
         roots.push(root);
         Ok(())
     })?;
+    app.audit_record(
+        admin
+            .record(&app, "root.add", &name)
+            .detail("root added at the end of the list"),
+    );
     Ok((StatusCode::CREATED, db))
 }
 
 /// Roots are addressed by their position in the Database's list.
 async fn replace_root(
     State(app): Shared,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path((name, index)): Path<(String, usize)>,
     ApiJson(root): ApiJson<RootInput>,
 ) -> Result<Json<Value>, ApiError> {
-    change_roots(&app, &name, |roots| {
+    let db = change_roots(&app, &name, |roots| {
         *roots.get_mut(index).ok_or_else(ApiError::not_found)? = root;
         Ok(())
-    })
+    })?;
+    app.audit_record(
+        admin
+            .record(&app, "root.replace", &name)
+            .detail(format!("root {index}")),
+    );
+    Ok(db)
 }
 
 async fn delete_root(
     State(app): Shared,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path((name, index)): Path<(String, usize)>,
 ) -> Result<Json<Value>, ApiError> {
-    change_roots(&app, &name, |roots| {
+    let db = change_roots(&app, &name, |roots| {
         if index >= roots.len() {
             return Err(ApiError::not_found());
         }
         roots.remove(index);
         Ok(())
-    })
+    })?;
+    app.audit_record(
+        admin
+            .record(&app, "root.delete", &name)
+            .detail(format!("root {index}")),
+    );
+    Ok(db)
 }
 
 #[derive(Deserialize)]
@@ -471,7 +491,7 @@ struct RemapBody {
 /// Replaces a Database's suggested Remap rules (ADR-0006).
 async fn set_remap_suggestions(
     State(app): Shared,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path(name): Path<String>,
     ApiJson(body): ApiJson<RemapBody>,
 ) -> Result<Json<Value>, ApiError> {
@@ -488,6 +508,11 @@ async fn set_remap_suggestions(
             Ok::<_, ApiError>(())
         })?
         .ok_or_else(ApiError::not_found)??;
+    app.audit_record(
+        admin
+            .record(&app, "database.change", &name)
+            .detail("suggested Remap rules"),
+    );
     Ok(Json(json!({"database": name, "rules": rules})))
 }
 
@@ -525,10 +550,10 @@ async fn remap_suggestions(
 /// twice.
 async fn trigger_update(
     State(app): Shared,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path(name): Path<String>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    match app.trigger_update(&name, Trigger::Manual) {
+    match app.trigger_update(&name, Trigger::Manual, admin.requester()) {
         Ok(phase) => Ok((StatusCode::ACCEPTED, Json(json!({"state": phase.name()})))),
         Err(TriggerError::UnknownDatabase) => Err(ApiError::not_found()),
         Err(TriggerError::AlreadyRunning) => Err(match app.updates.phase(&name) {

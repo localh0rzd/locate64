@@ -16,7 +16,9 @@
 //! Each client address may have a few logins pending, and a flood from one
 //! address only evicts its own; when the whole store is full new logins are
 //! refused. A restart drops the pending logins; the User just starts again.
+
 use crate::api::{AppState, Shared};
+use crate::audit::{Actor, Outcome};
 use crate::auth::{SESSION_LIFETIME, SameSite, cookie_value, random_token};
 use crate::error::ApiError;
 use crate::jwt::{self, Expect, Jwk, JwtError};
@@ -221,26 +223,65 @@ pub struct Oidc {
     jwks: tokio::sync::Mutex<Option<(Vec<Jwk>, u64)>>,
 }
 
-/// Why a sign-in failed; the reason goes to the log, the browser gets only
+/// Why a sign-in failed (boxed: failures are the cold path); the reason goes to the log, the browser gets only
 /// the status and code.
-struct Failure {
+struct Refusal {
     error: ApiError,
-    reason: String,
+    reason: Box<str>,
+    /// Whether the failure is audited: only once the provider took part
+    /// (a denial, a bad token, a User not allowed). A forged state, a
+    /// missing code or an unreachable provider stay in the operational log,
+    /// where anyone can produce them without signing in.
+    audit: Audit,
 }
 
-fn fail(status: StatusCode, code: &'static str, reason: impl Into<String>) -> Failure {
-    Failure {
-        error: ApiError::new(status, code),
-        reason: reason.into(),
+type Failure = Box<Refusal>;
+
+/// How a failure is audited.
+enum Audit {
+    Not,
+    /// Nobody is known.
+    Anonymous,
+    /// The User name the ID token gave.
+    By(Box<str>),
+}
+
+impl Refusal {
+    fn unaudited(mut self: Box<Self>) -> Failure {
+        self.audit = Audit::Not;
+        self
+    }
+
+    fn by(mut self: Box<Self>, name: &str) -> Failure {
+        self.audit = Audit::By(name.into());
+        self
     }
 }
 
+fn fail(status: StatusCode, code: &'static str, reason: impl Into<String>) -> Failure {
+    Box::new(Refusal {
+        error: ApiError::new(status, code),
+        reason: reason.into().into_boxed_str(),
+        audit: Audit::Anonymous,
+    })
+}
+
+/// The provider could not be reached or failed (transport errors, 5xx):
+/// operational, not audited.
 fn provider_down(reason: impl Into<String>) -> Failure {
+    fail(StatusCode::BAD_GATEWAY, "oidc_provider_error", reason).unaudited()
+}
+
+/// The provider answered the token request with a refusal or nonsense
+/// (a 4xx such as `invalid_grant`, a body without an ID token): the same
+/// answer to the browser, but audited, since only a login that got past the
+/// state and binder checks reaches it.
+fn provider_refused(reason: impl Into<String>) -> Failure {
     fail(StatusCode::BAD_GATEWAY, "oidc_provider_error", reason)
 }
 
 fn state_invalid(reason: &str) -> Failure {
-    fail(StatusCode::UNAUTHORIZED, "oidc_state_invalid", reason)
+    fail(StatusCode::UNAUTHORIZED, "oidc_state_invalid", reason).unaudited()
 }
 
 impl Oidc {
@@ -275,7 +316,7 @@ impl Oidc {
                 Ok(found)
             }
             Err(failure) => {
-                *cached = Some(Discovered::Failed(failure.reason.clone(), now));
+                *cached = Some(Discovered::Failed(failure.reason.to_string(), now));
                 Err(failure)
             }
         }
@@ -382,11 +423,27 @@ impl Oidc {
             .outbound
             .post_form(&discovery.token_endpoint, &headers, &form)
             .await;
-        expect_json(response, "the token endpoint")?
+        if let Ok(r) = &response
+            && (400..500).contains(&r.status)
+        {
+            return Err(provider_refused(format!(
+                "the token endpoint answered {}",
+                r.status
+            )));
+        }
+        expect_json(response, "the token endpoint")
+            .map_err(|f| {
+                // a body that is not JSON came from a provider that answered
+                if f.reason.ends_with("did not answer JSON") {
+                    provider_refused(f.reason.to_string())
+                } else {
+                    f
+                }
+            })?
             .get("id_token")
             .and_then(Value::as_str)
             .map(str::to_string)
-            .ok_or_else(|| provider_down("the token response has no ID token"))
+            .ok_or_else(|| provider_refused("the token response has no ID token"))
     }
 
     /// Spends the pending login that `state` names; `binder` is the value
@@ -561,7 +618,10 @@ async fn login(
         return Err(ApiError::invalid_request());
     }
     let now = app.clock.now();
-    let discovery = oidc.discover(now).await.map_err(|f| refuse(&app, f))?;
+    let discovery = oidc.discover(now).await.map_err(|f| {
+        let client = app.trusted_proxies().client_ip(peer.ip(), &headers);
+        refuse(&app, client, *f)
+    })?;
     let (state, nonce, verifier, binder) = (
         random_token(),
         random_token(),
@@ -613,15 +673,18 @@ struct CallbackParams {
 
 async fn callback(
     State(app): Shared,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(params): Query<CallbackParams>,
 ) -> Result<Response, ApiError> {
     let oidc = app.oidc().ok_or_else(ApiError::not_found)?;
     let cookie_name = params.state.as_deref().and_then(binder_name);
-    let mut response = match sign_in(&app, oidc, &headers, cookie_name.as_deref(), params).await {
-        Ok(response) => response,
-        Err(failure) => refuse(&app, failure).into_response(),
-    };
+    let client = app.trusted_proxies().client_ip(peer.ip(), &headers);
+    let mut response =
+        match sign_in(&app, oidc, &headers, client, cookie_name.as_deref(), params).await {
+            Ok(response) => response,
+            Err(failure) => refuse(&app, client, *failure).into_response(),
+        };
     // the binding cookie is spent with its state, whatever the outcome
     if let Some(name) = cookie_name {
         response.headers_mut().append(
@@ -636,6 +699,7 @@ async fn sign_in(
     app: &AppState,
     oidc: &Oidc,
     headers: &HeaderMap,
+    client: IpAddr,
     cookie_name: Option<&str>,
     params: CallbackParams,
 ) -> Result<Response, Failure> {
@@ -657,7 +721,7 @@ async fn sign_in(
     let code = params
         .code
         .filter(|c| !c.is_empty())
-        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "invalid_request", "no code"))?;
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "invalid_request", "no code").unaudited())?;
     let discovery = oidc.discover(now).await?;
     let token = oidc.exchange(&discovery, &code, &pending.verifier).await?;
     let expect = Expect {
@@ -680,7 +744,7 @@ async fn sign_in(
         fail(StatusCode::UNAUTHORIZED, "oidc_token_invalid", reason)
     })?;
     let name = mapped_name(&claims, oidc.settings.claim())?;
-    let username = app
+    let user = app
         .store
         .external_user(&name, oidc.settings.auto_create)
         .map_err(store_failed)?
@@ -690,7 +754,21 @@ async fn sign_in(
                 "oidc_user_not_allowed",
                 format!("`{name}` is unknown, disabled or not a valid User name"),
             )
+            .by(&name)
         })?;
+    let username = user.name;
+    if user.created {
+        app.audit_record(
+            app.new_record(
+                Actor::Oidc(username.clone()),
+                "user.create",
+                &username,
+                Outcome::Success,
+            )
+            .client_ip(client)
+            .detail("created on first sign-in through OIDC"),
+        );
+    }
     app.store
         .purge_expired_sessions(now)
         .map_err(store_failed)?;
@@ -698,6 +776,15 @@ async fn sign_in(
     app.store
         .create_session(&username, &hash_secret(&secret), now + SESSION_LIFETIME)
         .map_err(store_failed)?;
+    app.audit_record(
+        app.new_record(
+            Actor::Oidc(username.clone()),
+            "sign_in",
+            "oidc",
+            Outcome::Success,
+        )
+        .client_ip(client),
+    );
     let target = format!("{}{}", app.base_path(), pending.return_path);
     let mut response = landing_page(&target);
     response
@@ -725,19 +812,31 @@ fn mapped_name(claims: &Value, claim: &str) -> Result<String, Failure> {
         .ok_or_else(|| bad(format!("the token has no text claim `{claim}`")))?;
     // an address the provider has not verified proves nothing
     if claim == "email" && !email_verified(claims) {
-        return Err(bad("the email address is not verified".into()));
+        return Err(bad("the email address is not verified".into()).by(name));
     }
     // the Admin signs in with a password (or the header), never by a name
     // that a provider's directory may hand out
     if name == ADMIN {
-        return Err(bad("the Admin cannot sign in through OIDC".into()));
+        return Err(bad("the Admin cannot sign in through OIDC".into()).by(name));
     }
     Ok(name.to_string())
 }
 
 /// Logs why a sign-in failed (never a token or secret) and gives the
 /// browser the bare error.
-fn refuse(app: &AppState, failure: Failure) -> ApiError {
+fn refuse(app: &AppState, client: IpAddr, failure: Refusal) -> ApiError {
     (app.log)(&format!("OIDC sign-in refused: {}", failure.reason));
+    let actor = match failure.audit {
+        Audit::Not => None,
+        Audit::Anonymous => Some(Actor::Anonymous),
+        Audit::By(name) => Some(Actor::Attempted(name.into())),
+    };
+    if let Some(actor) = actor {
+        app.audit_record(
+            app.new_record(actor, "sign_in", "oidc", Outcome::Failure)
+                .client_ip(client)
+                .detail(failure.reason.to_string()),
+        );
+    }
     failure.error
 }

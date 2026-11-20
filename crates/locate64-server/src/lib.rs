@@ -2,6 +2,7 @@
 
 mod access;
 mod api;
+mod audit;
 mod auth;
 mod clock;
 mod databases_api;
@@ -24,6 +25,7 @@ mod trust;
 mod updates;
 
 pub use access::{Effect, Permission};
+pub use audit::{Actor, ActorKind, AuditRecord, AuditSink, Outcome};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use events::EventSettings;
 pub use oidc::OidcSettings;
@@ -45,6 +47,9 @@ pub struct ServerOptions {
     pub seed: Seed,
     /// `None` logs to stderr.
     pub log: Option<LogSink>,
+    /// Where audit records (sign-ins, User and Access-rule changes, tokens,
+    /// Updates) go; `None` writes one JSON line per record to stderr.
+    pub audit: Option<AuditSink>,
     pub search: SearchSettings,
     pub updates: UpdateSettings,
     pub events: EventSettings,
@@ -169,6 +174,11 @@ pub struct SearchSettings {
     /// streams until they end); further ones are refused with 429
     /// `too_many_searches`.
     pub max_concurrent_searches_per_user: usize,
+    /// Filtered views the Rule-set view cache keeps (at least 1); the least
+    /// recently used go first. Each is a filtered copy of an Index, so with
+    /// many distinct Rule sets this bounds the memory (watch
+    /// `GET /api/v1/admin/metrics`).
+    pub view_cache_views: usize,
     /// For tests only: runs on the thread of a paged evaluation just before
     /// it scans, with its cancellation token. `None` in production.
     #[doc(hidden)]
@@ -186,6 +196,7 @@ impl Default for SearchSettings {
             max_stored_hits: 2_000_000,
             stream_threshold: std::time::Duration::from_secs(1),
             max_concurrent_searches_per_user: 4,
+            view_cache_views: 64,
             before_paged_scan: None,
             before_stream_scan: None,
         }
@@ -202,6 +213,7 @@ impl ServerOptions {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             seed,
             log: Some(Arc::new(|_: &str| {})),
+            audit: Some(Arc::new(|_: &AuditRecord| {})),
             search: SearchSettings::default(),
             updates: UpdateSettings::default(),
             events: EventSettings::default(),
@@ -421,6 +433,7 @@ impl Server {
         let log: LogSink = options
             .log
             .unwrap_or_else(|| Arc::new(|line: &str| eprintln!("{line}")));
+        let audit: AuditSink = options.audit.unwrap_or_else(audit::stderr_sink);
         if options.header_auth.header_name().is_some() && options.trusted_proxies.is_empty() {
             log(
                 "warning: a trusted auth header is configured but no trusted proxies are, so header authentication is inert",
@@ -453,7 +466,7 @@ impl Server {
             store,
             setup_token,
             clock,
-            log,
+            api::Sinks { log, audit },
             &options.search,
             &options.updates,
             api::Deployment {

@@ -4,7 +4,7 @@
 
 **Blocked by:** 04, 08
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] Each audited action emits one structured log record with actor, action, target and outcome
 - [ ] Passwords and token values never appear in logs

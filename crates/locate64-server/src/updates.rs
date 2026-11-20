@@ -1,6 +1,7 @@
 //! The Update runner: manual and scheduled Updates, at most one per
 //! Database and a global limit on how many run at once.
 use crate::api::AppState;
+use crate::audit::{Actor, Outcome, Requester};
 use crate::events::EventKind;
 use crate::schedule::Schedule;
 use crate::store::{PathProblem, StoredDatabase, Trigger, UpdateOutcome, UpdateRecord};
@@ -201,7 +202,8 @@ impl Updates {
 }
 
 impl AppState {
-    /// Starts an Update of `name` in the background: it waits for a free
+    /// Starts an Update of `name`, requested by `requester` (a User or
+    /// the scheduler), in the background: it waits for a free
     /// slot, scans and swaps in the new Index, and records the outcome in the
     /// history. Refused when the Database has an Update in progress, or an
     /// Admin is creating or deleting it.
@@ -209,6 +211,7 @@ impl AppState {
         self: &Arc<Self>,
         name: &str,
         trigger: Trigger,
+        requester: Requester,
     ) -> Result<Phase, TriggerError> {
         if !self.store.database_exists(name)? {
             return Err(TriggerError::UnknownDatabase);
@@ -219,7 +222,7 @@ impl AppState {
             .ok_or(TriggerError::AlreadyRunning)?;
         let app = self.clone();
         let name = name.to_string();
-        tokio::spawn(async move { run_update(app, name, trigger, reservation).await });
+        tokio::spawn(async move { run_update(app, name, trigger, requester, reservation).await });
         Ok(Phase::Queued)
     }
 
@@ -243,7 +246,14 @@ impl AppState {
         self.reconcile_schedules();
         let now = self.clock.now();
         for name in self.updates.take_due(now) {
-            match self.trigger_update(&name, Trigger::Schedule) {
+            match self.trigger_update(
+                &name,
+                Trigger::Schedule,
+                Requester {
+                    actor: Actor::System("scheduler"),
+                    client_ip: None,
+                },
+            ) {
                 Ok(_) => {}
                 Err(TriggerError::AlreadyRunning) => (self.log)(&format!(
                     "scheduled update of `{name}` skipped: one is already in progress"
@@ -258,7 +268,13 @@ impl AppState {
     }
 }
 
-async fn run_update(app: Arc<AppState>, name: String, trigger: Trigger, reservation: Reservation) {
+async fn run_update(
+    app: Arc<AppState>,
+    name: String,
+    trigger: Trigger,
+    requester: Requester,
+    reservation: Reservation,
+) {
     // The semaphore is never closed. Both are released on every exit,
     // including a panic.
     let _permit = app.updates.slots.clone().acquire_owned().await.ok();
@@ -272,6 +288,10 @@ async fn run_update(app: Arc<AppState>, name: String, trigger: Trigger, reservat
         .flatten()
         .and_then(|d| d.schedule);
     (app.log)(&format!("update of `{name}` started ({})", trigger.name()));
+    app.audit_record(
+        app.record_by(&requester, "update.start", &name)
+            .detail(format!("trigger: {}", trigger.name())),
+    );
     app.events.publish(
         EventKind::UpdateStarted,
         &name,
@@ -308,11 +328,25 @@ async fn run_update(app: Arc<AppState>, name: String, trigger: Trigger, reservat
             entries,
             error_count,
             ..
-        } => (app.log)(&format!(
-            "update of `{name}` finished: {entries} entries, {error_count} unreadable paths, {} ms",
-            record.duration_ms
-        )),
-        UpdateOutcome::Failed { why } => (app.log)(&format!("update of `{name}` failed: {why}")),
+        } => {
+            let text = format!(
+                "{entries} entries, {error_count} unreadable paths, {} ms",
+                record.duration_ms
+            );
+            (app.log)(&format!("update of `{name}` finished: {text}"));
+            app.audit_record(
+                app.record_by(&requester, "update.finish", &name)
+                    .detail(text),
+            );
+        }
+        UpdateOutcome::Failed { why } => {
+            (app.log)(&format!("update of `{name}` failed: {why}"));
+            app.audit_record(
+                app.record_by(&requester, "update.fail", &name)
+                    .outcome(Outcome::Failure)
+                    .detail(why.clone()),
+            );
+        }
     }
     if let Err(e) = app.store.record_update(&record) {
         (app.log)(&format!("cannot record the update of `{name}`: {}", e.0));

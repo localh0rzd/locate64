@@ -950,6 +950,29 @@ impl Index {
         self.kinds.len()
     }
 
+    /// Approximate bytes of heap this Index holds (its columns and derived
+    /// name forms), for sizing caches of Indexes. Not exact: allocator
+    /// overhead and unused capacity are left out.
+    pub fn heap_size(&self) -> usize {
+        use std::mem::size_of;
+        let folded = self.folded.as_ref().map_or(0, |f| {
+            f.names.len()
+                + f.case_folded_names.len()
+                + (f.offsets.len() + f.case_folded_offsets.len()) * size_of::<u32>()
+                + f.differs.len()
+        });
+        self.parents.len() * size_of::<u32>()
+            + self.kinds.len() * size_of::<EntryKind>()
+            + self.sizes.len() * size_of::<u64>()
+            + (self.mtimes.len() + self.btimes.len()) * size_of::<i64>()
+            + self.flags.len() * size_of::<EntryFlags>()
+            + (self.offsets.len() + self.case_folded_offsets.len()) * size_of::<u32>()
+            + self.names.len()
+            + self.case_folded_names.len()
+            + self.folder_totals.len() * size_of::<FolderTotals>()
+            + folded
+    }
+
     pub fn is_empty(&self) -> bool {
         self.kinds.is_empty()
     }
@@ -1300,6 +1323,29 @@ pub fn open_index(data_dir: &std::path::Path, database: &str) -> Result<Index, O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn index_of(count: usize) -> Index {
+        let mut b = IndexBuilder::new().version(1);
+        for i in 0..count {
+            b.add(Entry {
+                published_path: format!("/r/file-{i}.bin"),
+                kind: EntryKind::File,
+                size: 1,
+                mtime: 1,
+                btime: None,
+                flags: Default::default(),
+            });
+        }
+        Index::load(b.build().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn heap_size_grows_with_the_number_of_entries() {
+        let small = index_of(10).heap_size();
+        let big = index_of(1000).heap_size();
+        assert!(small > 10 * 8, "at least a column word per entry: {small}");
+        assert!(big > 50 * small, "{big} vs {small}");
+    }
 
     /// `path_order` as it was before it compared bytes.
     fn split_order(a: &str, b: &str) -> std::cmp::Ordering {
