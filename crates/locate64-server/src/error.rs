@@ -77,6 +77,13 @@ impl ApiError {
             .with_retry_after(1)
     }
 
+    /// The User already holds the allowed number of event streams.
+    pub fn too_many_streams(limit: usize) -> ApiError {
+        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_streams")
+            .with_args(json!({"limit": limit}))
+            .with_retry_after(1)
+    }
+
     pub fn not_found() -> ApiError {
         ApiError::new(StatusCode::NOT_FOUND, "not_found")
     }

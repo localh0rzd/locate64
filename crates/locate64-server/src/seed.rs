@@ -384,7 +384,12 @@ fn take_tls(table: &mut toml::Table, env: Env) -> Result<crate::Tls, StartError>
 ///   streams every search that does not opt out),
 ///   `LOCATE64_MAX_CONCURRENT_SEARCHES_PER_USER` /
 ///   `max_concurrent_searches_per_user` (searches one User may have running
-///   at once, default 4);
+///   at once, default 4),
+///   `LOCATE64_SSE_KEEPALIVE_SECONDS` / `sse_keepalive_seconds` (a push-event
+///   stream silent for this long gets a keepalive comment, default 15, at
+///   least 1), `LOCATE64_SSE_MAX_STREAMS_PER_USER` /
+///   `sse_max_streams_per_user` (event streams one User may hold at once,
+///   default 8);
 /// - `LOCATE64_DATABASES`: comma-separated names of Databases to define or
 ///   override, besides those in the file (`[databases.<name>]`);
 /// - per Database, with `<NAME>` upper-cased and non-alphanumerics as `_`:
@@ -462,6 +467,23 @@ pub fn resolve(
         env,
     )? {
         search.max_concurrent_searches_per_user = usize::try_from(n).unwrap_or(usize::MAX);
+    }
+    let mut events = crate::EventSettings::default();
+    if let Some(n) = take_count(
+        &mut table,
+        "sse_keepalive_seconds",
+        "LOCATE64_SSE_KEEPALIVE_SECONDS",
+        env,
+    )? {
+        events.keepalive = std::time::Duration::from_secs(n);
+    }
+    if let Some(n) = take_count(
+        &mut table,
+        "sse_max_streams_per_user",
+        "LOCATE64_SSE_MAX_STREAMS_PER_USER",
+        env,
+    )? {
+        events.max_streams_per_user = usize::try_from(n).unwrap_or(usize::MAX);
     }
     if search.max_stored_hits < search.max_hits {
         return Err(seed_error(
@@ -622,5 +644,6 @@ pub fn resolve(
         log: None,
         search,
         updates,
+        events,
     })
 }

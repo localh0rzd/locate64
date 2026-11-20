@@ -1,6 +1,7 @@
 //! The Update runner: manual and scheduled Updates, at most one per
 //! Database and a global limit on how many run at once.
 use crate::api::AppState;
+use crate::events::EventKind;
 use crate::schedule::Schedule;
 use crate::store::{PathProblem, StoredDatabase, Trigger, UpdateOutcome, UpdateRecord};
 use crate::{UpdateHook, UpdateSettings};
@@ -271,14 +272,28 @@ async fn run_update(app: Arc<AppState>, name: String, trigger: Trigger, reservat
         .flatten()
         .and_then(|d| d.schedule);
     (app.log)(&format!("update of `{name}` started ({})", trigger.name()));
+    app.events.publish(
+        EventKind::UpdateStarted,
+        &name,
+        serde_json::json!({"trigger": trigger.name()}),
+    );
+    app.events.publish(
+        EventKind::UpdateProgress,
+        &name,
+        serde_json::json!({"stage": "scanning"}),
+    );
     let worker = {
         let app = app.clone();
         let name = name.clone();
         tokio::task::spawn_blocking(move || scan(&app, &name))
     };
-    let outcome = worker.await.unwrap_or_else(|_| UpdateOutcome::Failed {
-        why: "the Update stopped unexpectedly".into(),
-    });
+    let result = worker
+        .await
+        .unwrap_or_else(|_| Err("the Update stopped unexpectedly".into()));
+    let (outcome, version) = match result {
+        Ok((outcome, version)) => (outcome, Some(version)),
+        Err(why) => (UpdateOutcome::Failed { why }, None),
+    };
     let record = UpdateRecord {
         database: name.clone(),
         started,
@@ -302,52 +317,70 @@ async fn run_update(app: Arc<AppState>, name: String, trigger: Trigger, reservat
     if let Err(e) = app.store.record_update(&record) {
         (app.log)(&format!("cannot record the update of `{name}`: {}", e.0));
     }
+    // Everything is published while the Database is still reserved, so the
+    // events of two Updates of one Database never interleave. Events carry no
+    // counts and no messages: those could reach a User who sees only part of
+    // the Database.
+    match version {
+        Some(version) => {
+            app.events.publish(
+                EventKind::UpdateFinished,
+                &name,
+                serde_json::json!({"duration_ms": record.duration_ms}),
+            );
+            app.events.publish(
+                EventKind::IndexUpdated,
+                &name,
+                serde_json::json!({"index_version": version}),
+            );
+        }
+        None => app
+            .events
+            .publish(EventKind::UpdateFailed, &name, serde_json::json!({})),
+    }
+    drop(reservation);
 }
 
 /// The blocking part: the core Update. The previous Index stays in place
 /// whenever it fails.
-fn scan(app: &AppState, name: &str) -> UpdateOutcome {
+fn scan(app: &AppState, name: &str) -> Result<(UpdateOutcome, u64), String> {
     if let Some(hook) = &app.updates.before_scan {
         hook(name);
     }
     if app.is_shutting_down() {
-        return UpdateOutcome::Failed {
-            why: "the Server is shutting down".into(),
-        };
+        return Err("the Server is shutting down".into());
     }
     let def = match app.store.database_definition(name) {
         Ok(Some(def)) => def,
         Ok(None) => {
-            return UpdateOutcome::Failed {
-                why: "the Database no longer exists".into(),
-            };
+            return Err("the Database no longer exists".into());
         }
-        Err(e) => return UpdateOutcome::Failed { why: e.0 },
+        Err(e) => return Err(e.0),
     };
-    let def = match crate::definitions::database_def(&def) {
-        Ok(def) => def,
-        Err(why) => return UpdateOutcome::Failed { why },
-    };
+    let def = crate::definitions::database_def(&def)?;
     let written = update_with(&def, app.data_dir(), &UpdateOptions::default());
     if let Some(hook) = &app.updates.after_write {
         hook(name);
     }
     match written {
-        Ok(report) => UpdateOutcome::Succeeded {
-            entries: report.entries() as u64,
-            error_count: report.errors().count() as u64,
-            errors: report
-                .errors()
-                .paths()
-                .iter()
-                .take(MAX_RECORDED_ERRORS)
-                .map(|e| PathProblem {
-                    path: e.path.clone(),
-                    message: e.message.clone(),
-                })
-                .collect(),
-        },
-        Err(e) => UpdateOutcome::Failed { why: e.to_string() },
+        Ok(report) => Ok((
+            UpdateOutcome::Succeeded {
+                entries: report.entries() as u64,
+                error_count: report.errors().count() as u64,
+                errors: report
+                    .errors()
+                    .paths()
+                    .iter()
+                    .take(MAX_RECORDED_ERRORS)
+                    .map(|e| PathProblem {
+                        path: e.path.clone(),
+                        message: e.message.clone(),
+                    })
+                    .collect(),
+            },
+            report.index_version(),
+        )),
+        Err(e) => Err(e.to_string()),
     }
 }
 

@@ -1,0 +1,498 @@
+//! The SSE stream of "Index updated" and Update progress events, through
+//! `/api/v1/events`. Every read of a stream is bounded by a timeout.
+#[path = "../../locate64-core/tests/common/mod.rs"]
+#[allow(unexpected_cfgs)]
+mod common;
+
+mod support;
+
+use locate64_server::{
+    Effect, EventSettings, ManualClock, Permission, Seed, SeedDatabase, SeedRoot, SeedRule,
+    SeedUser, Server, ServerOptions, UpdateSettings,
+};
+use serde_json::Value;
+use std::sync::Arc;
+use std::time::Duration;
+
+const T0: u64 = 1_767_225_600;
+
+struct Harness {
+    _server: locate64_server::RunningServer,
+    _dirs: (tempfile::TempDir, tempfile::TempDir),
+    http: reqwest::Client,
+    base: String,
+    admin: String,
+    kid: String,
+    clock: Arc<ManualClock>,
+}
+
+/// One server event.
+#[derive(Debug)]
+struct Event {
+    id: Option<String>,
+    name: String,
+    data: Value,
+}
+
+struct Sse(reqwest::Response, String);
+
+impl Sse {
+    /// The next block of the stream (an event or a comment), or `None` when
+    /// nothing arrives within `within`.
+    async fn block(&mut self, within: Duration) -> Option<String> {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            if let Some(end) = self.1.find("\n\n") {
+                let block = self.1[..end].to_string();
+                self.1.drain(..end + 2);
+                return Some(block);
+            }
+            let chunk = tokio::time::timeout_at(deadline, self.0.chunk())
+                .await
+                .ok()?
+                .unwrap()?;
+            self.1.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+    }
+
+    /// The next real event, skipping comments.
+    async fn event(&mut self, within: Duration) -> Option<Event> {
+        loop {
+            let block = self.block(within).await?;
+            let mut id = None;
+            let mut name = String::from("message");
+            let mut data = String::new();
+            for line in block.lines() {
+                if let Some(v) = line.strip_prefix("id:") {
+                    id = Some(v.trim().to_string());
+                } else if let Some(v) = line.strip_prefix("event:") {
+                    name = v.trim().to_string();
+                } else if let Some(v) = line.strip_prefix("data:") {
+                    data.push_str(v.trim());
+                }
+            }
+            if data.is_empty() && name == "message" {
+                continue; // a comment
+            }
+            return Some(Event {
+                id,
+                name,
+                data: serde_json::from_str(&data).unwrap_or(Value::Null),
+            });
+        }
+    }
+
+    /// Events until `name` arrives (inclusive).
+    async fn until(&mut self, name: &str) -> Vec<Event> {
+        let mut out = Vec::new();
+        loop {
+            let e = self
+                .event(Duration::from_secs(10))
+                .await
+                .unwrap_or_else(|| panic!("no `{name}` event; got {out:?}"));
+            let done = e.name == name;
+            out.push(e);
+            if done {
+                return out;
+            }
+        }
+    }
+}
+
+async fn harness(events: EventSettings) -> Harness {
+    let fixtures = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let databases = ["main", "secret"]
+        .iter()
+        .map(|name| {
+            let scan = fixtures.path().join("scan").join(name);
+            std::fs::create_dir_all(&scan).unwrap();
+            std::fs::write(scan.join("new.bin"), b"12345").unwrap();
+            let index = fixtures.path().join(format!("{name}.l64"));
+            std::fs::write(
+                &index,
+                common::bytes_of_version(
+                    vec![common::dir("/r", 1), common::file("/r/old.bin", 1, 2)],
+                    11,
+                ),
+            )
+            .unwrap();
+            SeedDatabase {
+                name: name.to_string(),
+                index_source: Some(index),
+                roots: vec![SeedRoot {
+                    scan_path: scan,
+                    published_path: "/r".into(),
+                    exclude: vec![],
+                }],
+                ..SeedDatabase::default()
+            }
+        })
+        .collect();
+    let clock = Arc::new(ManualClock::new(T0));
+    let server = Server::start_with_clock(
+        ServerOptions {
+            events,
+            updates: UpdateSettings {
+                scheduler_tick: Duration::from_millis(10),
+                ..UpdateSettings::default()
+            },
+            ..ServerOptions::new(
+                state.path().to_path_buf(),
+                Seed {
+                    admin_password: Some("pw".into()),
+                    databases,
+                    users: vec![SeedUser {
+                        name: "kid".into(),
+                        password: Some("kidpw".into()),
+                        disabled: None,
+                        rules: Some(vec![SeedRule {
+                            database: "main".into(),
+                            path: None,
+                            effect: Effect::Allow,
+                            permission: Permission::Metadata,
+                        }]),
+                    }],
+                },
+            )
+        },
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+    let http = reqwest::Client::new();
+    let base = format!("http://{}", server.addr());
+    let admin = support::api_token_for(&http, &base, "admin", "pw", "t").await;
+    let kid = support::api_token_for(&http, &base, "kid", "kidpw", "t").await;
+    Harness {
+        _server: server,
+        _dirs: (fixtures, state),
+        http,
+        base,
+        admin,
+        kid,
+        clock,
+    }
+}
+
+impl Harness {
+    async fn subscribe(&self, token: &str, last_event_id: Option<&str>) -> Sse {
+        let r = self.try_subscribe(token, last_event_id).await;
+        assert_eq!(r.status(), 200);
+        Sse(r, String::new())
+    }
+
+    async fn try_subscribe(&self, token: &str, last_event_id: Option<&str>) -> reqwest::Response {
+        let mut r = self
+            .http
+            .get(format!("{}/api/v1/events", self.base))
+            .bearer_auth(token);
+        if let Some(id) = last_event_id {
+            r = r.header("last-event-id", id);
+        }
+        let r = tokio::time::timeout(Duration::from_secs(5), r.send())
+            .await
+            .expect("headers in time")
+            .unwrap();
+        if r.status() == 200 {
+            assert!(
+                r.headers()["content-type"]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("text/event-stream")
+            );
+        }
+        r
+    }
+
+    async fn update(&self, database: &str) {
+        let r = self
+            .http
+            .post(format!(
+                "{}/api/v1/admin/databases/{database}/update",
+                self.base
+            ))
+            .bearer_auth(&self.admin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 202);
+    }
+
+    async fn index_version(&self, database: &str) -> u64 {
+        let v: Value = self
+            .http
+            .get(format!("{}/api/v1/databases", self.base))
+            .bearer_auth(&self.admin)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        v.as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == database)
+            .unwrap()["index_version"]
+            .as_u64()
+            .unwrap()
+    }
+}
+
+/// The sequence part of an id `<boot>-<seq>`.
+fn seq(id: &str) -> u64 {
+    id.rsplit_once('-').unwrap().1.parse().unwrap()
+}
+
+fn names(events: &[Event]) -> Vec<&str> {
+    events.iter().map(|e| e.name.as_str()).collect()
+}
+
+#[tokio::test]
+async fn an_update_sends_progress_and_then_index_updated_with_the_new_version() {
+    let h = harness(EventSettings::default()).await;
+    let mut sse = h.subscribe(&h.admin, None).await;
+    h.update("main").await;
+
+    let events = sse.until("index_updated").await;
+    let names = names(&events);
+    assert_eq!(names.first(), Some(&"update_started"));
+    assert!(names.contains(&"update_progress"), "{names:?}");
+    let finished = names.iter().position(|n| *n == "update_finished").unwrap();
+    assert_eq!(finished, names.len() - 2, "{names:?}");
+    let last = events.last().unwrap();
+    assert_eq!(last.data["database"], "main");
+    let version = last.data["index_version"].as_u64().unwrap();
+    assert_ne!(version, 11);
+    assert_eq!(version, h.index_version("main").await);
+}
+
+#[tokio::test]
+async fn a_user_receives_no_events_of_a_database_they_cannot_see() {
+    let h = harness(EventSettings::default()).await;
+    let mut kid = h.subscribe(&h.kid, None).await;
+    let mut admin = h.subscribe(&h.admin, None).await;
+    h.update("secret").await;
+    let seen = admin.until("index_updated").await;
+    assert!(seen.iter().all(|e| e.data["database"] == "secret"));
+    h.update("main").await;
+
+    let seen = kid.until("index_updated").await;
+    assert!(
+        seen.iter().all(|e| e.data["database"] == "main"),
+        "{seen:?}"
+    );
+    assert_eq!(seen[0].name, "update_started");
+}
+
+#[tokio::test]
+async fn a_failed_update_sends_a_failed_event_and_no_index_updated() {
+    let h = harness(EventSettings::default()).await;
+    std::fs::remove_dir_all(h._dirs.0.path().join("scan").join("main")).unwrap();
+    let mut sse = h.subscribe(&h.admin, None).await;
+    h.update("main").await;
+
+    let events = sse.until("update_failed").await;
+    assert_eq!(
+        names(&events),
+        ["update_started", "update_progress", "update_failed"]
+    );
+    assert_eq!(events[2].data["database"], "main");
+    assert!(sse.event(Duration::from_millis(300)).await.is_none());
+}
+
+#[tokio::test]
+async fn reconnecting_with_last_event_id_replays_the_missed_events() {
+    let h = harness(EventSettings::default()).await;
+    let mut first = h.subscribe(&h.admin, None).await;
+    h.update("main").await;
+    let all = first.until("index_updated").await;
+    let ids: Vec<String> = all.iter().map(|e| e.id.clone().unwrap()).collect();
+    let seqs: Vec<u64> = ids.iter().map(|i| seq(i)).collect();
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{ids:?}");
+    drop(first);
+
+    let mut again = h.subscribe(&h.admin, Some(&ids[0])).await;
+    let replayed = again.until("index_updated").await;
+    assert_eq!(
+        replayed
+            .iter()
+            .map(|e| e.id.clone().unwrap())
+            .collect::<Vec<_>>(),
+        ids[1..]
+    );
+    assert_eq!(names(&replayed), names(&all[1..]));
+}
+
+#[tokio::test]
+async fn a_gap_beyond_the_replay_buffer_sends_a_resync_event() {
+    let h = harness(EventSettings {
+        replay_buffer: 2,
+        ..EventSettings::default()
+    })
+    .await;
+    let mut first = h.subscribe(&h.admin, None).await;
+    h.update("main").await;
+    let all = first.until("index_updated").await;
+    assert!(all.len() > 2);
+    let first_id = all[0].id.clone().unwrap();
+
+    let mut again = h.subscribe(&h.admin, Some(&first_id)).await;
+    let e = again.event(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(e.name, "resync");
+    // the stream carries on from the newest event
+    let latest = all.last().unwrap().id.clone().unwrap();
+    assert_eq!(e.id.as_deref(), Some(latest.as_str()));
+    h.update("main").await;
+    let next = again.until("index_updated").await;
+    assert!(seq(next[0].id.as_ref().unwrap()) > seq(&latest));
+}
+
+#[tokio::test]
+async fn keepalives_arrive_at_the_configured_interval_of_the_clock() {
+    let h = harness(EventSettings {
+        keepalive: Duration::from_secs(15),
+        ..EventSettings::default()
+    })
+    .await;
+    let mut sse = h.subscribe(&h.admin, None).await;
+    assert!(sse.block(Duration::from_millis(300)).await.is_none());
+    h.clock.advance(Duration::from_secs(14));
+    assert!(sse.block(Duration::from_millis(300)).await.is_none());
+    h.clock.advance(Duration::from_secs(1));
+    let block = sse.block(Duration::from_secs(5)).await.unwrap();
+    assert!(block.starts_with(':'), "{block}");
+    // and then it waits for another interval
+    assert!(sse.block(Duration::from_millis(300)).await.is_none());
+}
+
+#[tokio::test]
+async fn the_event_stream_needs_authentication() {
+    let h = harness(EventSettings::default()).await;
+    let r = h
+        .http
+        .get(format!("{}/api/v1/events", h.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+}
+
+#[tokio::test]
+async fn an_id_from_another_run_of_the_server_sends_a_resync_event() {
+    let h = harness(EventSettings::default()).await;
+    let mut first = h.subscribe(&h.admin, None).await;
+    h.update("main").await;
+    let all = first.until("index_updated").await;
+    let id = all[0].id.clone().unwrap();
+    // same sequence number, but from a run with another boot id
+    let (_, number) = id.rsplit_once('-').unwrap();
+    let foreign = format!("0000-{number}");
+    let mut again = h.subscribe(&h.admin, Some(&foreign)).await;
+    let e = again.event(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(e.name, "resync");
+    let mut garbage = h.subscribe(&h.admin, Some("12345")).await;
+    let e = garbage.event(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(e.name, "resync");
+}
+
+#[tokio::test]
+async fn a_user_may_hold_only_so_many_event_streams() {
+    let h = harness(EventSettings {
+        max_streams_per_user: 2,
+        ..EventSettings::default()
+    })
+    .await;
+    let a = h.subscribe(&h.kid, None).await;
+    let _b = h.subscribe(&h.kid, None).await;
+    let r = h.try_subscribe(&h.kid, None).await;
+    assert_eq!(r.status(), 429);
+    // another User is not affected, and closing a stream frees a slot
+    let _admin = h.subscribe(&h.admin, None).await;
+    drop(a);
+    let mut freed = None;
+    for _ in 0..100 {
+        let r = h.try_subscribe(&h.kid, None).await;
+        if r.status() == 200 {
+            freed = Some(r);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(freed.is_some(), "the slot was never freed");
+}
+
+#[tokio::test]
+async fn shutdown_ends_a_stream_whose_client_is_not_reading() {
+    let h = harness(EventSettings::default()).await;
+    let Harness {
+        _server,
+        _dirs,
+        http,
+        base,
+        admin,
+        ..
+    } = h;
+    let _unread = http
+        .get(format!("{base}/api/v1/events"))
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap();
+    // NOTE: this covers a stream that is idle. A send blocked on the full
+    // 16-line channel is impractical to provoke over a real socket: the
+    // kernel and hyper buffer thousands of events (each Update makes four)
+    // before the channel backs up. That path is the same `select!` against
+    // the shutdown signal, so it ends the same way.
+    tokio::time::timeout(Duration::from_secs(5), _server.shutdown())
+        .await
+        .expect("shutdown did not wait for the open stream for long");
+    drop(_dirs);
+}
+
+#[test]
+fn the_keepalive_and_stream_limit_have_settings_and_variables() {
+    let env = |k: &str| match k {
+        "LOCATE64_SSE_KEEPALIVE_SECONDS" => Some("7".to_string()),
+        _ => None,
+    };
+    let o = ServerOptions::resolve(Some("sse_max_streams_per_user = 3\n"), &env).unwrap();
+    assert_eq!(o.events.keepalive, Duration::from_secs(7));
+    assert_eq!(o.events.max_streams_per_user, 3);
+    let zero = |k: &str| (k == "LOCATE64_SSE_KEEPALIVE_SECONDS").then(|| "0".to_string());
+    assert!(ServerOptions::resolve(None, &zero).is_err());
+}
+
+#[tokio::test]
+async fn disabling_the_user_ends_their_open_stream() {
+    let h = harness(EventSettings::default()).await;
+    let mut kid = h.subscribe(&h.kid, None).await;
+    let mut admin = h.subscribe(&h.admin, None).await;
+    let r = h
+        .http
+        .patch(format!("{}/api/v1/users/kid", h.base))
+        .bearer_auth(&h.admin)
+        .json(&serde_json::json!({"disabled": true}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    h.update("main").await;
+    admin.until("index_updated").await;
+
+    // the stream is closed without an event of the Update
+    let end = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match kid.0.chunk().await {
+                Ok(Some(c)) => assert!(
+                    !String::from_utf8_lossy(&c).contains("event:"),
+                    "an event reached a disabled User"
+                ),
+                _ => return,
+            }
+        }
+    })
+    .await;
+    assert!(end.is_ok(), "the stream stayed open");
+}

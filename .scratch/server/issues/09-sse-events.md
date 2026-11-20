@@ -4,7 +4,7 @@
 
 **Blocked by:** 04, 08
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] An Update produces progress events and then "Index updated" with the new Index version
 - [ ] A User who can't see a Database receives none of its events

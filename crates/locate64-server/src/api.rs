@@ -26,6 +26,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
+use tokio::sync::watch;
 
 /// How many filtered views are kept; the least recently used go first.
 const VIEW_CACHE_CAPACITY: usize = 64;
@@ -40,7 +41,7 @@ pub struct AppState {
     views: ViewCache,
     results: ResultStore,
     max_hits: usize,
-    searches: Arc<crate::stream::RunningSearches>,
+    searches: Arc<crate::stream::PerUserSlots>,
     stream_threshold: std::time::Duration,
     max_searches_per_user: usize,
     before_paged_scan: Option<crate::SearchHook>,
@@ -49,6 +50,9 @@ pub struct AppState {
     setup_token: Mutex<Option<String>>,
     pub(crate) log: crate::LogSink,
     pub(crate) updates: crate::updates::Updates,
+    pub(crate) events: crate::events::EventBus,
+    pub(crate) event_streams: Arc<crate::stream::PerUserSlots>,
+    shutdown: watch::Sender<bool>,
     deployment: Deployment,
     shutting_down: std::sync::atomic::AtomicBool,
     /// Cancellation tokens of the searches in flight, for a shutdown.
@@ -63,6 +67,7 @@ pub struct Deployment {
     pub secure_cookies: bool,
     /// The normalised base path (empty or `/a/b`), which scopes the cookie.
     pub base_path: crate::BasePath,
+    pub events: crate::EventSettings,
 }
 
 /// Compares without stopping at the first difference.
@@ -149,6 +154,9 @@ impl AppState {
             before_stream_scan: settings.before_stream_scan.clone(),
             setup_token: Mutex::new(setup_token),
             updates: crate::updates::Updates::new(updates),
+            events: crate::events::EventBus::new(&deployment.events),
+            event_streams: Arc::default(),
+            shutdown: watch::channel(false).0,
             deployment,
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             search_tokens: Mutex::new(Vec::new()),
@@ -160,6 +168,7 @@ impl AppState {
     pub fn begin_shutdown(&self) {
         self.shutting_down
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.shutdown.send_replace(true);
         for token in self.search_tokens.lock().unwrap().drain(..) {
             if let Some(token) = token.upgrade() {
                 token.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -179,6 +188,23 @@ impl AppState {
             cancel.cancel();
         }
         cancel
+    }
+
+    /// Turns true when a shutdown begins.
+    pub(crate) fn shutdown_signal(&self) -> watch::Receiver<bool> {
+        self.shutdown.subscribe()
+    }
+
+    /// Whether the credential `user` signed in with still works: the User
+    /// is enabled and the session or token has not ended.
+    pub(crate) fn still_signed_in(&self, user: &AuthUser) -> bool {
+        let now = self.clock.now();
+        let found = match &user.credential {
+            Credential::Bearer(token) => self.store.api_token_user(&hash_secret(token)),
+            Credential::Session(secret) => self.store.session_user(&hash_secret(secret), now),
+            Credential::None => return false,
+        };
+        found.ok().flatten().as_deref() == Some(user.username.as_str())
     }
 
     pub(crate) fn is_shutting_down(&self) -> bool {
@@ -304,6 +330,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/tokens/{id}", delete(revoke_token))
         .route("/api/v1/search", post(search))
         .route("/api/v1/search/{id}", get(search_page))
+        .route("/api/v1/events", get(crate::events::events))
         .route("/api/v1/setup/admin-password", post(set_admin_password))
         .route("/api/v1/users", get(list_users).post(create_user))
         .route(
@@ -946,7 +973,7 @@ fn stream_response(
     app: Arc<AppState>,
     req: &SearchRequest,
     prepared: Arc<Prepared>,
-    permit: Arc<crate::stream::SearchPermit>,
+    permit: Arc<crate::stream::SlotPermit>,
 ) -> Response {
     use crate::stream::{LineStream, QUEUED_LINES};
     let (tx, rx) = tokio::sync::mpsc::channel(QUEUED_LINES);
@@ -1201,6 +1228,7 @@ mod tests {
                 data_dir: dir.clone(),
                 secure_cookies: false,
                 base_path: crate::BasePath::default(),
+                events: crate::EventSettings::default(),
             },
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

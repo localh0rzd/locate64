@@ -7,6 +7,7 @@ mod clock;
 mod databases_api;
 mod definitions;
 mod error;
+mod events;
 mod ratelimit;
 mod results;
 mod schedule;
@@ -19,6 +20,7 @@ mod updates;
 
 pub use access::{Effect, Permission};
 pub use clock::{Clock, ManualClock, SystemClock};
+pub use events::EventSettings;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,6 +40,7 @@ pub struct ServerOptions {
     pub log: Option<LogSink>,
     pub search: SearchSettings,
     pub updates: UpdateSettings,
+    pub events: EventSettings,
     pub tls: Tls,
     /// Every route, `/healthz` included, lives under this prefix (`/locate64`);
     /// empty serves at the root.
@@ -187,6 +190,7 @@ impl ServerOptions {
             log: Some(Arc::new(|_: &str| {})),
             search: SearchSettings::default(),
             updates: UpdateSettings::default(),
+            events: EventSettings::default(),
             tls: Tls::Off,
             base_path: BasePath::default(),
             shutdown_grace: std::time::Duration::from_secs(10),
@@ -425,6 +429,7 @@ impl Server {
                 data_dir: options.data_dir.clone(),
                 secure_cookies: acceptor.is_some(),
                 base_path: base_path.clone(),
+                events: options.events.clone(),
             },
         );
         let app = if base_path.as_str().is_empty() {

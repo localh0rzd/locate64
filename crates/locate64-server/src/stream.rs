@@ -57,36 +57,37 @@ pub const BATCH_HITS: usize = 1000;
 /// when the queue is full.
 pub const QUEUED_LINES: usize = 4;
 
-/// Searches running per User. (A "permit", not a "slot": results.rs calls a
-/// stored result a slot.)
+/// How many things a User has running at once (searches, event streams),
+/// with a limit per use. (A "permit", not a "slot": results.rs calls a stored
+/// result a slot.)
 #[derive(Default)]
-pub struct RunningSearches {
+pub struct PerUserSlots {
     running: Mutex<HashMap<String, usize>>,
 }
 
 /// One running search of a User; dropping it frees the slot.
-pub struct SearchPermit {
-    slots: Arc<RunningSearches>,
+pub struct SlotPermit {
+    slots: Arc<PerUserSlots>,
     user: String,
 }
 
-impl RunningSearches {
+impl PerUserSlots {
     /// A slot for `user`, unless `limit` searches of theirs are running.
-    pub fn acquire(self: &Arc<Self>, user: &str, limit: usize) -> Option<Arc<SearchPermit>> {
+    pub fn acquire(self: &Arc<Self>, user: &str, limit: usize) -> Option<Arc<SlotPermit>> {
         let mut running = self.running.lock().unwrap();
         let n = running.entry(user.to_string()).or_default();
         if *n >= limit.max(1) {
             return None;
         }
         *n += 1;
-        Some(Arc::new(SearchPermit {
+        Some(Arc::new(SlotPermit {
             slots: self.clone(),
             user: user.to_string(),
         }))
     }
 }
 
-impl Drop for SearchPermit {
+impl Drop for SlotPermit {
     fn drop(&mut self) {
         let mut running = self.slots.running.lock().unwrap();
         if let Some(n) = running.get_mut(&self.user) {

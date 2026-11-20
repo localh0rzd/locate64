@@ -1,0 +1,316 @@
+//! The event bus and the SSE endpoint `GET /api/v1/events`.
+//!
+//! # The stream
+//!
+//! `text/event-stream`. Each event has an `id`, an `event` name and a JSON
+//! `data` object naming the `database`:
+//!
+//! - `update_started` (`trigger`), `update_progress` (`stage`: `scanning`),
+//!   then `update_finished` (`duration_ms`) or `update_failed`, in that order
+//!   for one Update;
+//! - `index_updated` (`index_version`), after `update_finished`, the last
+//!   event of a successful Update. All events of an Update are published
+//!   while the Database is still reserved, so those of two Updates of one
+//!   Database never interleave;
+//! - `resync`, with no Database: events were missed and cannot be replayed,
+//!   so the client reloads its state (Database list, results).
+//!
+//! Only events of Databases the subscriber can see are sent, judged by their
+//! Rule set at the moment of sending. No event carries counts or paths, so a
+//! restricted User learns nothing about what lies outside their view.
+//!
+//! Event ids look like `<boot>-<seq>`: `boot` is random per Server run and
+//! `seq` counts events from 1. The bus keeps the last events
+//! (`replay_buffer`). A client that reconnects with `Last-Event-ID` gets what
+//! it missed; when the id is from another run (or unreadable), or the gap is
+//! larger than the buffer, it gets one `resync` event carrying the newest id,
+//! and the stream goes on from there. Without `Last-Event-ID` the stream
+//! starts at the newest event.
+//!
+//! A comment line (`: keepalive`) is sent whenever the stream has been silent
+//! for the keepalive interval, counted on the Server's clock. A User may hold
+//! `max_streams_per_user` streams; more get 429 `too_many_streams`.
+use crate::api::{AppState, Shared};
+use crate::auth::AuthUser;
+use crate::error::ApiError;
+use crate::stream::{CancelOnDrop, LineStream};
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderMap, HeaderValue, header};
+use axum::response::Response;
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
+
+/// How the Server pushes events.
+#[derive(Clone, Debug)]
+pub struct EventSettings {
+    /// A stream silent for this long gets a keepalive comment (whole
+    /// seconds of the Server's clock; at least one).
+    pub keepalive: Duration,
+    /// Events kept for `Last-Event-ID` replay (at least 1).
+    pub replay_buffer: usize,
+    /// Streams one User may hold at once (at least 1); further ones are
+    /// refused with 429 `too_many_streams`.
+    pub max_streams_per_user: usize,
+}
+
+impl Default for EventSettings {
+    fn default() -> Self {
+        EventSettings {
+            keepalive: Duration::from_secs(15),
+            replay_buffer: 256,
+            max_streams_per_user: 8,
+        }
+    }
+}
+
+/// What an event tells.
+#[derive(Clone, Copy, Debug)]
+pub enum EventKind {
+    UpdateStarted,
+    UpdateProgress,
+    UpdateFinished,
+    IndexUpdated,
+    UpdateFailed,
+    Resync,
+}
+
+impl EventKind {
+    /// The SSE `event:` name.
+    fn name(self) -> &'static str {
+        match self {
+            EventKind::UpdateStarted => "update_started",
+            EventKind::UpdateProgress => "update_progress",
+            EventKind::UpdateFinished => "update_finished",
+            EventKind::IndexUpdated => "index_updated",
+            EventKind::UpdateFailed => "update_failed",
+            EventKind::Resync => "resync",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Event {
+    seq: u64,
+    kind: EventKind,
+    /// The Database the event is about; `None` for everyone.
+    database: Option<String>,
+    data: Value,
+}
+
+struct Buffer {
+    next_seq: u64,
+    events: VecDeque<Event>,
+}
+
+pub struct EventBus {
+    /// Random per run, so ids of another run are recognised.
+    boot: String,
+    buffer: Mutex<Buffer>,
+    capacity: usize,
+    keepalive_secs: u64,
+    pub(crate) max_streams: usize,
+    latest: watch::Sender<u64>,
+}
+
+impl EventBus {
+    pub fn new(settings: &EventSettings) -> EventBus {
+        EventBus {
+            boot: crate::auth::random_token()[..8].to_string(),
+            buffer: Mutex::new(Buffer {
+                next_seq: 1,
+                events: VecDeque::new(),
+            }),
+            capacity: settings.replay_buffer.max(1),
+            keepalive_secs: settings.keepalive.as_secs().max(1),
+            max_streams: settings.max_streams_per_user.max(1),
+            latest: watch::channel(0).0,
+        }
+    }
+
+    /// Records an event about `database`.
+    pub fn publish(&self, kind: EventKind, database: &str, mut data: Value) {
+        data["database"] = json!(database);
+        let mut buffer = self.buffer.lock().unwrap();
+        let seq = buffer.next_seq;
+        buffer.next_seq += 1;
+        buffer.events.push_back(Event {
+            seq,
+            kind,
+            database: Some(database.to_string()),
+            data,
+        });
+        while buffer.events.len() > self.capacity {
+            buffer.events.pop_front();
+        }
+        self.latest.send_replace(seq);
+    }
+
+    fn newest(&self) -> u64 {
+        self.buffer.lock().unwrap().next_seq - 1
+    }
+
+    fn id(&self, seq: u64) -> String {
+        format!("{}-{seq}", self.boot)
+    }
+
+    /// The cursor a `Last-Event-ID` stands for; `None` when it is from
+    /// another run or unreadable.
+    fn parse_id(&self, id: &str) -> Option<u64> {
+        let (boot, seq) = id.trim().split_once('-')?;
+        (boot == self.boot).then(|| seq.parse().ok()).flatten()
+    }
+
+    /// The events after `cursor`, or `None` when they cannot all be given:
+    /// the cursor is older than the buffer or from the future.
+    fn after(&self, cursor: u64) -> Option<Vec<Event>> {
+        let buffer = self.buffer.lock().unwrap();
+        let newest = buffer.next_seq - 1;
+        if cursor > newest {
+            return None;
+        }
+        if cursor == newest {
+            return Some(Vec::new());
+        }
+        match buffer.events.front() {
+            Some(oldest) if oldest.seq <= cursor + 1 => Some(
+                buffer
+                    .events
+                    .iter()
+                    .filter(|e| e.seq > cursor)
+                    .cloned()
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
+    fn render(&self, e: &Event) -> Bytes {
+        Bytes::from(format!(
+            "id: {}\nevent: {}\ndata: {}\n\n",
+            self.id(e.seq),
+            e.kind.name(),
+            e.data
+        ))
+    }
+}
+
+pub(crate) async fn events(
+    axum::extract::State(app): Shared,
+    user: AuthUser,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let permit = app
+        .event_streams
+        .acquire(&user.username, app.events.max_streams)
+        .ok_or_else(|| ApiError::too_many_streams(app.events.max_streams))?;
+    // a header that is there but not ours means the client must resync
+    let last_id = headers
+        .get("last-event-id")
+        .map(|v| v.to_str().ok().and_then(|v| app.events.parse_id(v)));
+    let (tx, rx) = mpsc::channel(16);
+    tokio::spawn(pump(app, user, last_id, tx, permit));
+    let mut response = Response::new(Body::from_stream(LineStream {
+        rx,
+        _cancel: CancelOnDrop::new(),
+    }));
+    let h = response.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    Ok(response)
+}
+
+/// Queues `line` for the client; false when the client is gone or the
+/// Server is shutting down (a client that does not read cannot hold a
+/// shutdown up).
+async fn send(tx: &mpsc::Sender<Bytes>, shutdown: &mut watch::Receiver<bool>, line: Bytes) -> bool {
+    tokio::select! {
+        sent = tx.send(line) => sent.is_ok(),
+        _ = shutdown.wait_for(|stopping| *stopping) => false,
+    }
+}
+
+/// Feeds one subscriber until it disconnects or the Server shuts down.
+/// `last_id` is `None` for a new stream, `Some(None)` for an id that cannot
+/// be replayed.
+async fn pump(
+    app: Arc<AppState>,
+    user: AuthUser,
+    last_id: Option<Option<u64>>,
+    tx: mpsc::Sender<Bytes>,
+    _permit: Arc<crate::stream::SlotPermit>,
+) {
+    let bus = &app.events;
+    let username = user.username.clone();
+    let mut changed = bus.latest.subscribe();
+    let mut shutdown = app.shutdown_signal();
+    let mut cursor = match last_id {
+        None => Some(bus.newest()),
+        Some(id) => id,
+    };
+    let mut last_sent = app.clock.now();
+    loop {
+        // a disabled User, a revoked token or an ended session closes the stream
+        if !app.still_signed_in(&user) {
+            return;
+        }
+        let mut out: Vec<Bytes> = Vec::new();
+        match cursor.and_then(|c| bus.after(c)) {
+            Some(events) => {
+                // the Rule set is read once per Database and event batch, but
+                // on every batch, so a revoked rule applies at once
+                let mut visible: HashMap<String, bool> = HashMap::new();
+                for e in events {
+                    cursor = Some(e.seq);
+                    let shown = match &e.database {
+                        None => true,
+                        Some(db) => *visible.entry(db.clone()).or_insert_with(|| {
+                            app.visibility_of(&username, std::slice::from_ref(db))
+                                .is_ok_and(|v| v.contains_key(db))
+                        }),
+                    };
+                    if shown {
+                        out.push(bus.render(&e));
+                    }
+                }
+            }
+            None => {
+                let newest = bus.newest();
+                cursor = Some(newest);
+                out.push(bus.render(&Event {
+                    seq: newest,
+                    kind: EventKind::Resync,
+                    database: None,
+                    data: json!({}),
+                }));
+            }
+        }
+        if !out.is_empty() {
+            last_sent = app.clock.now();
+        }
+        for line in out {
+            if !send(&tx, &mut shutdown, line).await {
+                return;
+            }
+        }
+        let deadline = last_sent.saturating_add(bus.keepalive_secs);
+        let keepalive = tokio::select! {
+            _ = changed.changed() => false,
+            () = app.clock.wait_until(deadline) => true,
+            _ = shutdown.wait_for(|stopping| *stopping) => return,
+            _ = tx.closed() => return,
+        };
+        if keepalive {
+            last_sent = app.clock.now();
+            if !send(&tx, &mut shutdown, Bytes::from_static(b": keepalive\n\n")).await {
+                return;
+            }
+        }
+    }
+}

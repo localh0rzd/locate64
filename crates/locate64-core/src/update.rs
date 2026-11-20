@@ -16,9 +16,15 @@ pub struct UpdateReport {
     entries: usize,
     errors: ErrorReport,
     index_path: PathBuf,
+    index_version: u64,
 }
 
 impl UpdateReport {
+    /// The Index version this Update wrote.
+    pub fn index_version(&self) -> u64 {
+        self.index_version
+    }
+
     /// Number of Entries in the new Index.
     pub fn entries(&self) -> usize {
         self.entries
@@ -150,7 +156,8 @@ pub fn update_with(
 
     let scanned = scan(db).map_err(UpdateError::Scan)?;
     let scanned_entries = scanned.entries.len();
-    let mut builder = IndexBuilder::new().version(new_index_version());
+    let index_version = new_index_version();
+    let mut builder = IndexBuilder::new().version(index_version);
     // The Transform in the config now; the Index records it in its header.
     if let Some(id) = db.transform_id() {
         builder = builder.transform_id(id);
@@ -166,5 +173,6 @@ pub fn update_with(
         entries: scanned_entries - built.dropped_collisions,
         errors: scanned.errors,
         index_path: final_path,
+        index_version,
     })
 }

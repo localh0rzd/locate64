@@ -69,6 +69,7 @@ fn files_and_dirs_are_searchable_with_size_mtime_and_type() {
 
     let (report, index) = update_tree(&s);
     assert_eq!(report.entries(), 3); // root, sub, hello.txt
+    assert_eq!(report.index_version(), index.version());
     assert_eq!(report.errors().count(), 0);
 
     let hits = search(&index, "hello");
