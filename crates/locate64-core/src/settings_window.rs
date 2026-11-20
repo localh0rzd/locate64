@@ -8,6 +8,7 @@
 pub use crate::message::{Message, MessageArg};
 use crate::server_token::normalise_server_url;
 use crate::{Config, ConfigError, ServerDef, TokenStorage};
+use std::path::PathBuf;
 use toml_edit::{DocumentMut, Item};
 
 /// The API token name used when the host gives no device name.
@@ -20,6 +21,9 @@ pub struct Platform {
     pub keychain: bool,
     /// A name for this device, shown in the Server's token list.
     pub device_name: Option<String>,
+    /// Where the config file is, for "open config file"; `None` where there
+    /// is no file (web).
+    pub config_path: Option<PathBuf>,
 }
 
 /// A password or API token: `Debug` never shows it.
@@ -201,6 +205,26 @@ pub enum SettingsWindowEvent {
         /// The `id` of the `WriteConfig` command.
         id: u64,
     },
+    /// The user asked to close the window.
+    CloseRequested,
+    /// The user confirmed closing with unapplied changes: they are discarded.
+    CloseConfirmed,
+    /// The user backed out of the close confirmation.
+    CloseCancelled,
+    /// The config file changed on disk (the host watches it); `text` is its
+    /// new content. The host may also report the model's own writes.
+    ConfigReloaded {
+        /// The file's new content.
+        text: String,
+    },
+    /// After an external change while dirty: discard the edits and take the
+    /// file's content.
+    ExternalChangeReload,
+    /// After an external change while dirty: keep the edits; the next Apply
+    /// writes them over the file's content.
+    ExternalChangeOverwrite,
+    /// The user asked to open the config file in their editor.
+    OpenConfigFileRequested,
     /// The host wrote the config file.
     ConfigWritten {
         /// The `id` of the `WriteConfig` command.
@@ -277,6 +301,13 @@ pub enum SettingsWindowCommand {
         /// Where the token used to authenticate is kept.
         storage: TokenStorage,
     },
+    /// Close the Settings window.
+    CloseWindow,
+    /// Open the config file in the user's editor.
+    OpenInEditor {
+        /// The config file.
+        path: PathBuf,
+    },
     /// Delete every Synced index of this Server.
     DeleteSyncedIndexes {
         /// The Server's base URL.
@@ -346,6 +377,15 @@ pub struct ViewState {
     pub sign_in_enabled: bool,
     /// Why the last config write failed.
     pub config_write_error: Option<Message>,
+    /// Closing with unapplied changes awaits confirmation (discard / keep editing).
+    pub pending_close_confirmation: bool,
+    /// The config file changed on disk while there are unapplied changes:
+    /// offer "reload" (discards the edits) and "overwrite" (keeps them).
+    pub pending_external_change: bool,
+    /// The last reload of the config file was not valid TOML and was not taken.
+    pub external_config_error: Option<Message>,
+    /// Whether "open config file" can be used (the host has a config path).
+    pub open_config_enabled: bool,
 }
 
 struct DatabaseDraft {
@@ -380,6 +420,12 @@ pub struct SettingsWindow {
     pending_writes: Vec<PendingWrite>,
     next_write_id: u64,
     write_error: Option<Message>,
+    next_row_id: u32,
+    config_path: Option<PathBuf>,
+    pending_close: bool,
+    /// The document the file changed to while there were unapplied edits.
+    pending_external_doc: Option<DocumentMut>,
+    external_error: Option<Message>,
 }
 
 /// A `WriteConfig` in flight. An Apply remembers the state before it, to go
@@ -387,6 +433,8 @@ pub struct SettingsWindow {
 /// happened, so they are never taken back.
 struct PendingWrite {
     id: u64,
+    /// The document written, to recognise its echo from the file watcher.
+    text: String,
     before_apply: Option<Snapshot>,
 }
 
@@ -422,7 +470,7 @@ impl SettingsWindow {
         let applied: DocumentMut = config_text
             .parse()
             .map_err(|e: toml_edit::TomlError| ConfigError::Syntax(e.to_string()))?;
-        let databases = database_names(&applied)
+        let databases: Vec<DatabaseDraft> = database_names(&applied)
             .into_iter()
             .zip(0u32..)
             .map(|(n, i)| DatabaseDraft {
@@ -432,6 +480,11 @@ impl SettingsWindow {
             })
             .collect();
         Ok(SettingsWindow {
+            next_row_id: databases.len() as u32,
+            config_path: platform.config_path,
+            pending_close: false,
+            pending_external_doc: None,
+            external_error: None,
             server_defs: parse_servers(&applied),
             applied,
             databases,
@@ -472,16 +525,48 @@ impl SettingsWindow {
                     return;
                 }
                 let before = self.snapshot();
+                // applying is overwriting whatever changed on disk meanwhile
+                self.pending_external_doc = None;
                 self.push_write(doc.to_string(), Some(before));
-                self.applied = doc;
-                self.server_defs = parse_servers(&self.applied);
+                self.set_applied(doc);
                 for d in &mut self.databases {
                     d.applied = d.name.clone();
                 }
             }
             SettingsWindowEvent::Cancel => {
-                for d in &mut self.databases {
-                    d.name = d.applied.clone();
+                self.discard_edits();
+                if let Some(doc) = self.pending_external_doc.take() {
+                    self.load(doc);
+                }
+            }
+            SettingsWindowEvent::CloseRequested => {
+                if self.dirty() {
+                    self.pending_close = true;
+                } else {
+                    self.commands.push(SettingsWindowCommand::CloseWindow);
+                }
+            }
+            SettingsWindowEvent::CloseConfirmed => {
+                if std::mem::take(&mut self.pending_close) {
+                    self.discard_edits();
+                    self.pending_external_doc = None;
+                    self.external_error = None;
+                    self.commands.push(SettingsWindowCommand::CloseWindow);
+                }
+            }
+            SettingsWindowEvent::CloseCancelled => self.pending_close = false,
+            SettingsWindowEvent::ConfigReloaded { text } => self.config_reloaded(&text),
+            SettingsWindowEvent::ExternalChangeReload => {
+                if let Some(doc) = self.pending_external_doc.take() {
+                    self.discard_edits();
+                    self.load(doc);
+                }
+            }
+            SettingsWindowEvent::ExternalChangeOverwrite => self.pending_external_doc = None,
+            SettingsWindowEvent::OpenConfigFileRequested => {
+                if let Some(path) = self.config_path.clone() {
+                    self.commands
+                        .push(SettingsWindowCommand::OpenInEditor { path });
                 }
             }
             SettingsWindowEvent::SignInSubmitted {
@@ -584,6 +669,72 @@ impl SettingsWindow {
         }
     }
 
+    fn discard_edits(&mut self) {
+        for d in &mut self.databases {
+            d.name = d.applied.clone();
+        }
+    }
+
+    fn config_reloaded(&mut self, text: &str) {
+        let doc: DocumentMut = match text.parse() {
+            Ok(doc) => doc,
+            Err(_) => {
+                self.external_error =
+                    Some(Message::plain("settings-error-external-config-invalid"));
+                return;
+            }
+        };
+        self.external_error = None;
+        // our own write coming back (any of those in flight), or a touch that
+        // changed nothing
+        let echo =
+            text == self.applied.to_string() || self.pending_writes.iter().any(|w| w.text == text);
+        if echo {
+            self.pending_external_doc = None;
+        } else if self.dirty() {
+            self.pending_external_doc = Some(doc);
+        } else {
+            self.pending_external_doc = None;
+            self.load(doc);
+        }
+    }
+
+    /// Takes `doc` as the applied document. Rows of Databases that keep their
+    /// name keep their identity.
+    fn load(&mut self, doc: DocumentMut) {
+        let old: Vec<(String, DatabaseRowId)> = self
+            .databases
+            .iter()
+            .map(|d| (d.applied.clone(), d.id))
+            .collect();
+        let mut databases = Vec::new();
+        for name in database_names(&doc) {
+            let id = match old.iter().find(|(n, _)| *n == name) {
+                Some((_, id)) => *id,
+                None => {
+                    let id = DatabaseRowId(self.next_row_id);
+                    self.next_row_id += 1;
+                    id
+                }
+            };
+            databases.push(DatabaseDraft {
+                id,
+                applied: name.clone(),
+                name,
+            });
+        }
+        self.databases = databases;
+        self.set_applied(doc);
+        // the file's content wins over writes still in flight, so a failure
+        // of one must not restore an older snapshot; a write error stays
+        // (it may be a Server change that still wants its retry)
+        for w in &mut self.pending_writes {
+            w.before_apply = None;
+        }
+        let urls: Vec<String> = self.server_defs.iter().map(|s| s.url.clone()).collect();
+        self.connections.retain(|(u, _)| urls.contains(u));
+    }
+
     fn sign_in_submitted(&mut self, url: &str, username: String, password: Secret) {
         if self.busy() {
             return;
@@ -672,10 +823,19 @@ impl SettingsWindow {
         }
     }
 
+    fn set_applied(&mut self, doc: DocumentMut) {
+        self.applied = doc;
+        self.server_defs = parse_servers(&self.applied);
+    }
+
     fn push_write(&mut self, text: String, before_apply: Option<Snapshot>) {
         let id = self.next_write_id;
         self.next_write_id += 1;
-        self.pending_writes.push(PendingWrite { id, before_apply });
+        self.pending_writes.push(PendingWrite {
+            id,
+            text: text.clone(),
+            before_apply,
+        });
         self.commands
             .push(SettingsWindowCommand::WriteConfig { id, text });
     }
@@ -690,13 +850,12 @@ impl SettingsWindow {
             return;
         }
         if let Some(before) = failed.before_apply {
-            self.applied = before.applied;
+            self.set_applied(before.applied);
             for d in &mut self.databases {
                 if let Some((_, name)) = before.names.iter().find(|(id, _)| *id == d.id) {
                     d.applied = name.clone();
                 }
             }
-            self.server_defs = parse_servers(&self.applied);
         }
         self.write_error = Some(Message::plain("settings-error-config-write-failed"));
     }
@@ -781,7 +940,7 @@ impl SettingsWindow {
 
     /// Writes the last applied document (without unapplied edits).
     fn write_applied(&mut self) {
-        self.server_defs = parse_servers(&self.applied);
+        self.set_applied(self.applied.clone());
         self.push_write(self.applied.to_string(), None);
     }
 
@@ -840,6 +999,10 @@ impl SettingsWindow {
                 .map(|_| Message::plain("settings-servers-error-revoke-failed")),
             sign_in_enabled: !self.busy(),
             config_write_error: self.write_error.clone(),
+            pending_close_confirmation: self.pending_close,
+            pending_external_change: self.pending_external_doc.is_some(),
+            external_config_error: self.external_error.clone(),
+            open_config_enabled: self.config_path.is_some(),
         }
     }
 

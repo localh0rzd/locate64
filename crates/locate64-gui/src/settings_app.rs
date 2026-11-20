@@ -141,6 +141,7 @@ pub fn open(env: &Environment) {
     let platform = Platform {
         keychain: env.secrets.has_keychain(),
         device_name: device_name(),
+        config_path: Some(env.config_path.clone()),
     };
     let model = match model::SettingsWindow::new(&text, platform) {
         Ok(m) => m,

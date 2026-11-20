@@ -1153,3 +1153,341 @@ fn removal_confirmation_and_sign_in_disable_the_buttons() {
     let v = w.view();
     assert!(!v.sign_in_enabled && !v.servers[0].sign_out_enabled && !v.servers[0].remove_enabled);
 }
+
+// ---- Config lifecycle: close, external edits, open in editor ----
+
+/// DOC as hand-edited on disk: `future_key` has a new value.
+fn edited_on_disk() -> String {
+    DOC.replace("future_key = \"kept\"", "future_key = \"changed\"")
+}
+
+#[test]
+fn closing_a_clean_window_closes_it_at_once() {
+    let mut w = window(DOC);
+    w.send(Ev::CloseRequested);
+    assert_eq!(w.drain_commands(), [Cmd::CloseWindow]);
+    assert!(!w.view().pending_close_confirmation);
+}
+
+#[test]
+fn closing_with_unapplied_changes_asks_and_confirming_discards() {
+    let mut w = window(DOC);
+    let id = row(&w, "media");
+    rename(&mut w, id, "movies");
+    w.send(Ev::CloseRequested);
+    assert!(w.view().pending_close_confirmation);
+    assert!(w.drain_commands().is_empty());
+
+    w.send(Ev::CloseConfirmed);
+    assert_eq!(w.drain_commands(), [Cmd::CloseWindow]);
+    let view = w.view();
+    assert!(!view.pending_close_confirmation);
+    assert!(!view.dirty);
+    assert_eq!(names(&w), ["media", "docs"]);
+}
+
+#[test]
+fn the_close_confirmation_can_be_backed_out_of() {
+    let mut w = window(DOC);
+    let id = row(&w, "media");
+    rename(&mut w, id, "movies");
+    w.send(Ev::CloseRequested);
+    w.send(Ev::CloseCancelled);
+    assert!(!w.view().pending_close_confirmation);
+    assert!(w.view().dirty);
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn close_answers_without_a_pending_close_are_ignored() {
+    let mut w = window(DOC);
+    let id = row(&w, "media");
+    rename(&mut w, id, "movies");
+    w.send(Ev::CloseConfirmed);
+    assert!(w.drain_commands().is_empty());
+    assert!(w.view().dirty);
+}
+
+#[test]
+fn a_reload_while_clean_updates_the_view_silently() {
+    let mut w = window(DOC);
+    let docs = row(&w, "docs");
+    let media = row(&w, "media");
+    w.send(Ev::ConfigReloaded {
+        text: DOC.replace("databases.docs", "databases.notes"),
+    });
+    let view = w.view();
+    assert!(!view.pending_external_change);
+    assert!(!view.dirty);
+    assert_eq!(names(&w), ["media", "notes"]);
+    // a Database that kept its name keeps its row
+    assert_eq!(row(&w, "media"), media);
+    assert_ne!(row(&w, "notes"), docs);
+    assert!(w.drain_commands().is_empty());
+
+    // the new document is the one later Applies edit
+    let id = row(&w, "media");
+    rename(&mut w, id, "movies");
+    w.send(Ev::Apply);
+    assert!(written(&mut w).contains("[databases.notes]"));
+}
+
+#[test]
+fn a_reload_keeps_row_ids_of_unchanged_databases() {
+    let mut w = window(DOC);
+    let media = row(&w, "media");
+    w.send(Ev::ConfigReloaded {
+        text: edited_on_disk(),
+    });
+    assert_eq!(row(&w, "media"), media);
+}
+
+#[test]
+fn a_reload_of_what_was_just_written_is_not_an_external_change() {
+    let mut w = window(DOC);
+    let id = row(&w, "media");
+    rename(&mut w, id, "movies");
+    w.send(Ev::Apply);
+    let text = written(&mut w);
+    let id = row(&w, "docs");
+    rename(&mut w, id, "notes");
+    w.send(Ev::ConfigReloaded { text });
+    assert!(!w.view().pending_external_change);
+    assert!(w.view().dirty);
+}
+
+#[test]
+fn a_reload_while_dirty_asks_and_reloading_discards_the_edits() {
+    let mut w = window(DOC);
+    let id = row(&w, "media");
+    rename(&mut w, id, "movies");
+    w.send(Ev::ConfigReloaded {
+        text: edited_on_disk(),
+    });
+    assert!(w.view().pending_external_change);
+    assert_eq!(names(&w), ["movies", "docs"]);
+    assert!(w.drain_commands().is_empty());
+
+    w.send(Ev::ExternalChangeReload);
+    let view = w.view();
+    assert!(!view.pending_external_change);
+    assert!(!view.dirty);
+    assert_eq!(names(&w), ["media", "docs"]);
+    // the reloaded document is what Apply starts from
+    let id = row(&w, "media");
+    rename(&mut w, id, "movies");
+    w.send(Ev::Apply);
+    assert!(written(&mut w).contains("future_key = \"changed\""));
+}
+
+#[test]
+fn overwriting_keeps_the_edits_and_the_next_apply_writes_them() {
+    let mut w = window(DOC);
+    let id = row(&w, "media");
+    rename(&mut w, id, "movies");
+    w.send(Ev::ConfigReloaded {
+        text: edited_on_disk(),
+    });
+    w.send(Ev::ExternalChangeOverwrite);
+    assert!(!w.view().pending_external_change);
+    assert!(w.view().dirty);
+    assert!(w.drain_commands().is_empty());
+    w.send(Ev::Apply);
+    let text = written(&mut w);
+    assert!(text.contains("[databases.movies]"));
+    assert!(text.contains("future_key = \"kept\""));
+}
+
+#[test]
+fn a_newer_external_change_replaces_the_pending_one() {
+    let mut w = window(DOC);
+    let id = row(&w, "media");
+    rename(&mut w, id, "movies");
+    w.send(Ev::ConfigReloaded {
+        text: edited_on_disk(),
+    });
+    w.send(Ev::ConfigReloaded {
+        text: DOC.replace("kept", "newest"),
+    });
+    w.send(Ev::ExternalChangeReload);
+    let id = row(&w, "media");
+    rename(&mut w, id, "movies");
+    w.send(Ev::Apply);
+    assert!(written(&mut w).contains("newest"));
+}
+
+#[test]
+fn cancelling_applies_a_pending_external_change() {
+    let mut w = window(DOC);
+    let id = row(&w, "media");
+    rename(&mut w, id, "movies");
+    w.send(Ev::ConfigReloaded {
+        text: DOC.replace("databases.docs", "databases.notes"),
+    });
+    w.send(Ev::Cancel);
+    assert!(!w.view().pending_external_change);
+    assert_eq!(names(&w), ["media", "notes"]);
+}
+
+#[test]
+fn external_answers_without_a_pending_change_are_ignored() {
+    let mut w = window(DOC);
+    let id = row(&w, "media");
+    rename(&mut w, id, "movies");
+    w.send(Ev::ExternalChangeReload);
+    w.send(Ev::ExternalChangeOverwrite);
+    assert_eq!(names(&w), ["movies", "docs"]);
+}
+
+#[test]
+fn a_reload_that_is_not_valid_toml_is_reported_and_changes_nothing() {
+    let mut w = window(DOC);
+    w.send(Ev::ConfigReloaded {
+        text: "[databases".into(),
+    });
+    let view = w.view();
+    assert_eq!(
+        view.external_config_error.as_ref().unwrap().id,
+        "settings-error-external-config-invalid"
+    );
+    assert!(!view.pending_external_change);
+    assert_eq!(names(&w), ["media", "docs"]);
+    // a good reload clears the report
+    w.send(Ev::ConfigReloaded {
+        text: edited_on_disk(),
+    });
+    assert_eq!(w.view().external_config_error, None);
+}
+
+#[test]
+fn a_clean_reload_shows_the_servers_of_the_new_document() {
+    let mut w = connected(true);
+    assert_eq!(w.view().servers.len(), 1);
+    w.send(Ev::ConfigReloaded { text: DOC.into() });
+    assert!(w.view().servers.is_empty());
+}
+
+#[test]
+fn opening_the_config_file_emits_the_editor_command_with_the_path() {
+    let mut w = SettingsWindow::new(
+        DOC,
+        Platform {
+            config_path: Some("/home/me/.config/locate64/config.toml".into()),
+            ..Platform::default()
+        },
+    )
+    .unwrap();
+    assert!(w.view().open_config_enabled);
+    w.send(Ev::OpenConfigFileRequested);
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::OpenInEditor {
+            path: "/home/me/.config/locate64/config.toml".into()
+        }]
+    );
+}
+
+#[test]
+fn without_a_config_path_there_is_nothing_to_open() {
+    let mut w = window(DOC);
+    assert!(!w.view().open_config_enabled);
+    w.send(Ev::OpenConfigFileRequested);
+    assert!(w.drain_commands().is_empty());
+}
+
+/// Two Applies in flight; returns the model, text A and text B.
+fn two_applies() -> (SettingsWindow, String, String) {
+    let mut w = window(DOC);
+    let id = row(&w, "media");
+    rename(&mut w, id, "movies");
+    w.send(Ev::Apply);
+    let a = written(&mut w);
+    let id = row(&w, "docs");
+    rename(&mut w, id, "notes");
+    w.send(Ev::Apply);
+    let b = written(&mut w);
+    (w, a, b)
+}
+
+#[test]
+fn the_echo_of_an_older_write_in_flight_is_not_an_external_change() {
+    let (mut w, a, _) = two_applies();
+    w.send(Ev::ConfigReloaded { text: a.clone() });
+    assert!(!w.view().pending_external_change);
+    assert_eq!(names(&w), ["movies", "notes"]);
+
+    // dirty as well
+    let id = row(&w, "movies");
+    rename(&mut w, id, "films");
+    w.send(Ev::ConfigReloaded { text: a });
+    assert!(!w.view().pending_external_change);
+    assert_eq!(names(&w), ["films", "notes"]);
+}
+
+#[test]
+fn applying_overwrites_a_pending_external_change() {
+    let mut w = window(DOC);
+    let id = row(&w, "media");
+    rename(&mut w, id, "movies");
+    w.send(Ev::ConfigReloaded {
+        text: edited_on_disk(),
+    });
+    assert!(w.view().pending_external_change);
+    w.send(Ev::Apply);
+    assert!(!w.view().pending_external_change);
+    assert!(written(&mut w).contains("future_key = \"kept\""));
+}
+
+#[test]
+fn closing_for_good_drops_a_pending_external_change_and_report() {
+    let mut w = window(DOC);
+    let id = row(&w, "media");
+    rename(&mut w, id, "movies");
+    w.send(Ev::ConfigReloaded {
+        text: edited_on_disk(),
+    });
+    w.send(Ev::ConfigReloaded { text: "[x".into() });
+    w.send(Ev::CloseRequested);
+    w.send(Ev::CloseConfirmed);
+    let view = w.view();
+    assert!(!view.pending_external_change);
+    assert_eq!(view.external_config_error, None);
+}
+
+#[test]
+fn a_reload_makes_a_failing_write_in_flight_stop_restoring_its_snapshot() {
+    let mut w = window(DOC);
+    let id = row(&w, "media");
+    rename(&mut w, id, "movies");
+    w.send(Ev::Apply);
+    let id = match w.drain_commands().as_slice() {
+        [Cmd::WriteConfig { id, .. }] => *id,
+        other => panic!("{other:?}"),
+    };
+    w.send(Ev::ConfigReloaded {
+        text: edited_on_disk(),
+    });
+    w.send(Ev::ConfigWriteFailed { id });
+    // the file's content stays; the old snapshot is not restored
+    assert_eq!(names(&w), ["media", "docs"]);
+    w.send(Ev::Apply);
+    let text = written(&mut w);
+    assert!(text.contains("future_key = \"changed\""));
+}
+
+#[test]
+fn a_reload_keeps_a_config_write_error_for_the_retry() {
+    let mut w = with_keychain(true);
+    sign_in(&mut w, "pw");
+    signed_in(&mut w);
+    let id = match w.drain_commands().last() {
+        Some(Cmd::WriteConfig { id, .. }) => *id,
+        other => panic!("{other:?}"),
+    };
+    w.send(Ev::ConfigWriteFailed { id });
+    assert!(w.view().config_write_error.is_some());
+    w.send(Ev::ConfigReloaded {
+        text: edited_on_disk(),
+    });
+    assert!(w.view().config_write_error.is_some());
+}

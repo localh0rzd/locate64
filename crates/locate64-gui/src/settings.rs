@@ -107,6 +107,14 @@ impl SettingsHost {
                     result,
                 }]
             }
+            // TODO(settings-window/16): the Settings window closes itself and
+            // opens the config file with the desktop platform's opener. Also
+            // owned by 16: a config-file watcher that sends `ConfigReloaded`,
+            // and intercepting `on_close_requested` in `settings_app.rs` to
+            // send `CloseRequested`.
+            SettingsWindowCommand::CloseWindow | SettingsWindowCommand::OpenInEditor { .. } => {
+                Vec::new()
+            }
             // TODO(export-sync): Synced indexes do not exist yet, so there is nothing to delete.
             SettingsWindowCommand::DeleteSyncedIndexes { .. } => Vec::new(),
         }

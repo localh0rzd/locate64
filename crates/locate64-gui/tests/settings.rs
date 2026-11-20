@@ -450,6 +450,7 @@ fn adding_then_signing_out_of_a_server_walks_through_the_model() {
         Platform {
             keychain: true,
             device_name: None,
+            config_path: None,
         },
     )
     .unwrap();
