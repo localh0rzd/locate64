@@ -5,6 +5,7 @@
 
 mod chips;
 mod narrow;
+mod saved;
 
 use crate::hit::Hit;
 pub use crate::message::{Message, MessageArg};
@@ -20,6 +21,10 @@ use std::sync::Arc;
 pub use crate::remap::RemapRule;
 pub use chips::{Chip, ChipState, ChipView};
 use narrow::NarrowState;
+pub use saved::{
+    CheatSheetEntry, MAX_SAVED_SEARCH_NAME_CHARS, START_PANEL_HISTORY, SavedSearch, SavedSearchKey,
+    SavedSearchStore, StartPanel,
+};
 
 /// Typing pause before a local search starts.
 const LOCAL_DEBOUNCE_MS: u32 = 150;
@@ -222,8 +227,8 @@ pub enum ViewMode {
     Thumbnails,
 }
 
-/// The view settings remembered per Database: what the host stores and hands
-/// back when that Database is the active scope.
+/// The view settings the host remembers: per Database (handed back when that
+/// Database is the active scope) and per Saved search (carried by it).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewSettings {
     /// The results view.
@@ -241,6 +246,14 @@ pub struct ViewSettings {
 }
 
 impl ViewSettings {
+    /// The settings with a sort their columns cannot show replaced by Ranked.
+    fn normalised(mut self) -> ViewSettings {
+        if !sortable_with(self.sort, &self.optional_columns) {
+            self.sort = Order::Ranked;
+        }
+        self
+    }
+
     /// The settings with sizes clamped to their ranges and the optional
     /// columns de-duplicated and stripped of default columns.
     pub fn sanitized(mut self) -> ViewSettings {
@@ -375,6 +388,52 @@ pub enum SearchWindowEvent {
         database: SourceId,
         /// The stored settings.
         settings: Option<ViewSettings>,
+    },
+    /// ☆ was pressed: save the current Query with its view settings as a
+    /// Saved search in `store` (the host's dialog chooses the store and the
+    /// name; Ctrl+S skips it and saves locally under the Query text), replacing
+    /// one of the same name there. Ignored for an empty or malformed Query, or
+    /// an account of a Server that is not a Source or cannot be reached. The
+    /// name is cut to [`MAX_SAVED_SEARCH_NAME_CHARS`]. The new Saved search
+    /// becomes the one in use. While the Database's stored view settings are
+    /// still loading it saves the settings shown; the Database's answer then
+    /// waits behind the Saved search, like when one is chosen.
+    SaveSearchRequested {
+        /// The name; the Query text when `None` or blank.
+        name: Option<String>,
+        /// Where to store it (see `ViewState::save_targets`).
+        store: SavedSearchStore,
+    },
+    /// The Saved searches of a store, loaded by the host (local ones at
+    /// startup, a Server's when its account is reached). Replaces that
+    /// store's earlier ones.
+    SavedSearchesLoaded {
+        /// The store they come from.
+        store: SavedSearchStore,
+        /// The Saved searches; their `store` is taken to be `store`.
+        searches: Vec<SavedSearch>,
+    },
+    /// A Saved search was chosen (sidebar or Start panel): it restores its
+    /// view settings, becomes the Query and runs at once. Ignored if unknown.
+    SavedSearchChosen(SavedSearchKey),
+    /// The host stored a Saved search (answer to `SaveSearch`; every one is
+    /// answered with this or `SaveSearchFailed`). `key` is the one sent. `id`
+    /// is the Server's id of an account Saved search it created (a local one
+    /// has none). A change made meanwhile is sent as one update now. Ignored
+    /// if no save of `key` is unanswered.
+    SaveSearchStored {
+        /// The Saved search, as it was sent.
+        key: SavedSearchKey,
+        /// The Server's id, for an account Saved search.
+        id: Option<i64>,
+    },
+    /// Storing a Saved search failed: the entry goes back to the last
+    /// version the host confirmed (removed if it was new), changes made
+    /// since are dropped, and `saved_search_notice` says so. Ignored if no
+    /// save of `key` is unanswered.
+    SaveSearchFailed {
+        /// The Saved search, as it was sent.
+        key: SavedSearchKey,
     },
     /// A Server's Remap rules were loaded or edited, in priority order (the
     /// first rule that matches a Published path wins, ADR-0006). They apply
@@ -675,11 +734,20 @@ pub enum SearchWindowCommand {
         /// The selected Hits.
         targets: Vec<ActionTarget>,
     },
-    /// The Save search shortcut (Ctrl+S) was used: save `query` as a Saved
-    /// search. Only emitted for a non-empty, well-formed Query.
+    /// Store `search` as a Saved search in its store: locally (replacing the
+    /// one of the same name), or in the User's account on a Server. For an
+    /// account one, `search.id` tells the host what to do: `None` creates it,
+    /// `Some` updates that id. The host answers every `SaveSearch` with
+    /// `SaveSearchStored` (carrying the new id after a create) or
+    /// `SaveSearchFailed`. Until then further changes are held and follow as
+    /// a single update, so there is at most one unanswered `SaveSearch` per
+    /// Saved search. Emitted by `SaveSearchRequested` and Ctrl+S, and when a
+    /// view setting changes while the Saved search is in use. Thumbnail size
+    /// and Preview width reach the model at drag end (see their events), so
+    /// it is not emitted per pixel.
     SaveSearch {
-        /// The Query text.
-        query: String,
+        /// The Saved search to store.
+        search: SavedSearch,
     },
     /// Add `query` to the saved History as its most recent entry: remove an
     /// equal entry, keep at most [`HISTORY_LIMIT`]. Emitted only for Queries
@@ -920,6 +988,9 @@ pub struct Sidebar {
     /// The same rows grouped for display: local Databases first, then one
     /// group per Server in the order its first Source was given.
     pub groups: Vec<SidebarGroup>,
+    /// The Saved searches, listed below the Sources: local ones first, then
+    /// each Server's account in the order loaded.
+    pub saved_searches: Vec<SavedSearch>,
 }
 
 /// A group of sidebar rows under one heading.
@@ -1014,6 +1085,17 @@ pub struct ViewState {
     pub preview_target: Option<Row>,
     /// The thumbnail size in pixels; present only in Thumbnails view.
     pub thumbnail_size: Option<u32>,
+    /// Why the last Saved-search action did nothing or was rolled back
+    /// (`saved-search-save-failed`, `saved-search-unavailable`,
+    /// `saved-search-skipped` with arg `count`); cleared by the next event.
+    pub saved_search_notice: Option<Message>,
+    /// The Saved search in use: the Query is still the one it restored.
+    /// View setting changes are stored with it.
+    pub active_saved_search: Option<SavedSearchKey>,
+    /// Where ☆ can save: Local, then the account of each Server among the Sources.
+    pub save_targets: Vec<SavedSearchStore>,
+    /// The Start panel; present exactly in `Mode::StartPanel`.
+    pub start_panel: Option<StartPanel>,
 }
 
 /// One Source with everything the window holds for it.
@@ -1190,6 +1272,18 @@ pub struct SearchWindow {
     /// What the user changed while the load was pending; merged with the
     /// loaded settings when they arrive.
     edits_during_load: LoadEdits,
+    /// Saved searches, local first, then accounts in the order loaded.
+    saved_searches: Vec<SavedSearch>,
+    /// The Saved search in use (the Query is still the one it restored).
+    in_use: Option<saved::InUse>,
+    /// The settings changed by this event are not the user's edit: a Saved
+    /// search was restored or ended. Not persisted, and not an edit made
+    /// while the Database's settings load.
+    change_is_not_an_edit: bool,
+    /// Why the last Saved-search action did nothing or was rolled back.
+    saved_search_notice: Option<Message>,
+    /// Saves the host has not answered yet.
+    pending_saves: Vec<saved::PendingSave>,
 }
 
 /// A change to the optional columns, kept as an operation so it can be
@@ -1382,6 +1476,11 @@ impl SearchWindow {
             context_menu_open: false,
             settings_scope: None,
             pending_load: None,
+            saved_searches: Vec::new(),
+            in_use: None,
+            change_is_not_an_edit: false,
+            saved_search_notice: None,
+            pending_saves: Vec::new(),
             edits_during_load: LoadEdits::default(),
         };
         window.settings_scope = window.current_scope();
@@ -1400,6 +1499,8 @@ impl SearchWindow {
             E::HitClicked { .. } | E::SelectAll | E::ContextMenuRequested { .. }
         );
         self.selection_touched = false;
+        self.change_is_not_an_edit = false;
+        self.saved_search_notice = None;
         let answers_load = matches!(event, E::ViewSettingsLoaded { .. });
         let settings_before = self.settings.clone();
         let scope_before = self.settings_scope.clone();
@@ -1408,11 +1509,18 @@ impl SearchWindow {
         let revision = self.hits_revision;
         let adopted = self.hits_generation;
         self.handle(event);
-        if self.pending_load.is_some() && !answers_load {
+        if self.pending_load.is_some()
+            && !answers_load
+            && !self.change_is_not_an_edit
+            && self.in_use.is_none()
+        {
             self.edits_during_load
                 .record(&settings_before, &self.settings, user_sort);
         }
         self.track_view_settings(settings_before, scope_before, answers_load);
+        if self.in_use.is_some() && self.saved_in_use().is_none_or(|s| s.query != self.typed) {
+            self.end_saved_search();
+        }
         // A key counts as a selection event only if it moved the selection.
         let selection_event = selection_event || self.selection_touched;
         let mut refresh = selection_event || remap_event;
@@ -1460,12 +1568,9 @@ impl SearchWindow {
             .push(SearchWindowCommand::LoadViewSettings { database });
     }
 
-    fn persist_view_settings(&mut self, database: SourceId) {
+    fn persist_view_settings(&mut self, database: SourceId, settings: ViewSettings) {
         self.commands
-            .push(SearchWindowCommand::PersistViewSettings {
-                database,
-                settings: self.settings.clone(),
-            });
+            .push(SearchWindowCommand::PersistViewSettings { database, settings });
     }
 
     /// After an event: ask for the settings of a newly active Database, or
@@ -1481,31 +1586,36 @@ impl SearchWindow {
         if scope != scope_before {
             self.settings_scope = scope.clone();
             self.pending_load = None;
+            // A change of scope ends the Saved search: its settings stay
+            // shown (a multi-Source scope keeps the last ones, as in
+            // search-window/13) and a single Database's load, if any,
+            // replaces them. The parked settings belonged to the old Database.
+            self.in_use = None;
             if let Some(database) = scope {
                 self.request_view_settings(database);
             }
             return;
         }
-        if self.settings != before
-            && !answers_load
-            && self.pending_load.is_none()
+        if self.settings == before || answers_load || self.change_is_not_an_edit {
+            return;
+        }
+        // The settings are keyed per Saved search while one is in use.
+        if self.in_use.is_some() {
+            self.store_changed_settings();
+        } else if self.pending_load.is_none()
             && let Some(database) = scope
         {
-            self.persist_view_settings(database);
+            self.persist_view_settings(database, self.settings.clone());
         }
     }
 
     /// Makes sanitized `settings` the settings in force, with one `set_sort`
     /// call; a sort the columns cannot show becomes Ranked.
-    fn apply_view_settings(&mut self, mut settings: ViewSettings) {
+    fn apply_view_settings(&mut self, settings: ViewSettings) {
+        let mut settings = settings.normalised();
         let sort = std::mem::replace(&mut settings.sort, self.settings.sort);
         self.settings = settings;
-        let shown = &self.settings.optional_columns;
-        self.set_sort(if sortable_with(sort, shown) {
-            sort
-        } else {
-            Order::Ranked
-        });
+        self.set_sort(sort);
     }
 
     /// The loaded settings arrived: apply them with the user's changes made
@@ -1514,11 +1624,17 @@ impl SearchWindow {
         self.pending_load = None;
         let edits = std::mem::take(&mut self.edits_during_load);
         let stored = settings.clone().sanitized();
-        let merged = edits.merge(settings);
+        let merged = edits.merge(settings).normalised();
         let changed = merged != stored;
-        self.apply_view_settings(merged);
+        if let Some(in_use) = &mut self.in_use {
+            // Not shown now: the Database's settings come back with the
+            // Database when the Saved search ends.
+            in_use.parked = merged.clone();
+        } else {
+            self.apply_view_settings(merged.clone());
+        }
         if changed && let Some(database) = self.settings_scope.clone() {
-            self.persist_view_settings(database);
+            self.persist_view_settings(database, merged);
         }
     }
 
@@ -1529,6 +1645,13 @@ impl SearchWindow {
                     self.request_view_settings(database);
                 }
             }
+            SearchWindowEvent::SaveSearchRequested { name, store } => self.save_search(name, store),
+            SearchWindowEvent::SavedSearchesLoaded { store, searches } => {
+                self.saved_searches_loaded(store, searches)
+            }
+            SearchWindowEvent::SavedSearchChosen(key) => self.choose_saved_search(key),
+            SearchWindowEvent::SaveSearchStored { key, id } => self.save_stored(key, id),
+            SearchWindowEvent::SaveSearchFailed { key } => self.save_failed(key),
             SearchWindowEvent::ViewSwitched(view) => self.settings.view = view,
             SearchWindowEvent::ThumbnailSizeChanged(size) => {
                 if self.settings.view == ViewMode::Thumbnails {
@@ -2436,6 +2559,10 @@ impl SearchWindow {
             preview_target,
             thumbnail_size: (self.settings.view == ViewMode::Thumbnails)
                 .then_some(self.settings.thumbnail_size),
+            saved_search_notice: self.saved_search_notice.clone(),
+            active_saved_search: self.in_use.as_ref().map(|u| u.key.clone()),
+            save_targets: self.save_targets(),
+            start_panel: self.start_panel(),
         }
     }
 
@@ -2529,13 +2656,7 @@ impl SearchWindow {
             'h' if focus == Focus::Query => {
                 self.handle(SearchWindowEvent::HistoryRequested);
             }
-            's' => {
-                if !self.is_start_panel() && self.query_error.is_none() {
-                    self.commands.push(SearchWindowCommand::SaveSearch {
-                        query: self.query.clone(),
-                    });
-                }
-            }
+            's' => self.save_search(None, SavedSearchStore::Local),
             '1' => self.handle(SearchWindowEvent::ViewSwitched(ViewMode::Details)),
             '2' => self.handle(SearchWindowEvent::ViewSwitched(ViewMode::List)),
             '3' => self.handle(SearchWindowEvent::ViewSwitched(ViewMode::Thumbnails)),
@@ -2834,6 +2955,7 @@ impl SearchWindow {
             collapsed: self.sidebar_collapsed,
             rows,
             groups,
+            saved_searches: self.saved_searches.clone(),
         }
     }
 

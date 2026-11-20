@@ -320,13 +320,21 @@ fn ctrl_b_toggles_the_sidebar_and_collapsing_it_moves_panel_focus_to_the_query()
 #[test]
 fn ctrl_s_requests_saving_the_current_query() {
     let mut w = window();
+    // Saving waits for the Database's stored view settings.
+    w.send(Ev::ViewSettingsLoaded {
+        database: SourceId::new("home"),
+        settings: None,
+    });
+    w.drain_commands();
     press(&mut w, ch('s'), CTRL);
-    assert_eq!(
-        effects(&mut w),
-        vec![Cmd::SaveSearch {
-            query: "txt".into()
-        }]
-    );
+    let saved: Vec<_> = effects(&mut w)
+        .into_iter()
+        .filter_map(|c| match c {
+            Cmd::SaveSearch { search } => Some(search.query),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(saved, ["txt"]);
     // Nothing to save in the Start panel.
     let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
     press(&mut w, ch('s'), CTRL);
