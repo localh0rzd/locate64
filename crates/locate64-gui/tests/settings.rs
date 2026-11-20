@@ -3,14 +3,16 @@
 
 use locate64_core::TokenStorage;
 use locate64_core::settings_window::{
-    ConnectionFailure, ConnectionInfo, Platform, RevokeFailure, Secret, SettingsWindow,
+    ConnectionFailure, ConnectionInfo, PickTarget, Platform, RevokeFailure, Secret, SettingsWindow,
     SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, SignInFailure,
 };
+use locate64_gui::desktop::{DesktopPlatform, PlatformError};
 use locate64_gui::secrets::{Keychain, SecretStore};
 use locate64_gui::server::{Method, Request, Response, TokenStore, Transport};
-use locate64_gui::settings::SettingsHost;
+use locate64_gui::settings::{FolderDialog, SettingsHost};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 const URL: &str = "http://srv.test";
@@ -620,4 +622,97 @@ fn delete_index_removes_the_index_files_of_that_database_only() {
     host.execute(Cmd::DeleteIndex {
         database: "never".into(),
     });
+}
+
+struct FakeDialog(Option<PathBuf>);
+
+impl FolderDialog for FakeDialog {
+    fn pick_folder(&self) -> Option<PathBuf> {
+        self.0.clone()
+    }
+}
+
+#[derive(Clone, Default)]
+struct FakePlatform {
+    opened: Arc<Mutex<Vec<PathBuf>>>,
+    fail: bool,
+}
+
+impl DesktopPlatform for FakePlatform {
+    fn open(&self, paths: &[PathBuf]) -> Result<(), PlatformError> {
+        self.opened.lock().unwrap().extend(paths.iter().cloned());
+        if self.fail {
+            Err(PlatformError::NoHandler)
+        } else {
+            Ok(())
+        }
+    }
+    fn reveal(&self, _: &[PathBuf]) -> Result<(), PlatformError> {
+        unreachable!("Settings never reveals")
+    }
+    fn copy_paths(&self, _: &str) -> Result<(), PlatformError> {
+        unreachable!("Settings never copies")
+    }
+}
+
+fn pick_cmd() -> (Cmd, PickTarget) {
+    let w = SettingsWindow::new("[databases.d]\n", Platform::default()).unwrap();
+    let database = w.view().databases[0].id;
+    let target = PickTarget::NewRoot(database);
+    (Cmd::PickFolder { target }, target)
+}
+
+#[test]
+fn a_picked_folder_is_answered_with_its_target() {
+    let f = fixture();
+    let (cmd, target) = pick_cmd();
+    let host = f
+        .host
+        .with_folder_dialog(Arc::new(FakeDialog(Some("/data/x".into()))));
+    assert_eq!(
+        host.execute(cmd),
+        vec![Ev::FolderPicked {
+            target,
+            path: "/data/x".into()
+        }]
+    );
+}
+
+#[test]
+fn a_cancelled_or_missing_folder_dialog_answers_nothing() {
+    let f = fixture();
+    let (cmd, _) = pick_cmd();
+    let host = f.host.with_folder_dialog(Arc::new(FakeDialog(None)));
+    assert_eq!(host.execute(cmd.clone()), vec![]);
+    // no dialog at all
+    assert_eq!(fixture().host.execute(cmd), vec![]);
+}
+
+#[test]
+fn open_in_editor_opens_the_config_file_with_the_platform() {
+    let f = fixture();
+    let platform = FakePlatform::default();
+    let host = f.host.with_platform(Arc::new(platform.clone()));
+    let path = f.dir.path().join("config.toml");
+    assert_eq!(
+        host.execute(Cmd::OpenInEditor { path: path.clone() }),
+        vec![]
+    );
+    assert_eq!(*platform.opened.lock().unwrap(), vec![path]);
+}
+
+#[test]
+fn a_failed_open_in_editor_does_not_break_the_host() {
+    let f = fixture();
+    let platform = FakePlatform {
+        fail: true,
+        ..FakePlatform::default()
+    };
+    let host = f.host.with_platform(Arc::new(platform));
+    assert_eq!(
+        host.execute(Cmd::OpenInEditor {
+            path: "/x/config.toml".into()
+        }),
+        vec![]
+    );
 }

@@ -3,6 +3,7 @@
 //! without a network or a keychain.
 
 use crate::atomic::{Mode, write_atomic};
+use crate::desktop::DesktopPlatform;
 use crate::secrets::SecretStore;
 use crate::server::{Method, Request, TokenStore, Transport, endpoint};
 use locate64_core::TokenStorage;
@@ -19,6 +20,28 @@ use std::time::Duration;
 const TIMEOUT: Duration = Duration::from_secs(15);
 const CSRF_HEADER: &str = "X-Locate64-Csrf";
 
+/// Asks the user for a folder with the platform's native dialog.
+pub trait FolderDialog: Send + Sync {
+    /// Blocks until the user picked a folder (`None` when cancelled or when
+    /// no dialog is available).
+    fn pick_folder(&self) -> Option<PathBuf>;
+}
+
+/// The platform's folder dialog (the XDG portal on Linux).
+pub struct NativeFolderDialog;
+
+impl FolderDialog for NativeFolderDialog {
+    #[cfg(target_os = "linux")]
+    fn pick_folder(&self) -> Option<PathBuf> {
+        rfd::FileDialog::new().pick_folder()
+    }
+    // TODO(settings-window/16 per-OS): Windows and macOS dialogs.
+    #[cfg(not(target_os = "linux"))]
+    fn pick_folder(&self) -> Option<PathBuf> {
+        None
+    }
+}
+
 /// Performs the settings model's side effects.
 pub struct SettingsHost {
     transport: Box<dyn Transport>,
@@ -28,6 +51,8 @@ pub struct SettingsHost {
     data_dir: Option<PathBuf>,
     /// The token and id of the last sign-in, until it is stored.
     minted: Mutex<Option<Minted>>,
+    folder_dialog: Option<Arc<dyn FolderDialog>>,
+    platform: Option<Arc<dyn DesktopPlatform + Send + Sync>>,
 }
 
 struct Minted {
@@ -49,7 +74,24 @@ impl SettingsHost {
             config_path,
             data_dir: None,
             minted: Mutex::new(None),
+            folder_dialog: None,
+            platform: None,
         }
+    }
+
+    /// The dialog `PickFolder` shows; without one nothing is ever picked.
+    pub fn with_folder_dialog(mut self, dialog: Arc<dyn FolderDialog>) -> SettingsHost {
+        self.folder_dialog = Some(dialog);
+        self
+    }
+
+    /// The platform `OpenInEditor` opens files with; without one it does nothing.
+    pub fn with_platform(
+        mut self,
+        platform: Arc<dyn DesktopPlatform + Send + Sync>,
+    ) -> SettingsHost {
+        self.platform = Some(platform);
+        self
     }
 
     /// Tells the host where the Index files are, for `DeleteIndex`.
@@ -130,18 +172,26 @@ impl SettingsHost {
                 }
                 Vec::new()
             }
-            // TODO(settings-window/16): the folder picker: show the platform's
-            // folder dialog and answer with `FolderPicked { target, path }`
-            // (nothing when cancelled). Until then no folder is ever picked.
-            SettingsWindowCommand::PickFolder { .. } => Vec::new(),
-            // TODO(settings-window/16): the Settings window closes itself and
-            // opens the config file with the desktop platform's opener. Also
-            // owned by 16: a config-file watcher that sends `ConfigReloaded`,
-            // and intercepting `on_close_requested` in `settings_app.rs` to
-            // send `CloseRequested`.
-            SettingsWindowCommand::CloseWindow | SettingsWindowCommand::OpenInEditor { .. } => {
+            SettingsWindowCommand::PickFolder { target } => self
+                .folder_dialog
+                .as_ref()
+                .and_then(|dialog| dialog.pick_folder())
+                .map(|path| SettingsWindowEvent::FolderPicked {
+                    target,
+                    path: path.to_string_lossy().into_owned(),
+                })
+                .into_iter()
+                .collect(),
+            SettingsWindowCommand::OpenInEditor { path } => {
+                if let Some(platform) = &self.platform
+                    && let Err(e) = platform.open(std::slice::from_ref(&path))
+                {
+                    eprintln!("locate64-gui: cannot open {}: {e:?}", path.display());
+                }
                 Vec::new()
             }
+            // The window closes itself (settings_app.rs); the host has nothing to do.
+            SettingsWindowCommand::CloseWindow => Vec::new(),
             // TODO(export-sync): Synced indexes do not exist yet, so there is nothing to delete.
             SettingsWindowCommand::DeleteSyncedIndexes { .. } => Vec::new(),
         }

@@ -3,6 +3,7 @@
 //! is testable headless.
 
 pub mod atomic;
+pub mod config_watch;
 pub mod desktop;
 pub mod format;
 mod host;
@@ -11,5 +12,6 @@ pub mod rows;
 pub mod secrets;
 pub mod server;
 pub mod settings;
+pub mod settings_rows;
 
 pub use host::LocalSearcher;

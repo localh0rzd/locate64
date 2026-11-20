@@ -1,19 +1,22 @@
 //! The Settings window: renders the settings model's view state, forwards
 //! input as model events and runs the commands on a worker thread.
 
-use crate::{DatabaseRowData, ServerRowData, SettingsWindow};
+use crate::{LineKind as UiKind, Preset, ServerRowData, SettingsLine, SettingsWindow};
 use locate64_core::settings_window::{
-    self as model, DatabaseRowId, FieldId, Platform, Secret, SettingsWindowCommand,
+    self as model, ExcludePreset, Platform, Secret, SettingsWindowCommand,
     SettingsWindowEvent as Ev,
 };
+use locate64_gui::config_watch::{ConfigPoller, watch};
+use locate64_gui::desktop::NativePlatform;
 use locate64_gui::format::{
-    connection_text, database_error_text, message_text, remove_prompt, server_title,
+    connection_text, database_removal_prompt, message_text, remove_prompt, server_title,
     sign_in_button_text,
 };
 use locate64_gui::rows::sync_rows;
 use locate64_gui::secrets::SecretStore;
 use locate64_gui::server::HttpTransport;
-use locate64_gui::settings::{SettingsHost, device_name, read_config_text};
+use locate64_gui::settings::{NativeFolderDialog, SettingsHost, device_name, read_config_text};
+use locate64_gui::settings_rows::{LineKind, RowRef, lines};
 use slint::{ComponentHandle, VecModel};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -21,6 +24,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 /// What opening Settings needs, fixed at startup.
 pub struct Environment {
@@ -37,10 +41,10 @@ struct Open {
     model: model::SettingsWindow,
     host: Arc<SettingsHost>,
     ui: SettingsWindow,
-    databases: Rc<VecModel<DatabaseRowData>>,
+    lines: Rc<VecModel<SettingsLine>>,
     servers: Rc<VecModel<ServerRowData>>,
-    /// The row ids of the last rendered view, by row index.
-    rows: Vec<DatabaseRowId>,
+    /// What each line of the last rendered view stands for, by line index.
+    line_refs: Vec<RowRef>,
 }
 
 thread_local! {
@@ -80,12 +84,7 @@ fn worker() -> &'static Sender<Job> {
                         host,
                         command,
                     } => {
-                        for event in host.execute(command) {
-                            let host = host.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                deliver(generation, &host, event)
-                            });
-                        }
+                        run(generation, &host, command);
                     }
                     Job::Discard {
                         host,
@@ -98,6 +97,14 @@ fn worker() -> &'static Sender<Job> {
         });
         tx
     })
+}
+
+/// Executes a command (blocking) and hands its answers to the window.
+fn run(generation: u64, host: &Arc<SettingsHost>, command: SettingsWindowCommand) {
+    for event in host.execute(command) {
+        let host = host.clone();
+        let _ = slint::invoke_from_event_loop(move || deliver(generation, &host, event));
+    }
 }
 
 /// Hands an answer to the window that asked, if it is still the open one.
@@ -156,21 +163,28 @@ pub fn open(env: &Environment) {
             env.secrets.clone(),
             env.config_path.clone(),
         )
-        .with_data_dir(env.data_dir.clone()),
+        .with_data_dir(env.data_dir.clone())
+        .with_folder_dialog(Arc::new(NativeFolderDialog))
+        .with_platform(Arc::new(NativePlatform::default())),
     );
     let ui = match SettingsWindow::new() {
         Ok(ui) => ui,
         Err(e) => return refuse(e.to_string()),
     };
-    let databases = Rc::new(VecModel::default());
+    let lines = Rc::new(VecModel::default());
     let servers = Rc::new(VecModel::default());
-    ui.set_databases(databases.clone().into());
+    ui.set_lines(lines.clone().into());
     ui.set_servers(servers.clone().into());
     wire(&ui);
+    // The model decides whether closing needs a confirmation; it answers with
+    // `CloseWindow`, which hides the window.
     ui.window().on_close_requested(|| {
-        CURRENT.store(0, Ordering::SeqCst);
-        slint::invoke_from_event_loop(|| OPEN.with(|o| *o.borrow_mut() = None)).ok();
-        slint::CloseRequestResponse::HideWindow
+        if OPEN.with(|o| o.borrow().is_some()) {
+            dispatch(Some(Ev::CloseRequested));
+            slint::CloseRequestResponse::KeepWindowShown
+        } else {
+            slint::CloseRequestResponse::HideWindow
+        }
     });
     let generation = NEXT.fetch_add(1, Ordering::SeqCst);
     CURRENT.store(generation, Ordering::SeqCst);
@@ -181,28 +195,77 @@ pub fn open(env: &Environment) {
             model,
             host,
             ui,
-            databases,
+            lines,
             servers,
-            rows: Vec::new(),
+            line_refs: Vec::new(),
         })
     });
     dispatch(None);
+    watch_config(generation, env.config_path.clone(), text);
+}
+
+/// Sends `ConfigReloaded` when the config file changes behind the window's back.
+fn watch_config(generation: u64, path: PathBuf, text: String) {
+    std::thread::spawn(move || {
+        watch(
+            ConfigPoller::new(path, text),
+            Duration::from_secs(1),
+            move || CURRENT.load(Ordering::SeqCst) == generation,
+            move |text| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if CURRENT.load(Ordering::SeqCst) == generation {
+                        dispatch(Some(Ev::ConfigReloaded { text }));
+                    }
+                });
+            },
+        )
+    });
+}
+
+/// Hides the window and forgets it; answers still on their way are dropped.
+fn close_window() {
+    CURRENT.store(0, Ordering::SeqCst);
+    OPEN.with(|o| {
+        if let Some(open) = o.borrow().as_ref() {
+            let _ = open.ui.hide();
+        }
+    });
+    // the window may be inside its own callback: let go of it afterwards
+    let _ = slint::invoke_from_event_loop(|| {
+        if CURRENT.load(Ordering::SeqCst) == 0 {
+            OPEN.with(|o| *o.borrow_mut() = None);
+        }
+    });
 }
 
 fn wire(ui: &SettingsWindow) {
-    ui.on_database_edited(|index, value| {
-        let row = OPEN.with(|o| {
-            o.borrow()
-                .as_ref()
-                .and_then(|open| open.rows.get(index as usize).copied())
-        });
-        if let Some(row) = row {
-            dispatch(Some(Ev::FieldEdited {
-                field: FieldId::DatabaseName(row),
-                value: value.into(),
-            }));
-        }
+    ui.on_line_edited(|i, value| line_event(i, |r| r.edited(value.into())));
+    ui.on_browse(|i| line_event(i, RowRef::browse));
+    ui.on_remove_root(|i| line_event(i, RowRef::remove_root));
+    ui.on_remove_exclude(|i| line_event(i, RowRef::exclude_removed));
+    ui.on_add_exclude(|i, glob| line_event(i, |r| r.exclude_added(glob.into())));
+    ui.on_add_preset(|i, preset| {
+        line_event(i, |r| {
+            r.preset_added(match preset {
+                Preset::NodeModules => ExcludePreset::NodeModules,
+                Preset::Git => ExcludePreset::Git,
+                Preset::Caches => ExcludePreset::Caches,
+            })
+        })
     });
+    ui.on_add_root(|i, by_picking| line_event(i, |r| r.add_root(by_picking)));
+    ui.on_one_filesystem(|i, value| line_event(i, |r| r.one_filesystem(value)));
+    ui.on_remove_database(|i| line_event(i, RowRef::remove_database));
+    ui.on_add_database(|| dispatch(Some(Ev::AddDatabase)));
+    ui.on_database_removal_confirmed(|delete_index| {
+        dispatch(Some(Ev::RemoveDatabaseConfirmed { delete_index }))
+    });
+    ui.on_database_removal_cancelled(|| dispatch(Some(Ev::RemoveDatabaseCancelled)));
+    ui.on_close_confirmed(|| dispatch(Some(Ev::CloseConfirmed)));
+    ui.on_close_cancelled(|| dispatch(Some(Ev::CloseCancelled)));
+    ui.on_external_reload(|| dispatch(Some(Ev::ExternalChangeReload)));
+    ui.on_external_overwrite(|| dispatch(Some(Ev::ExternalChangeOverwrite)));
+    ui.on_open_config(|| dispatch(Some(Ev::OpenConfigFileRequested)));
     ui.on_apply(|| dispatch(Some(Ev::Apply)));
     ui.on_cancel(|| dispatch(Some(Ev::Cancel)));
     ui.on_sign_in(|url, username, password| {
@@ -224,45 +287,85 @@ fn wire(ui: &SettingsWindow) {
     ui.on_proceed_without_revoking(|| dispatch(Some(Ev::ProceedWithoutRevoking)));
 }
 
+/// Sends the model event a control on line `index` stands for.
+fn line_event(index: i32, event: impl FnOnce(RowRef) -> Option<Ev>) {
+    let row = OPEN.with(|o| {
+        o.borrow()
+            .as_ref()
+            .and_then(|open| open.line_refs.get(index as usize).copied())
+    });
+    if let Some(event) = row.and_then(event) {
+        dispatch(Some(event));
+    }
+}
+
 /// Feeds an event to the model (if any), renders, and queues the commands it
 /// emits. Must run on the UI thread.
 fn dispatch(event: Option<Ev>) {
-    OPEN.with(|o| {
+    let close = OPEN.with(|o| {
         let mut o = o.borrow_mut();
         let Some(open) = o.as_mut() else {
-            return;
+            return false;
         };
+        let mut close = false;
         if let Some(event) = event {
             open.model.send(event);
         }
         let view = open.model.view();
         render(open, &view);
-        open.rows = view.databases.iter().map(|d| d.id).collect();
         for command in open.model.drain_commands() {
-            let _ = worker().send(Job::Run {
-                generation: open.generation,
-                host: open.host.clone(),
-                command,
-            });
+            match command {
+                SettingsWindowCommand::CloseWindow => close = true,
+                // The dialog stays up as long as the user likes: it must not
+                // hold up the worker's other commands.
+                command @ SettingsWindowCommand::PickFolder { .. } => {
+                    let (generation, host) = (open.generation, open.host.clone());
+                    std::thread::spawn(move || run(generation, &host, command));
+                }
+                command => {
+                    let _ = worker().send(Job::Run {
+                        generation: open.generation,
+                        host: open.host.clone(),
+                        command,
+                    });
+                }
+            }
         }
+        close
     });
+    if close {
+        close_window();
+    }
 }
 
-fn render(open: &Open, view: &model::ViewState) {
+fn render(open: &mut Open, view: &model::ViewState) {
     let ui = &open.ui;
     let text = |m: &Option<model::Message>| -> slint::SharedString {
         m.as_ref().map(message_text).unwrap_or_default().into()
     };
+    let shown = lines(view);
     sync_rows(
-        &open.databases,
-        view.databases
+        &open.lines,
+        shown
             .iter()
-            .map(|d| DatabaseRowData {
-                name: d.name.clone().into(),
-                error: database_error_text(d).into(),
+            .map(|(_, l)| SettingsLine {
+                kind: match l.kind {
+                    LineKind::DatabaseName => UiKind::DatabaseName,
+                    LineKind::ScanPath => UiKind::ScanPath,
+                    LineKind::PublishedPath => UiKind::PublishedPath,
+                    LineKind::Exclude => UiKind::Exclude,
+                    LineKind::RootTools => UiKind::RootTools,
+                    LineKind::DatabaseTools => UiKind::DatabaseTools,
+                },
+                text: l.text.clone().into(),
+                error: l.error.clone().into(),
+                note: l.note.clone().into(),
+                published_is_default: l.published_is_default,
+                one_filesystem: l.one_filesystem,
             })
             .collect(),
     );
+    open.line_refs = shown.into_iter().map(|(r, _)| r).collect();
     sync_rows(
         &open.servers,
         view.servers
@@ -306,4 +409,15 @@ fn render(open: &Open, view: &model::ViewState) {
             .into(),
     );
     ui.set_revoke_error(text(&view.server_revoke_error));
+    ui.set_close_pending(view.pending_close_confirmation);
+    ui.set_external_change_pending(view.pending_external_change);
+    ui.set_external_error(text(&view.external_config_error));
+    ui.set_open_config_enabled(view.open_config_enabled);
+    ui.set_database_removal_prompt(
+        view.pending_database_removal
+            .and_then(|id| view.databases.iter().find(|d| d.id == id))
+            .map(|d| database_removal_prompt(&d.name))
+            .unwrap_or_default()
+            .into(),
+    );
 }

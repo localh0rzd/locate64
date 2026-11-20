@@ -258,17 +258,13 @@ fn every_databases_and_roots_message_has_english_text() {
 }
 
 #[test]
-fn a_root_error_shows_under_the_database_row_until_roots_are_rendered() {
-    use locate64_core::settings_window::{Platform, SettingsWindow};
-    let w = SettingsWindow::new(
-        "[databases.d]\n[[databases.d.roots]]\nscan_path = \"rel\"\n",
-        Platform::default(),
-    )
-    .unwrap();
-    let view = w.view();
-    assert!(view.databases[0].error.is_none());
+fn external_config_error_and_database_removal_prompt_texts() {
+    use locate64_core::settings_window::Message;
+    use locate64_gui::format::database_removal_prompt;
     assert_eq!(
-        locate64_gui::format::database_error_text(&view.databases[0]),
-        "The Scan path must be absolute."
+        message_text(&Message::plain("settings-error-external-config-invalid")),
+        "The config file changed on disk but is not valid TOML. It was not reloaded."
     );
+    assert!(database_removal_prompt("docs").contains("\"docs\""));
+    assert!(!database_removal_prompt("").contains("\"\""));
 }

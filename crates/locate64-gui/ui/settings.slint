@@ -1,8 +1,31 @@
 import { LineEdit, CheckBox, Button, ScrollView } from "std-widgets.slint";
 
-export struct DatabaseRowData {
-    name: string,
+// Which controls a line of the Databases section has (see settings_rows.rs).
+export enum LineKind { database-name, scan-path, published-path, exclude, root-tools, database-tools }
+
+export enum Preset { node-modules, git, caches }
+
+export struct SettingsLine {
+    kind: LineKind,
+    text: string,
     error: string,
+    note: string,
+    published-is-default: bool,
+    one-filesystem: bool,
+}
+
+// A text field that follows `value` even after the user typed in it (typing
+// breaks a plain `text: value` binding).
+component SyncedEdit inherits LineEdit {
+    in property <string> value;
+    init => { self.text = self.value; }
+    changed value => { self.text = self.value; }
+}
+
+component SyncedCheck inherits CheckBox {
+    in property <bool> value;
+    init => { self.checked = self.value; }
+    changed value => { self.checked = self.value; }
 }
 
 export struct ServerRowData {
@@ -19,7 +42,7 @@ export component SettingsWindow inherits Window {
     preferred-width: 640px;
     preferred-height: 560px;
 
-    in property <[DatabaseRowData]> databases;
+    in property <[SettingsLine]> lines;
     in property <string> form-errors;
     in property <bool> apply-enabled;
     in property <[ServerRowData]> servers;
@@ -32,8 +55,29 @@ export component SettingsWindow inherits Window {
     in property <bool> sign-in-enabled;
     in property <string> remove-prompt;
     in property <string> sign-in-label;
+    in property <bool> close-pending;
+    in property <bool> external-change-pending;
+    in property <string> external-error;
+    in property <bool> open-config-enabled;
+    in property <string> database-removal-prompt;
 
-    callback database-edited(int, string);
+    callback line-edited(int, string);
+    callback browse(int);
+    callback remove-root(int);
+    callback remove-exclude(int);
+    callback add-exclude(int, string);
+    callback add-preset(int, Preset);
+    callback add-root(int, bool);
+    callback one-filesystem(int, bool);
+    callback remove-database(int);
+    callback add-database();
+    callback database-removal-confirmed(bool);
+    callback database-removal-cancelled();
+    callback close-confirmed();
+    callback close-cancelled();
+    callback external-reload();
+    callback external-overwrite();
+    callback open-config();
     callback apply();
     callback cancel();
     callback sign-in(string, string, string);
@@ -44,24 +88,126 @@ export component SettingsWindow inherits Window {
     callback remove-cancelled();
     callback proceed-without-revoking();
 
+    VerticalLayout {
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            if root.close-pending : VerticalLayout {
+                spacing: 4px;
+                Text { text: "You have changes that are not applied. Close anyway?"; wrap: word-wrap; font-weight: 700; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Button { text: "Discard changes"; clicked => { root.close-confirmed(); } }
+                    Button { text: "Keep editing"; clicked => { root.close-cancelled(); } }
+                }
+            }
+            if root.external-change-pending : VerticalLayout {
+                spacing: 4px;
+                Text {
+                    text: "The config file was changed outside this window. Reload discards your edits; Overwrite keeps them and writes them over the file when you Apply.";
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Button { text: "Reload"; clicked => { root.external-reload(); } }
+                    Button { text: "Overwrite"; clicked => { root.external-overwrite(); } }
+                }
+            }
+            if root.database-removal-prompt != "" : VerticalLayout {
+                spacing: 4px;
+                Text { text: root.database-removal-prompt; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Button { text: "Remove"; clicked => { root.database-removal-confirmed(false); } }
+                    Button { text: "Remove and delete its Index"; clicked => { root.database-removal-confirmed(true); } }
+                    Button { text: "Keep"; clicked => { root.database-removal-cancelled(); } }
+                }
+            }
+        }
     ScrollView {
         VerticalLayout {
             padding: 12px;
             spacing: 10px;
             alignment: start;
 
+            if root.external-error != "" : Text { text: root.external-error; color: #c0392b; wrap: word-wrap; }
+            HorizontalLayout {
+                alignment: end;
+                Button { text: "Open config file"; enabled: root.open-config-enabled; clicked => { root.open-config(); } }
+            }
+
             Text { text: "Databases"; font-weight: 700; }
-            for db[i] in root.databases : VerticalLayout {
-                HorizontalLayout {
+            for line[i] in root.lines : VerticalLayout {
+                spacing: 2px;
+                if line.kind == LineKind.database-name : HorizontalLayout {
                     spacing: 6px;
-                    Text { text: "Name"; vertical-alignment: center; }
-                    LineEdit {
-                        text: db.name;
-                        edited(t) => { root.database-edited(i, t); }
+                    Text { text: "Name"; vertical-alignment: center; font-weight: 700; }
+                    SyncedEdit {
+                        value: line.text;
+                        edited(t) => { root.line-edited(i, t); }
                     }
                 }
-                if db.error != "" : Text { text: db.error; color: #c0392b; wrap: word-wrap; }
+                if line.kind == LineKind.scan-path : HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: "Scan path"; vertical-alignment: center; min-width: 80px; }
+                    SyncedEdit {
+                        value: line.text;
+                        edited(t) => { root.line-edited(i, t); }
+                    }
+                    Button { text: "Browse\u{2026}"; clicked => { root.browse(i); } }
+                    Button { text: "Remove Root"; clicked => { root.remove-root(i); } }
+                }
+                if line.kind == LineKind.published-path : VerticalLayout {
+                    spacing: 2px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: "Published path"; vertical-alignment: center; min-width: 80px; }
+                        SyncedEdit {
+                            value: line.text;
+                            edited(t) => { root.line-edited(i, t); }
+                        }
+                        if line.published-is-default : Text { text: "(same as Scan path)"; vertical-alignment: center; font-size: 11px; }
+                    }
+                    Text { text: line.note; font-size: 11px; wrap: word-wrap; }
+                }
+                if line.kind == LineKind.exclude : HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: "Exclude"; vertical-alignment: center; min-width: 80px; }
+                    SyncedEdit {
+                        value: line.text;
+                        edited(t) => { root.line-edited(i, t); }
+                    }
+                    Button { text: "Remove"; clicked => { root.remove-exclude(i); } }
+                }
+                if line.kind == LineKind.root-tools : HorizontalLayout {
+                    spacing: 6px;
+                    exclude-field := LineEdit { placeholder-text: "**/pattern to exclude"; }
+                    Button {
+                        text: "Add exclusion";
+                        clicked => { root.add-exclude(i, exclude-field.text); exclude-field.text = ""; }
+                    }
+                    Button { text: "node_modules"; clicked => { root.add-preset(i, Preset.node-modules); } }
+                    Button { text: ".git"; clicked => { root.add-preset(i, Preset.git); } }
+                    Button { text: "caches"; clicked => { root.add-preset(i, Preset.caches); } }
+                }
+                if line.kind == LineKind.database-tools : VerticalLayout {
+                    spacing: 4px;
+                    SyncedCheck {
+                        text: "Stay on one filesystem";
+                        value: line.one-filesystem;
+                        toggled => { root.one-filesystem(i, self.checked); }
+                    }
+                    if line.note != "" : Text { text: line.note; font-size: 11px; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Button { text: "Add Root"; clicked => { root.add-root(i, false); } }
+                        Button { text: "Add Root\u{2026}"; clicked => { root.add-root(i, true); } }
+                        Button { text: "Remove Database"; clicked => { root.remove-database(i); } }
+                    }
+                }
+                if line.error != "" : Text { text: line.error; color: #c0392b; wrap: word-wrap; }
             }
+            Button { text: "Add Database"; clicked => { root.add-database(); } }
             if root.form-errors != "" : Text { text: root.form-errors; color: #c0392b; wrap: word-wrap; }
             if root.config-error != "" : Text { text: root.config-error; color: #c0392b; wrap: word-wrap; }
             HorizontalLayout {
@@ -137,5 +283,6 @@ export component SettingsWindow inherits Window {
                 }
             }
         }
+    }
     }
 }

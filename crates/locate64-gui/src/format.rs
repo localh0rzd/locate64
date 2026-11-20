@@ -240,6 +240,9 @@ pub fn message_text(message: &Message) -> String {
         "settings-error-config-invalid"
         | "settings-error-database-name-invalid"
         | "settings-error-transform-invalid" => arg_text(&message.args, "problem"),
+        "settings-error-external-config-invalid" => {
+            "The config file changed on disk but is not valid TOML. It was not reloaded.".into()
+        }
         "settings-error-no-roots" => "Add at least one Root.".into(),
         "settings-error-scan-path-empty" => "The Scan path is empty.".into(),
         "settings-error-scan-path-relative" => "The Scan path must be absolute.".into(),
@@ -269,20 +272,6 @@ pub fn message_text(message: &Message) -> String {
         }
         other => other.to_string(),
     }
-}
-
-/// What to show under a Database row: its own error, else the first error of
-/// its Roots or their exclusions. Stopgap until the Roots are rendered
-/// (settings-window/16), so that Apply is never disabled without a reason.
-pub fn database_error_text(d: &locate64_core::settings_window::DatabaseView) -> String {
-    let own = d.error.as_ref();
-    let nested = d.roots.iter().find_map(|r| {
-        r.scan_path_error
-            .as_ref()
-            .or(r.published_path_error.as_ref())
-            .or_else(|| r.exclude.iter().find_map(|e| e.error.as_ref()))
-    });
-    own.or(nested).map(message_text).unwrap_or_default()
 }
 
 /// One line about a Server's connection test; empty before any test.
@@ -320,4 +309,12 @@ pub fn sign_in_button_text(pending: bool) -> &'static str {
     } else {
         "Sign in"
     }
+}
+
+/// The question of the Database removal confirmation.
+pub fn database_removal_prompt(name: &str) -> String {
+    if name.trim().is_empty() {
+        return "Remove this Database? It is removed from the config when you Apply.".into();
+    }
+    format!("Remove the Database \"{name}\"? It is removed from the config when you Apply.")
 }

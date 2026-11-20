@@ -1,0 +1,202 @@
+//! The Databases section of the Settings window as flat lines. A flat list
+//! keeps text fields alive across edits (see `rows::sync_rows`); each line
+//! remembers what it stands for, so a control on it becomes a model event.
+
+use crate::format::message_text;
+use locate64_core::settings_window::{
+    DatabaseRowId, ExcludePreset, FieldId, RootRowId, SettingsWindowEvent as Ev, ViewState,
+};
+
+/// What a line shows. The numbers are the `kind` the Slint list switches on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineKind {
+    /// A Database's name field.
+    DatabaseName = 0,
+    /// A Root's Scan path field, with Browse and Remove.
+    ScanPath = 1,
+    /// A Root's Published path field, with its marker and help.
+    PublishedPath = 2,
+    /// One exclusion glob, with Remove.
+    Exclude = 3,
+    /// Adding an exclusion glob, and the presets.
+    RootTools = 4,
+    /// Add Root, "stay on one filesystem" and Remove Database.
+    DatabaseTools = 5,
+}
+
+/// What a line stands for in the model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowRef {
+    DatabaseName(DatabaseRowId),
+    ScanPath(RootRowId),
+    PublishedPath(RootRowId),
+    Exclude(RootRowId, usize),
+    RootTools(RootRowId),
+    DatabaseTools(DatabaseRowId),
+}
+
+/// The text of one line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Line {
+    pub kind: LineKind,
+    /// The field's content (the glob, the path, the name).
+    pub text: String,
+    /// The error under the field; empty when fine.
+    pub error: String,
+    /// Help or warning text.
+    pub note: String,
+    /// On a Published path line: it still follows the Scan path.
+    pub published_is_default: bool,
+    /// On a Database tools line: "stay on one filesystem" is on.
+    pub one_filesystem: bool,
+}
+
+fn line(kind: LineKind) -> Line {
+    Line {
+        kind,
+        text: String::new(),
+        error: String::new(),
+        note: String::new(),
+        published_is_default: false,
+        one_filesystem: false,
+    }
+}
+
+/// The lines of every Database, in display order.
+pub fn lines(view: &ViewState) -> Vec<(RowRef, Line)> {
+    let text = |m: &Option<locate64_core::settings_window::Message>| {
+        m.as_ref().map(message_text).unwrap_or_default()
+    };
+    let mut out = Vec::new();
+    for db in &view.databases {
+        out.push((
+            RowRef::DatabaseName(db.id),
+            Line {
+                text: db.name.clone(),
+                error: text(&db.error),
+                ..line(LineKind::DatabaseName)
+            },
+        ));
+        for root in &db.roots {
+            out.push((
+                RowRef::ScanPath(root.id),
+                Line {
+                    text: root.scan_path.clone(),
+                    error: text(&root.scan_path_error),
+                    ..line(LineKind::ScanPath)
+                },
+            ));
+            out.push((
+                RowRef::PublishedPath(root.id),
+                Line {
+                    text: root.published_path.clone(),
+                    error: text(&root.published_path_error),
+                    note: message_text(&root.published_path_help),
+                    published_is_default: root.published_is_default,
+                    ..line(LineKind::PublishedPath)
+                },
+            ));
+            for (i, glob) in root.exclude.iter().enumerate() {
+                out.push((
+                    RowRef::Exclude(root.id, i),
+                    Line {
+                        text: glob.glob.clone(),
+                        error: text(&glob.error),
+                        ..line(LineKind::Exclude)
+                    },
+                ));
+            }
+            out.push((RowRef::RootTools(root.id), line(LineKind::RootTools)));
+        }
+        out.push((
+            RowRef::DatabaseTools(db.id),
+            Line {
+                note: text(&db.one_filesystem_warning),
+                one_filesystem: db.one_filesystem,
+                ..line(LineKind::DatabaseTools)
+            },
+        ));
+    }
+    out
+}
+
+impl RowRef {
+    /// The text of the field on this line was edited.
+    pub fn edited(self, value: String) -> Option<Ev> {
+        let field = match self {
+            RowRef::DatabaseName(d) => FieldId::DatabaseName(d),
+            RowRef::ScanPath(r) => FieldId::ScanPath(r),
+            RowRef::PublishedPath(r) => FieldId::PublishedPath(r),
+            RowRef::Exclude(r, i) => FieldId::Exclude(r, i),
+            _ => return None,
+        };
+        Some(Ev::FieldEdited { field, value })
+    }
+
+    /// Browse for the Root's folder.
+    pub fn browse(self) -> Option<Ev> {
+        match self {
+            RowRef::ScanPath(root) => Some(Ev::PickFolderRequested { root }),
+            _ => None,
+        }
+    }
+
+    /// Remove the Root.
+    pub fn remove_root(self) -> Option<Ev> {
+        match self {
+            RowRef::ScanPath(root) => Some(Ev::RemoveRoot { root }),
+            _ => None,
+        }
+    }
+
+    /// Remove this exclusion glob.
+    pub fn exclude_removed(self) -> Option<Ev> {
+        match self {
+            RowRef::Exclude(root, index) => Some(Ev::ExcludeRemoved { root, index }),
+            _ => None,
+        }
+    }
+
+    /// Add an exclusion glob to the Root.
+    pub fn exclude_added(self, glob: String) -> Option<Ev> {
+        match self {
+            RowRef::RootTools(root) => Some(Ev::ExcludeAdded { root, glob }),
+            _ => None,
+        }
+    }
+
+    /// Add a preset to the Root.
+    pub fn preset_added(self, preset: ExcludePreset) -> Option<Ev> {
+        match self {
+            RowRef::RootTools(root) => Some(Ev::ExcludePresetAdded { root, preset }),
+            _ => None,
+        }
+    }
+
+    /// Add a Root to the Database, empty or by picking its folder.
+    pub fn add_root(self, by_picking: bool) -> Option<Ev> {
+        match self {
+            RowRef::DatabaseTools(database) if by_picking => {
+                Some(Ev::AddRootByPickingRequested { database })
+            }
+            RowRef::DatabaseTools(database) => Some(Ev::AddRoot { database }),
+            _ => None,
+        }
+    }
+
+    /// Set "stay on one filesystem".
+    pub fn one_filesystem(self, value: bool) -> Option<Ev> {
+        match self {
+            RowRef::DatabaseTools(database) => Some(Ev::OneFilesystemSet { database, value }),
+            _ => None,
+        }
+    }
+
+    /// Ask to remove the Database.
+    pub fn remove_database(self) -> Option<Ev> {
+        match self {
+            RowRef::DatabaseTools(database) => Some(Ev::RemoveDatabaseRequested { database }),
+            _ => None,
+        }
+    }
+}
