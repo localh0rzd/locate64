@@ -5,6 +5,7 @@
 pub mod atomic;
 pub mod config_watch;
 pub mod desktop;
+pub mod exists;
 pub mod format;
 mod host;
 pub mod render;

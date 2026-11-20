@@ -5,6 +5,7 @@ use locate64_core::search_window::{
 };
 use locate64_core::search_window::{Source, SourceId};
 use locate64_gui::LocalSearcher;
+use locate64_gui::exists::{Checks, ExistenceChecker};
 use locate64_gui::format::message_text;
 use locate64_gui::render::{
     QuerySync, byte_to_char, chip_by_name, chip_toggle_event, click_modifier,
@@ -14,6 +15,7 @@ use locate64_gui::server::{HttpTransport, ServerSearcher};
 use present::{Shown, at, cursor_byte, hit_key};
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use worker::WorkerMsg;
@@ -30,6 +32,8 @@ struct App {
     servers: Arc<ServerSearcher>,
     /// Feeds the worker thread that executes file commands in order.
     actions: mpsc::Sender<WorkerMsg>,
+    /// Feeds the thread that checks whether paths exist.
+    checks: Rc<Checks>,
     ui: slint::Weak<MainWindow>,
     shown: Shown,
     /// The Query text and cursor last written to, or taken from, the field.
@@ -82,7 +86,7 @@ fn dispatch_from_field(event: SearchWindowEvent) {
 }
 
 fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
-    let (commands, searcher, servers, actions, rendered) = APP.with(|app| {
+    let (commands, searcher, servers, actions, checks, rendered) = APP.with(|app| {
         let mut app = app.borrow_mut();
         let app = app.as_mut().expect("app is initialised");
         app.window.send(event);
@@ -105,6 +109,7 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
             app.searcher.clone(),
             app.servers.clone(),
             app.actions.clone(),
+            app.checks.clone(),
             rendered,
         )
     });
@@ -165,8 +170,11 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
             SearchWindowCommand::CancelServerSearch { generation, source } => {
                 servers.cancel(generation, &source);
             }
-            // The existence check is desktop-integration/03.
-            SearchWindowCommand::CheckPathsExist { .. } => {}
+            SearchWindowCommand::CheckPathsExist { paths } => {
+                // Probing can hang on a dead mount: a thread of its own
+                // answers with `PathsChecked`, never the UI or action thread.
+                checks.check(paths);
+            }
             command @ (SearchWindowCommand::Open { .. }
             | SearchWindowCommand::OpenFolder { .. }
             | SearchWindowCommand::CopyToClipboard { .. }) => {
@@ -244,6 +252,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     searcher,
                     servers,
                     actions: worker::spawn(ui.as_weak()),
+                    checks: Rc::new(Checks::spawn(ExistenceChecker::native(), |event| {
+                        let _ = slint::invoke_from_event_loop(move || dispatch(event));
+                    })),
                     ui: ui.as_weak(),
                     shown: Shown::default(),
                     query_sync: QuerySync::default(),
