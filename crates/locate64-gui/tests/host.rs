@@ -54,6 +54,14 @@ fn settle(w: &mut SearchWindow, searcher: &LocalSearcher) {
             Cmd::ScheduleServerPause { .. }
             | Cmd::StartServerSearch { .. }
             | Cmd::CancelServerSearch { .. } => None,
+            // No selection events are sent in these tests.
+            Cmd::CheckPathsExist { .. }
+            | Cmd::Open { .. }
+            | Cmd::OpenFolder { .. }
+            | Cmd::OpenWith { .. }
+            | Cmd::CopyToClipboard { .. }
+            | Cmd::Download { .. }
+            | Cmd::CopyLink { .. } => None,
         };
         if let Some(event) = event {
             w.send(event);

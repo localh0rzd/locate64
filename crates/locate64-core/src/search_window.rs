@@ -8,11 +8,11 @@ mod chips;
 use crate::hit::Hit;
 pub use crate::message::{Message, MessageArg};
 use crate::query::{Query, QueryErrorKind};
-use crate::remap::remap_path;
+use crate::remap::{RemappedPrefix, remap_path};
 use crate::search::{Direction, Order, SortKey, compare_hits, hit_fold_key};
 use crate::server_token::normalise_server_url;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -103,9 +103,123 @@ impl Source {
     }
 }
 
-/// Platform inputs. Empty for now; later issues add native/web, macOS, etc.
+/// Platform inputs. Later issues add macOS modifier mapping, metered
+/// connection and phone layout.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Platform {}
+pub struct Platform {
+    /// Running in the browser rather than natively. The web Action bar has
+    /// Download and a `locate64://` link instead of the file actions.
+    pub web: bool,
+    /// The signed-in User has the `content` Permission (web: enables Download).
+    pub content_permission: bool,
+}
+
+/// The identity of a Hit across re-sorts, pages and Streaming batches: its
+/// Source and Published path (never a row index).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct HitKey {
+    /// The Source the Hit came from.
+    pub source: SourceId,
+    /// The Published path.
+    pub published_path: String,
+}
+
+impl HitKey {
+    /// The key of the Hit with `published_path` in `source`.
+    pub fn new(source: SourceId, published_path: impl Into<String>) -> HitKey {
+        HitKey {
+            source,
+            published_path: published_path.into(),
+        }
+    }
+}
+
+/// How a click on a row combines with the selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClickModifier {
+    /// A plain click: select only this Hit and make it the anchor.
+    Plain,
+    /// Ctrl (Cmd on macOS) click: toggle this Hit and make it the anchor.
+    Toggle,
+    /// Shift click: select the range from the anchor to this Hit.
+    Range,
+}
+
+/// An Action bar / context-menu item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Open the file (native).
+    Open,
+    /// Reveal the file in the file manager (native).
+    OpenFolder,
+    /// Copy the (remapped) paths.
+    CopyPath,
+    /// Open with ▸ another application (native).
+    OpenWith,
+    /// Download from the Server (web).
+    Download,
+    /// Copy a `locate64://` link (web).
+    CopyLink,
+}
+
+/// An Action bar item with its enablement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionItem {
+    /// The action.
+    pub action: Action,
+    /// Whether it can be invoked.
+    pub enabled: bool,
+    /// Why it cannot, when disabled.
+    pub disabled_reason: Option<Message>,
+}
+
+/// A selected Hit as an action's target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionTarget {
+    /// The Source of the Hit.
+    pub source: SourceId,
+    /// The Published path.
+    pub published_path: String,
+    /// The Server of the Hit's Source, as given to [`Source::server`]; `None` for local Sources.
+    pub server: Option<String>,
+    /// The path on this machine: remapped for a Server Hit a rule matches, otherwise as shown.
+    pub path: String,
+}
+
+/// The selection as shown in the status bar.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Selection {
+    /// How many shown Hits are selected.
+    pub count: u64,
+    /// Sum of their sizes in bytes: each Hit's own size, folders at their Folder size.
+    pub total_size: u64,
+}
+
+/// What the host found out about a local path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathState {
+    /// The path exists.
+    Exists,
+    /// The path does not exist.
+    Missing,
+    /// The path could not be checked (an unmounted share, a permission error).
+    Unreachable,
+}
+
+/// Where a path check stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Existence {
+    /// Asked of the host in batch number `.0`, no answer yet.
+    Requested(u64),
+    Answered(PathState),
+}
+
+/// A row with what the model needs besides what renderers see.
+struct RowData {
+    row: Row,
+    /// The Hit is local, or a Remap rule maps it to a local path.
+    reachable: bool,
+}
 
 /// Something that happened, reported by the host.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,6 +232,31 @@ pub enum SearchWindowEvent {
         server: String,
         /// The rules, replacing that Server's earlier ones.
         rules: Vec<RemapRule>,
+    },
+    /// A row was clicked.
+    HitClicked {
+        /// The Hit.
+        hit: HitKey,
+        /// Which modifier was held.
+        modifier: ClickModifier,
+    },
+    /// Ctrl+A: select every shown Hit.
+    SelectAll,
+    /// A context menu was requested on a Hit (right-click, Shift+F10 or the
+    /// Menu key). A Hit outside the selection becomes the only selected Hit.
+    ContextMenuRequested {
+        /// The Hit.
+        hit: HitKey,
+    },
+    /// An Action bar or context-menu item was chosen. Ignored when disabled.
+    ActionInvoked(Action),
+    /// Answer to [`SearchWindowCommand::CheckPathsExist`]. The host answers
+    /// every requested path, verbatim, in one event; a requested path left
+    /// out counts as `Unreachable`. Answers for paths not currently
+    /// requested (no longer selected, or from an earlier search) are ignored.
+    PathsChecked {
+        /// What was found for each path.
+        results: Vec<(String, PathState)>,
     },
     /// The Query text was edited.
     QueryChanged(String),
@@ -249,6 +388,43 @@ pub enum SearchWindowEvent {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SearchWindowCommand {
+    /// Check which of these local paths exist and answer with `PathsChecked`
+    /// (native). The paths are those of selected Hits: remapped paths of
+    /// Server Hits and the as-indexed paths of local Hits.
+    CheckPathsExist {
+        /// The paths on this machine.
+        paths: Vec<String>,
+    },
+    /// Open the files with their default application.
+    Open {
+        /// The selected Hits.
+        targets: Vec<ActionTarget>,
+    },
+    /// Reveal the files in the file manager.
+    OpenFolder {
+        /// The selected Hits.
+        targets: Vec<ActionTarget>,
+    },
+    /// Show the Open with ▸ handlers for the files.
+    OpenWith {
+        /// The selected Hits.
+        targets: Vec<ActionTarget>,
+    },
+    /// Put `text` (the remapped paths, one per line) on the clipboard.
+    CopyToClipboard {
+        /// The text.
+        text: String,
+    },
+    /// Download the files from their Server.
+    Download {
+        /// The selected Hits.
+        targets: Vec<ActionTarget>,
+    },
+    /// Put `locate64://` links to the Hits on the clipboard.
+    CopyLink {
+        /// The selected Hits.
+        targets: Vec<ActionTarget>,
+    },
     /// Send `DebounceElapsed` back after `delay_ms`.
     ScheduleDebounce {
         /// Search counter to echo back (not an Index version).
@@ -388,6 +564,15 @@ pub struct Row {
     pub path_ranges: Vec<Range<usize>>,
     /// The Source's readable name for the Source column, e.g. `media (srv.test)`.
     pub source_name: Arc<str>,
+    /// Whether the Hit is selected.
+    pub selected: bool,
+}
+
+impl Row {
+    /// The Hit's identity.
+    pub fn key(&self) -> HitKey {
+        HitKey::new(self.source.clone(), self.hit.published_path())
+    }
 }
 
 /// Whether a Source can be reached.
@@ -483,6 +668,15 @@ pub struct ViewState {
     /// A message shown in place of the list: no Databases, no Source selected
     /// or no Hits.
     pub notice: Option<Message>,
+    /// Count and total size of the selected Hits.
+    pub selection: Selection,
+    /// Status-bar text for the selection (`status-selection`, args `count`,
+    /// `size` in bytes); `None` while nothing is selected.
+    pub selection_status: Option<Message>,
+    /// Action bar items; empty while nothing is selected.
+    pub actions: Vec<ActionItem>,
+    /// Context-menu items: always the same as `actions`.
+    pub context_menu: Vec<ActionItem>,
 }
 
 /// One Source with everything the window holds for it.
@@ -598,11 +792,21 @@ pub struct SearchWindow {
     chip_notice: Option<Message>,
     /// Remap rules per Server (keyed by its normalised URL), first match wins.
     remap_rules: HashMap<String, Vec<RemapRule>>,
+    platform: Platform,
+    selection: HashSet<HitKey>,
+    /// The Hit a Shift-click range starts from.
+    range_anchor: Option<HitKey>,
+    /// What the host said about local paths of selected Hits (native).
+    existence: HashMap<String, Existence>,
+    /// Number of the next batch of path checks.
+    next_check_batch: u64,
+    /// Bumped wherever the held Hits change.
+    hits_revision: u64,
 }
 
 impl SearchWindow {
     /// A window over the given Sources, showing the Start panel.
-    pub fn new(sources: Vec<Source>, _platform: Platform) -> SearchWindow {
+    pub fn new(sources: Vec<Source>, platform: Platform) -> SearchWindow {
         SearchWindow {
             sources: sources
                 .into_iter()
@@ -639,12 +843,79 @@ impl SearchWindow {
             added_chips: Vec::new(),
             chip_notice: None,
             remap_rules: HashMap::new(),
+            platform,
+            selection: HashSet::new(),
+            range_anchor: None,
+            existence: HashMap::new(),
+            next_check_batch: 0,
+            hits_revision: 0,
         }
     }
 
     /// Feeds one event to the model.
     pub fn send(&mut self, event: SearchWindowEvent) {
+        use SearchWindowEvent as E;
+        let selection_event = matches!(
+            event,
+            E::HitClicked { .. } | E::SelectAll | E::ContextMenuRequested { .. }
+        );
+        let remap_event = matches!(event, E::RemapRulesChanged { .. });
+        let revision = self.hits_revision;
+        let adopted = self.hits_generation;
+        self.handle(event);
+        let mut refresh = selection_event || remap_event;
+        // Confirmed paths are only good for the search they were found in.
+        if self.hits_generation != adopted {
+            self.existence.clear();
+            refresh = true;
+        }
+        if self.hits_revision != revision {
+            // Until the search has settled, Hits of Sources that have not
+            // answered yet are missing, not gone; unshown keys are inert.
+            if self.is_start_panel()
+                || (self.hits_generation == Some(self.generation) && !self.pending())
+            {
+                self.prune_selection();
+            }
+            refresh = true;
+        }
+        if refresh {
+            self.refresh_existence(selection_event);
+        }
+    }
+
+    fn handle(&mut self, event: SearchWindowEvent) {
         match event {
+            SearchWindowEvent::HitClicked { hit, modifier } => self.click(hit, modifier),
+            SearchWindowEvent::SelectAll => {
+                self.selection = self.ordered_rows().iter().map(|d| d.row.key()).collect();
+            }
+            SearchWindowEvent::ContextMenuRequested { hit } => {
+                if !self.selection.contains(&hit) {
+                    self.click(hit, ClickModifier::Plain);
+                }
+            }
+            SearchWindowEvent::ActionInvoked(action) => self.invoke(action),
+            SearchWindowEvent::PathsChecked { results } => {
+                // The batch is the one of the first requested path answered.
+                let batch = results
+                    .iter()
+                    .find_map(|(path, _)| match self.existence.get(path) {
+                        Some(Existence::Requested(batch)) => Some(*batch),
+                        _ => None,
+                    });
+                let Some(batch) = batch else { return };
+                for (path, state) in results {
+                    if let Some(e @ Existence::Requested(_)) = self.existence.get_mut(&path) {
+                        *e = Existence::Answered(state);
+                    }
+                }
+                for e in self.existence.values_mut() {
+                    if *e == Existence::Requested(batch) {
+                        *e = Existence::Answered(PathState::Unreachable);
+                    }
+                }
+            }
             SearchWindowEvent::RemapRulesChanged { server, rules } => {
                 self.remap_rules.insert(server_key(&server), rules);
             }
@@ -680,6 +951,7 @@ impl SearchWindow {
                 }
                 if self.is_start_panel() {
                     self.sources.iter_mut().for_each(SourceState::clear_result);
+                    self.hits_revision += 1;
                     self.hits_generation = None;
                 } else {
                     // Previous rows stay until the new search returns.
@@ -719,6 +991,7 @@ impl SearchWindow {
                 let Some(pos) = self.accept_result(generation, &source) else {
                     return;
                 };
+                self.hits_revision += 1;
                 let state = &mut self.sources[pos];
                 state.health = SourceHealth::Reachable;
                 if offset == 0 {
@@ -746,6 +1019,8 @@ impl SearchWindow {
                         self.sources[pos].local_in_flight = false;
                         self.sources[pos].clear_result();
                         self.sources[pos].refresh_pending = false;
+                        self.hits_revision += 1;
+                        self.prune_selection();
                     } else if !was_checked {
                         self.search_source_if_started(pos);
                         let is_server = self.sources[pos].source.kind == SourceKind::Server;
@@ -763,6 +1038,7 @@ impl SearchWindow {
                     state.health = SourceHealth::Unreachable;
                     if state.falls_back_to_synced() {
                         state.clear_result();
+                        self.hits_revision += 1;
                         self.run_local(pos);
                     }
                 }
@@ -816,7 +1092,7 @@ impl SearchWindow {
             }
             SearchWindowEvent::ChipSet { chip, value } => {
                 if chip != Chip::Case && chip != Chip::Fold && value.trim().is_empty() {
-                    return self.send(SearchWindowEvent::ChipCleared(chip));
+                    return self.handle(SearchWindowEvent::ChipCleared(chip));
                 }
                 self.chip_notice = None;
                 self.edit_chip(chip, &value, |text, parsed, cursor| {
@@ -870,6 +1146,7 @@ impl SearchWindow {
                 capped,
             } => {
                 if let Some(pos) = self.accept_result(generation, &source) {
+                    self.hits_revision += 1;
                     let state = &mut self.sources[pos];
                     state.total = hits.len() as u64;
                     state.hits = hits;
@@ -898,27 +1175,17 @@ impl SearchWindow {
         std::mem::take(&mut self.commands)
     }
 
-    /// The current view state.
-    pub fn view(&self) -> ViewState {
-        let start = self.is_start_panel();
+    /// The rows of the checked Sources, in display order.
+    fn ordered_rows(&self) -> Vec<RowData> {
         let order = self.sort;
-        let mut rows: Vec<(usize, String, Row)> = self
+        let mut rows: Vec<(usize, String, RowData)> = self
             .sources
             .iter()
             .enumerate()
             .filter(|(_, state)| state.checked)
             .flat_map(|(pos, state)| {
                 state.hits.iter().map(move |hit| {
-                    let (path, prefix) = match (&state.source.server, state.source.kind) {
-                        (Some(server), SourceKind::Server) => {
-                            self.remap_rules.get(&server_key(server))
-                        }
-                        _ => None,
-                    }
-                    .map_or_else(
-                        || (hit.published_path().to_string(), None),
-                        |rules| remap_path(rules, hit.published_path()),
-                    );
+                    let (path, prefix) = self.remapped(state, hit);
                     let path_ranges = hit
                         .path_match_ranges()
                         .iter()
@@ -937,20 +1204,265 @@ impl SearchWindow {
                     (
                         pos,
                         hit_fold_key(order, hit),
-                        Row {
-                            source: state.source.id.clone(),
-                            hit: hit.clone(),
-                            path,
-                            path_ranges,
-                            source_name: state.column_name.clone(),
+                        RowData {
+                            reachable: state.source.kind == SourceKind::Local || prefix.is_some(),
+                            row: Row {
+                                source: state.source.id.clone(),
+                                hit: hit.clone(),
+                                path,
+                                path_ranges,
+                                source_name: state.column_name.clone(),
+                                selected: self.selection.contains(&HitKey::new(
+                                    state.source.id.clone(),
+                                    hit.published_path(),
+                                )),
+                            },
                         },
                     )
                 })
             })
             .collect();
         rows.sort_by(|(pa, fa, a), (pb, fb, b)| {
-            compare_hits(order, &a.hit, fa, &b.hit, fb).then(pa.cmp(pb))
+            compare_hits(order, &a.row.hit, fa, &b.row.hit, fb).then(pa.cmp(pb))
         });
+        rows.into_iter().map(|(_, _, r)| r).collect()
+    }
+
+    /// The path shown for a Hit and the Remap prefix that produced it.
+    fn remapped(&self, state: &SourceState, hit: &Hit) -> (String, Option<RemappedPrefix>) {
+        match (&state.source.server, state.source.kind) {
+            (Some(server), SourceKind::Server) => self.remap_rules.get(&server_key(server)),
+            _ => None,
+        }
+        .map_or_else(
+            || (hit.published_path().to_string(), None),
+            |rules| remap_path(rules, hit.published_path()),
+        )
+    }
+
+    /// The selected rows' action targets, with whether each is reachable.
+    fn selected_targets<'a>(
+        &'a self,
+        rows: &'a [RowData],
+    ) -> impl Iterator<Item = (ActionTarget, bool)> + 'a {
+        rows.iter().filter(|d| d.row.selected).map(|d| {
+            let state = &self.sources[self.position_of(&d.row.source).expect("known Source")];
+            (
+                ActionTarget {
+                    source: d.row.source.clone(),
+                    published_path: d.row.hit.published_path().to_string(),
+                    server: state.source.server.clone(),
+                    path: d.row.path.clone(),
+                },
+                d.reachable,
+            )
+        })
+    }
+
+    fn click(&mut self, hit: HitKey, modifier: ClickModifier) {
+        let rows = self.ordered_rows();
+        let Some(clicked) = rows.iter().position(|d| d.row.key() == hit) else {
+            return;
+        };
+        match modifier {
+            ClickModifier::Toggle => {
+                if !self.selection.remove(&hit) {
+                    self.selection.insert(hit.clone());
+                }
+                self.range_anchor = Some(hit);
+            }
+            ClickModifier::Range => {
+                let anchor = self
+                    .range_anchor
+                    .as_ref()
+                    .and_then(|a| rows.iter().position(|d| &d.row.key() == a));
+                match anchor {
+                    Some(anchor) => {
+                        let (lo, hi) = (anchor.min(clicked), anchor.max(clicked));
+                        self.selection = rows[lo..=hi].iter().map(|d| d.row.key()).collect();
+                    }
+                    None => {
+                        self.selection = HashSet::from([hit.clone()]);
+                        self.range_anchor = Some(hit);
+                    }
+                }
+            }
+            ClickModifier::Plain => {
+                self.selection = HashSet::from([hit.clone()]);
+                self.range_anchor = Some(hit);
+            }
+        }
+    }
+
+    /// Keeps only the selected Hits that are still shown, and forgets the
+    /// range anchor if its Hit is gone.
+    fn prune_selection(&mut self) {
+        if self.selection.is_empty() && self.range_anchor.is_none() {
+            return;
+        }
+        let shown: HashSet<HitKey> = self
+            .sources
+            .iter()
+            .filter(|s| s.checked)
+            .flat_map(|s| {
+                s.hits
+                    .iter()
+                    .map(|h| HitKey::new(s.source.id.clone(), h.published_path()))
+            })
+            .collect();
+        self.selection.retain(|k| shown.contains(k));
+        if self
+            .range_anchor
+            .as_ref()
+            .is_some_and(|a| !shown.contains(a))
+        {
+            self.range_anchor = None;
+        }
+    }
+
+    /// A selection event retries paths without a confirmed answer (still
+    /// requested, missing or unreachable), so the User can fix the file and
+    /// try again.
+    fn forget_missing_paths(&mut self) {
+        self.existence
+            .retain(|_, e| *e == Existence::Answered(PathState::Exists));
+    }
+
+    /// Asks the host, in one batch, about the local paths of the selected
+    /// Hits it has not answered yet (native only; the web cannot open local
+    /// files), and forgets answers for paths no longer selected. The host
+    /// may cache briefly; the model keeps answers only for the current
+    /// search and selection.
+    fn refresh_existence(&mut self, selection_event: bool) {
+        if selection_event {
+            self.forget_missing_paths();
+        }
+        if self.platform.web {
+            return;
+        }
+        let rows = self.ordered_rows();
+        let selected: Vec<(ActionTarget, bool)> = self.selected_targets(&rows).collect();
+        let paths: HashSet<&str> = selected.iter().map(|(t, _)| t.path.as_str()).collect();
+        self.existence.retain(|p, _| paths.contains(p.as_str()));
+        let batch = self.next_check_batch;
+        let mut asking = Vec::new();
+        for (target, reachable) in selected {
+            if reachable && !self.existence.contains_key(&target.path) {
+                self.existence
+                    .insert(target.path.clone(), Existence::Requested(batch));
+                asking.push(target.path);
+            }
+        }
+        if !asking.is_empty() {
+            self.next_check_batch += 1;
+            self.commands
+                .push(SearchWindowCommand::CheckPathsExist { paths: asking });
+        }
+    }
+
+    fn action_items(&self, rows: &[RowData]) -> Vec<ActionItem> {
+        let targets: Vec<(ActionTarget, bool)> = self.selected_targets(rows).collect();
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let disabled =
+            |id: &'static str, args: Vec<(&'static str, MessageArg)>| Some(Message { id, args });
+        let file_reason = || {
+            if let Some((t, _)) = targets.iter().find(|(_, reachable)| !reachable) {
+                return disabled(
+                    "action-disabled-no-remap",
+                    vec![("path", MessageArg::Text(t.published_path.clone()))],
+                );
+            }
+            let state_of = |t: &ActionTarget| match self.existence.get(&t.path) {
+                Some(Existence::Answered(state)) => Some(*state),
+                _ => None,
+            };
+            for (state, id) in [
+                (PathState::Missing, "action-disabled-path-missing"),
+                (PathState::Unreachable, "action-disabled-path-unreachable"),
+            ] {
+                if let Some((t, _)) = targets.iter().find(|(t, _)| state_of(t) == Some(state)) {
+                    return disabled(id, vec![("path", MessageArg::Text(t.path.clone()))]);
+                }
+            }
+            if targets
+                .iter()
+                .any(|(t, _)| state_of(t) != Some(PathState::Exists))
+            {
+                return disabled("action-checking-path", vec![]);
+            }
+            None
+        };
+        let kinds: &[Action] = if self.platform.web {
+            &[Action::CopyPath, Action::Download, Action::CopyLink]
+        } else {
+            &[
+                Action::Open,
+                Action::OpenFolder,
+                Action::CopyPath,
+                Action::OpenWith,
+            ]
+        };
+        kinds
+            .iter()
+            .map(|&action| {
+                let disabled_reason = match action {
+                    Action::Open | Action::OpenFolder | Action::OpenWith => file_reason(),
+                    Action::Download if !self.platform.content_permission => {
+                        disabled("action-disabled-no-content-permission", vec![])
+                    }
+                    _ => None,
+                };
+                ActionItem {
+                    action,
+                    enabled: disabled_reason.is_none(),
+                    disabled_reason,
+                }
+            })
+            .collect()
+    }
+
+    fn invoke(&mut self, action: Action) {
+        let rows = self.ordered_rows();
+        let enabled = self
+            .action_items(&rows)
+            .iter()
+            .any(|i| i.action == action && i.enabled);
+        if !enabled {
+            return;
+        }
+        let targets: Vec<ActionTarget> = self.selected_targets(&rows).map(|(t, _)| t).collect();
+        self.commands.push(match action {
+            Action::Open => SearchWindowCommand::Open { targets },
+            Action::OpenFolder => SearchWindowCommand::OpenFolder { targets },
+            Action::OpenWith => SearchWindowCommand::OpenWith { targets },
+            Action::Download => SearchWindowCommand::Download { targets },
+            Action::CopyLink => SearchWindowCommand::CopyLink { targets },
+            Action::CopyPath => SearchWindowCommand::CopyToClipboard {
+                text: targets
+                    .iter()
+                    .map(|t| t.path.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            },
+        });
+    }
+
+    /// The current view state.
+    pub fn view(&self) -> ViewState {
+        let start = self.is_start_panel();
+        let data = self.ordered_rows();
+        let selected: Vec<&Row> = data.iter().map(|d| &d.row).filter(|r| r.selected).collect();
+        let selection = Selection {
+            count: selected.len() as u64,
+            total_size: selected
+                .iter()
+                .map(|r| r.hit.display_size().unwrap_or(0))
+                .sum(),
+        };
+        let actions = self.action_items(&data);
+        let rows: Vec<Row> = data.into_iter().map(|d| d.row).collect();
         let checked = || self.sources.iter().filter(|s| s.checked);
         let capped = checked().any(|s| s.capped);
         // The largest cap among capped Sources: the local limit, or the Server's total.
@@ -982,6 +1494,16 @@ impl SearchWindow {
             });
         let rows_empty = rows.is_empty();
         ViewState {
+            selection_status: (selection.count > 0).then(|| Message {
+                id: "status-selection",
+                args: vec![
+                    ("count", MessageArg::Number(selection.count)),
+                    ("size", MessageArg::Number(selection.total_size)),
+                ],
+            }),
+            selection,
+            context_menu: actions.clone(),
+            actions,
             query: self.typed.clone(),
             mode: if start {
                 Mode::StartPanel
@@ -991,7 +1513,7 @@ impl SearchWindow {
             sort: self.sort,
             columns: self.shown_columns(),
             show_source_column: checked().count() > 1,
-            rows: rows.into_iter().map(|(_, _, r)| r).collect(),
+            rows,
             notice: self.notice(start, rows_empty, status.is_some()),
             complete: status.is_some() && !capped,
             elapsed_ms: if status.is_some() {
@@ -1065,7 +1587,7 @@ impl SearchWindow {
         };
         match edit(&self.query, &self.parsed, self.cursor) {
             chips::Outcome::Applied { text, cursor } => {
-                self.send(SearchWindowEvent::QueryChanged(text));
+                self.handle(SearchWindowEvent::QueryChanged(text));
                 self.cursor = cursor;
                 self.clamp_cursor();
                 true
@@ -1243,6 +1765,7 @@ impl SearchWindow {
         // Discard Hits of an older search when the first answer of a new one arrives.
         if self.hits_generation != Some(generation) {
             self.sources.iter_mut().for_each(SourceState::clear_result);
+            self.hits_revision += 1;
             self.hits_generation = Some(generation);
         }
         Some(pos)

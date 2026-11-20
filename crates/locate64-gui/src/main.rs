@@ -154,6 +154,15 @@ fn dispatch(event: SearchWindowEvent) {
             SearchWindowCommand::CancelServerSearch { generation, source } => {
                 servers.cancel(generation, &source);
             }
+            // The GUI sends no selection events yet: rendering is search-window/16
+            // pass 3, and executing these is desktop-integration/01.
+            SearchWindowCommand::CheckPathsExist { .. }
+            | SearchWindowCommand::Open { .. }
+            | SearchWindowCommand::OpenFolder { .. }
+            | SearchWindowCommand::OpenWith { .. }
+            | SearchWindowCommand::CopyToClipboard { .. }
+            | SearchWindowCommand::Download { .. }
+            | SearchWindowCommand::CopyLink { .. } => {}
         }
     }
 }

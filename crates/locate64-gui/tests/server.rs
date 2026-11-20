@@ -115,7 +115,15 @@ fn settle(w: &mut SearchWindow, s: &ServerSearcher) {
                 order,
             } => s.run(generation, &source, &query, order, &mut |e| events.push(e)),
             Cmd::CancelServerSearch { generation, source } => s.cancel(generation, &source),
-            Cmd::RunLocalSearch { .. } => {}
+            // This host has no local Sources; selection actions are not exercised.
+            Cmd::RunLocalSearch { .. }
+            | Cmd::CheckPathsExist { .. }
+            | Cmd::Open { .. }
+            | Cmd::OpenFolder { .. }
+            | Cmd::OpenWith { .. }
+            | Cmd::CopyToClipboard { .. }
+            | Cmd::Download { .. }
+            | Cmd::CopyLink { .. } => {}
         }
         for e in events {
             w.send(e);

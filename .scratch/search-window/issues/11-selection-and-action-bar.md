@@ -4,11 +4,18 @@
 
 **Blocked by:** 10
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Selection count and total size appear in the status bar
-- [ ] Action bar items depend on platform (native vs web)
-- [ ] File actions disabled with a reason when no Remap rule maps the Hit, or the local path doesn't exist (native)
-- [ ] Copy path always enabled and emits a clipboard command with remapped paths for every selected Hit
-- [ ] Download is disabled with a reason when the User lacks the `content` Permission
-- [ ] Context menu exposes the same items and enablement as the Action bar
+- [x] Selection count and total size appear in the status bar
+- [x] Action bar items depend on platform (native vs web)
+- [x] File actions disabled with a reason when no Remap rule maps the Hit, or the local path doesn't exist (native)
+- [x] Copy path always enabled and emits a clipboard command with remapped paths for every selected Hit
+- [x] Download is disabled with a reason when the User lacks the `content` Permission
+- [x] Context menu exposes the same items and enablement as the Action bar
+
+## Comments
+
+**Deviation (spec story 64):** the web Action bar also lists Copy path (Copy path, Download, `locate64://` link). The ticket names only Download and the link for web, but Copy path is "always enabled" and works on any platform. Web has no file actions (Open, Open folder, Open with) and no existence checks.
+- Done at model level. Selection is keyed by `HitKey { source, published_path }` and pruned only once a search has settled (or a Source is unchecked), so it survives re-sorts, capped re-queries, paged refreshes and the Synced fallback. Events: `HitClicked` (Plain/Toggle/Range), `SelectAll`, `ContextMenuRequested`, `ActionInvoked`, `PathsChecked`.
+- File actions need every selected Hit reachable (local, or matched by a Remap rule) and confirmed by the host: the model emits one `CheckPathsExist { paths }` batch when a search's results are adopted or the selection/Remap rules change; answers are `Exists | Missing | Unreachable`, accepted only for paths still requested; paths a batch leaves out become Unreachable. Caching with expiry is the host's job (desktop-integration/03).
+- The GUI executes none of the new commands yet (desktop-integration/01) and renders nothing (search-window/16 pass 3).

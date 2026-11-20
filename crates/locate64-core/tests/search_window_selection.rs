@@ -1,0 +1,831 @@
+//! Selection, Action bar and context-menu items of the search window
+//! (search-window/11).
+mod common;
+use common::*;
+use locate64_core::search_window::{
+    Action, ActionTarget, ClickModifier, HitKey, MessageArg, PathState, Platform, RemapRule,
+    SearchWindow, SearchWindowCommand as Cmd, SearchWindowEvent as Ev, Source, SourceId,
+};
+use locate64_core::{Index, Query};
+
+fn tree() -> Index {
+    index_of([
+        dir("/data", 1),
+        file("/data/a.txt", 100, 3),
+        file("/data/b.txt", 20, 2),
+        file("/data/c.txt", 3, 1),
+        dir("/data/docs.txt", 1),
+        file("/data/docs.txt/x", 1000, 1),
+    ])
+}
+
+fn window_with(platform: Platform, rules: Vec<RemapRule>) -> SearchWindow {
+    let mut w = SearchWindow::new(
+        vec![
+            Source::local("home"),
+            Source::server("m@a", "a.test", "media"),
+        ],
+        platform,
+    );
+    w.send(Ev::RemapRulesChanged {
+        server: "a.test".into(),
+        rules,
+    });
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::ServerPauseElapsed { generation: 1 });
+    let hits = tree().search(&Query::parse("txt").unwrap());
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: SourceId::new("home"),
+        hits: hits.clone(),
+        capped: false,
+    });
+    let total = hits.len() as u64;
+    w.send(Ev::ServerPageReceived {
+        generation: 1,
+        source: SourceId::new("m@a"),
+        offset: 0,
+        hits,
+        total,
+        capped: false,
+    });
+    w.drain_commands();
+    w
+}
+
+fn window() -> SearchWindow {
+    window_with(Platform::default(), vec![])
+}
+
+fn key(source: &str, path: &str) -> HitKey {
+    HitKey::new(SourceId::new(source), path)
+}
+
+fn click(w: &mut SearchWindow, source: &str, path: &str, modifier: ClickModifier) {
+    w.send(Ev::HitClicked {
+        hit: key(source, path),
+        modifier,
+    });
+}
+
+fn selected_paths(w: &SearchWindow) -> Vec<(String, String)> {
+    w.view()
+        .rows
+        .iter()
+        .filter(|r| r.selected)
+        .map(|r| {
+            (
+                r.source.as_str().to_string(),
+                r.hit.published_path().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn text_arg(m: &locate64_core::search_window::Message, name: &str) -> Option<String> {
+    m.args.iter().find_map(|(k, v)| match v {
+        MessageArg::Text(t) if *k == name => Some(t.clone()),
+        _ => None,
+    })
+}
+
+fn number_arg(m: &locate64_core::search_window::Message, name: &str) -> Option<u64> {
+    m.args.iter().find_map(|(k, v)| match v {
+        MessageArg::Number(n) if *k == name => Some(*n),
+        _ => None,
+    })
+}
+
+#[test]
+fn nothing_selected_means_no_selection_status_and_no_actions() {
+    let w = window();
+    let v = w.view();
+    assert_eq!(v.selection.count, 0);
+    assert!(v.selection_status.is_none());
+    assert!(v.actions.is_empty());
+    assert!(v.context_menu.is_empty());
+}
+
+#[test]
+fn plain_click_selects_one_hit_and_replaces_the_selection() {
+    let mut w = window();
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    click(&mut w, "home", "/data/b.txt", ClickModifier::Plain);
+    assert_eq!(
+        selected_paths(&w),
+        [("home".to_string(), "/data/b.txt".to_string())]
+    );
+    let v = w.view();
+    assert_eq!(v.selection.count, 1);
+    assert_eq!(v.selection.total_size, 20);
+    let m = v.selection_status.unwrap();
+    assert_eq!(m.id, "status-selection");
+    assert_eq!(number_arg(&m, "count"), Some(1));
+    assert_eq!(number_arg(&m, "size"), Some(20));
+}
+
+#[test]
+fn same_path_in_two_sources_is_two_hits() {
+    let mut w = window();
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    assert_eq!(w.view().selection.count, 1);
+    click(&mut w, "m@a", "/data/a.txt", ClickModifier::Toggle);
+    assert_eq!(w.view().selection.count, 2);
+    assert_eq!(w.view().selection.total_size, 200);
+}
+
+#[test]
+fn toggle_adds_and_removes() {
+    let mut w = window();
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    click(&mut w, "home", "/data/c.txt", ClickModifier::Toggle);
+    assert_eq!(w.view().selection.count, 2);
+    assert_eq!(w.view().selection.total_size, 103);
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Toggle);
+    assert_eq!(
+        selected_paths(&w),
+        [("home".to_string(), "/data/c.txt".to_string())]
+    );
+}
+
+#[test]
+fn folders_count_at_their_folder_size() {
+    let mut w = window();
+    click(&mut w, "home", "/data/docs.txt", ClickModifier::Plain);
+    assert_eq!(w.view().selection.total_size, 1000);
+}
+
+#[test]
+fn range_click_selects_between_the_anchor_and_the_click_in_display_order() {
+    let mut w = window();
+    let order: Vec<String> = w
+        .view()
+        .rows
+        .iter()
+        .filter(|r| r.source.as_str() == "home")
+        .map(|r| r.hit.published_path().to_string())
+        .collect();
+    assert!(order.len() >= 3);
+    // Rows are merged across Sources; take the full display order.
+    let all: Vec<(String, String)> = w
+        .view()
+        .rows
+        .iter()
+        .map(|r| {
+            (
+                r.source.as_str().to_string(),
+                r.hit.published_path().to_string(),
+            )
+        })
+        .collect();
+    click(&mut w, &all[1].0, &all[1].1, ClickModifier::Plain);
+    click(&mut w, &all[3].0, &all[3].1, ClickModifier::Range);
+    assert_eq!(selected_paths(&w), all[1..=3].to_vec());
+    // The anchor stays: a later range pivots on the same row.
+    click(&mut w, &all[0].0, &all[0].1, ClickModifier::Range);
+    assert_eq!(selected_paths(&w), all[0..=1].to_vec());
+}
+
+#[test]
+fn select_all_selects_every_shown_hit() {
+    let mut w = window();
+    w.send(Ev::SelectAll);
+    let v = w.view();
+    assert_eq!(v.selection.count as usize, v.rows.len());
+    assert!(v.rows.iter().all(|r| r.selected));
+}
+
+#[test]
+fn selection_survives_a_re_sort_and_new_pages() {
+    let mut w = window();
+    click(&mut w, "home", "/data/b.txt", ClickModifier::Plain);
+    w.send(Ev::ColumnClicked(
+        locate64_core::search_window::Column::Size,
+    ));
+    assert_eq!(
+        selected_paths(&w),
+        [("home".to_string(), "/data/b.txt".to_string())]
+    );
+    // The Server sends another page with more Hits.
+    w.send(Ev::ServerPageReceived {
+        generation: 1,
+        source: SourceId::new("m@a"),
+        offset: 5,
+        hits: tree().search(&Query::parse("c.txt").unwrap()),
+        total: 6,
+        capped: false,
+    });
+    assert_eq!(
+        selected_paths(&w),
+        [("home".to_string(), "/data/b.txt".to_string())]
+    );
+    assert_eq!(w.view().selection.count, 1);
+}
+
+#[test]
+fn native_action_bar_lists_file_actions_and_copy_path() {
+    let mut w = window();
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    let v = w.view();
+    let actions: Vec<Action> = v.actions.iter().map(|i| i.action).collect();
+    assert_eq!(
+        actions,
+        [
+            Action::Open,
+            Action::OpenFolder,
+            Action::CopyPath,
+            Action::OpenWith
+        ]
+    );
+}
+
+#[test]
+fn web_action_bar_lists_download_and_link_instead_of_file_actions() {
+    let mut w = window_with(
+        Platform {
+            web: true,
+            content_permission: true,
+        },
+        vec![],
+    );
+    click(&mut w, "m@a", "/data/a.txt", ClickModifier::Plain);
+    let actions: Vec<Action> = w.view().actions.iter().map(|i| i.action).collect();
+    assert_eq!(
+        actions,
+        [Action::CopyPath, Action::Download, Action::CopyLink]
+    );
+}
+
+fn item(w: &SearchWindow, action: Action) -> locate64_core::search_window::ActionItem {
+    w.view()
+        .actions
+        .into_iter()
+        .find(|i| i.action == action)
+        .unwrap()
+}
+
+#[test]
+fn file_actions_are_disabled_for_a_remote_hit_no_rule_maps() {
+    let mut w = window();
+    click(&mut w, "m@a", "/data/a.txt", ClickModifier::Plain);
+    for action in [Action::Open, Action::OpenFolder, Action::OpenWith] {
+        let i = item(&w, action);
+        assert!(!i.enabled, "{action:?}");
+        assert_eq!(i.disabled_reason.unwrap().id, "action-disabled-no-remap");
+    }
+    assert!(item(&w, Action::CopyPath).enabled);
+    assert!(item(&w, Action::CopyPath).disabled_reason.is_none());
+    // No path to check, so no existence check is asked for.
+    assert!(
+        !w.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Cmd::CheckPathsExist { .. }))
+    );
+}
+
+#[test]
+fn local_hit_file_actions_wait_for_the_existence_check() {
+    let mut w = window();
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::CheckPathsExist {
+            paths: vec!["/data/a.txt".into()]
+        }]
+    );
+    let i = item(&w, Action::Open);
+    assert!(!i.enabled);
+    assert_eq!(i.disabled_reason.unwrap().id, "action-checking-path");
+    w.send(Ev::PathsChecked {
+        results: vec![("/data/a.txt".into(), PathState::Exists)],
+    });
+    assert!(item(&w, Action::Open).enabled);
+    assert!(item(&w, Action::OpenFolder).enabled);
+    assert!(item(&w, Action::OpenWith).enabled);
+}
+
+#[test]
+fn a_missing_local_path_disables_file_actions_with_a_reason() {
+    let mut w = window();
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    w.send(Ev::PathsChecked {
+        results: vec![("/data/a.txt".into(), PathState::Missing)],
+    });
+    let i = item(&w, Action::Open);
+    assert!(!i.enabled);
+    let reason = i.disabled_reason.unwrap();
+    assert_eq!(reason.id, "action-disabled-path-missing");
+    assert_eq!(text_arg(&reason, "path").as_deref(), Some("/data/a.txt"));
+    assert!(item(&w, Action::CopyPath).enabled);
+}
+
+#[test]
+fn remapped_remote_hit_checks_the_remapped_path() {
+    let mut w = window_with(
+        Platform::default(),
+        vec![RemapRule::new("/data", "/mnt/nas")],
+    );
+    click(&mut w, "m@a", "/data/a.txt", ClickModifier::Plain);
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::CheckPathsExist {
+            paths: vec!["/mnt/nas/a.txt".into()]
+        }]
+    );
+    w.send(Ev::PathsChecked {
+        results: vec![("/mnt/nas/a.txt".into(), PathState::Exists)],
+    });
+    assert!(item(&w, Action::Open).enabled);
+}
+
+#[test]
+fn file_actions_need_every_selected_hit_to_be_reachable() {
+    let mut w = window();
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    click(&mut w, "m@a", "/data/b.txt", ClickModifier::Toggle);
+    w.send(Ev::PathsChecked {
+        results: vec![("/data/a.txt".into(), PathState::Exists)],
+    });
+    let i = item(&w, Action::Open);
+    assert!(!i.enabled);
+    assert_eq!(i.disabled_reason.unwrap().id, "action-disabled-no-remap");
+}
+
+#[test]
+fn open_emits_a_command_for_every_selected_hit_with_remapped_paths() {
+    let mut w = window_with(
+        Platform::default(),
+        vec![RemapRule::new("/data", "/mnt/nas")],
+    );
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    click(&mut w, "m@a", "/data/b.txt", ClickModifier::Toggle);
+    w.send(Ev::PathsChecked {
+        results: vec![
+            ("/data/a.txt".into(), PathState::Exists),
+            ("/mnt/nas/b.txt".into(), PathState::Exists),
+        ],
+    });
+    w.drain_commands();
+    w.send(Ev::ActionInvoked(Action::Open));
+    let cmds = w.drain_commands();
+    assert_eq!(cmds.len(), 1);
+    let Cmd::Open { targets } = &cmds[0] else {
+        panic!("{cmds:?}")
+    };
+    let mut got: Vec<(&str, &str)> = targets
+        .iter()
+        .map(|t: &ActionTarget| (t.source.as_str(), t.path.as_str()))
+        .collect();
+    got.sort();
+    assert_eq!(got, [("home", "/data/a.txt"), ("m@a", "/mnt/nas/b.txt")]);
+    let remote = targets.iter().find(|t| t.source.as_str() == "m@a").unwrap();
+    assert_eq!(remote.published_path, "/data/b.txt");
+    assert_eq!(remote.server.as_deref(), Some("a.test"));
+}
+
+#[test]
+fn invoking_a_disabled_action_does_nothing() {
+    let mut w = window();
+    click(&mut w, "m@a", "/data/a.txt", ClickModifier::Plain);
+    w.drain_commands();
+    w.send(Ev::ActionInvoked(Action::OpenFolder));
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn copy_path_copies_remapped_paths_of_every_selected_hit() {
+    let mut w = window_with(
+        Platform::default(),
+        vec![RemapRule::new("/data", "/mnt/nas")],
+    );
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    click(&mut w, "m@a", "/data/b.txt", ClickModifier::Toggle);
+    w.drain_commands();
+    w.send(Ev::ActionInvoked(Action::CopyPath));
+    let order: Vec<String> = w
+        .view()
+        .rows
+        .iter()
+        .filter(|r| r.selected)
+        .map(|r| r.path.clone())
+        .collect();
+    assert_eq!(order.len(), 2);
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::CopyToClipboard {
+            text: order.join("\n")
+        }]
+    );
+    assert!(order.contains(&"/mnt/nas/b.txt".to_string()));
+    assert!(order.contains(&"/data/a.txt".to_string()));
+}
+
+#[test]
+fn download_is_disabled_with_a_reason_without_the_content_permission() {
+    let mut w = window_with(
+        Platform {
+            web: true,
+            content_permission: false,
+        },
+        vec![],
+    );
+    click(&mut w, "m@a", "/data/a.txt", ClickModifier::Plain);
+    let i = item(&w, Action::Download);
+    assert!(!i.enabled);
+    assert_eq!(
+        i.disabled_reason.unwrap().id,
+        "action-disabled-no-content-permission"
+    );
+    w.drain_commands();
+    w.send(Ev::ActionInvoked(Action::Download));
+    assert!(w.drain_commands().is_empty());
+    assert!(item(&w, Action::CopyPath).enabled);
+    assert!(item(&w, Action::CopyLink).enabled);
+}
+
+#[test]
+fn download_and_link_emit_commands_with_permission() {
+    let mut w = window_with(
+        Platform {
+            web: true,
+            content_permission: true,
+        },
+        vec![],
+    );
+    click(&mut w, "m@a", "/data/a.txt", ClickModifier::Plain);
+    assert!(item(&w, Action::Download).enabled);
+    w.drain_commands();
+    w.send(Ev::ActionInvoked(Action::Download));
+    let cmds = w.drain_commands();
+    assert!(
+        matches!(&cmds[0], Cmd::Download { targets } if targets.len() == 1
+        && targets[0].published_path == "/data/a.txt")
+    );
+    w.send(Ev::ActionInvoked(Action::CopyLink));
+    let cmds = w.drain_commands();
+    assert!(matches!(&cmds[0], Cmd::CopyLink { targets } if targets.len() == 1));
+}
+
+#[test]
+fn context_menu_matches_the_action_bar_and_selects_an_unselected_hit() {
+    let mut w = window();
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    // Right-click inside the selection keeps it.
+    w.send(Ev::ContextMenuRequested {
+        hit: key("home", "/data/a.txt"),
+    });
+    let v = w.view();
+    assert_eq!(v.context_menu, v.actions);
+    // Right-click outside the selection selects that Hit alone.
+    w.send(Ev::ContextMenuRequested {
+        hit: key("home", "/data/c.txt"),
+    });
+    assert_eq!(
+        selected_paths(&w),
+        [("home".to_string(), "/data/c.txt".to_string())]
+    );
+    let v = w.view();
+    assert_eq!(v.context_menu, v.actions);
+}
+
+fn checks(w: &mut SearchWindow) -> Vec<Vec<String>> {
+    w.drain_commands()
+        .into_iter()
+        .filter_map(|c| match c {
+            Cmd::CheckPathsExist { paths } => Some(paths),
+            _ => None,
+        })
+        .collect()
+}
+
+fn answer(w: &mut SearchWindow, source: &str, hits_query: &str, generation: u64) {
+    w.send(Ev::LocalHitsReceived {
+        generation,
+        source: SourceId::new(source),
+        hits: tree().search(&Query::parse(hits_query).unwrap()),
+        capped: false,
+    });
+}
+
+fn settle_server(w: &mut SearchWindow, generation: u64, query: &str) {
+    w.send(Ev::ServerPauseElapsed { generation });
+    let hits = tree().search(&Query::parse(query).unwrap());
+    let total = hits.len() as u64;
+    w.send(Ev::ServerPageReceived {
+        generation,
+        source: SourceId::new("m@a"),
+        offset: 0,
+        hits,
+        total,
+        capped: false,
+    });
+    w.send(Ev::ServerSearchFinished {
+        generation,
+        source: SourceId::new("m@a"),
+    });
+}
+
+#[test]
+fn a_new_query_drops_selected_hits_that_are_replaced_and_they_stay_unselected() {
+    let mut w = window();
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    w.send(Ev::QueryChanged("c.txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 2 });
+    settle_server(&mut w, 2, "c.txt");
+    answer(&mut w, "home", "c.txt", 2);
+    let v = w.view();
+    assert_eq!(v.selection.count, 0);
+    assert!(v.selection_status.is_none());
+    assert!(v.actions.is_empty());
+    // The old Hit comes back with the old Query: still not selected.
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 3 });
+    settle_server(&mut w, 3, "txt");
+    answer(&mut w, "home", "txt", 3);
+    assert!(selected_paths(&w).is_empty());
+    assert!(w.view().actions.is_empty());
+}
+
+#[test]
+fn unchecking_a_source_drops_its_selected_hits() {
+    let mut w = window();
+    click(&mut w, "m@a", "/data/a.txt", ClickModifier::Plain);
+    w.send(Ev::SourceToggled {
+        source: SourceId::new("m@a"),
+        checked: false,
+    });
+    assert_eq!(w.view().selection.count, 0);
+    assert!(w.view().actions.is_empty());
+}
+
+#[test]
+fn a_dropped_anchor_does_not_anchor_a_range() {
+    let mut w = window();
+    click(&mut w, "m@a", "/data/a.txt", ClickModifier::Plain);
+    w.send(Ev::SourceToggled {
+        source: SourceId::new("m@a"),
+        checked: false,
+    });
+    click(&mut w, "home", "/data/b.txt", ClickModifier::Range);
+    assert_eq!(
+        selected_paths(&w),
+        [("home".to_string(), "/data/b.txt".to_string())]
+    );
+}
+
+#[test]
+fn checks_are_batched_in_one_command() {
+    let mut w = window();
+    w.send(Ev::SelectAll);
+    let batches = checks(&mut w);
+    assert_eq!(batches.len(), 1);
+    // Only the local Hits are reachable; the Server has no Remap rule.
+    let mut paths = batches[0].clone();
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            "/data/a.txt",
+            "/data/b.txt",
+            "/data/c.txt",
+            "/data/docs.txt"
+        ]
+    );
+}
+
+#[test]
+fn a_new_searchs_results_clear_confirmed_paths_and_check_again() {
+    let mut w = window();
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    w.send(Ev::PathsChecked {
+        results: vec![("/data/a.txt".into(), PathState::Exists)],
+    });
+    w.drain_commands();
+    assert!(item(&w, Action::Open).enabled);
+    w.send(Ev::QueryChanged("a.txt".into()));
+    assert!(checks(&mut w).is_empty());
+    answer(&mut w, "home", "a.txt", 2);
+    assert!(!item(&w, Action::Open).enabled);
+    assert_eq!(checks(&mut w), [vec!["/data/a.txt".to_string()]]);
+}
+
+#[test]
+fn changing_the_selection_forgets_paths_no_longer_selected() {
+    let mut w = window();
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    w.send(Ev::PathsChecked {
+        results: vec![("/data/a.txt".into(), PathState::Exists)],
+    });
+    click(&mut w, "home", "/data/b.txt", ClickModifier::Plain);
+    w.drain_commands();
+    // a.txt was forgotten: selecting it again asks again.
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    assert_eq!(checks(&mut w), [vec!["/data/a.txt".to_string()]]);
+}
+
+#[test]
+fn a_still_requested_path_is_asked_again_on_the_next_selection_event() {
+    let mut w = window();
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    assert_eq!(checks(&mut w).len(), 1);
+    // No answer yet; an unrelated event does not ask again.
+    w.send(Ev::CursorMoved(0));
+    assert!(checks(&mut w).is_empty());
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Toggle);
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Toggle);
+    assert!(!checks(&mut w).is_empty());
+}
+
+#[test]
+fn an_unreachable_path_disables_file_actions_with_its_own_reason() {
+    let mut w = window();
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    w.send(Ev::PathsChecked {
+        results: vec![("/data/a.txt".into(), PathState::Unreachable)],
+    });
+    let i = item(&w, Action::Open);
+    assert!(!i.enabled);
+    let reason = i.disabled_reason.unwrap();
+    assert_eq!(reason.id, "action-disabled-path-unreachable");
+    assert_eq!(text_arg(&reason, "path").as_deref(), Some("/data/a.txt"));
+}
+
+#[test]
+fn a_late_answer_for_a_deselected_path_is_ignored_and_reselecting_checks_again() {
+    let mut w = window();
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    w.drain_commands();
+    click(&mut w, "home", "/data/b.txt", ClickModifier::Plain);
+    w.drain_commands();
+    // a.txt is no longer selected; the host's answer arrives late.
+    w.send(Ev::PathsChecked {
+        results: vec![("/data/a.txt".into(), PathState::Exists)],
+    });
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    assert_eq!(checks(&mut w), [vec!["/data/a.txt".to_string()]]);
+    assert!(!item(&w, Action::Open).enabled);
+}
+
+#[test]
+fn typing_alone_does_not_check_the_selection_again() {
+    let mut w = window();
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    w.drain_commands();
+    w.send(Ev::QueryChanged("txt ".into()));
+    assert!(checks(&mut w).is_empty());
+}
+
+#[test]
+fn a_chip_edit_checks_once_when_the_new_results_arrive() {
+    use locate64_core::search_window::Chip;
+    let mut w = window();
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    w.send(Ev::PathsChecked {
+        results: vec![("/data/a.txt".into(), PathState::Exists)],
+    });
+    w.drain_commands();
+    w.send(Ev::ChipSet {
+        chip: Chip::Ext,
+        value: "txt".into(),
+    });
+    assert!(checks(&mut w).is_empty());
+    w.send(Ev::DebounceElapsed { generation: 2 });
+    answer(&mut w, "home", "txt", 2);
+    assert_eq!(checks(&mut w), [vec!["/data/a.txt".to_string()]]);
+}
+
+#[test]
+fn a_requested_path_the_host_left_out_is_unreachable_not_stuck_checking() {
+    let mut w = window();
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    click(&mut w, "home", "/data/b.txt", ClickModifier::Toggle);
+    w.drain_commands();
+    w.send(Ev::PathsChecked {
+        results: vec![("/data/a.txt".into(), PathState::Exists)],
+    });
+    let reason = item(&w, Action::Open).disabled_reason.unwrap();
+    assert_eq!(reason.id, "action-disabled-path-unreachable");
+    assert_eq!(text_arg(&reason, "path").as_deref(), Some("/data/b.txt"));
+}
+
+#[test]
+fn selection_survives_a_capped_re_sort_across_two_sources() {
+    let mut w = window();
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: SourceId::new("home"),
+        hits: tree().search(&Query::parse("txt").unwrap()),
+        capped: true,
+    });
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    click(&mut w, "m@a", "/data/b.txt", ClickModifier::Toggle);
+    w.drain_commands();
+    w.send(Ev::ColumnClicked(
+        locate64_core::search_window::Column::Size,
+    ));
+    let cmds = w.drain_commands();
+    for c in cmds {
+        match c {
+            Cmd::RunLocalSearch { generation, .. } => answer(&mut w, "home", "txt", generation),
+            Cmd::StartServerSearch { generation, .. } => {
+                // The Server answers later than the local Source.
+                assert_eq!(w.view().selection.count, 1);
+                w.send(Ev::ServerPageReceived {
+                    generation,
+                    source: SourceId::new("m@a"),
+                    offset: 0,
+                    hits: tree().search(&Query::parse("txt").unwrap()),
+                    total: 5,
+                    capped: false,
+                });
+                w.send(Ev::ServerSearchFinished {
+                    generation,
+                    source: SourceId::new("m@a"),
+                });
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(w.view().selection.count, 2);
+}
+
+#[test]
+fn selection_survives_a_paged_server_refresh() {
+    let mut w = window();
+    let page = |q: &str| tree().search(&Query::parse(q).unwrap());
+    w.send(Ev::ServerPageReceived {
+        generation: 1,
+        source: SourceId::new("m@a"),
+        offset: 5,
+        hits: page("b.txt"),
+        total: 6,
+        capped: false,
+    });
+    w.send(Ev::ServerSearchFinished {
+        generation: 1,
+        source: SourceId::new("m@a"),
+    });
+    click(&mut w, "m@a", "/data/b.txt", ClickModifier::Plain);
+    w.send(Ev::IndexUpdated {
+        source: SourceId::new("m@a"),
+    });
+    let started = w
+        .drain_commands()
+        .into_iter()
+        .any(|c| matches!(c, Cmd::StartServerSearch { .. }));
+    assert!(started);
+    // Page one replaces the Hits; the selected Hit is on a later page.
+    w.send(Ev::ServerPageReceived {
+        generation: 1,
+        source: SourceId::new("m@a"),
+        offset: 0,
+        hits: page("a.txt"),
+        total: 2,
+        capped: false,
+    });
+    w.send(Ev::ServerPageReceived {
+        generation: 1,
+        source: SourceId::new("m@a"),
+        offset: 1,
+        hits: page("b.txt"),
+        total: 2,
+        capped: false,
+    });
+    w.send(Ev::ServerSearchFinished {
+        generation: 1,
+        source: SourceId::new("m@a"),
+    });
+    assert_eq!(
+        selected_paths(&w),
+        [("m@a".to_string(), "/data/b.txt".to_string())]
+    );
+}
+
+#[test]
+fn selection_survives_the_synced_fallback() {
+    let mut w = window();
+    w.send(Ev::ServerSearchFinished {
+        generation: 1,
+        source: SourceId::new("m@a"),
+    });
+    w.send(Ev::LastSyncedChanged {
+        source: SourceId::new("m@a"),
+        age_secs: Some(60),
+    });
+    click(&mut w, "m@a", "/data/b.txt", ClickModifier::Plain);
+    w.send(Ev::IndexUpdated {
+        source: SourceId::new("m@a"),
+    });
+    w.drain_commands();
+    w.send(Ev::ServerSearchFailed {
+        generation: 1,
+        source: SourceId::new("m@a"),
+    });
+    // The Synced index answers.
+    answer(&mut w, "m@a", "txt", 1);
+    assert_eq!(
+        selected_paths(&w),
+        [("m@a".to_string(), "/data/b.txt".to_string())]
+    );
+}
