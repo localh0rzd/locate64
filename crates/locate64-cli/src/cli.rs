@@ -42,6 +42,45 @@ pub enum Command {
     /// from the same `LOCATE64_*` variables as `serve`. A self-signed
     /// certificate is accepted.
     Healthcheck(HealthcheckArgs),
+    /// Install, remove or show the OS timer that runs `locate64 update`
+    ///
+    /// The timer runs as your user, at low CPU and I/O priority, and writes
+    /// its output to `update.log` in the data directory. Linux uses a systemd
+    /// user timer.
+    Schedule(ScheduleArgs),
+}
+
+#[derive(Args)]
+pub struct ScheduleArgs {
+    /// Treat DIR as the user's home (for tests)
+    #[arg(long, global = true, hide = true, value_name = "DIR")]
+    pub home: Option<PathBuf>,
+    #[command(subcommand)]
+    pub action: ScheduleAction,
+}
+
+#[derive(Subcommand)]
+pub enum ScheduleAction {
+    /// Create or replace the schedule
+    Install(ScheduleInstallArgs),
+    /// Delete everything `install` created
+    Remove,
+    /// Show whether the timer is installed, its schedule, last run and last result
+    Status,
+}
+
+#[derive(Args)]
+#[command(group(ArgGroup::new("when").required(true).args(["daily", "every"])))]
+pub struct ScheduleInstallArgs {
+    /// Run every day at this local time, e.g. `03:00`
+    #[arg(long, value_name = "HH:MM", value_parser = crate::schedule_cmd::parse_daily)]
+    pub daily: Option<crate::schedule_cmd::Schedule>,
+    /// Run every N hours, e.g. `6h`
+    #[arg(long, value_name = "Nh", value_parser = crate::schedule_cmd::parse_every)]
+    pub every: Option<crate::schedule_cmd::Schedule>,
+    /// Print what would be created without writing anything
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Args)]
@@ -66,6 +105,9 @@ pub struct UpdateArgs {
     /// Wait for a running Update of the same Database instead of failing
     #[arg(long)]
     pub wait: bool,
+    /// Append one result line per run to this file
+    #[arg(long, value_name = "FILE")]
+    pub log: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]

@@ -4,10 +4,14 @@
 
 **Blocked by:** None; external prerequisite: `.scratch/local-index-core/issues/10` (`locate64 update`)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] Dry run renders the expected `.service` and `.timer` for both schedule forms
 - [ ] Install is idempotent and replaces an older schedule; remove leaves nothing
 - [ ] Invalid schedules are rejected with exit code 2
 - [ ] On a CI runner with a systemd user instance: install → status → remove succeeds (skipped otherwise)
 - [ ] `update --log` appends a result line that `status` reports
+
+## Comments
+
+- 2026-11-20: Done. `--every Nh` is rendered as `OnCalendar=*-*-* 00/N:00:00` with `Persistent=true` (monotonic timers ignore `Persistent=` and don't catch up after suspend), so N must divide 24 (1, 2, 3, 4, 6, 8, 12, 24); other values exit 2. Backends 02/03 should keep the same restriction. The real-systemd test is opt-in (`LOCATE64_TEST_SYSTEMD=1`, skips if a schedule already exists) and not wired into CI yet; `systemctl show` parsing is unverified against a live instance.

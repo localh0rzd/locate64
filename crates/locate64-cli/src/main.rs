@@ -5,6 +5,7 @@ mod healthcheck_cmd;
 mod output;
 mod privdrop;
 mod query_text;
+mod schedule_cmd;
 mod search_cmd;
 mod serve_cmd;
 mod update_cmd;
@@ -59,18 +60,23 @@ fn shell_word(p: &std::path::Path) -> String {
     }
 }
 
-fn load_env(cli: &Cli) -> Result<Env, Failure> {
+/// `--data-dir`, or the default data directory.
+pub(crate) fn resolve_data_dir(cli: &Cli) -> Result<PathBuf, Failure> {
+    match &cli.data_dir {
+        Some(p) => Ok(p.clone()),
+        None => locate64_core::default_data_dir()
+            .ok_or_else(|| Failure("cannot determine the data directory; use --data-dir".into())),
+    }
+}
+
+pub(crate) fn load_env(cli: &Cli) -> Result<Env, Failure> {
     let config_path = match &cli.config {
         Some(p) => p.clone(),
         None => locate64_core::default_config_path()
             .ok_or_else(|| Failure("cannot determine the config directory; use --config".into()))?,
     };
     let config = Config::load(&config_path)?;
-    let data_dir = match &cli.data_dir {
-        Some(p) => p.clone(),
-        None => locate64_core::default_data_dir()
-            .ok_or_else(|| Failure("cannot determine the data directory; use --data-dir".into()))?,
-    };
+    let data_dir = resolve_data_dir(cli)?;
     let mut hint_flags = String::new();
     if let Some(p) = &cli.config {
         hint_flags += &format!(" --config {}", shell_word(p));
@@ -91,7 +97,8 @@ fn main() -> ExitCode {
         // the Server's `--config` is its optional seed file, not the local config
         Command::Serve(args) => serve_cmd::run(&cli, args),
         Command::Healthcheck(args) => healthcheck_cmd::run(&cli, args),
-        Command::Update(args) => load_env(&cli).and_then(|env| update_cmd::run(&env, args)),
+        Command::Schedule(args) => schedule_cmd::run(&cli, args),
+        Command::Update(args) => update_cmd::run(&cli, args),
         Command::Search(args) => load_env(&cli).and_then(|env| search_cmd::run(&env, args)),
     };
     match result {
