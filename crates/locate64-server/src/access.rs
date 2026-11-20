@@ -210,7 +210,8 @@ struct CacheSlots {
 pub struct CacheStats {
     pub capacity: usize,
     pub entries: usize,
-    /// Approximate heap bytes of the cached views ([`Index::heap_size`]).
+    /// Approximate heap bytes of the cached views ([`Index::heap_size`]),
+    /// including each view's derived Folder size and Entry count columns.
     pub bytes: usize,
     pub evictions: u64,
     pub hits: u64,

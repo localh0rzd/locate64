@@ -4,7 +4,7 @@
 
 **Blocked by:** 04 (Rule-set views only add up what the viewer can see); external prerequisite: the `/api/v1` Server search API (paged and Streaming mode) must exist
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] Paged search responses include Folder size and Entry count for directory Hits
 - [ ] NDJSON Streaming mode Hits include the same fields as they stream

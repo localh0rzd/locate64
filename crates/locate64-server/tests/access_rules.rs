@@ -70,12 +70,22 @@ async fn harness() -> Harness {
 }
 
 async fn harness_seeded(users: impl FnOnce(&Seed) -> Vec<locate64_server::SeedUser>) -> Harness {
+    harness_searching(users, locate64_server::SearchSettings::default()).await
+}
+
+async fn harness_searching(
+    users: impl FnOnce(&Seed) -> Vec<locate64_server::SeedUser>,
+    search: locate64_server::SearchSettings,
+) -> Harness {
     let fixtures = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let seed = seed_with(users, fixtures.path());
-    let server = Server::start(ServerOptions::new(state.path().to_path_buf(), seed))
-        .await
-        .unwrap();
+    let server = Server::start(ServerOptions {
+        search,
+        ..ServerOptions::new(state.path().to_path_buf(), seed)
+    })
+    .await
+    .unwrap();
     let http = reqwest::Client::new();
     let base = format!("http://{}", server.addr());
     let admin = support::api_token_for(&http, &base, "admin", "pw", "t").await;
@@ -853,4 +863,187 @@ async fn a_deny_covering_every_allow_hides_the_database_name() {
         .await;
     assert_eq!((status, &err["code"]), (400, &json!("invalid_query")));
     assert_eq!(h.search(&kid, "").await["warnings"], json!([]));
+}
+
+// ---- Folder size in Server search (folder-size/09)
+
+/// The Hits of `query` over the `main` tree as a Local search of the Export for
+/// `rules` shows them: path -> (folder size, entry count) for directories.
+fn local_totals(rules: &locate64_core::RuleSet, query: &str) -> Vec<(String, u64, u64)> {
+    let index = common::index_of(main_tree());
+    let export = locate64_core::Index::load(index.export_for(rules).unwrap()).unwrap();
+    let mut out: Vec<_> = export
+        .search(&locate64_core::Query::parse(query).unwrap())
+        .iter()
+        .filter_map(|h| {
+            Some((
+                h.published_path().to_string(),
+                h.folder_size()?,
+                h.entry_count()?,
+            ))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn server_totals(body: &Value) -> Vec<(String, u64, u64)> {
+    let mut out: Vec<_> = body["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|h| h["type"] == "dir")
+        .map(|h| {
+            (
+                h["path"].as_str().unwrap().to_string(),
+                h["folder_size"].as_u64().unwrap(),
+                h["entry_count"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[tokio::test]
+async fn a_restricted_users_totals_equal_local_search_of_their_export_and_hide_hidden_content() {
+    let h = harness().await;
+    let kid = h.create_user("kid").await;
+    h.rule("kid", allow("main", None)).await;
+    h.rule("kid", deny("main", Some("/r/pub/secret"))).await;
+    h.rule("kid", deny("main", Some("/r/team/bob"))).await;
+    let rules = locate64_core::RuleSet::new()
+        .allow("/")
+        .unwrap()
+        .deny("/r/pub/secret")
+        .unwrap()
+        .deny("/r/team/bob")
+        .unwrap();
+
+    let mine = server_totals(&h.search(&kid, "type:dir").await);
+    assert_eq!(mine, local_totals(&rules, "type:dir"));
+    // 1 + 10 + 100 = 111 visible bytes under /r, the hidden 1000 and 7777 are not in it
+    assert!(mine.contains(&("/r".to_string(), 111, 6)), "{mine:?}");
+
+    // the unrestricted Admin sees the whole Index
+    let admin = server_totals(&h.search(&h.admin, "type:dir").await);
+    assert!(admin.contains(&("/r".to_string(), 8888, 10)), "{admin:?}");
+    assert_ne!(admin, mine);
+}
+
+const THRESHOLDS: [std::time::Duration; 2] = [
+    std::time::Duration::from_secs(3600),
+    std::time::Duration::ZERO,
+];
+
+fn searching(threshold: std::time::Duration) -> locate64_server::SearchSettings {
+    locate64_server::SearchSettings {
+        stream_threshold: threshold,
+        ..locate64_server::SearchSettings::default()
+    }
+}
+
+impl Harness {
+    /// Like `search`, but whichever mode answers: an NDJSON stream's Hits
+    /// are returned in the paged shape.
+    async fn search_either(&self, token: &str, query: &str) -> Value {
+        let r = self
+            .http
+            .post(format!("{}/api/v1/search", self.base))
+            .bearer_auth(token)
+            .json(&json!({"query": query}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        if r.headers()["content-type"] != "application/x-ndjson" {
+            return r.json().await.unwrap();
+        }
+        let text = r.text().await.unwrap();
+        let hits: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|l| l["type"] == "hits")
+            .flat_map(|l| l["hits"].as_array().unwrap().clone())
+            .collect();
+        json!({"hits": hits})
+    }
+}
+
+#[tokio::test]
+async fn type_dir_size_queries_use_the_users_rule_set_totals() {
+    for threshold in THRESHOLDS {
+        type_dir_size_queries_in(threshold).await;
+    }
+}
+
+async fn type_dir_size_queries_in(threshold: std::time::Duration) {
+    let h = harness_searching(|_| Vec::new(), searching(threshold)).await;
+    let kid = h.create_user("kid").await;
+    h.rule("kid", allow("main", None)).await;
+    h.rule("kid", deny("main", Some("/r/pub/secret"))).await;
+    // /r/pub is 1010 bytes for the Admin and 10 for the kid
+    let big = "type:dir size:>500 /r/pub";
+    let admin = h.search_either(&h.admin, big).await;
+    assert!(hit_paths(&admin).contains(&"/r/pub".to_string()));
+    let mine = h.search_either(&kid, big).await;
+    assert!(!hit_paths(&mine).contains(&"/r/pub".to_string()), "{mine}");
+    // and the other way round
+    let small = h.search_either(&kid, "type:dir size:<=10 /r/pub").await;
+    assert!(hit_paths(&small).contains(&"/r/pub".to_string()));
+    let small = h.search_either(&h.admin, "type:dir size:<=10 /r/pub").await;
+    assert!(!hit_paths(&small).contains(&"/r/pub".to_string()));
+    // `size:` alone still matches files only
+    let files = h.search_either(&kid, "size:>5").await;
+    assert!(
+        server_totals(&files).is_empty(),
+        "no directory without type:dir: {files}"
+    );
+}
+
+#[tokio::test]
+async fn streamed_directory_hits_carry_the_same_totals_as_paged_ones() {
+    let h = harness_searching(|_| Vec::new(), searching(std::time::Duration::ZERO)).await;
+    let kid = h.create_user("kid").await;
+    h.rule("kid", allow("main", None)).await;
+    h.rule("kid", deny("main", Some("/r/pub/secret"))).await;
+
+    for (token, root_size, root_count) in [(&h.admin, 8888, 10), (&kid, 7888, 8)] {
+        let r = h
+            .http
+            .post(format!("{}/api/v1/search", h.base))
+            .bearer_auth(token)
+            .json(&json!({"query": "type:dir"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.headers()["content-type"], "application/x-ndjson");
+        let streamed = h.search_either(token, "type:dir").await;
+        drop(r);
+        let streamed = server_totals(&streamed);
+        assert!(
+            streamed.contains(&("/r".to_string(), root_size, root_count)),
+            "{streamed:?}"
+        );
+
+        let (_, paged) = h
+            .send(
+                Method::POST,
+                "/api/v1/search",
+                token,
+                Some(json!({"query": "type:dir", "stream": false})),
+            )
+            .await;
+        assert_eq!(streamed, server_totals(&paged));
+    }
+    // a file Hit has no totals
+    let (_, files) = h
+        .send(
+            Method::POST,
+            "/api/v1/search",
+            &h.admin,
+            Some(json!({"query": "top.bin", "stream": false})),
+        )
+        .await;
+    assert!(hit(&files, "/r/top.bin")["folder_size"].is_null());
 }

@@ -254,6 +254,13 @@ fn remote_search_matches_local_search_in_every_format_and_exit_code() {
         &["mkv", "--count"],
         &["--ext", "mkv", "--type", "file"],
         &["--size", ">1k", "--db", "main"],
+        // directory Hits carry Folder size and Entry count
+        &["--type", "dir", "--json"],
+        &["--type", "dir", "--ndjson"],
+        &["--type", "dir", "--columns"],
+        &["--type", "dir", "--sort", "size", "--reverse", "--columns"],
+        &["", "--sort", "size", "--reverse", "--json"],
+        &["--type", "dir", "--size", ">1k", "--columns"],
         &["nothing-matches-this"],
         &["nothing-matches-this", "--count"],
         &["(unclosed"],
@@ -289,6 +296,32 @@ fn remote_search_matches_local_search_in_every_format_and_exit_code() {
             };
             assert_eq!(errors(&r), errors(&l), "{case:?}");
         }
+    }
+}
+
+#[test]
+fn remote_directory_hits_show_folder_size_and_entry_count() {
+    for threshold in [Duration::from_secs(3600), Duration::ZERO] {
+        let w = World::start(Tls::Off, threshold);
+        assert_eq!(w.login(&w.http_url(), &[]).status.code(), Some(0));
+        let out = w.run(
+            &["remote", "search", "sub", "--type", "dir", "--json"],
+            None,
+        );
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let hits: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+        let sub = &hits.as_array().unwrap()[0];
+        assert_eq!(sub["folder_size"], 90_010, "{sub}");
+        assert_eq!(sub["entry_count"], 2, "{sub}");
+        let cols = w.run(
+            &["remote", "search", "sub", "--type", "dir", "--columns"],
+            None,
+        );
+        assert!(
+            stdout(&cols).trim_start().starts_with("90010"),
+            "{}",
+            stdout(&cols)
+        );
     }
 }
 
