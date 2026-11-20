@@ -1,7 +1,8 @@
-//! Folder size in Streaming mode and local narrowing (folder-size/11): a
-//! complete result narrowed by `type:dir size:` is filtered on the client with
-//! the Folder sizes it already holds; a capped or incomplete one is searched
-//! again.
+//! Local narrowing (search-window/08, folder-size/11): a complete result is
+//! filtered on the client when the new Query ANDs on `type:`, `size:`, `ext:`,
+//! `path:` or absolute date conditions, and the Hits equal those of a fresh
+//! search of the same Index (directories by the Folder sizes they hold). A
+//! capped, incomplete, stale or otherwise undecidable result is searched again.
 mod common;
 use common::*;
 use locate64_core::search_window::{
@@ -732,4 +733,142 @@ fn losing_the_synced_index_while_unreachable_means_the_held_hits_are_searched_ag
     w.send(Ev::QueryChanged("r- type:dir size:>50".into()));
     w.send(Ev::EnterPressed);
     assert!(starts_server_search(&w.drain_commands()));
+}
+
+/// Files of several kinds, extensions, places and times, for narrowing by
+/// modifiers other than `type:` and `size:`.
+fn documents() -> Index {
+    index_of([
+        dir("/d", 1),
+        dir("/d/sub", 2),
+        file("/d/doc-a.txt", 10, 100),
+        file("/d/doc-b.md", 20, 1_700_000_000),
+        file("/d/doc-c.TXT", 30, 1_700_000_000),
+        file("/d/doc-noext", 40, 1_600_000_000),
+        file("/d/sub/doc-d.txt", 50, 1_700_000_000),
+        dir("/d/sub/doc-dir", 3),
+        file("/d/sub/doc-dir/e.txt", 60, 4),
+    ])
+}
+
+/// The Hits of the window, in path order.
+fn shown(w: &SearchWindow) -> Vec<Hit> {
+    let mut hits: Vec<Hit> = w.view().rows.iter().map(|r| r.hit.clone()).collect();
+    hits.sort_by(|a, b| a.published_path().cmp(b.published_path()));
+    hits
+}
+
+fn fresh(index: &Index, query: &str) -> Vec<Hit> {
+    let mut hits = search(index, query);
+    hits.sort_by(|a, b| a.published_path().cmp(b.published_path()));
+    hits
+}
+
+/// Narrows `old` to `new` on a Server window; `Some(hits)` when no Server
+/// search was requested.
+fn narrow(index: &Index, old: &str, new: &str) -> Option<Vec<Hit>> {
+    let mut w = server_window();
+    answer_server(&mut w, old, search(index, old), false);
+    w.send(Ev::QueryChanged(new.into()));
+    w.send(Ev::EnterPressed);
+    if starts_server_search(&w.drain_commands()) {
+        return None;
+    }
+    Some(shown(&w))
+}
+
+#[test]
+fn locally_narrowed_hits_equal_a_fresh_search_for_every_narrowing_modifier() {
+    let index = documents();
+    for (old, new) in [
+        ("doc", "doc ext:txt"),
+        ("doc", "doc ext:txt,md"),
+        ("doc", "doc -ext:txt"),
+        ("doc", "doc (ext:txt OR ext:md)"),
+        ("doc", "doc (ext:txt OR type:dir)"),
+        ("doc", "doc type:file"),
+        ("doc", "doc -type:dir"),
+        ("doc", "doc path:/d/sub"),
+        ("doc", "doc -path:sub"),
+        ("doc", "doc path:SUB"),
+        ("doc", "doc modified:>2020"),
+        ("doc", "doc modified:2023"),
+        ("doc", "doc modified:<2001"),
+        ("doc", "doc size:>25 -ext:txt"),
+        ("doc ext:txt", "doc ext:txt path:sub"),
+        ("doc modified:>2000", "doc modified:>2000 modified:<2024"),
+        ("doc fold:off", "doc fold:off ext:txt"),
+    ] {
+        let narrowed = narrow(&index, old, new).unwrap_or_else(|| panic!("{old} -> {new}"));
+        assert_eq!(narrowed, fresh(&index, new), "{old} -> {new}");
+    }
+}
+
+#[test]
+fn a_term_a_regex_or_anything_the_client_cannot_decide_goes_back_to_the_server() {
+    let index = documents();
+    for new in [
+        // Terms and regexes change the rank and highlights, and may match a
+        // Folded name through a Transform the client does not hold.
+        "doc a",
+        "doc -a",
+        "doc a OR ext:txt",
+        "doc ext:txt (a OR b)",
+        "doc regex:a",
+        "doc case:A",
+        // Another Source's view, or the Server's own clock.
+        "doc db:main",
+        "doc source:local",
+        "doc modified:<1d",
+        "doc ext:txt OR modified:<1d",
+        "doc created:>1d",
+        // `OR` binds loosest: this widens the Query.
+        "doc ext:txt OR ext:md",
+        // Meaning of the whole Query changes.
+        "doc case: ext:txt",
+        "doc fold:off ext:txt",
+    ] {
+        assert!(narrow(&index, "doc", new).is_none(), "{new}");
+    }
+}
+
+fn born(path: &str, btime: i64) -> locate64_core::Entry {
+    locate64_core::Entry {
+        btime: Some(btime),
+        ..file(path, 1, 1_700_000_000)
+    }
+}
+
+#[test]
+fn narrowing_by_birth_time_and_by_a_non_ascii_path_equals_a_fresh_search() {
+    let index = index_of([
+        dir("/D", 1),
+        dir("/D/Straße", 2),
+        born("/D/Straße/X.TXT", 1_000_000_000),
+        born("/D/Straße/y.txt", 1_700_000_000),
+        born("/D/doc-old.md", 900_000_000),
+        born("/D/doc-new.md", 1_800_000_000),
+        file("/D/doc-unborn.md", 1, 1_700_000_000),
+    ]);
+    for (old, new) in [
+        ("doc", "doc created:>2020"),
+        ("doc", "doc created:<2020"),
+        ("txt", "txt path:strasse"),
+        ("txt", "txt path:STRASSE"),
+        ("txt", "txt path:/D/Straße"),
+        ("txt", "txt ext:txt"),
+        ("x", "x path:strasse ext:txt"),
+    ] {
+        let narrowed = narrow(&index, old, new).unwrap_or_else(|| panic!("{old} -> {new}"));
+        assert_eq!(narrowed, fresh(&index, new), "{old} -> {new}");
+    }
+    // The cut-off splits the born files: the result is not vacuous.
+    let old = fresh(&index, "doc");
+    let newer = narrow(&index, "doc", "doc created:>2020").unwrap();
+    assert!(!newer.is_empty() && newer.len() < old.len());
+    let older = narrow(&index, "doc", "doc created:<2020").unwrap();
+    assert!(!older.is_empty() && older != newer);
+    // `path:strasse` folds the whole path like the engine folds each segment.
+    let in_strasse = narrow(&index, "txt", "txt path:strasse").unwrap();
+    assert_eq!(in_strasse.len(), 2);
 }

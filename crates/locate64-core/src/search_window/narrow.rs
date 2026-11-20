@@ -1,15 +1,15 @@
 //! Narrowing a complete result on the client, without a Server search.
 //!
-//! This is the seed of search-window/08: it recognises only a Query that
-//! ANDs `type:` and `size:` terms onto the Query that produced the held Hits
-//! (folder-size/11), filtering directory Hits by the Folder sizes they already
-//! carry. Search-window/08 generalises the recognised terms.
+//! A Query that ANDs more terms onto the Query that produced the held Hits is
+//! answered by filtering them, when the added terms are columns, extension or
+//! path conditions: those the engine can evaluate on a Hit with exactly the
+//! answer, rank and highlights a Server search would give. Directory Hits are
+//! filtered by the Folder sizes they already carry.
 
 use super::{SearchWindow, SourceState};
 use crate::hit::Hit;
-use crate::index::EntryKind;
-use crate::query::{Expr, ModifierValue, Query, SizeRange};
-use crate::search::scopes_to_dirs;
+use crate::query::{Expr, ModifierValue, Query};
+use crate::search::{HitMatcher, scopes_to_dirs};
 
 /// A Query as typed, with its parse.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,32 +63,32 @@ impl NarrowState {
     }
 }
 
-/// The terms a narrowing Query adds to its predecessor.
-struct NarrowingFilter {
-    types: Vec<EntryKind>,
-    sizes: Vec<SizeRange>,
+/// The terms a narrowing Query adds to its predecessor, decided by the
+/// engine's own evaluation so client and Server cannot disagree.
+struct NarrowingFilter<'q> {
+    added: Vec<&'q Expr>,
+    matcher: HitMatcher,
     /// The new Query's `size:` matches directories by Folder size.
     dir_scope: bool,
 }
 
-impl NarrowingFilter {
+impl NarrowingFilter<'_> {
     fn keeps(&self, hit: &Hit) -> bool {
-        self.types.iter().all(|k| *k == hit.kind())
-            && self.sizes.iter().all(|r| match hit.kind() {
-                EntryKind::File => hit.size().is_some_and(|s| r.contains(s)),
-                EntryKind::Dir if self.dir_scope => {
-                    hit.folder_size().is_some_and(|s| r.contains(s))
-                }
-                _ => false,
-            })
+        self.added
+            .iter()
+            .all(|e| self.matcher.matches(e, hit, self.dir_scope))
     }
 }
 
 /// What `new` adds to `old`, when every Hit of `new` is among the Hits of
-/// `old` and the added terms are all `type:` or `size:`; otherwise `None`.
+/// `old` and the added terms can be decided from the held Hits alone (see
+/// `HitMatcher`); otherwise `None`.
 /// Terms are compared by their text, so only an AND of the old terms with
 /// more qualifies: a removed term, an `OR` or a regrouped term does not.
-fn narrowing_filter(old: &SearchedQuery, new: &SearchedQuery) -> Option<NarrowingFilter> {
+fn narrowing_filter<'q>(
+    old: &SearchedQuery,
+    new: &'q SearchedQuery,
+) -> Option<NarrowingFilter<'q>> {
     let old_expr = old.parsed.expr()?;
     let new_expr = new.parsed.expr()?;
     if old.parsed.is_case_sensitive() != new.parsed.is_case_sensitive()
@@ -107,21 +107,8 @@ fn narrowing_filter(old: &SearchedQuery, new: &SearchedQuery) -> Option<Narrowin
         return None;
     }
     let dir_scope = scopes_to_dirs(new_expr);
-    let mut filter = NarrowingFilter {
-        types: Vec::new(),
-        sizes: Vec::new(),
-        dir_scope,
-    };
-    for (_, e) in remaining {
-        let Expr::Modifier(m) = e else {
-            return None;
-        };
-        match m.parsed() {
-            ModifierValue::Type(k) => filter.types.push(*k),
-            ModifierValue::Size(r) => filter.sizes.push(*r),
-            _ => return None,
-        }
-    }
+    let added: Vec<&Expr> = remaining.into_iter().map(|(_, e)| *e).collect();
+    let matcher = HitMatcher::new(&new.parsed, &added)?;
     let (mut has_size, mut has_relative_date) = (false, false);
     old_expr.for_each_modifier(&mut |m| match m.parsed() {
         ModifierValue::Size(_) => has_size = true,
@@ -139,7 +126,11 @@ fn narrowing_filter(old: &SearchedQuery, new: &SearchedQuery) -> Option<Narrowin
         // Hits that were filtered by it cannot stand in for the new one.
         return None;
     }
-    Some(filter)
+    Some(NarrowingFilter {
+        added,
+        matcher,
+        dir_scope,
+    })
 }
 
 impl SourceState {

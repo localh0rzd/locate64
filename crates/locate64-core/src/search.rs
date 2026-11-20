@@ -835,9 +835,9 @@ struct TermPattern<'p> {
     sensitive: bool,
 }
 
-fn term_pattern<'p>(t: &'p Term, c: &'p Candidate) -> TermPattern<'p> {
-    let sensitive = t.is_case_sensitive() || c.case_all;
-    let needles = c.needles.get(t);
+fn term_pattern<'p>(t: &'p Term, c: &'p impl Subject) -> TermPattern<'p> {
+    let sensitive = t.is_case_sensitive() || c.case_all();
+    let needles = c.needles().get(t);
     let (chars, needle) = if sensitive {
         (t.exact(), &needles.exact)
     } else {
@@ -1236,16 +1236,234 @@ struct Plan<'p> {
     rankless: bool,
 }
 
-fn term_matches(t: &Term, c: &Candidate) -> bool {
-    term_matches_original(t, c) || term_matches_folded(t, c)
+/// What `expr_matches` reads of the thing it evaluates: an Entry of an Index
+/// (a [`Candidate`]) or a [`Hit`] already in hand ([`HitSubject`]). One
+/// evaluator serves both, so a client narrowing Hits cannot drift from the
+/// engine.
+trait Subject {
+    fn case_all(&self) -> bool;
+    fn now(&self) -> i64;
+    fn kind(&self) -> EntryKind;
+    /// A file's size.
+    fn file_size(&self) -> u64;
+    fn folder_size(&self) -> Option<u64>;
+    fn mtime(&self) -> i64;
+    fn btime(&self) -> Option<i64>;
+    fn database(&self) -> Option<&str>;
+    fn name_text(&self, sensitive: bool) -> &str;
+    fn path_text(&self, sensitive: bool) -> &str;
+    fn path_chars(&self, sensitive: bool) -> &[char];
+    fn needles(&self) -> &TermNeedles;
+    fn and_order(&self) -> &AndOrder;
+    /// Whether the term matches through the Folded name.
+    fn matches_folded(&self, t: &Term) -> bool;
+}
+
+impl Subject for Candidate<'_> {
+    fn case_all(&self) -> bool {
+        self.case_all
+    }
+    fn now(&self) -> i64 {
+        self.ctx.now
+    }
+    fn kind(&self) -> EntryKind {
+        self.index.kind(self.i)
+    }
+    fn file_size(&self) -> u64 {
+        self.index.size(self.i)
+    }
+    fn folder_size(&self) -> Option<u64> {
+        self.index.folder_totals(self.i).map(|t| t.size)
+    }
+    fn mtime(&self) -> i64 {
+        self.index.mtime(self.i)
+    }
+    fn btime(&self) -> Option<i64> {
+        self.index.btime(self.i)
+    }
+    fn database(&self) -> Option<&str> {
+        self.index.database()
+    }
+    fn name_text(&self, sensitive: bool) -> &str {
+        self.index_name(sensitive)
+    }
+    fn path_text(&self, sensitive: bool) -> &str {
+        Candidate::path_text(self, sensitive)
+    }
+    fn path_chars(&self, sensitive: bool) -> &[char] {
+        Candidate::path_chars(self, sensitive)
+    }
+    fn needles(&self) -> &TermNeedles {
+        self.needles
+    }
+    fn and_order(&self) -> &AndOrder {
+        self.and_order
+    }
+    fn matches_folded(&self, t: &Term) -> bool {
+        term_matches_folded(t, self)
+    }
+}
+
+/// A [`Hit`] under evaluation by a client that holds no Index. It has no
+/// Transform, so it never matches through a Folded name: callers evaluate only
+/// what [`narrowable_on_hits`] accepts.
+struct HitSubject<'a> {
+    hit: &'a Hit,
+    case_all: bool,
+    needles: &'a TermNeedles,
+    and_order: &'a AndOrder,
+    name_folded: OnceCell<String>,
+    path_folded: OnceCell<String>,
+    path_exact_chars: OnceCell<Vec<char>>,
+    path_folded_chars: OnceCell<Vec<char>>,
+}
+
+impl Subject for HitSubject<'_> {
+    fn case_all(&self) -> bool {
+        self.case_all
+    }
+    /// Never meaningful: only a relative date reads the clock, and
+    /// `narrowable_on_hits` refuses those, so `HitMatcher` cannot hold one. An
+    /// absolute date ignores the value.
+    fn now(&self) -> i64 {
+        i64::MIN
+    }
+    fn kind(&self) -> EntryKind {
+        self.hit.kind()
+    }
+    fn file_size(&self) -> u64 {
+        self.hit.size().unwrap_or(0)
+    }
+    fn folder_size(&self) -> Option<u64> {
+        self.hit.folder_size()
+    }
+    fn mtime(&self) -> i64 {
+        self.hit.mtime()
+    }
+    fn btime(&self) -> Option<i64> {
+        self.hit.btime()
+    }
+    /// Only to satisfy the trait: `db:` is not narrowable.
+    fn database(&self) -> Option<&str> {
+        self.hit.database()
+    }
+    fn name_text(&self, sensitive: bool) -> &str {
+        if sensitive {
+            self.hit.name()
+        } else {
+            self.name_folded.get_or_init(|| case_fold(self.hit.name()))
+        }
+    }
+    fn path_text(&self, sensitive: bool) -> &str {
+        if sensitive {
+            self.hit.published_path()
+        } else {
+            self.path_folded
+                .get_or_init(|| case_fold(self.hit.published_path()))
+        }
+    }
+    fn path_chars(&self, sensitive: bool) -> &[char] {
+        let cell = if sensitive {
+            &self.path_exact_chars
+        } else {
+            &self.path_folded_chars
+        };
+        cell.get_or_init(|| self.path_text(sensitive).chars().collect())
+    }
+    /// Only to satisfy the trait: a term is not narrowable.
+    fn needles(&self) -> &TermNeedles {
+        self.needles
+    }
+    fn and_order(&self) -> &AndOrder {
+        self.and_order
+    }
+    /// Only to satisfy the trait: a term is not narrowable.
+    fn matches_folded(&self, _: &Term) -> bool {
+        false
+    }
+}
+
+/// Whether `e` can be decided from Hits alone, with the same answer, rank and
+/// highlights a search of the Index would give: only columns, the extension
+/// and the path, combined by `AND`, `OR`, `-` and groups. A term or regex
+/// would change the Hit's rank and match ranges (and a term may match a
+/// Folded name through a Transform only the Server holds); `db:` and
+/// `source:` name another view of the data; a relative date is read against
+/// the Server's clock; `case:` and `fold:` change how the whole Query reads.
+pub(crate) fn narrowable_on_hits(e: &Expr) -> bool {
+    match e {
+        Expr::Term(_) => false,
+        Expr::Modifier(m) => match m.parsed() {
+            ModifierValue::Type(_)
+            | ModifierValue::Size(_)
+            | ModifierValue::Path(_)
+            | ModifierValue::Ext(_) => true,
+            ModifierValue::Modified(r) | ModifierValue::Created(r) => !r.is_relative(),
+            ModifierValue::Regex(_)
+            | ModifierValue::Case(_)
+            | ModifierValue::FoldOff
+            | ModifierValue::Db(_)
+            | ModifierValue::Source(_) => false,
+        },
+        Expr::Not { operand, .. } => narrowable_on_hits(operand),
+        Expr::And { operands, .. } => operands.iter().all(narrowable_on_hits),
+        Expr::Or { alternatives, .. } => alternatives.iter().all(narrowable_on_hits),
+        Expr::Group { inner, .. } => narrowable_on_hits(inner),
+    }
+}
+
+/// Evaluates parts of a Query on Hits. It can only be built for parts that
+/// [`narrowable_on_hits`] accepts, so nothing it evaluates reads a term, the
+/// clock or a Database name.
+pub(crate) struct HitMatcher {
+    case_all: bool,
+    /// Never read: a narrowable part holds no term. Present for the trait.
+    needles: TermNeedles,
+    and_order: AndOrder,
+}
+
+impl HitMatcher {
+    /// The matcher for `parts` of `query`, or `None` when one of them cannot
+    /// be decided from Hits alone.
+    pub(crate) fn new(query: &Query, parts: &[&Expr]) -> Option<HitMatcher> {
+        parts
+            .iter()
+            .all(|e| narrowable_on_hits(e))
+            .then(|| HitMatcher {
+                case_all: query.is_case_sensitive(),
+                needles: TermNeedles::default(),
+                and_order: AndOrder::default(),
+            })
+    }
+
+    /// Whether `hit` satisfies `e`, one of the parts the matcher was built
+    /// for. `dir_scope` is whether a `size:` in `e` matches directories by
+    /// Folder size, as `scopes_to_dirs` of the whole Query says.
+    pub(crate) fn matches(&self, e: &Expr, hit: &Hit, dir_scope: bool) -> bool {
+        let subject = HitSubject {
+            hit,
+            case_all: self.case_all,
+            needles: &self.needles,
+            and_order: &self.and_order,
+            name_folded: OnceCell::new(),
+            path_folded: OnceCell::new(),
+            path_exact_chars: OnceCell::new(),
+            path_folded_chars: OnceCell::new(),
+        };
+        expr_matches(e, &subject, dir_scope)
+    }
+}
+
+fn term_matches(t: &Term, c: &impl Subject) -> bool {
+    term_matches_original(t, c) || c.matches_folded(t)
 }
 
 /// The term, as typed, against the original name (or path).
-fn term_matches_original(t: &Term, c: &Candidate) -> bool {
+fn term_matches_original(t: &Term, c: &impl Subject) -> bool {
     let p = term_pattern(t, c);
     match t.kind() {
-        TermKind::Substring => contains_text(c.index_name(p.sensitive), &p.needle.finder),
-        TermKind::Glob => glob_match_str(&p.needle.text, c.index_name(p.sensitive), false),
+        TermKind::Substring => contains_text(c.name_text(p.sensitive), &p.needle.finder),
+        TermKind::Glob => glob_match_str(&p.needle.text, c.name_text(p.sensitive), false),
         TermKind::Path if t.has_wildcards() => path_glob_match(p.chars, c.path_chars(p.sensitive)),
         TermKind::Path => contains_text(c.path_text(p.sensitive), &p.needle.finder),
     }
@@ -1397,47 +1615,41 @@ impl AndOrder {
 /// by a positive `type:dir` among the operands of an enclosing AND (and
 /// inherited by everything nested in that AND, including under `-` and `OR`);
 /// `OR` alternatives and negated `type:dir` never set it for their siblings.
-fn expr_matches(e: &Expr, c: &Candidate, dir_scope: bool) -> bool {
+fn expr_matches(e: &Expr, c: &impl Subject, dir_scope: bool) -> bool {
     match e {
         Expr::Term(t) => term_matches(t, c),
         Expr::Modifier(m) => match m.parsed() {
-            ModifierValue::Type(k) => *k == c.index.kind(c.i),
-            ModifierValue::Path(p) => p.matches(c.path_text(c.case_all), c.case_all),
+            ModifierValue::Type(k) => *k == c.kind(),
+            ModifierValue::Path(p) => p.matches(c.path_text(c.case_all()), c.case_all()),
             // Reads only the case-folded name, the form the prefilter already
             // brought into cache.
             ModifierValue::Ext(exts) => {
-                name_extension(c.index_name(false)).is_some_and(|ext| exts.iter().any(|e| e == ext))
+                name_extension(c.name_text(false)).is_some_and(|ext| exts.iter().any(|e| e == ext))
             }
-            ModifierValue::Modified(range) => range.contains(c.index.mtime(c.i), c.ctx.now),
-            ModifierValue::Created(range) => c
-                .index
-                .btime(c.i)
-                .is_some_and(|t| range.contains(t, c.ctx.now)),
-            ModifierValue::Size(range) => match c.index.kind(c.i) {
-                EntryKind::File => range.contains(c.index.size(c.i)),
-                EntryKind::Dir if dir_scope => c
-                    .index
-                    .folder_totals(c.i)
-                    .is_some_and(|t| range.contains(t.size)),
+            ModifierValue::Modified(range) => range.contains(c.mtime(), c.now()),
+            ModifierValue::Created(range) => c.btime().is_some_and(|t| range.contains(t, c.now())),
+            ModifierValue::Size(range) => match c.kind() {
+                EntryKind::File => range.contains(c.file_size()),
+                EntryKind::Dir if dir_scope => c.folder_size().is_some_and(|s| range.contains(s)),
                 _ => false,
             },
             ModifierValue::Case(Some(t)) => term_matches(t, c),
             ModifierValue::Case(None) | ModifierValue::FoldOff => true,
-            ModifierValue::Db(name) => c.index.database() == Some(name.as_str()),
+            ModifierValue::Db(name) => c.database() == Some(name.as_str()),
             ModifierValue::Source(name) => name.eq_ignore_ascii_case("local"),
             ModifierValue::Regex(r) => {
                 let text = if r.matches_path() {
                     c.path_text(true)
                 } else {
-                    c.index_name(true)
+                    c.name_text(true)
                 };
-                r.is_match(text, c.case_all)
+                r.is_match(text, c.case_all())
             }
         },
         Expr::Not { operand, .. } => !expr_matches(operand, c, dir_scope),
         Expr::And { operands, range } => {
             let scope = dir_scope || scopes_to_dirs(e);
-            match c.and_order.get(range) {
+            match c.and_order().get(range) {
                 // The length check keeps a stale or colliding order from
                 // skipping operands or indexing out of bounds.
                 Some(order) if order.len() == operands.len() => {
