@@ -293,6 +293,60 @@ pub enum SearchWindowEvent {
         /// Whether the Server capped the result.
         capped: bool,
     },
+    /// The header of an NDJSON stream arrived (ADR-0005): the Server search of
+    /// this Source is now in Streaming mode and has no pages. Replaces the
+    /// Source's Hits.
+    StreamStarted {
+        /// Search counter of the request that started the search (not an Index version).
+        generation: u64,
+        /// The Server Source.
+        source: SourceId,
+    },
+    /// A batch of a stream arrived: Hits in no particular order, each once.
+    /// They are inserted in sorted position.
+    StreamBatchReceived {
+        /// Search counter of the request that started the search (not an Index version).
+        generation: u64,
+        /// The Server Source.
+        source: SourceId,
+        /// The batch's Hits.
+        hits: Vec<Hit>,
+    },
+    /// The trailer of a stream arrived. Its totals replace the running count.
+    StreamTrailerReceived {
+        /// Search counter of the request that started the search (not an Index version).
+        generation: u64,
+        /// The Server Source.
+        source: SourceId,
+        /// How many Hits the Server found in all (at most its cap).
+        total: u64,
+        /// Whether the Server capped the result.
+        capped: bool,
+        /// Whether the search covered everything; `false` marks the result incomplete.
+        complete: bool,
+    },
+    /// A stream ended without a trailer (the connection was cut off). The
+    /// Hits received are kept and the result is marked incomplete.
+    StreamCutOff {
+        /// Search counter of the request that started the search (not an Index version).
+        generation: u64,
+        /// The Server Source.
+        source: SourceId,
+    },
+    /// The Cancel action of the Streaming status bar was activated.
+    StreamCancelRequested,
+    /// Esc was pressed in the results or the Query field: cancels a running
+    /// stream, and does nothing when there is none.
+    EscapePressed,
+    /// The host scrolled the list. Cheap; it fires on every scroll.
+    ScrollPositionChanged {
+        /// Index (into the view's `rows`) of the top visible row.
+        top_row: usize,
+        /// How many rows are visible.
+        visible_rows: usize,
+    },
+    /// The "↑ N new above" pill was activated: jump to the top.
+    NewAboveActivated,
     /// The last page of a Server search was received.
     ServerSearchFinished {
         /// Search counter of the request that started the search (not an Index version).
@@ -623,6 +677,22 @@ pub enum SourceHealth {
     Unreachable,
 }
 
+/// The Hit that stays fixed on screen while a stream inserts Hits.
+struct Anchor {
+    hit: Hit,
+    /// Position of the Hit's Source, the tiebreak of equal Hits.
+    source_pos: usize,
+}
+
+/// The Streaming part of the status bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Streaming {
+    /// The progress text (`status-streaming`, arg `count`: Hits received by
+    /// running streams so far). The status bar shows a Cancel action next to
+    /// it while this is present.
+    pub progress: Message,
+}
+
 /// One sidebar row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceRow {
@@ -717,6 +787,16 @@ pub struct ViewState {
     /// Status-bar text for the selection (`status-selection`, args `count`,
     /// `size` in bytes); `None` while nothing is selected.
     pub selection_status: Option<Message>,
+    /// Streaming progress and the Cancel action while a stream runs; `None`
+    /// otherwise.
+    pub streaming: Option<Streaming>,
+    /// Index into `rows` of the row the list should show at its top. The
+    /// model moves it while Streaming so the anchor row keeps its screen
+    /// position; hosts follow it.
+    pub scroll_top: usize,
+    /// Hits a stream inserted above the anchor row: the "↑ N new above" pill
+    /// shows while it is not zero.
+    pub new_above: u64,
     /// Action bar items; empty while nothing is selected.
     pub actions: Vec<ActionItem>,
     /// Context-menu items: always the same as `actions`.
@@ -746,6 +826,13 @@ struct SourceState {
     update_progress: Option<u8>,
     /// "Index updated" arrived while a search of this Source was running.
     refresh_pending: bool,
+    /// Its Server search is a stream that has not ended.
+    streaming: bool,
+    /// Its result came from a stream: in no order of the Server's, so a
+    /// re-sort never asks the Server again (ADR-0005).
+    streamed: bool,
+    /// The result is partial: cancelled, cut off, or reported incomplete.
+    incomplete: bool,
 }
 
 impl SourceState {
@@ -753,6 +840,18 @@ impl SourceState {
         self.hits.clear();
         self.total = 0;
         self.capped = false;
+        self.incomplete = false;
+        self.streamed = false;
+        self.streaming = false;
+    }
+
+    /// Whether a re-sort must search this Source again: its capped result
+    /// holds only the Hits found in the old order, and a search still running
+    /// would answer in it. Streamed results and running streams are unsorted
+    /// and are re-sorted locally instead (ADR-0005).
+    fn needs_search_on_resort(&self) -> bool {
+        self.checked
+            && ((self.capped && !self.streamed) || (self.is_searching() && !self.streaming))
     }
 
     fn is_searching(&self) -> bool {
@@ -853,6 +952,12 @@ pub struct SearchWindow {
     history_recorded: Option<u64>,
     /// Search counter a History pause timer was scheduled for.
     history_pause_scheduled: Option<u64>,
+    /// Index of the top visible row, as last reported or adjusted.
+    scroll_top: usize,
+    /// How many rows the host last reported visible.
+    visible_rows: usize,
+    /// Hits a stream inserted above the anchor row since the last jump to the top.
+    new_above: u64,
 }
 
 impl SearchWindow {
@@ -875,6 +980,9 @@ impl SearchWindow {
                     last_synced_age_secs: None,
                     update_progress: None,
                     refresh_pending: false,
+                    streaming: false,
+                    streamed: false,
+                    incomplete: false,
                 })
                 .collect(),
             query: String::new(),
@@ -904,6 +1012,9 @@ impl SearchWindow {
             history_open: false,
             history_recorded: None,
             history_pause_scheduled: None,
+            scroll_top: 0,
+            visible_rows: 0,
+            new_above: 0,
         }
     }
 
@@ -1065,6 +1176,103 @@ impl SearchWindow {
                 let any = !state.hits.is_empty();
                 self.note_hits(any);
             }
+            SearchWindowEvent::StreamStarted { generation, source } => {
+                let Some(pos) = self.accept_result(generation, &source) else {
+                    return;
+                };
+                if self.sources[pos].in_flight_generation != Some(generation) {
+                    return;
+                }
+                self.hits_revision += 1;
+                let state = &mut self.sources[pos];
+                state.clear_result();
+                state.streaming = true;
+                state.streamed = true;
+                state.health = SourceHealth::Reachable;
+            }
+            SearchWindowEvent::StreamBatchReceived {
+                generation,
+                source,
+                hits,
+            } => {
+                let Some(pos) = self.accept_stream(generation, &source) else {
+                    return;
+                };
+                let anchor = self.anchor();
+                if let Some(anchor) = &anchor {
+                    // Rows only arrive, so the anchor only moves down: by the
+                    // batch's Hits that sort before it.
+                    let order = self.sort;
+                    let anchor_key = hit_fold_key(order, &anchor.hit);
+                    let above = hits
+                        .iter()
+                        .filter(|h| {
+                            compare_hits(
+                                order,
+                                h,
+                                &hit_fold_key(order, h),
+                                &anchor.hit,
+                                &anchor_key,
+                            )
+                            .then(pos.cmp(&anchor.source_pos))
+                            .is_lt()
+                        })
+                        .count();
+                    self.scroll_top += above;
+                    self.new_above += above as u64;
+                }
+                self.sources[pos].hits.extend(hits);
+                self.sources[pos].total = self.sources[pos].hits.len() as u64;
+                self.hits_revision += 1;
+                let any = !self.sources[pos].hits.is_empty();
+                self.note_hits(any);
+            }
+            SearchWindowEvent::StreamTrailerReceived {
+                generation,
+                source,
+                total,
+                capped,
+                complete,
+            } => {
+                if let Some(pos) = self.accept_stream(generation, &source) {
+                    let state = &mut self.sources[pos];
+                    state.total = total;
+                    state.capped = capped;
+                    state.incomplete = !complete;
+                    state.streaming = false;
+                    self.finish_in_flight(pos, generation);
+                    self.rerun_if_refresh_pending(pos);
+                }
+            }
+            SearchWindowEvent::StreamCutOff { generation, source } => {
+                if let Some(pos) = self.accept_stream(generation, &source) {
+                    self.finish_in_flight(pos, generation);
+                    self.end_stream_incomplete(pos);
+                }
+            }
+            SearchWindowEvent::StreamCancelRequested | SearchWindowEvent::EscapePressed => {
+                for pos in 0..self.sources.len() {
+                    if !self.sources[pos].streaming {
+                        continue;
+                    }
+                    self.cancel_in_flight(pos);
+                    self.end_stream_incomplete(pos);
+                }
+            }
+            SearchWindowEvent::ScrollPositionChanged {
+                top_row,
+                visible_rows,
+            } => {
+                self.scroll_top = top_row;
+                self.visible_rows = visible_rows;
+                if top_row == 0 {
+                    self.new_above = 0;
+                }
+            }
+            SearchWindowEvent::NewAboveActivated => {
+                self.scroll_top = 0;
+                self.new_above = 0;
+            }
             SearchWindowEvent::ServerSearchFinished { generation, source } => {
                 if let Some(pos) = self.accept_result(generation, &source) {
                     self.finish_in_flight(pos, generation);
@@ -1081,6 +1289,8 @@ impl SearchWindow {
                         self.sources[pos].clear_result();
                         self.sources[pos].refresh_pending = false;
                         self.hits_revision += 1;
+                        self.scroll_top = 0;
+                        self.new_above = 0;
                         self.prune_selection();
                     } else if !was_checked {
                         self.search_source_if_started(pos);
@@ -1591,10 +1801,13 @@ impl SearchWindow {
                 SourceKind::Server => s.total,
             })
             .sum();
+        let incomplete = checked().any(|s| s.incomplete);
         let status = (!start && self.hits_generation == Some(self.generation) && !self.pending())
             .then(|| Message {
                 id: if capped {
                     "status-hit-count-capped"
+                } else if incomplete {
+                    "status-hit-count-incomplete"
                 } else {
                     "status-hit-count"
                 },
@@ -1604,7 +1817,25 @@ impl SearchWindow {
                 }],
             });
         let rows_empty = rows.is_empty();
+        let rows_len = rows.len();
+        let streaming = (self.hits_generation == Some(self.generation))
+            .then(|| {
+                let streams: Vec<&SourceState> = checked().filter(|s| s.streaming).collect();
+                (!streams.is_empty()).then(|| {
+                    let received = streams.iter().map(|s| s.hits.len() as u64).sum();
+                    Streaming {
+                        progress: Message {
+                            id: "status-streaming",
+                            args: vec![("count", MessageArg::Number(received))],
+                        },
+                    }
+                })
+            })
+            .flatten();
         ViewState {
+            streaming,
+            scroll_top: self.scroll_top.min(rows_len.saturating_sub(1)),
+            new_above: self.new_above,
             selection_status: (selection.count > 0).then(|| Message {
                 id: "status-selection",
                 args: vec![
@@ -1626,7 +1857,7 @@ impl SearchWindow {
             show_source_column: checked().count() > 1,
             rows,
             notice: self.notice(start, rows_empty, status.is_some()),
-            complete: status.is_some() && !capped,
+            complete: status.is_some() && !capped && !incomplete,
             elapsed_ms: if status.is_some() {
                 checked()
                     .filter_map(|s| s.elapsed.filter(|(g, _)| *g == self.generation))
@@ -1805,30 +2036,49 @@ impl SearchWindow {
     /// returned in the old order, and a search still running would answer in
     /// it, so both are searched again in the new one, starting at once like
     /// Enter; a complete result is just re-sorted when the view is built.
+    /// The exception is a stream (ADR-0005): its Hits come unsorted, so a
+    /// running or capped stream is only re-sorted here, never searched again.
+    /// While one is held, the search keeps its generation and only the Sources
+    /// that need it are searched again.
     fn set_sort(&mut self, sort: Order) {
         if sort == self.sort {
             return;
         }
         self.sort = sort;
-        if self.is_start_panel()
-            || !self
-                .sources
-                .iter()
-                .any(|s| s.checked && (s.capped || s.is_searching()))
-        {
+        self.scroll_top = 0;
+        self.new_above = 0;
+        if self.is_start_panel() || !self.sources.iter().any(|s| s.needs_search_on_resort()) {
             return;
         }
-        self.generation += 1;
-        self.server_pause_scheduled = false;
+        let keeps_stream = self
+            .sources
+            .iter()
+            .any(|s| s.checked && (s.streaming || s.streamed));
+        if !keeps_stream {
+            self.generation += 1;
+            self.server_pause_scheduled = false;
+            for pos in 0..self.sources.len() {
+                self.cancel_in_flight(pos);
+                self.sources[pos].local_in_flight = false;
+            }
+            // Previous rows stay until the new search answers.
+            self.local_started = false;
+            self.server_started = false;
+            self.start_local();
+            self.start_server();
+            return;
+        }
         for pos in 0..self.sources.len() {
+            if !self.sources[pos].needs_search_on_resort() {
+                continue;
+            }
             self.cancel_in_flight(pos);
             self.sources[pos].local_in_flight = false;
+            match self.sources[pos].source.kind {
+                SourceKind::Local => self.run_local(pos),
+                SourceKind::Server => self.run_server(pos),
+            }
         }
-        // Previous rows stay until the new search answers.
-        self.local_started = false;
-        self.server_started = false;
-        self.start_local();
-        self.start_server();
     }
 
     /// The message that replaces the list, if any.
@@ -1957,8 +2207,51 @@ impl SearchWindow {
             self.sources.iter_mut().for_each(SourceState::clear_result);
             self.hits_revision += 1;
             self.hits_generation = Some(generation);
+            self.scroll_top = 0;
+            self.new_above = 0;
         }
         Some(pos)
+    }
+
+    /// Like `accept_result`, for a Source whose stream is still running.
+    fn accept_stream(&mut self, generation: u64, source: &SourceId) -> Option<usize> {
+        let pos = self.accept_result(generation, source)?;
+        let state = &self.sources[pos];
+        (state.streaming && state.in_flight_generation == Some(generation)).then_some(pos)
+    }
+
+    /// Ends a Source's stream with what it has, marked incomplete.
+    fn end_stream_incomplete(&mut self, pos: usize) {
+        let state = &mut self.sources[pos];
+        state.total = state.hits.len() as u64;
+        state.incomplete = true;
+        state.streaming = false;
+        state.refresh_pending = false;
+    }
+
+    /// The Hit that stays fixed on screen while a stream inserts Hits, with
+    /// its Source's position: the selected row (the one last clicked, else
+    /// the topmost) if it is visible, otherwise the top visible row.
+    fn anchor(&self) -> Option<Anchor> {
+        let rows = self.ordered_rows();
+        let visible = self.scroll_top..self.scroll_top + self.visible_rows;
+        let selected = self
+            .range_anchor
+            .as_ref()
+            .filter(|k| self.selection.contains(k))
+            .and_then(|k| rows.iter().position(|d| &d.row.key() == k))
+            .filter(|i| visible.contains(i))
+            .or_else(|| {
+                rows.iter()
+                    .position(|d| d.row.selected)
+                    .filter(|i| visible.contains(i))
+            });
+        let at = selected.or_else(|| (self.scroll_top < rows.len()).then_some(self.scroll_top))?;
+        let row = &rows[at].row;
+        Some(Anchor {
+            hit: row.hit.clone(),
+            source_pos: self.position_of(&row.source)?,
+        })
     }
 
     /// A Server search for the current Query is waiting to start or still running.
@@ -1973,6 +2266,7 @@ impl SearchWindow {
     }
 
     fn cancel_in_flight(&mut self, pos: usize) {
+        self.sources[pos].streaming = false;
         if let Some(generation) = self.sources[pos].in_flight_generation.take() {
             self.commands.push(SearchWindowCommand::CancelServerSearch {
                 generation,
@@ -2023,6 +2317,7 @@ impl SearchWindow {
             return self.run_local(pos);
         }
         self.sources[pos].in_flight_generation = Some(self.generation);
+        self.sources[pos].streamed = false;
         self.commands.push(SearchWindowCommand::StartServerSearch {
             generation: self.generation,
             source: self.sources[pos].source.id.clone(),
@@ -2065,6 +2360,7 @@ impl SearchWindow {
         let state = &mut self.sources[pos];
         if state.in_flight_generation == Some(generation) {
             state.in_flight_generation = None;
+            state.streaming = false;
         }
     }
 
