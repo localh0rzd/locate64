@@ -4,9 +4,13 @@
 
 **Blocked by:** 03
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] A full sign-in against the stub provider yields a working session
 - [ ] State/nonce mismatches and invalid tokens are rejected
 - [ ] Mapping to an existing User works; auto-creation follows the setting
 - [ ] OIDC Users are subject to their Access rules
+
+## Comments
+
+- Decision (server/12): an ID token that maps to the name `admin` is refused, so a provider's directory can never hand out the Admin account; the Admin signs in with a password. Header auth (server/11) does not have this rule: a trusted header value `admin` is the Admin. The inconsistency is deliberate (the proxy is operator-controlled, a provider's user names may not be) and may be revisited.

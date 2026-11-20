@@ -18,6 +18,12 @@ pub struct Store {
 #[derive(Debug)]
 pub struct StoreError(pub String);
 
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 impl From<rusqlite::Error> for StoreError {
     fn from(e: rusqlite::Error) -> Self {
         StoreError(e.to_string())
@@ -887,11 +893,16 @@ impl Store {
         Ok(users)
     }
 
-    /// The User a trusted header names, when they may use the Server: an
-    /// existing enabled User, or, with `auto_create`, a new passwordless
-    /// non-Admin one. A disabled User, an unknown one without
-    /// `auto_create` and a name that is no User name give `None`.
-    pub fn header_user(&self, name: &str, auto_create: bool) -> Result<Option<String>, StoreError> {
+    /// The User an external sign-in (a trusted header, OIDC) names, when
+    /// they may use the Server: an existing enabled User, or, with
+    /// `auto_create`, a new passwordless non-Admin one. A disabled User, an
+    /// unknown one without `auto_create` and a name that is no User name
+    /// give `None`.
+    pub fn external_user(
+        &self,
+        name: &str,
+        auto_create: bool,
+    ) -> Result<Option<String>, StoreError> {
         let mut conn = self.conn.lock().unwrap();
         let disabled_in = |c: &rusqlite::Connection| -> Result<Option<bool>, StoreError> {
             Ok(c.query_row(

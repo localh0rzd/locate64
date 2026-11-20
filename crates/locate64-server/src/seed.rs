@@ -383,6 +383,95 @@ fn take_header_auth(
     Ok((header_auth, trusted))
 }
 
+/// A trimmed, non-empty string setting.
+fn trimmed(
+    table: &mut toml::Table,
+    key: &str,
+    var: &str,
+    env: Env,
+) -> Result<Option<String>, StartError> {
+    Ok(take_string(table, key, var, env)?
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty()))
+}
+
+/// The OIDC settings: `oidc_issuer` switches OIDC on and needs
+/// `oidc_client_id` and a redirect (`oidc_external_url` or
+/// `oidc_redirect_url`); the rest is optional. `None` when no issuer is set.
+fn take_oidc(
+    table: &mut toml::Table,
+    env: Env,
+    base_path: &crate::BasePath,
+) -> Result<Option<crate::OidcSettings>, StartError> {
+    let issuer = trimmed(table, "oidc_issuer", "LOCATE64_OIDC_ISSUER", env)?;
+    let client_id = trimmed(table, "oidc_client_id", "LOCATE64_OIDC_CLIENT_ID", env)?;
+    let client_secret = take_string(
+        table,
+        "oidc_client_secret",
+        "LOCATE64_OIDC_CLIENT_SECRET",
+        env,
+    )?;
+    let external_url = trimmed(
+        table,
+        "oidc_external_url",
+        "LOCATE64_OIDC_EXTERNAL_URL",
+        env,
+    )?;
+    let redirect_url = trimmed(
+        table,
+        "oidc_redirect_url",
+        "LOCATE64_OIDC_REDIRECT_URL",
+        env,
+    )?;
+    let scopes = trimmed(table, "oidc_scopes", "LOCATE64_OIDC_SCOPES", env)?;
+    let user_claim = trimmed(table, "oidc_user_claim", "LOCATE64_OIDC_USER_CLAIM", env)?;
+    let auto_create = take_bool(table, "oidc_auto_create", "LOCATE64_OIDC_AUTO_CREATE", env)?;
+    let ca_file = trimmed(table, "oidc_ca_file", "LOCATE64_OIDC_CA_FILE", env)?;
+    let allow_http = take_bool(table, "oidc_allow_http", "LOCATE64_OIDC_ALLOW_HTTP", env)?;
+    let Some(issuer) = issuer else {
+        let stray = client_id.is_some()
+            || client_secret.is_some()
+            || external_url.is_some()
+            || redirect_url.is_some()
+            || scopes.is_some()
+            || user_claim.is_some()
+            || ca_file.is_some()
+            || allow_http == Some(true)
+            || auto_create == Some(true);
+        return if stray {
+            Err(seed_error(
+                "oidc_issuer",
+                "OIDC settings are present but `oidc_issuer` is not set",
+            ))
+        } else {
+            Ok(None)
+        };
+    };
+    let settings = crate::OidcSettings {
+        issuer,
+        client_id: client_id.unwrap_or_default(),
+        client_secret: client_secret.filter(|s| !s.is_empty()),
+        external_url,
+        redirect_url,
+        scopes: scopes
+            .map(|s| {
+                s.split(|c: char| c == ',' || c.is_whitespace())
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        user_claim: user_claim.unwrap_or_default(),
+        auto_create: auto_create.unwrap_or(false),
+        allow_http: allow_http.unwrap_or(false),
+        ca_file: ca_file.map(Into::into),
+    };
+    settings
+        .validate(base_path)
+        .map_err(|e| seed_error("oidc", e))?;
+    Ok(Some(settings))
+}
+
 /// The TLS setting: `off` serves plain HTTP; `tls_cert` and `tls_key` name
 /// the PEM files to use; with neither, a self-signed certificate is kept in
 /// the data directory.
@@ -473,6 +562,32 @@ fn take_tls(table: &mut toml::Table, env: Env) -> Result<crate::Tls, StartError>
 ///   `LOCATE64_TRUSTED_HEADER_AUTO_CREATE` / `trusted_header_auto_create`
 ///   (a header User who does not exist is created on first sign-in instead
 ///   of refused, default false);
+/// - OIDC sign-in, off unless `LOCATE64_OIDC_ISSUER` / `oidc_issuer` (the
+///   provider's issuer URL; discovery reads its
+///   `/.well-known/openid-configuration`) is set, which then also needs
+///   `LOCATE64_OIDC_CLIENT_ID` / `oidc_client_id` and the public address of
+///   the Server for the redirect: `LOCATE64_OIDC_EXTERNAL_URL` /
+///   `oidc_external_url` (e.g. `https://files.example.com`; the base path and
+///   `/api/v1/oidc/callback` are appended), or the whole URL in
+///   `LOCATE64_OIDC_REDIRECT_URL` / `oidc_redirect_url`, which wins. Register
+///   that redirect URL with the provider. Optional:
+///   `LOCATE64_OIDC_CLIENT_SECRET` / `oidc_client_secret` (none for a public
+///   client; never logged), `LOCATE64_OIDC_SCOPES` / `oidc_scopes` (space or
+///   comma separated; `openid` is always asked for), `LOCATE64_OIDC_USER_CLAIM`
+///   / `oidc_user_claim` (the ID token claim that names the User, default
+///   `sub`, which is stable and cannot be chosen by the user; `email` is
+///   accepted when the provider marks it verified; `preferred_username` is
+///   only safe where users cannot pick or change it, since whoever holds a
+///   name signs in as that User; names match case-sensitively and the Admin
+///   cannot sign in this way), `LOCATE64_OIDC_AUTO_CREATE` /
+///   `oidc_auto_create` (create a User on first sign-in instead of refusing,
+///   default false), `LOCATE64_OIDC_ALLOW_HTTP` / `oidc_allow_http` (the
+///   issuer and the endpoints it announces must be `https` unless they are
+///   on a loopback host or this is true, default false) and
+///   `LOCATE64_OIDC_CA_FILE` / `oidc_ca_file` (a PEM file of extra CA
+///   certificates to trust besides the bundled web roots, for a provider
+///   behind a private CA). ID tokens must be signed with RS256. Sign-in
+///   starts at `GET /api/v1/oidc/login`;
 /// - `LOCATE64_SHUTDOWN_GRACE_SECONDS` / `shutdown_grace_seconds` (how long a
 ///   shutdown lets requests and Updates finish, default 10).
 ///
@@ -589,6 +704,7 @@ pub fn resolve(
         .map(|p| crate::BasePath::parse(&p).map_err(|e| seed_error("base_path", e)))
         .transpose()?
         .unwrap_or_default();
+    let oidc = take_oidc(&mut table, env, &base_path)?;
     let mut shutdown_grace = std::time::Duration::from_secs(10);
     if let Some(n) = take_count_or_zero(
         &mut table,
@@ -713,5 +829,6 @@ pub fn resolve(
         events,
         header_auth,
         trusted_proxies,
+        oidc,
     })
 }

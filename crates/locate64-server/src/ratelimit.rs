@@ -32,7 +32,7 @@ pub struct Attempt {
 
 /// What an address is limited as: IPv4 addresses one by one, IPv6 ones by
 /// /64, since one host or site commonly holds a whole /64.
-fn key_of(addr: IpAddr) -> IpAddr {
+pub(crate) fn key_of(addr: IpAddr) -> IpAddr {
     match addr.to_canonical() {
         IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & (u128::MAX << 64)).into()),
         v4 => v4,

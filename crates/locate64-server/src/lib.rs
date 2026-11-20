@@ -8,6 +8,9 @@ mod databases_api;
 mod definitions;
 mod error;
 mod events;
+mod jwt;
+mod oidc;
+mod outbound;
 mod ratelimit;
 mod results;
 mod saved_searches;
@@ -23,6 +26,7 @@ mod updates;
 pub use access::{Effect, Permission};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use events::EventSettings;
+pub use oidc::OidcSettings;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -49,6 +53,8 @@ pub struct ServerOptions {
     /// Peers trusted to send the header and `X-Forwarded-For`; empty
     /// trusts nobody.
     pub trusted_proxies: TrustedProxies,
+    /// OIDC sign-in; off unless set.
+    pub oidc: Option<OidcSettings>,
     pub tls: Tls,
     /// Every route, `/healthz` included, lives under this prefix (`/locate64`);
     /// empty serves at the root.
@@ -201,6 +207,7 @@ impl ServerOptions {
             events: EventSettings::default(),
             header_auth: HeaderAuth::default(),
             trusted_proxies: TrustedProxies::default(),
+            oidc: None,
             tls: Tls::Off,
             base_path: BasePath::default(),
             shutdown_grace: std::time::Duration::from_secs(10),
@@ -433,6 +440,15 @@ impl Server {
         };
         let base_path = options.base_path;
         let acceptor = tls::acceptor(&options.tls, &options.data_dir, &log)?;
+        let oidc = options
+            .oidc
+            .clone()
+            .map(|settings| oidc::Oidc::new(settings, &base_path))
+            .transpose()
+            .map_err(|problem| StartError::Seed {
+                entity: "oidc".into(),
+                problem,
+            })?;
         let state = api::AppState::new(
             store,
             setup_token,
@@ -447,6 +463,7 @@ impl Server {
                 events: options.events.clone(),
                 header_auth: options.header_auth.clone(),
                 trusted_proxies: options.trusted_proxies.clone(),
+                oidc,
             },
         );
         let app = if base_path.as_str().is_empty() {

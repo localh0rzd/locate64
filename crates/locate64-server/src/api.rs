@@ -71,6 +71,7 @@ pub struct Deployment {
     pub events: crate::EventSettings,
     pub header_auth: crate::HeaderAuth,
     pub trusted_proxies: crate::TrustedProxies,
+    pub oidc: Option<crate::oidc::Oidc>,
 }
 
 /// Compares without stopping at the first difference.
@@ -205,7 +206,7 @@ impl AppState {
         let found = match &user.credential {
             Credential::Bearer(token) => self.store.api_token_user(&hash_secret(token)),
             Credential::Session(secret) => self.store.session_user(&hash_secret(secret), now),
-            Credential::Header(name) => self.store.header_user(name, false),
+            Credential::Header(name) => self.store.external_user(name, false),
             Credential::Refused | Credential::None => return false,
         };
         found.ok().flatten().as_deref() == Some(user.username.as_str())
@@ -213,6 +214,10 @@ impl AppState {
 
     pub(crate) fn header_auth(&self) -> &crate::HeaderAuth {
         &self.deployment.header_auth
+    }
+
+    pub(crate) fn oidc(&self) -> Option<&crate::oidc::Oidc> {
+        self.deployment.oidc.as_ref()
     }
 
     pub(crate) fn trusted_proxies(&self) -> &crate::TrustedProxies {
@@ -227,7 +232,30 @@ impl AppState {
         self.updates.is_idle()
     }
 
-    fn cookie(&self, value: &str, max_age: u64) -> axum::http::HeaderValue {
+    pub(crate) fn base_path(&self) -> &str {
+        self.deployment.base_path.as_str()
+    }
+
+    /// A cookie other than the session's, with the Server's `Secure` rule.
+    pub(crate) fn cookie_named(
+        &self,
+        name: &str,
+        value: &str,
+        max_age: u64,
+        path: &str,
+        same_site: crate::auth::SameSite,
+    ) -> axum::http::HeaderValue {
+        crate::auth::cookie_header(
+            name,
+            value,
+            max_age,
+            self.deployment.secure_cookies,
+            path,
+            same_site,
+        )
+    }
+
+    pub(crate) fn cookie(&self, value: &str, max_age: u64) -> axum::http::HeaderValue {
         session_cookie_header(
             value,
             max_age,
@@ -359,6 +387,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .method_not_allowed_fallback(|| async { ApiError::method_not_allowed() })
         .merge(crate::databases_api::routes())
         .merge(crate::saved_searches::routes())
+        .merge(crate::oidc::routes())
         .with_state(state)
 }
 
@@ -1244,6 +1273,7 @@ mod tests {
                 base_path: crate::BasePath::default(),
                 events: crate::EventSettings::default(),
                 header_auth: crate::HeaderAuth::default(),
+                oidc: None,
                 trusted_proxies: crate::TrustedProxies::default(),
             },
         );

@@ -4,7 +4,7 @@ use crate::api::AppState;
 use crate::error::ApiError;
 use crate::store::hash_secret;
 use axum::extract::{ConnectInfo, FromRequestParts};
-use axum::http::{HeaderValue, Method, StatusCode, header, request::Parts};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts};
 use rand::RngExt;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -48,11 +48,55 @@ pub fn session_cookie_header(
     base_path: &str,
 ) -> HeaderValue {
     let path = if base_path.is_empty() { "/" } else { base_path };
+    cookie_header(
+        SESSION_COOKIE,
+        value,
+        max_age,
+        secure,
+        path,
+        SameSite::Strict,
+    )
+}
+
+/// A cookie's `SameSite` mode.
+#[derive(Clone, Copy)]
+pub enum SameSite {
+    Strict,
+    /// For cookies a cross-site navigation must bring along (the OIDC
+    /// callback).
+    Lax,
+}
+
+/// A `Set-Cookie` value: HttpOnly, with the given path and `SameSite` mode.
+pub fn cookie_header(
+    name: &str,
+    value: &str,
+    max_age: u64,
+    secure: bool,
+    path: &str,
+    same_site: SameSite,
+) -> HeaderValue {
+    let same_site = match same_site {
+        SameSite::Strict => "Strict",
+        SameSite::Lax => "Lax",
+    };
     let secure = if secure { "; Secure" } else { "" };
     HeaderValue::from_str(&format!(
-        "{SESSION_COOKIE}={value}; Path={path}; HttpOnly; SameSite=Strict{secure}; Max-Age={max_age}"
+        "{name}={value}; Path={path}; HttpOnly; SameSite={same_site}{secure}; Max-Age={max_age}"
     ))
     .expect("cookie characters are valid")
+}
+
+/// The value of the cookie `name` among a request's `Cookie` headers.
+pub fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(n, _)| *n == name)
+        .map(|(_, v)| v)
 }
 
 /// The secret a request presents.
@@ -99,17 +143,8 @@ impl Credential {
         if let Some(credential) = from_header {
             return credential;
         }
-        parts
-            .headers
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(';'))
-            .filter_map(|pair| pair.trim().split_once('='))
-            .find(|(name, _)| *name == SESSION_COOKIE)
-            .map_or(Credential::None, |(_, v)| {
-                Credential::Session(v.to_string())
-            })
+        cookie_value(&parts.headers, SESSION_COOKIE)
+            .map_or(Credential::None, |v| Credential::Session(v.to_string()))
     }
 }
 
@@ -168,7 +203,7 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
                 .session_user(&hash_secret(secret), app.clock.now())?,
             Credential::Header(name) => app
                 .store
-                .header_user(name, app.header_auth().auto_create())?,
+                .external_user(name, app.header_auth().auto_create())?,
             Credential::Refused | Credential::None => None,
         };
         // a browser sends a cookie or the proxy's sign-in along by itself,
