@@ -40,6 +40,17 @@ COPY --from=build /out/locate64 /usr/local/bin/locate64
 COPY --from=build --chown=65532:65532 /out-config /config
 VOLUME /config
 
+# The image starts as root so that `serve` can honour PUID/PGID (there is no
+# shell for an entrypoint script). With PUID and PGID set it fixes the ownership
+# of /config if needed and drops to that user and group before opening any Root
+# or listening. With neither set it drops to the distroless `nonroot` user
+# (65532) without changing any ownership. `docker run --user ...` skips the
+# drop entirely.
+# HEALTHCHECK and `docker exec` therefore run as root; that is by design, the
+# healthcheck only makes a local HTTP request.
+# (The :nonroot base sets USER 65532, so root is requested explicitly.)
+USER 0:0
+
 # Behind a reverse proxy that terminates TLS; set LOCATE64_BASE_PATH to host
 # under a subpath. Mount Roots read-only under /data/... .
 ENV LOCATE64_TLS=off \
@@ -47,7 +58,6 @@ ENV LOCATE64_TLS=off \
     LOCATE64_DATA_DIR=/config \
     LOCATE64_BIND=0.0.0.0:8080
 EXPOSE 8080
-USER nonroot
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["/usr/local/bin/locate64", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/locate64"]

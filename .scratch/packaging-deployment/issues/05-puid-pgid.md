@@ -4,7 +4,7 @@
 
 **Blocked by:** 04
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] CI smoke test: files created in `/config` are owned by PUID/PGID
 - [ ] The running process is not root (checked via `/proc/1/status` from the host)

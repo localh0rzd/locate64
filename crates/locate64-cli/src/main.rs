@@ -3,6 +3,7 @@
 mod cli;
 mod healthcheck_cmd;
 mod output;
+mod privdrop;
 mod query_text;
 mod search_cmd;
 mod serve_cmd;

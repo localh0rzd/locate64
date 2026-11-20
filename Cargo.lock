@@ -3193,6 +3193,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "fs4",
+ "libc",
  "locate64-core",
  "locate64-server",
  "rustls",

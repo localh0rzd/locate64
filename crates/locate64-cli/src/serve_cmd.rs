@@ -31,6 +31,8 @@ pub fn run(cli: &Cli, args: &ServeArgs) -> Result<u8, Failure> {
         options.tls = Tls::Off;
     }
     let scheme = scheme(&options.tls);
+    // Before any thread, Root or socket exists.
+    crate::privdrop::drop_if_requested(&options.data_dir)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;

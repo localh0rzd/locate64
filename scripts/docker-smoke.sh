@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Container smoke test: runs the locate64 image against a read-only fixture
 # Root and checks that it becomes healthy, that sign-in and search work over
-# HTTP, that /config survives a restart, that `docker stop` exits cleanly
-# within the timeout, and that the base path is honoured.
+# HTTP, that the process runs as nonroot (65532) by default without changing the
+# ownership of /config, that `docker stop`
+# exits cleanly within the timeout, that /config survives a restart, that with
+# the base path is honoured, and that with PUID/PGID set /config is handed over
+# to that user and the process is not root.
 #
 #   scripts/docker-smoke.sh [IMAGE]     (default: build ./Dockerfile as locate64:smoke)
 set -euo pipefail
@@ -27,6 +30,8 @@ mkdir -p "$work/fixture/docs" "$work/config"
 echo hello > "$work/fixture/docs/needle-file.txt"
 chmod -R a+rX "$work/fixture"
 chmod 777 "$work/config"   # the image's default user is nonroot (65532)
+# Owned by the host user: the default run must not chown /config (only PUID/PGID do).
+echo marker > "$work/config/host-owned-marker"
 
 start() { # [extra docker run args...]
   docker run -d --name "$name" -p "127.0.0.1:$port:8080" \
@@ -73,6 +78,19 @@ api "" POST /api/v1/admin/databases/fx/update >/dev/null
 search_finds_needle ""
 token="$(api "" POST /api/v1/tokens '{"name":"smoke"}' | sed -E 's/.*"token":"([^"]+)".*/\1/')"
 
+echo "== runs as nonroot (65532) by default"
+assert_process_ids() { # uid gid
+  local pid
+  pid="$(docker inspect -f '{{.State.Pid}}' "$name")"
+  [ "$(awk '/^Uid:/ {print $2 " " $3 " " $4 " " $5}' "/proc/$pid/status")" = "$1 $1 $1 $1" ] \
+    || { echo "process is not running as uid $1" >&2; cat "/proc/$pid/status" >&2; exit 1; }
+  [ "$(awk '/^Gid:/ {print $2 " " $3 " " $4 " " $5}' "/proc/$pid/status")" = "$2 $2 $2 $2" ] \
+    || { echo "process is not running as gid $2" >&2; exit 1; }
+}
+assert_process_ids 65532 65532
+[ "$(stat -c %u "$work/config/host-owned-marker")" = "$(id -u)" ] \
+  || { echo "the default run changed the ownership of /config" >&2; exit 1; }
+
 echo "== docker stop exits cleanly within the timeout"
 start_ts=$SECONDS
 docker stop -t 30 "$name" >/dev/null
@@ -94,5 +112,25 @@ start -e LOCATE64_BASE_PATH=/locate
 wait_healthy
 api /locate POST /api/v1/session '{"username":"admin","password":"smoke-pw"}' >/dev/null
 search_finds_needle /locate
+docker rm -f "$name" >/dev/null
+
+echo "== PUID/PGID: /config is handed over and the process is not root"
+# The config from the runs above is owned by nonroot (65532); the host user is
+# neither that nor root. This step runs last: afterwards everything in the
+# config belongs to the host user, which also lets the cleanup remove it.
+puid="$(id -u)"; pgid="$(id -g)"
+[ "$puid" != 65532 ] && [ "$puid" != 0 ] || { echo "run the smoke test as an ordinary user" >&2; exit 1; }
+start -e "PUID=$puid" -e "PGID=$pgid"
+wait_healthy
+assert_process_ids "$puid" "$pgid"
+rm -f "$work/jar"
+api "" POST /api/v1/session '{"username":"admin","password":"smoke-pw"}' >/dev/null
+api "" POST /api/v1/admin/databases/fx/update >/dev/null
+search_finds_needle ""
+# every file and directory in /config, old and new, belongs to PUID:PGID
+wrong="$(find "$work/config" ! -user "$puid" -o ! -group "$pgid")"
+[ -z "$wrong" ] || { echo "files not owned by $puid:$pgid:" >&2; echo "$wrong" >&2; exit 1; }
+[ -n "$(find "$work/config" -mindepth 1 -type f)" ] || { echo "no files in /config" >&2; exit 1; }
+docker rm -f "$name" >/dev/null
 
 echo "docker smoke test passed"
