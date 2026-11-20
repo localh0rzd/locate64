@@ -2,7 +2,6 @@
 //! and token storage. HTTP sits behind [`Transport`], so this is testable
 //! without a network or a keychain.
 
-use crate::atomic::{Mode, write_atomic};
 use crate::desktop::DesktopPlatform;
 use crate::secrets::SecretStore;
 use crate::server::{Method, Request, TokenStore, Transport, endpoint};
@@ -11,6 +10,7 @@ use locate64_core::settings_window::{
     ConnectionFailure, ConnectionInfo, RevokeFailure, Secret, SettingsWindowCommand,
     SettingsWindowEvent, SignInFailure,
 };
+use locate64_core::{WriteMode as Mode, replace_user_file};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -104,7 +104,7 @@ impl SettingsHost {
     pub fn execute(&self, command: SettingsWindowCommand) -> Vec<SettingsWindowEvent> {
         match command {
             SettingsWindowCommand::WriteConfig { id, text } => {
-                match write_atomic(&self.config_path, text.as_bytes(), Mode::KeepExisting) {
+                match replace_user_file(&self.config_path, text.as_bytes(), Mode::KeepExisting) {
                     Ok(()) => vec![SettingsWindowEvent::ConfigWritten { id }],
                     Err(e) => {
                         eprintln!("locate64-gui: writing the config failed: {e}");

@@ -1,6 +1,7 @@
 //! Command-line surface.
 use crate::output::Format;
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use locate64_core::Fingerprint;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -48,6 +49,62 @@ pub enum Command {
     /// its output to `update.log` in the data directory. Linux uses a systemd
     /// user timer.
     Schedule(ScheduleArgs),
+    /// Sign in to a Server and search it from the command line
+    ///
+    /// Exit codes of `remote search` are those of `search` (0 Hits, 1 none,
+    /// 2 error), plus 3 when you must sign in again.
+    Remote(RemoteArgs),
+}
+
+#[derive(Args)]
+pub struct RemoteArgs {
+    #[command(subcommand)]
+    pub action: RemoteAction,
+}
+
+#[derive(Subcommand)]
+pub enum RemoteAction {
+    /// Sign in to a Server and store an API token for it
+    ///
+    /// Asks for the username and password (the password is not shown), signs
+    /// in, creates an API token and keeps it in a `0600` file next to the
+    /// config; the config records the Server, the User and the token's id.
+    /// A Server with a self-signed certificate is pinned by the certificate's
+    /// SHA-256 fingerprint on first use, after you confirm it; later commands
+    /// refuse a certificate that changed.
+    Login(LoginArgs),
+    /// Search a Server with a Query (flags and output as in `search`)
+    #[command(
+        after_help = "A Query that starts with `-` goes after `--`, e.g. `locate64 remote search -- -tmp`."
+    )]
+    Search(RemoteSearchArgs),
+}
+
+#[derive(Args)]
+pub struct LoginArgs {
+    /// The Server's URL, e.g. `https://nas.example:8443` or `http://host:8080/locate64`
+    #[arg(value_name = "URL")]
+    pub url: String,
+    /// The username (default: ask)
+    #[arg(long, value_name = "NAME")]
+    pub username: Option<String>,
+    /// Read the password from the first line of standard input instead of
+    /// asking for it, for scripts (it is never taken from an argument)
+    #[arg(long, requires = "username")]
+    pub password_stdin: bool,
+    /// Pin the Server's self-signed certificate if its SHA-256 fingerprint is
+    /// this one, instead of asking
+    #[arg(long, value_name = "HEX", value_parser = Fingerprint::parse)]
+    pub accept_fingerprint: Option<Fingerprint>,
+}
+
+#[derive(Args)]
+pub struct RemoteSearchArgs {
+    /// The Server's URL (default: the only Server signed in to)
+    #[arg(long, value_name = "URL")]
+    pub server: Option<String>,
+    #[command(flatten)]
+    pub search: SearchArgs,
 }
 
 #[derive(Args)]

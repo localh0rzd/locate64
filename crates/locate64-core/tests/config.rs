@@ -1,4 +1,4 @@
-use locate64_core::{Config, ConfigError, TokenStorage, TransformPreset};
+use locate64_core::{Config, ConfigError, Fingerprint, ServerDef, TokenStorage, TransformPreset};
 
 const VALID: &str = r#"
 [databases.media]
@@ -313,4 +313,54 @@ fn overlapping_roots_of_one_database_are_rejected() {
     assert!(Config::parse(&two("/a", "/ab")).is_ok());
     let other_db = "[databases.d]\n[[databases.d.roots]]\nscan_path = \"/a\"\n[databases.e]\n[[databases.e.roots]]\nscan_path = \"/a/b\"\n";
     assert!(Config::parse(other_db).is_ok());
+}
+
+#[test]
+fn a_server_entry_can_pin_its_certificate() {
+    let c = Config::parse(
+        "[servers.\"https://h\"]\nusername = \"a\"\ntls_fingerprint = \"00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\"\n\n[servers.\"http://p\"]\nusername = \"b\"\n",
+    )
+    .unwrap();
+    assert_eq!(c.servers()[0].url, "http://p");
+    assert_eq!(c.servers()[0].tls_fingerprint, None);
+    assert_eq!(
+        c.servers()[1].tls_fingerprint,
+        Some(Fingerprint::parse("00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF").unwrap())
+    );
+    assert!(
+        Config::parse("[servers.\"http://h\"]\nusername = \"a\"\ntls_fingerprint = \"AA:BB\"\n")
+            .is_err()
+    );
+}
+
+#[test]
+fn with_server_adds_or_updates_an_entry_and_keeps_the_rest_of_the_text() {
+    let before = "# mine\n[databases.m]\n[[databases.m.roots]]\nscan_path = \"/x\"\n\n[servers.\"https://h\"]\nusername = \"old\"\nfuture_key = 1\n";
+    let def = ServerDef {
+        url: "https://h".into(),
+        username: "new".into(),
+        token_id: Some(3),
+        token_storage: TokenStorage::File,
+        tls_fingerprint: Some(Fingerprint::parse("00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF").unwrap()),
+    };
+    let after = Config::with_server(before, &def).unwrap();
+    assert!(after.contains("# mine"), "{after}");
+    assert!(after.contains("future_key = 1"), "{after}");
+    let c = Config::parse(&after).unwrap();
+    assert_eq!(c.servers(), std::slice::from_ref(&def));
+    assert_eq!(c.databases().len(), 1);
+
+    // an empty text works, and a missing pin removes none that is there
+    let fresh = Config::with_server(
+        "",
+        &ServerDef {
+            tls_fingerprint: None,
+            ..def.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        Config::parse(&fresh).unwrap().servers()[0].token_id,
+        Some(3)
+    );
 }

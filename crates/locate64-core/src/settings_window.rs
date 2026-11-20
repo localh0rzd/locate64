@@ -5,6 +5,7 @@
 //! Edits go to a format-preserving TOML document so that comments, key order
 //! and unknown keys survive; validation is the core [`Config`] module's.
 
+use crate::config::set_server;
 pub use crate::message::{Message, MessageArg};
 use crate::server_token::normalise_server_url;
 use crate::{Config, ConfigError, ConfigProblem, ServerDef, TokenStorage};
@@ -1923,41 +1924,6 @@ fn write_root(table: &mut dyn TableLike, prev: Option<&RootState>, state: &RootS
         let array: Array = state.exclude.iter().map(String::as_str).collect();
         set_value(table, "exclude", Value::Array(array));
     }
-}
-
-/// Adds or updates a Server entry in place.
-fn set_server(
-    doc: &mut DocumentMut,
-    url: &str,
-    username: &str,
-    token_id: Option<i64>,
-    storage: TokenStorage,
-) {
-    let root = doc.as_table_mut();
-    if root.get("servers").is_none() {
-        let mut t = toml_edit::Table::new();
-        t.set_implicit(true);
-        root.insert("servers", Item::Table(t));
-    }
-    let Some(servers) = root.get_mut("servers").and_then(Item::as_table_like_mut) else {
-        return;
-    };
-    if servers.get(url).is_none() {
-        servers.insert(url, Item::Table(toml_edit::Table::new()));
-    }
-    let Some(entry) = servers.get_mut(url).and_then(Item::as_table_like_mut) else {
-        return;
-    };
-    entry.insert("username", toml_edit::value(username));
-    match token_id {
-        Some(id) => {
-            entry.insert("token_id", toml_edit::value(id));
-        }
-        None => {
-            entry.remove("token_id");
-        }
-    }
-    entry.insert("token_storage", toml_edit::value(storage.as_str()));
 }
 
 /// Marks a Server signed out: the entry stays, its token id goes.

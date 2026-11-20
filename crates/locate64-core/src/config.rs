@@ -4,6 +4,7 @@
 //! Published paths are `/`-style absolute paths (e.g. `/mnt/tank/media`).
 //! Whether a Root's Scan path actually exists is only known at Update time.
 
+use crate::Fingerprint;
 use crate::index::normalise;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::Deserialize;
@@ -153,6 +154,7 @@ struct RawServer {
     token_id: Option<i64>,
     #[serde(default)]
     token_storage: TokenStorage,
+    tls_fingerprint: Option<String>,
 }
 
 /// Where a Server's API token is kept.
@@ -188,6 +190,9 @@ pub struct ServerDef {
     pub token_id: Option<i64>,
     /// Where the token is kept.
     pub token_storage: TokenStorage,
+    /// The SHA-256 fingerprint of the self-signed certificate
+    /// the client pinned on first use; `None` trusts the system roots.
+    pub tls_fingerprint: Option<Fingerprint>,
 }
 
 #[derive(Deserialize)]
@@ -361,7 +366,7 @@ impl Config {
             .into_iter()
             .map(|(name, db)| validate_database(name, db))
             .collect::<Result<_, _>>()?;
-        let servers = server_defs(raw.servers);
+        let servers = server_defs(raw.servers)?;
         Ok(Config { databases, servers })
     }
 
@@ -370,7 +375,34 @@ impl Config {
     pub fn parse_servers(toml_text: &str) -> Result<Vec<ServerDef>, ConfigError> {
         let raw: RawServersOnly =
             toml::from_str(toml_text).map_err(|e| ConfigError::Syntax(e.to_string()))?;
-        Ok(server_defs(raw.servers))
+        server_defs(raw.servers)
+    }
+
+    /// `toml_text` with `server` added to its `[servers]` table, or updated
+    /// there in place; the rest of the text, comments and unknown keys
+    /// included, is kept. A `tls_fingerprint` of `None` leaves a stored pin
+    /// alone.
+    pub fn with_server(toml_text: &str, server: &ServerDef) -> Result<String, ConfigError> {
+        let mut doc: toml_edit::DocumentMut = toml_text
+            .parse()
+            .map_err(|e: toml_edit::TomlError| ConfigError::Syntax(e.to_string()))?;
+        set_server(
+            &mut doc,
+            &server.url,
+            &server.username,
+            server.token_id,
+            server.token_storage,
+        );
+        if let Some(pin) = &server.tls_fingerprint
+            && let Some(entry) = doc
+                .get_mut("servers")
+                .and_then(toml_edit::Item::as_table_like_mut)
+                .and_then(|t| t.get_mut(&server.url))
+                .and_then(toml_edit::Item::as_table_like_mut)
+        {
+            entry.insert("tls_fingerprint", toml_edit::value(pin.to_string()));
+        }
+        Ok(doc.to_string())
     }
 
     /// The Servers, in URL order.
@@ -387,15 +419,67 @@ impl Config {
     }
 }
 
-fn server_defs(raw: BTreeMap<String, RawServer>) -> Vec<ServerDef> {
+fn server_defs(raw: BTreeMap<String, RawServer>) -> Result<Vec<ServerDef>, ConfigError> {
     raw.into_iter()
-        .map(|(url, s)| ServerDef {
-            url,
-            username: s.username,
-            token_id: s.token_id,
-            token_storage: s.token_storage,
+        .map(|(url, s)| {
+            let tls_fingerprint = s
+                .tls_fingerprint
+                .as_deref()
+                .map(Fingerprint::parse)
+                .transpose()
+                .map_err(|e| {
+                    ConfigError::Syntax(format!("servers.\"{url}\".tls_fingerprint: {e}"))
+                })?;
+            Ok(ServerDef {
+                url,
+                username: s.username,
+                token_id: s.token_id,
+                token_storage: s.token_storage,
+                tls_fingerprint,
+            })
         })
         .collect()
+}
+
+/// Adds or updates a Server entry in place.
+pub(crate) fn set_server(
+    doc: &mut toml_edit::DocumentMut,
+    url: &str,
+    username: &str,
+    token_id: Option<i64>,
+    storage: TokenStorage,
+) {
+    let root = doc.as_table_mut();
+    if root.get("servers").is_none() {
+        let mut t = toml_edit::Table::new();
+        t.set_implicit(true);
+        root.insert("servers", toml_edit::Item::Table(t));
+    }
+    let Some(servers) = root
+        .get_mut("servers")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    else {
+        return;
+    };
+    if servers.get(url).is_none() {
+        servers.insert(url, toml_edit::Item::Table(toml_edit::Table::new()));
+    }
+    let Some(entry) = servers
+        .get_mut(url)
+        .and_then(toml_edit::Item::as_table_like_mut)
+    else {
+        return;
+    };
+    entry.insert("username", toml_edit::value(username));
+    match token_id {
+        Some(id) => {
+            entry.insert("token_id", toml_edit::value(id));
+        }
+        None => {
+            entry.remove("token_id");
+        }
+    }
+    entry.insert("token_storage", toml_edit::value(storage.as_str()));
 }
 
 fn validate_database(name: String, raw: RawDatabase) -> Result<DatabaseDef, ConfigError> {

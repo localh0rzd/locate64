@@ -714,6 +714,18 @@ pub fn compare_hits_by(order: Order, a: &Hit, b: &Hit) -> Ordering {
     )
 }
 
+/// Sorts `hits` into `order` (as [`compare_hits_by`] compares), computing
+/// each Hit's case-folded key once. For a whole list, such as a Streaming
+/// result.
+pub fn sort_hits(order: Order, hits: &mut Vec<Hit>) {
+    let mut keyed: Vec<(String, Hit)> = std::mem::take(hits)
+        .into_iter()
+        .map(|h| (hit_fold_key(order, &h), h))
+        .collect();
+    keyed.sort_by(|(ka, a), (kb, b)| compare_hits(order, a, ka, b, kb));
+    hits.extend(keyed.into_iter().map(|(_, h)| h));
+}
+
 /// What the window shows in its main area.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {

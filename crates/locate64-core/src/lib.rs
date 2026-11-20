@@ -8,6 +8,7 @@
 mod civil;
 mod config;
 mod databases;
+mod fingerprint;
 #[cfg(feature = "native")]
 mod fsutil;
 mod hit;
@@ -37,6 +38,9 @@ pub use config::{
 #[cfg(feature = "native")]
 pub use config::{ConfigLoadError, default_config_path};
 pub use databases::{CountResults, Databases, SearchResults, SearchWarning, StreamOutcome};
+pub use fingerprint::Fingerprint;
+#[cfg(feature = "native")]
+pub use fsutil::{WriteMode, replace_user_file};
 pub use hit::{Hit, RankClass};
 pub use hit_json::{HitJson, WireHit};
 pub use index::{

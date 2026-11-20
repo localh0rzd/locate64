@@ -21,6 +21,9 @@ fn warn(w: &SearchWarning, hint_flags: &str) {
     }
 }
 
+/// The error when no searched Database can be searched.
+pub(crate) const NO_USABLE_INDEX: &str = "no searched database has a usable index";
+
 /// Fails when none of the searched Databases has a usable Index: that is an
 /// error (exit 2), not "no Hits". The searched Databases are those named by
 /// `--db`, else all configured ones.
@@ -47,7 +50,7 @@ fn require_usable_index(
     if usable {
         Ok(())
     } else {
-        Err(Failure("no searched database has a usable index".into()))
+        Err(Failure(NO_USABLE_INDEX.into()))
     }
 }
 
@@ -62,20 +65,21 @@ fn shown_char_and_width(c: char) -> (char, usize) {
 
 /// The error message with the Query and a caret under the position.
 fn query_error(e: &QueryError, text: &str) -> Failure {
-    let mut cut = e.position.min(text.len());
+    query_error_at(&e.message, e.position, text)
+}
+
+/// [`query_error`] from a message and byte position, such as a Server sends.
+pub(crate) fn query_error_at(message: &str, position: usize, text: &str) -> Failure {
+    let mut cut = position.min(text.len());
     while !text.is_char_boundary(cut) {
         cut -= 1;
     }
     let shown: String = text.chars().map(|c| shown_char_and_width(c).0).collect();
     let column: usize = text[..cut].chars().map(|c| shown_char_and_width(c).1).sum();
-    Failure(format!(
-        "{}\n  {shown}\n  {}^",
-        e.message,
-        " ".repeat(column)
-    ))
+    Failure(format!("{message}\n  {shown}\n  {}^", " ".repeat(column)))
 }
 
-fn sort_key(s: SortArg) -> SortKey {
+pub(crate) fn sort_key(s: SortArg) -> SortKey {
     match s {
         SortArg::Name => SortKey::Name,
         SortArg::Path => SortKey::Path,
@@ -85,13 +89,19 @@ fn sort_key(s: SortArg) -> SortKey {
     }
 }
 
-pub fn run(env: &Env, args: &SearchArgs) -> Result<u8, Failure> {
-    // Parse the user's own text first, so an error points into what they
-    // typed and unbalanced parentheses cannot swallow the flag clauses.
+/// The Query text the flags compose, and its parse. The user's own text is
+/// parsed first, so an error points into what they typed and unbalanced
+/// parentheses cannot swallow the flag clauses.
+pub fn composed_query(args: &SearchArgs) -> Result<(String, Query), Failure> {
     let user = args.query.as_deref().unwrap_or("");
     Query::parse(user).map_err(|e| query_error(&e, user))?;
     let composed = compose(args);
     let query = Query::parse(&composed).map_err(|e| query_error(&e, &composed))?;
+    Ok((composed, query))
+}
+
+pub fn run(env: &Env, args: &SearchArgs) -> Result<u8, Failure> {
+    let (composed, query) = composed_query(args)?;
     let databases = Databases::open(&env.data_dir, &env.config);
     let ctx = SearchContext::system_clock();
 

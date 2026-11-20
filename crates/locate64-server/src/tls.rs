@@ -1,7 +1,6 @@
 //! TLS certificates: configured files, or a self-signed one generated on
 //! first run and kept in the data directory.
 use crate::{LogSink, StartError, Tls};
-use sha2::{Digest, Sha256};
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
@@ -18,15 +17,6 @@ fn fail(what: String) -> StartError {
         entity: "tls".into(),
         problem: what,
     }
-}
-
-/// The SHA-256 fingerprint of a DER certificate, as `AA:BB:...`.
-pub fn fingerprint(der: &[u8]) -> String {
-    Sha256::digest(der)
-        .iter()
-        .map(|b| format!("{b:02X}"))
-        .collect::<Vec<_>>()
-        .join(":")
 }
 
 /// The acceptor for `tls`, or `None` for plain HTTP. Logs the certificate's
@@ -61,7 +51,7 @@ pub fn acceptor(
     let key = read_key(&key_path)?;
     log(&format!(
         "TLS certificate SHA-256 fingerprint: {}",
-        fingerprint(&certs[0])
+        locate64_core::Fingerprint::of_der(&certs[0])
     ));
     let mut config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
         .with_safe_default_protocol_versions()

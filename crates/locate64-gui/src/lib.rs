@@ -2,7 +2,6 @@
 //! model asks for and formats what it shows. No window code lives here, so it
 //! is testable headless.
 
-pub mod atomic;
 pub mod config_watch;
 pub mod desktop;
 pub mod exists;

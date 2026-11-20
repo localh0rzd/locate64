@@ -3193,15 +3193,22 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "fs4",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "locate64-core",
  "locate64-server",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "unicode-width",
+ "url",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -3222,6 +3229,7 @@ dependencies = [
  "regex-syntax",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "toml",
  "toml_edit",

@@ -1,9 +1,9 @@
 //! Where API tokens are kept: the OS keychain, or a `0600` file in the config
 //! directory (`token_file_path`).
 
-use crate::atomic::{Mode, write_atomic};
 use crate::server::TokenStore;
 use locate64_core::{TokenStorage, token_file_path};
+use locate64_core::{WriteMode as Mode, replace_user_file};
 use std::path::PathBuf;
 
 /// An OS keychain holding one API token per Server URL.
@@ -43,7 +43,8 @@ impl SecretStore {
             TokenStorage::Keychain => self.keychain()?.set(url, secret),
             TokenStorage::File => {
                 let path = token_file_path(&self.config_dir, url);
-                write_atomic(&path, secret.as_bytes(), Mode::Private).map_err(|e| e.to_string())
+                replace_user_file(&path, secret.as_bytes(), Mode::Private)
+                    .map_err(|e| e.to_string())
             }
         }
     }

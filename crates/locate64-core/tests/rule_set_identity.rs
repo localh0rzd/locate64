@@ -1,3 +1,4 @@
+#![cfg(feature = "native")]
 mod common;
 use common::*;
 use locate64_core::{Databases, Query, RuleSet, SearchContext, SearchOptions};

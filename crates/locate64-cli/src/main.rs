@@ -5,9 +5,11 @@ mod healthcheck_cmd;
 mod output;
 mod privdrop;
 mod query_text;
+mod remote_cmd;
 mod schedule_cmd;
 mod search_cmd;
 mod serve_cmd;
+mod server_client;
 mod update_cmd;
 
 use clap::Parser;
@@ -47,7 +49,7 @@ pub(crate) fn emit(
     }
 }
 
-fn shell_word(p: &std::path::Path) -> String {
+pub(crate) fn shell_word(p: &std::path::Path) -> String {
     let s = p.to_string_lossy();
     let plain = !s.is_empty()
         && !s.starts_with('~')
@@ -69,12 +71,17 @@ pub(crate) fn resolve_data_dir(cli: &Cli) -> Result<PathBuf, Failure> {
     }
 }
 
-pub(crate) fn load_env(cli: &Cli) -> Result<Env, Failure> {
-    let config_path = match &cli.config {
-        Some(p) => p.clone(),
+/// `--config`, or the default config file.
+pub(crate) fn resolve_config_path(cli: &Cli) -> Result<PathBuf, Failure> {
+    match &cli.config {
+        Some(p) => Ok(p.clone()),
         None => locate64_core::default_config_path()
-            .ok_or_else(|| Failure("cannot determine the config directory; use --config".into()))?,
-    };
+            .ok_or_else(|| Failure("cannot determine the config directory; use --config".into())),
+    }
+}
+
+pub(crate) fn load_env(cli: &Cli) -> Result<Env, Failure> {
+    let config_path = resolve_config_path(cli)?;
     let config = Config::load(&config_path)?;
     let data_dir = resolve_data_dir(cli)?;
     let mut hint_flags = String::new();
@@ -98,6 +105,7 @@ fn main() -> ExitCode {
         Command::Serve(args) => serve_cmd::run(&cli, args),
         Command::Healthcheck(args) => healthcheck_cmd::run(&cli, args),
         Command::Schedule(args) => schedule_cmd::run(&cli, args),
+        Command::Remote(args) => remote_cmd::run(&cli, args),
         Command::Update(args) => update_cmd::run(&cli, args),
         Command::Search(args) => load_env(&cli).and_then(|env| search_cmd::run(&env, args)),
     };

@@ -1,6 +1,10 @@
-//! Native-only file helpers shared by Update and the Folder size cache.
+//! Native-only file helpers: the Index writers' `atomic_write` and the
+//! user-file writer `replace_user_file` (config, tokens), which also controls
+//! permissions and follows symlinks.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// `path` with `suffix` appended to its final component.
 pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -50,17 +54,7 @@ pub(crate) fn remove_tmp_debris(path: &Path) {
 /// renamed into place. Concurrent writers cannot interleave. The temporary
 /// file is removed on failure.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let tmp = with_suffix(
-        path,
-        &format!(
-            ".tmp.{}.{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ),
-    );
+    let tmp = with_suffix(path, &format!(".tmp.{}", tmp_id()));
     let result = (|| {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
@@ -82,4 +76,74 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// The permissions the written file gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteMode {
+    /// Owner-only (`0600`), whatever the replaced file had.
+    Private,
+    /// Those of the file being replaced; owner-only for a new file.
+    KeepExisting,
+}
+
+/// `<pid>.<n>`, unique to one write in this process.
+fn tmp_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{}.{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Crash-safe replacement for files users own (config, tokens): a unique
+/// sibling temp file, synced, renamed over the target, directory synced.
+/// Replaces `path` (or, if it is a symlink, its target) with `contents`.
+pub fn replace_user_file(path: &Path, contents: &[u8], mode: WriteMode) -> std::io::Result<()> {
+    let target: PathBuf = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let dir = target
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&dir)?;
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.tmp.{}", tmp_id()));
+    let result = write_and_rename(&tmp, &target, &dir, contents, mode);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn write_and_rename(
+    tmp: &Path,
+    target: &Path,
+    dir: &Path,
+    contents: &[u8],
+    mode: WriteMode,
+) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(tmp)?;
+    if mode == WriteMode::KeepExisting
+        && let Ok(existing) = std::fs::metadata(target)
+    {
+        file.set_permissions(existing.permissions())?;
+    }
+    file.write_all(contents)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(tmp, target)?;
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
