@@ -514,6 +514,15 @@ impl Point {
 }
 
 impl DateRange {
+    /// Whether an edge is relative to the current time (`7d`), so the range
+    /// matches different Entries as time passes.
+    pub fn is_relative(&self) -> bool {
+        [self.lo, self.hi]
+            .into_iter()
+            .flatten()
+            .any(|e| matches!(e, Edge::Rel(_)))
+    }
+
     /// Whether `time` lies in the range, given the current time `now`.
     pub fn contains(&self, time: i64, now: i64) -> bool {
         self.lo.is_none_or(|e| e.resolve(now) <= time)

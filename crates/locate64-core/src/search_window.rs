@@ -4,6 +4,7 @@
 //! [`SearchWindowCommand`]s to execute. Time only enters as events.
 
 mod chips;
+mod narrow;
 
 use crate::hit::Hit;
 pub use crate::message::{Message, MessageArg};
@@ -18,6 +19,7 @@ use std::sync::Arc;
 
 pub use crate::remap::RemapRule;
 pub use chips::{Chip, ChipState, ChipView};
+use narrow::NarrowState;
 
 /// Typing pause before a local search starts.
 const LOCAL_DEBOUNCE_MS: u32 = 150;
@@ -939,6 +941,8 @@ struct SourceState {
     streamed: bool,
     /// The result is partial: cancelled, cut off, or reported incomplete.
     incomplete: bool,
+    /// Which Query the held Hits answer, for narrowing.
+    narrow: NarrowState,
 }
 
 impl SourceState {
@@ -949,6 +953,7 @@ impl SourceState {
         self.incomplete = false;
         self.streamed = false;
         self.streaming = false;
+        self.narrow.forget();
     }
 
     /// Whether a re-sort must search this Source again: its capped result
@@ -1097,6 +1102,7 @@ impl SearchWindow {
                     streaming: false,
                     streamed: false,
                     incomplete: false,
+                    narrow: NarrowState::default(),
                 })
                 .collect(),
             query: String::new(),
@@ -1310,6 +1316,7 @@ impl SearchWindow {
                 self.hits_revision += 1;
                 let state = &mut self.sources[pos];
                 state.health = SourceHealth::Reachable;
+                state.narrow.forget();
                 if offset == 0 {
                     state.hits = hits;
                 } else if offset == state.hits.len() as u64 {
@@ -1367,6 +1374,7 @@ impl SearchWindow {
                     self.scroll_top += above;
                     self.new_above += above as u64;
                 }
+                self.sources[pos].narrow.forget();
                 self.sources[pos].hits.extend(hits);
                 self.sources[pos].total = self.sources[pos].hits.len() as u64;
                 self.hits_revision += 1;
@@ -1386,6 +1394,7 @@ impl SearchWindow {
                     state.capped = capped;
                     state.incomplete = !complete;
                     state.streaming = false;
+                    state.narrow.settle_answer(state.refresh_pending);
                     self.finish_in_flight(pos, generation);
                     self.rerun_if_refresh_pending(pos);
                 }
@@ -1415,6 +1424,10 @@ impl SearchWindow {
             }
             SearchWindowEvent::ServerSearchFinished { generation, source } => {
                 if let Some(pos) = self.accept_result(generation, &source) {
+                    let state = &mut self.sources[pos];
+                    if state.in_flight_generation == Some(generation) && !state.streaming {
+                        state.narrow.settle_answer(state.refresh_pending);
+                    }
                     self.finish_in_flight(pos, generation);
                     self.rerun_if_refresh_pending(pos);
                 }
@@ -1446,6 +1459,7 @@ impl SearchWindow {
                     self.finish_in_flight(pos, generation);
                     let state = &mut self.sources[pos];
                     state.refresh_pending = false;
+                    state.narrow.forget();
                     state.health = SourceHealth::Unreachable;
                     if state.falls_back_to_synced() {
                         state.clear_result();
@@ -1457,6 +1471,12 @@ impl SearchWindow {
             SearchWindowEvent::SourceHealthChanged { source, health } => {
                 if let Some(pos) = self.position_of(&source) {
                     let was = std::mem::replace(&mut self.sources[pos].health, health);
+                    if was != health {
+                        // Held Hits may come from the Synced index fallback,
+                        // and a Source turning Unreachable is searched
+                        // through its Synced index, not narrowed.
+                        self.sources[pos].narrow.forget();
+                    }
                     if was == SourceHealth::Unreachable
                         && health == SourceHealth::Reachable
                         && self.sources[pos].checked
@@ -1536,7 +1556,12 @@ impl SearchWindow {
             }
             SearchWindowEvent::LastSyncedChanged { source, age_secs } => {
                 if let Some(pos) = self.position_of(&source) {
+                    let was = self.sources[pos].falls_back_to_synced();
                     self.sources[pos].last_synced_age_secs = age_secs;
+                    if was != self.sources[pos].falls_back_to_synced() {
+                        // Its Hits come from the other side of the fallback.
+                        self.sources[pos].narrow.forget();
+                    }
                 }
             }
             SearchWindowEvent::UpdateProgressChanged { source, percent } => {
@@ -1545,13 +1570,15 @@ impl SearchWindow {
                 }
             }
             SearchWindowEvent::IndexUpdated { source } => {
-                if let Some(pos) = self.position_of(&source)
-                    && self.sources[pos].checked
-                {
-                    if self.sources[pos].is_searching() {
-                        self.sources[pos].refresh_pending = true;
-                    } else {
-                        self.search_source_if_started(pos);
+                if let Some(pos) = self.position_of(&source) {
+                    // Its held Hits are of the old Index version.
+                    self.sources[pos].narrow.forget();
+                    if self.sources[pos].checked {
+                        if self.sources[pos].is_searching() {
+                            self.sources[pos].refresh_pending = true;
+                        } else {
+                            self.search_source_if_started(pos);
+                        }
                     }
                 }
             }
@@ -1614,6 +1641,7 @@ impl SearchWindow {
                     state.hits = hits;
                     state.capped = capped;
                     state.local_in_flight = false;
+                    state.narrow.settle_answer(state.refresh_pending);
                     self.rerun_if_refresh_pending(pos);
                 }
             }
@@ -2490,14 +2518,25 @@ impl SearchWindow {
         }
         let pos = self.position_of(source)?;
         // Discard Hits of an older search when the first answer of a new one arrives.
+        self.adopt_generation();
+        Some(pos)
+    }
+
+    /// Starts showing the current search's results: Hits of an older search
+    /// are discarded, except those already narrowed to the current Query.
+    fn adopt_generation(&mut self) {
+        let generation = self.generation;
         if self.hits_generation != Some(generation) {
-            self.sources.iter_mut().for_each(SourceState::clear_result);
+            for source in &mut self.sources {
+                if source.narrow.narrowed_in != Some(generation) {
+                    source.clear_result();
+                }
+            }
             self.hits_revision += 1;
             self.hits_generation = Some(generation);
             self.scroll_top = 0;
             self.new_above = 0;
         }
-        Some(pos)
     }
 
     /// Like `accept_result`, for a Source whose stream is still running.
@@ -2588,6 +2627,9 @@ impl SearchWindow {
     }
 
     fn run_local(&mut self, pos: usize) {
+        if self.narrowed_or_start_search(pos) {
+            return;
+        }
         self.sources[pos].local_in_flight = true;
         self.commands.push(SearchWindowCommand::RunLocalSearch {
             generation: self.generation,
@@ -2602,6 +2644,9 @@ impl SearchWindow {
         if self.sources[pos].falls_back_to_synced() {
             // Fall back to the Synced index while the Server stays unreachable.
             return self.run_local(pos);
+        }
+        if self.narrowed_or_start_search(pos) {
+            return;
         }
         self.sources[pos].in_flight_generation = Some(self.generation);
         self.sources[pos].streamed = false;

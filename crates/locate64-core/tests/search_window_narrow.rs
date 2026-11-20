@@ -1,0 +1,735 @@
+//! Folder size in Streaming mode and local narrowing (folder-size/11): a
+//! complete result narrowed by `type:dir size:` is filtered on the client with
+//! the Folder sizes it already holds; a capped or incomplete one is searched
+//! again.
+mod common;
+use common::*;
+use locate64_core::search_window::{
+    ClickModifier, Column, HitKey, Platform, SearchWindow, SearchWindowCommand as Cmd,
+    SearchWindowEvent as Ev, Source, SourceHealth, SourceId,
+};
+use locate64_core::{Hit, Index, Query};
+
+fn srv() -> SourceId {
+    SourceId::new("srv")
+}
+
+fn home() -> SourceId {
+    SourceId::new("home")
+}
+
+/// `r-big` (100 in files), `r-mid` (30), `r-none` (empty) and a file `r-file`.
+fn fixture() -> Index {
+    index_of([
+        dir("/d", 1),
+        dir("/d/r-big", 2),
+        file("/d/r-big/a", 60, 3),
+        file("/d/r-big/b", 40, 3),
+        dir("/d/r-mid", 2),
+        file("/d/r-mid/a", 30, 3),
+        dir("/d/r-none", 2),
+        file("/d/r-file", 500, 4),
+    ])
+}
+
+fn search(index: &Index, query: &str) -> Vec<Hit> {
+    index.search(&Query::parse(query).unwrap())
+}
+
+/// The names of the shown rows, sorted.
+fn names(w: &SearchWindow) -> Vec<String> {
+    let mut n: Vec<String> = w
+        .view()
+        .rows
+        .iter()
+        .map(|r| r.hit.name().to_string())
+        .collect();
+    n.sort();
+    n
+}
+
+fn server_window() -> SearchWindow {
+    SearchWindow::new(
+        vec![Source::server("srv", "Work", "media")],
+        Platform::default(),
+    )
+}
+
+/// Runs `query` on a Server window and answers with `hits` in one page.
+fn answer_server(w: &mut SearchWindow, query: &str, hits: Vec<Hit>, capped: bool) -> u64 {
+    w.send(Ev::QueryChanged(query.into()));
+    w.send(Ev::EnterPressed);
+    let generation = w
+        .drain_commands()
+        .iter()
+        .find_map(|c| match c {
+            Cmd::StartServerSearch { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .expect("a Server search");
+    let total = hits.len() as u64;
+    w.send(Ev::ServerPageReceived {
+        generation,
+        source: srv(),
+        offset: 0,
+        hits,
+        total,
+        capped,
+    });
+    w.send(Ev::ServerSearchFinished {
+        generation,
+        source: srv(),
+    });
+    w.drain_commands();
+    generation
+}
+
+/// The names of `hits`, sorted.
+fn sorted_names(hits: &[Hit]) -> Vec<String> {
+    let mut n: Vec<String> = hits.iter().map(|h| h.name().to_string()).collect();
+    n.sort();
+    n
+}
+
+fn runs_local_search(cmds: &[Cmd]) -> bool {
+    cmds.iter().any(|c| matches!(c, Cmd::RunLocalSearch { .. }))
+}
+
+fn starts_server_search(cmds: &[Cmd]) -> bool {
+    cmds.iter()
+        .any(|c| matches!(c, Cmd::StartServerSearch { .. }))
+}
+
+#[test]
+fn streamed_directory_hits_sort_by_size_among_files_as_they_arrive() {
+    let index = fixture();
+    let mut w = server_window();
+    w.send(Ev::ColumnClicked(Column::Size));
+    w.send(Ev::QueryChanged("r-".into()));
+    w.send(Ev::EnterPressed);
+    w.drain_commands();
+    w.send(Ev::StreamStarted {
+        generation: 1,
+        source: srv(),
+    });
+    let all = search(&index, "r-");
+    let pick = |n: &str| -> Hit { all.iter().find(|h| h.name() == n).unwrap().clone() };
+    w.send(Ev::StreamBatchReceived {
+        generation: 1,
+        source: srv(),
+        hits: vec![pick("r-file"), pick("r-mid")],
+    });
+    w.send(Ev::StreamBatchReceived {
+        generation: 1,
+        source: srv(),
+        hits: vec![pick("r-big"), pick("r-none")],
+    });
+    let order: Vec<String> = w
+        .view()
+        .rows
+        .iter()
+        .map(|r| r.hit.name().to_string())
+        .collect();
+    assert_eq!(order, ["r-none", "r-mid", "r-big", "r-file"]);
+}
+
+#[test]
+fn narrowing_a_complete_server_result_with_type_dir_size_filters_locally() {
+    let index = fixture();
+    let mut w = server_window();
+    answer_server(&mut w, "r-", search(&index, "r-"), false);
+    w.send(Ev::QueryChanged("r- type:dir size:>50".into()));
+    w.send(Ev::EnterPressed);
+    assert!(!starts_server_search(&w.drain_commands()));
+    assert_eq!(names(&w), ["r-big"]);
+    assert!(w.view().complete);
+    // Same Hits a Server search would return for the narrowed Query.
+    let expected: Vec<String> = search(&index, "r- type:dir size:>50")
+        .iter()
+        .map(|h| h.name().to_string())
+        .collect();
+    assert_eq!(names(&w), expected);
+}
+
+#[test]
+fn narrowing_can_be_repeated_and_small_folders_are_found_by_the_received_sizes() {
+    let index = fixture();
+    let mut w = server_window();
+    answer_server(&mut w, "r-", search(&index, "r-"), false);
+    w.send(Ev::QueryChanged("r- type:dir".into()));
+    w.send(Ev::EnterPressed);
+    assert!(!starts_server_search(&w.drain_commands()));
+    assert_eq!(names(&w), ["r-big", "r-mid", "r-none"]);
+    w.send(Ev::QueryChanged("r- type:dir size:<1K".into()));
+    w.send(Ev::EnterPressed);
+    assert!(!starts_server_search(&w.drain_commands()));
+    assert_eq!(names(&w), ["r-big", "r-mid", "r-none"]);
+    w.send(Ev::QueryChanged("r- type:dir size:<1K size:<50".into()));
+    w.send(Ev::EnterPressed);
+    assert!(!starts_server_search(&w.drain_commands()));
+    assert_eq!(names(&w), ["r-mid", "r-none"]);
+}
+
+#[test]
+fn size_without_type_dir_still_matches_files_only() {
+    let index = fixture();
+    let mut w = server_window();
+    answer_server(&mut w, "r-", search(&index, "r-"), false);
+    w.send(Ev::QueryChanged("r- size:>50".into()));
+    w.send(Ev::EnterPressed);
+    assert!(!starts_server_search(&w.drain_commands()));
+    assert_eq!(names(&w), ["r-file"]);
+}
+
+#[test]
+fn a_capped_result_goes_back_to_the_server() {
+    let index = fixture();
+    let mut w = server_window();
+    answer_server(&mut w, "r-", search(&index, "r-"), true);
+    w.send(Ev::QueryChanged("r- type:dir size:>50".into()));
+    w.send(Ev::EnterPressed);
+    assert!(starts_server_search(&w.drain_commands()));
+}
+
+#[test]
+fn an_incomplete_stream_goes_back_to_the_server() {
+    let index = fixture();
+    let mut w = server_window();
+    w.send(Ev::QueryChanged("r-".into()));
+    w.send(Ev::EnterPressed);
+    w.drain_commands();
+    w.send(Ev::StreamStarted {
+        generation: 1,
+        source: srv(),
+    });
+    w.send(Ev::StreamBatchReceived {
+        generation: 1,
+        source: srv(),
+        hits: search(&index, "r-"),
+    });
+    w.send(Ev::StreamTrailerReceived {
+        generation: 1,
+        source: srv(),
+        total: 4,
+        capped: false,
+        complete: false,
+    });
+    w.send(Ev::QueryChanged("r- type:dir size:>50".into()));
+    w.send(Ev::EnterPressed);
+    assert!(starts_server_search(&w.drain_commands()));
+}
+
+#[test]
+fn a_complete_stream_is_narrowed_locally() {
+    let index = fixture();
+    let mut w = server_window();
+    w.send(Ev::QueryChanged("r-".into()));
+    w.send(Ev::EnterPressed);
+    w.drain_commands();
+    w.send(Ev::StreamStarted {
+        generation: 1,
+        source: srv(),
+    });
+    w.send(Ev::StreamBatchReceived {
+        generation: 1,
+        source: srv(),
+        hits: search(&index, "r-"),
+    });
+    w.send(Ev::StreamTrailerReceived {
+        generation: 1,
+        source: srv(),
+        total: 4,
+        capped: false,
+        complete: true,
+    });
+    w.send(Ev::QueryChanged("r- type:dir size:>50".into()));
+    w.send(Ev::EnterPressed);
+    assert!(!starts_server_search(&w.drain_commands()));
+    assert_eq!(names(&w), ["r-big"]);
+}
+
+#[test]
+fn a_changed_or_widened_query_goes_back_to_the_server() {
+    let index = fixture();
+    for next in ["r-big type:dir", "r- OR x type:dir", "(r- type:dir) OR x"] {
+        let mut w = server_window();
+        answer_server(&mut w, "r- type:dir", search(&index, "r- type:dir"), false);
+        w.send(Ev::QueryChanged(next.into()));
+        w.send(Ev::EnterPressed);
+        assert!(starts_server_search(&w.drain_commands()), "{next}");
+    }
+}
+
+#[test]
+fn adding_type_dir_to_a_query_with_a_file_size_filter_is_searched_again() {
+    // `size:` changes meaning once `type:dir` joins it, so old Hits do not cover it.
+    let index = fixture();
+    let mut w = server_window();
+    answer_server(&mut w, "r- size:>50", search(&index, "r- size:>50"), false);
+    w.send(Ev::QueryChanged("r- size:>50 type:dir".into()));
+    w.send(Ev::EnterPressed);
+    assert!(starts_server_search(&w.drain_commands()));
+}
+
+#[test]
+fn a_local_complete_result_is_narrowed_without_a_local_search() {
+    let index = fixture();
+    let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+    w.send(Ev::QueryChanged("r-".into()));
+    w.send(Ev::EnterPressed);
+    w.drain_commands();
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: home(),
+        hits: search(&index, "r-"),
+        capped: false,
+    });
+    w.send(Ev::QueryChanged("r- type:dir size:>50".into()));
+    w.send(Ev::EnterPressed);
+    assert!(!runs_local_search(&w.drain_commands()));
+    assert_eq!(names(&w), ["r-big"]);
+}
+
+#[test]
+fn a_capped_local_result_is_searched_again() {
+    let index = fixture();
+    let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+    w.send(Ev::QueryChanged("r-".into()));
+    w.send(Ev::EnterPressed);
+    w.drain_commands();
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: home(),
+        hits: search(&index, "r-"),
+        capped: true,
+    });
+    w.send(Ev::QueryChanged("r- type:dir size:>50".into()));
+    w.send(Ev::EnterPressed);
+    assert!(runs_local_search(&w.drain_commands()));
+}
+
+#[test]
+fn type_dir_inside_a_group_scopes_a_later_size_to_folders() {
+    let index = fixture();
+    for (old, new) in [
+        ("r- (type:dir)", "r- (type:dir) size:>50"),
+        ("(r- type:dir)", "(r- type:dir) size:>50"),
+    ] {
+        let mut w = server_window();
+        answer_server(&mut w, old, search(&index, old), false);
+        w.send(Ev::QueryChanged(new.into()));
+        w.send(Ev::EnterPressed);
+        assert!(!starts_server_search(&w.drain_commands()), "{new}");
+        assert_eq!(names(&w), sorted_names(&search(&index, new)), "{new}");
+        assert_eq!(names(&w), ["r-big"], "{new}");
+    }
+}
+
+#[test]
+fn an_index_update_before_the_search_starts_forbids_narrowing_the_old_hits() {
+    let index = fixture();
+    let mut w = server_window();
+    answer_server(&mut w, "r-", search(&index, "r-"), false);
+    w.send(Ev::QueryChanged("r- type:dir size:>50".into()));
+    w.send(Ev::IndexUpdated { source: srv() });
+    w.drain_commands();
+    w.send(Ev::EnterPressed);
+    assert!(starts_server_search(&w.drain_commands()));
+}
+
+#[test]
+fn hits_held_across_an_unreachable_spell_are_not_narrowed() {
+    let index = fixture();
+    let mut w = server_window();
+    answer_server(&mut w, "r-", search(&index, "r-"), false);
+    w.send(Ev::SourceHealthChanged {
+        source: srv(),
+        health: SourceHealth::Unreachable,
+    });
+    w.send(Ev::SourceHealthChanged {
+        source: srv(),
+        health: SourceHealth::Reachable,
+    });
+    w.drain_commands();
+    w.send(Ev::QueryChanged("r- type:dir size:>50".into()));
+    w.send(Ev::EnterPressed);
+    assert!(starts_server_search(&w.drain_commands()));
+}
+
+#[test]
+fn a_result_missing_hits_of_its_total_is_searched_again() {
+    let index = fixture();
+    let mut w = server_window();
+    w.send(Ev::QueryChanged("r-".into()));
+    w.send(Ev::EnterPressed);
+    w.drain_commands();
+    // The second page never arrives in order: 2 of 4 Hits are held.
+    w.send(Ev::ServerPageReceived {
+        generation: 1,
+        source: srv(),
+        offset: 0,
+        hits: search(&index, "r-")[..2].to_vec(),
+        total: 4,
+        capped: false,
+    });
+    w.send(Ev::ServerPageReceived {
+        generation: 1,
+        source: srv(),
+        offset: 3,
+        hits: search(&index, "r-")[3..].to_vec(),
+        total: 4,
+        capped: false,
+    });
+    w.send(Ev::ServerSearchFinished {
+        generation: 1,
+        source: srv(),
+    });
+    w.send(Ev::QueryChanged("r- type:dir size:>50".into()));
+    w.send(Ev::EnterPressed);
+    assert!(starts_server_search(&w.drain_commands()));
+}
+
+fn mixed_window() -> SearchWindow {
+    SearchWindow::new(
+        vec![
+            Source::local("home"),
+            Source::server("srv", "Work", "media"),
+        ],
+        Platform::default(),
+    )
+}
+
+/// Both Sources answer `r-`; the local one is `capped` if asked.
+fn answered_mixed(index: &Index, local_capped: bool) -> SearchWindow {
+    let mut w = mixed_window();
+    w.send(Ev::QueryChanged("r-".into()));
+    w.send(Ev::EnterPressed);
+    w.drain_commands();
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: home(),
+        hits: search(index, "r-"),
+        capped: local_capped,
+    });
+    let hits = search(index, "r-");
+    let total = hits.len() as u64;
+    w.send(Ev::ServerPageReceived {
+        generation: 1,
+        source: srv(),
+        offset: 0,
+        hits,
+        total,
+        capped: false,
+    });
+    w.send(Ev::ServerSearchFinished {
+        generation: 1,
+        source: srv(),
+    });
+    w.drain_commands();
+    w
+}
+
+#[test]
+fn every_source_that_can_narrow_is_narrowed_in_one_pass() {
+    let index = fixture();
+    let mut w = answered_mixed(&index, false);
+    w.send(Ev::QueryChanged("r- type:dir size:>50".into()));
+    w.send(Ev::DebounceElapsed { generation: 2 });
+    // The Server's Hits are narrowed together with the local ones, before the pause.
+    assert_eq!(names(&w), ["r-big", "r-big"]);
+    w.send(Ev::ServerPauseElapsed { generation: 2 });
+    let cmds = w.drain_commands();
+    assert!(!starts_server_search(&cmds));
+    assert!(!runs_local_search(&cmds));
+    assert!(w.view().complete);
+}
+
+#[test]
+fn a_source_that_cannot_narrow_is_cleared_and_searched_while_the_others_narrow() {
+    let index = fixture();
+    let mut w = answered_mixed(&index, true);
+    w.send(Ev::QueryChanged("r- type:dir size:>50".into()));
+    w.send(Ev::DebounceElapsed { generation: 2 });
+    let cmds = w.drain_commands();
+    assert!(runs_local_search(&cmds));
+    // The Server narrowed, the local Source awaits its answer.
+    assert_eq!(names(&w), ["r-big"]);
+    w.send(Ev::ServerPauseElapsed { generation: 2 });
+    assert!(!starts_server_search(&w.drain_commands()));
+}
+
+#[test]
+fn a_selected_hit_of_a_source_still_searching_stays_selected() {
+    let index = fixture();
+    let mut w = answered_mixed(&index, true);
+    let key = HitKey::new(home(), "/d/r-big");
+    w.send(Ev::HitClicked {
+        hit: key,
+        modifier: ClickModifier::Plain,
+    });
+    w.send(Ev::QueryChanged("r- type:dir size:>50".into()));
+    w.send(Ev::DebounceElapsed { generation: 2 });
+    // The local Source was cleared and has not answered yet.
+    assert_eq!(names(&w), ["r-big"]);
+    w.send(Ev::LocalHitsReceived {
+        generation: 2,
+        source: home(),
+        hits: search(&index, "r- type:dir size:>50"),
+        capped: false,
+    });
+    let selected: Vec<_> = w
+        .view()
+        .rows
+        .iter()
+        .filter(|r| r.selected)
+        .map(|r| r.source.clone())
+        .collect();
+    assert_eq!(selected, [home()]);
+}
+
+#[test]
+fn a_cancelled_stream_is_searched_again_when_the_query_narrows() {
+    let index = fixture();
+    let mut w = server_window();
+    w.send(Ev::QueryChanged("r-".into()));
+    w.send(Ev::EnterPressed);
+    w.drain_commands();
+    w.send(Ev::StreamStarted {
+        generation: 1,
+        source: srv(),
+    });
+    w.send(Ev::StreamBatchReceived {
+        generation: 1,
+        source: srv(),
+        hits: search(&index, "r-"),
+    });
+    w.send(Ev::StreamCancelRequested);
+    w.drain_commands();
+    w.send(Ev::QueryChanged("r- type:dir size:>50".into()));
+    w.send(Ev::EnterPressed);
+    assert!(starts_server_search(&w.drain_commands()));
+}
+
+#[test]
+fn a_descending_size_sort_orders_streamed_folders_and_files_as_they_arrive() {
+    let index = fixture();
+    let mut w = server_window();
+    w.send(Ev::ColumnClicked(Column::Size));
+    w.send(Ev::ColumnClicked(Column::Size));
+    w.send(Ev::QueryChanged("r-".into()));
+    w.send(Ev::EnterPressed);
+    w.drain_commands();
+    w.send(Ev::StreamStarted {
+        generation: 1,
+        source: srv(),
+    });
+    let all = search(&index, "r-");
+    for n in ["r-mid", "r-file", "r-none", "r-big"] {
+        w.send(Ev::StreamBatchReceived {
+            generation: 1,
+            source: srv(),
+            hits: all.iter().filter(|h| h.name() == n).cloned().collect(),
+        });
+    }
+    let order: Vec<String> = w
+        .view()
+        .rows
+        .iter()
+        .map(|r| r.hit.name().to_string())
+        .collect();
+    assert_eq!(order, ["r-file", "r-big", "r-mid", "r-none"]);
+}
+
+#[test]
+fn a_local_answer_of_an_index_version_since_replaced_is_not_narrowed() {
+    let index = fixture();
+    let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+    w.send(Ev::QueryChanged("r-".into()));
+    w.send(Ev::EnterPressed);
+    w.drain_commands();
+    w.send(Ev::IndexUpdated { source: home() });
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: home(),
+        hits: search(&index, "r-"),
+        capped: false,
+    });
+    w.drain_commands();
+    w.send(Ev::QueryChanged("r- type:dir size:>50".into()));
+    w.send(Ev::EnterPressed);
+    assert!(runs_local_search(&w.drain_commands()));
+}
+
+#[test]
+fn a_server_answer_of_an_index_version_since_replaced_is_not_narrowed() {
+    let index = fixture();
+    let mut w = server_window();
+    w.send(Ev::QueryChanged("r-".into()));
+    w.send(Ev::EnterPressed);
+    w.drain_commands();
+    w.send(Ev::IndexUpdated { source: srv() });
+    let hits = search(&index, "r-");
+    let total = hits.len() as u64;
+    w.send(Ev::ServerPageReceived {
+        generation: 1,
+        source: srv(),
+        offset: 0,
+        hits,
+        total,
+        capped: false,
+    });
+    w.send(Ev::ServerSearchFinished {
+        generation: 1,
+        source: srv(),
+    });
+    w.drain_commands();
+    w.send(Ev::QueryChanged("r- type:dir size:>50".into()));
+    w.send(Ev::EnterPressed);
+    assert!(starts_server_search(&w.drain_commands()));
+}
+
+#[test]
+fn a_stream_of_an_index_version_since_replaced_is_not_narrowed() {
+    let index = fixture();
+    let mut w = server_window();
+    w.send(Ev::QueryChanged("r-".into()));
+    w.send(Ev::EnterPressed);
+    w.drain_commands();
+    w.send(Ev::StreamStarted {
+        generation: 1,
+        source: srv(),
+    });
+    w.send(Ev::StreamBatchReceived {
+        generation: 1,
+        source: srv(),
+        hits: search(&index, "r-"),
+    });
+    w.send(Ev::IndexUpdated { source: srv() });
+    w.send(Ev::StreamTrailerReceived {
+        generation: 1,
+        source: srv(),
+        total: 4,
+        capped: false,
+        complete: true,
+    });
+    w.drain_commands();
+    w.send(Ev::QueryChanged("r- type:dir size:>50".into()));
+    w.send(Ev::EnterPressed);
+    assert!(starts_server_search(&w.drain_commands()));
+}
+
+#[test]
+fn a_fallback_answer_arriving_as_the_server_returns_is_not_narrowed() {
+    let index = fixture();
+    let mut w = server_window();
+    w.send(Ev::LastSyncedChanged {
+        source: srv(),
+        age_secs: Some(60),
+    });
+    w.send(Ev::QueryChanged("r-".into()));
+    w.send(Ev::EnterPressed);
+    w.drain_commands();
+    w.send(Ev::ServerSearchFailed {
+        generation: 1,
+        source: srv(),
+    });
+    w.drain_commands(); // the Synced-index fallback search
+    w.send(Ev::SourceHealthChanged {
+        source: srv(),
+        health: SourceHealth::Reachable,
+    });
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: srv(),
+        hits: search(&index, "r-"),
+        capped: false,
+    });
+    w.drain_commands();
+    w.send(Ev::QueryChanged("r- type:dir size:>50".into()));
+    w.send(Ev::EnterPressed);
+    assert!(starts_server_search(&w.drain_commands()));
+}
+
+#[test]
+fn a_server_turning_unreachable_is_searched_through_its_synced_index_not_narrowed() {
+    let index = fixture();
+    let mut w = server_window();
+    w.send(Ev::LastSyncedChanged {
+        source: srv(),
+        age_secs: Some(60),
+    });
+    answer_server(&mut w, "r-", search(&index, "r-"), false);
+    w.send(Ev::SourceHealthChanged {
+        source: srv(),
+        health: SourceHealth::Unreachable,
+    });
+    w.drain_commands();
+    w.send(Ev::QueryChanged("r- type:dir size:>50".into()));
+    w.send(Ev::EnterPressed);
+    assert!(runs_local_search(&w.drain_commands()));
+}
+
+#[test]
+fn a_relative_date_in_the_old_query_forbids_narrowing() {
+    // `modified:<1d` is evaluated against the current time, which has moved on.
+    let index = fixture();
+    let mut w = server_window();
+    answer_server(
+        &mut w,
+        "r- modified:>1d",
+        search(&index, "r- modified:>1d"),
+        false,
+    );
+    w.send(Ev::QueryChanged("r- modified:>1d type:dir size:>1G".into()));
+    w.send(Ev::EnterPressed);
+    assert!(starts_server_search(&w.drain_commands()));
+}
+
+#[test]
+fn an_absolute_date_in_the_old_query_still_narrows() {
+    let index = fixture();
+    let mut w = server_window();
+    answer_server(
+        &mut w,
+        "r- modified:>2000",
+        search(&index, "r- modified:>2000"),
+        false,
+    );
+    w.send(Ev::QueryChanged(
+        "r- modified:>2000 type:dir size:>50".into(),
+    ));
+    w.send(Ev::EnterPressed);
+    assert!(!starts_server_search(&w.drain_commands()));
+}
+
+#[test]
+fn losing_the_synced_index_while_unreachable_means_the_held_hits_are_searched_again() {
+    let index = fixture();
+    let mut w = server_window();
+    w.send(Ev::LastSyncedChanged {
+        source: srv(),
+        age_secs: Some(60),
+    });
+    w.send(Ev::SourceHealthChanged {
+        source: srv(),
+        health: SourceHealth::Unreachable,
+    });
+    w.send(Ev::QueryChanged("r-".into()));
+    w.send(Ev::EnterPressed);
+    w.drain_commands();
+    // Answered by the Synced-index fallback.
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: srv(),
+        hits: search(&index, "r-"),
+        capped: false,
+    });
+    w.send(Ev::LastSyncedChanged {
+        source: srv(),
+        age_secs: None,
+    });
+    w.drain_commands();
+    w.send(Ev::QueryChanged("r- type:dir size:>50".into()));
+    w.send(Ev::EnterPressed);
+    assert!(starts_server_search(&w.drain_commands()));
+}

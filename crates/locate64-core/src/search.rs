@@ -1284,7 +1284,7 @@ pub(crate) fn name_extension(name: &str) -> Option<&str> {
 }
 
 /// Whether an AND's operands include a positive `type:dir`.
-fn scopes_to_dirs(e: &Expr) -> bool {
+pub(crate) fn scopes_to_dirs(e: &Expr) -> bool {
     matches!(e, Expr::And { operands, .. } if operands.iter().any(is_type_dir))
 }
 
