@@ -4,7 +4,7 @@
 
 **Blocked by:** 04
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] The header from a trusted proxy address authenticates the User
 - [ ] The same header from any other address is ignored (request treated as unauthenticated)
@@ -15,3 +15,4 @@
 ## Comments
 
 - TODO (from packaging-deployment/04): the Docker image sets `LOCATE64_TRUSTED_PROXIES=172.16.0.0/12` as its default and relies on the Server reading that variable; the Server does not read it yet.
+- Resolved (server/11): the Server now reads `LOCATE64_TRUSTED_PROXIES` (seed key `trusted_proxies`, comma-separated addresses and CIDR ranges). The Docker default `172.16.0.0/12` alone does not turn header auth on; that also needs `LOCATE64_TRUSTED_HEADER` (`trusted_header`). Auto-creation is `LOCATE64_TRUSTED_HEADER_AUTO_CREATE` (`trusted_header_auto_create`).

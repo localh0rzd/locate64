@@ -69,6 +69,8 @@ pub struct Deployment {
     /// The normalised base path (empty or `/a/b`), which scopes the cookie.
     pub base_path: crate::BasePath,
     pub events: crate::EventSettings,
+    pub header_auth: crate::HeaderAuth,
+    pub trusted_proxies: crate::TrustedProxies,
 }
 
 /// Compares without stopping at the first difference.
@@ -203,9 +205,18 @@ impl AppState {
         let found = match &user.credential {
             Credential::Bearer(token) => self.store.api_token_user(&hash_secret(token)),
             Credential::Session(secret) => self.store.session_user(&hash_secret(secret), now),
-            Credential::None => return false,
+            Credential::Header(name) => self.store.header_user(name, false),
+            Credential::Refused | Credential::None => return false,
         };
         found.ok().flatten().as_deref() == Some(user.username.as_str())
+    }
+
+    pub(crate) fn header_auth(&self) -> &crate::HeaderAuth {
+        &self.deployment.header_auth
+    }
+
+    pub(crate) fn trusted_proxies(&self) -> &crate::TrustedProxies {
+        &self.deployment.trusted_proxies
     }
 
     pub(crate) fn is_shutting_down(&self) -> bool {
@@ -390,6 +401,7 @@ struct SignIn {
 async fn sign_in(
     State(app): Shared,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
     ApiJson(body): ApiJson<SignIn>,
 ) -> Result<Response, ApiError> {
     // before the name is used as a limiter key
@@ -397,9 +409,11 @@ async fn sign_in(
         return Err(ApiError::invalid_request());
     }
     let now = app.clock.now();
+    // behind a trusted proxy the peer is the proxy, not the client
+    let client = app.trusted_proxies().client_ip(peer.ip(), &headers);
     let attempt = app
         .sign_in_limiter
-        .begin(&body.username, peer.ip(), now)
+        .begin(&body.username, client, now)
         .map_err(|retry_after| {
             ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts")
                 .with_args(json!({"retry_after": retry_after}))
@@ -431,8 +445,9 @@ async fn sign_in(
         .into_response())
 }
 
-/// Ends the session the request's cookie belongs to. An API token has no
-/// session to end: that is a 400 (revoke the token instead).
+/// Ends the session the request's cookie belongs to. An API token or a
+/// trusted-header sign-in has no session to end: that is a 400 (revoke the
+/// token instead; the proxy owns the header sign-in).
 async fn sign_out(State(app): Shared, user: AuthUser) -> Result<Response, ApiError> {
     let Credential::Session(secret) = user.credential else {
         return Err(ApiError::invalid_request());
@@ -1228,6 +1243,8 @@ mod tests {
                 secure_cookies: false,
                 base_path: crate::BasePath::default(),
                 events: crate::EventSettings::default(),
+                header_auth: crate::HeaderAuth::default(),
+                trusted_proxies: crate::TrustedProxies::default(),
             },
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

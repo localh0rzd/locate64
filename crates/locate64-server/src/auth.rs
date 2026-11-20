@@ -3,9 +3,10 @@
 use crate::api::AppState;
 use crate::error::ApiError;
 use crate::store::hash_secret;
-use axum::extract::FromRequestParts;
+use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::{HeaderValue, Method, StatusCode, header, request::Parts};
 use rand::RngExt;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 /// The session cookie's name.
@@ -13,7 +14,7 @@ pub const SESSION_COOKIE: &str = "locate64_session";
 /// The header a cookie-authenticated unsafe request must carry (any
 /// non-empty value). A cross-site request cannot add a custom header
 /// without a CORS preflight, which the Server never approves.
-const CSRF_HEADER: &str = "x-locate64-csrf";
+pub(crate) const CSRF_HEADER: &str = "x-locate64-csrf";
 /// A session lasts this long, in seconds.
 pub const SESSION_LIFETIME: u64 = 30 * 86_400;
 /// The longest user name or token name accepted, in characters.
@@ -61,14 +62,27 @@ pub enum Credential {
     Bearer(String),
     /// A session cookie's value.
     Session(String),
+    /// The User's name from the trusted auth header, sent by a trusted
+    /// proxy.
+    Header(String),
+    /// The trusted auth header is there but unusable (several values, not
+    /// text): never signs anybody in.
+    Refused,
     /// Nothing.
     None,
 }
 
 impl Credential {
     /// A bearer token wins when an `Authorization` header is sent, so a bad
-    /// one is a 401 and never falls back to a cookie.
-    fn of(parts: &Parts) -> Credential {
+    /// one is a 401 and never falls back to a cookie. Next comes the
+    /// trusted auth header, when the peer may use it: its proxy has already
+    /// signed the User in, and a header naming nobody known is a 401 as
+    /// well. An empty header counts as absent. From any other peer the
+    /// header is not looked at. Where the trusted header is in use, an
+    /// `Authorization` of another scheme (a proxy may forward `Basic`) is
+    /// not a bearer attempt and is ignored.
+    fn of(parts: &Parts, app: &AppState) -> Credential {
+        let from_header = Credential::trusted_header(parts, app);
         if let Some(value) = parts.headers.get(header::AUTHORIZATION) {
             let token = value
                 .to_str()
@@ -76,7 +90,14 @@ impl Credential {
                 .and_then(|v| v.split_once(' '))
                 .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
                 .map(|(_, token)| token.trim().to_string());
-            return Credential::Bearer(token.unwrap_or_default());
+            match token {
+                Some(token) => return Credential::Bearer(token),
+                None if from_header.is_none() => return Credential::Bearer(String::new()),
+                None => {}
+            }
+        }
+        if let Some(credential) = from_header {
+            return credential;
         }
         parts
             .headers
@@ -89,6 +110,29 @@ impl Credential {
             .map_or(Credential::None, |(_, v)| {
                 Credential::Session(v.to_string())
             })
+    }
+}
+
+impl Credential {
+    /// The trusted auth header's credential: `None` when header auth is
+    /// off, the peer is not a trusted proxy, or the header is absent or
+    /// empty.
+    fn trusted_header(parts: &Parts, app: &AppState) -> Option<Credential> {
+        let name = app.header_auth().header_name()?;
+        let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>()?.0;
+        if !app.trusted_proxies().is_trusted(peer.ip()) {
+            return None;
+        }
+        let mut values = parts.headers.get_all(name).iter();
+        match (values.next(), values.next()) {
+            (None, _) => None,
+            (Some(v), None) if v.as_bytes().is_empty() => None,
+            (Some(v), None) => Some(match std::str::from_utf8(v.as_bytes()) {
+                Ok(name) => Credential::Header(name.to_string()),
+                Err(_) => Credential::Refused,
+            }),
+            (Some(_), Some(_)) => Some(Credential::Refused),
+        }
     }
 }
 
@@ -116,20 +160,23 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, app: &Arc<AppState>) -> Result<Self, ApiError> {
-        let credential = Credential::of(parts);
+        let credential = Credential::of(parts, app);
         let username = match &credential {
             Credential::Bearer(token) => app.store.api_token_user(&hash_secret(token))?,
-            Credential::Session(secret) => {
-                let user = app
-                    .store
-                    .session_user(&hash_secret(secret), app.clock.now())?;
-                if user.is_some() && !is_safe(&parts.method) && !has_csrf_header(parts) {
-                    return Err(ApiError::new(StatusCode::FORBIDDEN, "csrf_header_required"));
-                }
-                user
-            }
-            Credential::None => None,
+            Credential::Session(secret) => app
+                .store
+                .session_user(&hash_secret(secret), app.clock.now())?,
+            Credential::Header(name) => app
+                .store
+                .header_user(name, app.header_auth().auto_create())?,
+            Credential::Refused | Credential::None => None,
         };
+        // a browser sends a cookie or the proxy's sign-in along by itself,
+        // so those need the CSRF header on unsafe methods; bearer does not
+        let ambient = matches!(credential, Credential::Session(_) | Credential::Header(_));
+        if username.is_some() && ambient && !is_safe(&parts.method) && !has_csrf_header(parts) {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "csrf_header_required"));
+        }
         username
             .map(|username| AuthUser {
                 username,

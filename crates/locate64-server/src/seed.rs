@@ -337,6 +337,52 @@ fn take_whole(
     }
 }
 
+/// A true/false setting from the seed file or its variable.
+fn take_bool(
+    table: &mut toml::Table,
+    key: &str,
+    env_name: &str,
+    env: Env,
+) -> Result<Option<bool>, StartError> {
+    match (env(env_name), table.remove(key)) {
+        (Some(v), _) => parse_bool(env_name, &v).map(Some),
+        (None, Some(toml::Value::Boolean(b))) => Ok(Some(b)),
+        (None, Some(_)) => Err(seed_error(
+            "seed file",
+            format!("`{key}` must be true or false"),
+        )),
+        (None, None) => Ok(None),
+    }
+}
+
+/// The forward-auth settings: `trusted_header`, `trusted_proxies`
+/// (comma-separated addresses and CIDR ranges; empty trusts nobody) and
+/// `trusted_header_auto_create`.
+fn take_header_auth(
+    table: &mut toml::Table,
+    env: Env,
+) -> Result<(crate::HeaderAuth, crate::TrustedProxies), StartError> {
+    let header = take_string(table, "trusted_header", "LOCATE64_TRUSTED_HEADER", env)?
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty());
+    let proxies = take_string(table, "trusted_proxies", "LOCATE64_TRUSTED_PROXIES", env)?;
+    let auto_create = take_bool(
+        table,
+        "trusted_header_auto_create",
+        "LOCATE64_TRUSTED_HEADER_AUTO_CREATE",
+        env,
+    )?;
+    let trusted = match proxies {
+        None => crate::TrustedProxies::default(),
+        Some(list) => {
+            crate::TrustedProxies::parse(&list).map_err(|e| seed_error("trusted_proxies", e))?
+        }
+    };
+    let header_auth = crate::HeaderAuth::new(header.as_deref(), auto_create.unwrap_or(false))
+        .map_err(|e| seed_error("trusted_header", e))?;
+    Ok((header_auth, trusted))
+}
+
 /// The TLS setting: `off` serves plain HTTP; `tls_cert` and `tls_key` name
 /// the PEM files to use; with neither, a self-signed certificate is kept in
 /// the data directory.
@@ -408,6 +454,25 @@ fn take_tls(table: &mut toml::Table, env: Env) -> Result<crate::Tls, StartError>
 ///   fingerprint logged);
 /// - `LOCATE64_BASE_PATH` / `base_path` (a prefix such as `/locate64` for every
 ///   route, default none: the root);
+/// - `LOCATE64_TRUSTED_HEADER` / `trusted_header` (the header, e.g.
+///   `Remote-User`, that names the User signed in by a forward-auth proxy;
+///   unset means header authentication is off),
+///   `LOCATE64_TRUSTED_PROXIES` / `trusted_proxies` (comma-separated
+///   addresses and CIDR ranges, IPv4 or IPv6, of the peers allowed to send
+///   that header and `X-Forwarded-For`; the Docker image defaults it to
+///   `172.16.0.0/12`; an empty variable counts as unset, so the seed file
+///   decides and with no file key nobody is trusted; a whitespace-only
+///   variable or `trusted_proxies = ""` trusts nobody; in Docker the
+///   image default overrides a file key, so narrow it with the variable;
+///   an empty entry in a non-empty list is an error). With header auth on, the proxy must set
+///   or clear the header on every route, or a client can send it and be
+///   any User (the header value `admin` is the Admin; names match
+///   case-sensitively); narrow the list to the proxy's own network, since
+///   `172.16.0.0/12` covers every Docker bridge, and never publish the
+///   Server's port directly,
+///   `LOCATE64_TRUSTED_HEADER_AUTO_CREATE` / `trusted_header_auto_create`
+///   (a header User who does not exist is created on first sign-in instead
+///   of refused, default false);
 /// - `LOCATE64_SHUTDOWN_GRACE_SECONDS` / `shutdown_grace_seconds` (how long a
 ///   shutdown lets requests and Updates finish, default 10).
 ///
@@ -519,6 +584,7 @@ pub fn resolve(
     }
 
     let tls = take_tls(&mut table, env)?;
+    let (header_auth, trusted_proxies) = take_header_auth(&mut table, env)?;
     let base_path = take_string(&mut table, "base_path", "LOCATE64_BASE_PATH", env)?
         .map(|p| crate::BasePath::parse(&p).map_err(|e| seed_error("base_path", e)))
         .transpose()?
@@ -645,5 +711,7 @@ pub fn resolve(
         search,
         updates,
         events,
+        header_auth,
+        trusted_proxies,
     })
 }

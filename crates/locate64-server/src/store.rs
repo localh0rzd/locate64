@@ -887,6 +887,37 @@ impl Store {
         Ok(users)
     }
 
+    /// The User a trusted header names, when they may use the Server: an
+    /// existing enabled User, or, with `auto_create`, a new passwordless
+    /// non-Admin one. A disabled User, an unknown one without
+    /// `auto_create` and a name that is no User name give `None`.
+    pub fn header_user(&self, name: &str, auto_create: bool) -> Result<Option<String>, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let disabled_in = |c: &rusqlite::Connection| -> Result<Option<bool>, StoreError> {
+            Ok(c.query_row(
+                "SELECT disabled FROM users WHERE name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .optional()?)
+        };
+        // a plain read, so a User who exists costs no write lock
+        let mut disabled = disabled_in(&conn)?;
+        if disabled.is_none() && auto_create && valid_user_name(name) {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            disabled = disabled_in(&tx)?;
+            if disabled.is_none() {
+                tx.execute(
+                    "INSERT INTO users (name, password_hash, is_admin) VALUES (?1, NULL, 0)",
+                    params![name],
+                )?;
+                disabled = Some(false);
+            }
+            tx.commit()?;
+        }
+        Ok((disabled == Some(false)).then(|| name.to_string()))
+    }
+
     /// Creates a (non-Admin) User; `false` when the name is taken.
     pub fn create_user(&self, name: &str, password_hash: &str) -> Result<bool, StoreError> {
         let n = self.conn.lock().unwrap().execute(

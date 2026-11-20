@@ -30,6 +30,15 @@ pub struct Attempt {
     at: u64,
 }
 
+/// What an address is limited as: IPv4 addresses one by one, IPv6 ones by
+/// /64, since one host or site commonly holds a whole /64.
+fn key_of(addr: IpAddr) -> IpAddr {
+    match addr.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & (u128::MAX << 64)).into()),
+        v4 => v4,
+    }
+}
+
 fn prune(times: &mut VecDeque<u64>, now: u64) {
     while times.front().is_some_and(|t| t + WINDOW <= now) {
         times.pop_front();
@@ -47,6 +56,7 @@ impl SignInLimiter {
     /// not counted.
     pub fn begin(&self, username: &str, addr: IpAddr, now: u64) -> Result<Attempt, u64> {
         let user = username.to_lowercase();
+        let addr = key_of(addr);
         let mut inner = self.inner.lock().unwrap();
         inner.users.retain(|_, t| {
             prune(t, now);

@@ -17,6 +17,7 @@ mod serve;
 mod store;
 mod stream;
 mod tls;
+mod trust;
 mod updates;
 
 pub use access::{Effect, Permission};
@@ -26,6 +27,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 pub use stream::SearchHook;
+pub use trust::{HeaderAuth, TrustedProxies, TrustedProxy};
 
 /// Where the Server writes operational messages (the setup token, ...).
 /// One call per line.
@@ -42,6 +44,11 @@ pub struct ServerOptions {
     pub search: SearchSettings,
     pub updates: UpdateSettings,
     pub events: EventSettings,
+    /// Forward-auth through a trusted header; off unless a header is named.
+    pub header_auth: HeaderAuth,
+    /// Peers trusted to send the header and `X-Forwarded-For`; empty
+    /// trusts nobody.
+    pub trusted_proxies: TrustedProxies,
     pub tls: Tls,
     /// Every route, `/healthz` included, lives under this prefix (`/locate64`);
     /// empty serves at the root.
@@ -192,6 +199,8 @@ impl ServerOptions {
             search: SearchSettings::default(),
             updates: UpdateSettings::default(),
             events: EventSettings::default(),
+            header_auth: HeaderAuth::default(),
+            trusted_proxies: TrustedProxies::default(),
             tls: Tls::Off,
             base_path: BasePath::default(),
             shutdown_grace: std::time::Duration::from_secs(10),
@@ -405,6 +414,11 @@ impl Server {
         let log: LogSink = options
             .log
             .unwrap_or_else(|| Arc::new(|line: &str| eprintln!("{line}")));
+        if options.header_auth.header_name().is_some() && options.trusted_proxies.is_empty() {
+            log(
+                "warning: a trusted auth header is configured but no trusted proxies are, so header authentication is inert",
+            );
+        }
         databases_api::sweep_tombstones(&options.data_dir, &log);
         store.seed(&options.seed, &log)?;
         let setup_token = if store
@@ -431,6 +445,8 @@ impl Server {
                 secure_cookies: acceptor.is_some(),
                 base_path: base_path.clone(),
                 events: options.events.clone(),
+                header_auth: options.header_auth.clone(),
+                trusted_proxies: options.trusted_proxies.clone(),
             },
         );
         let app = if base_path.as_str().is_empty() {
