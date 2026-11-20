@@ -275,69 +275,6 @@ fn a_root_does_not_cross_into_another_filesystem_by_default() {
     );
 }
 
-fn toml_two_roots(a: (&Path, &[&str]), b: (&Path, &[&str]), one_fs: bool) -> String {
-    let root = |(p, ex): (&Path, &[&str])| {
-        let ex = ex
-            .iter()
-            .map(|e| format!("'{e}'"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!(
-            "[[databases.test.roots]]\nscan_path = '{}'\nexclude = [{ex}]\n",
-            p.display()
-        )
-    };
-    format!(
-        "[databases.test]\none_filesystem = {one_fs}\n{}{}",
-        root(a),
-        root(b)
-    )
-}
-
-#[test]
-fn a_root_nested_in_an_excluded_part_of_another_root_gets_its_ancestors_filled_in() {
-    let s = setup();
-    let t = s.tree.path();
-    fs::create_dir_all(t.join("a/b")).unwrap();
-    fs::write(t.join("a/b/deep.txt"), b"x").unwrap();
-    fs::write(t.join("a/other.txt"), b"x").unwrap();
-    fs::write(t.join("top.txt"), b"x").unwrap();
-    let toml = toml_two_roots((t, &["a"]), (&t.join("a/b"), &[]), true);
-    let report = run_update(&s, &toml).unwrap();
-    assert_eq!(report.errors().count(), 0);
-    let index = Index::open(report.index_path()).unwrap();
-    let got = rel(&search(&index, ""), t);
-    assert_eq!(got, ["", "/a", "/a/b", "/a/b/deep.txt", "/top.txt"]);
-    assert_eq!(search(&index, "type:dir a")[0].kind(), EntryKind::Dir);
-}
-
-#[test]
-fn plainly_nested_roots_do_not_duplicate_entries() {
-    let s = setup();
-    let t = s.tree.path();
-    fs::create_dir_all(t.join("a")).unwrap();
-    fs::write(t.join("a/x.txt"), b"x").unwrap();
-    let toml = toml_two_roots((t, &[]), (&t.join("a"), &[]), true);
-    let report = run_update(&s, &toml).unwrap();
-    let index = Index::open(report.index_path()).unwrap();
-    assert_eq!(rel(&search(&index, ""), t), ["", "/a", "/a/x.txt"]);
-}
-
-#[test]
-fn roots_given_in_either_order_overlap_the_same_way() {
-    let s = setup();
-    let t = s.tree.path();
-    fs::create_dir_all(t.join("a/b")).unwrap();
-    fs::write(t.join("a/b/deep.txt"), b"x").unwrap();
-    let toml = toml_two_roots((&t.join("a/b"), &[]), (t, &["a"]), true);
-    let report = run_update(&s, &toml).unwrap();
-    let index = Index::open(report.index_path()).unwrap();
-    assert_eq!(
-        rel(&search(&index, ""), t),
-        ["", "/a", "/a/b", "/a/b/deep.txt"]
-    );
-}
-
 #[cfg(unix)]
 #[test]
 fn a_name_that_is_not_utf8_is_reported_and_skipped_with_its_subtree() {

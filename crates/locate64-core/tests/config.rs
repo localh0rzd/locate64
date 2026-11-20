@@ -1,4 +1,4 @@
-use locate64_core::{Config, TokenStorage, TransformPreset};
+use locate64_core::{Config, ConfigError, TokenStorage, TransformPreset};
 
 const VALID: &str = r#"
 [databases.media]
@@ -242,4 +242,75 @@ fn bad_server_entries_are_config_errors() {
 fn unknown_server_keys_are_tolerated() {
     let c = Config::parse("[servers.\"http://h\"]\nusername = \"a\"\nfingerprint = \"x\"\n");
     assert_eq!(c.unwrap().servers().len(), 1);
+}
+
+fn problem_code(text: &str) -> locate64_core::ConfigProblem {
+    match Config::parse(text) {
+        Err(ConfigError::Invalid { code, .. }) => code,
+        other => panic!("expected an invalid config, got {other:?}"),
+    }
+}
+
+#[test]
+fn problems_carry_a_code_for_the_field_they_belong_to() {
+    use locate64_core::ConfigProblem as P;
+    let root = |body: &str| format!("[databases.d]\n[[databases.d.roots]]\n{body}\n");
+    assert_eq!(problem_code("[databases.d]\n"), P::NoRoots);
+    assert_eq!(problem_code(&root("scan_path = \"\"")), P::EmptyScanPath);
+    assert_eq!(
+        problem_code(&root("scan_path = \"rel\"")),
+        P::RelativeScanPath
+    );
+    assert_eq!(
+        problem_code(&root("scan_path = \"/a\"\npublished_path = \"\"")),
+        P::EmptyPublishedPath
+    );
+    assert_eq!(
+        problem_code(&root("scan_path = \"/a\"\npublished_path = \"rel\"")),
+        P::RelativePublishedPath
+    );
+    assert_eq!(
+        problem_code(&root("scan_path = \"/a\"\nexclude = [\"[\"]")),
+        P::InvalidGlob { glob: "[".into() }
+    );
+    assert_eq!(problem_code("[databases.\"bad name\"]\n"), P::DatabaseName);
+    assert_eq!(
+        problem_code(
+            "[databases.d]\ntransform = \"nope\"\n[[databases.d.roots]]\nscan_path = \"/a\"\n"
+        ),
+        P::Transform
+    );
+    assert_eq!(
+        problem_code(
+            "[databases.d]\n[[databases.d.roots]]\nscan_path = \"/a\"\npublished_path = \"/p\"\n[[databases.d.roots]]\nscan_path = \"/b\"\npublished_path = \"/p\"\n"
+        ),
+        P::DuplicatePublishedPath { root: 1 }
+    );
+}
+
+#[test]
+fn follow_symlinks_is_an_unknown_key() {
+    let text = "[databases.d]\nfollow_symlinks = true\n[[databases.d.roots]]\nscan_path = \"/a\"\n";
+    assert!(Config::parse(text).is_err());
+}
+
+#[test]
+fn overlapping_roots_of_one_database_are_rejected() {
+    use locate64_core::ConfigProblem as P;
+    let two = |a: &str, b: &str| {
+        format!(
+            "[databases.d]\n[[databases.d.roots]]\nscan_path = \"{a}\"\npublished_path = \"/pa\"\n[[databases.d.roots]]\nscan_path = \"{b}\"\npublished_path = \"/pb\"\n"
+        )
+    };
+    let overlap = |_: &str| P::OverlappingRoots { root: 1, other: 0 };
+    assert_eq!(problem_code(&two("/a", "/a")), overlap("/a"));
+    assert_eq!(problem_code(&two("/a", "/a/b")), overlap("/a"));
+    assert_eq!(problem_code(&two("/a/b", "/a")), overlap("/a/b"));
+    // the same folder with the same Published path is an overlap, not a duplicate
+    let same = "[databases.d]\n[[databases.d.roots]]\nscan_path = \"/a\"\n[[databases.d.roots]]\nscan_path = \"/a\"\n";
+    assert_eq!(problem_code(same), overlap("/a"));
+    // a shared name prefix is not an overlap; neither is another Database
+    assert!(Config::parse(&two("/a", "/ab")).is_ok());
+    let other_db = "[databases.d]\n[[databases.d.roots]]\nscan_path = \"/a\"\n[databases.e]\n[[databases.e.roots]]\nscan_path = \"/a/b\"\n";
+    assert!(Config::parse(other_db).is_ok());
 }

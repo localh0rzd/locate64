@@ -51,6 +51,45 @@ fn resolve_transform(name: &str) -> Result<Option<String>, String> {
     }
 }
 
+/// What kind of problem a [`ConfigError::Invalid`] is, so that a UI can show
+/// it next to the right field without parsing the English `problem` text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigProblem {
+    /// The Database's name is not a valid name.
+    DatabaseName,
+    /// The Database's `transform` is unknown or not available.
+    Transform,
+    /// The Database has no Roots.
+    NoRoots,
+    /// A Root's `scan_path` is empty.
+    EmptyScanPath,
+    /// A Root's `scan_path` is not absolute.
+    RelativeScanPath,
+    /// A Root's `published_path` is empty.
+    EmptyPublishedPath,
+    /// A Root's `published_path` is not absolute.
+    RelativePublishedPath,
+    /// An exclusion glob does not compile.
+    InvalidGlob {
+        /// The glob as written.
+        glob: String,
+    },
+    /// The Root's exclusion globs do not combine into a matcher.
+    InvalidGlobSet,
+    /// Two Roots of the Database share a Published path.
+    DuplicatePublishedPath {
+        /// The index of the offending (later) Root.
+        root: usize,
+    },
+    /// Two Roots of the Database have equal or nested Scan paths.
+    OverlappingRoots {
+        /// The index of the offending (later) Root.
+        root: usize,
+        /// The index of the earlier Root it overlaps.
+        other: usize,
+    },
+}
+
 /// Why a config was rejected.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConfigError {
@@ -61,6 +100,8 @@ pub enum ConfigError {
         database: String,
         /// The Root's Scan path, when the problem is in a Root.
         root: Option<String>,
+        /// What kind of problem it is.
+        code: ConfigProblem,
         problem: String,
     },
 }
@@ -73,11 +114,13 @@ impl std::fmt::Display for ConfigError {
                 database,
                 root: None,
                 problem,
+                ..
             } => write!(f, "database `{database}`: {problem}"),
             ConfigError::Invalid {
                 database,
                 root: Some(root),
                 problem,
+                ..
             } => write!(f, "database `{database}`, root `{root}`: {problem}"),
         }
     }
@@ -356,33 +399,45 @@ fn server_defs(raw: BTreeMap<String, RawServer>) -> Vec<ServerDef> {
 }
 
 fn validate_database(name: String, raw: RawDatabase) -> Result<DatabaseDef, ConfigError> {
-    let invalid = |root: Option<&str>, problem: String| ConfigError::Invalid {
+    let invalid = |root: Option<&str>, code: ConfigProblem, problem: String| ConfigError::Invalid {
         database: name.clone(),
         root: root.map(str::to_string),
+        code,
         problem,
     };
     if !valid_database_name(&name) {
         return Err(invalid(
             None,
+            ConfigProblem::DatabaseName,
             "invalid database name (use letters, digits, `_`, `-` and `.`)".into(),
         ));
     }
     let transform_id = match raw.transform.as_deref() {
         None => None,
-        Some(t) => resolve_transform(t).map_err(|problem| invalid(None, problem))?,
+        Some(t) => resolve_transform(t)
+            .map_err(|problem| invalid(None, ConfigProblem::Transform, problem))?,
     };
     if raw.roots.is_empty() {
-        return Err(invalid(None, "no roots configured".into()));
+        return Err(invalid(
+            None,
+            ConfigProblem::NoRoots,
+            "no roots configured".into(),
+        ));
     }
     let mut roots: Vec<RootDef> = Vec::with_capacity(raw.roots.len());
     for r in raw.roots {
         if r.scan_path.is_empty() {
-            return Err(invalid(None, "a root has an empty scan_path".into()));
+            return Err(invalid(
+                None,
+                ConfigProblem::EmptyScanPath,
+                "a root has an empty scan_path".into(),
+            ));
         }
         let published_path = match r.published_path {
             Some(p) if p.is_empty() => {
                 return Err(invalid(
                     Some(&r.scan_path),
+                    ConfigProblem::EmptyPublishedPath,
                     "published_path is empty".into(),
                 ));
             }
@@ -392,12 +447,14 @@ fn validate_database(name: String, raw: RawDatabase) -> Result<DatabaseDef, Conf
         if !PathBuf::from(&r.scan_path).is_absolute() {
             return Err(invalid(
                 Some(&r.scan_path),
+                ConfigProblem::RelativeScanPath,
                 "scan_path must be an absolute path".into(),
             ));
         }
         if !(published_path.starts_with('/') || PathBuf::from(&published_path).is_absolute()) {
             return Err(invalid(
                 Some(&r.scan_path),
+                ConfigProblem::RelativePublishedPath,
                 format!("published_path `{published_path}` must be an absolute path"),
             ));
         }
@@ -409,20 +466,45 @@ fn validate_database(name: String, raw: RawDatabase) -> Result<DatabaseDef, Conf
                 .map_err(|e| {
                     invalid(
                         Some(&r.scan_path),
+                        ConfigProblem::InvalidGlob { glob: g.clone() },
                         format!("invalid exclusion glob `{g}`: {}", e.kind()),
                     )
                 })?;
             matcher.add(glob);
         }
-        let exclude_matcher = matcher
-            .build()
-            .map_err(|e| invalid(Some(&r.scan_path), format!("invalid exclusion globs: {e}")))?;
+        let exclude_matcher = matcher.build().map_err(|e| {
+            invalid(
+                Some(&r.scan_path),
+                ConfigProblem::InvalidGlobSet,
+                format!("invalid exclusion globs: {e}"),
+            )
+        })?;
+        // overlap first: the same folder twice is an overlap, not merely a
+        // shared Published path
+        if let Some((other, o)) = roots.iter().enumerate().find(|(_, o)| {
+            o.scan_path.starts_with(&r.scan_path)
+                || PathBuf::from(&r.scan_path).starts_with(&o.scan_path)
+        }) {
+            return Err(invalid(
+                Some(&r.scan_path),
+                ConfigProblem::OverlappingRoots {
+                    root: roots.len(),
+                    other,
+                },
+                format!(
+                    "scan path `{}` overlaps the root `{}`",
+                    r.scan_path,
+                    o.scan_path.display()
+                ),
+            ));
+        }
         if roots
             .iter()
             .any(|o| normalise(&o.published_path) == normalise(&published_path))
         {
             return Err(invalid(
                 Some(&r.scan_path),
+                ConfigProblem::DuplicatePublishedPath { root: roots.len() },
                 format!("published path `{published_path}` is used by more than one root"),
             ));
         }

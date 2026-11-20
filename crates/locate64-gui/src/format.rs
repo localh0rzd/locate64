@@ -237,9 +237,52 @@ pub fn message_text(message: &Message) -> String {
         "settings-error-config-write-failed" => {
             "The config file could not be written. Nothing was saved.".into()
         }
-        "settings-error-config-invalid" => arg_text(&message.args, "problem"),
+        "settings-error-config-invalid"
+        | "settings-error-database-name-invalid"
+        | "settings-error-transform-invalid" => arg_text(&message.args, "problem"),
+        "settings-error-no-roots" => "Add at least one Root.".into(),
+        "settings-error-scan-path-empty" => "The Scan path is empty.".into(),
+        "settings-error-scan-path-relative" => "The Scan path must be absolute.".into(),
+        "settings-error-published-path-empty" => "The Published path is empty.".into(),
+        "settings-error-published-path-relative" => {
+            "The Published path must be absolute.".into()
+        }
+        "settings-error-published-path-duplicate" => {
+            "Another Root of this Database has the same Published path.".into()
+        }
+        "settings-error-glob-invalid" => format!(
+            "Invalid exclusion pattern \"{}\": {}",
+            arg_text(&message.args, "glob"),
+            arg_text(&message.args, "problem")
+        ),
+        "settings-error-roots-overlap" => format!(
+            "This Root overlaps the Root {}.",
+            arg_text(&message.args, "other")
+        ),
+        "settings-databases-warning-one-filesystem-off" => {
+            "Without \"stay on one filesystem\", mounted filesystems such as /proc are indexed too."
+                .into()
+        }
+        "settings-databases-published-path-help" => {
+            "The path shown to users. Leave it as the Scan path unless the files are mounted elsewhere for users, for example in a container or on a NAS."
+                .into()
+        }
         other => other.to_string(),
     }
+}
+
+/// What to show under a Database row: its own error, else the first error of
+/// its Roots or their exclusions. Stopgap until the Roots are rendered
+/// (settings-window/16), so that Apply is never disabled without a reason.
+pub fn database_error_text(d: &locate64_core::settings_window::DatabaseView) -> String {
+    let own = d.error.as_ref();
+    let nested = d.roots.iter().find_map(|r| {
+        r.scan_path_error
+            .as_ref()
+            .or(r.published_path_error.as_ref())
+            .or_else(|| r.exclude.iter().find_map(|e| e.error.as_ref()))
+    });
+    own.or(nested).map(message_text).unwrap_or_default()
 }
 
 /// One line about a Server's connection test; empty before any test.

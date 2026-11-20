@@ -209,11 +209,13 @@ fn entity_of(e: &locate64_core::ConfigError) -> (String, String) {
             database,
             root: None,
             problem,
+            ..
         } => (format!("database `{database}`"), problem.clone()),
         Invalid {
             database,
             root: Some(root),
             problem,
+            ..
         } => (
             format!("database `{database}`, root `{root}`"),
             problem.clone(),

@@ -7,9 +7,9 @@
 
 pub use crate::message::{Message, MessageArg};
 use crate::server_token::normalise_server_url;
-use crate::{Config, ConfigError, ServerDef, TokenStorage};
+use crate::{Config, ConfigError, ConfigProblem, ServerDef, TokenStorage};
 use std::path::PathBuf;
-use toml_edit::{DocumentMut, Item};
+use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 
 /// The API token name used when the host gives no device name.
 pub const DEFAULT_TOKEN_NAME: &str = "locate64";
@@ -109,11 +109,52 @@ pub enum ConnectionStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DatabaseRowId(u32);
 
+/// Opaque identity of a Root row, stable across edits and Applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RootRowId(u32);
+
 /// A field the user can edit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FieldId {
     /// The name of a Database row.
     DatabaseName(DatabaseRowId),
+    /// The Scan path of a Root.
+    ScanPath(RootRowId),
+    /// The Published path of a Root.
+    PublishedPath(RootRowId),
+    /// The exclusion glob at an index of a Root.
+    Exclude(RootRowId, usize),
+}
+
+/// A set of common exclusion globs a Root can take in one click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExcludePreset {
+    /// `**/node_modules`.
+    NodeModules,
+    /// `**/.git`.
+    Git,
+    /// Common cache directories.
+    Caches,
+}
+
+impl ExcludePreset {
+    /// The globs of the preset.
+    pub fn globs(self) -> &'static [&'static str] {
+        match self {
+            Self::NodeModules => &["**/node_modules"],
+            Self::Git => &["**/.git"],
+            Self::Caches => &["**/.cache", "**/__pycache__", "**/.gradle", "**/.npm"],
+        }
+    }
+}
+
+/// What a folder picked by the user is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickTarget {
+    /// A new Root of this Database.
+    NewRoot(DatabaseRowId),
+    /// The Scan path of this Root.
+    Root(RootRowId),
 }
 
 /// Something that happened, reported by the host.
@@ -125,6 +166,79 @@ pub enum SettingsWindowEvent {
         field: FieldId,
         /// Its new value.
         value: String,
+    },
+    /// Add a Database (named after a free default, without Roots).
+    AddDatabase,
+    /// The user asked to remove a Database (asks what to do with its Index file).
+    RemoveDatabaseRequested {
+        /// The Database row.
+        database: DatabaseRowId,
+    },
+    /// The user confirmed the pending removal. The Database goes with the
+    /// next Apply; its Index file is deleted after the config was written, if
+    /// `delete_index`.
+    RemoveDatabaseConfirmed {
+        /// Whether to also delete the Database's Index file.
+        delete_index: bool,
+    },
+    /// The user backed out of the removal confirmation.
+    RemoveDatabaseCancelled,
+    /// Add an empty Root row to a Database.
+    AddRoot {
+        /// The Database row.
+        database: DatabaseRowId,
+    },
+    /// Add a Root by picking its folder: the model emits `PickFolder`.
+    AddRootByPickingRequested {
+        /// The Database row.
+        database: DatabaseRowId,
+    },
+    /// Pick another folder for an existing Root: the model emits `PickFolder`.
+    PickFolderRequested {
+        /// The Root row.
+        root: RootRowId,
+    },
+    /// The user picked a folder (the host sends nothing when the picker is
+    /// cancelled). It becomes the Scan path, and the Published path too while
+    /// that is still the default.
+    FolderPicked {
+        /// What the host was asked to pick for.
+        target: PickTarget,
+        /// The folder.
+        path: String,
+    },
+    /// Remove a Root from its Database.
+    RemoveRoot {
+        /// The Root row.
+        root: RootRowId,
+    },
+    /// Set "stay on one filesystem".
+    OneFilesystemSet {
+        /// The Database row.
+        database: DatabaseRowId,
+        /// The new value.
+        value: bool,
+    },
+    /// Add an exclusion glob (blank ones are ignored).
+    ExcludeAdded {
+        /// The Root row.
+        root: RootRowId,
+        /// The glob.
+        glob: String,
+    },
+    /// Remove the exclusion glob at an index.
+    ExcludeRemoved {
+        /// The Root row.
+        root: RootRowId,
+        /// The glob's index in the Root's list.
+        index: usize,
+    },
+    /// Add the globs of a preset that the Root does not have yet.
+    ExcludePresetAdded {
+        /// The Root row.
+        root: RootRowId,
+        /// The preset.
+        preset: ExcludePreset,
     },
     /// Apply the edits.
     Apply,
@@ -301,6 +415,17 @@ pub enum SettingsWindowCommand {
         /// Where the token used to authenticate is kept.
         storage: TokenStorage,
     },
+    /// Open the folder picker; answer with `FolderPicked` (nothing when cancelled).
+    PickFolder {
+        /// What the folder is for; send it back with the answer.
+        target: PickTarget,
+    },
+    /// Delete the Index file of a Database that was removed (after the config
+    /// no longer names it was written).
+    DeleteIndex {
+        /// The Database's name.
+        database: String,
+    },
     /// Close the Settings window.
     CloseWindow,
     /// Open the config file in the user's editor.
@@ -334,6 +459,36 @@ pub struct ServerView {
     pub remove_enabled: bool,
 }
 
+/// One exclusion glob of a Root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExcludeView {
+    /// The glob as edited.
+    pub glob: String,
+    /// What is wrong with it.
+    pub error: Option<Message>,
+}
+
+/// One Root of a Database.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootView {
+    /// The row's identity, for edits.
+    pub id: RootRowId,
+    /// The Scan path as edited.
+    pub scan_path: String,
+    /// The Published path as shown: the Scan path while it is the default.
+    pub published_path: String,
+    /// Whether the Published path still follows the Scan path.
+    pub published_is_default: bool,
+    /// What is wrong with the Scan path.
+    pub scan_path_error: Option<Message>,
+    /// What is wrong with the Published path.
+    pub published_path_error: Option<Message>,
+    /// The exclusion globs in order.
+    pub exclude: Vec<ExcludeView>,
+    /// Help text for the Published path: when to change it (ADR-0006).
+    pub published_path_help: Message,
+}
+
 /// One Database row of the Databases section.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DatabaseView {
@@ -341,8 +496,15 @@ pub struct DatabaseView {
     pub id: DatabaseRowId,
     /// The name as currently edited.
     pub name: String,
-    /// What is wrong with this Database, if anything.
+    /// What is wrong with this Database as a whole (its name, its Roots
+    /// missing), if anything.
     pub error: Option<Message>,
+    /// The Roots in order.
+    pub roots: Vec<RootView>,
+    /// "Stay on one filesystem".
+    pub one_filesystem: bool,
+    /// Shown while "stay on one filesystem" is off.
+    pub one_filesystem_warning: Option<Message>,
 }
 
 /// Everything a UI renders.
@@ -356,6 +518,8 @@ pub struct ViewState {
     pub dirty: bool,
     /// Whether Apply would do something (dirty and valid).
     pub apply_enabled: bool,
+    /// The Database whose removal awaits the user's choice about its Index file.
+    pub pending_database_removal: Option<DatabaseRowId>,
     /// Servers in URL order.
     pub servers: Vec<ServerView>,
     /// A sign-in is waiting for the host.
@@ -388,12 +552,94 @@ pub struct ViewState {
     pub open_config_enabled: bool,
 }
 
+/// A Root as edited. While `published_edited` is false the Published path
+/// follows the Scan path and is left out of the config.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RootState {
+    scan_path: String,
+    published_path: String,
+    published_edited: bool,
+    exclude: Vec<String>,
+}
+
+impl RootState {
+    fn new(scan_path: String) -> RootState {
+        RootState {
+            published_path: scan_path.clone(),
+            scan_path,
+            published_edited: false,
+            exclude: Vec::new(),
+        }
+    }
+}
+
+/// The Database-level fields the user edits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DbSettings {
+    name: String,
+    one_filesystem: bool,
+}
+
+/// A Database as in the last applied document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DbState {
+    settings: DbSettings,
+    roots: Vec<RootState>,
+}
+
+/// What removing a Database does to its Index file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Removal {
+    KeepIndex,
+    DeleteIndex,
+}
+
+#[derive(Clone)]
+struct RootDraft {
+    id: RootRowId,
+    /// The index of the Root in the applied Database; `None` for new ones.
+    applied_index: Option<usize>,
+    state: RootState,
+}
+
+#[derive(Clone)]
 struct DatabaseDraft {
     id: DatabaseRowId,
-    /// Name in the last applied document.
-    applied: String,
-    /// Name as edited.
-    name: String,
+    /// The Database in the last applied document; `None` for new rows.
+    applied: Option<DbState>,
+    /// Name and options as edited.
+    state: DbSettings,
+    roots: Vec<RootDraft>,
+    /// Set once the user chose to remove it.
+    removal: Option<Removal>,
+}
+
+impl RootDraft {
+    /// Sets the Scan path; an unedited Published path follows it.
+    fn set_scan_path(&mut self, path: String) {
+        if !self.state.published_edited {
+            self.state.published_path = path.clone();
+        }
+        self.state.scan_path = path;
+    }
+}
+
+impl DatabaseDraft {
+    /// The Database as it would be applied now.
+    fn edited(&self) -> DbState {
+        DbState {
+            settings: self.state.clone(),
+            roots: self.roots.iter().map(|r| r.state.clone()).collect(),
+        }
+    }
+
+    fn changed(&self) -> bool {
+        self.removal.is_some() || self.applied.as_ref() != Some(&self.edited())
+    }
+
+    fn live(&self) -> bool {
+        self.removal.is_none()
+    }
 }
 
 /// The settings model.
@@ -421,6 +667,8 @@ pub struct SettingsWindow {
     next_write_id: u64,
     write_error: Option<Message>,
     next_row_id: u32,
+    next_root_id: u32,
+    pending_removal_row: Option<DatabaseRowId>,
     config_path: Option<PathBuf>,
     pending_close: bool,
     /// The document the file changed to while there were unapplied edits.
@@ -436,11 +684,13 @@ struct PendingWrite {
     /// The document written, to recognise its echo from the file watcher.
     text: String,
     before_apply: Option<Snapshot>,
+    /// Index files to delete once the write worked.
+    delete_indexes: Vec<String>,
 }
 
 struct Snapshot {
     applied: DocumentMut,
-    names: Vec<(DatabaseRowId, String)>,
+    databases: Vec<DatabaseDraft>,
 }
 
 #[derive(Clone, Copy)]
@@ -470,24 +720,17 @@ impl SettingsWindow {
         let applied: DocumentMut = config_text
             .parse()
             .map_err(|e: toml_edit::TomlError| ConfigError::Syntax(e.to_string()))?;
-        let databases: Vec<DatabaseDraft> = database_names(&applied)
-            .into_iter()
-            .zip(0u32..)
-            .map(|(n, i)| DatabaseDraft {
-                id: DatabaseRowId(i),
-                applied: n.clone(),
-                name: n,
-            })
-            .collect();
-        Ok(SettingsWindow {
-            next_row_id: databases.len() as u32,
+        let mut window = SettingsWindow {
+            next_row_id: 0,
+            next_root_id: 0,
+            pending_removal_row: None,
             config_path: platform.config_path,
             pending_close: false,
             pending_external_doc: None,
             external_error: None,
             server_defs: parse_servers(&applied),
             applied,
-            databases,
+            databases: Vec::new(),
             commands: Vec::new(),
             keychain: platform.keychain,
             token_name: match platform.device_name.as_deref().map(str::trim) {
@@ -504,18 +747,95 @@ impl SettingsWindow {
             pending_writes: Vec::new(),
             next_write_id: 1,
             write_error: None,
-        })
+        };
+        window.databases = window.drafts_for(&window.applied.clone(), &[]);
+        Ok(window)
     }
 
     /// Feeds one event to the model.
     pub fn send(&mut self, event: SettingsWindowEvent) {
         match event {
-            SettingsWindowEvent::FieldEdited {
-                field: FieldId::DatabaseName(row),
-                value,
-            } => {
-                if let Some(d) = self.databases.iter_mut().find(|d| d.id == row) {
-                    d.name = value;
+            SettingsWindowEvent::FieldEdited { field, value } => self.field_edited(field, value),
+            SettingsWindowEvent::AddDatabase => self.add_database(),
+            SettingsWindowEvent::RemoveDatabaseRequested { database } => {
+                let Some(d) = self.databases.iter().find(|d| d.id == database && d.live()) else {
+                    return;
+                };
+                if d.applied.is_some() {
+                    self.pending_removal_row = Some(database);
+                } else {
+                    // never applied: there is no Index file to ask about
+                    self.databases.retain(|d| d.id != database);
+                }
+            }
+            SettingsWindowEvent::RemoveDatabaseConfirmed { delete_index } => {
+                if let Some(row) = self.pending_removal_row.take()
+                    && let Some(d) = self.databases.iter_mut().find(|d| d.id == row)
+                {
+                    d.removal = Some(if delete_index {
+                        Removal::DeleteIndex
+                    } else {
+                        Removal::KeepIndex
+                    });
+                }
+            }
+            SettingsWindowEvent::RemoveDatabaseCancelled => self.pending_removal_row = None,
+            SettingsWindowEvent::AddRoot { database } => {
+                self.add_root(database, RootState::new(String::new()));
+            }
+            SettingsWindowEvent::AddRootByPickingRequested { database } => {
+                if self.databases.iter().any(|d| d.id == database && d.live()) {
+                    self.commands.push(SettingsWindowCommand::PickFolder {
+                        target: PickTarget::NewRoot(database),
+                    });
+                }
+            }
+            SettingsWindowEvent::PickFolderRequested { root } => {
+                if self.root_mut(root).is_some() {
+                    self.commands.push(SettingsWindowCommand::PickFolder {
+                        target: PickTarget::Root(root),
+                    });
+                }
+            }
+            SettingsWindowEvent::FolderPicked { target, path } => match target {
+                PickTarget::NewRoot(database) => self.add_root(database, RootState::new(path)),
+                PickTarget::Root(root) => {
+                    if let Some(r) = self.root_mut(root) {
+                        r.set_scan_path(path);
+                    }
+                }
+            },
+            SettingsWindowEvent::RemoveRoot { root } => {
+                for d in &mut self.databases {
+                    d.roots.retain(|r| r.id != root);
+                }
+            }
+            SettingsWindowEvent::OneFilesystemSet { database, value } => {
+                if let Some(d) = self.database_mut(database) {
+                    d.state.one_filesystem = value;
+                }
+            }
+            SettingsWindowEvent::ExcludeAdded { root, glob } => {
+                if !glob.trim().is_empty()
+                    && let Some(r) = self.root_mut(root)
+                {
+                    r.state.exclude.push(glob);
+                }
+            }
+            SettingsWindowEvent::ExcludeRemoved { root, index } => {
+                if let Some(r) = self.root_mut(root)
+                    && index < r.state.exclude.len()
+                {
+                    r.state.exclude.remove(index);
+                }
+            }
+            SettingsWindowEvent::ExcludePresetAdded { root, preset } => {
+                if let Some(r) = self.root_mut(root) {
+                    for glob in preset.globs() {
+                        if !r.state.exclude.iter().any(|g| g == glob) {
+                            r.state.exclude.push((*glob).to_string());
+                        }
+                    }
                 }
             }
             SettingsWindowEvent::Apply => {
@@ -525,13 +845,17 @@ impl SettingsWindow {
                     return;
                 }
                 let before = self.snapshot();
+                let deletes: Vec<String> = self
+                    .databases
+                    .iter()
+                    .filter(|d| d.removal == Some(Removal::DeleteIndex))
+                    .filter_map(|d| d.applied.as_ref().map(|a| a.settings.name.clone()))
+                    .collect();
                 // applying is overwriting whatever changed on disk meanwhile
                 self.pending_external_doc = None;
-                self.push_write(doc.to_string(), Some(before));
+                self.push_write(doc.to_string(), Some(before), deletes);
                 self.set_applied(doc);
-                for d in &mut self.databases {
-                    d.applied = d.name.clone();
-                }
+                self.finalize_drafts();
             }
             SettingsWindowEvent::Cancel => {
                 self.discard_edits();
@@ -659,7 +983,20 @@ impl SettingsWindow {
                     return;
                 };
                 // the answers come in order: older ones are as good as answered
-                self.pending_writes.drain(..=i);
+                let done: Vec<PendingWrite> = self.pending_writes.drain(..=i).collect();
+                // a reload may have brought the Database back meanwhile
+                let present: Vec<String> = read_databases(&self.applied)
+                    .into_iter()
+                    .map(|d| d.settings.name)
+                    .collect();
+                for name in done
+                    .into_iter()
+                    .flat_map(|w| w.delete_indexes)
+                    .filter(|n| !present.contains(n))
+                {
+                    self.commands
+                        .push(SettingsWindowCommand::DeleteIndex { database: name });
+                }
                 if self.pending_writes.is_empty() {
                     self.write_error = None;
                 }
@@ -670,9 +1007,159 @@ impl SettingsWindow {
     }
 
     fn discard_edits(&mut self) {
-        for d in &mut self.databases {
-            d.name = d.applied.clone();
+        self.pending_removal_row = None;
+        let mut databases = std::mem::take(&mut self.databases);
+        databases.retain(|d| d.applied.is_some());
+        for d in &mut databases {
+            if let Some(a) = d.applied.clone() {
+                d.state = a.settings;
+                d.removal = None;
+                d.roots = self.root_drafts(&a.roots);
+            }
         }
+        self.databases = databases;
+    }
+
+    fn root_drafts(&mut self, states: &[RootState]) -> Vec<RootDraft> {
+        states
+            .iter()
+            .enumerate()
+            .map(|(i, state)| RootDraft {
+                id: self.new_root_id(),
+                applied_index: Some(i),
+                state: state.clone(),
+            })
+            .collect()
+    }
+
+    fn new_row_id(&mut self) -> DatabaseRowId {
+        let id = DatabaseRowId(self.next_row_id);
+        self.next_row_id += 1;
+        id
+    }
+
+    fn new_root_id(&mut self) -> RootRowId {
+        let id = RootRowId(self.next_root_id);
+        self.next_root_id += 1;
+        id
+    }
+
+    fn database_mut(&mut self, id: DatabaseRowId) -> Option<&mut DatabaseDraft> {
+        self.databases.iter_mut().find(|d| d.id == id && d.live())
+    }
+
+    fn root_mut(&mut self, id: RootRowId) -> Option<&mut RootDraft> {
+        self.databases
+            .iter_mut()
+            .filter(|d| d.live())
+            .flat_map(|d| d.roots.iter_mut())
+            .find(|r| r.id == id)
+    }
+
+    fn field_edited(&mut self, field: FieldId, value: String) {
+        match field {
+            FieldId::DatabaseName(row) => {
+                if let Some(d) = self.database_mut(row) {
+                    d.state.name = value;
+                }
+            }
+            FieldId::ScanPath(root) => {
+                if let Some(r) = self.root_mut(root) {
+                    r.set_scan_path(value);
+                }
+            }
+            FieldId::PublishedPath(root) => {
+                if let Some(r) = self.root_mut(root) {
+                    // emptying the field goes back to following the Scan path
+                    r.state.published_edited = !value.is_empty();
+                    r.state.published_path = if value.is_empty() {
+                        r.state.scan_path.clone()
+                    } else {
+                        value
+                    };
+                }
+            }
+            FieldId::Exclude(root, index) => {
+                if let Some(r) = self.root_mut(root)
+                    && let Some(g) = r.state.exclude.get_mut(index)
+                {
+                    *g = value;
+                }
+            }
+        }
+    }
+
+    fn add_database(&mut self) {
+        let taken: Vec<&str> = self
+            .databases
+            .iter()
+            .map(|d| d.state.name.as_str())
+            .collect();
+        let name = (1..)
+            .map(|n| match n {
+                1 => "database".to_string(),
+                n => format!("database-{n}"),
+            })
+            .find(|n| !taken.contains(&n.as_str()))
+            .unwrap_or_default();
+        let id = self.new_row_id();
+        self.databases.push(DatabaseDraft {
+            id,
+            applied: None,
+            state: DbSettings {
+                name,
+                one_filesystem: true,
+            },
+            roots: Vec::new(),
+            removal: None,
+        });
+    }
+
+    fn add_root(&mut self, database: DatabaseRowId, state: RootState) {
+        let id = self.new_root_id();
+        if let Some(d) = self.database_mut(database) {
+            d.roots.push(RootDraft {
+                id,
+                applied_index: None,
+                state,
+            });
+        }
+    }
+
+    /// The edits are applied: removed rows go, the rest becomes the applied state.
+    fn finalize_drafts(&mut self) {
+        self.pending_removal_row = None;
+        self.databases.retain(DatabaseDraft::live);
+        for d in &mut self.databases {
+            d.applied = Some(d.edited());
+            for (i, r) in d.roots.iter_mut().enumerate() {
+                r.applied_index = Some(i);
+            }
+        }
+    }
+
+    /// Drafts for the Databases of `doc`; rows of Databases whose name is in
+    /// `reuse` keep their identity.
+    fn drafts_for(
+        &mut self,
+        doc: &DocumentMut,
+        reuse: &[(String, DatabaseRowId)],
+    ) -> Vec<DatabaseDraft> {
+        let mut drafts = Vec::new();
+        for state in read_databases(doc) {
+            let id = match reuse.iter().find(|(n, _)| *n == state.settings.name) {
+                Some((_, id)) => *id,
+                None => self.new_row_id(),
+            };
+            drafts.push(DatabaseDraft {
+                id,
+                state: state.settings.clone(),
+                roots: self.root_drafts(&state.roots),
+                applied: Some(state),
+                removal: None,
+            });
+        }
+        drafts
     }
 
     fn config_reloaded(&mut self, text: &str) {
@@ -705,25 +1192,10 @@ impl SettingsWindow {
         let old: Vec<(String, DatabaseRowId)> = self
             .databases
             .iter()
-            .map(|d| (d.applied.clone(), d.id))
+            .filter_map(|d| d.applied.as_ref().map(|a| (a.settings.name.clone(), d.id)))
             .collect();
-        let mut databases = Vec::new();
-        for name in database_names(&doc) {
-            let id = match old.iter().find(|(n, _)| *n == name) {
-                Some((_, id)) => *id,
-                None => {
-                    let id = DatabaseRowId(self.next_row_id);
-                    self.next_row_id += 1;
-                    id
-                }
-            };
-            databases.push(DatabaseDraft {
-                id,
-                applied: name.clone(),
-                name,
-            });
-        }
-        self.databases = databases;
+        self.pending_removal_row = None;
+        self.databases = self.drafts_for(&doc, &old);
         self.set_applied(doc);
         // the file's content wins over writes still in flight, so a failure
         // of one must not restore an older snapshot; a write error stays
@@ -815,11 +1287,7 @@ impl SettingsWindow {
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             applied: self.applied.clone(),
-            names: self
-                .databases
-                .iter()
-                .map(|d| (d.id, d.applied.clone()))
-                .collect(),
+            databases: self.databases.clone(),
         }
     }
 
@@ -828,13 +1296,45 @@ impl SettingsWindow {
         self.server_defs = parse_servers(&self.applied);
     }
 
-    fn push_write(&mut self, text: String, before_apply: Option<Snapshot>) {
+    /// Takes a failed Apply back: the rows' applied state, Root indices and
+    /// pending removals return to what they were, and removed rows come back.
+    /// What the user typed since stays.
+    fn restore(&mut self, before: Snapshot) {
+        self.set_applied(before.applied);
+        for (pos, old) in before.databases.into_iter().enumerate() {
+            match self.databases.iter_mut().find(|d| d.id == old.id) {
+                Some(d) => {
+                    d.applied = old.applied;
+                    d.removal = old.removal;
+                    for r in &mut d.roots {
+                        r.applied_index = old
+                            .roots
+                            .iter()
+                            .find(|o| o.id == r.id)
+                            .and_then(|o| o.applied_index);
+                    }
+                }
+                None => {
+                    let at = pos.min(self.databases.len());
+                    self.databases.insert(at, old);
+                }
+            }
+        }
+    }
+
+    fn push_write(
+        &mut self,
+        text: String,
+        before_apply: Option<Snapshot>,
+        delete_indexes: Vec<String>,
+    ) {
         let id = self.next_write_id;
         self.next_write_id += 1;
         self.pending_writes.push(PendingWrite {
             id,
             text: text.clone(),
             before_apply,
+            delete_indexes,
         });
         self.commands
             .push(SettingsWindowCommand::WriteConfig { id, text });
@@ -847,15 +1347,13 @@ impl SettingsWindow {
         let failed = self.pending_writes.remove(i);
         // a later write carries this one's state too: it decides
         if i < self.pending_writes.len() {
+            let mut deletes = failed.delete_indexes;
+            deletes.append(&mut self.pending_writes[i].delete_indexes);
+            self.pending_writes[i].delete_indexes = deletes;
             return;
         }
         if let Some(before) = failed.before_apply {
-            self.set_applied(before.applied);
-            for d in &mut self.databases {
-                if let Some((_, name)) = before.names.iter().find(|(id, _)| *id == d.id) {
-                    d.applied = name.clone();
-                }
-            }
+            self.restore(before);
         }
         self.write_error = Some(Message::plain("settings-error-config-write-failed"));
     }
@@ -941,7 +1439,7 @@ impl SettingsWindow {
     /// Writes the last applied document (without unapplied edits).
     fn write_applied(&mut self) {
         self.set_applied(self.applied.clone());
-        self.push_write(self.applied.to_string(), None);
+        self.push_write(self.applied.to_string(), None, Vec::new());
     }
 
     /// Takes the side effects queued since the last call.
@@ -957,13 +1455,11 @@ impl SettingsWindow {
             databases: self
                 .databases
                 .iter()
-                .zip(problems.per_database)
-                .map(|(d, error)| DatabaseView {
-                    id: d.id,
-                    name: d.name.clone(),
-                    error,
-                })
+                .zip(problems.databases)
+                .filter(|(d, _)| d.live())
+                .map(|(d, p)| database_view(d, p))
                 .collect(),
+            pending_database_removal: self.pending_removal_row,
             form_errors: problems.form,
             dirty: self.dirty(),
             apply_enabled,
@@ -1007,7 +1503,7 @@ impl SettingsWindow {
     }
 
     fn dirty(&self) -> bool {
-        self.databases.iter().any(|d| d.name != d.applied)
+        self.databases.iter().any(DatabaseDraft::changed)
     }
 
     /// The applied document with the edits made. Rows whose edited name is
@@ -1018,55 +1514,239 @@ impl SettingsWindow {
         let kept: Vec<&DatabaseDraft> = self
             .databases
             .iter()
-            .filter(|d| !self.is_duplicate(d))
+            .filter(|d| d.live() && !self.is_duplicate(d))
             .collect();
-        rename_databases(&mut doc, &self.databases, &kept);
+        if doc.get("databases").is_none() {
+            if kept.is_empty() {
+                return doc;
+            }
+            let mut t = Table::new();
+            t.set_implicit(true);
+            doc.as_table_mut().insert("databases", Item::Table(t));
+        }
+        let Some(table) = doc.get_mut("databases").and_then(Item::as_table_like_mut) else {
+            return doc;
+        };
+        // every applied entry comes out, the kept ones go back in row order
+        // (a rename or removal is just a different set of keys)
+        let mut items: Vec<(DatabaseRowId, Item)> = Vec::new();
+        for d in &self.databases {
+            if let Some(a) = &d.applied
+                && let Some(item) = table.remove(&a.settings.name)
+            {
+                items.push((d.id, item));
+            }
+        }
+        for d in kept {
+            let mut item = match items.iter().position(|(id, _)| *id == d.id) {
+                Some(i) => items.swap_remove(i).1,
+                None => Item::Table(Table::new()),
+            };
+            update_database(&mut item, d);
+            table.insert(&d.state.name, item);
+        }
         doc
     }
 
     fn is_duplicate(&self, d: &DatabaseDraft) -> bool {
-        self.databases
-            .iter()
-            .any(|o| o.id != d.id && o.name == d.name)
+        d.live()
+            && self
+                .databases
+                .iter()
+                .any(|o| o.live() && o.id != d.id && o.state.name == d.state.name)
     }
 
     /// What is wrong with `doc` (from [`Self::edited_document`]).
     fn validate(&self, doc: &DocumentMut) -> Problems {
         let mut problems = Problems {
-            per_database: vec![None; self.databases.len()],
+            databases: self
+                .databases
+                .iter()
+                .map(|d| DbProblems {
+                    database: None,
+                    roots: d
+                        .roots
+                        .iter()
+                        .map(|r| RootProblems {
+                            scan: None,
+                            published: None,
+                            excludes: vec![None; r.state.exclude.len()],
+                        })
+                        .collect(),
+                })
+                .collect(),
             form: Vec::new(),
         };
         for (i, d) in self.databases.iter().enumerate() {
             if self.is_duplicate(d) {
-                problems.per_database[i] = Some(Message {
+                problems.databases[i].database = Some(Message {
                     id: "settings-error-duplicate-database-name",
-                    args: vec![("name", MessageArg::Text(d.name.clone()))],
+                    args: vec![("name", MessageArg::Text(d.state.name.clone()))],
                 });
             }
         }
         match Config::parse(&doc.to_string()) {
             Ok(_) => {}
             Err(ConfigError::Invalid {
-                database, problem, ..
+                database,
+                root,
+                code,
+                problem,
             }) => {
-                if let Some(i) = self.databases.iter().position(|d| d.name == database) {
-                    problems.per_database[i] = Some(config_problem(problem));
+                if let Some(i) = self
+                    .databases
+                    .iter()
+                    .position(|d| d.live() && d.state.name == database)
+                {
+                    self.map_config_problem(&mut problems.databases[i], i, root, code, problem);
                 }
             }
             Err(ConfigError::Syntax(msg)) => problems.form.push(config_problem(msg)),
         }
         problems
     }
+
+    /// Puts a Config problem on the field it belongs to.
+    fn map_config_problem(
+        &self,
+        slot: &mut DbProblems,
+        db_index: usize,
+        root: Option<String>,
+        code: ConfigProblem,
+        problem: String,
+    ) {
+        let d = &self.databases[db_index];
+        let root_index = match (&root, &code) {
+            (_, ConfigProblem::EmptyScanPath) => {
+                d.roots.iter().position(|r| r.state.scan_path.is_empty())
+            }
+            (Some(path), _) => d.roots.iter().position(|r| r.state.scan_path == *path),
+            (None, _) => None,
+        };
+        let message = |id: &'static str| Message {
+            id,
+            args: vec![("problem", MessageArg::Text(problem.clone()))],
+        };
+        match (code, root_index) {
+            (ConfigProblem::DatabaseName, _) => {
+                slot.database = Some(message("settings-error-database-name-invalid"));
+            }
+            (ConfigProblem::Transform, _) => {
+                slot.database = Some(message("settings-error-transform-invalid"));
+            }
+            (ConfigProblem::NoRoots, _) => slot.database = Some(message("settings-error-no-roots")),
+            (ConfigProblem::EmptyScanPath, Some(j)) => {
+                slot.roots[j].scan = Some(message("settings-error-scan-path-empty"));
+            }
+            (ConfigProblem::RelativeScanPath, Some(j)) => {
+                slot.roots[j].scan = Some(message("settings-error-scan-path-relative"));
+            }
+            (ConfigProblem::EmptyPublishedPath, Some(j)) => {
+                slot.roots[j].published = Some(message("settings-error-published-path-empty"));
+            }
+            (ConfigProblem::RelativePublishedPath, Some(j)) => {
+                slot.roots[j].published = Some(message("settings-error-published-path-relative"));
+            }
+            (ConfigProblem::DuplicatePublishedPath { root: j }, _) if j < slot.roots.len() => {
+                slot.roots[j].published = Some(message("settings-error-published-path-duplicate"));
+            }
+            (ConfigProblem::OverlappingRoots { root: j, other }, _)
+                if j < slot.roots.len() && other < d.roots.len() =>
+            {
+                let other = d.roots[other].state.scan_path.clone();
+                slot.roots[j].scan = Some(Message {
+                    id: "settings-error-roots-overlap",
+                    args: vec![
+                        ("other", MessageArg::Text(other)),
+                        ("problem", MessageArg::Text(problem)),
+                    ],
+                });
+            }
+            (ConfigProblem::InvalidGlob { glob }, Some(j)) => {
+                let k = d.roots[j].state.exclude.iter().position(|g| *g == glob);
+                let msg = Message {
+                    id: "settings-error-glob-invalid",
+                    args: vec![
+                        ("glob", MessageArg::Text(glob)),
+                        ("problem", MessageArg::Text(problem.clone())),
+                    ],
+                };
+                match k {
+                    Some(k) => slot.roots[j].excludes[k] = Some(msg),
+                    None => slot.database = Some(msg),
+                }
+            }
+            // a Root that cannot be found, or a problem of the globs as a set:
+            // show it on the Database
+            _ => slot.database = Some(config_problem(problem)),
+        }
+    }
+}
+
+struct RootProblems {
+    scan: Option<Message>,
+    published: Option<Message>,
+    excludes: Vec<Option<Message>>,
+}
+
+struct DbProblems {
+    database: Option<Message>,
+    roots: Vec<RootProblems>,
 }
 
 struct Problems {
-    per_database: Vec<Option<Message>>,
+    /// One per row of `SettingsWindow::databases`.
+    databases: Vec<DbProblems>,
     form: Vec<Message>,
 }
 
 impl Problems {
     fn any(&self) -> bool {
-        !self.form.is_empty() || self.per_database.iter().any(Option::is_some)
+        !self.form.is_empty()
+            || self.databases.iter().any(|d| {
+                d.database.is_some()
+                    || d.roots.iter().any(|r| {
+                        r.scan.is_some()
+                            || r.published.is_some()
+                            || r.excludes.iter().any(Option::is_some)
+                    })
+            })
+    }
+}
+
+fn database_view(d: &DatabaseDraft, p: DbProblems) -> DatabaseView {
+    DatabaseView {
+        id: d.id,
+        name: d.state.name.clone(),
+        error: p.database,
+        roots: d
+            .roots
+            .iter()
+            .zip(p.roots)
+            .map(|(r, p)| RootView {
+                id: r.id,
+                scan_path: r.state.scan_path.clone(),
+                published_path: r.state.published_path.clone(),
+                published_is_default: !r.state.published_edited,
+                published_path_help: Message::plain("settings-databases-published-path-help"),
+                scan_path_error: p.scan,
+                published_path_error: p.published,
+                exclude: r
+                    .state
+                    .exclude
+                    .iter()
+                    .zip(p.excludes)
+                    .map(|(g, error)| ExcludeView {
+                        glob: g.clone(),
+                        error,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        one_filesystem: d.state.one_filesystem,
+        one_filesystem_warning: (!d.state.one_filesystem).then_some(Message::plain(
+            "settings-databases-warning-one-filesystem-off",
+        )),
     }
 }
 
@@ -1078,29 +1758,170 @@ fn config_problem(problem: String) -> Message {
     }
 }
 
-fn database_names(doc: &DocumentMut) -> Vec<String> {
-    doc.get("databases")
-        .and_then(Item::as_table_like)
-        .map(|t| t.iter().map(|(k, _)| k.to_string()).collect())
-        .unwrap_or_default()
+/// The Databases of `doc` as the Settings window edits them.
+fn read_databases(doc: &DocumentMut) -> Vec<DbState> {
+    let Some(table) = doc.get("databases").and_then(Item::as_table_like) else {
+        return Vec::new();
+    };
+    table
+        .iter()
+        .map(|(name, item)| {
+            let entry = item.as_table_like();
+            let flag = |key: &str, default: bool| {
+                entry
+                    .and_then(|e| e.get(key))
+                    .and_then(Item::as_bool)
+                    .unwrap_or(default)
+            };
+            DbState {
+                settings: DbSettings {
+                    name: name.to_string(),
+                    one_filesystem: flag("one_filesystem", true),
+                },
+                roots: entry.map(read_roots).unwrap_or_default(),
+            }
+        })
+        .collect()
 }
 
-/// Renames the Databases in one pass (so swaps work). Entries keep their
-/// position and decoration; `kept` are the rows that stay in the table.
-fn rename_databases(doc: &mut DocumentMut, all: &[DatabaseDraft], kept: &[&DatabaseDraft]) {
-    let Some(table) = doc.get_mut("databases").and_then(Item::as_table_like_mut) else {
+fn read_roots(entry: &dyn TableLike) -> Vec<RootState> {
+    let Some(item) = entry.get("roots") else {
+        return Vec::new();
+    };
+    let tables: Vec<&dyn TableLike> = if let Some(a) = item.as_array_of_tables() {
+        a.iter().map(|t| t as &dyn TableLike).collect()
+    } else if let Some(a) = item.as_array() {
+        a.iter()
+            .filter_map(|v| v.as_inline_table().map(|t| t as &dyn TableLike))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    tables
+        .into_iter()
+        .map(|t| {
+            let text = |key: &str| t.get(key).and_then(Item::as_str).map(str::to_string);
+            let scan_path = text("scan_path").unwrap_or_default();
+            let published = text("published_path");
+            RootState {
+                published_edited: published.is_some(),
+                published_path: published.unwrap_or_else(|| scan_path.clone()),
+                scan_path,
+                exclude: t
+                    .get("exclude")
+                    .and_then(Item::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            }
+        })
+        .collect()
+}
+
+/// Writes what the user changed in `d` into its entry, leaving the rest
+/// (comments, unknown keys, untouched Roots) as it was.
+fn update_database(item: &mut Item, d: &DatabaseDraft) {
+    let Some(entry) = item.as_table_like_mut() else {
         return;
     };
-    let mut entries = Vec::new();
-    for d in all {
-        if let Some(item) = table.remove(&d.applied)
-            && kept.iter().any(|k| k.id == d.id)
-        {
-            entries.push((d.name.clone(), item));
-        }
+    let prev = d.applied.as_ref();
+    if prev.is_none_or(|p| p.settings.one_filesystem) != d.state.one_filesystem {
+        set_value(entry, "one_filesystem", Value::from(d.state.one_filesystem));
     }
-    for (name, item) in entries {
-        table.insert(&name, item);
+    let prev_roots = prev.map(|p| p.roots.as_slice()).unwrap_or_default();
+    if !d.roots.iter().map(|r| &r.state).eq(prev_roots.iter()) {
+        write_roots(entry, prev_roots, &d.roots);
+    }
+}
+
+/// Sets `key` to `value`, keeping the comment of an existing value.
+fn set_value(entry: &mut dyn TableLike, key: &str, mut value: Value) {
+    if let Some(old) = entry.get(key).and_then(Item::as_value) {
+        *value.decor_mut() = old.decor().clone();
+    }
+    entry.insert(key, Item::Value(value));
+}
+
+fn write_roots(entry: &mut dyn TableLike, applied: &[RootState], drafts: &[RootDraft]) {
+    if drafts.is_empty() {
+        entry.remove("roots");
+        return;
+    }
+    let prev_of = |r: &RootDraft| r.applied_index.and_then(|i| applied.get(i));
+    if let Some(array) = entry.get("roots").and_then(Item::as_array) {
+        // `roots = [{ ... }]`: stay inline
+        let existing: Vec<toml_edit::InlineTable> = array
+            .iter()
+            .filter_map(|v| v.as_inline_table().cloned())
+            .collect();
+        let mut out = Array::new();
+        for r in drafts {
+            let mut table = r
+                .applied_index
+                .and_then(|i| existing.get(i))
+                .cloned()
+                .unwrap_or_default();
+            write_root(&mut table, prev_of(r), &r.state);
+            out.push(table);
+        }
+        set_value(entry, "roots", Value::Array(out));
+        return;
+    }
+    let existing: Vec<Table> = entry
+        .get("roots")
+        .and_then(Item::as_array_of_tables)
+        .map(|a| a.iter().cloned().collect())
+        .unwrap_or_default();
+    let mut out = ArrayOfTables::new();
+    for r in drafts {
+        let mut table = r
+            .applied_index
+            .and_then(|i| existing.get(i))
+            .cloned()
+            .unwrap_or_default();
+        write_root(&mut table, prev_of(r), &r.state);
+        out.push(table);
+    }
+    entry.insert("roots", Item::ArrayOfTables(out));
+}
+
+fn write_root(table: &mut dyn TableLike, prev: Option<&RootState>, state: &RootState) {
+    let stale = |key: &str, changed: bool| changed || !table.contains_key(key);
+    let scan = stale(
+        "scan_path",
+        prev.is_none_or(|p| p.scan_path != state.scan_path),
+    );
+    let published = stale(
+        "published_path",
+        prev.is_none_or(|p| p.published_path != state.published_path),
+    );
+    let exclude = if state.exclude.is_empty() {
+        prev.is_some_and(|p| !p.exclude.is_empty())
+    } else {
+        stale("exclude", prev.is_none_or(|p| p.exclude != state.exclude))
+    };
+    if scan {
+        set_value(table, "scan_path", Value::from(state.scan_path.as_str()));
+    }
+    if !state.published_edited {
+        table.remove("published_path");
+    } else if published {
+        set_value(
+            table,
+            "published_path",
+            Value::from(state.published_path.as_str()),
+        );
+    }
+    if state.exclude.is_empty() {
+        if exclude {
+            table.remove("exclude");
+        }
+    } else if exclude {
+        let array: Array = state.exclude.iter().map(String::as_str).collect();
+        set_value(table, "exclude", Value::Array(array));
     }
 }
 

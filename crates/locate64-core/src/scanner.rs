@@ -106,10 +106,12 @@ struct RootScan {
 /// Scans every Root of `db`, in parallel. A missing or unreadable Root fails
 /// the scan.
 ///
-/// Roots may overlap or nest. Directories between a nested Root and the
-/// Entries above it (left out by an exclusion or a filesystem boundary, or
-/// because the Published layout differs from the Scan layout) are added as
-/// synthetic directories with no timestamps. Where a nested Root's
+/// Scan paths of one Database never overlap (Config rejects that), but
+/// Published paths may nest. Directories between a Root with a nested
+/// Published path and the Entries above it (left out by an exclusion or a
+/// filesystem boundary, or because the Published layout differs from the
+/// Scan layout) are added as synthetic directories with no timestamps. Where
+/// such a Root's
 /// directory has the same Published path as a file or symlink of another Root,
 /// the directory wins.
 pub fn scan(db: &DatabaseDef) -> Result<ScanResult, ScanError> {
@@ -140,8 +142,8 @@ pub fn scan(db: &DatabaseDef) -> Result<ScanResult, ScanError> {
         }
     }
     entries.extend(scans.into_iter().flat_map(|r| r.entries));
-    // Overlapping Roots can produce the same Published path twice; a
-    // directory beats a file or symlink so nested Roots keep a parent.
+    // Roots with nested Published paths can produce the same Published path
+    // twice; a directory beats a file or symlink so they keep a parent.
     // Paths are compared by NFC. Two differently spelled real Entries are left
     // for the builder to merge and report.
     entries.sort_by_cached_key(|e| (nfc(&e.published_path), e.kind != EntryKind::Dir));

@@ -77,7 +77,7 @@ Not stored: atime, owner, mode, inode numbers.
 ### Scanning
 
 - Periodic full rescans using a parallel directory walker (ADR-0009). The format and engine still accept incremental change sets, so watcher/journal backends can be added later.
-- Symlinks are recorded, never followed. By default each Root stays on one filesystem; per-Database options can change both.
+- Symlinks are recorded, never followed (no option changes this). By default each Root stays on one filesystem; a per-Database option can turn that off.
 - Exclusions: glob patterns per Root.
 - The Update writes the new Index version into a separate file and swaps it in atomically; running searches keep the previous version mapped.
 

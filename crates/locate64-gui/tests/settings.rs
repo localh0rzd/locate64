@@ -590,3 +590,34 @@ fn write_config_keeps_the_files_permissions() {
         0o600
     );
 }
+
+#[test]
+fn delete_index_removes_the_index_files_of_that_database_only() {
+    let f = fixture();
+    let data = f.dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let host = f.host.with_data_dir(data.clone());
+    for name in ["media", "docs"] {
+        for file in locate64_core::index_files(&data, name) {
+            std::fs::write(file, b"x").unwrap();
+        }
+    }
+    let events = host.execute(Cmd::DeleteIndex {
+        database: "media".into(),
+    });
+    assert!(events.is_empty());
+    assert!(
+        locate64_core::index_files(&data, "media")
+            .iter()
+            .all(|p| !p.exists())
+    );
+    assert!(
+        locate64_core::index_files(&data, "docs")
+            .iter()
+            .all(|p| p.exists())
+    );
+    // a Database that never had an Index is not an error
+    host.execute(Cmd::DeleteIndex {
+        database: "never".into(),
+    });
+}

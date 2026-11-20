@@ -14,7 +14,7 @@ A Settings window, shared in layout between the Slint GUI and the Svelte web app
 
 Sections:
 
-- **Databases** (native): name, Roots (Scan path, Published path, exclusions), options (stay on one filesystem, follow symlinks), Transform (none / accent folding / transliteration / custom ID), Update now, last Update result, schedule.
+- **Databases** (native): name, Roots (Scan path, Published path, exclusions), options (stay on one filesystem; symlinks are never followed), Transform (none / accent folding / transliteration / custom ID), Update now, last Update result, schedule.
 - **Servers** (native): add by URL, sign in, certificate fingerprint check on first use, per-Database sync options, sign out / remove.
 - **Remap rules** (native and web): ordered list, add / edit / reorder / delete, import the Server's suggested defaults, a "test a path" box.
 - **Appearance and language**: theme (follow OS / light / dark), language (English, German).
@@ -47,7 +47,7 @@ Native settings are saved to the TOML config, preserving comments, formatting an
 13. As a user, I want to set a different Published path, with a short explanation of when to, so that container and NAS setups work (ADR-0006).
 14. As a user, I want to add exclusion globs per Root with a few common presets (`**/node_modules`, `**/.git`, caches), so that noise stays out.
 15. As a user, I want invalid globs, relative Published paths, duplicate Database names and overlapping Roots in one Database flagged, so that the config is always valid.
-16. As a user, I want "stay on one filesystem" (on by default) and "follow symlinks" (off by default) per Database, with a warning when I change them, so that I don't index `/proc` or loop forever.
+16. As a user, I want "stay on one filesystem" (on by default) per Database, with a warning when I turn it off, so that I don't index `/proc` or other mounts by accident. (Symlinks are recorded and never followed; there is no option to follow them.)
 17. As a user, I want to choose a Transform (none, accent folding, transliteration, or a custom ID from those compiled in), so that I can match across accents and scripts (ADR-0008).
 18. As a user, I want to be told that changing a Transform needs a full Update, with an "Update now" button, so that I know when it takes effect.
 19. As a user, I want transliteration marked experimental, so that I know its coverage may be incomplete (design.md §8).

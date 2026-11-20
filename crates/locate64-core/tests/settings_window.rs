@@ -114,7 +114,7 @@ fn validation_reports_what_the_config_module_reports() {
     ) else {
         panic!("Config accepts the name");
     };
-    assert_eq!(error.id, "settings-error-config-invalid");
+    assert_eq!(error.id, "settings-error-database-name-invalid");
     assert_eq!(error.args, [("problem", MessageArg::Text(problem))]);
     assert!(!view.apply_enabled);
 }
@@ -156,9 +156,14 @@ scan_path = "/c"
         view.databases[0].error.as_ref().unwrap().id,
         "settings-error-duplicate-database-name"
     );
+    // a Root-level problem is flagged on the Root's field, not on the row
     assert_eq!(
-        view.databases[1].error.as_ref().unwrap().id,
-        "settings-error-config-invalid"
+        view.databases[1].roots[0]
+            .scan_path_error
+            .as_ref()
+            .unwrap()
+            .id,
+        "settings-error-scan-path-relative"
     );
     assert_eq!(
         view.databases[2].error.as_ref().unwrap().id,

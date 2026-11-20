@@ -7,7 +7,8 @@ use locate64_core::settings_window::{
     SettingsWindowEvent as Ev,
 };
 use locate64_gui::format::{
-    connection_text, message_text, remove_prompt, server_title, sign_in_button_text,
+    connection_text, database_error_text, message_text, remove_prompt, server_title,
+    sign_in_button_text,
 };
 use locate64_gui::rows::sync_rows;
 use locate64_gui::secrets::SecretStore;
@@ -24,6 +25,8 @@ use std::sync::{Arc, OnceLock};
 /// What opening Settings needs, fixed at startup.
 pub struct Environment {
     pub config_path: PathBuf,
+    /// Where the Index files are, for deleting a removed Database's.
+    pub data_dir: PathBuf,
     pub secrets: Arc<SecretStore>,
     /// Tells the user why Settings did not open.
     pub notify: Box<dyn Fn(String)>,
@@ -147,11 +150,14 @@ pub fn open(env: &Environment) {
         Ok(m) => m,
         Err(e) => return refuse(e.to_string()),
     };
-    let host = Arc::new(SettingsHost::new(
-        Box::new(HttpTransport::new()),
-        env.secrets.clone(),
-        env.config_path.clone(),
-    ));
+    let host = Arc::new(
+        SettingsHost::new(
+            Box::new(HttpTransport::new()),
+            env.secrets.clone(),
+            env.config_path.clone(),
+        )
+        .with_data_dir(env.data_dir.clone()),
+    );
     let ui = match SettingsWindow::new() {
         Ok(ui) => ui,
         Err(e) => return refuse(e.to_string()),
@@ -253,7 +259,7 @@ fn render(open: &Open, view: &model::ViewState) {
             .iter()
             .map(|d| DatabaseRowData {
                 name: d.name.clone().into(),
-                error: text(&d.error),
+                error: database_error_text(d).into(),
             })
             .collect(),
     );

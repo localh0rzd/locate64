@@ -221,3 +221,54 @@ fn the_capped_status_shows_the_cap_compactly() {
     assert_eq!(capped(1_000_000), "1M+ Hits \u{2014} refine your Query");
     assert_eq!(capped(10_000), "10k+ Hits \u{2014} refine your Query");
 }
+
+#[test]
+fn every_databases_and_roots_message_has_english_text() {
+    use locate64_core::settings_window::{Message, MessageArg};
+    for id in [
+        "settings-error-no-roots",
+        "settings-error-scan-path-empty",
+        "settings-error-scan-path-relative",
+        "settings-error-published-path-empty",
+        "settings-error-published-path-relative",
+        "settings-error-published-path-duplicate",
+        "settings-databases-warning-one-filesystem-off",
+        "settings-databases-published-path-help",
+    ] {
+        assert_ne!(message_text(&Message::plain(id)), id, "{id}");
+    }
+    let text = message_text(&Message {
+        id: "settings-error-glob-invalid",
+        args: vec![
+            ("glob", MessageArg::Text("[".into())),
+            ("problem", MessageArg::Text("unclosed".into())),
+        ],
+    });
+    assert!(text.contains('[') && text.contains("unclosed"));
+    let text = message_text(&Message {
+        id: "settings-error-roots-overlap",
+        args: vec![("other", MessageArg::Text("/data".into()))],
+    });
+    assert!(text.contains("/data"));
+    let text = message_text(&Message {
+        id: "settings-error-database-name-invalid",
+        args: vec![("problem", MessageArg::Text("bad name".into()))],
+    });
+    assert_eq!(text, "bad name");
+}
+
+#[test]
+fn a_root_error_shows_under_the_database_row_until_roots_are_rendered() {
+    use locate64_core::settings_window::{Platform, SettingsWindow};
+    let w = SettingsWindow::new(
+        "[databases.d]\n[[databases.d.roots]]\nscan_path = \"rel\"\n",
+        Platform::default(),
+    )
+    .unwrap();
+    let view = w.view();
+    assert!(view.databases[0].error.is_none());
+    assert_eq!(
+        locate64_gui::format::database_error_text(&view.databases[0]),
+        "The Scan path must be absolute."
+    );
+}

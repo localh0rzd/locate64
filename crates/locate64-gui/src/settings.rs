@@ -24,6 +24,8 @@ pub struct SettingsHost {
     transport: Box<dyn Transport>,
     secrets: Arc<SecretStore>,
     config_path: PathBuf,
+    /// Where Index files live; without it `DeleteIndex` does nothing.
+    data_dir: Option<PathBuf>,
     /// The token and id of the last sign-in, until it is stored.
     minted: Mutex<Option<Minted>>,
 }
@@ -45,8 +47,15 @@ impl SettingsHost {
             transport,
             secrets,
             config_path,
+            data_dir: None,
             minted: Mutex::new(None),
         }
+    }
+
+    /// Tells the host where the Index files are, for `DeleteIndex`.
+    pub fn with_data_dir(mut self, data_dir: PathBuf) -> SettingsHost {
+        self.data_dir = Some(data_dir);
+        self
     }
 
     /// Runs one command (blocking) and returns the events to feed back.
@@ -107,6 +116,24 @@ impl SettingsHost {
                     result,
                 }]
             }
+            SettingsWindowCommand::DeleteIndex { database } => {
+                if let Some(dir) = &self.data_dir {
+                    for file in locate64_core::index_files(dir, &database) {
+                        match std::fs::remove_file(&file) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => {
+                                eprintln!("locate64-gui: deleting {} failed: {e}", file.display())
+                            }
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            // TODO(settings-window/16): the folder picker: show the platform's
+            // folder dialog and answer with `FolderPicked { target, path }`
+            // (nothing when cancelled). Until then no folder is ever picked.
+            SettingsWindowCommand::PickFolder { .. } => Vec::new(),
             // TODO(settings-window/16): the Settings window closes itself and
             // opens the config file with the desktop platform's opener. Also
             // owned by 16: a config-file watcher that sends `ConfigReloaded`,

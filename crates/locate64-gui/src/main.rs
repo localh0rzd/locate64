@@ -259,6 +259,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let notify_ui = ui.as_weak();
             let env = settings_app::Environment {
                 config_path,
+                data_dir: data_dir.clone(),
                 secrets,
                 notify: Box::new(move |message| {
                     if let Some(ui) = notify_ui.upgrade() {
