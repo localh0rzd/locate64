@@ -416,13 +416,13 @@ impl Server {
         let acceptor = tls::acceptor(&options.tls, &options.data_dir, &log)?;
         let state = api::AppState::new(
             store,
-            options.data_dir.clone(),
             setup_token,
             clock,
             log,
             &options.search,
             &options.updates,
             api::Deployment {
+                data_dir: options.data_dir.clone(),
                 secure_cookies: acceptor.is_some(),
                 base_path: base_path.clone(),
             },

@@ -57,6 +57,8 @@ pub struct AppState {
 
 /// How the Server is deployed, as far as responses depend on it.
 pub struct Deployment {
+    /// The directory holding the state database and the Indexes.
+    pub data_dir: PathBuf,
     /// The session cookie carries `Secure` (the Server terminates TLS).
     pub secure_cookies: bool,
     /// The normalised base path (empty or `/a/b`), which scopes the cookie.
@@ -122,7 +124,6 @@ impl AppState {
 
     pub fn new(
         store: Store,
-        data_dir: PathBuf,
         setup_token: Option<String>,
         clock: Arc<dyn Clock>,
         log: crate::LogSink,
@@ -130,6 +131,7 @@ impl AppState {
         updates: &crate::UpdateSettings,
         deployment: Deployment,
     ) -> Arc<AppState> {
+        let data_dir = deployment.data_dir.clone();
         Arc::new(AppState {
             store,
             data_dir,
@@ -1190,13 +1192,13 @@ mod tests {
             .unwrap();
         let app = AppState::new(
             store,
-            dir.clone(),
             None,
             Arc::new(crate::SystemClock),
             Arc::new(|_: &str| {}),
             &crate::SearchSettings::default(),
             &crate::UpdateSettings::default(),
             Deployment {
+                data_dir: dir.clone(),
                 secure_cookies: false,
                 base_path: crate::BasePath::default(),
             },
