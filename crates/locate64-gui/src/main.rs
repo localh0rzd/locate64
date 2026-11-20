@@ -194,6 +194,9 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
                 }
             }
             SearchWindowCommand::Download { .. } | SearchWindowCommand::CopyLink { .. } => {}
+            // TODO(search-window/16 pass 4): persist History.
+            SearchWindowCommand::AppendHistory { .. }
+            | SearchWindowCommand::ScheduleHistoryPause { .. } => {}
         }
     }
 }

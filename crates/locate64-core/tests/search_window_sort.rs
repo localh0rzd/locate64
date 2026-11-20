@@ -33,6 +33,7 @@ fn window_with(index: &Index, query: &str, capped: bool) -> SearchWindow {
         hits: index.search(&Query::parse(query).unwrap()),
         capped,
     });
+    w.drain_commands(); // the History pause timer
     w
 }
 

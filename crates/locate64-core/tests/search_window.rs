@@ -944,9 +944,13 @@ fn a_failing_server_search_keeps_other_hits_and_warns_in_status_bar_and_sidebar(
     assert_eq!(warning.id, "warning-sources-unreachable");
     assert_eq!(warning.args, [("count", MessageArg::Number(1))]);
     assert!(v.status.is_some(), "the search is no longer pending");
-    assert!(
-        w.drain_commands().is_empty(),
-        "no synced index, no fallback"
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::ScheduleHistoryPause {
+            generation: g,
+            delay_ms: 2000
+        }],
+        "no synced index, no fallback; only the History pause"
     );
 }
 

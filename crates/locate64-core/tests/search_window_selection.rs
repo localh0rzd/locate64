@@ -290,9 +290,14 @@ fn local_hit_file_actions_wait_for_the_existence_check() {
     click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
     assert_eq!(
         w.drain_commands(),
-        [Cmd::CheckPathsExist {
-            paths: vec!["/data/a.txt".into()]
-        }]
+        [
+            Cmd::AppendHistory {
+                query: "txt".into()
+            },
+            Cmd::CheckPathsExist {
+                paths: vec!["/data/a.txt".into()]
+            }
+        ]
     );
     let i = item(&w, Action::Open);
     assert!(!i.enabled);
@@ -329,9 +334,14 @@ fn remapped_remote_hit_checks_the_remapped_path() {
     click(&mut w, "m@a", "/data/a.txt", ClickModifier::Plain);
     assert_eq!(
         w.drain_commands(),
-        [Cmd::CheckPathsExist {
-            paths: vec!["/mnt/nas/a.txt".into()]
-        }]
+        [
+            Cmd::AppendHistory {
+                query: "txt".into()
+            },
+            Cmd::CheckPathsExist {
+                paths: vec!["/mnt/nas/a.txt".into()]
+            }
+        ]
     );
     w.send(Ev::PathsChecked {
         results: vec![("/mnt/nas/a.txt".into(), PathState::Exists)],

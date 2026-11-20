@@ -7,7 +7,7 @@ mod chips;
 
 use crate::hit::Hit;
 pub use crate::message::{Message, MessageArg};
-use crate::query::{Query, QueryErrorKind};
+use crate::query::{ModifierName, Query, QueryErrorKind};
 use crate::remap::{RemappedPrefix, remap_path};
 use crate::search::{Direction, Order, SortKey, compare_hits, hit_fold_key};
 use crate::server_token::normalise_server_url;
@@ -27,6 +27,12 @@ const SERVER_PAUSE_MS: u32 = 400;
 /// the host, not a limit of the Index. Hosts search for this many plus one,
 /// to learn whether the result was capped.
 pub const LOCAL_HIT_LIMIT: usize = 10_000;
+
+/// Most Queries History keeps. Hosts that persist History should cap it at
+/// the same number.
+pub const HISTORY_LIMIT: usize = 100;
+/// How long a search's Hits must stand before its Query counts as used.
+const HISTORY_PAUSE_MS: u32 = 2000;
 
 /// Identifies a Source within one search window.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -360,6 +366,23 @@ pub enum SearchWindowEvent {
         /// The Source.
         source: SourceId,
     },
+    /// An autocomplete suggestion was accepted: it replaces the partial
+    /// modifier at the cursor. Ignored unless it is currently suggested.
+    SuggestionAccepted(String),
+    /// The saved History, most recent first, loaded by the host at startup.
+    HistoryLoaded(Vec<String>),
+    /// ↓ or Ctrl+H was pressed: open History. Ignored unless the Query is empty.
+    HistoryRequested,
+    /// The History dropdown was dismissed (Esc, focus lost).
+    HistoryDismissed,
+    /// An item of the History dropdown was chosen: it becomes the Query and
+    /// runs at once. Ignored unless it is in History.
+    HistoryItemChosen(String),
+    /// A History pause timer requested earlier has elapsed.
+    HistoryPauseElapsed {
+        /// Search counter of the request that scheduled the timer (not an Index version).
+        generation: u64,
+    },
     /// A local search finished.
     LocalHitsReceived {
         /// Search counter of the request that started the search (not an Index version).
@@ -424,6 +447,22 @@ pub enum SearchWindowCommand {
     CopyLink {
         /// The selected Hits.
         targets: Vec<ActionTarget>,
+    },
+    /// Add `query` to the saved History as its most recent entry: remove an
+    /// equal entry, keep at most [`HISTORY_LIMIT`]. Emitted only for Queries
+    /// that were used, never for every typed prefix.
+    AppendHistory {
+        /// The Query text.
+        query: String,
+    },
+    /// Send `HistoryPauseElapsed` back after `delay_ms`. Scheduled once the
+    /// current search first returns Hits; if the Query is still the same when
+    /// it elapses, the model adds it to History.
+    ScheduleHistoryPause {
+        /// Search counter to echo back (not an Index version).
+        generation: u64,
+        /// How long to wait, in milliseconds.
+        delay_ms: u32,
     },
     /// Send `DebounceElapsed` back after `delay_ms`.
     ScheduleDebounce {
@@ -655,6 +694,11 @@ pub struct ViewState {
     pub chip_notice: Option<Message>,
     /// The Sources sidebar.
     pub sidebar: Sidebar,
+    /// Modifier completions for the word at the cursor (`size:`), in grammar
+    /// order; empty when there is nothing to complete.
+    pub suggestions: Vec<String>,
+    /// The History dropdown while open (most recent first); `None` while closed.
+    pub history: Option<Vec<String>>,
     /// Source-health warnings for the status bar, mirrored by the sidebar rows.
     pub warning: Option<Message>,
     /// Search time of the current search: the slowest Source's own search,
@@ -802,6 +846,13 @@ pub struct SearchWindow {
     next_check_batch: u64,
     /// Bumped wherever the held Hits change.
     hits_revision: u64,
+    /// Used Queries, most recent first.
+    history: Vec<String>,
+    history_open: bool,
+    /// Search counter whose Query was already added to History.
+    history_recorded: Option<u64>,
+    /// Search counter a History pause timer was scheduled for.
+    history_pause_scheduled: Option<u64>,
 }
 
 impl SearchWindow {
@@ -849,6 +900,10 @@ impl SearchWindow {
             existence: HashMap::new(),
             next_check_batch: 0,
             hits_revision: 0,
+            history: Vec::new(),
+            history_open: false,
+            history_recorded: None,
+            history_pause_scheduled: None,
         }
     }
 
@@ -920,6 +975,7 @@ impl SearchWindow {
                 self.remap_rules.insert(server_key(&server), rules);
             }
             SearchWindowEvent::QueryChanged(text) => {
+                self.history_open = false;
                 self.query_error = None;
                 self.chip_notice = None;
                 let parsed = if text.trim().is_empty() {
@@ -973,6 +1029,9 @@ impl SearchWindow {
                 if !self.is_start_panel() {
                     self.start_local();
                     self.start_server();
+                    if self.query_error.is_none() {
+                        self.record_history();
+                    }
                 }
             }
             SearchWindowEvent::ServerPauseElapsed { generation } => {
@@ -1003,6 +1062,8 @@ impl SearchWindow {
                 }
                 state.total = total;
                 state.capped |= capped;
+                let any = !state.hits.is_empty();
+                self.note_hits(any);
             }
             SearchWindowEvent::ServerSearchFinished { generation, source } => {
                 if let Some(pos) = self.accept_result(generation, &source) {
@@ -1139,6 +1200,51 @@ impl SearchWindow {
                     }
                 }
             }
+            SearchWindowEvent::SuggestionAccepted(text) => {
+                let Some((start, _)) = self.completion() else {
+                    return;
+                };
+                if !self.suggestions().contains(&text) {
+                    return;
+                }
+                let chars: Vec<char> = self.typed.chars().collect();
+                let mut edited: String = chars[..start].iter().collect();
+                edited.push_str(&text);
+                edited.extend(&chars[self.cursor.min(chars.len())..]);
+                self.replace_query(edited, start + text.chars().count());
+            }
+            SearchWindowEvent::HistoryLoaded(entries) => {
+                self.history.clear();
+                for entry in entries {
+                    if !self.history.contains(&entry) && !entry.trim().is_empty() {
+                        self.history.push(entry);
+                    }
+                }
+                self.history.truncate(HISTORY_LIMIT);
+            }
+            SearchWindowEvent::HistoryRequested => {
+                self.history_open = self.typed.trim().is_empty() && !self.history.is_empty();
+            }
+            SearchWindowEvent::HistoryPauseElapsed { generation } => {
+                let has_hits = self.hits_generation == Some(generation)
+                    && self.sources.iter().any(|s| s.checked && !s.hits.is_empty());
+                if generation == self.generation
+                    && self.query_error.is_none()
+                    && self.typed == self.query
+                    && has_hits
+                {
+                    self.record_history();
+                }
+            }
+            SearchWindowEvent::HistoryDismissed => self.history_open = false,
+            SearchWindowEvent::HistoryItemChosen(text) => {
+                if !self.history.contains(&text) {
+                    return;
+                }
+                let end = text.chars().count();
+                self.replace_query(text, end);
+                self.handle(SearchWindowEvent::EnterPressed);
+            }
             SearchWindowEvent::LocalHitsReceived {
                 generation,
                 source,
@@ -1146,6 +1252,7 @@ impl SearchWindow {
                 capped,
             } => {
                 if let Some(pos) = self.accept_result(generation, &source) {
+                    self.note_hits(!hits.is_empty());
                     self.hits_revision += 1;
                     let state = &mut self.sources[pos];
                     state.total = hits.len() as u64;
@@ -1264,6 +1371,7 @@ impl SearchWindow {
         let Some(clicked) = rows.iter().position(|d| d.row.key() == hit) else {
             return;
         };
+        self.record_history();
         match modifier {
             ClickModifier::Toggle => {
                 if !self.selection.remove(&hit) {
@@ -1433,6 +1541,9 @@ impl SearchWindow {
             return;
         }
         let targets: Vec<ActionTarget> = self.selected_targets(&rows).map(|(t, _)| t).collect();
+        if matches!(action, Action::Open | Action::OpenFolder | Action::OpenWith) {
+            self.record_history();
+        }
         self.commands.push(match action {
             Action::Open => SearchWindowCommand::Open { targets },
             Action::OpenFolder => SearchWindowCommand::OpenFolder { targets },
@@ -1535,7 +1646,88 @@ impl SearchWindow {
             status,
             warning: self.warning(),
             sidebar: self.sidebar(),
+            suggestions: self.suggestions(),
+            history: self.history_open.then(|| self.history.clone()),
         }
+    }
+
+    /// The partial modifier being typed: its start (in characters) and text.
+    /// A word ends at the cursor, which must also end it in the text.
+    fn completion(&self) -> Option<(usize, String)> {
+        let chars: Vec<char> = self.typed.chars().collect();
+        let cursor = self.cursor.min(chars.len());
+        if chars
+            .get(cursor)
+            .is_some_and(|c| !c.is_whitespace() && *c != ')')
+        {
+            return None;
+        }
+        let (mut start, mut in_quote) = (0, false);
+        for (i, c) in chars[..cursor].iter().enumerate() {
+            match c {
+                '"' => in_quote = !in_quote,
+                c if !in_quote && (c.is_whitespace() || *c == '(') => start = i + 1,
+                _ => {}
+            }
+        }
+        if in_quote {
+            return None;
+        }
+        if chars.get(start) == Some(&'-') {
+            start += 1;
+        }
+        (start < cursor).then(|| (start, chars[start..cursor].iter().collect()))
+    }
+
+    fn suggestions(&self) -> Vec<String> {
+        let Some((_, word)) = self.completion() else {
+            return Vec::new();
+        };
+        if word.contains(':') {
+            return Vec::new();
+        }
+        let word = word.to_ascii_lowercase();
+        ModifierName::all()
+            .map(|m| format!("{}:", m.as_str()))
+            .filter(|name| name.starts_with(&word))
+            .collect()
+    }
+
+    /// Replaces the Query text and puts the cursor at `cursor` (characters).
+    fn replace_query(&mut self, text: String, cursor: usize) {
+        self.handle(SearchWindowEvent::QueryChanged(text));
+        self.cursor = cursor;
+        self.clamp_cursor();
+    }
+
+    /// A result arrived for the current search. With Hits, starts the History
+    /// pause (once per search): the Query counts as used only if it stands.
+    fn note_hits(&mut self, has_hits: bool) {
+        if has_hits && self.history_pause_scheduled != Some(self.generation) {
+            self.history_pause_scheduled = Some(self.generation);
+            self.commands
+                .push(SearchWindowCommand::ScheduleHistoryPause {
+                    generation: self.generation,
+                    delay_ms: HISTORY_PAUSE_MS,
+                });
+        }
+    }
+
+    /// Adds the current Query to History, once per search and only if used.
+    fn record_history(&mut self) {
+        let query = self.query.trim().to_string();
+        if query.is_empty() || self.history_recorded == Some(self.generation) {
+            return;
+        }
+        self.history_recorded = Some(self.generation);
+        if self.history.first() == Some(&query) {
+            return;
+        }
+        self.history.retain(|q| *q != query);
+        self.history.insert(0, query.clone());
+        self.history.truncate(HISTORY_LIMIT);
+        self.commands
+            .push(SearchWindowCommand::AppendHistory { query });
     }
 
     fn chip_state(&self, chip: Chip) -> ChipState {
@@ -1587,9 +1779,7 @@ impl SearchWindow {
         };
         match edit(&self.query, &self.parsed, self.cursor) {
             chips::Outcome::Applied { text, cursor } => {
-                self.handle(SearchWindowEvent::QueryChanged(text));
-                self.cursor = cursor;
-                self.clamp_cursor();
+                self.replace_query(text, cursor);
                 true
             }
             chips::Outcome::Unchanged => true,

@@ -172,6 +172,11 @@ impl ModifierName {
         (ModifierName::Source, "source"),
     ];
 
+    /// Every modifier name, in grammar order.
+    pub fn all() -> impl Iterator<Item = ModifierName> {
+        Self::ALL.iter().map(|&(m, _)| m)
+    }
+
     fn from_word(word: &str) -> Option<ModifierName> {
         Self::ALL
             .iter()
