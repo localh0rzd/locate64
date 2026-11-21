@@ -208,6 +208,12 @@ fn the_new_settings_failures_have_text() {
         !message_text(&Message::plain("settings-error-config-write-failed"))
             .starts_with("settings-")
     );
+    assert!(
+        !message_text(&Message::plain(
+            "settings-servers-error-certificate-changed"
+        ))
+        .starts_with("settings-")
+    );
 }
 
 #[test]

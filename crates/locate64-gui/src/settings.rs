@@ -117,6 +117,10 @@ impl SettingsHost {
                 username,
                 password,
                 token_name,
+                // TODO(settings-window/16, pass 7): the GUI transport speaks plain
+                // HTTP only; pinned TLS (and CertificateUntrusted / CertificateChanged
+                // answers) waits for it.
+                pin: _,
             } => vec![self.sign_in(url, &username, &password, &token_name)],
             SettingsWindowCommand::StoreSecret {
                 url,
@@ -142,7 +146,11 @@ impl SettingsHost {
                 }
                 Vec::new()
             }
-            SettingsWindowCommand::TestConnection { url, storage } => {
+            SettingsWindowCommand::TestConnection {
+                url,
+                storage,
+                pin: _,
+            } => {
                 let result = self.test_connection(&url, storage);
                 vec![SettingsWindowEvent::ConnectionTested { url, result }]
             }
@@ -150,6 +158,7 @@ impl SettingsHost {
                 url,
                 token_id,
                 storage,
+                pin: _,
             } => {
                 let result = self.revoke(&url, token_id, storage);
                 vec![SettingsWindowEvent::TokenRevoked {

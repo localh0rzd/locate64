@@ -7,10 +7,12 @@
 
 mod schedule;
 
-use crate::config::set_server;
+use crate::config::{set_pin, set_server};
 pub use crate::message::{Message, MessageArg};
 use crate::server_token::normalise_server_url;
-use crate::{Config, ConfigError, ConfigProblem, ServerDef, TokenStorage, TransformPreset};
+use crate::{
+    Config, ConfigError, ConfigProblem, Fingerprint, ServerDef, TokenStorage, TransformPreset,
+};
 use schedule::ScheduleSection;
 pub use schedule::{
     EVERY_HOURS_CHOICES, ScheduleFailure, ScheduleParseError, ScheduleRequest, ScheduleSetting,
@@ -385,6 +387,38 @@ pub enum SettingsWindowEvent {
         /// Why.
         reason: SignInFailure,
     },
+    /// Instead of the answer to a `SignIn` to a Server that has no pin: its
+    /// certificate failed verification. The model asks the user whether to
+    /// pin it (`CertificatePrompt`); until then nothing is stored.
+    CertificateUntrusted {
+        /// The Server's base URL, as in the `SignIn` command.
+        url: String,
+        /// The SHA-256 fingerprint of the certificate the Server presented.
+        fingerprint: Fingerprint,
+    },
+    /// The user confirmed the fingerprint of the pending
+    /// [`CertificatePrompt`]: the sign-in is retried trusting exactly that
+    /// certificate, and it is pinned with the Server entry once it works.
+    TrustCertificateConfirmed,
+    /// The user turned the pending [`CertificatePrompt`] down.
+    TrustCertificateDeclined,
+    /// Instead of the answer to any command that carried a `pin`: the Server
+    /// presented another certificate. A hard error: the model sends no more
+    /// requests to this Server until `TrustNewCertificateRequested`.
+    CertificateChanged {
+        /// The Server's base URL.
+        url: String,
+        /// The pin the command carried.
+        pinned: Fingerprint,
+        /// The SHA-256 fingerprint of the certificate presented now.
+        presented: Fingerprint,
+    },
+    /// The user explicitly trusts the certificate a Server presented in place
+    /// of its pinned one (`CertificateChanged`): it replaces the pin.
+    TrustNewCertificateRequested {
+        /// The Server's base URL.
+        url: String,
+    },
     /// The user asked to test a Server's connection.
     TestConnectionRequested {
         /// The Server's base URL.
@@ -492,6 +526,12 @@ pub enum SettingsWindowCommand {
         password: Secret,
         /// The name for the new API token.
         token_name: String,
+        /// The certificate to accept instead of the system's roots: the
+        /// Server's pin, or the fingerprint the user just confirmed. Report a
+        /// certificate that is not this one with `CertificateChanged`, and,
+        /// without a pin, one the system does not trust with
+        /// `CertificateUntrusted`.
+        pin: Option<Fingerprint>,
     },
     /// Store the API token (in the OS keychain or the `0600` token file).
     StoreSecret {
@@ -517,6 +557,8 @@ pub enum SettingsWindowCommand {
         url: String,
         /// Where the token is kept.
         storage: TokenStorage,
+        /// The Server's pin, as for `SignIn`.
+        pin: Option<Fingerprint>,
     },
     /// Revoke an API token (`DELETE /api/v1/tokens/{id}`), authenticating
     /// with the stored token. Do this before any `StoreSecret` or
@@ -530,6 +572,8 @@ pub enum SettingsWindowCommand {
         token_id: i64,
         /// Where the token used to authenticate is kept.
         storage: TokenStorage,
+        /// The Server's pin, as for `SignIn`.
+        pin: Option<Fingerprint>,
     },
     /// Open the folder picker; answer with `FolderPicked` (nothing when cancelled).
     PickFolder {
@@ -591,6 +635,31 @@ pub struct ServerView {
     pub sign_out_enabled: bool,
     /// Whether "Remove" can be used now.
     pub remove_enabled: bool,
+    /// The SHA-256 fingerprint of the self-signed certificate pinned for it;
+    /// `None` for a Server that is trusted through the system's roots.
+    pub pinned_fingerprint: Option<Fingerprint>,
+    /// Set when the Server presented another certificate than the pinned
+    /// one: a hard error with a "trust new certificate" action.
+    pub certificate_changed: Option<CertificateChange>,
+}
+
+/// A Server whose certificate failed verification and has no pin yet: the
+/// user compares the fingerprint with the one the Server printed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertificatePrompt {
+    /// The Server's base URL.
+    pub url: String,
+    /// The fingerprint it presented.
+    pub fingerprint: Fingerprint,
+}
+
+/// A pinned Server that presents another certificate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertificateChange {
+    /// The fingerprint that is pinned.
+    pub pinned: Fingerprint,
+    /// The fingerprint it presents now.
+    pub presented: Fingerprint,
 }
 
 /// One exclusion glob of a Root.
@@ -688,6 +757,8 @@ pub struct ViewState {
     pub server_sign_in_error: Option<Message>,
     /// What is wrong with the URL of the last submit.
     pub server_url_error: Option<Message>,
+    /// A certificate awaits the user's confirmation before it is pinned.
+    pub pending_certificate: Option<CertificatePrompt>,
     /// Shown on the add-Server form when there is no keychain, so tokens go
     /// to a file.
     pub token_storage_note: Option<Message>,
@@ -846,10 +917,14 @@ pub struct SettingsWindow {
     keychain: bool,
     token_name: String,
     connections: Vec<(String, ConnectionStatus)>,
-    /// The (normalised) URL of the sign-in the host is working on.
-    sign_in_pending: Option<String>,
+    /// The sign-in under way, with what it was submitted with. Ending it
+    /// drops the password with it.
+    sign_in: Option<SignIn>,
     sign_in_error: Option<Message>,
     url_error: Option<Message>,
+    /// Pinned Servers that presented another certificate, with both
+    /// fingerprints, until the user trusts the new one.
+    changed_certificates: Vec<(String, CertificateChange)>,
     /// The Server whose removal awaits confirmation.
     pending_removal: Option<String>,
     leaving: Option<Leaving>,
@@ -913,6 +988,32 @@ enum LeaveKind {
 }
 
 /// A sign-out or removal in progress.
+struct SignIn {
+    /// The Server's normalised URL.
+    url: String,
+    username: String,
+    password: Secret,
+    /// The certificate the host was told to accept.
+    pin: Option<Fingerprint>,
+    /// The fingerprint the user confirmed for this sign-in, to be pinned
+    /// with the Server entry once it works.
+    confirmed: Option<Fingerprint>,
+    stage: SignInStage,
+}
+
+enum SignInStage {
+    /// The host is working on it.
+    InFlight,
+    /// The certificate failed verification; the user is asked.
+    AwaitingTrust(Fingerprint),
+}
+
+impl SignIn {
+    fn in_flight(&self, url: &str) -> bool {
+        self.url == url && matches!(self.stage, SignInStage::InFlight)
+    }
+}
+
 struct Leaving {
     url: String,
     kind: LeaveKind,
@@ -953,9 +1054,10 @@ impl SettingsWindow {
                 _ => DEFAULT_TOKEN_NAME.to_string(),
             },
             connections: Vec::new(),
-            sign_in_pending: None,
+            sign_in: None,
             sign_in_error: None,
             url_error: None,
+            changed_certificates: Vec::new(),
             pending_removal: None,
             leaving: None,
             storing: None,
@@ -1189,18 +1291,43 @@ impl SettingsWindow {
                 token,
             } => self.sign_in_succeeded(url, &username, token_id, token),
             SettingsWindowEvent::SignInFailed { reason } => {
-                if self.sign_in_pending.take().is_some() {
+                if self.sign_in.as_ref().is_some_and(|s| s.in_flight(&s.url)) {
+                    self.sign_in = None;
                     self.sign_in_error = Some(sign_in_failure_message(reason));
                 }
+            }
+            SettingsWindowEvent::CertificateUntrusted { url, fingerprint } => {
+                self.certificate_untrusted(url, fingerprint)
+            }
+            SettingsWindowEvent::TrustCertificateConfirmed => self.trust_certificate(),
+            SettingsWindowEvent::TrustCertificateDeclined => {
+                if matches!(
+                    self.sign_in.as_ref().map(|s| &s.stage),
+                    Some(SignInStage::AwaitingTrust(_))
+                ) {
+                    self.sign_in = None;
+                }
+            }
+            SettingsWindowEvent::CertificateChanged {
+                url,
+                pinned,
+                presented,
+            } => self.certificate_changed(url, pinned, presented),
+            SettingsWindowEvent::TrustNewCertificateRequested { url } => {
+                self.trust_new_certificate(&url)
             }
             SettingsWindowEvent::TestConnectionRequested { url } => {
                 let Some(server) = self.signed_in_server(&url) else {
                     return;
                 };
+                if self.changed_certificate(&url).is_some() {
+                    return;
+                }
                 self.set_connection(&url, ConnectionStatus::Testing);
                 self.commands.push(SettingsWindowCommand::TestConnection {
                     url,
                     storage: server.token_storage,
+                    pin: server.tls_fingerprint,
                 });
             }
             SettingsWindowEvent::ConnectionTested { url, result } => {
@@ -1225,7 +1352,7 @@ impl SettingsWindow {
             SettingsWindowEvent::RemoveServerConfirmed {
                 delete_synced_indexes,
             } => {
-                if self.sign_in_pending.is_none()
+                if self.sign_in.is_none()
                     && self.leaving.is_none()
                     && let Some(url) = self.pending_removal.take()
                 {
@@ -1593,20 +1720,117 @@ impl SettingsWindow {
             return;
         };
         self.url_error = None;
-        self.sign_in_pending = Some(url.clone());
-        self.commands.push(SettingsWindowCommand::SignIn {
+        if self.changed_certificate(&url).is_some() {
+            self.sign_in_error = Some(certificate_changed_message());
+            return;
+        }
+        let pin = self.server(&url).and_then(|s| s.tls_fingerprint);
+        self.start_sign_in(SignIn {
             url,
             username,
             password,
-            token_name: self.token_name.clone(),
+            pin,
+            confirmed: None,
+            stage: SignInStage::InFlight,
         });
     }
 
-    fn sign_in_succeeded(&mut self, url: String, username: &str, token_id: i64, token: Secret) {
-        if self.sign_in_pending.as_deref() != Some(url.as_str()) {
+    fn start_sign_in(&mut self, sign_in: SignIn) {
+        self.commands.push(SettingsWindowCommand::SignIn {
+            url: sign_in.url.clone(),
+            username: sign_in.username.clone(),
+            password: sign_in.password.clone(),
+            token_name: self.token_name.clone(),
+            pin: sign_in.pin.clone(),
+        });
+        self.sign_in = Some(sign_in);
+    }
+
+    fn certificate_untrusted(&mut self, url: String, fingerprint: Fingerprint) {
+        // only the answer to a sign-in to a Server that has no pin yet
+        let known_pin = self
+            .server(&url)
+            .is_some_and(|s| s.tls_fingerprint.is_some());
+        if let Some(sign_in) = &mut self.sign_in
+            && sign_in.in_flight(&url)
+            && sign_in.pin.is_none()
+            && !known_pin
+        {
+            sign_in.stage = SignInStage::AwaitingTrust(fingerprint);
+        }
+    }
+
+    fn trust_certificate(&mut self) {
+        let Some(mut sign_in) = self.sign_in.take() else {
+            return;
+        };
+        let SignInStage::AwaitingTrust(fingerprint) = &sign_in.stage else {
+            self.sign_in = Some(sign_in);
+            return;
+        };
+        let fingerprint = fingerprint.clone();
+        sign_in.pin = Some(fingerprint.clone());
+        sign_in.confirmed = Some(fingerprint);
+        sign_in.stage = SignInStage::InFlight;
+        self.start_sign_in(sign_in);
+    }
+
+    fn certificate_changed(&mut self, url: String, pinned: Fingerprint, presented: Fingerprint) {
+        // a certificate the user confirmed a moment ago changed again
+        if self
+            .sign_in
+            .as_ref()
+            .is_some_and(|s| s.in_flight(&url) && s.confirmed.as_ref() == Some(&pinned))
+        {
+            self.sign_in = None;
+            self.sign_in_error = Some(certificate_changed_message());
             return;
         }
-        self.sign_in_pending = None;
+        // only a report about the pin that is stored counts
+        if self.server(&url).and_then(|s| s.tls_fingerprint).as_ref() != Some(&pinned) {
+            return;
+        }
+        self.changed_certificates.retain(|(u, _)| *u != url);
+        self.changed_certificates
+            .push((url.clone(), CertificateChange { pinned, presented }));
+        // whatever was in flight to that Server is over
+        if self.sign_in.as_ref().is_some_and(|s| s.in_flight(&url)) {
+            self.sign_in = None;
+            self.sign_in_error = Some(certificate_changed_message());
+        }
+        self.connections
+            .retain(|(u, c)| *u != url || *c != ConnectionStatus::Testing);
+        if let Some(l) = &mut self.leaving
+            && l.url == url
+        {
+            l.revoke_failed = true;
+        }
+    }
+
+    fn trust_new_certificate(&mut self, url: &str) {
+        let Some(change) = self.changed_certificate(url) else {
+            return;
+        };
+        self.changed_certificates.retain(|(u, _)| u != url);
+        set_pin(&mut self.applied, url, &change.presented);
+        self.write_applied();
+    }
+
+    /// The unresolved certificate change of the Server at `url`; one against
+    /// a pin that is gone does not count.
+    fn changed_certificate(&self, url: &str) -> Option<CertificateChange> {
+        let pin = self.server(url)?.tls_fingerprint?;
+        self.changed_certificates
+            .iter()
+            .find(|(u, c)| u == url && c.pinned == pin)
+            .map(|(_, c)| c.clone())
+    }
+
+    fn sign_in_succeeded(&mut self, url: String, username: &str, token_id: i64, token: Secret) {
+        if !self.sign_in.as_ref().is_some_and(|s| s.in_flight(&url)) {
+            return;
+        }
+        let confirmed_pin = self.sign_in.take().and_then(|s| s.confirmed);
         self.storing = Some((url.clone(), self.server(&url).is_some()));
         // the old token goes first: the host authenticates the revoke with
         // the secret that StoreSecret is about to replace
@@ -1617,6 +1841,7 @@ impl SettingsWindow {
                 url: url.clone(),
                 token_id: old_id,
                 storage: old.token_storage,
+                pin: confirmed_pin.clone().or(old.tls_fingerprint),
             });
         }
         let storage = if self.keychain {
@@ -1638,6 +1863,9 @@ impl SettingsWindow {
             });
         }
         set_server(&mut self.applied, &url, username, Some(token_id), storage);
+        if let Some(pin) = &confirmed_pin {
+            set_pin(&mut self.applied, &url, pin);
+        }
         self.connections.retain(|(u, _)| *u != url);
         self.write_applied();
     }
@@ -1740,17 +1968,22 @@ impl SettingsWindow {
         };
         let token_id = server.token_id;
         let storage = server.token_storage;
+        // no request goes to a Server with a changed certificate, so its
+        // token cannot be revoked now
+        let blocked = self.changed_certificate(&url).is_some();
         self.leaving = Some(Leaving {
             url: url.clone(),
             kind,
             token_id,
-            revoke_failed: false,
+            revoke_failed: blocked && token_id.is_some(),
         });
         match token_id {
+            Some(_) if blocked => {}
             Some(token_id) => self.commands.push(SettingsWindowCommand::RevokeToken {
                 url,
                 token_id,
                 storage,
+                pin: server.tls_fingerprint,
             }),
             None => self.finish_leaving(),
         }
@@ -1797,7 +2030,7 @@ impl SettingsWindow {
     /// Whether a Server operation is under way: sign-in, removal
     /// confirmation, or sign-out / removal.
     fn busy(&self) -> bool {
-        self.sign_in_pending.is_some() || self.pending_removal.is_some() || self.leaving.is_some()
+        self.sign_in.is_some() || self.pending_removal.is_some() || self.leaving.is_some()
     }
 
     fn signed_in_server(&self, url: &str) -> Option<ServerDef> {
@@ -1843,7 +2076,11 @@ impl SettingsWindow {
                 .into_iter()
                 .map(|s| ServerView {
                     signed_in: s.token_id.is_some(),
-                    test_enabled: s.token_id.is_some() && self.leaving.is_none(),
+                    test_enabled: s.token_id.is_some()
+                        && self.leaving.is_none()
+                        && self.changed_certificate(&s.url).is_none(),
+                    certificate_changed: self.changed_certificate(&s.url),
+                    pinned_fingerprint: s.tls_fingerprint.clone(),
                     sign_out_enabled: s.token_id.is_some() && !self.busy(),
                     remove_enabled: !self.busy(),
                     connection: self
@@ -1856,9 +2093,19 @@ impl SettingsWindow {
                     username: s.username,
                 })
                 .collect(),
-            server_sign_in_pending: self.sign_in_pending.is_some(),
+            server_sign_in_pending: self
+                .sign_in
+                .as_ref()
+                .is_some_and(|s| matches!(s.stage, SignInStage::InFlight)),
             server_sign_in_error: self.sign_in_error.clone(),
             server_url_error: self.url_error.clone(),
+            pending_certificate: self.sign_in.as_ref().and_then(|s| match &s.stage {
+                SignInStage::AwaitingTrust(fingerprint) => Some(CertificatePrompt {
+                    url: s.url.clone(),
+                    fingerprint: fingerprint.clone(),
+                }),
+                SignInStage::InFlight => None,
+            }),
             token_storage_note: (!self.keychain)
                 .then_some(Message::plain("settings-servers-token-in-file")),
             pending_server_removal: self.pending_removal.clone(),
@@ -2323,6 +2570,10 @@ fn remove_server(doc: &mut DocumentMut, url: &str) {
 /// The Servers in `doc`'s `[servers]` table; none when that table is bad.
 fn parse_servers(doc: &DocumentMut) -> Vec<ServerDef> {
     Config::parse_servers(&doc.to_string()).unwrap_or_default()
+}
+
+fn certificate_changed_message() -> Message {
+    Message::plain("settings-servers-error-certificate-changed")
 }
 
 fn sign_in_failure_message(reason: SignInFailure) -> Message {

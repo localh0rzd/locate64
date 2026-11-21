@@ -236,11 +236,11 @@ async fn resolve_trust(
     };
     eprintln!("The certificate of {url} is not trusted by the system: {reason}.");
     eprintln!("SHA-256 fingerprint: {fingerprint}");
-    match &args.accept_fingerprint {
+    match &args.fingerprint {
         Some(accepted) if *accepted == fingerprint => {}
         Some(accepted) => {
             return Err(Stop::Error(format!(
-                "--accept-fingerprint {accepted} is not the certificate's fingerprint {fingerprint}; \
+                "--fingerprint {accepted} is not the certificate's fingerprint {fingerprint}; \
                  nothing was pinned"
             )));
         }
@@ -249,7 +249,7 @@ async fn resolve_trust(
             // has nobody to ask
             if args.password_stdin || !std::io::stdin().is_terminal() {
                 return Err(Stop::Error(
-                    "to pin this certificate without being asked, pass `--accept-fingerprint` \
+                    "to pin this certificate without being asked, pass `--fingerprint` \
                      with the fingerprint above"
                         .into(),
                 ));

@@ -319,13 +319,28 @@ impl Client {
         let url = Url::parse(base).map_err(|e| failed(format!("`{base}`: {e}")))?;
         let tls = match url.scheme() {
             "http" => None,
-            "https" => Some(Tls::new(trust)?),
+            "https" => Some(Tls::new(trust, &[])?),
             other => return Err(failed(format!("`{other}` is not http or https"))),
         };
         if url.host_str().is_none() {
             return Err(failed(format!("`{base}` has no host")));
         }
         Ok(Client { url, tls })
+    }
+
+    /// As [`Client::new`], with `roots` trusted in addition to the bundled web
+    /// PKI roots: a stand-in for a publicly trusted CA in tests.
+    #[cfg(test)]
+    fn with_extra_roots(
+        base: &str,
+        trust: Trust,
+        roots: &[CertificateDer<'static>],
+    ) -> Result<Client, ClientError> {
+        let mut client = Client::new(base, trust.clone())?;
+        if client.tls.is_some() {
+            client.tls = Some(Tls::new(trust, roots)?);
+        }
+        Ok(client)
     }
 
     /// Sends `request` and returns once the response head is in.
@@ -392,11 +407,16 @@ impl Client {
 }
 
 impl Tls {
-    fn new(trust: Trust) -> Result<Tls, ClientError> {
+    /// `extra_roots` is a test seam (see `Client::with_extra_roots`);
+    /// production passes `&[]`.
+    fn new(trust: Trust, extra_roots: &[CertificateDer<'static>]) -> Result<Tls, ClientError> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let roots = RootCertStore {
+        let mut roots = RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
+        for root in extra_roots {
+            roots.add(root.clone()).map_err(failed)?;
+        }
         let web_pki =
             WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
                 .build()
@@ -473,4 +493,109 @@ where
         set_cookies,
         body: response.into_body(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::TlsAcceptor;
+
+    /// A certificate authority, and a certificate for `localhost` issued by it.
+    struct Pki {
+        ca: CertificateDer<'static>,
+        leaf: CertificateDer<'static>,
+        leaf_key: rustls::pki_types::PrivateKeyDer<'static>,
+    }
+
+    fn pki() -> Pki {
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::new(ca_params, ca_key);
+        let leaf_key = KeyPair::generate().unwrap();
+        let leaf = CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .signed_by(&leaf_key, &issuer)
+            .unwrap();
+        Pki {
+            ca: ca.der().clone(),
+            leaf: leaf.der().clone(),
+            leaf_key: rustls::pki_types::PrivateKeyDer::try_from(leaf_key.serialize_der()).unwrap(),
+        }
+    }
+
+    /// Serves `HTTP 200` over TLS with the certificate of `pki`; returns the port.
+    fn serve(rt: &tokio::runtime::Runtime, pki: &Pki) -> u16 {
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![pki.leaf.clone()], pki.leaf_key.clone_key())
+        .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        rt.spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut buf = [0u8; 1024];
+                    let _ = tls.read(&mut buf).await;
+                    let _ = tls
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        port
+    }
+
+    fn healthz(rt: &tokio::runtime::Runtime, client: &Client) -> Result<u16, ClientError> {
+        rt.block_on(client.send(Request::new(Method::GET, "/healthz")))
+            .map(|reply| reply.status)
+    }
+
+    #[test]
+    fn a_certificate_from_a_trusted_authority_needs_no_pin_and_any_other_is_reported() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pki = pki();
+        let port = serve(&rt, &pki);
+        let url = format!("https://localhost:{port}");
+
+        // the authority is trusted: no pin, nothing to confirm
+        let client =
+            Client::with_extra_roots(&url, Trust::System, std::slice::from_ref(&pki.ca)).unwrap();
+        assert_eq!(healthz(&rt, &client).unwrap(), 200);
+
+        // the same certificate without its authority is not trusted and is
+        // reported with its fingerprint, to be pinned after confirmation
+        let client = Client::new(&url, Trust::System).unwrap();
+        match healthz(&rt, &client) {
+            Err(ClientError::Untrusted { fingerprint, .. }) => {
+                assert_eq!(fingerprint, Fingerprint::of_der(&pki.leaf));
+                let pinned = Client::new(&url, Trust::Pinned(fingerprint)).unwrap();
+                assert_eq!(healthz(&rt, &pinned).unwrap(), 200);
+            }
+            other => panic!(
+                "expected an untrusted certificate, got {:?}",
+                other.map(|_| ())
+            ),
+        }
+    }
 }

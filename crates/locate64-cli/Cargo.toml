@@ -31,5 +31,7 @@ libc = "0.2.191"
 
 [dev-dependencies]
 fs4 = "1.1.0"
+rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "http2"] }
 tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["io-util"] }

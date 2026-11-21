@@ -555,6 +555,33 @@ fn a_self_signed_server_is_pinned_on_first_use_and_a_changed_certificate_is_refu
 }
 
 #[test]
+fn login_with_a_fingerprint_flag_pins_only_the_matching_certificate() {
+    let w = World::start(Tls::SelfSigned, Duration::from_secs(3600));
+    let url = format!("https://127.0.0.1:{}", w.addr().port());
+    let fingerprint = w.fingerprint();
+
+    let wrong = "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF";
+    let out = w.login(&url, &["--fingerprint", wrong]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("nothing was pinned"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(w.token_files().is_empty());
+    assert!(!w.config_text().contains("tls_fingerprint"));
+
+    let out = w.login(&url, &["--fingerprint", &fingerprint]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        w.config_text()
+            .contains(&format!("tls_fingerprint = \"{fingerprint}\"")),
+        "{}",
+        w.config_text()
+    );
+}
+
+#[test]
 fn the_server_is_found_under_a_base_path() {
     let mut w = World::start(Tls::Off, Duration::from_secs(3600));
     w.rt.block_on(w.server.take().unwrap().shutdown());

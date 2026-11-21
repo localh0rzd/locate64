@@ -265,6 +265,7 @@ fn only_the_sign_in_command_carries_the_password() {
             username: "alice".into(),
             password: Secret::new("hunter2"),
             token_name: "locate64".into(),
+            pin: None,
         }]
     );
     assert!(w.view().server_sign_in_pending);
@@ -474,7 +475,8 @@ fn connection_test_shows_reachability_version_and_user() {
         w.drain_commands(),
         [Cmd::TestConnection {
             url: URL.into(),
-            storage: TokenStorage::Keychain
+            storage: TokenStorage::Keychain,
+            pin: None,
         }]
     );
     assert_eq!(w.view().servers[0].connection, ConnectionStatus::Testing);
@@ -521,7 +523,8 @@ fn removing_a_server_asks_revokes_then_cleans_up_once_the_revoke_is_answered() {
                 [Cmd::RevokeToken {
                     url: URL.into(),
                     token_id: 7,
-                    storage: storage(keychain)
+                    storage: storage(keychain),
+                    pin: None,
                 }]
             );
             assert_eq!(w.view().pending_server_removal, None);
@@ -573,7 +576,8 @@ fn signing_out_revokes_and_deletes_the_secret_but_keeps_the_entry_and_synced_ind
         [Cmd::RevokeToken {
             url: URL.into(),
             token_id: 7,
-            storage: TokenStorage::Keychain
+            storage: TokenStorage::Keychain,
+            pin: None,
         }]
     );
     w.send(Ev::TokenRevoked {
@@ -673,7 +677,8 @@ fn signing_in_again_revokes_the_old_token_before_replacing_it() {
         Cmd::RevokeToken {
             url: URL.into(),
             token_id: 7,
-            storage: TokenStorage::Keychain
+            storage: TokenStorage::Keychain,
+            pin: None,
         }
     );
     assert!(matches!(cmds[1], Cmd::StoreSecret { .. }));
@@ -804,7 +809,8 @@ fn one_server_operation_runs_at_a_time() {
         [Cmd::RevokeToken {
             url: OTHER.into(),
             token_id: 3,
-            storage: TokenStorage::Keychain
+            storage: TokenStorage::Keychain,
+            pin: None,
         }]
     );
 }
@@ -881,7 +887,8 @@ fn signing_in_again_with_another_storage_deletes_the_old_secret() {
         Cmd::RevokeToken {
             url: URL.into(),
             token_id: 7,
-            storage: TokenStorage::File
+            storage: TokenStorage::File,
+            pin: None,
         }
     );
     assert!(matches!(

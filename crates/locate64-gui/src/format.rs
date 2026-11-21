@@ -269,6 +269,9 @@ pub fn message_text(message: &Message) -> String {
             arg_text(&message.args, "retry_after")
         ),
         "settings-servers-error-unreachable" => "Server unreachable.".into(),
+        "settings-servers-error-certificate-changed" => "The Server's certificate is not the \
+             pinned one. Nothing is sent to it until you trust the new certificate."
+            .into(),
         "settings-servers-error-server" => "The Server answered with an error.".into(),
         "settings-servers-error-revoke-failed" => {
             "Could not revoke the API token on the Server.".into()

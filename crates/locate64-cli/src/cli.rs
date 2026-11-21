@@ -94,8 +94,8 @@ pub struct LoginArgs {
     pub password_stdin: bool,
     /// Pin the Server's self-signed certificate if its SHA-256 fingerprint is
     /// this one, instead of asking
-    #[arg(long, value_name = "HEX", value_parser = Fingerprint::parse)]
-    pub accept_fingerprint: Option<Fingerprint>,
+    #[arg(long = "fingerprint", alias = "accept-fingerprint", value_name = "HEX", value_parser = Fingerprint::parse)]
+    pub fingerprint: Option<Fingerprint>,
 }
 
 #[derive(Args)]

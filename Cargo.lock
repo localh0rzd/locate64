@@ -3199,6 +3199,7 @@ dependencies = [
  "libc",
  "locate64-core",
  "locate64-server",
+ "rcgen",
  "reqwest",
  "rustls",
  "serde",

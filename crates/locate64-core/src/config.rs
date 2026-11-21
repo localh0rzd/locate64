@@ -415,14 +415,8 @@ impl Config {
             server.token_id,
             server.token_storage,
         );
-        if let Some(pin) = &server.tls_fingerprint
-            && let Some(entry) = doc
-                .get_mut("servers")
-                .and_then(toml_edit::Item::as_table_like_mut)
-                .and_then(|t| t.get_mut(&server.url))
-                .and_then(toml_edit::Item::as_table_like_mut)
-        {
-            entry.insert("tls_fingerprint", toml_edit::value(pin.to_string()));
+        if let Some(pin) = &server.tls_fingerprint {
+            set_pin(&mut doc, &server.url, pin);
         }
         Ok(doc.to_string())
     }
@@ -461,6 +455,18 @@ fn server_defs(raw: BTreeMap<String, RawServer>) -> Result<Vec<ServerDef>, Confi
             })
         })
         .collect()
+}
+
+/// Records the pinned certificate of the Server at `url`, if it has an entry.
+pub(crate) fn set_pin(doc: &mut toml_edit::DocumentMut, url: &str, pin: &Fingerprint) {
+    if let Some(entry) = doc
+        .get_mut("servers")
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|t| t.get_mut(url))
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        entry.insert("tls_fingerprint", toml_edit::value(pin.to_string()));
+    }
 }
 
 /// Adds or updates a Server entry in place.

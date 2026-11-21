@@ -117,6 +117,7 @@ fn sign_in_cmd() -> Cmd {
         username: "ann".into(),
         password: Secret::new("hunter2"),
         token_name: "locate64".into(),
+        pin: None,
     }
 }
 
@@ -278,6 +279,7 @@ fn tested(f: &Fixture) -> Result<ConnectionInfo, ConnectionFailure> {
         .execute(Cmd::TestConnection {
             url: URL.into(),
             storage: TokenStorage::Keychain,
+            pin: None,
         })
         .as_slice()
     {
@@ -350,6 +352,7 @@ fn revoked(f: &Fixture) -> Result<(), RevokeFailure> {
             url: URL.into(),
             token_id: 5,
             storage: TokenStorage::Keychain,
+            pin: None,
         })
         .as_slice()
     {
