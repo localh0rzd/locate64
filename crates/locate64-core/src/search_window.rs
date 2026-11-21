@@ -1868,9 +1868,7 @@ impl SearchWindow {
                 store,
                 searches,
                 skipped,
-            } => {
-                self.saved_searches_loaded(store, searches, skipped)
-            }
+            } => self.saved_searches_loaded(store, searches, skipped),
             SearchWindowEvent::SavedSearchChosen(key) => self.choose_saved_search(key),
             SearchWindowEvent::SaveSearchStored { key, id } => self.save_stored(key, id),
             SearchWindowEvent::SaveSearchFailed { key } => self.save_failed(key),

@@ -60,7 +60,9 @@ fn sort_to_json(sort: Order) -> Value {
 
 fn sort_from_json(value: &Value) -> Order {
     let key = value["key"].as_str().and_then(SortKey::from_wire_name);
-    let direction = value["direction"].as_str().and_then(Direction::from_wire_name);
+    let direction = value["direction"]
+        .as_str()
+        .and_then(Direction::from_wire_name);
     match (key, direction) {
         (Some(key), Some(direction)) => Order::By(key, direction),
         _ => Order::Ranked,

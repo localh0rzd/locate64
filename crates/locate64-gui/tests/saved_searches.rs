@@ -33,7 +33,10 @@ fn saved_searches_are_stored_next_to_the_config_in_order() {
     assert!(dir.path().join("saved-searches.json").is_file());
     assert_eq!(
         f.load(),
-        (vec![search("photos", "ext:jpg"), search("big", "size:>1G")], 0)
+        (
+            vec![search("photos", "ext:jpg"), search("big", "size:>1G")],
+            0
+        )
     );
     assert!(!dir.path().join("saved-searches.tmp").exists());
 }
@@ -73,7 +76,11 @@ fn a_malformed_entry_makes_the_save_fail_and_the_file_stays() {
     let text = r#"[{"name": "ok", "query": "x"}, {"query": "no name"}]"#;
     std::fs::write(dir.path().join("saved-searches.json"), text).unwrap();
     let (found, skipped) = f.load();
-    assert_eq!((found.len(), skipped), (1, 1), "the readable entry still loads");
+    assert_eq!(
+        (found.len(), skipped),
+        (1, 1),
+        "the readable entry still loads"
+    );
     assert!(f.upsert(&search("new", "y")).is_err());
     assert_eq!(
         std::fs::read_to_string(dir.path().join("saved-searches.json")).unwrap(),

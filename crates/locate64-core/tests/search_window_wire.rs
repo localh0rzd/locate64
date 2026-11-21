@@ -1,7 +1,7 @@
-//! The JSON shape of view settings and Saved searches, 
+//! The JSON shape of view settings and Saved searches,
 use locate64_core::search_window::{
-    Column, SavedSearch, SavedSearchStore, ViewMode, ViewSettings, saved_search_from_json, saved_search_to_json, view_settings_from_json,
-    view_settings_to_json,
+    Column, SavedSearch, SavedSearchStore, ViewMode, ViewSettings, saved_search_from_json,
+    saved_search_to_json, view_settings_from_json, view_settings_to_json,
 };
 use locate64_core::{Direction, Order, SortKey};
 use serde_json::json;

@@ -7,8 +7,8 @@ use crate::saved_searches::LocalSavedSearches;
 use crate::server::ServerSearcher;
 use crate::view_settings::ViewSettingsStore;
 use locate64_core::search_window::{
-    SavedSearch, SavedSearchStore, SearchWindowCommand, SearchWindowEvent, SourceId,
-    UserMenuItem, ViewSettings,
+    SavedSearch, SavedSearchStore, SearchWindowCommand, SearchWindowEvent, SourceId, UserMenuItem,
+    ViewSettings,
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;

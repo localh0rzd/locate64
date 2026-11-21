@@ -7,7 +7,9 @@ use locate64_core::search_window::{
 };
 use locate64_core::{Config, TokenStorage};
 use locate64_gui::server::{Method, Request, Response, ServerSearcher, TokenStore, Transport};
-use locate64_gui::storage::{Lane, Storage, StorageJob, StorageQueue, UserMenuResult, job_for, user_menu_action};
+use locate64_gui::storage::{
+    Lane, Storage, StorageJob, StorageQueue, UserMenuResult, job_for, user_menu_action,
+};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 
@@ -230,11 +232,14 @@ fn startup_loads_local_and_each_servers_saved_searches() {
         ]
     );
     let events = s.execute(jobs[1].clone());
-    let [Ev::SavedSearchesLoaded {
-        store,
-        searches,
-        skipped,
-    }] = events.as_slice() else {
+    let [
+        Ev::SavedSearchesLoaded {
+            store,
+            searches,
+            skipped,
+        },
+    ] = events.as_slice()
+    else {
         panic!("{events:?}")
     };
     assert_eq!(*store, SavedSearchStore::Account { server: URL.into() });

@@ -727,7 +727,10 @@ fn entries_the_host_could_not_read_are_counted_in_the_skipped_notice() {
         searches: vec![blank, photos()],
         skipped: 2,
     });
-    let notice = w.view().saved_search_notice.expect("says some were skipped");
+    let notice = w
+        .view()
+        .saved_search_notice
+        .expect("says some were skipped");
     assert_eq!(notice.id, "saved-search-skipped");
     assert_eq!(notice.args, vec![("count", MessageArg::Number(3))]);
     w.send(Ev::SavedSearchesLoaded {
@@ -735,7 +738,10 @@ fn entries_the_host_could_not_read_are_counted_in_the_skipped_notice() {
         searches: vec![],
         skipped: 1,
     });
-    let notice = w.view().saved_search_notice.expect("an unreadable file too");
+    let notice = w
+        .view()
+        .saved_search_notice
+        .expect("an unreadable file too");
     assert_eq!(notice.args, vec![("count", MessageArg::Number(1))]);
 }
 

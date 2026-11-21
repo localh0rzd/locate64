@@ -20,9 +20,7 @@ use locate64_gui::server::{HttpTransport, ServerSearcher};
 use locate64_gui::storage::{
     Storage, StorageJob, StorageQueue, UserMenuResult, job_for, user_menu_action,
 };
-use locate64_gui::views::{
-    preview_width_px, thumbnail_size_px, user_menu_event,
-};
+use locate64_gui::views::{preview_width_px, thumbnail_size_px, user_menu_event};
 use present::{Shown, area_of, at, cursor_byte, focus_of, hit_key, mode_of};
 use std::cell::RefCell;
 use std::path::PathBuf;

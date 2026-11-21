@@ -205,8 +205,8 @@ mod saved {
         w.send(Ev::SavedSearchesLoaded {
             store: SavedSearchStore::Local,
             searches: vec![saved("pics", SavedSearchStore::Local)],
-        skipped: 0,
-    });
+            skipped: 0,
+        });
         w.send(Ev::QueryChanged(String::new()));
         let v = w.view();
         let cells = start_cells(v.start_panel.as_ref().unwrap());
