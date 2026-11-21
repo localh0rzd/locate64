@@ -8,7 +8,8 @@
 use crate::config::set_server;
 pub use crate::message::{Message, MessageArg};
 use crate::server_token::normalise_server_url;
-use crate::{Config, ConfigError, ConfigProblem, ServerDef, TokenStorage};
+use crate::{Config, ConfigError, ConfigProblem, ServerDef, TokenStorage, TransformPreset};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 
@@ -107,7 +108,7 @@ pub enum ConnectionStatus {
 }
 
 /// Opaque identity of a Database row, stable across edits and Applies.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DatabaseRowId(u32);
 
 /// Opaque identity of a Root row, stable across edits and Applies.
@@ -123,6 +124,8 @@ pub enum FieldId {
     ScanPath(RootRowId),
     /// The Published path of a Root.
     PublishedPath(RootRowId),
+    /// The custom Transform ID of a Database (used while its choice is `Custom`).
+    TransformId(DatabaseRowId),
     /// The exclusion glob at an index of a Root.
     Exclude(RootRowId, usize),
 }
@@ -147,6 +150,57 @@ impl ExcludePreset {
             Self::Caches => &["**/.cache", "**/__pycache__", "**/.gradle", "**/.npm"],
         }
     }
+}
+
+/// The Transforms this build offers. Transliteration is not compiled in, so
+/// it is not among them.
+pub const TRANSFORM_CHOICES: [TransformPreset; 3] = [
+    TransformPreset::None,
+    TransformPreset::AccentFolding,
+    TransformPreset::Custom,
+];
+
+/// A path an Update could not scan, with the reason.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathError {
+    /// The path (Scan path).
+    pub path: String,
+    /// The error message.
+    pub message: String,
+}
+
+/// What an Update did, as the host reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateResult {
+    /// When it finished, in seconds since the Unix epoch.
+    pub finished_at: u64,
+    /// Entries in the new Index.
+    pub entries: u64,
+    /// How long it took, in milliseconds.
+    pub duration_ms: u64,
+    /// Per-path errors (the Update still succeeded).
+    pub errors: Vec<PathError>,
+    /// The ID of the Transform the Index was built with (`Index::transform_id`).
+    pub transform_id: Option<String>,
+}
+
+impl UpdateResult {
+    /// Number of per-path errors.
+    pub fn error_count(&self) -> usize {
+        self.errors.len()
+    }
+}
+
+/// Why an Update did not produce an Index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateFailure {
+    /// Another Update of the Database is running.
+    Locked,
+    /// The Update failed; the previous Index is kept.
+    Failed {
+        /// What went wrong, for the message.
+        problem: String,
+    },
 }
 
 /// What a folder picked by the user is for.
@@ -240,6 +294,39 @@ pub enum SettingsWindowEvent {
         root: RootRowId,
         /// The preset.
         preset: ExcludePreset,
+    },
+    /// Choose the Transform of a Database.
+    TransformChosen {
+        /// The Database row.
+        database: DatabaseRowId,
+        /// The choice.
+        choice: TransformPreset,
+    },
+    /// "Update now": ask the host to update an applied, unedited Database.
+    UpdateNowRequested {
+        /// The Database row.
+        database: DatabaseRowId,
+    },
+    /// A running Update scanned more Entries.
+    UpdateProgress {
+        /// The Database's name.
+        database: String,
+        /// Entries scanned so far.
+        entries_scanned: u64,
+    },
+    /// An Update started by `StartUpdate` ended (successfully or not).
+    UpdateFinished {
+        /// The Database's name.
+        database: String,
+        /// What it did, or why it did not.
+        result: Result<UpdateResult, UpdateFailure>,
+    },
+    /// The host knows the result of an earlier Update (sent at startup).
+    LastUpdateReported {
+        /// The Database's name.
+        database: String,
+        /// What that Update did.
+        result: UpdateResult,
     },
     /// Apply the edits.
     Apply,
@@ -427,6 +514,12 @@ pub enum SettingsWindowCommand {
         /// The Database's name.
         database: String,
     },
+    /// Update a Database now, as `locate64 update <database>` would, reading
+    /// the config file. Report with `UpdateProgress` and `UpdateFinished`.
+    StartUpdate {
+        /// The Database's name.
+        database: String,
+    },
     /// Close the Settings window.
     CloseWindow,
     /// Open the config file in the user's editor.
@@ -490,6 +583,17 @@ pub struct RootView {
     pub published_path_help: Message,
 }
 
+/// The Update state of a Database.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpdateView {
+    /// Entries scanned so far while an Update runs (`Some(0)` at the start).
+    pub progress: Option<u64>,
+    /// The last finished Update.
+    pub last: Option<UpdateResult>,
+    /// Why the last Update attempt did not finish.
+    pub failure: Option<Message>,
+}
+
 /// One Database row of the Databases section.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DatabaseView {
@@ -506,6 +610,21 @@ pub struct DatabaseView {
     pub one_filesystem: bool,
     /// Shown while "stay on one filesystem" is off.
     pub one_filesystem_warning: Option<Message>,
+    /// The Transform choice.
+    pub transform: TransformPreset,
+    /// The custom Transform ID as edited (shown while the choice is `Custom`).
+    pub transform_custom_id: String,
+    /// The choices this build offers.
+    pub transform_choices: Vec<TransformPreset>,
+    /// What is wrong with the Transform.
+    pub transform_error: Option<Message>,
+    /// "A change of Transform needs a full Update", while the Index does not
+    /// have the Transform of the config yet.
+    pub transform_notice: Option<Message>,
+    /// Whether "Update now" can be used (applied, unedited, not running).
+    pub update_now_enabled: bool,
+    /// Progress and last result.
+    pub update: UpdateView,
 }
 
 /// Everything a UI renders.
@@ -574,11 +693,43 @@ impl RootState {
     }
 }
 
-/// The Database-level fields the user edits.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The Database-level fields the user edits. Equality looks at what ends up
+/// in the config, so a custom ID typed and then left unused is no edit.
+#[derive(Clone, Debug)]
 struct DbSettings {
     name: String,
     one_filesystem: bool,
+    transform: TransformPreset,
+    /// The custom ID (kept while another choice is selected).
+    transform_id: String,
+}
+
+impl PartialEq for DbSettings {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.one_filesystem == other.one_filesystem
+            && self.transform_value() == other.transform_value()
+    }
+}
+
+impl Eq for DbSettings {}
+
+impl DbSettings {
+    /// The `transform` config value; `None` for no Transform (no key).
+    fn transform_value(&self) -> Option<&str> {
+        match self.transform {
+            TransformPreset::None => None,
+            preset => Some(preset.config_value(&self.transform_id)),
+        }
+    }
+
+    /// The ID of the Transform an Update would apply.
+    fn resolved_transform_id(&self) -> Option<&str> {
+        match self.transform {
+            TransformPreset::Custom => Some(&self.transform_id),
+            preset => preset.id(),
+        }
+    }
 }
 
 /// A Database as in the last applied document.
@@ -672,9 +823,27 @@ pub struct SettingsWindow {
     pending_removal_row: Option<DatabaseRowId>,
     config_path: Option<PathBuf>,
     pending_close: bool,
+    /// Update state per Database name.
+    updates: BTreeMap<DatabaseRowId, UpdateState>,
     /// The document the file changed to while there were unapplied edits.
     pending_external_doc: Option<DocumentMut>,
     external_error: Option<Message>,
+}
+
+#[derive(Default)]
+struct UpdateState {
+    /// The name the running Update was started under (the Database may be
+    /// renamed meanwhile).
+    started_as: Option<String>,
+    progress: Option<u64>,
+    last: Option<UpdateResult>,
+    failure: Option<UpdateFailure>,
+}
+
+impl UpdateState {
+    fn running(&self) -> bool {
+        self.progress.is_some()
+    }
 }
 
 /// A `WriteConfig` in flight. An Apply remembers the state before it, to go
@@ -727,6 +896,7 @@ impl SettingsWindow {
             pending_removal_row: None,
             config_path: platform.config_path,
             pending_close: false,
+            updates: BTreeMap::new(),
             pending_external_doc: None,
             external_error: None,
             server_defs: parse_servers(&applied),
@@ -837,6 +1007,63 @@ impl SettingsWindow {
                             r.state.exclude.push((*glob).to_string());
                         }
                     }
+                }
+            }
+            SettingsWindowEvent::TransformChosen { database, choice } => {
+                if let Some(d) = self.database_mut(database) {
+                    d.state.transform = choice;
+                }
+            }
+            SettingsWindowEvent::UpdateNowRequested { database } => {
+                let Some(d) = self.databases.iter().find(|d| d.id == database) else {
+                    return;
+                };
+                if self.update_now_enabled(d)
+                    && let Some(a) = &d.applied
+                {
+                    let name = a.settings.name.clone();
+                    let state = self.updates.entry(database).or_default();
+                    state.started_as = Some(name.clone());
+                    state.progress = Some(0);
+                    state.failure = None;
+                    self.commands
+                        .push(SettingsWindowCommand::StartUpdate { database: name });
+                }
+            }
+            SettingsWindowEvent::UpdateProgress {
+                database,
+                entries_scanned,
+            } => {
+                if let Some(s) = self.running_update(&database) {
+                    s.progress = Some(entries_scanned);
+                }
+            }
+            SettingsWindowEvent::UpdateFinished { database, result } => {
+                let Some(state) = self.running_update(&database) else {
+                    return;
+                };
+                state.progress = None;
+                state.started_as = None;
+                match result {
+                    Ok(r) => {
+                        state.last = Some(r);
+                        state.failure = None;
+                    }
+                    Err(f) => state.failure = Some(f),
+                }
+            }
+            SettingsWindowEvent::LastUpdateReported { database, result } => {
+                let row = self
+                    .databases
+                    .iter()
+                    .find(|d| {
+                        d.applied
+                            .as_ref()
+                            .is_some_and(|a| a.settings.name == database)
+                    })
+                    .map(|d| d.id);
+                if let Some(row) = row {
+                    self.updates.entry(row).or_default().last = Some(result);
                 }
             }
             SettingsWindowEvent::Apply => {
@@ -1001,9 +1228,92 @@ impl SettingsWindow {
                 if self.pending_writes.is_empty() {
                     self.write_error = None;
                 }
+                self.prune_updates();
             }
             SettingsWindowEvent::ConfigWriteFailed { id } => self.config_write_failed(id),
             SettingsWindowEvent::SecretStoreFailed { url } => self.secret_store_failed(&url),
+        }
+    }
+
+    /// The running Update that was started under `name`.
+    fn running_update(&mut self, name: &str) -> Option<&mut UpdateState> {
+        self.updates
+            .values_mut()
+            .find(|u| u.running() && u.started_as.as_deref() == Some(name))
+    }
+
+    /// Drops the update state of rows that are gone for good.
+    fn prune_updates(&mut self) {
+        let rows: Vec<DatabaseRowId> = self.databases.iter().map(|d| d.id).collect();
+        self.updates.retain(|id, _| rows.contains(id));
+    }
+
+    /// The Update reads the config file, so only a Database that is applied,
+    /// unedited and has no write in flight can be updated, once at a time.
+    fn update_now_enabled(&self, d: &DatabaseDraft) -> bool {
+        d.applied.as_ref().is_some_and(|_| {
+            !d.changed()
+                && self.pending_writes.is_empty()
+                && !self.updates.get(&d.id).is_some_and(UpdateState::running)
+        })
+    }
+
+    fn database_view(&self, d: &DatabaseDraft, p: DbProblems) -> DatabaseView {
+        let applied = d.applied.as_ref().map(|a| &a.settings);
+        let update = self.updates.get(&d.id);
+        // the edit differs from the config, or the Index was built with
+        // another Transform than the config names
+        let edited =
+            applied.is_some_and(|a| a.resolved_transform_id() != d.state.resolved_transform_id());
+        let stale = applied
+            .zip(update.and_then(|u| u.last.as_ref()))
+            .is_some_and(|(a, last)| last.transform_id.as_deref() != a.resolved_transform_id());
+        DatabaseView {
+            id: d.id,
+            name: d.state.name.clone(),
+            error: p.database,
+            roots: d
+                .roots
+                .iter()
+                .zip(p.roots)
+                .map(|(r, p)| RootView {
+                    id: r.id,
+                    scan_path: r.state.scan_path.clone(),
+                    published_path: r.state.published_path.clone(),
+                    published_is_default: !r.state.published_edited,
+                    published_path_help: Message::plain("settings-databases-published-path-help"),
+                    scan_path_error: p.scan,
+                    published_path_error: p.published,
+                    exclude: r
+                        .state
+                        .exclude
+                        .iter()
+                        .zip(p.excludes)
+                        .map(|(g, error)| ExcludeView {
+                            glob: g.clone(),
+                            error,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            one_filesystem: d.state.one_filesystem,
+            one_filesystem_warning: (!d.state.one_filesystem).then_some(Message::plain(
+                "settings-databases-warning-one-filesystem-off",
+            )),
+            transform: d.state.transform,
+            transform_custom_id: d.state.transform_id.clone(),
+            transform_choices: TRANSFORM_CHOICES.to_vec(),
+            transform_error: p.transform,
+            transform_notice: (edited || stale)
+                .then_some(Message::plain("settings-databases-transform-needs-update")),
+            update_now_enabled: self.update_now_enabled(d),
+            update: UpdateView {
+                progress: update.and_then(|u| u.progress),
+                last: update.and_then(|u| u.last.clone()),
+                failure: update
+                    .and_then(|u| u.failure.as_ref())
+                    .map(update_failure_message),
+            },
         }
     }
 
@@ -1064,6 +1374,11 @@ impl SettingsWindow {
                     d.state.name = value;
                 }
             }
+            FieldId::TransformId(row) => {
+                if let Some(d) = self.database_mut(row) {
+                    d.state.transform_id = value;
+                }
+            }
             FieldId::ScanPath(root) => {
                 if let Some(r) = self.root_mut(root) {
                     r.set_scan_path(value);
@@ -1110,6 +1425,8 @@ impl SettingsWindow {
             state: DbSettings {
                 name,
                 one_filesystem: true,
+                transform: TransformPreset::None,
+                transform_id: String::new(),
             },
             roots: Vec::new(),
             removal: None,
@@ -1204,6 +1521,7 @@ impl SettingsWindow {
         for w in &mut self.pending_writes {
             w.before_apply = None;
         }
+        self.prune_updates();
         let urls: Vec<String> = self.server_defs.iter().map(|s| s.url.clone()).collect();
         self.connections.retain(|(u, _)| urls.contains(u));
     }
@@ -1458,7 +1776,7 @@ impl SettingsWindow {
                 .iter()
                 .zip(problems.databases)
                 .filter(|(d, _)| d.live())
-                .map(|(d, p)| database_view(d, p))
+                .map(|(d, p)| self.database_view(d, p))
                 .collect(),
             pending_database_removal: self.pending_removal_row,
             form_errors: problems.form,
@@ -1565,6 +1883,7 @@ impl SettingsWindow {
                 .iter()
                 .map(|d| DbProblems {
                     database: None,
+                    transform: None,
                     roots: d
                         .roots
                         .iter()
@@ -1633,7 +1952,7 @@ impl SettingsWindow {
                 slot.database = Some(message("settings-error-database-name-invalid"));
             }
             (ConfigProblem::Transform, _) => {
-                slot.database = Some(message("settings-error-transform-invalid"));
+                slot.transform = Some(message("settings-error-transform-invalid"));
             }
             (ConfigProblem::NoRoots, _) => slot.database = Some(message("settings-error-no-roots")),
             (ConfigProblem::EmptyScanPath, Some(j)) => {
@@ -1692,6 +2011,7 @@ struct RootProblems {
 
 struct DbProblems {
     database: Option<Message>,
+    transform: Option<Message>,
     roots: Vec<RootProblems>,
 }
 
@@ -1706,6 +2026,7 @@ impl Problems {
         !self.form.is_empty()
             || self.databases.iter().any(|d| {
                 d.database.is_some()
+                    || d.transform.is_some()
                     || d.roots.iter().any(|r| {
                         r.scan.is_some()
                             || r.published.is_some()
@@ -1715,39 +2036,13 @@ impl Problems {
     }
 }
 
-fn database_view(d: &DatabaseDraft, p: DbProblems) -> DatabaseView {
-    DatabaseView {
-        id: d.id,
-        name: d.state.name.clone(),
-        error: p.database,
-        roots: d
-            .roots
-            .iter()
-            .zip(p.roots)
-            .map(|(r, p)| RootView {
-                id: r.id,
-                scan_path: r.state.scan_path.clone(),
-                published_path: r.state.published_path.clone(),
-                published_is_default: !r.state.published_edited,
-                published_path_help: Message::plain("settings-databases-published-path-help"),
-                scan_path_error: p.scan,
-                published_path_error: p.published,
-                exclude: r
-                    .state
-                    .exclude
-                    .iter()
-                    .zip(p.excludes)
-                    .map(|(g, error)| ExcludeView {
-                        glob: g.clone(),
-                        error,
-                    })
-                    .collect(),
-            })
-            .collect(),
-        one_filesystem: d.state.one_filesystem,
-        one_filesystem_warning: (!d.state.one_filesystem).then_some(Message::plain(
-            "settings-databases-warning-one-filesystem-off",
-        )),
+fn update_failure_message(f: &UpdateFailure) -> Message {
+    match f {
+        UpdateFailure::Locked => Message::plain("settings-databases-update-locked"),
+        UpdateFailure::Failed { problem } => Message {
+            id: "settings-databases-update-failed",
+            args: vec![("problem", MessageArg::Text(problem.clone()))],
+        },
     }
 }
 
@@ -1774,10 +2069,21 @@ fn read_databases(doc: &DocumentMut) -> Vec<DbState> {
                     .and_then(Item::as_bool)
                     .unwrap_or(default)
             };
+            let value = entry
+                .and_then(|e| e.get("transform"))
+                .and_then(Item::as_str)
+                .unwrap_or("none");
+            let transform = TransformPreset::from_config_value(value);
+            let transform_id = match transform {
+                TransformPreset::Custom => value.to_string(),
+                _ => String::new(),
+            };
             DbState {
                 settings: DbSettings {
                     name: name.to_string(),
                     one_filesystem: flag("one_filesystem", true),
+                    transform,
+                    transform_id,
                 },
                 roots: entry.map(read_roots).unwrap_or_default(),
             }
@@ -1831,6 +2137,15 @@ fn update_database(item: &mut Item, d: &DatabaseDraft) {
     let prev = d.applied.as_ref();
     if prev.is_none_or(|p| p.settings.one_filesystem) != d.state.one_filesystem {
         set_value(entry, "one_filesystem", Value::from(d.state.one_filesystem));
+    }
+    let prev_transform = prev.and_then(|p| p.settings.transform_value());
+    if prev_transform != d.state.transform_value() {
+        match d.state.transform_value() {
+            Some(v) => set_value(entry, "transform", Value::from(v)),
+            None => {
+                entry.remove("transform");
+            }
+        }
     }
     let prev_roots = prev.map(|p| p.roots.as_slice()).unwrap_or_default();
     if !d.roots.iter().map(|r| &r.state).eq(prev_roots.iter()) {

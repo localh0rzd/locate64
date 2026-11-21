@@ -4,8 +4,8 @@
 
 **Blocked by:** 03; external prerequisite: `.scratch/local-index-core/issues/07` and `10`
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Changing the Transform shows the notice; "Update now" emits the command
-- [ ] An unknown custom ID is rejected on the field
-- [ ] Progress and results events render; per-path errors are listed
+- [x] Changing the Transform shows the notice; "Update now" emits the command
+- [x] An unknown custom ID is rejected on the field
+- [x] Progress and results events render; per-path errors are listed

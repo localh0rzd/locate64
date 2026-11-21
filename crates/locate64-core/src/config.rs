@@ -32,21 +32,43 @@ impl TransformPreset {
             Self::None | Self::Custom => Option::None,
         }
     }
+
+    /// The preset a `transform` config value names; any other value is a
+    /// custom ID ([`TransformPreset::Custom`]).
+    pub fn from_config_value(value: &str) -> TransformPreset {
+        match value {
+            "none" => Self::None,
+            "accent-folding" => Self::AccentFolding,
+            _ => Self::Custom,
+        }
+    }
+
+    /// The `transform` config value of a preset; for
+    /// [`TransformPreset::Custom`] it is `custom_id`.
+    pub fn config_value(self, custom_id: &str) -> &str {
+        match self {
+            Self::None => "none",
+            Self::AccentFolding => "accent-folding",
+            Self::Custom => custom_id,
+        }
+    }
 }
 
 /// Resolves the config's `transform` value to a Transform ID (`None` for no
 /// Transform).
 fn resolve_transform(name: &str) -> Result<Option<String>, String> {
-    match name {
-        "none" => Ok(None),
-        "accent-folding" => Ok(TransformPreset::AccentFolding.id().map(str::to_string)),
-        "transliteration" => {
+    match TransformPreset::from_config_value(name) {
+        TransformPreset::None => Ok(None),
+        TransformPreset::AccentFolding => {
+            Ok(TransformPreset::AccentFolding.id().map(str::to_string))
+        }
+        TransformPreset::Custom if name == "transliteration" => {
             Err("transform `transliteration` is not available in this build".into())
         }
-        custom => match crate::transform::transform_for_id(custom) {
-            Some(_) => Ok(Some(custom.to_string())),
+        TransformPreset::Custom => match crate::transform::transform_for_id(name) {
+            Some(_) => Ok(Some(name.to_string())),
             None => Err(format!(
-                "unknown transform `{custom}` (not a preset, and not compiled into this build)"
+                "unknown transform `{name}` (not a preset, and not compiled into this build)"
             )),
         },
     }

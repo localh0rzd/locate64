@@ -194,6 +194,8 @@ impl SettingsHost {
             SettingsWindowCommand::CloseWindow => Vec::new(),
             // TODO(export-sync): Synced indexes do not exist yet, so there is nothing to delete.
             SettingsWindowCommand::DeleteSyncedIndexes { .. } => Vec::new(),
+            // TODO(settings-window/16): run the Update and answer UpdateProgress / UpdateFinished.
+            SettingsWindowCommand::StartUpdate { .. } => Vec::new(),
         }
     }
 
