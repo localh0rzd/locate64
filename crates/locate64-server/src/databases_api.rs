@@ -108,8 +108,11 @@ async fn list_databases(State(app): Shared, user: AuthUser) -> Result<Json<Value
     .map_err(|_| ApiError::internal())?
 }
 
-fn definition_json(d: &StoredDatabase) -> Value {
+fn definition_json(app: &AppState, d: &StoredDatabase) -> Value {
+    let managed = app.deployment.managed.database(&d.name);
     json!({
+        "managed_by": managed.definition,
+        "schedule_managed_by": managed.schedule,
         "name": d.name,
         "transform": d.transform,
         "one_filesystem": d.one_filesystem,
@@ -130,7 +133,7 @@ async fn admin_databases(State(app): Shared, _admin: AdminUser) -> Result<Json<V
         .store
         .database_definitions()?
         .iter()
-        .map(definition_json)
+        .map(|d| definition_json(&app, d))
         .collect();
     Ok(Json(Value::Array(databases)))
 }
@@ -144,7 +147,7 @@ async fn admin_database(
         .store
         .database_definition(&name)?
         .ok_or_else(ApiError::not_found)?;
-    Ok(Json(definition_json(&db)))
+    Ok(Json(definition_json(&app, &db)))
 }
 
 /// A Database definition as the Admin sends it.
@@ -297,7 +300,7 @@ async fn create_database(
     }
     app.reconcile_schedules();
     app.audit_record(admin.record(&app, "database.create", name));
-    Ok((StatusCode::CREATED, Json(definition_json(&db))))
+    Ok((StatusCode::CREATED, Json(definition_json(&app, &db))))
 }
 
 /// Replaces a Database's definition (Roots, Transform, options, schedule);
@@ -327,7 +330,7 @@ async fn replace_database(
         .ok_or_else(ApiError::not_found)??;
     app.reconcile_schedules();
     app.audit_record(admin.record(&app, "database.change", &name));
-    Ok(Json(definition_json(&db)))
+    Ok(Json(definition_json(&app, &db)))
 }
 
 /// Deletes a Database with its Index and the Access rules that name it.
@@ -422,7 +425,7 @@ fn change_roots(
             Ok::<_, ApiError>(())
         })?
         .ok_or_else(ApiError::not_found)??;
-    Ok(Json(definition_json(&db)))
+    Ok(Json(definition_json(app, &db)))
 }
 
 async fn add_root(

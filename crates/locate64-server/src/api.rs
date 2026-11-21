@@ -59,7 +59,7 @@ pub struct AppState {
     pub(crate) events: crate::events::EventBus,
     pub(crate) event_streams: Arc<crate::stream::PerUserSlots>,
     shutdown: watch::Sender<bool>,
-    deployment: Deployment,
+    pub(crate) deployment: Deployment,
     shutting_down: std::sync::atomic::AtomicBool,
     /// Cancellation tokens of the searches in flight, for a shutdown.
     search_tokens: Mutex<Vec<std::sync::Weak<std::sync::atomic::AtomicBool>>>,
@@ -71,8 +71,104 @@ pub struct Sinks {
     pub audit: crate::AuditSink,
 }
 
+/// What keeps overwriting a setting on every start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedBy {
+    /// The seed file.
+    Seed,
+    /// An environment variable.
+    Env,
+}
+
+/// What manages one Database: its definition (Roots, Transform, options)
+/// and, separately, its schedule (the seed leaves an unstated one alone).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DatabaseManaged {
+    /// What manages the Roots, Transform and options (every seeded Database
+    /// has them overwritten on start).
+    pub definition: Option<ManagedBy>,
+    /// What manages the schedule: only set when the seed or environment
+    /// states one.
+    pub schedule: Option<ManagedBy>,
+}
+
+/// What manages one User's settings, each on its own (the seed overwrites
+/// only what it states). The same name and shape as the model's.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct ManagedUser {
+    /// The password, when the seed or environment states one.
+    pub password: Option<ManagedBy>,
+    /// The disabled flag, when the seed states it.
+    pub disabled: Option<ManagedBy>,
+    /// The Access rules, when the seed states them.
+    pub rules: Option<ManagedBy>,
+    /// The User itself: a seeded User is created again on restart, so
+    /// deleting it is undone.
+    pub exists: Option<ManagedBy>,
+}
+
+/// The Databases and Users whose settings the seed file or the environment
+/// overwrites on every start.
+#[derive(Default)]
+pub struct Managed {
+    databases: std::collections::HashMap<String, DatabaseManaged>,
+    users: std::collections::HashMap<String, ManagedUser>,
+}
+
+impl Managed {
+    /// What `seed` manages; `admin_password_from_env` says the Admin's
+    /// password came from the environment rather than the seed file.
+    pub fn of(seed: &crate::Seed, admin_password_from_env: bool) -> Managed {
+        let by = |env: bool| if env { ManagedBy::Env } else { ManagedBy::Seed };
+        let mut m = Managed::default();
+        for db in &seed.databases {
+            m.databases.insert(
+                db.name.clone(),
+                DatabaseManaged {
+                    definition: Some(by(db.from_env)),
+                    schedule: db.schedule.as_ref().map(|_| by(db.schedule_from_env)),
+                },
+            );
+        }
+        for user in &seed.users {
+            m.users.insert(
+                user.name.clone(),
+                ManagedUser {
+                    password: user.password.as_ref().map(|_| ManagedBy::Seed),
+                    disabled: user.disabled.map(|_| ManagedBy::Seed),
+                    rules: user.rules.as_ref().map(|_| ManagedBy::Seed),
+                    exists: Some(ManagedBy::Seed),
+                },
+            );
+        }
+        if seed.admin_password.is_some() {
+            m.users.insert(
+                crate::store::ADMIN.to_string(),
+                ManagedUser {
+                    password: Some(by(admin_password_from_env)),
+                    ..ManagedUser::default()
+                },
+            );
+        }
+        m
+    }
+
+    /// What manages the Database; nothing for one the seed does not define.
+    pub fn database(&self, name: &str) -> DatabaseManaged {
+        self.databases.get(name).copied().unwrap_or_default()
+    }
+
+    /// What manages the User; nothing for one the seed does not define.
+    pub fn user(&self, name: &str) -> ManagedUser {
+        self.users.get(name).copied().unwrap_or_default()
+    }
+}
+
 /// How the Server is deployed, as far as responses depend on it.
 pub struct Deployment {
+    /// Which Databases and Users the seed manages.
+    pub managed: Managed,
     /// The directory holding the state database and the Indexes.
     pub data_dir: PathBuf,
     /// The session cookie carries `Secure` (the Server terminates TLS).
@@ -773,7 +869,16 @@ fn user_json(u: &crate::store::UserInfo) -> Value {
 }
 
 async fn list_users(State(app): Shared, _admin: AdminUser) -> Result<Json<Value>, ApiError> {
-    let users: Vec<Value> = app.store.list_users()?.iter().map(user_json).collect();
+    let users: Vec<Value> = app
+        .store
+        .list_users()?
+        .iter()
+        .map(|u| {
+            let mut v = user_json(u);
+            v["managed"] = json!(app.deployment.managed.user(&u.name));
+            v
+        })
+        .collect();
     Ok(Json(Value::Array(users)))
 }
 
@@ -1512,6 +1617,7 @@ mod tests {
                 header_auth: crate::HeaderAuth::default(),
                 oidc: None,
                 trusted_proxies: crate::TrustedProxies::default(),
+                managed: Managed::default(),
             },
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -1,0 +1,926 @@
+//! Server administration of the settings model, Databases part: the
+//! Server's Databases with their Roots, Transform and schedule, fields that
+//! the seed file or the environment manage (read-only, with the reason),
+//! triggering an Update with its progress, the Update history with errors
+//! and the suggested Remap rules, driven by scripted Server responses.
+
+use locate64_core::settings_window::{
+    AdminAction, AdminCall, AdminFailure, AdminOutcome, ListedUser, ManagedBy, ManagedUser,
+    Platform, ServerDatabase, ServerDatabaseAction as Action, ServerDatabaseSpec,
+    ServerDatabaseStatus, ServerDatabaseView, ServerFieldProblem, ServerPathProblem,
+    ServerRemapSuggestion, ServerRootSpec, ServerUpdateOutcome, ServerUpdateRecord,
+    ServerUpdateState, ServerUpdateTrigger, SettingsWindow, SettingsWindowCommand as Cmd,
+    SettingsWindowEvent as Ev,
+};
+
+const SRV: &str = "http://srv.test";
+const DOC: &str = "[servers.\"http://srv.test\"]\nusername = \"admin\"\ntoken_storage = \"file\"\n";
+
+fn window() -> SettingsWindow {
+    SettingsWindow::new(
+        DOC,
+        Platform {
+            admin_servers: vec![SRV.into()],
+            ..Platform::default()
+        },
+    )
+    .unwrap()
+}
+
+fn view(w: &SettingsWindow) -> locate64_core::settings_window::ServerDatabasesView {
+    w.view()
+        .admin
+        .unwrap()
+        .servers
+        .into_iter()
+        .next()
+        .unwrap()
+        .databases
+}
+
+fn db_view(w: &SettingsWindow, name: &str) -> ServerDatabaseView {
+    view(w)
+        .databases
+        .into_iter()
+        .find(|d| d.spec.name == name)
+        .unwrap()
+}
+
+fn requests(cmds: &[Cmd]) -> Vec<Action> {
+    cmds.iter()
+        .filter_map(|c| match c {
+            Cmd::AdminRequest {
+                action: AdminAction::Databases(a),
+                ..
+            } => Some(a.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn respond(w: &mut SettingsWindow, action: Action, result: Result<AdminOutcome, AdminFailure>) {
+    w.send(Ev::AdminResponded {
+        server: SRV.into(),
+        call: AdminCall::Databases(action),
+        result,
+    });
+}
+
+fn spec(name: &str) -> ServerDatabaseSpec {
+    ServerDatabaseSpec {
+        name: name.into(),
+        transform: None,
+        one_filesystem: true,
+        schedule: None,
+        roots: vec![ServerRootSpec {
+            scan_path: format!("/scan/{name}"),
+            published_path: format!("/pub/{name}"),
+            exclude: vec![],
+        }],
+    }
+}
+
+fn listed(name: &str, managed_by: Option<ManagedBy>) -> ServerDatabase {
+    ServerDatabase {
+        spec: spec(name),
+        managed_by,
+        schedule_managed_by: None,
+        remap_suggestions: vec![],
+    }
+}
+
+/// A window with `main` (seed-managed), `docs` (env-managed) and `notes`
+/// (unmanaged) listed; commands drained.
+fn with_databases() -> SettingsWindow {
+    let mut w = window();
+    w.send(Ev::ServerDatabasesRequested { server: SRV.into() });
+    w.drain_commands();
+    respond(
+        &mut w,
+        Action::List,
+        Ok(AdminOutcome::ServerDatabases(vec![
+            listed("main", Some(ManagedBy::Seed)),
+            listed("docs", Some(ManagedBy::Env)),
+            listed("notes", None),
+        ])),
+    );
+    w.drain_commands();
+    w
+}
+
+#[test]
+fn opening_the_section_lists_the_databases_and_their_update_status() {
+    let mut w = window();
+    w.send(Ev::ServerDatabasesRequested { server: SRV.into() });
+    let wanted = requests(&w.drain_commands());
+    assert_eq!(wanted, vec![Action::List, Action::Status]);
+    assert!(view(&w).loading);
+}
+
+#[test]
+fn the_listed_databases_render_with_their_roots_transform_and_schedule() {
+    let mut w = window();
+    w.send(Ev::ServerDatabasesRequested { server: SRV.into() });
+    w.drain_commands();
+    let mut shares = listed("shares", None);
+    shares.spec.transform = Some("und-t-und-latn-d0-ascii".into());
+    shares.spec.schedule = Some("every 6h".into());
+    shares.spec.one_filesystem = false;
+    shares.spec.roots[0].exclude = vec!["*.tmp".into()];
+    respond(
+        &mut w,
+        Action::List,
+        Ok(AdminOutcome::ServerDatabases(vec![shares.clone()])),
+    );
+    let v = view(&w);
+    assert!(!v.loading);
+    assert_eq!(v.databases.len(), 1);
+    assert_eq!(v.databases[0].spec, shares.spec);
+    assert_eq!(v.databases[0].managed_by, None);
+}
+
+#[test]
+fn managed_databases_are_read_only_with_the_reason() {
+    let w = with_databases();
+    let main = db_view(&w, "main");
+    assert!(main.read_only);
+    assert_eq!(main.managed_by, Some(ManagedBy::Seed));
+    assert_eq!(
+        main.managed_reason.unwrap().id,
+        "settings-databases-managed-seed"
+    );
+    let docs = db_view(&w, "docs");
+    assert!(docs.read_only);
+    assert_eq!(
+        docs.managed_reason.unwrap().id,
+        "settings-databases-managed-env"
+    );
+    let notes = db_view(&w, "notes");
+    assert!(!notes.read_only);
+    assert_eq!(notes.managed_reason, None);
+}
+
+#[test]
+fn a_change_to_a_managed_database_is_refused_with_the_reason_and_sends_nothing() {
+    let mut w = with_databases();
+    let mut changed = spec("main");
+    changed.roots[0].scan_path = "/elsewhere".into();
+    w.send(Ev::ServerDatabaseReplaced {
+        server: SRV.into(),
+        spec: changed,
+    });
+    assert!(requests(&w.drain_commands()).is_empty());
+    assert_eq!(
+        view(&w).error.unwrap().id,
+        "settings-databases-managed-seed"
+    );
+
+    w.send(Ev::ServerDatabaseDeleteRequested {
+        server: SRV.into(),
+        name: "docs".into(),
+    });
+    w.send(Ev::ServerDatabaseDeleteConfirmed { server: SRV.into() });
+    assert!(requests(&w.drain_commands()).is_empty());
+    assert_eq!(view(&w).error.unwrap().id, "settings-databases-managed-env");
+    assert_eq!(view(&w).pending_delete, None);
+}
+
+#[test]
+fn replacing_a_database_sends_the_definition_and_lists_again() {
+    let mut w = with_databases();
+    let mut changed = spec("notes");
+    changed.schedule = Some("every 6h".into());
+    changed.roots[0].exclude = vec!["*.tmp".into()];
+    w.send(Ev::ServerDatabaseReplaced {
+        server: SRV.into(),
+        spec: changed.clone(),
+    });
+    assert_eq!(
+        requests(&w.drain_commands()),
+        vec![Action::Replace(changed.clone())]
+    );
+    respond(&mut w, Action::Replace(changed), Ok(AdminOutcome::Done));
+    assert_eq!(
+        requests(&w.drain_commands()),
+        vec![Action::List, Action::Status]
+    );
+}
+
+#[test]
+fn creating_a_database_needs_a_name_and_calls_the_server() {
+    let mut w = with_databases();
+    w.send(Ev::ServerDatabaseCreated {
+        server: SRV.into(),
+        spec: spec("  "),
+    });
+    assert!(requests(&w.drain_commands()).is_empty());
+    assert_eq!(view(&w).error.unwrap().id, "settings-databases-error-name");
+
+    w.send(Ev::ServerDatabaseCreated {
+        server: SRV.into(),
+        spec: spec("fresh"),
+    });
+    assert_eq!(
+        requests(&w.drain_commands()),
+        vec![Action::Create(spec("fresh"))]
+    );
+    assert_eq!(view(&w).error, None);
+}
+
+#[test]
+fn the_servers_field_errors_are_shown_per_field() {
+    let mut w = with_databases();
+    let bad = spec("notes");
+    let problems = vec![
+        ServerFieldProblem {
+            field: "roots[0].scan_path".into(),
+            problem: "must be absolute".into(),
+        },
+        ServerFieldProblem {
+            field: "schedule".into(),
+            problem: "not a schedule".into(),
+        },
+    ];
+    respond(
+        &mut w,
+        Action::Replace(bad),
+        Ok(AdminOutcome::Rejected(problems.clone())),
+    );
+    assert_eq!(view(&w).field_errors, problems);
+    assert!(requests(&w.drain_commands()).is_empty());
+    // the next attempt starts clean
+    w.send(Ev::ServerDatabaseReplaced {
+        server: SRV.into(),
+        spec: spec("notes"),
+    });
+    assert!(view(&w).field_errors.is_empty());
+}
+
+#[test]
+fn conflicts_and_failures_of_a_change_are_told_apart() {
+    let mut w = with_databases();
+    for (failure, id) in [
+        (
+            AdminFailure::DatabaseExists,
+            "settings-admin-error-database-exists",
+        ),
+        (
+            AdminFailure::UpdateRunning,
+            "settings-admin-error-update-running",
+        ),
+        (
+            AdminFailure::DatabaseBusy,
+            "settings-admin-error-database-busy",
+        ),
+        (AdminFailure::NotFound, "settings-admin-error-not-found"),
+    ] {
+        respond(&mut w, Action::Create(spec("x")), Err(failure));
+        assert_eq!(view(&w).error.unwrap().id, id);
+    }
+    assert!(requests(&w.drain_commands()).is_empty());
+}
+
+#[test]
+fn deleting_an_unmanaged_database_asks_for_confirmation() {
+    let mut w = with_databases();
+    w.send(Ev::ServerDatabaseDeleteRequested {
+        server: SRV.into(),
+        name: "notes".into(),
+    });
+    assert_eq!(view(&w).pending_delete.as_deref(), Some("notes"));
+    assert!(requests(&w.drain_commands()).is_empty());
+    w.send(Ev::ServerDatabaseDeleteCancelled { server: SRV.into() });
+    assert_eq!(view(&w).pending_delete, None);
+
+    w.send(Ev::ServerDatabaseDeleteRequested {
+        server: SRV.into(),
+        name: "notes".into(),
+    });
+    w.send(Ev::ServerDatabaseDeleteConfirmed { server: SRV.into() });
+    assert_eq!(
+        requests(&w.drain_commands()),
+        vec![Action::Delete {
+            name: "notes".into()
+        }]
+    );
+}
+
+fn status(name: &str, state: ServerUpdateState) -> ServerDatabaseStatus {
+    ServerDatabaseStatus {
+        name: name.into(),
+        state,
+        last_updated: Some(1_800_000_000),
+        entries: 42,
+    }
+}
+
+#[test]
+fn the_status_shows_each_databases_update_state() {
+    let mut w = with_databases();
+    respond(
+        &mut w,
+        Action::Status,
+        Ok(AdminOutcome::ServerDatabaseStatuses(vec![
+            status("main", ServerUpdateState::Idle),
+            status("docs", ServerUpdateState::Running),
+            status("notes", ServerUpdateState::NeverUpdated),
+        ])),
+    );
+    let main = db_view(&w, "main");
+    assert_eq!(main.state, Some(ServerUpdateState::Idle));
+    assert_eq!(main.entries, Some(42));
+    assert_eq!(main.last_updated, Some(1_800_000_000));
+    assert!(!main.updating);
+    assert!(db_view(&w, "docs").updating);
+    assert!(!db_view(&w, "notes").updating);
+    assert_eq!(
+        db_view(&w, "notes").state,
+        Some(ServerUpdateState::NeverUpdated)
+    );
+}
+
+#[test]
+fn triggering_an_update_calls_the_server_and_shows_it_as_running() {
+    let mut w = with_databases();
+    // a managed Database can still be updated: only its definition is managed
+    assert!(db_view(&w, "main").read_only);
+    assert!(db_view(&w, "main").can_update);
+    w.send(Ev::ServerUpdateTriggered {
+        server: SRV.into(),
+        database: "main".into(),
+    });
+    let trigger = Action::TriggerUpdate {
+        name: "main".into(),
+    };
+    assert_eq!(requests(&w.drain_commands()), vec![trigger.clone()]);
+    respond(
+        &mut w,
+        trigger,
+        Ok(AdminOutcome::UpdateStarted(ServerUpdateState::Queued)),
+    );
+    let main = db_view(&w, "main");
+    assert_eq!(main.state, Some(ServerUpdateState::Queued));
+    assert!(main.updating);
+    assert!(!main.can_update);
+}
+
+#[test]
+fn an_update_during_one_is_reported_not_queued_twice() {
+    let mut w = with_databases();
+    respond(
+        &mut w,
+        Action::TriggerUpdate {
+            name: "notes".into(),
+        },
+        Err(AdminFailure::UpdateRunning),
+    );
+    assert_eq!(
+        view(&w).error.unwrap().id,
+        "settings-admin-error-update-running"
+    );
+    // the status is read, so the row shows the Update that is running
+    assert_eq!(requests(&w.drain_commands()), vec![Action::Status]);
+    // and no second trigger is offered while one runs
+    respond(
+        &mut w,
+        Action::Status,
+        Ok(AdminOutcome::ServerDatabaseStatuses(vec![status(
+            "notes",
+            ServerUpdateState::Running,
+        )])),
+    );
+    assert!(!db_view(&w, "notes").can_update);
+    w.drain_commands();
+    w.send(Ev::ServerUpdateTriggered {
+        server: SRV.into(),
+        database: "notes".into(),
+    });
+    assert!(requests(&w.drain_commands()).is_empty());
+}
+
+#[test]
+fn progress_polling_asks_for_the_status_and_the_history_follows_a_finished_update() {
+    let mut w = with_databases();
+    respond(
+        &mut w,
+        Action::Status,
+        Ok(AdminOutcome::ServerDatabaseStatuses(vec![status(
+            "notes",
+            ServerUpdateState::Running,
+        )])),
+    );
+    w.drain_commands();
+    w.send(Ev::ServerUpdateProgressRequested { server: SRV.into() });
+    assert_eq!(requests(&w.drain_commands()), vec![Action::Status]);
+    // still running: nothing more
+    respond(
+        &mut w,
+        Action::Status,
+        Ok(AdminOutcome::ServerDatabaseStatuses(vec![status(
+            "notes",
+            ServerUpdateState::Running,
+        )])),
+    );
+    assert!(requests(&w.drain_commands()).is_empty());
+    // finished: the history of that Database is read
+    respond(
+        &mut w,
+        Action::Status,
+        Ok(AdminOutcome::ServerDatabaseStatuses(vec![status(
+            "notes",
+            ServerUpdateState::Idle,
+        )])),
+    );
+    assert_eq!(
+        requests(&w.drain_commands()),
+        vec![Action::History {
+            name: "notes".into()
+        }]
+    );
+}
+
+fn record(
+    started: u64,
+    trigger: ServerUpdateTrigger,
+    outcome: ServerUpdateOutcome,
+) -> ServerUpdateRecord {
+    ServerUpdateRecord {
+        started,
+        finished: started + 3,
+        duration_ms: 3000,
+        trigger,
+        outcome,
+    }
+}
+
+#[test]
+fn the_update_history_renders_results_and_errors() {
+    let mut w = with_databases();
+    w.send(Ev::ServerUpdateHistoryRequested {
+        server: SRV.into(),
+        database: "notes".into(),
+    });
+    let history = Action::History {
+        name: "notes".into(),
+    };
+    assert_eq!(requests(&w.drain_commands()), vec![history.clone()]);
+    respond(
+        &mut w,
+        history,
+        Ok(AdminOutcome::ServerUpdateHistory {
+            name: "notes".into(),
+            records: vec![
+                record(
+                    300,
+                    ServerUpdateTrigger::Manual,
+                    ServerUpdateOutcome::Succeeded {
+                        entries: 10,
+                        error_count: 2,
+                        errors: vec![ServerPathProblem {
+                            path: "/scan/notes/private".into(),
+                            message: "permission denied".into(),
+                        }],
+                    },
+                ),
+                record(
+                    200,
+                    ServerUpdateTrigger::Schedule,
+                    ServerUpdateOutcome::Failed {
+                        why: "root /scan/notes is missing".into(),
+                    },
+                ),
+            ],
+        }),
+    );
+    let h = db_view(&w, "notes").history;
+    assert_eq!(h.len(), 2);
+    assert!(h[0].succeeded);
+    assert_eq!(h[0].entries, Some(10));
+    assert_eq!(h[0].error_count, 2);
+    assert_eq!(h[0].errors[0].path, "/scan/notes/private");
+    assert_eq!(h[0].errors[0].message, "permission denied");
+    assert_eq!(h[0].trigger, ServerUpdateTrigger::Manual);
+    assert_eq!(h[0].duration_ms, 3000);
+    assert!(!h[1].succeeded);
+    assert_eq!(h[1].failure.as_deref(), Some("root /scan/notes is missing"));
+    assert_eq!(h[1].entries, None);
+}
+
+#[test]
+fn suggested_remap_rules_are_listed_and_replaced_as_a_set() {
+    let mut w = window();
+    w.send(Ev::ServerDatabasesRequested { server: SRV.into() });
+    w.drain_commands();
+    let mut notes = listed("notes", None);
+    notes.remap_suggestions = vec![ServerRemapSuggestion {
+        from: "/pub/notes".into(),
+        to: "/mnt/notes".into(),
+    }];
+    respond(
+        &mut w,
+        Action::List,
+        Ok(AdminOutcome::ServerDatabases(vec![notes])),
+    );
+    assert_eq!(db_view(&w, "notes").remap_suggestions.len(), 1);
+    assert_eq!(db_view(&w, "notes").remap_suggestions[0].to, "/mnt/notes");
+
+    let rules = vec![
+        ServerRemapSuggestion {
+            from: "/pub/notes".into(),
+            to: "/mnt/notes".into(),
+        },
+        ServerRemapSuggestion {
+            from: "/pub/notes/a".into(),
+            to: "/mnt/a".into(),
+        },
+    ];
+    w.send(Ev::ServerRemapSuggestionsSet {
+        server: SRV.into(),
+        database: "notes".into(),
+        rules: rules.clone(),
+    });
+    let set = Action::SetRemapSuggestions {
+        name: "notes".into(),
+        rules,
+    };
+    assert_eq!(requests(&w.drain_commands()), vec![set.clone()]);
+    respond(&mut w, set, Ok(AdminOutcome::Done));
+    assert_eq!(
+        requests(&w.drain_commands()),
+        vec![Action::List, Action::Status]
+    );
+}
+
+#[test]
+fn suggested_remap_rules_can_be_set_on_a_managed_database() {
+    // the seed does not define them
+    let mut w = with_databases();
+    w.send(Ev::ServerRemapSuggestionsSet {
+        server: SRV.into(),
+        database: "main".into(),
+        rules: vec![ServerRemapSuggestion {
+            from: "/pub/main".into(),
+            to: "/mnt/main".into(),
+        }],
+    });
+    assert_eq!(requests(&w.drain_commands()).len(), 1);
+}
+
+#[test]
+fn an_empty_remap_target_or_prefix_is_refused_before_any_call() {
+    let mut w = with_databases();
+    w.send(Ev::ServerRemapSuggestionsSet {
+        server: SRV.into(),
+        database: "notes".into(),
+        rules: vec![ServerRemapSuggestion {
+            from: "/pub/notes".into(),
+            to: " ".into(),
+        }],
+    });
+    assert!(requests(&w.drain_commands()).is_empty());
+    assert_eq!(view(&w).error.unwrap().id, "settings-databases-error-remap");
+}
+
+#[test]
+fn a_server_that_is_not_administered_ignores_database_events() {
+    let mut w = SettingsWindow::new(DOC, Platform::default()).unwrap();
+    w.send(Ev::ServerDatabasesRequested { server: SRV.into() });
+    w.send(Ev::ServerUpdateTriggered {
+        server: SRV.into(),
+        database: "main".into(),
+    });
+    assert!(w.drain_commands().is_empty());
+    assert!(w.view().admin.is_none());
+}
+
+#[test]
+fn a_rejected_token_drops_the_admin_section() {
+    let mut w = with_databases();
+    respond(&mut w, Action::List, Err(AdminFailure::NotSignedIn));
+    assert!(w.view().admin.is_none());
+}
+
+fn users_window(users: Vec<ListedUser>) -> SettingsWindow {
+    let mut w = window();
+    w.send(Ev::AdminUsersRequested { server: SRV.into() });
+    w.drain_commands();
+    w.send(Ev::AdminResponded {
+        server: SRV.into(),
+        call: AdminCall::ListUsers,
+        result: Ok(AdminOutcome::Users(users)),
+    });
+    w
+}
+
+fn user(name: &str, managed: ManagedUser) -> ListedUser {
+    ListedUser {
+        name: name.into(),
+        is_admin: name == "admin",
+        disabled: false,
+        managed,
+    }
+}
+
+fn user_view(w: &SettingsWindow, name: &str) -> locate64_core::settings_window::AdminUserView {
+    w.view().admin.unwrap().servers[0]
+        .users
+        .iter()
+        .find(|u| u.name == name)
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn each_managed_user_setting_is_read_only_on_its_own() {
+    let only_password = ManagedUser {
+        password: Some(ManagedBy::Seed),
+        ..ManagedUser::default()
+    };
+    let only_disabled = ManagedUser {
+        disabled: Some(ManagedBy::Env),
+        ..ManagedUser::default()
+    };
+    let mut w = users_window(vec![
+        user(
+            "admin",
+            ManagedUser {
+                password: Some(ManagedBy::Env),
+                ..Default::default()
+            },
+        ),
+        user("pw", only_password),
+        user("dis", only_disabled),
+        user("ann", ManagedUser::default()),
+    ]);
+    let pw = user_view(&w, "pw");
+    assert_eq!(
+        pw.password_managed_reason.unwrap().id,
+        "settings-users-managed-seed"
+    );
+    assert!(!pw.can_reset_password);
+    assert!(pw.can_disable);
+    assert_eq!(pw.disabled_managed_reason, None);
+    let dis = user_view(&w, "dis");
+    assert_eq!(
+        dis.disabled_managed_reason.unwrap().id,
+        "settings-users-managed-env"
+    );
+    assert!(!dis.can_disable);
+    assert!(dis.can_reset_password);
+    let ann = user_view(&w, "ann");
+    assert!(ann.can_disable && ann.can_reset_password);
+    assert!(!user_view(&w, "admin").can_reset_password);
+
+    // the password is managed, the flag is not
+    w.send(Ev::AdminPasswordResetRequested {
+        server: SRV.into(),
+        name: "pw".into(),
+        password: locate64_core::settings_window::Secret::new("x"),
+    });
+    assert!(w.drain_commands().is_empty());
+    assert_eq!(
+        w.view().admin.unwrap().servers[0].error.clone().unwrap().id,
+        "settings-users-managed-seed"
+    );
+    w.send(Ev::AdminUserDisabledSet {
+        server: SRV.into(),
+        name: "pw".into(),
+        disabled: true,
+    });
+    assert_eq!(w.drain_commands().len(), 1);
+    // the flag is managed, the password is not
+    w.send(Ev::AdminUserDisabledSet {
+        server: SRV.into(),
+        name: "dis".into(),
+        disabled: true,
+    });
+    assert!(w.drain_commands().is_empty());
+    assert_eq!(
+        w.view().admin.unwrap().servers[0].error.clone().unwrap().id,
+        "settings-users-managed-env"
+    );
+    w.send(Ev::AdminPasswordResetRequested {
+        server: SRV.into(),
+        name: "dis".into(),
+        password: locate64_core::settings_window::Secret::new("x"),
+    });
+    assert_eq!(w.drain_commands().len(), 1);
+}
+
+#[test]
+fn seeded_access_rules_cannot_be_changed_and_say_why() {
+    let mut w = users_window(vec![
+        user(
+            "kid",
+            ManagedUser {
+                rules: Some(ManagedBy::Seed),
+                ..Default::default()
+            },
+        ),
+        user("ann", ManagedUser::default()),
+    ]);
+    w.send(Ev::AccessUserSelected {
+        server: SRV.into(),
+        user: "kid".into(),
+    });
+    w.drain_commands();
+    let access = |w: &SettingsWindow| w.view().admin.unwrap().servers[0].access.clone();
+    assert_eq!(
+        access(&w).managed_reason.unwrap().id,
+        "settings-access-managed-seed"
+    );
+    use locate64_core::settings_window::{AccessEffect, AccessPermission};
+    w.send(Ev::AccessRuleAdded {
+        server: SRV.into(),
+        database: "main".into(),
+        path: None,
+        effect: AccessEffect::Allow,
+        permission: AccessPermission::Metadata,
+    });
+    w.send(Ev::AccessRuleReplaced {
+        server: SRV.into(),
+        id: 1,
+        database: "main".into(),
+        path: None,
+        effect: AccessEffect::Allow,
+        permission: AccessPermission::Metadata,
+    });
+    w.send(Ev::AccessRuleRemoved {
+        server: SRV.into(),
+        id: 1,
+    });
+    assert!(w.drain_commands().is_empty());
+    assert_eq!(access(&w).error.unwrap().id, "settings-access-managed-seed");
+    // another User's rules are free
+    w.send(Ev::AccessUserSelected {
+        server: SRV.into(),
+        user: "ann".into(),
+    });
+    w.drain_commands();
+    assert_eq!(access(&w).managed_reason, None);
+    w.send(Ev::AccessRuleRemoved {
+        server: SRV.into(),
+        id: 1,
+    });
+    assert_eq!(w.drain_commands().len(), 1);
+}
+
+#[test]
+fn a_schedule_the_seed_does_not_state_can_change_on_a_managed_database() {
+    let mut w = window();
+    w.send(Ev::ServerDatabasesRequested { server: SRV.into() });
+    w.drain_commands();
+    let mut stated = listed("stated", Some(ManagedBy::Seed));
+    stated.schedule_managed_by = Some(ManagedBy::Env);
+    stated.spec.schedule = Some("every 6h".into());
+    respond(
+        &mut w,
+        Action::List,
+        Ok(AdminOutcome::ServerDatabases(vec![
+            listed("open", Some(ManagedBy::Seed)),
+            stated,
+        ])),
+    );
+    assert!(!db_view(&w, "open").schedule_read_only);
+    assert!(db_view(&w, "open").read_only);
+    assert!(db_view(&w, "stated").schedule_read_only);
+    assert_eq!(
+        db_view(&w, "stated").schedule_managed_reason.unwrap().id,
+        "settings-databases-schedule-managed-env"
+    );
+
+    // schedule only, schedule not managed: sent
+    let mut only = spec("open");
+    only.schedule = Some("every 2h".into());
+    w.send(Ev::ServerDatabaseReplaced {
+        server: SRV.into(),
+        spec: only.clone(),
+    });
+    assert_eq!(requests(&w.drain_commands()), vec![Action::Replace(only)]);
+    // schedule and a Root: the definition is managed
+    let mut more = spec("open");
+    more.schedule = Some("every 2h".into());
+    more.roots[0].scan_path = "/elsewhere".into();
+    w.send(Ev::ServerDatabaseReplaced {
+        server: SRV.into(),
+        spec: more,
+    });
+    assert!(requests(&w.drain_commands()).is_empty());
+    assert_eq!(
+        view(&w).error.unwrap().id,
+        "settings-databases-managed-seed"
+    );
+    // the managed schedule stays
+    let mut changed = spec("stated");
+    changed.schedule = Some("every 1h".into());
+    w.send(Ev::ServerDatabaseReplaced {
+        server: SRV.into(),
+        spec: changed,
+    });
+    assert!(requests(&w.drain_commands()).is_empty());
+    assert_eq!(
+        view(&w).error.unwrap().id,
+        "settings-databases-schedule-managed-env"
+    );
+}
+
+#[test]
+fn remap_errors_are_kept_apart_from_definition_errors() {
+    let mut w = with_databases();
+    let problem = |f: &str| ServerFieldProblem {
+        field: f.into(),
+        problem: "bad".into(),
+    };
+    respond(
+        &mut w,
+        Action::Replace(spec("notes")),
+        Ok(AdminOutcome::Rejected(vec![problem("schedule")])),
+    );
+    respond(
+        &mut w,
+        Action::SetRemapSuggestions {
+            name: "notes".into(),
+            rules: vec![],
+        },
+        Ok(AdminOutcome::Rejected(vec![problem("rules[0].from")])),
+    );
+    assert_eq!(view(&w).field_errors, vec![problem("schedule")]);
+    assert_eq!(view(&w).remap_errors, vec![problem("rules[0].from")]);
+    // a new remap attempt clears only its own
+    w.send(Ev::ServerRemapSuggestionsSet {
+        server: SRV.into(),
+        database: "notes".into(),
+        rules: vec![],
+    });
+    assert!(view(&w).remap_errors.is_empty());
+    assert_eq!(view(&w).field_errors, vec![problem("schedule")]);
+}
+
+#[test]
+fn a_seeded_user_cannot_be_deleted_and_says_why() {
+    let mut w = users_window(vec![
+        user(
+            "kid",
+            ManagedUser {
+                exists: Some(ManagedBy::Seed),
+                ..Default::default()
+            },
+        ),
+        user("ann", ManagedUser::default()),
+    ]);
+    let kid = user_view(&w, "kid");
+    assert!(!kid.can_delete);
+    assert_eq!(
+        kid.delete_managed_reason.unwrap().id,
+        "settings-users-exists-managed-seed"
+    );
+    assert!(user_view(&w, "ann").can_delete);
+    assert_eq!(user_view(&w, "ann").delete_managed_reason, None);
+    w.send(Ev::AdminUserDeleteRequested {
+        server: SRV.into(),
+        name: "kid".into(),
+    });
+    w.send(Ev::AdminUserDeleteConfirmed { server: SRV.into() });
+    assert!(w.drain_commands().is_empty());
+    assert_eq!(
+        w.view().admin.unwrap().servers[0].error.clone().unwrap().id,
+        "settings-users-exists-managed-seed"
+    );
+    assert_eq!(w.view().admin.unwrap().servers[0].pending_delete, None);
+}
+
+#[test]
+fn rules_selected_before_the_users_are_listed_become_read_only_when_they_arrive() {
+    let mut w = window();
+    w.send(Ev::AccessUserSelected {
+        server: SRV.into(),
+        user: "kid".into(),
+    });
+    w.drain_commands();
+    let access = |w: &SettingsWindow| w.view().admin.unwrap().servers[0].access.clone();
+    assert_eq!(access(&w).managed_reason, None);
+    w.send(Ev::AdminResponded {
+        server: SRV.into(),
+        call: AdminCall::ListUsers,
+        result: Ok(AdminOutcome::Users(vec![user(
+            "kid",
+            ManagedUser {
+                rules: Some(ManagedBy::Env),
+                ..Default::default()
+            },
+        )])),
+    });
+    assert_eq!(
+        access(&w).managed_reason.unwrap().id,
+        "settings-access-managed-env"
+    );
+    use locate64_core::settings_window::{AccessEffect, AccessPermission};
+    w.send(Ev::AccessRuleAdded {
+        server: SRV.into(),
+        database: "main".into(),
+        path: None,
+        effect: AccessEffect::Allow,
+        permission: AccessPermission::Metadata,
+    });
+    assert!(w.drain_commands().is_empty());
+}

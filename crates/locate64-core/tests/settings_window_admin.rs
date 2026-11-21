@@ -49,6 +49,7 @@ fn user(name: &str, is_admin: bool, disabled: bool) -> ListedUser {
         name: name.into(),
         is_admin,
         disabled,
+        managed: Default::default(),
     }
 }
 

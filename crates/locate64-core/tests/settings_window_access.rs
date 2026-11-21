@@ -151,6 +151,7 @@ fn the_admin_has_no_rules_to_edit() {
                 name: "admin".into(),
                 is_admin: true,
                 disabled: false,
+                managed: Default::default(),
             },
         ])),
     });

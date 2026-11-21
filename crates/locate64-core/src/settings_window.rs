@@ -7,9 +7,11 @@
 
 mod access;
 mod admin;
+mod managed;
 mod preferences;
 mod remap;
 mod schedule;
+mod server_databases;
 
 pub use crate::RemapRuleText;
 use crate::config::{set_pin, set_server};
@@ -30,6 +32,7 @@ pub use admin::{
     ListedUser,
 };
 use admin::{AdminSection, problem};
+pub use managed::{ManagedBy, ManagedUser};
 use preferences::PreferencesSection;
 pub use preferences::{
     AppearanceView, HISTORY_LIMIT_DEFAULT, HISTORY_LIMIT_MAX, HistoryView, MountLimitView,
@@ -44,6 +47,12 @@ use schedule::ScheduleSection;
 pub use schedule::{
     EVERY_HOURS_CHOICES, ScheduleFailure, ScheduleParseError, ScheduleRequest, ScheduleSetting,
     ScheduleState, ScheduleStatus, ScheduleView, parse_daily, parse_every,
+};
+pub use server_databases::{
+    ServerDatabase, ServerDatabaseAction, ServerDatabaseSpec, ServerDatabaseStatus,
+    ServerDatabaseView, ServerDatabasesView, ServerFieldProblem, ServerPathProblem,
+    ServerRemapSuggestion, ServerRootSpec, ServerUpdateOutcome, ServerUpdateRecord,
+    ServerUpdateRecordView, ServerUpdateState, ServerUpdateTrigger,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -671,6 +680,75 @@ pub enum SettingsWindowEvent {
     AccessPickerClosed {
         /// The Server's base URL.
         server: String,
+    },
+    /// Databases: the Server's Databases are wanted (section opened, or
+    /// Refresh). Emits `AdminRequest { Databases(List) }` and `Status`.
+    ServerDatabasesRequested {
+        /// The Server's base URL.
+        server: String,
+    },
+    /// Databases: a Database is to be created.
+    ServerDatabaseCreated {
+        /// The Server's base URL.
+        server: String,
+        /// Its definition.
+        spec: ServerDatabaseSpec,
+    },
+    /// Databases: a Database's definition is to be replaced. Refused, with
+    /// the reason, for one the seed file or the environment manages.
+    ServerDatabaseReplaced {
+        /// The Server's base URL.
+        server: String,
+        /// Its definition (the name picks the Database).
+        spec: ServerDatabaseSpec,
+    },
+    /// Databases: the delete button of a Database; the Admin is asked to
+    /// confirm.
+    ServerDatabaseDeleteRequested {
+        /// The Server's base URL.
+        server: String,
+        /// The Database.
+        name: String,
+    },
+    /// Databases: the deletion was confirmed.
+    ServerDatabaseDeleteConfirmed {
+        /// The Server's base URL.
+        server: String,
+    },
+    /// Databases: the Admin backed out of the deletion.
+    ServerDatabaseDeleteCancelled {
+        /// The Server's base URL.
+        server: String,
+    },
+    /// Databases: "Update now" on a Database.
+    ServerUpdateTriggered {
+        /// The Server's base URL.
+        server: String,
+        /// The Database.
+        database: String,
+    },
+    /// Databases: the host's progress timer fired (send while any Database
+    /// of the view is `updating`). Emits the status call; when an Update has
+    /// finished, the Database's history is read as well.
+    ServerUpdateProgressRequested {
+        /// The Server's base URL.
+        server: String,
+    },
+    /// Databases: the history of a Database is wanted.
+    ServerUpdateHistoryRequested {
+        /// The Server's base URL.
+        server: String,
+        /// The Database.
+        database: String,
+    },
+    /// Databases: the suggested Remap rules of a Database are replaced.
+    ServerRemapSuggestionsSet {
+        /// The Server's base URL.
+        server: String,
+        /// The Database.
+        database: String,
+        /// All the rules.
+        rules: Vec<ServerRemapSuggestion>,
     },
     /// The host's answer to `AdminRequest`.
     AdminResponded {
@@ -1652,8 +1730,9 @@ impl SettingsWindow {
             }
             SettingsWindowEvent::AccessUserSelected { server, user } => {
                 let is_admin = self.admin.is_admin_user(&server, &user);
+                let rules_managed = self.admin.user_managed(&server, &user).rules;
                 let actions = match self.admin.access(&server) {
-                    Some(a) => a.select_user(&user, is_admin),
+                    Some(a) => a.select_user(&user, is_admin, rules_managed),
                     None => Vec::new(),
                 };
                 for a in actions {
@@ -1715,6 +1794,61 @@ impl SettingsWindow {
                 if let Some(a) = self.admin.access(&server) {
                     a.close_picker();
                 }
+            }
+            SettingsWindowEvent::ServerDatabasesRequested { server } => {
+                let actions = self.admin.databases(&server).map(|d| d.list());
+                self.database_calls(&server, actions.into_iter().flatten());
+            }
+            SettingsWindowEvent::ServerDatabaseCreated { server, spec } => {
+                let action = self.admin.databases(&server).and_then(|d| d.create(spec));
+                self.database_calls(&server, action);
+            }
+            SettingsWindowEvent::ServerDatabaseReplaced { server, spec } => {
+                let action = self.admin.databases(&server).and_then(|d| d.replace(spec));
+                self.database_calls(&server, action);
+            }
+            SettingsWindowEvent::ServerDatabaseDeleteRequested { server, name } => {
+                if let Some(d) = self.admin.databases(&server) {
+                    d.delete_requested(&name);
+                }
+            }
+            SettingsWindowEvent::ServerDatabaseDeleteConfirmed { server } => {
+                let action = self
+                    .admin
+                    .databases(&server)
+                    .and_then(|d| d.delete_answered(true));
+                self.database_calls(&server, action);
+            }
+            SettingsWindowEvent::ServerDatabaseDeleteCancelled { server } => {
+                if let Some(d) = self.admin.databases(&server) {
+                    d.delete_answered(false);
+                }
+            }
+            SettingsWindowEvent::ServerUpdateTriggered { server, database } => {
+                let action = self
+                    .admin
+                    .databases(&server)
+                    .and_then(|d| d.trigger(&database));
+                self.database_calls(&server, action);
+            }
+            SettingsWindowEvent::ServerUpdateProgressRequested { server } => {
+                let action = self.admin.databases(&server).map(|d| d.status());
+                self.database_calls(&server, action);
+            }
+            SettingsWindowEvent::ServerUpdateHistoryRequested { server, database } => {
+                let action = self.admin.databases(&server).map(|d| d.history(&database));
+                self.database_calls(&server, action);
+            }
+            SettingsWindowEvent::ServerRemapSuggestionsSet {
+                server,
+                database,
+                rules,
+            } => {
+                let action = self
+                    .admin
+                    .databases(&server)
+                    .and_then(|d| d.set_remap(&database, rules));
+                self.database_calls(&server, action);
             }
             SettingsWindowEvent::AdminResponded {
                 server,
@@ -2164,6 +2298,16 @@ impl SettingsWindow {
                 .iter()
                 .map(|s| (s.url.clone(), s.remap.clone()))
                 .collect()
+        }
+    }
+
+    fn database_calls(
+        &mut self,
+        server: &str,
+        actions: impl IntoIterator<Item = ServerDatabaseAction>,
+    ) {
+        for action in actions {
+            self.admin_call(server, Some(AdminAction::Databases(action)));
         }
     }
 

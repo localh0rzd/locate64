@@ -45,6 +45,9 @@ pub struct ServerOptions {
     pub data_dir: PathBuf,
     pub bind: SocketAddr,
     pub seed: Seed,
+    /// The seed's Admin password came from an environment variable rather
+    /// than the seed file (reported as `managed_by: env`).
+    pub admin_password_from_env: bool,
     /// `None` logs to stderr.
     pub log: Option<LogSink>,
     /// Where audit records (sign-ins, User and Access-rule changes, tokens,
@@ -212,6 +215,7 @@ impl ServerOptions {
             data_dir,
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             seed,
+            admin_password_from_env: false,
             log: Some(Arc::new(|_: &str| {})),
             audit: Some(Arc::new(|_: &AuditRecord| {})),
             search: SearchSettings::default(),
@@ -313,6 +317,12 @@ pub struct SeedDatabase {
     /// expression). `None` leaves the stored schedule alone; a stated one
     /// wins on every start, even over a change made through the API.
     pub schedule: Option<String>,
+    /// An environment variable sets the Database's definition or defines it
+    /// (reported as `managed_by: env`); otherwise a seeded Database is `managed_by: seed`.
+    pub from_env: bool,
+    /// The schedule came from an environment variable (reported as
+    /// `schedule_managed_by: env`).
+    pub schedule_from_env: bool,
 }
 
 impl Default for SeedDatabase {
@@ -324,6 +334,8 @@ impl Default for SeedDatabase {
             transform: None,
             one_filesystem: true,
             schedule: None,
+            from_env: false,
+            schedule_from_env: false,
         }
     }
 }
@@ -477,6 +489,7 @@ impl Server {
                 header_auth: options.header_auth.clone(),
                 trusted_proxies: options.trusted_proxies.clone(),
                 oidc,
+                managed: api::Managed::of(&options.seed, options.admin_password_from_env),
             },
         );
         let app = if base_path.as_str().is_empty() {

@@ -133,7 +133,13 @@ fn parse_bool(entity: &str, text: &str) -> Result<bool, StartError> {
 
 /// Applies the `LOCATE64_DATABASE_<NAME>_*` variables of one Database to its
 /// table of the seed file (created when the file does not define it).
-fn apply_database_env(databases: &mut toml::Table, name: &str, env: Env) -> Result<(), StartError> {
+/// Returns whether a variable of the Database's definition is set, and
+/// whether its schedule variable is.
+fn apply_database_env(
+    databases: &mut toml::Table,
+    name: &str,
+    env: Env,
+) -> Result<(bool, bool), StartError> {
     let key = env_key(name);
     let var = |suffix: &str| format!("LOCATE64_DATABASE_{key}_{suffix}");
     let roots = env(&var("ROOTS"));
@@ -141,6 +147,10 @@ fn apply_database_env(databases: &mut toml::Table, name: &str, env: Env) -> Resu
     let transform = env(&var("TRANSFORM"));
     let one_fs = env(&var("ONE_FILESYSTEM"));
     let schedule = env(&var("SCHEDULE"));
+    let definition_set = [&roots, &exclude, &transform, &one_fs]
+        .iter()
+        .any(|v| v.is_some());
+    let schedule_set = schedule.is_some();
     let db = databases
         .entry(name)
         .or_insert_with(|| toml::Value::Table(toml::Table::new()))
@@ -198,7 +208,7 @@ fn apply_database_env(databases: &mut toml::Table, name: &str, env: Env) -> Resu
             parse_bool(&format!("database `{name}`"), &b)?.into(),
         );
     }
-    Ok(())
+    Ok((definition_set, schedule_set))
 }
 
 fn entity_of(e: &locate64_core::ConfigError) -> (String, String) {
@@ -621,6 +631,7 @@ pub fn resolve(
     let data_dir = take_string(&mut table, "data_dir", "LOCATE64_DATA_DIR", env)?;
     let bind = take_string(&mut table, "bind", "LOCATE64_BIND", env)?;
     let admin_password = take_string(&mut table, "admin_password", "LOCATE64_ADMIN_PASSWORD", env)?;
+    let admin_password_from_env = env("LOCATE64_ADMIN_PASSWORD").is_some();
 
     let mut search = crate::SearchSettings::default();
     if let Some(n) = take_count(&mut table, "max_hits", "LOCATE64_MAX_HITS", env)? {
@@ -767,6 +778,8 @@ pub fn resolve(
         Some(_) => return Err(seed_error("seed file", "`databases` must be a table")),
     };
     let mut names: Vec<String> = databases.keys().cloned().collect();
+    let mut from_env: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut schedule_from_env: std::collections::HashSet<String> = std::collections::HashSet::new();
     for extra in env("LOCATE64_DATABASES")
         .iter()
         .flat_map(|l| l.split(','))
@@ -775,6 +788,9 @@ pub fn resolve(
     {
         if !names.iter().any(|n| n == extra) {
             names.push(extra.to_string());
+            // the variable defines the Database; naming one the file defines
+            // changes nothing
+            from_env.insert(extra.to_string());
         }
     }
     for (i, name) in names.iter().enumerate() {
@@ -789,7 +805,13 @@ pub fn resolve(
         }
     }
     for name in &names {
-        apply_database_env(&mut databases, name, env)?;
+        let (definition, schedule) = apply_database_env(&mut databases, name, env)?;
+        if definition {
+            from_env.insert(name.clone());
+        }
+        if schedule {
+            schedule_from_env.insert(name.clone());
+        }
     }
     // `schedule` is the Server's, not the core Database definition's
     let mut schedules = std::collections::HashMap::new();
@@ -829,6 +851,8 @@ pub fn resolve(
             transform: d.transform_id().map(str::to_string),
             one_filesystem: d.one_filesystem(),
             schedule: schedules.get(d.name()).cloned(),
+            from_env: from_env.contains(d.name()),
+            schedule_from_env: schedule_from_env.contains(d.name()),
         })
         .collect();
     Ok(crate::ServerOptions {
@@ -842,6 +866,7 @@ pub fn resolve(
             databases,
             users,
         },
+        admin_password_from_env,
         log: None,
         audit: None,
         search,

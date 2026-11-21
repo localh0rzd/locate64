@@ -25,6 +25,7 @@
 //! enters `parent`) and `AccessPickerClosed`. The picked folder is the
 //! picker's `path`; the host puts it into the rule form.
 
+use super::managed::ManagedBy;
 use super::{AdminOutcome, problem};
 use crate::RulePath;
 use crate::message::{Message, MessageArg};
@@ -257,6 +258,12 @@ pub struct AccessView {
     /// Why the last call failed or was refused (`settings-admin-error-*`,
     /// `settings-access-error-database`, `settings-access-error-path`).
     pub error: Option<Message>,
+    /// What manages the selected User's rules, if anything.
+    pub rules_managed_by: Option<ManagedBy>,
+    /// Why the rules are read-only (`settings-access-managed-seed|env`):
+    /// the seed states them and overwrites changes on restart. Adding,
+    /// replacing and removing a rule is refused with it.
+    pub managed_reason: Option<Message>,
 }
 
 /// The Databases a preview covers.
@@ -291,6 +298,8 @@ pub(super) struct AccessState {
     preview_loading: bool,
     picker: Option<Picker>,
     error: Option<Message>,
+    /// What manages the selected User's rules.
+    rules_managed: Option<ManagedBy>,
 }
 
 struct Picker {
@@ -478,12 +487,30 @@ impl AccessState {
                 }
             }),
             error: self.error.clone(),
+            rules_managed_by: self.rules_managed,
+            managed_reason: self.rules_managed.map(ManagedBy::rules_reason),
         }
     }
 
     /// A User was chosen. `is_admin`: the Admin has no rules.
-    pub(super) fn select_user(&mut self, user: &str, is_admin: bool) -> Vec<AccessAction> {
+    /// The selected User, if any.
+    pub(super) fn user(&self) -> Option<&str> {
+        self.user.as_deref()
+    }
+
+    /// What manages the selected User's rules, as the Users list says.
+    pub(super) fn set_rules_managed(&mut self, by: Option<ManagedBy>) {
+        self.rules_managed = by;
+    }
+
+    pub(super) fn select_user(
+        &mut self,
+        user: &str,
+        is_admin: bool,
+        rules_managed: Option<ManagedBy>,
+    ) -> Vec<AccessAction> {
         self.user = Some(user.to_string());
+        self.rules_managed = rules_managed;
         self.rules.clear();
         self.preview = None;
         self.preview_for = None;
@@ -539,6 +566,17 @@ impl AccessState {
         })
     }
 
+    /// Shows why the rules cannot be changed, when the seed manages them.
+    fn refuse_managed(&mut self) -> bool {
+        match self.rules_managed {
+            Some(by) => {
+                self.error = Some(by.rules_reason());
+                true
+            }
+            None => false,
+        }
+    }
+
     pub(super) fn add_rule(
         &mut self,
         database: &str,
@@ -547,6 +585,9 @@ impl AccessState {
         permission: AccessPermission,
     ) -> Option<AccessAction> {
         let user = self.user.clone()?;
+        if self.refuse_managed() {
+            return None;
+        }
         let rule = self.checked(database, path, effect, permission)?;
         Some(AccessAction::AddRule { user, rule })
     }
@@ -560,12 +601,18 @@ impl AccessState {
         permission: AccessPermission,
     ) -> Option<AccessAction> {
         let user = self.user.clone()?;
+        if self.refuse_managed() {
+            return None;
+        }
         let rule = self.checked(database, path, effect, permission)?;
         Some(AccessAction::ReplaceRule { user, id, rule })
     }
 
     pub(super) fn remove_rule(&mut self, id: i64) -> Option<AccessAction> {
         let user = self.user.clone()?;
+        if self.refuse_managed() {
+            return None;
+        }
         self.error = None;
         Some(AccessAction::DeleteRule { user, id })
     }

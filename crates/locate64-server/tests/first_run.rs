@@ -80,6 +80,19 @@ impl Running {
         r.json().await.unwrap()
     }
 
+    async fn users(&self, password: &str) -> Value {
+        let token = self.token(password).await;
+        let r = self
+            .http
+            .get(self.url("/api/v1/users"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        r.json().await.unwrap()
+    }
+
     async fn search_total(&self, password: &str, query: &str) -> (u64, Value) {
         let token = self.token(password).await;
         let body: Value = self
@@ -243,6 +256,7 @@ async fn the_seed_file_alone_can_set_everything() {
         json!([{
             "name": "shares",
             "transform": "und-t-und-latn-d0-ascii", "schedule": null, "remap_suggestions": [],
+            "managed_by": "seed", "schedule_managed_by": null,
             "one_filesystem": false,
             "roots": [{"scan_path": "/mnt/a", "published_path": "/srv/a", "exclude": ["*.tmp"]}],
         }])
@@ -287,6 +301,7 @@ async fn environment_variables_replace_or_override_each_seed_setting() {
         by_name("shares"),
         json!({
             "name": "shares", "transform": null, "schedule": null, "remap_suggestions": [], "one_filesystem": true,
+            "managed_by": "env", "schedule_managed_by": null,
             "roots": [
                 {"scan_path": "/mnt/b", "published_path": "/srv/b", "exclude": ["*.tmp", "cache"]},
                 {"scan_path": "/mnt/c", "published_path": "/mnt/c", "exclude": ["*.tmp", "cache"]},
@@ -400,7 +415,7 @@ async fn a_server_01_state_store_is_migrated_in_place() {
     assert_eq!(s.sign_in("old-password").await.status(), 200);
     assert_eq!(
         s.databases("old-password").await,
-        json!([{"name": "legacy", "transform": null, "one_filesystem": true, "roots": [], "schedule": null, "remap_suggestions": []}])
+        json!([{"name": "legacy", "transform": null, "one_filesystem": true, "roots": [], "schedule": null, "remap_suggestions": [], "managed_by": null, "schedule_managed_by": null}])
     );
 }
 
@@ -637,4 +652,126 @@ async fn corrupt_stored_roots_are_an_error_not_an_empty_list() {
         .await
         .unwrap();
     assert_eq!(r.status(), 500);
+}
+
+fn entry(list: &Value, name: &str) -> Value {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == name)
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test]
+async fn databases_report_whether_the_seed_file_or_an_environment_variable_manages_them() {
+    let state = tempfile::tempdir().unwrap();
+    let file = "admin_password = 'pw'\n\
+        [databases.filed]\n[[databases.filed.roots]]\nscan_path = '/mnt/f'\n\
+        [databases.named]\n[[databases.named.roots]]\nscan_path = '/mnt/n'\n\
+        [databases.both]\n[[databases.both.roots]]\nscan_path = '/mnt/b'\n";
+    let vars = env(&[
+        ("LOCATE64_DATA_DIR", toml_path(state.path())),
+        ("LOCATE64_BIND", "127.0.0.1:0".into()),
+        ("LOCATE64_DATABASE_BOTH_TRANSFORM", "none".into()),
+        // naming a Database the file defines does not make it env-managed
+        ("LOCATE64_DATABASES", "named,envonly".into()),
+        ("LOCATE64_DATABASE_ENVONLY_ROOTS", "/mnt/e".into()),
+    ]);
+    let s = start(ServerOptions::resolve(Some(file), &vars).unwrap())
+        .await
+        .unwrap();
+    let token = s.token("pw").await;
+    let made = s
+        .http
+        .post(s.url("/api/v1/admin/databases"))
+        .bearer_auth(&token)
+        .json(&json!({"name": "byhand", "roots": [{"scan_path": "/mnt/h"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(made.status(), 201);
+    let made: Value = made.json().await.unwrap();
+    assert_eq!(made["managed_by"], Value::Null);
+    let dbs = s.databases("pw").await;
+    assert_eq!(entry(&dbs, "filed")["managed_by"], "seed");
+    assert_eq!(entry(&dbs, "named")["managed_by"], "seed");
+    assert_eq!(entry(&dbs, "both")["managed_by"], "env");
+    assert_eq!(entry(&dbs, "envonly")["managed_by"], "env");
+    assert_eq!(entry(&dbs, "byhand")["managed_by"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_schedule_is_managed_only_when_the_seed_states_it() {
+    let state = tempfile::tempdir().unwrap();
+    let file = "admin_password = 'pw'\n\
+        [databases.plain]\n[[databases.plain.roots]]\nscan_path = '/mnt/p'\n\
+        [databases.timed]\nschedule = 'every 6h'\n[[databases.timed.roots]]\nscan_path = '/mnt/t'\n\
+        [databases.envtimed]\n[[databases.envtimed.roots]]\nscan_path = '/mnt/e'\n";
+    let vars = env(&[
+        ("LOCATE64_DATA_DIR", toml_path(state.path())),
+        ("LOCATE64_BIND", "127.0.0.1:0".into()),
+        ("LOCATE64_DATABASE_ENVTIMED_SCHEDULE", "every 1h".into()),
+    ]);
+    let s = start(ServerOptions::resolve(Some(file), &vars).unwrap())
+        .await
+        .unwrap();
+    let dbs = s.databases("pw").await;
+    assert_eq!(entry(&dbs, "plain")["schedule_managed_by"], Value::Null);
+    assert_eq!(entry(&dbs, "plain")["managed_by"], "seed");
+    assert_eq!(entry(&dbs, "timed")["schedule_managed_by"], "seed");
+    assert_eq!(entry(&dbs, "envtimed")["schedule_managed_by"], "env");
+    // the schedule variable alone does not make the definition env-managed
+    assert_eq!(entry(&dbs, "envtimed")["managed_by"], "seed");
+}
+
+#[tokio::test]
+async fn users_report_what_manages_each_of_their_settings() {
+    let state = tempfile::tempdir().unwrap();
+    let file = "admin_password = 'pw'\n\
+        [users.seeded]\npassword = 'x'\n\
+        [users.ruled]\nrules = []\ndisabled = true\n\
+        [users.silent]\n";
+    let vars = env(&[
+        ("LOCATE64_DATA_DIR", toml_path(state.path())),
+        ("LOCATE64_BIND", "127.0.0.1:0".into()),
+    ]);
+    let s = start(ServerOptions::resolve(Some(file), &vars).unwrap())
+        .await
+        .unwrap();
+    let users = s.users("pw").await;
+    let managed_of = |n: &str| entry(&users, n)["managed"].clone();
+    assert_eq!(
+        managed_of("admin"),
+        json!({"password": "seed", "disabled": null, "rules": null, "exists": null})
+    );
+    assert_eq!(
+        managed_of("seeded"),
+        json!({"password": "seed", "disabled": null, "rules": null, "exists": "seed"})
+    );
+    assert_eq!(
+        managed_of("ruled"),
+        json!({"password": null, "disabled": "seed", "rules": "seed", "exists": "seed"})
+    );
+    assert_eq!(
+        managed_of("silent"),
+        json!({"password": null, "disabled": null, "rules": null, "exists": "seed"})
+    );
+}
+
+#[tokio::test]
+async fn an_environment_admin_password_is_reported_as_env() {
+    let state = tempfile::tempdir().unwrap();
+    let vars = env(&[
+        ("LOCATE64_DATA_DIR", toml_path(state.path())),
+        ("LOCATE64_BIND", "127.0.0.1:0".into()),
+        ("LOCATE64_ADMIN_PASSWORD", "from-env".into()),
+    ]);
+    let s = start(ServerOptions::resolve(Some("admin_password = 'f'"), &vars).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        entry(&s.users("from-env").await, "admin")["managed"]["password"],
+        "env"
+    );
 }

@@ -4,9 +4,12 @@
 use locate64_core::TokenStorage;
 use locate64_core::settings_window::{
     AccessAction, AccessEffect, AccessPermission, AdminAction, AdminFailure, AdminOutcome,
-    ConnectionFailure, ConnectionInfo, DatabasePreview, ListedRule, ListedUser, PickTarget,
-    Platform, PreviewAccess, PreviewAllow, RevokeFailure, RuleSpec, Secret, SettingsWindow,
-    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, SignInFailure,
+    ConnectionFailure, ConnectionInfo, DatabasePreview, ListedRule, ListedUser, ManagedBy,
+    ManagedUser, PickTarget, Platform, PreviewAccess, PreviewAllow, RevokeFailure, RuleSpec,
+    Secret, ServerDatabase, ServerDatabaseAction, ServerDatabaseSpec, ServerDatabaseStatus,
+    ServerFieldProblem, ServerPathProblem, ServerRemapSuggestion, ServerRootSpec,
+    ServerUpdateOutcome, ServerUpdateRecord, ServerUpdateState, ServerUpdateTrigger,
+    SettingsWindow, SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, SignInFailure,
 };
 use locate64_gui::desktop::{DesktopPlatform, PlatformError};
 use locate64_gui::secrets::{Keychain, SecretStore};
@@ -1044,8 +1047,10 @@ fn admin_lists_users_with_the_bearer_token() {
         "/api/v1/users",
         200,
         json!([
-            {"name": "admin", "is_admin": true, "disabled": false},
-            {"name": "ann", "is_admin": false, "disabled": true},
+            {"name": "admin", "is_admin": true, "disabled": false, "managed": {"password": "env", "disabled": null, "rules": null}},
+            {"name": "ann", "is_admin": false, "disabled": true, "managed": {"password": null, "disabled": null, "rules": null}},
+            {"name": "kid", "is_admin": false, "disabled": false,
+             "managed": {"password": null, "disabled": "seed", "rules": "seed", "exists": "seed"}},
         ]),
     );
     assert_eq!(
@@ -1054,12 +1059,28 @@ fn admin_lists_users_with_the_bearer_token() {
             ListedUser {
                 name: "admin".into(),
                 is_admin: true,
-                disabled: false
+                disabled: false,
+                managed: ManagedUser {
+                    password: Some(ManagedBy::Env),
+                    ..ManagedUser::default()
+                },
             },
             ListedUser {
                 name: "ann".into(),
                 is_admin: false,
-                disabled: true
+                disabled: true,
+                managed: ManagedUser::default(),
+            },
+            ListedUser {
+                name: "kid".into(),
+                is_admin: false,
+                disabled: false,
+                managed: ManagedUser {
+                    password: None,
+                    disabled: Some(ManagedBy::Seed),
+                    rules: Some(ManagedBy::Seed),
+                    exists: Some(ManagedBy::Seed),
+                },
             },
         ]))
     );
@@ -1575,4 +1596,349 @@ fn access_drops_a_rule_with_an_unknown_permission() {
     };
     assert_eq!(rules.len(), 1);
     assert_eq!(rules[0].id, 2);
+}
+
+type Db = ServerDatabaseAction;
+
+fn databases(f: &Fixture, action: Db) -> Result<AdminOutcome, AdminFailure> {
+    admin(f, AdminAction::Databases(action))
+}
+
+fn spec() -> ServerDatabaseSpec {
+    ServerDatabaseSpec {
+        name: "main".into(),
+        transform: Some("und-t-und-latn-d0-ascii".into()),
+        one_filesystem: false,
+        schedule: Some("every 6h".into()),
+        roots: vec![ServerRootSpec {
+            scan_path: "/scan/main".into(),
+            published_path: "/pub/main".into(),
+            exclude: vec!["*.tmp".into()],
+        }],
+    }
+}
+
+fn spec_json() -> Value {
+    json!({
+        "name": "main", "transform": "und-t-und-latn-d0-ascii", "one_filesystem": false,
+        "schedule": "every 6h",
+        "roots": [{"scan_path": "/scan/main", "published_path": "/pub/main", "exclude": ["*.tmp"]}],
+    })
+}
+
+#[test]
+fn databases_list_the_definitions_with_managed_by_and_suggestions() {
+    let f = signed_in_fixture();
+    let mut stored = spec_json();
+    stored["remap_suggestions"] = json!([{"from": "/pub/main", "to": "/mnt/main"}]);
+    stored["managed_by"] = json!("seed");
+    stored["schedule_managed_by"] = json!("env");
+    let mut other = spec_json();
+    other["name"] = json!("other");
+    other["transform"] = Value::Null;
+    other["schedule"] = Value::Null;
+    other["remap_suggestions"] = json!([]);
+    other["managed_by"] = Value::Null;
+    f.server.reply(
+        Method::Get,
+        "/api/v1/admin/databases",
+        200,
+        json!([stored, other]),
+    );
+    let Ok(AdminOutcome::ServerDatabases(list)) = databases(&f, Db::List) else {
+        panic!("expected databases");
+    };
+    assert_eq!(
+        list[0],
+        ServerDatabase {
+            spec: spec(),
+            managed_by: Some(ManagedBy::Seed),
+            schedule_managed_by: Some(ManagedBy::Env),
+            remap_suggestions: vec![ServerRemapSuggestion {
+                from: "/pub/main".into(),
+                to: "/mnt/main".into()
+            }],
+        }
+    );
+    assert_eq!(list[1].spec.name, "other");
+    assert_eq!(list[1].spec.transform, None);
+    assert_eq!(list[1].managed_by, None);
+    assert_eq!(f.server.seen()[0].token, "l64_tok");
+}
+
+#[test]
+fn databases_status_reads_the_update_state_of_each() {
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Get,
+        "/api/v1/databases",
+        200,
+        json!([
+            {"name": "main", "index_version": 3, "last_updated": 1800000000u64,
+             "entries": 42, "transform": null, "update_state": "running"},
+            {"name": "new", "index_version": null, "last_updated": null,
+             "entries": 0, "transform": null, "update_state": "never_updated"},
+            {"name": "odd", "update_state": "from-the-future"},
+        ]),
+    );
+    assert_eq!(
+        databases(&f, Db::Status),
+        Ok(AdminOutcome::ServerDatabaseStatuses(vec![
+            ServerDatabaseStatus {
+                name: "main".into(),
+                state: ServerUpdateState::Running,
+                last_updated: Some(1_800_000_000),
+                entries: 42,
+            },
+            ServerDatabaseStatus {
+                name: "new".into(),
+                state: ServerUpdateState::NeverUpdated,
+                last_updated: None,
+                entries: 0,
+            },
+        ]))
+    );
+}
+
+#[test]
+fn databases_are_created_replaced_and_deleted() {
+    let f = signed_in_fixture();
+    f.server
+        .reply(Method::Post, "/api/v1/admin/databases", 201, spec_json());
+    assert_eq!(databases(&f, Db::Create(spec())), Ok(AdminOutcome::Done));
+    assert_eq!(f.server.seen()[0].body, Some(spec_json()));
+
+    f.server.reply(
+        Method::Put,
+        "/api/v1/admin/databases/main",
+        200,
+        spec_json(),
+    );
+    assert_eq!(databases(&f, Db::Replace(spec())), Ok(AdminOutcome::Done));
+    assert_eq!(f.server.seen()[1].body, Some(spec_json()));
+
+    f.server.reply(
+        Method::Delete,
+        "/api/v1/admin/databases/main",
+        204,
+        Value::Null,
+    );
+    assert_eq!(
+        databases(
+            &f,
+            Db::Delete {
+                name: "main".into()
+            }
+        ),
+        Ok(AdminOutcome::Done)
+    );
+}
+
+#[test]
+fn a_database_with_no_transform_or_schedule_sends_nulls() {
+    let f = signed_in_fixture();
+    f.server
+        .reply(Method::Post, "/api/v1/admin/databases", 201, json!({}));
+    let mut bare = spec();
+    bare.transform = None;
+    bare.schedule = None;
+    assert_eq!(databases(&f, Db::Create(bare)), Ok(AdminOutcome::Done));
+    let body = f.server.seen()[0].body.clone().unwrap();
+    assert_eq!(body["transform"], Value::Null);
+    assert_eq!(body["schedule"], Value::Null);
+}
+
+#[test]
+fn a_rejected_definition_carries_the_field_problems() {
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Post,
+        "/api/v1/admin/databases",
+        400,
+        json!({"code": "invalid_database", "args": {"errors": [
+            {"field": "roots[0].scan_path", "problem": "must be absolute"},
+            {"field": "schedule", "problem": "not a schedule"},
+        ]}}),
+    );
+    assert_eq!(
+        databases(&f, Db::Create(spec())),
+        Ok(AdminOutcome::Rejected(vec![
+            ServerFieldProblem {
+                field: "roots[0].scan_path".into(),
+                problem: "must be absolute".into()
+            },
+            ServerFieldProblem {
+                field: "schedule".into(),
+                problem: "not a schedule".into()
+            },
+        ]))
+    );
+    // a 400 without field problems is a plain invalid request
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Post,
+        "/api/v1/admin/databases",
+        400,
+        json!({"code": "invalid_request"}),
+    );
+    assert_eq!(
+        databases(&f, Db::Create(spec())),
+        Err(AdminFailure::Invalid)
+    );
+}
+
+#[test]
+fn database_conflicts_are_told_apart() {
+    for (code, expected) in [
+        ("database_exists", AdminFailure::DatabaseExists),
+        ("update_already_running", AdminFailure::UpdateRunning),
+        ("database_busy", AdminFailure::DatabaseBusy),
+        ("something_else", AdminFailure::ServerError),
+    ] {
+        let f = signed_in_fixture();
+        f.server.reply(
+            Method::Post,
+            "/api/v1/admin/databases/main/update",
+            409,
+            json!({"code": code}),
+        );
+        assert_eq!(
+            databases(
+                &f,
+                Db::TriggerUpdate {
+                    name: "main".into()
+                }
+            ),
+            Err(expected),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn triggering_an_update_reads_the_accepted_state() {
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Post,
+        "/api/v1/admin/databases/main/update",
+        202,
+        json!({"state": "queued"}),
+    );
+    assert_eq!(
+        databases(
+            &f,
+            Db::TriggerUpdate {
+                name: "main".into()
+            }
+        ),
+        Ok(AdminOutcome::UpdateStarted(ServerUpdateState::Queued))
+    );
+}
+
+#[test]
+fn the_update_history_reads_results_and_errors() {
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Get,
+        "/api/v1/admin/databases/main/updates",
+        200,
+        json!([
+            {"started": 300, "finished": 303, "duration_ms": 3000, "trigger": "manual",
+             "state": "succeeded", "entries": 10, "error_count": 2,
+             "errors": [{"path": "/scan/main/x", "message": "permission denied"}],
+             "failure": null},
+            {"started": 200, "finished": 201, "duration_ms": 900, "trigger": "schedule",
+             "state": "failed", "entries": null, "error_count": 0, "errors": [],
+             "failure": "root is missing"},
+        ]),
+    );
+    assert_eq!(
+        databases(
+            &f,
+            Db::History {
+                name: "main".into()
+            }
+        ),
+        Ok(AdminOutcome::ServerUpdateHistory {
+            name: "main".into(),
+            records: vec![
+                ServerUpdateRecord {
+                    started: 300,
+                    finished: 303,
+                    duration_ms: 3000,
+                    trigger: ServerUpdateTrigger::Manual,
+                    outcome: ServerUpdateOutcome::Succeeded {
+                        entries: 10,
+                        error_count: 2,
+                        errors: vec![ServerPathProblem {
+                            path: "/scan/main/x".into(),
+                            message: "permission denied".into()
+                        }],
+                    },
+                },
+                ServerUpdateRecord {
+                    started: 200,
+                    finished: 201,
+                    duration_ms: 900,
+                    trigger: ServerUpdateTrigger::Schedule,
+                    outcome: ServerUpdateOutcome::Failed {
+                        why: "root is missing".into()
+                    },
+                },
+            ],
+        })
+    );
+}
+
+#[test]
+fn suggested_remap_rules_are_replaced_as_a_set() {
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Put,
+        "/api/v1/admin/databases/main/remap-suggestions",
+        200,
+        json!({"database": "main", "rules": []}),
+    );
+    let set = Db::SetRemapSuggestions {
+        name: "main".into(),
+        rules: vec![ServerRemapSuggestion {
+            from: "/pub/main".into(),
+            to: "/mnt/main".into(),
+        }],
+    };
+    assert_eq!(databases(&f, set.clone()), Ok(AdminOutcome::Done));
+    assert_eq!(
+        f.server.seen()[0].body,
+        Some(json!({"rules": [{"from": "/pub/main", "to": "/mnt/main"}]}))
+    );
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Put,
+        "/api/v1/admin/databases/main/remap-suggestions",
+        400,
+        json!({"code": "invalid_remap_suggestions", "args": {"errors": [
+            {"field": "rules[0].from", "problem": "outside every Root"}]}}),
+    );
+    assert_eq!(
+        databases(&f, set),
+        Ok(AdminOutcome::Rejected(vec![ServerFieldProblem {
+            field: "rules[0].from".into(),
+            problem: "outside every Root".into()
+        }]))
+    );
+}
+
+#[test]
+fn database_names_are_percent_encoded_in_the_path() {
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Delete,
+        "/api/v1/admin/databases/a%20b",
+        204,
+        Value::Null,
+    );
+    assert_eq!(
+        databases(&f, Db::Delete { name: "a b".into() }),
+        Ok(AdminOutcome::Done)
+    );
 }

@@ -24,6 +24,11 @@
 
 use super::Secret;
 use super::access::{AccessAction, AccessState, AccessView, DatabasePreview, ListedRule};
+use super::managed::{ManagedBy, ManagedUser};
+use super::server_databases::{
+    DatabasesState, ServerDatabase, ServerDatabaseAction, ServerDatabaseStatus,
+    ServerDatabasesView, ServerFieldProblem, ServerUpdateRecord, ServerUpdateState,
+};
 use crate::message::Message;
 use std::collections::BTreeMap;
 
@@ -36,6 +41,8 @@ pub struct ListedUser {
     pub is_admin: bool,
     /// The User cannot sign in.
     pub disabled: bool,
+    /// What overwrites each of the User's settings on restart.
+    pub managed: ManagedUser,
 }
 
 /// One call to the Server's Admin endpoints.
@@ -71,6 +78,8 @@ pub enum AdminAction {
     },
     /// An Access rules call (no password in it).
     Access(AccessAction),
+    /// A Databases call.
+    Databases(ServerDatabaseAction),
 }
 
 impl AdminAction {
@@ -88,6 +97,7 @@ impl AdminAction {
             }
             AdminAction::DeleteUser { name } => AdminCall::DeleteUser { name: name.clone() },
             AdminAction::Access(a) => AdminCall::Access(a.clone()),
+            AdminAction::Databases(a) => AdminCall::Databases(a.clone()),
         }
     }
 }
@@ -122,6 +132,8 @@ pub enum AdminCall {
     },
     /// `AdminAction::Access`.
     Access(AccessAction),
+    /// `AdminAction::Databases`.
+    Databases(ServerDatabaseAction),
 }
 
 /// What a successful Admin call returned.
@@ -146,6 +158,23 @@ pub enum AdminOutcome {
         /// The result was cut off.
         truncated: bool,
     },
+    /// The Databases' definitions, for `ServerDatabaseAction::List`.
+    ServerDatabases(Vec<ServerDatabase>),
+    /// The Databases' Update status, for `ServerDatabaseAction::Status`.
+    ServerDatabaseStatuses(Vec<ServerDatabaseStatus>),
+    /// An Update was accepted (202), for `ServerDatabaseAction::TriggerUpdate`.
+    UpdateStarted(ServerUpdateState),
+    /// A Database's finished Updates, newest first, for
+    /// `ServerDatabaseAction::History`.
+    ServerUpdateHistory {
+        /// The Database.
+        name: String,
+        /// Its Updates.
+        records: Vec<ServerUpdateRecord>,
+    },
+    /// The Server refused a Database definition with these field problems
+    /// (400 `invalid_database` or `invalid_remap_suggestions`).
+    Rejected(Vec<ServerFieldProblem>),
 }
 
 /// Why an Admin call failed.
@@ -159,6 +188,14 @@ pub enum AdminFailure {
     NotAllowed,
     /// A User with that name exists (409 `user_exists`).
     UserExists,
+    /// A Database with that name exists (409 `database_exists`).
+    DatabaseExists,
+    /// The Database has an Update queued or running (409
+    /// `update_already_running`).
+    UpdateRunning,
+    /// Another create or delete of the Database is running (409
+    /// `database_busy`).
+    DatabaseBusy,
     /// The Admin cannot be renamed, disabled or deleted (409 `admin_protected`).
     AdminProtected,
     /// There is no such User (404 on a change).
@@ -176,6 +213,9 @@ impl AdminFailure {
             AdminFailure::NotSignedIn => "settings-admin-error-not-signed-in",
             AdminFailure::NotAllowed => "settings-admin-error-not-allowed",
             AdminFailure::UserExists => "settings-admin-error-user-exists",
+            AdminFailure::DatabaseExists => "settings-admin-error-database-exists",
+            AdminFailure::UpdateRunning => "settings-admin-error-update-running",
+            AdminFailure::DatabaseBusy => "settings-admin-error-database-busy",
             AdminFailure::AdminProtected => "settings-admin-error-admin-protected",
             AdminFailure::NotFound => "settings-admin-error-not-found",
             AdminFailure::Invalid => "settings-admin-error-invalid",
@@ -193,6 +233,17 @@ pub struct AdminUserView {
     pub is_admin: bool,
     /// The User cannot sign in.
     pub disabled: bool,
+    /// What overwrites each of the User's settings on restart.
+    pub managed: ManagedUser,
+    /// Why the disabled flag is read-only (`settings-users-managed-seed|env`).
+    pub disabled_managed_reason: Option<Message>,
+    /// Why the password is read-only (`settings-users-managed-seed|env`).
+    pub password_managed_reason: Option<Message>,
+    /// Why the User cannot be deleted: the seed creates them again on
+    /// restart (`settings-users-exists-managed-seed|env`).
+    pub delete_managed_reason: Option<Message>,
+    /// The password reset form is available (the password is not managed).
+    pub can_reset_password: bool,
     /// The disable / enable switch is available (not for the Admin).
     pub can_disable: bool,
     /// The delete button is available (not for the Admin).
@@ -216,6 +267,8 @@ pub struct AdminServerView {
     pub pending_delete: Option<String>,
     /// The Access rules part.
     pub access: AccessView,
+    /// The Databases part.
+    pub databases: ServerDatabasesView,
 }
 
 /// The Server administration section; present only for an Admin.
@@ -232,6 +285,7 @@ struct ServerState {
     error: Option<Message>,
     pending_delete: Option<String>,
     access: AccessState,
+    databases: DatabasesState,
 }
 
 pub(super) struct AdminSection {
@@ -274,14 +328,23 @@ impl AdminSection {
                             name: u.name.clone(),
                             is_admin: u.is_admin,
                             disabled: u.disabled,
-                            can_disable: !u.is_admin,
-                            can_delete: !u.is_admin,
+                            managed: u.managed,
+                            disabled_managed_reason: u.managed.disabled.map(ManagedBy::user_reason),
+                            password_managed_reason: u.managed.password.map(ManagedBy::user_reason),
+                            delete_managed_reason: u
+                                .managed
+                                .exists
+                                .map(ManagedBy::user_exists_reason),
+                            can_reset_password: u.managed.password.is_none(),
+                            can_disable: !u.is_admin && u.managed.disabled.is_none(),
+                            can_delete: !u.is_admin && u.managed.exists.is_none(),
                         })
                         .collect(),
                     loading: s.loading,
                     error: s.error.clone(),
                     pending_delete: s.pending_delete.clone(),
                     access: s.access.view(),
+                    databases: s.databases.view(),
                 })
                 .collect(),
         })
@@ -328,6 +391,10 @@ impl AdminSection {
             state.error = Some(AdminFailure::AdminProtected.message());
             return None;
         }
+        if let Some(by) = state.managed(name).disabled {
+            state.error = Some(by.user_reason());
+            return None;
+        }
         state.error = None;
         Some(AdminAction::SetDisabled {
             name: name.to_string(),
@@ -346,6 +413,10 @@ impl AdminSection {
             state.error = Some(Message::plain("settings-admin-error-password-empty"));
             return None;
         }
+        if let Some(by) = state.managed(name).password {
+            state.error = Some(by.user_reason());
+            return None;
+        }
         state.error = None;
         Some(AdminAction::ResetPassword {
             name: name.to_string(),
@@ -354,10 +425,15 @@ impl AdminSection {
     }
 
     pub(super) fn delete_requested(&mut self, server: &str, name: &str) {
-        if let Some(state) = self.servers.get_mut(server)
-            && !state.is_admin(name)
-        {
-            state.pending_delete = Some(name.to_string());
+        let Some(state) = self.servers.get_mut(server) else {
+            return;
+        };
+        if state.is_admin(name) {
+            return;
+        }
+        match state.managed(name).exists {
+            Some(by) => state.error = Some(by.user_exists_reason()),
+            None => state.pending_delete = Some(name.to_string()),
         }
     }
 
@@ -383,6 +459,14 @@ impl AdminSection {
         let Some(state) = self.servers.get_mut(server) else {
             return Vec::new();
         };
+        if let AdminCall::Databases(action) = call {
+            return state
+                .databases
+                .responded(action, result)
+                .into_iter()
+                .map(AdminAction::Databases)
+                .collect();
+        }
         if let AdminCall::Access(action) = call {
             return state
                 .access
@@ -397,6 +481,10 @@ impl AdminSection {
         match result {
             Ok(AdminOutcome::Users(users)) => {
                 state.users = users;
+                // the rules of a User selected before the list came
+                if let Some(user) = state.access.user().map(str::to_string) {
+                    state.access.set_rules_managed(state.managed(&user).rules);
+                }
                 state.error = None;
                 Vec::new()
             }
@@ -411,9 +499,22 @@ impl AdminSection {
         }
     }
 
+    /// The Databases state of an administered Server.
+    pub(super) fn databases(&mut self, server: &str) -> Option<&mut DatabasesState> {
+        self.servers.get_mut(server).map(|s| &mut s.databases)
+    }
+
     /// The Access rules state of an administered Server.
     pub(super) fn access(&mut self, server: &str) -> Option<&mut AccessState> {
         self.servers.get_mut(server).map(|s| &mut s.access)
+    }
+
+    /// What manages the User's settings, as last listed.
+    pub(super) fn user_managed(&self, server: &str, name: &str) -> ManagedUser {
+        self.servers
+            .get(server)
+            .map(|s| s.managed(name))
+            .unwrap_or_default()
     }
 
     /// Whether the Server's User list marks `name` as the Admin.
@@ -432,6 +533,14 @@ pub(super) fn problem(result: Result<AdminOutcome, AdminFailure>) -> Message {
 }
 
 impl ServerState {
+    fn managed(&self, name: &str) -> ManagedUser {
+        self.users
+            .iter()
+            .find(|u| u.name == name)
+            .map(|u| u.managed)
+            .unwrap_or_default()
+    }
+
     fn is_admin(&self, name: &str) -> bool {
         self.users.iter().any(|u| u.name == name && u.is_admin)
     }

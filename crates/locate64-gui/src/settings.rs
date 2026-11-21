@@ -10,9 +10,12 @@ use crate::sso::{SIGN_IN_TIMEOUT, SsoFlow};
 use locate64_core::TokenStorage;
 use locate64_core::settings_window::{
     AccessAction, AccessEffect, AccessPermission, AdminAction, AdminFailure, AdminOutcome,
-    ConnectionFailure, ConnectionInfo, DatabasePreview, ListedRule, ListedUser, PreviewAccess,
-    PreviewAllow, RemapRuleText, RemapSuggestionsFailure, RevokeFailure, RuleSpec, Secret,
-    SettingsWindowCommand, SettingsWindowEvent, SignInFailure,
+    ConnectionFailure, ConnectionInfo, DatabasePreview, ListedRule, ListedUser, ManagedBy,
+    ManagedUser, PreviewAccess, PreviewAllow, RemapRuleText, RemapSuggestionsFailure,
+    RevokeFailure, RuleSpec, Secret, ServerDatabase, ServerDatabaseAction, ServerDatabaseSpec,
+    ServerDatabaseStatus, ServerFieldProblem, ServerPathProblem, ServerRemapSuggestion,
+    ServerRootSpec, ServerUpdateOutcome, ServerUpdateRecord, ServerUpdateState,
+    ServerUpdateTrigger, SettingsWindowCommand, SettingsWindowEvent, SignInFailure,
 };
 use locate64_core::{WriteMode as Mode, replace_user_file};
 use serde_json::{Value, json};
@@ -487,11 +490,11 @@ impl SettingsHost {
             .filter_map(|d| d["name"].as_str())
         {
             let body = get(&format!("/api/v1/databases/{name}/remap-suggestions"))?;
-            for rule in body["rules"].as_array().into_iter().flatten() {
-                if let (Some(from), Some(to)) = (rule["from"].as_str(), rule["to"].as_str()) {
-                    rules.push(RemapRuleText::new(from, to));
-                }
-            }
+            rules.extend(
+                remap_rules(&body["rules"])
+                    .into_iter()
+                    .map(|r| RemapRuleText::new(&r.from, &r.to)),
+            );
         }
         Ok(rules)
     }
@@ -552,6 +555,7 @@ impl SettingsHost {
                         "stream": false,
                     })),
             },
+            AdminAction::Databases(action) => self.database_request(url, action),
         }
         .bearer(&token);
         let response = self
@@ -559,8 +563,15 @@ impl SettingsHost {
             .send(&request)
             .map_err(|_| AdminFailure::Unreachable)?;
         match response.status {
-            200 | 201 | 204 => {}
-            400 => return Err(AdminFailure::Invalid),
+            200 | 201 | 202 | 204 => {}
+            400 => {
+                let problems = field_problems(&response.body);
+                return if matches!(action, AdminAction::Databases(_)) && !problems.is_empty() {
+                    Ok(AdminOutcome::Rejected(problems))
+                } else {
+                    Err(AdminFailure::Invalid)
+                };
+            }
             401 => return Err(AdminFailure::NotSignedIn),
             403 => return Err(AdminFailure::NotAllowed),
             // listing a User that is not there makes no sense: the Server is odd
@@ -569,6 +580,9 @@ impl SettingsHost {
                 return Err(match response.body["code"].as_str() {
                     Some("user_exists") => AdminFailure::UserExists,
                     Some("admin_protected") => AdminFailure::AdminProtected,
+                    Some("database_exists") => AdminFailure::DatabaseExists,
+                    Some("update_already_running") => AdminFailure::UpdateRunning,
+                    Some("database_busy") => AdminFailure::DatabaseBusy,
                     _ => AdminFailure::ServerError,
                 });
             }
@@ -581,6 +595,9 @@ impl SettingsHost {
                 }
                 other => access_outcome(other, &response.body),
             };
+        }
+        if let AdminAction::Databases(db) = action {
+            return database_outcome(db, &response.body);
         }
         if !is_list {
             return Ok(AdminOutcome::Done);
@@ -595,10 +612,50 @@ impl SettingsHost {
                     name: u["name"].as_str()?.to_string(),
                     is_admin: u["is_admin"].as_bool().unwrap_or(false),
                     disabled: u["disabled"].as_bool().unwrap_or(false),
+                    managed: ManagedUser {
+                        password: managed_by(&u["managed"]["password"]),
+                        disabled: managed_by(&u["managed"]["disabled"]),
+                        rules: managed_by(&u["managed"]["rules"]),
+                        exists: managed_by(&u["managed"]["exists"]),
+                    },
                 })
             })
             .collect();
         Ok(AdminOutcome::Users(users))
+    }
+
+    /// The request of a Databases call.
+    fn database_request(&self, url: &str, action: &ServerDatabaseAction) -> crate::server::Request {
+        let database = |name: &str| format!("/api/v1/admin/databases/{}", path_segment(name));
+        match action {
+            ServerDatabaseAction::List => self.request(Method::Get, url, "/api/v1/admin/databases"),
+            ServerDatabaseAction::Status => self.request(Method::Get, url, "/api/v1/databases"),
+            ServerDatabaseAction::Create(spec) => self
+                .request(Method::Post, url, "/api/v1/admin/databases")
+                .json(spec_json(spec)),
+            ServerDatabaseAction::Replace(spec) => self
+                .request(Method::Put, url, &database(&spec.name))
+                .json(spec_json(spec)),
+            ServerDatabaseAction::Delete { name } => {
+                self.request(Method::Delete, url, &database(name))
+            }
+            ServerDatabaseAction::TriggerUpdate { name } => {
+                self.request(Method::Post, url, &format!("{}/update", database(name)))
+            }
+            ServerDatabaseAction::History { name } => {
+                self.request(Method::Get, url, &format!("{}/updates", database(name)))
+            }
+            ServerDatabaseAction::SetRemapSuggestions { name, rules } => self
+                .request(
+                    Method::Put,
+                    url,
+                    &format!("{}/remap-suggestions", database(name)),
+                )
+                .json(json!({
+                    "rules": rules.iter().map(|r| json!({"from": r.from, "to": r.to}))
+                        .collect::<Vec<_>>(),
+                })),
+        }
     }
 
     /// The directory Hits of a picker search: the first page and then, up to
@@ -673,6 +730,159 @@ impl SettingsHost {
             Ok(_) => Err(RevokeFailure::ServerError),
         }
     }
+}
+
+/// The body of a Database call.
+fn spec_json(spec: &ServerDatabaseSpec) -> Value {
+    json!({
+        "name": spec.name,
+        "transform": spec.transform,
+        "one_filesystem": spec.one_filesystem,
+        "schedule": spec.schedule,
+        "roots": spec.roots.iter().map(|r| json!({
+            "scan_path": r.scan_path,
+            "published_path": r.published_path,
+            "exclude": r.exclude,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// The field problems of a 400 error body (`args.errors`).
+fn field_problems(body: &Value) -> Vec<ServerFieldProblem> {
+    body["args"]["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            Some(ServerFieldProblem {
+                field: e["field"].as_str()?.to_string(),
+                problem: e["problem"].as_str()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.as_str().map(String::from))
+        .collect()
+}
+
+/// What a successful Databases call returned, from the response body.
+fn database_outcome(
+    action: &ServerDatabaseAction,
+    body: &Value,
+) -> Result<AdminOutcome, AdminFailure> {
+    let items = || body.as_array().ok_or(AdminFailure::ServerError);
+    match action {
+        ServerDatabaseAction::List => Ok(AdminOutcome::ServerDatabases(
+            items()?
+                .iter()
+                .filter_map(|d| {
+                    Some(ServerDatabase {
+                        spec: ServerDatabaseSpec {
+                            name: d["name"].as_str()?.to_string(),
+                            transform: d["transform"].as_str().map(String::from),
+                            one_filesystem: d["one_filesystem"].as_bool().unwrap_or(true),
+                            schedule: d["schedule"].as_str().map(String::from),
+                            roots: d["roots"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|r| {
+                                    Some(ServerRootSpec {
+                                        scan_path: r["scan_path"].as_str()?.to_string(),
+                                        published_path: r["published_path"].as_str()?.to_string(),
+                                        exclude: strings(&r["exclude"]),
+                                    })
+                                })
+                                .collect(),
+                        },
+                        managed_by: managed_by(&d["managed_by"]),
+                        schedule_managed_by: managed_by(&d["schedule_managed_by"]),
+                        remap_suggestions: remap_rules(&d["remap_suggestions"]),
+                    })
+                })
+                .collect(),
+        )),
+        ServerDatabaseAction::Status => Ok(AdminOutcome::ServerDatabaseStatuses(
+            items()?
+                .iter()
+                .filter_map(|d| {
+                    Some(ServerDatabaseStatus {
+                        name: d["name"].as_str()?.to_string(),
+                        state: ServerUpdateState::from_wire(d["update_state"].as_str()?)?,
+                        last_updated: d["last_updated"].as_u64(),
+                        entries: d["entries"].as_u64().unwrap_or(0),
+                    })
+                })
+                .collect(),
+        )),
+        ServerDatabaseAction::TriggerUpdate { .. } => Ok(AdminOutcome::UpdateStarted(
+            body["state"]
+                .as_str()
+                .and_then(ServerUpdateState::from_wire)
+                .ok_or(AdminFailure::ServerError)?,
+        )),
+        ServerDatabaseAction::History { name } => Ok(AdminOutcome::ServerUpdateHistory {
+            name: name.clone(),
+            records: items()?
+                .iter()
+                .filter_map(|u| {
+                    let outcome = match u["state"].as_str()? {
+                        "succeeded" => ServerUpdateOutcome::Succeeded {
+                            entries: u["entries"].as_u64().unwrap_or(0),
+                            error_count: u["error_count"].as_u64().unwrap_or(0),
+                            errors: u["errors"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|e| {
+                                    Some(ServerPathProblem {
+                                        path: e["path"].as_str()?.to_string(),
+                                        message: e["message"].as_str()?.to_string(),
+                                    })
+                                })
+                                .collect(),
+                        },
+                        "failed" => ServerUpdateOutcome::Failed {
+                            why: u["failure"].as_str().unwrap_or_default().to_string(),
+                        },
+                        _ => return None,
+                    };
+                    Some(ServerUpdateRecord {
+                        started: u["started"].as_u64()?,
+                        finished: u["finished"].as_u64()?,
+                        duration_ms: u["duration_ms"].as_u64().unwrap_or(0),
+                        trigger: ServerUpdateTrigger::from_wire(
+                            u["trigger"].as_str().unwrap_or_default(),
+                        ),
+                        outcome,
+                    })
+                })
+                .collect(),
+        }),
+        _ => Ok(AdminOutcome::Done),
+    }
+}
+
+fn managed_by(v: &Value) -> Option<ManagedBy> {
+    v.as_str().and_then(ManagedBy::from_wire)
+}
+
+fn remap_rules(v: &Value) -> Vec<ServerRemapSuggestion> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            Some(ServerRemapSuggestion {
+                from: r["from"].as_str()?.to_string(),
+                to: r["to"].as_str()?.to_string(),
+            })
+        })
+        .collect()
 }
 
 /// Pages of a picker search that are read at most.
