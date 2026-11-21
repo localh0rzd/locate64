@@ -3,8 +3,9 @@
 
 use locate64_core::TokenStorage;
 use locate64_core::settings_window::{
-    ConnectionFailure, ConnectionInfo, PickTarget, Platform, RevokeFailure, Secret, SettingsWindow,
-    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, SignInFailure,
+    AdminAction, AdminFailure, AdminOutcome, ConnectionFailure, ConnectionInfo, ListedUser,
+    PickTarget, Platform, RevokeFailure, Secret, SettingsWindow, SettingsWindowCommand as Cmd,
+    SettingsWindowEvent as Ev, SignInFailure,
 };
 use locate64_gui::desktop::{DesktopPlatform, PlatformError};
 use locate64_gui::secrets::{Keychain, SecretStore};
@@ -321,7 +322,8 @@ fn a_connection_test_reports_version_and_user() {
         tested(&f),
         Ok(ConnectionInfo {
             version: Some("1.2.3".into()),
-            username: "ann".into()
+            username: "ann".into(),
+            is_admin: false
         })
     );
     assert_eq!(f.server.seen()[1].token, "l64_tok");
@@ -472,6 +474,7 @@ fn adding_then_signing_out_of_a_server_walks_through_the_model() {
             remap_servers: Vec::new(),
             os_language: None,
             native_thumbnails: true,
+            admin_servers: Vec::new(),
         },
     )
     .unwrap();
@@ -1004,4 +1007,184 @@ fn fetching_remap_suggestions_reports_why_it_failed() {
     f.server
         .reply(Method::Get, "/api/v1/databases", 500, Value::Null);
     assert_eq!(failed(&f), Failure::Status(500));
+}
+
+fn admin(f: &Fixture, action: AdminAction) -> Result<AdminOutcome, AdminFailure> {
+    match f
+        .host
+        .execute(Cmd::AdminRequest {
+            server: URL.into(),
+            storage: TokenStorage::Keychain,
+            pin: None,
+            action: action.clone(),
+        })
+        .as_slice()
+    {
+        [
+            Ev::AdminResponded {
+                server,
+                call,
+                result,
+            },
+        ] => {
+            assert_eq!(server, URL);
+            assert_eq!(*call, action.call());
+            result.clone()
+        }
+        other => panic!("expected one answer, got {other:?}"),
+    }
+}
+
+#[test]
+fn admin_lists_users_with_the_bearer_token() {
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Get,
+        "/api/v1/users",
+        200,
+        json!([
+            {"name": "admin", "is_admin": true, "disabled": false},
+            {"name": "ann", "is_admin": false, "disabled": true},
+        ]),
+    );
+    assert_eq!(
+        admin(&f, AdminAction::ListUsers),
+        Ok(AdminOutcome::Users(vec![
+            ListedUser {
+                name: "admin".into(),
+                is_admin: true,
+                disabled: false
+            },
+            ListedUser {
+                name: "ann".into(),
+                is_admin: false,
+                disabled: true
+            },
+        ]))
+    );
+    assert_eq!(f.server.seen()[0].token, "l64_tok");
+}
+
+#[test]
+fn admin_creates_a_user_and_maps_a_taken_name() {
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Post,
+        "/api/v1/users",
+        201,
+        json!({"name": "cy", "is_admin": false, "disabled": false}),
+    );
+    let create = AdminAction::CreateUser {
+        name: "cy".into(),
+        password: Secret::new("pw"),
+    };
+    assert_eq!(admin(&f, create.clone()), Ok(AdminOutcome::Done));
+    assert_eq!(
+        f.server.seen()[0].body,
+        Some(json!({"name": "cy", "password": "pw"}))
+    );
+
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Post,
+        "/api/v1/users",
+        409,
+        json!({"code": "user_exists"}),
+    );
+    assert_eq!(admin(&f, create), Err(AdminFailure::UserExists));
+}
+
+#[test]
+fn admin_disables_and_resets_a_password_with_patch() {
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Patch,
+        "/api/v1/users/ann",
+        200,
+        json!({"name": "ann", "is_admin": false, "disabled": true}),
+    );
+    let disable = AdminAction::SetDisabled {
+        name: "ann".into(),
+        disabled: true,
+    };
+    assert_eq!(admin(&f, disable), Ok(AdminOutcome::Done));
+    assert_eq!(f.server.seen()[0].body, Some(json!({"disabled": true})));
+
+    let reset = AdminAction::ResetPassword {
+        name: "ann".into(),
+        password: Secret::new("new"),
+    };
+    assert_eq!(admin(&f, reset), Ok(AdminOutcome::Done));
+    assert_eq!(f.server.seen()[1].body, Some(json!({"password": "new"})));
+}
+
+#[test]
+fn admin_deletes_a_user_and_maps_the_failures() {
+    let delete = AdminAction::DeleteUser { name: "ann".into() };
+    let cases = [
+        (204, json!(null), Ok(AdminOutcome::Done)),
+        (404, json!(null), Err(AdminFailure::NotFound)),
+        (
+            409,
+            json!({"code": "admin_protected"}),
+            Err(AdminFailure::AdminProtected),
+        ),
+        (401, json!(null), Err(AdminFailure::NotSignedIn)),
+        (403, json!(null), Err(AdminFailure::NotAllowed)),
+        (
+            409,
+            json!({"code": "something_else"}),
+            Err(AdminFailure::ServerError),
+        ),
+        (400, json!(null), Err(AdminFailure::Invalid)),
+        (500, json!(null), Err(AdminFailure::ServerError)),
+    ];
+    for (status, body, expected) in cases {
+        let f = signed_in_fixture();
+        f.server
+            .reply(Method::Delete, "/api/v1/users/ann", status, body);
+        assert_eq!(admin(&f, delete.clone()), expected, "status {status}");
+    }
+    let f = signed_in_fixture();
+    assert_eq!(admin(&f, delete.clone()), Err(AdminFailure::Unreachable));
+    // no stored token: not signed in, without a request
+    let f = fixture();
+    assert_eq!(admin(&f, delete), Err(AdminFailure::NotSignedIn));
+    assert!(f.server.seen().is_empty());
+}
+
+#[test]
+fn admin_listing_with_a_404_is_a_server_error() {
+    let f = signed_in_fixture();
+    f.server
+        .reply(Method::Get, "/api/v1/users", 404, json!(null));
+    assert_eq!(
+        admin(&f, AdminAction::ListUsers),
+        Err(AdminFailure::ServerError)
+    );
+}
+
+#[test]
+fn a_connection_test_reports_whether_the_user_is_the_admin() {
+    let f = signed_in_fixture();
+    f.server
+        .reply(Method::Get, "/api/v1/version", 200, json!({"version": "1"}));
+    f.server.reply(
+        Method::Get,
+        "/api/v1/user",
+        200,
+        json!({"username": "admin", "is_admin": true}),
+    );
+    assert!(tested(&f).unwrap().is_admin);
+}
+
+#[test]
+fn admin_percent_encodes_user_names_in_the_path() {
+    let f = signed_in_fixture();
+    f.server
+        .reply(Method::Delete, "/api/v1/users/a%20b%2Fc", 204, Value::Null);
+    let delete = AdminAction::DeleteUser {
+        name: "a b/c".into(),
+    };
+    assert_eq!(admin(&f, delete), Ok(AdminOutcome::Done));
 }

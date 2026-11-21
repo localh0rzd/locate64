@@ -167,6 +167,7 @@ fn a_connection_status_reads_as_a_line() {
         ConnectionStatus::Reachable(ConnectionInfo {
             version: version.map(str::to_string),
             username: "ann".into(),
+            is_admin: false,
         })
     };
     assert_eq!(

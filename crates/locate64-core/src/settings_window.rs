@@ -5,6 +5,7 @@
 //! Edits go to a format-preserving TOML document so that comments, key order
 //! and unknown keys survive; validation is the core [`Config`] module's.
 
+mod admin;
 mod preferences;
 mod remap;
 mod schedule;
@@ -17,6 +18,11 @@ use crate::server_token::normalise_server_url;
 use crate::{
     Config, ConfigError, ConfigProblem, Fingerprint, RemapProblem, ServerDef, TokenStorage,
     TransformPreset,
+};
+use admin::AdminSection;
+pub use admin::{
+    AdminAction, AdminCall, AdminFailure, AdminOutcome, AdminServerView, AdminUserView, AdminView,
+    ListedUser,
 };
 use preferences::PreferencesSection;
 pub use preferences::{
@@ -64,6 +70,10 @@ pub struct Platform {
     pub os_language: Option<String>,
     /// Native: the thumbnail settings are shown (the web has none).
     pub native_thumbnails: bool,
+    /// Web: the Server the page belongs to when the signed-in User is its
+    /// Admin (the page knows from `GET /api/v1/user`). Natively empty: a
+    /// connection test (`ConnectionInfo::is_admin`) adds and drops Servers.
+    pub admin_servers: Vec<String>,
 }
 
 /// A password or API token: `Debug` never shows it.
@@ -138,6 +148,9 @@ pub struct ConnectionInfo {
     pub version: Option<String>,
     /// The User the stored token belongs to.
     pub username: String,
+    /// The User is the Server's Admin (`GET /api/v1/user`): the Server
+    /// administration section is shown for the Server.
+    pub is_admin: bool,
 }
 
 /// The state of a Server's connection test.
@@ -519,6 +532,70 @@ pub enum SettingsWindowEvent {
         /// The mount's path.
         mount: String,
     },
+    /// The window was shown. Natively, each signed-in Server is asked who
+    /// the token belongs to (`TestConnection`; the answer's `is_admin` decides
+    /// whether the Server administration section is shown), except Servers
+    /// whose certificate changed. The connection status shown is not touched.
+    Opened,
+    /// Admin: the Users of the Server are wanted (section opened, or Refresh).
+    /// Emits `AdminRequest { ListUsers }`.
+    AdminUsersRequested {
+        /// The Server's base URL.
+        server: String,
+    },
+    /// Admin: a User is to be created.
+    AdminUserCreateRequested {
+        /// The Server's base URL.
+        server: String,
+        /// The new User's name.
+        name: String,
+        /// Their password.
+        password: Secret,
+    },
+    /// Admin: a User is to be disabled or enabled.
+    AdminUserDisabledSet {
+        /// The Server's base URL.
+        server: String,
+        /// The User.
+        name: String,
+        /// Whether they are disabled afterwards.
+        disabled: bool,
+    },
+    /// Admin: a User's password is to be reset.
+    AdminPasswordResetRequested {
+        /// The Server's base URL.
+        server: String,
+        /// The User.
+        name: String,
+        /// Their new password.
+        password: Secret,
+    },
+    /// Admin: the delete button of a User; the Admin is asked to confirm.
+    AdminUserDeleteRequested {
+        /// The Server's base URL.
+        server: String,
+        /// The User.
+        name: String,
+    },
+    /// Admin: the deletion was confirmed.
+    AdminUserDeleteConfirmed {
+        /// The Server's base URL.
+        server: String,
+    },
+    /// Admin: the Admin backed out of the deletion.
+    AdminUserDeleteCancelled {
+        /// The Server's base URL.
+        server: String,
+    },
+    /// The host's answer to `AdminRequest`.
+    AdminResponded {
+        /// The Server's base URL.
+        server: String,
+        /// The call this answers (without any password).
+        call: AdminCall,
+        /// What the Server returned.
+        result: Result<AdminOutcome, AdminFailure>,
+    },
     /// Apply the edits.
     Apply,
     /// Discard the edits since the last Apply.
@@ -827,6 +904,18 @@ pub enum SettingsWindowCommand {
         /// The Server's pin, as for `SignIn`.
         pin: Option<Fingerprint>,
     },
+    /// Admin: call the Server's Admin endpoints with the Server's API token.
+    /// Answer with `AdminResponded` carrying `action.call()`.
+    AdminRequest {
+        /// The Server's base URL.
+        server: String,
+        /// Where the Server's API token is kept.
+        storage: TokenStorage,
+        /// The Server's pin, as for `SignIn`.
+        pin: Option<Fingerprint>,
+        /// The call.
+        action: AdminAction,
+    },
     /// The theme in effect changed (chosen, or the config was reloaded).
     ThemeChanged {
         /// The new theme.
@@ -1030,6 +1119,8 @@ pub struct ViewState {
     pub history: HistoryView,
     /// Native thumbnail settings; `None` on the web.
     pub thumbnails: Option<ThumbnailsView>,
+    /// Server administration; `None` unless the User is an Admin.
+    pub admin: Option<AdminView>,
 }
 
 /// A Root as edited. While `published_edited` is false the Published path
@@ -1197,6 +1288,7 @@ pub struct SettingsWindow {
     schedule: ScheduleSection,
     remap: RemapSection,
     preferences: PreferencesSection,
+    admin: AdminSection,
     /// Theme and language the host was last told (or started with).
     announced: preferences::Effective,
 }
@@ -1310,6 +1402,7 @@ impl SettingsWindow {
                 !platform.native_thumbnails,
                 platform.os_language.clone(),
             ),
+            admin: AdminSection::new(&platform.admin_servers),
             announced: preferences::Effective::default(),
             server_defs: Vec::new(),
             remap_problems: Vec::new(),
@@ -1421,6 +1514,65 @@ impl SettingsWindow {
                     .remove_mount_limit(&mut self.applied, &mount)
                 {
                     self.write_applied();
+                }
+            }
+            SettingsWindowEvent::Opened => {
+                if self.remap.is_web() {
+                    return;
+                }
+                let urls: Vec<String> = self.server_defs.iter().map(|s| s.url.clone()).collect();
+                for url in urls {
+                    if self.changed_certificate(&url).is_none() {
+                        self.probe_admin(&url);
+                    }
+                }
+            }
+            SettingsWindowEvent::AdminUsersRequested { server } => {
+                let action = self.admin.list(&server);
+                self.admin_call(&server, action);
+            }
+            SettingsWindowEvent::AdminUserCreateRequested {
+                server,
+                name,
+                password,
+            } => {
+                let action = self.admin.create(&server, &name, password);
+                self.admin_call(&server, action);
+            }
+            SettingsWindowEvent::AdminUserDisabledSet {
+                server,
+                name,
+                disabled,
+            } => {
+                let action = self.admin.set_disabled(&server, &name, disabled);
+                self.admin_call(&server, action);
+            }
+            SettingsWindowEvent::AdminPasswordResetRequested {
+                server,
+                name,
+                password,
+            } => {
+                let action = self.admin.reset_password(&server, &name, password);
+                self.admin_call(&server, action);
+            }
+            SettingsWindowEvent::AdminUserDeleteRequested { server, name } => {
+                self.admin.delete_requested(&server, &name)
+            }
+            SettingsWindowEvent::AdminUserDeleteConfirmed { server } => {
+                let action = self.admin.delete_answered(&server, true);
+                self.admin_call(&server, action);
+            }
+            SettingsWindowEvent::AdminUserDeleteCancelled { server } => {
+                self.admin.delete_answered(&server, false);
+            }
+            SettingsWindowEvent::AdminResponded {
+                server,
+                call,
+                result,
+            } => {
+                if self.admin.responded(&server, &call, result) {
+                    let list = self.admin.list(&server);
+                    self.admin_call(&server, list);
                 }
             }
             SettingsWindowEvent::RemapRuleAdded { server, from, to } => {
@@ -1752,7 +1904,15 @@ impl SettingsWindow {
                     .connections
                     .iter()
                     .any(|(u, c)| *u == url && *c == ConnectionStatus::Testing);
-                if !testing || self.signed_in_server(&url).is_none() {
+                if self.signed_in_server(&url).is_none() {
+                    return;
+                }
+                match &result {
+                    Ok(info) => self.admin.set_admin(&url, info.is_admin),
+                    Err(ConnectionFailure::Unauthorized) => self.admin.set_admin(&url, false),
+                    Err(_) => {}
+                }
+                if !testing {
                     return;
                 }
                 let status = match result {
@@ -1855,6 +2015,22 @@ impl SettingsWindow {
                 .map(|s| (s.url.clone(), s.remap.clone()))
                 .collect()
         }
+    }
+
+    /// Emits an Admin call, with the Server's token storage and pin (the web
+    /// has no Server entry: its defaults).
+    fn admin_call(&mut self, server: &str, action: Option<AdminAction>) {
+        let Some(action) = action else { return };
+        let (storage, pin) = self
+            .server(server)
+            .map(|d| (d.token_storage, d.tls_fingerprint))
+            .unwrap_or_default();
+        self.commands.push(SettingsWindowCommand::AdminRequest {
+            server: server.to_string(),
+            storage,
+            pin,
+            action,
+        });
     }
 
     /// Tells the host when the theme or language in effect changed.
@@ -2373,6 +2549,22 @@ impl SettingsWindow {
         }
         self.connections.retain(|(u, _)| *u != url);
         self.write_applied();
+        // who the new token belongs to: is the Admin section shown? Asked
+        // after the token is stored and the entry written.
+        self.probe_admin(&url);
+    }
+
+    /// Asks the Server who the signed-in token belongs to (`GET
+    /// /api/v1/user`), for `ConnectionInfo::is_admin`; the connection status
+    /// shown is not touched.
+    fn probe_admin(&mut self, url: &str) {
+        if let Some(server) = self.signed_in_server(url) {
+            self.commands.push(SettingsWindowCommand::TestConnection {
+                url: url.to_string(),
+                storage: server.token_storage,
+                pin: server.tls_fingerprint,
+            });
+        }
     }
 
     fn secret_store_failed(&mut self, url: &str) {
@@ -2520,6 +2712,7 @@ impl SettingsWindow {
             LeaveKind::SignOut => clear_token(&mut self.applied, &url),
         }
         self.connections.retain(|(u, _)| *u != url);
+        self.admin.set_admin(&url, false);
         self.write_applied();
     }
 
@@ -2632,6 +2825,7 @@ impl SettingsWindow {
             appearance: self.preferences.appearance_view(&self.applied),
             history: self.preferences.history_view(&self.applied),
             thumbnails: self.preferences.thumbnails_view(&self.applied),
+            admin: self.admin.view(),
         }
     }
 

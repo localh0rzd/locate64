@@ -9,8 +9,9 @@ use crate::server::{CancelSignal, Method, Request, TokenStore, Transport, endpoi
 use crate::sso::{SIGN_IN_TIMEOUT, SsoFlow};
 use locate64_core::TokenStorage;
 use locate64_core::settings_window::{
-    ConnectionFailure, ConnectionInfo, RemapRuleText, RemapSuggestionsFailure, RevokeFailure,
-    Secret, SettingsWindowCommand, SettingsWindowEvent, SignInFailure,
+    AdminAction, AdminFailure, AdminOutcome, ConnectionFailure, ConnectionInfo, ListedUser,
+    RemapRuleText, RemapSuggestionsFailure, RevokeFailure, Secret, SettingsWindowCommand,
+    SettingsWindowEvent, SignInFailure,
 };
 use locate64_core::{WriteMode as Mode, replace_user_file};
 use serde_json::json;
@@ -245,6 +246,21 @@ impl SettingsHost {
                 let result = self.remap_suggestions(&server, storage);
                 vec![SettingsWindowEvent::RemapSuggestionsReported { server, result }]
             }
+            SettingsWindowCommand::AdminRequest {
+                server,
+                storage,
+                // TODO(settings-window/16, pass 7): the GUI transport speaks plain HTTP only (see
+                // `SignIn` above), so a pin is not used yet.
+                pin: _,
+                action,
+            } => {
+                let result = self.admin(&server, storage, &action);
+                vec![SettingsWindowEvent::AdminResponded {
+                    server,
+                    call: action.call(),
+                    result,
+                }]
+            }
             SettingsWindowCommand::LoadRemapRules { .. } => Vec::new(),
             // Web only: the desktop keeps Remap rules in the config.
             SettingsWindowCommand::StoreRemapRules { .. } => Vec::new(),
@@ -433,6 +449,7 @@ impl SettingsHost {
             (200, Some(username)) => Ok(ConnectionInfo {
                 version,
                 username: username.to_string(),
+                is_admin: user.body["is_admin"].as_bool().unwrap_or(false),
             }),
             (401, _) => Err(ConnectionFailure::Unauthorized),
             // the model has no "Server error" failure: anything else the
@@ -478,6 +495,72 @@ impl SettingsHost {
         Ok(rules)
     }
 
+    /// One call to the Server's Admin endpoints (Users).
+    fn admin(
+        &self,
+        url: &str,
+        storage: TokenStorage,
+        action: &AdminAction,
+    ) -> Result<AdminOutcome, AdminFailure> {
+        let token = self
+            .secrets
+            .token(url, storage)
+            .ok_or(AdminFailure::NotSignedIn)?;
+        let is_list = matches!(action, AdminAction::ListUsers);
+        let user_path = |name: &str| format!("/api/v1/users/{}", path_segment(name));
+        let request = match action {
+            AdminAction::ListUsers => self.request(Method::Get, url, "/api/v1/users"),
+            AdminAction::CreateUser { name, password } => self
+                .request(Method::Post, url, "/api/v1/users")
+                .json(json!({"name": name, "password": password.expose()})),
+            AdminAction::SetDisabled { name, disabled } => self
+                .request(Method::Patch, url, &user_path(name))
+                .json(json!({"disabled": disabled})),
+            AdminAction::ResetPassword { name, password } => self
+                .request(Method::Patch, url, &user_path(name))
+                .json(json!({"password": password.expose()})),
+            AdminAction::DeleteUser { name } => self.request(Method::Delete, url, &user_path(name)),
+        }
+        .bearer(&token);
+        let response = self
+            .transport
+            .send(&request)
+            .map_err(|_| AdminFailure::Unreachable)?;
+        match response.status {
+            200 | 201 | 204 => {}
+            400 => return Err(AdminFailure::Invalid),
+            401 => return Err(AdminFailure::NotSignedIn),
+            403 => return Err(AdminFailure::NotAllowed),
+            // listing a User that is not there makes no sense: the Server is odd
+            404 if !is_list => return Err(AdminFailure::NotFound),
+            409 => {
+                return Err(match response.body["code"].as_str() {
+                    Some("user_exists") => AdminFailure::UserExists,
+                    Some("admin_protected") => AdminFailure::AdminProtected,
+                    _ => AdminFailure::ServerError,
+                });
+            }
+            _ => return Err(AdminFailure::ServerError),
+        }
+        if !is_list {
+            return Ok(AdminOutcome::Done);
+        }
+        let users = response
+            .body
+            .as_array()
+            .ok_or(AdminFailure::ServerError)?
+            .iter()
+            .filter_map(|u| {
+                Some(ListedUser {
+                    name: u["name"].as_str()?.to_string(),
+                    is_admin: u["is_admin"].as_bool().unwrap_or(false),
+                    disabled: u["disabled"].as_bool().unwrap_or(false),
+                })
+            })
+            .collect();
+        Ok(AdminOutcome::Users(users))
+    }
+
     fn revoke(&self, url: &str, token_id: i64, storage: TokenStorage) -> Result<(), RevokeFailure> {
         let token = self
             .secrets
@@ -493,6 +576,18 @@ impl SettingsHost {
             Ok(_) => Err(RevokeFailure::ServerError),
         }
     }
+}
+
+/// A User name as one URL path segment (percent-encoded).
+fn path_segment(name: &str) -> String {
+    name.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 /// The config file's text for the Settings model. A file that is not there is

@@ -247,10 +247,13 @@ fn storage(keychain: bool) -> TokenStorage {
 }
 
 fn config_text(cmds: &[Cmd]) -> String {
-    match cmds.last() {
-        Some(Cmd::WriteConfig { text, .. }) => text.clone(),
-        other => panic!("expected a config write last, got {other:?}"),
-    }
+    cmds.iter()
+        .rev()
+        .find_map(|c| match c {
+            Cmd::WriteConfig { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("a config write")
 }
 
 #[test]
@@ -274,7 +277,11 @@ fn only_the_sign_in_command_carries_the_password() {
     let cmds = w.drain_commands();
     assert!(matches!(
         cmds.as_slice(),
-        [Cmd::StoreSecret { .. }, Cmd::WriteConfig { .. }]
+        [
+            Cmd::StoreSecret { .. },
+            Cmd::WriteConfig { .. },
+            Cmd::TestConnection { .. }
+        ]
     ));
     assert!(!config_text(&cmds).contains("hunter2"));
     assert!(!w.view().server_sign_in_pending);
@@ -316,13 +323,24 @@ fn successful_sign_in_stores_the_token_in_the_keychain_and_writes_the_server_ent
     w.drain_commands();
     signed_in(&mut w);
     let cmds = w.drain_commands();
-    assert_eq!(cmds.len(), 2);
+    assert_eq!(cmds.len(), 3);
     assert_eq!(
         cmds[0],
         Cmd::StoreSecret {
             url: URL.into(),
             secret: Secret::new("l64_secret"),
             storage: TokenStorage::Keychain,
+        }
+    );
+    // the new token is asked who it belongs to (the Admin section), after it is
+    // stored and the entry written
+    assert!(matches!(cmds[1], Cmd::WriteConfig { .. }));
+    assert_eq!(
+        cmds[2],
+        Cmd::TestConnection {
+            url: URL.into(),
+            storage: TokenStorage::Keychain,
+            pin: None,
         }
     );
     let text = config_text(&cmds);
@@ -484,6 +502,7 @@ fn connection_test_shows_reachability_version_and_user() {
     let info = ConnectionInfo {
         version: Some("0.3.1".into()),
         username: "alice".into(),
+        is_admin: false,
     };
     w.send(Ev::ConnectionTested {
         url: URL.into(),
@@ -912,6 +931,7 @@ fn connection_results_are_accepted_only_while_testing_a_signed_in_server() {
     let info = ConnectionInfo {
         version: None,
         username: "alice".into(),
+        is_admin: false,
     };
     let mut w = connected(true);
     w.send(Ev::ConnectionTested {
@@ -997,10 +1017,13 @@ fn a_secret_store_failure_nobody_waits_for_is_ignored() {
 }
 
 fn write_id(cmds: &[Cmd]) -> u64 {
-    match cmds.last() {
-        Some(Cmd::WriteConfig { id, .. }) => *id,
-        other => panic!("expected a config write last, got {other:?}"),
-    }
+    cmds.iter()
+        .rev()
+        .find_map(|c| match c {
+            Cmd::WriteConfig { id, .. } => Some(*id),
+            _ => None,
+        })
+        .expect("a config write")
 }
 
 #[test]
@@ -1492,10 +1515,7 @@ fn a_reload_keeps_a_config_write_error_for_the_retry() {
     let mut w = with_keychain(true);
     sign_in(&mut w, "pw");
     signed_in(&mut w);
-    let id = match w.drain_commands().last() {
-        Some(Cmd::WriteConfig { id, .. }) => *id,
-        other => panic!("{other:?}"),
-    };
+    let id = write_id(&w.drain_commands());
     w.send(Ev::ConfigWriteFailed { id });
     assert!(w.view().config_write_error.is_some());
     w.send(Ev::ConfigReloaded {

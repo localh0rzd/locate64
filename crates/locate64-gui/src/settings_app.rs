@@ -159,6 +159,7 @@ pub fn open(env: &Environment) {
         // TODO(settings-window/16): ask the desktop platform (`locale()`) instead.
         os_language: std::env::var("LANG").ok(),
         native_thumbnails: true,
+        admin_servers: Vec::new(),
     };
     let model = match model::SettingsWindow::new(&text, platform) {
         Ok(m) => m,
@@ -208,6 +209,7 @@ pub fn open(env: &Environment) {
         })
     });
     dispatch(None);
+    dispatch(Some(Ev::Opened));
     watch_config(generation, env.config_path.clone(), text);
 }
 
@@ -327,9 +329,11 @@ fn dispatch(event: Option<Ev>) {
                 SettingsWindowCommand::CloseWindow => close = true,
                 // The dialog stays up as long as the user likes, and the browser
                 // sign-in waits for minutes (its cancel must get past it): neither
-                // may hold up the worker's other commands.
+                // may hold up the worker's other commands; nor may a connection test
+                // of a Server that does not answer (it takes up to 15 s to give up).
                 command @ (SettingsWindowCommand::PickFolder { .. }
-                | SettingsWindowCommand::SsoSignIn { .. }) => {
+                | SettingsWindowCommand::SsoSignIn { .. }
+                | SettingsWindowCommand::TestConnection { .. }) => {
                     let (generation, host) = (open.generation, open.host.clone());
                     std::thread::spawn(move || run(generation, &host, command));
                 }

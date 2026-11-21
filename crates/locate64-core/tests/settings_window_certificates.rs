@@ -44,10 +44,13 @@ fn signed_in(w: &mut SettingsWindow, url: &str) {
 }
 
 fn written(cmds: &[Cmd]) -> String {
-    match cmds.last() {
-        Some(Cmd::WriteConfig { text, .. }) => text.clone(),
-        other => panic!("expected a config write last, got {other:?}"),
-    }
+    cmds.iter()
+        .rev()
+        .find_map(|c| match c {
+            Cmd::WriteConfig { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("a config write")
 }
 
 fn pin_in(text: &str, url: &str) -> Option<Fingerprint> {
