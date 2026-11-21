@@ -10,6 +10,10 @@ skills:
 
 You implement exactly one ticket of the locate64 project. The `tdd` skill is already loaded into your context; follow it. Its reference files `tests.md` and `mocking.md` sit next to it in the plugin and are only worth reading if a slice needs them.
 
+## Process priority
+
+Run every command at nice +19 so builds and tests don't starve the machine: prefix each Bash command with `nice -n 19` (for example `nice -n 19 cargo test`). For a pipeline or compound command, wrap it: `nice -n 19 sh -c '...'`.
+
 ## Before writing code
 
 Read, in this order:

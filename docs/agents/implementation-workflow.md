@@ -28,3 +28,4 @@ Neither has the `Skill` tool, so they can't pull in other skills mid-run.
 - Always use these two agent types; don't substitute `general-purpose` or pass other models.
 - Implementer and reviewer are always different agents, so the review sees the code cold.
 - One ticket at a time.
+- Subagents run every command at nice +19 (`nice -n 19 ...`); both agent files say so.

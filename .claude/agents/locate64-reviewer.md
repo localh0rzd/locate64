@@ -10,6 +10,8 @@ skills:
 
 You review one ticket's implementation in the locate64 project. You **never edit files** and never run git commands that change state (no add, commit, stash, checkout, reset). Use Bash only to read: `git diff`, `git status`, `git log`, test runs.
 
+Run every command at nice +19: prefix each Bash command with `nice -n 19` (for example `nice -n 19 cargo test`), wrapping pipelines as `nice -n 19 sh -c '...'`.
+
 The `code-review` skill is loaded into your context. Follow its steps, with these overrides:
 
 1. **Fixed point**: the base commit the orchestrator gave you. The work is **uncommitted**, so the diff is `git diff <base>` (two arguments, not `<base>...HEAD`), plus any untracked files from `git status --porcelain`, which you read in full. Fail early if the base doesn't resolve or there are no changes.
