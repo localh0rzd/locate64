@@ -4,11 +4,11 @@
 
 **Blocked by:** 07 (Folder size benchmark at 10M Entries, native and WASM)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The cause of the native-versus-wasm gap is established with a measurement, not a guess
-- [ ] The native pass at 10M Entries is re-measured and recorded against the 20-50 ms target (met, or the remaining gap explained)
-- [ ] Hits, Folder size and Entry count are unchanged (the existing Folder size tests still pass natively and under wasm32-wasip1)
+- [x] The cause of the native-versus-wasm gap is established with a measurement, not a guess
+- [x] The native pass at 10M Entries is re-measured and recorded against the 20-50 ms target (met, or the remaining gap explained)
+- [x] Hits, Folder size and Entry count are unchanged (the existing Folder size tests still pass natively and under wasm32-wasip1)
 
 ## Comments
 
@@ -39,11 +39,11 @@ If no cheap fix brings the pass inside 50 ms, record the measured cause and the 
 - `Index::folder_size_pass_for_bench` and the `folder_size` bench: the timed body must stay "exactly the pass, including its allocation", so the before and after numbers can be compared.
 
 **Acceptance criteria:**
-- [ ] docs/benchmarks.md records the measurement that establishes the cause (for example page-fault counts, or pre-faulted versus fresh timings), not just a new number
-- [ ] The native pass at 10M Entries is re-measured with criterion's full configuration (not `--quick`) and recorded against the 20-50 ms target: met, or the remaining gap explained
-- [ ] The WASM pass is re-measured and recorded, to show it did not regress
-- [ ] All existing Folder size tests pass natively and under wasm32-wasip1 (Hits, Folder size and Entry count unchanged)
-- [ ] The native cache tests still pass, including the Index-version mismatch case
+- [x] docs/benchmarks.md records the measurement that establishes the cause (for example page-fault counts, or pre-faulted versus fresh timings), not just a new number
+- [x] The native pass at 10M Entries is re-measured with criterion's full configuration (not `--quick`) and recorded against the 20-50 ms target: met, or the remaining gap explained
+- [x] The WASM pass is re-measured and recorded, to show it did not regress
+- [x] All existing Folder size tests pass natively and under wasm32-wasip1 (Hits, Folder size and Entry count unchanged)
+- [x] The native cache tests still pass, including the Index-version mismatch case
 
 **Out of scope:**
 - Multithreading the pass (rayon or similar)

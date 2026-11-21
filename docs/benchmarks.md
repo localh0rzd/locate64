@@ -291,7 +291,7 @@ cargo test -p locate64-core --no-default-features --target wasm32-wasip1
 
 ## Folder size pass at 10M Entries (ticket folder-size/07; native target 20-50 ms)
 
-The pass (`derive_folder_totals`, one backwards sweep over the parent, kind and size columns) runs on every `Index::load` and on every `Index::open` that misses the Folder size cache (ticket 06), and always under wasm. The benches time it alone: load the Index once, then re-run the pass over its columns through the `#[doc(hidden)] Index::folder_size_pass_for_bench` hook. The timed body is exactly `derive_folder_totals`, including its allocation of the 10M-element totals vector (160 MB, 16 bytes per Entry), as a load does. The result is dropped outside the timed region (criterion `iter_with_large_drop`; the wasm example keeps each result until after the timing), because a load does not free it.
+The pass (`derive_folder_totals`, one backwards sweep over the parent, kind and size columns) runs on every `Index::load` and on every `Index::open` that misses the Folder size cache (ticket 06), and always under wasm. The benches time it alone: load the Index once, then re-run the pass over its columns through the `#[doc(hidden)] Index::folder_size_pass_for_bench` hook. The timed body is exactly `derive_folder_totals`, including its allocation of the totals (a 160 MB vector, 16 bytes per Entry, when this was first measured; since ticket folder-size/13 about 6 MB, for directories only), as a load does. The result is dropped outside the timed region (criterion `iter_with_large_drop`; the wasm example keeps each result until after the timing), because a load does not free it.
 
 - Date: 2026-11-19
 - CPU: Intel Core Ultra 5 235U, 14 hardware threads, 30 GB RAM. The pass is single-threaded in every build (no rayon), so thread count does not matter. Load average 2-4 from other apps: noisy, about +-20%.
@@ -299,13 +299,38 @@ The pass (`derive_folder_totals`, one backwards sweep over the parent, kind and 
 - Native: `--release`, criterion's **full configuration** (20 samples, 10 s; not `-- --quick`).
 - Wasm: `wasm32-wasip1`, `--release --no-default-features`, Node v26.13.0 (V8) via `scripts/wasm-runner.mjs`; best and median of 5 runs after `Index::load`. Not a browser.
 
-| Build | Pass at 10M Entries | Against the native target of 20-50 ms |
+| Build (before ticket folder-size/13, quiet machine) | Pass at 10M Entries | Against the native target of 20-50 ms |
 |---|---|---|
 | native | 90 ms (criterion 88-93 ms; the example built natively, one thread: min 86 ms, median 92 ms) | **missed**, about 2-4.5x over |
 | wasm | median 30.6 ms (min 29.6 ms) | measured against the native target: inside it |
 | wasm + simd128 | median 30.7 ms (min 30.3 ms) | measured against the native target: inside it |
 
-The 20-50 ms target is for native only; the wasm figures are given against it for reference. Wasm is faster than native here, which is unexpected: the pass is a random-access scatter into the 160 MB totals vector and cache misses should cost the same in both. A likely cause is the allocation (native `vec![FolderTotals::default(); n]` page-faults 160 MB of fresh memory on every run; wasm linear memory is already mapped after the first run). That is a hypothesis, not measured: see ticket folder-size/13 (`.scratch/folder-size/issues/13-folder-size-pass-native-cost.md`). Ticket 06's cache avoids the pass natively for a local Index, so the miss matters for the first open after an Update and for Synced and Export loads. No optimization was done in ticket 07.
+The 20-50 ms target is for native only; the wasm figures are given against it for reference. Ticket 06's cache avoids the pass natively for a local Index, so the miss matters for the first open after an Update and for Synced and Export loads.
+
+### Why native was slower than wasm, and the fix (ticket folder-size/13, measured 2026-11-21)
+
+`perf` is not installed here, so the cause was measured by timing the pass in one process (10M Entries, release, load average about 7, so everything is slower than the quiet-machine numbers above):
+
+| Variant | Time |
+|---|---|
+| fresh `vec![FolderTotals::default(); n]` + pass (the old pass, 3 runs) | 172-174 ms |
+| `vec![default; n]` alone (160 MB: allocate, write, page-fault) | 124 ms |
+| the sweep alone over a buffer already faulted in and re-zeroed | 58-59 ms |
+| `alloc_zeroed` + sweep | 217 ms (worse: the OS maps zero pages lazily, so the sweep takes the page faults) |
+
+So about 70% of the old native pass was the 160 MB of fresh memory, not the sweep; that confirms the hypothesis. `alloc_zeroed` does not help, as the sweep touches every page anyway. Wasm linear memory is already mapped after the first run, which is why it was fast.
+
+The fix shrinks the totals instead: totals are kept for directories only (about 1 Entry in 40; a file's totals are always zero), 4 MB at 10M Entries, with a rank index (one bit per Entry plus a count per 64 Entries, 1.9 MB) from an Entry position to its directory's slot. The sweep also sums each run of Entries that share a parent (siblings are adjacent in path order) in registers and adds it to the parent once. `Index::load` now rejects an Index whose parent is not a directory (the builder never produces one). The Folder size cache format is unchanged (one row per directory); a cache whose row count does not match is a miss.
+
+Measured the same way (criterion, full configuration, 10M Entries, same noisy machine, load average 8-10):
+
+| Step | Native pass |
+|---|---|
+| before (old pass, same session) | 195 ms (criterion 187-204 ms) |
+| totals for directories only | 93-99 ms |
+| plus batching runs of siblings and a byte-wise rank build | **42.6 ms (criterion 41.2-44.0 ms)**: inside the 20-50 ms target |
+
+Wasm (`wasm_bench run`, best and median of 5, same session and load, average 6-7): old pass min 63.4 ms, median 64.3 ms (second run 64.2 / 73.8 ms); new pass min 59.0-62.0 ms, median 59.7-63.0 ms. No regression. Both are about twice the 30 ms recorded above on a quiet machine; that is today's load, not the change.
 
 (An earlier run of this section timed a second sweep over the totals and the drop of the vector as well: native 110 ms, wasm 48-50 ms. Those numbers are superseded.)
 

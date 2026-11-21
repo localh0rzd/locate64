@@ -443,9 +443,10 @@ pub struct Index {
     /// folding, with its own offsets (folding can change byte lengths).
     case_folded_names: String,
     case_folded_offsets: Vec<u32>,
-    /// Derived at load, never serialized: per Entry, the sum of file sizes
-    /// beneath it and the number of Entries beneath it (0 for non-directories).
-    folder_totals: Vec<FolderTotals>,
+    /// Derived at load, never serialized: for each directory, the sum of file
+    /// sizes beneath it and the number of Entries beneath it. Non-directories
+    /// have none.
+    folder_totals: FolderTotalsByDir,
     /// The Transform the Index was built with (from its header, not the
     /// config), and its Folded names. Both are `None` without a Transform.
     transform_id: Option<String>,
@@ -477,7 +478,7 @@ fn valid_offsets(offsets: &[u32], names: &str) -> bool {
 
 /// The output of one Folder size pass; opaque, for the benchmarks only.
 #[doc(hidden)]
-pub struct FolderSizePass(#[allow(dead_code)] Vec<FolderTotals>);
+pub struct FolderSizePass(#[allow(dead_code)] FolderTotalsByDir);
 
 /// Derived totals for one directory.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -486,36 +487,155 @@ pub(crate) struct FolderTotals {
     pub(crate) entry_count: u64,
 }
 
+/// Totals for the directories only, in path order, with a rank index from an
+/// Entry position to its directory's slot. About 1 Entry in 40 is a directory
+/// and a file's totals are always zero, so this is a few MB where a
+/// per-Entry vector is 16 bytes per Entry (160 MB at 10M Entries, which
+/// costs more to allocate and fault in than the pass itself; see
+/// docs/benchmarks.md).
+pub(crate) struct FolderTotalsByDir {
+    totals: Vec<FolderTotals>,
+    /// One bit per Entry: whether it is a directory.
+    bits: Vec<u64>,
+    /// Per 64 Entries: the number of directories before them.
+    before: Vec<u32>,
+}
+
+impl FolderTotalsByDir {
+    /// The rank index for `kinds`, with every directory's totals zero.
+    fn new(kinds: &[EntryKind]) -> FolderTotalsByDir {
+        let mut bits = vec![0u64; kinds.len().div_ceil(64)];
+        let mut before = Vec::with_capacity(bits.len());
+        let mut dirs = 0u32;
+        for (w, chunk) in kinds.chunks(64).enumerate() {
+            before.push(dirs);
+            // Whole 8-Entry groups: a byte per Entry, gathered into one byte.
+            let mut word = 0u64;
+            for (g, eight) in chunk.chunks(8).enumerate() {
+                let mut byte = 0u8;
+                for (b, &k) in eight.iter().enumerate() {
+                    byte |= u8::from(k == EntryKind::Dir) << b;
+                }
+                word |= u64::from(byte) << (g * 8);
+            }
+            bits[w] = word;
+            dirs += word.count_ones();
+        }
+        FolderTotalsByDir {
+            totals: vec![FolderTotals::default(); dirs as usize],
+            bits,
+            before,
+        }
+    }
+
+    /// The same index over `totals` already derived or cached, one row per
+    /// directory; `None` if the row count does not match `kinds`.
+    fn with_totals(kinds: &[EntryKind], totals: Vec<FolderTotals>) -> Option<FolderTotalsByDir> {
+        let mut d = FolderTotalsByDir::new(kinds);
+        (d.totals.len() == totals.len()).then(|| {
+            d.totals = totals;
+            d
+        })
+    }
+
+    /// The slot of the directory at Entry position `i`; `i` must be a directory.
+    fn slot(&self, i: usize) -> usize {
+        let below = self.bits[i / 64] & ((1u64 << (i % 64)) - 1);
+        self.before[i / 64] as usize + below.count_ones() as usize
+    }
+
+    /// Adds `size` and `count` to the totals of the directory at position `p`.
+    fn add_to(
+        &mut self,
+        p: u32,
+        size: u64,
+        count: u64,
+        overflow: impl Fn() -> LoadError,
+    ) -> Result<(), LoadError> {
+        let slot = self.slot(p as usize);
+        let t = &mut self.totals[slot];
+        t.size = t.size.checked_add(size).ok_or_else(&overflow)?;
+        t.entry_count = t.entry_count.checked_add(count).ok_or_else(&overflow)?;
+        Ok(())
+    }
+
+    /// The totals of the directory at Entry position `i`; `i` must be a directory.
+    pub(crate) fn of_dir(&self, i: usize) -> FolderTotals {
+        self.totals[self.slot(i)]
+    }
+
+    fn len(&self) -> usize {
+        self.totals.len()
+    }
+
+    /// Heap bytes held: the totals and the rank index.
+    fn heap_bytes(&self) -> usize {
+        self.totals.len() * size_of::<FolderTotals>()
+            + self.bits.len() * size_of::<u64>()
+            + self.before.len() * size_of::<u32>()
+    }
+
+    /// The per-directory rows, in path order.
+    #[cfg(feature = "native")]
+    fn rows(&self) -> &[FolderTotals] {
+        &self.totals
+    }
+}
+
 /// One backwards pass in path order: every parent precedes its children, so
 /// by the time an Entry is visited its own totals are final and can be added
 /// to its parent. Symlinks and directories contribute no size of their own.
+/// Every parent is a directory (checked on load).
 fn derive_folder_totals(
     parents: &[u32],
     kinds: &[EntryKind],
     sizes: &[u64],
-) -> Result<Vec<FolderTotals>, LoadError> {
+) -> Result<FolderTotalsByDir, LoadError> {
     let overflow = || LoadError("folder size overflow");
-    let mut totals = vec![FolderTotals::default(); kinds.len()];
+    let mut out = FolderTotalsByDir::new(kinds);
+    // Slot of the next directory to be visited, counting down.
+    let mut next_slot = out.len();
+    // Siblings are adjacent in path order, so consecutive Entries mostly
+    // share a parent: their contributions are summed in registers and added
+    // to the parent's totals once per run (the sums only grow, so an overflow
+    // of a partial sum is an overflow of the total).
+    let mut run_parent = NO_PARENT;
+    let mut run_size = 0u64;
+    let mut run_count = 0u64;
     for i in (0..kinds.len()).rev() {
+        let (own, child_count) = match kinds[i] {
+            EntryKind::File => (sizes[i], 0),
+            EntryKind::Dir => {
+                if run_parent == i as u32 {
+                    out.add_to(run_parent, run_size, run_count, overflow)?;
+                    (run_parent, run_size, run_count) = (NO_PARENT, 0, 0);
+                }
+                next_slot -= 1;
+                let t = out.totals[next_slot];
+                (t.size, t.entry_count)
+            }
+            EntryKind::Link => (0, 0),
+        };
         let p = parents[i];
         if p == NO_PARENT {
             continue;
         }
-        let own = match kinds[i] {
-            EntryKind::File => sizes[i],
-            EntryKind::Dir => totals[i].size,
-            EntryKind::Link => 0,
-        };
-        let child_count = totals[i].entry_count;
-        let parent = &mut totals[p as usize];
-        parent.size = parent.size.checked_add(own).ok_or_else(overflow)?;
-        parent.entry_count = parent
-            .entry_count
+        if p != run_parent {
+            if run_parent != NO_PARENT {
+                out.add_to(run_parent, run_size, run_count, overflow)?;
+            }
+            (run_parent, run_size, run_count) = (p, 0, 0);
+        }
+        run_size = run_size.checked_add(own).ok_or_else(overflow)?;
+        run_count = run_count
             .checked_add(1)
             .and_then(|c| c.checked_add(child_count))
             .ok_or_else(overflow)?;
     }
-    Ok(totals)
+    if run_parent != NO_PARENT {
+        out.add_to(run_parent, run_size, run_count, overflow)?;
+    }
+    Ok(out)
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -840,14 +960,15 @@ impl Index {
             None
         };
         let offsets_ok = valid_offsets(&offsets, &names);
-        let valid_parents = parents
-            .iter()
-            .enumerate()
-            .all(|(i, &p)| p == NO_PARENT || (p as usize) < i);
+        let valid_parents = parents.iter().enumerate().all(|(i, &p)| {
+            p == NO_PARENT || ((p as usize) < i && kinds[p as usize] == EntryKind::Dir)
+        });
         if !offsets_ok || !valid_parents {
             return Err(LoadError("inconsistent columns"));
         }
-        let (folder_totals, totals) = match cached_totals(version, &kinds) {
+        let cached =
+            cached_totals(version, &kinds).and_then(|t| FolderTotalsByDir::with_totals(&kinds, t));
+        let (folder_totals, totals) = match cached {
             Some(t) => (t, TotalsSource::Cached),
             None => (
                 derive_folder_totals(&parents, &kinds, &sizes)?,
@@ -969,7 +1090,7 @@ impl Index {
             + (self.offsets.len() + self.case_folded_offsets.len()) * size_of::<u32>()
             + self.names.len()
             + self.case_folded_names.len()
-            + self.folder_totals.len() * size_of::<FolderTotals>()
+            + self.folder_totals.heap_bytes()
             + folded
     }
 
@@ -1121,7 +1242,7 @@ impl Index {
 
     /// Derived `FolderTotals` for a directory; `None` otherwise.
     pub(crate) fn folder_totals(&self, i: usize) -> Option<FolderTotals> {
-        (self.kinds[i] == EntryKind::Dir).then(|| self.folder_totals[i])
+        (self.kinds[i] == EntryKind::Dir).then(|| self.folder_totals.of_dir(i))
     }
 
     pub(crate) fn entry(&self, i: usize) -> Entry {
@@ -1200,8 +1321,8 @@ impl Index {
             write_totals_cache(
                 &cache_path,
                 index.version,
-                &index.kinds,
-                &index.folder_totals,
+                index.kinds.len(),
+                index.folder_totals.rows(),
             );
         }
         Ok(index)
@@ -1243,7 +1364,7 @@ fn checksum(bytes: &[u8]) -> u64 {
 }
 
 /// The cached totals for the Index of `version` with Entries of `kinds`, as
-/// one value per Entry (zero for non-directories), or `None` if there is no
+/// one value per directory in path order, or `None` if there is no
 /// cache for exactly that Index.
 #[cfg(feature = "native")]
 fn read_totals_cache(
@@ -1269,20 +1390,13 @@ fn read_totals_cache(
     if !r.0.is_empty() {
         return None;
     }
-    let mut rows = body.as_chunks::<16>().0.iter();
     Some(
-        kinds
+        body.as_chunks::<16>()
+            .0
             .iter()
-            .map(|&k| {
-                let row = if k == EntryKind::Dir {
-                    rows.next()
-                } else {
-                    None
-                };
-                row.map_or_else(FolderTotals::default, |c| FolderTotals {
-                    size: u64::from_le_bytes(c[..8].try_into().unwrap()),
-                    entry_count: u64::from_le_bytes(c[8..].try_into().unwrap()),
-                })
+            .map(|c| FolderTotals {
+                size: u64::from_le_bytes(c[..8].try_into().unwrap()),
+                entry_count: u64::from_le_bytes(c[8..].try_into().unwrap()),
             })
             .collect(),
     )
@@ -1293,20 +1407,18 @@ fn read_totals_cache(
 fn write_totals_cache(
     path: &std::path::Path,
     version: u64,
-    kinds: &[EntryKind],
+    entries: usize,
     totals: &[FolderTotals],
 ) {
-    let dirs = dir_count(kinds);
+    let dirs = totals.len();
     let mut out = Vec::with_capacity(20 + dirs * 16 + 8);
     out.extend_from_slice(TOTALS_MAGIC);
     out.extend_from_slice(&version.to_le_bytes());
-    out.extend_from_slice(&(kinds.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(entries as u32).to_le_bytes());
     out.extend_from_slice(&(dirs as u32).to_le_bytes());
-    for (k, t) in kinds.iter().zip(totals) {
-        if *k == EntryKind::Dir {
-            out.extend_from_slice(&t.size.to_le_bytes());
-            out.extend_from_slice(&t.entry_count.to_le_bytes());
-        }
+    for t in totals {
+        out.extend_from_slice(&t.size.to_le_bytes());
+        out.extend_from_slice(&t.entry_count.to_le_bytes());
     }
     let sum = checksum(&out);
     out.extend_from_slice(&sum.to_le_bytes());
@@ -1383,5 +1495,31 @@ mod tests {
                 assert_eq!(path_order(a, b), split_order(a, b), "{a:?} vs {b:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_parent_that_is_a_file_is_rejected() {
+        let mut b = IndexBuilder::new().version(1);
+        for (path, kind) in [
+            ("/r", EntryKind::Dir),
+            ("/r/a", EntryKind::File),
+            ("/r/b", EntryKind::File),
+        ] {
+            b.add(Entry {
+                published_path: path.into(),
+                kind,
+                size: 1,
+                mtime: 1,
+                btime: None,
+                flags: Default::default(),
+            });
+        }
+        let mut bytes = b.build().unwrap();
+        // Header: magic 4, format 4, version 8, id length 2 (no Transform id), count 4;
+        // then the parents column, one u32 per Entry. Make /r/b's parent /r/a.
+        let parents = 4 + 4 + 8 + 2 + 4;
+        bytes[parents + 8..parents + 12].copy_from_slice(&1u32.to_le_bytes());
+        let err = Index::load(bytes).err().expect("must be rejected");
+        assert_eq!(err.to_string(), "invalid index: inconsistent columns");
     }
 }

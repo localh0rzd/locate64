@@ -137,3 +137,35 @@ fn a_changed_file_in_a_new_index_updates_all_ancestors_only() {
     assert_eq!(folder(&after, "/r/b"), (Some(4), Some(1)));
     assert_eq!(folder(&before, "/r/b"), folder(&after, "/r/b"));
 }
+
+#[test]
+fn directory_totals_are_exact_across_many_directories() {
+    // 70 directories /d0../d69, each holding 3 files of size 2 and a link; /d0 also holds a nested directory with
+    // a file of size 5. The Entries span several 64-Entry blocks.
+    let mut entries = Vec::new();
+    for d in 0..70 {
+        entries.push(dir(&format!("/d{d}"), 1));
+        for f in 0..3 {
+            entries.push(file(&format!("/d{d}/f{f}"), 2, 1));
+        }
+        entries.push(link(&format!("/d{d}/l"), 1));
+    }
+    entries.push(dir("/d0/sub", 1));
+    entries.push(file("/d0/sub/x", 5, 1));
+    let index = index_of(entries);
+    let hits = index.search(&Query::parse("type:dir").unwrap());
+    assert_eq!(hits.len(), 71);
+    for h in hits {
+        let want = match h.published_path() {
+            "/d0" => (Some(11), Some(6)),
+            "/d0/sub" => (Some(5), Some(1)),
+            _ => (Some(6), Some(4)),
+        };
+        assert_eq!(
+            (h.folder_size(), h.entry_count()),
+            want,
+            "{}",
+            h.published_path()
+        );
+    }
+}
