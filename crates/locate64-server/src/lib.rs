@@ -215,12 +215,16 @@ pub struct ContentSettings {
     /// Bytes of a file a text preview decodes (default 64 KiB); a file with
     /// more is cut and marked truncated.
     pub text_preview_bytes: usize,
+    /// Entries of an archive a preview lists (default 1000); the rest are
+    /// only counted.
+    pub archive_listing_entries: usize,
 }
 
 impl Default for ContentSettings {
     fn default() -> Self {
         ContentSettings {
             text_preview_bytes: 64 * 1024,
+            archive_listing_entries: 1_000,
         }
     }
 }

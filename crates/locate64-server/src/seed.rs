@@ -313,6 +313,27 @@ fn take_count(
     take_whole(table, key, env_name, env, false)
 }
 
+/// A positive whole number of at most `max`; `unit` names what it counts in
+/// the error for a larger one.
+fn take_capped_count(
+    table: &mut toml::Table,
+    key: &str,
+    env_name: &str,
+    env: Env,
+    max: u64,
+    unit: &str,
+) -> Result<Option<u64>, StartError> {
+    let from_env = env(env_name).is_some();
+    let n = take_count(table, key, env_name, env)?;
+    match n {
+        Some(n) if n > max => Err(seed_error(
+            if from_env { env_name } else { key },
+            format!("{n} is above the limit of {max} {unit}"),
+        )),
+        n => Ok(n),
+    }
+}
+
 /// A whole number, zero included, from the seed file or its variable.
 fn take_count_or_zero(
     table: &mut toml::Table,
@@ -518,6 +539,9 @@ fn take_tls(table: &mut toml::Table, env: Env) -> Result<crate::Tls, StartError>
 /// The most bytes a text preview may be set to decode (16 MiB).
 const MAX_TEXT_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
 
+/// The most entries an archive listing may be set to return.
+const MAX_ARCHIVE_LISTING_ENTRIES: u64 = 100_000;
+
 /// Resolves the Server's settings from an optional seed file and the
 /// environment; a variable beats the file's value for the same setting.
 ///
@@ -544,6 +568,9 @@ const MAX_TEXT_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
 ///   default 8);
 /// - `LOCATE64_TEXT_PREVIEW_BYTES` / `text_preview_bytes` (bytes of a file a
 ///   text preview decodes, default 65536, at least 1, at most 16 MiB);
+/// - `LOCATE64_ARCHIVE_LISTING_ENTRIES` / `archive_listing_entries` (entries
+///   of an archive a preview lists, default 1000, at least 1, at most
+///   100000);
 /// - `LOCATE64_DATABASES`: comma-separated names of Databases to define or
 ///   override, besides those in the file (`[databases.<name>]`);
 /// - per Database, with `<NAME>` upper-cased and non-alphanumerics as `_`:
@@ -684,24 +711,25 @@ pub fn resolve(
         search.view_cache_views = usize::try_from(n).unwrap_or(usize::MAX);
     }
     let mut content = crate::ContentSettings::default();
-    if let Some(n) = take_count(
+    if let Some(n) = take_capped_count(
         &mut table,
         "text_preview_bytes",
         "LOCATE64_TEXT_PREVIEW_BYTES",
         env,
+        MAX_TEXT_PREVIEW_BYTES,
+        "bytes",
     )? {
-        if n > MAX_TEXT_PREVIEW_BYTES {
-            let setting = if env("LOCATE64_TEXT_PREVIEW_BYTES").is_some() {
-                "LOCATE64_TEXT_PREVIEW_BYTES"
-            } else {
-                "text_preview_bytes"
-            };
-            return Err(seed_error(
-                setting,
-                format!("{n} is above the limit of {MAX_TEXT_PREVIEW_BYTES} bytes"),
-            ));
-        }
         content.text_preview_bytes = n as usize;
+    }
+    if let Some(n) = take_capped_count(
+        &mut table,
+        "archive_listing_entries",
+        "LOCATE64_ARCHIVE_LISTING_ENTRIES",
+        env,
+        MAX_ARCHIVE_LISTING_ENTRIES,
+        "entries",
+    )? {
+        content.archive_listing_entries = n as usize;
     }
     let mut events = crate::EventSettings::default();
     if let Some(n) = take_count(

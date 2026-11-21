@@ -1,8 +1,11 @@
 //! Content module: what a file is (`sniff`) and what its first bytes say
-//! (`text_preview`). Shared by the Server and the native GUI so that a local
+//! (`text_preview`) and what an archive holds (`archive_listing`). Shared by the Server and the native GUI so that a local
 //! file previews the way a remote one does. It does no path resolution and
 //! no access checks: callers hand it bytes.
 use std::io::Read;
+
+mod archive;
+pub use archive::{ArchiveEntry, ArchiveError, ArchiveLimits, ArchiveListing, archive_listing};
 
 /// What a file is, from its extension and magic bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +97,7 @@ fn by_magic(head: &[u8]) -> Option<(ContentKind, Strength)> {
             || starts(b"7z\xbc\xaf\x27\x1c")
             || starts(b"\xfd7zXZ\0")
             || starts(b"\x28\xb5\x2f\xfd")
+            || starts(b"Rar!\x1a\x07")
             || at(257, b"ustar")
         {
             (Archive, Strong)
@@ -127,7 +131,9 @@ fn by_extension(name: &str) -> ContentKind {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "ico" | "avif" => Image,
         "svg" => Svg,
         "pdf" => Pdf,
-        "zip" | "tar" | "gz" | "tgz" | "xz" | "txz" | "zst" | "bz2" | "tbz2" | "7z" => Archive,
+        "zip" | "rar" | "tar" | "gz" | "tgz" | "xz" | "txz" | "zst" | "bz2" | "tbz2" | "7z" => {
+            Archive
+        }
         "mp3" | "ogg" | "oga" | "wav" | "flac" | "m4a" | "aac" | "opus" => Audio,
         "mp4" | "m4v" | "webm" | "mkv" | "avi" | "mov" => Video,
         _ => Other,
@@ -357,6 +363,9 @@ mod tests {
         assert_eq!(sniff("a.PDF", b""), ContentKind::Pdf);
         assert_eq!(sniff("a.pdf", b"%PDF-1.7"), ContentKind::Pdf);
         assert_eq!(sniff("a.bin", b"PK\x03\x04"), ContentKind::Archive);
+        // listed as an archive that cannot be listed, not as a binary file
+        assert_eq!(sniff("a.bin", b"Rar!\x1a\x07\0"), ContentKind::Archive);
+        assert_eq!(sniff("old.rar", b""), ContentKind::Archive);
         assert_eq!(sniff("a.svg", b"<svg/>"), ContentKind::Svg);
         assert_eq!(sniff("song.mp3", b""), ContentKind::Audio);
         assert_eq!(sniff("a.bin", b"RIFF\0\0\0\0WAVEfmt "), ContentKind::Audio);

@@ -15,6 +15,7 @@ use serde_json::Value;
 use std::path::Path;
 
 const LIMIT: usize = 100;
+const ARCHIVE_LIMIT: usize = 3;
 
 struct Harness {
     _server: locate64_server::RunningServer,
@@ -67,6 +68,64 @@ fn utf16_with_bom(text: &str, big_endian: bool) -> Vec<u8> {
     bytes
 }
 
+/// `names` ending in `/` are directories; file `n` holds `n.len()` bytes.
+fn zip_of(names: &[&str], encrypted: bool) -> Vec<u8> {
+    use std::io::Write;
+    use zip::unstable::write::FileOptionsExt;
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .last_modified_time(zip::DateTime::from_date_and_time(2023, 11, 14, 22, 13, 20).unwrap());
+    for name in names {
+        if name.ends_with('/') {
+            w.add_directory(*name, opts).unwrap();
+        } else if encrypted {
+            w.start_file(*name, opts.with_deprecated_encryption(b"pw").unwrap())
+                .unwrap();
+            w.write_all(name.as_bytes()).unwrap();
+        } else {
+            w.start_file(*name, opts).unwrap();
+            w.write_all(name.as_bytes()).unwrap();
+        }
+    }
+    w.finish().unwrap().into_inner()
+}
+
+fn tar_gz_of(names: &[&str]) -> Vec<u8> {
+    let mut b = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
+    for name in names {
+        let mut h = tar::Header::new_gnu();
+        h.set_mtime(1_700_000_000);
+        if name.ends_with('/') {
+            h.set_entry_type(tar::EntryType::Directory);
+            h.set_size(0);
+            b.append_data(&mut h, name, std::io::empty()).unwrap();
+        } else {
+            h.set_size(name.len() as u64);
+            b.append_data(&mut h, name, name.as_bytes()).unwrap();
+        }
+    }
+    b.into_inner().unwrap().finish().unwrap()
+}
+
+fn sevenz_of(names: &[&str]) -> Vec<u8> {
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+    let mut w = ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+    for name in names {
+        if name.ends_with('/') {
+            w.push_archive_entry::<&[u8]>(ArchiveEntry::new_directory(name), None)
+                .unwrap();
+        } else {
+            w.push_archive_entry(ArchiveEntry::new_file(name), Some(name.as_bytes()))
+                .unwrap();
+        }
+    }
+    w.finish().unwrap().into_inner()
+}
+
 async fn harness() -> Harness {
     use common::{dir, file, link};
     let fixtures = tempfile::tempdir().unwrap();
@@ -94,6 +153,18 @@ async fn harness() -> Harness {
     write(&scan.join("song.mp3"), b"ID3\x03\0\0\0\0\0\0");
     write(&scan.join("clip.mp4"), b"\0\0\0\x18ftypmp42\0\0\0\0");
     write(&scan.join("page.html"), b"<b>hi</b>");
+    let archives = [
+        ("small.zip", zip_of(&["a.txt", "dir/"], false)),
+        ("big.zip", zip_of(&["1", "2", "3", "4", "5"], false)),
+        ("secret.zip", zip_of(&["a.txt"], true)),
+        ("small.tar.gz", tar_gz_of(&["a.txt", "dir/"])),
+        ("small.7z", sevenz_of(&["a.txt", "dir/"])),
+        ("broken.zip", b"PK\x03\x04 this is not a zip".to_vec()),
+        ("notes.rar", b"Rar!\x1a\x07\0 old format".to_vec()),
+    ];
+    for (name, bytes) in &archives {
+        write(&scan.join(name), bytes);
+    }
     write(&scan.join("folder/a.txt"), b"aaaaaaaaaa");
     write(&scan.join("folder/sub/b.txt"), b"b");
     write(&scan.join("folder/secret/s.txt"), b"s");
@@ -114,6 +185,13 @@ async fn harness() -> Harness {
         file("/pub/song.mp3", 10, 1),
         file("/pub/clip.mp4", 16, 1),
         file("/pub/page.html", 9, 1),
+        file("/pub/small.zip", 1, 1),
+        file("/pub/big.zip", 1, 1),
+        file("/pub/secret.zip", 1, 1),
+        file("/pub/small.tar.gz", 1, 1),
+        file("/pub/small.7z", 1, 1),
+        file("/pub/broken.zip", 1, 1),
+        file("/pub/notes.rar", 1, 1),
         file("/pub/gone.txt", 3, 1),
         link("/pub/link", 1),
         dir("/pub/folder", 1),
@@ -156,6 +234,7 @@ async fn harness() -> Harness {
     let mut options = ServerOptions::new(state.path().to_path_buf(), seed);
     options.content = ContentSettings {
         text_preview_bytes: LIMIT,
+        archive_listing_entries: ARCHIVE_LIMIT,
     };
     let server = Server::start(options).await.unwrap();
     let http = reqwest::Client::new();
@@ -372,4 +451,70 @@ fn the_text_preview_limit_has_a_setting_and_a_variable_and_a_ceiling() {
     let o = ServerOptions::resolve(Some("text_preview_bytes = 16777216\n"), &none).unwrap();
     assert_eq!(o.content.text_preview_bytes, 16 * 1024 * 1024);
     assert!(ServerOptions::resolve(Some("text_preview_bytes = 0\n"), &none).is_err());
+}
+
+#[test]
+fn the_archive_listing_limit_has_a_setting_and_a_variable_and_a_ceiling() {
+    let none = |_: &str| None;
+    let o = ServerOptions::resolve(None, &none).unwrap();
+    assert_eq!(o.content.archive_listing_entries, 1000);
+    let o = ServerOptions::resolve(Some("archive_listing_entries = 50\n"), &none).unwrap();
+    assert_eq!(o.content.archive_listing_entries, 50);
+    let env = |k: &str| (k == "LOCATE64_ARCHIVE_LISTING_ENTRIES").then(|| "20".to_string());
+    let o = ServerOptions::resolve(Some("archive_listing_entries = 50\n"), &env).unwrap();
+    assert_eq!(o.content.archive_listing_entries, 20);
+    for bad in ["0", "100001", "many"] {
+        let env = |k: &str| (k == "LOCATE64_ARCHIVE_LISTING_ENTRIES").then(|| bad.to_string());
+        assert!(ServerOptions::resolve(None, &env).is_err(), "{bad}");
+    }
+    let o = ServerOptions::resolve(Some("archive_listing_entries = 100000\n"), &none).unwrap();
+    assert_eq!(o.content.archive_listing_entries, 100_000);
+    assert!(ServerOptions::resolve(Some("archive_listing_entries = 100001\n"), &none).is_err());
+}
+
+#[tokio::test]
+async fn zip_tar_gz_and_7z_archives_show_their_listing() {
+    let h = harness().await;
+    for path in ["/pub/small.zip", "/pub/small.tar.gz", "/pub/small.7z"] {
+        let p = h.preview(path).await;
+        assert_eq!(p["kind"], "archive", "{path}: {p}");
+        let entries = p["entries"].as_array().unwrap();
+        let names: Vec<_> = entries
+            .iter()
+            .map(|e| e["name"].as_str().unwrap().trim_end_matches('/'))
+            .collect();
+        assert_eq!(names, ["a.txt", "dir"], "{path}");
+        assert_eq!(entries[0]["size"], 5, "{path}");
+        assert_eq!(entries[0]["is_dir"], false, "{path}");
+        assert_eq!(entries[1]["is_dir"], true, "{path}");
+        assert_eq!(p["truncated"], false, "{path}");
+        assert_eq!(p["remaining"], 0, "{path}");
+    }
+    let p = h.preview("/pub/small.zip").await;
+    assert_eq!(p["entries"][0]["mtime"], 1_700_000_000);
+}
+
+#[tokio::test]
+async fn a_long_listing_is_cut_at_the_configured_limit_with_the_rest_counted() {
+    let h = harness().await;
+    let p = h.preview("/pub/big.zip").await;
+    assert_eq!(p["kind"], "archive");
+    assert_eq!(p["entries"].as_array().unwrap().len(), ARCHIVE_LIMIT);
+    assert_eq!(p["truncated"], true);
+    assert_eq!(p["remaining"], 2);
+    assert_eq!(p["remaining_exact"], true);
+}
+
+#[tokio::test]
+async fn encrypted_corrupt_and_unsupported_archives_say_why_there_is_no_listing() {
+    let h = harness().await;
+    for (path, reason) in [
+        ("/pub/secret.zip", "archive_encrypted"),
+        ("/pub/broken.zip", "archive_corrupt"),
+        ("/pub/notes.rar", "archive_unsupported"),
+    ] {
+        let p = h.preview(path).await;
+        assert_eq!(p["kind"], "none", "{path}: {p}");
+        assert_eq!(p["reason"], reason, "{path}");
+    }
 }

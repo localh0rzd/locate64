@@ -4,9 +4,15 @@
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Each format lists its fixture entries correctly
-- [ ] An archive over the limit returns the first N plus the remaining count
-- [ ] Encrypted and corrupt fixtures return their typed errors, not a 500
-- [ ] A crafted archive (huge entry count, deep nesting) stays within the time limit
+- [x] Each format lists its fixture entries correctly
+- [x] An archive over the limit returns the first N plus the remaining count
+- [x] Encrypted and corrupt fixtures return their typed errors, not a 500
+- [x] A crafted archive (huge entry count, deep nesting) stays within the time limit
+
+## Comments
+
+- `.rar` files (extension and `Rar!` magic) are sniffed as archives so that they preview as `archive_unsupported` instead of `binary`.
+- The archive descriptor has two additions UI tickets must handle: the reason `archive_limit` (a byte, time or memory limit stopped the listing before any entry; besides `archive_encrypted`, `archive_corrupt`, `archive_unsupported`) and the field `remaining_exact` (false when a limit stopped the count, so `remaining` is only a lower bound and "N more" should read "at least N more").
+- Encoded 7z headers are not bounded beyond the start-header check; see issue 12.

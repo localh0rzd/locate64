@@ -70,7 +70,12 @@ struct PreviewQuery {
 /// `GET databases/{db}/preview?path=…`: a JSON descriptor of what to show
 /// for the Entry: `text`, `image`, `pdf`, `audio` or `video` (the last four
 /// point at the raw-content URL), `folder`, or `none` with a reason
-/// (`binary`, `symlink`, `archive_unsupported`).
+/// (`binary`, `symlink`, or for an archive that cannot be listed
+/// `archive_encrypted`, `archive_corrupt`, `archive_unsupported` and
+/// `archive_limit`). An `archive` descriptor carries `entries` (`name`,
+/// `size`, `mtime` in Unix seconds or null, `is_dir`), `truncated`,
+/// `remaining` (entries not listed) and `remaining_exact` (false when a
+/// byte or time limit stopped the count, so there are at least that many).
 ///
 /// There are two shapes of "nothing to show". A descriptor
 /// `{"kind":"none","reason":…}` (200) says the Entry has no preview. An
@@ -78,8 +83,6 @@ struct PreviewQuery {
 /// served: 403 `no_content_permission` (the caller sees the Entry but lacks
 /// `content`, for folders too), 404 `file_missing` (indexed, gone from
 /// disk), plain 404 for anything that is not a visible Entry.
-/// `archive_unsupported` is a placeholder that the archive listings
-/// (content-access/03) replace.
 async fn preview(
     axum::extract::State(app): Shared,
     user: AuthUser,
@@ -100,7 +103,9 @@ fn describe(
     database: &str,
     path: &str,
 ) -> Result<serde_json::Value, ApiError> {
-    use locate64_core::content::{ContentKind, SNIFF_BYTES, sniff, text_preview};
+    use locate64_core::content::{
+        ArchiveError, ArchiveLimits, ContentKind, SNIFF_BYTES, archive_listing, sniff, text_preview,
+    };
     use serde_json::json;
     use std::io::Read;
 
@@ -145,7 +150,34 @@ fn describe(
         ContentKind::Pdf => media("pdf"),
         ContentKind::Audio => media("audio"),
         ContentKind::Video => media("video"),
-        ContentKind::Archive => json!({"kind": "none", "reason": "archive_unsupported"}),
+        ContentKind::Archive => {
+            use std::io::Seek;
+            opened.file.rewind().map_err(|_| ApiError::internal())?;
+            let limits = ArchiveLimits {
+                max_entries: app.deployment.content.archive_listing_entries,
+                ..ArchiveLimits::default()
+            };
+            match archive_listing(&opened.file, &opened.name, &limits) {
+                Ok(l) => json!({
+                    "kind": "archive",
+                    "entries": l.entries.iter().map(|e| json!({
+                        "name": e.name,
+                        "size": e.size,
+                        "mtime": e.mtime,
+                        "is_dir": e.is_dir,
+                    })).collect::<Vec<_>>(),
+                    "truncated": l.remaining > 0 || l.remaining_is_lower_bound,
+                    "remaining": l.remaining,
+                    "remaining_exact": !l.remaining_is_lower_bound,
+                }),
+                Err(e) => json!({"kind": "none", "reason": match e {
+                    ArchiveError::Encrypted => "archive_encrypted",
+                    ArchiveError::Corrupt => "archive_corrupt",
+                    ArchiveError::Unsupported => "archive_unsupported",
+                    ArchiveError::LimitExceeded => "archive_limit",
+                }}),
+            }
+        }
         ContentKind::Text | ContentKind::Other => {
             use std::io::Seek;
             opened.file.rewind().map_err(|_| ApiError::internal())?;
