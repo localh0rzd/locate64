@@ -759,7 +759,10 @@ fn a_local_answer_for_the_old_path_is_ignored_after_a_same_generation_switch() {
             b.build().unwrap()
         })
         .unwrap()
-        .search(&locate64_core::Query::parse("txt").unwrap())
+        .search_with(
+            &locate64_core::Query::parse("txt").unwrap(),
+            &locate64_core::SearchContext { now: 0 },
+        )
     };
     w.send(Ev::ServerPageReceived {
         generation: 1,
