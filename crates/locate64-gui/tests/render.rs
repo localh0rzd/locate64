@@ -227,6 +227,49 @@ mod window {
         assert!(!row.selected);
     }
 
+    fn folder_wire(path: &str, folder_size: Option<u64>) -> WireHit {
+        serde_json::from_value(json!({
+            "database": "media", "path": path, "type": "dir",
+            "flags": {"hidden": false, "system": false, "readonly": false, "symlink": false},
+            "size": null, "folder_size": folder_size, "entry_count": 3, "mtime": 0, "btime": null,
+            "name_match_ranges": [], "path_match_ranges": [],
+            "folded_name": null, "rank_class": "substring"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_folders_size_cell_shows_folder_size_with_an_indexed_size_hint_and_label() {
+        let w = server_window(
+            vec![
+                folder_wire("/x/shows", Some(3 * 1024 * 1024)),
+                wire("/x/shows.txt", 2048, &[], None),
+            ],
+            "shows",
+        );
+        let v = view_of(&w);
+        let folder = v.rows.iter().find(|r| r.hit.name() == "shows").unwrap();
+        let file = v.rows.iter().find(|r| r.hit.name() == "shows.txt").unwrap();
+        let folder = row_view(folder, &v.columns);
+        assert_eq!(folder.cells.size, "3.0 MiB");
+        assert_eq!(folder.size_tooltip, "indexed size");
+        assert_eq!(folder.size_label, "Size: 3.0 MiB indexed size");
+        let file = row_view(file, &v.columns);
+        assert_eq!(file.cells.size, "2.0 KiB");
+        assert_eq!(file.size_tooltip, "");
+        assert_eq!(file.size_label, "Size: 2.0 KiB");
+    }
+
+    #[test]
+    fn a_folder_without_a_folder_size_has_no_hint_and_no_dangling_label() {
+        let w = server_window(vec![folder_wire("/x/shows", None)], "shows");
+        let v = view_of(&w);
+        let row = row_view(&v.rows[0], &v.columns);
+        assert_eq!(row.cells.size, "");
+        assert_eq!(row.size_tooltip, "");
+        assert_eq!(row.size_label, "Size:");
+    }
+
     #[test]
     fn a_row_without_folded_name_has_no_marker_and_extras_follow_the_columns() {
         let mut w = server_window(vec![wire("/x/a.tar.gz", 1, &[], None)], "a");

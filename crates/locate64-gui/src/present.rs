@@ -63,6 +63,8 @@ impl slint::Model for RowsModel {
             source: view.cells.source.into(),
             extras: slint::ModelRc::new(slint::VecModel::from(extras)),
             path_tooltip: view.path_tooltip.into(),
+            size_tooltip: view.size_tooltip.into(),
+            size_label: view.size_label.into(),
             folded_name: view.folded_name.unwrap_or_default().into(),
             selected: view.selected,
             focused,

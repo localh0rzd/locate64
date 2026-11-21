@@ -843,3 +843,61 @@ fn selection_survives_the_synced_fallback() {
         [("m@a".to_string(), "/data/b.txt".to_string())]
     );
 }
+
+#[test]
+fn a_folder_and_a_file_inside_it_each_count_at_their_own_size() {
+    let index = index_of([
+        dir("/data", 1),
+        dir("/data/pics", 1),
+        file("/data/pics/pic-a", 7, 1),
+        file("/data/pics/pic-b", 1000, 1),
+    ]);
+    let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+    w.send(Ev::QueryChanged("pic".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: SourceId::new("home"),
+        hits: index.search(&Query::parse("pic").unwrap()),
+        capped: false,
+    });
+    click(&mut w, "home", "/data/pics", ClickModifier::Plain);
+    click(&mut w, "home", "/data/pics/pic-a", ClickModifier::Toggle);
+    let v = w.view();
+    assert_eq!(v.selection.count, 2);
+    assert_eq!(v.selection.total_size, 1007 + 7);
+}
+
+#[test]
+fn same_named_folders_of_two_sources_keep_their_own_folder_sizes() {
+    let a = index_of([dir("/d", 1), dir("/d/pics", 1), file("/d/pics/x", 10, 1)]);
+    let b = index_of([dir("/d", 1), dir("/d/pics", 1), file("/d/pics/y", 500, 1)]);
+    let mut w = SearchWindow::new(
+        vec![Source::local("a"), Source::local("b")],
+        Platform::default(),
+    );
+    w.send(Ev::QueryChanged("pics".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    for (id, idx) in [("a", &a), ("b", &b)] {
+        w.send(Ev::LocalHitsReceived {
+            generation: 1,
+            source: SourceId::new(id),
+            hits: idx.search(&Query::parse("pics").unwrap()),
+            capped: false,
+        });
+    }
+    let v = w.view();
+    let mut got: Vec<_> = v
+        .rows
+        .iter()
+        .map(|r| (r.source.as_str().to_string(), r.hit.folder_size()))
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [("a".to_string(), Some(10)), ("b".to_string(), Some(500))]
+    );
+    click(&mut w, "a", "/d/pics", ClickModifier::Plain);
+    click(&mut w, "b", "/d/pics", ClickModifier::Toggle);
+    assert_eq!(w.view().selection.total_size, 510);
+}

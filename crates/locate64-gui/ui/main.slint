@@ -14,6 +14,8 @@ export struct RowData {
     source: string,
     extras: [string],
     path-tooltip: string,
+    size-tooltip: string,
+    size-label: string,
     folded-name: string,
     selected: bool,
     /// The keyboard cursor row.
@@ -876,6 +878,8 @@ export component MainWindow inherits Window {
                                     // Only the cells of the layout in use take pointer input.
                                     if row.folded-name != "" && ((root.view-mode == ViewKind.details && x >= folded-cell.absolute-position.x && x < folded-cell.absolute-position.x + folded-cell.width) || (root.view-mode == ViewKind.list && x >= list-folded-cell.absolute-position.x && x < list-folded-cell.absolute-position.x + list-folded-cell.width)) {
                                         root.hint = row.folded-name;
+                                    } else if root.view-mode == ViewKind.details && row.size-tooltip != "" && x >= size-cell.absolute-position.x && x < size-cell.absolute-position.x + size-cell.width {
+                                        root.hint = row.size-tooltip;
                                     } else if root.view-mode == ViewKind.list || (x >= path-cell.absolute-position.x && x < path-cell.absolute-position.x + path-cell.width) {
                                         root.hint = row.path-tooltip;
                                     } else {
@@ -916,7 +920,10 @@ export component MainWindow inherits Window {
                             }
                             path-cell := Segments { segments: row.path-segments; horizontal-stretch: 4; }
                             if root.show-source-column : Text { text: row.source; overflow: elide; width: 140px; vertical-alignment: center; }
-                            Text { text: row.size; width: 90px; horizontal-alignment: right; vertical-alignment: center; }
+                            size-cell := Text {
+                                text: row.size; width: 90px; horizontal-alignment: right; vertical-alignment: center;
+                                accessible-label: row.size-label;
+                            }
                             Text { text: row.modified; width: 140px; vertical-alignment: center; }
                             for e in row.extras : Text { text: e; width: 100px; overflow: elide; vertical-alignment: center; }
                         }

@@ -540,3 +540,36 @@ fn keys_that_do_not_change_the_selection_do_not_recheck_paths() {
     assert_eq!(cmds.len(), 1, "{cmds:?}");
     assert!(matches!(cmds[0], Cmd::PersistViewSettings { .. }));
 }
+
+#[test]
+fn a_folder_becomes_the_preview_target_by_keyboard_like_a_file() {
+    let index = index_of([
+        dir("/data", 1),
+        dir("/data/pics.d", 1),
+        file("/data/pics.d/x", 40, 1),
+        file("/data/pics.txt", 5, 1),
+    ]);
+    let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+    w.send(Ev::QueryChanged("pics".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: SourceId::new("home"),
+        hits: index.search(&Query::parse("pics").unwrap()),
+        capped: false,
+    });
+    w.drain_commands();
+    let mut kinds = vec![];
+    for _ in 0..2 {
+        press(&mut w, Key::Down, NONE);
+        press(&mut w, Key::Space, NONE);
+        let v = w.view();
+        let target = v.preview_target.expect("a focused Hit is previewed");
+        assert_eq!(v.focused_hit.as_ref(), Some(&target.key()));
+        kinds.push(target.hit.kind());
+        // Close the Preview and move on to the next Hit.
+        press(&mut w, Key::Space, NONE);
+    }
+    assert!(kinds.contains(&locate64_core::EntryKind::Dir));
+    assert!(kinds.contains(&locate64_core::EntryKind::File));
+}

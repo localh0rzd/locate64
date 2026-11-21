@@ -414,3 +414,47 @@ fn sort_keys_and_directions_have_wire_names() {
     assert_eq!(Direction::Ascending.wire_name(), "asc");
     assert_eq!(Direction::Descending.wire_name(), "desc");
 }
+
+fn mixed_hits() -> Vec<locate64_core::Hit> {
+    let index = index_of([
+        dir("/d", 1),
+        dir("/d/r-dir", 2),
+        file("/d/r-dir/x", 30, 3),
+        file("/d/r-small", 5, 4),
+        file("/d/r-big", 100, 5),
+    ]);
+    index.search(&Query::parse("r-").unwrap())
+}
+
+#[test]
+fn the_sort_comparator_mixes_folders_at_folder_size_with_files() {
+    let mut hits = mixed_hits();
+    hits.sort_by(|a, b| compare_hits_by(Order::By(SortKey::Size, Direction::Ascending), a, b));
+    let names: Vec<_> = hits.iter().map(|h| h.name().to_string()).collect();
+    assert_eq!(names, ["r-small", "r-dir", "r-big"]);
+}
+
+#[test]
+fn size_sort_mixes_folders_and_files_of_a_server_source() {
+    let hits = mixed_hits();
+    let mut w = SearchWindow::new(
+        vec![Source::server("m@a", "a.test", "media")],
+        Platform::default(),
+    );
+    w.send(Ev::QueryChanged("r-".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::ServerPauseElapsed { generation: 1 });
+    w.drain_commands();
+    let total = hits.len() as u64;
+    w.send(Ev::ServerPageReceived {
+        generation: 1,
+        source: SourceId::new("m@a"),
+        offset: 0,
+        hits,
+        total,
+        capped: false,
+    });
+    w.send(Ev::ColumnClicked(Column::Size));
+    w.send(Ev::ColumnClicked(Column::Size));
+    assert_eq!(names(&w), ["r-big", "r-dir", "r-small"]);
+}

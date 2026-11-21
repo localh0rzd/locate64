@@ -205,6 +205,10 @@ pub struct RowView {
     pub path_segments: Vec<HighlightRun>,
     /// The Published path, shown as the Path cell's tooltip.
     pub path_tooltip: String,
+    /// The Size cell's tooltip: "indexed size" for a folder, empty for a file.
+    pub size_tooltip: String,
+    /// The Size cell's accessible label: "Size: 3.0 MiB indexed size".
+    pub size_label: String,
     /// The Folded name, when the Hit has one: a ≈ marker with this tooltip.
     pub folded_name: Option<String>,
     /// Texts of the optional columns, in the order of the shown columns.
@@ -246,8 +250,25 @@ fn extra_cell(hit: &Hit, column: Column) -> String {
 
 /// What to draw for `row` under the shown `columns`.
 pub fn row_view(row: &Row, columns: &[Column]) -> RowView {
+    let cells = row_cells(row);
+    // TODO(fluent): the "Size" label and the "indexed size" hint.
+    // Only a Hit that carries a Folder size has the hint.
+    let size_tooltip = if row.hit.folder_size().is_some() {
+        "indexed size"
+    } else {
+        ""
+    };
+    let mut size_label = String::from("Size:");
+    for part in [cells.size.as_str(), size_tooltip] {
+        if !part.is_empty() {
+            size_label.push(' ');
+            size_label.push_str(part);
+        }
+    }
     RowView {
-        cells: row_cells(row),
+        cells,
+        size_tooltip: size_tooltip.to_string(),
+        size_label,
         name_segments: highlight_segments(row.hit.name(), row.hit.name_match_ranges()),
         path_segments: highlight_segments(&row.path, &row.path_ranges),
         path_tooltip: row.hit.published_path().to_string(),
