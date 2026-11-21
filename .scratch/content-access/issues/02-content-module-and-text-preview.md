@@ -4,10 +4,14 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] UTF-8, UTF-16 (BOM) and Latin-1 fixtures decode; a binary fixture returns "binary"
-- [ ] Truncation flag set at the limit
-- [ ] Image, PDF, audio and video fixtures return descriptors with the content URL
-- [ ] Folder descriptor carries Entry count and Folder size from the caller's filtered view
-- [ ] A file deleted since the Update returns "no longer exists"; no `content` returns the permission reason
+- [x] UTF-8, UTF-16 (BOM) and Latin-1 fixtures decode; a binary fixture returns "binary"
+- [x] Truncation flag set at the limit
+- [x] Image, PDF, audio and video fixtures return descriptors with the content URL
+- [x] Folder descriptor carries Entry count and Folder size from the caller's filtered view
+- [x] A file deleted since the Update returns "no longer exists"; no `content` returns the permission reason
+
+## Comments
+
+- Folder previews also require the `content` Permission (403 `no_content_permission`), following the spec's "403 on every content endpoint", even though Folder size and Entry count are metadata the caller may already see. Flagged for the user to confirm.

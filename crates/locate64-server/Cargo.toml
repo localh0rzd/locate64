@@ -10,7 +10,7 @@ rust-version.workspace = true
 argon2 = "0.6.0"
 axum = "0.8.9"
 futures-core = "0.3.34"
-locate64-core = { path = "../locate64-core" }
+locate64-core = { path = "../locate64-core", features = ["content"] }
 rand = "0.10.4"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }

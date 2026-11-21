@@ -245,7 +245,7 @@ async fn without_credentials_the_endpoint_answers_401() {
 async fn a_metadata_only_user_gets_403_on_a_visible_entry() {
     let h = harness().await;
     let r = h.get(&h.meta, &[("path", "/pub/hello.txt")], &[]).await;
-    assert_eq!(code_of(r).await, (403, "forbidden".into()));
+    assert_eq!(code_of(r).await, (403, "no_content_permission".into()));
 }
 
 #[tokio::test]

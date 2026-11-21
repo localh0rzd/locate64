@@ -480,11 +480,13 @@ fn valid_offsets(offsets: &[u32], names: &str) -> bool {
 #[doc(hidden)]
 pub struct FolderSizePass(#[allow(dead_code)] FolderTotalsByDir);
 
-/// Derived totals for one directory.
+/// Derived totals for one directory: its Folder size and Entry count.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct FolderTotals {
-    pub(crate) size: u64,
-    pub(crate) entry_count: u64,
+pub struct FolderTotals {
+    /// Apparent size of every Entry beneath the directory.
+    pub size: u64,
+    /// Entries beneath the directory at any depth, not counting itself.
+    pub entry_count: u64,
 }
 
 /// Totals for the directories only, in path order, with a rank index from an
@@ -1265,6 +1267,20 @@ impl Index {
     /// found by binary search over the path order; `None` when the Index has
     /// no such Entry.
     pub fn find(&self, published_path: &str) -> Option<Entry> {
+        let (i, path) = self.position_of(published_path)?;
+        Some(self.entry_with_path(i, path))
+    }
+
+    /// The Folder size and Entry count of the directory at exactly
+    /// `published_path`; `None` when there is no such directory. Only the
+    /// Entries this Index holds are summed, so on a filtered view it is what
+    /// the viewer can see.
+    pub fn folder_totals_of(&self, published_path: &str) -> Option<FolderTotals> {
+        let (i, _) = self.position_of(published_path)?;
+        self.folder_totals(i)
+    }
+
+    fn position_of(&self, published_path: &str) -> Option<(usize, String)> {
         let target = nfc_cow(published_path);
         let (mut low, mut high) = (0, self.len());
         while low < high {
@@ -1273,7 +1289,7 @@ impl Index {
             match path_order(&path, &target) {
                 std::cmp::Ordering::Less => low = mid + 1,
                 std::cmp::Ordering::Greater => high = mid,
-                std::cmp::Ordering::Equal => return Some(self.entry_with_path(mid, path)),
+                std::cmp::Ordering::Equal => return Some((mid, path)),
             }
         }
         None

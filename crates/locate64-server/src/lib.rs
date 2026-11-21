@@ -56,6 +56,7 @@ pub struct ServerOptions {
     /// Updates) go; `None` writes one JSON line per record to stderr.
     pub audit: Option<AuditSink>,
     pub search: SearchSettings,
+    pub content: ContentSettings,
     pub updates: UpdateSettings,
     pub events: EventSettings,
     /// Forward-auth through a trusted header; off unless a header is named.
@@ -208,6 +209,22 @@ impl Default for SearchSettings {
     }
 }
 
+/// Limits of Server content access.
+#[derive(Clone, Debug)]
+pub struct ContentSettings {
+    /// Bytes of a file a text preview decodes (default 64 KiB); a file with
+    /// more is cut and marked truncated.
+    pub text_preview_bytes: usize,
+}
+
+impl Default for ContentSettings {
+    fn default() -> Self {
+        ContentSettings {
+            text_preview_bytes: 64 * 1024,
+        }
+    }
+}
+
 impl ServerOptions {
     /// Options for `data_dir` and `seed` that listen on an ephemeral
     /// loopback port with default settings and no log output; meant for
@@ -221,6 +238,7 @@ impl ServerOptions {
             log: Some(Arc::new(|_: &str| {})),
             audit: Some(Arc::new(|_: &AuditRecord| {})),
             search: SearchSettings::default(),
+            content: ContentSettings::default(),
             updates: UpdateSettings::default(),
             events: EventSettings::default(),
             header_auth: HeaderAuth::default(),
@@ -488,6 +506,7 @@ impl Server {
                 secure_cookies: acceptor.is_some(),
                 base_path: base_path.clone(),
                 events: options.events.clone(),
+                content: options.content.clone(),
                 header_auth: options.header_auth.clone(),
                 trusted_proxies: options.trusted_proxies.clone(),
                 oidc,

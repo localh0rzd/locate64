@@ -94,8 +94,8 @@ impl ApiError {
     }
 
     /// The User may see the Entry but lacks the `content` Permission.
-    pub fn forbidden() -> ApiError {
-        ApiError::new(StatusCode::FORBIDDEN, "forbidden")
+    pub fn no_content_permission() -> ApiError {
+        ApiError::new(StatusCode::FORBIDDEN, "no_content_permission")
     }
 
     /// The Entry is a folder or a symlink: it has no bytes to serve.

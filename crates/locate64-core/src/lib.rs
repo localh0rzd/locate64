@@ -7,6 +7,8 @@
 
 mod civil;
 mod config;
+#[cfg(feature = "content")]
+pub mod content;
 mod databases;
 mod fingerprint;
 #[cfg(feature = "native")]
@@ -45,8 +47,8 @@ pub use fsutil::{WriteMode, replace_user_file};
 pub use hit::{Hit, RankClass};
 pub use hit_json::{HitJson, WireHit};
 pub use index::{
-    BuildError, BuiltIndex, Entry, EntryFlags, EntryKind, FolderSizePass, Index, IndexBuilder,
-    LoadError,
+    BuildError, BuiltIndex, Entry, EntryFlags, EntryKind, FolderSizePass, FolderTotals, Index,
+    IndexBuilder, LoadError,
 };
 #[cfg(feature = "native")]
 pub use index::{OpenError, open_index};

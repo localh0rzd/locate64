@@ -24,7 +24,9 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::mpsc;
 
 pub fn routes() -> Router<Arc<AppState>> {
-    Router::new().route("/api/v1/databases/{name}/content", get(content))
+    Router::new()
+        .route("/api/v1/databases/{name}/content", get(content))
+        .route("/api/v1/databases/{name}/preview", get(preview))
 }
 
 #[derive(Deserialize)]
@@ -60,6 +62,106 @@ async fn content(
     ))
 }
 
+#[derive(Deserialize)]
+struct PreviewQuery {
+    path: Option<String>,
+}
+
+/// `GET databases/{db}/preview?path=…`: a JSON descriptor of what to show
+/// for the Entry: `text`, `image`, `pdf`, `audio` or `video` (the last four
+/// point at the raw-content URL), `folder`, or `none` with a reason
+/// (`binary`, `symlink`, `archive_unsupported`).
+///
+/// There are two shapes of "nothing to show". A descriptor
+/// `{"kind":"none","reason":…}` (200) says the Entry has no preview. An
+/// error body (the shared `{code, …}` shape) says the request cannot be
+/// served: 403 `no_content_permission` (the caller sees the Entry but lacks
+/// `content`, for folders too), 404 `file_missing` (indexed, gone from
+/// disk), plain 404 for anything that is not a visible Entry.
+/// `archive_unsupported` is a placeholder that the archive listings
+/// (content-access/03) replace.
+async fn preview(
+    axum::extract::State(app): Shared,
+    user: AuthUser,
+    Path(database): Path<String>,
+    Query(q): Query<PreviewQuery>,
+) -> Result<axum::Json<serde_json::Value>, ApiError> {
+    let path = q.path.ok_or_else(ApiError::invalid_request)?;
+    let descriptor =
+        tokio::task::spawn_blocking(move || describe(&app, &user.username, &database, &path))
+            .await
+            .map_err(|_| ApiError::internal())??;
+    Ok(axum::Json(descriptor))
+}
+
+fn describe(
+    app: &AppState,
+    username: &str,
+    database: &str,
+    path: &str,
+) -> Result<serde_json::Value, ApiError> {
+    use locate64_core::content::{ContentKind, SNIFF_BYTES, sniff, text_preview};
+    use serde_json::json;
+    use std::io::Read;
+
+    let Resolved { entry, index } = resolve(app, username, database, path)?;
+    match entry.kind {
+        EntryKind::Link => return Ok(json!({"kind": "none", "reason": "symlink"})),
+        EntryKind::Dir => {
+            // a directory Entry always has totals
+            let totals = index
+                .folder_totals_of(&entry.published_path)
+                .unwrap_or_default();
+            return Ok(json!({
+                "kind": "folder",
+                "entry_count": totals.entry_count,
+                "folder_size": totals.size,
+            }));
+        }
+        EntryKind::File => {}
+    }
+    let mut opened = open_entry(app, database, &entry)?;
+    let mut head = Vec::new();
+    (&mut opened.file)
+        .take(SNIFF_BYTES as u64)
+        .read_to_end(&mut head)
+        .map_err(|_| ApiError::internal())?;
+    let text_limit = app.deployment.content.text_preview_bytes;
+    // the raw-content URL as the client reaches it, under the base path
+    let url = || {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("path", &entry.published_path)
+            .finish();
+        format!(
+            "{}/api/v1/databases/{database}/content?{query}",
+            app.base_path()
+        )
+    };
+    let kind = sniff(&opened.name, &head);
+    let media = |kind: &str| json!({"kind": kind, "content_url": url()});
+    Ok(match kind {
+        // an SVG is shown through the browser's image path, which runs no script
+        ContentKind::Image | ContentKind::Svg => media("image"),
+        ContentKind::Pdf => media("pdf"),
+        ContentKind::Audio => media("audio"),
+        ContentKind::Video => media("video"),
+        ContentKind::Archive => json!({"kind": "none", "reason": "archive_unsupported"}),
+        ContentKind::Text | ContentKind::Other => {
+            use std::io::Seek;
+            opened.file.rewind().map_err(|_| ApiError::internal())?;
+            match text_preview(&opened.file, text_limit).map_err(|_| ApiError::internal())? {
+                Some(p) => json!({
+                    "kind": "text",
+                    "text": p.text,
+                    "encoding": p.encoding.label(),
+                    "truncated": p.truncated,
+                }),
+                None => json!({"kind": "none", "reason": "binary"}),
+            }
+        }
+    })
+}
+
 /// Whether `path` is a plain absolute Published path: segments only, none
 /// empty, `.` or `..`, no NUL, no trailing slash.
 fn plain_path(path: &str) -> Option<Vec<&str>> {
@@ -71,14 +173,22 @@ fn plain_path(path: &str) -> Option<Vec<&str>> {
     ok.then_some(segments)
 }
 
-/// Resolves and opens the file: Entry of the caller's view, `content`
-/// Permission, regular file inside its Root.
-fn open_for(
+/// An Entry the caller may read the content of, with the Roots to find it in.
+struct Resolved {
+    entry: locate64_core::Entry,
+    /// The caller's view of the Database's Index (Rule-set filtered).
+    index: Arc<locate64_core::Index>,
+}
+
+/// Resolves `path` for the caller: an Entry of the current Index version in
+/// their Rule-set filtered view, to which they hold the `content` Permission.
+/// Everything that serves bytes starts here.
+fn resolve(
     app: &AppState,
     username: &str,
     database: &str,
     path: &str,
-) -> Result<Opened, ApiError> {
+) -> Result<Resolved, ApiError> {
     plain_path(path).ok_or_else(ApiError::not_found)?;
     let only = [database.to_string()];
     let (databases, _) = app.databases_selected(username, Some(&only)).map_err(|e| {
@@ -92,21 +202,42 @@ fn open_for(
     let index = databases
         .indexes()
         .find(|i| i.database() == Some(database))
-        .ok_or_else(ApiError::not_found)?;
+        .ok_or_else(ApiError::not_found)?
+        .clone();
     let entry = index.find(path).ok_or_else(ApiError::not_found)?;
-    let path = entry.published_path.as_str();
 
     let effective = effective_all(&app.store, username, &only)?
         .remove(database)
         .ok_or_else(ApiError::not_found)?;
-    if effective.permission_at(path) != Some(Permission::Content) {
-        return Err(ApiError::forbidden());
+    if effective.permission_at(&entry.published_path) != Some(Permission::Content) {
+        return Err(ApiError::no_content_permission());
     }
+    Ok(Resolved { entry, index })
+}
+
+/// Resolves and opens the file: Entry of the caller's view, `content`
+/// Permission, regular file inside its Root.
+fn open_for(
+    app: &AppState,
+    username: &str,
+    database: &str,
+    path: &str,
+) -> Result<Opened, ApiError> {
+    let Resolved { entry, .. } = resolve(app, username, database, path)?;
     match entry.kind {
         EntryKind::File => {}
         EntryKind::Dir | EntryKind::Link => return Err(ApiError::not_downloadable(entry.kind)),
     }
+    open_entry(app, database, &entry)
+}
 
+/// Opens the file of a file Entry from its Root, without following symlinks.
+fn open_entry(
+    app: &AppState,
+    database: &str,
+    entry: &locate64_core::Entry,
+) -> Result<Opened, ApiError> {
+    let path = entry.published_path.as_str();
     let stored = app
         .store
         .database_definition(database)?

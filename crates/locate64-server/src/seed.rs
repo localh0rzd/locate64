@@ -515,6 +515,9 @@ fn take_tls(table: &mut toml::Table, env: Env) -> Result<crate::Tls, StartError>
     }
 }
 
+/// The most bytes a text preview may be set to decode (16 MiB).
+const MAX_TEXT_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Resolves the Server's settings from an optional seed file and the
 /// environment; a variable beats the file's value for the same setting.
 ///
@@ -539,6 +542,8 @@ fn take_tls(table: &mut toml::Table, env: Env) -> Result<crate::Tls, StartError>
 ///   least 1), `LOCATE64_SSE_MAX_STREAMS_PER_USER` /
 ///   `sse_max_streams_per_user` (event streams one User may hold at once,
 ///   default 8);
+/// - `LOCATE64_TEXT_PREVIEW_BYTES` / `text_preview_bytes` (bytes of a file a
+///   text preview decodes, default 65536, at least 1, at most 16 MiB);
 /// - `LOCATE64_DATABASES`: comma-separated names of Databases to define or
 ///   override, besides those in the file (`[databases.<name>]`);
 /// - per Database, with `<NAME>` upper-cased and non-alphanumerics as `_`:
@@ -677,6 +682,26 @@ pub fn resolve(
         env,
     )? {
         search.view_cache_views = usize::try_from(n).unwrap_or(usize::MAX);
+    }
+    let mut content = crate::ContentSettings::default();
+    if let Some(n) = take_count(
+        &mut table,
+        "text_preview_bytes",
+        "LOCATE64_TEXT_PREVIEW_BYTES",
+        env,
+    )? {
+        if n > MAX_TEXT_PREVIEW_BYTES {
+            let setting = if env("LOCATE64_TEXT_PREVIEW_BYTES").is_some() {
+                "LOCATE64_TEXT_PREVIEW_BYTES"
+            } else {
+                "text_preview_bytes"
+            };
+            return Err(seed_error(
+                setting,
+                format!("{n} is above the limit of {MAX_TEXT_PREVIEW_BYTES} bytes"),
+            ));
+        }
+        content.text_preview_bytes = n as usize;
     }
     let mut events = crate::EventSettings::default();
     if let Some(n) = take_count(
@@ -870,6 +895,7 @@ pub fn resolve(
         log: None,
         audit: None,
         search,
+        content,
         updates,
         events,
         header_auth,

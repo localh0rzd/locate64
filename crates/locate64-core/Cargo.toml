@@ -10,6 +10,9 @@ rust-version.workspace = true
 default = ["native"]
 # Filesystem-specific code (Scanner, Update, mmap, platform dirs); off for WASM.
 native = ["dep:dirs", "dep:memmap2", "dep:rayon", "dep:fs4"]
+# Content sniffing and text previews, shared by the Server and the GUI; no
+# path resolution or access checks. Off for WASM.
+content = ["native"]
 
 [dependencies]
 caseless = "0.2.2"

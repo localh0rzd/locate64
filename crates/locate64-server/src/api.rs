@@ -176,6 +176,7 @@ pub struct Deployment {
     /// The normalised base path (empty or `/a/b`), which scopes the cookie.
     pub base_path: crate::BasePath,
     pub events: crate::EventSettings,
+    pub content: crate::ContentSettings,
     pub header_auth: crate::HeaderAuth,
     pub trusted_proxies: crate::TrustedProxies,
     pub oidc: Option<crate::oidc::Oidc>,
@@ -1632,6 +1633,7 @@ mod tests {
                 secure_cookies: false,
                 base_path: crate::BasePath::default(),
                 events: crate::EventSettings::default(),
+                content: crate::ContentSettings::default(),
                 header_auth: crate::HeaderAuth::default(),
                 oidc: None,
                 trusted_proxies: crate::TrustedProxies::default(),
