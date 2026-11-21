@@ -5,6 +5,7 @@
 //! Edits go to a format-preserving TOML document so that comments, key order
 //! and unknown keys survive; validation is the core [`Config`] module's.
 
+mod access;
 mod admin;
 mod preferences;
 mod remap;
@@ -19,11 +20,16 @@ use crate::{
     Config, ConfigError, ConfigProblem, Fingerprint, RemapProblem, ServerDef, TokenStorage,
     TransformPreset,
 };
-use admin::AdminSection;
+pub use access::{
+    AccessAction, AccessEffect, AccessPermission, AccessRuleView, AccessView, DatabasePreview,
+    ListedRule, PickerEntry, PickerView, PreviewAccess, PreviewAllow, PreviewNode, PreviewNodeKind,
+    PreviewView, RuleSpec,
+};
 pub use admin::{
     AdminAction, AdminCall, AdminFailure, AdminOutcome, AdminServerView, AdminUserView, AdminView,
     ListedUser,
 };
+use admin::{AdminSection, problem};
 use preferences::PreferencesSection;
 pub use preferences::{
     AppearanceView, HISTORY_LIMIT_DEFAULT, HISTORY_LIMIT_MAX, HistoryView, MountLimitView,
@@ -584,6 +590,85 @@ pub enum SettingsWindowEvent {
     },
     /// Admin: the Admin backed out of the deletion.
     AdminUserDeleteCancelled {
+        /// The Server's base URL.
+        server: String,
+    },
+    /// Access rules: a User was chosen for rule editing. Emits
+    /// `AdminRequest { Access(ListRules) }` (and `ListDatabases` the first
+    /// time); the Admin has no rules and gets an error instead.
+    AccessUserSelected {
+        /// The Server's base URL.
+        server: String,
+        /// The User.
+        user: String,
+    },
+    /// Access rules: the rule list is filtered to one Database (all when
+    /// `None`). Nothing is sent.
+    AccessDatabaseSelected {
+        /// The Server's base URL.
+        server: String,
+        /// The Database.
+        database: Option<String>,
+    },
+    /// Access rules: a rule is to be added for the selected User.
+    AccessRuleAdded {
+        /// The Server's base URL.
+        server: String,
+        /// The Database.
+        database: String,
+        /// The subtree's Published path; `None` for the whole Database.
+        path: Option<String>,
+        /// Allow or deny.
+        effect: AccessEffect,
+        /// `metadata` or `content`.
+        permission: AccessPermission,
+    },
+    /// Access rules: a rule is to be replaced.
+    AccessRuleReplaced {
+        /// The Server's base URL.
+        server: String,
+        /// The rule's id.
+        id: i64,
+        /// The Database.
+        database: String,
+        /// The subtree's Published path; `None` for the whole Database.
+        path: Option<String>,
+        /// Allow or deny.
+        effect: AccessEffect,
+        /// `metadata` or `content`.
+        permission: AccessPermission,
+    },
+    /// Access rules: a rule is to be deleted.
+    AccessRuleRemoved {
+        /// The Server's base URL.
+        server: String,
+        /// The rule's id.
+        id: i64,
+    },
+    /// Access rules: the effective Rule set of the selected User is wanted,
+    /// for one Database or all.
+    AccessPreviewRequested {
+        /// The Server's base URL.
+        server: String,
+        /// The Database.
+        database: Option<String>,
+    },
+    /// Access rules: the subtree picker is opened on a Database, at its top.
+    AccessPickerOpened {
+        /// The Server's base URL.
+        server: String,
+        /// The Database.
+        database: String,
+    },
+    /// Access rules: the picker goes into a folder (or up, with `parent`).
+    AccessPickerEntered {
+        /// The Server's base URL.
+        server: String,
+        /// The folder's Published path.
+        path: String,
+    },
+    /// Access rules: the picker is closed.
+    AccessPickerClosed {
         /// The Server's base URL.
         server: String,
     },
@@ -1565,14 +1650,79 @@ impl SettingsWindow {
             SettingsWindowEvent::AdminUserDeleteCancelled { server } => {
                 self.admin.delete_answered(&server, false);
             }
+            SettingsWindowEvent::AccessUserSelected { server, user } => {
+                let is_admin = self.admin.is_admin_user(&server, &user);
+                let actions = match self.admin.access(&server) {
+                    Some(a) => a.select_user(&user, is_admin),
+                    None => Vec::new(),
+                };
+                for a in actions {
+                    self.admin_call(&server, Some(AdminAction::Access(a)));
+                }
+            }
+            SettingsWindowEvent::AccessDatabaseSelected { server, database } => {
+                if let Some(a) = self.admin.access(&server) {
+                    a.select_database(database);
+                }
+            }
+            SettingsWindowEvent::AccessRuleAdded {
+                server,
+                database,
+                path,
+                effect,
+                permission,
+            } => {
+                let action = self
+                    .admin
+                    .access(&server)
+                    .and_then(|a| a.add_rule(&database, path, effect, permission));
+                self.access_call(&server, action);
+            }
+            SettingsWindowEvent::AccessRuleReplaced {
+                server,
+                id,
+                database,
+                path,
+                effect,
+                permission,
+            } => {
+                let action = self
+                    .admin
+                    .access(&server)
+                    .and_then(|a| a.replace_rule(id, &database, path, effect, permission));
+                self.access_call(&server, action);
+            }
+            SettingsWindowEvent::AccessRuleRemoved { server, id } => {
+                let action = self.admin.access(&server).and_then(|a| a.remove_rule(id));
+                self.access_call(&server, action);
+            }
+            SettingsWindowEvent::AccessPreviewRequested { server, database } => {
+                let action = self
+                    .admin
+                    .access(&server)
+                    .and_then(|a| a.request_preview(database));
+                self.access_call(&server, action);
+            }
+            SettingsWindowEvent::AccessPickerOpened { server, database } => {
+                let action = self.admin.access(&server).map(|a| a.open_picker(&database));
+                self.access_call(&server, action);
+            }
+            SettingsWindowEvent::AccessPickerEntered { server, path } => {
+                let action = self.admin.access(&server).and_then(|a| a.enter(&path));
+                self.access_call(&server, action);
+            }
+            SettingsWindowEvent::AccessPickerClosed { server } => {
+                if let Some(a) = self.admin.access(&server) {
+                    a.close_picker();
+                }
+            }
             SettingsWindowEvent::AdminResponded {
                 server,
                 call,
                 result,
             } => {
-                if self.admin.responded(&server, &call, result) {
-                    let list = self.admin.list(&server);
-                    self.admin_call(&server, list);
+                for action in self.admin.responded(&server, &call, result) {
+                    self.admin_call(&server, Some(action));
                 }
             }
             SettingsWindowEvent::RemapRuleAdded { server, from, to } => {
@@ -2015,6 +2165,10 @@ impl SettingsWindow {
                 .map(|s| (s.url.clone(), s.remap.clone()))
                 .collect()
         }
+    }
+
+    fn access_call(&mut self, server: &str, action: Option<AccessAction>) {
+        self.admin_call(server, action.map(AdminAction::Access));
     }
 
     /// Emits an Admin call, with the Server's token storage and pin (the web

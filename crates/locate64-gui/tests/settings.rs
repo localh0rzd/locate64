@@ -3,9 +3,10 @@
 
 use locate64_core::TokenStorage;
 use locate64_core::settings_window::{
-    AdminAction, AdminFailure, AdminOutcome, ConnectionFailure, ConnectionInfo, ListedUser,
-    PickTarget, Platform, RevokeFailure, Secret, SettingsWindow, SettingsWindowCommand as Cmd,
-    SettingsWindowEvent as Ev, SignInFailure,
+    AccessAction, AccessEffect, AccessPermission, AdminAction, AdminFailure, AdminOutcome,
+    ConnectionFailure, ConnectionInfo, DatabasePreview, ListedRule, ListedUser, PickTarget,
+    Platform, PreviewAccess, PreviewAllow, RevokeFailure, RuleSpec, Secret, SettingsWindow,
+    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, SignInFailure,
 };
 use locate64_gui::desktop::{DesktopPlatform, PlatformError};
 use locate64_gui::secrets::{Keychain, SecretStore};
@@ -1187,4 +1188,391 @@ fn admin_percent_encodes_user_names_in_the_path() {
         name: "a b/c".into(),
     };
     assert_eq!(admin(&f, delete), Ok(AdminOutcome::Done));
+}
+
+fn access(f: &Fixture, action: AccessAction) -> Result<AdminOutcome, AdminFailure> {
+    admin(f, AdminAction::Access(action))
+}
+
+fn rule_spec(path: Option<&str>) -> RuleSpec {
+    RuleSpec {
+        database: "main".into(),
+        path: path.map(String::from),
+        effect: AccessEffect::Deny,
+        permission: AccessPermission::Content,
+    }
+}
+
+#[test]
+fn access_lists_databases_and_rules() {
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Get,
+        "/api/v1/databases",
+        200,
+        json!([{"name": "main", "entries": 3}, {"name": "other"}]),
+    );
+    assert_eq!(
+        access(&f, AccessAction::ListDatabases),
+        Ok(AdminOutcome::Databases(vec!["main".into(), "other".into()]))
+    );
+    f.server.reply(
+        Method::Get,
+        "/api/v1/users/ann/rules",
+        200,
+        json!([
+            {"id": 1, "database": "main", "path": "/r/pub", "effect": "allow", "permission": "content"},
+            {"id": 2, "database": "main", "path": null, "effect": "deny", "permission": "metadata"},
+        ]),
+    );
+    let Ok(AdminOutcome::Rules(rules)) = access(&f, AccessAction::ListRules { user: "ann".into() })
+    else {
+        panic!("rules")
+    };
+    assert_eq!(
+        rules,
+        vec![
+            ListedRule {
+                id: 1,
+                rule: RuleSpec {
+                    database: "main".into(),
+                    path: Some("/r/pub".into()),
+                    effect: AccessEffect::Allow,
+                    permission: AccessPermission::Content,
+                }
+            },
+            ListedRule {
+                id: 2,
+                rule: RuleSpec {
+                    database: "main".into(),
+                    path: None,
+                    effect: AccessEffect::Deny,
+                    permission: AccessPermission::Metadata,
+                }
+            },
+        ]
+    );
+}
+
+#[test]
+fn access_adds_replaces_and_deletes_rules() {
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Post,
+        "/api/v1/users/ann/rules",
+        201,
+        json!({"id": 3}),
+    );
+    let add = AccessAction::AddRule {
+        user: "ann".into(),
+        rule: rule_spec(Some("/r/x")),
+    };
+    assert_eq!(access(&f, add), Ok(AdminOutcome::Done));
+    assert_eq!(
+        f.server.seen()[0].body,
+        Some(json!({
+            "database": "main", "path": "/r/x", "effect": "deny", "permission": "content"
+        }))
+    );
+    f.server.reply(
+        Method::Put,
+        "/api/v1/users/ann/rules/3",
+        200,
+        json!({"id": 3}),
+    );
+    let replace = AccessAction::ReplaceRule {
+        user: "ann".into(),
+        id: 3,
+        rule: rule_spec(None),
+    };
+    assert_eq!(access(&f, replace), Ok(AdminOutcome::Done));
+    assert_eq!(
+        f.server.seen()[1].body,
+        Some(json!({
+            "database": "main", "path": null, "effect": "deny", "permission": "content"
+        }))
+    );
+    f.server.reply(
+        Method::Delete,
+        "/api/v1/users/ann/rules/3",
+        204,
+        Value::Null,
+    );
+    let delete = AccessAction::DeleteRule {
+        user: "ann".into(),
+        id: 3,
+    };
+    assert_eq!(access(&f, delete), Ok(AdminOutcome::Done));
+}
+
+#[test]
+fn access_maps_failures_of_a_rule_change() {
+    let add = AccessAction::AddRule {
+        user: "admin".into(),
+        rule: rule_spec(None),
+    };
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Post,
+        "/api/v1/users/admin/rules",
+        409,
+        json!({"code": "admin_protected"}),
+    );
+    assert_eq!(access(&f, add.clone()), Err(AdminFailure::AdminProtected));
+    let f = signed_in_fixture();
+    f.server
+        .reply(Method::Post, "/api/v1/users/admin/rules", 404, json!(null));
+    assert_eq!(access(&f, add.clone()), Err(AdminFailure::NotFound));
+    let f = signed_in_fixture();
+    f.server
+        .reply(Method::Post, "/api/v1/users/admin/rules", 400, json!(null));
+    assert_eq!(access(&f, add), Err(AdminFailure::Invalid));
+}
+
+#[test]
+fn access_previews_one_database_or_all() {
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Get,
+        "/api/v1/users/ann/effective-rules",
+        200,
+        json!([
+            {"database": "main", "access": "restricted",
+             "allow": [{"path": "/r/pub", "permission": "content"}],
+             "deny": ["/r/pub/secret"], "entries": 5},
+            {"database": "other", "access": "none", "allow": [], "deny": [], "entries": 0},
+            {"database": "new", "access": "full", "allow": [], "deny": [], "entries": null},
+        ]),
+    );
+    let all = AccessAction::Preview {
+        user: "ann".into(),
+        database: None,
+    };
+    assert_eq!(
+        access(&f, all),
+        Ok(AdminOutcome::Preview(vec![
+            DatabasePreview {
+                database: "main".into(),
+                access: PreviewAccess::Restricted,
+                allow: vec![PreviewAllow {
+                    path: "/r/pub".into(),
+                    permission: AccessPermission::Content
+                }],
+                deny: vec!["/r/pub/secret".into()],
+                entries: Some(5),
+            },
+            DatabasePreview {
+                database: "other".into(),
+                access: PreviewAccess::None,
+                allow: vec![],
+                deny: vec![],
+                entries: Some(0),
+            },
+            DatabasePreview {
+                database: "new".into(),
+                access: PreviewAccess::Full,
+                allow: vec![],
+                deny: vec![],
+                entries: None,
+            },
+        ]))
+    );
+    f.server.reply(
+        Method::Get,
+        "/api/v1/users/ann/effective-rules?database=a%20b",
+        200,
+        json!([]),
+    );
+    let one = AccessAction::Preview {
+        user: "ann".into(),
+        database: Some("a b".into()),
+    };
+    assert_eq!(access(&f, one), Ok(AdminOutcome::Preview(vec![])));
+}
+
+#[test]
+fn access_browses_directories_with_a_search_as_the_admin() {
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Post,
+        "/api/v1/search",
+        200,
+        json!({"hits": [
+            {"path": "/r/pub", "name": "pub", "type": "dir"},
+            {"path": "/r/pub/a", "name": "a", "type": "dir"},
+        ], "total": 2, "capped": false}),
+    );
+    let browse = AccessAction::BrowseDirectories {
+        database: "main".into(),
+        query: "type:dir path:/r/pub".into(),
+    };
+    assert_eq!(
+        access(&f, browse.clone()),
+        Ok(AdminOutcome::Directories {
+            paths: vec!["/r/pub".into(), "/r/pub/a".into()],
+            truncated: false
+        })
+    );
+    let sent = f.server.seen();
+    assert_eq!(sent[0].token, "l64_tok");
+    assert_eq!(
+        sent[0].body,
+        Some(json!({
+            "query": "type:dir path:/r/pub", "databases": ["main"], "sort": "path",
+            "stream": false
+        }))
+    );
+    // more Hits than the page carries
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Post,
+        "/api/v1/search",
+        200,
+        json!({"hits": [{"path": "/r", "type": "dir"}], "total": 5000, "capped": false}),
+    );
+    assert_eq!(
+        access(&f, browse),
+        Ok(AdminOutcome::Directories {
+            paths: vec!["/r".into()],
+            truncated: true
+        })
+    );
+}
+
+#[test]
+fn access_browsing_reads_further_pages_of_the_stored_result() {
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Post,
+        "/api/v1/search",
+        200,
+        json!({"result_id": "r1", "offset": 0,
+               "hits": [{"path": "/a", "type": "dir"}, {"path": "/a/x", "type": "file"}],
+               "total": 4, "capped": false}),
+    );
+    f.server.reply(
+        Method::Get,
+        "/api/v1/search/r1?offset=2",
+        200,
+        json!({"result_id": "r1", "offset": 2,
+               "hits": [{"path": "/b", "type": "dir"}, {"path": "/c", "type": "dir"}],
+               "total": 4, "capped": false}),
+    );
+    let browse = AccessAction::BrowseDirectories {
+        database: "main".into(),
+        query: "type:dir".into(),
+    };
+    assert_eq!(
+        access(&f, browse),
+        Ok(AdminOutcome::Directories {
+            paths: vec!["/a".into(), "/b".into(), "/c".into()],
+            truncated: false
+        })
+    );
+}
+
+#[test]
+fn access_browsing_stops_at_a_page_bound_and_says_so() {
+    let f = signed_in_fixture();
+    // every page claims more Hits to come
+    *f.server.hook.lock().unwrap() = Some(Box::new(|r: &Request| {
+        let offset: u64 = r
+            .url
+            .split("offset=")
+            .nth(1)
+            .and_then(|o| o.parse().ok())
+            .unwrap_or(0);
+        Some(Ok(Response {
+            status: 200,
+            body: json!({"result_id": "r1", "offset": offset,
+                         "hits": [{"path": format!("/d{offset}"), "type": "dir"}],
+                         "total": 100000, "capped": false}),
+            cookie: None,
+        }))
+    }));
+    let browse = AccessAction::BrowseDirectories {
+        database: "main".into(),
+        query: "type:dir".into(),
+    };
+    let Ok(AdminOutcome::Directories { paths, truncated }) = access(&f, browse) else {
+        panic!("directories")
+    };
+    assert!(truncated);
+    assert_eq!(paths.len(), 10);
+}
+
+#[test]
+fn access_browsing_a_capped_result_is_truncated_even_when_every_hit_is_kept() {
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Post,
+        "/api/v1/search",
+        200,
+        json!({"result_id": "r1", "offset": 0, "hits": [{"path": "/a", "type": "dir"}],
+               "total": 1, "capped": true}),
+    );
+    let browse = AccessAction::BrowseDirectories {
+        database: "main".into(),
+        query: "type:dir".into(),
+    };
+    assert_eq!(
+        access(&f, browse),
+        Ok(AdminOutcome::Directories {
+            paths: vec!["/a".into()],
+            truncated: true
+        })
+    );
+    // no request for a further page
+    assert_eq!(f.server.seen().len(), 1);
+}
+
+#[test]
+fn access_browsing_handles_an_expired_result_and_a_rejected_token_while_paging() {
+    let first = json!({"result_id": "r1", "offset": 0, "hits": [{"path": "/a", "type": "dir"}],
+                       "total": 3, "capped": false});
+    let browse = AccessAction::BrowseDirectories {
+        database: "main".into(),
+        query: "type:dir".into(),
+    };
+    let f = signed_in_fixture();
+    f.server
+        .reply(Method::Post, "/api/v1/search", 200, first.clone());
+    f.server.reply(
+        Method::Get,
+        "/api/v1/search/r1?offset=1",
+        410,
+        json!({"code": "result_expired"}),
+    );
+    assert_eq!(
+        access(&f, browse.clone()),
+        Ok(AdminOutcome::Directories {
+            paths: vec!["/a".into()],
+            truncated: true
+        })
+    );
+    let f = signed_in_fixture();
+    f.server.reply(Method::Post, "/api/v1/search", 200, first);
+    f.server
+        .reply(Method::Get, "/api/v1/search/r1?offset=1", 401, json!(null));
+    assert_eq!(access(&f, browse), Err(AdminFailure::NotSignedIn));
+}
+
+#[test]
+fn access_drops_a_rule_with_an_unknown_permission() {
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Get,
+        "/api/v1/users/ann/rules",
+        200,
+        json!([
+            {"id": 1, "database": "main", "path": null, "effect": "allow", "permission": "write"},
+            {"id": 2, "database": "main", "path": null, "effect": "allow", "permission": "metadata"},
+        ]),
+    );
+    let Ok(AdminOutcome::Rules(rules)) = access(&f, AccessAction::ListRules { user: "ann".into() })
+    else {
+        panic!("rules")
+    };
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].id, 2);
 }

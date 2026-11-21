@@ -44,7 +44,7 @@ impl RulePath {
     }
 
     /// Whether `path` is the rule's path or lies beneath it.
-    fn covers(&self, path: &str) -> bool {
+    pub fn covers(&self, path: &str) -> bool {
         path == self.0 || is_ancestor(&self.0, path)
     }
 }

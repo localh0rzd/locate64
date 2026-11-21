@@ -23,6 +23,7 @@
 //! then the confirmation `AdminUserDeleteConfirmed` / `AdminUserDeleteCancelled`.
 
 use super::Secret;
+use super::access::{AccessAction, AccessState, AccessView, DatabasePreview, ListedRule};
 use crate::message::Message;
 use std::collections::BTreeMap;
 
@@ -68,6 +69,8 @@ pub enum AdminAction {
         /// The User.
         name: String,
     },
+    /// An Access rules call (no password in it).
+    Access(AccessAction),
 }
 
 impl AdminAction {
@@ -84,6 +87,7 @@ impl AdminAction {
                 AdminCall::ResetPassword { name: name.clone() }
             }
             AdminAction::DeleteUser { name } => AdminCall::DeleteUser { name: name.clone() },
+            AdminAction::Access(a) => AdminCall::Access(a.clone()),
         }
     }
 }
@@ -116,6 +120,8 @@ pub enum AdminCall {
         /// The User.
         name: String,
     },
+    /// `AdminAction::Access`.
+    Access(AccessAction),
 }
 
 /// What a successful Admin call returned.
@@ -125,6 +131,21 @@ pub enum AdminOutcome {
     Users(Vec<ListedUser>),
     /// The change was made.
     Done,
+    /// The Databases' names, for `AccessAction::ListDatabases`.
+    Databases(Vec<String>),
+    /// A User's Access rules, for `AccessAction::ListRules`.
+    Rules(Vec<ListedRule>),
+    /// The effective Rule set per Database, for `AccessAction::Preview`.
+    Preview(Vec<DatabasePreview>),
+    /// The paths of the directories a picker search found, for
+    /// `AccessAction::BrowseDirectories`; `truncated` when the Server had
+    /// more Hits than it returned.
+    Directories {
+        /// The `path` of every directory Hit.
+        paths: Vec<String>,
+        /// The result was cut off.
+        truncated: bool,
+    },
 }
 
 /// Why an Admin call failed.
@@ -149,7 +170,7 @@ pub enum AdminFailure {
 }
 
 impl AdminFailure {
-    fn message(self) -> Message {
+    pub(super) fn message(self) -> Message {
         Message::plain(match self {
             AdminFailure::Unreachable => "settings-admin-error-unreachable",
             AdminFailure::NotSignedIn => "settings-admin-error-not-signed-in",
@@ -193,6 +214,8 @@ pub struct AdminServerView {
     pub error: Option<Message>,
     /// The User whose deletion awaits the Admin's confirmation.
     pub pending_delete: Option<String>,
+    /// The Access rules part.
+    pub access: AccessView,
 }
 
 /// The Server administration section; present only for an Admin.
@@ -208,6 +231,7 @@ struct ServerState {
     loading: bool,
     error: Option<Message>,
     pending_delete: Option<String>,
+    access: AccessState,
 }
 
 pub(super) struct AdminSection {
@@ -257,6 +281,7 @@ impl AdminSection {
                     loading: s.loading,
                     error: s.error.clone(),
                     pending_delete: s.pending_delete.clone(),
+                    access: s.access.view(),
                 })
                 .collect(),
         })
@@ -342,21 +367,30 @@ impl AdminSection {
         confirmed.then_some(AdminAction::DeleteUser { name })
     }
 
-    /// Takes the Server's answer; true when the Users should be listed again.
+    /// Takes the Server's answer; the calls that should follow (the Users
+    /// listed again after a change, the rules after a rule change).
     pub(super) fn responded(
         &mut self,
         server: &str,
         call: &AdminCall,
         result: Result<AdminOutcome, AdminFailure>,
-    ) -> bool {
+    ) -> Vec<AdminAction> {
         if result == Err(AdminFailure::NotSignedIn) {
             // the token is gone or rejected: no longer an Admin of the Server
             self.servers.remove(server);
-            return false;
+            return Vec::new();
         }
         let Some(state) = self.servers.get_mut(server) else {
-            return false;
+            return Vec::new();
         };
+        if let AdminCall::Access(action) = call {
+            return state
+                .access
+                .responded(action, result)
+                .into_iter()
+                .map(AdminAction::Access)
+                .collect();
+        }
         if matches!(call, AdminCall::ListUsers) {
             state.loading = false;
         }
@@ -364,17 +398,36 @@ impl AdminSection {
             Ok(AdminOutcome::Users(users)) => {
                 state.users = users;
                 state.error = None;
-                false
+                Vec::new()
             }
             Ok(AdminOutcome::Done) => {
                 state.error = None;
-                true
+                vec![AdminAction::ListUsers]
             }
-            Err(failure) => {
-                state.error = Some(failure.message());
-                false
+            other => {
+                state.error = Some(problem(other));
+                Vec::new()
             }
         }
+    }
+
+    /// The Access rules state of an administered Server.
+    pub(super) fn access(&mut self, server: &str) -> Option<&mut AccessState> {
+        self.servers.get_mut(server).map(|s| &mut s.access)
+    }
+
+    /// Whether the Server's User list marks `name` as the Admin.
+    pub(super) fn is_admin_user(&self, server: &str, name: &str) -> bool {
+        self.servers.get(server).is_some_and(|s| s.is_admin(name))
+    }
+}
+
+/// The error for an answer that is not the one the call expects: the failure
+/// itself, or a Server error for a success of the wrong kind.
+pub(super) fn problem(result: Result<AdminOutcome, AdminFailure>) -> Message {
+    match result {
+        Ok(_) => AdminFailure::ServerError.message(),
+        Err(failure) => failure.message(),
     }
 }
 

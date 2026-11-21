@@ -9,12 +9,13 @@ use crate::server::{CancelSignal, Method, Request, TokenStore, Transport, endpoi
 use crate::sso::{SIGN_IN_TIMEOUT, SsoFlow};
 use locate64_core::TokenStorage;
 use locate64_core::settings_window::{
-    AdminAction, AdminFailure, AdminOutcome, ConnectionFailure, ConnectionInfo, ListedUser,
-    RemapRuleText, RemapSuggestionsFailure, RevokeFailure, Secret, SettingsWindowCommand,
-    SettingsWindowEvent, SignInFailure,
+    AccessAction, AccessEffect, AccessPermission, AdminAction, AdminFailure, AdminOutcome,
+    ConnectionFailure, ConnectionInfo, DatabasePreview, ListedRule, ListedUser, PreviewAccess,
+    PreviewAllow, RemapRuleText, RemapSuggestionsFailure, RevokeFailure, RuleSpec, Secret,
+    SettingsWindowCommand, SettingsWindowEvent, SignInFailure,
 };
 use locate64_core::{WriteMode as Mode, replace_user_file};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -495,7 +496,7 @@ impl SettingsHost {
         Ok(rules)
     }
 
-    /// One call to the Server's Admin endpoints (Users).
+    /// One call to the Server's Admin endpoints (Users and Access rules).
     fn admin(
         &self,
         url: &str,
@@ -507,6 +508,7 @@ impl SettingsHost {
             .token(url, storage)
             .ok_or(AdminFailure::NotSignedIn)?;
         let is_list = matches!(action, AdminAction::ListUsers);
+        let rules_path = |user: &str| format!("/api/v1/users/{}/rules", path_segment(user));
         let user_path = |name: &str| format!("/api/v1/users/{}", path_segment(name));
         let request = match action {
             AdminAction::ListUsers => self.request(Method::Get, url, "/api/v1/users"),
@@ -520,6 +522,36 @@ impl SettingsHost {
                 .request(Method::Patch, url, &user_path(name))
                 .json(json!({"password": password.expose()})),
             AdminAction::DeleteUser { name } => self.request(Method::Delete, url, &user_path(name)),
+            AdminAction::Access(access) => match access {
+                AccessAction::ListDatabases => self.request(Method::Get, url, "/api/v1/databases"),
+                AccessAction::ListRules { user } => {
+                    self.request(Method::Get, url, &rules_path(user))
+                }
+                AccessAction::AddRule { user, rule } => self
+                    .request(Method::Post, url, &rules_path(user))
+                    .json(rule_json(rule)),
+                AccessAction::ReplaceRule { user, id, rule } => self
+                    .request(Method::Put, url, &format!("{}/{id}", rules_path(user)))
+                    .json(rule_json(rule)),
+                AccessAction::DeleteRule { user, id } => {
+                    self.request(Method::Delete, url, &format!("{}/{id}", rules_path(user)))
+                }
+                AccessAction::Preview { user, database } => {
+                    let mut path = format!("/api/v1/users/{}/effective-rules", path_segment(user));
+                    if let Some(database) = database {
+                        path = format!("{path}?database={}", path_segment(database));
+                    }
+                    self.request(Method::Get, url, &path)
+                }
+                AccessAction::BrowseDirectories { database, query } => self
+                    .request(Method::Post, url, "/api/v1/search")
+                    .json(json!({
+                        "query": query,
+                        "databases": [database],
+                        "sort": "path",
+                        "stream": false,
+                    })),
+            },
         }
         .bearer(&token);
         let response = self
@@ -542,6 +574,14 @@ impl SettingsHost {
             }
             _ => return Err(AdminFailure::ServerError),
         }
+        if let AdminAction::Access(access) = action {
+            return match access {
+                AccessAction::BrowseDirectories { .. } => {
+                    self.browse_pages(url, &token, &response.body)
+                }
+                other => access_outcome(other, &response.body),
+            };
+        }
         if !is_list {
             return Ok(AdminOutcome::Done);
         }
@@ -561,6 +601,63 @@ impl SettingsHost {
         Ok(AdminOutcome::Users(users))
     }
 
+    /// The directory Hits of a picker search: the first page and then, up to
+    /// `BROWSE_PAGES` pages in all, the later pages of the stored result
+    /// (`GET /api/v1/search/{id}?offset=`). `truncated` when Hits remain.
+    fn browse_pages(
+        &self,
+        url: &str,
+        token: &str,
+        first: &Value,
+    ) -> Result<AdminOutcome, AdminFailure> {
+        let mut paths = Vec::new();
+        let mut page = first.clone();
+        for n in 1..=BROWSE_PAGES {
+            let hits = page["hits"].as_array().ok_or(AdminFailure::ServerError)?;
+            paths.extend(
+                hits.iter()
+                    .filter(|h| h["type"].as_str() == Some("dir"))
+                    .filter_map(|h| h["path"].as_str().map(String::from)),
+            );
+            let offset = page["offset"].as_u64().unwrap_or(0) + hits.len() as u64;
+            let more = !hits.is_empty() && page["total"].as_u64().unwrap_or(0) > offset;
+            // a capped result has more Hits than the Server kept
+            let capped = page["capped"].as_bool().unwrap_or(false);
+            let id = page["result_id"].as_str().filter(|_| more);
+            let Some(id) = id else {
+                return Ok(AdminOutcome::Directories {
+                    paths,
+                    truncated: more || capped,
+                });
+            };
+            if n == BROWSE_PAGES {
+                break;
+            }
+            let request = self
+                .request(
+                    Method::Get,
+                    url,
+                    &format!("/api/v1/search/{}?offset={offset}", path_segment(id)),
+                )
+                .bearer(token);
+            let response = self
+                .transport
+                .send(&request)
+                .map_err(|_| AdminFailure::Unreachable)?;
+            match response.status {
+                200 => page = response.body,
+                // the stored result went away: what was read will do
+                410 => break,
+                401 => return Err(AdminFailure::NotSignedIn),
+                _ => return Err(AdminFailure::ServerError),
+            }
+        }
+        Ok(AdminOutcome::Directories {
+            paths,
+            truncated: true,
+        })
+    }
+
     fn revoke(&self, url: &str, token_id: i64, storage: TokenStorage) -> Result<(), RevokeFailure> {
         let token = self
             .secrets
@@ -578,7 +675,108 @@ impl SettingsHost {
     }
 }
 
-/// A User name as one URL path segment (percent-encoded).
+/// Pages of a picker search that are read at most.
+const BROWSE_PAGES: usize = 10;
+
+/// The body of a rule call.
+fn rule_json(rule: &RuleSpec) -> Value {
+    json!({
+        "database": rule.database,
+        "path": rule.path,
+        "effect": match rule.effect {
+            AccessEffect::Allow => "allow",
+            AccessEffect::Deny => "deny",
+        },
+        "permission": permission_name(rule.permission),
+    })
+}
+
+fn permission_name(p: AccessPermission) -> &'static str {
+    match p {
+        AccessPermission::Metadata => "metadata",
+        AccessPermission::Content => "content",
+    }
+}
+
+fn permission_of(v: &Value) -> Option<AccessPermission> {
+    match v.as_str()? {
+        "content" => Some(AccessPermission::Content),
+        "metadata" => Some(AccessPermission::Metadata),
+        _ => None,
+    }
+}
+
+/// What a successful Access rules call returned, from the response body.
+fn access_outcome(action: &AccessAction, body: &Value) -> Result<AdminOutcome, AdminFailure> {
+    let items = || body.as_array().ok_or(AdminFailure::ServerError);
+    match action {
+        AccessAction::ListDatabases => Ok(AdminOutcome::Databases(
+            items()?
+                .iter()
+                .filter_map(|d| d["name"].as_str().map(String::from))
+                .collect(),
+        )),
+        AccessAction::ListRules { .. } => Ok(AdminOutcome::Rules(
+            items()?
+                .iter()
+                .filter_map(|r| {
+                    Some(ListedRule {
+                        id: r["id"].as_i64()?,
+                        rule: RuleSpec {
+                            database: r["database"].as_str()?.to_string(),
+                            path: r["path"].as_str().map(String::from),
+                            effect: match r["effect"].as_str()? {
+                                "allow" => AccessEffect::Allow,
+                                "deny" => AccessEffect::Deny,
+                                _ => return None,
+                            },
+                            permission: permission_of(&r["permission"])?,
+                        },
+                    })
+                })
+                .collect(),
+        )),
+        AccessAction::Preview { .. } => Ok(AdminOutcome::Preview(
+            items()?
+                .iter()
+                .filter_map(|d| {
+                    Some(DatabasePreview {
+                        database: d["database"].as_str()?.to_string(),
+                        access: match d["access"].as_str()? {
+                            "none" => PreviewAccess::None,
+                            "full" => PreviewAccess::Full,
+                            "restricted" => PreviewAccess::Restricted,
+                            _ => return None,
+                        },
+                        allow: d["allow"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|a| {
+                                Some(PreviewAllow {
+                                    path: a["path"].as_str()?.to_string(),
+                                    permission: permission_of(&a["permission"])?,
+                                })
+                            })
+                            .collect(),
+                        deny: d["deny"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|p| p.as_str().map(String::from))
+                            .collect(),
+                        entries: d["entries"].as_u64(),
+                    })
+                })
+                .collect(),
+        )),
+        // a rule change (the picker's search is read in `browse_pages`):
+        // nothing in the body is used
+        _ => Ok(AdminOutcome::Done),
+    }
+}
+
+/// A name as one URL path segment, or query value (percent-encoded).
 fn path_segment(name: &str) -> String {
     name.bytes()
         .map(|b| match b {
