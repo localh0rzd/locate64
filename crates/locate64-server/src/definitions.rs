@@ -94,6 +94,7 @@ fn problem_of(e: ConfigError) -> String {
     match e {
         ConfigError::Syntax(m) => m,
         ConfigError::Invalid { problem, .. } => problem,
+        e @ ConfigError::InvalidRemap { .. } => e.to_string(),
     }
 }
 

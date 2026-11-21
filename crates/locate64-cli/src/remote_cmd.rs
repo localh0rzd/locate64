@@ -180,6 +180,7 @@ fn try_login(cli: &Cli, args: &LoginArgs) -> Result<u8, Stop> {
             token_storage: TokenStorage::File,
             // `None` leaves a stored pin alone
             tls_fingerprint: new_pin.clone(),
+            remap: Vec::new(),
         },
         &token,
     );

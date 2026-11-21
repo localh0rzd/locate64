@@ -154,6 +154,8 @@ pub fn open(env: &Environment) {
         config_path: Some(env.config_path.clone()),
         // TODO(settings-window/16): true once the host executes `locate64 schedule`.
         schedule_backend: false,
+        remap_in_web_storage: false,
+        remap_servers: Vec::new(),
     };
     let model = match model::SettingsWindow::new(&text, platform) {
         Ok(m) => m,

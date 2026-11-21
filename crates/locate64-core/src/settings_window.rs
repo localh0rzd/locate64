@@ -5,13 +5,22 @@
 //! Edits go to a format-preserving TOML document so that comments, key order
 //! and unknown keys survive; validation is the core [`Config`] module's.
 
+mod remap;
 mod schedule;
 
+pub use crate::RemapRuleText;
 use crate::config::{set_pin, set_server};
 pub use crate::message::{Message, MessageArg};
+use crate::search_window::PathState;
 use crate::server_token::normalise_server_url;
 use crate::{
-    Config, ConfigError, ConfigProblem, Fingerprint, ServerDef, TokenStorage, TransformPreset,
+    Config, ConfigError, ConfigProblem, Fingerprint, RemapProblem, ServerDef, TokenStorage,
+    TransformPreset,
+};
+use remap::{RemapChange, RemapSection, problem_message, write_rules};
+pub use remap::{
+    RemapRuleView, RemapServerView, RemapSuggestionView, RemapSuggestionsFailure, RemapTestView,
+    RemapView,
 };
 use schedule::ScheduleSection;
 pub use schedule::{
@@ -38,6 +47,12 @@ pub struct Platform {
     /// Whether the host can register an OS timer (`locate64 schedule`); when
     /// not, the Schedule section is disabled and says why.
     pub schedule_backend: bool,
+    /// Web: Remap rules live in the browser, not in the config; edits emit
+    /// `StoreRemapRules` and the host loads them with `RemapRulesLoaded`.
+    pub remap_in_web_storage: bool,
+    /// Web: the Servers whose Remap rules are kept in the browser (the web
+    /// app has one, its own). The model asks for each with `LoadRemapRules`.
+    pub remap_servers: Vec<String>,
 }
 
 /// A password or API token: `Debug` never shows it.
@@ -367,6 +382,94 @@ pub enum SettingsWindowEvent {
         /// Whether it worked.
         result: Result<(), ScheduleFailure>,
     },
+    /// A Remap rule was added at the end of the Server's list. Refused, with
+    /// `RemapServerView::error`, when malformed.
+    RemapRuleAdded {
+        /// The Server's base URL.
+        server: String,
+        /// The Published-path prefix.
+        from: String,
+        /// The target on this machine.
+        to: String,
+    },
+    /// The Remap rule at `index` was edited.
+    RemapRuleEdited {
+        /// The Server's base URL.
+        server: String,
+        /// The rule's position.
+        index: usize,
+        /// The Published-path prefix.
+        from: String,
+        /// The target on this machine.
+        to: String,
+    },
+    /// The Remap rule at `index` was deleted.
+    RemapRuleRemoved {
+        /// The Server's base URL.
+        server: String,
+        /// The rule's position.
+        index: usize,
+    },
+    /// The rule at `index` was moved to position `to_index` (drag, or
+    /// Alt+Up / Alt+Down); the others keep their order.
+    RemapRuleMoved {
+        /// The Server's base URL.
+        server: String,
+        /// Where the rule is.
+        index: usize,
+        /// Where it goes.
+        to_index: usize,
+    },
+    /// The "test a path" box changed.
+    RemapTestPathEdited {
+        /// The Server's base URL.
+        server: String,
+        /// The Published path typed.
+        path: String,
+    },
+    /// "Import suggested rules" was pressed. Emits `FetchRemapSuggestions`.
+    RemapImportRequested {
+        /// The Server's base URL.
+        server: String,
+    },
+    /// The host's answer to `FetchRemapSuggestions`.
+    RemapSuggestionsReported {
+        /// The Server's base URL.
+        server: String,
+        /// The suggestions, or why there are none.
+        result: Result<Vec<RemapRuleText>, RemapSuggestionsFailure>,
+    },
+    /// A suggestion's check box was toggled (not those already in the list).
+    RemapSuggestionToggled {
+        /// The Server's base URL.
+        server: String,
+        /// The suggestion's position in `RemapServerView::import`.
+        index: usize,
+    },
+    /// Import the selected suggestions at the end of the list.
+    RemapImportConfirmed {
+        /// The Server's base URL.
+        server: String,
+    },
+    /// Close the import without importing.
+    RemapImportCancelled {
+        /// The Server's base URL.
+        server: String,
+    },
+    /// Web: the Server's Remap rules were read from the browser's storage.
+    RemapRulesLoaded {
+        /// The Server's base URL.
+        server: String,
+        /// The stored list.
+        rules: Vec<RemapRuleText>,
+    },
+    /// The host's answer to `CheckPathExists`.
+    RemapTargetChecked {
+        /// The target that was checked.
+        path: String,
+        /// What was found.
+        state: PathState,
+    },
     /// Apply the edits.
     Apply,
     /// Discard the edits since the last Apply.
@@ -642,6 +745,39 @@ pub enum SettingsWindowCommand {
     /// Read the OS timer: `locate64 schedule status`. Answer with
     /// `ScheduleStatusReported`.
     QuerySchedule,
+    /// Native: check that a Remap target exists on this machine (off the UI
+    /// thread; a dead share may hang). Answer with `RemapTargetChecked`.
+    CheckPathExists {
+        /// The target, as the rule has it.
+        path: String,
+    },
+    /// Web: read the Server's Remap rules from the browser's storage and
+    /// answer with `RemapRulesLoaded` (an empty list when there are none).
+    /// Emitted once per `Platform::remap_servers` when the model is made.
+    LoadRemapRules {
+        /// The Server's base URL.
+        server: String,
+    },
+    /// Web: keep the Server's Remap rules in the browser's storage
+    /// (`localStorage`, keyed by the Server URL), replacing what is there.
+    StoreRemapRules {
+        /// The Server's base URL.
+        server: String,
+        /// The whole list, in order.
+        rules: Vec<RemapRuleText>,
+    },
+    /// Fetch the Server's suggested Remap rules: `GET
+    /// /api/v1/databases/{name}/remap-suggestions` for each Database of the
+    /// Server (answers `{"database", "rules": [{"from", "to"}]}`), merged in
+    /// Database order. Answer with `RemapSuggestionsReported`.
+    FetchRemapSuggestions {
+        /// The Server's base URL.
+        server: String,
+        /// Where the Server's API token is kept.
+        storage: TokenStorage,
+        /// The Server's pin, as for `SignIn`.
+        pin: Option<Fingerprint>,
+    },
     /// Close the Settings window.
     CloseWindow,
     /// Open the config file in the user's editor.
@@ -824,6 +960,8 @@ pub struct ViewState {
     pub open_config_enabled: bool,
     /// The Schedule section.
     pub schedule: ScheduleView,
+    /// The Remap rules section.
+    pub remap: RemapView,
 }
 
 /// A Root as edited. While `published_edited` is false the Published path
@@ -955,6 +1093,8 @@ pub struct SettingsWindow {
     commands: Vec<SettingsWindowCommand>,
     /// The Servers of `applied`, parsed from its `[servers]` table alone.
     server_defs: Vec<ServerDef>,
+    /// Malformed Remap rules in `applied`: Server, position, problem.
+    remap_problems: Vec<(String, usize, RemapProblem)>,
     keychain: bool,
     token_name: String,
     connections: Vec<(String, ConnectionStatus)>,
@@ -987,6 +1127,7 @@ pub struct SettingsWindow {
     pending_external_doc: Option<DocumentMut>,
     external_error: Option<Message>,
     schedule: ScheduleSection,
+    remap: RemapSection,
 }
 
 #[derive(Default)]
@@ -1093,7 +1234,9 @@ impl SettingsWindow {
             pending_external_doc: None,
             external_error: None,
             schedule: ScheduleSection::new(platform.schedule_backend),
-            server_defs: parse_servers(&applied),
+            remap: RemapSection::new(platform.remap_in_web_storage),
+            server_defs: Vec::new(),
+            remap_problems: Vec::new(),
             applied,
             databases: Vec::new(),
             commands: Vec::new(),
@@ -1115,12 +1258,96 @@ impl SettingsWindow {
             write_error: None,
         };
         window.databases = window.drafts_for(&window.applied.clone(), &[]);
+        window.set_applied(window.applied.clone());
+        if platform.remap_in_web_storage {
+            for server in platform.remap_servers {
+                window
+                    .commands
+                    .push(SettingsWindowCommand::LoadRemapRules { server });
+            }
+        }
+        window.request_remap_checks();
         Ok(window)
     }
 
     /// Feeds one event to the model.
     pub fn send(&mut self, event: SettingsWindowEvent) {
+        let reloads = matches!(
+            event,
+            SettingsWindowEvent::ConfigReloaded { .. } | SettingsWindowEvent::ExternalChangeReload
+        );
+        self.handle(event);
+        if reloads {
+            // an answer from before the reload may be out of date
+            self.remap.refresh_checks();
+        }
+        self.request_remap_checks();
+    }
+
+    fn handle(&mut self, event: SettingsWindowEvent) {
         match event {
+            SettingsWindowEvent::RemapRuleAdded { server, from, to } => {
+                self.remap_change(&server, RemapChange::Add(RemapRuleText::new(from, to)))
+            }
+            SettingsWindowEvent::RemapRuleEdited {
+                server,
+                index,
+                from,
+                to,
+            } => self.remap_change(
+                &server,
+                RemapChange::Edit(index, RemapRuleText::new(from, to)),
+            ),
+            SettingsWindowEvent::RemapRuleRemoved { server, index } => {
+                self.remap_change(&server, RemapChange::Remove(index))
+            }
+            SettingsWindowEvent::RemapRuleMoved {
+                server,
+                index,
+                to_index,
+            } => self.remap_change(&server, RemapChange::Move(index, to_index)),
+            SettingsWindowEvent::RemapTestPathEdited { server, path } => {
+                self.remap.set_test_path(&server, path)
+            }
+            SettingsWindowEvent::RemapImportRequested { server } => {
+                if let Some(def) = self.server(&server)
+                    && self.remap.import_requested(&server)
+                {
+                    self.commands
+                        .push(SettingsWindowCommand::FetchRemapSuggestions {
+                            server,
+                            storage: def.token_storage,
+                            pin: def.tls_fingerprint,
+                        });
+                }
+            }
+            SettingsWindowEvent::RemapSuggestionsReported { server, result } => {
+                if let Some(present) = self.remap_rules(&server) {
+                    self.remap.suggestions_reported(&server, result, &present);
+                }
+            }
+            SettingsWindowEvent::RemapSuggestionToggled { server, index } => {
+                if let Some(present) = self.remap_rules(&server) {
+                    self.remap.toggle_suggestion(&server, index, &present);
+                }
+            }
+            SettingsWindowEvent::RemapImportConfirmed { server } => {
+                if let Some(mut rules) = self.remap_rules(&server)
+                    && self.remap.confirm_import(&server, &mut rules)
+                {
+                    self.remap.refresh_checks();
+                    self.remap_store(&server, rules);
+                }
+            }
+            SettingsWindowEvent::RemapImportCancelled { server } => {
+                self.remap.cancel_import(&server)
+            }
+            SettingsWindowEvent::RemapRulesLoaded { server, rules } => {
+                self.remap.loaded(server, rules)
+            }
+            SettingsWindowEvent::RemapTargetChecked { path, state } => {
+                self.remap.target_checked(path, state)
+            }
             SettingsWindowEvent::FieldEdited { field, value } => self.field_edited(field, value),
             SettingsWindowEvent::AddDatabase => self.add_database(),
             SettingsWindowEvent::RemoveDatabaseRequested { database } => {
@@ -1469,6 +1696,57 @@ impl SettingsWindow {
             SettingsWindowEvent::ConfigWriteFailed { id } => self.config_write_failed(id),
             SettingsWindowEvent::SecretStoreFailed { url } => self.secret_store_failed(&url),
         }
+    }
+
+    /// The Remap rules of a Server, `None` for a Server that is not there
+    /// (natively, one that is not in the config).
+    fn remap_rules(&self, server: &str) -> Option<Vec<RemapRuleText>> {
+        if self.remap.is_web() {
+            Some(self.remap.web_rules(server).cloned().unwrap_or_default())
+        } else {
+            self.server(server).map(|s| s.remap)
+        }
+    }
+
+    /// Every Server's rules, in the order the section lists them.
+    fn remap_servers(&self) -> Vec<(String, Vec<RemapRuleText>)> {
+        if self.remap.is_web() {
+            self.remap.web_servers()
+        } else {
+            self.server_defs
+                .iter()
+                .map(|s| (s.url.clone(), s.remap.clone()))
+                .collect()
+        }
+    }
+
+    fn remap_change(&mut self, server: &str, change: RemapChange) {
+        let Some(mut rules) = self.remap_rules(server) else {
+            return;
+        };
+        if self.remap.change(server, &mut rules, change) {
+            // a target may have changed: look at every target again
+            self.remap.refresh_checks();
+            self.remap_store(server, rules);
+        }
+    }
+
+    /// Keeps the Server's rules: in the browser on the web, otherwise in the
+    /// config file at once (not on Apply; unapplied edits are not written).
+    fn remap_store(&mut self, server: &str, rules: Vec<RemapRuleText>) {
+        if self.remap.is_web() {
+            let command = self.remap.store_command(server, rules);
+            self.commands.push(command);
+        } else {
+            write_rules(&mut self.applied, server, &rules);
+            self.write_applied();
+        }
+    }
+
+    fn request_remap_checks(&mut self) {
+        let servers = self.remap_servers();
+        let commands = self.remap.checks_needed(&servers);
+        self.commands.extend(commands);
     }
 
     /// The running Update that was started under `name`.
@@ -1971,7 +2249,7 @@ impl SettingsWindow {
 
     fn set_applied(&mut self, doc: DocumentMut) {
         self.applied = doc;
-        self.server_defs = parse_servers(&self.applied);
+        (self.server_defs, self.remap_problems) = parse_servers(&self.applied);
     }
 
     /// Takes a failed Apply back: the rows' applied state, Root indices and
@@ -2198,6 +2476,7 @@ impl SettingsWindow {
             external_config_error: self.external_error.clone(),
             open_config_enabled: self.config_path.is_some(),
             schedule: self.schedule.view(),
+            remap: self.remap.view(self.remap_servers(), &self.remap_problems),
         }
     }
 
@@ -2300,6 +2579,9 @@ impl SettingsWindow {
                 {
                     self.map_config_problem(&mut problems.databases[i], i, root, code, problem);
                 }
+            }
+            Err(ConfigError::InvalidRemap { code, .. }) => {
+                problems.form.push(problem_message(code))
             }
             Err(ConfigError::Syntax(msg)) => problems.form.push(config_problem(msg)),
         }
@@ -2644,8 +2926,20 @@ fn remove_server(doc: &mut DocumentMut, url: &str) {
 }
 
 /// The Servers in `doc`'s `[servers]` table; none when that table is bad.
-fn parse_servers(doc: &DocumentMut) -> Vec<ServerDef> {
-    Config::parse_servers(&doc.to_string()).unwrap_or_default()
+fn parse_servers(doc: &DocumentMut) -> (Vec<ServerDef>, Vec<(String, usize, RemapProblem)>) {
+    let (servers, errors) = Config::parse_servers_lenient(&doc.to_string()).unwrap_or_default();
+    let problems = errors
+        .into_iter()
+        .filter_map(|e| match e {
+            ConfigError::InvalidRemap {
+                server,
+                index,
+                code,
+            } => Some((server, index, code)),
+            _ => None,
+        })
+        .collect();
+    (servers, problems)
 }
 
 fn certificate_changed_message() -> Message {

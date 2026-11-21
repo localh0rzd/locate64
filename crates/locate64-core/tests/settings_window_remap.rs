@@ -1,0 +1,441 @@
+//! Remap rules of the settings model: the ordered list per Server, "test a
+//! path", Windows separators, import of suggested rules, target warnings and
+//! web storage.
+
+use locate64_core::search_window::PathState;
+use locate64_core::settings_window::{
+    Platform, RemapRuleText, RemapServerView, RemapSuggestionsFailure, SettingsWindow,
+    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev,
+};
+use locate64_core::{Config, ConfigError, TokenStorage};
+
+const SRV: &str = "http://srv.test";
+
+const DOC: &str = "# my config\n[servers.\"http://srv.test\"]\nusername = \"ann\"\n# keep me\nunknown_key = 1\n\n[[servers.\"http://srv.test\".remap]]\nfrom = \"/mnt/tank/media\"\nto = \"/media\"\n\n[[servers.\"http://srv.test\".remap]]\nfrom = \"/mnt/tank\"\nto = \"M:\\\\tank\"\n";
+
+fn native() -> SettingsWindow {
+    SettingsWindow::new(DOC, Platform::default()).unwrap()
+}
+
+fn web() -> SettingsWindow {
+    SettingsWindow::new(
+        "",
+        Platform {
+            remap_in_web_storage: true,
+            ..Platform::default()
+        },
+    )
+    .unwrap()
+}
+
+fn server(w: &SettingsWindow) -> RemapServerView {
+    w.view().remap.servers.into_iter().next().unwrap()
+}
+
+fn pairs(w: &SettingsWindow) -> Vec<(String, String)> {
+    server(w)
+        .rules
+        .into_iter()
+        .map(|r| (r.from, r.to))
+        .collect()
+}
+
+fn pair(from: &str, to: &str) -> (String, String) {
+    (from.into(), to.into())
+}
+
+fn add(from: &str, to: &str) -> Ev {
+    Ev::RemapRuleAdded {
+        server: SRV.into(),
+        from: from.into(),
+        to: to.into(),
+    }
+}
+
+fn test_path(path: &str) -> Ev {
+    Ev::RemapTestPathEdited {
+        server: SRV.into(),
+        path: path.into(),
+    }
+}
+
+fn written(cmds: Vec<Cmd>) -> String {
+    cmds.into_iter()
+        .find_map(|c| match c {
+            Cmd::WriteConfig { text, .. } => Some(text),
+            _ => None,
+        })
+        .expect("a WriteConfig command")
+}
+
+#[test]
+fn the_config_rules_are_listed_in_order() {
+    let w = native();
+    assert_eq!(
+        pairs(&w),
+        vec![
+            pair("/mnt/tank/media", "/media"),
+            pair("/mnt/tank", "M:\\tank")
+        ]
+    );
+    assert_eq!(
+        w.view().remap.first_match_wins.id,
+        "settings-remap-first-match-wins"
+    );
+}
+
+#[test]
+fn adding_a_rule_appends_it_and_writes_the_config_keeping_the_rest() {
+    let mut w = native();
+    w.drain_commands();
+    w.send(add("/srv/photos", "/home/me/photos"));
+    let text = written(w.drain_commands());
+    assert!(text.starts_with("# my config\n"));
+    assert!(text.contains("# keep me\nunknown_key = 1"));
+    let mut again = SettingsWindow::new(&text, Platform::default()).unwrap();
+    assert_eq!(
+        pairs(&again).last(),
+        Some(&pair("/srv/photos", "/home/me/photos"))
+    );
+    assert_eq!(pairs(&again).len(), 3);
+    again.send(Ev::RemapRuleRemoved {
+        server: SRV.into(),
+        index: 2,
+    });
+    assert_eq!(pairs(&again).len(), 2);
+    // the view follows without waiting for the host
+    assert_eq!(pairs(&w).len(), 3);
+}
+
+#[test]
+fn a_malformed_rule_is_refused_with_a_message_and_writes_nothing() {
+    let mut w = native();
+    w.drain_commands();
+    for (from, to, id) in [
+        ("", "/x", "settings-remap-error-from-empty"),
+        ("srv", "/x", "settings-remap-error-from-not-absolute"),
+        ("/srv", "  ", "settings-remap-error-to-empty"),
+        ("/srv", "relative/dir", "settings-remap-error-to-malformed"),
+        ("/srv", "C:foo", "settings-remap-error-to-malformed"),
+        ("/srv", "\\\\host", "settings-remap-error-to-malformed"),
+    ] {
+        w.send(add(from, to));
+        assert_eq!(server(&w).error.map(|m| m.id), Some(id), "{from} -> {to}");
+    }
+    assert_eq!(pairs(&w).len(), 2);
+    assert!(w.drain_commands().is_empty());
+    w.send(add("/srv", "/ok"));
+    assert_eq!(server(&w).error, None);
+}
+
+#[test]
+fn editing_and_deleting_rules_change_the_list() {
+    let mut w = native();
+    w.send(Ev::RemapRuleEdited {
+        server: SRV.into(),
+        index: 0,
+        from: "/mnt/tank/video".into(),
+        to: "/video".into(),
+    });
+    assert_eq!(pairs(&w)[0], pair("/mnt/tank/video", "/video"));
+    w.send(Ev::RemapRuleRemoved {
+        server: SRV.into(),
+        index: 0,
+    });
+    assert_eq!(pairs(&w), vec![pair("/mnt/tank", "M:\\tank")]);
+    w.send(Ev::RemapRuleRemoved {
+        server: SRV.into(),
+        index: 0,
+    });
+    assert!(pairs_empty(&w));
+}
+
+fn pairs_empty(w: &SettingsWindow) -> bool {
+    server(w).rules.is_empty()
+}
+
+#[test]
+fn reordering_changes_which_rule_test_a_path_reports() {
+    let mut w = native();
+    w.send(test_path("/mnt/tank/media/film.mkv"));
+    let t = server(&w).test.unwrap();
+    assert_eq!(t.matched, Some(0));
+    assert_eq!(t.result, "/media/film.mkv");
+
+    w.send(Ev::RemapRuleMoved {
+        server: SRV.into(),
+        index: 1,
+        to_index: 0,
+    });
+    let t = server(&w).test.unwrap();
+    assert_eq!(t.matched, Some(0));
+    assert_eq!(t.result, "M:\\tank\\media\\film.mkv");
+    assert_eq!(pairs(&w)[1], pair("/mnt/tank/media", "/media"));
+}
+
+#[test]
+fn test_a_path_converts_separators_for_windows_targets() {
+    let mut w = native();
+    w.send(add("/srv/nas", "\\\\nas\\share"));
+    w.send(test_path("/srv/nas/a/b.txt"));
+    assert_eq!(server(&w).test.unwrap().result, "\\\\nas\\share\\a\\b.txt");
+    w.send(add("/srv/disk", "X:/"));
+    w.send(test_path("/srv/disk/a/b.txt"));
+    assert_eq!(server(&w).test.unwrap().result, "X:\\a\\b.txt");
+}
+
+#[test]
+fn test_a_path_with_no_matching_rule_answers_the_path_unchanged() {
+    let mut w = native();
+    w.send(test_path("/elsewhere/x"));
+    let t = server(&w).test.unwrap();
+    assert_eq!((t.matched, t.result.as_str()), (None, "/elsewhere/x"));
+    w.send(test_path(""));
+    assert_eq!(server(&w).test, None);
+}
+
+#[test]
+fn rules_of_a_server_not_in_the_config_are_ignored() {
+    let mut w = native();
+    w.drain_commands();
+    w.send(Ev::RemapRuleAdded {
+        server: "http://other".into(),
+        from: "/a".into(),
+        to: "/b".into(),
+    });
+    assert!(w.drain_commands().is_empty());
+}
+
+fn suggestions() -> Vec<RemapRuleText> {
+    vec![
+        RemapRuleText::new("/mnt/tank/media", "/somewhere"),
+        RemapRuleText::new("/mnt/tank/docs", "/docs"),
+        RemapRuleText::new("/mnt/tank/photos", "/photos"),
+    ]
+}
+
+fn open_import(w: &mut SettingsWindow) {
+    w.drain_commands();
+    w.send(Ev::RemapImportRequested { server: SRV.into() });
+    assert_eq!(
+        w.drain_commands(),
+        vec![Cmd::FetchRemapSuggestions {
+            server: SRV.into(),
+            storage: TokenStorage::Keychain,
+            pin: None
+        }]
+    );
+    assert!(server(w).import_fetching);
+    w.send(Ev::RemapSuggestionsReported {
+        server: SRV.into(),
+        result: Ok(suggestions()),
+    });
+}
+
+#[test]
+fn import_lets_the_user_pick_a_subset_and_appends_it() {
+    let mut w = native();
+    open_import(&mut w);
+    let offered = server(&w).import.unwrap();
+    assert_eq!(offered.len(), 3);
+    // already in the list: not selectable, not imported again
+    assert!(offered[0].already_present && !offered[0].selected);
+    assert!(offered[1].selected && offered[2].selected);
+
+    w.send(Ev::RemapSuggestionToggled {
+        server: SRV.into(),
+        index: 1,
+    });
+    w.send(Ev::RemapSuggestionToggled {
+        server: SRV.into(),
+        index: 0,
+    });
+    let offered = server(&w).import.unwrap();
+    assert!(!offered[0].selected && !offered[1].selected && offered[2].selected);
+
+    w.send(Ev::RemapImportConfirmed { server: SRV.into() });
+    let text = written(w.drain_commands());
+    assert!(text.contains("/mnt/tank/photos"));
+    assert!(!text.contains("/mnt/tank/docs"));
+    assert_eq!(pairs(&w).len(), 3);
+    assert_eq!(pairs(&w)[2], pair("/mnt/tank/photos", "/photos"));
+    assert_eq!(server(&w).import, None);
+}
+
+#[test]
+fn cancelling_an_import_changes_nothing_and_a_failed_fetch_says_why() {
+    let mut w = native();
+    open_import(&mut w);
+    w.send(Ev::RemapImportCancelled { server: SRV.into() });
+    assert_eq!(server(&w).import, None);
+    assert_eq!(pairs(&w).len(), 2);
+    assert!(w.drain_commands().is_empty());
+
+    w.send(Ev::RemapImportRequested { server: SRV.into() });
+    w.send(Ev::RemapSuggestionsReported {
+        server: SRV.into(),
+        result: Err(RemapSuggestionsFailure::Status(503)),
+    });
+    let v = server(&w);
+    assert!(!v.import_fetching && v.import.is_none());
+    assert_eq!(
+        v.import_error.unwrap().id,
+        "settings-remap-error-suggestions-status"
+    );
+}
+
+#[test]
+fn native_asks_the_host_whether_each_target_exists_and_warns_about_missing_ones() {
+    let mut w = native();
+    assert_eq!(
+        w.drain_commands(),
+        vec![
+            Cmd::CheckPathExists {
+                path: "/media".into()
+            },
+            Cmd::CheckPathExists {
+                path: "M:\\tank".into()
+            },
+        ]
+    );
+    w.send(Ev::RemapTargetChecked {
+        path: "/media".into(),
+        state: PathState::Exists,
+    });
+    w.send(Ev::RemapTargetChecked {
+        path: "M:\\tank".into(),
+        state: PathState::Missing,
+    });
+    let rules = server(&w).rules;
+    assert_eq!(rules[0].target_warning, None);
+    assert_eq!(
+        rules[1].target_warning.as_ref().map(|m| m.id),
+        Some("settings-remap-warning-target-missing")
+    );
+    // an edit asks again, so a Missing answer does not stick
+    w.drain_commands();
+    w.send(add("/b", "/typo"));
+    let asked: Vec<Cmd> = w
+        .drain_commands()
+        .into_iter()
+        .filter(|c| matches!(c, Cmd::CheckPathExists { .. }))
+        .collect();
+    assert_eq!(asked.len(), 3);
+    assert!(asked.contains(&Cmd::CheckPathExists {
+        path: "/typo".into()
+    }));
+    // a reload from disk asks again too
+    w.send(Ev::ConfigReloaded {
+        text: DOC.replace("# my config", "# edited"),
+    });
+    assert_eq!(
+        w.drain_commands()
+            .into_iter()
+            .filter(|c| matches!(c, Cmd::CheckPathExists { .. }))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn a_hand_written_windows_target_with_slashes_remaps_with_backslashes() {
+    let doc = "[servers.\"http://srv.test\"]\nusername = \"ann\"\n[[servers.\"http://srv.test\".remap]]\nfrom = \"/mnt/tank\"\nto = \"X:/media\"\n";
+    let mut w = SettingsWindow::new(doc, Platform::default()).unwrap();
+    w.send(test_path("/mnt/tank/a/b.mkv"));
+    assert_eq!(server(&w).test.unwrap().result, "X:\\media\\a\\b.mkv");
+}
+
+#[test]
+fn the_model_and_config_report_the_same_problem_for_a_malformed_rule() {
+    for (to, id) in [
+        ("relative", "settings-remap-error-to-malformed"),
+        ("", "settings-remap-error-to-empty"),
+    ] {
+        let doc = format!(
+            "[servers.\"{SRV}\"]\nusername = \"ann\"\n[[servers.\"{SRV}\".remap]]\nfrom = \"/a\"\nto = \"{to}\"\n"
+        );
+        // Config refuses the document...
+        assert!(matches!(
+            Config::parse(&doc),
+            Err(ConfigError::InvalidRemap { index: 0, .. })
+        ));
+        // ...the model keeps the Server and shows the same message as when typed
+        let mut w = SettingsWindow::new(&doc, Platform::default()).unwrap();
+        let v = server(&w);
+        assert!(v.rules.is_empty());
+        let (index, message) = v.config_error.unwrap();
+        assert_eq!((index, message.id), (0, id));
+        w.send(add("/a", to));
+        assert_eq!(server(&w).error.map(|m| m.id), Some(id));
+        // and Apply is blocked by it, as for any invalid config
+        assert!(!w.view().form_errors.is_empty() || !w.view().apply_enabled);
+    }
+}
+
+#[test]
+fn a_suggested_prefix_offered_by_two_databases_is_offered_once_first_wins() {
+    let mut w = native();
+    w.drain_commands();
+    w.send(Ev::RemapImportRequested { server: SRV.into() });
+    w.send(Ev::RemapSuggestionsReported {
+        server: SRV.into(),
+        result: Ok(vec![
+            RemapRuleText::new("/new", "/first"),
+            RemapRuleText::new("/new", "/second"),
+        ]),
+    });
+    let offered = server(&w).import.unwrap();
+    assert_eq!(offered.len(), 1);
+    assert_eq!(offered[0].to, "/first");
+}
+
+#[test]
+fn the_web_model_asks_the_host_to_load_the_stored_rules() {
+    let w = SettingsWindow::new(
+        "",
+        Platform {
+            remap_in_web_storage: true,
+            remap_servers: vec![SRV.into()],
+            ..Platform::default()
+        },
+    );
+    let mut w = w.unwrap();
+    assert_eq!(
+        w.drain_commands(),
+        vec![Cmd::LoadRemapRules { server: SRV.into() }]
+    );
+}
+
+#[test]
+fn web_rules_go_through_the_storage_command_and_never_the_config() {
+    let mut w = web();
+    assert!(w.view().remap.servers.is_empty());
+    w.send(Ev::RemapRulesLoaded {
+        server: SRV.into(),
+        rules: vec![RemapRuleText::new("/mnt/tank", "/Volumes/tank")],
+    });
+    assert_eq!(pairs(&w), vec![pair("/mnt/tank", "/Volumes/tank")]);
+    assert!(w.drain_commands().is_empty());
+
+    w.send(add("/srv", "Z:\\srv"));
+    assert_eq!(
+        w.drain_commands(),
+        vec![Cmd::StoreRemapRules {
+            server: SRV.into(),
+            rules: vec![
+                RemapRuleText::new("/mnt/tank", "/Volumes/tank"),
+                RemapRuleText::new("/srv", "Z:\\srv"),
+            ],
+        }]
+    );
+    // no existence checks for a target on another computer
+    w.send(Ev::RemapRuleRemoved {
+        server: SRV.into(),
+        index: 0,
+    });
+    assert!(
+        w.drain_commands()
+            .iter()
+            .all(|c| matches!(c, Cmd::StoreRemapRules { .. }))
+    );
+}

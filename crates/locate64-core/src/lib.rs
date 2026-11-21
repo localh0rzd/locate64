@@ -32,8 +32,8 @@ mod update;
 
 pub use civil::{CivilTime, civil_from_unix};
 pub use config::{
-    Config, ConfigError, ConfigProblem, DatabaseDef, RootDef, ServerDef, TokenStorage,
-    TransformPreset, valid_database_name,
+    Config, ConfigError, ConfigProblem, DatabaseDef, RemapProblem, RemapRuleText, RootDef,
+    ServerDef, TokenStorage, TransformPreset, valid_database_name,
 };
 #[cfg(feature = "native")]
 pub use config::{ConfigLoadError, default_config_path};

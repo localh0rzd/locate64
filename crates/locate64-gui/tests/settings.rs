@@ -468,6 +468,8 @@ fn adding_then_signing_out_of_a_server_walks_through_the_model() {
             device_name: None,
             config_path: None,
             schedule_backend: false,
+            remap_in_web_storage: false,
+            remap_servers: Vec::new(),
         },
     )
     .unwrap();
@@ -915,4 +917,89 @@ fn a_server_without_sso_is_unavailable() {
         }]
     );
     assert!(platform.urls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn check_path_exists_answers_with_what_is_on_disk() {
+    use locate64_core::search_window::PathState;
+    let f = fixture();
+    let here = f.dir.path().to_string_lossy().into_owned();
+    let gone = f.dir.path().join("gone").to_string_lossy().into_owned();
+    assert_eq!(
+        f.host.execute(Cmd::CheckPathExists { path: here.clone() }),
+        vec![Ev::RemapTargetChecked {
+            path: here,
+            state: PathState::Exists
+        }]
+    );
+    assert_eq!(
+        f.host.execute(Cmd::CheckPathExists { path: gone.clone() }),
+        vec![Ev::RemapTargetChecked {
+            path: gone,
+            state: PathState::Missing
+        }]
+    );
+}
+
+#[test]
+fn fetching_remap_suggestions_lists_every_database_in_order() {
+    use locate64_core::settings_window::RemapRuleText;
+    let f = fixture();
+    f.keychain.set(URL, "tok").unwrap();
+    f.server
+        .reply(
+            Method::Get,
+            "/api/v1/databases",
+            200,
+            json!([{"name": "a"}, {"name": "b"}]),
+        )
+        .reply(
+            Method::Get,
+            "/api/v1/databases/a/remap-suggestions",
+            200,
+            json!({"database": "a", "rules": [{"from": "/x", "to": "/one"}]}),
+        )
+        .reply(
+            Method::Get,
+            "/api/v1/databases/b/remap-suggestions",
+            200,
+            json!({"database": "b", "rules": [
+                {"from": "/x", "to": "/two"}, {"from": "/y", "to": "/three"}]}),
+        );
+    let events = f.host.execute(fetch_cmd());
+    assert_eq!(
+        events,
+        vec![Ev::RemapSuggestionsReported {
+            server: URL.into(),
+            result: Ok(vec![
+                RemapRuleText::new("/x", "/one"),
+                RemapRuleText::new("/x", "/two"),
+                RemapRuleText::new("/y", "/three"),
+            ]),
+        }]
+    );
+}
+
+fn fetch_cmd() -> Cmd {
+    Cmd::FetchRemapSuggestions {
+        server: URL.into(),
+        storage: TokenStorage::Keychain,
+        pin: None,
+    }
+}
+
+#[test]
+fn fetching_remap_suggestions_reports_why_it_failed() {
+    use locate64_core::settings_window::RemapSuggestionsFailure as Failure;
+    let f = fixture();
+    let failed = |f: &Fixture| match f.host.execute(fetch_cmd()).as_slice() {
+        [Ev::RemapSuggestionsReported { result: Err(e), .. }] => *e,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(failed(&f), Failure::NotSignedIn);
+    f.keychain.set(URL, "tok").unwrap();
+    assert_eq!(failed(&f), Failure::Unreachable);
+    f.server
+        .reply(Method::Get, "/api/v1/databases", 500, Value::Null);
+    assert_eq!(failed(&f), Failure::Status(500));
 }

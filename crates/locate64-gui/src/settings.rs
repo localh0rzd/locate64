@@ -3,13 +3,14 @@
 //! without a network or a keychain.
 
 use crate::desktop::DesktopPlatform;
+use crate::exists::ExistenceChecker;
 use crate::secrets::SecretStore;
 use crate::server::{CancelSignal, Method, Request, TokenStore, Transport, endpoint};
 use crate::sso::{SIGN_IN_TIMEOUT, SsoFlow};
 use locate64_core::TokenStorage;
 use locate64_core::settings_window::{
-    ConnectionFailure, ConnectionInfo, RevokeFailure, Secret, SettingsWindowCommand,
-    SettingsWindowEvent, SignInFailure,
+    ConnectionFailure, ConnectionInfo, RemapRuleText, RemapSuggestionsFailure, RevokeFailure,
+    Secret, SettingsWindowCommand, SettingsWindowEvent, SignInFailure,
 };
 use locate64_core::{WriteMode as Mode, replace_user_file};
 use serde_json::json;
@@ -59,6 +60,8 @@ pub struct SettingsHost {
     sso_timeout: Duration,
     /// The SSO sign-in in progress for each Server, to cancel it.
     sso: Mutex<HashMap<String, CancelSignal>>,
+    /// Looks at Remap targets without hanging on a dead share.
+    checker: ExistenceChecker,
 }
 
 struct Minted {
@@ -84,6 +87,7 @@ impl SettingsHost {
             platform: None,
             sso_timeout: SIGN_IN_TIMEOUT,
             sso: Mutex::new(HashMap::new()),
+            checker: ExistenceChecker::native(),
         }
     }
 
@@ -226,6 +230,24 @@ impl SettingsHost {
                 }
                 Vec::new()
             }
+            SettingsWindowCommand::CheckPathExists { path } => {
+                let state = self.checker.exists(std::slice::from_ref(&path));
+                state
+                    .into_iter()
+                    .map(|(path, state)| SettingsWindowEvent::RemapTargetChecked { path, state })
+                    .collect()
+            }
+            SettingsWindowCommand::FetchRemapSuggestions {
+                server,
+                storage,
+                pin: _,
+            } => {
+                let result = self.remap_suggestions(&server, storage);
+                vec![SettingsWindowEvent::RemapSuggestionsReported { server, result }]
+            }
+            SettingsWindowCommand::LoadRemapRules { .. } => Vec::new(),
+            // Web only: the desktop keeps Remap rules in the config.
+            SettingsWindowCommand::StoreRemapRules { .. } => Vec::new(),
             // The window closes itself (settings_app.rs); the host has nothing to do.
             SettingsWindowCommand::CloseWindow => Vec::new(),
             // TODO(export-sync): Synced indexes do not exist yet, so there is nothing to delete.
@@ -412,6 +434,43 @@ impl SettingsHost {
             // Server cannot serve counts as not reachable
             _ => Err(ConnectionFailure::Unreachable),
         }
+    }
+
+    /// The suggested Remap rules of every Database of the Server, in Database
+    /// order (the model keeps the first rule of a prefix).
+    fn remap_suggestions(
+        &self,
+        url: &str,
+        storage: TokenStorage,
+    ) -> Result<Vec<RemapRuleText>, RemapSuggestionsFailure> {
+        let token = self
+            .secrets
+            .token(url, storage)
+            .ok_or(RemapSuggestionsFailure::NotSignedIn)?;
+        let get = |path: &str| {
+            let request = self.request(Method::Get, url, path).bearer(&token);
+            match self.transport.send(&request) {
+                Ok(r) if r.status == 200 => Ok(r.body),
+                Ok(r) => Err(RemapSuggestionsFailure::Status(r.status)),
+                Err(_) => Err(RemapSuggestionsFailure::Unreachable),
+            }
+        };
+        let databases = get("/api/v1/databases")?;
+        let mut rules: Vec<RemapRuleText> = Vec::new();
+        for name in databases
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d["name"].as_str())
+        {
+            let body = get(&format!("/api/v1/databases/{name}/remap-suggestions"))?;
+            for rule in body["rules"].as_array().into_iter().flatten() {
+                if let (Some(from), Some(to)) = (rule["from"].as_str(), rule["to"].as_str()) {
+                    rules.push(RemapRuleText::new(from, to));
+                }
+            }
+        }
+        Ok(rules)
     }
 
     fn revoke(&self, url: &str, token_id: i64, storage: TokenStorage) -> Result<(), RevokeFailure> {

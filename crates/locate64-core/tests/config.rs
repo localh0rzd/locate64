@@ -342,6 +342,7 @@ fn with_server_adds_or_updates_an_entry_and_keeps_the_rest_of_the_text() {
         token_id: Some(3),
         token_storage: TokenStorage::File,
         tls_fingerprint: Some(Fingerprint::parse("00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF").unwrap()),
+        remap: Vec::new(),
     };
     let after = Config::with_server(before, &def).unwrap();
     assert!(after.contains("# mine"), "{after}");
@@ -355,6 +356,7 @@ fn with_server_adds_or_updates_an_entry_and_keeps_the_rest_of_the_text() {
         "",
         &ServerDef {
             tls_fingerprint: None,
+            remap: Vec::new(),
             ..def.clone()
         },
     )

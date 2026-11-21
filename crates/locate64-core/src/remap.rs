@@ -32,11 +32,10 @@ impl RemapRule {
         // A target of `/` becomes empty here; `remap_path` joins with the
         // rest's leading slash, or answers `/` when nothing is left.
         let to = if is_windows_target(&to) {
-            to.trim_end_matches('\\')
+            to.replace('/', "\\").trim_end_matches('\\').to_string()
         } else {
-            to.trim_end_matches('/')
-        }
-        .to_string();
+            to.trim_end_matches('/').to_string()
+        };
         RemapRule {
             from: from.into().trim_end_matches('/').to_string(),
             to,
@@ -50,7 +49,7 @@ impl RemapRule {
 }
 
 /// `\\host\share` or a drive (`X:`, `X:\`).
-fn is_windows_target(to: &str) -> bool {
+pub(crate) fn is_windows_target(to: &str) -> bool {
     let b = to.as_bytes();
     to.starts_with("\\\\") || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
 }

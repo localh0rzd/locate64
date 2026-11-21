@@ -113,9 +113,94 @@ pub enum ConfigProblem {
     },
 }
 
+/// What is wrong with a Remap rule of a Server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemapProblem {
+    /// `from` is empty.
+    FromEmpty,
+    /// `from` is not an absolute path.
+    FromNotAbsolute,
+    /// `to` is empty.
+    ToEmpty,
+    /// `to` is not an absolute path, `X:\...` or `\\host\share`.
+    ToMalformed,
+}
+
+/// A Remap rule as written in the config (`from` prefix, `to` target), not
+/// yet checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemapRuleText {
+    /// The Published-path prefix (absolute, `/`-separated).
+    pub from: String,
+    /// The target on this machine: an absolute path, `X:\...` or
+    /// `\\host\share`.
+    pub to: String,
+}
+
+impl RemapRuleText {
+    /// A rule from two texts, not yet checked.
+    pub fn new(from: impl Into<String>, to: impl Into<String>) -> RemapRuleText {
+        RemapRuleText {
+            from: from.into(),
+            to: to.into(),
+        }
+    }
+
+    /// The rule the search-window model applies.
+    pub fn to_rule(&self) -> crate::RemapRule {
+        crate::RemapRule::new(self.from.as_str(), self.to.as_str())
+    }
+
+    /// The rule trimmed, or what is wrong with it: the prefix must be an
+    /// absolute path, the target an absolute path, `X:` / `X:\...` or
+    /// `\\host\share...` (`/` is accepted as a separator in a Windows target).
+    pub fn checked(&self) -> Result<RemapRuleText, RemapProblem> {
+        let from = self.from.trim();
+        if from.is_empty() {
+            return Err(RemapProblem::FromEmpty);
+        }
+        if !from.starts_with('/') {
+            return Err(RemapProblem::FromNotAbsolute);
+        }
+        let to = self.to.trim();
+        if to.is_empty() {
+            return Err(RemapProblem::ToEmpty);
+        }
+        let ok = if crate::remap::is_windows_target(to) {
+            well_formed_windows(&to.replace('/', "\\"))
+        } else {
+            to.starts_with('/')
+        };
+        if !ok {
+            return Err(RemapProblem::ToMalformed);
+        }
+        Ok(RemapRuleText::new(from, to))
+    }
+}
+
+/// `X:` or `X:\...`, or `\\host\share...` with both parts present.
+fn well_formed_windows(to: &str) -> bool {
+    if let Some(unc) = to.strip_prefix("\\\\") {
+        let mut parts = unc.split('\\');
+        return parts.next().is_some_and(|h| !h.is_empty())
+            && parts.next().is_some_and(|s| !s.is_empty());
+    }
+    let rest = &to[2..];
+    rest.is_empty() || rest.starts_with('\\')
+}
+
 /// Why a config was rejected.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConfigError {
+    /// A Remap rule of a Server is malformed.
+    InvalidRemap {
+        /// The Server's base URL.
+        server: String,
+        /// The rule's position in the Server's list.
+        index: usize,
+        /// What is wrong.
+        code: RemapProblem,
+    },
     /// Not valid TOML, or not the expected shape.
     Syntax(String),
     /// A well-formed config with an invalid Database or Root.
@@ -133,6 +218,11 @@ impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ConfigError::Syntax(msg) => write!(f, "invalid config: {msg}"),
+            ConfigError::InvalidRemap {
+                server,
+                index,
+                code,
+            } => write!(f, "server `{server}`, remap rule {}: {code:?}", index + 1),
             ConfigError::Invalid {
                 database,
                 root: None,
@@ -177,6 +267,18 @@ struct RawServer {
     #[serde(default)]
     token_storage: TokenStorage,
     tls_fingerprint: Option<String>,
+    #[serde(default)]
+    remap: Vec<RawRemap>,
+}
+
+/// A missing key reads as empty, so that the rule is reported as malformed
+/// rather than failing the whole file.
+#[derive(Deserialize)]
+struct RawRemap {
+    #[serde(default)]
+    from: String,
+    #[serde(default)]
+    to: String,
 }
 
 /// Where a Server's API token is kept.
@@ -215,6 +317,9 @@ pub struct ServerDef {
     /// The SHA-256 fingerprint of the self-signed certificate
     /// the client pinned on first use; `None` trusts the system roots.
     pub tls_fingerprint: Option<Fingerprint>,
+    /// The Server's Remap rules in the order they are tried (ADR-0006),
+    /// trimmed. A malformed rule is a config error and is not in this list.
+    pub remap: Vec<RemapRuleText>,
 }
 
 #[derive(Deserialize)]
@@ -400,6 +505,17 @@ impl Config {
         server_defs(raw.servers)
     }
 
+    /// Like [`Config::parse_servers`], but a malformed Remap rule does not
+    /// hide the Servers: the Servers come back without it and with the
+    /// errors it would have been refused with.
+    pub fn parse_servers_lenient(
+        toml_text: &str,
+    ) -> Result<(Vec<ServerDef>, Vec<ConfigError>), ConfigError> {
+        let raw: RawServersOnly =
+            toml::from_str(toml_text).map_err(|e| ConfigError::Syntax(e.to_string()))?;
+        server_defs_lenient(raw.servers)
+    }
+
     /// `toml_text` with `server` added to its `[servers]` table, or updated
     /// there in place; the rest of the text, comments and unknown keys
     /// included, is kept. A `tls_fingerprint` of `None` leaves a stored pin
@@ -436,7 +552,20 @@ impl Config {
 }
 
 fn server_defs(raw: BTreeMap<String, RawServer>) -> Result<Vec<ServerDef>, ConfigError> {
-    raw.into_iter()
+    let (servers, mut problems) = server_defs_lenient(raw)?;
+    if problems.is_empty() {
+        Ok(servers)
+    } else {
+        Err(problems.remove(0))
+    }
+}
+
+fn server_defs_lenient(
+    raw: BTreeMap<String, RawServer>,
+) -> Result<(Vec<ServerDef>, Vec<ConfigError>), ConfigError> {
+    let mut problems = Vec::new();
+    let servers = raw
+        .into_iter()
         .map(|(url, s)| {
             let tls_fingerprint = s
                 .tls_fingerprint
@@ -446,15 +575,28 @@ fn server_defs(raw: BTreeMap<String, RawServer>) -> Result<Vec<ServerDef>, Confi
                 .map_err(|e| {
                     ConfigError::Syntax(format!("servers.\"{url}\".tls_fingerprint: {e}"))
                 })?;
+            let mut remap = Vec::new();
+            for (index, r) in s.remap.into_iter().enumerate() {
+                match RemapRuleText::new(r.from, r.to).checked() {
+                    Ok(rule) => remap.push(rule),
+                    Err(code) => problems.push(ConfigError::InvalidRemap {
+                        server: url.clone(),
+                        index,
+                        code,
+                    }),
+                }
+            }
             Ok(ServerDef {
                 url,
                 username: s.username,
                 token_id: s.token_id,
                 token_storage: s.token_storage,
                 tls_fingerprint,
+                remap,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>, ConfigError>>()?;
+    Ok((servers, problems))
 }
 
 /// Records the pinned certificate of the Server at `url`, if it has an entry.
