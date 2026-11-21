@@ -6,6 +6,7 @@ mod api;
 mod audit;
 mod auth;
 mod clock;
+mod content;
 mod databases_api;
 mod definitions;
 mod error;

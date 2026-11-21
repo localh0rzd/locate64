@@ -1,0 +1,602 @@
+//! Raw content: `GET /api/v1/databases/{name}/content?path=…[&download=1]`
+//! streams the bytes of one file Entry the caller may read.
+//!
+//! The Published path must be an Entry of the current Index version in the
+//! caller's Rule-set filtered view and the caller needs the `content`
+//! Permission; only then is it mapped to the Scan path of its Root (ADR-0006,
+//! which no response mentions) and opened without following symlinks.
+use crate::access::{Permission, effective_all};
+use crate::api::{AppState, Shared};
+use crate::auth::AuthUser;
+use crate::error::ApiError;
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::{Path, Query};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::Response;
+use axum::routing::get;
+use locate64_core::EntryKind;
+use serde::Deserialize;
+use std::fs::File;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::mpsc;
+
+pub fn routes() -> Router<Arc<AppState>> {
+    Router::new().route("/api/v1/databases/{name}/content", get(content))
+}
+
+#[derive(Deserialize)]
+struct ContentQuery {
+    path: Option<String>,
+    download: Option<String>,
+}
+
+/// A file opened for serving, with what the response says about it.
+struct Opened {
+    file: File,
+    size: u64,
+    mtime: SystemTime,
+    name: String,
+}
+
+async fn content(
+    axum::extract::State(app): Shared,
+    user: AuthUser,
+    Path(database): Path<String>,
+    Query(q): Query<ContentQuery>,
+    request_headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let path = q.path.ok_or_else(ApiError::invalid_request)?;
+    let opened =
+        tokio::task::spawn_blocking(move || open_for(&app, &user.username, &database, &path))
+            .await
+            .map_err(|_| ApiError::internal())??;
+    Ok(respond(
+        opened,
+        &request_headers,
+        q.download.is_some_and(|d| d == "1"),
+    ))
+}
+
+/// Whether `path` is a plain absolute Published path: segments only, none
+/// empty, `.` or `..`, no NUL, no trailing slash.
+fn plain_path(path: &str) -> Option<Vec<&str>> {
+    let rest = path.strip_prefix('/')?;
+    let segments: Vec<&str> = rest.split('/').collect();
+    let ok = segments
+        .iter()
+        .all(|s| !s.is_empty() && *s != "." && *s != ".." && !s.contains('\0'));
+    ok.then_some(segments)
+}
+
+/// Resolves and opens the file: Entry of the caller's view, `content`
+/// Permission, regular file inside its Root.
+fn open_for(
+    app: &AppState,
+    username: &str,
+    database: &str,
+    path: &str,
+) -> Result<Opened, ApiError> {
+    plain_path(path).ok_or_else(ApiError::not_found)?;
+    let only = [database.to_string()];
+    let (databases, _) = app.databases_selected(username, Some(&only)).map_err(|e| {
+        // a hidden Database is indistinguishable from an unknown one
+        if e.code() == "unknown_database" {
+            ApiError::not_found()
+        } else {
+            e
+        }
+    })?;
+    let index = databases
+        .indexes()
+        .find(|i| i.database() == Some(database))
+        .ok_or_else(ApiError::not_found)?;
+    let entry = index.find(path).ok_or_else(ApiError::not_found)?;
+    let path = entry.published_path.as_str();
+
+    let effective = effective_all(&app.store, username, &only)?
+        .remove(database)
+        .ok_or_else(ApiError::not_found)?;
+    if effective.permission_at(path) != Some(Permission::Content) {
+        return Err(ApiError::forbidden());
+    }
+    match entry.kind {
+        EntryKind::File => {}
+        EntryKind::Dir | EntryKind::Link => return Err(ApiError::not_downloadable(entry.kind)),
+    }
+
+    let stored = app
+        .store
+        .database_definition(database)?
+        .ok_or_else(ApiError::not_found)?;
+    // the Root definitions as they are now, with their compiled exclusions
+    let definition = crate::definitions::database_def(&stored).map_err(|_| ApiError::internal())?;
+    // The Roots in the order the scan lets them win a Published path; the
+    // first that has the file (and does not exclude it) is its source. If
+    // the winning Root's file was deleted after the Update, a shadowed file
+    // at the same Published path in a later Root may be served instead:
+    // accepted, both are files of the same Database that the caller may read.
+    let published: Vec<&str> = definition
+        .roots()
+        .iter()
+        .map(|r| r.published_path())
+        .collect();
+    let mut opened = Err(OpenFailure::Missing);
+    for (i, relative) in locate64_core::roots_covering(&published, path) {
+        let root = &definition.roots()[i];
+        let segments: Vec<&str> = relative.split('/').collect();
+        match open_beneath(root, definition.one_filesystem(), &segments) {
+            Err(OpenFailure::Missing) => continue,
+            other => {
+                opened = other.map(|file| {
+                    (
+                        file,
+                        segments.last().copied().unwrap_or_default().to_string(),
+                    )
+                });
+                break;
+            }
+        }
+    }
+    let (file, name) = match opened {
+        Ok(found) => found,
+        Err(OpenFailure::Missing) => return Err(ApiError::file_missing()),
+        Err(OpenFailure::Refused) => return Err(ApiError::not_found()),
+        Err(OpenFailure::Io) => return Err(ApiError::internal()),
+        Err(OpenFailure::Unsupported) => return Err(ApiError::content_unsupported()),
+    };
+    let metadata = file.metadata().map_err(|_| ApiError::internal())?;
+    Ok(Opened {
+        file,
+        size: metadata.len(),
+        mtime: metadata.modified().unwrap_or(UNIX_EPOCH),
+        name,
+    })
+}
+
+enum OpenFailure {
+    /// A component does not exist.
+    Missing,
+    /// A symlink, a non-directory in the way, or a file that is not a
+    /// regular file.
+    Refused,
+    Io,
+    /// This platform has no safe way to open the file.
+    #[cfg_attr(unix, allow(dead_code))]
+    Unsupported,
+}
+
+/// Whether a directory on another filesystem than the Root's is out of the
+/// Root: the scan does not descend into one when `one_filesystem` is set.
+fn leaves_root_filesystem(one_filesystem: bool, root_device: u64, directory_device: u64) -> bool {
+    one_filesystem && root_device != directory_device
+}
+
+/// Opens `segments` beneath `root`, refusing any symlink on the way (the
+/// Root's own path may be one: it is the Admin's) and anything but a regular
+/// file at the end. Each component is looked at without following symlinks
+/// before it is opened, so a FIFO or device is never opened; the opened file
+/// must then be the one looked at. A component that is missing under its NFC
+/// spelling is looked up by the one directory name that has that NFC form
+/// (several such names refuse: none is the right one). The Root's exclusions
+/// are matched against the names as found on disk, like the scan does, and a
+/// directory on another filesystem counts as missing under `one_filesystem`.
+#[cfg(unix)]
+fn open_beneath(
+    root: &locate64_core::RootDef,
+    one_filesystem: bool,
+    segments: &[&str],
+) -> Result<File, OpenFailure> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    fn is_kind(mode: libc::mode_t, kind: libc::mode_t) -> bool {
+        mode & libc::S_IFMT == kind
+    }
+    fn look(dir: &OwnedFd, name: &CString) -> Result<libc::stat, OpenFailure> {
+        // SAFETY: `st` is written by `fstatat` before it is read; the
+        // descriptor is open and `name` is NUL-terminated.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc == 0 {
+            return Ok(st);
+        }
+        Err(match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ENOENT | libc::ENOTDIR) => OpenFailure::Missing,
+            _ => OpenFailure::Io,
+        })
+    }
+    /// The names in the directory whose NFC form is `wanted`.
+    fn nfc_matches(dir: &OwnedFd, wanted: &str) -> Result<Vec<CString>, OpenFailure> {
+        // SAFETY: a duplicate of the descriptor is handed to `fdopendir`,
+        // which owns it until `closedir`; entries are read before the next
+        // `readdir` call.
+        let dup = unsafe { libc::dup(dir.as_raw_fd()) };
+        if dup < 0 {
+            return Err(OpenFailure::Io);
+        }
+        let stream = unsafe { libc::fdopendir(dup) };
+        if stream.is_null() {
+            unsafe { libc::close(dup) };
+            return Err(OpenFailure::Io);
+        }
+        let mut found = Vec::new();
+        loop {
+            let entry = unsafe { libc::readdir(stream) };
+            if entry.is_null() {
+                break;
+            }
+            let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+            if name.to_str().is_ok_and(|n| locate64_core::nfc(n) == wanted) {
+                found.push(name.to_owned());
+            }
+        }
+        unsafe { libc::closedir(stream) };
+        Ok(found)
+    }
+
+    use std::os::unix::fs::MetadataExt;
+    let root_file = File::open(root.scan_path()).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => OpenFailure::Missing,
+        _ => OpenFailure::Io,
+    })?;
+    let root_device = root_file.metadata().map_err(|_| OpenFailure::Io)?.dev();
+    let mut dir: OwnedFd = root_file.into();
+    let mut relative = String::new();
+    for (i, segment) in segments.iter().enumerate() {
+        let last = i + 1 == segments.len();
+        let mut name = CString::new(*segment).map_err(|_| OpenFailure::Refused)?;
+        let st = match look(&dir, &name) {
+            Err(OpenFailure::Missing) => {
+                let mut matches = nfc_matches(&dir, segment)?;
+                if matches.len() > 1 {
+                    return Err(OpenFailure::Refused);
+                }
+                name = matches.pop().ok_or(OpenFailure::Missing)?;
+                look(&dir, &name)?
+            }
+            other => other?,
+        };
+        // the name on disk, which is what the scan matched its exclusions on
+        let Ok(disk_name) = name.to_str() else {
+            return Err(OpenFailure::Missing);
+        };
+        if !relative.is_empty() {
+            relative.push('/');
+        }
+        relative.push_str(disk_name);
+        if root.excludes(&relative) {
+            return Err(OpenFailure::Missing);
+        }
+        let wanted = if last { libc::S_IFREG } else { libc::S_IFDIR };
+        if !is_kind(st.st_mode, wanted) {
+            return Err(OpenFailure::Refused);
+        }
+        // `st_dev` is a narrower type on some platforms
+        #[allow(clippy::unnecessary_cast)]
+        let directory_device = st.st_dev as u64;
+        if !last && leaves_root_filesystem(one_filesystem, root_device, directory_device) {
+            return Err(OpenFailure::Missing);
+        }
+        let flags = libc::O_RDONLY
+            | libc::O_CLOEXEC
+            | libc::O_NOFOLLOW
+            | if last {
+                libc::O_NONBLOCK
+            } else {
+                libc::O_DIRECTORY
+            };
+        // SAFETY: `dir` is an open descriptor and `name` a NUL-terminated
+        // string that outlives the call.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::ENOENT) => OpenFailure::Missing,
+                Some(libc::ELOOP | libc::ENOTDIR | libc::EISDIR | libc::ENXIO) => {
+                    OpenFailure::Refused
+                }
+                _ => OpenFailure::Io,
+            });
+        }
+        // SAFETY: `fd` was just returned by `openat` and is owned by no one else.
+        let opened = unsafe { OwnedFd::from_raw_fd(fd) };
+        // the name must still lead to what was looked at (it may have been
+        // swapped in between)
+        // SAFETY: `fstat` fills `now` for the open descriptor.
+        let mut now: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(opened.as_raw_fd(), &mut now) } != 0 {
+            return Err(OpenFailure::Io);
+        }
+        if now.st_dev != st.st_dev || now.st_ino != st.st_ino || !is_kind(now.st_mode, wanted) {
+            return Err(OpenFailure::Refused);
+        }
+        dir = opened;
+    }
+    Ok(File::from(dir))
+}
+
+/// Not supported off Unix: there is no race-free way here to refuse
+/// symlinks on the way, and the content endpoint must not follow them.
+#[cfg(not(unix))]
+fn open_beneath(
+    _root: &locate64_core::RootDef,
+    _one_filesystem: bool,
+    _segments: &[&str],
+) -> Result<File, OpenFailure> {
+    Err(OpenFailure::Unsupported)
+}
+
+/// What a `Range` header asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum RangeRequest {
+    /// No usable range: answer with the whole file.
+    Whole,
+    /// Inclusive byte positions inside the file.
+    Bytes(u64, u64),
+    Unsatisfiable,
+}
+
+/// A single `bytes=` range; anything malformed or with several ranges is
+/// ignored (the whole file is sent), which HTTP allows.
+fn parse_range(value: &str, size: u64) -> RangeRequest {
+    let Some(spec) = value.trim().strip_prefix("bytes=") else {
+        return RangeRequest::Whole;
+    };
+    if spec.contains(',') {
+        return RangeRequest::Whole;
+    }
+    let Some((from, to)) = spec.trim().split_once('-') else {
+        return RangeRequest::Whole;
+    };
+    let number = |t: &str| {
+        (!t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())).then(|| t.parse::<u64>().ok())
+    };
+    match (number(from), number(to)) {
+        (None, Some(Some(suffix))) if from.is_empty() => {
+            if suffix == 0 || size == 0 {
+                RangeRequest::Unsatisfiable
+            } else {
+                RangeRequest::Bytes(size.saturating_sub(suffix), size - 1)
+            }
+        }
+        (Some(Some(start)), None) if to.is_empty() => {
+            if start >= size {
+                RangeRequest::Unsatisfiable
+            } else {
+                RangeRequest::Bytes(start, size - 1)
+            }
+        }
+        (Some(Some(start)), Some(Some(end))) => {
+            if end < start {
+                RangeRequest::Whole
+            } else if start >= size {
+                RangeRequest::Unsatisfiable
+            } else {
+                RangeRequest::Bytes(start, end.min(size - 1))
+            }
+        }
+        _ => RangeRequest::Whole,
+    }
+}
+
+fn respond(opened: Opened, request: &HeaderMap, download: bool) -> Response {
+    let Opened {
+        file,
+        size,
+        mtime,
+        name,
+    } = opened;
+    let since_epoch = mtime.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let etag = format!(
+        "\"{size:x}-{:x}{:09x}\"",
+        since_epoch.as_secs(),
+        since_epoch.subsec_nanos()
+    );
+    let last_modified = http_date(since_epoch.as_secs());
+    let header_text = |name: header::HeaderName| {
+        request
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+    };
+    // a range is honoured only while If-Range names the file as it is now;
+    // only a strong ETag does (the date form is too coarse to trust)
+    let range_applies = header_text(header::IF_RANGE).is_none_or(|v| v == etag);
+    let range = match header_text(header::RANGE) {
+        Some(v) if range_applies => parse_range(v, size),
+        _ => RangeRequest::Whole,
+    };
+
+    let mut response = Response::builder()
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::ETAG, etag)
+        .header(header::LAST_MODIFIED, last_modified)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "sandbox; default-src 'none'",
+        )
+        .header(header::CACHE_CONTROL, "private, no-cache");
+    let (kind, executable) = content_type(&name);
+    response = response.header(header::CONTENT_TYPE, kind);
+    if download || executable {
+        response = response.header(header::CONTENT_DISPOSITION, disposition(&name));
+    }
+    let (status, start, length) = match range {
+        RangeRequest::Whole => (StatusCode::OK, 0, size),
+        RangeRequest::Bytes(start, end) => {
+            response =
+                response.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"));
+            (StatusCode::PARTIAL_CONTENT, start, end - start + 1)
+        }
+        RangeRequest::Unsatisfiable => {
+            return response
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{size}"))
+                .header(header::CONTENT_LENGTH, 0)
+                .body(Body::empty())
+                .expect("valid response");
+        }
+    };
+    response
+        .status(status)
+        .header(header::CONTENT_LENGTH, length)
+        .body(Body::from_stream(FileStream::start(file, start, length)))
+        .expect("valid response")
+}
+
+/// Bytes queued for a client that is not reading yet.
+const QUEUED_CHUNKS: usize = 4;
+const CHUNK: u64 = 64 * 1024;
+
+/// The response body: a range of the file read in chunks by a task that
+/// stops when the body is dropped (the client went away).
+struct FileStream {
+    rx: mpsc::Receiver<std::io::Result<Bytes>>,
+}
+
+impl FileStream {
+    fn start(file: File, start: u64, length: u64) -> FileStream {
+        let (tx, rx) = mpsc::channel(QUEUED_CHUNKS);
+        tokio::spawn(async move {
+            let mut file = tokio::fs::File::from_std(file);
+            if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+                let _ = tx.send(Err(std::io::ErrorKind::Other.into())).await;
+                return;
+            }
+            let mut left = length;
+            while left > 0 {
+                let mut buf = vec![0u8; left.min(CHUNK) as usize];
+                // a file that shrank mid-download ends the body early, which
+                // the client sees as a broken response, not as a shorter file
+                if let Err(e) = file.read_exact(&mut buf).await {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+                left -= buf.len() as u64;
+                if tx.send(Ok(Bytes::from(buf))).await.is_err() {
+                    return;
+                }
+            }
+        });
+        FileStream { rx }
+    }
+}
+
+impl futures_core::Stream for FileStream {
+    type Item = std::io::Result<Bytes>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.get_mut().rx.poll_recv(cx)
+    }
+}
+
+/// The media type by extension, and whether a browser could execute the
+/// type (so it is only ever served as an attachment).
+fn content_type(name: &str) -> (&'static str, bool) {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "html" | "htm" => ("text/html; charset=utf-8", true),
+        "xhtml" => ("application/xhtml+xml", true),
+        "svg" => ("image/svg+xml", true),
+        "xml" => ("application/xml", true),
+        "txt" | "log" | "md" => ("text/plain; charset=utf-8", false),
+        "json" => ("application/json", false),
+        "pdf" => ("application/pdf", false),
+        "png" => ("image/png", false),
+        "jpg" | "jpeg" => ("image/jpeg", false),
+        "gif" => ("image/gif", false),
+        "webp" => ("image/webp", false),
+        "mp3" => ("audio/mpeg", false),
+        "ogg" | "oga" => ("audio/ogg", false),
+        "wav" => ("audio/wav", false),
+        "flac" => ("audio/flac", false),
+        "mp4" | "m4v" => ("video/mp4", false),
+        "webm" => ("video/webm", false),
+        "mkv" => ("video/x-matroska", false),
+        "zip" => ("application/zip", false),
+        _ => ("application/octet-stream", false),
+    }
+}
+
+/// `attachment` with an ASCII fallback name and the real one as RFC 5987
+/// `filename*`.
+fn disposition(name: &str) -> HeaderValue {
+    let fallback: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && !c.is_ascii_control() && c != '"' && c != '\\' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut encoded = String::new();
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    HeaderValue::from_str(&format!(
+        "attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}"
+    ))
+    .expect("ASCII only, no control characters")
+}
+
+/// An HTTP date (IMF-fixdate) for seconds since the epoch.
+fn http_date(secs: u64) -> String {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let t = locate64_core::civil_from_unix(secs as i64);
+    // 1970-01-01 was a Thursday
+    let weekday = ((secs / 86_400 + 4) % 7) as usize;
+    format!(
+        "{}, {:02} {} {} {:02}:{:02}:{:02} GMT",
+        DAYS[weekday],
+        t.day,
+        MONTHS[(t.month - 1) as usize],
+        t.year,
+        t.hour,
+        t.minute,
+        t.second
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_directory_on_another_filesystem_is_out_of_the_root_only_under_one_filesystem() {
+        assert!(leaves_root_filesystem(true, 1, 2));
+        assert!(!leaves_root_filesystem(true, 1, 1));
+        assert!(!leaves_root_filesystem(false, 1, 2));
+    }
+
+    #[test]
+    fn dates_are_imf_fixdate() {
+        assert_eq!(http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(http_date(1_700_000_000), "Tue, 14 Nov 2023 22:13:20 GMT");
+        assert_eq!(http_date(951_782_400), "Tue, 29 Feb 2000 00:00:00 GMT");
+    }
+}

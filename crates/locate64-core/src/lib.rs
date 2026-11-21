@@ -26,6 +26,7 @@ pub mod search_window;
 mod server_token;
 pub mod settings_window;
 mod text;
+pub use text::nfc;
 mod transform;
 #[cfg(feature = "native")]
 mod update;
@@ -56,7 +57,9 @@ pub use query::{
 pub use remap::{RemapRule, RemappedPrefix, remap_path};
 pub use rules::{FilterError, InvalidRulePath, RulePath, RuleSet};
 #[cfg(feature = "native")]
-pub use scanner::{ErrorReport, PathError, ScanError, ScanResult, scan};
+pub use scanner::{
+    ErrorReport, PathError, ScanError, ScanResult, root_precedence, roots_covering, scan,
+};
 pub use search::{Direction, Order, SearchContext, SearchOptions, SortKey};
 pub use server_token::{normalise_server_url, token_file_path};
 #[cfg(feature = "native")]

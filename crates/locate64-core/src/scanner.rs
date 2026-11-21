@@ -133,7 +133,10 @@ pub fn scan(db: &DatabaseDef) -> Result<ScanResult, ScanError> {
         *have.entry(nfc(&e.published_path)).or_default() |= is_dir;
     }
     // Shallow Roots first, so an ancestor added for one can serve the next.
-    scans.sort_by_key(|r| r.published.len());
+    let published: Vec<&str> = scans.iter().map(|r| r.published.as_str()).collect();
+    let order = root_precedence(&published);
+    let mut slots: Vec<Option<RootScan>> = scans.into_iter().map(Some).collect();
+    let scans: Vec<RootScan> = order.into_iter().filter_map(|i| slots[i].take()).collect();
     let mut entries: Vec<Entry> = Vec::new();
     for r in &scans {
         for e in missing_ancestors(&r.published, &have) {
@@ -158,6 +161,34 @@ pub fn scan(db: &DatabaseDef) -> Result<ScanResult, ScanError> {
         entries,
         errors: ErrorReport { paths: errors },
     })
+}
+
+/// The order in which Roots win a Published path they share: indices into
+/// `published` (Published paths as configured), shallowest normalised path
+/// first, ties in the order given. [`scan`] orders its Roots with this, and
+/// keeps the Entry of the first Root that has one.
+pub fn root_precedence(published: &[&str]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..published.len()).collect();
+    order.sort_by_key(|&i| crate::index::normalise(published[i]).len());
+    order
+}
+
+/// The Roots whose Published path covers `path` (an NFC Published path), with
+/// `path` relative to each (`/`-separated), in [`root_precedence`] order. A
+/// caller resolving a Published path back to a file tries them in this order.
+pub fn roots_covering(published_paths: &[&str], path: &str) -> Vec<(usize, String)> {
+    root_precedence(published_paths)
+        .into_iter()
+        .filter_map(|i| {
+            let published = nfc(crate::index::normalise(published_paths[i]));
+            let rest = if published == "/" {
+                path.strip_prefix('/')?
+            } else {
+                path.strip_prefix(published.as_str())?.strip_prefix('/')?
+            };
+            Some((i, rest.to_string()))
+        })
+        .collect()
 }
 
 /// Synthetic directory Entries between the nearest directory above a Root

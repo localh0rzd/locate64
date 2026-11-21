@@ -540,6 +540,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .fallback(|| async { ApiError::not_found() })
         .method_not_allowed_fallback(|| async { ApiError::method_not_allowed() })
         .merge(crate::databases_api::routes())
+        .merge(crate::content::routes())
         .merge(crate::saved_searches::routes())
         .merge(crate::admin_credentials::routes())
         .merge(crate::oidc::routes())

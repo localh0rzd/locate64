@@ -4,11 +4,17 @@
 
 **Blocked by:** None; external prerequisite: `.scratch/server/issues/04` (Access rules enforced, `content` Permission stored)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `metadata`-only User gets 403; hidden Entry, excluded file, file outside Roots, file created after the last Update, `..` and encoded separators all get 404
-- [ ] Symlink Entries yield no content; a symlink escaping the Root is never followed
-- [ ] Full body, single range, `If-Range` resumption and 416 for bad ranges behave per HTTP
-- [ ] Non-ASCII filenames survive in `Content-Disposition`
-- [ ] No response contains a Scan path; Roots mounted read-only work
-- [ ] Folders and symlinks return a typed "not downloadable" error
+- [x] `metadata`-only User gets 403; hidden Entry, excluded file, file outside Roots, file created after the last Update, `..` and encoded separators all get 404
+- [x] Symlink Entries yield no content; a symlink escaping the Root is never followed
+- [x] Full body, single range, `If-Range` resumption and 416 for bad ranges behave per HTTP
+- [x] Non-ASCII filenames survive in `Content-Disposition`
+- [x] No response contains a Scan path; Roots mounted read-only work
+- [x] Folders and symlinks return a typed "not downloadable" error
+
+## Comments
+
+- Content resolves against the current Root definitions (Scan paths, exclusions, `one_filesystem`), not those of the last Update. A Root whose Scan path changed after the last Update therefore serves from the new Scan path until the next Update. Known gap.
+- Requests in a different Unicode normalization (for example NFD) for an existing Entry succeed: the Index lookup normalizes to NFC and the Entry's own NFC path is used for permission checks and Root mapping. Decided deliberately; on disk the name is found by exact name first, then by the single directory name with the same NFC form.
+- If the winning Root's file was deleted after the Update, a shadowed file at the same Published path in a later Root may be served. Accepted.

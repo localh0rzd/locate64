@@ -1261,6 +1261,24 @@ impl Index {
         }
     }
 
+    /// The Entry at exactly `published_path` (compared in NFC, as stored),
+    /// found by binary search over the path order; `None` when the Index has
+    /// no such Entry.
+    pub fn find(&self, published_path: &str) -> Option<Entry> {
+        let target = nfc_cow(published_path);
+        let (mut low, mut high) = (0, self.len());
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let path = self.published_path(mid);
+            match path_order(&path, &target) {
+                std::cmp::Ordering::Less => low = mid + 1,
+                std::cmp::Ordering::Greater => high = mid,
+                std::cmp::Ordering::Equal => return Some(self.entry_with_path(mid, path)),
+            }
+        }
+        None
+    }
+
     /// All Entries, in stable path order.
     pub fn entries(&self) -> Vec<Entry> {
         (0..self.len()).map(|i| self.entry(i)).collect()
@@ -1449,6 +1467,42 @@ mod tests {
             });
         }
         Index::load(b.build().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn find_returns_exactly_the_entry_at_a_path() {
+        let mut b = IndexBuilder::new().version(1);
+        let paths = [
+            "/r",
+            "/r/a",
+            "/r/a/b.txt",
+            "/r/a-b",
+            "/r/z",
+            "/r/caf\u{e9}.txt",
+        ];
+        for p in paths {
+            b.add(Entry {
+                published_path: p.into(),
+                kind: if p.ends_with(".txt") {
+                    EntryKind::File
+                } else {
+                    EntryKind::Dir
+                },
+                size: p.len() as u64,
+                mtime: 1,
+                btime: None,
+                flags: Default::default(),
+            });
+        }
+        let index = Index::load(b.build().unwrap()).unwrap();
+        for p in paths {
+            assert_eq!(index.find(p).map(|e| e.published_path), Some(p.to_string()));
+        }
+        // NFD spelling finds the NFC Entry
+        assert!(index.find("/r/cafe\u{301}.txt").is_some());
+        for missing in ["/", "/r/b", "/r/a/b", "/r/a/b.txt/x", "/q", "/r/a-"] {
+            assert!(index.find(missing).is_none(), "{missing}");
+        }
     }
 
     #[test]

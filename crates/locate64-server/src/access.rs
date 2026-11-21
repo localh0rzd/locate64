@@ -101,6 +101,27 @@ pub struct Effective {
     pub deny: Vec<String>,
 }
 
+/// Whether the subtree at `root` (a normalised Published path) holds `path`:
+/// `path` is `root` or lies beneath it; `/` holds everything.
+pub fn subtree_covers(root: &str, path: &str) -> bool {
+    root == "/" || path == root || path.strip_prefix(root).is_some_and(|r| r.starts_with('/'))
+}
+
+impl Effective {
+    /// The highest Permission an allow rule grants at `path` (a normalised
+    /// Published path), `None` when none does or a deny covers it.
+    pub fn permission_at(&self, path: &str) -> Option<Permission> {
+        if self.deny.iter().any(|d| subtree_covers(d, path)) {
+            return None;
+        }
+        self.allow
+            .iter()
+            .filter(|(p, _)| subtree_covers(p, path))
+            .map(|(_, permission)| *permission)
+            .max()
+    }
+}
+
 /// The effective Rule set from the User's rules on one Database (default
 /// deny: without an allow rule nothing is visible; deny wins).
 pub fn effective(rules: &[Rule]) -> Result<Effective, InvalidRulePath> {
@@ -134,10 +155,7 @@ pub fn effective(rules: &[Rule]) -> Result<Effective, InvalidRulePath> {
         set = set.deny(p)?;
     }
     // an allow that a deny covers (same path or above it) shows nothing
-    let covered = |allow_path: &str| {
-        deny.iter()
-            .any(|d| d == "/" || allow_path == d || allow_path.starts_with(&format!("{d}/")))
-    };
+    let covered = |allow_path: &str| deny.iter().any(|d| subtree_covers(d, allow_path));
     let nothing_visible = allow.iter().all(|(p, _)| covered(p));
     let visibility = if nothing_visible {
         Visibility::Hidden

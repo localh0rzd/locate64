@@ -372,6 +372,14 @@ impl RootDef {
         &self.exclude
     }
 
+    /// Whether the scan skips the Root-relative `/`-separated path `relative`
+    /// (a name as found on disk): the scan tests each entry it meets this
+    /// way, so callers walking down a path test each prefix in turn.
+    #[cfg(feature = "native")]
+    pub fn excludes(&self, relative: &str) -> bool {
+        self.exclude_matcher.is_match(relative)
+    }
+
     /// The compiled exclusion globs, for matching Root-relative paths.
     #[cfg(feature = "native")]
     pub(crate) fn exclude_matcher(&self) -> &GlobSet {

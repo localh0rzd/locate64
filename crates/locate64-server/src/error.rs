@@ -93,6 +93,28 @@ impl ApiError {
         ApiError::new(StatusCode::NOT_FOUND, "not_found")
     }
 
+    /// The User may see the Entry but lacks the `content` Permission.
+    pub fn forbidden() -> ApiError {
+        ApiError::new(StatusCode::FORBIDDEN, "forbidden")
+    }
+
+    /// The Entry is a folder or a symlink: it has no bytes to serve.
+    pub fn not_downloadable(kind: locate64_core::EntryKind) -> ApiError {
+        ApiError::new(StatusCode::CONFLICT, "not_downloadable")
+            .with_args(json!({"kind": serde_json::to_value(kind).unwrap_or(Value::Null)}))
+    }
+
+    /// An Entry of the Index whose file is no longer on disk (the Index is
+    /// stale until the next Update).
+    pub fn file_missing() -> ApiError {
+        ApiError::new(StatusCode::NOT_FOUND, "file_missing")
+    }
+
+    /// Content cannot be served safely on this platform.
+    pub fn content_unsupported() -> ApiError {
+        ApiError::new(StatusCode::NOT_IMPLEMENTED, "content_unsupported")
+    }
+
     pub fn method_not_allowed() -> ApiError {
         ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
     }
