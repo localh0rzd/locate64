@@ -4,8 +4,8 @@
 
 **Blocked by:** 01; external prerequisite: `.scratch/packaging-deployment/issues/01`
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Setting a schedule emits install with the schedule; "off" emits remove
-- [ ] Status events render installed/not installed, last run and result
-- [ ] Without an available backend (platform input), the section explains why it's disabled
+- [x] Setting a schedule emits install with the schedule; "off" emits remove
+- [x] Status events render installed/not installed, last run and result
+- [x] Without an available backend (platform input), the section explains why it's disabled

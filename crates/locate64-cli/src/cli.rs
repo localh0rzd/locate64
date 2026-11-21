@@ -131,10 +131,10 @@ pub enum ScheduleAction {
 pub struct ScheduleInstallArgs {
     /// Run every day at this local time, e.g. `03:00`
     #[arg(long, value_name = "HH:MM", value_parser = crate::schedule_cmd::parse_daily)]
-    pub daily: Option<crate::schedule_cmd::Schedule>,
+    pub daily: Option<crate::schedule_cmd::ScheduleSetting>,
     /// Run every N hours, e.g. `6h`
     #[arg(long, value_name = "Nh", value_parser = crate::schedule_cmd::parse_every)]
-    pub every: Option<crate::schedule_cmd::Schedule>,
+    pub every: Option<crate::schedule_cmd::ScheduleSetting>,
     /// Print what would be created without writing anything
     #[arg(long)]
     pub dry_run: bool,

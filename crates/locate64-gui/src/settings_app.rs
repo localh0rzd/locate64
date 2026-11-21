@@ -152,6 +152,8 @@ pub fn open(env: &Environment) {
         keychain: env.secrets.has_keychain(),
         device_name: device_name(),
         config_path: Some(env.config_path.clone()),
+        // TODO(settings-window/16): true once the host executes `locate64 schedule`.
+        schedule_backend: false,
     };
     let model = match model::SettingsWindow::new(&text, platform) {
         Ok(m) => m,

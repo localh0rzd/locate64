@@ -196,6 +196,11 @@ impl SettingsHost {
             SettingsWindowCommand::DeleteSyncedIndexes { .. } => Vec::new(),
             // TODO(settings-window/16): run the Update and answer UpdateProgress / UpdateFinished.
             SettingsWindowCommand::StartUpdate { .. } => Vec::new(),
+            // TODO(settings-window/16): run `locate64 schedule install|remove|status` and answer
+            // ScheduleChanged / ScheduleStatusReported.
+            SettingsWindowCommand::InstallSchedule { .. }
+            | SettingsWindowCommand::RemoveSchedule
+            | SettingsWindowCommand::QuerySchedule => Vec::new(),
         }
     }
 

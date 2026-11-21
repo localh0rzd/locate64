@@ -6,49 +6,30 @@ use crate::{Failure, emit};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// When the timer fires.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Schedule {
-    Daily { hour: u32, minute: u32 },
-    EveryHours(u32),
+pub use locate64_core::settings_window::ScheduleSetting;
+use locate64_core::settings_window::{
+    EVERY_HOURS_CHOICES, ScheduleParseError, parse_daily as parse_daily_core,
+    parse_every as parse_every_core,
+};
+
+pub fn parse_daily(text: &str) -> Result<ScheduleSetting, String> {
+    parse_daily_core(text).map_err(|_| format!("`{text}` is not a time like 03:00"))
 }
 
-pub fn parse_daily(text: &str) -> Result<Schedule, String> {
-    let bad = || format!("`{text}` is not a time like 03:00");
-    let (h, m) = text.split_once(':').ok_or_else(bad)?;
-    let digits = |s: &str| s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit());
-    if !digits(h) || !digits(m) {
-        return Err(bad());
-    }
-    let (hour, minute) = (h.parse().unwrap(), m.parse().unwrap());
-    if hour > 23 || minute > 59 {
-        return Err(bad());
-    }
-    Ok(Schedule::Daily { hour, minute })
-}
-
-pub fn parse_every(text: &str) -> Result<Schedule, String> {
-    let bad = || format!("`{text}` is not an interval like 6h");
-    let n = text.strip_suffix('h').ok_or_else(bad)?;
-    let not_divisor =
-        || format!("`{text}`: the interval must divide 24 hours (1, 2, 3, 4, 6, 8, 12 or 24)");
-    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(bad());
-    }
-    match n.parse::<u32>() {
-        Ok(n) if n >= 1 && 24 % n == 0 => Ok(Schedule::EveryHours(n)),
-        Ok(n) if n >= 1 => Err(not_divisor()),
-        _ => Err(bad()),
-    }
-}
-
-impl std::fmt::Display for Schedule {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Schedule::Daily { hour, minute } => write!(f, "daily {hour:02}:{minute:02}"),
-            Schedule::EveryHours(n) => write!(f, "every {n}h"),
+pub fn parse_every(text: &str) -> Result<ScheduleSetting, String> {
+    parse_every_core(text).map_err(|e| match e {
+        ScheduleParseError::BadFormat => format!("`{text}` is not an interval like 6h"),
+        ScheduleParseError::NotADivisorOf24 => {
+            let (last, rest) = EVERY_HOURS_CHOICES
+                .split_last()
+                .expect("choices are not empty");
+            let rest: Vec<String> = rest.iter().map(u32::to_string).collect();
+            format!(
+                "`{text}`: the interval must divide 24 hours ({} or {last})",
+                rest.join(", ")
+            )
         }
-    }
+    })
 }
 
 /// What a backend reports about the installed timer.
@@ -68,8 +49,8 @@ struct TimerStatus {
 /// nothing is installed.
 trait Scheduler {
     /// `(file path, contents)` pairs `install` would create.
-    fn render(&self, schedule: Schedule, command: &[String]) -> Vec<(PathBuf, String)>;
-    fn install(&self, schedule: Schedule, command: &[String]) -> Result<(), Failure>;
+    fn render(&self, schedule: ScheduleSetting, command: &[String]) -> Vec<(PathBuf, String)>;
+    fn install(&self, schedule: ScheduleSetting, command: &[String]) -> Result<(), Failure>;
     fn remove(&self) -> Result<(), Failure>;
     /// `None` when not installed.
     fn status(&self) -> Result<Option<TimerStatus>, Failure>;
@@ -246,7 +227,7 @@ fn exec_word(arg: &str) -> String {
 }
 
 impl Scheduler for Systemd {
-    fn render(&self, schedule: Schedule, command: &[String]) -> Vec<(PathBuf, String)> {
+    fn render(&self, schedule: ScheduleSetting, command: &[String]) -> Vec<(PathBuf, String)> {
         let exec: Vec<String> = command.iter().map(|a| exec_word(a)).collect();
         let service = format!(
             "[Unit]\nDescription=locate64 Update\n\n[Service]\nType=oneshot\n\
@@ -254,10 +235,10 @@ impl Scheduler for Systemd {
             exec.join(" ")
         );
         let trigger = match schedule {
-            Schedule::Daily { hour, minute } => {
+            ScheduleSetting::Daily { hour, minute } => {
                 format!("OnCalendar=*-*-* {hour:02}:{minute:02}:00\n")
             }
-            Schedule::EveryHours(n) => format!("OnCalendar=*-*-* 00/{n}:00:00\n"),
+            ScheduleSetting::EveryHours(n) => format!("OnCalendar=*-*-* 00/{n}:00:00\n"),
         };
         let timer = format!(
             "# locate64-schedule: {schedule}\n[Unit]\nDescription=locate64 Update schedule ({schedule})\n\n[Timer]\n\
@@ -266,7 +247,7 @@ impl Scheduler for Systemd {
         vec![(self.service_path(), service), (self.timer_path(), timer)]
     }
 
-    fn install(&self, schedule: Schedule, command: &[String]) -> Result<(), Failure> {
+    fn install(&self, schedule: ScheduleSetting, command: &[String]) -> Result<(), Failure> {
         std::fs::create_dir_all(&self.dir)?;
         for (path, text) in self.render(schedule, command) {
             std::fs::write(path, text)?;

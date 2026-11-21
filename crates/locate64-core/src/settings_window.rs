@@ -5,10 +5,17 @@
 //! Edits go to a format-preserving TOML document so that comments, key order
 //! and unknown keys survive; validation is the core [`Config`] module's.
 
+mod schedule;
+
 use crate::config::set_server;
 pub use crate::message::{Message, MessageArg};
 use crate::server_token::normalise_server_url;
 use crate::{Config, ConfigError, ConfigProblem, ServerDef, TokenStorage, TransformPreset};
+use schedule::ScheduleSection;
+pub use schedule::{
+    EVERY_HOURS_CHOICES, ScheduleFailure, ScheduleParseError, ScheduleRequest, ScheduleSetting,
+    ScheduleState, ScheduleStatus, ScheduleView, parse_daily, parse_every,
+};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
@@ -26,6 +33,9 @@ pub struct Platform {
     /// Where the config file is, for "open config file"; `None` where there
     /// is no file (web).
     pub config_path: Option<PathBuf>,
+    /// Whether the host can register an OS timer (`locate64 schedule`); when
+    /// not, the Schedule section is disabled and says why.
+    pub schedule_backend: bool,
 }
 
 /// A password or API token: `Debug` never shows it.
@@ -328,6 +338,24 @@ pub enum SettingsWindowEvent {
         /// What that Update did.
         result: UpdateResult,
     },
+    /// The user set the schedule (also "off"). Schedules are not part of the
+    /// config document: they act at once, not on Apply.
+    ScheduleSetRequested {
+        /// What was typed.
+        request: ScheduleRequest,
+    },
+    /// Ask for the OS timer's status (send when the section opens).
+    ScheduleStatusRequested,
+    /// The host's answer to `QuerySchedule`: `Ok(None)` when not installed.
+    ScheduleStatusReported {
+        /// The status, or why it could not be read.
+        result: Result<Option<ScheduleStatus>, ScheduleFailure>,
+    },
+    /// The host's answer to `InstallSchedule` or `RemoveSchedule`.
+    ScheduleChanged {
+        /// Whether it worked.
+        result: Result<(), ScheduleFailure>,
+    },
     /// Apply the edits.
     Apply,
     /// Discard the edits since the last Apply.
@@ -520,6 +548,18 @@ pub enum SettingsWindowCommand {
         /// The Database's name.
         database: String,
     },
+    /// Register the OS timer: `locate64 schedule install --daily HH:MM` or
+    /// `--every Nh`. Answer with `ScheduleChanged`.
+    InstallSchedule {
+        /// When it fires.
+        schedule: ScheduleSetting,
+    },
+    /// Unregister the OS timer: `locate64 schedule remove`. Answer with
+    /// `ScheduleChanged`.
+    RemoveSchedule,
+    /// Read the OS timer: `locate64 schedule status`. Answer with
+    /// `ScheduleStatusReported`.
+    QuerySchedule,
     /// Close the Settings window.
     CloseWindow,
     /// Open the config file in the user's editor.
@@ -670,6 +710,8 @@ pub struct ViewState {
     pub external_config_error: Option<Message>,
     /// Whether "open config file" can be used (the host has a config path).
     pub open_config_enabled: bool,
+    /// The Schedule section.
+    pub schedule: ScheduleView,
 }
 
 /// A Root as edited. While `published_edited` is false the Published path
@@ -828,6 +870,7 @@ pub struct SettingsWindow {
     /// The document the file changed to while there were unapplied edits.
     pending_external_doc: Option<DocumentMut>,
     external_error: Option<Message>,
+    schedule: ScheduleSection,
 }
 
 #[derive(Default)]
@@ -899,6 +942,7 @@ impl SettingsWindow {
             updates: BTreeMap::new(),
             pending_external_doc: None,
             external_error: None,
+            schedule: ScheduleSection::new(platform.schedule_backend),
             server_defs: parse_servers(&applied),
             applied,
             databases: Vec::new(),
@@ -1065,6 +1109,18 @@ impl SettingsWindow {
                 if let Some(row) = row {
                     self.updates.entry(row).or_default().last = Some(result);
                 }
+            }
+            SettingsWindowEvent::ScheduleSetRequested { request } => {
+                self.commands.extend(self.schedule.set(request));
+            }
+            SettingsWindowEvent::ScheduleStatusRequested => {
+                self.commands.extend(self.schedule.request_status());
+            }
+            SettingsWindowEvent::ScheduleStatusReported { result } => {
+                self.schedule.status_reported(result);
+            }
+            SettingsWindowEvent::ScheduleChanged { result } => {
+                self.commands.extend(self.schedule.changed(result));
             }
             SettingsWindowEvent::Apply => {
                 let doc = self.edited_document();
@@ -1818,6 +1874,7 @@ impl SettingsWindow {
             pending_external_change: self.pending_external_doc.is_some(),
             external_config_error: self.external_error.clone(),
             open_config_enabled: self.config_path.is_some(),
+            schedule: self.schedule.view(),
         }
     }
 
