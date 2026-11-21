@@ -9,9 +9,16 @@
 
 **Blocked by:** 03
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] A non-Admin gets 403 on each route; an unknown User gets 404
-- [ ] The token and session lists never show secrets; revoking a token makes a bearer request with it fail with 401, ending a session makes its cookie fail
-- [ ] A sign-in link works exactly once, expires after its TTL (driven by the clock), and cannot be created for the Admin
-- [ ] Each change emits one audit record without secrets
+- [x] A non-Admin gets 403 on each route; an unknown User gets 404
+- [x] The token and session lists never show secrets; revoking a token makes a bearer request with it fail with 401, ending a session makes its cookie fail
+- [x] A sign-in link works exactly once, expires after its TTL (driven by the clock), and cannot be created for the Admin
+- [x] Each change emits one audit record without secrets
+
+## Comments
+
+- The sign-in link response field is `path` (base-path-relative; clients join it with their Server URL), not an absolute URL.
+- Redemption redirects to `{base}/`, which has no web UI until search-window/17 serves it.
+- Expired or spent links currently get a JSON 401; a friendly page is a follow-up for the web UI.
+- Session ids are stable (migration 8 rebuilds `sessions` with an `AUTOINCREMENT` id), so an id is never reused.

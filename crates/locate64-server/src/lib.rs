@@ -1,6 +1,7 @@
 //! The locate64 Server: hosts Databases over the `/api/v1` JSON API.
 
 mod access;
+mod admin_credentials;
 mod api;
 mod audit;
 mod auth;

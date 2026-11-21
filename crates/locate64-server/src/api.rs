@@ -541,6 +541,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .method_not_allowed_fallback(|| async { ApiError::method_not_allowed() })
         .merge(crate::databases_api::routes())
         .merge(crate::saved_searches::routes())
+        .merge(crate::admin_credentials::routes())
         .merge(crate::oidc::routes())
         .with_state(state)
 }
@@ -599,6 +600,20 @@ impl FromRequestParts<Arc<AppState>> for AdminUser {
 struct SignIn {
     username: String,
     password: String,
+}
+
+/// Starts a cookie session for `user`: drops expired sessions, stores a new
+/// one (as a hash) and returns the `Set-Cookie` value carrying its secret.
+pub(crate) fn start_session(
+    app: &AppState,
+    user: &str,
+    now: u64,
+) -> Result<axum::http::HeaderValue, StoreError> {
+    app.store.purge_expired_sessions(now)?;
+    let secret = random_token();
+    app.store
+        .create_session(user, &hash_secret(&secret), now + SESSION_LIFETIME)?;
+    Ok(app.cookie(&secret, SESSION_LIFETIME))
 }
 
 async fn sign_in(
@@ -666,10 +681,7 @@ async fn sign_in(
         ));
     };
     app.sign_in_limiter.succeeded(attempt);
-    app.store.purge_expired_sessions(now)?;
-    let secret = random_token();
-    app.store
-        .create_session(&username, &hash_secret(&secret), now + SESSION_LIFETIME)?;
+    let cookie = start_session(&app, &username, now)?;
     app.audit_record(
         app.new_record(
             Actor::User(username.clone()),
@@ -680,7 +692,7 @@ async fn sign_in(
         .client_ip(client),
     );
     Ok((
-        [(header::SET_COOKIE, app.cookie(&secret, SESSION_LIFETIME))],
+        [(header::SET_COOKIE, cookie)],
         Json(json!({"username": username})),
     )
         .into_response())
@@ -749,12 +761,17 @@ async fn create_token(
     ))
 }
 
+/// An API token as listed: never its value.
+pub(crate) fn token_json(t: &crate::store::TokenInfo) -> Value {
+    json!({"id": t.id, "name": t.name, "created": t.created})
+}
+
 async fn list_tokens(State(app): Shared, user: AuthUser) -> Result<Json<Value>, ApiError> {
     let tokens: Vec<Value> = app
         .store
         .list_api_tokens(&user.username)?
         .into_iter()
-        .map(|t| json!({"id": t.id, "name": t.name, "created": t.created}))
+        .map(|t| token_json(&t))
         .collect();
     Ok(Json(Value::Array(tokens)))
 }
@@ -860,7 +877,7 @@ async fn set_admin_password(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn admin_protected() -> ApiError {
+pub(crate) fn admin_protected() -> ApiError {
     ApiError::new(StatusCode::CONFLICT, "admin_protected")
 }
 

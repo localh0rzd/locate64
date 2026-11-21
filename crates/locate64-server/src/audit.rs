@@ -240,6 +240,8 @@ pub enum Kind {
     SetupFailure,
     /// Trusted-header sign-ins naming nobody who may sign in.
     HeaderSignIn,
+    /// Sign-in links that were unknown, expired or spent.
+    LinkSignIn,
 }
 
 #[derive(Default)]
@@ -248,6 +250,7 @@ pub struct Throttles {
     forbidden: Throttle,
     setup_failure: Throttle,
     header_sign_in: Throttle,
+    link_sign_in: Throttle,
 }
 
 impl Throttles {
@@ -257,6 +260,7 @@ impl Throttles {
             Kind::Forbidden => &self.forbidden,
             Kind::SetupFailure => &self.setup_failure,
             Kind::HeaderSignIn => &self.header_sign_in,
+            Kind::LinkSignIn => &self.link_sign_in,
         }
         .should_record(keys, now, quiet)
     }

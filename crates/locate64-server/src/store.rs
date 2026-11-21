@@ -57,6 +57,13 @@ pub struct TokenInfo {
     pub created: u64,
 }
 
+/// A session as an Admin sees it: an id and the expiry, never the secret or
+/// its hash. The id is stable and never reused.
+pub struct SessionInfo {
+    pub id: i64,
+    pub expires: u64,
+}
+
 /// An account Saved search; `view_settings` is the JSON text as stored.
 pub struct SavedSearch {
     pub id: i64,
@@ -109,7 +116,7 @@ pub enum UserChanged {
 }
 
 /// The latest schema version (`PRAGMA user_version`).
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 /// Brings the database up to [`SCHEMA_VERSION`] in one immediate
 /// transaction (so two starts cannot migrate at once); the version is read
@@ -240,6 +247,30 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
              );
              CREATE INDEX saved_searches_by_user ON saved_searches (username, id);
              PRAGMA user_version = 7;",
+        )?;
+    }
+    if version < 8 {
+        // Sessions get a stable id (never reused) so an Admin can end one
+        // by id; nothing references `sessions`, so the rebuild is plain.
+        // One-time sign-in links an Admin made for a User, kept only as
+        // hashes. They follow their User like sessions do.
+        tx.execute_batch(
+            "CREATE TABLE sessions_new (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 hash TEXT NOT NULL UNIQUE,
+                 username TEXT NOT NULL REFERENCES users(name) ON DELETE CASCADE ON UPDATE CASCADE,
+                 expires INTEGER NOT NULL
+             );
+             INSERT INTO sessions_new (hash, username, expires)
+                 SELECT hash, username, expires FROM sessions ORDER BY rowid;
+             DROP TABLE sessions;
+             ALTER TABLE sessions_new RENAME TO sessions;
+             CREATE TABLE sign_in_links (
+                 hash TEXT PRIMARY KEY,
+                 username TEXT NOT NULL REFERENCES users(name) ON DELETE CASCADE ON UPDATE CASCADE,
+                 expires INTEGER NOT NULL
+             );
+             PRAGMA user_version = 8;",
         )?;
     }
     tx.commit()?;
@@ -1152,6 +1183,91 @@ impl Store {
         Ok(())
     }
 
+    /// `user`'s live (unexpired) sessions, oldest first.
+    pub fn list_sessions(&self, user: &str, now: u64) -> Result<Vec<SessionInfo>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, expires FROM sessions
+             WHERE username = ?1 AND expires > ?2 ORDER BY id",
+        )?;
+        let sessions = stmt
+            .query_map(params![user, to_sql(now)], |r| {
+                Ok(SessionInfo {
+                    id: r.get(0)?,
+                    expires: from_sql(r.get(1)?),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(sessions)
+    }
+
+    /// Ends one of `user`'s live sessions; `false` when they have no such one.
+    pub fn delete_session_by_id(&self, user: &str, id: i64, now: u64) -> Result<bool, StoreError> {
+        let n = self.conn.lock().unwrap().execute(
+            "DELETE FROM sessions WHERE id = ?1 AND username = ?2 AND expires > ?3",
+            params![id, user, to_sql(now)],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Stores a one-time sign-in link for `user` (also dropping expired
+    /// links); `false` when the User no longer exists.
+    pub fn create_sign_in_link(
+        &self,
+        user: &str,
+        secret_hash: &str,
+        now: u64,
+        expires: u64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM sign_in_links WHERE expires <= ?1",
+            params![to_sql(now)],
+        )?;
+        match conn.execute(
+            "INSERT INTO sign_in_links (hash, username, expires) VALUES (?1, ?2, ?3)",
+            params![secret_hash, user, to_sql(expires)],
+        ) {
+            Ok(_) => Ok(true),
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Spends a live link and returns its (enabled) User. A link is gone
+    /// after this, whether or not the User could sign in.
+    pub fn redeem_sign_in_link(
+        &self,
+        secret_hash: &str,
+        now: u64,
+    ) -> Result<Option<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let spent: Option<(String, i64)> = conn
+            .query_row(
+                "DELETE FROM sign_in_links WHERE hash = ?1 RETURNING username, expires",
+                params![secret_hash],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((user, expires)) = spent else {
+            return Ok(None);
+        };
+        if from_sql(expires) <= now {
+            return Ok(None);
+        }
+        Ok(conn
+            .query_row(
+                "SELECT name FROM users WHERE name = ?1 AND disabled = 0 AND is_admin = 0",
+                params![user],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn create_api_token(
         &self,
         user: &str,
@@ -1320,6 +1436,60 @@ mod tests {
 
     fn exec(store: &Store, sql: &str) {
         store.conn.lock().unwrap().execute(sql, []).unwrap();
+    }
+
+    #[test]
+    fn migrating_from_version_7_keeps_sessions_valid_and_gives_them_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE users (name TEXT PRIMARY KEY, password_hash TEXT,
+                     is_admin INTEGER NOT NULL, disabled INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE sessions (hash TEXT PRIMARY KEY,
+                     username TEXT NOT NULL REFERENCES users(name) ON DELETE CASCADE ON UPDATE CASCADE,
+                     expires INTEGER NOT NULL);
+                 INSERT INTO users (name, password_hash, is_admin) VALUES ('kid', NULL, 0);
+                 INSERT INTO sessions VALUES ('h1', 'kid', 1000), ('h2', 'kid', 2000);
+                 PRAGMA user_version = 7;",
+            )
+            .unwrap();
+        }
+        let mut conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        migrate(&mut conn).unwrap();
+        drop(conn);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.session_user("h1", 0).unwrap().as_deref(), Some("kid"));
+        let sessions = store.list_sessions("kid", 0).unwrap();
+        let ids: Vec<i64> = sessions.iter().map(|s| s.id).collect();
+        assert_eq!(ids.len(), 2);
+        // a deleted newest session's id is not handed out again
+        assert!(store.delete_session_by_id("kid", ids[1], 0).unwrap());
+        store.create_session("kid", "h3", 3000).unwrap();
+        let newest = store.list_sessions("kid", 0).unwrap().pop().unwrap().id;
+        assert!(newest > ids[1]);
+    }
+
+    #[test]
+    fn a_sign_in_link_never_signs_in_an_admin() {
+        let (_dir, store) = store_with_kid();
+        store.insert_user_for_test("boss", true);
+        assert!(
+            store
+                .create_sign_in_link("boss", &hash_secret("l"), 0, 100)
+                .unwrap()
+        );
+        assert_eq!(
+            store.redeem_sign_in_link(&hash_secret("l"), 1).unwrap(),
+            None
+        );
+        assert!(
+            !store
+                .create_sign_in_link("nobody", &hash_secret("m"), 0, 100)
+                .unwrap()
+        );
     }
 
     #[test]
