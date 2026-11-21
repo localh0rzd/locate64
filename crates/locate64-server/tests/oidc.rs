@@ -560,6 +560,12 @@ impl Harness {
     /// trusts this test's peer as a proxy and reads `X-Forwarded-For`).
     async fn begin_as(&self, client: &str, return_path: Option<&str>) -> Login {
         let r = self.login_request(client, return_path).await;
+        self.approve(r)
+    }
+
+    /// The provider approves the login that `r` (the login route's answer)
+    /// sent the browser to.
+    fn approve(&self, r: reqwest::Response) -> Login {
         assert_eq!(r.status(), 303);
         let authorize = url::Url::parse(r.headers()["location"].to_str().unwrap()).unwrap();
         let binder = support::cookie_pair(&r);
@@ -1829,4 +1835,463 @@ async fn an_untrusted_peers_forwarded_for_does_not_split_its_pending_budget() {
     }
     let r = h.finish(&first).await;
     assert_refused(&h, r, 401, "oidc_state_invalid").await;
+}
+
+// ---- native client handoff (loopback redirect, API token) ----
+
+/// RFC 7636 appendix B's pair.
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+const CLIENT_STATE: &str = "client-state-123";
+
+/// A test listener on the loopback that records the query of each request
+/// the "browser" is redirected to.
+struct Loopback {
+    url: String,
+    seen: Arc<Mutex<Vec<HashMap<String, String>>>>,
+}
+
+async fn loopback_listener() -> Loopback {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let app = Router::new().route(
+        "/cb",
+        get(move |axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| async move {
+            sink.lock().unwrap().push(q);
+            "ok"
+        }),
+    );
+    let url = format!("http://{}/cb", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Loopback { url, seen }
+}
+
+impl Harness {
+    async fn native_login_request(&self, query: &[(&str, &str)]) -> reqwest::Response {
+        self.http
+            .get(with_query(&self.url("/api/v1/oidc/login"), query))
+            .header("x-forwarded-for", "198.51.100.1")
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn native_login_with(&self, loopback: &str, state: &str) -> Login {
+        let r = self
+            .native_login_request(&[
+                ("loopback", loopback),
+                ("code_challenge", CHALLENGE),
+                ("state", state),
+            ])
+            .await;
+        self.approve(r)
+    }
+
+    async fn native_login(&self, loopback: &str) -> Login {
+        self.native_login_with(loopback, CLIENT_STATE).await
+    }
+
+    /// The browser's whole trip: the provider callback, then the redirect
+    /// to the loopback listener. The listener's query.
+    async fn native_trip(&self, listener: &Loopback, login: &Login) -> HashMap<String, String> {
+        let r = self.finish(login).await;
+        assert_eq!(r.status(), 303, "{:?}", r.headers());
+        assert!(session_cookie(&r).is_none(), "no cookie session");
+        assert_eq!(r.headers()["cache-control"], "no-store");
+        let location = r.headers()["location"].to_str().unwrap().to_string();
+        assert!(location.starts_with(&listener.url), "{location}");
+        self.http.get(&location).send().await.unwrap();
+        listener.seen.lock().unwrap().pop().unwrap()
+    }
+
+    async fn redeem(&self, body: Value) -> reqwest::Response {
+        self.http
+            .post(self.url("/api/v1/oidc/token"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn redeem_code(&self, code: &str, verifier: &str) -> reqwest::Response {
+        self.redeem(json!({"code": code, "code_verifier": verifier, "token_name": "desktop"}))
+            .await
+    }
+
+    fn token_records(&self) -> Vec<locate64_server::AuditRecord> {
+        let records = self.audit.lock().unwrap();
+        records
+            .iter()
+            .filter(|r| {
+                r.action == "token.create" && r.actor_kind == locate64_server::ActorKind::Oidc
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_native_client_gets_a_working_api_token_through_the_loopback() {
+    let h = harness(Opts::default()).await;
+    let listener = loopback_listener().await;
+    let login = h.native_login(&listener.url).await;
+    // the provider sees the Server's own PKCE challenge, not the client's
+    let q: HashMap<_, _> = login.authorize.query_pairs().into_owned().collect();
+    assert_ne!(q["code_challenge"], CHALLENGE);
+    assert_ne!(q["state"], CLIENT_STATE);
+
+    let seen = h.native_trip(&listener, &login).await;
+    assert_eq!(seen["state"], CLIENT_STATE);
+    assert!(!seen.contains_key("error"));
+
+    let r = h.redeem_code(&seen["code"], VERIFIER).await;
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["username"], "alice");
+    assert!(body["token_id"].is_number());
+    let token = body["token"].as_str().unwrap().to_string();
+    assert!(token.starts_with("l64_"));
+
+    let search = h
+        .http
+        .post(h.url("/api/v1/search"))
+        .bearer_auth(&token)
+        .json(&json!({"query": "bin"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(search.status(), 200);
+
+    // the same audit record as the token endpoint writes, by the OIDC actor
+    let records = h.token_records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].actor.as_str(), "alice");
+    assert_eq!(records[0].target, "desktop");
+    assert!(records[0].client_ip.is_some());
+    let text = format!("{records:?}{}", records[0].to_json_line());
+    assert!(!text.contains(&token) && !text.contains(&seen["code"]));
+}
+
+#[tokio::test]
+async fn a_malformed_loopback_is_refused_before_any_redirect() {
+    let h = harness(Opts::default()).await;
+    let too_long = format!("http://127.0.0.1:9/{}", "a".repeat(600));
+    for bad in [
+        "http://example.com:9/cb",
+        "http://192.0.2.1:9/cb",
+        "https://127.0.0.1:9/cb",
+        "http://localhost:9/cb",
+        "http://LOCALHOST:9/cb",
+        "http://user@127.0.0.1:9/cb",
+        "http://user:pw@127.0.0.1:9/cb",
+        "http://127.0.0.1@evil.example:9/cb",
+        "http://127.0.0.1.evil.example:9/cb",
+        "http://[::ffff:127.0.0.1]:9/cb",
+        "http://0.0.0.0:9/cb",
+        "http://127.0.0.1/cb",
+        "http://127.0.0.1:9/cb#frag",
+        "http://127.0.0.1:9/c\\b",
+        "http://127.0.0.1:9/c b",
+        "http://127.0.0.1:9/c\tb",
+        "ftp://127.0.0.1:9/cb",
+        "//127.0.0.1:9/cb",
+        "/cb",
+        "not a url",
+        "",
+        &too_long,
+    ] {
+        let r = h
+            .native_login_request(&[
+                ("loopback", bad),
+                ("code_challenge", CHALLENGE),
+                ("state", CLIENT_STATE),
+            ])
+            .await;
+        assert_eq!(r.status(), 400, "{bad:?}");
+        assert!(r.headers().get("location").is_none(), "{bad:?}");
+        assert!(r.headers().get("set-cookie").is_none(), "{bad:?}");
+    }
+    // the plain forms are accepted
+    for good in [
+        "http://127.0.0.1:9/cb",
+        "http://[::1]:9/cb",
+        "http://127.0.0.1:9/cb?x=1",
+    ] {
+        let r = h
+            .native_login_request(&[
+                ("loopback", good),
+                ("code_challenge", CHALLENGE),
+                ("state", CLIENT_STATE),
+            ])
+            .await;
+        assert_eq!(r.status(), 303, "{good:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_loopback_needs_a_challenge_and_state_and_excludes_return() {
+    let h = harness(Opts::default()).await;
+    let lb = "http://127.0.0.1:9/cb";
+    let cases: Vec<Vec<(&str, &str)>> = vec![
+        vec![("loopback", lb), ("state", CLIENT_STATE)],
+        vec![("loopback", lb), ("code_challenge", CHALLENGE)],
+        vec![
+            ("loopback", lb),
+            ("code_challenge", "short"),
+            ("state", "s"),
+        ],
+        vec![
+            ("loopback", lb),
+            ("code_challenge", CHALLENGE),
+            ("state", "s"),
+            ("return", "/"),
+        ],
+        vec![
+            ("loopback", lb),
+            ("code_challenge", CHALLENGE),
+            ("state", ""),
+        ],
+        vec![("code_challenge", CHALLENGE), ("state", "s")],
+    ];
+    for query in cases {
+        let r = h.native_login_request(&query).await;
+        assert_eq!(r.status(), 400, "{query:?}");
+        assert!(r.headers().get("location").is_none(), "{query:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_handoff_code_is_single_use() {
+    let h = harness(Opts::default()).await;
+    let listener = loopback_listener().await;
+    let login = h.native_login(&listener.url).await;
+    let seen = h.native_trip(&listener, &login).await;
+    assert_eq!(h.redeem_code(&seen["code"], VERIFIER).await.status(), 200);
+    let r = h.redeem_code(&seen["code"], VERIFIER).await;
+    assert_eq!(code_of(r).await, (400, "invalid_grant".into()));
+    assert_eq!(h.token_records().len(), 1);
+}
+
+#[tokio::test]
+async fn a_handoff_code_expires_after_a_short_time() {
+    let h = harness(Opts::default()).await;
+    let listener = loopback_listener().await;
+    let login = h.native_login(&listener.url).await;
+    let seen = h.native_trip(&listener, &login).await;
+    h.clock.advance(std::time::Duration::from_secs(61));
+    let r = h.redeem_code(&seen["code"], VERIFIER).await;
+    assert_eq!(code_of(r).await, (400, "invalid_grant".into()));
+    assert!(h.token_records().is_empty());
+}
+
+#[tokio::test]
+async fn a_handoff_code_needs_the_matching_verifier_and_a_wrong_try_spends_it() {
+    let h = harness(Opts::default()).await;
+    let listener = loopback_listener().await;
+    for bad in [
+        json!({"token_name": "d"}),
+        json!({"token_name": "d", "code_verifier": "x".repeat(43)}),
+        json!({"token_name": "d", "code_verifier": ""}),
+        json!({"token_name": "d", "code_verifier": "short"}),
+    ] {
+        let login = h.native_login(&listener.url).await;
+        let seen = h.native_trip(&listener, &login).await;
+        let mut body = bad.clone();
+        body["code"] = json!(seen["code"]);
+        let r = h.redeem(body).await;
+        assert!(r.status().is_client_error(), "{bad}");
+        // whatever was wrong, the right verifier no longer works
+        let r = h.redeem_code(&seen["code"], VERIFIER).await;
+        assert_eq!(code_of(r).await, (400, "invalid_grant".into()), "{bad}");
+    }
+    assert!(h.token_records().is_empty());
+}
+
+#[tokio::test]
+async fn an_unknown_code_or_a_bad_token_name_gives_no_token() {
+    let h = harness(Opts::default()).await;
+    let r = h.redeem_code("nope", VERIFIER).await;
+    assert_eq!(code_of(r).await, (400, "invalid_grant".into()));
+    let listener = loopback_listener().await;
+    let login = h.native_login(&listener.url).await;
+    let seen = h.native_trip(&listener, &login).await;
+    let r = h
+        .redeem(json!({"code": seen["code"], "code_verifier": VERIFIER, "token_name": "  "}))
+        .await;
+    assert_eq!(r.status(), 400);
+    assert!(h.token_records().is_empty());
+}
+
+#[tokio::test]
+async fn failures_redirect_to_the_loopback_with_an_error_and_mint_nothing() {
+    let h = harness(Opts::default()).await;
+    let listener = loopback_listener().await;
+    let mut seen_errors = Vec::new();
+
+    // the provider refuses
+    let login = h.native_login(&listener.url).await;
+    let r = h
+        .http
+        .get(with_query(
+            &h.url("/api/v1/oidc/callback"),
+            &[("state", &login.state), ("error", "access_denied")],
+        ))
+        .header("cookie", &login.binder)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 303);
+    assert!(session_cookie(&r).is_none());
+    let location = url::Url::parse(r.headers()["location"].to_str().unwrap()).unwrap();
+    let q: HashMap<_, _> = location.query_pairs().into_owned().collect();
+    assert_eq!(q["state"], CLIENT_STATE);
+    assert!(!q.contains_key("code"));
+    seen_errors.push(q["error"].clone());
+
+    // an unknown User, a disabled one and the admin, then a bad token
+    for claims in [
+        json!({"sub": "stranger"}),
+        json!({"sub": "dormant"}),
+        json!({"sub": "admin"}),
+    ] {
+        h.claims(claims);
+        let login = h.native_login(&listener.url).await;
+        let q = h.native_trip_error(&listener, &login).await;
+        assert_eq!(q["state"], CLIENT_STATE);
+        assert!(!q.contains_key("code"));
+        seen_errors.push(q["error"].clone());
+    }
+    h.claims(json!({"sub": "alice"}));
+    h.set(|t| t.signer = Signer::Other);
+    let login = h.native_login(&listener.url).await;
+    let q = h.native_trip_error(&listener, &login).await;
+    seen_errors.push(q["error"].clone());
+
+    assert_eq!(
+        seen_errors,
+        [
+            "oidc_denied",
+            "oidc_user_not_allowed",
+            "oidc_user_not_allowed",
+            "oidc_user_not_allowed",
+            "oidc_token_invalid"
+        ]
+    );
+    assert!(h.token_records().is_empty());
+    assert!(!h.users().await.contains("stranger"));
+}
+
+impl Harness {
+    async fn native_trip_error(
+        &self,
+        listener: &Loopback,
+        login: &Login,
+    ) -> HashMap<String, String> {
+        let r = self.finish(login).await;
+        assert_eq!(r.status(), 303);
+        assert!(session_cookie(&r).is_none());
+        let location = r.headers()["location"].to_str().unwrap().to_string();
+        assert!(location.starts_with(&listener.url), "{location}");
+        url::Url::parse(&location)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn an_abandoned_native_flow_leaves_no_token_and_no_session() {
+    let h = harness(Opts::default()).await;
+    let listener = loopback_listener().await;
+    // begun and never finished
+    let _begun = h.native_login(&listener.url).await;
+    // finished at the provider but never redeemed
+    let login = h.native_login(&listener.url).await;
+    let seen = h.native_trip(&listener, &login).await;
+    h.clock.advance(std::time::Duration::from_secs(3600));
+    let r = h.redeem_code(&seen["code"], VERIFIER).await;
+    assert_eq!(code_of(r).await, (400, "invalid_grant".into()));
+    assert!(h.token_records().is_empty());
+}
+
+#[tokio::test]
+async fn native_logins_share_the_pending_store_limits() {
+    let h = harness(Opts::default()).await;
+    let listener = loopback_listener().await;
+    let first = h.native_login(&listener.url).await;
+    for _ in 0..10 {
+        h.native_login(&listener.url).await;
+    }
+    // the 11th from one client evicted the first, as for cookie logins
+    let r = h.finish(&first).await;
+    assert_eq!(code_of(r).await, (401, "oidc_state_invalid".into()));
+    // and a spent state cannot be replayed
+    let login = h.native_login(&listener.url).await;
+    h.native_trip(&listener, &login).await;
+    let r = h.finish(&login).await;
+    assert_eq!(code_of(r).await, (401, "oidc_state_invalid".into()));
+}
+
+#[tokio::test]
+async fn a_native_callback_from_another_browser_is_refused_without_a_redirect() {
+    let h = harness(Opts::default()).await;
+    let listener = loopback_listener().await;
+    let login = h.native_login(&listener.url).await;
+    let r = h.callback(&login.state, &login.code, None).await;
+    assert_eq!(code_of(r).await, (401, "oidc_state_invalid".into()));
+}
+
+#[tokio::test]
+async fn without_oidc_configured_the_native_routes_do_not_exist() {
+    let state = tempfile::tempdir().unwrap();
+    let server = Server::start(ServerOptions::new(
+        state.path().to_path_buf(),
+        Seed::default(),
+    ))
+    .await
+    .unwrap();
+    let http = reqwest::Client::new();
+    let base = format!("http://{}", server.addr());
+    let r = http
+        .get(with_query(
+            &format!("{base}/api/v1/oidc/login"),
+            &[
+                ("loopback", "http://127.0.0.1:9/cb"),
+                ("code_challenge", CHALLENGE),
+                ("state", "s"),
+            ],
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    let r = http
+        .post(format!("{base}/api/v1/oidc/token"))
+        .json(&json!({"code": "c", "code_verifier": VERIFIER, "token_name": "t"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+}
+
+#[tokio::test]
+async fn a_user_disabled_between_the_callback_and_the_redeem_gets_no_token() {
+    let h = harness(Opts::default()).await;
+    let listener = loopback_listener().await;
+    let login = h.native_login(&listener.url).await;
+    let seen = h.native_trip(&listener, &login).await;
+    let r = h
+        .http
+        .patch(h.url("/api/v1/users/alice"))
+        .bearer_auth(&h.admin)
+        .json(&json!({"disabled": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let r = h.redeem_code(&seen["code"], VERIFIER).await;
+    assert_eq!(code_of(r).await, (400, "invalid_grant".into()));
+    assert!(h.token_records().is_empty());
 }

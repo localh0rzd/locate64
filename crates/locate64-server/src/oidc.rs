@@ -6,6 +6,14 @@
 //! sends the browser to the provider; `GET /api/v1/oidc/callback` is where
 //! the provider sends it back.
 //!
+//! A native client (the desktop GUI, the CLI) may instead start the login
+//! with `loopback=http://127.0.0.1:<port>/<path>`, its own PKCE
+//! `code_challenge` and `state`. The callback then creates no session: it
+//! redirects the browser to the loopback URL with a single-use handoff
+//! `code` (or an `error`), and `POST /api/v1/oidc/token` trades the code and
+//! the PKCE verifier for an API token. A handoff lives [`HANDOFF_TTL`]
+//! seconds in memory, any redeem attempt spends it, and the store is bounded.
+//!
 //! The pending login (state, nonce, PKCE verifier, return path) is kept in
 //! the Server's memory, keyed by the random `state`, for [`PENDING_TTL`]
 //! seconds and spent by the first callback that names it, whatever its
@@ -17,21 +25,22 @@
 //! address only evicts its own; when the whole store is full new logins are
 //! refused. A restart drops the pending logins; the User just starts again.
 
-use crate::api::{AppState, Shared};
-use crate::audit::{Actor, Outcome};
-use crate::auth::{SESSION_LIFETIME, SameSite, cookie_value, random_token};
+use crate::api::{ApiJson, AppState, Shared, mint_api_token};
+use crate::audit::{Actor, Outcome, Requester};
+use crate::auth::{SESSION_LIFETIME, SameSite, checked_name, cookie_value, random_token};
 use crate::error::ApiError;
 use crate::jwt::{self, Expect, Jwk, JwtError};
 use crate::outbound::Outbound;
 use crate::store::{ADMIN, hash_secret};
+use axum::Json;
 use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -55,6 +64,13 @@ const DISCOVERY_TTL: u64 = 3600;
 /// often, and in any case after [`JWKS_TTL`].
 const JWKS_MIN_REFETCH: u64 = 30;
 const JWKS_TTL: u64 = 3600;
+/// A handoff code may be redeemed this long after the callback.
+const HANDOFF_TTL: u64 = 60;
+/// The most handoff codes outstanding; past it the earliest to expire goes.
+const MAX_HANDOFFS: usize = 1000;
+/// The longest loopback URL and client `state` accepted.
+const MAX_LOOPBACK_CHARS: usize = 256;
+const MAX_CLIENT_STATE_CHARS: usize = 512;
 /// The longest return path accepted.
 const MAX_RETURN_CHARS: usize = 512;
 const BINDER_COOKIE: &str = "locate64_oidc_";
@@ -196,6 +212,25 @@ struct Pending {
     nonce: String,
     verifier: String,
     return_path: String,
+    /// Set when a native client began the login: no session is made, the
+    /// browser goes back to the client.
+    native: Option<Native>,
+    expires: u64,
+}
+
+/// What a native client gave when it began a login.
+struct Native {
+    loopback: Url,
+    /// The client's own `state`, handed back untouched.
+    state: String,
+    /// The client's PKCE challenge (S256), checked when the code is redeemed.
+    challenge: String,
+}
+
+/// A sign-in finished for a native client, waiting to be redeemed.
+struct Handoff {
+    username: String,
+    challenge: String,
     expires: u64,
 }
 
@@ -218,6 +253,8 @@ pub struct Oidc {
     redirect: Url,
     outbound: Outbound,
     pending: Mutex<HashMap<String, Pending>>,
+    /// Keyed by the hash of the code, so a lookup never compares the code.
+    handoffs: Mutex<HashMap<String, Handoff>>,
     next_seq: std::sync::atomic::AtomicU64,
     discovery: tokio::sync::Mutex<Option<Discovered>>,
     jwks: tokio::sync::Mutex<Option<(Vec<Jwk>, u64)>>,
@@ -293,6 +330,7 @@ impl Oidc {
             redirect,
             outbound,
             pending: Mutex::default(),
+            handoffs: Mutex::default(),
             next_seq: Default::default(),
             discovery: tokio::sync::Mutex::new(None),
             jwks: tokio::sync::Mutex::new(None),
@@ -498,6 +536,93 @@ impl Oidc {
     }
 }
 
+impl Oidc {
+    /// Parks a finished native sign-in and returns its one-time code.
+    fn add_handoff(&self, handoff: Handoff, now: u64) -> String {
+        let code = random_token();
+        let mut all = self.handoffs.lock().unwrap();
+        all.retain(|_, h| h.expires > now);
+        if all.len() >= MAX_HANDOFFS
+            && let Some(soonest) = all
+                .iter()
+                .min_by_key(|(_, h)| h.expires)
+                .map(|(k, _)| k.clone())
+        {
+            all.remove(&soonest);
+        }
+        all.insert(hash_secret(&code), handoff);
+        code
+    }
+
+    /// Spends the handoff `code` names, whatever follows: a wrong verifier
+    /// does not leave it open to more guesses.
+    fn take_handoff(&self, code: &str, verifier: &str, now: u64) -> Option<Handoff> {
+        let handoff = self.handoffs.lock().unwrap().remove(&hash_secret(code))?;
+        let valid = now < handoff.expires
+            && is_pkce_verifier(verifier)
+            && constant_time_eq(
+                URL_SAFE_NO_PAD
+                    .encode(Sha256::digest(verifier.as_bytes()))
+                    .as_bytes(),
+                handoff.challenge.as_bytes(),
+            );
+        valid.then_some(handoff)
+    }
+}
+
+/// Equality that does not stop at the first difference.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// RFC 7636: 43 to 128 unreserved characters.
+fn is_pkce_verifier(text: &str) -> bool {
+    (43..=128).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
+/// An S256 challenge: 43 base64url characters (a SHA-256 digest).
+fn is_pkce_challenge(text: &str) -> bool {
+    text.len() == 43
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// A loopback redirect for a native client: plain `http` to an IP literal
+/// on the loopback (any 127/8 address or `[::1]`) with a non-default port; no host name (not even
+/// `localhost`), userinfo or fragment.
+fn loopback_url(text: &str) -> Option<Url> {
+    if text.chars().count() > MAX_LOOPBACK_CHARS
+        || text
+            .chars()
+            .any(|c| c == '\\' || c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let authority = text.strip_prefix("http://")?;
+    let authority = authority.split(['/', '?', '#']).next()?;
+    // userinfo, and a host written in any form but the literal
+    if authority.contains('@') {
+        return None;
+    }
+    let url = Url::parse(text).ok()?;
+    let loopback = match url.host()? {
+        url::Host::Ipv4(a) => a.is_loopback(),
+        url::Host::Ipv6(a) => a.is_loopback(),
+        url::Host::Domain(_) => false,
+    };
+    (url.scheme() == "http"
+        && loopback
+        && url.port().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none())
+    .then_some(url)
+}
+
 /// The pending store holds [`MAX_PENDING`] logins.
 struct StoreFull {
     /// Seconds until the earliest of them expires.
@@ -599,11 +724,42 @@ pub fn routes() -> axum::Router<Arc<AppState>> {
     axum::Router::new()
         .route("/api/v1/oidc/login", get(login))
         .route("/api/v1/oidc/callback", get(callback))
+        .route("/api/v1/oidc/token", post(redeem))
 }
 
 #[derive(Deserialize)]
 struct LoginParams {
     r#return: Option<String>,
+    loopback: Option<String>,
+    code_challenge: Option<String>,
+    state: Option<String>,
+}
+
+/// The native client's part of a login request, strictly validated.
+fn native_of(params: &LoginParams) -> Result<Option<Native>, ApiError> {
+    let Some(loopback) = &params.loopback else {
+        // the client's PKCE values mean nothing without a loopback
+        return if params.code_challenge.is_some() || params.state.is_some() {
+            Err(ApiError::invalid_request())
+        } else {
+            Ok(None)
+        };
+    };
+    let state = params.state.as_deref().unwrap_or("");
+    let challenge = params.code_challenge.as_deref().unwrap_or("");
+    if params.r#return.is_some()
+        || state.is_empty()
+        || state.chars().count() > MAX_CLIENT_STATE_CHARS
+        || !is_pkce_challenge(challenge)
+    {
+        return Err(ApiError::invalid_request());
+    }
+    let loopback = loopback_url(loopback).ok_or_else(ApiError::invalid_request)?;
+    Ok(Some(Native {
+        loopback,
+        state: state.to_string(),
+        challenge: challenge.to_string(),
+    }))
 }
 
 async fn login(
@@ -613,6 +769,7 @@ async fn login(
     Query(params): Query<LoginParams>,
 ) -> Result<Response, ApiError> {
     let oidc = app.oidc().ok_or_else(ApiError::not_found)?;
+    let native = native_of(&params)?;
     let return_path = params.r#return.unwrap_or_else(|| "/".into());
     if !is_local_path(&return_path) {
         return Err(ApiError::invalid_request());
@@ -648,6 +805,7 @@ async fn login(
         nonce,
         verifier,
         return_path,
+        native,
         expires: now + PENDING_TTL,
     };
     oidc.add_pending(&state, pending, now).map_err(|full| {
@@ -706,7 +864,87 @@ async fn sign_in(
     let now = app.clock.now();
     let state = params.state.as_deref().unwrap_or("");
     let binder = cookie_name.and_then(|name| cookie_value(headers, name));
-    let pending = oidc.take_pending(state, binder, now)?;
+    let mut pending = oidc.take_pending(state, binder, now)?;
+    let native = pending.native.take();
+    let identified = identify(app, oidc, client, &pending, params, now).await;
+    match native {
+        None => start_session(app, client, &pending, identified?, now),
+        Some(native) => Ok(hand_back(app, oidc, client, native, identified, now)),
+    }
+}
+
+/// A native client's browser always goes back to it, with the handoff code
+/// or the error.
+fn hand_back(
+    app: &AppState,
+    oidc: &Oidc,
+    client: IpAddr,
+    native: Native,
+    identified: Result<String, Failure>,
+    now: u64,
+) -> Response {
+    let mut target = native.loopback;
+    match identified {
+        Ok(username) => {
+            signed_in(app, &username, client, Some("for a native client"));
+            let code = oidc.add_handoff(
+                Handoff {
+                    username,
+                    challenge: native.challenge,
+                    expires: now + HANDOFF_TTL,
+                },
+                now,
+            );
+            target.query_pairs_mut().append_pair("code", &code);
+        }
+        Err(failure) => {
+            let error = refuse(app, client, *failure);
+            target.query_pairs_mut().append_pair("error", error.code());
+        }
+    }
+    target.query_pairs_mut().append_pair("state", &native.state);
+    handed_back(target.as_str())
+}
+
+/// Records a successful OIDC sign-in.
+fn signed_in(app: &AppState, username: &str, client: IpAddr, detail: Option<&'static str>) {
+    let record = app
+        .new_record(
+            Actor::Oidc(username.to_string()),
+            "sign_in",
+            "oidc",
+            Outcome::Success,
+        )
+        .client_ip(client);
+    app.audit_record(match detail {
+        Some(d) => record.detail(d),
+        None => record,
+    });
+}
+
+/// The browser's redirect to a native client's loopback URL.
+fn handed_back(target: &str) -> Response {
+    (
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        Redirect::to(target),
+    )
+        .into_response()
+}
+
+/// Everything after the provider's callback up to knowing the User: the
+/// code exchange, the ID token checks and the mapping to a locate64 User
+/// (created on first sign-in when allowed, and recorded as such).
+async fn identify(
+    app: &AppState,
+    oidc: &Oidc,
+    client: IpAddr,
+    pending: &Pending,
+    params: CallbackParams,
+    now: u64,
+) -> Result<String, Failure> {
     if let Some(error) = params.error {
         return Err(fail(
             StatusCode::UNAUTHORIZED,
@@ -769,6 +1007,17 @@ async fn sign_in(
             .detail("created on first sign-in through OIDC"),
         );
     }
+    Ok(username)
+}
+
+/// The cookie session of a browser sign-in.
+fn start_session(
+    app: &AppState,
+    client: IpAddr,
+    pending: &Pending,
+    username: String,
+    now: u64,
+) -> Result<Response, Failure> {
     app.store
         .purge_expired_sessions(now)
         .map_err(store_failed)?;
@@ -776,21 +1025,58 @@ async fn sign_in(
     app.store
         .create_session(&username, &hash_secret(&secret), now + SESSION_LIFETIME)
         .map_err(store_failed)?;
-    app.audit_record(
-        app.new_record(
-            Actor::Oidc(username.clone()),
-            "sign_in",
-            "oidc",
-            Outcome::Success,
-        )
-        .client_ip(client),
-    );
+    signed_in(app, &username, client, None);
     let target = format!("{}{}", app.base_path(), pending.return_path);
     let mut response = landing_page(&target);
     response
         .headers_mut()
         .append(header::SET_COOKIE, app.cookie(&secret, SESSION_LIFETIME));
     Ok(response)
+}
+
+#[derive(Deserialize)]
+struct RedeemBody {
+    code: String,
+    #[serde(default)]
+    code_verifier: String,
+    token_name: String,
+}
+
+/// Trades a handoff code and the PKCE verifier for an API token.
+async fn redeem(
+    State(app): Shared,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<RedeemBody>,
+) -> Result<Response, ApiError> {
+    let oidc = app.oidc().ok_or_else(ApiError::not_found)?;
+    let invalid = || ApiError::new(StatusCode::BAD_REQUEST, "invalid_grant");
+    // checked before the code is spent on purpose: a bad name must not burn it
+    if checked_name(&body.token_name).is_none() {
+        return Err(ApiError::invalid_request());
+    }
+    let now = app.clock.now();
+    let handoff = oidc
+        .take_handoff(&body.code, &body.code_verifier, now)
+        .ok_or_else(invalid)?;
+    // the User may have been disabled since the callback
+    app.store
+        .external_user(&handoff.username, false)?
+        .ok_or_else(invalid)?;
+    let requester = Requester {
+        actor: Actor::Oidc(handoff.username.clone()),
+        client_ip: Some(app.trusted_proxies().client_ip(peer.ip(), &headers)),
+    };
+    let (info, secret) = mint_api_token(&app, &requester, &handoff.username, &body.token_name)?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "username": handoff.username,
+            "token_id": info.id,
+            "token": secret,
+        })),
+    )
+        .into_response())
 }
 
 /// Some providers send `email_verified` as the text `"true"`.
@@ -839,4 +1125,38 @@ fn refuse(app: &AppState, client: IpAddr, failure: Refusal) -> ApiError {
         );
     }
     failure.error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_handoff_store_evicts_the_earliest_to_expire() {
+        let oidc = Oidc::new(
+            OidcSettings {
+                issuer: "https://issuer.example".into(),
+                client_id: "c".into(),
+                external_url: Some("https://files.example".into()),
+                ..OidcSettings::default()
+            },
+            &crate::BasePath::parse("").unwrap(),
+        )
+        .unwrap();
+        let handoff = |expires| Handoff {
+            username: "alice".into(),
+            challenge: String::new(),
+            expires,
+        };
+        let first = oidc.add_handoff(handoff(100), 0);
+        for i in 1..MAX_HANDOFFS {
+            oidc.add_handoff(handoff(100 + i as u64), 0);
+        }
+        assert_eq!(oidc.handoffs.lock().unwrap().len(), MAX_HANDOFFS);
+        let last = oidc.add_handoff(handoff(5000), 0);
+        let all = oidc.handoffs.lock().unwrap();
+        assert_eq!(all.len(), MAX_HANDOFFS);
+        assert!(!all.contains_key(&hash_secret(&first)));
+        assert!(all.contains_key(&hash_secret(&last)));
+    }
 }

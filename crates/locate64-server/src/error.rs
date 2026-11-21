@@ -40,6 +40,11 @@ impl ApiError {
         self
     }
 
+    /// The machine-readable error code.
+    pub fn code(&self) -> &'static str {
+        self.code
+    }
+
     pub fn unauthenticated() -> ApiError {
         ApiError::new(StatusCode::UNAUTHORIZED, "unauthenticated")
     }

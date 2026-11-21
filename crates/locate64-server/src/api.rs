@@ -617,18 +617,31 @@ struct NewToken {
     name: String,
 }
 
+/// Creates an API token for `by`'s User and records it; the one path every
+/// token takes (the token endpoint and the OIDC handoff). Returns the
+/// stored token's data and its value, which is shown once.
+pub(crate) fn mint_api_token(
+    app: &AppState,
+    by: &Requester,
+    username: &str,
+    name: &str,
+) -> Result<(crate::store::TokenInfo, String), ApiError> {
+    let name = checked_name(name).ok_or_else(ApiError::invalid_request)?;
+    let secret = format!("l64_{}", random_token());
+    let info =
+        app.store
+            .create_api_token(username, name, &hash_secret(&secret), app.clock.now())?;
+    app.audit_record(app.record_by(by, "token.create", name));
+    Ok((info, secret))
+}
+
 /// Creates an API token; its value is shown here, once.
 async fn create_token(
     State(app): Shared,
     user: AuthUser,
     ApiJson(body): ApiJson<NewToken>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let name = checked_name(&body.name).ok_or_else(ApiError::invalid_request)?;
-    let secret = format!("l64_{}", random_token());
-    let info =
-        app.store
-            .create_api_token(&user.username, name, &hash_secret(&secret), app.clock.now())?;
-    app.audit_record(user.record(&app, "token.create", name));
+    let (info, secret) = mint_api_token(&app, &user.requester(), &user.username, &body.name)?;
     Ok((
         StatusCode::CREATED,
         Json(json!({
