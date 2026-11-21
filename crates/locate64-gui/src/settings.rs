@@ -122,6 +122,15 @@ impl SettingsHost {
                 // answers) waits for it.
                 pin: _,
             } => vec![self.sign_in(url, &username, &password, &token_name)],
+            // TODO(settings-window/08, first checkbox; needs server/16): the
+            // OIDC browser flow with a loopback listener; until then the answer
+            // says SSO is not available so the form is released.
+            SettingsWindowCommand::SsoSignIn { .. } => {
+                vec![SettingsWindowEvent::SignInFailed {
+                    reason: SignInFailure::SsoUnavailable,
+                }]
+            }
+            SettingsWindowCommand::CancelSsoSignIn { .. } => Vec::new(),
             SettingsWindowCommand::StoreSecret {
                 url,
                 secret,

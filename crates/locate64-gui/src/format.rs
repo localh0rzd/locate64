@@ -272,6 +272,16 @@ pub fn message_text(message: &Message) -> String {
         "settings-servers-error-certificate-changed" => "The Server's certificate is not the \
              pinned one. Nothing is sent to it until you trust the new certificate."
             .into(),
+        "settings-servers-error-sso-cancelled" => "SSO sign-in was cancelled.".into(),
+        "settings-servers-error-sso-timed-out" => {
+            "SSO sign-in timed out: the browser did not finish in time.".into()
+        }
+        "settings-servers-error-sso-unavailable" => {
+            "This Server has no SSO sign-in configured.".into()
+        }
+        "settings-servers-error-sso-refused" => {
+            "The SSO provider or the Server refused the sign-in.".into()
+        }
         "settings-servers-error-server" => "The Server answered with an error.".into(),
         "settings-servers-error-revoke-failed" => {
             "Could not revoke the API token on the Server.".into()

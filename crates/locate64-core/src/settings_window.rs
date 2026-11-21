@@ -76,6 +76,15 @@ pub enum SignInFailure {
     Unreachable,
     /// The Server answered with an error or something unexpected.
     ServerError,
+    /// SSO only: the user cancelled in the browser or in Settings.
+    Cancelled,
+    /// SSO only: the browser flow did not finish in time.
+    TimedOut,
+    /// SSO only: the Server has no OIDC sign-in configured.
+    SsoUnavailable,
+    /// SSO only: the provider or the Server refused the sign-in (unknown
+    /// User, access denied, invalid token).
+    SsoRefused,
 }
 
 /// Why revoking an API token failed.
@@ -371,7 +380,15 @@ pub enum SettingsWindowEvent {
         /// The password; only ever forwarded in [`SettingsWindowCommand::SignIn`].
         password: Secret,
     },
-    /// The host exchanged the password for an API token.
+    /// The user asked to sign in through the Server's OIDC provider
+    /// ("Sign in with SSO"); needs only the URL.
+    SsoSignInSubmitted {
+        /// The Server's base URL, as typed.
+        url: String,
+    },
+    /// The user gave up waiting for the browser flow.
+    SsoSignInCancelled,
+    /// The host exchanged the password (or finished the SSO flow) for an API token.
     SignInSucceeded {
         /// The Server's base URL, as in the `SignIn` command.
         url: String,
@@ -532,6 +549,27 @@ pub enum SettingsWindowCommand {
         /// without a pin, one the system does not trust with
         /// `CertificateUntrusted`.
         pin: Option<Fingerprint>,
+    },
+    /// Sign in through the Server's OIDC provider: start a listener on a
+    /// loopback port, open the system browser at the Server's OIDC login with
+    /// that loopback address as the place to return to, wait for the result
+    /// (give up after a few minutes with `SignInFailure::TimedOut`), then
+    /// create an API token named `token_name` as `SignIn` does. Answer with
+    /// `SignInSucceeded` (carrying the User the Server mapped the subject to)
+    /// or `SignInFailed`; certificates are reported as for `SignIn`.
+    SsoSignIn {
+        /// The Server's base URL, normalised.
+        url: String,
+        /// The name for the new API token.
+        token_name: String,
+        /// The certificate to accept, as for `SignIn`.
+        pin: Option<Fingerprint>,
+    },
+    /// Stop the pending `SsoSignIn` of this Server: close its listener.
+    /// No answer is expected.
+    CancelSsoSignIn {
+        /// The Server's base URL.
+        url: String,
     },
     /// Store the API token (in the OS keychain or the `0600` token file).
     StoreSecret {
@@ -753,6 +791,9 @@ pub struct ViewState {
     pub servers: Vec<ServerView>,
     /// A sign-in is waiting for the host.
     pub server_sign_in_pending: bool,
+    /// The pending sign-in is an SSO one: show "Waiting for the browser" with
+    /// a Cancel button (`SsoSignInCancelled`).
+    pub server_sign_in_sso_pending: bool,
     /// Why the last sign-in failed.
     pub server_sign_in_error: Option<Message>,
     /// What is wrong with the URL of the last submit.
@@ -991,14 +1032,18 @@ enum LeaveKind {
 struct SignIn {
     /// The Server's normalised URL.
     url: String,
-    username: String,
-    password: Secret,
+    kind: SignInKind,
     /// The certificate the host was told to accept.
     pin: Option<Fingerprint>,
     /// The fingerprint the user confirmed for this sign-in, to be pinned
     /// with the Server entry once it works.
     confirmed: Option<Fingerprint>,
     stage: SignInStage,
+}
+
+enum SignInKind {
+    Password { username: String, password: Secret },
+    Sso,
 }
 
 enum SignInStage {
@@ -1009,6 +1054,10 @@ enum SignInStage {
 }
 
 impl SignIn {
+    fn is_in_flight(&self) -> bool {
+        matches!(self.stage, SignInStage::InFlight)
+    }
+
     fn in_flight(&self, url: &str) -> bool {
         self.url == url && matches!(self.stage, SignInStage::InFlight)
     }
@@ -1283,7 +1332,11 @@ impl SettingsWindow {
                 url,
                 username,
                 password,
-            } => self.sign_in_submitted(&url, username, password),
+            } => self.begin_sign_in(&url, SignInKind::Password { username, password }),
+            SettingsWindowEvent::SsoSignInSubmitted { url } => {
+                self.begin_sign_in(&url, SignInKind::Sso)
+            }
+            SettingsWindowEvent::SsoSignInCancelled => self.sso_sign_in_cancelled(),
             SettingsWindowEvent::SignInSucceeded {
                 url,
                 username,
@@ -1709,7 +1762,7 @@ impl SettingsWindow {
         self.connections.retain(|(u, _)| urls.contains(u));
     }
 
-    fn sign_in_submitted(&mut self, url: &str, username: String, password: Secret) {
+    fn begin_sign_in(&mut self, url: &str, kind: SignInKind) {
         if self.busy() {
             return;
         }
@@ -1727,21 +1780,43 @@ impl SettingsWindow {
         let pin = self.server(&url).and_then(|s| s.tls_fingerprint);
         self.start_sign_in(SignIn {
             url,
-            username,
-            password,
+            kind,
             pin,
             confirmed: None,
             stage: SignInStage::InFlight,
         });
     }
 
+    fn sso_sign_in_cancelled(&mut self) {
+        let Some(sign_in) = &self.sign_in else {
+            return;
+        };
+        if !matches!(sign_in.kind, SignInKind::Sso) {
+            return;
+        }
+        if sign_in.is_in_flight() {
+            self.commands.push(SettingsWindowCommand::CancelSsoSignIn {
+                url: sign_in.url.clone(),
+            });
+        }
+        self.sign_in = None;
+        self.sign_in_error = Some(sign_in_failure_message(SignInFailure::Cancelled));
+    }
+
     fn start_sign_in(&mut self, sign_in: SignIn) {
-        self.commands.push(SettingsWindowCommand::SignIn {
-            url: sign_in.url.clone(),
-            username: sign_in.username.clone(),
-            password: sign_in.password.clone(),
-            token_name: self.token_name.clone(),
-            pin: sign_in.pin.clone(),
+        self.commands.push(match &sign_in.kind {
+            SignInKind::Password { username, password } => SettingsWindowCommand::SignIn {
+                url: sign_in.url.clone(),
+                username: username.clone(),
+                password: password.clone(),
+                token_name: self.token_name.clone(),
+                pin: sign_in.pin.clone(),
+            },
+            SignInKind::Sso => SettingsWindowCommand::SsoSignIn {
+                url: sign_in.url.clone(),
+                token_name: self.token_name.clone(),
+                pin: sign_in.pin.clone(),
+            },
         });
         self.sign_in = Some(sign_in);
     }
@@ -2093,10 +2168,11 @@ impl SettingsWindow {
                     username: s.username,
                 })
                 .collect(),
-            server_sign_in_pending: self
+            server_sign_in_pending: self.sign_in.as_ref().is_some_and(SignIn::is_in_flight),
+            server_sign_in_sso_pending: self
                 .sign_in
                 .as_ref()
-                .is_some_and(|s| matches!(s.stage, SignInStage::InFlight)),
+                .is_some_and(|s| s.is_in_flight() && matches!(s.kind, SignInKind::Sso)),
             server_sign_in_error: self.sign_in_error.clone(),
             server_url_error: self.url_error.clone(),
             pending_certificate: self.sign_in.as_ref().and_then(|s| match &s.stage {
@@ -2587,5 +2663,9 @@ fn sign_in_failure_message(reason: SignInFailure) -> Message {
         },
         SignInFailure::Unreachable => Message::plain("settings-servers-error-unreachable"),
         SignInFailure::ServerError => Message::plain("settings-servers-error-server"),
+        SignInFailure::Cancelled => Message::plain("settings-servers-error-sso-cancelled"),
+        SignInFailure::TimedOut => Message::plain("settings-servers-error-sso-timed-out"),
+        SignInFailure::SsoUnavailable => Message::plain("settings-servers-error-sso-unavailable"),
+        SignInFailure::SsoRefused => Message::plain("settings-servers-error-sso-refused"),
     }
 }
