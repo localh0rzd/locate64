@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const URL: &str = "http://srv.test";
 
@@ -23,7 +24,12 @@ type Script = Vec<(Method, String, Result<Response, String>)>;
 struct FakeServer {
     script: Arc<Mutex<Script>>,
     seen: Arc<Mutex<Vec<Request>>>,
+    /// Sees each request first; an answer it gives replaces the script's.
+    hook: Arc<Mutex<Option<Hook>>>,
 }
+
+type Answer = Option<Result<Response, String>>;
+type Hook = Box<dyn FnMut(&Request) -> Answer + Send>;
 
 impl FakeServer {
     fn reply(&self, method: Method, path: &str, status: u16, body: Value) -> &Self {
@@ -58,6 +64,11 @@ impl FakeServer {
 impl Transport for FakeServer {
     fn send(&self, request: &Request) -> Result<Response, String> {
         self.seen.lock().unwrap().push(request.clone());
+        if let Some(hook) = self.hook.lock().unwrap().as_mut()
+            && let Some(answer) = hook(request)
+        {
+            return answer;
+        }
         let path = request.url.strip_prefix(URL).unwrap_or(&request.url);
         self.script
             .lock()
@@ -636,9 +647,14 @@ impl FolderDialog for FakeDialog {
     }
 }
 
+type UrlHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 #[derive(Clone, Default)]
 struct FakePlatform {
     opened: Arc<Mutex<Vec<PathBuf>>>,
+    urls: Arc<Mutex<Vec<String>>>,
+    /// What the "browser" does with an opened URL.
+    on_url: Option<UrlHook>,
     fail: bool,
 }
 
@@ -650,6 +666,13 @@ impl DesktopPlatform for FakePlatform {
         } else {
             Ok(())
         }
+    }
+    fn open_url(&self, url: &str) -> Result<(), PlatformError> {
+        self.urls.lock().unwrap().push(url.to_string());
+        if let Some(on_url) = &self.on_url {
+            on_url(url);
+        }
+        Ok(())
     }
     fn reveal(&self, _: &[PathBuf]) -> Result<(), PlatformError> {
         unreachable!("Settings never reveals")
@@ -719,4 +742,177 @@ fn a_failed_open_in_editor_does_not_break_the_host() {
         }),
         vec![]
     );
+}
+
+fn sso_cmd() -> Cmd {
+    Cmd::SsoSignIn {
+        url: URL.into(),
+        token_name: "locate64".into(),
+        pin: None,
+    }
+}
+
+/// A host whose browser is `platform`, on a Server with SSO.
+fn sso_fixture(platform: &FakePlatform, timeout: Duration) -> Fixture {
+    let mut f = fixture();
+    f.server.reply(
+        Method::Post,
+        "/api/v1/oidc/token",
+        400,
+        json!({"code": "invalid_request"}),
+    );
+    f.host = f
+        .host
+        .with_platform(Arc::new(platform.clone()))
+        .with_sso_timeout(timeout);
+    f
+}
+
+#[test]
+fn an_sso_sign_in_opens_the_browser_at_the_servers_login() {
+    let platform = FakePlatform::default();
+    let f = sso_fixture(&platform, Duration::from_millis(200));
+    assert_eq!(
+        f.host.execute(sso_cmd()),
+        vec![Ev::SignInFailed {
+            reason: SignInFailure::TimedOut
+        }]
+    );
+    let urls = platform.urls.lock().unwrap();
+    assert_eq!(urls.len(), 1);
+    assert!(
+        urls[0].starts_with("http://srv.test/api/v1/oidc/login?loopback=http%3A%2F%2F127.0.0.1%3A"),
+        "{}",
+        urls[0]
+    );
+}
+
+#[test]
+fn cancelling_an_sso_sign_in_ends_it_with_a_cancelled_answer() {
+    let platform = FakePlatform::default();
+    let f = Arc::new(sso_fixture(&platform, Duration::from_secs(30)));
+    let running = {
+        let f = f.clone();
+        std::thread::spawn(move || f.host.execute(sso_cmd()))
+    };
+    platform.wait_for_urls(1);
+    assert!(
+        f.host
+            .execute(Cmd::CancelSsoSignIn { url: URL.into() })
+            .is_empty()
+    );
+    // the model shows "cancelled" itself: the flow adds no answer of its own
+    assert_eq!(running.join().unwrap(), Vec::<Ev>::new());
+}
+
+impl FakePlatform {
+    /// Waits (at most 10 s) until the browser has been opened `count` times.
+    fn wait_for_urls(&self, count: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while self.urls.lock().unwrap().len() < count {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the browser was not opened {count} times"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn start_sso(f: &Arc<Fixture>) -> std::thread::JoinHandle<Vec<Ev>> {
+    let f = f.clone();
+    std::thread::spawn(move || f.host.execute(sso_cmd()))
+}
+
+#[test]
+fn a_cancelled_flow_does_not_answer_for_a_newer_one() {
+    let platform = FakePlatform::default();
+    let f = Arc::new(sso_fixture(&platform, Duration::from_secs(30)));
+    let old = start_sso(&f);
+    platform.wait_for_urls(1);
+    f.host.execute(Cmd::CancelSsoSignIn { url: URL.into() });
+    let new = start_sso(&f);
+    platform.wait_for_urls(2);
+    assert_eq!(old.join().unwrap(), Vec::<Ev>::new());
+    assert!(!new.is_finished(), "the newer sign-in is still waiting");
+    f.host.execute(Cmd::CancelSsoSignIn { url: URL.into() });
+    assert_eq!(new.join().unwrap(), Vec::<Ev>::new());
+}
+
+#[test]
+fn closing_the_window_cancels_a_pending_sso_sign_in() {
+    let platform = FakePlatform::default();
+    let f = Arc::new(sso_fixture(&platform, Duration::from_secs(30)));
+    let running = start_sso(&f);
+    platform.wait_for_urls(1);
+    f.host.cancel_sso_sign_ins();
+    assert_eq!(running.join().unwrap(), Vec::<Ev>::new());
+}
+
+#[test]
+fn a_token_minted_after_a_cancel_is_revoked_and_not_reported() {
+    let platform = FakePlatform {
+        // a browser is concurrent: the flow only listens once the URL is opened
+        on_url: Some(Arc::new(|url| {
+            let url = reqwest::Url::parse(url).unwrap();
+            let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
+            let callback = format!("{}?code=c&state={}", q["loopback"], q["state"]);
+            std::thread::spawn(move || {
+                let _ = reqwest::blocking::get(callback);
+            });
+        })),
+        ..FakePlatform::default()
+    };
+    let f = Arc::new(sso_fixture(&platform, Duration::from_secs(30)));
+    f.server
+        .reply(Method::Delete, "/api/v1/tokens/9", 204, Value::Null);
+    // the user cancels while the Server is minting
+    let host = f.clone();
+    *f.server.hook.lock().unwrap() = Some(Box::new(move |request| {
+        let redeem = request.body.as_ref().is_some_and(|b| b["code"] == "c");
+        redeem.then(|| {
+            host.host.execute(Cmd::CancelSsoSignIn { url: URL.into() });
+            Ok(Response {
+                status: 200,
+                body: json!({"username": "alice", "token_id": 9, "token": "l64_late"}),
+                cookie: None,
+            })
+        })
+    }));
+    assert_eq!(f.host.execute(sso_cmd()), Vec::<Ev>::new());
+    let revoked = f
+        .server
+        .seen()
+        .into_iter()
+        .find(|r| r.method == Method::Delete)
+        .expect("the orphaned token is revoked");
+    assert_eq!(revoked.url, "http://srv.test/api/v1/tokens/9");
+    assert_eq!(revoked.token, "l64_late");
+}
+
+#[test]
+fn an_sso_sign_in_without_a_browser_is_unavailable() {
+    let f = fixture();
+    assert_eq!(
+        f.host.execute(sso_cmd()),
+        vec![Ev::SignInFailed {
+            reason: SignInFailure::SsoUnavailable
+        }]
+    );
+}
+
+#[test]
+fn a_server_without_sso_is_unavailable() {
+    let platform = FakePlatform::default();
+    let f = fixture();
+    f.server
+        .reply(Method::Post, "/api/v1/oidc/token", 404, json!({}));
+    let host = f.host.with_platform(Arc::new(platform.clone()));
+    assert_eq!(
+        host.execute(sso_cmd()),
+        vec![Ev::SignInFailed {
+            reason: SignInFailure::SsoUnavailable
+        }]
+    );
+    assert!(platform.urls.lock().unwrap().is_empty());
 }

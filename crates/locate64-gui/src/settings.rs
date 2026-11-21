@@ -4,7 +4,8 @@
 
 use crate::desktop::DesktopPlatform;
 use crate::secrets::SecretStore;
-use crate::server::{Method, Request, TokenStore, Transport, endpoint};
+use crate::server::{CancelSignal, Method, Request, TokenStore, Transport, endpoint};
+use crate::sso::{SIGN_IN_TIMEOUT, SsoFlow};
 use locate64_core::TokenStorage;
 use locate64_core::settings_window::{
     ConnectionFailure, ConnectionInfo, RevokeFailure, Secret, SettingsWindowCommand,
@@ -12,6 +13,7 @@ use locate64_core::settings_window::{
 };
 use locate64_core::{WriteMode as Mode, replace_user_file};
 use serde_json::json;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -53,6 +55,10 @@ pub struct SettingsHost {
     minted: Mutex<Option<Minted>>,
     folder_dialog: Option<Arc<dyn FolderDialog>>,
     platform: Option<Arc<dyn DesktopPlatform + Send + Sync>>,
+    /// How long an SSO sign-in waits for the browser.
+    sso_timeout: Duration,
+    /// The SSO sign-in in progress for each Server, to cancel it.
+    sso: Mutex<HashMap<String, CancelSignal>>,
 }
 
 struct Minted {
@@ -76,7 +82,15 @@ impl SettingsHost {
             minted: Mutex::new(None),
             folder_dialog: None,
             platform: None,
+            sso_timeout: SIGN_IN_TIMEOUT,
+            sso: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// How long an SSO sign-in waits for the browser (default: a few minutes).
+    pub fn with_sso_timeout(mut self, timeout: Duration) -> SettingsHost {
+        self.sso_timeout = timeout;
+        self
     }
 
     /// The dialog `PickFolder` shows; without one nothing is ever picked.
@@ -122,15 +136,19 @@ impl SettingsHost {
                 // answers) waits for it.
                 pin: _,
             } => vec![self.sign_in(url, &username, &password, &token_name)],
-            // TODO(settings-window/08, first checkbox; needs server/16): the
-            // OIDC browser flow with a loopback listener; until then the answer
-            // says SSO is not available so the form is released.
-            SettingsWindowCommand::SsoSignIn { .. } => {
-                vec![SettingsWindowEvent::SignInFailed {
-                    reason: SignInFailure::SsoUnavailable,
-                }]
+            // The GUI transport speaks plain HTTP only (see `SignIn` above): a
+            // pinned or https Server cannot sign in through SSO either yet.
+            SettingsWindowCommand::SsoSignIn {
+                url,
+                token_name,
+                pin: _,
+            } => self.sso_sign_in(url, &token_name),
+            SettingsWindowCommand::CancelSsoSignIn { url } => {
+                if let Some(cancel) = self.sso.lock().unwrap().get(&url) {
+                    cancel.cancel();
+                }
+                Vec::new()
             }
-            SettingsWindowCommand::CancelSsoSignIn { .. } => Vec::new(),
             SettingsWindowCommand::StoreSecret {
                 url,
                 secret,
@@ -277,22 +295,85 @@ impl SettingsHost {
         match created {
             Err(_) => failed(SignInFailure::Unreachable),
             Ok(r) if r.status == 201 => match (r.body["id"].as_i64(), r.body["token"].as_str()) {
-                (Some(token_id), Some(token)) => {
-                    *self.minted.lock().unwrap() = Some(Minted {
-                        url: url.clone(),
-                        token_id,
-                        token: Secret::new(token),
-                    });
-                    SettingsWindowEvent::SignInSucceeded {
-                        url,
-                        username: signed_in_as,
-                        token_id,
-                        token: Secret::new(token),
-                    }
-                }
+                (Some(token_id), Some(token)) => self.signed_in(url, signed_in_as, token_id, token),
                 _ => failed(SignInFailure::ServerError),
             },
             Ok(_) => failed(SignInFailure::ServerError),
+        }
+    }
+
+    /// Cancels every SSO sign-in in progress (the Settings window closed).
+    pub fn cancel_sso_sign_ins(&self) {
+        for cancel in self.sso.lock().unwrap().values() {
+            cancel.cancel();
+        }
+    }
+
+    /// Blocks until the browser sign-in has ended; the caller runs it on a
+    /// thread of its own, so that `CancelSsoSignIn` can reach it meanwhile.
+    /// A flow that was cancelled, or whose place a newer one took, answers
+    /// nothing: the model has moved on, and a token it minted is revoked.
+    fn sso_sign_in(&self, url: String, token_name: &str) -> Vec<SettingsWindowEvent> {
+        let Some(platform) = &self.platform else {
+            return vec![SettingsWindowEvent::SignInFailed {
+                reason: SignInFailure::SsoUnavailable,
+            }];
+        };
+        let cancel = CancelSignal::default();
+        if let Some(older) = self.sso.lock().unwrap().insert(url.clone(), cancel.clone()) {
+            older.cancel();
+        }
+        let open = |target: &str| platform.open_url(target);
+        let result = SsoFlow {
+            transport: &*self.transport,
+            open_url: &open,
+            timeout: self.sso_timeout,
+            cancel: &cancel,
+        }
+        .sign_in(&url, token_name);
+        let current = {
+            let mut pending = self.sso.lock().unwrap();
+            let current = pending.get(&url).is_some_and(|c| c.is_same(&cancel));
+            if current {
+                pending.remove(&url);
+            }
+            current
+        };
+        let superseded = cancel.is_cancelled() || !current;
+        match result {
+            Ok(signed_in) if superseded => {
+                self.discard_token(&url, signed_in.token_id, &signed_in.token);
+                Vec::new()
+            }
+            Ok(signed_in) => vec![self.signed_in(
+                url,
+                signed_in.username,
+                signed_in.token_id,
+                signed_in.token.expose(),
+            )],
+            Err(_) if superseded => Vec::new(),
+            Err(reason) => vec![SettingsWindowEvent::SignInFailed { reason }],
+        }
+    }
+
+    /// Keeps a freshly minted token until it is stored, and reports the sign-in.
+    fn signed_in(
+        &self,
+        url: String,
+        username: String,
+        token_id: i64,
+        token: &str,
+    ) -> SettingsWindowEvent {
+        *self.minted.lock().unwrap() = Some(Minted {
+            url: url.clone(),
+            token_id,
+            token: Secret::new(token),
+        });
+        SettingsWindowEvent::SignInSucceeded {
+            url,
+            username,
+            token_id,
+            token: Secret::new(token),
         }
     }
 

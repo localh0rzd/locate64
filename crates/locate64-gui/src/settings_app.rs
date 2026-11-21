@@ -229,6 +229,8 @@ fn close_window() {
     CURRENT.store(0, Ordering::SeqCst);
     OPEN.with(|o| {
         if let Some(open) = o.borrow().as_ref() {
+            // a browser sign-in nobody waits for any more
+            open.host.cancel_sso_sign_ins();
             let _ = open.ui.hide();
         }
     });
@@ -318,9 +320,11 @@ fn dispatch(event: Option<Ev>) {
         for command in open.model.drain_commands() {
             match command {
                 SettingsWindowCommand::CloseWindow => close = true,
-                // The dialog stays up as long as the user likes: it must not
-                // hold up the worker's other commands.
-                command @ SettingsWindowCommand::PickFolder { .. } => {
+                // The dialog stays up as long as the user likes, and the browser
+                // sign-in waits for minutes (its cancel must get past it): neither
+                // may hold up the worker's other commands.
+                command @ (SettingsWindowCommand::PickFolder { .. }
+                | SettingsWindowCommand::SsoSignIn { .. }) => {
                     let (generation, host) = (open.generation, open.host.clone());
                     std::thread::spawn(move || run(generation, &host, command));
                 }

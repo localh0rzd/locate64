@@ -17,6 +17,7 @@ pub mod secrets;
 pub mod server;
 pub mod settings;
 pub mod settings_rows;
+pub mod sso;
 pub mod storage;
 pub mod view_settings;
 pub mod views;

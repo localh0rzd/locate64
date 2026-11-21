@@ -147,6 +147,11 @@ impl CancelSignal {
         self.0.notify.notify_one();
     }
 
+    /// Whether `other` is a clone of this very signal.
+    pub fn is_same(&self, other: &CancelSignal) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn is_cancelled(&self) -> bool {
         *self.0.cancelled.lock().unwrap()
     }

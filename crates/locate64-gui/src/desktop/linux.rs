@@ -2,6 +2,7 @@
 //! system clipboard (X11 or Wayland data-control).
 
 use super::{DesktopPlatform, PlatformError};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -50,6 +51,10 @@ impl DesktopPlatform for LinuxPlatform {
             first_error(parent_folders(&existing).iter().map(|p| xdg_open(p)))
         };
         first_error(checks.into_iter().chain([fallback]))
+    }
+
+    fn open_url(&self, url: &str) -> Result<(), PlatformError> {
+        spawn_xdg_open(OsStr::new(url))
     }
 
     fn copy_paths(&self, text: &str) -> Result<(), PlatformError> {
@@ -102,8 +107,13 @@ const XDG_OPEN_GRACE: Duration = Duration::from_secs(2);
 /// reaped on a detached thread.
 fn xdg_open(path: &Path) -> Result<(), PlatformError> {
     check_exists(path)?;
+    spawn_xdg_open(path.as_os_str())
+}
+
+/// Runs `xdg-open` on a path or URL (see [`xdg_open`]).
+fn spawn_xdg_open(target: &OsStr) -> Result<(), PlatformError> {
     let mut child = Command::new("xdg-open")
-        .arg(path)
+        .arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

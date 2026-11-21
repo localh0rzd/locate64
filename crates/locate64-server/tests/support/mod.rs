@@ -2,6 +2,8 @@
 #![allow(dead_code)]
 use serde_json::{Value, json};
 
+pub mod oidc_stub;
+
 /// The header a cookie-authenticated unsafe request must carry.
 pub const CSRF: &str = "x-locate64-csrf";
 

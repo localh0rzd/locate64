@@ -73,6 +73,13 @@ pub trait DesktopPlatform {
     fn reveal(&self, paths: &[PathBuf]) -> Result<(), PlatformError>;
     /// Puts `text` on the clipboard.
     fn copy_paths(&self, text: &str) -> Result<(), PlatformError>;
+    /// Opens an `http(s)` URL in the system's default browser; returns once
+    /// the browser has been launched. A platform without an implementation
+    /// fails.
+    // TODO(desktop-integration/02, /04): Windows and macOS.
+    fn open_url(&self, _url: &str) -> Result<(), PlatformError> {
+        Err(PlatformError::Failed)
+    }
 }
 
 /// What the host loop asks the window to show.
