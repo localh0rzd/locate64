@@ -153,6 +153,20 @@ pub struct Platform {
     pub language: Language,
 }
 
+/// Whether `modifiers` are the shortcut modifier: Ctrl, or Cmd on macOS, and
+/// no other of the two. With Alt held too, Ctrl is AltGr (Windows) composing
+/// a character, not a shortcut.
+pub fn command_modifier(modifiers: Modifiers, macos: bool) -> bool {
+    if modifiers.alt {
+        return false;
+    }
+    if macos {
+        modifiers.meta && !modifiers.ctrl
+    } else {
+        modifiers.ctrl && !modifiers.meta
+    }
+}
+
 /// The identity of a Hit across re-sorts, pages and Streaming batches: its
 /// Source and Published path (never a row index).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -2807,17 +2821,9 @@ impl SearchWindow {
         }
     }
 
-    /// The Ctrl key, or Cmd on macOS, and no other of the two. With Alt held
-    /// too, Ctrl is AltGr (Windows) composing a character, not a shortcut.
+    /// See the free [`command_modifier`], for this window's platform.
     fn command_modifier(&self, modifiers: Modifiers) -> bool {
-        if modifiers.alt {
-            return false;
-        }
-        if self.platform.macos {
-            modifiers.meta && !modifiers.ctrl
-        } else {
-            modifiers.ctrl && !modifiers.meta
-        }
+        command_modifier(modifiers, self.platform.macos)
     }
 
     fn key_pressed(&mut self, key: Key, modifiers: Modifiers) {

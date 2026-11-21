@@ -12,3 +12,7 @@
 - [ ] Slow link → icon only for network mounts
 - [ ] Remapped Server Hit without `content` follows the local/network rules
 - [ ] Network-class concurrency never exceeds 2; second view hits the local cache
+
+## Comments
+
+- Config keys the policy must read (written by settings-window/11): `[thumbnails] slow_link` (bool, default false), `[thumbnails] network_limit_mb` (default 16) and per-mount overrides in `[thumbnails.mount_limit_mb]` (`"<mount path>" = MB`; a mount without an entry uses `network_limit_mb`).

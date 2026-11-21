@@ -5,17 +5,23 @@
 //! Edits go to a format-preserving TOML document so that comments, key order
 //! and unknown keys survive; validation is the core [`Config`] module's.
 
+mod preferences;
 mod remap;
 mod schedule;
 
 pub use crate::RemapRuleText;
 use crate::config::{set_pin, set_server};
 pub use crate::message::{Message, MessageArg};
-use crate::search_window::PathState;
+use crate::search_window::{Language, PathState};
 use crate::server_token::normalise_server_url;
 use crate::{
     Config, ConfigError, ConfigProblem, Fingerprint, RemapProblem, ServerDef, TokenStorage,
     TransformPreset,
+};
+use preferences::PreferencesSection;
+pub use preferences::{
+    AppearanceView, HISTORY_LIMIT_DEFAULT, HISTORY_LIMIT_MAX, HistoryView, MountLimitView,
+    THUMBNAIL_LIMIT_DEFAULT_MB, THUMBNAIL_LIMIT_MAX_MB, Theme, ThumbnailsView, opens_settings,
 };
 use remap::{RemapChange, RemapSection, problem_message, write_rules};
 pub use remap::{
@@ -53,6 +59,11 @@ pub struct Platform {
     /// Web: the Servers whose Remap rules are kept in the browser (the web
     /// app has one, its own). The model asks for each with `LoadRemapRules`.
     pub remap_servers: Vec<String>,
+    /// The OS or browser language code (`de-DE`, `en`), the default of the
+    /// language setting; unsupported ones read as English.
+    pub os_language: Option<String>,
+    /// Native: the thumbnail settings are shown (the web has none).
+    pub native_thumbnails: bool,
 }
 
 /// A password or API token: `Debug` never shows it.
@@ -470,6 +481,44 @@ pub enum SettingsWindowEvent {
         /// What was found.
         state: PathState,
     },
+    /// A theme was picked. Writes `[appearance] theme` at once and emits
+    /// `ThemeChanged`.
+    ThemeChosen(Theme),
+    /// A language was picked, or `None` for "follow the OS or browser"
+    /// (removes the key). Writes `[appearance] language` at once and emits
+    /// `LanguageChanged` when the language in use changes.
+    LanguageChosen(Option<Language>),
+    /// The History limit field changed (text as typed). Validates only; the
+    /// view shows the error while it is typed.
+    HistoryLimitEdited(String),
+    /// The History limit field was committed (Enter or focus lost): a valid
+    /// value is written, an invalid one is put back.
+    HistoryLimitCommitted,
+    /// "Clear History" was pressed; the user is asked to confirm.
+    HistoryClearRequested,
+    /// The user confirmed clearing History. Emits `ClearHistory`.
+    HistoryClearConfirmed,
+    /// The user backed out of clearing History.
+    HistoryClearCancelled,
+    /// Native: the "slow link" toggle changed.
+    ThumbnailSlowLinkToggled(bool),
+    /// Native: the default network size limit field changed (MB, as typed).
+    ThumbnailNetworkLimitEdited(String),
+    /// Native: the network size limit field was committed (Enter or focus
+    /// lost): a valid value is written, an invalid one is put back.
+    ThumbnailNetworkLimitCommitted,
+    /// Native: a per-mount size limit was added or changed.
+    ThumbnailMountLimitSet {
+        /// The mount's path.
+        mount: String,
+        /// The limit in MB, as typed.
+        limit: String,
+    },
+    /// Native: a per-mount size limit was removed.
+    ThumbnailMountLimitRemoved {
+        /// The mount's path.
+        mount: String,
+    },
     /// Apply the edits.
     Apply,
     /// Discard the edits since the last Apply.
@@ -778,6 +827,19 @@ pub enum SettingsWindowCommand {
         /// The Server's pin, as for `SignIn`.
         pin: Option<Fingerprint>,
     },
+    /// The theme in effect changed (chosen, or the config was reloaded).
+    ThemeChanged {
+        /// The new theme.
+        theme: Theme,
+    },
+    /// The language in effect changed.
+    LanguageChanged {
+        /// The new language.
+        language: Language,
+    },
+    /// Delete the saved History (search-window Queries), after the user
+    /// confirmed.
+    ClearHistory,
     /// Close the Settings window.
     CloseWindow,
     /// Open the config file in the user's editor.
@@ -962,6 +1024,12 @@ pub struct ViewState {
     pub schedule: ScheduleView,
     /// The Remap rules section.
     pub remap: RemapView,
+    /// Theme and language.
+    pub appearance: AppearanceView,
+    /// History limit and Clear History.
+    pub history: HistoryView,
+    /// Native thumbnail settings; `None` on the web.
+    pub thumbnails: Option<ThumbnailsView>,
 }
 
 /// A Root as edited. While `published_edited` is false the Published path
@@ -1128,6 +1196,9 @@ pub struct SettingsWindow {
     external_error: Option<Message>,
     schedule: ScheduleSection,
     remap: RemapSection,
+    preferences: PreferencesSection,
+    /// Theme and language the host was last told (or started with).
+    announced: preferences::Effective,
 }
 
 #[derive(Default)]
@@ -1235,6 +1306,11 @@ impl SettingsWindow {
             external_error: None,
             schedule: ScheduleSection::new(platform.schedule_backend),
             remap: RemapSection::new(platform.remap_in_web_storage),
+            preferences: PreferencesSection::new(
+                !platform.native_thumbnails,
+                platform.os_language.clone(),
+            ),
+            announced: preferences::Effective::default(),
             server_defs: Vec::new(),
             remap_problems: Vec::new(),
             applied,
@@ -1267,6 +1343,7 @@ impl SettingsWindow {
             }
         }
         window.request_remap_checks();
+        window.announced = window.preferences.effective(&window.applied);
         Ok(window)
     }
 
@@ -1277,6 +1354,7 @@ impl SettingsWindow {
             SettingsWindowEvent::ConfigReloaded { .. } | SettingsWindowEvent::ExternalChangeReload
         );
         self.handle(event);
+        self.announce_preferences();
         if reloads {
             // an answer from before the reload may be out of date
             self.remap.refresh_checks();
@@ -1286,6 +1364,65 @@ impl SettingsWindow {
 
     fn handle(&mut self, event: SettingsWindowEvent) {
         match event {
+            SettingsWindowEvent::ThemeChosen(theme) => {
+                if self.preferences.choose_theme(&mut self.applied, theme) {
+                    self.write_applied();
+                }
+            }
+            SettingsWindowEvent::LanguageChosen(language) => {
+                if self
+                    .preferences
+                    .choose_language(&mut self.applied, language)
+                {
+                    self.write_applied();
+                }
+            }
+            SettingsWindowEvent::HistoryLimitEdited(text) => {
+                self.preferences.edit_history_limit(text)
+            }
+            SettingsWindowEvent::HistoryLimitCommitted => {
+                if self.preferences.commit_history_limit(&mut self.applied) {
+                    self.write_applied();
+                }
+            }
+            SettingsWindowEvent::HistoryClearRequested => self.preferences.clear_requested(),
+            SettingsWindowEvent::HistoryClearConfirmed => {
+                if self.preferences.clear_answered() {
+                    self.commands.push(SettingsWindowCommand::ClearHistory);
+                }
+            }
+            SettingsWindowEvent::HistoryClearCancelled => {
+                self.preferences.clear_answered();
+            }
+            SettingsWindowEvent::ThumbnailSlowLinkToggled(on) => {
+                if self.preferences.toggle_slow_link(&mut self.applied, on) {
+                    self.write_applied();
+                }
+            }
+            SettingsWindowEvent::ThumbnailNetworkLimitEdited(text) => {
+                self.preferences.edit_network_limit(text)
+            }
+            SettingsWindowEvent::ThumbnailNetworkLimitCommitted => {
+                if self.preferences.commit_network_limit(&mut self.applied) {
+                    self.write_applied();
+                }
+            }
+            SettingsWindowEvent::ThumbnailMountLimitSet { mount, limit } => {
+                if self
+                    .preferences
+                    .set_mount_limit(&mut self.applied, &mount, &limit)
+                {
+                    self.write_applied();
+                }
+            }
+            SettingsWindowEvent::ThumbnailMountLimitRemoved { mount } => {
+                if self
+                    .preferences
+                    .remove_mount_limit(&mut self.applied, &mount)
+                {
+                    self.write_applied();
+                }
+            }
             SettingsWindowEvent::RemapRuleAdded { server, from, to } => {
                 self.remap_change(&server, RemapChange::Add(RemapRuleText::new(from, to)))
             }
@@ -1718,6 +1855,21 @@ impl SettingsWindow {
                 .map(|s| (s.url.clone(), s.remap.clone()))
                 .collect()
         }
+    }
+
+    /// Tells the host when the theme or language in effect changed.
+    fn announce_preferences(&mut self) {
+        let now = self.preferences.effective(&self.applied);
+        if now.theme != self.announced.theme {
+            self.commands
+                .push(SettingsWindowCommand::ThemeChanged { theme: now.theme });
+        }
+        if now.language != self.announced.language {
+            self.commands.push(SettingsWindowCommand::LanguageChanged {
+                language: now.language,
+            });
+        }
+        self.announced = now;
     }
 
     fn remap_change(&mut self, server: &str, change: RemapChange) {
@@ -2477,6 +2629,9 @@ impl SettingsWindow {
             open_config_enabled: self.config_path.is_some(),
             schedule: self.schedule.view(),
             remap: self.remap.view(self.remap_servers(), &self.remap_problems),
+            appearance: self.preferences.appearance_view(&self.applied),
+            history: self.preferences.history_view(&self.applied),
+            thumbnails: self.preferences.thumbnails_view(&self.applied),
         }
     }
 
@@ -2816,7 +2971,7 @@ fn update_database(item: &mut Item, d: &DatabaseDraft) {
 }
 
 /// Sets `key` to `value`, keeping the comment of an existing value.
-fn set_value(entry: &mut dyn TableLike, key: &str, mut value: Value) {
+pub(super) fn set_value(entry: &mut dyn TableLike, key: &str, mut value: Value) {
     if let Some(old) = entry.get(key).and_then(Item::as_value) {
         *value.decor_mut() = old.decor().clone();
     }

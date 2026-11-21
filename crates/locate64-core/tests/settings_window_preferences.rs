@@ -1,0 +1,539 @@
+//! Appearance, language, History and thumbnail settings of the settings
+//! model, and the shortcut that opens Settings.
+
+use locate64_core::search_window::{Key, Language, Modifiers};
+use locate64_core::settings_window::{
+    Platform, SettingsWindow, SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, Theme,
+    opens_settings,
+};
+
+fn native() -> Platform {
+    Platform {
+        native_thumbnails: true,
+        ..Platform::default()
+    }
+}
+
+fn window(doc: &str) -> SettingsWindow {
+    SettingsWindow::new(doc, native()).unwrap()
+}
+
+fn with_os_language(doc: &str, code: &str) -> SettingsWindow {
+    SettingsWindow::new(
+        doc,
+        Platform {
+            os_language: Some(code.into()),
+            ..native()
+        },
+    )
+    .unwrap()
+}
+
+fn written(cmds: &[Cmd]) -> String {
+    cmds.iter()
+        .find_map(|c| match c {
+            Cmd::WriteConfig { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("a WriteConfig command")
+}
+
+fn no_write(cmds: &[Cmd]) -> bool {
+    !cmds.iter().any(|c| matches!(c, Cmd::WriteConfig { .. }))
+}
+
+fn parsed(text: &str) -> toml::Table {
+    text.parse().unwrap()
+}
+
+// --- appearance ---
+
+#[test]
+fn theme_follows_the_os_by_default() {
+    assert_eq!(window("").view().appearance.theme, Theme::System);
+}
+
+#[test]
+fn theme_is_read_from_the_config() {
+    let w = window("[appearance]\ntheme = \"dark\"\n");
+    assert_eq!(w.view().appearance.theme, Theme::Dark);
+}
+
+#[test]
+fn choosing_a_theme_writes_the_key_and_emits_theme_changed() {
+    let mut w = window("# mine\n[appearance]\nunknown = 1\n");
+    w.send(Ev::ThemeChosen(Theme::Light));
+    let cmds = w.drain_commands();
+    let text = written(&cmds);
+    assert_eq!(parsed(&text)["appearance"]["theme"].as_str(), Some("light"));
+    assert!(text.contains("# mine"));
+    assert!(text.contains("unknown = 1"));
+    assert!(cmds.contains(&Cmd::ThemeChanged {
+        theme: Theme::Light
+    }));
+    assert_eq!(w.view().appearance.theme, Theme::Light);
+}
+
+#[test]
+fn choosing_the_theme_already_in_use_does_nothing() {
+    let mut w = window("[appearance]\ntheme = \"dark\"\n");
+    w.send(Ev::ThemeChosen(Theme::Dark));
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn language_defaults_to_the_os_language() {
+    let v = with_os_language("", "de-DE").view().appearance;
+    assert_eq!(v.language, Language::De);
+    assert!(v.language_from_os);
+}
+
+#[test]
+fn an_unsupported_os_language_falls_back_to_english() {
+    let v = with_os_language("", "fr_FR").view().appearance;
+    assert_eq!(v.language, Language::En);
+    assert!(v.language_from_os);
+}
+
+#[test]
+fn the_config_language_beats_the_os_language() {
+    let w = with_os_language("[appearance]\nlanguage = \"en\"\n", "de");
+    let v = w.view().appearance;
+    assert_eq!(v.language, Language::En);
+    assert!(!v.language_from_os);
+}
+
+#[test]
+fn choosing_a_language_writes_the_key_and_emits_language_changed() {
+    let mut w = window("");
+    w.send(Ev::LanguageChosen(Some(Language::De)));
+    let cmds = w.drain_commands();
+    assert_eq!(
+        parsed(&written(&cmds))["appearance"]["language"].as_str(),
+        Some("de")
+    );
+    assert!(cmds.contains(&Cmd::LanguageChanged {
+        language: Language::De
+    }));
+    let v = w.view().appearance;
+    assert_eq!(v.language, Language::De);
+    assert!(!v.language_from_os);
+}
+
+#[test]
+fn choosing_follow_the_os_removes_the_language_key() {
+    let mut w = with_os_language("[appearance]\nlanguage = \"en\"\n", "de");
+    w.send(Ev::LanguageChosen(None));
+    let cmds = w.drain_commands();
+    assert!(parsed(&written(&cmds)).get("appearance").is_none());
+    assert!(cmds.contains(&Cmd::LanguageChanged {
+        language: Language::De
+    }));
+    let v = w.view().appearance;
+    assert_eq!(v.language, Language::De);
+    assert!(v.language_from_os);
+}
+
+#[test]
+fn following_the_os_emits_no_language_change_when_the_language_stays() {
+    let mut w = with_os_language("[appearance]\nlanguage = \"de\"\n", "de");
+    w.send(Ev::LanguageChosen(None));
+    let cmds = w.drain_commands();
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, Cmd::LanguageChanged { .. }))
+    );
+    assert!(w.view().appearance.language_from_os);
+}
+
+#[test]
+fn following_the_os_when_already_doing_so_writes_nothing() {
+    let mut w = window("");
+    w.send(Ev::LanguageChosen(None));
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn an_external_reload_that_changes_the_theme_emits_theme_changed() {
+    let mut w = window("");
+    w.send(Ev::ConfigReloaded {
+        text: "[appearance]\ntheme = \"dark\"\n".into(),
+    });
+    assert!(
+        w.drain_commands()
+            .contains(&Cmd::ThemeChanged { theme: Theme::Dark })
+    );
+}
+
+// --- History ---
+
+#[test]
+fn the_history_limit_defaults_to_one_hundred() {
+    let h = window("").view().history;
+    assert_eq!(h.limit, 100);
+    assert_eq!(h.limit_text, "100");
+}
+
+#[test]
+fn committing_the_history_limit_writes_the_key() {
+    let mut w = window("");
+    w.send(Ev::HistoryLimitEdited("250".into()));
+    w.send(Ev::HistoryLimitCommitted);
+    let cmds = w.drain_commands();
+    assert_eq!(
+        parsed(&written(&cmds))["history"]["limit"].as_integer(),
+        Some(250)
+    );
+    assert_eq!(w.view().history.limit, 250);
+}
+
+#[test]
+fn typing_the_history_limit_does_not_write_until_committed() {
+    let mut w = window("");
+    w.send(Ev::HistoryLimitEdited("2".into()));
+    w.send(Ev::HistoryLimitEdited("25".into()));
+    assert!(w.drain_commands().is_empty());
+    let h = w.view().history;
+    assert_eq!(h.limit_text, "25");
+    assert_eq!(h.limit, 100);
+}
+
+#[test]
+fn zero_is_a_valid_history_limit() {
+    let mut w = window("");
+    w.send(Ev::HistoryLimitEdited("0".into()));
+    w.send(Ev::HistoryLimitCommitted);
+    assert_eq!(
+        parsed(&written(&w.drain_commands()))["history"]["limit"].as_integer(),
+        Some(0)
+    );
+}
+
+#[test]
+fn a_bad_history_limit_shows_an_error_as_typed_and_is_never_written() {
+    for bad in ["", "abc", "-1", "1001", "1.5"] {
+        let mut w = window("[history]\nlimit = 50\n");
+        w.send(Ev::HistoryLimitEdited(bad.into()));
+        let h = w.view().history;
+        assert_eq!(h.limit, 50, "{bad:?}");
+        assert_eq!(h.limit_text, bad);
+        assert_eq!(h.limit_error.unwrap().id, "settings-history-error-limit");
+        w.send(Ev::HistoryLimitCommitted);
+        assert!(no_write(&w.drain_commands()), "{bad:?}");
+        // leaving the field puts the applied value back
+        let h = w.view().history;
+        assert_eq!(h.limit_text, "50");
+        assert!(h.limit_error.is_none());
+    }
+}
+
+#[test]
+fn committing_an_unchanged_history_limit_writes_nothing() {
+    let mut w = window("[history]\nlimit = 50\n");
+    w.send(Ev::HistoryLimitEdited("50".into()));
+    w.send(Ev::HistoryLimitCommitted);
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn picking_the_default_writes_when_the_file_has_no_valid_value() {
+    for doc in [
+        "",
+        "[history]\nlimit = 5000\n",
+        "[history]\nlimit = \"x\"\n",
+    ] {
+        let mut w = window(doc);
+        w.send(Ev::HistoryLimitEdited("100".into()));
+        w.send(Ev::HistoryLimitCommitted);
+        assert_eq!(
+            parsed(&written(&w.drain_commands()))["history"]["limit"].as_integer(),
+            Some(100),
+            "{doc:?}"
+        );
+    }
+    let mut w = window("[thumbnails]\nnetwork_limit_mb = 0\n");
+    w.send(Ev::ThumbnailNetworkLimitEdited("16".into()));
+    w.send(Ev::ThumbnailNetworkLimitCommitted);
+    assert_eq!(
+        parsed(&written(&w.drain_commands()))["thumbnails"]["network_limit_mb"].as_integer(),
+        Some(16)
+    );
+    let mut w = window("[appearance]\ntheme = \"blue\"\n");
+    w.send(Ev::ThemeChosen(Theme::System));
+    assert_eq!(
+        parsed(&written(&w.drain_commands()))["appearance"]["theme"].as_str(),
+        Some("system")
+    );
+    let mut w = window("[thumbnails]\nslow_link = \"yes\"\n");
+    w.send(Ev::ThumbnailSlowLinkToggled(false));
+    assert_eq!(
+        parsed(&written(&w.drain_commands()))["thumbnails"]["slow_link"].as_bool(),
+        Some(false)
+    );
+}
+
+#[test]
+fn a_mount_limit_that_is_not_a_table_is_replaced() {
+    let mut w = window("[thumbnails]\nmount_limit_mb = 5\n");
+    w.send(Ev::ThumbnailMountLimitSet {
+        mount: "/nas".into(),
+        limit: "9".into(),
+    });
+    assert_eq!(
+        parsed(&written(&w.drain_commands()))["thumbnails"]["mount_limit_mb"]["/nas"].as_integer(),
+        Some(9)
+    );
+    assert_eq!(w.view().thumbnails.unwrap().mounts.len(), 1);
+}
+
+#[test]
+fn following_the_os_drops_the_empty_appearance_table() {
+    let mut w = window("[appearance]\nlanguage = \"en\"\n");
+    w.send(Ev::LanguageChosen(None));
+    assert!(
+        parsed(&written(&w.drain_commands()))
+            .get("appearance")
+            .is_none()
+    );
+    let mut w = window("[appearance]\nlanguage = \"en\"\ntheme = \"dark\"\n");
+    w.send(Ev::LanguageChosen(None));
+    assert!(
+        parsed(&written(&w.drain_commands()))["appearance"]
+            .get("theme")
+            .is_some()
+    );
+}
+
+#[test]
+fn a_good_limit_clears_the_error() {
+    let mut w = window("");
+    w.send(Ev::HistoryLimitEdited("x".into()));
+    assert!(w.view().history.limit_error.is_some());
+    w.send(Ev::HistoryLimitEdited("10".into()));
+    assert!(w.view().history.limit_error.is_none());
+}
+
+#[test]
+fn clear_history_asks_first_and_emits_the_command_once_confirmed() {
+    let mut w = window("");
+    w.send(Ev::HistoryClearRequested);
+    assert!(w.view().history.clear_pending);
+    assert!(w.drain_commands().is_empty());
+    w.send(Ev::HistoryClearConfirmed);
+    assert_eq!(w.drain_commands(), vec![Cmd::ClearHistory]);
+    assert!(!w.view().history.clear_pending);
+}
+
+#[test]
+fn clear_history_cancelled_emits_nothing() {
+    let mut w = window("");
+    w.send(Ev::HistoryClearRequested);
+    w.send(Ev::HistoryClearCancelled);
+    w.send(Ev::HistoryClearConfirmed);
+    assert!(w.drain_commands().is_empty());
+    assert!(!w.view().history.clear_pending);
+}
+
+// --- thumbnails ---
+
+#[test]
+fn thumbnail_defaults_are_sixteen_megabytes_and_no_slow_link() {
+    let t = window("").view().thumbnails.unwrap();
+    assert!(!t.slow_link);
+    assert_eq!(t.network_limit_mb, 16);
+    assert!(t.mounts.is_empty());
+}
+
+#[test]
+fn the_slow_link_toggle_writes_its_key() {
+    let mut w = window("");
+    w.send(Ev::ThumbnailSlowLinkToggled(true));
+    assert_eq!(
+        parsed(&written(&w.drain_commands()))["thumbnails"]["slow_link"].as_bool(),
+        Some(true)
+    );
+    assert!(w.view().thumbnails.unwrap().slow_link);
+}
+
+#[test]
+fn the_network_limit_writes_on_commit_and_rejects_bad_values() {
+    let mut w = window("");
+    w.send(Ev::ThumbnailNetworkLimitEdited("64".into()));
+    assert!(w.drain_commands().is_empty());
+    w.send(Ev::ThumbnailNetworkLimitCommitted);
+    assert_eq!(
+        parsed(&written(&w.drain_commands()))["thumbnails"]["network_limit_mb"].as_integer(),
+        Some(64)
+    );
+    for bad in ["", "0", "abc", "10001"] {
+        w.send(Ev::ThumbnailNetworkLimitEdited(bad.into()));
+        let t = w.view().thumbnails.unwrap();
+        assert_eq!(t.network_limit_mb, 64);
+        assert_eq!(t.network_limit_text, bad);
+        assert_eq!(
+            t.network_limit_error.unwrap().id,
+            "settings-thumbnails-error-limit"
+        );
+        w.send(Ev::ThumbnailNetworkLimitCommitted);
+        assert!(no_write(&w.drain_commands()), "{bad:?}");
+        let t = w.view().thumbnails.unwrap();
+        assert_eq!(t.network_limit_text, "64");
+        assert!(t.network_limit_error.is_none());
+    }
+}
+
+#[test]
+fn unchanged_thumbnail_values_write_nothing() {
+    let mut w = window("[thumbnails]\nslow_link = true\nnetwork_limit_mb = 32\n");
+    w.send(Ev::ThumbnailSlowLinkToggled(true));
+    w.send(Ev::ThumbnailNetworkLimitEdited("32".into()));
+    w.send(Ev::ThumbnailNetworkLimitCommitted);
+    w.send(Ev::ThumbnailMountLimitSet {
+        mount: "/nas".into(),
+        limit: "8".into(),
+    });
+    w.drain_commands();
+    w.send(Ev::ThumbnailMountLimitSet {
+        mount: " /nas ".into(),
+        limit: "8".into(),
+    });
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn edits_keep_comments_next_to_the_keys() {
+    let mut w = window(
+        "[history]\nlimit = 50 # mine\n[thumbnails]\nslow_link = false # slow\n[thumbnails.mount_limit_mb]\n\"/nas\" = 8 # nas\n",
+    );
+    w.send(Ev::HistoryLimitEdited("60".into()));
+    w.send(Ev::HistoryLimitCommitted);
+    w.send(Ev::ThumbnailSlowLinkToggled(true));
+    w.send(Ev::ThumbnailMountLimitSet {
+        mount: "/nas".into(),
+        limit: "9".into(),
+    });
+    let text = w
+        .drain_commands()
+        .iter()
+        .filter_map(|c| match c {
+            Cmd::WriteConfig { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    assert!(text.contains("limit = 60 # mine"), "{text}");
+    assert!(text.contains("slow_link = true # slow"), "{text}");
+    assert!(text.contains("\"/nas\" = 9 # nas"), "{text}");
+}
+
+#[test]
+fn a_per_mount_limit_is_stored_by_mount_path() {
+    let mut w = window("");
+    w.send(Ev::ThumbnailMountLimitSet {
+        mount: "/mnt/nas".into(),
+        limit: "256".into(),
+    });
+    let t = parsed(&written(&w.drain_commands()));
+    assert_eq!(
+        t["thumbnails"]["mount_limit_mb"]["/mnt/nas"].as_integer(),
+        Some(256)
+    );
+    let view = w.view().thumbnails.unwrap();
+    assert_eq!(view.mounts.len(), 1);
+    assert_eq!(view.mounts[0].mount, "/mnt/nas");
+    assert_eq!(view.mounts[0].limit_mb, 256);
+}
+
+#[test]
+fn a_per_mount_limit_can_be_edited_and_removed() {
+    let mut w = window("[thumbnails.mount_limit_mb]\n\"/mnt/nas\" = 32\n");
+    w.send(Ev::ThumbnailMountLimitSet {
+        mount: "/mnt/nas".into(),
+        limit: "64".into(),
+    });
+    assert_eq!(w.view().thumbnails.unwrap().mounts[0].limit_mb, 64);
+    w.drain_commands();
+    w.send(Ev::ThumbnailMountLimitRemoved {
+        mount: "/mnt/nas".into(),
+    });
+    let text = written(&w.drain_commands());
+    assert!(
+        parsed(&text)
+            .get("thumbnails")
+            .and_then(|t| t.get("mount_limit_mb"))
+            .is_none()
+    );
+    assert!(w.view().thumbnails.unwrap().mounts.is_empty());
+}
+
+#[test]
+fn removing_a_mount_limit_trims_the_mount_like_setting_does() {
+    let mut w = window("");
+    w.send(Ev::ThumbnailMountLimitSet {
+        mount: " /mnt/nas ".into(),
+        limit: "5".into(),
+    });
+    w.drain_commands();
+    w.send(Ev::ThumbnailMountLimitRemoved {
+        mount: " /mnt/nas ".into(),
+    });
+    assert!(w.view().thumbnails.unwrap().mounts.is_empty());
+}
+
+#[test]
+fn a_bad_per_mount_limit_or_empty_mount_is_refused() {
+    let mut w = window("");
+    for (mount, limit) in [("/mnt/nas", "0"), ("/mnt/nas", "x"), ("  ", "5")] {
+        w.send(Ev::ThumbnailMountLimitSet {
+            mount: mount.into(),
+            limit: limit.into(),
+        });
+        assert!(no_write(&w.drain_commands()), "{mount:?} {limit:?}");
+        let t = w.view().thumbnails.unwrap();
+        assert!(t.mounts.is_empty());
+        assert!(t.mount_error.is_some());
+    }
+}
+
+#[test]
+fn thumbnail_settings_are_native_only() {
+    let mut w = SettingsWindow::new("", Platform::default()).unwrap();
+    assert!(w.view().thumbnails.is_none());
+    w.send(Ev::ThumbnailSlowLinkToggled(true));
+    assert!(w.drain_commands().is_empty());
+}
+
+// --- keyboard ---
+
+fn mods(ctrl: bool, meta: bool) -> Modifiers {
+    Modifiers {
+        ctrl,
+        meta,
+        ..Modifiers::default()
+    }
+}
+
+#[test]
+fn ctrl_comma_opens_settings_off_macos() {
+    assert!(opens_settings(Key::Char(','), mods(true, false), false));
+    assert!(!opens_settings(Key::Char(','), mods(false, true), false));
+    assert!(!opens_settings(Key::Char(','), mods(false, false), false));
+}
+
+#[test]
+fn cmd_comma_opens_settings_on_macos() {
+    assert!(opens_settings(Key::Char(','), mods(false, true), true));
+    assert!(!opens_settings(Key::Char(','), mods(true, false), true));
+}
+
+#[test]
+fn other_keys_or_extra_modifiers_do_not_open_settings() {
+    assert!(!opens_settings(Key::Char('.'), mods(true, false), false));
+    let alt = Modifiers {
+        ctrl: true,
+        alt: true,
+        ..Modifiers::default()
+    };
+    assert!(!opens_settings(Key::Char(','), alt, false));
+}

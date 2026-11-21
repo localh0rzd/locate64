@@ -248,6 +248,11 @@ impl SettingsHost {
             SettingsWindowCommand::LoadRemapRules { .. } => Vec::new(),
             // Web only: the desktop keeps Remap rules in the config.
             SettingsWindowCommand::StoreRemapRules { .. } => Vec::new(),
+            // TODO(settings-window/16): restyle and re-localise the open windows, and clear the
+            // saved search History (stored by the search-window host).
+            SettingsWindowCommand::ThemeChanged { .. }
+            | SettingsWindowCommand::LanguageChanged { .. }
+            | SettingsWindowCommand::ClearHistory => Vec::new(),
             // The window closes itself (settings_app.rs); the host has nothing to do.
             SettingsWindowCommand::CloseWindow => Vec::new(),
             // TODO(export-sync): Synced indexes do not exist yet, so there is nothing to delete.

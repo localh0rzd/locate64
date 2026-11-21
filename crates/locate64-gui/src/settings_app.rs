@@ -156,6 +156,9 @@ pub fn open(env: &Environment) {
         schedule_backend: false,
         remap_in_web_storage: false,
         remap_servers: Vec::new(),
+        // TODO(settings-window/16): ask the desktop platform (`locale()`) instead.
+        os_language: std::env::var("LANG").ok(),
+        native_thumbnails: true,
     };
     let model = match model::SettingsWindow::new(&text, platform) {
         Ok(m) => m,

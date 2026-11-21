@@ -1,0 +1,459 @@
+//! Appearance, language, History and native thumbnail settings.
+//!
+//! Config keys: `[appearance] theme = "system" | "light" | "dark"` and
+//! `language = "en" | "de"` (no `language` key: the OS or browser language);
+//! `[history] limit`; `[thumbnails] slow_link`, `network_limit_mb` and the
+//! per-mount overrides `[thumbnails.mount_limit_mb] "<mount path>" = <MB>`
+//! (content-access spec: default 16 MB).
+//!
+//! Like Remap rules these act at once and are written to the config file
+//! directly, not on Apply: a theme or language change must show at once, and
+//! the host learns of it with `ThemeChanged` / `LanguageChanged`. A value
+//! that is not valid is not written; the section keeps what was typed and
+//! says why. A hand-written value that is not valid reads as the default.
+//!
+//! Which control sends what: the theme and language pickers send
+//! `ThemeChosen` / `LanguageChosen`; the History field `HistoryLimitEdited`
+//! while typing and `HistoryLimitCommitted` on Enter or blur, "Clear
+//! History" `HistoryClearRequested`, then its confirmation
+//! `HistoryClearConfirmed` / `HistoryClearCancelled`; the thumbnail controls
+//! `ThumbnailSlowLinkToggled`, `ThumbnailNetworkLimitEdited` while typing and
+//! `ThumbnailNetworkLimitCommitted` on Enter or blur, `ThumbnailMountLimitSet`
+//! and `ThumbnailMountLimitRemoved`.
+//!
+//! [`opens_settings`] is the shortcut that opens the Settings window.
+
+use super::set_value;
+use crate::message::Message;
+use crate::search_window::{HISTORY_LIMIT, Key, Language, Modifiers, command_modifier};
+use toml_edit::{DocumentMut, Item, Table, TableLike, value};
+
+/// The theme setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Theme {
+    /// Follow the OS.
+    #[default]
+    System,
+    /// Always light.
+    Light,
+    /// Always dark.
+    Dark,
+}
+
+impl Theme {
+    /// Every theme, in the picker's order.
+    pub const ALL: [Theme; 3] = [Theme::System, Theme::Light, Theme::Dark];
+
+    /// The config value.
+    pub fn code(self) -> &'static str {
+        match self {
+            Theme::System => "system",
+            Theme::Light => "light",
+            Theme::Dark => "dark",
+        }
+    }
+
+    fn from_code(code: &str) -> Option<Theme> {
+        Theme::ALL.into_iter().find(|t| t.code() == code)
+    }
+}
+
+/// Most Queries the History limit can ask for.
+pub const HISTORY_LIMIT_MAX: u32 = 1000;
+/// The History limit when the config has none.
+pub const HISTORY_LIMIT_DEFAULT: u32 = HISTORY_LIMIT as u32;
+/// Largest thumbnail size limit, in MB.
+pub const THUMBNAIL_LIMIT_MAX_MB: u32 = 10_000;
+/// The network thumbnail size limit when the config has none, in MB.
+pub const THUMBNAIL_LIMIT_DEFAULT_MB: u32 = 16;
+
+/// The Appearance and language part of the section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppearanceView {
+    /// The theme chosen.
+    pub theme: Theme,
+    /// The language in use.
+    pub language: Language,
+    /// The language is the OS or browser one, not chosen.
+    pub language_from_os: bool,
+}
+
+/// The History part of the section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryView {
+    /// How many entries are kept.
+    pub limit: u32,
+    /// What the limit field shows (what was typed while it is refused).
+    pub limit_text: String,
+    /// Why the typed limit was refused (`settings-history-error-limit`).
+    pub limit_error: Option<Message>,
+    /// "Clear History" awaits the user's confirmation.
+    pub clear_pending: bool,
+}
+
+/// A per-mount thumbnail size limit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountLimitView {
+    /// The mount's path.
+    pub mount: String,
+    /// The limit in MB.
+    pub limit_mb: u32,
+}
+
+/// The native thumbnail part of the section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThumbnailsView {
+    /// Local generation for network shares is off.
+    pub slow_link: bool,
+    /// The size limit for network mounts without their own, in MB.
+    pub network_limit_mb: u32,
+    /// What the limit field shows.
+    pub network_limit_text: String,
+    /// Why the typed limit was refused (`settings-thumbnails-error-limit`).
+    pub network_limit_error: Option<Message>,
+    /// The per-mount limits, in mount-path order.
+    pub mounts: Vec<MountLimitView>,
+    /// Why the last per-mount edit was refused
+    /// (`settings-thumbnails-error-limit` or `settings-thumbnails-error-mount`).
+    pub mount_error: Option<Message>,
+}
+
+#[derive(Default)]
+pub(super) struct PreferencesSection {
+    no_thumbnails: bool,
+    os_language: Option<String>,
+    limit_text: Option<String>,
+    limit_error: Option<Message>,
+    clear_pending: bool,
+    network_text: Option<String>,
+    network_error: Option<Message>,
+    mount_error: Option<Message>,
+}
+
+/// What the host must be told about, to see a change.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Effective {
+    pub theme: Theme,
+    pub language: Language,
+}
+
+impl PreferencesSection {
+    pub fn new(no_thumbnails: bool, os_language: Option<String>) -> PreferencesSection {
+        PreferencesSection {
+            no_thumbnails,
+            os_language,
+            ..PreferencesSection::default()
+        }
+    }
+
+    pub fn effective(&self, doc: &DocumentMut) -> Effective {
+        Effective {
+            theme: theme(doc),
+            language: self.language(doc).0,
+        }
+    }
+
+    /// The language in use and whether it is the OS's.
+    fn language(&self, doc: &DocumentMut) -> (Language, bool) {
+        let chosen = doc
+            .get("appearance")
+            .and_then(|a| a.get("language"))
+            .and_then(Item::as_str)
+            .and_then(Language::from_code);
+        match chosen {
+            Some(l) => (l, false),
+            None => {
+                let os = self
+                    .os_language
+                    .as_deref()
+                    .and_then(|code| code.split(['-', '_']).next())
+                    .and_then(|code| Language::from_code(&code.to_ascii_lowercase()))
+                    .unwrap_or_default();
+                (os, true)
+            }
+        }
+    }
+
+    pub fn choose_theme(&mut self, doc: &mut DocumentMut, theme_: Theme) -> bool {
+        if raw_theme(doc) == Some(theme_) {
+            return false;
+        }
+        set_key(doc, "appearance", "theme", value(theme_.code()));
+        true
+    }
+
+    pub fn choose_language(&mut self, doc: &mut DocumentMut, language: Option<Language>) -> bool {
+        match language {
+            Some(l) => {
+                if self.language(doc) == (l, false) {
+                    return false;
+                }
+                set_key(doc, "appearance", "language", value(l.code()));
+                true
+            }
+            None => {
+                let Some(root) = doc.as_table_mut().get_mut("appearance") else {
+                    return false;
+                };
+                let Some(appearance) = root.as_table_like_mut() else {
+                    return false;
+                };
+                let removed = appearance.remove("language").is_some();
+                if removed && appearance.is_empty() {
+                    doc.as_table_mut().remove("appearance");
+                }
+                removed
+            }
+        }
+    }
+
+    pub fn edit_history_limit(&mut self, text: String) {
+        self.limit_error = parse_number(&text, 0, HISTORY_LIMIT_MAX)
+            .is_none()
+            .then(|| Message::plain("settings-history-error-limit"));
+        self.limit_text = Some(text);
+    }
+
+    /// Writes the typed limit when it is valid and differs from the applied
+    /// one; an invalid text is dropped (the applied value shows again).
+    pub fn commit_history_limit(&mut self, doc: &mut DocumentMut) -> bool {
+        let Some(text) = self.limit_text.take() else {
+            return false;
+        };
+        self.limit_error = None;
+        let Some(n) = parse_number(&text, 0, HISTORY_LIMIT_MAX) else {
+            return false;
+        };
+        if read_number(doc, "history", "limit", 0, HISTORY_LIMIT_MAX) == Some(n) {
+            return false;
+        }
+        set_key(doc, "history", "limit", value(i64::from(n)));
+        true
+    }
+
+    pub fn clear_requested(&mut self) {
+        self.clear_pending = true;
+    }
+
+    /// Whether the clear was pending (and is now taken).
+    pub fn clear_answered(&mut self) -> bool {
+        std::mem::take(&mut self.clear_pending)
+    }
+
+    pub fn toggle_slow_link(&mut self, doc: &mut DocumentMut, on: bool) -> bool {
+        if self.no_thumbnails || raw_slow_link(doc) == Some(on) {
+            return false;
+        }
+        set_key(doc, "thumbnails", "slow_link", value(on));
+        true
+    }
+
+    pub fn edit_network_limit(&mut self, text: String) {
+        if self.no_thumbnails {
+            return;
+        }
+        self.network_error = parse_number(&text, 1, THUMBNAIL_LIMIT_MAX_MB)
+            .is_none()
+            .then(|| Message::plain("settings-thumbnails-error-limit"));
+        self.network_text = Some(text);
+    }
+
+    /// As [`Self::commit_history_limit`], for the network size limit.
+    pub fn commit_network_limit(&mut self, doc: &mut DocumentMut) -> bool {
+        let Some(text) = self.network_text.take() else {
+            return false;
+        };
+        self.network_error = None;
+        let Some(n) = parse_number(&text, 1, THUMBNAIL_LIMIT_MAX_MB) else {
+            return false;
+        };
+        if raw_network_limit(doc) == Some(n) {
+            return false;
+        }
+        set_key(doc, "thumbnails", "network_limit_mb", value(i64::from(n)));
+        true
+    }
+
+    pub fn set_mount_limit(&mut self, doc: &mut DocumentMut, mount: &str, text: &str) -> bool {
+        if self.no_thumbnails {
+            return false;
+        }
+        let mount = mount.trim();
+        if mount.is_empty() {
+            self.mount_error = Some(Message::plain("settings-thumbnails-error-mount"));
+            return false;
+        }
+        let Some(n) = parse_number(text, 1, THUMBNAIL_LIMIT_MAX_MB) else {
+            self.mount_error = Some(Message::plain("settings-thumbnails-error-limit"));
+            return false;
+        };
+        self.mount_error = None;
+        let raw = doc
+            .get("thumbnails")
+            .and_then(|t| t.get("mount_limit_mb"))
+            .and_then(Item::as_table_like)
+            .and_then(|m| m.get(mount))
+            .and_then(Item::as_integer);
+        if raw == Some(i64::from(n)) {
+            return false;
+        }
+        let table = ensure_table(doc, "thumbnails");
+        if !table.get("mount_limit_mb").is_some_and(Item::is_table_like) {
+            table.insert("mount_limit_mb", Item::Table(Table::new()));
+        }
+        if let Some(mounts) = table
+            .get_mut("mount_limit_mb")
+            .and_then(Item::as_table_like_mut)
+        {
+            set_value(mounts, mount, toml_edit::Value::from(i64::from(n)));
+        }
+        true
+    }
+
+    pub fn remove_mount_limit(&mut self, doc: &mut DocumentMut, mount: &str) -> bool {
+        if self.no_thumbnails {
+            return false;
+        }
+        self.mount_error = None;
+        let Some(table) = doc.get_mut("thumbnails").and_then(Item::as_table_like_mut) else {
+            return false;
+        };
+        let Some(mounts) = table
+            .get_mut("mount_limit_mb")
+            .and_then(Item::as_table_like_mut)
+        else {
+            return false;
+        };
+        let removed = mounts.remove(mount.trim()).is_some();
+        if removed && mounts.is_empty() {
+            table.remove("mount_limit_mb");
+        }
+        removed
+    }
+
+    pub fn appearance_view(&self, doc: &DocumentMut) -> AppearanceView {
+        let (language, language_from_os) = self.language(doc);
+        AppearanceView {
+            theme: theme(doc),
+            language,
+            language_from_os,
+        }
+    }
+
+    pub fn history_view(&self, doc: &DocumentMut) -> HistoryView {
+        let limit = read_number(doc, "history", "limit", 0, HISTORY_LIMIT_MAX)
+            .unwrap_or(HISTORY_LIMIT_DEFAULT);
+        HistoryView {
+            limit,
+            limit_text: self.limit_text.clone().unwrap_or_else(|| limit.to_string()),
+            limit_error: self.limit_error.clone(),
+            clear_pending: self.clear_pending,
+        }
+    }
+
+    pub fn thumbnails_view(&self, doc: &DocumentMut) -> Option<ThumbnailsView> {
+        if self.no_thumbnails {
+            return None;
+        }
+        let limit = network_limit(doc);
+        let mut mounts: Vec<MountLimitView> = doc
+            .get("thumbnails")
+            .and_then(|t| t.get("mount_limit_mb"))
+            .and_then(Item::as_table_like)
+            .map(|t| {
+                t.iter()
+                    .filter_map(|(mount, item)| {
+                        let n = item.as_integer()?;
+                        let n = u32::try_from(n).ok()?;
+                        (1..=THUMBNAIL_LIMIT_MAX_MB)
+                            .contains(&n)
+                            .then(|| MountLimitView {
+                                mount: mount.to_string(),
+                                limit_mb: n,
+                            })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        mounts.sort_by(|a, b| a.mount.cmp(&b.mount));
+        Some(ThumbnailsView {
+            slow_link: slow_link(doc),
+            network_limit_mb: limit,
+            network_limit_text: self
+                .network_text
+                .clone()
+                .unwrap_or_else(|| limit.to_string()),
+            network_limit_error: self.network_error.clone(),
+            mounts,
+            mount_error: self.mount_error.clone(),
+        })
+    }
+}
+
+/// Whether a key press opens the Settings window: Ctrl+, (Cmd+, on macOS).
+pub fn opens_settings(key: Key, modifiers: Modifiers, macos: bool) -> bool {
+    key == Key::Char(',') && command_modifier(modifiers, macos) && !modifiers.shift
+}
+
+fn raw_theme(doc: &DocumentMut) -> Option<Theme> {
+    doc.get("appearance")
+        .and_then(|a| a.get("theme"))
+        .and_then(Item::as_str)
+        .and_then(Theme::from_code)
+}
+
+fn theme(doc: &DocumentMut) -> Theme {
+    raw_theme(doc).unwrap_or_default()
+}
+
+fn parse_number(text: &str, min: u32, max: u32) -> Option<u32> {
+    let text = text.trim();
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok().filter(|n| (min..=max).contains(n))
+}
+
+fn read_number(doc: &DocumentMut, table: &str, key: &str, min: u32, max: u32) -> Option<u32> {
+    let n = doc.get(table)?.get(key)?.as_integer()?;
+    u32::try_from(n).ok().filter(|n| (min..=max).contains(n))
+}
+
+fn ensure_table<'a>(doc: &'a mut DocumentMut, name: &str) -> &'a mut dyn TableLike {
+    if !doc.get(name).is_some_and(Item::is_table_like) {
+        doc.as_table_mut().insert(name, Item::Table(Table::new()));
+    }
+    doc.get_mut(name)
+        .and_then(Item::as_table_like_mut)
+        .expect("just made a table")
+}
+
+fn set_key(doc: &mut DocumentMut, table: &str, key: &str, new: Item) {
+    if let Ok(v) = new.into_value() {
+        set_value(ensure_table(doc, table), key, v);
+    }
+}
+
+fn raw_slow_link(doc: &DocumentMut) -> Option<bool> {
+    doc.get("thumbnails")
+        .and_then(|t| t.get("slow_link"))
+        .and_then(Item::as_bool)
+}
+
+fn slow_link(doc: &DocumentMut) -> bool {
+    raw_slow_link(doc).unwrap_or(false)
+}
+
+fn raw_network_limit(doc: &DocumentMut) -> Option<u32> {
+    read_number(
+        doc,
+        "thumbnails",
+        "network_limit_mb",
+        1,
+        THUMBNAIL_LIMIT_MAX_MB,
+    )
+}
+
+fn network_limit(doc: &DocumentMut) -> u32 {
+    raw_network_limit(doc).unwrap_or(THUMBNAIL_LIMIT_DEFAULT_MB)
+}
