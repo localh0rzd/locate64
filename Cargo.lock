@@ -3253,6 +3253,7 @@ dependencies = [
  "slint",
  "slint-build",
  "tempfile",
+ "tokio",
  "zbus",
  "zbus-secret-service-keyring-store",
 ]

@@ -180,6 +180,9 @@ pub fn message_text(message: &Message) -> String {
             "{}+ Hits \u{2014} refine your Query",
             compact_count(arg_number(&message.args, "cap"))
         ),
+        // TODO(fluent)
+        "status-streaming" => format!("Searching\u{2026} {count} Hits so far"),
+        "status-hit-count-incomplete" => format!("{count} Hits (incomplete)"),
         "sidebar-last-synced" => format!("synced {age} {unit} ago"),
         "status-selection" => format!(
             "{count} selected ({})",

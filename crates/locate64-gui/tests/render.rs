@@ -288,25 +288,6 @@ mod window {
     }
 
     #[test]
-    fn the_first_selected_hit_is_found_for_the_context_menu_key() {
-        use locate64_gui::render::first_selected_key;
-        let mut w = server_window(
-            vec![
-                wire("/a/x.bin", 1, &[], None),
-                wire("/a/y.bin", 1, &[], None),
-            ],
-            "bin",
-        );
-        assert_eq!(first_selected_key(&view_of(&w).rows), None);
-        let key = view_of(&w).rows[1].key();
-        w.send(Ev::HitClicked {
-            hit: key.clone(),
-            modifier: ClickModifier::Plain,
-        });
-        assert_eq!(first_selected_key(&view_of(&w).rows), Some(key));
-    }
-
-    #[test]
     fn the_action_bar_is_empty_until_something_is_selected_then_has_tooltips() {
         let mut w = server_window(vec![wire("/other/x.bin", 1, &[], None)], "bin");
         assert!(action_cells(&view_of(&w).actions).is_empty());
@@ -451,5 +432,48 @@ mod input {
     #[test]
     fn the_open_many_question_names_the_count() {
         assert_eq!(open_many_prompt(12), "Open 12 items at once?");
+    }
+}
+
+mod streaming {
+    use locate64_core::search_window::{
+        Platform, SearchWindow, SearchWindowEvent as Ev, Source, SourceId,
+    };
+    use locate64_gui::render::{new_above_text, status_line};
+
+    #[test]
+    fn the_new_above_pill_counts_hits() {
+        assert_eq!(new_above_text(0), "");
+        assert_eq!(new_above_text(1), "\u{2191} 1 new above");
+        assert_eq!(new_above_text(25), "\u{2191} 25 new above");
+    }
+
+    #[test]
+    fn a_running_stream_shows_progress_for_the_status_bar() {
+        let src = Source::server("m@http://a", "http://a", "m");
+        let mut w = SearchWindow::new(vec![src.clone()], Platform::default());
+        assert_eq!(status_line(&w.view()).streaming, "");
+        w.send(Ev::QueryChanged("a".into()));
+        w.send(Ev::EnterPressed);
+        let generation = w
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                locate64_core::search_window::SearchWindowCommand::StartServerSearch {
+                    generation,
+                    ..
+                } => Some(generation),
+                _ => None,
+            })
+            .expect("a Server search starts");
+        let id = SourceId::new("m@http://a");
+        w.send(Ev::StreamStarted {
+            generation,
+            source: id,
+        });
+        assert_eq!(
+            status_line(&w.view()).streaming,
+            "Searching\u{2026} 0 Hits so far"
+        );
     }
 }

@@ -8,7 +8,7 @@ use locate64_core::search_window::{SearchWindowEvent, Source, SourceId};
 use locate64_core::{Config, Hit, Order, TokenStorage, WireHit, normalise_server_url};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 /// An HTTP method the client uses.
@@ -106,6 +106,11 @@ pub fn session_cookie<'a>(set_cookies: impl IntoIterator<Item = &'a str>) -> Opt
 pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time allowed for one page of a search.
 pub const SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a stream may stay silent before it counts as cut off (as the
+/// CLI's `IDLE_TIMEOUT`). A stream that keeps sending runs as long as it likes.
+pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// The `Accept` of a search: a slow one answers with an NDJSON stream.
+pub const SEARCH_ACCEPT: &str = "application/json, application/x-ndjson";
 
 /// A Server's answer: the status code and the JSON body (`Null` if none).
 #[derive(Clone, Debug, PartialEq)]
@@ -116,14 +121,90 @@ pub struct Response {
     pub cookie: Option<String>,
 }
 
+/// Tells a running request to close. Cloning shares the signal.
+#[derive(Clone, Default)]
+pub struct CancelSignal(Arc<CancelState>);
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: Mutex<bool>,
+    woken: Condvar,
+    /// Wakes the async waiter; a permit is kept, so a cancel before the wait is not lost.
+    notify: tokio::sync::Notify,
+}
+
+impl CancelSignal {
+    /// Cancels: every current and later wait ends.
+    pub fn cancel(&self) {
+        *self.0.cancelled.lock().unwrap() = true;
+        self.0.woken.notify_all();
+        self.0.notify.notify_one();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.cancelled.lock().unwrap()
+    }
+
+    /// Blocks until cancelled or `timeout` passes; whether it was cancelled.
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        let guard = self.0.cancelled.lock().unwrap();
+        *self
+            .0
+            .woken
+            .wait_timeout_while(guard, timeout, |cancelled| !*cancelled)
+            .unwrap()
+            .0
+    }
+
+    /// Completes when cancelled.
+    pub async fn cancelled(&self) {
+        while !self.is_cancelled() {
+            self.0.notify.notified().await;
+        }
+    }
+}
+
+/// How a request that may be answered with an NDJSON stream was answered.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StreamReply {
+    /// An ordinary JSON answer.
+    Json(Response),
+    /// An NDJSON stream: every line was handed to the line callback, and the
+    /// body has ended (cleanly, or because the connection broke or the
+    /// callback stopped reading).
+    Lines,
+    /// The request was cancelled and closed; nothing more is to be read.
+    Cancelled,
+}
+
 /// Sends requests; `Err` means the Server could not be reached.
 pub trait Transport: Send + Sync {
     fn send(&self, request: &Request) -> Result<Response, String>;
+
+    /// Sends `request`, whose answer may be an NDJSON stream (`Content-Type:
+    /// application/x-ndjson`). Each line of a stream goes to `on_line` as it
+    /// arrives; returning `false` stops reading and closes the connection,
+    /// which cancels the Server's evaluation. Without NDJSON support a
+    /// transport answers every request as JSON.
+    ///
+    /// `cancel` aborts the request wherever it is, also while the Server is
+    /// silent: the connection is closed, which cancels the Server's evaluation.
+    fn send_streaming(
+        &self,
+        request: &Request,
+        cancel: &CancelSignal,
+        on_line: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<StreamReply, String> {
+        let _ = (cancel, on_line);
+        self.send(request).map(StreamReply::Json)
+    }
 }
 
-/// Plain-HTTP transport over `reqwest`.
+/// Plain-HTTP transport over `reqwest`: blocking for ordinary requests, async
+/// (on a runtime of its own per call) for streams, so that they can be aborted.
 pub struct HttpTransport {
     client: reqwest::blocking::Client,
+    streaming: reqwest::Client,
 }
 
 impl HttpTransport {
@@ -132,7 +213,14 @@ impl HttpTransport {
             .connect_timeout(DISCOVERY_TIMEOUT)
             .build()
             .expect("HTTP client builds");
-        HttpTransport { client }
+        // Every stream runs on a runtime of its own that ends with it: no idle
+        // connection may outlive that runtime's dispatch task.
+        let streaming = reqwest::Client::builder()
+            .connect_timeout(DISCOVERY_TIMEOUT)
+            .pool_max_idle_per_host(0)
+            .build()
+            .expect("HTTP client builds");
+        HttpTransport { client, streaming }
     }
 }
 
@@ -142,44 +230,152 @@ impl Default for HttpTransport {
     }
 }
 
+fn http_method(method: Method) -> reqwest::Method {
+    match method {
+        Method::Get => reqwest::Method::GET,
+        Method::Post => reqwest::Method::POST,
+        Method::Delete => reqwest::Method::DELETE,
+    }
+}
+
+/// The headers of `request`: bearer token, session cookie and the extras.
+fn request_headers(request: &Request) -> Result<reqwest::header::HeaderMap, String> {
+    use reqwest::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue};
+    let invalid = |e: &dyn std::fmt::Display| format!("invalid request header: {e}");
+    let mut headers = HeaderMap::new();
+    if !request.token.is_empty() {
+        let mut value =
+            HeaderValue::from_str(&format!("Bearer {}", request.token)).map_err(|e| invalid(&e))?;
+        value.set_sensitive(true);
+        headers.insert(AUTHORIZATION, value);
+    }
+    if let Some(cookie) = &request.cookie {
+        let mut value = HeaderValue::from_str(cookie).map_err(|e| invalid(&e))?;
+        value.set_sensitive(true);
+        headers.insert(COOKIE, value);
+    }
+    for (name, value) in &request.headers {
+        headers.insert(
+            HeaderName::from_bytes(name.as_bytes()).map_err(|e| invalid(&e))?,
+            HeaderValue::from_str(value).map_err(|e| invalid(&e))?,
+        );
+    }
+    Ok(headers)
+}
+
+/// The status code and session cookie of a response head.
+fn response_meta(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> (u16, Option<String>) {
+    let cookie = session_cookie(
+        headers
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok()),
+    );
+    (status.as_u16(), cookie)
+}
+
+fn is_ndjson(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/x-ndjson"))
+}
+
 impl Transport for HttpTransport {
     fn send(&self, request: &Request) -> Result<Response, String> {
-        let builder = match request.method {
-            Method::Get => self.client.get(&request.url),
-            Method::Post => self.client.post(&request.url),
-            Method::Delete => self.client.delete(&request.url),
+        let mut builder = self
+            .client
+            .request(http_method(request.method), &request.url)
+            .headers(request_headers(request)?)
+            .timeout(request.timeout);
+        if let Some(body) = &request.body {
+            builder = builder.json(body);
         }
-        .timeout(request.timeout);
-        let mut builder = if request.token.is_empty() {
-            builder
-        } else {
-            builder.bearer_auth(&request.token)
-        };
-        if let Some(cookie) = &request.cookie {
-            builder = builder.header(reqwest::header::COOKIE, cookie);
-        }
-        for (name, value) in &request.headers {
-            builder = builder.header(name, value);
-        }
-        let builder = match &request.body {
-            Some(body) => builder.json(body),
-            None => builder,
-        };
         let response = builder.send().map_err(|e| e.to_string())?;
-        let status = response.status().as_u16();
-        let cookie = session_cookie(
-            response
-                .headers()
-                .get_all(reqwest::header::SET_COOKIE)
-                .iter()
-                .filter_map(|v| v.to_str().ok()),
-        );
+        let (status, cookie) = response_meta(response.status(), response.headers());
         let body = response.json().unwrap_or(Value::Null);
         Ok(Response {
             status,
             body,
             cookie,
         })
+    }
+
+    fn send_streaming(
+        &self,
+        request: &Request,
+        cancel: &CancelSignal,
+        on_line: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<StreamReply, String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let reply = runtime.block_on(self.stream(request, cancel, on_line));
+        // Do not wait for a task still inside a blocking DNS lookup.
+        runtime.shutdown_background();
+        reply
+    }
+}
+
+impl HttpTransport {
+    async fn stream(
+        &self,
+        request: &Request,
+        cancel: &CancelSignal,
+        on_line: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<StreamReply, String> {
+        let mut builder = self
+            .streaming
+            .request(http_method(request.method), &request.url)
+            .headers(request_headers(request)?);
+        if let Some(body) = &request.body {
+            builder = builder.json(body);
+        }
+        // The time to the response head is limited by the request's timeout;
+        // the body is limited by idle time only.
+        let mut response = tokio::select! {
+            () = cancel.cancelled() => return Ok(StreamReply::Cancelled),
+            head = tokio::time::timeout(request.timeout, builder.send()) => head
+                .map_err(|_| "the Server did not answer in time".to_string())?
+                .map_err(|e| e.to_string())?,
+        };
+        if !is_ndjson(response.headers()) {
+            let (status, cookie) = response_meta(response.status(), response.headers());
+            let body = tokio::select! {
+                () = cancel.cancelled() => return Ok(StreamReply::Cancelled),
+                body = tokio::time::timeout(request.timeout, response.json::<Value>()) => {
+                    body.ok().and_then(Result::ok).unwrap_or(Value::Null)
+                }
+            };
+            return Ok(StreamReply::Json(Response {
+                status,
+                body,
+                cookie,
+            }));
+        }
+        let mut pending: Vec<u8> = Vec::new();
+        loop {
+            let chunk = tokio::select! {
+                () = cancel.cancelled() => return Ok(StreamReply::Cancelled),
+                chunk = tokio::time::timeout(STREAM_IDLE_TIMEOUT, response.chunk()) => chunk,
+            };
+            // Silence, a read error and the end of the body all end the
+            // stream; the caller notices a missing trailer.
+            let Ok(Ok(Some(chunk))) = chunk else { break };
+            pending.extend_from_slice(&chunk);
+            while let Some(end) = pending.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = pending.drain(..=end).collect();
+                let line = String::from_utf8_lossy(&line);
+                if !line.trim().is_empty() && !on_line(line.trim_end()) {
+                    return Ok(StreamReply::Lines);
+                }
+            }
+        }
+        Ok(StreamReply::Lines)
     }
 }
 
@@ -208,6 +404,8 @@ pub struct ServerSearcher {
     /// The highest cancelled search counter per Source: counters only grow,
     /// so that and every older search is abandoned.
     cancelled: Mutex<HashMap<SourceId, u64>>,
+    /// The requests running now, by Source and search counter.
+    running: Mutex<HashMap<SourceId, Vec<(u64, CancelSignal)>>>,
 }
 
 impl ServerSearcher {
@@ -260,6 +458,7 @@ impl ServerSearcher {
             conns,
             sources,
             cancelled: Mutex::new(HashMap::new()),
+            running: Mutex::new(HashMap::new()),
         }
     }
 
@@ -282,6 +481,13 @@ impl ServerSearcher {
         let mut cancelled = self.cancelled.lock().unwrap();
         let highest = cancelled.entry(source.clone()).or_insert(generation);
         *highest = (*highest).max(generation);
+        drop(cancelled);
+        // Close the requests in flight, a silent stream included.
+        if let Some(running) = self.running.lock().unwrap().get(source) {
+            for (_, signal) in running.iter().filter(|(g, _)| *g <= generation) {
+                signal.cancel();
+            }
+        }
     }
 
     fn is_cancelled(&self, generation: u64, source: &SourceId) -> bool {
@@ -303,6 +509,32 @@ impl ServerSearcher {
         source: &SourceId,
         query: &str,
         order: Order,
+        emit: &mut dyn FnMut(SearchWindowEvent),
+    ) {
+        let signal = CancelSignal::default();
+        self.running
+            .lock()
+            .unwrap()
+            .entry(source.clone())
+            .or_default()
+            .push((generation, signal.clone()));
+        // A cancel that came before the request was registered.
+        if self.is_cancelled(generation, source) {
+            signal.cancel();
+        }
+        self.run_registered(generation, source, query, order, &signal, emit);
+        if let Some(running) = self.running.lock().unwrap().get_mut(source) {
+            running.retain(|(g, _)| *g != generation);
+        }
+    }
+
+    fn run_registered(
+        &self,
+        generation: u64,
+        source: &SourceId,
+        query: &str,
+        order: Order,
+        signal: &CancelSignal,
         emit: &mut dyn FnMut(SearchWindowEvent),
     ) {
         let Some(s) = self.sources.iter().find(|s| &s.id == source) else {
@@ -345,10 +577,41 @@ impl ServerSearcher {
             SEARCH_TIMEOUT,
         )
         .bearer(&conn.token)
+        .header("Accept", SEARCH_ACCEPT)
         .json(search_body(query, &s.database, order));
         let mut next_offset = 0u64;
         loop {
-            let reply = self.transport.send(&request);
+            let reply = if next_offset == 0 {
+                // The first answer may be a stream instead of a page.
+                let mut stream = StreamState::default();
+                let reply = self
+                    .transport
+                    .send_streaming(&request, signal, &mut |line| {
+                        !self.is_cancelled(generation, source)
+                            && stream.line(line, generation, source, started, emit)
+                            && !self.is_cancelled(generation, source)
+                    });
+                match reply {
+                    Ok(StreamReply::Cancelled) => return,
+                    Ok(StreamReply::Lines) => {
+                        if !self.is_cancelled(generation, source) && !stream.done {
+                            if stream.started {
+                                emit(SearchWindowEvent::StreamCutOff {
+                                    generation,
+                                    source: source.clone(),
+                                });
+                            } else {
+                                fail(emit);
+                            }
+                        }
+                        return;
+                    }
+                    Ok(StreamReply::Json(response)) => Ok(response),
+                    Err(e) => Err(e),
+                }
+            } else {
+                self.transport.send(&request)
+            };
             if self.is_cancelled(generation, source) {
                 return;
             }
@@ -391,6 +654,74 @@ impl ServerSearcher {
             )
             .bearer(&conn.token);
         }
+    }
+}
+
+/// Where an NDJSON stream stands while its lines arrive.
+#[derive(Default)]
+struct StreamState {
+    /// The header arrived: the model knows the search is a stream.
+    started: bool,
+    /// The trailer arrived.
+    done: bool,
+}
+
+impl StreamState {
+    /// Turns one NDJSON line into events; `false` stops reading (the trailer
+    /// came, or the line was not JSON, which ends the stream as cut off).
+    fn line(
+        &mut self,
+        line: &str,
+        generation: u64,
+        source: &SourceId,
+        started_at: std::time::Instant,
+        emit: &mut dyn FnMut(SearchWindowEvent),
+    ) -> bool {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return false;
+        };
+        match value["type"].as_str() {
+            Some("header") if !self.started => {
+                self.started = true;
+                emit(SearchWindowEvent::StreamStarted {
+                    generation,
+                    source: source.clone(),
+                });
+            }
+            Some("hits") if self.started => {
+                let hits = value["hits"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|h| serde_json::from_value::<WireHit>(h.clone()).ok())
+                    .map(Hit::from)
+                    .collect();
+                emit(SearchWindowEvent::StreamBatchReceived {
+                    generation,
+                    source: source.clone(),
+                    hits,
+                });
+            }
+            Some("trailer") if self.started => {
+                self.done = true;
+                emit(SearchWindowEvent::SearchTimed {
+                    generation,
+                    source: source.clone(),
+                    elapsed_ms: started_at.elapsed().as_millis() as u64,
+                });
+                emit(SearchWindowEvent::StreamTrailerReceived {
+                    generation,
+                    source: source.clone(),
+                    total: value["total"].as_u64().unwrap_or(0),
+                    capped: value["capped"].as_bool().unwrap_or(false),
+                    complete: value["complete"].as_bool().unwrap_or(false),
+                });
+                return false;
+            }
+            // Unknown line types are ignored, so the Server can add some.
+            _ => {}
+        }
+        true
     }
 }
 

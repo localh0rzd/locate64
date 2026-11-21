@@ -5,7 +5,7 @@
 use crate::format::{RowCells, message_text, modified_text, row_cells};
 use locate64_core::Hit;
 use locate64_core::search_window::{
-    Action, ActionItem, Chip, ChipState, ChipView, ClickModifier, Column, HitKey, Mode, Row,
+    Action, ActionItem, Chip, ChipState, ChipView, ClickModifier, Column, Mode, Row,
     SearchWindowEvent, ViewState,
 };
 
@@ -194,11 +194,6 @@ pub fn has_sort_reset(sort: Order) -> bool {
     sort != Order::Ranked
 }
 
-/// The first selected Hit, which the context-menu key acts on.
-pub fn first_selected_key(rows: &[Row]) -> Option<HitKey> {
-    rows.iter().find(|r| r.selected).map(Row::key)
-}
-
 /// One result row, ready to draw.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowView {
@@ -281,6 +276,9 @@ pub struct StatusLine {
     pub selection: String,
     /// The inline Query error; empty when the Query is well-formed.
     pub error: String,
+    /// The Streaming progress text while a stream runs (the Cancel button
+    /// shows with it); empty otherwise.
+    pub streaming: String,
 }
 
 /// The status bar for `view`.
@@ -307,6 +305,21 @@ pub fn status_line(view: &ViewState) -> StatusLine {
             .as_ref()
             .map(message_text)
             .unwrap_or_default(),
+        streaming: view
+            .streaming
+            .as_ref()
+            .map(|s| message_text(&s.progress))
+            .unwrap_or_default(),
+    }
+}
+
+/// The "N new above" pill's text; empty while nothing arrived above.
+// TODO(fluent)
+pub fn new_above_text(count: u64) -> String {
+    if count == 0 {
+        String::new()
+    } else {
+        format!("\u{2191} {count} new above")
     }
 }
 

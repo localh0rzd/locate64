@@ -16,6 +16,8 @@ export struct RowData {
     path-tooltip: string,
     folded-name: string,
     selected: bool,
+    /// The keyboard cursor row.
+    focused: bool,
     source-id: string,
     published-path: string,
 }
@@ -28,6 +30,10 @@ export struct SidebarLineData {
     unreachable: bool,
     detail: string,
 }
+
+export enum FocusArea { query, results, sidebar }
+
+export enum ViewKind { details, list, thumbnails }
 
 export enum SortMark { none, ascending, descending }
 
@@ -76,6 +82,8 @@ component Chip inherits Rectangle {
     callback submitted(string);
     callback cleared();
     callback cancelled();
+    /// The edit ended by Enter or Esc (not by focus moving elsewhere).
+    callback ended();
     height: 24px;
     border-radius: 12px;
     border-width: 1px;
@@ -95,10 +103,11 @@ component Chip inherits Rectangle {
             vertical-alignment: center;
             single-line: true;
             init => { self.focus(); self.select-all(); }
-            accepted => { root.submitted(self.text); }
+            accepted => { root.submitted(self.text); root.ended(); }
             key-pressed(e) => {
                 if e.text == Key.Escape {
                     root.cancelled();
+                    root.ended();
                     return accept;
                 }
                 return reject;
@@ -115,6 +124,20 @@ component Chip inherits Rectangle {
         z: -1;
         clicked => { root.clicked(); }
     }
+}
+
+component ViewButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    callback clicked();
+    width: 80px;
+    height: 24px;
+    border-width: 1px;
+    border-color: #999999;
+    background: root.active ? #dbe8fb : transparent;
+    // TODO(fluent)
+    Text { text: root.label; vertical-alignment: center; horizontal-alignment: center; }
+    TouchArea { clicked => { root.clicked(); } }
 }
 
 component Header inherits Rectangle {
@@ -207,6 +230,20 @@ export component MainWindow inherits Window {
     in property <string> status-elapsed;
     in property <string> status-selection;
     in property <string> query-error;
+    in property <string> status-streaming;
+    /// A stream is running: the Cancel button shows.
+    in property <bool> streaming;
+    /// Height of one list row; the host's single source for it.
+    in property <length> row-height: 22px;
+    /// Height of the History dropdown.
+    in property <length> history-height: 0px;
+    in-out property <length> history-content-y;
+    in property <string> new-above-text;
+    in property <[string]> suggestions;
+    in property <bool> history-open;
+    in property <[string]> history-entries;
+    in property <int> history-highlight: -1;
+    in property <ViewKind> view-mode;
     in-out property <string> query-text;
     out property <int> query-cursor-byte: input.cursor-position-byte-offset;
     public function set-query-cursor(byte: int) {
@@ -232,20 +269,65 @@ export component MainWindow inherits Window {
     callback chip-cleared(string);
     callback filter-added(string);
     callback row-clicked(string, string, bool, bool);
-    callback row-context(string, string);
-    callback context-key();
-    callback select-all();
     callback action-invoked(int);
     callback context-action-invoked(int);
+    /// A key press, before any widget sees it; true when it was used.
+    callback key-input(string, bool, bool, bool, bool) -> bool;
+    /// Focus moved to an area.
+    callback focus-moved(FocusArea);
+    callback query-blurred();
+    callback suggestion-chosen(int);
+    callback history-chosen(int);
+    callback stream-cancelled();
+    callback new-above-clicked();
+    callback view-switched(ViewKind);
+    callback chip-edit-ended();
+    /// The list scrolled or resized: scrolled distance and visible height.
+    callback scrolled(length, length);
+    callback context-dismissed();
+
+    /// The list's vertical viewport position (negative while scrolled).
+    in-out property <length> list-content-y;
+    out property <length> list-visible-height;
+    out property <length> list-abs-x: fs.absolute-position.x;
+    out property <length> list-abs-y: fs.absolute-position.y;
+    property <bool> ctx-open: ctx.is-open;
+    changed ctx-open => { if !self.ctx-open { root.context-dismissed(); } }
+    public function focus-area(area: FocusArea) {
+        if area == FocusArea.query { input.focus(); } else if area == FocusArea.results { fs.focus(); } else { side-fs.focus(); }
+    }
+    public function show-context() { ctx.show(); }
+    public function close-context() { ctx.close(); }
+    callback row-context(string, string, length, length);
 
     init => { input.focus(); }
 
+    FocusScope {
+      // Every key reaches the model first; widgets still get the ones it does not claim.
+      focus-on-click: false;
+      focus-on-tab-navigation: false;
+      capture-key-pressed(e) => {
+        if root.key-input(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt, e.modifiers.meta) {
+            return accept;
+        }
+        return reject;
+      }
     HorizontalLayout {
         padding: 8px;
         spacing: 8px;
 
-        if !root.sidebar-collapsed : VerticalLayout {
-            width: 220px;
+        side-fs := FocusScope {
+            visible: !root.sidebar-collapsed;
+            enabled: !root.sidebar-collapsed;
+            min-width: root.sidebar-collapsed ? 0px : 220px;
+            max-width: root.sidebar-collapsed ? 0px : 220px;
+            horizontal-stretch: 0;
+            changed has-focus => { if self.has-focus { root.focus-moved(FocusArea.sidebar); } }
+            Rectangle {
+                border-width: side-fs.has-focus ? 2px : 0px;
+                border-color: #1a5fb4;
+            }
+            VerticalLayout {
             spacing: 2px;
             for line in root.sidebar : HorizontalLayout {
                 spacing: 4px;
@@ -258,6 +340,7 @@ export component MainWindow inherits Window {
                     text: line.text;
                     checked: line.checked;
                     toggled => { root.source-toggled(line.source, self.checked); }
+                    changed has-focus => { if self.has-focus { root.focus-moved(FocusArea.sidebar); } }
                 }
                 if !line.is-header && line.unreachable : Text {
                     text: "\u{26a0}";
@@ -271,6 +354,7 @@ export component MainWindow inherits Window {
                 }
             }
             Rectangle { vertical-stretch: 1; }
+            }
         }
 
         VerticalLayout {
@@ -287,11 +371,11 @@ export component MainWindow inherits Window {
                     text: "Settings";
                     clicked => { root.open-settings(); }
                 }
-                Rectangle {
+                query-box := Rectangle {
                     horizontal-stretch: 1;
                     height: 32px;
-                    border-width: 1px;
-                    border-color: root.query-error != "" ? #c0392b : #999999;
+                    border-width: input.has-focus ? 2px : 1px;
+                    border-color: root.query-error != "" ? #c0392b : input.has-focus ? #1a5fb4 : #999999;
                     border-radius: 4px;
                     clip: true;
                     input := TextInput {
@@ -302,6 +386,9 @@ export component MainWindow inherits Window {
                         text <=> root.query-text;
                         edited => { root.query-edited(self.text); }
                         changed cursor-position-byte-offset => { root.query-cursor-moved(self.cursor-position-byte-offset); }
+                        changed has-focus => {
+                            if self.has-focus { root.focus-moved(FocusArea.query); } else { root.query-blurred(); }
+                        }
                     }
                     if root.query-text == "" : Text {
                         x: 8px;
@@ -316,6 +403,29 @@ export component MainWindow inherits Window {
                 text: root.query-error;
                 color: #c0392b;
                 font-size: 11px;
+            }
+
+            // Autocomplete: Tab takes the first, a click takes any.
+            if root.suggestions.length > 0 : HorizontalLayout {
+                spacing: 6px;
+                for text[i] in root.suggestions : Rectangle {
+                    height: root.row-height;
+                    border-width: 1px;
+                    border-color: #999999;
+                    border-radius: 4px;
+                    background: i == 0 ? #e0e8f5 : transparent;
+                    Text { x: 8px; text: text; vertical-alignment: center; }
+                    min-width: 80px;
+                    TouchArea {
+                        // Pressing, not clicking: focus must not leave the field first.
+                        pointer-event(e) => {
+                            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                                root.suggestion-chosen(i);
+                            }
+                        }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
             }
 
             HorizontalLayout {
@@ -333,6 +443,7 @@ export component MainWindow inherits Window {
                     submitted(v) => { root.editing-chip = ""; root.chip-submitted(chip.name, v); }
                     cleared => { root.chip-cleared(chip.name); }
                     cancelled => { root.editing-chip = ""; }
+                    ended => { root.chip-edit-ended(); }
                 }
                 if root.filter-menu.length > 0 : Rectangle {
                     width: 70px;
@@ -353,6 +464,10 @@ export component MainWindow inherits Window {
                     }
                 }
                 Rectangle { horizontal-stretch: 1; }
+                // View switcher: shows the model's view; Ctrl+1/2/3 go through the model.
+                ViewButton { label: "Details"; active: root.view-mode == ViewKind.details; clicked => { root.view-switched(ViewKind.details); } }
+                ViewButton { label: "List"; active: root.view-mode == ViewKind.list; clicked => { root.view-switched(ViewKind.list); } }
+                ViewButton { label: "Thumbnails"; active: root.view-mode == ViewKind.thumbnails; clicked => { root.view-switched(ViewKind.thumbnails); } }
                 if root.has-sort-reset : Rectangle {
                     width: 110px;
                     height: 24px;
@@ -436,30 +551,30 @@ export component MainWindow inherits Window {
                 }
             }
 
-            if root.show-message : Text {
-                text: root.message;
+            fs := FocusScope {
                 vertical-stretch: 1;
-            }
-            if !root.show-message : fs := FocusScope {
-                vertical-stretch: 1;
-                key-pressed(e) => {
-                    if e.modifiers.control && e.text.to-lowercase() == "a" {
-                        root.select-all();
-                        return accept;
-                    }
-                    if e.text == Key.Menu || (e.modifiers.shift && e.text == Key.F10) {
-                        root.ctx-x = fs.absolute-position.x + 24px;
-                        root.ctx-y = fs.absolute-position.y + 24px;
-                        root.context-key();
-                        if root.context-actions.length > 0 { ctx.show(); }
-                        return accept;
-                    }
-                    return reject;
+                // Keys are the model's: see the root scope.
+                changed has-focus => { if self.has-focus { root.focus-moved(FocusArea.results); } }
+                Rectangle {
+                    border-width: fs.has-focus ? 2px : 0px;
+                    border-color: #1a5fb4;
                 }
-                ListView {
+                if root.show-message : Text {
+                    text: root.message;
+                }
+                if !root.show-message : ListView {
+                    content-y <=> root.list-content-y;
+                    init => { root.scrolled(-self.content-y, self.visible-height); }
+                    changed content-y => { root.scrolled(-self.content-y, self.visible-height); }
+                    changed visible-height => {
+                        root.list-visible-height = self.visible-height;
+                        root.scrolled(-self.content-y, self.visible-height);
+                    }
                     for row in root.rows : Rectangle {
-                        height: 22px;
+                        height: root.row-height;
                         background: row.selected ? #cfe3ff : transparent;
+                        border-width: row.focused ? 1px : 0px;
+                        border-color: #1a5fb4;
                         row-ta := TouchArea {
                             pointer-event(e) => {
                                 if e.kind == PointerEventKind.move {
@@ -475,10 +590,7 @@ export component MainWindow inherits Window {
                                 } else if e.kind == PointerEventKind.down {
                                     fs.focus();
                                     if e.button == PointerEventButton.right {
-                                        root.ctx-x = self.absolute-position.x + self.mouse-x;
-                                        root.ctx-y = self.absolute-position.y + self.mouse-y;
-                                        root.row-context(row.source-id, row.published-path);
-                                        if root.context-actions.length > 0 { ctx.show(); }
+                                        root.row-context(row.source-id, row.published-path, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                                     } else if e.button == PointerEventButton.left {
                                         root.row-clicked(row.source-id, row.published-path, e.modifiers.control, e.modifiers.shift);
                                     }
@@ -504,6 +616,18 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+                // "N new above" pill: jumps to the top.
+                if root.new-above-text != "" : Rectangle {
+                    y: 4px;
+                    x: (parent.width - self.width) / 2;
+                    z: 10;
+                    width: 130px;
+                    height: 24px;
+                    border-radius: 12px;
+                    background: #1a5fb4;
+                    Text { text: root.new-above-text; color: white; vertical-alignment: center; horizontal-alignment: center; }
+                    TouchArea { clicked => { root.new-above-clicked(); } }
+                }
             }
 
             HorizontalLayout {
@@ -512,9 +636,48 @@ export component MainWindow inherits Window {
                 Text { text: root.status-marker; font-size: 11px; }
                 Text { text: root.status-elapsed; font-size: 11px; }
                 Text { text: root.status-selection; font-size: 11px; }
+                if root.streaming : Text { text: root.status-streaming; font-size: 11px; }
+                if root.streaming : Rectangle {
+                    width: 60px;
+                    border-width: 1px;
+                    border-color: #999999;
+                    border-radius: 4px;
+                    // TODO(fluent)
+                    Text { text: "Cancel"; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                    TouchArea { clicked => { root.stream-cancelled(); } }
+                }
                 Text { text: root.hint; font-size: 11px; overflow: elide; horizontal-stretch: 1; }
             }
         }
+    }
+
+    // History dropdown over the content, under the Query field.
+    if root.history-open : Rectangle {
+        x: query-box.absolute-position.x;
+        y: query-box.absolute-position.y + query-box.height;
+        width: query-box.width;
+        height: root.history-height;
+        z: 20;
+        background: #ffffff;
+        border-width: 1px;
+        border-color: #999999;
+        ListView {
+            content-y <=> root.history-content-y;
+            for text[i] in root.history-entries : Rectangle {
+                height: root.row-height;
+                background: i == root.history-highlight ? #e0e8f5 : transparent;
+                Text { x: 8px; text: text; vertical-alignment: center; overflow: elide; }
+                TouchArea {
+                    // Pressing, not clicking: focus must not leave the field first.
+                    pointer-event(e) => {
+                        if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                            root.history-chosen(i);
+                        }
+                    }
+                }
+            }
+        }
+    }
     }
 
     ctx := PopupWindow {

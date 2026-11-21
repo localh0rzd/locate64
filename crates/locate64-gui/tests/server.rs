@@ -7,13 +7,16 @@ use locate64_core::search_window::{
 use locate64_core::{Config, Direction, Order, SortKey, TokenStorage};
 use locate64_gui::secrets::SecretStore;
 use locate64_gui::server::{
-    Method, Request, Response, ServerSearcher, TokenStore, Transport, server_source_id,
+    CancelSignal, Method, Request, Response, ServerSearcher, StreamReply, TokenStore, Transport,
+    server_source_id,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
 const URL: &str = "http://srv.test";
 
+/// A path and the NDJSON lines its answer delivers.
+type StreamScript = Vec<(String, Vec<String>)>;
 type Script = Vec<(Method, String, Result<Response, String>)>;
 
 /// Answers each request from a script of (method, path-and-query, response) and
@@ -22,9 +25,24 @@ type Script = Vec<(Method, String, Result<Response, String>)>;
 struct FakeServer {
     script: Arc<Mutex<Script>>,
     seen: Arc<Mutex<Vec<Request>>>,
+    /// NDJSON bodies by path: the lines a streaming answer delivers.
+    streams: Arc<Mutex<StreamScript>>,
+    /// How many lines the host read from streaming answers.
+    lines_read: Arc<Mutex<usize>>,
+    /// Keep the connection open and silent after the lines, until cancelled.
+    hang: Arc<std::sync::atomic::AtomicBool>,
+    /// A silent stream was ended by the cancel signal.
+    released_by_cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FakeServer {
+    fn stream(&self, path: &str, lines: Vec<Value>) -> &Self {
+        self.streams
+            .lock()
+            .unwrap()
+            .push((path.into(), lines.iter().map(|l| l.to_string()).collect()));
+        self
+    }
     fn on(&self, method: Method, path: &str, body: Value) -> &Self {
         self.reply(
             method,
@@ -46,6 +64,42 @@ impl FakeServer {
 }
 
 impl Transport for FakeServer {
+    fn send_streaming(
+        &self,
+        request: &Request,
+        cancel: &CancelSignal,
+        on_line: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<StreamReply, String> {
+        let path = request.url.strip_prefix(URL).unwrap_or(&request.url);
+        let lines = self
+            .streams
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, l)| l.clone());
+        let Some(lines) = lines else {
+            return self.send(request).map(StreamReply::Json);
+        };
+        self.seen.lock().unwrap().push(request.clone());
+        for line in lines {
+            *self.lines_read.lock().unwrap() += 1;
+            if !on_line(&line) {
+                break;
+            }
+        }
+        if self.hang.load(std::sync::atomic::Ordering::SeqCst) {
+            // A Server that goes quiet: only closing the request ends this.
+            let cancelled = cancel.wait_timeout(std::time::Duration::from_secs(10));
+            self.released_by_cancel
+                .store(cancelled, std::sync::atomic::Ordering::SeqCst);
+            if cancelled {
+                return Ok(StreamReply::Cancelled);
+            }
+        }
+        Ok(StreamReply::Lines)
+    }
+
     fn send(&self, request: &Request) -> Result<Response, String> {
         self.seen.lock().unwrap().push(request.clone());
         let path = request.url.strip_prefix(URL).unwrap_or(&request.url);
@@ -463,5 +517,282 @@ fn a_column_order_goes_to_the_server_as_sort_and_direction() {
                 json!({"query": "q", "databases": ["media"], "sort": sort, "direction": direction})
             )
         );
+    }
+}
+
+mod streaming {
+    use super::*;
+
+    fn header() -> Value {
+        json!({"type": "header", "mode": "stream", "sort": "ranked", "direction": "asc",
+               "index_versions": {"media": 3}})
+    }
+    fn batch(hits: Vec<Value>) -> Value {
+        json!({"type": "hits", "hits": hits})
+    }
+    fn trailer(total: u64, capped: bool, complete: bool) -> Value {
+        json!({"type": "trailer", "total": total, "capped": capped, "complete": complete,
+               "warnings": []})
+    }
+    fn fake_with(lines: Vec<Value>) -> FakeServer {
+        let fake = FakeServer::default();
+        fake.on(Method::Get, "/api/v1/databases", databases(&["media"]));
+        fake.stream("/api/v1/search", lines);
+        fake
+    }
+    /// A short name for each event the stream parser emits.
+    fn names(events: &[Ev]) -> Vec<String> {
+        events
+            .iter()
+            .map(|e| match e {
+                Ev::StreamStarted { .. } => "started".into(),
+                Ev::StreamBatchReceived { hits, .. } => format!("batch {}", hits.len()),
+                Ev::StreamTrailerReceived {
+                    total,
+                    capped,
+                    complete,
+                    ..
+                } => format!("trailer {total} {capped} {complete}"),
+                Ev::StreamCutOff { .. } => "cut-off".into(),
+                Ev::SearchTimed { .. } => "timed".into(),
+                Ev::ServerSearchFailed { .. } => "failed".into(),
+                Ev::ServerPageReceived { .. } => "page".into(),
+                Ev::ServerSearchFinished { .. } => "finished".into(),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn header_batches_and_trailer_become_stream_events() {
+        let fake = fake_with(vec![
+            header(),
+            batch(vec![hit("/m/a", 1), hit("/m/b", 2)]),
+            batch(vec![hit("/m/c", 3)]),
+            trailer(3, false, true),
+        ]);
+        assert_eq!(
+            names(&run_events(&fake, 1)),
+            [
+                "started",
+                "batch 2",
+                "batch 1",
+                "timed",
+                "trailer 3 false true"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_capped_trailer_is_passed_on_as_incomplete() {
+        let fake = fake_with(vec![
+            header(),
+            batch(vec![hit("/m/a", 1)]),
+            trailer(1, true, false),
+        ]);
+        assert_eq!(
+            names(&run_events(&fake, 1)).last().unwrap(),
+            "trailer 1 true false"
+        );
+    }
+
+    #[test]
+    fn a_stream_without_a_trailer_is_cut_off_and_keeps_its_hits() {
+        let fake = fake_with(vec![header(), batch(vec![hit("/m/a", 1)])]);
+        assert_eq!(
+            names(&run_events(&fake, 1)),
+            ["started", "batch 1", "cut-off"]
+        );
+    }
+
+    #[test]
+    fn a_line_that_is_not_json_ends_the_stream_as_cut_off() {
+        let fake = FakeServer::default();
+        fake.on(Method::Get, "/api/v1/databases", databases(&["media"]));
+        fake.streams.lock().unwrap().push((
+            "/api/v1/search".into(),
+            vec![header().to_string(), "{\"type\":\"hit".into()],
+        ));
+        assert_eq!(names(&run_events(&fake, 1)), ["started", "cut-off"]);
+    }
+
+    #[test]
+    fn a_stream_that_never_sent_a_header_fails_the_search() {
+        let fake = fake_with(vec![]);
+        assert_eq!(names(&run_events(&fake, 1)), ["failed"]);
+    }
+
+    #[test]
+    fn unknown_line_types_are_ignored() {
+        let fake = fake_with(vec![
+            header(),
+            json!({"type": "progress", "scanned": 5}),
+            trailer(0, false, true),
+        ]);
+        assert_eq!(
+            names(&run_events(&fake, 1)),
+            ["started", "timed", "trailer 0 false true"]
+        );
+    }
+
+    #[test]
+    fn cancelling_closes_the_stream_without_reading_further() {
+        let fake = fake_with(vec![
+            header(),
+            batch(vec![hit("/m/a", 1)]),
+            batch(vec![hit("/m/b", 1)]),
+            trailer(2, false, true),
+        ]);
+        let s = searcher(&fake);
+        let id = server_source_id(URL, "media");
+        let mut events = Vec::new();
+        s.run(1, &id, "q", Order::Ranked, &mut |e| {
+            if matches!(e, Ev::StreamBatchReceived { .. }) {
+                s.cancel(1, &id);
+            }
+            events.push(e);
+        });
+        assert_eq!(names(&events), ["started", "batch 1"]);
+        assert_eq!(*fake.lines_read.lock().unwrap(), 2, "header and one batch");
+    }
+
+    #[test]
+    fn cancelling_ends_a_stream_that_has_gone_silent_promptly() {
+        use std::sync::atomic::Ordering;
+        let fake = fake_with(vec![header(), batch(vec![hit("/m/a", 1)])]);
+        fake.hang.store(true, Ordering::SeqCst);
+        let s = searcher(&fake);
+        let id = server_source_id(URL, "media");
+        let started = std::time::Instant::now();
+        let events = std::thread::scope(|scope| {
+            let run = scope.spawn(|| {
+                let mut events = Vec::new();
+                s.run(1, &id, "q", Order::Ranked, &mut |e| events.push(e));
+                events
+            });
+            // Wait until the stream is open and silent.
+            while *fake.lines_read.lock().unwrap() < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                assert!(started.elapsed().as_secs() < 5, "the stream never opened");
+            }
+            s.cancel(1, &id);
+            run.join().unwrap()
+        });
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "cancel waited for the silence to end"
+        );
+        assert!(fake.released_by_cancel.load(Ordering::SeqCst));
+        assert_eq!(
+            names(&events),
+            ["started", "batch 1"],
+            "nothing after cancel"
+        );
+    }
+
+    #[test]
+    fn the_search_asks_for_either_answer_shape() {
+        let fake = fake_with(vec![header(), trailer(0, false, true)]);
+        run_events(&fake, 1);
+        let search = &fake.seen()[1];
+        assert!(
+            search
+                .headers
+                .iter()
+                .any(|(n, v)| n == "Accept" && v == "application/json, application/x-ndjson")
+        );
+    }
+
+    #[test]
+    fn the_window_shows_streamed_hits_and_marks_a_cut_off_stream_incomplete() {
+        let fake = fake_with(vec![
+            header(),
+            batch(vec![hit("/m/a.mkv", 1), hit("/m/b.mkv", 2)]),
+        ]);
+        let s = searcher(&fake);
+        let mut w = SearchWindow::new(s.sources(), Platform::default());
+        w.send(Ev::QueryChanged("mkv".into()));
+        settle(&mut w, &s);
+        let view = w.view();
+        assert_eq!(view.rows.len(), 2);
+        assert!(view.streaming.is_none());
+        assert_eq!(
+            view.status.as_ref().unwrap().id,
+            "status-hit-count-incomplete"
+        );
+    }
+}
+
+mod http_stream {
+    use super::*;
+    use locate64_gui::server::HttpTransport;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    /// A Server that sends the head and a header line of a stream, then goes quiet.
+    /// Its thread reports whether the client's close arrived as end-of-file, and how long that took.
+    fn silent_stream_server() -> (String, std::thread::JoinHandle<(bool, Duration)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = conn.read(&mut buf);
+            conn.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n\
+                  Transfer-Encoding: chunked\r\n\r\n",
+            )
+            .unwrap();
+            let line = b"{\"type\":\"header\"}\n";
+            write!(conn, "{:x}\r\n", line.len()).unwrap();
+            conn.write_all(line).unwrap();
+            conn.write_all(b"\r\n").unwrap();
+            // Silent until the client closes the connection.
+            conn.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let waited = Instant::now();
+            let eof = matches!(conn.read(&mut buf), Ok(0));
+            (eof, waited.elapsed())
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn cancelling_closes_a_real_connection_that_has_gone_silent() {
+        let (url, server) = silent_stream_server();
+        let transport = HttpTransport::new();
+        let cancel = CancelSignal::default();
+        let started = Instant::now();
+        let mut lines = Vec::new();
+        let reply = std::thread::scope(|scope| {
+            let run = scope.spawn(|| {
+                let request = Request::new(
+                    Method::Post,
+                    format!("{url}/api/v1/search"),
+                    Duration::from_secs(60),
+                );
+                transport.send_streaming(&request, &cancel, &mut |l| {
+                    lines.push(l.to_string());
+                    // The header is in: cancel from outside while the Server is quiet.
+                    let cancel = cancel.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(200));
+                        cancel.cancel();
+                    });
+                    true
+                })
+            });
+            run.join().unwrap()
+        });
+        assert_eq!(reply, Ok(StreamReply::Cancelled));
+        assert_eq!(lines, [r#"{"type":"header"}"#]);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "waited for the silence"
+        );
+        let (eof, waited) = server.join().unwrap();
+        assert!(eof, "the connection was not closed by the client");
+        assert!(waited < Duration::from_secs(5), "closed after {waited:?}");
     }
 }

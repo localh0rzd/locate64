@@ -1,24 +1,32 @@
 use clap::Parser;
 use locate64_core::Config;
 use locate64_core::search_window::{
-    Platform, SearchWindow, SearchWindowCommand, SearchWindowEvent,
+    Focus, Platform, SearchWindow, SearchWindowCommand, SearchWindowEvent,
 };
 use locate64_core::search_window::{Source, SourceId};
 use locate64_gui::LocalSearcher;
 use locate64_gui::exists::{Checks, ExistenceChecker};
 use locate64_gui::format::message_text;
+use locate64_gui::history::HistoryFile;
+use locate64_gui::input::{
+    ContextMenuSync, FocusSync, KeyInput, Keyboard, MenuChange, ROW_HEIGHT_PX, ScrollSync,
+    focused_row_index, reveal_offset,
+};
 use locate64_gui::render::{
     QuerySync, byte_to_char, chip_by_name, chip_toggle_event, click_modifier,
 };
 use locate64_gui::secrets::{SecretStore, system_keychain};
 use locate64_gui::server::{HttpTransport, ServerSearcher};
-use present::{Shown, at, cursor_byte, hit_key};
+use present::{Shown, area_of, at, cursor_byte, focus_of, hit_key, mode_of};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use worker::WorkerMsg;
+
+/// Whether this is macOS, where the model uses Cmd instead of Ctrl.
+const MACOS: bool = cfg!(target_os = "macos");
 
 slint::include_modules!();
 
@@ -38,6 +46,70 @@ struct App {
     shown: Shown,
     /// The Query text and cursor last written to, or taken from, the field.
     query_sync: QuerySync,
+    history: HistoryFile,
+    keyboard: Keyboard,
+    focus: FocusSync,
+    scroll: ScrollSync,
+    context_menu: ContextMenuSync,
+    /// Where a right-click asked for the context menu; keyboard requests open
+    /// it at the focused row instead.
+    context_anchor: Option<(f32, f32)>,
+}
+
+/// What a render asks of the window beyond properties.
+struct Effects {
+    focus: Option<Focus>,
+    scroll_to: Option<f32>,
+    menu: MenuChange,
+    menu_row: Option<usize>,
+    highlight: Option<usize>,
+    /// The History entry to scroll into view (once per highlight change).
+    reveal_highlight: Option<usize>,
+    /// The History dropdown just opened: it starts at the top.
+    history_opened: bool,
+}
+
+/// Applies what the model asked of the window itself: focus, scroll
+/// position and the context menu. Runs outside the `APP` borrow.
+fn apply_effects(ui: &MainWindow, fx: Effects) {
+    if let Some(focus) = fx.focus {
+        ui.invoke_focus_area(area_of(focus));
+    }
+    if let Some(offset) = fx.scroll_to {
+        ui.set_list_content_y(-offset);
+    }
+    if fx.history_opened {
+        ui.set_history_content_y(0.0);
+    }
+    if let Some(row) = fx.reveal_highlight {
+        // Keep the History entry the arrow keys are on in view.
+        let viewport = ui.get_history_height();
+        if let Some(offset) = reveal_offset(-ui.get_history_content_y(), viewport, row) {
+            ui.set_history_content_y(-offset);
+        }
+    }
+    match fx.menu {
+        MenuChange::Open => {
+            let (x, y) = APP
+                .with(|app| {
+                    app.borrow_mut()
+                        .as_mut()
+                        .and_then(|a| a.context_anchor.take())
+                })
+                .unwrap_or_else(|| {
+                    // The keyboard opens it under the focused row.
+                    let row = fx.menu_row.unwrap_or(0) as f32;
+                    let y =
+                        ui.get_list_abs_y() + ui.get_list_content_y() + (row + 1.0) * ROW_HEIGHT_PX;
+                    (ui.get_list_abs_x() + 24.0, y.max(ui.get_list_abs_y()))
+                });
+            ui.set_ctx_x(x);
+            ui.set_ctx_y(y);
+            ui.invoke_show_context();
+        }
+        MenuChange::Close => ui.invoke_close_context(),
+        MenuChange::None => {}
+    }
 }
 
 thread_local! {
@@ -86,14 +158,32 @@ fn dispatch_from_field(event: SearchWindowEvent) {
 }
 
 fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
-    let (commands, searcher, servers, actions, checks, rendered) = APP.with(|app| {
+    let (commands, searcher, servers, actions, checks, history, rendered) = APP.with(|app| {
         let mut app = app.borrow_mut();
         let app = app.as_mut().expect("app is initialised");
         app.window.send(event);
         let view = app.window.view();
         let now = Shown::of(&view);
         let chips_changed = now.chips != app.shown.chips;
+        let focus_hit_moved = now.focused != app.shown.focused;
+        let history_opened = now.keys.history.is_some() && app.shown.keys.history.is_none();
         app.shown = now.clone();
+        app.keyboard.sync(&now.keys);
+        let focused_row = focused_row_index(&view.rows, view.focused_hit.as_ref());
+        let scroll_to = app.scroll.follow(view.scroll_top).or_else(|| {
+            focused_row
+                .filter(|_| focus_hit_moved)
+                .and_then(|row| app.scroll.reveal(row))
+        });
+        let effects = Effects {
+            focus: app.focus.to_apply(view.focus),
+            scroll_to,
+            menu: app.context_menu.apply(view.context_menu_open),
+            menu_row: focused_row,
+            highlight: app.keyboard.history_highlight(),
+            reveal_highlight: app.keyboard.highlight_to_reveal(),
+            history_opened,
+        };
         let push = if from_field {
             app.query_sync.adopt(&view.query, view.cursor);
             None
@@ -103,19 +193,21 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
         let rendered = app
             .ui
             .upgrade()
-            .map(|ui| (ui, view, now, push, chips_changed));
+            .map(|ui| (ui, view, now, push, chips_changed, effects));
         (
             app.window.drain_commands(),
             app.searcher.clone(),
             app.servers.clone(),
             app.actions.clone(),
             app.checks.clone(),
+            app.history.clone(),
             rendered,
         )
     });
     // Rendering runs outside the borrow: setting properties can call back.
-    if let Some((ui, view, shown, push, chips_changed)) = rendered {
-        present::render(&ui, view, &shown, push, chips_changed);
+    if let Some((ui, view, shown, push, chips_changed, effects)) = rendered {
+        present::render(&ui, view, &shown, push, chips_changed, effects.highlight);
+        apply_effects(&ui, effects);
     }
     for command in commands {
         match command {
@@ -204,10 +296,21 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
             | SearchWindowCommand::DiscardSyncedIndex { .. }
             | SearchWindowCommand::SetLanguage { .. }
             | SearchWindowCommand::UserMenuAction { .. } => {}
-            // TODO(search-window/16 pass 4): persist History.
-            SearchWindowCommand::AppendHistory { .. }
-            | SearchWindowCommand::ScheduleHistoryPause { .. }
-            | SearchWindowCommand::SaveSearch { .. } => {}
+            SearchWindowCommand::AppendHistory { query } => {
+                if let Err(e) = history.append(&query) {
+                    eprintln!("locate64-gui: cannot write the History file: {e}");
+                }
+            }
+            SearchWindowCommand::ScheduleHistoryPause {
+                generation,
+                delay_ms,
+            } => {
+                slint::Timer::single_shot(Duration::from_millis(delay_ms.into()), move || {
+                    dispatch(SearchWindowEvent::HistoryPauseElapsed { generation });
+                });
+            }
+            // TODO(search-window/16 pass 5): Saved searches (search-window/14).
+            SearchWindowCommand::SaveSearch { .. } => {}
             // TODO(search-window/16): store PersistViewSettings per Database,
             // answer LoadViewSettings with ViewSettingsLoaded, and send
             // `Opened` once after constructing the window.
@@ -252,7 +355,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui = MainWindow::new()?;
     match load(args) {
         Ok((config, data_dir, config_dir, config_path)) => {
-            let secrets = Arc::new(SecretStore::new(config_dir, system_keychain()));
+            let secrets = Arc::new(SecretStore::new(config_dir.clone(), system_keychain()));
             let searcher = Arc::new(LocalSearcher::open(&data_dir, &config));
             let servers = Arc::new(ServerSearcher::discover(
                 &config,
@@ -264,7 +367,15 @@ fn main() -> Result<(), slint::PlatformError> {
                 .into_iter()
                 .chain(servers.sources())
                 .collect();
-            let window = SearchWindow::new(sources, Platform::default());
+            let window = SearchWindow::new(
+                sources,
+                Platform {
+                    macos: MACOS,
+                    ..Platform::default()
+                },
+            );
+            let history = HistoryFile::in_dir(&config_dir);
+            let stored_history = history.load();
             APP.with(|app| {
                 *app.borrow_mut() = Some(App {
                     window,
@@ -277,6 +388,12 @@ fn main() -> Result<(), slint::PlatformError> {
                     ui: ui.as_weak(),
                     shown: Shown::default(),
                     query_sync: QuerySync::default(),
+                    history,
+                    keyboard: Keyboard::new(MACOS),
+                    focus: FocusSync::default(),
+                    scroll: ScrollSync::default(),
+                    context_menu: ContextMenuSync::default(),
+                    context_anchor: None,
                 })
             });
             ui.on_source_toggled(|source, checked| {
@@ -297,6 +414,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }),
             };
+            ui.set_row_height(ROW_HEIGHT_PX);
             ui.on_open_settings(move || settings_app::open(&env));
             ui.on_sidebar_toggled(|| dispatch(SearchWindowEvent::SidebarToggled));
             let query_ui = ui.as_weak();
@@ -361,17 +479,111 @@ fn main() -> Result<(), slint::PlatformError> {
                     modifier: click_modifier(command, shift),
                 });
             });
-            ui.on_row_context(|source, path| {
+            ui.on_row_context(|source, path, x, y| {
+                APP.with(|app| {
+                    if let Some(app) = app.borrow_mut().as_mut() {
+                        app.context_anchor = Some((x, y));
+                    }
+                });
                 dispatch(SearchWindowEvent::ContextMenuRequested {
                     hit: hit_key(&source, &path),
                 });
+                // Used or not, it belongs to this click only.
+                APP.with(|app| {
+                    if let Some(app) = app.borrow_mut().as_mut() {
+                        app.context_anchor = None;
+                    }
+                });
             });
-            ui.on_context_key(|| {
-                if let Some(hit) = shown(|s| s.first_selected.clone()) {
-                    dispatch(SearchWindowEvent::ContextMenuRequested { hit });
+            // Every key goes to the model; Ctrl+A, Menu, Shift+F10, Ctrl+B and
+            // the rest are its to interpret.
+            let key_ui = ui.as_weak();
+            ui.on_key_input(move |text, control, shift, alt, meta| {
+                // The chip value editor is a text field of its own.
+                let editing = key_ui
+                    .upgrade()
+                    .is_some_and(|ui| !ui.get_editing_chip().is_empty());
+                let routed = APP.with(|app| {
+                    let mut app = app.borrow_mut();
+                    let app = app.as_mut().expect("app is initialised");
+                    let input = KeyInput {
+                        text: text.as_str(),
+                        control,
+                        shift,
+                        alt,
+                        meta,
+                    };
+                    app.keyboard.route(&input, &app.shown.keys, editing)
+                });
+                routed.events.into_iter().for_each(dispatch);
+                routed.accept
+            });
+            ui.on_focus_moved(|area| {
+                let event = APP.with(|app| {
+                    let mut app = app.borrow_mut();
+                    app.as_mut()
+                        .expect("app is initialised")
+                        .focus
+                        .reported(focus_of(area))
+                });
+                event.into_iter().for_each(dispatch);
+            });
+            ui.on_query_blurred(|| {
+                if shown(|s| s.keys.history.is_some()) {
+                    dispatch(SearchWindowEvent::HistoryDismissed);
                 }
             });
-            ui.on_select_all(|| dispatch(SearchWindowEvent::SelectAll));
+            ui.on_suggestion_chosen(|i| {
+                if let Some(text) = shown(|s| {
+                    usize::try_from(i)
+                        .ok()
+                        .and_then(|i| s.keys.suggestions.get(i).cloned())
+                }) {
+                    dispatch(SearchWindowEvent::SuggestionAccepted(text));
+                }
+            });
+            ui.on_history_chosen(|i| {
+                let entry = shown(|s| {
+                    let history = s.keys.history.as_ref()?;
+                    history.get(usize::try_from(i).ok()?).cloned()
+                });
+                if let Some(entry) = entry {
+                    dispatch(SearchWindowEvent::HistoryItemChosen(entry));
+                }
+            });
+            ui.on_stream_cancelled(|| dispatch(SearchWindowEvent::StreamCancelRequested));
+            ui.on_new_above_clicked(|| dispatch(SearchWindowEvent::NewAboveActivated));
+            ui.on_view_switched(|kind| {
+                dispatch(SearchWindowEvent::ViewSwitched(mode_of(kind)));
+            });
+            let chip_ui = ui.as_weak();
+            ui.on_chip_edit_ended(move || {
+                // The editor is gone and took the focus with it: put it back.
+                let focus = APP.with(|app| app.borrow().as_ref().map(|a| a.focus.reapply()));
+                if let (Some(ui), Some(focus)) = (chip_ui.upgrade(), focus) {
+                    ui.invoke_focus_area(area_of(focus));
+                }
+            });
+            ui.on_scrolled(|offset, viewport| {
+                let event = APP.with(|app| {
+                    let mut app = app.borrow_mut();
+                    app.as_mut()
+                        .expect("app is initialised")
+                        .scroll
+                        .report(offset, viewport)
+                });
+                event.into_iter().for_each(dispatch);
+            });
+            ui.on_context_dismissed(|| {
+                let event = APP.with(|app| {
+                    let mut app = app.borrow_mut();
+                    app.as_mut()
+                        .expect("app is initialised")
+                        .context_menu
+                        .dismissed()
+                });
+                event.into_iter().for_each(dispatch);
+            });
             ui.on_action_invoked(|i| {
                 if let Some(action) = shown(|s| at(&s.actions, i)) {
                     dispatch(SearchWindowEvent::ActionInvoked(action));
@@ -383,6 +595,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             });
             dispatch(SearchWindowEvent::QueryChanged(String::new()));
+            dispatch(SearchWindowEvent::HistoryLoaded(stored_history));
         }
         Err(message) => {
             ui.set_show_message(true);

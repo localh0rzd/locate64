@@ -268,3 +268,27 @@ fn external_config_error_and_database_removal_prompt_texts() {
     assert!(database_removal_prompt("docs").contains("\"docs\""));
     assert!(!database_removal_prompt("").contains("\"\""));
 }
+
+mod streaming_text {
+    use locate64_core::search_window::{Message, MessageArg};
+    use locate64_gui::format::message_text;
+
+    fn with_count(id: &'static str, count: u64) -> Message {
+        Message {
+            id,
+            args: vec![("count", MessageArg::Number(count))],
+        }
+    }
+
+    #[test]
+    fn streaming_progress_and_incomplete_counts_have_text() {
+        assert_eq!(
+            message_text(&with_count("status-streaming", 1500)),
+            "Searching\u{2026} 1500 Hits so far"
+        );
+        assert_eq!(
+            message_text(&with_count("status-hit-count-incomplete", 42)),
+            "42 Hits (incomplete)"
+        );
+    }
+}
