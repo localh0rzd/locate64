@@ -40,3 +40,5 @@ flate2 = "1.1.11"
 sevenz-rust2 = { version = "0.20.2", default-features = false, features = ["compress"] }
 tar = "0.4.46"
 zip = { version = "9.7.3", default-features = false }
+# thumbnail fixtures are built, and thumbnails decoded, in tests
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }

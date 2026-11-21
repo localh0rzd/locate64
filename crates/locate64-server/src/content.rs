@@ -27,6 +27,7 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/v1/databases/{name}/content", get(content))
         .route("/api/v1/databases/{name}/preview", get(preview))
+        .route("/api/v1/databases/{name}/thumbnail", get(thumbnail))
 }
 
 #[derive(Deserialize)]
@@ -41,6 +42,8 @@ struct Opened {
     size: u64,
     mtime: SystemTime,
     name: String,
+    /// Where the file is on disk; for cache keys only, never in a response.
+    scan_path: std::path::PathBuf,
 }
 
 async fn content(
@@ -60,6 +63,207 @@ async fn content(
         &request_headers,
         q.download.is_some_and(|d| d == "1"),
     ))
+}
+
+#[derive(Deserialize)]
+struct ThumbnailQuery {
+    path: Option<String>,
+    size: Option<String>,
+}
+
+/// What the blocking half of a thumbnail request found.
+enum Prepared {
+    /// Nothing to show: not a file, not an image, too big, or a remembered
+    /// failure.
+    None,
+    Cached(Vec<u8>, locate64_core::content::ThumbnailFormat),
+    /// An image to decode under `key`.
+    Generate {
+        key: String,
+    },
+}
+
+/// `GET databases/{db}/thumbnail?path=…&size=…`: a thumbnail of an image
+/// file whose longest side is at most `size` pixels (one of 128, 256 or 512;
+/// any other is a 400), never enlarged and upright by its Exif orientation:
+/// a JPEG, or a lossless WebP when the image has transparency. `204` says the
+/// Entry has no thumbnail (not an image, over the size limit, undecodable, or
+/// too slow to decode) and the client shows an icon; a failure is remembered
+/// for a while. The errors are those of the preview endpoint.
+async fn thumbnail(
+    axum::extract::State(app): Shared,
+    user: AuthUser,
+    Path(database): Path<String>,
+    Query(q): Query<ThumbnailQuery>,
+) -> Result<Response, ApiError> {
+    use crate::thumbnails::{Limited, Lookup};
+    use locate64_core::content::THUMBNAIL_BUCKETS;
+    let path = q.path.ok_or_else(ApiError::invalid_request)?;
+    let bucket: u32 = q
+        .size
+        .and_then(|s| s.parse().ok())
+        .filter(|b| THUMBNAIL_BUCKETS.contains(b))
+        .ok_or_else(ApiError::invalid_request)?;
+    let none = || {
+        let mut r = Response::new(Body::empty());
+        *r.status_mut() = StatusCode::NO_CONTENT;
+        r
+    };
+    let blocking = app.clone();
+    let (username, db, p) = (user.username.clone(), database.clone(), path.clone());
+    let prepared = tokio::task::spawn_blocking(move || {
+        prepare_thumbnail(&blocking, &username, &db, &p, bucket)
+    })
+    .await
+    .map_err(|_| ApiError::internal())??;
+    let key = match prepared {
+        Prepared::None => return Ok(none()),
+        Prepared::Cached(bytes, format) => return Ok(image_response(bytes, format)),
+        Prepared::Generate { key } => key,
+    };
+    // one decode per key at a time: a concurrent request for the same
+    // thumbnail waits and then finds it cached. The guard is dropped only
+    // after the outcome is recorded.
+    let _flight = app.thumbnails.flight(&key).await;
+    // the holder before us may have filled the cache: that needs no permit
+    let cached = {
+        let (app, key) = (app.clone(), key.clone());
+        tokio::task::spawn_blocking(move || app.thumbnails.lookup(&key, app.clock.now()))
+            .await
+            .map_err(|_| ApiError::internal())?
+    };
+    match cached {
+        Lookup::Hit(bytes, format) => return Ok(image_response(bytes, format)),
+        Lookup::Failed => return Ok(none()),
+        Lookup::Miss => {}
+    }
+    let worker = app.clone();
+    let outcome = app
+        .thumbnails
+        .run(move || generate_thumbnail(&worker, &user.username, &database, &path, bucket))
+        .await;
+    match outcome {
+        Ok(result) => Ok(match result? {
+            Some((bytes, format)) => image_response(bytes, format),
+            None => none(),
+        }),
+        // a job that never got a permit says nothing about the file; one that
+        // ran too long is remembered (a finished job records its own outcome)
+        Err(Limited::TimedOut { started }) => {
+            if started {
+                app.thumbnails.store_failure(&key, app.clock.now());
+            }
+            Ok(none())
+        }
+        Err(Limited::Failed) => Err(ApiError::internal()),
+    }
+}
+
+fn image_response(bytes: Vec<u8>, format: locate64_core::content::ThumbnailFormat) -> Response {
+    let mut r = Response::new(Body::from(bytes));
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(format.content_type()),
+    );
+    r
+}
+
+/// What the shared first steps of a thumbnail request found.
+enum Found {
+    None,
+    Cached(Vec<u8>, locate64_core::content::ThumbnailFormat),
+    /// A file within the size limit that has no cached outcome yet.
+    Miss {
+        opened: Opened,
+        key: String,
+    },
+}
+
+/// Resolves the Entry for the caller, opens it, applies the size limit and
+/// consults the cache.
+fn find_thumbnail(
+    app: &AppState,
+    username: &str,
+    database: &str,
+    path: &str,
+    bucket: u32,
+) -> Result<Found, ApiError> {
+    use crate::thumbnails::{Lookup, Thumbnails};
+    let Resolved { entry, .. } = resolve(app, username, database, path)?;
+    if entry.kind != EntryKind::File {
+        return Ok(Found::None);
+    }
+    let opened = open_entry(app, database, &entry)?;
+    if opened.size > app.thumbnails.max_source_bytes {
+        return Ok(Found::None);
+    }
+    let key = Thumbnails::key(&opened.scan_path, opened.size, opened.mtime, bucket);
+    Ok(match app.thumbnails.lookup(&key, app.clock.now()) {
+        Lookup::Hit(bytes, format) => Found::Cached(bytes, format),
+        Lookup::Failed => Found::None,
+        Lookup::Miss => Found::Miss { opened, key },
+    })
+}
+
+/// Everything that needs no permit: the Entry, the size limit, the cache and
+/// the sniff. The file is closed again; the worker opens it once it holds a
+/// permit.
+fn prepare_thumbnail(
+    app: &AppState,
+    username: &str,
+    database: &str,
+    path: &str,
+    bucket: u32,
+) -> Result<Prepared, ApiError> {
+    use locate64_core::content::{ContentKind, SNIFF_BYTES, sniff};
+    use std::io::Read;
+    let (mut opened, key) = match find_thumbnail(app, username, database, path, bucket)? {
+        Found::None => return Ok(Prepared::None),
+        Found::Cached(bytes, format) => return Ok(Prepared::Cached(bytes, format)),
+        Found::Miss { opened, key } => (opened, key),
+    };
+    let mut head = Vec::new();
+    (&mut opened.file)
+        .take(SNIFF_BYTES as u64)
+        .read_to_end(&mut head)
+        .map_err(|_| ApiError::internal())?;
+    Ok(match sniff(&opened.name, &head) {
+        ContentKind::Image => Prepared::Generate { key },
+        _ => Prepared::None,
+    })
+}
+
+/// Decodes the image and caches the outcome; `None` is "no thumbnail". Runs
+/// under a permit, so it starts from the Entry again (the file may have
+/// changed while waiting, and the request that held the key's turn before may
+/// have filled the cache).
+fn generate_thumbnail(
+    app: &AppState,
+    username: &str,
+    database: &str,
+    path: &str,
+    bucket: u32,
+) -> Result<Option<(Vec<u8>, locate64_core::content::ThumbnailFormat)>, ApiError> {
+    use locate64_core::content::{ThumbnailLimits, thumbnail};
+    let (opened, key) = match find_thumbnail(app, username, database, path, bucket)? {
+        Found::None => return Ok(None),
+        Found::Cached(bytes, format) => return Ok(Some((bytes, format))),
+        Found::Miss { opened, key } => (opened, key),
+    };
+    let limits = ThumbnailLimits {
+        max_source_bytes: app.thumbnails.max_source_bytes,
+        ..ThumbnailLimits::default()
+    };
+    Ok(match thumbnail(&opened.file, bucket, &limits) {
+        Ok(t) => {
+            app.thumbnails.store(&key, &t.bytes, t.format);
+            Some((t.bytes, t.format))
+        }
+        Err(_) => {
+            app.thumbnails.store_failure(&key, app.clock.now());
+            None
+        }
+    })
 }
 
 #[derive(Deserialize)]
@@ -287,12 +491,14 @@ fn open_entry(
         .map(|r| r.published_path())
         .collect();
     let mut opened = Err(OpenFailure::Missing);
+    let mut scan_path = std::path::PathBuf::new();
     for (i, relative) in locate64_core::roots_covering(&published, path) {
         let root = &definition.roots()[i];
         let segments: Vec<&str> = relative.split('/').collect();
         match open_beneath(root, definition.one_filesystem(), &segments) {
             Err(OpenFailure::Missing) => continue,
             other => {
+                scan_path = root.scan_path().join(&*relative);
                 opened = other.map(|file| {
                     (
                         file,
@@ -316,6 +522,7 @@ fn open_entry(
         size: metadata.len(),
         mtime: metadata.modified().unwrap_or(UNIX_EPOCH),
         name,
+        scan_path,
     })
 }
 
@@ -557,6 +764,7 @@ fn respond(opened: Opened, request: &HeaderMap, download: bool) -> Response {
         size,
         mtime,
         name,
+        ..
     } = opened;
     let since_epoch = mtime.duration_since(UNIX_EPOCH).unwrap_or_default();
     let etag = format!(

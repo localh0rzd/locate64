@@ -60,6 +60,7 @@ pub struct AppState {
     pub(crate) event_streams: Arc<crate::stream::PerUserSlots>,
     shutdown: watch::Sender<bool>,
     pub(crate) deployment: Deployment,
+    pub(crate) thumbnails: crate::thumbnails::Thumbnails,
     shutting_down: std::sync::atomic::AtomicBool,
     /// Cancellation tokens of the searches in flight, for a shutdown.
     search_tokens: Mutex<Vec<std::sync::Weak<std::sync::atomic::AtomicBool>>>,
@@ -285,6 +286,7 @@ impl AppState {
     ) -> Arc<AppState> {
         let Sinks { log, audit } = sinks;
         let data_dir = deployment.data_dir.clone();
+        let thumbnails = crate::thumbnails::Thumbnails::new(&data_dir, &deployment.content);
         Arc::new(AppState {
             store,
             data_dir,
@@ -312,6 +314,7 @@ impl AppState {
             events: crate::events::EventBus::new(&deployment.events),
             event_streams: Arc::default(),
             shutdown: watch::channel(false).0,
+            thumbnails,
             deployment,
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             search_tokens: Mutex::new(Vec::new()),

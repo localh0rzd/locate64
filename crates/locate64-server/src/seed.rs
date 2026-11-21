@@ -541,6 +541,11 @@ const MAX_TEXT_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The most entries an archive listing may be set to return.
 const MAX_ARCHIVE_LISTING_ENTRIES: u64 = 100_000;
+const MAX_THUMBNAIL_CACHE_BYTES: u64 = 1 << 40;
+const MAX_THUMBNAIL_SOURCE_BYTES: u64 = 4 << 30;
+const MAX_THUMBNAIL_CONCURRENCY: u64 = 16;
+const MAX_THUMBNAIL_TIMEOUT_SECONDS: u64 = 600;
+const MAX_THUMBNAIL_NEGATIVE_TTL_SECONDS: u64 = 30 * 24 * 3600;
 
 /// Resolves the Server's settings from an optional seed file and the
 /// environment; a variable beats the file's value for the same setting.
@@ -571,6 +576,16 @@ const MAX_ARCHIVE_LISTING_ENTRIES: u64 = 100_000;
 /// - `LOCATE64_ARCHIVE_LISTING_ENTRIES` / `archive_listing_entries` (entries
 ///   of an archive a preview lists, default 1000, at least 1, at most
 ///   100000);
+/// - `LOCATE64_THUMBNAIL_CACHE_BYTES` / `thumbnail_cache_bytes` (disk the
+///   thumbnail cache may use, default 1 GiB, at most 1 TiB),
+///   `LOCATE64_THUMBNAIL_MAX_SOURCE_BYTES` / `thumbnail_max_source_bytes`
+///   (largest image file thumbnailed, default 64 MiB, at most 4 GiB),
+///   `LOCATE64_THUMBNAIL_CONCURRENCY` / `thumbnail_concurrency` (thumbnails
+///   generated at once, default 2, at most 16),
+///   `LOCATE64_THUMBNAIL_TIMEOUT_SECONDS` / `thumbnail_timeout_seconds`
+///   (default 10, at most 600) and `LOCATE64_THUMBNAIL_NEGATIVE_TTL_SECONDS` /
+///   `thumbnail_negative_ttl_seconds` (how long a failure is remembered,
+///   default 3600, at most 30 days); each at least 1;
 /// - `LOCATE64_DATABASES`: comma-separated names of Databases to define or
 ///   override, besides those in the file (`[databases.<name>]`);
 /// - per Database, with `<NAME>` upper-cased and non-alphanumerics as `_`:
@@ -730,6 +745,56 @@ pub fn resolve(
         "entries",
     )? {
         content.archive_listing_entries = n as usize;
+    }
+    if let Some(n) = take_capped_count(
+        &mut table,
+        "thumbnail_cache_bytes",
+        "LOCATE64_THUMBNAIL_CACHE_BYTES",
+        env,
+        MAX_THUMBNAIL_CACHE_BYTES,
+        "bytes",
+    )? {
+        content.thumbnail_cache_bytes = n;
+    }
+    if let Some(n) = take_capped_count(
+        &mut table,
+        "thumbnail_max_source_bytes",
+        "LOCATE64_THUMBNAIL_MAX_SOURCE_BYTES",
+        env,
+        MAX_THUMBNAIL_SOURCE_BYTES,
+        "bytes",
+    )? {
+        content.thumbnail_max_source_bytes = n;
+    }
+    if let Some(n) = take_capped_count(
+        &mut table,
+        "thumbnail_concurrency",
+        "LOCATE64_THUMBNAIL_CONCURRENCY",
+        env,
+        MAX_THUMBNAIL_CONCURRENCY,
+        "thumbnails",
+    )? {
+        content.thumbnail_concurrency = n as usize;
+    }
+    if let Some(n) = take_capped_count(
+        &mut table,
+        "thumbnail_timeout_seconds",
+        "LOCATE64_THUMBNAIL_TIMEOUT_SECONDS",
+        env,
+        MAX_THUMBNAIL_TIMEOUT_SECONDS,
+        "seconds",
+    )? {
+        content.thumbnail_timeout = std::time::Duration::from_secs(n);
+    }
+    if let Some(n) = take_capped_count(
+        &mut table,
+        "thumbnail_negative_ttl_seconds",
+        "LOCATE64_THUMBNAIL_NEGATIVE_TTL_SECONDS",
+        env,
+        MAX_THUMBNAIL_NEGATIVE_TTL_SECONDS,
+        "seconds",
+    )? {
+        content.thumbnail_negative_ttl = std::time::Duration::from_secs(n);
     }
     let mut events = crate::EventSettings::default();
     if let Some(n) = take_count(

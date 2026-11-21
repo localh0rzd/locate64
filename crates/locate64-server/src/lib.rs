@@ -22,6 +22,7 @@ mod seed;
 mod serve;
 mod store;
 mod stream;
+mod thumbnails;
 mod tls;
 mod trust;
 mod updates;
@@ -218,6 +219,21 @@ pub struct ContentSettings {
     /// Entries of an archive a preview lists (default 1000); the rest are
     /// only counted.
     pub archive_listing_entries: usize,
+    /// Bytes the on-disk thumbnail cache may hold (default 1 GiB); the least
+    /// recently used thumbnails are evicted past it.
+    pub thumbnail_cache_bytes: u64,
+    /// Image files larger than this get no thumbnail (default 64 MiB). This
+    /// bounds the file read and the work of decoding it; memory is bounded
+    /// separately, by limits on the pixels and allocation a decoder may use.
+    pub thumbnail_max_source_bytes: u64,
+    /// Thumbnails generated at once, across all requests (default 2).
+    pub thumbnail_concurrency: usize,
+    /// Time one thumbnail may take to generate (default 10 s) before the
+    /// request gets "no thumbnail".
+    pub thumbnail_timeout: std::time::Duration,
+    /// How long a file that failed to decode is remembered as having no
+    /// thumbnail (default one hour).
+    pub thumbnail_negative_ttl: std::time::Duration,
 }
 
 impl Default for ContentSettings {
@@ -225,6 +241,11 @@ impl Default for ContentSettings {
         ContentSettings {
             text_preview_bytes: 64 * 1024,
             archive_listing_entries: 1_000,
+            thumbnail_cache_bytes: 1 << 30,
+            thumbnail_max_source_bytes: 64 << 20,
+            thumbnail_concurrency: 2,
+            thumbnail_timeout: std::time::Duration::from_secs(10),
+            thumbnail_negative_ttl: std::time::Duration::from_secs(3600),
         }
     }
 }

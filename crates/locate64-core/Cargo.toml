@@ -10,7 +10,7 @@ rust-version.workspace = true
 default = ["native"]
 # Filesystem-specific code (Scanner, Update, mmap, platform dirs); off for WASM.
 native = ["dep:dirs", "dep:memmap2", "dep:rayon", "dep:fs4"]
-# Content sniffing, text previews and archive listings, shared by the Server and the GUI; no
+# Content sniffing, text previews, archive listings and image thumbnails, shared by the Server and the GUI; no
 # path resolution or access checks. Off for WASM.
 content = [
     "native",
@@ -21,6 +21,7 @@ content = [
     "dep:lzma-rust2",
     "dep:ruzstd",
     "dep:sevenz-rust2",
+    "dep:image",
 ]
 
 [dependencies]
@@ -50,6 +51,9 @@ bzip2 = { version = "0.6.1", optional = true }
 lzma-rust2 = { version = "0.25.0", default-features = false, features = ["std", "xz", "optimization"], optional = true }
 ruzstd = { version = "0.9.1", optional = true }
 sevenz-rust2 = { version = "0.20.2", default-features = false, features = ["aes256", "bzip2"], optional = true }
+
+# Pure-Rust decoders only; thumbnails are JPEG, or lossless WebP with alpha.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"], optional = true }
 
 [dev-dependencies]
 # archive fixtures are built in tests

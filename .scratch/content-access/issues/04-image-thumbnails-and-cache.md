@@ -4,10 +4,14 @@
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Output dimensions fit the bucket; small images are not upscaled; EXIF rotation applied
-- [ ] Second request is a cache hit; changing the file's mtime regenerates
-- [ ] A corrupt file is remembered as "no thumbnail" until the TTL
-- [ ] A small cap evicts least-recently-used thumbnails
-- [ ] Files over the size limit and non-image types return "none" (client shows the icon)
+- [x] Output dimensions fit the bucket; small images are not upscaled; EXIF rotation applied
+- [x] Second request is a cache hit; changing the file's mtime regenerates
+- [x] A corrupt file is remembered as "no thumbnail" until the TTL
+- [x] A small cap evicts least-recently-used thumbnails
+- [x] Files over the size limit and non-image types return "none" (client shows the icon)
+
+## Comments
+
+- Output format, for the user to confirm: the ticket says "WebP output (JPEG fallback)", but the `image` crate (0.25) can only write lossless WebP, which makes photo thumbnails several times larger than a JPEG. The implementation therefore writes JPEG (quality 80) for opaque images and lossless WebP only for images with transparency; if the WebP encode fails it falls back to JPEG. Say if you would rather have WebP everywhere (larger files, or a lossy WebP encoder dependency).

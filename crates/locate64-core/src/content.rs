@@ -1,11 +1,16 @@
 //! Content module: what a file is (`sniff`) and what its first bytes say
-//! (`text_preview`) and what an archive holds (`archive_listing`). Shared by the Server and the native GUI so that a local
+//! (`text_preview`), what an archive holds (`archive_listing`) and what a
+//! picture looks like small (`thumbnail`). Shared by the Server and the native GUI so that a local
 //! file previews the way a remote one does. It does no path resolution and
 //! no access checks: callers hand it bytes.
 use std::io::Read;
 
 mod archive;
+mod thumbnail;
 pub use archive::{ArchiveEntry, ArchiveError, ArchiveLimits, ArchiveListing, archive_listing};
+pub use thumbnail::{
+    THUMBNAIL_BUCKETS, Thumbnail, ThumbnailError, ThumbnailFormat, ThumbnailLimits, thumbnail,
+};
 
 /// What a file is, from its extension and magic bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -235,6 +235,7 @@ async fn harness() -> Harness {
     options.content = ContentSettings {
         text_preview_bytes: LIMIT,
         archive_listing_entries: ARCHIVE_LIMIT,
+        ..ContentSettings::default()
     };
     let server = Server::start(options).await.unwrap();
     let http = reqwest::Client::new();
