@@ -796,3 +796,134 @@ mod http_stream {
         assert!(waited < Duration::from_secs(5), "closed after {waited:?}");
     }
 }
+
+mod saved_searches {
+    use super::*;
+    use locate64_core::search_window::{SavedSearch, SavedSearchStore, ViewSettings};
+
+    fn account(name: &str, id: Option<i64>) -> SavedSearch {
+        SavedSearch {
+            name: name.into(),
+            store: SavedSearchStore::Account { server: URL.into() },
+            query: "ext:pdf".into(),
+            settings: ViewSettings::default(),
+            id,
+        }
+    }
+
+    #[test]
+    fn a_signed_in_server_is_listed_by_its_normal_url() {
+        let fake = FakeServer::default();
+        fake.on(Method::Get, "/api/v1/databases", databases(&["media"]));
+        assert_eq!(searcher(&fake).server_urls(), [URL]);
+    }
+
+    #[test]
+    fn the_accounts_saved_searches_are_fetched_with_the_token() {
+        let fake = FakeServer::default();
+        fake.on(Method::Get, "/api/v1/databases", databases(&["media"]));
+        fake.on(
+            Method::Get,
+            "/api/v1/saved-searches",
+            json!([
+                {"id": 1, "name": "docs", "query": "ext:pdf", "view_settings": {"view": "list"}},
+                {"name": "broken"},
+                {"id": 2, "query": "no name"}
+            ]),
+        );
+        let (got, skipped) = searcher(&fake).saved_searches(URL).unwrap();
+        assert_eq!(got.len(), 1, "entries without an id or a name are skipped");
+        assert_eq!(skipped, 2);
+        assert_eq!(got[0].id, Some(1));
+        assert_eq!(
+            got[0].store,
+            SavedSearchStore::Account { server: URL.into() }
+        );
+        let sent = fake.seen().pop().unwrap();
+        assert_eq!(sent.token, "tok123");
+    }
+
+    #[test]
+    fn listing_fails_for_an_unreachable_or_unknown_server() {
+        let fake = FakeServer::default();
+        fake.on(Method::Get, "/api/v1/databases", databases(&["media"]));
+        let s = searcher(&fake);
+        assert!(
+            s.saved_searches(URL).is_err(),
+            "nothing scripted: unreachable"
+        );
+        assert!(s.saved_searches("http://other.test").is_err());
+    }
+
+    #[test]
+    fn a_new_saved_search_is_posted_and_the_servers_id_returned() {
+        let fake = FakeServer::default();
+        fake.on(Method::Get, "/api/v1/databases", databases(&["media"]));
+        fake.reply(
+            Method::Post,
+            "/api/v1/saved-searches",
+            Ok(Response {
+                status: 201,
+                body: json!({"id": 9, "name": "docs"}),
+                cookie: None,
+            }),
+        );
+        let id = searcher(&fake).save_search(&account("docs", None)).unwrap();
+        assert_eq!(id, Some(9));
+        let sent = fake.seen().pop().unwrap();
+        assert_eq!(sent.method, Method::Post);
+        let body = sent.body.unwrap();
+        assert_eq!(body["name"], "docs");
+        assert_eq!(body["query"], "ext:pdf");
+        assert!(body["view_settings"].is_object());
+    }
+
+    #[test]
+    fn an_existing_saved_search_is_updated_with_put() {
+        let fake = FakeServer::default();
+        fake.on(Method::Get, "/api/v1/databases", databases(&["media"]));
+        fake.on(Method::Put, "/api/v1/saved-searches/9", json!({"id": 9}));
+        let id = searcher(&fake)
+            .save_search(&account("docs", Some(9)))
+            .unwrap();
+        assert_eq!(id, Some(9));
+        assert_eq!(fake.seen().pop().unwrap().method, Method::Put);
+    }
+
+    #[test]
+    fn a_create_answered_without_an_id_fails() {
+        let fake = FakeServer::default();
+        fake.on(Method::Get, "/api/v1/databases", databases(&["media"]));
+        fake.on(
+            Method::Post,
+            "/api/v1/saved-searches",
+            json!({"name": "docs"}),
+        );
+        assert!(searcher(&fake).save_search(&account("docs", None)).is_err());
+    }
+
+    #[test]
+    fn a_rejected_or_unreachable_save_fails() {
+        let fake = FakeServer::default();
+        fake.on(Method::Get, "/api/v1/databases", databases(&["media"]));
+        fake.reply(
+            Method::Post,
+            "/api/v1/saved-searches",
+            Ok(Response {
+                status: 400,
+                body: json!(null),
+                cookie: None,
+            }),
+        );
+        let s = searcher(&fake);
+        assert!(s.save_search(&account("docs", None)).is_err());
+        assert!(s.save_search(&account("docs", Some(3))).is_err());
+        let elsewhere = SavedSearch {
+            store: SavedSearchStore::Account {
+                server: "http://other.test".into(),
+            },
+            ..account("docs", None)
+        };
+        assert!(s.save_search(&elsewhere).is_err());
+    }
+}

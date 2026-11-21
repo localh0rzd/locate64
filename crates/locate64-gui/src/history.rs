@@ -2,6 +2,7 @@
 //! next to the config file. The model keeps its own copy; the host loads this
 //! at startup and appends what the model asks for.
 
+use crate::fsio::write_atomic;
 use locate64_core::search_window::HISTORY_LIMIT;
 use std::path::{Path, PathBuf};
 
@@ -49,13 +50,6 @@ impl HistoryFile {
         let start = queries.len().saturating_sub(HISTORY_LIMIT);
         let mut text = queries[start..].join("\n");
         text.push('\n');
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, &self.path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
+        write_atomic(&self.path, text.as_bytes())
     }
 }

@@ -2,7 +2,7 @@
 
 use locate64_core::civil_from_unix;
 use locate64_core::search_window::{
-    Message, MessageArg, Mode, Row, Sidebar, SourceHealth, SourceId, ViewState,
+    Message, MessageArg, Row, Sidebar, SourceHealth, SourceId, SourceRow, UserMenuItem, ViewState,
 };
 use locate64_core::settings_window::{ConnectionFailure, ConnectionStatus};
 
@@ -26,13 +26,9 @@ pub fn row_cells(row: &Row) -> RowCells {
 
 /// The message shown in place of the table, if any. "No Hits" only appears
 /// once the current search has returned.
-// TODO(search-window/14): the Start panel's content replaces this text.
+/// The Start panel has its own content (`views::start_cells`).
 pub fn empty_state_text(view: &ViewState) -> Option<String> {
-    match (&view.notice, view.mode) {
-        (Some(notice), _) => Some(message_text(notice)),
-        (None, Mode::StartPanel) => Some("Type to search".into()),
-        (None, Mode::Results) => None,
-    }
+    view.notice.as_ref().map(message_text)
 }
 
 /// A size such as `1.5 KiB`; empty when there is none.
@@ -78,6 +74,50 @@ pub struct SidebarLine {
     pub unreachable: bool,
     /// "synced 2 hours ago, updating 40%"; empty when neither applies.
     pub detail: String,
+    /// On a Server's header, the Server's name (as in `Source::server`).
+    pub server: Option<String>,
+    /// On a Server's header, its ⋯ User menu items; empty elsewhere.
+    pub user_menu: Vec<UserMenuEntry>,
+}
+
+/// An item of a Server's ⋯ menu with its name: the label and the item the
+/// window sends back come from this one entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserMenuEntry {
+    pub item: UserMenuItem,
+    pub label: &'static str,
+}
+
+/// The entry of `item`.
+// TODO(fluent)
+pub fn user_menu_entry(item: UserMenuItem) -> UserMenuEntry {
+    let label = match item {
+        UserMenuItem::ApiTokens => "API tokens",
+        UserMenuItem::AccountSavedSearches => "Account Saved searches",
+        UserMenuItem::SignOut => "Sign out",
+    };
+    UserMenuEntry { item, label }
+}
+
+/// The line of one Source row.
+pub fn source_line(row: &SourceRow) -> SidebarLine {
+    let mut detail = Vec::new();
+    if let Some(m) = &row.last_synced {
+        detail.push(message_text(m));
+    }
+    if let Some(p) = row.update_progress {
+        detail.push(format!("updating {p}%"));
+    }
+    SidebarLine {
+        is_header: false,
+        text: row.display_name.clone(),
+        source: Some(row.source.clone()),
+        checked: row.checked,
+        unreachable: row.health == SourceHealth::Unreachable,
+        detail: detail.join(", "),
+        server: None,
+        user_menu: Vec::new(),
+    }
 }
 
 /// The sidebar's groups flattened into lines: a header per group, then its rows.
@@ -91,24 +131,15 @@ pub fn sidebar_lines(sidebar: &Sidebar) -> Vec<SidebarLine> {
             checked: false,
             unreachable: false,
             detail: String::new(),
+            server: group.server.clone(),
+            user_menu: group
+                .user_menu
+                .iter()
+                .copied()
+                .map(user_menu_entry)
+                .collect(),
         });
-        for row in &group.rows {
-            let mut detail = Vec::new();
-            if let Some(m) = &row.last_synced {
-                detail.push(message_text(m));
-            }
-            if let Some(p) = row.update_progress {
-                detail.push(format!("updating {p}%"));
-            }
-            lines.push(SidebarLine {
-                is_header: false,
-                text: row.display_name.clone(),
-                source: Some(row.source.clone()),
-                checked: row.checked,
-                unreachable: row.health == SourceHealth::Unreachable,
-                detail: detail.join(", "),
-            });
-        }
+        lines.extend(group.rows.iter().map(source_line));
     }
     lines
 }
@@ -183,6 +214,21 @@ pub fn message_text(message: &Message) -> String {
         // TODO(fluent)
         "status-streaming" => format!("Searching\u{2026} {count} Hits so far"),
         "status-hit-count-incomplete" => format!("{count} Hits (incomplete)"),
+        // TODO(fluent)
+        "saved-search-unavailable" => "That Saved search no longer exists.".into(),
+        "saved-search-save-failed" => "The Saved search could not be saved.".into(),
+        "saved-search-skipped" => "Some Saved searches could not be used.".into(),
+        "cheat-path" => "Path contains the text".into(),
+        "cheat-ext" => "File extension".into(),
+        "cheat-type" => "Entry type: file, dir or link".into(),
+        "cheat-size" => "Size comparison: >, <, or a range".into(),
+        "cheat-modified" => "Modified in a year, month, day or range".into(),
+        "cheat-created" => "Created in a year, month, day or range".into(),
+        "cheat-regex" => "Regular expression on the name".into(),
+        "cheat-case" => "Match case".into(),
+        "cheat-fold" => "Turn off folding of accents and case".into(),
+        "cheat-db" => "Only this Database".into(),
+        "cheat-source" => "Only local or Server Sources".into(),
         "sidebar-last-synced" => format!("synced {age} {unit} ago"),
         "status-selection" => format!(
             "{count} selected ({})",

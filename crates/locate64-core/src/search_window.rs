@@ -7,6 +7,7 @@ mod chips;
 mod narrow;
 mod saved;
 mod web;
+mod wire;
 
 use crate::hit::Hit;
 pub use crate::message::{Message, MessageArg};
@@ -28,6 +29,9 @@ pub use saved::{
 };
 pub use web::{
     Header, Language, LanguageChoice, SearchLocally, SyncConfirmation, SyncTrigger, UserMenuItem,
+};
+pub use wire::{
+    saved_search_from_json, saved_search_to_json, view_settings_from_json, view_settings_to_json,
 };
 
 /// Typing pause before a local search starts.
@@ -424,6 +428,10 @@ pub enum SearchWindowEvent {
         store: SavedSearchStore,
         /// The Saved searches; their `store` is taken to be `store`.
         searches: Vec<SavedSearch>,
+        /// Entries the host could not read (or a whole unreadable file,
+        /// counted as one); they are counted in `saved_search_notice` with
+        /// the ones the model rejects.
+        skipped: u64,
     },
     /// A Saved search was chosen (sidebar or Start panel): it restores its
     /// view settings, becomes the Query and runs at once. Ignored if unknown.
@@ -1256,6 +1264,8 @@ pub struct ViewState {
     pub active_saved_search: Option<SavedSearchKey>,
     /// Where ☆ can save: Local, then the account of each Server among the Sources.
     pub save_targets: Vec<SavedSearchStore>,
+    /// Whether ☆ can save now: there is a runnable Query and a place to store it.
+    pub can_save: bool,
     /// The Start panel; present exactly in `Mode::StartPanel`.
     pub start_panel: Option<StartPanel>,
     /// The web header; `None` on native, where its items live in each
@@ -1840,8 +1850,12 @@ impl SearchWindow {
                 }
             }
             SearchWindowEvent::SaveSearchRequested { name, store } => self.save_search(name, store),
-            SearchWindowEvent::SavedSearchesLoaded { store, searches } => {
-                self.saved_searches_loaded(store, searches)
+            SearchWindowEvent::SavedSearchesLoaded {
+                store,
+                searches,
+                skipped,
+            } => {
+                self.saved_searches_loaded(store, searches, skipped)
             }
             SearchWindowEvent::SavedSearchChosen(key) => self.choose_saved_search(key),
             SearchWindowEvent::SaveSearchStored { key, id } => self.save_stored(key, id),
@@ -2776,6 +2790,7 @@ impl SearchWindow {
             saved_search_notice: self.saved_search_notice.clone(),
             active_saved_search: self.in_use.as_ref().map(|u| u.key.clone()),
             save_targets: self.save_targets(),
+            can_save: self.can_save(),
             start_panel: self.start_panel(),
             header: self.header(),
         }

@@ -1,4 +1,4 @@
-import { ListView, CheckBox, Button } from "std-widgets.slint";
+import { ListView, CheckBox, Button, Slider, ScrollView } from "std-widgets.slint";
 export { SettingsWindow, SettingsLine, LineKind, Preset, ServerRowData } from "settings.slint";
 
 export struct SegmentData {
@@ -24,11 +24,41 @@ export struct RowData {
 
 export struct SidebarLineData {
     is-header: bool,
+    /// A Server's header: shows the ⋯ User menu.
+    has-menu: bool,
+    /// The names of the ⋯ menu's items, in order.
+    menu-labels: [string],
     text: string,
     source: string,
     checked: bool,
     unreachable: bool,
     detail: string,
+}
+
+export struct TileData {
+    name-segments: [SegmentData],
+    folder: bool,
+    selected: bool,
+    focused: bool,
+    source-id: string,
+    published-path: string,
+    folded-name: string,
+}
+
+export struct TileRowData {
+    tiles: [TileData],
+}
+
+export struct SavedLineData {
+    text: string,
+    tooltip: string,
+    store: string,
+    active: bool,
+}
+
+export struct CheatData {
+    syntax: string,
+    text: string,
 }
 
 export enum FocusArea { query, results, sidebar }
@@ -244,6 +274,38 @@ export component MainWindow inherits Window {
     in property <[string]> history-entries;
     in property <int> history-highlight: -1;
     in property <ViewKind> view-mode;
+    // Thumbnails view: the grid, cut into rows of `tile-columns` tiles.
+    in property <[TileRowData]> tile-rows;
+    in property <int> tile-columns;
+    in property <length> tile-row-height: 160px;
+    in property <float> thumb-size: 128;
+    in property <float> thumb-min: 48;
+    in property <float> thumb-max: 320;
+    in property <bool> show-thumb-slider;
+    /// The width the grid has; the host cuts the Hits into rows from it.
+    /// Starts as the focus area's; the grid's ListView then sets it to its
+    /// own visible width (without its scrollbar), so tiles never clip.
+    in-out property <length> tiles-width: fs.width;
+    // Preview pane.
+    in property <bool> preview-open;
+    in property <length> preview-width: 360px;
+    in property <length> preview-min-width: 200px;
+    in property <length> preview-max-width: 900px;
+    in property <bool> preview-has-target;
+    in property <string> preview-name;
+    in property <string> preview-path;
+    in property <string> preview-details;
+    in property <string> preview-glyph;
+    // Saved searches, the Start panel and the User menu.
+    in property <[SavedLineData]> saved-lines;
+    in property <string> saved-notice;
+    in property <bool> can-save;
+    in property <[string]> save-targets;
+    in property <bool> show-start;
+    in property <[string]> start-history;
+    in property <[SavedLineData]> start-saved;
+    in property <[CheatData]> start-cheat;
+    in property <[SidebarLineData]> start-sources;
     in-out property <string> query-text;
     out property <int> query-cursor-byte: input.cursor-position-byte-offset;
     public function set-query-cursor(byte: int) {
@@ -281,6 +343,18 @@ export component MainWindow inherits Window {
     callback stream-cancelled();
     callback new-above-clicked();
     callback view-switched(ViewKind);
+    callback preview-toggled();
+    /// The Preview splitter was released at this width.
+    callback preview-resized(length);
+    /// The thumbnail slider was released at this size.
+    callback thumbnail-size-released(float);
+    callback tiles-width-changed(length);
+    callback saved-chosen(int);
+    callback start-saved-chosen(int);
+    callback start-history-chosen(int);
+    callback save-requested(string, int);
+    /// An item of a Server group's ⋯ menu: the sidebar line and the item.
+    callback user-menu-chosen(int, int);
     callback chip-edit-ended();
     /// The list scrolled or resized: scrolled distance and visible height.
     callback scrolled(length, length);
@@ -289,8 +363,23 @@ export component MainWindow inherits Window {
     /// The list's vertical viewport position (negative while scrolled).
     in-out property <length> list-content-y;
     out property <length> list-visible-height;
+    /// The ☆ name field has the keyboard: keys typed there are not the model's.
+    out property <bool> editing-save-name: save-popup.is-open;
     out property <length> list-abs-x: fs.absolute-position.x;
     out property <length> list-abs-y: fs.absolute-position.y;
+    changed tiles-width => { root.tiles-width-changed(self.tiles-width); }
+    property <float> pending-thumb;
+    thumb-timer := Timer {
+        interval: 400ms;
+        running: false;
+        triggered => { self.running = false; root.thumbnail-size-released(root.pending-thumb); }
+    }
+    // Preview splitter drag.
+    property <bool> dragging;
+    property <length> drag-start-x;
+    property <length> drag-start-width;
+    property <length> drag-width;
+    property <length> live-preview-width: root.dragging ? root.drag-width : root.preview-width;
     property <bool> ctx-open: ctx.is-open;
     changed ctx-open => { if !self.ctx-open { root.context-dismissed(); } }
     public function focus-area(area: FocusArea) {
@@ -329,12 +418,33 @@ export component MainWindow inherits Window {
             }
             VerticalLayout {
             spacing: 2px;
-            for line in root.sidebar : HorizontalLayout {
+            for line[i] in root.sidebar : HorizontalLayout {
                 spacing: 4px;
                 if line.is-header : Text {
                     text: line.text;
                     font-weight: 700;
                     overflow: elide;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+                if line.is-header && line.has-menu : Rectangle {
+                    width: 24px;
+                    height: 20px;
+                    // The User menu of this Server.
+                    Text { text: "\u{22ef}"; horizontal-alignment: center; vertical-alignment: center; }
+                    TouchArea { clicked => { user-popup.show(); } }
+                    user-popup := PopupWindow {
+                        x: parent.width - 180px;
+                        y: parent.height;
+                        width: 180px;
+                        Rectangle { background: #ffffff; border-width: 1px; border-color: #999999; }
+                        VerticalLayout {
+                            for item[j] in line.menu-labels : MenuItem {
+                                label: item;
+                                activated => { user-popup.close(); root.user-menu-chosen(i, j); }
+                            }
+                        }
+                    }
                 }
                 if !line.is-header : CheckBox {
                     text: line.text;
@@ -351,6 +461,26 @@ export component MainWindow inherits Window {
                     font-size: 10px;
                     overflow: elide;
                     vertical-alignment: center;
+                }
+            }
+            if root.saved-lines.length > 0 : Text {
+                // TODO(fluent)
+                text: "Saved searches";
+                font-weight: 700;
+            }
+            for saved[i] in root.saved-lines : Rectangle {
+                height: 22px;
+                background: saved-ta.has-hover ? #e0e8f5 : transparent;
+                Text {
+                    x: 4px;
+                    text: (saved.active ? "\u{2605} " : "\u{2606} ") + saved.text + (saved.store != "" ? " (" + saved.store + ")" : "");
+                    font-weight: saved.active ? 700 : 400;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+                saved-ta := TouchArea {
+                    clicked => { root.saved-chosen(i); }
+                    changed has-hover => { root.hint = self.has-hover ? saved.tooltip : ""; }
                 }
             }
             Rectangle { vertical-stretch: 1; }
@@ -395,6 +525,56 @@ export component MainWindow inherits Window {
                         text: "Search";
                         color: #888888;
                         vertical-alignment: center;
+                    }
+                }
+                // Save the Query as a Saved search (Ctrl+S saves locally at once).
+                Rectangle {
+                    width: 32px;
+                    height: 32px;
+                    border-width: 1px;
+                    border-color: #999999;
+                    border-radius: 4px;
+                    Text {
+                        text: "\u{2606}";
+                        color: root.can-save ? black : #aaaaaa;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        enabled: root.can-save;
+                        clicked => { save-popup.show(); }
+                    }
+                    save-popup := PopupWindow {
+                        x: parent.width - 240px;
+                        y: parent.height;
+                        width: 240px;
+                        close-policy: close-on-click-outside;
+                        Rectangle { background: #ffffff; border-width: 1px; border-color: #999999; }
+                        VerticalLayout {
+                            padding: 6px;
+                            spacing: 4px;
+                            // TODO(fluent)
+                            Text { text: "Name (optional)"; font-size: 11px; }
+                            Rectangle {
+                                height: 26px;
+                                border-width: 1px;
+                                border-color: #999999;
+                                name-input := TextInput {
+                                    x: 4px;
+                                    width: parent.width - 8px;
+                                    single-line: true;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            for target[j] in root.save-targets : MenuItem {
+                                label: "Save to " + target;
+                                activated => {
+                                    save-popup.close();
+                                    root.save-requested(name-input.text, j);
+                                    name-input.text = "";
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -468,6 +648,21 @@ export component MainWindow inherits Window {
                 ViewButton { label: "Details"; active: root.view-mode == ViewKind.details; clicked => { root.view-switched(ViewKind.details); } }
                 ViewButton { label: "List"; active: root.view-mode == ViewKind.list; clicked => { root.view-switched(ViewKind.list); } }
                 ViewButton { label: "Thumbnails"; active: root.view-mode == ViewKind.thumbnails; clicked => { root.view-switched(ViewKind.thumbnails); } }
+                if root.show-thumb-slider : Slider {
+                    width: 100px;
+                    minimum: root.thumb-min;
+                    maximum: root.thumb-max;
+                    // A drag breaks a plain binding, so the model's size is
+                    // pushed in whenever it changes.
+                    property <float> wanted: root.thumb-size;
+                    init => { self.value = self.wanted; }
+                    changed wanted => { self.value = self.wanted; }
+                    // Released, not changed: every change is stored.
+                    released(v) => { thumb-timer.running = false; root.thumbnail-size-released(v); }
+                    // Keyboard steps send no release: the size is sent once they pause.
+                    changed(v) => { root.pending-thumb = v; thumb-timer.running = false; thumb-timer.running = true; }
+                }
+                ViewButton { label: "Preview"; active: root.preview-open; clicked => { root.preview-toggled(); } }
                 if root.has-sort-reset : Rectangle {
                     width: 110px;
                     height: 24px;
@@ -505,6 +700,10 @@ export component MainWindow inherits Window {
                 text: root.notice;
                 color: #c0392b;
             }
+            if root.saved-notice != "" : Text {
+                text: root.saved-notice;
+                color: #c0392b;
+            }
             if root.warning != "" : Text {
                 text: "\u{26a0} " + root.warning;
                 color: #c0392b;
@@ -534,7 +733,7 @@ export component MainWindow inherits Window {
                 Rectangle { horizontal-stretch: 1; }
             }
 
-            HorizontalLayout {
+            if root.view-mode == ViewKind.details && !root.show-start : HorizontalLayout {
                 spacing: 8px;
                 for h[i] in root.headers : HorizontalLayout {
                     spacing: 8px;
@@ -551,8 +750,11 @@ export component MainWindow inherits Window {
                 }
             }
 
-            fs := FocusScope {
-                vertical-stretch: 1;
+            HorizontalLayout {
+              vertical-stretch: 1;
+              spacing: 0px;
+              fs := FocusScope {
+                horizontal-stretch: 1;
                 // Keys are the model's: see the root scope.
                 changed has-focus => { if self.has-focus { root.focus-moved(FocusArea.results); } }
                 Rectangle {
@@ -562,7 +764,98 @@ export component MainWindow inherits Window {
                 if root.show-message : Text {
                     text: root.message;
                 }
-                if !root.show-message : ListView {
+                // Start panel: what to do before there is a Query.
+                if root.show-start && !root.show-message : ScrollView {
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 4px;
+                        // TODO(fluent)
+                        if root.start-history.length > 0 : Text { text: "Recent History"; font-weight: 700; }
+                        for h[i] in root.start-history : Rectangle {
+                            height: 22px;
+                            background: start-h-ta.has-hover ? #e0e8f5 : transparent;
+                            Text { x: 4px; text: h; vertical-alignment: center; overflow: elide; }
+                            start-h-ta := TouchArea { clicked => { root.start-history-chosen(i); } }
+                        }
+                        if root.start-saved.length > 0 : Text { text: "Saved searches"; font-weight: 700; }
+                        for saved[i] in root.start-saved : Rectangle {
+                            height: 22px;
+                            background: start-s-ta.has-hover ? #e0e8f5 : transparent;
+                            Text {
+                                x: 4px;
+                                text: saved.text + "   " + saved.tooltip + (saved.store != "" ? "   (" + saved.store + ")" : "");
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            start-s-ta := TouchArea { clicked => { root.start-saved-chosen(i); } }
+                        }
+                        Text { text: "Search syntax"; font-weight: 700; }
+                        for c in root.start-cheat : HorizontalLayout {
+                            spacing: 12px;
+                            Text { text: c.syntax; width: 180px; font-weight: 700; }
+                            Text { text: c.text; horizontal-stretch: 1; overflow: elide; }
+                        }
+                        Text { text: "Sources"; font-weight: 700; }
+                        for l in root.start-sources : Text {
+                            text: (l.checked ? "\u{2611} " : "\u{2610} ") + l.text + (l.unreachable ? " \u{26a0}" : "") + (l.detail != "" ? " \u{2014} " + l.detail : "");
+                            font-size: 12px;
+                        }
+                    }
+                }
+                // Thumbnails view: a grid of tiles (placeholders until content-access/08).
+                if root.view-mode == ViewKind.thumbnails && !root.show-message && !root.show-start : ListView {
+                    init => { root.tiles-width = self.visible-width; }
+                    changed visible-width => { root.tiles-width = self.visible-width; }
+                    for trow in root.tile-rows : HorizontalLayout {
+                        height: root.tile-row-height;
+                        spacing: 12px;
+                        alignment: start;
+                        for tile in trow.tiles : Rectangle {
+                            width: root.thumb-size * 1px;
+                            background: tile.selected ? #cfe3ff : transparent;
+                            border-width: tile.focused ? 1px : 0px;
+                            border-color: #1a5fb4;
+                            tile-ta := TouchArea {
+                                pointer-event(e) => {
+                                    if e.kind == PointerEventKind.move {
+                                        let x = self.absolute-position.x + self.mouse-x;
+                                        root.hint = tile.folded-name != "" && x >= tile-folded.absolute-position.x && x < tile-folded.absolute-position.x + tile-folded.width && self.absolute-position.y + self.mouse-y >= tile-folded.absolute-position.y ? tile.folded-name : "";
+                                    } else if e.kind == PointerEventKind.down {
+                                        fs.focus();
+                                        if e.button == PointerEventButton.right {
+                                            root.row-context(tile.source-id, tile.published-path, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                        } else if e.button == PointerEventButton.left {
+                                            root.row-clicked(tile.source-id, tile.published-path, e.modifiers.control, e.modifiers.shift);
+                                        }
+                                    }
+                                }
+                            }
+                            VerticalLayout {
+                                spacing: 4px;
+                                Rectangle {
+                                    height: root.thumb-size * 1px;
+                                    background: #e4e4e4;
+                                    border-radius: 4px;
+                                    Text {
+                                        text: tile.folder ? "DIR" : "FILE";
+                                        color: #777777;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    height: 24px;
+                                    Segments { segments: tile.name-segments; horizontal-stretch: 1; }
+                                    tile-folded := Rectangle {
+                                        width: tile.folded-name != "" ? 16px : 0px;
+                                        Text { text: tile.folded-name != "" ? "\u{2248}" : ""; vertical-alignment: center; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !root.show-message && !root.show-start && root.view-mode != ViewKind.thumbnails : ListView {
                     content-y <=> root.list-content-y;
                     init => { root.scrolled(-self.content-y, self.visible-height); }
                     changed content-y => { root.scrolled(-self.content-y, self.visible-height); }
@@ -580,9 +873,10 @@ export component MainWindow inherits Window {
                                 if e.kind == PointerEventKind.move {
                                     // The tooltip depends on the cell under the pointer.
                                     let x = self.absolute-position.x + self.mouse-x;
-                                    if x >= folded-cell.absolute-position.x && x < folded-cell.absolute-position.x + folded-cell.width && row.folded-name != "" {
+                                    // Only the cells of the layout in use take pointer input.
+                                    if row.folded-name != "" && ((root.view-mode == ViewKind.details && x >= folded-cell.absolute-position.x && x < folded-cell.absolute-position.x + folded-cell.width) || (root.view-mode == ViewKind.list && x >= list-folded-cell.absolute-position.x && x < list-folded-cell.absolute-position.x + list-folded-cell.width)) {
                                         root.hint = row.folded-name;
-                                    } else if x >= path-cell.absolute-position.x && x < path-cell.absolute-position.x + path-cell.width {
+                                    } else if root.view-mode == ViewKind.list || (x >= path-cell.absolute-position.x && x < path-cell.absolute-position.x + path-cell.width) {
                                         root.hint = row.path-tooltip;
                                     } else {
                                         root.hint = "";
@@ -598,7 +892,19 @@ export component MainWindow inherits Window {
                             }
                             changed has-hover => { if !self.has-hover { root.hint = ""; } }
                         }
+                        // List view: a compact line, the name then its path.
                         HorizontalLayout {
+                            visible: root.view-mode == ViewKind.list;
+                            spacing: 12px;
+                            Segments { segments: row.name-segments; horizontal-stretch: 0; }
+                            list-folded-cell := Rectangle {
+                                width: row.folded-name != "" ? 16px : 0px;
+                                Text { text: row.folded-name != "" ? "\u{2248}" : ""; vertical-alignment: center; }
+                            }
+                            Segments { segments: row.path-segments; horizontal-stretch: 1; opacity: 0.6; }
+                        }
+                        HorizontalLayout {
+                            visible: root.view-mode == ViewKind.details;
                             spacing: 8px;
                             HorizontalLayout {
                                 horizontal-stretch: 2;
@@ -628,6 +934,52 @@ export component MainWindow inherits Window {
                     Text { text: root.new-above-text; color: white; vertical-alignment: center; horizontal-alignment: center; }
                     TouchArea { clicked => { root.new-above-clicked(); } }
                 }
+              }
+              // Preview pane: a splitter and the focused Hit's details.
+              if root.preview-open : Rectangle {
+                width: 6px;
+                background: split-ta.has-hover || root.dragging ? #1a5fb4 : #cccccc;
+                split-ta := TouchArea {
+                    mouse-cursor: ew-resize;
+                    pointer-event(e) => {
+                        if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                            root.drag-start-x = self.absolute-position.x + self.mouse-x;
+                            root.drag-start-width = root.preview-width;
+                            root.drag-width = root.preview-width;
+                            root.dragging = true;
+                        } else if e.kind == PointerEventKind.up && root.dragging {
+                            root.dragging = false;
+                            root.preview-resized(root.drag-width);
+                        }
+                    }
+                    moved => {
+                        if root.dragging {
+                            root.drag-width = Math.min(Math.max(root.drag-start-width - (self.absolute-position.x + self.mouse-x - root.drag-start-x), root.preview-min-width), root.preview-max-width);
+                        }
+                    }
+                }
+              }
+              if root.preview-open : Rectangle {
+                width: root.live-preview-width;
+                background: #f6f6f6;
+                clip: true;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+                    if root.preview-has-target : Rectangle {
+                        height: 120px;
+                        background: #e4e4e4;
+                        border-radius: 6px;
+                        Text { text: root.preview-glyph; color: #777777; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                    if root.preview-has-target : Text { text: root.preview-name; font-weight: 700; wrap: word-wrap; }
+                    if root.preview-has-target : Text { text: root.preview-details; wrap: word-wrap; }
+                    if root.preview-has-target : Text { text: root.preview-path; font-size: 11px; color: #555555; wrap: word-wrap; }
+                    // TODO(fluent)
+                    if !root.preview-has-target : Text { text: "Select a Hit to preview it"; color: #888888; wrap: word-wrap; }
+                    Rectangle { vertical-stretch: 1; }
+                }
+              }
             }
 
             HorizontalLayout {

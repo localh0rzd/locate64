@@ -4,7 +4,10 @@
 //! HTTP sits behind [`Transport`] so the paging logic is testable without a
 //! network.
 
-use locate64_core::search_window::{SearchWindowEvent, Source, SourceId};
+use locate64_core::search_window::{
+    SavedSearch, SavedSearchStore, SearchWindowEvent, Source, SourceId, saved_search_from_json,
+    saved_search_to_json,
+};
 use locate64_core::{Config, Hit, Order, TokenStorage, WireHit, normalise_server_url};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -16,6 +19,7 @@ use std::time::Duration;
 pub enum Method {
     Get,
     Post,
+    Put,
     Delete,
 }
 
@@ -104,6 +108,8 @@ pub fn session_cookie<'a>(set_cookies: impl IntoIterator<Item = &'a str>) -> Opt
 
 /// Time allowed to list a Server's Databases at startup.
 pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Time allowed for one Saved search request.
+pub const SAVED_SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Time allowed for one page of a search.
 pub const SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a stream may stay silent before it counts as cut off (as the
@@ -234,6 +240,7 @@ fn http_method(method: Method) -> reqwest::Method {
     match method {
         Method::Get => reqwest::Method::GET,
         Method::Post => reqwest::Method::POST,
+        Method::Put => reqwest::Method::PUT,
         Method::Delete => reqwest::Method::DELETE,
     }
 }
@@ -474,6 +481,78 @@ impl ServerSearcher {
                 )
             })
             .collect()
+    }
+
+    /// The normal URLs of the signed-in Servers that were reachable at startup.
+    pub fn server_urls(&self) -> Vec<String> {
+        self.conns.iter().map(|c| normal_url(&c.url)).collect()
+    }
+
+    fn conn_for(&self, server: &str) -> Result<&Conn, String> {
+        let wanted = normal_url(server);
+        self.conns
+            .iter()
+            .find(|c| normal_url(&c.url) == wanted)
+            .ok_or_else(|| format!("not signed in to {server}"))
+    }
+
+    /// The Saved searches of the User's account on `server`, and how many
+    /// entries were skipped for lacking an id or a name.
+    pub fn saved_searches(&self, server: &str) -> Result<(Vec<SavedSearch>, u64), String> {
+        let conn = self.conn_for(server)?;
+        let request = Request::new(
+            Method::Get,
+            endpoint(&conn.url, "/api/v1/saved-searches"),
+            SAVED_SEARCH_TIMEOUT,
+        )
+        .bearer(&conn.token);
+        let response = self.transport.send(&request)?;
+        if response.status != 200 {
+            return Err(format!("the Server answered {}", response.status));
+        }
+        let store = normal_url(&conn.url);
+        let items = response.body.as_array().map_or(&[][..], Vec::as_slice);
+        let found: Vec<SavedSearch> = items
+            .iter()
+            .filter_map(|v| {
+                let id = v["id"].as_i64()?;
+                saved_search_from_json(
+                    SavedSearchStore::Account {
+                        server: store.clone(),
+                    },
+                    v,
+                    Some(id),
+                )
+            })
+            .collect();
+        let skipped = (items.len() - found.len()) as u64;
+        Ok((found, skipped))
+    }
+
+    /// Stores an account Saved search: created (`POST`) when it has no id,
+    /// otherwise updated (`PUT`). Returns the Server's id.
+    pub fn save_search(&self, search: &SavedSearch) -> Result<Option<i64>, String> {
+        let SavedSearchStore::Account { server } = &search.store else {
+            return Err("not an account Saved search".into());
+        };
+        let conn = self.conn_for(server)?;
+        let (method, path) = match search.id {
+            None => (Method::Post, "/api/v1/saved-searches".to_string()),
+            Some(id) => (Method::Put, format!("/api/v1/saved-searches/{id}")),
+        };
+        let request = Request::new(method, endpoint(&conn.url, &path), SAVED_SEARCH_TIMEOUT)
+            .bearer(&conn.token)
+            .json(saved_search_to_json(search));
+        let response = self.transport.send(&request)?;
+        if !matches!(response.status, 200 | 201) {
+            return Err(format!("the Server answered {}", response.status));
+        }
+        // A create must say which id it made: without one the Saved search
+        // could never be updated, so it counts as failed.
+        match (response.body["id"].as_i64(), search.id) {
+            (Some(id), _) | (None, Some(id)) => Ok(Some(id)),
+            (None, None) => Err("the Server did not return an id".into()),
+        }
     }
 
     /// Records that the model abandoned the search `generation` of `source`.

@@ -17,6 +17,12 @@ use locate64_gui::render::{
 };
 use locate64_gui::secrets::{SecretStore, system_keychain};
 use locate64_gui::server::{HttpTransport, ServerSearcher};
+use locate64_gui::storage::{
+    Storage, StorageJob, StorageQueue, UserMenuResult, job_for, user_menu_action,
+};
+use locate64_gui::views::{
+    preview_width_px, thumbnail_size_px, user_menu_event,
+};
 use present::{Shown, area_of, at, cursor_byte, focus_of, hit_key, mode_of};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -46,7 +52,8 @@ struct App {
     shown: Shown,
     /// The Query text and cursor last written to, or taken from, the field.
     query_sync: QuerySync,
-    history: HistoryFile,
+    /// Runs storage jobs (view settings, Saved searches, History) off the UI thread.
+    storage: Arc<StorageQueue>,
     keyboard: Keyboard,
     focus: FocusSync,
     scroll: ScrollSync,
@@ -114,6 +121,40 @@ fn apply_effects(ui: &MainWindow, fx: Effects) {
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// What the Settings window needs; the User menu opens it too.
+    static SETTINGS: RefCell<Option<Rc<settings_app::Environment>>> = const { RefCell::new(None) };
+}
+
+/// Opens the Settings window, if the app has a config to edit.
+fn open_settings() {
+    if let Some(env) = SETTINGS.with(|s| s.borrow().clone()) {
+        settings_app::open(&env);
+    }
+}
+
+/// Starts the storage threads; the answers are fed to the model on the UI thread.
+fn spawn_storage(storage: Storage) -> Arc<StorageQueue> {
+    Arc::new(StorageQueue::spawn(storage, |events| {
+        deliver_later(events);
+    }))
+}
+
+/// Feeds `events` to the model on the UI thread, later.
+fn deliver_later(events: Vec<SearchWindowEvent>) {
+    let _ = slint::invoke_from_event_loop(move || events.into_iter().for_each(dispatch));
+}
+
+/// Queues a storage job. If it cannot run, the answers the model waits for
+/// are delivered as failures, later on the UI thread.
+fn submit(queue: &StorageQueue, job: StorageJob) {
+    if let Err(events) = queue.submit(job) {
+        deliver_later(events);
+    }
+}
+
+/// The item at the Slint list position `i`.
+fn nth<T: Clone>(list: &[T], i: i32) -> Option<T> {
+    usize::try_from(i).ok().and_then(|i| list.get(i)).cloned()
 }
 
 /// The main window, while the app exists.
@@ -158,18 +199,20 @@ fn dispatch_from_field(event: SearchWindowEvent) {
 }
 
 fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
-    let (commands, searcher, servers, actions, checks, history, rendered) = APP.with(|app| {
+    let (commands, searcher, servers, actions, checks, storage, rendered) = APP.with(|app| {
         let mut app = app.borrow_mut();
         let app = app.as_mut().expect("app is initialised");
         app.window.send(event);
-        let view = app.window.view();
-        let now = Shown::of(&view);
+        let mut view = app.window.view();
+        let mut now = Shown::of(&view);
         let chips_changed = now.chips != app.shown.chips;
         let focus_hit_moved = now.focused != app.shown.focused;
         let history_opened = now.keys.history.is_some() && app.shown.keys.history.is_none();
-        app.shown = now.clone();
         app.keyboard.sync(&now.keys);
         let focused_row = focused_row_index(&view.rows, view.focused_hit.as_ref());
+        // The Hits are shared by the list, the grid and later width changes.
+        now.rows = Rc::new(std::mem::take(&mut view.rows));
+        app.shown = now.clone();
         let scroll_to = app.scroll.follow(view.scroll_top).or_else(|| {
             focused_row
                 .filter(|_| focus_hit_moved)
@@ -200,7 +243,7 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
             app.servers.clone(),
             app.actions.clone(),
             app.checks.clone(),
-            app.history.clone(),
+            app.storage.clone(),
             rendered,
         )
     });
@@ -294,11 +337,14 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
             | SearchWindowCommand::SyncSource { .. }
             | SearchWindowCommand::CancelSync { .. }
             | SearchWindowCommand::DiscardSyncedIndex { .. }
-            | SearchWindowCommand::SetLanguage { .. }
-            | SearchWindowCommand::UserMenuAction { .. } => {}
-            SearchWindowCommand::AppendHistory { query } => {
-                if let Err(e) = history.append(&query) {
-                    eprintln!("locate64-gui: cannot write the History file: {e}");
+            | SearchWindowCommand::SetLanguage { .. } => {}
+            SearchWindowCommand::UserMenuAction { item, server } => {
+                match user_menu_action(item, server.as_deref()) {
+                    UserMenuResult::OpenSettings => open_settings(),
+                    UserMenuResult::Job(job) => {
+                        submit(&storage, job);
+                    }
+                    UserMenuResult::Nothing => {}
                 }
             }
             SearchWindowCommand::ScheduleHistoryPause {
@@ -309,13 +355,15 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
                     dispatch(SearchWindowEvent::HistoryPauseElapsed { generation });
                 });
             }
-            // TODO(search-window/16 pass 5): Saved searches (search-window/14).
-            SearchWindowCommand::SaveSearch { .. } => {}
-            // TODO(search-window/16): store PersistViewSettings per Database,
-            // answer LoadViewSettings with ViewSettingsLoaded, and send
-            // `Opened` once after constructing the window.
-            SearchWindowCommand::LoadViewSettings { .. }
-            | SearchWindowCommand::PersistViewSettings { .. } => {}
+            // Every SaveSearch is answered with SaveSearchStored or SaveSearchFailed.
+            command @ (SearchWindowCommand::SaveSearch { .. }
+            | SearchWindowCommand::AppendHistory { .. }
+            | SearchWindowCommand::LoadViewSettings { .. }
+            | SearchWindowCommand::PersistViewSettings { .. }) => {
+                if let Some(job) = job_for(&command) {
+                    submit(&storage, job);
+                }
+            }
         }
     }
 }
@@ -376,6 +424,9 @@ fn main() -> Result<(), slint::PlatformError> {
             );
             let history = HistoryFile::in_dir(&config_dir);
             let stored_history = history.load();
+            let storage = Storage::new(&config_dir, servers.clone());
+            let startup_jobs = storage.startup_jobs();
+            let storage_tx = spawn_storage(storage);
             APP.with(|app| {
                 *app.borrow_mut() = Some(App {
                     window,
@@ -388,7 +439,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     ui: ui.as_weak(),
                     shown: Shown::default(),
                     query_sync: QuerySync::default(),
-                    history,
+                    storage: storage_tx.clone(),
                     keyboard: Keyboard::new(MACOS),
                     focus: FocusSync::default(),
                     scroll: ScrollSync::default(),
@@ -404,7 +455,7 @@ fn main() -> Result<(), slint::PlatformError> {
             });
             // Servers added in Settings appear in the sidebar after a restart.
             let notify_ui = ui.as_weak();
-            let env = settings_app::Environment {
+            let env = Rc::new(settings_app::Environment {
                 config_path,
                 data_dir: data_dir.clone(),
                 secrets,
@@ -413,9 +464,10 @@ fn main() -> Result<(), slint::PlatformError> {
                         ui.set_notice(message.into());
                     }
                 }),
-            };
+            });
+            SETTINGS.with(|s| *s.borrow_mut() = Some(env));
             ui.set_row_height(ROW_HEIGHT_PX);
-            ui.on_open_settings(move || settings_app::open(&env));
+            ui.on_open_settings(open_settings);
             ui.on_sidebar_toggled(|| dispatch(SearchWindowEvent::SidebarToggled));
             let query_ui = ui.as_weak();
             ui.on_query_edited(move |text| {
@@ -500,9 +552,9 @@ fn main() -> Result<(), slint::PlatformError> {
             let key_ui = ui.as_weak();
             ui.on_key_input(move |text, control, shift, alt, meta| {
                 // The chip value editor is a text field of its own.
-                let editing = key_ui
-                    .upgrade()
-                    .is_some_and(|ui| !ui.get_editing_chip().is_empty());
+                let editing = key_ui.upgrade().is_some_and(|ui| {
+                    !ui.get_editing_chip().is_empty() || ui.get_editing_save_name()
+                });
                 let routed = APP.with(|app| {
                     let mut app = app.borrow_mut();
                     let app = app.as_mut().expect("app is initialised");
@@ -556,6 +608,56 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.on_view_switched(|kind| {
                 dispatch(SearchWindowEvent::ViewSwitched(mode_of(kind)));
             });
+            ui.on_preview_toggled(|| dispatch(SearchWindowEvent::PreviewToggled));
+            ui.on_preview_resized(|width| {
+                dispatch(SearchWindowEvent::PreviewWidthChanged(preview_width_px(
+                    width,
+                )));
+            });
+            ui.on_thumbnail_size_released(|size| {
+                dispatch(SearchWindowEvent::ThumbnailSizeChanged(thumbnail_size_px(
+                    size,
+                )));
+            });
+            ui.on_tiles_width_changed(|_| {
+                let Some(ui) = current_ui() else { return };
+                if ui.get_view_mode() != ViewKind::Thumbnails {
+                    return;
+                }
+                let (rows, focused) = shown(|s| (s.rows.clone(), s.focused.clone()));
+                present::set_tiles(&ui, &rows, focused, ui.get_thumb_size() as u32);
+            });
+            ui.on_saved_chosen(|i| {
+                if let Some(key) = shown(|s| nth(&s.saved, i)) {
+                    dispatch(SearchWindowEvent::SavedSearchChosen(key));
+                }
+            });
+            ui.on_start_saved_chosen(|i| {
+                if let Some(key) = shown(|s| nth(&s.start_saved, i)) {
+                    dispatch(SearchWindowEvent::SavedSearchChosen(key));
+                }
+            });
+            ui.on_start_history_chosen(|i| {
+                if let Some(query) = shown(|s| nth(&s.start_history, i)) {
+                    dispatch(SearchWindowEvent::HistoryItemChosen(query));
+                }
+            });
+            ui.on_save_requested(|name, i| {
+                if let Some(store) = shown(|s| nth(&s.save_targets, i)) {
+                    let name = Some(name.to_string()).filter(|n| !n.trim().is_empty());
+                    dispatch(SearchWindowEvent::SaveSearchRequested { name, store });
+                }
+            });
+            ui.on_user_menu_chosen(|line, item| {
+                let event = shown(|s| {
+                    user_menu_event(
+                        &s.sidebar,
+                        usize::try_from(line).ok()?,
+                        usize::try_from(item).ok()?,
+                    )
+                });
+                event.into_iter().for_each(dispatch);
+            });
             let chip_ui = ui.as_weak();
             ui.on_chip_edit_ended(move || {
                 // The editor is gone and took the focus with it: put it back.
@@ -596,6 +698,12 @@ fn main() -> Result<(), slint::PlatformError> {
             });
             dispatch(SearchWindowEvent::QueryChanged(String::new()));
             dispatch(SearchWindowEvent::HistoryLoaded(stored_history));
+            // The window is open: the model asks for the Database's view
+            // settings; Saved searches load meanwhile.
+            dispatch(SearchWindowEvent::Opened);
+            for job in startup_jobs {
+                submit(&storage_tx, job);
+            }
         }
         Err(message) => {
             ui.set_show_message(true);

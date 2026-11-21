@@ -3,24 +3,30 @@
 //! back to model identifiers. No decisions are made here.
 
 use crate::{
-    ActionData, ChipData, ChipKind, FocusArea, HeaderData, MainWindow, RowData, SegmentData,
-    SidebarLineData, SortMark, ViewKind,
+    ActionData, CheatData, ChipData, ChipKind, FocusArea, HeaderData, MainWindow, RowData,
+    SavedLineData, SegmentData, SidebarLineData, SortMark, TileData, TileRowData, ViewKind,
 };
 use locate64_core::search_window::{
-    Action, Column, Focus, HitKey, Row, SourceId, ViewMode, ViewState,
+    Action, Column, DEFAULT_THUMBNAIL_SIZE, Focus, HitKey, MAX_PREVIEW_WIDTH, MAX_THUMBNAIL_SIZE,
+    MIN_PREVIEW_WIDTH, MIN_THUMBNAIL_SIZE, Row, SavedSearchKey, SavedSearchStore, SourceId,
+    ViewMode, ViewState,
 };
-use locate64_gui::format::{empty_state_text, message_text, sidebar_lines};
+use locate64_gui::format::{SidebarLine, empty_state_text, message_text, sidebar_lines};
 use locate64_gui::input::{KeyContext, history_height};
 use locate64_gui::render::{
     self, ChipCell, HighlightRun, QueryFieldUpdate, action_cells, addable_columns, chip_cells,
     has_sort_reset, header_cells, new_above_text, row_view, status_line,
+};
+use locate64_gui::views::{
+    SavedLine, preview_cell, save_target_labels, saved_keys, saved_lines, start_cells, tile_cell,
+    tile_columns, tile_row_height,
 };
 use std::rc::Rc;
 
 /// Rows are built on demand from the model's Hits, so the table is virtualised
 /// by the ListView: only visible rows become widgets or `RowData`.
 struct RowsModel {
-    rows: Vec<Row>,
+    rows: Rc<Vec<Row>>,
     columns: Vec<Column>,
     /// The keyboard cursor row.
     focused: Option<HitKey>,
@@ -70,9 +76,64 @@ impl slint::Model for RowsModel {
     }
 }
 
+/// The Thumbnails view: the Hits cut into grid rows of `columns` tiles.
+struct TilesModel {
+    rows: Rc<Vec<Row>>,
+    columns: usize,
+    focused: Option<HitKey>,
+}
+
+impl slint::Model for TilesModel {
+    type Data = TileRowData;
+
+    fn row_count(&self) -> usize {
+        self.rows.len().div_ceil(self.columns.max(1))
+    }
+
+    fn row_data(&self, i: usize) -> Option<TileRowData> {
+        let columns = self.columns.max(1);
+        let slice = self.rows.get(i * columns..)?;
+        let tiles: Vec<TileData> = slice
+            .iter()
+            .take(columns)
+            .map(|row| {
+                let tile = tile_cell(row, self.focused.as_ref());
+                TileData {
+                    name_segments: runs(tile.name_segments),
+                    folder: tile.folder,
+                    selected: tile.selected,
+                    focused: tile.focused,
+                    source_id: tile.source_id.into(),
+                    published_path: tile.published_path.into(),
+                    folded_name: tile.folded_name.into(),
+                }
+            })
+            .collect();
+        Some(TileRowData {
+            tiles: slint::ModelRc::new(slint::VecModel::from(tiles)),
+        })
+    }
+
+    fn model_tracker(&self) -> &dyn slint::ModelTracker {
+        &()
+    }
+}
+
 /// What the last render showed.
 #[derive(Clone, Default)]
 pub struct Shown {
+    /// The Hits shown (set by the app after a render hands them back).
+    pub rows: Rc<Vec<Row>>,
+    /// The sidebar's lines, by position.
+    pub sidebar: Vec<SidebarLine>,
+    /// The Saved searches of the sidebar, by position.
+    pub saved: Vec<SavedSearchKey>,
+    /// The Saved searches of the Start panel, by position.
+    pub start_saved: Vec<SavedSearchKey>,
+    /// The Start panel's History, by position.
+    pub start_history: Vec<String>,
+    /// Where the save dialog's choices store, by position.
+    pub save_targets: Vec<SavedSearchStore>,
     pub columns: Vec<Column>,
     pub addable: Vec<Column>,
     pub chips: Vec<ChipCell>,
@@ -87,6 +148,20 @@ pub struct Shown {
 impl Shown {
     pub fn of(view: &ViewState) -> Shown {
         Shown {
+            rows: Rc::default(),
+            sidebar: sidebar_lines(&view.sidebar),
+            saved: saved_keys(&view.sidebar.saved_searches),
+            start_saved: view
+                .start_panel
+                .as_ref()
+                .map(|p| saved_keys(&p.saved_searches))
+                .unwrap_or_default(),
+            start_history: view
+                .start_panel
+                .as_ref()
+                .map(|p| p.history.clone())
+                .unwrap_or_default(),
+            save_targets: view.save_targets.clone(),
             columns: view.columns.clone(),
             addable: addable_columns(&view.columns),
             chips: chip_cells(&view.chips),
@@ -166,6 +241,51 @@ fn action_data(items: Vec<render::ActionCell>) -> slint::ModelRc<ActionData> {
     slint::ModelRc::new(slint::VecModel::from(data))
 }
 
+fn saved_data(lines: Vec<SavedLine>) -> slint::ModelRc<SavedLineData> {
+    let data: Vec<SavedLineData> = lines
+        .into_iter()
+        .map(|l| SavedLineData {
+            text: l.text.into(),
+            tooltip: l.tooltip.into(),
+            store: l.store.into(),
+            active: l.active,
+        })
+        .collect();
+    slint::ModelRc::new(slint::VecModel::from(data))
+}
+
+fn sidebar_data(lines: Vec<SidebarLine>) -> slint::ModelRc<SidebarLineData> {
+    let data: Vec<SidebarLineData> = lines
+        .into_iter()
+        .map(|l| SidebarLineData {
+            is_header: l.is_header,
+            has_menu: !l.user_menu.is_empty(),
+            menu_labels: strings(l.user_menu.iter().map(|e| e.label)),
+            text: l.text.into(),
+            source: l
+                .source
+                .map(|s| s.as_str().to_string())
+                .unwrap_or_default()
+                .into(),
+            checked: l.checked,
+            unreachable: l.unreachable,
+            detail: l.detail.into(),
+        })
+        .collect();
+    slint::ModelRc::new(slint::VecModel::from(data))
+}
+
+/// Shows the grid of the Thumbnails view for the window's current width.
+pub fn set_tiles(ui: &MainWindow, rows: &Rc<Vec<Row>>, focused: Option<HitKey>, size: u32) {
+    let columns = tile_columns(ui.get_tiles_width(), size);
+    ui.set_tile_columns(columns as i32);
+    ui.set_tile_rows(slint::ModelRc::from(Rc::new(TilesModel {
+        rows: rows.clone(),
+        columns,
+        focused,
+    })));
+}
+
 fn strings<S: Into<slint::SharedString>>(
     items: impl IntoIterator<Item = S>,
 ) -> slint::ModelRc<slint::SharedString> {
@@ -189,22 +309,60 @@ pub fn render(
     ui.set_message(message.unwrap_or_default().into());
     ui.set_show_source_column(view.show_source_column);
     ui.set_sidebar_collapsed(view.sidebar.collapsed);
-    let lines: Vec<SidebarLineData> = sidebar_lines(&view.sidebar)
-        .into_iter()
-        .map(|l| SidebarLineData {
-            is_header: l.is_header,
-            text: l.text.into(),
-            source: l
-                .source
-                .map(|s| s.as_str().to_string())
-                .unwrap_or_default()
-                .into(),
-            checked: l.checked,
-            unreachable: l.unreachable,
-            detail: l.detail.into(),
-        })
-        .collect();
-    ui.set_sidebar(slint::ModelRc::from(Rc::new(slint::VecModel::from(lines))));
+    ui.set_sidebar(sidebar_data(shown.sidebar.clone()));
+    ui.set_saved_lines(saved_data(saved_lines(
+        &view.sidebar.saved_searches,
+        view.active_saved_search.as_ref(),
+    )));
+    ui.set_saved_notice(
+        view.saved_search_notice
+            .as_ref()
+            .map(message_text)
+            .unwrap_or_default()
+            .into(),
+    );
+    ui.set_can_save(view.can_save);
+    ui.set_save_targets(strings(save_target_labels(&view.save_targets)));
+    match view.start_panel.as_ref().map(start_cells) {
+        Some(cells) => {
+            ui.set_show_start(true);
+            ui.set_start_history(strings(cells.history));
+            ui.set_start_saved(saved_data(cells.saved));
+            ui.set_start_cheat(slint::ModelRc::new(slint::VecModel::from(
+                cells
+                    .cheat
+                    .into_iter()
+                    .map(|c| CheatData {
+                        syntax: c.syntax.into(),
+                        text: c.text.into(),
+                    })
+                    .collect::<Vec<_>>(),
+            )));
+            ui.set_start_sources(sidebar_data(cells.sources));
+        }
+        None => ui.set_show_start(false),
+    }
+    ui.set_preview_open(view.preview_open);
+    ui.set_preview_width(view.preview_width as f32);
+    ui.set_preview_min_width(MIN_PREVIEW_WIDTH as f32);
+    ui.set_preview_max_width(MAX_PREVIEW_WIDTH as f32);
+    match preview_cell(&view) {
+        Some(cell) => {
+            ui.set_preview_has_target(true);
+            ui.set_preview_name(cell.name.into());
+            ui.set_preview_path(cell.path.into());
+            ui.set_preview_details(cell.details.into());
+            // TODO(content-access/08): the thumbnail image itself.
+            ui.set_preview_glyph(cell.glyph.into());
+        }
+        None => ui.set_preview_has_target(false),
+    }
+    ui.set_show_thumb_slider(view.thumbnail_size.is_some());
+    ui.set_thumb_min(MIN_THUMBNAIL_SIZE as f32);
+    ui.set_thumb_max(MAX_THUMBNAIL_SIZE as f32);
+    let thumb = view.thumbnail_size.unwrap_or(DEFAULT_THUMBNAIL_SIZE);
+    ui.set_thumb_size(thumb as f32);
+    ui.set_tile_row_height(tile_row_height(thumb));
     ui.set_warning(
         view.warning
             .as_ref()
@@ -279,8 +437,12 @@ pub fn render(
         ui.set_query_text(update.text.into());
         ui.invoke_set_query_cursor(update.cursor_byte as i32);
     }
+    let rows = shown.rows.clone();
+    if view.view_mode == ViewMode::Thumbnails {
+        set_tiles(ui, &rows, view.focused_hit.clone(), thumb);
+    }
     ui.set_rows(slint::ModelRc::from(Rc::new(RowsModel {
-        rows: view.rows,
+        rows: rows.clone(),
         columns: view.columns,
         focused: view.focused_hit,
     })));

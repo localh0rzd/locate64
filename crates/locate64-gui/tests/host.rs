@@ -137,8 +137,9 @@ fn no_hits_message_waits_for_the_search_to_return() {
     let searcher = LocalSearcher::open(s.data.path(), &s.config);
     let mut w = window(&searcher);
     assert_eq!(
-        empty_state_text(&w.view()).as_deref(),
-        Some("Type to search")
+        empty_state_text(&w.view()),
+        None,
+        "the Start panel shows instead"
     );
 
     w.send(Ev::QueryChanged("nomatchatall".into()));

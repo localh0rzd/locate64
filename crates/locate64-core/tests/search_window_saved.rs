@@ -129,6 +129,7 @@ fn single_with_stored() -> SearchWindow {
     w.send(Ev::SavedSearchesLoaded {
         store: SavedSearchStore::Local,
         searches: vec![photos()],
+        skipped: 0,
     });
     w.drain_commands();
     w
@@ -207,6 +208,7 @@ fn saved_searches_are_listed_and_saving_again_replaces_by_name() {
     w.send(Ev::SavedSearchesLoaded {
         store: SavedSearchStore::Local,
         searches: vec![photos()],
+        skipped: 0,
     });
     assert_eq!(w.view().sidebar.saved_searches, vec![photos()]);
     // A new one is added.
@@ -239,6 +241,7 @@ fn saved_searches_are_listed_and_saving_again_replaces_by_name() {
     w.send(Ev::SavedSearchesLoaded {
         store: account.store.clone(),
         searches: vec![account.clone()],
+        skipped: 0,
     });
     let all = w.view().sidebar.saved_searches;
     assert_eq!(all.len(), 3);
@@ -251,6 +254,7 @@ fn running_a_saved_search_restores_query_chips_sort_view_and_preview() {
     w.send(Ev::SavedSearchesLoaded {
         store: SavedSearchStore::Local,
         searches: vec![photos()],
+        skipped: 0,
     });
     w.drain_commands();
     w.send(Ev::SavedSearchChosen(key_of(&photos())));
@@ -282,6 +286,7 @@ fn restoring_a_saved_search_persists_nothing() {
     w.send(Ev::SavedSearchesLoaded {
         store: SavedSearchStore::Local,
         searches: vec![photos()],
+        skipped: 0,
     });
     w.drain_commands();
     w.send(Ev::SavedSearchChosen(key_of(&photos())));
@@ -298,6 +303,7 @@ fn view_settings_changed_under_a_saved_search_belong_to_it() {
     w.send(Ev::SavedSearchesLoaded {
         store: SavedSearchStore::Local,
         searches: vec![photos()],
+        skipped: 0,
     });
     w.send(Ev::SavedSearchChosen(key_of(&photos())));
     w.drain_commands();
@@ -348,6 +354,7 @@ fn the_start_panel_lists_history_saved_searches_cheat_sheet_and_source_status() 
     w.send(Ev::SavedSearchesLoaded {
         store: SavedSearchStore::Local,
         searches: vec![photos()],
+        skipped: 0,
     });
     let panel = w.view().start_panel.expect("shown without a Query");
     assert_eq!(panel.history, ["alpha", "beta"]);
@@ -441,6 +448,7 @@ fn a_saved_search_chosen_while_the_load_is_pending_keeps_the_databases_answer() 
     w.send(Ev::SavedSearchesLoaded {
         store: SavedSearchStore::Local,
         searches: vec![photos()],
+        skipped: 0,
     });
     w.send(Ev::SavedSearchChosen(key_of(&photos())));
     w.drain_commands();
@@ -467,6 +475,7 @@ fn edits_made_before_choosing_a_saved_search_merge_into_the_databases_answer() {
     w.send(Ev::SavedSearchesLoaded {
         store: SavedSearchStore::Local,
         searches: vec![photos()],
+        skipped: 0,
     });
     w.send(Ev::PreviewToggled); // an edit during the load
     w.send(Ev::SavedSearchChosen(key_of(&photos())));
@@ -498,6 +507,7 @@ fn changing_the_scope_leaves_the_saved_search_and_loads_the_new_databases_settin
     w.send(Ev::SavedSearchesLoaded {
         store: SavedSearchStore::Local,
         searches: vec![photos()],
+        skipped: 0,
     });
     w.send(Ev::SavedSearchChosen(key_of(&photos())));
     w.drain_commands();
@@ -529,6 +539,7 @@ fn account_searches_are_keyed_by_the_servers_id_and_names_may_repeat() {
     w.send(Ev::SavedSearchesLoaded {
         store: srv(),
         searches: vec![account(7, "mine", "txt"), account(9, "mine", "report")],
+        skipped: 0,
     });
     assert_eq!(w.view().sidebar.saved_searches.len(), 2);
     w.send(Ev::SavedSearchChosen(account(9, "mine", "report").key()));
@@ -648,6 +659,7 @@ fn a_failed_save_restores_the_entry_it_replaced() {
     w.send(Ev::SavedSearchesLoaded {
         store: SavedSearchStore::Local,
         searches: vec![photos()],
+        skipped: 0,
     });
     w.send(Ev::SaveSearchRequested {
         name: Some("big photos".into()),
@@ -702,6 +714,32 @@ fn saving_while_the_databases_settings_load_parks_the_answer() {
 }
 
 #[test]
+fn entries_the_host_could_not_read_are_counted_in_the_skipped_notice() {
+    use locate64_core::search_window::MessageArg;
+    let mut w = window();
+    let blank = SavedSearch {
+        name: "blank".into(),
+        query: " ".into(),
+        ..photos()
+    };
+    w.send(Ev::SavedSearchesLoaded {
+        store: SavedSearchStore::Local,
+        searches: vec![blank, photos()],
+        skipped: 2,
+    });
+    let notice = w.view().saved_search_notice.expect("says some were skipped");
+    assert_eq!(notice.id, "saved-search-skipped");
+    assert_eq!(notice.args, vec![("count", MessageArg::Number(3))]);
+    w.send(Ev::SavedSearchesLoaded {
+        store: SavedSearchStore::Local,
+        searches: vec![],
+        skipped: 1,
+    });
+    let notice = w.view().saved_search_notice.expect("an unreadable file too");
+    assert_eq!(notice.args, vec![("count", MessageArg::Number(1))]);
+}
+
+#[test]
 fn loaded_searches_with_a_blank_or_malformed_query_are_skipped() {
     let mut w = window();
     let blank = SavedSearch {
@@ -717,6 +755,7 @@ fn loaded_searches_with_a_blank_or_malformed_query_are_skipped() {
     w.send(Ev::SavedSearchesLoaded {
         store: SavedSearchStore::Local,
         searches: vec![blank, bad.clone(), photos()],
+        skipped: 0,
     });
     assert_eq!(w.view().sidebar.saved_searches, vec![photos()]);
     let notice = w
@@ -745,6 +784,7 @@ fn reloading_the_saved_search_in_use_applies_its_changed_settings() {
     w.send(Ev::SavedSearchesLoaded {
         store: SavedSearchStore::Local,
         searches: vec![changed],
+        skipped: 0,
     });
     assert_eq!(w.view().view_mode, ViewMode::List);
     assert!(!w.view().preview_open);
@@ -764,6 +804,7 @@ fn reloading_without_the_saved_search_in_use_leaves_it() {
     w.send(Ev::SavedSearchesLoaded {
         store: SavedSearchStore::Local,
         searches: vec![],
+        skipped: 0,
     });
     assert_eq!(w.view().active_saved_search, None);
     assert_eq!(w.view().view_mode, ViewMode::Details);
@@ -830,6 +871,7 @@ fn a_reload_keeps_the_entry_whose_create_is_in_flight() {
     w.send(Ev::SavedSearchesLoaded {
         store: srv(),
         searches: vec![account(1, "older", "report")],
+        skipped: 0,
     });
     let names: Vec<String> = w
         .view()
@@ -855,6 +897,7 @@ fn an_id_for_an_entry_a_reload_already_listed_does_not_duplicate_it() {
     w.send(Ev::SavedSearchesLoaded {
         store: srv(),
         searches: vec![account(7, "fresh", "txt")],
+        skipped: 0,
     });
     w.send(Ev::SaveSearchStored {
         key: created[0].key(),
@@ -872,6 +915,7 @@ fn a_reload_during_an_update_keeps_the_pending_version() {
     w.send(Ev::SavedSearchesLoaded {
         store: srv(),
         searches: vec![account(9, "mine", "txt")],
+        skipped: 0,
     });
     w.send(Ev::SavedSearchChosen(account(9, "mine", "txt").key()));
     w.send(Ev::ViewSwitched(ViewMode::List));
@@ -880,6 +924,7 @@ fn a_reload_during_an_update_keeps_the_pending_version() {
     w.send(Ev::SavedSearchesLoaded {
         store: srv(),
         searches: vec![account(9, "mine", "txt")],
+        skipped: 0,
     });
     assert_eq!(w.view().view_mode, ViewMode::List);
     assert_eq!(
@@ -949,6 +994,7 @@ fn a_failed_update_goes_back_to_the_version_a_reload_brought() {
     w.send(Ev::SavedSearchesLoaded {
         store: srv(),
         searches: vec![account(9, "mine", "txt")],
+        skipped: 0,
     });
     w.send(Ev::SavedSearchChosen(account(9, "mine", "txt").key()));
     w.send(Ev::ViewSwitched(ViewMode::List));
@@ -958,6 +1004,7 @@ fn a_failed_update_goes_back_to_the_version_a_reload_brought() {
     w.send(Ev::SavedSearchesLoaded {
         store: srv(),
         searches: vec![v2.clone()],
+        skipped: 0,
     });
     w.send(Ev::SaveSearchFailed { key: v2.key() });
     assert_eq!(w.view().sidebar.saved_searches, vec![v2]);
@@ -974,6 +1021,7 @@ fn a_failed_create_keeps_the_entry_a_reload_already_listed() {
     w.send(Ev::SavedSearchesLoaded {
         store: SavedSearchStore::Local,
         searches: vec![loaded_local("a", "report")],
+        skipped: 0,
     });
     w.send(Ev::SaveSearchFailed {
         key: created[0].key(),
@@ -1066,6 +1114,7 @@ fn between_a_reload_and_the_ack_the_entry_is_listed_twice() {
     w.send(Ev::SavedSearchesLoaded {
         store: srv(),
         searches: vec![account(7, "fresh", "txt")],
+        skipped: 0,
     });
     // Ours has no id yet, the loaded copy has: two entries until the ack.
     assert_eq!(w.view().sidebar.saved_searches.len(), 2);
@@ -1088,6 +1137,7 @@ fn a_loaded_copy_with_its_own_pending_update_merges_into_one_entry_and_one_updat
     w.send(Ev::SavedSearchesLoaded {
         store: srv(),
         searches: vec![account(7, "fresh", "txt")],
+        skipped: 0,
     });
     w.send(Ev::SavedSearchChosen(account(7, "fresh", "txt").key()));
     w.send(Ev::ViewSwitched(ViewMode::Thumbnails));
@@ -1117,6 +1167,7 @@ fn saving_a_name_that_several_account_entries_share_updates_the_one_in_use() {
     w.send(Ev::SavedSearchesLoaded {
         store: srv(),
         searches: vec![account(7, "mine", "txt"), account(9, "mine", "report")],
+        skipped: 0,
     });
     w.send(Ev::SavedSearchChosen(account(9, "mine", "report").key()));
     w.send(Ev::SaveSearchRequested {
@@ -1134,14 +1185,29 @@ fn a_reload_refreshes_the_name_of_the_saved_search_in_use() {
     w.send(Ev::SavedSearchesLoaded {
         store: srv(),
         searches: vec![account(9, "mine", "txt")],
+        skipped: 0,
     });
     w.send(Ev::SavedSearchChosen(account(9, "mine", "txt").key()));
     w.send(Ev::SavedSearchesLoaded {
         store: srv(),
         searches: vec![account(9, "renamed", "txt")],
+        skipped: 0,
     });
     assert_eq!(
         w.view().active_saved_search,
         Some(account(9, "renamed", "txt").key())
     );
+}
+
+#[test]
+fn the_star_is_enabled_only_for_a_runnable_query_with_a_place_to_store_it() {
+    let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+    assert!(!w.view().can_save, "start panel");
+    w.send(Ev::QueryChanged("txt".into()));
+    assert!(w.view().can_save);
+    w.send(Ev::QueryChanged("(".into()));
+    assert!(!w.view().can_save, "malformed");
+    let mut none = SearchWindow::new(vec![], Platform::default());
+    none.send(Ev::QueryChanged("txt".into()));
+    assert!(none.view().can_save, "local is always a target");
 }

@@ -61,6 +61,15 @@ impl Direction {
             Direction::Descending => "desc",
         }
     }
+
+    /// The Direction a `wire_name` names.
+    pub fn from_wire_name(name: &str) -> Option<Direction> {
+        match name {
+            "asc" => Some(Direction::Ascending),
+            "desc" => Some(Direction::Descending),
+            _ => None,
+        }
+    }
 }
 
 impl SortKey {
@@ -72,6 +81,18 @@ impl SortKey {
             SortKey::Size => "size",
             SortKey::Modified => "modified",
             SortKey::Created => "created",
+        }
+    }
+
+    /// The SortKey a `wire_name` names.
+    pub fn from_wire_name(name: &str) -> Option<SortKey> {
+        match name {
+            "name" => Some(SortKey::Name),
+            "path" => Some(SortKey::Path),
+            "size" => Some(SortKey::Size),
+            "modified" => Some(SortKey::Modified),
+            "created" => Some(SortKey::Created),
+            _ => None,
         }
     }
 }

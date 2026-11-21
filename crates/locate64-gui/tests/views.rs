@@ -1,0 +1,308 @@
+//! What the view switcher, thumbnail grid, Preview pane, Saved searches,
+//! Start panel and User menu show, as plain data.
+
+use locate64_core::WireHit;
+use locate64_core::search_window::{
+    Platform, SavedSearch, SavedSearchStore, SearchWindow, SearchWindowEvent as Ev, Source,
+    SourceId, ViewSettings, ViewState,
+};
+use serde_json::{Value, json};
+
+const SERVER: &str = "http://srv.test";
+
+fn wire(path: &str, kind: &str, size: u64, folder: Option<(u64, u64)>) -> WireHit {
+    wire_folded(path, kind, size, folder, None)
+}
+
+fn wire_folded(
+    path: &str,
+    kind: &str,
+    size: u64,
+    folder: Option<(u64, u64)>,
+    folded: Option<&str>,
+) -> WireHit {
+    serde_json::from_value(json!({
+        "database": "media", "path": path, "type": kind,
+        "flags": {"hidden": false, "system": false, "readonly": false, "symlink": false},
+        "size": if kind == "file" { json!(size) } else { Value::Null },
+        "folder_size": folder.map(|f| f.0), "entry_count": folder.map(|f| f.1),
+        "mtime": 1_700_000_000, "btime": null,
+        "name_match_ranges": [], "path_match_ranges": [],
+        "folded_name": folded, "rank_class": "substring"
+    }))
+    .unwrap()
+}
+
+fn window_with(hits: Vec<WireHit>) -> SearchWindow {
+    let mut w = SearchWindow::new(
+        vec![Source::server("media@srv", SERVER, "media")],
+        Platform::default(),
+    );
+    w.send(Ev::QueryChanged("a".into()));
+    w.drain_commands();
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::ServerPauseElapsed { generation: 1 });
+    let total = hits.len() as u64;
+    w.send(Ev::ServerPageReceived {
+        generation: 1,
+        source: SourceId::new("media@srv"),
+        offset: 0,
+        hits: hits.into_iter().map(Into::into).collect(),
+        total,
+        capped: false,
+    });
+    w.send(Ev::ServerSearchFinished {
+        generation: 1,
+        source: SourceId::new("media@srv"),
+    });
+    w
+}
+
+mod preview {
+    use super::*;
+    use locate64_gui::views::{PreviewKind, preview_cell};
+
+    fn previewed(hit: WireHit) -> ViewState {
+        let mut w = window_with(vec![hit]);
+        w.send(Ev::PreviewToggled);
+        let key = w.view().rows[0].key();
+        w.send(Ev::HitClicked {
+            hit: key,
+            modifier: locate64_core::search_window::ClickModifier::Plain,
+        });
+        w.view()
+    }
+
+    #[test]
+    fn nothing_is_shown_while_the_pane_is_closed_or_nothing_is_focused() {
+        let w = window_with(vec![wire("/m/a.txt", "file", 5, None)]);
+        assert_eq!(preview_cell(&w.view()), None);
+        let mut open = window_with(vec![wire("/m/a.txt", "file", 5, None)]);
+        open.send(Ev::PreviewToggled);
+        assert_eq!(preview_cell(&open.view()), None, "no focused Hit yet");
+    }
+
+    #[test]
+    fn a_file_shows_its_name_path_size_and_time() {
+        let v = previewed(wire("/m/a.txt", "file", 2048, None));
+        let cell = preview_cell(&v).unwrap();
+        assert_eq!((cell.kind, cell.glyph), (PreviewKind::File, "FILE"));
+        assert_eq!(cell.name, "a.txt");
+        assert_eq!(cell.path, "/m/a.txt");
+        assert_eq!(cell.details, "2.0 KiB \u{b7} 2023-11-14 22:13");
+    }
+
+    #[test]
+    fn a_folder_shows_entries_and_folder_size() {
+        let v = previewed(wire("/m/pics", "dir", 0, Some((3 * 1024 * 1024, 1234))));
+        let cell = preview_cell(&v).unwrap();
+        assert_eq!((cell.kind, cell.glyph), (PreviewKind::Folder, "DIR"));
+        assert_eq!(cell.details, "Folder \u{b7} 1234 Entries \u{b7} 3.0 MiB");
+    }
+
+    #[test]
+    fn a_folder_with_one_entry_and_one_without_totals() {
+        let one = previewed(wire("/m/pics", "dir", 0, Some((10, 1))));
+        assert_eq!(
+            preview_cell(&one).unwrap().details,
+            "Folder \u{b7} 1 Entry \u{b7} 10 B"
+        );
+        let unknown = previewed(wire("/m/pics", "dir", 0, None));
+        assert_eq!(preview_cell(&unknown).unwrap().details, "Folder");
+    }
+}
+
+mod tiles {
+    use super::*;
+    use locate64_gui::views::{tile_cell, tile_columns, tile_row_height};
+
+    #[test]
+    fn as_many_columns_as_fit_and_at_least_one() {
+        assert_eq!(tile_columns(0.0, 128), 1);
+        assert_eq!(tile_columns(100.0, 128), 1);
+        let one = tile_columns(1000.0, 128);
+        assert!((6..=7).contains(&one), "{one}");
+        assert!(tile_columns(1000.0, 64) > tile_columns(1000.0, 256));
+        assert!(tile_row_height(256) > tile_row_height(64));
+    }
+
+    #[test]
+    fn a_tile_carries_the_hit_identity_and_state() {
+        let mut w = window_with(vec![
+            wire("/m/a.txt", "file", 5, None),
+            wire("/m/pics", "dir", 0, Some((1, 1))),
+        ]);
+        let rows = w.view().rows;
+        w.send(Ev::HitClicked {
+            hit: rows[0].key(),
+            modifier: locate64_core::search_window::ClickModifier::Plain,
+        });
+        let v = w.view();
+        let tile = tile_cell(&v.rows[0], v.focused_hit.as_ref());
+        assert_eq!(tile.published_path, v.rows[0].hit.published_path());
+        assert_eq!(tile.source_id, "media@srv");
+        assert!(tile.selected && tile.focused && !tile.folder);
+        let folder = tile_cell(&v.rows[1], v.focused_hit.as_ref());
+        assert!(folder.folder && !folder.selected && !folder.focused);
+    }
+
+    #[test]
+    fn a_tile_of_a_folded_match_carries_the_name_it_matched_under() {
+        let w = window_with(vec![
+            wire_folded("/m/Café.mkv", "file", 5, None, Some("cafe.mkv")),
+            wire("/m/b.txt", "file", 5, None),
+        ]);
+        let v = w.view();
+        assert_eq!(tile_cell(&v.rows[0], None).folded_name, "cafe.mkv");
+        assert_eq!(tile_cell(&v.rows[1], None).folded_name, "");
+    }
+}
+
+mod saved {
+    use super::*;
+    use locate64_gui::views::{save_target_labels, saved_lines, start_cells};
+
+    fn saved(name: &str, store: SavedSearchStore) -> SavedSearch {
+        SavedSearch {
+            name: name.into(),
+            store,
+            query: format!("q-{name}"),
+            settings: ViewSettings::default(),
+            id: None,
+        }
+    }
+
+    fn account() -> SavedSearchStore {
+        SavedSearchStore::Account {
+            server: SERVER.into(),
+        }
+    }
+
+    #[test]
+    fn lines_name_the_store_and_mark_the_one_in_use() {
+        let list = [saved("a", SavedSearchStore::Local), saved("b", account())];
+        let lines = saved_lines(&list, Some(&list[1].key()));
+        assert_eq!(lines[0].text, "a");
+        assert_eq!(lines[0].tooltip, "q-a");
+        assert_eq!(lines[0].store, "");
+        assert!(!lines[0].active);
+        assert_eq!(lines[1].store, SERVER);
+        assert!(lines[1].active);
+    }
+
+    #[test]
+    fn save_targets_are_named_for_the_dialog() {
+        assert_eq!(
+            save_target_labels(&[SavedSearchStore::Local, account()]),
+            ["This computer".to_string(), SERVER.to_string()]
+        );
+    }
+
+    #[test]
+    fn the_start_panel_lists_history_saved_searches_cheat_sheet_and_sources() {
+        let mut w = window_with(vec![]);
+        w.send(Ev::HistoryLoaded(vec!["ext:rs".into(), "size:>1M".into()]));
+        w.send(Ev::SavedSearchesLoaded {
+            store: SavedSearchStore::Local,
+            searches: vec![saved("pics", SavedSearchStore::Local)],
+        skipped: 0,
+    });
+        w.send(Ev::QueryChanged(String::new()));
+        let v = w.view();
+        let cells = start_cells(v.start_panel.as_ref().unwrap());
+        assert_eq!(cells.history, ["ext:rs", "size:>1M"]);
+        assert_eq!(cells.saved.len(), 1);
+        assert_eq!(cells.saved[0].text, "pics");
+        assert!(cells.cheat.len() >= 10);
+        assert_eq!(cells.cheat[0].syntax, "path:src");
+        assert!(!cells.cheat[0].text.is_empty());
+        assert!(
+            !cells.cheat[0].text.starts_with("cheat-"),
+            "has English text"
+        );
+        assert_eq!(cells.sources.len(), 1);
+        assert_eq!(cells.sources[0].text, "media");
+    }
+
+    #[test]
+    fn saved_search_notices_have_text() {
+        use locate64_core::search_window::Message;
+        use locate64_gui::format::message_text;
+        for id in [
+            "saved-search-unavailable",
+            "saved-search-save-failed",
+            "saved-search-skipped",
+        ] {
+            let text = message_text(&Message::plain(id));
+            assert_ne!(text, id);
+        }
+    }
+}
+
+mod user_menu {
+    use super::*;
+    use locate64_core::search_window::UserMenuItem;
+    use locate64_gui::format::sidebar_lines;
+    use locate64_gui::views::user_menu_event;
+
+    #[test]
+    fn only_server_groups_have_a_menu_and_choosing_forwards_the_item_and_server() {
+        let mut w = SearchWindow::new(
+            vec![
+                Source::local("home"),
+                Source::server("media@srv", SERVER, "media"),
+            ],
+            Platform::default(),
+        );
+        w.send(Ev::QueryChanged(String::new()));
+        let lines = sidebar_lines(&w.view().sidebar);
+        // Lines: Local header, home, server header, media.
+        assert!(lines[0].user_menu.is_empty());
+        assert_eq!(lines[2].server.as_deref(), Some(SERVER));
+        let entries: Vec<_> = lines[2]
+            .user_menu
+            .iter()
+            .map(|e| (e.item, e.label))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                (UserMenuItem::ApiTokens, "API tokens"),
+                (UserMenuItem::AccountSavedSearches, "Account Saved searches"),
+                (UserMenuItem::SignOut, "Sign out"),
+            ]
+        );
+        assert_eq!(
+            user_menu_event(&lines, 2, 2),
+            Some(Ev::UserMenuItemChosen {
+                item: UserMenuItem::SignOut,
+                server: Some(SERVER.into())
+            })
+        );
+        assert_eq!(user_menu_event(&lines, 0, 0), None);
+        assert_eq!(user_menu_event(&lines, 2, 9), None);
+        assert_eq!(user_menu_event(&lines, 99, 0), None);
+    }
+}
+
+#[test]
+fn the_start_panel_replaces_the_type_to_search_text() {
+    let mut w = window_with(vec![]);
+    w.send(Ev::QueryChanged(String::new()));
+    assert_eq!(locate64_gui::format::empty_state_text(&w.view()), None);
+}
+
+#[test]
+fn dragged_widths_and_sizes_become_whole_pixels_within_range() {
+    use locate64_core::search_window::{
+        MAX_PREVIEW_WIDTH, MAX_THUMBNAIL_SIZE, MIN_PREVIEW_WIDTH, MIN_THUMBNAIL_SIZE,
+    };
+    use locate64_gui::views::{preview_width_px, thumbnail_size_px};
+    assert_eq!(preview_width_px(400.4), 400);
+    assert_eq!(preview_width_px(5.0), MIN_PREVIEW_WIDTH);
+    assert_eq!(preview_width_px(5000.0), MAX_PREVIEW_WIDTH);
+    assert_eq!(preview_width_px(f32::NAN), MIN_PREVIEW_WIDTH);
+    assert_eq!(thumbnail_size_px(100.6), 101);
+    assert_eq!(thumbnail_size_px(1.0), MIN_THUMBNAIL_SIZE);
+    assert_eq!(thumbnail_size_px(9999.0), MAX_THUMBNAIL_SIZE);
+}

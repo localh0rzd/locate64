@@ -283,11 +283,14 @@ impl SearchWindow {
         }
     }
 
+    /// Whether a Query can be saved now: it is not empty or malformed and
+    /// there is somewhere to store it.
+    pub(super) fn can_save(&self) -> bool {
+        !self.is_start_panel() && self.query_error.is_none() && !self.save_targets().is_empty()
+    }
+
     pub(super) fn save_search(&mut self, name: Option<String>, store: SavedSearchStore) {
-        if self.is_start_panel()
-            || self.query_error.is_some()
-            || !self.save_targets().contains(&store)
-        {
+        if !self.can_save() || !self.save_targets().contains(&store) {
             return;
         }
         let name = name
@@ -426,6 +429,7 @@ impl SearchWindow {
         &mut self,
         store: SavedSearchStore,
         searches: Vec<SavedSearch>,
+        skipped: u64,
     ) {
         let mine: Vec<(usize, SavedSearch)> = self
             .pending_saves
@@ -440,7 +444,7 @@ impl SearchWindow {
             })
             .collect();
         self.saved_searches.retain(|s| s.store != store);
-        let mut skipped = 0u64;
+        let mut skipped = skipped;
         for mut search in searches {
             search.store = store.clone();
             if !search.is_runnable() {
