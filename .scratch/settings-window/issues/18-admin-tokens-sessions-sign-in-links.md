@@ -4,8 +4,8 @@
 
 **Blocked by:** 13; external prerequisite: `.scratch/server/issues/17`
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] A non-Admin never sees tokens, sessions or sign-in links
-- [ ] Each action emits the right Server call and renders scripted responses and errors
-- [ ] A sign-in link is shown once, and only after the Server returned it
+- [x] A non-Admin never sees tokens, sessions or sign-in links
+- [x] Each action emits the right Server call and renders scripted responses and errors
+- [x] A sign-in link is shown once, and only after the Server returned it

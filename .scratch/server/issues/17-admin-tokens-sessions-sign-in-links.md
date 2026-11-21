@@ -18,7 +18,7 @@
 
 ## Comments
 
-- The sign-in link response field is `path` (base-path-relative; clients join it with their Server URL), not an absolute URL.
+- The sign-in link response field is `path` (it already includes the Server's base path, if any; clients join it with the Server's origin, scheme and authority, not with the full Server URL), not an absolute URL.
 - Redemption redirects to `{base}/`, which has no web UI until search-window/17 serves it.
 - Expired or spent links currently get a JSON 401; a friendly page is a follow-up for the web UI.
 - Session ids are stable (migration 8 rebuilds `sessions` with an `AUTOINCREMENT` id), so an id is never reused.

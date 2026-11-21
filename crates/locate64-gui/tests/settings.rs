@@ -1942,3 +1942,132 @@ fn database_names_are_percent_encoded_in_the_path() {
         Ok(AdminOutcome::Done)
     );
 }
+
+#[test]
+fn admin_lists_and_revokes_tokens_and_sessions() {
+    use locate64_core::settings_window::{CredentialAction as C, ListedSession, ListedToken};
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Get,
+        "/api/v1/users/ann/tokens",
+        200,
+        json!([{"id": 4, "name": "phone", "created": 1800000000}]),
+    );
+    assert_eq!(
+        admin(
+            &f,
+            AdminAction::Credentials(C::ListTokens { user: "ann".into() })
+        ),
+        Ok(AdminOutcome::Tokens(vec![ListedToken {
+            id: 4,
+            name: "phone".into(),
+            created: 1800000000
+        }]))
+    );
+    f.server.reply(
+        Method::Get,
+        "/api/v1/users/ann/sessions",
+        200,
+        json!([{"id": 9, "expires": 1800001000}]),
+    );
+    assert_eq!(
+        admin(
+            &f,
+            AdminAction::Credentials(C::ListSessions { user: "ann".into() })
+        ),
+        Ok(AdminOutcome::Sessions(vec![ListedSession {
+            id: 9,
+            expires: 1800001000
+        }]))
+    );
+    f.server.reply(
+        Method::Delete,
+        "/api/v1/users/ann/tokens/4",
+        204,
+        json!(null),
+    );
+    assert_eq!(
+        admin(
+            &f,
+            AdminAction::Credentials(C::RevokeToken {
+                user: "ann".into(),
+                id: 4
+            })
+        ),
+        Ok(AdminOutcome::Done)
+    );
+    f.server.reply(
+        Method::Delete,
+        "/api/v1/users/ann/sessions/9",
+        204,
+        json!(null),
+    );
+    assert_eq!(
+        admin(
+            &f,
+            AdminAction::Credentials(C::EndSession {
+                user: "ann".into(),
+                id: 9
+            })
+        ),
+        Ok(AdminOutcome::Done)
+    );
+    let seen = f.server.seen();
+    assert_eq!(seen.len(), 4);
+    assert!(seen.iter().all(|r| r.token == "l64_tok"));
+}
+
+#[test]
+fn admin_makes_a_sign_in_link_and_maps_the_failures() {
+    use locate64_core::settings_window::CredentialAction as C;
+    let make = AdminAction::Credentials(C::CreateSignInLink { user: "ann".into() });
+    let cases = [
+        (
+            201,
+            json!({"path": "/api/v1/sign-in/abc", "expires": 1800000900}),
+            Ok(AdminOutcome::SignInLink {
+                path: "/api/v1/sign-in/abc".into(),
+                expires: 1800000900,
+            }),
+        ),
+        (
+            409,
+            json!({"code": "admin_protected"}),
+            Err(AdminFailure::AdminProtected),
+        ),
+        (404, json!(null), Err(AdminFailure::NotFound)),
+        (403, json!(null), Err(AdminFailure::NotAllowed)),
+        (401, json!(null), Err(AdminFailure::NotSignedIn)),
+        // a link without its path is not a link
+        (201, json!({"expires": 1}), Err(AdminFailure::ServerError)),
+    ];
+    for (status, body, expected) in cases {
+        let f = signed_in_fixture();
+        f.server
+            .reply(Method::Post, "/api/v1/users/ann/sign-in-link", status, body);
+        assert_eq!(admin(&f, make.clone()), expected, "status {status}");
+    }
+    let f = signed_in_fixture();
+    assert_eq!(admin(&f, make), Err(AdminFailure::Unreachable));
+}
+
+#[test]
+fn admin_credential_calls_escape_the_user_name() {
+    use locate64_core::settings_window::CredentialAction as C;
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Get,
+        "/api/v1/users/a%20b%2Fc/tokens",
+        200,
+        json!([]),
+    );
+    assert_eq!(
+        admin(
+            &f,
+            AdminAction::Credentials(C::ListTokens {
+                user: "a b/c".into()
+            })
+        ),
+        Ok(AdminOutcome::Tokens(vec![]))
+    );
+}

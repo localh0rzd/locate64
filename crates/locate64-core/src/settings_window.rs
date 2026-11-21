@@ -7,6 +7,7 @@
 
 mod access;
 mod admin;
+mod credentials;
 mod managed;
 mod preferences;
 mod remap;
@@ -32,6 +33,9 @@ pub use admin::{
     ListedUser,
 };
 use admin::{AdminSection, problem};
+pub use credentials::{
+    CredentialAction, CredentialsView, ListedSession, ListedToken, SignInLinkView,
+};
 pub use managed::{ManagedBy, ManagedUser};
 use preferences::PreferencesSection;
 pub use preferences::{
@@ -599,6 +603,45 @@ pub enum SettingsWindowEvent {
     },
     /// Admin: the Admin backed out of the deletion.
     AdminUserDeleteCancelled {
+        /// The Server's base URL.
+        server: String,
+    },
+    /// Admin: a User's tokens and sessions are wanted (chosen, or Refresh).
+    /// Emits `AdminRequest { Credentials(ListTokens) }` and `ListSessions`.
+    AdminCredentialsRequested {
+        /// The Server's base URL.
+        server: String,
+        /// The User.
+        user: String,
+    },
+    /// Admin: the revoke button of a User's API token.
+    AdminTokenRevoked {
+        /// The Server's base URL.
+        server: String,
+        /// The User.
+        user: String,
+        /// The token's id.
+        id: i64,
+    },
+    /// Admin: the end button of a User's session.
+    AdminSessionEnded {
+        /// The Server's base URL.
+        server: String,
+        /// The User.
+        user: String,
+        /// The session's id.
+        id: i64,
+    },
+    /// Admin: a one-time sign-in link for a User is wanted (not for the
+    /// Admin: that is refused without a call).
+    AdminSignInLinkRequested {
+        /// The Server's base URL.
+        server: String,
+        /// The User.
+        user: String,
+    },
+    /// Admin: the sign-in link's dialog was closed; the link is forgotten.
+    AdminSignInLinkDismissed {
         /// The Server's base URL.
         server: String,
     },
@@ -1725,6 +1768,37 @@ impl SettingsWindow {
                 let action = self.admin.delete_answered(&server, true);
                 self.admin_call(&server, action);
             }
+            SettingsWindowEvent::AdminCredentialsRequested { server, user } => {
+                let actions = self.admin.credentials(&server).map(|c| c.select(&user));
+                self.credential_calls(&server, actions.unwrap_or_default());
+            }
+            SettingsWindowEvent::AdminTokenRevoked { server, user, id } => {
+                let action = self
+                    .admin
+                    .credentials(&server)
+                    .map(|c| c.revoke_token(&user, id));
+                self.credential_calls(&server, action);
+            }
+            SettingsWindowEvent::AdminSessionEnded { server, user, id } => {
+                let action = self
+                    .admin
+                    .credentials(&server)
+                    .map(|c| c.end_session(&user, id));
+                self.credential_calls(&server, action);
+            }
+            SettingsWindowEvent::AdminSignInLinkRequested { server, user } => {
+                let is_admin = self.admin.is_admin_user(&server, &user);
+                let action = self
+                    .admin
+                    .credentials(&server)
+                    .and_then(|c| c.request_link(&user, is_admin));
+                self.credential_calls(&server, action);
+            }
+            SettingsWindowEvent::AdminSignInLinkDismissed { server } => {
+                if let Some(c) = self.admin.credentials(&server) {
+                    c.dismiss_link();
+                }
+            }
             SettingsWindowEvent::AdminUserDeleteCancelled { server } => {
                 self.admin.delete_answered(&server, false);
             }
@@ -2308,6 +2382,16 @@ impl SettingsWindow {
     ) {
         for action in actions {
             self.admin_call(server, Some(AdminAction::Databases(action)));
+        }
+    }
+
+    fn credential_calls(
+        &mut self,
+        server: &str,
+        actions: impl IntoIterator<Item = CredentialAction>,
+    ) {
+        for action in actions {
+            self.admin_call(server, Some(AdminAction::Credentials(action)));
         }
     }
 

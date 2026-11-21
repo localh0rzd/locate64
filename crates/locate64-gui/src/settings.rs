@@ -10,12 +10,13 @@ use crate::sso::{SIGN_IN_TIMEOUT, SsoFlow};
 use locate64_core::TokenStorage;
 use locate64_core::settings_window::{
     AccessAction, AccessEffect, AccessPermission, AdminAction, AdminFailure, AdminOutcome,
-    ConnectionFailure, ConnectionInfo, DatabasePreview, ListedRule, ListedUser, ManagedBy,
-    ManagedUser, PreviewAccess, PreviewAllow, RemapRuleText, RemapSuggestionsFailure,
-    RevokeFailure, RuleSpec, Secret, ServerDatabase, ServerDatabaseAction, ServerDatabaseSpec,
-    ServerDatabaseStatus, ServerFieldProblem, ServerPathProblem, ServerRemapSuggestion,
-    ServerRootSpec, ServerUpdateOutcome, ServerUpdateRecord, ServerUpdateState,
-    ServerUpdateTrigger, SettingsWindowCommand, SettingsWindowEvent, SignInFailure,
+    ConnectionFailure, ConnectionInfo, CredentialAction, DatabasePreview, ListedRule,
+    ListedSession, ListedToken, ListedUser, ManagedBy, ManagedUser, PreviewAccess, PreviewAllow,
+    RemapRuleText, RemapSuggestionsFailure, RevokeFailure, RuleSpec, Secret, ServerDatabase,
+    ServerDatabaseAction, ServerDatabaseSpec, ServerDatabaseStatus, ServerFieldProblem,
+    ServerPathProblem, ServerRemapSuggestion, ServerRootSpec, ServerUpdateOutcome,
+    ServerUpdateRecord, ServerUpdateState, ServerUpdateTrigger, SettingsWindowCommand,
+    SettingsWindowEvent, SignInFailure,
 };
 use locate64_core::{WriteMode as Mode, replace_user_file};
 use serde_json::{Value, json};
@@ -556,6 +557,31 @@ impl SettingsHost {
                     })),
             },
             AdminAction::Databases(action) => self.database_request(url, action),
+            AdminAction::Credentials(action) => {
+                let base =
+                    |user: &str, what: &str| format!("/api/v1/users/{}/{what}", path_segment(user));
+                match action {
+                    CredentialAction::ListTokens { user } => {
+                        self.request(Method::Get, url, &base(user, "tokens"))
+                    }
+                    CredentialAction::RevokeToken { user, id } => self.request(
+                        Method::Delete,
+                        url,
+                        &format!("{}/{id}", base(user, "tokens")),
+                    ),
+                    CredentialAction::ListSessions { user } => {
+                        self.request(Method::Get, url, &base(user, "sessions"))
+                    }
+                    CredentialAction::EndSession { user, id } => self.request(
+                        Method::Delete,
+                        url,
+                        &format!("{}/{id}", base(user, "sessions")),
+                    ),
+                    CredentialAction::CreateSignInLink { user } => {
+                        self.request(Method::Post, url, &base(user, "sign-in-link"))
+                    }
+                }
+            }
         }
         .bearer(&token);
         let response = self
@@ -598,6 +624,9 @@ impl SettingsHost {
         }
         if let AdminAction::Databases(db) = action {
             return database_outcome(db, &response.body);
+        }
+        if let AdminAction::Credentials(action) = action {
+            return credential_outcome(action, &response.body);
         }
         if !is_list {
             return Ok(AdminOutcome::Done);
@@ -913,6 +942,50 @@ fn permission_of(v: &Value) -> Option<AccessPermission> {
         "content" => Some(AccessPermission::Content),
         "metadata" => Some(AccessPermission::Metadata),
         _ => None,
+    }
+}
+
+/// What a successful tokens, sessions or sign-in link call returned, from the
+/// response body.
+fn credential_outcome(
+    action: &CredentialAction,
+    body: &Value,
+) -> Result<AdminOutcome, AdminFailure> {
+    let items = || body.as_array().ok_or(AdminFailure::ServerError);
+    match action {
+        CredentialAction::ListTokens { .. } => Ok(AdminOutcome::Tokens(
+            items()?
+                .iter()
+                .filter_map(|t| {
+                    Some(ListedToken {
+                        id: t["id"].as_i64()?,
+                        name: t["name"].as_str()?.to_string(),
+                        created: t["created"].as_u64()?,
+                    })
+                })
+                .collect(),
+        )),
+        CredentialAction::ListSessions { .. } => Ok(AdminOutcome::Sessions(
+            items()?
+                .iter()
+                .filter_map(|s| {
+                    Some(ListedSession {
+                        id: s["id"].as_i64()?,
+                        expires: s["expires"].as_u64()?,
+                    })
+                })
+                .collect(),
+        )),
+        CredentialAction::CreateSignInLink { .. } => Ok(AdminOutcome::SignInLink {
+            path: body["path"]
+                .as_str()
+                .ok_or(AdminFailure::ServerError)?
+                .to_string(),
+            expires: body["expires"].as_u64().ok_or(AdminFailure::ServerError)?,
+        }),
+        CredentialAction::RevokeToken { .. } | CredentialAction::EndSession { .. } => {
+            Ok(AdminOutcome::Done)
+        }
     }
 }
 

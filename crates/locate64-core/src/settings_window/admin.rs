@@ -24,6 +24,9 @@
 
 use super::Secret;
 use super::access::{AccessAction, AccessState, AccessView, DatabasePreview, ListedRule};
+use super::credentials::{
+    CredentialAction, CredentialsState, CredentialsView, ListedSession, ListedToken,
+};
 use super::managed::{ManagedBy, ManagedUser};
 use super::server_databases::{
     DatabasesState, ServerDatabase, ServerDatabaseAction, ServerDatabaseStatus,
@@ -80,6 +83,8 @@ pub enum AdminAction {
     Access(AccessAction),
     /// A Databases call.
     Databases(ServerDatabaseAction),
+    /// A tokens, sessions or sign-in link call.
+    Credentials(CredentialAction),
 }
 
 impl AdminAction {
@@ -98,6 +103,7 @@ impl AdminAction {
             AdminAction::DeleteUser { name } => AdminCall::DeleteUser { name: name.clone() },
             AdminAction::Access(a) => AdminCall::Access(a.clone()),
             AdminAction::Databases(a) => AdminCall::Databases(a.clone()),
+            AdminAction::Credentials(a) => AdminCall::Credentials(a.clone()),
         }
     }
 }
@@ -134,6 +140,8 @@ pub enum AdminCall {
     Access(AccessAction),
     /// `AdminAction::Databases`.
     Databases(ServerDatabaseAction),
+    /// `AdminAction::Credentials`.
+    Credentials(CredentialAction),
 }
 
 /// What a successful Admin call returned.
@@ -143,6 +151,19 @@ pub enum AdminOutcome {
     Users(Vec<ListedUser>),
     /// The change was made.
     Done,
+    /// A User's API tokens, for `CredentialAction::ListTokens`.
+    Tokens(Vec<ListedToken>),
+    /// A User's sessions, for `CredentialAction::ListSessions`.
+    Sessions(Vec<ListedSession>),
+    /// The Server made a sign-in link, for `CredentialAction::CreateSignInLink`:
+    /// `path` as the Server returned it (it starts with the Server's base
+    /// path), `expires` in seconds since the Unix epoch.
+    SignInLink {
+        /// Where the link is, on the Server's origin.
+        path: String,
+        /// When it stops working.
+        expires: u64,
+    },
     /// The Databases' names, for `AccessAction::ListDatabases`.
     Databases(Vec<String>),
     /// A User's Access rules, for `AccessAction::ListRules`.
@@ -269,6 +290,8 @@ pub struct AdminServerView {
     pub access: AccessView,
     /// The Databases part.
     pub databases: ServerDatabasesView,
+    /// The tokens, sessions and sign-in links part.
+    pub credentials: CredentialsView,
 }
 
 /// The Server administration section; present only for an Admin.
@@ -286,6 +309,7 @@ struct ServerState {
     pending_delete: Option<String>,
     access: AccessState,
     databases: DatabasesState,
+    credentials: CredentialsState,
 }
 
 pub(super) struct AdminSection {
@@ -345,6 +369,7 @@ impl AdminSection {
                     pending_delete: s.pending_delete.clone(),
                     access: s.access.view(),
                     databases: s.databases.view(),
+                    credentials: s.credentials.view(),
                 })
                 .collect(),
         })
@@ -467,6 +492,14 @@ impl AdminSection {
                 .map(AdminAction::Databases)
                 .collect();
         }
+        if let AdminCall::Credentials(action) = call {
+            return state
+                .credentials
+                .responded(server, action, result)
+                .into_iter()
+                .map(AdminAction::Credentials)
+                .collect();
+        }
         if let AdminCall::Access(action) = call {
             return state
                 .access
@@ -502,6 +535,11 @@ impl AdminSection {
     /// The Databases state of an administered Server.
     pub(super) fn databases(&mut self, server: &str) -> Option<&mut DatabasesState> {
         self.servers.get_mut(server).map(|s| &mut s.databases)
+    }
+
+    /// The credentials state of an administered Server.
+    pub(super) fn credentials(&mut self, server: &str) -> Option<&mut CredentialsState> {
+        self.servers.get_mut(server).map(|s| &mut s.credentials)
     }
 
     /// The Access rules state of an administered Server.
