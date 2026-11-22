@@ -34,6 +34,10 @@ slint = { version = "=1.19.0", default-features = false, features = ["std", "com
 [target.'cfg(unix)'.dependencies]
 # statfs, to tell network mounts from local ones.
 libc = "0.2.191"
+# freedesktop thumbnails are named by the MD5 of the file URI (a naming scheme, not security).
+md-5 = "0.11"
+# Private output directory for `.thumbnailer` subprocesses.
+tempfile = "3.27.0"
 
 [target.'cfg(windows)'.dependencies]
 # GetDriveType, to tell network drives from local ones.

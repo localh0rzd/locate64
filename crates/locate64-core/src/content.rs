@@ -83,45 +83,109 @@ enum Strength {
 }
 
 fn by_magic(head: &[u8]) -> Option<(ContentKind, Strength)> {
+    magic(head).map(|(kind, strength, _)| (kind, strength))
+}
+
+/// The magic number table: kind, how much it says, and the MIME type.
+fn magic(head: &[u8]) -> Option<(ContentKind, Strength, &'static str)> {
     use ContentKind::*;
     use Strength::*;
     let starts = |m: &[u8]| head.starts_with(m);
     let at = |offset: usize, m: &[u8]| head.get(offset..offset + m.len()) == Some(m);
-    Some(
-        if starts(b"\x89PNG\r\n\x1a\n")
-            || starts(b"\xff\xd8\xff")
-            || starts(b"GIF87a")
-            || starts(b"GIF89a")
-            || (starts(b"RIFF") && at(8, b"WEBP"))
-        {
-            (Image, Strong)
-        } else if starts(b"BM") && head.len() > 14 && head[6..10] == [0; 4] {
-            (Image, Weak)
-        } else if starts(b"%PDF-") {
-            (Pdf, Strong)
-        } else if starts(b"PK\x03\x04")
-            || starts(b"7z\xbc\xaf\x27\x1c")
-            || starts(b"\xfd7zXZ\0")
-            || starts(b"\x28\xb5\x2f\xfd")
-            || starts(b"Rar!\x1a\x07")
-            || at(257, b"ustar")
-        {
-            (Archive, Strong)
-        } else if starts(b"\x1f\x8b") || starts(b"BZh") {
-            (Archive, Weak)
-        } else if starts(b"RIFF") && at(8, b"WAVE") {
-            (Audio, Strong)
-        } else if starts(b"ID3") || starts(b"OggS") || starts(b"fLaC") {
-            (Audio, Weak)
-        } else if at(4, b"ftyp")
-            || starts(b"\x1a\x45\xdf\xa3")
-            || (starts(b"RIFF") && at(8, b"AVI "))
-        {
-            (Video, Strong)
-        } else {
-            return None;
-        },
-    )
+    Some(if starts(b"\x89PNG\r\n\x1a\n") {
+        (Image, Strong, "image/png")
+    } else if starts(b"\xff\xd8\xff") {
+        (Image, Strong, "image/jpeg")
+    } else if starts(b"GIF87a") || starts(b"GIF89a") {
+        (Image, Strong, "image/gif")
+    } else if starts(b"RIFF") && at(8, b"WEBP") {
+        (Image, Strong, "image/webp")
+    } else if starts(b"BM") && head.len() > 14 && head[6..10] == [0; 4] {
+        (Image, Weak, "image/bmp")
+    } else if starts(b"%PDF-") {
+        (Pdf, Strong, "application/pdf")
+    } else if starts(b"PK\x03\x04") {
+        (Archive, Strong, "application/zip")
+    } else if starts(b"7z\xbc\xaf\x27\x1c") {
+        (Archive, Strong, "application/x-7z-compressed")
+    } else if starts(b"\xfd7zXZ\0") {
+        (Archive, Strong, "application/x-xz")
+    } else if starts(b"\x28\xb5\x2f\xfd") {
+        (Archive, Strong, "application/zstd")
+    } else if starts(b"Rar!\x1a\x07") {
+        (Archive, Strong, "application/vnd.rar")
+    } else if at(257, b"ustar") {
+        (Archive, Strong, "application/x-tar")
+    } else if starts(b"\x1f\x8b") {
+        (Archive, Weak, "application/gzip")
+    } else if starts(b"BZh") {
+        (Archive, Weak, "application/x-bzip2")
+    } else if starts(b"RIFF") && at(8, b"WAVE") {
+        (Audio, Strong, "audio/x-wav")
+    } else if starts(b"ID3") {
+        (Audio, Weak, "audio/mpeg")
+    } else if starts(b"OggS") {
+        (Audio, Weak, "audio/ogg")
+    } else if starts(b"fLaC") {
+        (Audio, Weak, "audio/flac")
+    } else if at(4, b"ftyp") {
+        // one container for video, photos and audio: the brand tells which
+        // (the kind stays Video, as `sniff` has always said)
+        let mime = match head.get(8..12) {
+            Some(b"heic" | b"heix" | b"mif1" | b"msf1") => "image/heif",
+            Some(b"avif") => "image/avif",
+            Some(b"qt  ") => "video/quicktime",
+            Some(b"M4A ") => "audio/mp4",
+            _ => "video/mp4",
+        };
+        (Video, Strong, mime)
+    } else if starts(b"\x1a\x45\xdf\xa3") {
+        (Video, Strong, "video/x-matroska")
+    } else if starts(b"RIFF") && at(8, b"AVI ") {
+        (Video, Strong, "video/x-msvideo")
+    } else {
+        return None;
+    })
+}
+
+/// The MIME type of a file with this `name` whose first bytes are `head`:
+/// from the magic number when there is one, else a fixed table of
+/// extensions (the common image, document, audio, video and font types).
+/// `None` when neither knows it.
+pub fn mime_for(name: &str, head: &[u8]) -> Option<&'static str> {
+    if let Some((_, _, mime)) = magic(head) {
+        return Some(mime);
+    }
+    let (stem, ext) = name.rsplit_once('.')?;
+    if stem.is_empty() {
+        return None;
+    }
+    Some(match ext.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        "svg" => "image/svg+xml",
+        "avif" => "image/avif",
+        "heic" | "heif" => "image/heif",
+        "jxl" => "image/jxl",
+        "ico" => "image/vnd.microsoft.icon",
+        "pdf" => "application/pdf",
+        "mp4" | "m4v" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "ogg" | "oga" => "audio/ogg",
+        "wav" => "audio/x-wav",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        _ => return None,
+    })
 }
 
 fn by_extension(name: &str) -> ContentKind {
@@ -361,6 +425,30 @@ mod tests {
         assert_eq!(sniff("a.txt", b"%PDF-1.4"), ContentKind::Pdf);
         // and without a text extension the short one decides
         assert_eq!(sniff("a.dat", b"ID3\x03"), ContentKind::Audio);
+    }
+
+    #[test]
+    fn mime_for_prefers_magic_then_the_extension() {
+        assert_eq!(mime_for("x.bin", b"%PDF-1.7"), Some("application/pdf"));
+        assert_eq!(mime_for("x.jpg", b"\x89PNG\r\n\x1a\n"), Some("image/png"));
+        assert_eq!(mime_for("a.GIF", b"GIF89a"), Some("image/gif"));
+        // GIF needs the full signature, as in sniff
+        assert_eq!(mime_for("noext", b"GIF8zz"), None);
+        assert_eq!(mime_for("clip.MKV", b"zz"), Some("video/x-matroska"));
+        assert_eq!(mime_for("x.unknown", b"zz"), None);
+        // ISO-BMFF: the brand decides
+        assert_eq!(mime_for("a.bin", b"\0\0\0\x18ftypheic"), Some("image/heif"));
+        assert_eq!(mime_for("a.bin", b"\0\0\0\x18ftypmif1"), Some("image/heif"));
+        assert_eq!(mime_for("a.bin", b"\0\0\0\x1cftypavif"), Some("image/avif"));
+        assert_eq!(
+            mime_for("a.bin", b"\0\0\0\x14ftypqt  "),
+            Some("video/quicktime")
+        );
+        assert_eq!(mime_for("a.bin", b"\0\0\0\x20ftypM4A "), Some("audio/mp4"));
+        assert_eq!(mime_for("a.bin", b"\0\0\0\x18ftypmp42"), Some("video/mp4"));
+        assert_eq!(mime_for("a.bin", b"\0\0\0\x18ftyp"), Some("video/mp4"));
+        assert_eq!(sniff("a.heic", b"\0\0\0\x18ftypheic"), ContentKind::Video);
+        assert_eq!(mime_for(".png", b"zz"), None);
     }
 
     #[test]

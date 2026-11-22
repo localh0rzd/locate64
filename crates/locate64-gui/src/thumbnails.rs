@@ -32,6 +32,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+pub mod freedesktop;
+
 /// Most network-class thumbnails generated at the same time.
 pub const NETWORK_CONCURRENCY: usize = 2;
 
@@ -187,6 +190,54 @@ pub trait Backends: Send + Sync {
     fn built_in(&self, path: &str, bucket: u32) -> Option<Image>;
 }
 
+/// The OS thumbnail systems of this machine (content-access/09), for the
+/// `os` method of a [`Backends`] implementation. Every call blocks (files,
+/// subprocesses), so call from the worker thread running the [`Executor`];
+/// it is `Send + Sync` and keeps no state between calls.
+///
+/// * Linux and other Unix: [`freedesktop::Freedesktop`].
+/// * Windows (`IShellItemImageFactory::GetImage`) and macOS (QuickLook
+///   `QLThumbnailGenerator`) are not implemented: no Windows or macOS target
+///   or QuickLook binding is available to type-check against, so both report
+///   "unavailable" and the Executor falls back to the built-in generator.
+#[derive(Clone, Debug)]
+pub struct OsBackends {
+    #[cfg(unix)]
+    freedesktop: freedesktop::Freedesktop,
+}
+
+impl OsBackends {
+    /// Reads the XDG variables once.
+    pub fn from_env() -> OsBackends {
+        OsBackends {
+            #[cfg(unix)]
+            freedesktop: freedesktop::Freedesktop::from_env(),
+        }
+    }
+
+    /// The OS thumbnailers worth passing to [`Executor::new`].
+    pub fn available(&self) -> Vec<OsThumbnailer> {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if self.freedesktop.is_available() {
+            return vec![OsThumbnailer::Freedesktop];
+        }
+        Vec::new()
+    }
+
+    /// A thumbnail of the file at `path` of about `bucket` pixels, or `None`
+    /// when `which` has none (or is not available here).
+    pub fn thumbnail(&self, which: OsThumbnailer, path: &str, bucket: u32) -> Option<Image> {
+        match which {
+            #[cfg(unix)]
+            OsThumbnailer::Freedesktop => self.freedesktop.thumbnail(path, bucket),
+            _ => {
+                let _ = (path, bucket);
+                None
+            }
+        }
+    }
+}
+
 /// What a view of a Hit shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -288,16 +339,30 @@ impl<B: Backends, P: FsKindProbe> Executor<B, P> {
                     .server(server, database, &request.published_path, bucket),
                 Source::Local => None,
             },
-            Decision::OsThumbnailer(which) => self
-                .backends
-                .os(which, path, bucket)
-                .or_else(|| self.built_in(request, path, bucket, false)),
-            Decision::BuiltIn { network } => self.built_in(request, path, bucket, network),
+            // the same cache and key as the built-in generator: the OS
+            // thumbnailer may run a subprocess, and a repeat view must not
+            Decision::OsThumbnailer(which) => self.cached(request, path, bucket, false, || {
+                self.backends
+                    .os(which, path, bucket)
+                    .or_else(|| self.backends.built_in(path, bucket))
+            }),
+            Decision::BuiltIn { network } => self.cached(request, path, bucket, network, || {
+                self.backends.built_in(path, bucket)
+            }),
         };
         image.map_or(Outcome::IconOnly, Outcome::Image)
     }
 
-    fn built_in(&self, request: &Request, path: &str, bucket: u32, network: bool) -> Option<Image> {
+    /// `make`'s image, kept in the cache (see [`Executor::cache_path`]); a
+    /// cached one is returned without calling `make`.
+    fn cached(
+        &self,
+        request: &Request,
+        path: &str,
+        bucket: u32,
+        network: bool,
+        make: impl FnOnce() -> Option<Image>,
+    ) -> Option<Image> {
         let cached = self.cache_path(request, path, bucket);
         if let Some(cached) = &cached
             && let Ok(bytes) = std::fs::read(cached)
@@ -305,7 +370,7 @@ impl<B: Backends, P: FsKindProbe> Executor<B, P> {
             return Some(Image { bytes });
         }
         let _permit = network.then(|| self.network.enter());
-        let image = self.backends.built_in(path, bucket)?;
+        let image = make()?;
         if let Some(cached) = &cached {
             // a cache that cannot be written only costs the next view
             let _ = crate::fsio::write_atomic(cached, &image.bytes);
@@ -528,11 +593,42 @@ impl SystemFsProbe {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+
+    /// A 1x1 PNG.
+    pub(crate) const TINY_PNG: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90\x77\x53\xde\x00\x00\x00\x0c\x49\x44\x41\x54\x78\x9c\x63\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+
+    #[test]
+    fn os_backends_are_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<OsBackends>();
+    }
+
+    /// CI smoke test: the system thumbnailer, asked about a PNG, answers
+    /// with an image or says it has none; it never fails or hangs.
+    #[test]
+    fn system_os_thumbnailer_gives_an_image_or_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("smoke.png");
+        std::fs::write(&png, TINY_PNG).unwrap();
+        let os = OsBackends::from_env();
+        for which in os.available() {
+            if let Some(image) = os.thumbnail(which, png.to_str().unwrap(), 128) {
+                // it decodes, and fits the bucket
+                let decoded = locate64_core::content::thumbnail(
+                    std::io::Cursor::new(&image.bytes),
+                    u32::MAX,
+                    &locate64_core::content::ThumbnailLimits::default(),
+                )
+                .expect("the OS thumbnail decodes");
+                assert!(decoded.width.max(decoded.height) <= 128);
+            }
+        }
+    }
 
     const MB: u64 = 1 << 20;
     const WAIT: Duration = Duration::from_secs(10);
@@ -931,6 +1027,26 @@ mod tests {
         let ex2 = executor(&fake, vec![], dir.path());
         assert_eq!(bytes(ex2.thumbnail(&r, 256)), b"built");
         assert_eq!(Fake::count(&fake.built_in), 1);
+    }
+
+    #[test]
+    fn second_view_of_an_os_thumbnail_comes_from_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::new();
+        let ex = executor(&fake, FD.to_vec(), dir.path());
+        let r = local("/home/a.jpg", 5);
+        assert_eq!(bytes(ex.thumbnail(&r, 256)), b"os");
+        assert_eq!(bytes(ex.thumbnail(&r, 256)), b"os");
+        assert_eq!(Fake::count(&fake.os), 1);
+        // the OS had none: the built-in fallback is cached under the same key
+        let mut none = Fake::new();
+        none.os_result = None;
+        let dir2 = tempfile::tempdir().unwrap();
+        let ex = executor(&none, FD.to_vec(), dir2.path());
+        assert_eq!(bytes(ex.thumbnail(&r, 256)), b"built");
+        assert_eq!(bytes(ex.thumbnail(&r, 256)), b"built");
+        assert_eq!(Fake::count(&none.os), 1);
+        assert_eq!(Fake::count(&none.built_in), 1);
     }
 
     #[test]
