@@ -259,8 +259,6 @@ pub fn message_text(message: &Message) -> String {
         "action-error-permission-denied" => "Permission denied.".into(),
         "action-error-no-handler" => "No application is registered to open this file.".into(),
         "action-error-failed" => "The file could not be opened.".into(),
-        // TODO(desktop-integration/04): the Open with handler submenu.
-        "action-open-with-unavailable" => "Open with is not available yet.".into(),
         "action-error-copy-failed" => "The clipboard is not available.".into(),
         "settings-servers-error-invalid-url" => "Not a valid http(s) URL.".into(),
         "settings-servers-error-invalid-credentials" => "Wrong user name or password.".into(),

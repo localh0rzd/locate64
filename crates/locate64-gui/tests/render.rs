@@ -356,9 +356,7 @@ mod window {
     }
 
     #[test]
-    fn open_with_keeps_the_models_enablement_and_the_unavailable_notice_has_text() {
-        use locate64_core::search_window::Message;
-        use locate64_gui::format::message_text;
+    fn open_with_keeps_the_models_enablement() {
         let mut w = server_window(vec![wire("/srv/media/x.bin", 1, &[], None)], "bin");
         let key = view_of(&w).rows[0].key();
         w.send(Ev::HitClicked {
@@ -374,10 +372,6 @@ mod window {
         let cells = action_cells(&view_of(&w).actions);
         let with = cells.iter().find(|c| c.action == Action::OpenWith).unwrap();
         assert!(with.enabled && with.tooltip.is_empty());
-        assert_eq!(
-            message_text(&Message::plain("action-open-with-unavailable")),
-            "Open with is not available yet."
-        );
     }
 
     #[test]
@@ -519,4 +513,19 @@ mod streaming {
             "Searching\u{2026} 0 Hits so far"
         );
     }
+}
+
+#[test]
+fn the_default_handler_is_marked_in_its_label() {
+    use locate64_gui::desktop::Handler;
+    use locate64_gui::render::handler_label;
+    let mut h = Handler {
+        id: "a.desktop".into(),
+        name: "Alpha".into(),
+        icon: None,
+        is_default: false,
+    };
+    assert_eq!(handler_label(&h), "Alpha");
+    h.is_default = true;
+    assert_eq!(handler_label(&h), "Alpha (default)");
 }

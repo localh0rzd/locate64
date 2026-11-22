@@ -313,21 +313,11 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
             }
             command @ (SearchWindowCommand::Open { .. }
             | SearchWindowCommand::OpenFolder { .. }
+            | SearchWindowCommand::OpenWith { .. }
             | SearchWindowCommand::CopyToClipboard { .. }) => {
                 // Platform calls can block (D-Bus, a stale network mount), so
                 // the action worker runs them off the UI thread, in order.
                 let _ = actions.send(WorkerMsg::Command(Box::new(command)));
-            }
-            SearchWindowCommand::OpenWith { .. } => {
-                // TODO(desktop-integration/04): the handler submenu.
-                if let Some(ui) = current_ui() {
-                    ui.set_notice(
-                        message_text(&locate64_core::search_window::Message::plain(
-                            "action-open-with-unavailable",
-                        ))
-                        .into(),
-                    );
-                }
             }
             SearchWindowCommand::Download { .. } | SearchWindowCommand::CopyLink { .. } => {}
             // Web-only commands (search-window/17 renders them in the browser);

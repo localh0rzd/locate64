@@ -448,3 +448,31 @@ impl QuerySync {
 pub fn open_many_prompt(count: usize) -> String {
     format!("Open {count} items at once?")
 }
+
+/// The Open with ▸ list entry for a handler: its name, the default marked.
+// TODO(search-window/16 later pass): Fluent catalogs.
+pub fn handler_label(handler: &crate::desktop::Handler) -> String {
+    if handler.is_default {
+        format!("{} (default)", handler.name)
+    } else {
+        handler.name.clone()
+    }
+}
+
+/// What the Open with ▸ window says when no application is registered.
+// TODO(search-window/16 later pass): Fluent catalogs.
+pub fn open_with_none_text() -> &'static str {
+    "No applications are registered for these files."
+}
+
+/// The Open with ▸ window's button for the OS's application picker.
+// TODO(search-window/16 later pass): Fluent catalogs.
+pub fn open_with_other_text() -> &'static str {
+    "Choose another app\u{2026}"
+}
+
+/// The Open with ▸ window's cancel button.
+// TODO(search-window/16 later pass): Fluent catalogs.
+pub fn open_with_cancel_text() -> &'static str {
+    "Cancel"
+}

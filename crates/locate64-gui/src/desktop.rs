@@ -5,16 +5,18 @@
 
 use locate64_core::search_window::{ActionTarget, Message, SearchWindowCommand};
 use locate64_core::settings_window::{ColorScheme, SettingsWindowEvent};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod linux_handlers;
 pub mod os_appearance;
 #[cfg(target_os = "linux")]
 pub use linux::LinuxPlatform;
 
 /// The platform of the running OS. Only Linux is implemented so far
-/// (desktop-integration/02 and /04 add Windows and macOS).
+/// (desktop-integration/02 adds Windows and macOS).
 #[cfg(target_os = "linux")]
 pub type NativePlatform = LinuxPlatform;
 /// The platform of the running OS: every call fails until it is implemented.
@@ -63,6 +65,50 @@ impl DesktopPlatform for Unsupported {
 /// Opening more Hits than this asks for confirmation first.
 pub const OPEN_CONFIRM_THRESHOLD: usize = 10;
 
+/// An application the OS registers for a file type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Handler {
+    /// The OS's own identifier (desktop file id, ProgID, bundle path); only
+    /// meaningful to the platform that produced it.
+    pub id: String,
+    /// The name to show.
+    pub name: String,
+    /// The icon: a theme icon name or an image path, where the OS gives one.
+    pub icon: Option<String>,
+    /// The OS's default application for the file(s).
+    pub is_default: bool,
+}
+
+/// The handlers that handle every one of `paths`: see
+/// [`DesktopPlatform::handlers_for`].
+pub fn handlers_for<P: DesktopPlatform + ?Sized>(
+    platform: &P,
+    paths: &[PathBuf],
+) -> Result<Vec<Handler>, PlatformError> {
+    platform.handlers_for(paths)
+}
+
+/// The handlers present in every list, in the first list's order. A handler
+/// is the default only if it is the default of every list. No lists give an
+/// empty result.
+pub fn common_handlers(lists: impl IntoIterator<Item = Vec<Handler>>) -> Vec<Handler> {
+    let mut common: Option<Vec<Handler>> = None;
+    for list in lists {
+        common = Some(match common {
+            None => list,
+            Some(so_far) => so_far
+                .into_iter()
+                .filter_map(|mut h| {
+                    let other = list.iter().find(|o| o.id == h.id)?;
+                    h.is_default &= other.is_default;
+                    Some(h)
+                })
+                .collect(),
+        });
+    }
+    common.unwrap_or_default()
+}
+
 /// Why a platform call failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlatformError {
@@ -98,10 +144,38 @@ pub trait DesktopPlatform {
     fn reveal(&self, paths: &[PathBuf]) -> Result<(), PlatformError>;
     /// Puts `text` on the clipboard.
     fn copy_paths(&self, text: &str) -> Result<(), PlatformError>;
+    /// The applications that handle every one of `paths` (see
+    /// [`common_handlers`]). The default implementation asks
+    /// [`DesktopPlatform::handlers_of`] per path; a platform that can answer
+    /// a whole selection more cheaply overrides it.
+    fn handlers_for(&self, paths: &[PathBuf]) -> Result<Vec<Handler>, PlatformError> {
+        let lists: Result<Vec<_>, _> = paths.iter().map(|p| self.handlers_of(p)).collect();
+        lists.map(common_handlers)
+    }
+    /// The applications the OS registers for one file, the default marked.
+    /// A platform without an implementation knows none.
+    // TODO(desktop-integration/02): Windows (`SHAssocEnumHandlers`) and
+    // macOS (`LSCopyApplicationURLsForURL`).
+    fn handlers_of(&self, _path: &Path) -> Result<Vec<Handler>, PlatformError> {
+        Ok(Vec::new())
+    }
+    /// Opens every path with `handler` (one of `handlers_of` for them).
+    fn open_with(&self, _handler: &Handler, _paths: &[PathBuf]) -> Result<(), PlatformError> {
+        Err(PlatformError::Failed)
+    }
+    /// Whether [`DesktopPlatform::system_open_with_dialog`] works here.
+    fn has_system_open_with_dialog(&self) -> bool {
+        false
+    }
+    /// The OS's own "choose an application" picker for `path`; the OS opens
+    /// the file with the choice.
+    fn system_open_with_dialog(&self, _path: &Path) -> Result<(), PlatformError> {
+        Err(PlatformError::Failed)
+    }
     /// Opens an `http(s)` URL in the system's default browser; returns once
     /// the browser has been launched. A platform without an implementation
     /// fails.
-    // TODO(desktop-integration/02, /04): Windows and macOS.
+    // TODO(desktop-integration/02): Windows and macOS.
     fn open_url(&self, _url: &str) -> Result<(), PlatformError> {
         Err(PlatformError::Failed)
     }
@@ -156,14 +230,43 @@ pub enum HostEvent {
     /// The question that was up is void (another open replaced it): close its
     /// dialog without answering.
     ConfirmDismissed,
+    /// Open with ▸: offer `handlers` for the files. Answer with
+    /// [`ActionHost::open_with`] or [`ActionHost::choose_other`], or drop it
+    /// with [`ActionHost::cancel_open_with`].
+    ChooseHandler {
+        /// Names the question, as for [`HostEvent::ConfirmOpen`].
+        id: u64,
+        /// The apps that handle every file, the default marked.
+        handlers: Vec<Handler>,
+        /// Whether "Choose another app…" is offered.
+        can_choose_other: bool,
+    },
 }
 
 /// Maps search-window commands to exactly one platform call each.
 pub struct ActionHost<P> {
     platform: P,
-    /// The question being asked: its id and the paths it would open.
-    pending_open: Option<(u64, Vec<PathBuf>)>,
+    /// The question being asked.
+    pending_open: Option<PendingOpen>,
     next_question: u64,
+    /// The Open with question being asked: its id, the paths, and the
+    /// handlers that were offered for them.
+    pending_open_with: Option<PendingOpenWith>,
+}
+
+/// An Open with question: its id, the paths, and the handlers offered for them.
+struct PendingOpenWith {
+    id: u64,
+    paths: Vec<PathBuf>,
+    handlers: Vec<Handler>,
+}
+
+/// An "open many" question: its id, the paths it would open, and the handler
+/// to open them with (`None`: each one's default application).
+struct PendingOpen {
+    id: u64,
+    paths: Vec<PathBuf>,
+    with: Option<Handler>,
 }
 
 impl<P: DesktopPlatform> ActionHost<P> {
@@ -173,6 +276,7 @@ impl<P: DesktopPlatform> ActionHost<P> {
             platform,
             pending_open: None,
             next_question: 0,
+            pending_open_with: None,
         }
     }
 
@@ -185,7 +289,11 @@ impl<P: DesktopPlatform> ActionHost<P> {
                     let count = paths.len();
                     self.next_question += 1;
                     let id = self.next_question;
-                    self.pending_open = Some((id, paths));
+                    self.pending_open = Some(PendingOpen {
+                        id,
+                        paths,
+                        with: None,
+                    });
                     return vec![HostEvent::ConfirmOpen { id, count }];
                 }
                 // A new open replaces a question that is still up.
@@ -200,6 +308,29 @@ impl<P: DesktopPlatform> ActionHost<P> {
                 self.platform.reveal(&local_paths(&targets)),
                 PlatformError::message,
             ),
+            SearchWindowCommand::OpenWith { targets } => {
+                let paths = local_paths(&targets);
+                match self.platform.handlers_for(&paths) {
+                    Ok(handlers) => {
+                        self.next_question += 1;
+                        let id = self.next_question;
+                        // The picker takes one path.
+                        let can_choose_other =
+                            paths.len() == 1 && self.platform.has_system_open_with_dialog();
+                        self.pending_open_with = Some(PendingOpenWith {
+                            id,
+                            paths,
+                            handlers: handlers.clone(),
+                        });
+                        vec![HostEvent::ChooseHandler {
+                            id,
+                            handlers,
+                            can_choose_other,
+                        }]
+                    }
+                    Err(e) => vec![HostEvent::Error(e.message())],
+                }
+            }
             SearchWindowCommand::CopyToClipboard { text } => {
                 error_events(self.platform.copy_paths(&text), |_| {
                     Message::plain("action-error-copy-failed")
@@ -212,7 +343,17 @@ impl<P: DesktopPlatform> ActionHost<P> {
     /// Opens the Hits a [`HostEvent::ConfirmOpen`] asked about.
     pub fn confirm_open(&mut self, id: u64) -> Vec<HostEvent> {
         match self.pending_open.take() {
-            Some((pending, paths)) if pending == id => self.open_events(&paths),
+            Some(PendingOpen {
+                id: pending,
+                paths,
+                with,
+            }) if pending == id => match with {
+                None => self.open_events(&paths),
+                Some(handler) => error_events(
+                    self.platform.open_with(&handler, &paths),
+                    PlatformError::message,
+                ),
+            },
             other => {
                 // An answer to an older question leaves the newer one alone.
                 self.pending_open = other;
@@ -225,9 +366,74 @@ impl<P: DesktopPlatform> ActionHost<P> {
         error_events(self.platform.open(paths), PlatformError::message)
     }
 
+    /// Launches the handler with id `handler_id` on the files of Open with
+    /// question `id`; an answer to a stale or answered question does nothing.
+    /// More files than [`OPEN_CONFIRM_THRESHOLD`] ask first.
+    pub fn open_with(&mut self, id: u64, handler_id: &str) -> Vec<HostEvent> {
+        let Some((paths, handlers)) = self.take_open_with(id) else {
+            return Vec::new();
+        };
+        let Some(handler) = handlers.into_iter().find(|h| h.id == handler_id) else {
+            return vec![HostEvent::Error(PlatformError::NoHandler.message())];
+        };
+        if paths.len() > OPEN_CONFIRM_THRESHOLD {
+            let count = paths.len();
+            self.next_question += 1;
+            let id = self.next_question;
+            let mut events = Vec::new();
+            if self.pending_open.is_some() {
+                events.push(HostEvent::ConfirmDismissed);
+            }
+            self.pending_open = Some(PendingOpen {
+                id,
+                paths,
+                with: Some(handler),
+            });
+            events.push(HostEvent::ConfirmOpen { id, count });
+            return events;
+        }
+        error_events(
+            self.platform.open_with(&handler, &paths),
+            PlatformError::message,
+        )
+    }
+
+    /// Hands the first file of Open with question `id` to the OS's picker.
+    pub fn choose_other(&mut self, id: u64) -> Vec<HostEvent> {
+        match self
+            .take_open_with(id)
+            .and_then(|(p, _)| p.into_iter().next())
+        {
+            Some(path) => error_events(
+                self.platform.system_open_with_dialog(&path),
+                PlatformError::message,
+            ),
+            None => Vec::new(),
+        }
+    }
+
+    /// Drops Open with question `id` unanswered.
+    pub fn cancel_open_with(&mut self, id: u64) {
+        self.take_open_with(id);
+    }
+
+    fn take_open_with(&mut self, id: u64) -> Option<(Vec<PathBuf>, Vec<Handler>)> {
+        match self.pending_open_with.take() {
+            Some(PendingOpenWith {
+                id: pending,
+                paths,
+                handlers,
+            }) if pending == id => Some((paths, handlers)),
+            other => {
+                self.pending_open_with = other;
+                None
+            }
+        }
+    }
+
     /// Drops the Hits a [`HostEvent::ConfirmOpen`] asked about.
     pub fn cancel_open(&mut self, id: u64) {
-        if self.pending_open.as_ref().is_some_and(|(p, _)| *p == id) {
+        if self.pending_open.as_ref().is_some_and(|p| p.id == id) {
             self.pending_open = None;
         }
     }

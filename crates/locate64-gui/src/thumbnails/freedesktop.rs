@@ -13,6 +13,7 @@
 //! subprocess (bounded by the timeout). Call it from a worker thread.
 
 use super::Image;
+use crate::desktop_entry::{Keyfile, Piece, resolve_program, tokenize_exec, try_exec_ok};
 use locate64_core::content::ThumbnailLimits;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -233,26 +234,6 @@ fn read_entries(dirs: &[PathBuf]) -> Vec<Entry> {
     entries
 }
 
-/// An executable `program` as an absolute path: itself when it has a slash,
-/// else the first match in `path_dirs`.
-fn resolve_program(program: &str, path_dirs: &[PathBuf]) -> Option<String> {
-    let found = if program.contains('/') {
-        PathBuf::from(program)
-    } else {
-        path_dirs
-            .iter()
-            .map(|d| d.join(program))
-            .find(|p| p.is_absolute() && is_executable(p))?
-    };
-    // a relative program would run from whatever directory the child has
-    (found.is_absolute() && is_executable(&found)).then(|| found.to_string_lossy().into_owned())
-}
-
-fn is_executable(p: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-}
-
 /// Size directories to try for `bucket` pixels: the one that holds it, then
 /// the larger ones.
 fn size_dirs_from(bucket: u32) -> Vec<&'static str> {
@@ -343,34 +324,22 @@ struct Entry {
 
 impl Entry {
     fn parse(text: &str) -> Option<Entry> {
-        let mut in_entry = false;
-        let (mut try_exec, mut exec, mut mimes) = (None, None, Vec::new());
-        for line in text.lines().map(str::trim) {
-            if line.starts_with('[') {
-                in_entry = line == "[Thumbnailer Entry]";
-            } else if in_entry && !line.starts_with('#') {
-                let Some((key, value)) = line.split_once('=') else {
-                    continue;
-                };
-                let value = value.trim();
-                match key.trim() {
-                    "TryExec" => try_exec = Some(value.to_string()),
-                    "Exec" => exec = Some(value.to_string()),
-                    "MimeType" => {
-                        mimes = value
-                            .split(';')
-                            .filter(|m| !m.is_empty())
-                            .map(|m| m.to_ascii_lowercase())
-                            .collect()
-                    }
-                    _ => {}
-                }
-            }
-        }
+        const GROUP: &str = "Thumbnailer Entry";
+        let keys = Keyfile::parse(text);
         Some(Entry {
-            try_exec: try_exec.filter(|t| !t.is_empty()),
-            exec: exec.filter(|e| !e.is_empty())?,
-            mime_types: mimes,
+            try_exec: keys
+                .get(GROUP, "TryExec")
+                .filter(|t| !t.is_empty())
+                .map(str::to_string),
+            exec: keys
+                .get(GROUP, "Exec")
+                .filter(|e| !e.is_empty())?
+                .to_string(),
+            mime_types: keys
+                .list(GROUP, "MimeType")
+                .into_iter()
+                .map(str::to_ascii_lowercase)
+                .collect(),
         })
     }
 
@@ -378,21 +347,15 @@ impl Entry {
         self.mime_types.iter().any(|m| m == mime)
     }
 
-    /// `TryExec` names an executable file (an absolute path, or found in
-    /// `path_dirs`); no `TryExec` always passes.
     fn try_exec_ok(&self, path_dirs: &[PathBuf]) -> bool {
-        let Some(name) = &self.try_exec else {
-            return true;
-        };
-        resolve_program(name, path_dirs).is_some_and(|p| is_executable(Path::new(&p)))
+        try_exec_ok(self.try_exec.as_deref(), path_dirs)
     }
 }
 
-/// Splits `exec` into words (Desktop Entry quoting: double quotes group, a
-/// backslash inside them escapes) and expands `%i` (input path), `%o` (output
-/// path), `%s` (size), `%u` (input URI) and `%%` inside each word. Every word
-/// becomes exactly one argument, whatever the values hold, so no value can
-/// add or split arguments. Any other `%x` code makes the entry unusable.
+/// Expands the `Exec` words: `%i` (input path), `%o` (output path), `%s`
+/// (size), `%u` (input URI) and `%%` inside each word. Every word becomes
+/// exactly one argument, whatever the values hold, so no value can add or
+/// split arguments. Any other `%x` code makes the entry unusable.
 fn expand_exec(
     exec: &str,
     input: &str,
@@ -400,47 +363,23 @@ fn expand_exec(
     size: u32,
     uri: &str,
 ) -> Option<Vec<String>> {
-    let mut words: Vec<String> = Vec::new();
-    let mut word = String::new();
-    let (mut quoted, mut started) = (false, false);
-    let mut chars = exec.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => {
-                quoted = !quoted;
-                started = true;
-            }
-            '\\' if quoted => word.push(chars.next()?),
-            c if c.is_whitespace() && !quoted => {
-                if started {
-                    words.push(std::mem::take(&mut word));
-                    started = false;
+    tokenize_exec(exec)?
+        .into_iter()
+        .map(|word| {
+            let mut arg = String::new();
+            for piece in word {
+                match piece {
+                    Piece::Text(t) => arg.push_str(&t),
+                    Piece::Code('i') => arg.push_str(input),
+                    Piece::Code('o') => arg.push_str(&output.to_string_lossy()),
+                    Piece::Code('s') => arg.push_str(&size.to_string()),
+                    Piece::Code('u') => arg.push_str(uri),
+                    Piece::Code(_) => return None,
                 }
             }
-            '%' => {
-                started = true;
-                match chars.next()? {
-                    'i' => word.push_str(input),
-                    'o' => word.push_str(&output.to_string_lossy()),
-                    's' => word.push_str(&size.to_string()),
-                    'u' => word.push_str(uri),
-                    '%' => word.push('%'),
-                    _ => return None,
-                }
-            }
-            c => {
-                word.push(c);
-                started = true;
-            }
-        }
-    }
-    if quoted {
-        return None;
-    }
-    if started {
-        words.push(word);
-    }
-    (!words.is_empty()).then_some(words)
+            Some(arg)
+        })
+        .collect()
 }
 
 /// Runs `command` (already set up as its own process group leader) and waits

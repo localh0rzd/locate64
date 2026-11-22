@@ -1,8 +1,9 @@
 //! Linux: `xdg-open`, the freedesktop FileManager1 D-Bus service, and the
 //! system clipboard (X11 or Wayland data-control).
 
+use super::linux_handlers::{self, Dirs};
 use super::os_appearance::{locale_from_env, scheme_from_portal};
-use super::{DesktopPlatform, PlatformError};
+use super::{DesktopPlatform, Handler, PlatformError};
 use locate64_core::settings_window::ColorScheme;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,8 @@ use std::time::{Duration, Instant};
 pub struct LinuxPlatform {
     /// Kept alive: on X11 the clipboard content dies with its owner.
     clipboard: Mutex<Option<arboard::Clipboard>>,
+    /// Whether the desktop portal offers `OpenURI`, asked on first use.
+    portal_open_uri: std::sync::OnceLock<bool>,
 }
 
 impl LinuxPlatform {
@@ -21,6 +24,7 @@ impl LinuxPlatform {
     pub fn new() -> LinuxPlatform {
         LinuxPlatform {
             clipboard: Mutex::new(None),
+            portal_open_uri: std::sync::OnceLock::new(),
         }
     }
 }
@@ -53,6 +57,35 @@ impl DesktopPlatform for LinuxPlatform {
             first_error(parent_folders(&existing).iter().map(|p| xdg_open(p)))
         };
         first_error(checks.into_iter().chain([fallback]))
+    }
+
+    fn handlers_for(&self, paths: &[PathBuf]) -> Result<Vec<Handler>, PlatformError> {
+        // The registrations are read once, and each distinct MIME type is
+        // looked up once, however many paths there are.
+        let dirs = Dirs::from_env();
+        let lists = linux_handlers::Registry::load(&dirs).handlers_by_type(paths)?;
+        Ok(super::common_handlers(lists))
+    }
+
+    fn handlers_of(&self, path: &Path) -> Result<Vec<Handler>, PlatformError> {
+        self.handlers_for(&[path.to_path_buf()])
+    }
+
+    fn has_system_open_with_dialog(&self) -> bool {
+        *self
+            .portal_open_uri
+            .get_or_init(|| portal_open_uri_available().is_ok())
+    }
+
+    fn system_open_with_dialog(&self, path: &Path) -> Result<(), PlatformError> {
+        check_exists(path)?;
+        let file = std::fs::File::open(path).map_err(|e| io_error(&e))?;
+        portal_open_with_dialog(file).map_err(|_| PlatformError::Failed)
+    }
+
+    fn open_with(&self, handler: &Handler, paths: &[PathBuf]) -> Result<(), PlatformError> {
+        first_error(paths.iter().map(|p| check_exists(p)))?;
+        linux_handlers::launch(&Dirs::from_env(), &handler.id, paths)
     }
 
     fn open_url(&self, url: &str) -> Result<(), PlatformError> {
@@ -105,14 +138,19 @@ fn parent_folders(paths: &[PathBuf]) -> Vec<PathBuf> {
     parents
 }
 
+/// How a failed file system call maps to what the user is told.
+pub(super) fn io_error(e: &std::io::Error) -> PlatformError {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => PlatformError::NotFound,
+        std::io::ErrorKind::PermissionDenied => PlatformError::PermissionDenied,
+        _ => PlatformError::Failed,
+    }
+}
+
 fn check_exists(path: &Path) -> Result<(), PlatformError> {
     std::fs::symlink_metadata(path)
         .map(|_| ())
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => PlatformError::NotFound,
-            std::io::ErrorKind::PermissionDenied => PlatformError::PermissionDenied,
-            _ => PlatformError::Failed,
-        })
+        .map_err(|e| io_error(&e))
 }
 
 /// How long `xdg-open` gets to report an error before it counts as launched.
@@ -162,13 +200,35 @@ fn spawn_xdg_open(target: &OsStr) -> Result<(), PlatformError> {
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const APPEARANCE: &str = "org.freedesktop.appearance";
 
-fn portal_settings() -> zbus::Result<zbus::blocking::Proxy<'static>> {
+fn portal_proxy(interface: &'static str) -> zbus::Result<zbus::blocking::Proxy<'static>> {
     zbus::blocking::Proxy::new(
         &zbus::blocking::Connection::session()?,
         PORTAL,
         "/org/freedesktop/portal/desktop",
-        "org.freedesktop.portal.Settings",
+        interface,
     )
+}
+
+fn portal_settings() -> zbus::Result<zbus::blocking::Proxy<'static>> {
+    portal_proxy("org.freedesktop.portal.Settings")
+}
+
+const OPEN_URI: &str = "org.freedesktop.portal.OpenURI";
+
+/// Whether the portal service exports `OpenURI` (it has a version property).
+fn portal_open_uri_available() -> zbus::Result<()> {
+    portal_proxy(OPEN_URI)?
+        .get_property::<u32>("version")
+        .map(|_| ())
+}
+
+/// `OpenURI.OpenFile` with `ask`: the portal shows its application chooser
+/// and opens the file with the choice. Returns once the request is made.
+fn portal_open_with_dialog(file: std::fs::File) -> zbus::Result<()> {
+    use zbus::zvariant::{Fd, Value};
+    let options = std::collections::HashMap::from([("ask", Value::from(true))]);
+    portal_proxy(OPEN_URI)?.call_method("OpenFile", &("", Fd::from(&file), options))?;
+    Ok(())
 }
 
 /// The value of a portal setting, however deeply the portal wrapped it in variants.
@@ -245,6 +305,23 @@ pub(super) fn file_uri(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn io_errors_map_to_what_the_user_is_told() {
+        let e = |k| std::io::Error::from(k);
+        assert_eq!(
+            io_error(&e(std::io::ErrorKind::NotFound)),
+            PlatformError::NotFound
+        );
+        assert_eq!(
+            io_error(&e(std::io::ErrorKind::PermissionDenied)),
+            PlatformError::PermissionDenied
+        );
+        assert_eq!(
+            io_error(&e(std::io::ErrorKind::TimedOut)),
+            PlatformError::Failed
+        );
+    }
 
     #[test]
     fn parent_folders_are_deduplicated_in_order() {

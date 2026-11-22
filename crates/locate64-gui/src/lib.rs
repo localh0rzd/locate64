@@ -5,6 +5,8 @@
 pub mod appearance;
 pub mod config_watch;
 pub mod desktop;
+#[cfg(unix)]
+mod desktop_entry;
 pub mod exists;
 pub mod format;
 pub mod fsio;

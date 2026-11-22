@@ -3,10 +3,12 @@ use locate64_core::settings_window::{
     ColorScheme, Platform as SettingsPlatform, SettingsWindow, SettingsWindowCommand,
 };
 use locate64_gui::desktop::{
-    ActionHost, DesktopPlatform, HostEvent, OPEN_CONFIRM_THRESHOLD, PlatformError, forward_os_theme,
+    ActionHost, DesktopPlatform, Handler, HostEvent, OPEN_CONFIRM_THRESHOLD, PlatformError,
+    forward_os_theme,
 };
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 type ThemeCallback = Box<dyn Fn(ColorScheme) + Send>;
@@ -16,6 +18,8 @@ enum Call {
     Open(Vec<PathBuf>),
     Reveal(Vec<PathBuf>),
     CopyPaths(String),
+    OpenWith(String, Vec<PathBuf>),
+    Dialog(PathBuf),
 }
 
 #[derive(Clone, Default)]
@@ -24,6 +28,7 @@ struct Fake {
     fail_with: Rc<RefCell<Option<PlatformError>>>,
     locale: Rc<RefCell<Option<String>>>,
     watcher: Rc<RefCell<Option<ThemeCallback>>>,
+    handlers: Rc<RefCell<HashMap<PathBuf, Vec<Handler>>>>,
 }
 
 impl Fake {
@@ -45,6 +50,23 @@ impl DesktopPlatform for Fake {
     }
     fn copy_paths(&self, text: &str) -> Result<(), PlatformError> {
         self.record(Call::CopyPaths(text.to_string()))
+    }
+    fn handlers_of(&self, path: &Path) -> Result<Vec<Handler>, PlatformError> {
+        Ok(self
+            .handlers
+            .borrow()
+            .get(path)
+            .cloned()
+            .unwrap_or_default())
+    }
+    fn open_with(&self, handler: &Handler, paths: &[PathBuf]) -> Result<(), PlatformError> {
+        self.record(Call::OpenWith(handler.id.clone(), paths.to_vec()))
+    }
+    fn has_system_open_with_dialog(&self) -> bool {
+        true
+    }
+    fn system_open_with_dialog(&self, path: &Path) -> Result<(), PlatformError> {
+        self.record(Call::Dialog(path.to_path_buf()))
     }
     fn watch_theme(&self, on_change: Box<dyn Fn(ColorScheme) + Send>) {
         *self.watcher.borrow_mut() = Some(on_change);
@@ -416,4 +438,246 @@ fn a_german_os_locale_selects_german_and_others_fall_back_to_english() {
         settings_model(&fake).view().appearance.language,
         Language::En
     );
+}
+
+fn handler(id: &str, is_default: bool) -> Handler {
+    Handler {
+        id: id.into(),
+        name: id.to_uppercase(),
+        icon: None,
+        is_default,
+    }
+}
+
+#[test]
+fn a_mixed_selection_offers_only_common_handlers_with_the_default_marked() {
+    let (mut host, fake) = host();
+    {
+        let mut h = fake.handlers.borrow_mut();
+        h.insert(
+            "/mnt/a.txt".into(),
+            vec![
+                handler("edit", true),
+                handler("view", false),
+                handler("txt-only", false),
+            ],
+        );
+        h.insert(
+            "/mnt/b.png".into(),
+            vec![
+                handler("img", true),
+                handler("view", false),
+                handler("edit", false),
+            ],
+        );
+    }
+    let events = host.execute(Cmd::OpenWith {
+        targets: vec![
+            target("/srv/a.txt", "/mnt/a.txt"),
+            target("/srv/b.png", "/mnt/b.png"),
+        ],
+    });
+    let [HostEvent::ChooseHandler { handlers, .. }] = &events[..] else {
+        panic!("{events:?}")
+    };
+    let ids: Vec<_> = handlers.iter().map(|h| h.id.as_str()).collect();
+    assert_eq!(ids, ["edit", "view"]);
+    // "edit" is the default for a.txt only, so it is not marked for the pair.
+    assert!(handlers.iter().all(|h| !h.is_default));
+}
+
+#[test]
+fn the_default_is_marked_when_it_is_the_default_of_every_file() {
+    let (mut host, fake) = host();
+    for p in ["/mnt/a.txt", "/mnt/b.txt"] {
+        fake.handlers.borrow_mut().insert(
+            p.into(),
+            vec![handler("view", false), handler("edit", true)],
+        );
+    }
+    let events = host.execute(Cmd::OpenWith {
+        targets: vec![
+            target("/srv/a.txt", "/mnt/a.txt"),
+            target("/srv/b.txt", "/mnt/b.txt"),
+        ],
+    });
+    let [
+        HostEvent::ChooseHandler {
+            handlers,
+            can_choose_other,
+            ..
+        },
+    ] = &events[..]
+    else {
+        panic!("{events:?}")
+    };
+    assert_eq!(handlers.iter().filter(|h| h.is_default).count(), 1);
+    assert!(handlers.iter().any(|h| h.id == "edit" && h.is_default));
+    // Two files: the OS picker takes one path.
+    assert!(!*can_choose_other);
+}
+
+#[test]
+fn choosing_a_handler_launches_it_with_every_remapped_path() {
+    let (mut host, fake) = host();
+    for p in ["/mnt/a.txt", "/mnt/b.txt"] {
+        fake.handlers
+            .borrow_mut()
+            .insert(p.into(), vec![handler("view", false)]);
+    }
+    let events = host.execute(Cmd::OpenWith {
+        targets: vec![
+            target("/srv/a.txt", "/mnt/a.txt"),
+            target("/srv/b.txt", "/mnt/b.txt"),
+        ],
+    });
+    let [HostEvent::ChooseHandler { id, .. }] = &events[..] else {
+        panic!()
+    };
+    assert!(host.open_with(*id, "view").is_empty());
+    assert_eq!(
+        *fake.calls.borrow(),
+        [Call::OpenWith(
+            "view".into(),
+            vec!["/mnt/a.txt".into(), "/mnt/b.txt".into()]
+        )]
+    );
+    // The question is answered once.
+    assert!(host.open_with(*id, "view").is_empty());
+    assert_eq!(fake.calls.borrow().len(), 1);
+}
+
+#[test]
+fn choose_another_app_hands_the_files_to_the_os_picker() {
+    let (mut host, fake) = host();
+    let events = host.execute(Cmd::OpenWith {
+        targets: vec![target("/srv/a.txt", "/mnt/a.txt")],
+    });
+    let [HostEvent::ChooseHandler { id, .. }] = &events[..] else {
+        panic!()
+    };
+    assert!(host.choose_other(*id).is_empty());
+    assert_eq!(*fake.calls.borrow(), [Call::Dialog("/mnt/a.txt".into())]);
+}
+
+#[test]
+fn a_failed_launch_reports_the_error() {
+    let (mut host, fake) = host();
+    fake.handlers
+        .borrow_mut()
+        .insert("/mnt/a.txt".into(), vec![handler("view", false)]);
+    let events = host.execute(Cmd::OpenWith {
+        targets: vec![target("/srv/a.txt", "/mnt/a.txt")],
+    });
+    let [HostEvent::ChooseHandler { id, .. }] = &events[..] else {
+        panic!()
+    };
+    *fake.fail_with.borrow_mut() = Some(PlatformError::NoHandler);
+    assert_eq!(
+        host.open_with(*id, "view"),
+        vec![HostEvent::Error(PlatformError::NoHandler.message())]
+    );
+}
+
+#[test]
+fn the_real_platform_lists_handlers_for_a_file_without_error() {
+    use locate64_gui::desktop::{NativePlatform, handlers_for};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("note.txt");
+    std::fs::write(&file, "hello").unwrap();
+    // Possibly empty on a bare machine; it must be a list, and it launches nothing.
+    let handlers = handlers_for(
+        &NativePlatform::default(),
+        &[file, dir.path().to_path_buf()],
+    );
+    assert!(handlers.is_ok(), "{handlers:?}");
+    let missing = handlers_for(&NativePlatform::default(), &[dir.path().join("gone.txt")]);
+    assert!(missing.is_err() || missing.unwrap().is_empty());
+}
+
+#[test]
+fn opening_many_files_with_a_handler_asks_first_and_computes_the_list_once() {
+    let (mut host, fake) = host();
+    let n = OPEN_CONFIRM_THRESHOLD + 1;
+    let targets: Vec<_> = (0..n)
+        .map(|i| target(&format!("/srv/{i}"), &format!("/mnt/{i}")))
+        .collect();
+    for i in 0..n {
+        fake.handlers
+            .borrow_mut()
+            .insert(format!("/mnt/{i}").into(), vec![handler("view", false)]);
+    }
+    let events = host.execute(Cmd::OpenWith { targets });
+    let [HostEvent::ChooseHandler { id, .. }] = &events[..] else {
+        panic!()
+    };
+    // The offered list is kept: removing the registrations changes nothing.
+    fake.handlers.borrow_mut().clear();
+    let events = host.open_with(*id, "view");
+    let [
+        HostEvent::ConfirmOpen {
+            id: question,
+            count,
+        },
+    ] = &events[..]
+    else {
+        panic!("{events:?}")
+    };
+    assert_eq!(*count, n);
+    assert!(fake.calls.borrow().is_empty());
+    assert!(host.confirm_open(*question).is_empty());
+    assert!(
+        matches!(&fake.calls.borrow()[..], [Call::OpenWith(h, p)] if h == "view" && p.len() == n)
+    );
+}
+
+#[test]
+fn declining_the_many_files_question_launches_nothing() {
+    let (mut host, fake) = host();
+    let n = OPEN_CONFIRM_THRESHOLD + 1;
+    let targets: Vec<_> = (0..n)
+        .map(|i| target(&format!("/srv/{i}"), &format!("/mnt/{i}")))
+        .collect();
+    for i in 0..n {
+        fake.handlers
+            .borrow_mut()
+            .insert(format!("/mnt/{i}").into(), vec![handler("view", false)]);
+    }
+    let events = host.execute(Cmd::OpenWith { targets });
+    let [HostEvent::ChooseHandler { id, .. }] = &events[..] else {
+        panic!()
+    };
+    let events = host.open_with(*id, "view");
+    let [HostEvent::ConfirmOpen { id, .. }] = &events[..] else {
+        panic!()
+    };
+    host.cancel_open(*id);
+    assert!(host.confirm_open(*id).is_empty());
+    assert!(fake.calls.borrow().is_empty());
+}
+
+#[test]
+fn the_real_platform_reports_whether_the_os_picker_exists_without_error() {
+    use locate64_gui::desktop::NativePlatform;
+    // True only where the desktop portal answers; either way it is a bool.
+    let _: bool = NativePlatform::default().has_system_open_with_dialog();
+}
+
+#[test]
+fn choose_another_app_is_offered_only_for_a_single_file() {
+    let (mut host, _fake) = host();
+    let ask =
+        |host: &mut ActionHost<Fake>, targets| match &host.execute(Cmd::OpenWith { targets })[..] {
+            [
+                HostEvent::ChooseHandler {
+                    can_choose_other, ..
+                },
+            ] => *can_choose_other,
+            other => panic!("{other:?}"),
+        };
+    assert!(ask(&mut host, vec![target("/srv/a", "/mnt/a")]));
+    assert!(!ask(
+        &mut host,
+        vec![target("/srv/a", "/mnt/a"), target("/srv/b", "/mnt/b")]
+    ));
 }

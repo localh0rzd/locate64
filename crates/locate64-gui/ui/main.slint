@@ -241,6 +241,45 @@ export component ConfirmWindow inherits Window {
     }
 }
 
+export struct HandlerLine {
+    label: string,
+    /// A theme icon name or image path. Not drawn yet.
+    // TODO(desktop-integration/06): draw the handler's icon.
+    icon: string,
+}
+
+export component OpenWithWindow inherits Window {
+    title: "Open with";
+    background: Pal.window;
+    in property <bool> dark;
+    init => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    changed dark => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    in property <[HandlerLine]> handlers;
+    in property <bool> can-choose-other;
+    in property <string> none-text;
+    in property <string> other-text;
+    in property <string> cancel-text;
+    callback picked(int);
+    callback other();
+    callback cancelled();
+    preferred-width: 320px;
+    VerticalLayout {
+        padding: 16px;
+        spacing: 8px;
+        if root.handlers.length == 0 : Text { text: root.none-text; wrap: word-wrap; }
+        for h[i] in root.handlers : Button {
+            text: h.label;
+            clicked => { root.picked(i); }
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            if root.can-choose-other : Button { text: root.other-text; clicked => { root.other(); } }
+            Button { text: root.cancel-text; clicked => { root.cancelled(); } }
+        }
+    }
+}
+
 export component MainWindow inherits Window {
     title: "locate64";
     background: Pal.window;
