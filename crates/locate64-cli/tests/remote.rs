@@ -154,12 +154,15 @@ impl World {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child
+        // a run that fails on its arguments may exit before reading stdin
+        if let Err(e) = child
             .stdin
             .take()
             .unwrap()
             .write_all(stdin.unwrap_or("").as_bytes())
-            .unwrap();
+        {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+        }
         child.wait_with_output().unwrap()
     }
 

@@ -219,6 +219,39 @@ impl Harness {
         assert_eq!(r.status(), 202);
     }
 
+    /// Waits until the Database has no Update in progress; its events are
+    /// all published by then.
+    async fn wait_until_idle(&self, database: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let v: Value = self
+                .http
+                .get(format!("{}/api/v1/databases", self.base))
+                .bearer_auth(&self.admin)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let state = v
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["name"] == database)
+                .unwrap()["update_state"]
+                .clone();
+            if state != "queued" && state != "running" {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the Update did not finish"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     async fn index_version(&self, database: &str) -> u64 {
         let v: Value = self
             .http
@@ -332,21 +365,32 @@ async fn a_gap_beyond_the_replay_buffer_sends_a_resync_event() {
         ..EventSettings::default()
     })
     .await;
-    let mut first = h.subscribe(&h.admin, None).await;
+    // No live stream reads this Update: one that falls behind by more than
+    // the buffer gets a `resync` in place of the events it missed, which
+    // would make this test depend on scheduling.
     h.update("main").await;
-    let all = first.until("index_updated").await;
-    assert!(all.len() > 2);
-    let first_id = all[0].id.clone().unwrap();
+    h.wait_until_idle("main").await;
+    // an id from another run gives a `resync` with the newest id of this run
+    let mut probe = h.subscribe(&h.admin, Some("other-1")).await;
+    let latest = probe.event(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(latest.name, "resync");
+    let latest = latest.id.unwrap();
+    assert!(
+        seq(&latest) > 3,
+        "the Update published more events than the buffer holds"
+    );
+    let first_id = format!("{}-1", latest.rsplit_once('-').unwrap().0);
 
     let mut again = h.subscribe(&h.admin, Some(&first_id)).await;
     let e = again.event(Duration::from_secs(5)).await.unwrap();
     assert_eq!(e.name, "resync");
     // the stream carries on from the newest event
-    let latest = all.last().unwrap().id.clone().unwrap();
     assert_eq!(e.id.as_deref(), Some(latest.as_str()));
     h.update("main").await;
-    let next = again.until("index_updated").await;
-    assert!(seq(next[0].id.as_ref().unwrap()) > seq(&latest));
+    // the next event, whatever it is (a `resync` too if this stream lags),
+    // is newer
+    let next = again.event(Duration::from_secs(10)).await.unwrap();
+    assert!(seq(next.id.as_ref().unwrap()) > seq(&latest));
 }
 
 #[tokio::test]

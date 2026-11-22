@@ -960,7 +960,10 @@ fn the_binary_renders_an_svg_in_its_hidden_mode() {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(input).unwrap();
+        // a run that fails on its arguments may exit before reading stdin
+        if let Err(e) = child.stdin.take().unwrap().write_all(input) {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+        }
         child.wait_with_output().unwrap()
     };
     let out = run(&["__svg-render", "128", "1000000", "5"], svg);
