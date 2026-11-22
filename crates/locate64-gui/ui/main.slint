@@ -1,4 +1,5 @@
-import { ListView, CheckBox, Button, Slider, ScrollView } from "std-widgets.slint";
+import { Pal } from "pal.slint";
+import { ListView, Palette, CheckBox, Button, Slider, ScrollView } from "std-widgets.slint";
 export { SettingsWindow, SettingsLine, LineKind, Preset, ServerRowData } from "settings.slint";
 
 export struct SegmentData {
@@ -101,7 +102,7 @@ component Segments inherits Rectangle {
         for s in root.segments : Text {
             text: s.text;
             font-weight: s.highlighted ? 700 : 400;
-            color: s.highlighted ? #1a5fb4 : black;
+            color: s.highlighted ? Pal.accent : Pal.text;
             vertical-alignment: center;
         }
     }
@@ -119,8 +120,8 @@ component Chip inherits Rectangle {
     height: 24px;
     border-radius: 12px;
     border-width: 1px;
-    border-color: data.kind == ChipKind.set ? #1a5fb4 : #999999;
-    background: data.kind == ChipKind.set ? #dbe8fb : data.kind == ChipKind.custom ? #f3e3c8 : transparent;
+    border-color: data.kind == ChipKind.set ? Pal.accent : Pal.border;
+    background: data.kind == ChipKind.set ? Pal.chip-set : data.kind == ChipKind.custom ? Pal.chip-custom : transparent;
     HorizontalLayout {
         padding-left: 10px;
         padding-right: 10px;
@@ -165,8 +166,8 @@ component ViewButton inherits Rectangle {
     width: 80px;
     height: 24px;
     border-width: 1px;
-    border-color: #999999;
-    background: root.active ? #dbe8fb : transparent;
+    border-color: Pal.border;
+    background: root.active ? Pal.chip-set : transparent;
     // TODO(fluent)
     Text { text: root.label; vertical-alignment: center; horizontal-alignment: center; }
     TouchArea { clicked => { root.clicked(); } }
@@ -204,12 +205,12 @@ component MenuItem inherits Rectangle {
     callback activated();
     callback hint(string);
     height: 24px;
-    background: ta.has-hover && root.enabled ? #e0e8f5 : transparent;
+    background: ta.has-hover && root.enabled ? Pal.hover : transparent;
     Text {
         x: 8px;
         text: root.label;
         vertical-alignment: center;
-        color: root.enabled ? black : #888888;
+        color: root.enabled ? Pal.text : Pal.muted;
     }
     ta := TouchArea {
         clicked => { if root.enabled { root.activated(); } }
@@ -219,6 +220,10 @@ component MenuItem inherits Rectangle {
 
 export component ConfirmWindow inherits Window {
     title: "locate64";
+    background: Pal.window;
+    in property <bool> dark;
+    init => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    changed dark => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     in property <string> question;
     callback confirmed();
     callback cancelled();
@@ -238,6 +243,9 @@ export component ConfirmWindow inherits Window {
 
 export component MainWindow inherits Window {
     title: "locate64";
+    background: Pal.window;
+    in-out property <bool> dark;
+    changed dark => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     preferred-width: 960px;
     preferred-height: 640px;
 
@@ -391,7 +399,7 @@ export component MainWindow inherits Window {
     public function close-context() { ctx.close(); }
     callback row-context(string, string, length, length);
 
-    init => { input.focus(); }
+    init => { input.focus(); Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
 
     FocusScope {
       // Every key reaches the model first; widgets still get the ones it does not claim.
@@ -416,7 +424,7 @@ export component MainWindow inherits Window {
             changed has-focus => { if self.has-focus { root.focus-moved(FocusArea.sidebar); } }
             Rectangle {
                 border-width: side-fs.has-focus ? 2px : 0px;
-                border-color: #1a5fb4;
+                border-color: Pal.accent;
             }
             VerticalLayout {
             spacing: 2px;
@@ -439,7 +447,7 @@ export component MainWindow inherits Window {
                         x: parent.width - 180px;
                         y: parent.height;
                         width: 180px;
-                        Rectangle { background: #ffffff; border-width: 1px; border-color: #999999; }
+                        Rectangle { background: Pal.field; border-width: 1px; border-color: Pal.border; }
                         VerticalLayout {
                             for item[j] in line.menu-labels : MenuItem {
                                 label: item;
@@ -456,7 +464,7 @@ export component MainWindow inherits Window {
                 }
                 if !line.is-header && line.unreachable : Text {
                     text: "\u{26a0}";
-                    color: #c0392b;
+                    color: Pal.error;
                 }
                 if !line.is-header && line.detail != "" : Text {
                     text: line.detail;
@@ -472,7 +480,7 @@ export component MainWindow inherits Window {
             }
             for saved[i] in root.saved-lines : Rectangle {
                 height: 22px;
-                background: saved-ta.has-hover ? #e0e8f5 : transparent;
+                background: saved-ta.has-hover ? Pal.hover : transparent;
                 Text {
                     x: 4px;
                     text: (saved.active ? "\u{2605} " : "\u{2606} ") + saved.text + (saved.store != "" ? " (" + saved.store + ")" : "");
@@ -507,7 +515,7 @@ export component MainWindow inherits Window {
                     horizontal-stretch: 1;
                     height: 32px;
                     border-width: input.has-focus ? 2px : 1px;
-                    border-color: root.query-error != "" ? #c0392b : input.has-focus ? #1a5fb4 : #999999;
+                    border-color: root.query-error != "" ? Pal.error : input.has-focus ? Pal.accent : Pal.border;
                     border-radius: 4px;
                     clip: true;
                     input := TextInput {
@@ -525,7 +533,7 @@ export component MainWindow inherits Window {
                     if root.query-text == "" : Text {
                         x: 8px;
                         text: "Search";
-                        color: #888888;
+                        color: Pal.muted;
                         vertical-alignment: center;
                     }
                 }
@@ -534,11 +542,11 @@ export component MainWindow inherits Window {
                     width: 32px;
                     height: 32px;
                     border-width: 1px;
-                    border-color: #999999;
+                    border-color: Pal.border;
                     border-radius: 4px;
                     Text {
                         text: "\u{2606}";
-                        color: root.can-save ? black : #aaaaaa;
+                        color: root.can-save ? Pal.text : Pal.disabled;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -551,7 +559,7 @@ export component MainWindow inherits Window {
                         y: parent.height;
                         width: 240px;
                         close-policy: close-on-click-outside;
-                        Rectangle { background: #ffffff; border-width: 1px; border-color: #999999; }
+                        Rectangle { background: Pal.field; border-width: 1px; border-color: Pal.border; }
                         VerticalLayout {
                             padding: 6px;
                             spacing: 4px;
@@ -560,7 +568,7 @@ export component MainWindow inherits Window {
                             Rectangle {
                                 height: 26px;
                                 border-width: 1px;
-                                border-color: #999999;
+                                border-color: Pal.border;
                                 name-input := TextInput {
                                     x: 4px;
                                     width: parent.width - 8px;
@@ -583,7 +591,7 @@ export component MainWindow inherits Window {
 
             if root.query-error != "" : Text {
                 text: root.query-error;
-                color: #c0392b;
+                color: Pal.error;
                 font-size: 11px;
             }
 
@@ -593,9 +601,9 @@ export component MainWindow inherits Window {
                 for text[i] in root.suggestions : Rectangle {
                     height: root.row-height;
                     border-width: 1px;
-                    border-color: #999999;
+                    border-color: Pal.border;
                     border-radius: 4px;
-                    background: i == 0 ? #e0e8f5 : transparent;
+                    background: i == 0 ? Pal.hover : transparent;
                     Text { x: 8px; text: text; vertical-alignment: center; }
                     min-width: 80px;
                     TouchArea {
@@ -636,7 +644,7 @@ export component MainWindow inherits Window {
                     filter-popup := PopupWindow {
                         y: parent.height;
                         width: 120px;
-                        Rectangle { background: #ffffff; border-width: 1px; border-color: #999999; }
+                        Rectangle { background: Pal.field; border-width: 1px; border-color: Pal.border; }
                         VerticalLayout {
                             for name in root.filter-menu : MenuItem {
                                 label: name;
@@ -682,7 +690,7 @@ export component MainWindow inherits Window {
                         y: parent.height;
                         x: parent.width - 120px;
                         width: 120px;
-                        Rectangle { background: #ffffff; border-width: 1px; border-color: #999999; }
+                        Rectangle { background: Pal.field; border-width: 1px; border-color: Pal.border; }
                         VerticalLayout {
                             for name[i] in root.addable-columns : MenuItem {
                                 label: name;
@@ -694,21 +702,21 @@ export component MainWindow inherits Window {
             }
             if root.chip-notice != "" : Text {
                 text: root.chip-notice;
-                color: #c0392b;
+                color: Pal.error;
                 font-size: 11px;
             }
 
             if root.notice != "" : Text {
                 text: root.notice;
-                color: #c0392b;
+                color: Pal.error;
             }
             if root.saved-notice != "" : Text {
                 text: root.saved-notice;
-                color: #c0392b;
+                color: Pal.error;
             }
             if root.warning != "" : Text {
                 text: "\u{26a0} " + root.warning;
-                color: #c0392b;
+                color: Pal.error;
             }
 
             // Action bar: empty while nothing is selected.
@@ -718,12 +726,12 @@ export component MainWindow inherits Window {
                     width: 110px;
                     height: 26px;
                     border-width: 1px;
-                    border-color: #999999;
+                    border-color: Pal.border;
                     border-radius: 4px;
-                    background: ta.has-hover && a.enabled ? #e0e8f5 : transparent;
+                    background: ta.has-hover && a.enabled ? Pal.hover : transparent;
                     Text {
                         text: a.label;
-                        color: a.enabled ? black : #888888;
+                        color: a.enabled ? Pal.text : Pal.muted;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -761,7 +769,7 @@ export component MainWindow inherits Window {
                 changed has-focus => { if self.has-focus { root.focus-moved(FocusArea.results); } }
                 Rectangle {
                     border-width: fs.has-focus ? 2px : 0px;
-                    border-color: #1a5fb4;
+                    border-color: Pal.accent;
                 }
                 if root.show-message : Text {
                     text: root.message;
@@ -775,14 +783,14 @@ export component MainWindow inherits Window {
                         if root.start-history.length > 0 : Text { text: "Recent History"; font-weight: 700; }
                         for h[i] in root.start-history : Rectangle {
                             height: 22px;
-                            background: start-h-ta.has-hover ? #e0e8f5 : transparent;
+                            background: start-h-ta.has-hover ? Pal.hover : transparent;
                             Text { x: 4px; text: h; vertical-alignment: center; overflow: elide; }
                             start-h-ta := TouchArea { clicked => { root.start-history-chosen(i); } }
                         }
                         if root.start-saved.length > 0 : Text { text: "Saved searches"; font-weight: 700; }
                         for saved[i] in root.start-saved : Rectangle {
                             height: 22px;
-                            background: start-s-ta.has-hover ? #e0e8f5 : transparent;
+                            background: start-s-ta.has-hover ? Pal.hover : transparent;
                             Text {
                                 x: 4px;
                                 text: saved.text + "   " + saved.tooltip + (saved.store != "" ? "   (" + saved.store + ")" : "");
@@ -814,9 +822,9 @@ export component MainWindow inherits Window {
                         alignment: start;
                         for tile in trow.tiles : Rectangle {
                             width: root.thumb-size * 1px;
-                            background: tile.selected ? #cfe3ff : transparent;
+                            background: tile.selected ? Pal.selected : transparent;
                             border-width: tile.focused ? 1px : 0px;
-                            border-color: #1a5fb4;
+                            border-color: Pal.accent;
                             tile-ta := TouchArea {
                                 pointer-event(e) => {
                                     if e.kind == PointerEventKind.move {
@@ -836,11 +844,11 @@ export component MainWindow inherits Window {
                                 spacing: 4px;
                                 Rectangle {
                                     height: root.thumb-size * 1px;
-                                    background: #e4e4e4;
+                                    background: Pal.thumb;
                                     border-radius: 4px;
                                     Text {
                                         text: tile.folder ? "DIR" : "FILE";
-                                        color: #777777;
+                                        color: Pal.muted;
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
                                     }
@@ -867,9 +875,9 @@ export component MainWindow inherits Window {
                     }
                     for row in root.rows : Rectangle {
                         height: root.row-height;
-                        background: row.selected ? #cfe3ff : transparent;
+                        background: row.selected ? Pal.selected : transparent;
                         border-width: row.focused ? 1px : 0px;
-                        border-color: #1a5fb4;
+                        border-color: Pal.accent;
                         row-ta := TouchArea {
                             pointer-event(e) => {
                                 if e.kind == PointerEventKind.move {
@@ -937,7 +945,7 @@ export component MainWindow inherits Window {
                     width: 130px;
                     height: 24px;
                     border-radius: 12px;
-                    background: #1a5fb4;
+                    background: Pal.accent;
                     Text { text: root.new-above-text; color: white; vertical-alignment: center; horizontal-alignment: center; }
                     TouchArea { clicked => { root.new-above-clicked(); } }
                 }
@@ -945,7 +953,7 @@ export component MainWindow inherits Window {
               // Preview pane: a splitter and the focused Hit's details.
               if root.preview-open : Rectangle {
                 width: 6px;
-                background: split-ta.has-hover || root.dragging ? #1a5fb4 : #cccccc;
+                background: split-ta.has-hover || root.dragging ? Pal.accent : Pal.splitter;
                 split-ta := TouchArea {
                     mouse-cursor: ew-resize;
                     pointer-event(e) => {
@@ -968,22 +976,22 @@ export component MainWindow inherits Window {
               }
               if root.preview-open : Rectangle {
                 width: root.live-preview-width;
-                background: #f6f6f6;
+                background: Pal.panel;
                 clip: true;
                 VerticalLayout {
                     padding: 10px;
                     spacing: 6px;
                     if root.preview-has-target : Rectangle {
                         height: 120px;
-                        background: #e4e4e4;
+                        background: Pal.thumb;
                         border-radius: 6px;
-                        Text { text: root.preview-glyph; color: #777777; horizontal-alignment: center; vertical-alignment: center; }
+                        Text { text: root.preview-glyph; color: Pal.muted; horizontal-alignment: center; vertical-alignment: center; }
                     }
                     if root.preview-has-target : Text { text: root.preview-name; font-weight: 700; wrap: word-wrap; }
                     if root.preview-has-target : Text { text: root.preview-details; wrap: word-wrap; }
-                    if root.preview-has-target : Text { text: root.preview-path; font-size: 11px; color: #555555; wrap: word-wrap; }
+                    if root.preview-has-target : Text { text: root.preview-path; font-size: 11px; color: Pal.subtle; wrap: word-wrap; }
                     // TODO(fluent)
-                    if !root.preview-has-target : Text { text: "Select a Hit to preview it"; color: #888888; wrap: word-wrap; }
+                    if !root.preview-has-target : Text { text: "Select a Hit to preview it"; color: Pal.muted; wrap: word-wrap; }
                     Rectangle { vertical-stretch: 1; }
                 }
               }
@@ -999,7 +1007,7 @@ export component MainWindow inherits Window {
                 if root.streaming : Rectangle {
                     width: 60px;
                     border-width: 1px;
-                    border-color: #999999;
+                    border-color: Pal.border;
                     border-radius: 4px;
                     // TODO(fluent)
                     Text { text: "Cancel"; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
@@ -1017,14 +1025,14 @@ export component MainWindow inherits Window {
         width: query-box.width;
         height: root.history-height;
         z: 20;
-        background: #ffffff;
+        background: Pal.field;
         border-width: 1px;
-        border-color: #999999;
+        border-color: Pal.border;
         ListView {
             content-y <=> root.history-content-y;
             for text[i] in root.history-entries : Rectangle {
                 height: root.row-height;
-                background: i == root.history-highlight ? #e0e8f5 : transparent;
+                background: i == root.history-highlight ? Pal.hover : transparent;
                 Text { x: 8px; text: text; vertical-alignment: center; overflow: elide; }
                 TouchArea {
                     // Pressing, not clicking: focus must not leave the field first.
@@ -1043,7 +1051,7 @@ export component MainWindow inherits Window {
         x: root.ctx-x;
         y: root.ctx-y;
         width: 160px;
-        Rectangle { background: #ffffff; border-width: 1px; border-color: #999999; }
+        Rectangle { background: Pal.field; border-width: 1px; border-color: Pal.border; }
         VerticalLayout {
             for a[i] in root.context-actions : MenuItem {
                 label: a.label;

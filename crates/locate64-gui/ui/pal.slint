@@ -1,0 +1,21 @@
+// The window colours for the light and dark schemes. Each window binds
+// `dark` to its own property, which the host sets from the OS theme.
+export global Pal {
+    in-out property <bool> dark;
+    out property <color> window: dark ? #242424 : #fafafa;
+    out property <color> text: dark ? #eeeeee : #000000;
+    out property <color> field: dark ? #303030 : #ffffff;
+    out property <color> panel: dark ? #2b2b2b : #f6f6f6;
+    out property <color> border: dark ? #666666 : #999999;
+    out property <color> muted: dark ? #aaaaaa : #888888;
+    out property <color> subtle: dark ? #bbbbbb : #555555;
+    out property <color> disabled: dark ? #777777 : #aaaaaa;
+    out property <color> accent: dark ? #62a0ea : #1a5fb4;
+    out property <color> error: dark ? #ff7b6b : #c0392b;
+    out property <color> hover: dark ? #3a4660 : #e0e8f5;
+    out property <color> selected: dark ? #2f4a75 : #cfe3ff;
+    out property <color> chip-set: dark ? #2f4a75 : #dbe8fb;
+    out property <color> chip-custom: dark ? #5a4a2c : #f3e3c8;
+    out property <color> thumb: dark ? #3a3a3a : #e4e4e4;
+    out property <color> splitter: dark ? #4a4a4a : #cccccc;
+}

@@ -39,9 +39,10 @@ pub use credentials::{
 pub use managed::{ManagedBy, ManagedUser};
 use preferences::PreferencesSection;
 pub use preferences::{
-    AppearanceView, HISTORY_LIMIT_DEFAULT, HISTORY_LIMIT_MAX, HistoryView, MountLimitView,
-    THUMBNAIL_LIMIT_DEFAULT_MB, THUMBNAIL_LIMIT_MAX_MB, Theme, ThumbnailSettings, ThumbnailsView,
-    opens_settings, thumbnail_settings, thumbnail_settings_from_text,
+    AppearanceView, ColorScheme, HISTORY_LIMIT_DEFAULT, HISTORY_LIMIT_MAX, HistoryView,
+    MountLimitView, THUMBNAIL_LIMIT_DEFAULT_MB, THUMBNAIL_LIMIT_MAX_MB, Theme, ThumbnailSettings,
+    ThumbnailsView, language_from_text, opens_settings, theme_from_text, thumbnail_settings,
+    thumbnail_settings_from_text, try_theme_from_text,
 };
 use remap::{RemapChange, RemapSection, problem_message, write_rules};
 pub use remap::{
@@ -517,6 +518,10 @@ pub enum SettingsWindowEvent {
     /// A theme was picked. Writes `[appearance] theme` at once and emits
     /// `ThemeChanged`.
     ThemeChosen(Theme),
+    /// The OS's light/dark preference, at start and whenever it changes. A
+    /// `System` theme follows it: emits `ColorSchemeChanged` when the colours
+    /// in use change.
+    OsColorSchemeChanged(ColorScheme),
     /// A language was picked, or `None` for "follow the OS or browser"
     /// (removes the key). Writes `[appearance] language` at once and emits
     /// `LanguageChanged` when the language in use changes.
@@ -1128,6 +1133,12 @@ pub enum SettingsWindowCommand {
         /// The new theme.
         theme: Theme,
     },
+    /// The colours in effect changed (the theme, or the OS preference under
+    /// the `System` theme).
+    ColorSchemeChanged {
+        /// The colours now in use.
+        scheme: ColorScheme,
+    },
     /// The language in effect changed.
     LanguageChanged {
         /// The new language.
@@ -1668,6 +1679,9 @@ impl SettingsWindow {
                 if self.preferences.choose_theme(&mut self.applied, theme) {
                     self.write_applied();
                 }
+            }
+            SettingsWindowEvent::OsColorSchemeChanged(scheme) => {
+                self.preferences.set_os_scheme(scheme);
             }
             SettingsWindowEvent::LanguageChosen(language) => {
                 if self
@@ -2422,6 +2436,10 @@ impl SettingsWindow {
         if now.theme != self.announced.theme {
             self.commands
                 .push(SettingsWindowCommand::ThemeChanged { theme: now.theme });
+        }
+        if now.scheme != self.announced.scheme {
+            self.commands
+                .push(SettingsWindowCommand::ColorSchemeChanged { scheme: now.scheme });
         }
         if now.language != self.announced.language {
             self.commands.push(SettingsWindowCommand::LanguageChanged {

@@ -269,9 +269,11 @@ impl SettingsHost {
             SettingsWindowCommand::LoadRemapRules { .. } => Vec::new(),
             // Web only: the desktop keeps Remap rules in the config.
             SettingsWindowCommand::StoreRemapRules { .. } => Vec::new(),
-            // TODO(settings-window/16): restyle and re-localise the open windows, and clear the
-            // saved search History (stored by the search-window host).
+            // The windows' colours follow in settings_app.rs.
+            // TODO(settings-window/16): re-localise the open windows, and clear the saved
+            // search History (stored by the search-window host).
             SettingsWindowCommand::ThemeChanged { .. }
+            | SettingsWindowCommand::ColorSchemeChanged { .. }
             | SettingsWindowCommand::LanguageChanged { .. }
             | SettingsWindowCommand::ClearHistory => Vec::new(),
             // The window closes itself (settings_app.rs); the host has nothing to do.

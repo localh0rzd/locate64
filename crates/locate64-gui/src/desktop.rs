@@ -4,10 +4,12 @@
 //! model has already remapped every path it hands over.
 
 use locate64_core::search_window::{ActionTarget, Message, SearchWindowCommand};
+use locate64_core::settings_window::{ColorScheme, SettingsWindowEvent};
 use std::path::PathBuf;
 
 #[cfg(target_os = "linux")]
 mod linux;
+pub mod os_appearance;
 #[cfg(target_os = "linux")]
 pub use linux::LinuxPlatform;
 
@@ -19,7 +21,9 @@ pub type NativePlatform = LinuxPlatform;
 #[cfg(not(target_os = "linux"))]
 pub type NativePlatform = Unsupported;
 
-/// A platform that does nothing and fails every call.
+/// The platform on OSes without file, clipboard or URL commands yet: those
+/// calls fail. Its theme and locale do work (command line tools, see
+/// `os_appearance::command_line`).
 #[derive(Default)]
 pub struct Unsupported;
 
@@ -32,6 +36,27 @@ impl DesktopPlatform for Unsupported {
     }
     fn copy_paths(&self, _: &str) -> Result<(), PlatformError> {
         Err(PlatformError::Failed)
+    }
+    // Windows and macOS: theme and locale through the OS's command line tools.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn watch_theme(&self, on_change: Box<dyn Fn(ColorScheme) + Send>) {
+        // TODO: polling is a stopgap. Windows: RegNotifyChangeKeyValue on the
+        // Personalize key (or WM_SETTINGCHANGE); macOS: observe
+        // AppleInterfaceThemeChangedNotification.
+        os_appearance::poll_theme(
+            std::time::Duration::from_secs(2),
+            || true,
+            os_appearance::command_line::theme,
+            on_change,
+        );
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    fn locale(&self) -> Option<String> {
+        os_appearance::command_line::locale()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fn locale(&self) -> Option<String> {
+        os_appearance::locale_from_env()
     }
 }
 
@@ -80,6 +105,38 @@ pub trait DesktopPlatform {
     fn open_url(&self, _url: &str) -> Result<(), PlatformError> {
         Err(PlatformError::Failed)
     }
+    /// Starts watching the OS's light/dark preference without blocking the
+    /// caller: on a thread of its own the platform reads the current value
+    /// and calls `on_change` with it, then again at each change, for the rest
+    /// of the process. Until the first call (or on a platform that cannot
+    /// tell) the scheme is light.
+    fn watch_theme(&self, _on_change: Box<dyn Fn(ColorScheme) + Send>) {}
+    /// The OS UI language code (`de-DE`, `en_US.UTF-8`), if known; the model
+    /// maps it to a supported language and falls back to English.
+    fn locale(&self) -> Option<String> {
+        None
+    }
+}
+
+/// Feeds the OS colour scheme, as the model event, to `send` whenever the
+/// platform reports it (first at its first read). `send` may be called from
+/// any thread; this does not block.
+pub fn forward_os_theme<P: DesktopPlatform>(
+    platform: &P,
+    send: impl Fn(SettingsWindowEvent) + Send + 'static,
+) {
+    platform.watch_theme(Box::new(move |scheme| {
+        send(SettingsWindowEvent::OsColorSchemeChanged(scheme))
+    }));
+}
+
+/// The OS UI language code, read once per process (it is cheap, but may run
+/// a tool on macOS).
+pub fn native_locale() -> Option<String> {
+    static LOCALE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    LOCALE
+        .get_or_init(|| NativePlatform::default().locale())
+        .clone()
 }
 
 /// What the host loop asks the window to show.

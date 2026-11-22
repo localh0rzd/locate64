@@ -1,4 +1,5 @@
-import { LineEdit, CheckBox, Button, ScrollView } from "std-widgets.slint";
+import { Pal } from "pal.slint";
+import { LineEdit, CheckBox, Button, ScrollView, Palette } from "std-widgets.slint";
 
 // Which controls a line of the Databases section has (see settings_rows.rs).
 export enum LineKind { database-name, scan-path, published-path, exclude, root-tools, database-tools }
@@ -39,6 +40,10 @@ export struct ServerRowData {
 
 export component SettingsWindow inherits Window {
     title: "locate64 Settings";
+    background: Pal.window;
+    in property <bool> dark;
+    init => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    changed dark => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     preferred-width: 640px;
     preferred-height: 560px;
 
@@ -130,7 +135,7 @@ export component SettingsWindow inherits Window {
             spacing: 10px;
             alignment: start;
 
-            if root.external-error != "" : Text { text: root.external-error; color: #c0392b; wrap: word-wrap; }
+            if root.external-error != "" : Text { text: root.external-error; color: Pal.error; wrap: word-wrap; }
             HorizontalLayout {
                 alignment: end;
                 Button { text: "Open config file"; enabled: root.open-config-enabled; clicked => { root.open-config(); } }
@@ -205,11 +210,11 @@ export component SettingsWindow inherits Window {
                         Button { text: "Remove Database"; clicked => { root.remove-database(i); } }
                     }
                 }
-                if line.error != "" : Text { text: line.error; color: #c0392b; wrap: word-wrap; }
+                if line.error != "" : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
             }
             Button { text: "Add Database"; clicked => { root.add-database(); } }
-            if root.form-errors != "" : Text { text: root.form-errors; color: #c0392b; wrap: word-wrap; }
-            if root.config-error != "" : Text { text: root.config-error; color: #c0392b; wrap: word-wrap; }
+            if root.form-errors != "" : Text { text: root.form-errors; color: Pal.error; wrap: word-wrap; }
+            if root.config-error != "" : Text { text: root.config-error; color: Pal.error; wrap: word-wrap; }
             HorizontalLayout {
                 spacing: 6px;
                 alignment: end;
@@ -259,7 +264,7 @@ export component SettingsWindow inherits Window {
             }
             if root.revoke-error != "" : VerticalLayout {
                 spacing: 4px;
-                Text { text: root.revoke-error; color: #c0392b; wrap: word-wrap; }
+                Text { text: root.revoke-error; color: Pal.error; wrap: word-wrap; }
                 HorizontalLayout {
                     spacing: 6px;
                     Button { text: "Proceed anyway"; clicked => { root.proceed-without-revoking(); } }
@@ -269,11 +274,11 @@ export component SettingsWindow inherits Window {
 
             Text { text: "Add a Server"; font-weight: 700; }
             url-field := LineEdit { placeholder-text: "http://server.example"; }
-            if root.url-error != "" : Text { text: root.url-error; color: #c0392b; }
+            if root.url-error != "" : Text { text: root.url-error; color: Pal.error; }
             user-field := LineEdit { placeholder-text: "User name"; }
             password-field := LineEdit { placeholder-text: "Password"; input-type: password; }
             if root.token-note != "" : Text { text: root.token-note; font-size: 11px; wrap: word-wrap; }
-            if root.sign-in-error != "" : Text { text: root.sign-in-error; color: #c0392b; wrap: word-wrap; }
+            if root.sign-in-error != "" : Text { text: root.sign-in-error; color: Pal.error; wrap: word-wrap; }
             Button {
                 text: root.sign-in-label;
                 enabled: root.sign-in-enabled;

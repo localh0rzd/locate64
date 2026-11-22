@@ -4,7 +4,9 @@ use locate64_core::search_window::{
     Focus, Platform, SearchWindow, SearchWindowCommand, SearchWindowEvent,
 };
 use locate64_core::search_window::{Source, SourceId};
+use locate64_core::settings_window::language_from_text;
 use locate64_gui::LocalSearcher;
+use locate64_gui::desktop::native_locale;
 use locate64_gui::exists::{Checks, ExistenceChecker};
 use locate64_gui::format::message_text;
 use locate64_gui::history::HistoryFile;
@@ -34,6 +36,7 @@ const MACOS: bool = cfg!(target_os = "macos");
 
 slint::include_modules!();
 
+mod appearance_app;
 mod present;
 mod settings_app;
 mod worker;
@@ -413,10 +416,12 @@ fn main() -> Result<(), slint::PlatformError> {
                 .into_iter()
                 .chain(servers.sources())
                 .collect();
+            let config_text = std::fs::read_to_string(&config_path).unwrap_or_default();
             let window = SearchWindow::new(
                 sources,
                 Platform {
                     macos: MACOS,
+                    language: language_from_text(&config_text, native_locale().as_deref()),
                     ..Platform::default()
                 },
             );
@@ -451,6 +456,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     checked,
                 })
             });
+            appearance_app::start(&ui, config_path.clone(), config_text.clone());
             // Servers added in Settings appear in the sidebar after a restart.
             let notify_ui = ui.as_weak();
             let env = Rc::new(settings_app::Environment {

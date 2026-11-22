@@ -1,7 +1,9 @@
 //! Linux: `xdg-open`, the freedesktop FileManager1 D-Bus service, and the
 //! system clipboard (X11 or Wayland data-control).
 
+use super::os_appearance::{locale_from_env, scheme_from_portal};
 use super::{DesktopPlatform, PlatformError};
+use locate64_core::settings_window::ColorScheme;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -55,6 +57,20 @@ impl DesktopPlatform for LinuxPlatform {
 
     fn open_url(&self, url: &str) -> Result<(), PlatformError> {
         spawn_xdg_open(OsStr::new(url))
+    }
+
+    fn watch_theme(&self, on_change: Box<dyn Fn(ColorScheme) + Send>) {
+        std::thread::spawn(move || {
+            // No portal (no session bus, or no Settings interface): say so once;
+            // the scheme stays light.
+            if let Err(e) = watch_portal_color_scheme(&*on_change) {
+                eprintln!("locate64-gui: not following the OS theme: {e}");
+            }
+        });
+    }
+
+    fn locale(&self) -> Option<String> {
+        locale_from_env()
     }
 
     fn copy_paths(&self, text: &str) -> Result<(), PlatformError> {
@@ -141,6 +157,62 @@ fn spawn_xdg_open(target: &OsStr) -> Result<(), PlatformError> {
             Err(_) => return Err(PlatformError::Failed),
         }
     }
+}
+
+const PORTAL: &str = "org.freedesktop.portal.Desktop";
+const APPEARANCE: &str = "org.freedesktop.appearance";
+
+fn portal_settings() -> zbus::Result<zbus::blocking::Proxy<'static>> {
+    zbus::blocking::Proxy::new(
+        &zbus::blocking::Connection::session()?,
+        PORTAL,
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Settings",
+    )
+}
+
+/// The value of a portal setting, however deeply the portal wrapped it in variants.
+fn portal_u32(value: &zbus::zvariant::Value<'_>) -> Option<u32> {
+    match value {
+        zbus::zvariant::Value::U32(n) => Some(*n),
+        zbus::zvariant::Value::Value(inner) => portal_u32(inner),
+        _ => None,
+    }
+}
+
+/// Reports the portal's colour scheme (`Settings.Read` of
+/// `org.freedesktop.appearance color-scheme`) and then each change of it
+/// (`SettingChanged`). Subscribes before reading, so no change falls between
+/// the two. Blocks; run it on its own thread.
+fn watch_portal_color_scheme(on_change: &dyn Fn(ColorScheme)) -> zbus::Result<()> {
+    let proxy = portal_settings()?;
+    let signals = proxy.receive_signal("SettingChanged")?;
+    let read: zbus::Result<zbus::zvariant::OwnedValue> =
+        proxy.call("Read", &(APPEARANCE, "color-scheme"));
+    match read {
+        Ok(v) => {
+            if let Some(n) = portal_u32(&v) {
+                on_change(scheme_from_portal(n));
+            }
+        }
+        // No appearance key: later changes may still come.
+        Err(e) => eprintln!("locate64-gui: not following the OS theme: {e}"),
+    }
+    for signal in signals {
+        let body = signal.body();
+        let Ok((namespace, key, value)) =
+            body.deserialize::<(String, String, zbus::zvariant::Value)>()
+        else {
+            continue;
+        };
+        if namespace == APPEARANCE
+            && key == "color-scheme"
+            && let Some(n) = portal_u32(&value)
+        {
+            on_change(scheme_from_portal(n));
+        }
+    }
+    Ok(())
 }
 
 /// `org.freedesktop.FileManager1.ShowItems`: one call selecting every file.

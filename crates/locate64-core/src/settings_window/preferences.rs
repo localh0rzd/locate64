@@ -40,7 +40,26 @@ pub enum Theme {
     Dark,
 }
 
+/// What the OS or a fixed theme makes the window look like.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorScheme {
+    /// Light colours.
+    #[default]
+    Light,
+    /// Dark colours.
+    Dark,
+}
+
 impl Theme {
+    /// The colour scheme this theme gives when the OS prefers `os`.
+    pub fn resolve(self, os: ColorScheme) -> ColorScheme {
+        match self {
+            Theme::System => os,
+            Theme::Light => ColorScheme::Light,
+            Theme::Dark => ColorScheme::Dark,
+        }
+    }
+
     /// Every theme, in the picker's order.
     pub const ALL: [Theme; 3] = [Theme::System, Theme::Light, Theme::Dark];
 
@@ -122,6 +141,46 @@ pub fn thumbnail_settings_from_text(text: &str) -> ThumbnailSettings {
         .unwrap_or_default()
 }
 
+/// The language in use: the `[appearance] language` of `doc`, else the one
+/// of the OS locale (`de-DE`, `de_DE.UTF-8`), else English. The flag says
+/// whether it came from the OS.
+fn language_of(doc: &DocumentMut, os_language: Option<&str>) -> (Language, bool) {
+    let chosen = doc
+        .get("appearance")
+        .and_then(|a| a.get("language"))
+        .and_then(Item::as_str)
+        .and_then(Language::from_code);
+    match chosen {
+        Some(l) => (l, false),
+        None => {
+            let os = os_language
+                .and_then(|code| code.split(['-', '_', '.', '@']).next())
+                .and_then(|code| Language::from_code(&code.to_ascii_lowercase()))
+                .unwrap_or_default();
+            (os, true)
+        }
+    }
+}
+
+/// The language in use for config text and the OS locale; unparsable text
+/// counts as no override.
+pub fn language_from_text(text: &str, os_language: Option<&str>) -> Language {
+    let doc = text.parse::<DocumentMut>().unwrap_or_default();
+    language_of(&doc, os_language).0
+}
+
+/// The `[appearance] theme` of config text, or `None` when it does not parse.
+pub fn try_theme_from_text(text: &str) -> Option<Theme> {
+    text.parse::<DocumentMut>().ok().map(|doc| theme(&doc))
+}
+
+/// The `[appearance] theme` of config text; missing or unparsable gives `System`.
+pub fn theme_from_text(text: &str) -> Theme {
+    text.parse::<DocumentMut>()
+        .map(|doc| theme(&doc))
+        .unwrap_or_default()
+}
+
 fn mount_limits(doc: &DocumentMut) -> Vec<MountLimitView> {
     let mut mounts: Vec<MountLimitView> = doc
         .get("thumbnails")
@@ -155,6 +214,8 @@ pub struct AppearanceView {
     pub language: Language,
     /// The language is the OS or browser one, not chosen.
     pub language_from_os: bool,
+    /// The colours in use: the theme resolved against the OS preference.
+    pub color_scheme: ColorScheme,
 }
 
 /// The History part of the section.
@@ -201,6 +262,7 @@ pub struct ThumbnailsView {
 pub(super) struct PreferencesSection {
     no_thumbnails: bool,
     os_language: Option<String>,
+    os_scheme: ColorScheme,
     limit_text: Option<String>,
     limit_error: Option<Message>,
     clear_pending: bool,
@@ -214,6 +276,7 @@ pub(super) struct PreferencesSection {
 pub(super) struct Effective {
     pub theme: Theme,
     pub language: Language,
+    pub scheme: ColorScheme,
 }
 
 impl PreferencesSection {
@@ -229,28 +292,18 @@ impl PreferencesSection {
         Effective {
             theme: theme(doc),
             language: self.language(doc).0,
+            scheme: theme(doc).resolve(self.os_scheme),
         }
+    }
+
+    /// Records what the OS prefers; whether it shows is up to the theme.
+    pub fn set_os_scheme(&mut self, scheme: ColorScheme) {
+        self.os_scheme = scheme;
     }
 
     /// The language in use and whether it is the OS's.
     fn language(&self, doc: &DocumentMut) -> (Language, bool) {
-        let chosen = doc
-            .get("appearance")
-            .and_then(|a| a.get("language"))
-            .and_then(Item::as_str)
-            .and_then(Language::from_code);
-        match chosen {
-            Some(l) => (l, false),
-            None => {
-                let os = self
-                    .os_language
-                    .as_deref()
-                    .and_then(|code| code.split(['-', '_']).next())
-                    .and_then(|code| Language::from_code(&code.to_ascii_lowercase()))
-                    .unwrap_or_default();
-                (os, true)
-            }
-        }
+        language_of(doc, self.os_language.as_deref())
     }
 
     pub fn choose_theme(&mut self, doc: &mut DocumentMut, theme_: Theme) -> bool {
@@ -416,6 +469,7 @@ impl PreferencesSection {
             theme: theme(doc),
             language,
             language_from_os,
+            color_scheme: theme(doc).resolve(self.os_scheme),
         }
     }
 

@@ -3,8 +3,8 @@
 
 use locate64_core::search_window::{Key, Language, Modifiers};
 use locate64_core::settings_window::{
-    Platform, SettingsWindow, SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, Theme,
-    opens_settings,
+    ColorScheme, Platform, SettingsWindow, SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev,
+    Theme, opens_settings,
 };
 
 fn native() -> Platform {
@@ -536,4 +536,72 @@ fn other_keys_or_extra_modifiers_do_not_open_settings() {
         ..Modifiers::default()
     };
     assert!(!opens_settings(Key::Char(','), alt, false));
+}
+
+// --- OS colour scheme ---
+
+#[test]
+fn the_system_theme_follows_the_os_colour_scheme_live() {
+    let mut w = window("");
+    assert_eq!(w.view().appearance.color_scheme, ColorScheme::Light);
+    w.send(Ev::OsColorSchemeChanged(ColorScheme::Dark));
+    let cmds = w.drain_commands();
+    assert!(cmds.contains(&Cmd::ColorSchemeChanged {
+        scheme: ColorScheme::Dark
+    }));
+    assert_eq!(w.view().appearance.color_scheme, ColorScheme::Dark);
+    assert!(no_write(&cmds));
+}
+
+#[test]
+fn a_fixed_theme_ignores_the_os_colour_scheme() {
+    let mut w = window("[appearance]\ntheme = \"light\"\n");
+    w.send(Ev::OsColorSchemeChanged(ColorScheme::Dark));
+    let cmds = w.drain_commands();
+    assert!(cmds.is_empty());
+    assert_eq!(w.view().appearance.color_scheme, ColorScheme::Light);
+}
+
+#[test]
+fn choosing_system_applies_the_os_colour_scheme() {
+    let mut w = window("[appearance]\ntheme = \"light\"\n");
+    w.send(Ev::OsColorSchemeChanged(ColorScheme::Dark));
+    w.send(Ev::ThemeChosen(Theme::System));
+    let cmds = w.drain_commands();
+    assert!(cmds.contains(&Cmd::ColorSchemeChanged {
+        scheme: ColorScheme::Dark
+    }));
+}
+
+#[test]
+fn the_theme_can_be_read_from_config_text_without_a_window() {
+    use locate64_core::settings_window::theme_from_text;
+    assert_eq!(
+        theme_from_text("[appearance]\ntheme = \"dark\"\n"),
+        Theme::Dark
+    );
+    assert_eq!(theme_from_text(""), Theme::System);
+    assert_eq!(theme_from_text("not [ toml"), Theme::System);
+}
+
+#[test]
+fn the_language_in_use_resolves_from_config_text_and_os_locale() {
+    use locate64_core::settings_window::language_from_text;
+    assert_eq!(language_from_text("", Some("de_DE.UTF-8")), Language::De);
+    assert_eq!(language_from_text("", Some("fr_FR")), Language::En);
+    assert_eq!(language_from_text("", None), Language::En);
+    let en = "[appearance]\nlanguage = \"en\"\n";
+    assert_eq!(language_from_text(en, Some("de")), Language::En);
+    assert_eq!(language_from_text("not [ toml", Some("de")), Language::De);
+}
+
+#[test]
+fn a_config_text_that_does_not_parse_has_no_theme() {
+    use locate64_core::settings_window::try_theme_from_text;
+    assert_eq!(try_theme_from_text("not [ toml"), None);
+    assert_eq!(try_theme_from_text(""), Some(Theme::System));
+    assert_eq!(
+        try_theme_from_text("[appearance]\ntheme = \"dark\"\n"),
+        Some(Theme::Dark)
+    );
 }

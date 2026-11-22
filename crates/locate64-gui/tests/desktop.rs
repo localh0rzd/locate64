@@ -1,10 +1,15 @@
 use locate64_core::search_window::{ActionTarget, SearchWindowCommand as Cmd, SourceId};
+use locate64_core::settings_window::{
+    ColorScheme, Platform as SettingsPlatform, SettingsWindow, SettingsWindowCommand,
+};
 use locate64_gui::desktop::{
-    ActionHost, DesktopPlatform, HostEvent, OPEN_CONFIRM_THRESHOLD, PlatformError,
+    ActionHost, DesktopPlatform, HostEvent, OPEN_CONFIRM_THRESHOLD, PlatformError, forward_os_theme,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+
+type ThemeCallback = Box<dyn Fn(ColorScheme) + Send>;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Call {
@@ -17,6 +22,8 @@ enum Call {
 struct Fake {
     calls: Rc<RefCell<Vec<Call>>>,
     fail_with: Rc<RefCell<Option<PlatformError>>>,
+    locale: Rc<RefCell<Option<String>>>,
+    watcher: Rc<RefCell<Option<ThemeCallback>>>,
 }
 
 impl Fake {
@@ -38,6 +45,12 @@ impl DesktopPlatform for Fake {
     }
     fn copy_paths(&self, text: &str) -> Result<(), PlatformError> {
         self.record(Call::CopyPaths(text.to_string()))
+    }
+    fn watch_theme(&self, on_change: Box<dyn Fn(ColorScheme) + Send>) {
+        *self.watcher.borrow_mut() = Some(on_change);
+    }
+    fn locale(&self) -> Option<String> {
+        self.locale.borrow().clone()
     }
 }
 
@@ -338,5 +351,69 @@ fn copy_path_of_a_remapped_and_an_unmapped_hit_gives_one_path_per_line() {
     assert_eq!(
         *fake.calls.borrow(),
         vec![Call::CopyPaths(format!("/mnt/nas/report.txt\n{published}"))]
+    );
+}
+
+fn settings_model(fake: &Fake) -> SettingsWindow {
+    SettingsWindow::new(
+        "",
+        SettingsPlatform {
+            os_language: fake.locale(),
+            ..SettingsPlatform::default()
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn the_os_theme_and_its_live_changes_reach_the_settings_model() {
+    let fake = Fake::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    forward_os_theme(&fake, move |event| tx.send(event).unwrap());
+    let mut model = settings_model(&fake);
+    // nothing is read on the caller's thread
+    assert_eq!(rx.try_iter().count(), 0);
+    let report = |scheme| (fake.watcher.borrow().as_ref().expect("watching"))(scheme);
+
+    // the platform's first read, from its own thread
+    report(ColorScheme::Dark);
+    for event in rx.try_iter() {
+        model.send(event);
+    }
+    assert_eq!(model.view().appearance.color_scheme, ColorScheme::Dark);
+    model.drain_commands();
+
+    // the OS flips to light while the window is open
+    report(ColorScheme::Light);
+    for event in rx.try_iter() {
+        model.send(event);
+    }
+    assert!(
+        model
+            .drain_commands()
+            .contains(&SettingsWindowCommand::ColorSchemeChanged {
+                scheme: ColorScheme::Light
+            })
+    );
+}
+
+#[test]
+fn a_german_os_locale_selects_german_and_others_fall_back_to_english() {
+    use locate64_core::search_window::Language;
+    let fake = Fake::default();
+    *fake.locale.borrow_mut() = Some("de_DE.UTF-8".into());
+    assert_eq!(
+        settings_model(&fake).view().appearance.language,
+        Language::De
+    );
+    *fake.locale.borrow_mut() = Some("fr_FR.UTF-8".into());
+    assert_eq!(
+        settings_model(&fake).view().appearance.language,
+        Language::En
+    );
+    *fake.locale.borrow_mut() = None;
+    assert_eq!(
+        settings_model(&fake).view().appearance.language,
+        Language::En
     );
 }

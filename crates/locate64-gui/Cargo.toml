@@ -41,7 +41,7 @@ tempfile = "3.27.0"
 
 [target.'cfg(windows)'.dependencies]
 # GetDriveType, to tell network drives from local ones.
-windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_System_WindowsProgramming"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Globalization", "Win32_Storage_FileSystem", "Win32_System_WindowsProgramming"] }
 
 [build-dependencies]
 slint-build = "=1.19.0"

@@ -7,7 +7,7 @@ use locate64_core::settings_window::{
     SettingsWindowEvent as Ev,
 };
 use locate64_gui::config_watch::{ConfigPoller, watch};
-use locate64_gui::desktop::NativePlatform;
+use locate64_gui::desktop::{NativePlatform, native_locale};
 use locate64_gui::format::{
     connection_text, database_removal_prompt, message_text, remove_prompt, server_title,
     sign_in_button_text,
@@ -156,8 +156,7 @@ pub fn open(env: &Environment) {
         schedule_backend: false,
         remap_in_web_storage: false,
         remap_servers: Vec::new(),
-        // TODO(settings-window/16): ask the desktop platform (`locale()`) instead.
-        os_language: std::env::var("LANG").ok(),
+        os_language: native_locale(),
         native_thumbnails: true,
         admin_servers: Vec::new(),
     };
@@ -208,7 +207,9 @@ pub fn open(env: &Environment) {
             line_refs: Vec::new(),
         })
     });
-    dispatch(None);
+    dispatch(Some(Ev::OsColorSchemeChanged(
+        crate::appearance_app::os_scheme(),
+    )));
     dispatch(Some(Ev::Opened));
     watch_config(generation, env.config_path.clone(), text);
 }
@@ -229,6 +230,12 @@ fn watch_config(generation: u64, path: PathBuf, text: String) {
             },
         )
     });
+}
+
+/// The OS's light/dark preference changed: the open window's model decides
+/// whether its colours follow.
+pub fn os_scheme_changed(scheme: model::ColorScheme) {
+    dispatch(Some(Ev::OsColorSchemeChanged(scheme)));
 }
 
 /// Hides the window and forgets it; answers still on their way are dropped.
@@ -327,6 +334,9 @@ fn dispatch(event: Option<Ev>) {
         for command in open.model.drain_commands() {
             match command {
                 SettingsWindowCommand::CloseWindow => close = true,
+                SettingsWindowCommand::ThemeChanged { theme } => {
+                    crate::appearance_app::theme_changed(theme)
+                }
                 // The dialog stays up as long as the user likes, and the browser
                 // sign-in waits for minutes (its cancel must get past it): neither
                 // may hold up the worker's other commands; nor may a connection test
@@ -355,6 +365,7 @@ fn dispatch(event: Option<Ev>) {
 
 fn render(open: &mut Open, view: &model::ViewState) {
     let ui = &open.ui;
+    ui.set_dark(view.appearance.color_scheme == model::ColorScheme::Dark);
     let text = |m: &Option<model::Message>| -> slint::SharedString {
         m.as_ref().map(message_text).unwrap_or_default().into()
     };
