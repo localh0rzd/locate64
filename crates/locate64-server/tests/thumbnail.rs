@@ -98,7 +98,11 @@ fn noise_png(side: u32) -> Vec<u8> {
     encode(&img, image::ImageFormat::Png)
 }
 
-const FILES: [&str; 9] = [
+const FILES: [&str; 13] = [
+    "bomb.svg",
+    "logo.svg",
+    "evil.svg",
+    "clip.mp4",
     "photo.png",
     "small.png",
     "portrait.jpg",
@@ -111,6 +115,35 @@ const FILES: [&str; 9] = [
 ];
 
 async fn harness_with(configure: impl FnOnce(&mut ContentSettings)) -> Harness {
+    harness_full(|o| configure(&mut o.content)).await
+}
+
+/// The ffmpeg on this machine, if any (video tests are skipped without it).
+fn ffmpeg_present() -> bool {
+    std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// A two-second 320x240 test pattern, made with ffmpeg's lavfi source.
+fn make_clip(path: &Path) {
+    if !ffmpeg_present() {
+        return;
+    }
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc=size=320x240:rate=10:duration=2")
+        .args(["-pix_fmt", "yuv420p"])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+async fn harness_full(configure: impl FnOnce(&mut ServerOptions)) -> Harness {
     let fixtures = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let scan = fixtures.path().join("scan-root");
@@ -127,6 +160,40 @@ async fn harness_with(configure: impl FnOnce(&mut ContentSettings)) -> Harness {
         &with_exif_orientation(&encode(&gradient(600, 300), image::ImageFormat::Jpeg), 6),
     );
     write(&scan.join("notes.txt"), b"just words");
+    write(
+        &scan.join("logo.svg"),
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="100">
+            <rect width="400" height="100" fill="#0000ff"/></svg>"##,
+    );
+    // a drawing that has a script and points at a file that would show red
+    let red = fixtures.path().join("red.svg");
+    write(
+        &red,
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50">
+            <rect width="50" height="50" fill="#ff0000"/></svg>"##,
+    );
+    write(
+        &scan.join("evil.svg"),
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50" onload="x()">
+                <script>throw new Error("ran")</script>
+                <image width="50" height="50" href="{}"/>
+                <image width="50" height="50" href="http://127.0.0.1:9/x.svg"/>
+                <rect width="10" height="10" fill="#0000ff"/></svg>"##,
+            red.display()
+        )
+        .as_bytes(),
+    );
+    // 30 times the canvas, ten octaves of turbulence and a wide blur
+    write(
+        &scan.join("bomb.svg"),
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+            <filter id="f" x="-15" y="-15" width="30" height="30">
+              <feTurbulence baseFrequency="0.05" numOctaves="10"/>
+              <feGaussianBlur stdDeviation="50"/></filter>
+            <rect width="100" height="100" filter="url(#f)"/></svg>"##,
+    );
+    make_clip(&scan.join("clip.mp4"));
     let mut broken = encode(&gradient(40, 20), image::ImageFormat::Png);
     let middle = broken.len() / 2;
     broken[middle] ^= 0xFF;
@@ -167,7 +234,10 @@ async fn harness_with(configure: impl FnOnce(&mut ContentSettings)) -> Harness {
         thumbnail_negative_ttl: Duration::from_secs(TTL),
         ..ContentSettings::default()
     };
-    configure(&mut options.content);
+    // video tests opt in to the real ffmpeg; nothing else may depend on it
+    options.content.ffmpeg_path = "/nonexistent/ffmpeg".to_string();
+    options.content.svg_renderer_path = env!("CARGO_BIN_EXE_locate64-svg-render").to_string();
+    configure(&mut options);
     let clock = Arc::new(ManualClock::new(1_000_000));
     let server = Server::start_with_clock(options, clock.clone())
         .await
@@ -418,4 +488,303 @@ fn the_thumbnail_settings_have_defaults_variables_and_ceilings() {
             "{key}"
         );
     }
+}
+
+#[tokio::test]
+async fn an_svg_is_rasterized_to_the_bucket() {
+    let h = harness().await;
+    let a = h.thumb("logo.svg", 256).await;
+    // the drawing has transparency support, so it is a lossless WebP
+    assert_eq!(a.content_type.as_deref(), Some("image/webp"));
+    assert_eq!(a.dimensions(), (256, 64));
+    let img = image::load_from_memory(&a.body).unwrap().to_rgba8();
+    assert_eq!(img.get_pixel(100, 30).0, [0, 0, 255, 255]);
+}
+
+#[tokio::test]
+async fn an_svg_with_a_script_and_an_external_image_neither_runs_nor_fetches() {
+    let h = harness().await;
+    let a = h.thumb("evil.svg", 128).await;
+    assert_eq!(a.status, 200);
+    let img = image::load_from_memory(&a.body).unwrap().to_rgba8();
+    assert!(
+        img.pixels().all(|p| p.0[3] == 0 || p.0[0] < 100),
+        "the external file was drawn"
+    );
+}
+
+#[tokio::test]
+async fn a_video_yields_a_thumbnail_when_ffmpeg_is_present() {
+    if !ffmpeg_present() {
+        eprintln!("skipped: ffmpeg is not installed");
+        return;
+    }
+    let h = harness_with(|c| c.ffmpeg_path = "ffmpeg".into()).await;
+    let a = h.thumb("clip.mp4", 128).await;
+    assert_eq!(a.status, 200);
+    assert_eq!(a.content_type.as_deref(), Some("image/jpeg"));
+    assert_eq!(a.dimensions(), (128, 96));
+    // never enlarged
+    assert_eq!(h.thumb("clip.mp4", 512).await.dimensions(), (320, 240));
+    // the frame is the test pattern, not a blank
+    let img = image::load_from_memory(&a.body).unwrap().to_rgb8();
+    let first = img.get_pixel(0, 0);
+    assert!(img.pixels().any(|p| p != first));
+}
+
+/// A Server whose log lines are collected.
+async fn harness_logging(
+    configure: impl FnOnce(&mut ContentSettings),
+) -> (Harness, Arc<std::sync::Mutex<Vec<String>>>) {
+    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    let h = harness_full(|o| {
+        o.log = Some(Arc::new(move |l: &str| {
+            sink.lock().unwrap().push(l.to_string())
+        }));
+        configure(&mut o.content);
+    })
+    .await;
+    (h, lines)
+}
+
+fn ffmpeg_lines(lines: &Arc<std::sync::Mutex<Vec<String>>>) -> usize {
+    lines
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.contains("ffmpeg"))
+        .count()
+}
+
+#[tokio::test]
+async fn without_ffmpeg_a_video_has_no_thumbnail_and_start_up_logs_it_once() {
+    let (h, lines) = harness_logging(|_| {}).await;
+    // whether or not this machine has ffmpeg, there is a file to ask about
+    write(&h.scan.join("clip.mp4"), b"not really a video");
+    for _ in 0..3 {
+        let a = h.thumb("clip.mp4", 128).await;
+        assert_eq!(a.status, 204);
+        assert!(a.body.is_empty());
+    }
+    assert_eq!(ffmpeg_lines(&lines), 1, "{:?}", lines.lock().unwrap());
+    // images are unaffected
+    assert_eq!(h.thumb("photo.png", 128).await.status, 200);
+}
+
+#[tokio::test]
+async fn a_present_ffmpeg_is_not_logged() {
+    if !ffmpeg_present() {
+        eprintln!("skipped: ffmpeg is not installed");
+        return;
+    }
+    let (_h, lines) = harness_logging(|c| c.ffmpeg_path = "ffmpeg".into()).await;
+    assert_eq!(ffmpeg_lines(&lines), 0);
+}
+
+/// An executable "ffmpeg" in `dir` that runs `body` for anything but the
+/// start-up probe (`-version`), which it answers.
+fn fake_ffmpeg(dir: &Path, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("ffmpeg");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh
+[ \"$1\" = -version ] && {{ echo 'ffmpeg version fake'; exit 0; }}\n{body}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script.display().to_string()
+}
+
+/// A fake ffmpeg that hangs, recording its process id.
+fn hanging_ffmpeg(dir: &Path) -> (String, PathBuf) {
+    let pid = dir.join("pid");
+    let script = fake_ffmpeg(dir, &format!("echo $$ > {}\nexec sleep 60", pid.display()));
+    (script, pid)
+}
+
+#[tokio::test]
+async fn a_hanging_ffmpeg_is_killed_at_the_timeout_and_reaped() {
+    let tools = tempfile::tempdir().unwrap();
+    let (script, pid_file) = hanging_ffmpeg(tools.path());
+    let h = harness_with(|c| {
+        c.ffmpeg_path = script;
+        c.thumbnail_timeout = Duration::from_secs(1);
+        c.thumbnail_concurrency = 1;
+    })
+    .await;
+    // the clip need not be a real video: only the hang matters
+    write(&h.scan.join("clip.mp4"), b"not really a video");
+    let started = std::time::Instant::now();
+    let a = h.thumb("clip.mp4", 128).await;
+    assert_eq!(a.status, 204);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // gone, not a zombie waiting to be reaped (a zombie still has a /proc entry)
+    let mut gone = false;
+    for _ in 0..50 {
+        if !Path::new(&format!("/proc/{pid}")).exists() {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(gone, "ffmpeg (pid {pid}) is still there");
+    // the permit is free again
+    assert_eq!(h.thumb("photo.png", 128).await.status, 200);
+}
+
+#[tokio::test]
+async fn ffmpeg_does_not_inherit_the_servers_environment() {
+    let tools = tempfile::tempdir().unwrap();
+    let dump = tools.path().join("env");
+    let script = fake_ffmpeg(tools.path(), &format!("env > {}\nexit 1", dump.display()));
+    let h = harness_with(|c| c.ffmpeg_path = script).await;
+    write(&h.scan.join("clip.mp4"), b"not really a video");
+    assert_eq!(h.thumb("clip.mp4", 128).await.status, 204);
+    // the Server has a PATH and a HOME (and, in a deployment, secrets); the
+    // child has none of them (LD_LIBRARY_PATH is passed on, and a shell adds
+    // a few of its own, like PWD)
+    let seen = std::fs::read_to_string(&dump).unwrap();
+    for name in ["PATH=", "HOME=", "LOCATE64_"] {
+        assert!(!seen.lines().any(|l| l.starts_with(name)), "{seen}");
+    }
+}
+
+#[tokio::test]
+async fn a_filter_bomb_is_refused_and_does_not_hold_up_other_thumbnails() {
+    let h = harness_with(|c| {
+        c.thumbnail_concurrency = 1;
+        c.thumbnail_timeout = Duration::from_secs(1);
+    })
+    .await;
+    let started = std::time::Instant::now();
+    assert_eq!(h.thumb("bomb.svg", 512).await.status, 204);
+    assert_eq!(h.thumb("photo.png", 128).await.status, 200);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // remembered as a failure
+    assert_eq!(h.thumb("bomb.svg", 512).await.status, 204);
+}
+
+#[tokio::test]
+async fn a_video_over_the_source_limit_still_gets_a_thumbnail_but_an_image_does_not() {
+    if !ffmpeg_present() {
+        eprintln!("skipped: ffmpeg is not installed");
+        return;
+    }
+    let h = harness_with(|c| {
+        c.ffmpeg_path = "ffmpeg".into();
+        c.thumbnail_max_source_bytes = 5_000;
+    })
+    .await;
+    assert!(std::fs::metadata(h.scan.join("clip.mp4")).unwrap().len() > 5_000);
+    assert_eq!(h.thumb("clip.mp4", 128).await.status, 200);
+    assert!(std::fs::metadata(h.scan.join("photo.png")).unwrap().len() > 5_000);
+    assert_eq!(h.thumb("photo.png", 128).await.status, 204);
+}
+
+#[test]
+fn the_ffmpeg_path_has_a_default_a_variable_and_a_file_setting() {
+    let none = |_: &str| None;
+    assert_eq!(
+        ServerOptions::resolve(None, &none)
+            .unwrap()
+            .content
+            .ffmpeg_path,
+        "ffmpeg"
+    );
+    let c = ServerOptions::resolve(Some("ffmpeg_path = \"/opt/ff\"\n"), &none)
+        .unwrap()
+        .content;
+    assert_eq!(c.ffmpeg_path, "/opt/ff");
+    let env = |k: &str| (k == "LOCATE64_FFMPEG_PATH").then(|| "/usr/local/bin/ff".to_string());
+    let c = ServerOptions::resolve(Some("ffmpeg_path = \"/opt/ff\"\n"), &env)
+        .unwrap()
+        .content;
+    assert_eq!(c.ffmpeg_path, "/usr/local/bin/ff");
+}
+
+/// A fake SVG renderer that hangs, recording its process id.
+fn hanging_renderer(dir: &Path) -> (String, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("render");
+    let pid = dir.join("pid");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\necho $$ > {}\nexec sleep 60\n", pid.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (script.display().to_string(), pid)
+}
+
+#[tokio::test]
+async fn a_slow_svg_renderer_is_killed_at_the_timeout_reaped_and_frees_its_permit() {
+    let tools = tempfile::tempdir().unwrap();
+    let (script, pid_file) = hanging_renderer(tools.path());
+    let h = harness_with(|c| {
+        c.svg_renderer_path = script;
+        c.thumbnail_timeout = Duration::from_secs(1);
+        c.thumbnail_concurrency = 1;
+    })
+    .await;
+    let started = std::time::Instant::now();
+    assert_eq!(h.thumb("logo.svg", 128).await.status, 204);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let mut gone = false;
+    for _ in 0..50 {
+        if !Path::new(&format!("/proc/{pid}")).exists() {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(gone, "the renderer (pid {pid}) is still there");
+    assert_eq!(h.thumb("photo.png", 128).await.status, 200);
+}
+
+#[tokio::test]
+async fn without_the_svg_renderer_an_svg_has_no_thumbnail_and_start_up_logs_it_once() {
+    let (h, lines) = harness_logging(|c| c.svg_renderer_path = "/nonexistent/render".into()).await;
+    for _ in 0..3 {
+        assert_eq!(h.thumb("logo.svg", 128).await.status, 204);
+    }
+    let logged = lines
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.contains("SVG renderer"))
+        .count();
+    assert_eq!(logged, 1, "{:?}", lines.lock().unwrap());
+    assert_eq!(h.thumb("photo.png", 128).await.status, 200);
+}
+
+#[test]
+fn the_svg_renderer_path_has_a_default_a_variable_and_a_file_setting() {
+    let none = |_: &str| None;
+    assert_eq!(
+        ServerOptions::resolve(None, &none)
+            .unwrap()
+            .content
+            .svg_renderer_path,
+        ""
+    );
+    let file = "svg_renderer_path = \"/opt/render\"\n";
+    let c = ServerOptions::resolve(Some(file), &none).unwrap().content;
+    assert_eq!(c.svg_renderer_path, "/opt/render");
+    let env = |k: &str| (k == "LOCATE64_SVG_RENDERER_PATH").then(|| "/usr/bin/render".to_string());
+    let c = ServerOptions::resolve(Some(file), &env).unwrap().content;
+    assert_eq!(c.svg_renderer_path, "/usr/bin/render");
 }

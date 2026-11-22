@@ -22,10 +22,14 @@ mod seed;
 mod serve;
 mod store;
 mod stream;
+mod subprocess;
+mod svg;
+pub mod svg_render;
 mod thumbnails;
 mod tls;
 mod trust;
 mod updates;
+mod video;
 
 pub use access::{Effect, Permission};
 pub use audit::{Actor, ActorKind, AuditRecord, AuditSink, Outcome};
@@ -222,9 +226,11 @@ pub struct ContentSettings {
     /// Bytes the on-disk thumbnail cache may hold (default 1 GiB); the least
     /// recently used thumbnails are evicted past it.
     pub thumbnail_cache_bytes: u64,
-    /// Image files larger than this get no thumbnail (default 64 MiB). This
-    /// bounds the file read and the work of decoding it; memory is bounded
-    /// separately, by limits on the pixels and allocation a decoder may use.
+    /// Image and SVG files larger than this get no thumbnail (default
+    /// 64 MiB). This bounds the file read and the work of decoding it; memory
+    /// is bounded separately, by limits on the pixels and allocation a
+    /// decoder may use. Videos are not subject to it: ffmpeg streams them
+    /// and only the time limit applies.
     pub thumbnail_max_source_bytes: u64,
     /// Thumbnails generated at once, across all requests (default 2).
     pub thumbnail_concurrency: usize,
@@ -234,6 +240,22 @@ pub struct ContentSettings {
     /// How long a file that failed to decode is remembered as having no
     /// thumbnail (default one hour).
     pub thumbnail_negative_ttl: std::time::Duration,
+    /// The ffmpeg executable that makes video thumbnails (default `ffmpeg`,
+    /// found on `PATH`). Probed once at start-up; without a working one,
+    /// videos have no thumbnails.
+    ///
+    /// ffmpeg runs with an empty environment, except that `LD_LIBRARY_PATH`
+    /// is passed on when the Server has it set (a bundled ffmpeg may need
+    /// it); no other variable, and so no secret, reaches it.
+    pub ffmpeg_path: String,
+    /// The command that rasterizes SVGs in a process the Server can kill
+    /// (default empty: the Server's own executable in its hidden
+    /// `__svg-render` mode, which `locate64` and the GUI carry; see
+    /// `svg_render::run_if_requested`). A path is an explicit helper that
+    /// takes the renderer's arguments directly (`locate64-svg-render`).
+    /// Checked once at start-up; without a working one, SVG files have no
+    /// thumbnails.
+    pub svg_renderer_path: String,
 }
 
 impl Default for ContentSettings {
@@ -246,6 +268,8 @@ impl Default for ContentSettings {
             thumbnail_concurrency: 2,
             thumbnail_timeout: std::time::Duration::from_secs(10),
             thumbnail_negative_ttl: std::time::Duration::from_secs(3600),
+            ffmpeg_path: "ffmpeg".to_string(),
+            svg_renderer_path: String::new(),
         }
     }
 }
@@ -519,6 +543,19 @@ impl Server {
                 entity: "oidc".into(),
                 problem,
             })?;
+        // a few seconds at most, and only once
+        let (ffmpeg, svg_renderer) = {
+            let (ffmpeg, svg, log) = (
+                options.content.ffmpeg_path.clone(),
+                options.content.svg_renderer_path.clone(),
+                log.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                (video::probe(&ffmpeg, &log), svg::probe(&svg, &log))
+            })
+            .await
+            .map_err(|e| StartError::Io(std::io::Error::other(e.to_string())))?
+        };
         let state = api::AppState::new(
             store,
             setup_token,
@@ -535,6 +572,8 @@ impl Server {
                 header_auth: options.header_auth.clone(),
                 trusted_proxies: options.trusted_proxies.clone(),
                 oidc,
+                ffmpeg,
+                svg_renderer,
                 managed: api::Managed::of(&options.seed, options.admin_password_from_env),
             },
         );

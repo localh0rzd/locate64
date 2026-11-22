@@ -586,6 +586,12 @@ const MAX_THUMBNAIL_NEGATIVE_TTL_SECONDS: u64 = 30 * 24 * 3600;
 ///   (default 10, at most 600) and `LOCATE64_THUMBNAIL_NEGATIVE_TTL_SECONDS` /
 ///   `thumbnail_negative_ttl_seconds` (how long a failure is remembered,
 ///   default 3600, at most 30 days); each at least 1;
+/// - `LOCATE64_FFMPEG_PATH` / `ffmpeg_path` (the ffmpeg executable for video
+///   thumbnails, default `ffmpeg` from `PATH`; probed once at start-up;
+///   it runs with an empty environment but for `LD_LIBRARY_PATH`) and
+///   `LOCATE64_SVG_RENDERER_PATH` / `svg_renderer_path` (the
+///   command that rasterizes SVGs, default empty: the Server's own
+///   executable in its hidden `__svg-render` mode);
 /// - `LOCATE64_DATABASES`: comma-separated names of Databases to define or
 ///   override, besides those in the file (`[databases.<name>]`);
 /// - per Database, with `<NAME>` upper-cased and non-alphanumerics as `_`:
@@ -795,6 +801,17 @@ pub fn resolve(
         "seconds",
     )? {
         content.thumbnail_negative_ttl = std::time::Duration::from_secs(n);
+    }
+    if let Some(path) = take_string(&mut table, "ffmpeg_path", "LOCATE64_FFMPEG_PATH", env)? {
+        content.ffmpeg_path = path;
+    }
+    if let Some(path) = take_string(
+        &mut table,
+        "svg_renderer_path",
+        "LOCATE64_SVG_RENDERER_PATH",
+        env,
+    )? {
+        content.svg_renderer_path = path;
     }
     let mut events = crate::EventSettings::default();
     if let Some(n) = take_count(

@@ -179,8 +179,7 @@ enum Found {
     },
 }
 
-/// Resolves the Entry for the caller, opens it, applies the size limit and
-/// consults the cache.
+/// Resolves the Entry for the caller, opens it and consults the cache.
 fn find_thumbnail(
     app: &AppState,
     username: &str,
@@ -194,9 +193,6 @@ fn find_thumbnail(
         return Ok(Found::None);
     }
     let opened = open_entry(app, database, &entry)?;
-    if opened.size > app.thumbnails.max_source_bytes {
-        return Ok(Found::None);
-    }
     let key = Thumbnails::key(&opened.scan_path, opened.size, opened.mtime, bucket);
     Ok(match app.thumbnails.lookup(&key, app.clock.now()) {
         Lookup::Hit(bytes, format) => Found::Cached(bytes, format),
@@ -205,8 +201,37 @@ fn find_thumbnail(
     })
 }
 
-/// Everything that needs no permit: the Entry, the size limit, the cache and
-/// the sniff. The file is closed again; the worker opens it once it holds a
+/// The kind of the opened file, read from its first bytes; the file is
+/// rewound.
+fn sniff_opened(opened: &mut Opened) -> Result<locate64_core::content::ContentKind, ApiError> {
+    use locate64_core::content::{SNIFF_BYTES, sniff};
+    use std::io::{Read, Seek};
+    let mut head = Vec::new();
+    (&mut opened.file)
+        .take(SNIFF_BYTES as u64)
+        .read_to_end(&mut head)
+        .map_err(|_| ApiError::internal())?;
+    opened.file.rewind().map_err(|_| ApiError::internal())?;
+    Ok(sniff(&opened.name, &head))
+}
+
+/// Whether a file of this kind and size can be given a thumbnail here. The
+/// size limit bounds the kinds that are decoded whole (images, SVG); a video
+/// is streamed by ffmpeg, needs one to be present and is bounded by time.
+fn thumbnailable(app: &AppState, kind: locate64_core::content::ContentKind, size: u64) -> bool {
+    use locate64_core::content::ContentKind;
+    match kind {
+        ContentKind::Image => size <= app.thumbnails.max_source_bytes,
+        ContentKind::Svg => {
+            size <= app.thumbnails.max_source_bytes && app.thumbnails.has_svg_renderer()
+        }
+        ContentKind::Video => app.thumbnails.has_ffmpeg(),
+        _ => false,
+    }
+}
+
+/// Everything that needs no permit: the Entry, the cache, the sniff and the
+/// size limit. The file is closed again; the worker opens it once it holds a
 /// permit.
 fn prepare_thumbnail(
     app: &AppState,
@@ -215,28 +240,23 @@ fn prepare_thumbnail(
     path: &str,
     bucket: u32,
 ) -> Result<Prepared, ApiError> {
-    use locate64_core::content::{ContentKind, SNIFF_BYTES, sniff};
-    use std::io::Read;
     let (mut opened, key) = match find_thumbnail(app, username, database, path, bucket)? {
         Found::None => return Ok(Prepared::None),
         Found::Cached(bytes, format) => return Ok(Prepared::Cached(bytes, format)),
         Found::Miss { opened, key } => (opened, key),
     };
-    let mut head = Vec::new();
-    (&mut opened.file)
-        .take(SNIFF_BYTES as u64)
-        .read_to_end(&mut head)
-        .map_err(|_| ApiError::internal())?;
-    Ok(match sniff(&opened.name, &head) {
-        ContentKind::Image => Prepared::Generate { key },
-        _ => Prepared::None,
+    let kind = sniff_opened(&mut opened)?;
+    Ok(if thumbnailable(app, kind, opened.size) {
+        Prepared::Generate { key }
+    } else {
+        Prepared::None
     })
 }
 
-/// Decodes the image and caches the outcome; `None` is "no thumbnail". Runs
-/// under a permit, so it starts from the Entry again (the file may have
-/// changed while waiting, and the request that held the key's turn before may
-/// have filled the cache).
+/// Decodes the image (rasterizes the SVG, takes a frame of the video) and
+/// caches the outcome; `None` is "no thumbnail". Runs under a permit, so it
+/// starts from the Entry again (the file may have changed while waiting, and
+/// the request that held the key's turn before may have filled the cache).
 fn generate_thumbnail(
     app: &AppState,
     username: &str,
@@ -244,22 +264,48 @@ fn generate_thumbnail(
     path: &str,
     bucket: u32,
 ) -> Result<Option<(Vec<u8>, locate64_core::content::ThumbnailFormat)>, ApiError> {
-    use locate64_core::content::{ThumbnailLimits, thumbnail};
-    let (opened, key) = match find_thumbnail(app, username, database, path, bucket)? {
+    use locate64_core::content::{ContentKind, ThumbnailLimits, thumbnail};
+    let (mut opened, key) = match find_thumbnail(app, username, database, path, bucket)? {
         Found::None => return Ok(None),
         Found::Cached(bytes, format) => return Ok(Some((bytes, format))),
         Found::Miss { opened, key } => (opened, key),
     };
+    let kind = sniff_opened(&mut opened)?;
+    if !thumbnailable(app, kind, opened.size) {
+        return Ok(None);
+    }
     let limits = ThumbnailLimits {
         max_source_bytes: app.thumbnails.max_source_bytes,
         ..ThumbnailLimits::default()
     };
-    Ok(match thumbnail(&opened.file, bucket, &limits) {
-        Ok(t) => {
-            app.thumbnails.store(&key, &t.bytes, t.format);
-            Some((t.bytes, t.format))
+    // the encoded thumbnail, or none
+    let made = match kind {
+        // drawn in a process that is killed at the timeout
+        ContentKind::Svg => app.thumbnails.svg_thumbnail(&opened.file, bucket),
+        ContentKind::Video => app
+            .thumbnails
+            .video_frame(&opened.file, bucket)
+            // the frame is an image like any other, made small by the same
+            // path; its own limits are the defaults, not the file's
+            .and_then(|png| {
+                thumbnail(
+                    std::io::Cursor::new(png),
+                    bucket,
+                    &ThumbnailLimits::default(),
+                )
+                .ok()
+            })
+            .map(|t| (t.bytes, t.format)),
+        _ => thumbnail(&opened.file, bucket, &limits)
+            .ok()
+            .map(|t| (t.bytes, t.format)),
+    };
+    Ok(match made {
+        Some((bytes, format)) => {
+            app.thumbnails.store(&key, &bytes, format);
+            Some((bytes, format))
         }
-        Err(_) => {
+        None => {
             app.thumbnails.store_failure(&key, app.clock.now());
             None
         }

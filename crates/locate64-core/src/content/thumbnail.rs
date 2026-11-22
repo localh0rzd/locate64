@@ -119,6 +119,246 @@ pub fn thumbnail<R: Read + Seek>(
     encode(img)
 }
 
+/// A thumbnail of the SVG in `source`, rasterized to fit `bucket` (a vector
+/// is sharp at any size, so a small drawing is scaled up to the bucket).
+///
+/// The document is hostile input. Scripts are never run (the rasterizer has
+/// no script engine) and nothing outside the document is read: `<image>`
+/// references (files, URLs, and data URIs alike) resolve to nothing, and the
+/// rasterizer is built without system fonts, text, raster-image decoders
+/// and svgz. Data URIs are refused too, although they cost no I/O: they
+/// would need the raster decoders, and a nested SVG in one is more of the
+/// same untrusted input to parse, for a thumbnail that is rarely the better
+/// for it. The source size is limited and the canvas never exceeds the
+/// bucket, however large or small the document claims to be. The time is
+/// not bounded by either: a few hundred bytes of filter can take minutes,
+/// and drawing cannot be interrupted. So the tree is costed first and one
+/// over `RENDER_BUDGET` is refused as `TooLarge` (see `render_cost`), but
+/// that is only an estimate: a caller that must bound the time runs this in
+/// a process it can kill (the Server does).
+pub fn svg_thumbnail<R: Read>(
+    source: R,
+    bucket: u32,
+    limits: &ThumbnailLimits,
+) -> Result<Thumbnail, ThumbnailError> {
+    use resvg::{tiny_skia, usvg};
+    let mut data = Vec::new();
+    source
+        .take(limits.max_source_bytes.saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(|_| ThumbnailError::Corrupt)?;
+    if data.len() as u64 > limits.max_source_bytes {
+        return Err(ThumbnailError::TooLarge);
+    }
+    let options = usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _| None),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..usvg::Options::default()
+    };
+    let tree = usvg::Tree::from_data(&data, &options).map_err(|_| ThumbnailError::Corrupt)?;
+    let size = tree.size();
+    let (w, h) = (f64::from(size.width()), f64::from(size.height()));
+    if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
+        return Err(ThumbnailError::Corrupt);
+    }
+    // fit the longest side to the bucket; a very thin drawing keeps one pixel
+    let scale = f64::from(bucket) / w.max(h);
+    let width = ((w * scale).round() as u32).clamp(1, bucket);
+    let height = ((h * scale).round() as u32).clamp(1, bucket);
+    if render_cost(tree.root(), scale) > RENDER_BUDGET {
+        return Err(ThumbnailError::TooLarge);
+    }
+    let mut pixmap = tiny_skia::Pixmap::new(width, height).ok_or(ThumbnailError::TooLarge)?;
+    let transform = tiny_skia::Transform::from_scale(
+        width as f32 / size.width(),
+        height as f32 / size.height(),
+    );
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    let mut rgba = Vec::with_capacity(pixmap.data().len());
+    for p in pixmap.pixels() {
+        let c = p.demultiply();
+        rgba.extend([c.red(), c.green(), c.blue(), c.alpha()]);
+    }
+    let img = image::RgbaImage::from_raw(width, height, rgba).ok_or(ThumbnailError::Corrupt)?;
+    encode(DynamicImage::ImageRgba8(img))
+}
+
+/// What drawing an SVG may cost, in weighted pixel operations (see
+/// `render_cost`). One unit is about the work of painting one pixel of a
+/// plain shape, which a release build does roughly 500 million times a
+/// second (50 thousand full-canvas rects at the 512 bucket took 27 s); a
+/// blur primitive measured about nine times that per pixel. The budget is
+/// two seconds of that work: a cheap early refusal, not the bound on time,
+/// which is the renderer process's deadline. An ordinary drop shadow or blur
+/// on a bucket-sized canvas costs a few million.
+const RENDER_BUDGET: f64 = 1_000_000_000.0;
+
+/// Nodes (shapes, groups, images; a filter image counted at every use) an
+/// SVG may have after parsing.
+const MAX_NODES: usize = 20_000;
+
+/// Charged to every node, for the time that costs whatever its size.
+const NODE_COST: f64 = 2_000.0;
+
+/// An estimate of the work of drawing `root` at `scale` (canvas pixels per
+/// user unit), in weighted pixel operations, or infinity past `MAX_NODES`.
+/// The walk stops as soon as a limit is passed.
+///
+/// - Every filter primitive is charged its filter region in canvas pixels
+///   times a weight: blur nine, lighting and displacement eight, turbulence
+///   sixteen per octave, morphology and convolution per tap (`(2r+1)^2`,
+///   `order^2`), other primitives one. A filter image (`feImage`) is walked
+///   at every use, so a fan-out of references multiplies.
+/// - A mask, a clip path and a group that needs a layer of its own (opacity,
+///   blend mode, isolation) are charged that layer, twice.
+/// - A path is charged its bounding box (with the stroke) times one plus a
+///   sixteenth of its segments.
+/// - A pattern is charged its tile and its contents are walked.
+///
+/// The regions are taken at face value (a filter region of 30 times the
+/// canvas costs 900 canvases). This is a pre-filter: what it lets through
+/// is still limited in time by the caller's deadline.
+fn render_cost(root: &resvg::usvg::Group, scale: f64) -> f64 {
+    let mut cost = Cost {
+        scale,
+        total: 0.0,
+        nodes: 0,
+    };
+    cost.group(root);
+    if cost.nodes > MAX_NODES {
+        f64::INFINITY
+    } else {
+        cost.total
+    }
+}
+
+struct Cost {
+    scale: f64,
+    total: f64,
+    nodes: usize,
+}
+
+impl Cost {
+    /// Whether a limit is already passed, so that the walk can stop.
+    fn over(&self) -> bool {
+        self.nodes > MAX_NODES || self.total > RENDER_BUDGET
+    }
+
+    /// Canvas pixels in a `width` by `height` box of user units seen through
+    /// `transform`.
+    fn pixels(&self, width: f32, height: f32, transform: resvg::tiny_skia::Transform) -> f64 {
+        let (sx, sy) = transform.get_scale();
+        f64::from(width)
+            * f64::from(height)
+            * f64::from(sx)
+            * f64::from(sy)
+            * self.scale
+            * self.scale
+    }
+
+    /// Canvas pixels in a box that is already in absolute user units.
+    fn absolute(&self, width: f32, height: f32) -> f64 {
+        self.pixels(width, height, resvg::tiny_skia::Transform::identity())
+    }
+
+    fn node_cost(&mut self) {
+        self.nodes += 1;
+        self.total += NODE_COST;
+    }
+
+    fn group(&mut self, group: &resvg::usvg::Group) {
+        use resvg::usvg::{BlendMode, filter::Kind};
+        self.node_cost();
+        if self.over() {
+            return;
+        }
+        let transform = group.abs_transform();
+        let scale = self.scale;
+        let taps = move |r: f64| (2.0 * r * scale + 1.0).min(1e6);
+        for filter in group.filters() {
+            let rect = filter.rect();
+            let region = self.pixels(rect.width(), rect.height(), transform);
+            for primitive in filter.primitives() {
+                let weight = match primitive.kind() {
+                    Kind::Turbulence(t) => 16.0 * f64::from(t.num_octaves().max(1)),
+                    Kind::GaussianBlur(_) | Kind::DropShadow(_) => 9.0,
+                    Kind::Morphology(m) => {
+                        0.5 * taps(f64::from(m.radius_x().get()))
+                            * taps(f64::from(m.radius_y().get()))
+                    }
+                    Kind::ConvolveMatrix(c) => {
+                        1.5 * f64::from(c.matrix().columns()) * f64::from(c.matrix().rows())
+                    }
+                    Kind::DiffuseLighting(_)
+                    | Kind::SpecularLighting(_)
+                    | Kind::DisplacementMap(_) => 8.0,
+                    _ => 1.0,
+                };
+                self.total += region * weight;
+                if let Kind::Image(image) = primitive.kind() {
+                    self.group(image.root());
+                }
+                if self.over() {
+                    return;
+                }
+            }
+        }
+        let layered = group.clip_path().is_some()
+            || group.mask().is_some()
+            || group.opacity().get() < 1.0
+            || group.blend_mode() != BlendMode::Normal
+            || group.isolate();
+        if layered {
+            let b = group.abs_layer_bounding_box();
+            self.total += 2.0 * self.absolute(b.width(), b.height());
+        }
+        if let Some(clip) = group.clip_path() {
+            self.group(clip.root());
+        }
+        if let Some(mask) = group.mask() {
+            self.group(mask.root());
+        }
+        for node in group.children() {
+            self.node(node);
+            if self.over() {
+                return;
+            }
+        }
+    }
+
+    fn node(&mut self, node: &resvg::usvg::Node) {
+        use resvg::usvg::{Node, Paint};
+        match node {
+            Node::Group(group) => self.group(group),
+            Node::Path(path) => {
+                self.node_cost();
+                let b = if path.stroke().is_some() {
+                    path.abs_stroke_bounding_box()
+                } else {
+                    path.abs_bounding_box()
+                };
+                let complexity = 1.0 + path.data().len() as f64 / 16.0;
+                self.total += self.absolute(b.width(), b.height()) * complexity;
+                let paints = [
+                    path.fill().map(|f| f.paint()),
+                    path.stroke().map(|s| s.paint()),
+                ];
+                for paint in paints.into_iter().flatten() {
+                    if let Paint::Pattern(pattern) = paint {
+                        let rect = pattern.rect();
+                        self.total +=
+                            self.pixels(rect.width(), rect.height(), path.abs_transform());
+                        self.group(pattern.root());
+                    }
+                }
+            }
+            _ => self.node_cost(),
+        }
+    }
+}
+
 fn decode_error(e: image::ImageError) -> ThumbnailError {
     use image::ImageError::*;
     match e {
@@ -280,5 +520,207 @@ mod tests {
         assert_eq!(t.format, ThumbnailFormat::WebP);
         let back = image::load_from_memory(&t.bytes).unwrap().to_rgba8();
         assert_eq!(back.get_pixel(20, 0).0, [1, 2, 3, 20]);
+    }
+
+    fn svg(bytes: &str, bucket: u32) -> Result<Thumbnail, ThumbnailError> {
+        svg_thumbnail(
+            Cursor::new(bytes.as_bytes().to_vec()),
+            bucket,
+            &ThumbnailLimits::default(),
+        )
+    }
+
+    const BLUE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="100">
+        <rect width="400" height="100" fill="#0000ff"/></svg>"##;
+
+    #[test]
+    fn an_svg_is_rasterized_to_fit_the_bucket() {
+        let t = svg(BLUE, 128).unwrap();
+        assert_eq!((t.width, t.height), (128, 32));
+        let back = image::load_from_memory(&t.bytes).unwrap().to_rgba8();
+        assert_eq!(back.get_pixel(60, 10).0, [0, 0, 255, 255]);
+        // a vector is sharp at any size, so a small one fills the bucket
+        let small = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>"##;
+        let t = svg(small, 256).unwrap();
+        assert_eq!((t.width, t.height), (256, 256));
+    }
+
+    #[test]
+    fn pathological_svg_sizes_stay_within_the_bucket() {
+        for (w, h) in [
+            ("1e9", "1"),
+            ("1", "1e9"),
+            ("0.0001", "0.0001"),
+            ("1e30", "1e30"),
+        ] {
+            let doc = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}"><rect width="5" height="5"/></svg>"##
+            );
+            let drawn = svg(&doc, 128);
+            if (w, h) == ("1e9", "1") {
+                assert!(drawn.is_ok(), "{w}x{h}");
+            }
+            if let Ok(t) = drawn {
+                assert!(t.width >= 1 && t.height >= 1, "{w}x{h}");
+                assert!(t.width <= 128 && t.height <= 128, "{w}x{h}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_filter_bomb_is_refused_without_being_drawn_and_an_ordinary_blur_is_not() {
+        let bomb = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+            <filter id="f" x="-15" y="-15" width="30" height="30">
+              <feTurbulence baseFrequency="0.05" numOctaves="10"/>
+              <feGaussianBlur stdDeviation="50"/></filter>
+            <rect width="100" height="100" filter="url(#f)"/></svg>"##;
+        let started = std::time::Instant::now();
+        assert_eq!(svg(bomb, 512).unwrap_err(), ThumbnailError::TooLarge);
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        let ordinary = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+            <filter id="f"><feGaussianBlur stdDeviation="3"/></filter>
+            <rect width="80" height="80" filter="url(#f)"/></svg>"##;
+        assert!(svg(ordinary, 512).is_ok());
+        // many small bombs add up
+        let many = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+            <filter id="f" x="-3" y="-3" width="7" height="7"><feGaussianBlur stdDeviation="9"/></filter>{}</svg>"##,
+            r##"<rect width="100" height="100" filter="url(#f)"/>"##.repeat(400)
+        );
+        assert_eq!(svg(&many, 512).unwrap_err(), ThumbnailError::TooLarge);
+    }
+
+    fn bomb_doc(defs: &str, body: &str) -> String {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">{defs}{body}</svg>"##
+        )
+    }
+
+    #[test]
+    fn the_measured_slow_documents_are_refused_by_the_estimate() {
+        let started = std::time::Instant::now();
+        let rect =
+            |filter: &str| format!(r##"<rect width="100" height="100" filter="url(#{filter})"/>"##);
+        // feMorphology radius 200: 35 s for one rect at bucket 512
+        let morphology = bomb_doc(
+            r##"<filter id="f"><feMorphology operator="dilate" radius="200"/></filter>"##,
+            &rect("f"),
+        );
+        // feConvolveMatrix of order 30 over many rects
+        let kernel = vec!["1"; 900].join(" ");
+        let convolve = bomb_doc(
+            &format!(
+                r##"<filter id="f"><feConvolveMatrix order="30" kernelMatrix="{kernel}"/></filter>"##
+            ),
+            &rect("f").repeat(20),
+        );
+        // feImage references that fan out: 6 per level, 5 levels
+        let mut defs = String::from(r##"<rect id="l0" width="100" height="100"/>"##);
+        for level in 1..=5 {
+            let images = format!(r##"<feImage href="#l{}"/>"##, level - 1).repeat(6);
+            defs += &format!(
+                r##"<filter id="f{level}">{images}</filter>
+                    <g id="l{level}" filter="url(#f{level})"><rect width="100" height="100"/></g>"##
+            );
+        }
+        let fan_out = bomb_doc(&defs, r##"<use href="#l5"/>"##);
+        // one path with a very long stroked outline
+        let mut d = String::from("M0 0");
+        for i in 0..80_000 {
+            d += &format!(" L{} {}", (i * 37) % 100, (i * 91) % 100);
+        }
+        let long_path = bomb_doc(
+            "",
+            &format!(r##"<path d="{d}" fill="none" stroke="black" stroke-width="20"/>"##),
+        );
+        // many layers: opacity groups over the whole canvas
+        let layers = bomb_doc(
+            "",
+            &r##"<g opacity="0.5"><rect width="100" height="100"/></g>"##.repeat(5_000),
+        );
+        // many blurs
+        let blurs = bomb_doc(
+            r##"<filter id="f" x="-1" y="-1" width="3" height="3"><feGaussianBlur stdDeviation="9"/></filter>"##,
+            &rect("f").repeat(450),
+        );
+        for (name, doc) in [
+            ("morphology", morphology),
+            ("convolve", convolve),
+            ("fan-out", fan_out),
+            ("long path", long_path),
+            ("layers", layers),
+            ("blurs", blurs),
+        ] {
+            assert_eq!(
+                svg(&doc, 512).unwrap_err(),
+                ThumbnailError::TooLarge,
+                "{name}"
+            );
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn an_svg_over_the_byte_limit_or_not_svg_is_refused() {
+        let limits = ThumbnailLimits {
+            max_source_bytes: 10,
+            ..ThumbnailLimits::default()
+        };
+        assert_eq!(
+            svg_thumbnail(Cursor::new(BLUE.as_bytes().to_vec()), 128, &limits).unwrap_err(),
+            ThumbnailError::TooLarge
+        );
+        assert_eq!(
+            svg("plain words", 128).unwrap_err(),
+            ThumbnailError::Corrupt
+        );
+    }
+
+    #[test]
+    fn an_svg_neither_runs_scripts_nor_loads_external_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let red = dir.path().join("red.svg");
+        std::fs::write(
+            &red,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50">
+                <rect width="50" height="50" fill="#ff0000"/></svg>"##,
+        )
+        .unwrap();
+        let doc = |href: &str| {
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+                    width="50" height="50" onload="alert(1)">
+                  <script>document.body.innerHTML = "boom"</script>
+                  <image width="50" height="50" xlink:href="{href}"/>
+                  <image width="50" height="50" href="http://127.0.0.1:1/x.svg"/>
+                  <rect width="10" height="10" fill="#0000ff"/>
+                </svg>"##
+            )
+        };
+        let has_red = |t: &Thumbnail| {
+            image::load_from_memory(&t.bytes)
+                .unwrap()
+                .to_rgba8()
+                .pixels()
+                .any(|p| p.0[0] > 200 && p.0[3] > 0)
+        };
+        let plain = red.display().to_string();
+        // control: a rasterizer with its default resolver does load the file
+        let tree =
+            resvg::usvg::Tree::from_str(&doc(&plain), &resvg::usvg::Options::default()).unwrap();
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(50, 50).unwrap();
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::identity(),
+            &mut pixmap.as_mut(),
+        );
+        assert!(
+            pixmap.pixels().iter().any(|p| p.red() > 200),
+            "the control must load the external file"
+        );
+        for target in [format!("file://{plain}"), plain] {
+            let t = svg(&doc(&target), 50).unwrap();
+            assert!(!has_red(&t), "{target} was loaded");
+        }
     }
 }

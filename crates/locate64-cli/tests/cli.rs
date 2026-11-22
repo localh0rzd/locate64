@@ -943,3 +943,48 @@ fn healthcheck_exits_1_for_unusable_settings_or_a_bad_url() {
         assert_eq!(out.status.code(), Some(1), "{url}: {}", stderr(&out));
     }
 }
+
+/// The Server re-runs its own executable as the SVG renderer, so the
+/// shipped binary carries that hidden mode (and does not list it).
+#[test]
+fn the_binary_renders_an_svg_in_its_hidden_mode() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="100">
+        <rect width="400" height="100" fill="#0000ff"/></svg>"##;
+    let run = |args: &[&str], input: &[u8]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_locate64"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let out = run(&["__svg-render", "128", "1000000", "5"], svg);
+    assert!(out.status.success());
+    // a tag byte, then a WebP (the drawing has an alpha channel), 128x32
+    assert_eq!(out.stdout[0], b'W');
+    assert_eq!(&out.stdout[1..5], b"RIFF");
+    // arguments that are not three integers, or a bucket that is not one, fail
+    for args in [
+        &["__svg-render", "128", "1000000"][..],
+        &["__svg-render", "128", "x", "5"],
+        &["__svg-render", "100", "1000000", "5"],
+    ] {
+        assert!(!run(args, svg).status.success(), "{args:?}");
+    }
+    assert!(
+        !run(&["__svg-render", "128", "1000000", "5"], b"not svg")
+            .status
+            .success()
+    );
+    // the mode is not part of the command line the parser knows
+    let help = Command::new(env!("CARGO_BIN_EXE_locate64"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&help.stdout).contains("svg-render"));
+}

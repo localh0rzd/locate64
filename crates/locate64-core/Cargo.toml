@@ -22,6 +22,7 @@ content = [
     "dep:ruzstd",
     "dep:sevenz-rust2",
     "dep:image",
+    "dep:resvg",
 ]
 
 [dependencies]
@@ -54,6 +55,10 @@ sevenz-rust2 = { version = "0.20.2", default-features = false, features = ["aes2
 
 # Pure-Rust decoders only; thumbnails are JPEG, or lossless WebP with alpha.
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"], optional = true }
+
+# SVG rasterizer (tiny-skia). No text, fonts, raster images or svgz: a thumbnail needs shapes only, and each of
+# those is more hostile input (system font loading, more decoders, decompression bombs).
+resvg = { version = "0.49.0", default-features = false, optional = true }
 
 [dev-dependencies]
 # archive fixtures are built in tests

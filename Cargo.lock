@@ -3356,6 +3356,7 @@ dependencies = [
  "rayon",
  "regex",
  "regex-syntax",
+ "resvg",
  "ruzstd",
  "serde",
  "serde_json",

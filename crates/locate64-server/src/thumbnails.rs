@@ -33,6 +33,10 @@ pub(crate) struct Thumbnails {
     ttl: u64,
     timeout: Duration,
     pub(crate) max_source_bytes: u64,
+    /// The ffmpeg that makes video thumbnails, when one was found at start-up.
+    ffmpeg: Option<PathBuf>,
+    /// The helper that rasterizes SVGs, when one was found at start-up.
+    svg_renderer: Option<crate::svg::Renderer>,
     permits: Arc<Semaphore>,
     state: Arc<Mutex<State>>,
 }
@@ -117,7 +121,12 @@ impl State {
 impl Thumbnails {
     /// Opens the cache under `data_dir`, keeping what an earlier run left
     /// there (the oldest files are the least recently used).
-    pub(crate) fn new(data_dir: &Path, settings: &ContentSettings) -> Thumbnails {
+    pub(crate) fn new(
+        data_dir: &Path,
+        settings: &ContentSettings,
+        ffmpeg: Option<PathBuf>,
+        svg_renderer: Option<crate::svg::Renderer>,
+    ) -> Thumbnails {
         let dir = data_dir.join("thumbnails");
         let _ = std::fs::create_dir_all(&dir);
         let mut found: Vec<(SystemTime, String, u64, ThumbnailFormat)> = Vec::new();
@@ -147,6 +156,8 @@ impl Thumbnails {
             ttl: settings.thumbnail_negative_ttl.as_secs(),
             timeout: settings.thumbnail_timeout,
             max_source_bytes: settings.thumbnail_max_source_bytes,
+            ffmpeg,
+            svg_renderer,
             permits: Arc::new(Semaphore::new(settings.thumbnail_concurrency.max(1))),
             state: Arc::new(Mutex::new(state)),
         };
@@ -280,6 +291,40 @@ impl Thumbnails {
         }
     }
 
+    /// Whether videos can be thumbnailed (ffmpeg was found at start-up).
+    pub(crate) fn has_ffmpeg(&self) -> bool {
+        self.ffmpeg.is_some()
+    }
+
+    /// Whether SVGs can be rasterized (the helper was found at start-up).
+    pub(crate) fn has_svg_renderer(&self) -> bool {
+        self.svg_renderer.is_some()
+    }
+
+    /// The thumbnail of the SVG in `file`, drawn by the helper process,
+    /// which is killed at the per-item timeout counted from now (the same
+    /// reason as `video_frame`).
+    pub(crate) fn svg_thumbnail(
+        &self,
+        file: &std::fs::File,
+        bucket: u32,
+    ) -> Option<(Vec<u8>, ThumbnailFormat)> {
+        crate::svg::render(
+            self.svg_renderer.as_ref()?,
+            file,
+            bucket,
+            self.max_source_bytes,
+            self.timeout,
+        )
+    }
+
+    /// A frame of the video in `file` as PNG bytes, within `bucket`. Called
+    /// from inside a job: ffmpeg is killed at the per-item timeout counted
+    /// from now, since a blocking thread cannot be stopped from outside.
+    pub(crate) fn video_frame(&self, file: &std::fs::File, bucket: u32) -> Option<Vec<u8>> {
+        crate::video::frame(self.ffmpeg.as_deref()?, file, bucket, self.timeout)
+    }
+
     /// Runs `job` on a blocking thread under the concurrency limit and the
     /// per-item timeout (see `run_limited`).
     pub(crate) async fn run<T: Send + 'static>(
@@ -382,7 +427,7 @@ mod tests {
     #[test]
     fn storing_a_key_twice_counts_its_bytes_once() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = Thumbnails::new(dir.path(), &settings(1000));
+        let cache = Thumbnails::new(dir.path(), &settings(1000), None, None);
         cache.store("k", &[1; 10], ThumbnailFormat::Jpeg);
         cache.store("k", &[2; 10], ThumbnailFormat::Jpeg);
         assert_eq!(cache.state.lock().unwrap().total, 10);
@@ -398,7 +443,7 @@ mod tests {
     #[test]
     fn a_late_success_replaces_a_recorded_failure() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = Thumbnails::new(dir.path(), &settings(1000));
+        let cache = Thumbnails::new(dir.path(), &settings(1000), None, None);
         cache.store_failure("k", 100);
         assert!(matches!(cache.lookup("k", 100), Lookup::Failed));
         cache.store("k", &[1; 4], ThumbnailFormat::WebP);
@@ -420,7 +465,7 @@ mod tests {
         }
         std::fs::write(sub.join("half.7.tmp"), b"partial").unwrap();
         // 30 bytes held, room for two: the oldest goes
-        let cache = Thumbnails::new(dir.path(), &settings(25));
+        let cache = Thumbnails::new(dir.path(), &settings(25), None, None);
         assert!(!sub.join("half.7.tmp").exists());
         assert!(!sub.join("old.webp").exists());
         assert!(sub.join("mid.jpg").exists() && sub.join("new.jpg").exists());
@@ -491,6 +536,8 @@ mod tests {
                 thumbnail_timeout: Duration::from_millis(50),
                 ..ContentSettings::default()
             },
+            None,
+            None,
         );
         let _held = cache.permits.clone().acquire_owned().await.unwrap();
         let outcome = cache.run(|| ()).await;
@@ -503,7 +550,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_a_flight_midway_frees_its_key() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = Thumbnails::new(dir.path(), &settings(1000));
+        let cache = Thumbnails::new(dir.path(), &settings(1000), None, None);
         let flight = cache.flight("k").await;
         assert_eq!(cache.state.lock().unwrap().flights.len(), 1);
         drop(flight);

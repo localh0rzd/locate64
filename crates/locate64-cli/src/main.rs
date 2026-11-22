@@ -99,6 +99,8 @@ pub(crate) fn load_env(cli: &Cli) -> Result<Env, Failure> {
 }
 
 fn main() -> ExitCode {
+    // before anything else: the Server re-runs this executable as its SVG renderer
+    locate64_server::svg_render::run_if_requested();
     let cli = Cli::parse();
     let result = match &cli.command {
         // the Server's `--config` is its optional seed file, not the local config

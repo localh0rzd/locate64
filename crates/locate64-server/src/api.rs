@@ -181,6 +181,10 @@ pub struct Deployment {
     pub header_auth: crate::HeaderAuth,
     pub trusted_proxies: crate::TrustedProxies,
     pub oidc: Option<crate::oidc::Oidc>,
+    /// The ffmpeg found at start-up, if any.
+    pub ffmpeg: Option<PathBuf>,
+    /// The SVG renderer helper found at start-up, if any.
+    pub svg_renderer: Option<crate::svg::Renderer>,
 }
 
 /// Compares without stopping at the first difference.
@@ -286,7 +290,12 @@ impl AppState {
     ) -> Arc<AppState> {
         let Sinks { log, audit } = sinks;
         let data_dir = deployment.data_dir.clone();
-        let thumbnails = crate::thumbnails::Thumbnails::new(&data_dir, &deployment.content);
+        let thumbnails = crate::thumbnails::Thumbnails::new(
+            &data_dir,
+            &deployment.content,
+            deployment.ffmpeg.clone(),
+            deployment.svg_renderer.clone(),
+        );
         Arc::new(AppState {
             store,
             data_dir,
@@ -1639,6 +1648,8 @@ mod tests {
                 content: crate::ContentSettings::default(),
                 header_auth: crate::HeaderAuth::default(),
                 oidc: None,
+                ffmpeg: None,
+                svg_renderer: None,
                 trusted_proxies: crate::TrustedProxies::default(),
                 managed: Managed::default(),
             },
