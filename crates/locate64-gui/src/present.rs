@@ -6,12 +6,15 @@ use crate::{
     ActionData, CheatData, ChipData, ChipKind, FocusArea, HeaderData, MainWindow, RowData,
     SavedLineData, SegmentData, SidebarLineData, SortMark, TileData, TileRowData, ViewKind,
 };
+use locate64_core::EntryKind;
 use locate64_core::search_window::{
     Action, Column, DEFAULT_THUMBNAIL_SIZE, Focus, HitKey, MAX_PREVIEW_WIDTH, MAX_THUMBNAIL_SIZE,
     MIN_PREVIEW_WIDTH, MIN_THUMBNAIL_SIZE, Row, SavedSearchKey, SavedSearchStore, SourceId,
     ViewMode, ViewState,
 };
+use locate64_gui::desktop::NativePlatform;
 use locate64_gui::format::{SidebarLine, empty_state_text, message_text, sidebar_lines};
+use locate64_gui::icons::{IconImage, IconRequest, IconService, ROW_ICON_SIZE, icon_size_for};
 use locate64_gui::input::{KeyContext, history_height};
 use locate64_gui::render::{
     self, ChipCell, HighlightRun, QueryFieldUpdate, action_cells, addable_columns, chip_cells,
@@ -21,11 +24,16 @@ use locate64_gui::views::{
     SavedLine, preview_cell, save_target_labels, saved_keys, saved_lines, start_cells, tile_cell,
     tile_columns, tile_row_height,
 };
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Rows are built on demand from the model's Hits, so the table is virtualised
 /// by the ListView: only visible rows become widgets or `RowData`.
 struct RowsModel {
+    notify: slint::ModelNotify,
     rows: Rc<Vec<Row>>,
     columns: Vec<Column>,
     /// The keyboard cursor row.
@@ -54,6 +62,7 @@ impl slint::Model for RowsModel {
         let row = self.rows.get(i)?;
         let focused = self.focused.as_ref() == Some(&row.key());
         let view = row_view(row, &self.columns);
+        let icon = row_icon(row, ROW_ICON_SIZE);
         let extras: Vec<slint::SharedString> = view.extras.into_iter().map(Into::into).collect();
         Some(RowData {
             name_segments: runs(view.name_segments),
@@ -70,16 +79,22 @@ impl slint::Model for RowsModel {
             focused,
             source_id: view.source_id.into(),
             published_path: view.published_path.into(),
+            has_icon: icon.is_some(),
+            icon: icon.unwrap_or_default(),
+            folder: row.hit.kind() == EntryKind::Dir,
         })
     }
 
     fn model_tracker(&self) -> &dyn slint::ModelTracker {
-        &()
+        &self.notify
     }
 }
 
 /// The Thumbnails view: the Hits cut into grid rows of `columns` tiles.
 struct TilesModel {
+    notify: slint::ModelNotify,
+    /// The size the tile icons are looked up at.
+    icon_size: u32,
     rows: Rc<Vec<Row>>,
     columns: usize,
     focused: Option<HitKey>,
@@ -100,7 +115,10 @@ impl slint::Model for TilesModel {
             .take(columns)
             .map(|row| {
                 let tile = tile_cell(row, self.focused.as_ref());
+                let icon = row_icon(row, self.icon_size);
                 TileData {
+                    has_icon: icon.is_some(),
+                    icon: icon.unwrap_or_default(),
                     name_segments: runs(tile.name_segments),
                     folder: tile.folder,
                     selected: tile.selected,
@@ -117,8 +135,92 @@ impl slint::Model for TilesModel {
     }
 
     fn model_tracker(&self) -> &dyn slint::ModelTracker {
-        &()
+        &self.notify
     }
+}
+
+/// The OS file-type icons of the window: the lookups and which Sources are
+/// local (only their Hits get per-file icons).
+pub struct IconView {
+    service: IconService,
+    local_sources: HashSet<SourceId>,
+    /// The Slint images made of the icons so far, by icon (the `Arc` is kept
+    /// so that its address stays unique).
+    images: RefCell<HashMap<*const IconImage, (Arc<IconImage>, slint::Image)>>,
+}
+
+thread_local! {
+    static ICONS: RefCell<Option<Rc<IconView>>> = const { RefCell::new(None) };
+    /// The models on show, to tell them that icons arrived. `render` and
+    /// `set_tiles` are the only writers.
+    static ROWS_MODEL: RefCell<Option<Rc<RowsModel>>> = const { RefCell::new(None) };
+    static TILES_MODEL: RefCell<Option<Rc<TilesModel>>> = const { RefCell::new(None) };
+}
+
+/// Starts the OS icon lookups. `local_sources` are the ids of the local
+/// Databases. `wake` is called from the lookup thread whenever an icon
+/// arrived; it must get [`refresh_icons`] called on the UI thread. UI thread.
+pub fn install_icons(local_sources: Vec<SourceId>, wake: impl Fn() + Send + Sync + 'static) {
+    let view = IconView {
+        service: IconService::new(NativePlatform::default, wake),
+        local_sources: local_sources.into_iter().collect(),
+        images: RefCell::default(),
+    };
+    ICONS.with(|i| *i.borrow_mut() = Some(Rc::new(view)));
+}
+
+/// The shown rows and tiles read their icons again. UI thread.
+pub fn refresh_icons() {
+    ROWS_MODEL.with(|m| {
+        if let Some(m) = m.borrow().as_ref() {
+            m.notify.reset();
+        }
+    });
+    TILES_MODEL.with(|m| {
+        if let Some(m) = m.borrow().as_ref() {
+            m.notify.reset();
+        }
+    });
+}
+
+/// The OS colour scheme changed: icons are looked up again for it. UI thread.
+pub fn icons_scheme_changed(dark: bool) {
+    ICONS.with(|i| {
+        if let Some(view) = i.borrow().as_ref() {
+            view.service.set_dark(dark);
+            view.images.borrow_mut().clear();
+        }
+    });
+    refresh_icons();
+}
+
+/// The OS icon of `row`, when it is ready.
+fn row_icon(row: &Row, size: u32) -> Option<slint::Image> {
+    let view = ICONS.with(|i| i.borrow().clone())?;
+    let name = row.hit.name();
+    let is_dir = row.hit.kind() == EntryKind::Dir;
+    let request = if view.local_sources.contains(&row.source) {
+        IconRequest::local(name, is_dir, PathBuf::from(&row.path), row.hit.mtime())
+    } else {
+        IconRequest::server(name, is_dir)
+    };
+    let icon = view.service.lookup(&request, size)?;
+    let mut images = view.images.borrow_mut();
+    // A scheme change or a long session may leave many; start over.
+    if images.len() > 2048 {
+        images.clear();
+    }
+    let (_, image) = images.entry(Arc::as_ptr(&icon)).or_insert_with(|| {
+        let image = slint::Image::from_rgba8(
+            slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                &icon.rgba,
+                icon.width,
+                icon.height,
+            ),
+        );
+        (icon.clone(), image)
+    });
+    Some(image.clone())
 }
 
 /// What the last render showed.
@@ -281,11 +383,16 @@ fn sidebar_data(lines: Vec<SidebarLine>) -> slint::ModelRc<SidebarLineData> {
 pub fn set_tiles(ui: &MainWindow, rows: &Rc<Vec<Row>>, focused: Option<HitKey>, size: u32) {
     let columns = tile_columns(ui.get_tiles_width(), size);
     ui.set_tile_columns(columns as i32);
-    ui.set_tile_rows(slint::ModelRc::from(Rc::new(TilesModel {
+    let model = Rc::new(TilesModel {
+        notify: slint::ModelNotify::default(),
+        // Drawn at 0.6 of the tile.
+        icon_size: icon_size_for(size * 6 / 10),
         rows: rows.clone(),
         columns,
         focused,
-    })));
+    });
+    TILES_MODEL.with(|m| *m.borrow_mut() = Some(model.clone()));
+    ui.set_tile_rows(slint::ModelRc::from(model));
 }
 
 fn strings<S: Into<slint::SharedString>>(
@@ -443,9 +550,12 @@ pub fn render(
     if view.view_mode == ViewMode::Thumbnails {
         set_tiles(ui, &rows, view.focused_hit.clone(), thumb);
     }
-    ui.set_rows(slint::ModelRc::from(Rc::new(RowsModel {
+    let model = Rc::new(RowsModel {
+        notify: slint::ModelNotify::default(),
         rows: rows.clone(),
         columns: view.columns,
         focused: view.focused_hit,
-    })));
+    });
+    ROWS_MODEL.with(|m| *m.borrow_mut() = Some(model.clone()));
+    ui.set_rows(slint::ModelRc::from(model));
 }

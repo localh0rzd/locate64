@@ -1517,7 +1517,7 @@ fn term_matches_folded(t: &Term, c: &Candidate) -> bool {
 
 /// The extension of a name: the text after its last `.`, unless that dot
 /// starts the name (a dotfile has no extension) or ends it.
-pub(crate) fn name_extension(name: &str) -> Option<&str> {
+pub fn name_extension(name: &str) -> Option<&str> {
     let dot = name.rfind('.').filter(|&d| d > 0)?;
     Some(&name[dot + 1..]).filter(|e| !e.is_empty())
 }

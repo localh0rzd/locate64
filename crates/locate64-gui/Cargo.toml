@@ -36,6 +36,8 @@ slint = { version = "=1.19.0", default-features = false, features = ["std", "com
 libc = "0.2.191"
 # freedesktop thumbnails are named by the MD5 of the file URI (a naming scheme, not security).
 md-5 = "0.11"
+# Decodes the PNG icons of an icon theme (already in the tree through `image`).
+png = { version = "0.18.1", default-features = false }
 # Private output directory for `.thumbnailer` subprocesses.
 tempfile = "3.27.0"
 

@@ -6,6 +6,7 @@
 use super::linux::{file_uri, io_error};
 use super::{Handler, PlatformError};
 use crate::desktop_entry::{Keyfile, Piece, resolve_program, try_exec_ok};
+use crate::mime_db::MimeDb;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -39,22 +40,14 @@ impl Dirs {
                     .collect()
             })
             .unwrap_or_default();
-        let home = var("HOME").map(PathBuf::from);
         let list = |name: &str, default: &str| -> Vec<PathBuf> {
             std::env::split_paths(&var(name).unwrap_or_else(|| default.into())).collect()
         };
-        let config: Vec<PathBuf> = var("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| home.as_ref().map(|h| h.join(".config")))
+        let config: Vec<PathBuf> = crate::xdg::config_home()
             .into_iter()
             .chain(list("XDG_CONFIG_DIRS", "/etc/xdg"))
             .collect();
-        let data: Vec<PathBuf> = var("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| home.as_ref().map(|h| h.join(".local/share")))
-            .into_iter()
-            .chain(list("XDG_DATA_DIRS", "/usr/local/share:/usr/share"))
-            .collect();
+        let data = crate::xdg::data_dirs();
         let mut dirs = Dirs {
             path_dirs: list("PATH", "/usr/local/bin:/usr/bin:/bin"),
             ..Dirs::default()
@@ -152,26 +145,13 @@ fn read_entry(dirs: &Dirs, path: &Path) -> Option<Entry> {
     })
 }
 
-/// A `*suffix` glob of `globs2`.
-struct Suffix {
-    /// Lower-cased unless the glob is case-sensitive.
-    suffix: String,
-    case_sensitive: bool,
-    weight: i32,
-    mime: String,
-}
-
 /// The registrations and MIME database, read once for any number of lookups.
 pub struct Registry<'a> {
     dirs: &'a Dirs,
     mimeapps: Vec<Keyfile>,
     /// `mimeinfo.cache` (or scanned `MimeType=`) associations, by MIME type.
     assoc: HashMap<String, Vec<String>>,
-    subclasses: HashMap<String, Vec<String>>,
-    aliases: HashMap<String, String>,
-    /// Exact file names, and `*suffix` globs as (lower-case suffix, weight, type).
-    literals: HashMap<String, String>,
-    suffixes: Vec<Suffix>,
+    mime: MimeDb,
     entries: HashMap<String, Option<Rc<Entry>>>,
 }
 
@@ -188,10 +168,7 @@ impl<'a> Registry<'a> {
                 .map(|t| Keyfile::parse(&t))
                 .collect(),
             assoc: HashMap::new(),
-            subclasses: HashMap::new(),
-            aliases: HashMap::new(),
-            literals: HashMap::new(),
-            suffixes: Vec::new(),
+            mime: MimeDb::load(&dirs.mime),
             entries: HashMap::new(),
         };
         for dir in &dirs.applications {
@@ -204,57 +181,6 @@ impl<'a> Registry<'a> {
                     }
                 }
                 None => reg.scan_desktop_files(dir, ""),
-            }
-        }
-        // The first directory to give a pattern wins.
-        let mut seen: HashSet<String> = HashSet::new();
-        for dir in &dirs.mime {
-            for line in read(&dir.join("globs2")).unwrap_or_default().lines() {
-                let mut f = line.splitn(4, ':');
-                let (Some(w), Some(mime), Some(glob)) = (f.next(), f.next(), f.next()) else {
-                    continue;
-                };
-                let case_sensitive = f
-                    .next()
-                    .is_some_and(|flags| flags.split(',').any(|x| x == "cs"));
-                if line.starts_with('#') || !seen.insert(glob.to_string()) {
-                    continue;
-                }
-                let weight = w.parse().unwrap_or(50);
-                if let Some(suffix) = glob
-                    .strip_prefix('*')
-                    .filter(|s| !s.contains(['*', '?', '[']))
-                {
-                    reg.suffixes.push(Suffix {
-                        suffix: if case_sensitive {
-                            suffix.to_string()
-                        } else {
-                            suffix.to_lowercase()
-                        },
-                        case_sensitive,
-                        weight,
-                        mime: mime.to_string(),
-                    });
-                } else if !glob.contains(['*', '?', '[']) {
-                    reg.literals
-                        .entry(glob.to_string())
-                        .or_insert_with(|| mime.to_string());
-                }
-            }
-            for line in read(&dir.join("subclasses")).unwrap_or_default().lines() {
-                if let Some((child, parent)) = line.split_once(' ') {
-                    reg.subclasses
-                        .entry(child.trim().to_string())
-                        .or_default()
-                        .push(parent.trim().to_string());
-                }
-            }
-            for line in read(&dir.join("aliases")).unwrap_or_default().lines() {
-                if let Some((alias, canonical)) = line.split_once(' ') {
-                    reg.aliases
-                        .entry(alias.trim().to_string())
-                        .or_insert_with(|| canonical.trim().to_string());
-                }
             }
         }
         reg
@@ -304,49 +230,11 @@ impl<'a> Registry<'a> {
 
     /// The MIME type the database gives a file name, if any.
     fn mime_of_name(&self, name: &str) -> Option<String> {
-        if let Some(m) = self.literals.get(name) {
-            return Some(m.clone());
-        }
-        let lower = name.to_lowercase();
-        // Heaviest, then longest; the earliest of equals.
-        let mut best: Option<&Suffix> = None;
-        for s in &self.suffixes {
-            let hit = if s.case_sensitive {
-                name.ends_with(&s.suffix)
-            } else {
-                lower.ends_with(&s.suffix)
-            };
-            if hit && best.is_none_or(|b| (s.weight, s.suffix.len()) > (b.weight, b.suffix.len())) {
-                best = Some(s);
-            }
-        }
-        best.map(|s| s.mime.clone())
+        self.mime.mime_of_name(name)
     }
 
-    /// `mime` resolved through aliases, then its parents (`subclasses`), then
-    /// `text/plain` for any `text/*`.
     fn chain(&self, mime: &str) -> Vec<String> {
-        let canon = |m: &str| {
-            self.aliases
-                .get(m)
-                .cloned()
-                .unwrap_or_else(|| m.to_string())
-        };
-        let mut out = vec![canon(mime)];
-        let mut i = 0;
-        while i < out.len() {
-            for parent in self.subclasses.get(&out[i]).into_iter().flatten() {
-                let parent = canon(parent);
-                if !out.contains(&parent) {
-                    out.push(parent);
-                }
-            }
-            i += 1;
-        }
-        if out[0].starts_with("text/") && !out.iter().any(|m| m == "text/plain") {
-            out.push("text/plain".into());
-        }
-        out
+        self.mime.chain(mime)
     }
 
     /// The applications registered for `mime` then its parents, the default

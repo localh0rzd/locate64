@@ -3385,6 +3385,7 @@ dependencies = [
  "locate64-core",
  "locate64-server",
  "md-5",
+ "png",
  "rand",
  "reqwest",
  "rfd",

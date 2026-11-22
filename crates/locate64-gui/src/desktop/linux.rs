@@ -4,6 +4,7 @@
 use super::linux_handlers::{self, Dirs};
 use super::os_appearance::{locale_from_env, scheme_from_portal};
 use super::{DesktopPlatform, Handler, PlatformError};
+use crate::icons::{IconImage, IconTarget};
 use locate64_core::settings_window::ColorScheme;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -36,6 +37,19 @@ impl Default for LinuxPlatform {
 }
 
 impl DesktopPlatform for LinuxPlatform {
+    fn per_file_icon_extensions() -> &'static [&'static str] {
+        // A `.desktop` file names its own icon; other files have a type icon.
+        &["desktop"]
+    }
+
+    fn icon_for(&self, target: IconTarget<'_>, size: u32, dark: bool) -> Option<IconImage> {
+        let icons = crate::icons::freedesktop::FreedesktopIcons::shared();
+        match target {
+            IconTarget::Type(key) => icons.type_icon(key, size, dark),
+            IconTarget::File(path) => icons.file_icon(path, size, dark),
+        }
+    }
+
     fn open(&self, paths: &[PathBuf]) -> Result<(), PlatformError> {
         first_error(paths.iter().map(|p| xdg_open(p)))
     }

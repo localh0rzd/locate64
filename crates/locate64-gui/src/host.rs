@@ -39,6 +39,11 @@ impl LocalSearcher {
             .collect()
     }
 
+    /// The ids of the local Sources: their Hits are files on this machine.
+    pub fn source_ids(&self) -> Vec<SourceId> {
+        self.databases.iter().map(|(id, _)| id.clone()).collect()
+    }
+
     /// Records that the model has moved on to search counter `generation`:
     /// searches of older counters are skipped or their results dropped.
     pub fn supersede_before(&self, generation: u64) {

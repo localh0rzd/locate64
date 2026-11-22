@@ -43,6 +43,7 @@ pub fn start(ui: &MainWindow, config_path: PathBuf, config_text: String) {
     let _ = appearance().set_theme(theme_from_text(&config_text));
     UI.with(|u| *u.borrow_mut() = Some(ui.as_weak()));
     ui.set_dark(is_dark());
+    crate::present::icons_scheme_changed(is_dark());
     forward_os_theme(&NativePlatform::default(), |event| {
         if let Some(scheme) = os_scheme_of(&event) {
             let _ = slint::invoke_from_event_loop(move || os_changed(scheme));
@@ -83,5 +84,6 @@ fn show(changed: Option<ColorScheme>) {
                 ui.set_dark(scheme == ColorScheme::Dark);
             }
         });
+        crate::present::icons_scheme_changed(scheme == ColorScheme::Dark);
     }
 }

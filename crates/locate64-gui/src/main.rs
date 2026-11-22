@@ -126,6 +126,24 @@ thread_local! {
     static SETTINGS: RefCell<Option<Rc<settings_app::Environment>>> = const { RefCell::new(None) };
 }
 
+/// Starts the OS file-type icon lookups; rows and tiles show the bundled icon
+/// until an icon arrives, then redraw.
+fn install_icons(local_sources: Vec<SourceId>) {
+    // One redraw per burst of finished lookups.
+    static QUEUED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    present::install_icons(local_sources, || {
+        if !QUEUED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let queued = slint::invoke_from_event_loop(|| {
+                QUEUED.store(false, std::sync::atomic::Ordering::SeqCst);
+                present::refresh_icons();
+            });
+            if queued.is_err() {
+                QUEUED.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    });
+}
+
 /// Opens the Settings window, if the app has a config to edit.
 fn open_settings() {
     if let Some(env) = SETTINGS.with(|s| s.borrow().clone()) {
@@ -415,6 +433,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     ..Platform::default()
                 },
             );
+            install_icons(searcher.source_ids());
             let history = HistoryFile::in_dir(&config_dir);
             let stored_history = history.load();
             let storage = Storage::new(&config_dir, servers.clone());

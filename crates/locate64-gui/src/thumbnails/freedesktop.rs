@@ -64,20 +64,9 @@ impl Freedesktop {
     /// with the standard defaults.
     pub fn from_env() -> Freedesktop {
         let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
-        let home = var("HOME").map(PathBuf::from);
-        let under_home = |rel: &str| home.as_ref().map(|h| h.join(rel));
-        let cache_home = var("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| under_home(".cache"))
-            .unwrap_or_default();
-        let data_home = var("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| under_home(".local/share"));
-        let data_dirs =
-            var("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-        let thumbnailer_dirs: Vec<PathBuf> = data_home
+        let cache_home = crate::xdg::cache_home().unwrap_or_default();
+        let thumbnailer_dirs: Vec<PathBuf> = crate::xdg::data_dirs()
             .into_iter()
-            .chain(std::env::split_paths(&data_dirs))
             .filter(|d| d.is_absolute())
             .map(|d| d.join("thumbnailers"))
             .collect();

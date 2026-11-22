@@ -62,7 +62,7 @@ pub use rules::{FilterError, InvalidRulePath, RulePath, RuleSet};
 pub use scanner::{
     ErrorReport, PathError, ScanError, ScanResult, root_precedence, roots_covering, scan,
 };
-pub use search::{Direction, Order, SearchContext, SearchOptions, SortKey};
+pub use search::{Direction, Order, SearchContext, SearchOptions, SortKey, name_extension};
 pub use server_token::{normalise_server_url, token_file_path};
 #[cfg(feature = "native")]
 pub use update::{

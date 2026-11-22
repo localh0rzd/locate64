@@ -172,6 +172,29 @@ pub trait DesktopPlatform {
     fn system_open_with_dialog(&self, _path: &Path) -> Result<(), PlatformError> {
         Err(PlatformError::Failed)
     }
+    /// The extensions (lower case, no dot) whose icon depends on the file
+    /// itself on this OS, so that only those files get a per-file lookup.
+    /// Windows: `exe`, `ico`, `lnk`, ...; macOS: `app`.
+    fn per_file_icon_extensions() -> &'static [&'static str]
+    where
+        Self: Sized,
+    {
+        &[]
+    }
+    /// The OS file-type icon of `target` at about `size` pixels, in the dark
+    /// or light colours (desktop-integration/06); `None` where the OS has
+    /// none or this platform cannot tell. May block (files): call from a
+    /// worker thread, as [`crate::icons::IconService`] does.
+    // TODO(desktop-integration/06): Windows (`SHGetFileInfo`) and macOS
+    // (`NSWorkspace.icon(forContentType:/forFile:)`).
+    fn icon_for(
+        &self,
+        _target: crate::icons::IconTarget<'_>,
+        _size: u32,
+        _dark: bool,
+    ) -> Option<crate::icons::IconImage> {
+        None
+    }
     /// Opens an `http(s)` URL in the system's default browser; returns once
     /// the browser has been launched. A platform without an implementation
     /// fails.

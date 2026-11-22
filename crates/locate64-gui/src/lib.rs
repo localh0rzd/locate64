@@ -12,7 +12,10 @@ pub mod format;
 pub mod fsio;
 pub mod history;
 mod host;
+pub mod icons;
 pub mod input;
+#[cfg(target_os = "linux")]
+mod mime_db;
 pub mod render;
 pub mod rows;
 pub mod saved_searches;
@@ -25,5 +28,7 @@ pub mod storage;
 pub mod thumbnails;
 pub mod view_settings;
 pub mod views;
+#[cfg(unix)]
+mod xdg;
 
 pub use host::LocalSearcher;
