@@ -19,7 +19,8 @@ base64 = "0.23.1"
 clap = { version = "4.6.8", features = ["derive"] }
 gethostname = "1.1.0"
 keyring-core = "1"
-locate64-core = { path = "../locate64-core" }
+# The built-in thumbnail generator (image and SVG decoders) is the core `content` one.
+locate64-core = { path = "../locate64-core", features = ["content"] }
 rand = "0.10.4"
 # Plain HTTP only until Server TLS lands (server/13); the Server is expected behind a reverse proxy.
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json"] }
@@ -29,6 +30,14 @@ sha2 = "0.11.1"
 tokio = { version = "1.54.1", features = ["rt", "time", "sync", "macros"] }
 # Pinned: the software renderer on winit needs no GPU or system GL libraries.
 slint = { version = "=1.19.0", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software"] }
+
+[target.'cfg(unix)'.dependencies]
+# statfs, to tell network mounts from local ones.
+libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+# GetDriveType, to tell network drives from local ones.
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_System_WindowsProgramming"] }
 
 [build-dependencies]
 slint-build = "=1.19.0"

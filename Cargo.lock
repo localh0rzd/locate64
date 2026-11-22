@@ -3381,6 +3381,7 @@ dependencies = [
  "fontique",
  "gethostname",
  "keyring-core",
+ "libc",
  "locate64-core",
  "locate64-server",
  "rand",
@@ -3394,6 +3395,7 @@ dependencies = [
  "slint-build",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.2",
  "zbus",
  "zbus-secret-service-keyring-store",
 ]

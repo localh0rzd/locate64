@@ -39,7 +39,7 @@ pub use config::{
     ServerDef, TokenStorage, TransformPreset, valid_database_name,
 };
 #[cfg(feature = "native")]
-pub use config::{ConfigLoadError, default_config_path};
+pub use config::{ConfigLoadError, default_config_path, default_thumbnail_cache_dir};
 pub use databases::{CountResults, Databases, SearchResults, SearchWarning, StreamOutcome};
 pub use fingerprint::Fingerprint;
 #[cfg(feature = "native")]

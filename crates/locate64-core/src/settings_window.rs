@@ -40,7 +40,8 @@ pub use managed::{ManagedBy, ManagedUser};
 use preferences::PreferencesSection;
 pub use preferences::{
     AppearanceView, HISTORY_LIMIT_DEFAULT, HISTORY_LIMIT_MAX, HistoryView, MountLimitView,
-    THUMBNAIL_LIMIT_DEFAULT_MB, THUMBNAIL_LIMIT_MAX_MB, Theme, ThumbnailsView, opens_settings,
+    THUMBNAIL_LIMIT_DEFAULT_MB, THUMBNAIL_LIMIT_MAX_MB, Theme, ThumbnailSettings, ThumbnailsView,
+    opens_settings, thumbnail_settings, thumbnail_settings_from_text,
 };
 use remap::{RemapChange, RemapSection, problem_message, write_rules};
 pub use remap::{

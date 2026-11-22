@@ -67,6 +67,85 @@ pub const THUMBNAIL_LIMIT_MAX_MB: u32 = 10_000;
 /// The network thumbnail size limit when the config has none, in MB.
 pub const THUMBNAIL_LIMIT_DEFAULT_MB: u32 = 16;
 
+/// The `[thumbnails]` config table as the GUI's thumbnail policy reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThumbnailSettings {
+    /// Local generation for network shares is off.
+    pub slow_link: bool,
+    /// Size limit for network mounts without their own, in MB.
+    pub network_limit_mb: u32,
+    /// Per-mount limits in MB, by mount path.
+    pub mount_limit_mb: std::collections::BTreeMap<String, u32>,
+}
+
+impl Default for ThumbnailSettings {
+    fn default() -> Self {
+        ThumbnailSettings {
+            slow_link: false,
+            network_limit_mb: THUMBNAIL_LIMIT_DEFAULT_MB,
+            mount_limit_mb: Default::default(),
+        }
+    }
+}
+
+impl ThumbnailSettings {
+    /// The size limit of `mount` in bytes. A mount without an entry uses
+    /// `network_limit_mb`. Entries are matched against the mount path as the
+    /// probe reports it (for a bind mount, the target path).
+    pub fn limit_bytes(&self, mount: &str) -> u64 {
+        let mb = self
+            .mount_limit_mb
+            .get(mount)
+            .copied()
+            .unwrap_or(self.network_limit_mb);
+        u64::from(mb) << 20
+    }
+}
+
+/// Reads the `[thumbnails]` keys from the config document; a missing table or
+/// a wrong or out-of-range value falls back to the default for that key.
+pub fn thumbnail_settings(doc: &DocumentMut) -> ThumbnailSettings {
+    ThumbnailSettings {
+        slow_link: slow_link(doc),
+        network_limit_mb: network_limit(doc),
+        mount_limit_mb: mount_limits(doc)
+            .into_iter()
+            .map(|m| (m.mount, m.limit_mb))
+            .collect(),
+    }
+}
+
+/// [`thumbnail_settings`] of config text; unparsable text gives the defaults.
+pub fn thumbnail_settings_from_text(text: &str) -> ThumbnailSettings {
+    text.parse::<DocumentMut>()
+        .map(|doc| thumbnail_settings(&doc))
+        .unwrap_or_default()
+}
+
+fn mount_limits(doc: &DocumentMut) -> Vec<MountLimitView> {
+    let mut mounts: Vec<MountLimitView> = doc
+        .get("thumbnails")
+        .and_then(|t| t.get("mount_limit_mb"))
+        .and_then(Item::as_table_like)
+        .map(|t| {
+            t.iter()
+                .filter_map(|(mount, item)| {
+                    let n = item.as_integer()?;
+                    let n = u32::try_from(n).ok()?;
+                    (1..=THUMBNAIL_LIMIT_MAX_MB)
+                        .contains(&n)
+                        .then(|| MountLimitView {
+                            mount: mount.to_string(),
+                            limit_mb: n,
+                        })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    mounts.sort_by(|a, b| a.mount.cmp(&b.mount));
+    mounts
+}
+
 /// The Appearance and language part of the section.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppearanceView {
@@ -356,26 +435,7 @@ impl PreferencesSection {
             return None;
         }
         let limit = network_limit(doc);
-        let mut mounts: Vec<MountLimitView> = doc
-            .get("thumbnails")
-            .and_then(|t| t.get("mount_limit_mb"))
-            .and_then(Item::as_table_like)
-            .map(|t| {
-                t.iter()
-                    .filter_map(|(mount, item)| {
-                        let n = item.as_integer()?;
-                        let n = u32::try_from(n).ok()?;
-                        (1..=THUMBNAIL_LIMIT_MAX_MB)
-                            .contains(&n)
-                            .then(|| MountLimitView {
-                                mount: mount.to_string(),
-                                limit_mb: n,
-                            })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        mounts.sort_by(|a, b| a.mount.cmp(&b.mount));
+        let mounts = mount_limits(doc);
         Some(ThumbnailsView {
             slow_link: slow_link(doc),
             network_limit_mb: limit,
@@ -456,4 +516,34 @@ fn raw_network_limit(doc: &DocumentMut) -> Option<u32> {
 
 fn network_limit(doc: &DocumentMut) -> u32 {
     raw_network_limit(doc).unwrap_or(THUMBNAIL_LIMIT_DEFAULT_MB)
+}
+
+#[cfg(test)]
+mod thumbnail_settings_tests {
+    use super::*;
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn reads_the_thumbnails_table() {
+        let s = thumbnail_settings_from_text(
+            "[thumbnails]\nslow_link = true\nnetwork_limit_mb = 32\n\n[thumbnails.mount_limit_mb]\n\"/mnt/nas\" = 128\n\"/bad\" = 0\n",
+        );
+        assert!(s.slow_link);
+        assert_eq!(s.network_limit_mb, 32);
+        assert_eq!(s.limit_bytes("/mnt/nas"), 128 * MB);
+        assert_eq!(s.limit_bytes("/bad"), 32 * MB);
+        assert_eq!(s.limit_bytes("/other"), 32 * MB);
+    }
+
+    #[test]
+    fn defaults_without_the_table_or_with_bad_text() {
+        for text in ["", "[history]\nlimit = 5\n", "not toml ["] {
+            assert_eq!(
+                thumbnail_settings_from_text(text),
+                ThumbnailSettings::default()
+            );
+        }
+        assert_eq!(ThumbnailSettings::default().limit_bytes("/x"), 16 * MB);
+    }
 }

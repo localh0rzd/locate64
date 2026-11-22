@@ -481,6 +481,13 @@ pub fn default_config_path() -> Option<std::path::PathBuf> {
     dirs::config_dir().map(|d| d.join("locate64").join("config.toml"))
 }
 
+/// The platform cache directory for the GUI's locally generated thumbnails:
+/// `<cache dir>/locate64/thumbnails`.
+#[cfg(feature = "native")]
+pub fn default_thumbnail_cache_dir() -> Option<std::path::PathBuf> {
+    dirs::cache_dir().map(|d| d.join("locate64").join("thumbnails"))
+}
+
 impl Config {
     /// Reads and parses the config file at `path`.
     #[cfg(feature = "native")]
