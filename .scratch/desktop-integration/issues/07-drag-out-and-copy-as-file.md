@@ -4,7 +4,7 @@
 
 **Blocked by:** 01, 03
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
 - [x] Prototype outcome per OS recorded under `## Comments`
 - [x] Fake-platform test: drag and Copy as file disabled for unmapped or missing paths
