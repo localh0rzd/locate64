@@ -278,6 +278,18 @@ impl SettingsHost {
             | SettingsWindowCommand::ClearHistory => Vec::new(),
             // The window closes itself (settings_app.rs); the host has nothing to do.
             SettingsWindowCommand::CloseWindow => Vec::new(),
+            SettingsWindowCommand::CheckProtocolRegistration
+            | SettingsWindowCommand::SetProtocolRegistration { .. } => std::env::current_exe()
+                .ok()
+                .and_then(|exe| {
+                    crate::protocol::answer_settings_command(
+                        &crate::desktop::NativePlatform::default(),
+                        &exe,
+                        &command,
+                    )
+                })
+                .into_iter()
+                .collect(),
             // TODO(export-sync): Synced indexes do not exist yet, so there is nothing to delete.
             SettingsWindowCommand::DeleteSyncedIndexes { .. } => Vec::new(),
             // TODO(settings-window/16): run the Update and answer UpdateProgress / UpdateFinished.

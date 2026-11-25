@@ -14,8 +14,10 @@ pub mod history;
 mod host;
 pub mod icons;
 pub mod input;
+pub mod link_handling;
 #[cfg(target_os = "linux")]
 mod mime_db;
+pub mod protocol;
 pub mod render;
 pub mod rows;
 pub mod saved_searches;
@@ -23,6 +25,8 @@ pub mod secrets;
 pub mod server;
 pub mod settings;
 pub mod settings_rows;
+#[cfg(unix)]
+pub mod single_instance;
 pub mod sso;
 pub mod storage;
 pub mod thumbnails;

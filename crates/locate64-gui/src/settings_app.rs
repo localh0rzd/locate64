@@ -130,6 +130,15 @@ fn deliver(generation: u64, host: &Arc<SettingsHost>, event: Ev) {
     }
 }
 
+/// Shows the Settings window with a Remap rule for `prefix` on `server`
+/// half-filled (`RemapView::draft`).
+// TODO(settings-window): the window draws only the Databases section so far,
+// so the draft is in the model but not on screen yet.
+pub fn open_at_remap(env: &Environment, server: String, prefix: String) {
+    open(env);
+    dispatch(Some(Ev::RemapRuleDraftRequested { server, prefix }));
+}
+
 /// Shows the Settings window (the one already open if there is one).
 pub fn open(env: &Environment) {
     if OPEN.with(|o| {
@@ -158,6 +167,8 @@ pub fn open(env: &Environment) {
         remap_servers: Vec::new(),
         os_language: native_locale(),
         native_thumbnails: true,
+        // Only Linux can register yet (desktop-integration/09).
+        protocol_registration: cfg!(target_os = "linux"),
         admin_servers: Vec::new(),
     };
     let model = match model::SettingsWindow::new(&text, platform) {

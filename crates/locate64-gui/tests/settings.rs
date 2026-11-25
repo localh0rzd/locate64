@@ -479,6 +479,7 @@ fn adding_then_signing_out_of_a_server_walks_through_the_model() {
             os_language: None,
             native_thumbnails: true,
             admin_servers: Vec::new(),
+            protocol_registration: false,
         },
     )
     .unwrap();

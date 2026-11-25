@@ -106,6 +106,18 @@ impl DesktopPlatform for LinuxPlatform {
         spawn_xdg_open(OsStr::new(url))
     }
 
+    fn register_protocol(&self, exe: &Path) -> Result<(), PlatformError> {
+        with_profile("registering", |p| p.register(exe))
+    }
+
+    fn unregister_protocol(&self) -> Result<(), PlatformError> {
+        with_profile("unregistering", |p| p.unregister())
+    }
+
+    fn protocol_registered(&self) -> bool {
+        crate::protocol::freedesktop::Profile::from_env().is_ok_and(|p| p.is_registered())
+    }
+
     fn watch_theme(&self, on_change: Box<dyn Fn(ColorScheme) + Send>) {
         std::thread::spawn(move || {
             // No portal (no session bus, or no Settings interface): say so once;
@@ -314,6 +326,21 @@ pub(super) fn file_uri(path: &Path) -> String {
         }
     }
     uri
+}
+
+/// Runs `f` on the session's profile; a failure is logged and becomes `Failed`.
+fn with_profile(
+    what: &str,
+    f: impl FnOnce(
+        &crate::protocol::freedesktop::Profile,
+    ) -> Result<(), crate::protocol::RegistrationError>,
+) -> Result<(), PlatformError> {
+    crate::protocol::freedesktop::Profile::from_env()
+        .and_then(|p| f(&p))
+        .map_err(|e| {
+            eprintln!("locate64-gui: {what} locate64:// failed: {e}");
+            PlatformError::Failed
+        })
 }
 
 #[cfg(test)]

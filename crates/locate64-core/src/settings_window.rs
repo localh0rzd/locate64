@@ -10,6 +10,7 @@ mod admin;
 mod credentials;
 mod managed;
 mod preferences;
+mod protocol;
 mod remap;
 mod schedule;
 mod server_databases;
@@ -44,10 +45,12 @@ pub use preferences::{
     ThumbnailsView, language_from_text, opens_settings, theme_from_text, thumbnail_settings,
     thumbnail_settings_from_text, try_theme_from_text,
 };
+use protocol::ProtocolSection;
+pub use protocol::ProtocolView;
 use remap::{RemapChange, RemapSection, problem_message, write_rules};
 pub use remap::{
-    RemapRuleView, RemapServerView, RemapSuggestionView, RemapSuggestionsFailure, RemapTestView,
-    RemapView,
+    RemapDraftView, RemapRuleView, RemapServerView, RemapSuggestionView, RemapSuggestionsFailure,
+    RemapTestView, RemapView,
 };
 use schedule::ScheduleSection;
 pub use schedule::{
@@ -95,6 +98,8 @@ pub struct Platform {
     /// Admin (the page knows from `GET /api/v1/user`). Natively empty: a
     /// connection test (`ConnectionInfo::is_admin`) adds and drops Servers.
     pub admin_servers: Vec<String>,
+    /// The host can register the `locate64://` link handler for the user.
+    pub protocol_registration: bool,
 }
 
 /// A password or API token: `Debug` never shows it.
@@ -437,6 +442,25 @@ pub enum SettingsWindowEvent {
         /// The target on this machine.
         to: String,
     },
+    /// A `locate64://` link names a Published path no Remap rule maps: open
+    /// at the Remap rules with a rule for `prefix` half-filled
+    /// (`RemapView::draft`). Ignored for a Server that is not listed.
+    RemapRuleDraftRequested {
+        /// The Server's base URL.
+        server: String,
+        /// The Published-path folder to prefill.
+        prefix: String,
+    },
+    /// The target of the draft rule was typed.
+    RemapRuleDraftTargetEdited {
+        /// The target on this machine.
+        to: String,
+    },
+    /// The draft rule was confirmed: added like `RemapRuleAdded`, and the
+    /// draft stays (with the reason) only if the rule was refused.
+    RemapRuleDraftConfirmed,
+    /// The draft rule was dropped.
+    RemapRuleDraftCancelled,
     /// The Remap rule at `index` was edited.
     RemapRuleEdited {
         /// The Server's base URL.
@@ -947,6 +971,20 @@ pub enum SettingsWindowEvent {
     ExternalChangeOverwrite,
     /// The user asked to open the config file in their editor.
     OpenConfigFileRequested,
+    /// The user asked to register or unregister the `locate64://` handler.
+    /// Emits `SetProtocolRegistration`; ignored while one is running.
+    ProtocolRegistrationRequested {
+        /// Register, or unregister.
+        register: bool,
+    },
+    /// The host's answer to `CheckProtocolRegistration` and
+    /// `SetProtocolRegistration`.
+    ProtocolRegistrationReported {
+        /// Whether this program is the registered handler now.
+        registered: bool,
+        /// The change asked for did not work.
+        failed: bool,
+    },
     /// The host wrote the config file.
     ConfigWritten {
         /// The `id` of the `WriteConfig` command.
@@ -1147,6 +1185,16 @@ pub enum SettingsWindowCommand {
     /// Delete the saved History (search-window Queries), after the user
     /// confirmed.
     ClearHistory,
+    /// Check whether this program is the registered `locate64://` handler;
+    /// answer with `ProtocolRegistrationReported`. Emitted once, when the
+    /// model is made, if `Platform::protocol_registration`.
+    CheckProtocolRegistration,
+    /// Register (or unregister) this program as the per-user `locate64://`
+    /// handler; answer with `ProtocolRegistrationReported`.
+    SetProtocolRegistration {
+        /// Register, or unregister.
+        register: bool,
+    },
     /// Close the Settings window.
     CloseWindow,
     /// Open the config file in the user's editor.
@@ -1331,6 +1379,8 @@ pub struct ViewState {
     pub schedule: ScheduleView,
     /// The Remap rules section.
     pub remap: RemapView,
+    /// The `locate64://` handler registration; `None` where the host cannot.
+    pub protocol: Option<ProtocolView>,
     /// Theme and language.
     pub appearance: AppearanceView,
     /// History limit and Clear History.
@@ -1505,6 +1555,7 @@ pub struct SettingsWindow {
     external_error: Option<Message>,
     schedule: ScheduleSection,
     remap: RemapSection,
+    protocol: ProtocolSection,
     preferences: PreferencesSection,
     admin: AdminSection,
     /// Theme and language the host was last told (or started with).
@@ -1616,6 +1667,7 @@ impl SettingsWindow {
             external_error: None,
             schedule: ScheduleSection::new(platform.schedule_backend),
             remap: RemapSection::new(platform.remap_in_web_storage),
+            protocol: ProtocolSection::default(),
             preferences: PreferencesSection::new(
                 !platform.native_thumbnails,
                 platform.os_language.clone(),
@@ -1653,6 +1705,9 @@ impl SettingsWindow {
                     .push(SettingsWindowCommand::LoadRemapRules { server });
             }
         }
+        let (protocol, check) = ProtocolSection::new(platform.protocol_registration);
+        window.protocol = protocol;
+        window.commands.extend(check);
         window.request_remap_checks();
         window.announced = window.preferences.effective(&window.applied);
         Ok(window)
@@ -1951,6 +2006,28 @@ impl SettingsWindow {
             SettingsWindowEvent::RemapRuleAdded { server, from, to } => {
                 self.remap_change(&server, RemapChange::Add(RemapRuleText::new(from, to)))
             }
+            SettingsWindowEvent::RemapRuleDraftRequested { server, prefix } => {
+                // The link's Server is normalised; the config may spell it otherwise.
+                let wanted = normalise_server_url(&server);
+                let listed = self
+                    .remap_servers()
+                    .into_iter()
+                    .map(|(url, _)| url)
+                    .find(|url| wanted.is_some() && normalise_server_url(url) == wanted);
+                if let Some(url) = listed {
+                    self.remap.start_draft(url, prefix);
+                }
+            }
+            SettingsWindowEvent::RemapRuleDraftTargetEdited { to } => {
+                self.remap.edit_draft_target(to)
+            }
+            SettingsWindowEvent::RemapRuleDraftConfirmed => {
+                if let Some((server, rule)) = self.remap.draft_rule() {
+                    self.remap_change(&server, RemapChange::Add(rule));
+                    self.remap.draft_attempted();
+                }
+            }
+            SettingsWindowEvent::RemapRuleDraftCancelled => self.remap.cancel_draft(),
             SettingsWindowEvent::RemapRuleEdited {
                 server,
                 index,
@@ -2216,6 +2293,13 @@ impl SettingsWindow {
                     self.commands
                         .push(SettingsWindowCommand::OpenInEditor { path });
                 }
+            }
+            SettingsWindowEvent::ProtocolRegistrationRequested { register } => {
+                let command = self.protocol.requested(register);
+                self.commands.extend(command);
+            }
+            SettingsWindowEvent::ProtocolRegistrationReported { registered, failed } => {
+                self.protocol.reported(registered, failed)
             }
             SettingsWindowEvent::SignInSubmitted {
                 url,
@@ -3223,6 +3307,7 @@ impl SettingsWindow {
             open_config_enabled: self.config_path.is_some(),
             schedule: self.schedule.view(),
             remap: self.remap.view(self.remap_servers(), &self.remap_problems),
+            protocol: self.protocol.view(),
             appearance: self.preferences.appearance_view(&self.applied),
             history: self.preferences.history_view(&self.applied),
             thumbnails: self.preferences.thumbnails_view(&self.applied),

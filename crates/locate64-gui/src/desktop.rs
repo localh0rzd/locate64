@@ -202,6 +202,21 @@ pub trait DesktopPlatform {
     fn open_url(&self, _url: &str) -> Result<(), PlatformError> {
         Err(PlatformError::Failed)
     }
+    /// Registers `exe` as the per-user handler of `locate64://` links (no
+    /// admin rights); it is started with the link as its argument.
+    // TODO(desktop-integration/09): Windows (registry
+    // `HKCU\Software\Classes\locate64`) and macOS (`CFBundleURLTypes`).
+    fn register_protocol(&self, _exe: &Path) -> Result<(), PlatformError> {
+        Err(PlatformError::Failed)
+    }
+    /// Removes what [`DesktopPlatform::register_protocol`] wrote.
+    fn unregister_protocol(&self) -> Result<(), PlatformError> {
+        Err(PlatformError::Failed)
+    }
+    /// Whether this program is the registered `locate64://` handler.
+    fn protocol_registered(&self) -> bool {
+        false
+    }
     /// Starts watching the OS's light/dark preference without blocking the
     /// caller: on a thread of its own the platform reads the current value
     /// and calls `on_change` with it, then again at each change, for the rest

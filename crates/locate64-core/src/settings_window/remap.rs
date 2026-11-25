@@ -100,9 +100,26 @@ pub struct RemapServerView {
     pub import_enabled: bool,
 }
 
+/// A rule being added from a link: Settings opens at the Remap rules with it
+/// half-filled (`from` is the Published-path folder, `to` is still to type).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemapDraftView {
+    /// The Server whose rules get it.
+    pub server: String,
+    /// The Published-path prefix.
+    pub from: String,
+    /// The target typed so far.
+    pub to: String,
+    /// Why the last attempt to add it was refused (`settings-remap-error-*`).
+    pub error: Option<Message>,
+}
+
 /// The Remap rules section.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemapView {
+    /// A rule waiting to be completed; when present, the window opens at the
+    /// Remap rules and shows it.
+    pub draft: Option<RemapDraftView>,
     /// "First match wins" (`settings-remap-first-match-wins`), shown with the list.
     pub first_match_wins: Message,
     /// One entry per Server: the config's Servers natively, the Servers whose
@@ -134,7 +151,15 @@ struct ServerUi {
     import: Import,
 }
 
+/// A rule being added from a link.
+struct Draft {
+    server: String,
+    from: String,
+    to: String,
+}
+
 pub(super) struct RemapSection {
+    draft: Option<Draft>,
     web: bool,
     web_rules: BTreeMap<String, Vec<RemapRuleText>>,
     servers: BTreeMap<String, ServerUi>,
@@ -147,12 +172,54 @@ pub(super) struct RemapSection {
 impl RemapSection {
     pub(super) fn new(web: bool) -> RemapSection {
         RemapSection {
+            draft: None,
             web,
             web_rules: BTreeMap::new(),
             servers: BTreeMap::new(),
             known: BTreeMap::new(),
             requested: BTreeSet::new(),
         }
+    }
+
+    pub(super) fn start_draft(&mut self, server: String, prefix: String) {
+        self.servers.entry(server.clone()).or_default().error = None;
+        self.draft = Some(Draft {
+            server,
+            from: prefix,
+            to: String::new(),
+        });
+    }
+
+    pub(super) fn edit_draft_target(&mut self, to: String) {
+        if let Some(d) = &mut self.draft {
+            d.to = to;
+        }
+    }
+
+    /// The draft as a rule to add, with its Server.
+    pub(super) fn draft_rule(&self) -> Option<(String, RemapRuleText)> {
+        self.draft.as_ref().map(|d| {
+            (
+                d.server.clone(),
+                RemapRuleText::new(d.from.as_str(), d.to.as_str()),
+            )
+        })
+    }
+
+    /// After an attempt to add it: the draft is done unless it was refused.
+    pub(super) fn draft_attempted(&mut self) {
+        let refused = self.draft.as_ref().is_some_and(|d| {
+            self.servers
+                .get(&d.server)
+                .is_some_and(|ui| ui.error.is_some())
+        });
+        if !refused {
+            self.draft = None;
+        }
+    }
+
+    pub(super) fn cancel_draft(&mut self) {
+        self.draft = None;
     }
 
     pub(super) fn is_web(&self) -> bool {
@@ -353,6 +420,12 @@ impl RemapSection {
     ) -> RemapView {
         let empty = ServerUi::default();
         RemapView {
+            draft: self.draft.as_ref().map(|d| RemapDraftView {
+                server: d.server.clone(),
+                from: d.from.clone(),
+                to: d.to.clone(),
+                error: self.servers.get(&d.server).and_then(|ui| ui.error.clone()),
+            }),
             first_match_wins: Message::plain("settings-remap-first-match-wins"),
             servers: servers
                 .into_iter()

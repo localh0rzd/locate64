@@ -6,7 +6,7 @@ use locate64_core::search_window::{
 use locate64_core::search_window::{Source, SourceId};
 use locate64_core::settings_window::language_from_text;
 use locate64_gui::LocalSearcher;
-use locate64_gui::desktop::native_locale;
+use locate64_gui::desktop::{DesktopPlatform, NativePlatform, PlatformError, native_locale};
 use locate64_gui::exists::{Checks, ExistenceChecker};
 use locate64_gui::format::message_text;
 use locate64_gui::history::HistoryFile;
@@ -37,6 +37,7 @@ const MACOS: bool = cfg!(target_os = "macos");
 slint::include_modules!();
 
 mod appearance_app;
+mod link_app;
 mod present;
 mod settings_app;
 mod worker;
@@ -148,6 +149,14 @@ fn install_icons(local_sources: Vec<SourceId>) {
 fn open_settings() {
     if let Some(env) = SETTINGS.with(|s| s.borrow().clone()) {
         settings_app::open(&env);
+    }
+}
+
+/// Opens the Settings window at the Remap rules with a rule for `prefix` on
+/// `server` half-filled.
+fn open_settings_at_remap(server: String, prefix: String) {
+    if let Some(env) = SETTINGS.with(|s| s.borrow().clone()) {
+        settings_app::open_at_remap(&env, server, prefix);
     }
 }
 
@@ -387,6 +396,88 @@ struct Args {
     /// Directory holding the Index files (default: <data dir>/locate64)
     #[arg(long, value_name = "DIR")]
     data_dir: Option<PathBuf>,
+    /// Make this program the handler of locate64:// links for the current
+    /// user, then exit
+    #[arg(long, conflicts_with_all = ["unregister_protocol", "link"])]
+    register_protocol: bool,
+    /// Remove the locate64:// link handler of the current user, then exit
+    #[arg(long, conflicts_with = "link")]
+    unregister_protocol: bool,
+    /// A locate64:// link to handle (the OS passes it when one is clicked)
+    #[arg(value_name = "LINK")]
+    link: Option<String>,
+}
+
+/// `--register-protocol` / `--unregister-protocol`: do it and say how it went.
+fn change_protocol_registration(register: bool) -> std::process::ExitCode {
+    let platform = NativePlatform::default();
+    let result = if register {
+        std::env::current_exe()
+            .map_err(|_| PlatformError::Failed)
+            .and_then(|exe| platform.register_protocol(&exe))
+    } else {
+        platform.unregister_protocol()
+    };
+    match result {
+        Ok(()) => {
+            println!(
+                "locate64:// links {}",
+                if register {
+                    "registered"
+                } else {
+                    "unregistered"
+                }
+            );
+            std::process::ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("locate64-gui: could not change the locate64:// registration: {e:?}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// What this launch is, as far as the single-instance guard can tell.
+#[cfg(unix)]
+enum Instance {
+    /// The first launch: the guard's listener is up.
+    Primary,
+    /// Another instance took the link: exit.
+    Forwarded,
+    /// The guard could not be set up (no runtime directory): run alone.
+    Unguarded,
+    /// Another instance holds the lock but did not take the link: do not
+    /// start a second GUI.
+    Refused(String),
+}
+
+/// Becomes the one instance, or hands the link to the running one. The
+/// listener starts at once, so later launches never wait for the window;
+/// what it receives goes to `received` until the window is ready for it.
+#[cfg(unix)]
+fn single_instance(link: &str, received: mpsc::Sender<String>) -> Instance {
+    use locate64_gui::single_instance::{AcquireError, Launch, acquire, runtime_dir};
+    let dir = match runtime_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("locate64-gui: no single-instance guard: {e}");
+            return Instance::Unguarded;
+        }
+    };
+    match acquire(&dir, link) {
+        Ok(Launch::Primary(primary)) => {
+            primary.listen(move |text| {
+                let _ = received.send(text);
+            });
+            Instance::Primary
+        }
+        Ok(Launch::Forwarded) => Instance::Forwarded,
+        Err(AcquireError::Setup(e)) => {
+            eprintln!("locate64-gui: no single-instance guard: {e}");
+            Instance::Unguarded
+        }
+        Err(e @ AcquireError::Forward(_)) => Instance::Refused(e.to_string()),
+    }
 }
 
 fn load(args: Args) -> Result<(Config, PathBuf, PathBuf, PathBuf), String> {
@@ -407,9 +498,37 @@ fn load(args: Args) -> Result<(Config, PathBuf, PathBuf, PathBuf), String> {
     Ok((config, data_dir, config_dir, config_path))
 }
 
-fn main() -> Result<(), slint::PlatformError> {
+fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
     let args = Args::parse();
+    if args.register_protocol || args.unregister_protocol {
+        return Ok(change_protocol_registration(args.register_protocol));
+    }
+    let link = args.link.clone().unwrap_or_default();
+    // TODO(desktop-integration/09): Windows (named pipe) has no single-instance
+    // guard yet; macOS has the socket guard but not the Apple Event.
+    let (received_tx, received_rx) = mpsc::channel::<String>();
+    #[cfg(unix)]
+    match single_instance(&link, received_tx) {
+        Instance::Primary | Instance::Unguarded => {}
+        Instance::Forwarded => return Ok(std::process::ExitCode::SUCCESS),
+        Instance::Refused(why) => {
+            eprintln!("locate64-gui: {why}");
+            return Ok(std::process::ExitCode::FAILURE);
+        }
+    }
+    #[cfg(not(unix))]
+    drop(received_tx);
     let ui = MainWindow::new()?;
+    // Links the guard received since launch, and the later ones. They run on
+    // the UI thread once the loop starts, by when the link worker is up; with
+    // no worker (the config did not load) the window just comes forward.
+    let link_ui = ui.as_weak();
+    std::thread::spawn(move || {
+        for text in received_rx {
+            let link_ui = link_ui.clone();
+            let _ = slint::invoke_from_event_loop(move || link_app::handle(text, &link_ui));
+        }
+    });
     match load(args) {
         Ok((config, data_dir, config_dir, config_path)) => {
             let secrets = Arc::new(SecretStore::new(config_dir.clone(), system_keychain()));
@@ -468,6 +587,7 @@ fn main() -> Result<(), slint::PlatformError> {
             appearance_app::start(&ui, config_path.clone(), config_text.clone());
             // Servers added in Settings appear in the sidebar after a restart.
             let notify_ui = ui.as_weak();
+            let env_config_path = config_path.clone();
             let env = Rc::new(settings_app::Environment {
                 config_path,
                 data_dir: data_dir.clone(),
@@ -479,6 +599,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 }),
             });
             SETTINGS.with(|s| *s.borrow_mut() = Some(env));
+            link_app::start(ui.as_weak(), env_config_path);
+            if !link.is_empty() {
+                link_app::handle(link, &ui.as_weak());
+            }
             ui.set_row_height(ROW_HEIGHT_PX);
             ui.on_open_settings(open_settings);
             ui.on_sidebar_toggled(|| dispatch(SearchWindowEvent::SidebarToggled));
@@ -723,5 +847,6 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_message(message.into());
         }
     }
-    ui.run()
+    ui.run()?;
+    Ok(std::process::ExitCode::SUCCESS)
 }
