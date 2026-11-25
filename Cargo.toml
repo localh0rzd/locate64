@@ -7,3 +7,12 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 version = "0.1.0"
 rust-version = "1.88"
+
+# Keep debug builds small: dozens of test binaries each link the whole
+# dependency tree, so full debug info costs tens of GB of disk writes per
+# build. Line tables keep file:line in panics and backtraces.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
