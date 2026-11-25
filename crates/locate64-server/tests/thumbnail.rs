@@ -8,6 +8,7 @@ mod common;
 
 mod support;
 
+use locate64_server::AuditRecord;
 use locate64_server::{
     ContentSettings, Effect, ManualClock, Permission, Seed, SeedDatabase, SeedRoot, SeedRule,
     SeedUser, Server, ServerOptions,
@@ -787,4 +788,115 @@ fn the_svg_renderer_path_has_a_default_a_variable_and_a_file_setting() {
     let env = |k: &str| (k == "LOCATE64_SVG_RENDERER_PATH").then(|| "/usr/bin/render".to_string());
     let c = ServerOptions::resolve(Some(file), &env).unwrap().content;
     assert_eq!(c.svg_renderer_path, "/usr/bin/render");
+}
+
+#[tokio::test]
+async fn thumbnail_responses_carry_the_safety_headers() {
+    let h = harness().await;
+    for (token, path, size, status) in [
+        (&h.reader, "/pub/photo.png", "128", 200),
+        (&h.reader, "/pub/notes.txt", "128", 204),
+        (&h.reader, "/pub/photo.png", "999", 400),
+        (&h.meta, "/pub/photo.png", "128", 403),
+        (&h.reader, "/pub/nope.png", "128", 404),
+    ] {
+        let mut url =
+            url::Url::parse(&format!("{}/api/v1/databases/main/thumbnail", h.base)).unwrap();
+        url.query_pairs_mut()
+            .append_pair("path", path)
+            .append_pair("size", size);
+        let r = h.http.get(url).bearer_auth(token).send().await.unwrap();
+        assert_eq!(r.status(), status, "{path} {size}");
+        support::assert_safe_headers(&r, path);
+    }
+}
+
+#[tokio::test]
+async fn cache_hits_are_counted_and_only_generations_are_audited() {
+    let (audit, sink) = support::audit_capture();
+    let h = harness_full(|o| o.audit = Some(sink)).await;
+    for _ in 0..3 {
+        assert_eq!(h.thumb("photo.png", 128).await.status, 200);
+    }
+    let thumbnails: Vec<AuditRecord> = audit
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.action == "content.thumbnail")
+        .cloned()
+        .collect();
+    assert_eq!(thumbnails.len(), 1, "one miss, two hits: {thumbnails:?}");
+    let line: serde_json::Value = serde_json::from_str(&thumbnails[0].to_json_line()).unwrap();
+    assert_eq!(line["actor"], "reader");
+    assert_eq!(line["outcome"], "success");
+    assert_eq!(line["target"], "/pub/photo.png");
+    assert_eq!(line["detail"], "database=main");
+    let admin = support::api_token_for(&h.http, &h.base, "admin", "pw", "t").await;
+    let m: serde_json::Value = h
+        .http
+        .get(format!("{}/api/v1/admin/metrics", h.base))
+        .bearer_auth(admin)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(m["thumbnail_cache"]["hits"], 2, "{m}");
+}
+
+#[tokio::test]
+async fn a_miss_that_yields_no_thumbnail_is_audited_as_a_failure_and_a_refusal_too() {
+    let (audit, sink) = support::audit_capture();
+    let h = harness_full(|o| o.audit = Some(sink)).await;
+    assert_eq!(h.thumb("broken.png", 128).await.status, 204);
+    assert_eq!(
+        h.get_as(&h.meta, "/pub/photo.png", Some("128"))
+            .await
+            .status,
+        403
+    );
+    let records: Vec<AuditRecord> = audit
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.action == "content.thumbnail")
+        .cloned()
+        .collect();
+    let outcomes: Vec<(String, &str)> = records
+        .iter()
+        .map(|r| (r.actor.clone(), r.outcome.as_str()))
+        .collect();
+    assert_eq!(
+        outcomes,
+        [("reader".into(), "failure"), ("meta".into(), "failure")]
+    );
+}
+
+#[tokio::test]
+async fn a_remembered_failure_is_counted_as_a_cache_hit_and_not_audited() {
+    let (audit, sink) = support::audit_capture();
+    let h = harness_full(|o| o.audit = Some(sink)).await;
+    assert_eq!(h.thumb("broken.png", 128).await.status, 204);
+    assert_eq!(h.thumb("broken.png", 128).await.status, 204);
+    assert_eq!(h.thumb("broken.png", 128).await.status, 204);
+    let generated = audit
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.action == "content.thumbnail")
+        .count();
+    assert_eq!(generated, 1);
+    let admin = support::api_token_for(&h.http, &h.base, "admin", "pw", "t").await;
+    let m: serde_json::Value = h
+        .http
+        .get(format!("{}/api/v1/admin/metrics", h.base))
+        .bearer_auth(admin)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(m["thumbnail_cache"]["hits"], 2, "{m}");
 }

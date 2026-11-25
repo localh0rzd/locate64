@@ -7,11 +7,13 @@ mod common;
 
 mod support;
 
+use locate64_server::AuditRecord;
 use locate64_server::{
     Effect, Permission, Seed, SeedDatabase, SeedRoot, SeedRule, SeedUser, Server, ServerOptions,
 };
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 const BIG_LEN: usize = 1000;
 
@@ -25,8 +27,10 @@ struct Harness {
     base: String,
     admin: String,
     meta: String,
+    meta2: String,
     reader: String,
     partial: String,
+    audit: Arc<Mutex<Vec<AuditRecord>>>,
 }
 
 fn big() -> Vec<u8> {
@@ -67,6 +71,7 @@ fn tree() -> Vec<locate64_core::Entry> {
         file("/pub/gone.txt", 3, 1),
         file("/pub/ünï cödé.txt", 2, 1_700_000_000),
         file("/pub/page.html", 12, 1_700_000_000),
+        file("/pub/drawing.svg", 73, 1_700_000_000),
         dir("/pub/linkdir", 1),
         file("/pub/linkdir/inner.txt", 5, 1),
         dir("/pub/secret", 1),
@@ -90,6 +95,11 @@ fn write(path: &Path, bytes: &[u8]) {
 }
 
 async fn harness() -> Harness {
+    harness_at("").await
+}
+
+/// A Server serving under `base_path`.
+async fn harness_at(base_path: &str) -> Harness {
     let fixtures = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let scan = fixtures.path().join("scan-root");
@@ -99,6 +109,10 @@ async fn harness() -> Harness {
     std::fs::create_dir_all(scan.join("folder")).unwrap();
     write(&scan.join("ünï cödé.txt"), b"ok");
     write(&scan.join("page.html"), b"<b>hi</b>\n\n\n");
+    write(
+        &scan.join("drawing.svg"),
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>",
+    );
     write(&scan.join("new.txt"), b"new");
     write(&scan.join("excluded.txt"), b"excl");
     write(&scan.join("secret/s.txt"), b"secret");
@@ -142,6 +156,7 @@ async fn harness() -> Harness {
         }],
         users: vec![
             user("meta", vec![(None, Effect::Allow, Permission::Metadata)]),
+            user("meta2", vec![(None, Effect::Allow, Permission::Metadata)]),
             user("reader", vec![(None, Effect::Allow, Permission::Content)]),
             user(
                 "partial",
@@ -152,13 +167,16 @@ async fn harness() -> Harness {
             ),
         ],
     };
-    let server = Server::start(ServerOptions::new(state.path().to_path_buf(), seed))
-        .await
-        .unwrap();
+    let (audit, sink) = support::audit_capture();
+    let mut options = ServerOptions::new(state.path().to_path_buf(), seed);
+    options.audit = Some(sink);
+    options.base_path = locate64_server::BasePath::parse(base_path).unwrap();
+    let server = Server::start(options).await.unwrap();
     let http = reqwest::Client::new();
-    let base = format!("http://{}", server.addr());
+    let base = format!("http://{}{base_path}", server.addr());
     let admin = support::api_token_for(&http, &base, "admin", "pw", "t").await;
     let meta = support::api_token_for(&http, &base, "meta", "meta-pw", "t").await;
+    let meta2 = support::api_token_for(&http, &base, "meta2", "meta2-pw", "t").await;
     let reader = support::api_token_for(&http, &base, "reader", "reader-pw", "t").await;
     let partial = support::api_token_for(&http, &base, "partial", "partial-pw", "t").await;
     Harness {
@@ -170,12 +188,19 @@ async fn harness() -> Harness {
         base,
         admin,
         meta,
+        meta2,
         reader,
         partial,
+        audit,
     }
 }
 
 impl Harness {
+    fn records(&self, action: &str) -> Vec<AuditRecord> {
+        let all = self.audit.lock().unwrap();
+        all.iter().filter(|r| r.action == action).cloned().collect()
+    }
+
     async fn get(
         &self,
         token: &str,
@@ -570,4 +595,132 @@ async fn a_fifo_is_refused_without_blocking() {
         .await
         .expect("the request does not block on the FIFO");
     assert_eq!(r.status(), 404);
+}
+
+#[tokio::test]
+async fn error_responses_carry_the_safety_headers_too() {
+    let h = harness().await;
+    let r = h.fetch("/pub/nope").await;
+    assert_eq!(r.status(), 404);
+    support::assert_safe_headers(&r, "404");
+    let r = h.get(&h.meta, &[("path", "/pub/hello.txt")], &[]).await;
+    assert_eq!(r.status(), 403);
+    support::assert_safe_headers(&r, "403");
+    let r = h.fetch("/pub/folder").await;
+    support::assert_safe_headers(&r, "folder");
+    let r = h.get(&h.admin, &[], &[]).await;
+    assert_eq!(r.status(), 400);
+    support::assert_safe_headers(&r, "400");
+    let r = h
+        .get(
+            &h.admin,
+            &[("path", "/pub/big.bin")],
+            &[("range", "bytes=5000-")],
+        )
+        .await;
+    assert_eq!(r.status(), 416);
+    support::assert_safe_headers(&r, "416");
+    let r = h.get("bad-token", &[("path", "/pub/hello.txt")], &[]).await;
+    assert_eq!(r.status(), 401);
+    support::assert_safe_headers(&r, "401");
+    let r = h
+        .http
+        .head(content_url(&h.base, "main", &[("path", "/pub/hello.txt")]))
+        .bearer_auth(&h.reader)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    support::assert_safe_headers(&r, "HEAD");
+}
+
+#[tokio::test]
+async fn the_safety_headers_hold_under_a_base_path() {
+    let h = harness_at("/locate64").await;
+    let r = h.get(&h.reader, &[("path", "/pub/hello.txt")], &[]).await;
+    assert_eq!(r.status(), 200);
+    support::assert_safe_headers(&r, "base path 200");
+    let r = h.get(&h.reader, &[("path", "/pub/nope")], &[]).await;
+    assert_eq!(r.status(), 404);
+    support::assert_safe_headers(&r, "base path 404");
+}
+
+#[tokio::test]
+async fn html_and_svg_are_attachments_even_without_download_and_ranges_too() {
+    let h = harness().await;
+    for path in ["/pub/page.html", "/pub/drawing.svg"] {
+        let r = h.fetch(path).await;
+        assert_eq!(r.status(), 200, "{path}");
+        assert!(
+            r.headers()["content-disposition"]
+                .to_str()
+                .unwrap()
+                .starts_with("attachment;"),
+            "{path}"
+        );
+        support::assert_safe_headers(&r, path);
+        let r = h
+            .get(&h.admin, &[("path", path)], &[("range", "bytes=0-3")])
+            .await;
+        assert_eq!(r.status(), 206, "{path}");
+        assert!(r.headers().contains_key("content-disposition"), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn content_requests_are_audited_with_user_database_path_and_kind() {
+    let h = harness().await;
+    let r = h.get(&h.reader, &[("path", "/pub/hello.txt")], &[]).await;
+    assert_eq!(r.status(), 200);
+    let records = h.audit.lock().unwrap().clone();
+    let reads: Vec<_> = records
+        .iter()
+        .filter(|r| r.action == "content.read")
+        .collect();
+    assert_eq!(reads.len(), 1, "{records:?}");
+    let line: Value = serde_json::from_str(&reads[0].to_json_line()).unwrap();
+    assert_eq!(line["actor"], "reader");
+    assert_eq!(line["actor_kind"], "user");
+    assert_eq!(line["target"], "/pub/hello.txt");
+    assert_eq!(line["outcome"], "success");
+    assert_eq!(line["detail"], "database=main");
+    // a Range request is still one request, one record
+    h.get(
+        &h.reader,
+        &[("path", "/pub/big.bin")],
+        &[("range", "bytes=0-3")],
+    )
+    .await;
+    assert_eq!(h.records("content.read").len(), 2);
+    // not a visible Entry: nothing to audit
+    h.fetch("/pub/nope").await;
+    assert_eq!(h.records("content.read").len(), 2);
+}
+
+#[tokio::test]
+async fn a_refusal_for_lack_of_permission_is_audited_as_a_failure_once_a_minute() {
+    let h = harness().await;
+    for _ in 0..3 {
+        let r = h.get(&h.meta, &[("path", "/pub/hello.txt")], &[]).await;
+        assert_eq!(r.status(), 403);
+    }
+    let refused = h.records("content.read");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    let line: Value = serde_json::from_str(&refused[0].to_json_line()).unwrap();
+    assert_eq!(line["actor"], "meta");
+    assert_eq!(line["outcome"], "failure");
+    assert_eq!(line["target"], "/pub/hello.txt");
+    assert_eq!(line["detail"], "database=main");
+    // another User is throttled on their own
+    h.get(&h.meta2, &[("path", "/pub/hello.txt")], &[]).await;
+    let refused = h.records("content.read");
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert_eq!(refused[1].actor, "meta2");
+    // and so is each kind of request
+    let mut url = url::Url::parse(&format!("{}/api/v1/databases/main/preview", h.base)).unwrap();
+    url.query_pairs_mut().append_pair("path", "/pub/hello.txt");
+    let r = h.http.get(url).bearer_auth(&h.meta).send().await.unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(h.records("content.preview").len(), 1);
+    assert_eq!(h.records("content.read").len(), 2);
 }

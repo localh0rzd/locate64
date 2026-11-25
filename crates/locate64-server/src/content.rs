@@ -7,6 +7,7 @@
 //! which no response mentions) and opened without following symlinks.
 use crate::access::{Permission, effective_all};
 use crate::api::{AppState, Shared};
+use crate::audit::{Kind, Outcome};
 use crate::auth::AuthUser;
 use crate::error::ApiError;
 use axum::Router;
@@ -28,6 +29,88 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/v1/databases/{name}/content", get(content))
         .route("/api/v1/databases/{name}/preview", get(preview))
         .route("/api/v1/databases/{name}/thumbnail", get(thumbnail))
+        .layer(axum::middleware::map_response(safety_headers))
+}
+
+/// Every response of the content, preview and thumbnail routes (errors
+/// included) says that a browser must not sniff it and may not run anything
+/// in it.
+async fn safety_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
+    response
+}
+
+/// Runs `work` on the blocking pool with the shared state.
+async fn blocking<T: Send + 'static>(
+    app: &Arc<AppState>,
+    work: impl FnOnce(&AppState) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || work(&app))
+        .await
+        .map_err(|_| ApiError::internal())?
+}
+
+/// Writes the audit record of a request: who read (or tried to read) which
+/// Published path of which Database, and the kind of request (`action`).
+/// There is one record per request, whatever its Range or method.
+fn audit_read(
+    app: &AppState,
+    user: &AuthUser,
+    action: &'static str,
+    database: &str,
+    path: &str,
+    outcome: Outcome,
+) {
+    app.audit_record(
+        user.record(app, action, path)
+            .outcome(outcome)
+            .detail(format!("database={database}")),
+    );
+}
+
+/// Audits a request refused for lack of the `content` Permission, at most
+/// once a minute per User and kind of request. Other errors (a 404 for
+/// anything not visible) are not audited.
+fn audit_refusal(
+    app: &AppState,
+    user: &AuthUser,
+    action: &'static str,
+    database: &str,
+    path: &str,
+    error: &ApiError,
+) {
+    if !error.is_no_content_permission() {
+        return;
+    }
+    let key = format!("{action}:{}", user.username);
+    if app.should_audit(Kind::ContentRefused, &[key], 60) {
+        audit_read(app, user, action, database, path, Outcome::Failure);
+    }
+}
+
+/// Audits the result of resolving a request: a served one is a success, a
+/// permission refusal a failure.
+fn audit_result<T>(
+    app: &AppState,
+    user: &AuthUser,
+    action: &'static str,
+    database: &str,
+    path: &str,
+    result: &Result<T, ApiError>,
+) {
+    match result {
+        Ok(_) => audit_read(app, user, action, database, path, Outcome::Success),
+        Err(e) => audit_refusal(app, user, action, database, path, e),
+    }
 }
 
 #[derive(Deserialize)]
@@ -54,10 +137,10 @@ async fn content(
     request_headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let path = q.path.ok_or_else(ApiError::invalid_request)?;
-    let opened =
-        tokio::task::spawn_blocking(move || open_for(&app, &user.username, &database, &path))
-            .await
-            .map_err(|_| ApiError::internal())??;
+    let (username, db, published) = (user.username.clone(), database.clone(), path.clone());
+    let opened = blocking(&app, move |app| open_for(app, &username, &db, &published)).await;
+    audit_result(&app, &user, "content.read", &database, &path, &opened);
+    let opened = opened?;
     Ok(respond(
         opened,
         &request_headers,
@@ -109,13 +192,15 @@ async fn thumbnail(
         *r.status_mut() = StatusCode::NO_CONTENT;
         r
     };
-    let blocking = app.clone();
-    let (username, db, p) = (user.username.clone(), database.clone(), path.clone());
-    let prepared = tokio::task::spawn_blocking(move || {
-        prepare_thumbnail(&blocking, &username, &db, &p, bucket)
+    let (username, db, published) = (user.username.clone(), database.clone(), path.clone());
+    let prepared = blocking(&app, move |app| {
+        prepare_thumbnail(app, &username, &db, &published, bucket)
     })
-    .await
-    .map_err(|_| ApiError::internal())??;
+    .await;
+    if let Err(e) = &prepared {
+        audit_refusal(&app, &user, "content.thumbnail", &database, &path, e);
+    }
+    let prepared = prepared?;
     let key = match prepared {
         Prepared::None => return Ok(none()),
         Prepared::Cached(bytes, format) => return Ok(image_response(bytes, format)),
@@ -127,35 +212,69 @@ async fn thumbnail(
     let _flight = app.thumbnails.flight(&key).await;
     // the holder before us may have filled the cache: that needs no permit
     let cached = {
-        let (app, key) = (app.clone(), key.clone());
-        tokio::task::spawn_blocking(move || app.thumbnails.lookup(&key, app.clock.now()))
-            .await
-            .map_err(|_| ApiError::internal())?
+        let key = key.clone();
+        blocking(&app, move |app| {
+            Ok(app.thumbnails.lookup(&key, app.clock.now()))
+        })
+        .await?
     };
     match cached {
         Lookup::Hit(bytes, format) => return Ok(image_response(bytes, format)),
         Lookup::Failed => return Ok(none()),
         Lookup::Miss => {}
     }
+    // a miss that asked for generation is audited (a success only when an
+    // image came out of it); a hit is only counted
+    let audit_miss = |outcome| {
+        audit_read(&app, &user, "content.thumbnail", &database, &path, outcome);
+    };
     let worker = app.clone();
+    let (username, db, published) = (user.username.clone(), database.clone(), path.clone());
     let outcome = app
         .thumbnails
-        .run(move || generate_thumbnail(&worker, &user.username, &database, &path, bucket))
+        .run(move || generate_thumbnail(&worker, &username, &db, &published, bucket))
         .await;
     match outcome {
-        Ok(result) => Ok(match result? {
-            Some((bytes, format)) => image_response(bytes, format),
-            None => none(),
+        Ok(result) => Ok(match result {
+            Ok(Generated { made, from_cache }) => {
+                let audited = |outcome| {
+                    if !from_cache {
+                        audit_miss(outcome);
+                    }
+                };
+                match made {
+                    Some((bytes, format)) => {
+                        audited(Outcome::Success);
+                        image_response(bytes, format)
+                    }
+                    None => {
+                        audited(Outcome::Failure);
+                        none()
+                    }
+                }
+            }
+            Err(e) => {
+                if e.is_no_content_permission() {
+                    audit_refusal(&app, &user, "content.thumbnail", &database, &path, &e);
+                } else {
+                    audit_miss(Outcome::Failure);
+                }
+                return Err(e);
+            }
         }),
         // a job that never got a permit says nothing about the file; one that
         // ran too long is remembered (a finished job records its own outcome)
         Err(Limited::TimedOut { started }) => {
+            audit_miss(Outcome::Failure);
             if started {
                 app.thumbnails.store_failure(&key, app.clock.now());
             }
             Ok(none())
         }
-        Err(Limited::Failed) => Err(ApiError::internal()),
+        Err(Limited::Failed) => {
+            audit_miss(Outcome::Failure);
+            Err(ApiError::internal())
+        }
     }
 }
 
@@ -168,9 +287,19 @@ fn image_response(bytes: Vec<u8>, format: locate64_core::content::ThumbnailForma
     r
 }
 
+/// What a generation job came to.
+struct Generated {
+    made: Option<(Vec<u8>, locate64_core::content::ThumbnailFormat)>,
+    /// Another request filled the cache while this one waited: nothing was
+    /// generated, so nothing is audited.
+    from_cache: bool,
+}
+
 /// What the shared first steps of a thumbnail request found.
 enum Found {
     None,
+    /// A failure remembered by the cache.
+    Remembered,
     Cached(Vec<u8>, locate64_core::content::ThumbnailFormat),
     /// A file within the size limit that has no cached outcome yet.
     Miss {
@@ -196,7 +325,7 @@ fn find_thumbnail(
     let key = Thumbnails::key(&opened.scan_path, opened.size, opened.mtime, bucket);
     Ok(match app.thumbnails.lookup(&key, app.clock.now()) {
         Lookup::Hit(bytes, format) => Found::Cached(bytes, format),
-        Lookup::Failed => Found::None,
+        Lookup::Failed => Found::Remembered,
         Lookup::Miss => Found::Miss { opened, key },
     })
 }
@@ -241,7 +370,7 @@ fn prepare_thumbnail(
     bucket: u32,
 ) -> Result<Prepared, ApiError> {
     let (mut opened, key) = match find_thumbnail(app, username, database, path, bucket)? {
-        Found::None => return Ok(Prepared::None),
+        Found::None | Found::Remembered => return Ok(Prepared::None),
         Found::Cached(bytes, format) => return Ok(Prepared::Cached(bytes, format)),
         Found::Miss { opened, key } => (opened, key),
     };
@@ -263,16 +392,25 @@ fn generate_thumbnail(
     database: &str,
     path: &str,
     bucket: u32,
-) -> Result<Option<(Vec<u8>, locate64_core::content::ThumbnailFormat)>, ApiError> {
+) -> Result<Generated, ApiError> {
     use locate64_core::content::{ContentKind, ThumbnailLimits, thumbnail};
+    let new = |made| Generated {
+        made,
+        from_cache: false,
+    };
+    let cached = |made| Generated {
+        made,
+        from_cache: true,
+    };
     let (mut opened, key) = match find_thumbnail(app, username, database, path, bucket)? {
-        Found::None => return Ok(None),
-        Found::Cached(bytes, format) => return Ok(Some((bytes, format))),
+        Found::None => return Ok(new(None)),
+        Found::Remembered => return Ok(cached(None)),
+        Found::Cached(bytes, format) => return Ok(cached(Some((bytes, format)))),
         Found::Miss { opened, key } => (opened, key),
     };
     let kind = sniff_opened(&mut opened)?;
     if !thumbnailable(app, kind, opened.size) {
-        return Ok(None);
+        return Ok(new(None));
     }
     let limits = ThumbnailLimits {
         max_source_bytes: app.thumbnails.max_source_bytes,
@@ -300,7 +438,7 @@ fn generate_thumbnail(
             .ok()
             .map(|t| (t.bytes, t.format)),
     };
-    Ok(match made {
+    Ok(new(match made {
         Some((bytes, format)) => {
             app.thumbnails.store(&key, &bytes, format);
             Some((bytes, format))
@@ -309,7 +447,7 @@ fn generate_thumbnail(
             app.thumbnails.store_failure(&key, app.clock.now());
             None
         }
-    })
+    }))
 }
 
 #[derive(Deserialize)]
@@ -340,10 +478,17 @@ async fn preview(
     Query(q): Query<PreviewQuery>,
 ) -> Result<axum::Json<serde_json::Value>, ApiError> {
     let path = q.path.ok_or_else(ApiError::invalid_request)?;
-    let descriptor =
-        tokio::task::spawn_blocking(move || describe(&app, &user.username, &database, &path))
-            .await
-            .map_err(|_| ApiError::internal())??;
+    let (username, db, published) = (user.username.clone(), database.clone(), path.clone());
+    let descriptor = blocking(&app, move |app| describe(app, &username, &db, &published)).await;
+    audit_result(
+        &app,
+        &user,
+        "content.preview",
+        &database,
+        &path,
+        &descriptor,
+    );
+    let descriptor = descriptor?;
     Ok(axum::Json(descriptor))
 }
 
@@ -837,11 +982,6 @@ fn respond(opened: Opened, request: &HeaderMap, download: bool) -> Response {
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::ETAG, etag)
         .header(header::LAST_MODIFIED, last_modified)
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .header(
-            header::CONTENT_SECURITY_POLICY,
-            "sandbox; default-src 'none'",
-        )
         .header(header::CACHE_CONTROL, "private, no-cache");
     let (kind, executable) = content_type(&name);
     response = response.header(header::CONTENT_TYPE, kind);

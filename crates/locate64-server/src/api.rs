@@ -1166,6 +1166,9 @@ async fn metrics(State(app): Shared, _admin: AdminUser) -> Json<Value> {
             "evictions": c.evictions,
             "hits": c.hits,
             "misses": c.misses,
+        },
+        "thumbnail_cache": {
+            "hits": app.thumbnails.hits(),
         }
     }))
 }

@@ -98,6 +98,11 @@ impl ApiError {
         ApiError::new(StatusCode::FORBIDDEN, "no_content_permission")
     }
 
+    /// Whether this is the refusal of [`ApiError::no_content_permission`].
+    pub fn is_no_content_permission(&self) -> bool {
+        self.code() == "no_content_permission"
+    }
+
     /// The Entry is a folder or a symlink: it has no bytes to serve.
     pub fn not_downloadable(kind: locate64_core::EntryKind) -> ApiError {
         ApiError::new(StatusCode::CONFLICT, "not_downloadable")

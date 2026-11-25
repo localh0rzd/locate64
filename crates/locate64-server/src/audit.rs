@@ -242,6 +242,9 @@ pub enum Kind {
     HeaderSignIn,
     /// Sign-in links that were unknown, expired or spent.
     LinkSignIn,
+    /// Content, preview and thumbnail requests refused for lack of the
+    /// `content` Permission.
+    ContentRefused,
 }
 
 #[derive(Default)]
@@ -251,6 +254,7 @@ pub struct Throttles {
     setup_failure: Throttle,
     header_sign_in: Throttle,
     link_sign_in: Throttle,
+    content_refused: Throttle,
 }
 
 impl Throttles {
@@ -261,6 +265,7 @@ impl Throttles {
             Kind::SetupFailure => &self.setup_failure,
             Kind::HeaderSignIn => &self.header_sign_in,
             Kind::LinkSignIn => &self.link_sign_in,
+            Kind::ContentRefused => &self.content_refused,
         }
         .should_record(keys, now, quiet)
     }

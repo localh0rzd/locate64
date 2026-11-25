@@ -4,6 +4,32 @@ use serde_json::{Value, json};
 
 pub mod oidc_stub;
 
+/// An audit sink that keeps what it is given, for `ServerOptions::audit`.
+pub fn audit_capture() -> (
+    std::sync::Arc<std::sync::Mutex<Vec<locate64_server::AuditRecord>>>,
+    locate64_server::AuditSink,
+) {
+    let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = records.clone();
+    (
+        records,
+        std::sync::Arc::new(move |r: &locate64_server::AuditRecord| {
+            sink.lock().unwrap().push(r.clone())
+        }),
+    )
+}
+
+/// Asserts the two headers every content, preview and thumbnail response
+/// carries.
+pub fn assert_safe_headers(r: &reqwest::Response, what: &str) {
+    assert_eq!(r.headers()["x-content-type-options"], "nosniff", "{what}");
+    assert_eq!(
+        r.headers()["content-security-policy"],
+        "sandbox; default-src 'none'",
+        "{what}"
+    );
+}
+
 /// The header a cookie-authenticated unsafe request must carry.
 pub const CSRF: &str = "x-locate64-csrf";
 

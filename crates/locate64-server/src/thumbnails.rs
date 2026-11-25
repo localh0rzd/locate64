@@ -39,6 +39,8 @@ pub(crate) struct Thumbnails {
     svg_renderer: Option<crate::svg::Renderer>,
     permits: Arc<Semaphore>,
     state: Arc<Mutex<State>>,
+    /// Requests answered from the cache; counted, not logged per request.
+    hits: AtomicU64,
 }
 
 #[derive(Default)]
@@ -160,6 +162,7 @@ impl Thumbnails {
             svg_renderer,
             permits: Arc::new(Semaphore::new(settings.thumbnail_concurrency.max(1))),
             state: Arc::new(Mutex::new(state)),
+            hits: AtomicU64::new(0),
         };
         cache.delete(victims);
         cache
@@ -199,11 +202,18 @@ impl Thumbnails {
         }
     }
 
+    /// How many requests the cache has answered since start-up.
+    pub(crate) fn hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn lookup(&self, key: &str, now: u64) -> Lookup {
         let (format, recency) = {
             let mut state = self.state.lock().unwrap();
             if let Some(&until) = state.failed.get(key) {
                 if now < until {
+                    // a remembered failure is answered from the cache too
+                    self.hits.fetch_add(1, Ordering::Relaxed);
                     return Lookup::Failed;
                 }
                 state.failed.remove(key);
@@ -220,6 +230,7 @@ impl Thumbnails {
                 if let Ok(f) = std::fs::File::options().write(true).open(&path) {
                     let _ = f.set_modified(SystemTime::now());
                 }
+                self.hits.fetch_add(1, Ordering::Relaxed);
                 Lookup::Hit(bytes, format)
             }
             Err(_) => {

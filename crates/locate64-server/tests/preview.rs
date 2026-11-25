@@ -7,12 +7,14 @@ mod common;
 
 mod support;
 
+use locate64_server::AuditRecord;
 use locate64_server::{
     ContentSettings, Effect, Permission, Seed, SeedDatabase, SeedRoot, SeedRule, SeedUser, Server,
     ServerOptions,
 };
 use serde_json::Value;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 const LIMIT: usize = 100;
 const ARCHIVE_LIMIT: usize = 3;
@@ -26,6 +28,7 @@ struct Harness {
     meta: String,
     reader: String,
     partial: String,
+    audit: Arc<Mutex<Vec<AuditRecord>>>,
 }
 
 fn user(name: &str, rules: Vec<(Option<&str>, Effect, Permission)>) -> SeedUser {
@@ -237,6 +240,8 @@ async fn harness() -> Harness {
         archive_listing_entries: ARCHIVE_LIMIT,
         ..ContentSettings::default()
     };
+    let (audit, sink) = support::audit_capture();
+    options.audit = Some(sink);
     let server = Server::start(options).await.unwrap();
     let http = reqwest::Client::new();
     let base = format!("http://{}", server.addr());
@@ -252,10 +257,19 @@ async fn harness() -> Harness {
         meta,
         reader,
         partial,
+        audit,
     }
 }
 
 impl Harness {
+    fn previews(&self) -> Vec<AuditRecord> {
+        let all = self.audit.lock().unwrap();
+        all.iter()
+            .filter(|r| r.action == "content.preview")
+            .cloned()
+            .collect()
+    }
+
     async fn preview_as(&self, token: &str, path: &str) -> (u16, Value) {
         let mut url =
             url::Url::parse(&format!("{}/api/v1/databases/main/preview", self.base)).unwrap();
@@ -518,4 +532,54 @@ async fn encrypted_corrupt_and_unsupported_archives_say_why_there_is_no_listing(
         assert_eq!(p["kind"], "none", "{path}: {p}");
         assert_eq!(p["reason"], reason, "{path}");
     }
+}
+
+#[tokio::test]
+async fn every_preview_response_carries_the_safety_headers() {
+    let h = harness().await;
+    for (token, path, status) in [
+        (&h.reader, "/pub/utf8.txt", 200),
+        (&h.meta, "/pub/utf8.txt", 403),
+        (&h.reader, "/pub/nope", 404),
+        (&h.reader, "", 404),
+    ] {
+        let mut url =
+            url::Url::parse(&format!("{}/api/v1/databases/main/preview", h.base)).unwrap();
+        url.query_pairs_mut().append_pair("path", path);
+        let r = h.http.get(url).bearer_auth(token).send().await.unwrap();
+        assert_eq!(r.status(), status, "{path}");
+        support::assert_safe_headers(&r, path);
+    }
+}
+
+#[tokio::test]
+async fn previews_are_audited_with_user_database_path_and_kind() {
+    let h = harness().await;
+    h.preview("/pub/utf8.txt").await;
+    let previews = h.previews();
+    assert_eq!(previews.len(), 1, "{previews:?}");
+    let line: Value = serde_json::from_str(&previews[0].to_json_line()).unwrap();
+    assert_eq!(line["actor"], "reader");
+    assert_eq!(line["target"], "/pub/utf8.txt");
+    assert_eq!(line["outcome"], "success");
+    assert_eq!(line["detail"], "database=main");
+    // not a visible Entry: nothing to audit
+    h.preview_as(&h.reader, "/pub/nope").await;
+    assert_eq!(h.previews().len(), 1);
+}
+
+#[tokio::test]
+async fn a_preview_refused_for_lack_of_permission_is_a_failure_audited_once_a_minute() {
+    let h = harness().await;
+    for _ in 0..3 {
+        let (status, _) = h.preview_as(&h.meta, "/pub/utf8.txt").await;
+        assert_eq!(status, 403);
+    }
+    let previews = h.previews();
+    assert_eq!(previews.len(), 1, "{previews:?}");
+    let line: Value = serde_json::from_str(&previews[0].to_json_line()).unwrap();
+    assert_eq!(
+        (line["actor"].as_str(), line["outcome"].as_str()),
+        (Some("meta"), Some("failure"))
+    );
 }
