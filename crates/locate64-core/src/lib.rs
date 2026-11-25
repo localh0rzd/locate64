@@ -16,6 +16,7 @@ mod fsutil;
 mod hit;
 mod hit_json;
 mod index;
+mod link;
 mod message;
 mod query;
 mod regex_literals;
@@ -52,6 +53,10 @@ pub use index::{
 };
 #[cfg(feature = "native")]
 pub use index::{OpenError, open_index};
+pub use link::{
+    FileClass, Link, LinkAction, LinkDecision, LinkError, classify_link_target, decide_link,
+    percent_encode_component,
+};
 pub use query::{
     DateRange, Expr, Modifier, ModifierName, ModifierValue, PathFilter, Query, QueryError,
     QueryErrorKind, RegexPattern, SizeRange, Term, TermKind,

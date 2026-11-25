@@ -514,8 +514,18 @@ impl SettingsHost {
             .token(url, storage)
             .ok_or(AdminFailure::NotSignedIn)?;
         let is_list = matches!(action, AdminAction::ListUsers);
-        let rules_path = |user: &str| format!("/api/v1/users/{}/rules", path_segment(user));
-        let user_path = |name: &str| format!("/api/v1/users/{}", path_segment(name));
+        let rules_path = |user: &str| {
+            format!(
+                "/api/v1/users/{}/rules",
+                locate64_core::percent_encode_component(user)
+            )
+        };
+        let user_path = |name: &str| {
+            format!(
+                "/api/v1/users/{}",
+                locate64_core::percent_encode_component(name)
+            )
+        };
         let request = match action {
             AdminAction::ListUsers => self.request(Method::Get, url, "/api/v1/users"),
             AdminAction::CreateUser { name, password } => self
@@ -543,9 +553,15 @@ impl SettingsHost {
                     self.request(Method::Delete, url, &format!("{}/{id}", rules_path(user)))
                 }
                 AccessAction::Preview { user, database } => {
-                    let mut path = format!("/api/v1/users/{}/effective-rules", path_segment(user));
+                    let mut path = format!(
+                        "/api/v1/users/{}/effective-rules",
+                        locate64_core::percent_encode_component(user)
+                    );
                     if let Some(database) = database {
-                        path = format!("{path}?database={}", path_segment(database));
+                        path = format!(
+                            "{path}?database={}",
+                            locate64_core::percent_encode_component(database)
+                        );
                     }
                     self.request(Method::Get, url, &path)
                 }
@@ -560,8 +576,12 @@ impl SettingsHost {
             },
             AdminAction::Databases(action) => self.database_request(url, action),
             AdminAction::Credentials(action) => {
-                let base =
-                    |user: &str, what: &str| format!("/api/v1/users/{}/{what}", path_segment(user));
+                let base = |user: &str, what: &str| {
+                    format!(
+                        "/api/v1/users/{}/{what}",
+                        locate64_core::percent_encode_component(user)
+                    )
+                };
                 match action {
                     CredentialAction::ListTokens { user } => {
                         self.request(Method::Get, url, &base(user, "tokens"))
@@ -657,7 +677,12 @@ impl SettingsHost {
 
     /// The request of a Databases call.
     fn database_request(&self, url: &str, action: &ServerDatabaseAction) -> crate::server::Request {
-        let database = |name: &str| format!("/api/v1/admin/databases/{}", path_segment(name));
+        let database = |name: &str| {
+            format!(
+                "/api/v1/admin/databases/{}",
+                locate64_core::percent_encode_component(name)
+            )
+        };
         match action {
             ServerDatabaseAction::List => self.request(Method::Get, url, "/api/v1/admin/databases"),
             ServerDatabaseAction::Status => self.request(Method::Get, url, "/api/v1/databases"),
@@ -725,7 +750,10 @@ impl SettingsHost {
                 .request(
                     Method::Get,
                     url,
-                    &format!("/api/v1/search/{}?offset={offset}", path_segment(id)),
+                    &format!(
+                        "/api/v1/search/{}?offset={offset}",
+                        locate64_core::percent_encode_component(id)
+                    ),
                 )
                 .bearer(token);
             let response = self
@@ -1059,18 +1087,6 @@ fn access_outcome(action: &AccessAction, body: &Value) -> Result<AdminOutcome, A
         // nothing in the body is used
         _ => Ok(AdminOutcome::Done),
     }
-}
-
-/// A name as one URL path segment, or query value (percent-encoded).
-fn path_segment(name: &str) -> String {
-    name.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
 }
 
 /// The config file's text for the Settings model. A file that is not there is
