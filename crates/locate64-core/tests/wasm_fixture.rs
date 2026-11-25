@@ -7,7 +7,7 @@
 //! `sample_tree()` (plain, and with the accent-folding Transform). A native
 //! test checks they are current; `LOCATE64_REGENERATE_FIXTURES=1 cargo test
 //! -p locate64-core --test wasm_fixture` rewrites them.
-mod common;
+use crate::common;
 use common::*;
 use locate64_core::{Index, Query, SearchContext};
 

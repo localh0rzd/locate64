@@ -60,8 +60,13 @@ fn marker(line: &str) -> Option<String> {
 }
 
 fn spawn(role: &str, dir: &Path, link: &str, test: &str) -> Child {
+    // Test names carry this module's path inside the one test binary.
+    let test = format!(
+        "{}::{test}",
+        module_path!().split_once("::").map_or("", |(_, m)| m)
+    );
     Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .args(["--exact", &test, "--nocapture", "--test-threads=1"])
         .env("L64_SI_ROLE", role)
         .env("L64_SI_DIR", dir)
         .env("L64_SI_LINK", link)

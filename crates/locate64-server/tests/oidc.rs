@@ -1,11 +1,9 @@
 //! OIDC sign-in against a stub provider running inside the test: discovery,
 //! JWKS, authorization (simulated by the test acting as the browser) and
 //! token endpoints. The provider's RSA keys are fixed PKCS#1 DER test fixtures (base64).
-#[path = "../../locate64-core/tests/common/mod.rs"]
-#[allow(unexpected_cfgs)]
-mod common;
+use crate::common;
 
-mod support;
+use crate::support;
 
 use axum::Router;
 use axum::routing::get;

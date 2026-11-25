@@ -1,5 +1,5 @@
 #![cfg(feature = "native")]
-mod common;
+use crate::common;
 use common::*;
 use locate64_core::{Entry, Index, Query, RuleSet};
 

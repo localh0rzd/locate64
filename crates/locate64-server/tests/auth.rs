@@ -1,10 +1,8 @@
 //! Sessions, API tokens, sign-out, rate limiting and CSRF, seen only over
 //! HTTP. Time is driven by a manual clock, never by sleeping.
-#[path = "../../locate64-core/tests/common/mod.rs"]
-#[allow(unexpected_cfgs)]
-mod common;
+use crate::common;
 
-mod support;
+use crate::support;
 
 use locate64_server::{ManualClock, RunningServer, Seed, SeedDatabase, Server, ServerOptions};
 use serde_json::{Value, json};

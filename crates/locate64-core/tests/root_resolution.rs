@@ -1,5 +1,6 @@
 //! Resolving an Entry's Published path back to a file the way the scan chose
 //! it: `roots_covering` order plus each Root's exclusions.
+#![cfg(feature = "native")]
 use locate64_core::{Config, EntryKind, roots_covering, scan};
 use std::fs;
 use std::path::Path;

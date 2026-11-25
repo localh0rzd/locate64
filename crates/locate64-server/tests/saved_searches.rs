@@ -1,6 +1,6 @@
 //! Account Saved searches through `/api/v1/saved-searches`: private to each
 //! User, name required, Query text and view settings stored as given.
-mod support;
+use crate::support;
 
 use locate64_server::{Seed, SeedUser, Server, ServerOptions};
 use reqwest::StatusCode;

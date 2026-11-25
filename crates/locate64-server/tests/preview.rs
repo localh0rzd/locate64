@@ -1,11 +1,9 @@
 #![cfg(unix)]
 //! Previews (`GET /api/v1/databases/{db}/preview`) over real HTTP: real
 //! fixture files in a Root, seeded Users, an in-process Server.
-#[path = "../../locate64-core/tests/common/mod.rs"]
-#[allow(unexpected_cfgs)]
-mod common;
+use crate::common;
 
-mod support;
+use crate::support;
 
 use locate64_server::AuditRecord;
 use locate64_server::{

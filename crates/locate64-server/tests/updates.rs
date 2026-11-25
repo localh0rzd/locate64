@@ -1,10 +1,8 @@
 //! Scheduled and manual Updates, the Update history and what searches see
 //! while an Update runs, through `/api/v1`.
-#[path = "../../locate64-core/tests/common/mod.rs"]
-#[allow(unexpected_cfgs)]
-mod common;
+use crate::common;
 
-mod support;
+use crate::support;
 
 use locate64_server::{
     ManualClock, Seed, SeedDatabase, SeedRoot, SeedUser, Server, ServerOptions, UpdateSettings,

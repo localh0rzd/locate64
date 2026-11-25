@@ -1,6 +1,6 @@
 //! Streaming mode (search-window/07): batches merge in sorted position, the
 //! anchor row stays put, Cancel keeps partial Hits.
-mod common;
+use crate::common;
 use common::*;
 use locate64_core::search_window::{
     ClickModifier, Column, Key, MessageArg, Modifiers, Platform, SearchWindow,

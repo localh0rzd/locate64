@@ -1,10 +1,8 @@
 //! The SSE stream of "Index updated" and Update progress events, through
 //! `/api/v1/events`. Every read of a stream is bounded by a timeout.
-#[path = "../../locate64-core/tests/common/mod.rs"]
-#[allow(unexpected_cfgs)]
-mod common;
+use crate::common;
 
-mod support;
+use crate::support;
 
 use locate64_server::{
     Effect, EventSettings, ManualClock, Permission, Seed, SeedDatabase, SeedRoot, SeedRule,

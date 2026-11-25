@@ -3,7 +3,7 @@
 //! case-folding specials, CJK) with and without a Transform. These tests were written
 //! against the builder before its ASCII and NFC fast paths and must not change with them:
 //! the Index format and the Hits stay as they were.
-mod common;
+use crate::common;
 use common::*;
 use locate64_core::{Entry, EntryKind, Index, IndexBuilder, Query, TransformPreset};
 

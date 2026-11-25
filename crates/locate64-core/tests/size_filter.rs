@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 use common::*;
 use locate64_core::{Index, Query};
 

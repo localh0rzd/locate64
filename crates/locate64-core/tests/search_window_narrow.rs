@@ -3,7 +3,7 @@
 //! `path:` or absolute date conditions, and the Hits equal those of a fresh
 //! search of the same Index (directories by the Folder sizes they hold). A
 //! capped, incomplete, stale or otherwise undecidable result is searched again.
-mod common;
+use crate::common;
 use common::*;
 use locate64_core::search_window::{
     ClickModifier, Column, HitKey, Platform, SearchWindow, SearchWindowCommand as Cmd,

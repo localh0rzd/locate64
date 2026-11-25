@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 use common::*;
 use locate64_core::search_window::{
     Message, MessageArg, Mode, Platform, SearchWindow, SearchWindowCommand as Cmd,

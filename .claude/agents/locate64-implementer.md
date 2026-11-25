@@ -35,7 +35,7 @@ Read, in this order:
 ## Build
 
 - Work test-first, one red-green slice at a time, at the seams the ticket and spec describe.
-- Run the relevant single test file after each slice, and the full test suite once at the end.
+- Run the relevant test module after each slice, and the full test suite once at the end. Each crate's integration tests are one test binary (`tests/main.rs` lists the files as modules), so run one file as `cargo test -p <crate> --test integration <file_stem>::`. A new test file needs a `mod <file_stem>;` line in `tests/main.rs`; shared helpers are declared there once and used as `use crate::common;` / `use crate::support;`. Prefer adding tests to an existing file.
 - Stay inside the ticket's scope. If the ticket is wrong or blocked, stop and say so instead of improvising.
 
 ## Hand back

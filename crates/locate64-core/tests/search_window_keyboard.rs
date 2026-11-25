@@ -1,6 +1,6 @@
 //! Keyboard model of the search window (search-window/12): platform-neutral
 //! key events map to state changes and host commands.
-mod common;
+use crate::common;
 use common::*;
 use locate64_core::search_window::{
     Focus, Key, Modifiers, Platform, SearchWindow, SearchWindowCommand as Cmd,

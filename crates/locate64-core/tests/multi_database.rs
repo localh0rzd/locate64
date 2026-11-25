@@ -1,6 +1,6 @@
 //! Searching several Databases at once: merged order, `db:`, `source:` and
 //! Databases that have no Index.
-mod common;
+use crate::common;
 use common::*;
 use locate64_core::{
     Databases, Direction, ModifierName, Order, Query, SearchContext, SearchOptions, SearchWarning,

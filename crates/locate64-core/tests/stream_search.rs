@@ -1,6 +1,6 @@
 //! Streaming evaluation of a search: Hits in batches as found, a limit that
 //! marks the result capped, and a cancellation token that stops the scan.
-mod common;
+use crate::common;
 use common::*;
 use locate64_core::{Databases, Query, SearchContext, SearchOptions};
 use std::sync::atomic::{AtomicBool, Ordering};

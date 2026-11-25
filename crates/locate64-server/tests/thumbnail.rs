@@ -2,11 +2,9 @@
 //! Thumbnails (`GET /api/v1/databases/{db}/thumbnail`) over real HTTP: image
 //! fixtures built here, seeded Users, an in-process Server with an injected
 //! clock for the negative-cache TTL.
-#[path = "../../locate64-core/tests/common/mod.rs"]
-#[allow(unexpected_cfgs)]
-mod common;
+use crate::common;
 
-mod support;
+use crate::support;
 
 use locate64_server::AuditRecord;
 use locate64_server::{

@@ -1,6 +1,6 @@
 //! Selection, Action bar and context-menu items of the search window
 //! (search-window/11).
-mod common;
+use crate::common;
 use common::*;
 use locate64_core::search_window::{
     Action, ActionTarget, ClickModifier, HitKey, MessageArg, PathState, Platform, RemapRule,

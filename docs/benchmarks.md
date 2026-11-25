@@ -287,7 +287,7 @@ rustup target add wasm32-wasip1        # needs Node 22+ on PATH; no wasmtime
 cargo test -p locate64-core --no-default-features --target wasm32-wasip1
 ```
 
-`.cargo/config.toml` makes `scripts/wasm-runner.mjs` (Node's WASI) the runner for that target. The runner preopens the crate directory (or `$LOCATE64_WASM_PREOPEN`) as `/` with read and write access for the guest; that is not a sandbox. Panics abort on wasip1, so the first failing test stops that test binary and later tests in it do not run. To regenerate the committed Index fixtures that the wasm test loads: `LOCATE64_REGENERATE_FIXTURES=1 cargo test -p locate64-core --test wasm_fixture`.
+`.cargo/config.toml` makes `scripts/wasm-runner.mjs` (Node's WASI) the runner for that target. The runner preopens the crate directory (or `$LOCATE64_WASM_PREOPEN`) as `/` with read and write access for the guest; that is not a sandbox. Panics abort on wasip1, so the first failing test stops the crate's one integration test binary and later tests in it do not run. To regenerate the committed Index fixtures that the wasm test loads: `LOCATE64_REGENERATE_FIXTURES=1 cargo test -p locate64-core --test integration wasm_fixture::`.
 
 ## Folder size pass at 10M Entries (ticket folder-size/07; native target 20-50 ms)
 

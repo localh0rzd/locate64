@@ -1,6 +1,6 @@
 //! Saved searches and the Start panel contents of the search window
 //! (search-window/14).
-mod common;
+use crate::common;
 use common::*;
 use locate64_core::search_window::{
     Chip, ChipState, Column, MAX_SAVED_SEARCH_NAME_CHARS, Mode, Platform, SavedSearch,

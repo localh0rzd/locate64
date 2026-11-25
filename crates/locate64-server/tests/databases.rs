@@ -1,10 +1,8 @@
 //! The Databases list for Users and the Admin's Database/Root API, through
 //! `/api/v1`.
-#[path = "../../locate64-core/tests/common/mod.rs"]
-#[allow(unexpected_cfgs)]
-mod common;
+use crate::common;
 
-mod support;
+use crate::support;
 
 use locate64_server::{Effect, Permission, Seed, SeedDatabase, SeedRule, SeedUser, Server};
 use locate64_server::{SeedRoot, ServerOptions};

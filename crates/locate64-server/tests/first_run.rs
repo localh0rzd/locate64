@@ -1,10 +1,8 @@
 //! First run, seeding and environment variables, seen only through the
 //! public start-up entry points and HTTP.
-#[path = "../../locate64-core/tests/common/mod.rs"]
-#[allow(unexpected_cfgs)]
-mod common;
+use crate::common;
 
-mod support;
+use crate::support;
 
 use locate64_server::{RunningServer, Seed, SeedDatabase, Server, ServerOptions, StartError};
 use serde_json::{Value, json};

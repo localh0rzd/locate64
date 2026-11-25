@@ -1,11 +1,9 @@
 //! Forward-auth: a trusted header from trusted proxies, seen only over HTTP.
 //! The test client connects from 127.0.0.1, so a proxy list holding
 //! `127.0.0.0/8` makes it a trusted proxy and `10.0.0.0/8` an untrusted peer.
-#[path = "../../locate64-core/tests/common/mod.rs"]
-#[allow(unexpected_cfgs)]
-mod common;
+use crate::common;
 
-mod support;
+use crate::support;
 
 use locate64_server::{
     Effect, EventSettings, HeaderAuth, ManualClock, Permission, Seed, SeedDatabase, SeedRule,

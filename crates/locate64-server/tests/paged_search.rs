@@ -1,10 +1,8 @@
 //! Paged Server search through `/api/v1/search`: sorting, result ids, pages,
 //! expiry, cap and completeness.
-#[path = "../../locate64-core/tests/common/mod.rs"]
-#[allow(unexpected_cfgs)]
-mod common;
+use crate::common;
 
-mod support;
+use crate::support;
 
 use locate64_core::{Databases, Direction, Entry, Query, SearchContext, SearchOptions, SortKey};
 use locate64_server::{

@@ -1,11 +1,9 @@
 //! Streaming mode of `/api/v1/search`: the NDJSON switch, the opt-out, the
 //! Hit cap, the per-User concurrency limit and cancelling by closing the
 //! request.
-#[path = "../../locate64-core/tests/common/mod.rs"]
-#[allow(unexpected_cfgs)]
-mod common;
+use crate::common;
 
-mod support;
+use crate::support;
 
 use locate64_core::Entry;
 use locate64_server::{

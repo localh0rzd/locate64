@@ -1,10 +1,8 @@
 //! The Server seen only over HTTP: fixture Databases + seed -> in-process
 //! Server -> HTTP client -> responses.
-#[path = "../../locate64-core/tests/common/mod.rs"]
-#[allow(unexpected_cfgs)]
-mod common;
+use crate::common;
 
-mod support;
+use crate::support;
 
 use locate64_core::{Config, update};
 use locate64_server::{RunningServer, Seed, SeedDatabase, Server, ServerOptions, StartError};

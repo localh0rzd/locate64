@@ -1,5 +1,5 @@
 //! Modifier autocomplete and History of the search window (search-window/05).
-mod common;
+use crate::common;
 use common::*;
 use locate64_core::search_window::{
     Action, ClickModifier, HISTORY_LIMIT, HitKey, Mode, PathState, Platform, SearchWindow,

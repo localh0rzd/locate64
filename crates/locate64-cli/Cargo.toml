@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+autotests = false
 
 [[bin]]
 name = "locate64"
@@ -35,3 +36,7 @@ rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pe
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "http2"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["io-util"] }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"

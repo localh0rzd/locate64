@@ -1,7 +1,7 @@
 #![allow(clippy::single_range_in_vec_init)]
 //! Rows of the search window: highlight ranges, the Folded-name marker and
 //! remapped paths of remote Hits (search-window/10).
-mod common;
+use crate::common;
 use common::*;
 use locate64_core::search_window::{
     Platform, Row, SearchWindow, SearchWindowEvent as Ev, Source, SourceId,

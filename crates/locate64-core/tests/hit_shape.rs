@@ -1,6 +1,6 @@
 // Single-range slices are the point here: they are the expected match ranges.
 #![allow(clippy::single_range_in_vec_init)]
-mod common;
+use crate::common;
 use common::*;
 use locate64_core::{Hit, Query, SearchContext};
 

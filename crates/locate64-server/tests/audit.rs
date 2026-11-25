@@ -1,10 +1,8 @@
 //! Audit records of sign-ins, User and Access-rule changes, API tokens and
 //! Updates, and the Rule-set view cache metrics, through `/api/v1`.
-#[path = "../../locate64-core/tests/common/mod.rs"]
-#[allow(unexpected_cfgs)]
-mod common;
+use crate::common;
 
-mod support;
+use crate::support;
 
 use locate64_server::{
     ActorKind, AuditRecord, HeaderAuth, ManualClock, Outcome, SearchSettings, Seed, SeedDatabase,

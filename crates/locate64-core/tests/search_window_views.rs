@@ -1,6 +1,6 @@
 //! Views, the Preview pane and remembered view settings of the search window
 //! (search-window/13).
-mod common;
+use crate::common;
 use common::*;
 use locate64_core::search_window::{
     Column, Focus, HitKey, Key, Modifiers, Platform, SearchWindow, SearchWindowCommand as Cmd,

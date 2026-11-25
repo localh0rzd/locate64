@@ -1,5 +1,5 @@
 #![cfg(feature = "native")]
-mod common;
+use crate::common;
 use common::*;
 use locate64_core::{Databases, Query, RuleSet, SearchContext, SearchOptions};
 use std::collections::HashSet;

@@ -1,6 +1,6 @@
 //! Path matching gives the same Hits however the Query's AND operands are
 //! written, and over deep paths and Roots with a trailing slash.
-mod common;
+use crate::common;
 use common::*;
 use locate64_core::{Index, Query};
 

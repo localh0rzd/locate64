@@ -1,10 +1,8 @@
 //! Deployment behaviour: TLS (configured and self-signed), plain HTTP, the
 //! base path, HTTP/2 and graceful shutdown, through real connections.
-#[path = "../../locate64-core/tests/common/mod.rs"]
-#[allow(unexpected_cfgs)]
-mod common;
+use crate::common;
 
-mod support;
+use crate::support;
 
 use locate64_server::{
     BasePath, SearchHook, SearchSettings, Seed, SeedDatabase, SeedRoot, Server, ServerOptions, Tls,
