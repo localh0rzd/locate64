@@ -12,7 +12,7 @@ You review one ticket's implementation in the locate64 project. You **never edit
 
 Run every command at nice +19: prefix each Bash command with `nice -n 19` (for example `nice -n 19 cargo test`), wrapping pipelines as `nice -n 19 sh -c '...'`.
 
-The one thing you may write is your own scratch output, and only under `/tmp`. Make a directory with `mktemp -d /tmp/locate64-XXXXXX`. Send captured test output and logs there (never a cargo build). Every cargo command uses the per-ticket build directory the orchestrator gives you, as `CARGO_TARGET_DIR` (`nice -n 19 env CARGO_TARGET_DIR=<that dir> cargo ...`). Never run cargo without it, and never delete it. Never send them into the repo or `target/`. Delete each scratch file as soon as you have read what you need from it, and delete the directory before you report.
+The one thing you may write is your own scratch output, and only under `/tmp`. Make a directory with `mktemp -d /tmp/locate64-XXXXXX`. Send captured test output and logs there (never a cargo build). Every cargo command uses the shared build directory the orchestrator gives you, as `CARGO_TARGET_DIR` (`nice -n 19 env CARGO_TARGET_DIR=<that dir> cargo ...`). Never run cargo without it, and never clean or delete it. Never send them into the repo or `target/`. Delete each scratch file as soon as you have read what you need from it, and delete the directory before you report.
 
 The `code-review` skill is loaded into your context. Follow its steps, with these overrides:
 
