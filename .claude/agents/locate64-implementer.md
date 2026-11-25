@@ -14,6 +14,17 @@ You implement exactly one ticket of the locate64 project. The `tdd` skill is alr
 
 Run every command at nice +19 so builds and tests don't starve the machine: prefix each Bash command with `nice -n 19` (for example `nice -n 19 cargo test`). For a pipeline or compound command, wrap it: `nice -n 19 sh -c '...'`.
 
+## Scratch files go to /tmp
+
+Never put throwaway output in the repo or `target/`. At the start, make a directory with `mktemp -d /tmp/locate64-XXXXXX` and remember its path. Put these in it:
+
+- redirected test and build output (`> $SCRATCH/test.log`);
+- probe programs and one-off scripts.
+
+Cargo's build output never goes to the repo's `target/` either. The orchestrator gives you a per-ticket build directory under `~/.cache/locate64-tickets/`. Export it as `CARGO_TARGET_DIR` in every cargo command (`nice -n 19 env CARGO_TARGET_DIR=<that dir> cargo test ...`). Never run cargo without it, and never create or delete it yourself: the reviewer reuses it, and the orchestrator deletes it at close-out. If you weren't given one, stop and ask. Never pass a path in the repo or `target/` to `>`, `tee`, `--out-dir`, `CARGO_TARGET_DIR` or a probe's output flag.
+
+Delete each scratch file as soon as you have read what you need from it, not at the end: read the log, then `rm` it in the same command (`nice -n 19 sh -c 'cargo test > $SCRATCH/t.log 2>&1; grep -E "test result|FAILED|panicked" $SCRATCH/t.log; rm $SCRATCH/t.log'`). Before every report, run `git status --porcelain --ignored` and `ls target/`, and remove anything you created besides the ticket's real changes. A `target/` directory in the repo should not exist; if one appeared, say so. List what you removed in the report. As a final step, delete the directory (`rm -rf` on that exact path) and anything else you created outside the ticket's real changes. Do the same before you report again after fixing review findings.
+
 ## Before writing code
 
 Read, in this order:

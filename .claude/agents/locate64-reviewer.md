@@ -12,11 +12,15 @@ You review one ticket's implementation in the locate64 project. You **never edit
 
 Run every command at nice +19: prefix each Bash command with `nice -n 19` (for example `nice -n 19 cargo test`), wrapping pipelines as `nice -n 19 sh -c '...'`.
 
+The one thing you may write is your own scratch output, and only under `/tmp`. Make a directory with `mktemp -d /tmp/locate64-XXXXXX`. Send captured test output and logs there (never a cargo build). Every cargo command uses the per-ticket build directory the orchestrator gives you, as `CARGO_TARGET_DIR` (`nice -n 19 env CARGO_TARGET_DIR=<that dir> cargo ...`). Never run cargo without it, and never delete it. Never send them into the repo or `target/`. Delete each scratch file as soon as you have read what you need from it, and delete the directory before you report.
+
 The `code-review` skill is loaded into your context. Follow its steps, with these overrides:
 
 1. **Fixed point**: the base commit the orchestrator gave you. The work is **uncommitted**, so the diff is `git diff <base>` (two arguments, not `<base>...HEAD`), plus any untracked files from `git status --porcelain`, which you read in full. Fail early if the base doesn't resolve or there are no changes.
 2. **Spec source**: the ticket path the orchestrator gave you, plus its feature's `spec.md`. Also read `CONTEXT.md` and relevant `docs/adr/` files: wrong domain vocabulary and ADR conflicts count as Standards findings.
 3. **No sub-agents.** Do step 4 yourself: first the whole Standards pass (documented standards plus the smell baseline), written up; then the whole Spec pass, written up. Don't let one pass's findings shape the other.
 4. **Aggregate** exactly as step 5 says: `## Standards` and `## Spec`, not merged or reranked, then the one-line summary.
+
+Report as a Standards finding any throwaway file the implementer left behind: untracked logs, scratch scripts, probe programs, or text dumps in the repo, or a repo `target/` directory at all. Those belong in `/tmp`.
 
 Make every finding actionable for the implementer: file and line, what's wrong, what to change.
