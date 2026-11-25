@@ -119,6 +119,35 @@ pub fn thumbnail<R: Read + Seek>(
     encode(img)
 }
 
+/// Decoded pixels of a thumbnail, for a window to draw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pixels {
+    pub width: u32,
+    pub height: u32,
+    /// Four bytes per pixel, row by row, not premultiplied.
+    pub rgba: Vec<u8>,
+}
+
+/// The pixels of an image `thumbnail` or `svg_thumbnail` made (JPEG or WebP),
+/// or `None` when `bytes` do not decode. Dimensions are limited to the
+/// thumbnail buckets' range, as the bytes may come from a Server.
+pub fn decode_rgba(bytes: &[u8]) -> Option<Pixels> {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(128 << 20);
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(limits);
+    let img = reader.decode().ok()?.into_rgba8();
+    Some(Pixels {
+        width: img.width(),
+        height: img.height(),
+        rgba: img.into_raw(),
+    })
+}
+
 /// A thumbnail of the SVG in `source`, rasterized to fit `bucket` (a vector
 /// is sharp at any size, so a small drawing is scaled up to the bucket).
 ///
@@ -443,6 +472,15 @@ mod tests {
         limits: &ThumbnailLimits,
     ) -> Result<Thumbnail, ThumbnailError> {
         thumbnail(Cursor::new(bytes), bucket, limits)
+    }
+
+    #[test]
+    fn a_thumbnail_decodes_back_to_pixels_of_its_size() {
+        let made = make(png(300, 100), 128, &ThumbnailLimits::default()).unwrap();
+        let pixels = decode_rgba(&made.bytes).unwrap();
+        assert_eq!((pixels.width, pixels.height), (made.width, made.height));
+        assert_eq!(pixels.rgba.len(), (made.width * made.height * 4) as usize);
+        assert_eq!(decode_rgba(b"not an image"), None);
     }
 
     #[test]

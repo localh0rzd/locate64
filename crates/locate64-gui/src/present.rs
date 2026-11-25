@@ -21,8 +21,8 @@ use locate64_gui::render::{
     has_sort_reset, header_cells, new_above_text, row_view, status_line,
 };
 use locate64_gui::views::{
-    SavedLine, preview_cell, save_target_labels, saved_keys, saved_lines, start_cells, tile_cell,
-    tile_columns, tile_row_height,
+    PreviewContentCell, SavedLine, preview_cell, save_target_labels, saved_keys, saved_lines,
+    start_cells, tile_cell, tile_columns, tile_row_height,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -400,6 +400,24 @@ fn strings<S: Into<slint::SharedString>>(
 ) -> slint::ModelRc<slint::SharedString> {
     let data: Vec<slint::SharedString> = items.into_iter().map(Into::into).collect();
     slint::ModelRc::new(slint::VecModel::from(data))
+}
+
+/// Shows the content of the Preview pane's Hit: `None` clears it (the Hit
+/// changed and the content is being loaded, or there is none).
+pub fn show_preview_content(ui: &MainWindow, cell: Option<PreviewContentCell>) {
+    let cell = cell.unwrap_or_default();
+    ui.set_preview_text(cell.text.into());
+    ui.set_preview_note(cell.note.into());
+    ui.set_preview_meta(cell.meta.join("\n").into());
+    ui.set_preview_can_open(cell.can_open);
+    ui.set_preview_has_image(cell.image.is_some());
+    ui.set_preview_image(cell.image.map_or_else(slint::Image::default, |p| {
+        slint::Image::from_rgba8(
+            slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                &p.rgba, p.width, p.height,
+            ),
+        )
+    }));
 }
 
 /// Shows `view`. `push` is the Query text and cursor to write into the field,

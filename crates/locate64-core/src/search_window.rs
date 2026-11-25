@@ -505,6 +505,11 @@ pub enum SearchWindowEvent {
     ContextMenuDismissed,
     /// An Action bar or context-menu item was chosen. Ignored when disabled.
     ActionInvoked(Action),
+    /// The Preview pane's Open button: open the Hit the pane shows (the
+    /// focused one), whatever the selection is. Emits `Open` when the Hit is
+    /// local or remapped; its existence is not checked first (opening a file
+    /// that is gone fails in the host).
+    PreviewOpenRequested,
     /// The user began dragging the selected Hits out of the window. Emits
     /// `DragOut` when the host can drag and every selected Hit has a mapped,
     /// existing local path, and nothing otherwise.
@@ -1116,6 +1121,10 @@ pub struct Row {
     /// match ranges, the Published path for a tooltip, the Folded name for the
     /// ≈ marker) from `hit`.
     pub path: String,
+    /// Whether the Source is local or a Server's.
+    pub source_kind: SourceKind,
+    /// A Remap rule applied to the Path (even one that left it unchanged).
+    pub remapped: bool,
     /// Byte ranges of the Query terms in `path`, for highlighting. Text
     /// replaced by a Remap rule is not highlighted.
     pub path_ranges: Vec<Range<usize>>,
@@ -1936,6 +1945,7 @@ impl SearchWindow {
                 self.context_menu_open = false;
                 self.invoke(action);
             }
+            SearchWindowEvent::PreviewOpenRequested => self.open_preview_target(),
             SearchWindowEvent::DragOutStarted => self.drag_out(),
             SearchWindowEvent::KeyPressed { key, modifiers } => self.key_pressed(key, modifiers),
             SearchWindowEvent::ContextMenuDismissed => self.context_menu_open = false,
@@ -2446,6 +2456,8 @@ impl SearchWindow {
                                 source: state.source.id.clone(),
                                 hit: hit.clone(),
                                 path,
+                                source_kind: state.source.kind,
+                                remapped: prefix.is_some(),
                                 path_ranges,
                                 source_name: state.column_name.clone(),
                                 selected: self.selection.contains(&HitKey::new(
@@ -2481,18 +2493,39 @@ impl SearchWindow {
         &'a self,
         rows: &'a [RowData],
     ) -> impl Iterator<Item = (ActionTarget, bool)> + 'a {
-        rows.iter().filter(|d| d.row.selected).map(|d| {
-            let state = &self.sources[self.position_of(&d.row.source).expect("known Source")];
-            (
-                ActionTarget {
-                    source: d.row.source.clone(),
-                    published_path: d.row.hit.published_path().to_string(),
-                    server: state.source.server.clone(),
-                    path: d.row.path.clone(),
-                },
-                d.reachable,
-            )
-        })
+        rows.iter()
+            .filter(|d| d.row.selected)
+            .map(|d| (self.action_target(d), d.reachable))
+    }
+
+    fn action_target(&self, d: &RowData) -> ActionTarget {
+        let state = &self.sources[self.position_of(&d.row.source).expect("known Source")];
+        ActionTarget {
+            source: d.row.source.clone(),
+            published_path: d.row.hit.published_path().to_string(),
+            server: state.source.server.clone(),
+            path: d.row.path.clone(),
+        }
+    }
+
+    /// Opens the Hit the Preview pane shows.
+    fn open_preview_target(&mut self) {
+        if self.platform.web || !self.settings.preview_open {
+            return;
+        }
+        let Some(focused) = self.focused_hit.clone() else {
+            return;
+        };
+        let rows = self.ordered_rows();
+        let Some(d) = rows.iter().find(|d| d.row.key() == focused) else {
+            return;
+        };
+        if !d.reachable {
+            return;
+        }
+        let targets = vec![self.action_target(d)];
+        self.record_history();
+        self.commands.push(SearchWindowCommand::Open { targets });
     }
 
     fn click(&mut self, hit: HitKey, modifier: ClickModifier) {

@@ -111,6 +111,10 @@ pub fn session_cookie<'a>(set_cookies: impl IntoIterator<Item = &'a str>) -> Opt
 pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time allowed for one Saved search request.
 pub const SAVED_SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time allowed for one preview or thumbnail request.
+pub const CONTENT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Most bytes `send_bytes` reads from one answer.
+const MAX_BYTES_BODY: u64 = 8 << 20;
 /// Time allowed for one page of a search.
 pub const SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a stream may stay silent before it counts as cut off (as the
@@ -126,6 +130,14 @@ pub struct Response {
     pub body: Value,
     /// The `name=value` part of a `Set-Cookie` the Server sent.
     pub cookie: Option<String>,
+}
+
+/// A Server's answer to a request for bytes (a thumbnail): the status code
+/// and the body as sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BytesResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
 }
 
 /// Tells a running request to close. Cloning shares the signal.
@@ -192,6 +204,13 @@ pub enum StreamReply {
 /// Sends requests; `Err` means the Server could not be reached.
 pub trait Transport: Send + Sync {
     fn send(&self, request: &Request) -> Result<Response, String>;
+
+    /// Sends `request` and returns the body as bytes, whatever it holds.
+    /// Without support a transport reports the Server as unreachable.
+    fn send_bytes(&self, request: &Request) -> Result<BytesResponse, String> {
+        let _ = request;
+        Err("this transport cannot fetch bytes".to_string())
+    }
 
     /// Sends `request`, whose answer may be an NDJSON stream (`Content-Type:
     /// application/x-ndjson`). Each line of a stream goes to `on_line` as it
@@ -318,6 +337,35 @@ impl Transport for HttpTransport {
         })
     }
 
+    fn send_bytes(&self, request: &Request) -> Result<BytesResponse, String> {
+        let response = self
+            .client
+            .request(http_method(request.method), &request.url)
+            .headers(request_headers(request)?)
+            .timeout(request.timeout)
+            .send()
+            .map_err(|e| e.to_string())?;
+        let status = response.status().as_u16();
+        // a thumbnail is a few tens of KiB; refuse a body that is not
+        // rather than cut it short
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_BYTES_BODY)
+        {
+            return Err("the Server's answer is too large".to_string());
+        }
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(response, MAX_BYTES_BODY + 1),
+            &mut body,
+        )
+        .map_err(|e| e.to_string())?;
+        if body.len() as u64 > MAX_BYTES_BODY {
+            return Err("the Server's answer is too large".to_string());
+        }
+        Ok(BytesResponse { status, body })
+    }
+
     fn send_streaming(
         &self,
         request: &Request,
@@ -410,6 +458,62 @@ struct ServerSource {
     database: String,
 }
 
+/// The preview and thumbnail endpoints of one Database on a Server
+/// (content-access/01, 02): what the Preview pane asks for a Hit that has the
+/// `content` Permission.
+pub struct ServerContent<'a> {
+    transport: &'a dyn Transport,
+    url: String,
+    token: String,
+    database: String,
+}
+
+impl<'a> ServerContent<'a> {
+    pub fn new(transport: &'a dyn Transport, url: &str, token: &str, database: &str) -> Self {
+        ServerContent {
+            transport,
+            url: url.to_string(),
+            token: token.to_string(),
+            database: database.to_string(),
+        }
+    }
+
+    fn url_for(&self, endpoint_name: &str, params: &[(&str, &str)]) -> Result<String, String> {
+        let base = endpoint(
+            &self.url,
+            &format!("/api/v1/databases/{}/{endpoint_name}", self.database),
+        );
+        reqwest::Url::parse_with_params(&base, params)
+            .map(String::from)
+            .map_err(|e| e.to_string())
+    }
+
+    /// The preview descriptor of the Entry at Published path `path`.
+    pub fn preview(&self, path: &str) -> Result<Response, String> {
+        let request = Request::new(
+            Method::Get,
+            self.url_for("preview", &[("path", path)])?,
+            CONTENT_TIMEOUT,
+        )
+        .bearer(&self.token);
+        self.transport.send(&request)
+    }
+
+    /// The Server's thumbnail of `path` for size bucket `size`; `Ok(None)`
+    /// when it has none.
+    pub fn thumbnail(&self, path: &str, size: u32) -> Result<Option<Vec<u8>>, String> {
+        let size = size.to_string();
+        let request = Request::new(
+            Method::Get,
+            self.url_for("thumbnail", &[("path", path), ("size", &size)])?,
+            CONTENT_TIMEOUT,
+        )
+        .bearer(&self.token);
+        let response = self.transport.send_bytes(&request)?;
+        Ok((response.status == 200 && !response.body.is_empty()).then_some(response.body))
+    }
+}
+
 /// Searches the Databases of the configured Servers.
 pub struct ServerSearcher {
     transport: Box<dyn Transport>,
@@ -488,6 +592,19 @@ impl ServerSearcher {
                 )
             })
             .collect()
+    }
+
+    /// The content endpoints of the Database behind `source`; `None` for a
+    /// Source that is not one of a signed-in Server's.
+    pub fn content(&self, source: &SourceId) -> Option<ServerContent<'_>> {
+        let s = self.sources.iter().find(|s| &s.id == source)?;
+        let conn = &self.conns[s.conn];
+        Some(ServerContent::new(
+            self.transport.as_ref(),
+            &conn.url,
+            &conn.token,
+            &s.database,
+        ))
     }
 
     /// The normal URLs of the signed-in Servers that were reachable at startup.

@@ -1,7 +1,7 @@
 use clap::Parser;
 use locate64_core::Config;
 use locate64_core::search_window::{
-    Focus, Platform, SearchWindow, SearchWindowCommand, SearchWindowEvent,
+    Focus, HitKey, Platform, SearchWindow, SearchWindowCommand, SearchWindowEvent,
 };
 use locate64_core::search_window::{Source, SourceId};
 use locate64_core::settings_window::language_from_text;
@@ -16,6 +16,10 @@ use locate64_gui::input::{
     ContextMenuSync, FocusSync, KeyInput, Keyboard, MenuChange, ROW_HEIGHT_PX, ScrollSync,
     focused_row_index, reveal_offset,
 };
+use locate64_gui::latest::Latest;
+use locate64_gui::preview::{
+    Limits, MediaExecutor, body_of, media_executor, media_thumbnail, target_of,
+};
 use locate64_gui::render::{
     QuerySync, byte_to_char, chip_by_name, chip_toggle_event, click_modifier,
 };
@@ -24,7 +28,7 @@ use locate64_gui::server::{HttpTransport, ServerSearcher};
 use locate64_gui::storage::{
     Storage, StorageJob, StorageQueue, UserMenuResult, job_for, user_menu_action,
 };
-use locate64_gui::views::{preview_width_px, thumbnail_size_px, user_menu_event};
+use locate64_gui::views::{preview_content, preview_width_px, thumbnail_size_px, user_menu_event};
 use present::{Shown, area_of, at, cursor_byte, focus_of, hit_key, mode_of};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -65,6 +69,74 @@ struct App {
     /// Where a right-click asked for the context menu; keyboard requests open
     /// it at the focused row instead.
     context_anchor: Option<(f32, f32)>,
+    /// The Hit whose content the Preview pane shows (or is loading).
+    preview_shown: Option<(HitKey, locate64_gui::preview::Target)>,
+    /// Loads the Preview pane's content, one Hit at a time, newest first.
+    preview: Latest<PreviewJob>,
+}
+
+/// A Preview pane content load to start.
+struct PreviewJob {
+    key: HitKey,
+    target: locate64_gui::preview::Target,
+}
+
+/// How long the focus must rest on a Hit before its content is loaded.
+const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(120);
+
+/// Starts the thread that loads the Preview pane's content: local files, or
+/// the Server's preview and thumbnail endpoints.
+fn spawn_preview_loader(
+    servers: Arc<ServerSearcher>,
+    media: Arc<MediaExecutor>,
+) -> Latest<PreviewJob> {
+    Latest::spawn(PREVIEW_DEBOUNCE, move |job, current| {
+        let PreviewJob { key, target } = job;
+        let shown_as = (key.clone(), target.clone());
+        let server = servers.content(&key.source);
+        let body = body_of(&target, server.as_ref(), &Limits::default(), &|bucket| {
+            current()
+                .then(|| media_thumbnail(&media, &target, bucket))
+                .flatten()
+        });
+        if !current() {
+            return;
+        }
+        let cell = preview_content(&target.name, &body, target.local_path.is_some());
+        let _ = slint::invoke_from_event_loop(move || {
+            let shown = APP.with(|app| {
+                app.borrow()
+                    .as_ref()
+                    .is_some_and(|a| a.preview_shown.as_ref() == Some(&shown_as))
+            });
+            if let (true, Some(ui)) = (shown, current_ui()) {
+                present::show_preview_content(&ui, Some(cell));
+            }
+        });
+    })
+}
+
+/// What `dispatch_with` takes out of the app while it is borrowed.
+struct Step {
+    commands: Vec<SearchWindowCommand>,
+    searcher: Arc<LocalSearcher>,
+    servers: Arc<ServerSearcher>,
+    actions: mpsc::Sender<WorkerMsg>,
+    checks: Rc<Checks>,
+    storage: Arc<StorageQueue>,
+    rendered: Option<Rendered>,
+    /// The Preview pane's Hit changed: its content is loading.
+    preview_changed: bool,
+}
+
+/// A render to do once the app is no longer borrowed.
+struct Rendered {
+    ui: MainWindow,
+    view: locate64_core::search_window::ViewState,
+    shown: Shown,
+    push: Option<locate64_gui::render::QueryFieldUpdate>,
+    chips_changed: bool,
+    effects: Effects,
 }
 
 /// What a render asks of the window beyond properties.
@@ -229,7 +301,16 @@ fn dispatch_from_field(event: SearchWindowEvent) {
 }
 
 fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
-    let (commands, searcher, servers, actions, checks, storage, rendered) = APP.with(|app| {
+    let Step {
+        commands,
+        searcher,
+        servers,
+        actions,
+        checks,
+        storage,
+        rendered,
+        preview_changed,
+    } = APP.with(|app| {
         let mut app = app.borrow_mut();
         let app = app.as_mut().expect("app is initialised");
         app.window.send(event);
@@ -263,24 +344,62 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
         } else {
             app.query_sync.push(&view.query, view.cursor)
         };
-        let rendered = app
-            .ui
-            .upgrade()
-            .map(|ui| (ui, view, now, push, chips_changed, effects));
-        (
-            app.window.drain_commands(),
-            app.searcher.clone(),
-            app.servers.clone(),
-            app.actions.clone(),
-            app.checks.clone(),
-            app.storage.clone(),
+        let preview_changed = match &view.preview_target {
+            Some(row) => {
+                let shown = (row.key(), target_of(row));
+                if app.preview_shown.as_ref() == Some(&shown) {
+                    false
+                } else {
+                    app.preview.submit(PreviewJob {
+                        key: shown.0.clone(),
+                        target: shown.1.clone(),
+                    });
+                    app.preview_shown = Some(shown);
+                    true
+                }
+            }
+            None => {
+                if app.preview_shown.take().is_some() {
+                    app.preview.clear();
+                }
+                false
+            }
+        };
+        let rendered = app.ui.upgrade().map(|ui| Rendered {
+            ui,
+            view,
+            shown: now,
+            push,
+            chips_changed,
+            effects,
+        });
+        Step {
+            commands: app.window.drain_commands(),
+            searcher: app.searcher.clone(),
+            servers: app.servers.clone(),
+            actions: app.actions.clone(),
+            checks: app.checks.clone(),
+            storage: app.storage.clone(),
             rendered,
-        )
+            preview_changed,
+        }
     });
     // Rendering runs outside the borrow: setting properties can call back.
-    if let Some((ui, view, shown, push, chips_changed, effects)) = rendered {
+    if let Some(Rendered {
+        ui,
+        view,
+        shown,
+        push,
+        chips_changed,
+        effects,
+    }) = rendered
+    {
         present::render(&ui, view, &shown, push, chips_changed, effects.highlight);
         apply_effects(&ui, effects);
+        if preview_changed {
+            // The new Hit's content is loading: show none of the last one's.
+            present::show_preview_content(&ui, None);
+        }
     }
     for command in commands {
         match command {
@@ -580,6 +699,12 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
             let storage = Storage::new(&config_dir, servers.clone());
             let startup_jobs = storage.startup_jobs();
             let storage_tx = spawn_storage(storage);
+            let media = Arc::new(media_executor(
+                locate64_core::settings_window::thumbnail_settings_from_text(&config_text),
+                locate64_core::default_thumbnail_cache_dir()
+                    .unwrap_or_else(|| std::env::temp_dir().join("locate64-thumbnails")),
+            ));
+            let preview = spawn_preview_loader(servers.clone(), media);
             APP.with(|app| {
                 *app.borrow_mut() = Some(App {
                     window,
@@ -598,6 +723,8 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                     scroll: ScrollSync::default(),
                     context_menu: ContextMenuSync::default(),
                     context_anchor: None,
+                    preview_shown: None,
+                    preview,
                 })
             });
             ui.on_source_toggled(|source, checked| {
@@ -767,6 +894,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
             ui.on_view_switched(|kind| {
                 dispatch(SearchWindowEvent::ViewSwitched(mode_of(kind)));
             });
+            ui.on_preview_open_clicked(|| dispatch(SearchWindowEvent::PreviewOpenRequested));
             ui.on_preview_toggled(|| dispatch(SearchWindowEvent::PreviewToggled));
             ui.on_preview_resized(|width| {
                 dispatch(SearchWindowEvent::PreviewWidthChanged(preview_width_px(

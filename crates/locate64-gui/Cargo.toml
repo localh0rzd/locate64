@@ -66,6 +66,8 @@ wl-clipboard-rs = "0.9.5"
 zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
 
 [dev-dependencies]
+# Writes the PNG fixtures of the preview tests (on every OS; a normal dependency on Unix).
+png = { version = "0.18.1", default-features = false }
 tempfile = "3.27.0"
 # The end-to-end SSO test runs the Server and a stub OIDC provider in-process.
 axum = "0.8.9"

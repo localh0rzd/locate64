@@ -2,8 +2,10 @@
 //! Start panel and the User menu show, as plain data for the window.
 
 use crate::format::{SidebarLine, message_text, modified_text, size_text, source_line};
+use crate::preview::{Body, MediaKind, Notice};
 use crate::render::{HighlightRun, highlight_segments};
 use locate64_core::EntryKind;
+use locate64_core::content::{Pixels, decode_rgba, mime_for};
 use locate64_core::search_window::{
     HitKey, MAX_PREVIEW_WIDTH, MAX_THUMBNAIL_SIZE, MIN_PREVIEW_WIDTH, MIN_THUMBNAIL_SIZE, Row,
     SavedSearch, SavedSearchKey, SavedSearchStore, SearchWindowEvent, StartPanel, ViewState,
@@ -75,6 +77,104 @@ pub fn preview_cell(view: &ViewState) -> Option<PreviewCell> {
         path: row.path.clone(),
         details,
     })
+}
+
+/// What the Preview pane shows below the details line for a Hit's content.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PreviewContentCell {
+    /// Text (a file's first part, an archive listing, or a notice); empty when none.
+    pub text: String,
+    /// A line under the text: the encoding, or how many entries were left out.
+    pub note: String,
+    /// The type lines of a PDF or media file (its size and date are in the details line).
+    pub meta: Vec<String>,
+    /// The thumbnail or image, decoded.
+    pub image: Option<Pixels>,
+    /// Offer the Open button.
+    pub can_open: bool,
+}
+
+// TODO(fluent)
+fn notice_text(notice: Notice) -> &'static str {
+    match notice {
+        Notice::Binary => "Binary file; no preview",
+        Notice::NoContentPermission => "No `content` Permission on this Database",
+        Notice::FileMissing => "This file no longer exists on disk; the Index is out of date",
+        Notice::ArchiveEncrypted => "This archive is encrypted; no listing",
+        Notice::ArchiveCorrupt => "This archive is corrupt; no listing",
+        Notice::ArchiveUnsupported => "This archive format cannot be listed",
+        Notice::ArchiveLimit => "This archive is too large to list",
+        Notice::ImageUnreadable => "This image cannot be shown",
+        Notice::Unavailable => "The preview is not available",
+    }
+}
+
+// TODO(fluent)
+fn media_label(kind: MediaKind) -> &'static str {
+    match kind {
+        MediaKind::Pdf => "PDF document",
+        MediaKind::Audio => "Audio",
+        MediaKind::Video => "Video",
+    }
+}
+
+/// The content of the Preview pane for a file called `name` whose [`Body`]
+/// is `body`. `can_open` says the Hit has a file on this machine to open.
+// TODO(fluent)
+pub fn preview_content(name: &str, body: &Body, can_open: bool) -> PreviewContentCell {
+    let mut cell = PreviewContentCell::default();
+    match body {
+        Body::Text {
+            text,
+            encoding,
+            truncated,
+        } => {
+            cell.text = text.clone();
+            cell.note = if *truncated {
+                format!("{encoding}{SEPARATOR}first part only")
+            } else {
+                encoding.clone()
+            };
+        }
+        Body::Image(bytes) => match decode_rgba(bytes) {
+            Some(pixels) => cell.image = Some(pixels),
+            None => cell.text = notice_text(Notice::ImageUnreadable).to_string(),
+        },
+        Body::Archive {
+            entries,
+            remaining,
+            remaining_exact,
+        } => {
+            cell.text = entries
+                .iter()
+                .map(|e| {
+                    let mut parts = vec![e.name.clone()];
+                    if !e.is_dir {
+                        parts.push(size_text(Some(e.size)));
+                    }
+                    if let Some(t) = e.mtime {
+                        parts.push(modified_text(t));
+                    }
+                    parts.join(SEPARATOR)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            cell.note = match (*remaining, *remaining_exact) {
+                (0, true) => String::new(),
+                (n, true) => format!("{n} more entries"),
+                (n, false) => format!("at least {n} more entries"),
+            };
+        }
+        Body::Media { kind, thumbnail } => {
+            cell.image = thumbnail.as_deref().and_then(decode_rgba);
+            cell.can_open = can_open;
+            cell.meta.push(media_label(*kind).to_string());
+            cell.meta.extend(mime_for(name, &[]).map(str::to_string));
+        }
+        Body::Notice(notice) => cell.text = notice_text(*notice).to_string(),
+        Body::None => {}
+    }
+    cell
 }
 
 /// Width of a tile beyond the thumbnail itself (gap between tiles), pixels.

@@ -376,6 +376,16 @@ export component MainWindow inherits Window {
     in property <string> preview-path;
     in property <string> preview-details;
     in property <string> preview-glyph;
+    // The content of the focused Hit (content-access/10).
+    /// Text, an archive listing or a notice.
+    in property <string> preview-text;
+    /// The encoding, or how many archive entries were left out.
+    in property <string> preview-note;
+    /// Metadata lines of a PDF or media file, one per line.
+    in property <string> preview-meta;
+    in property <image> preview-image;
+    in property <bool> preview-has-image;
+    in property <bool> preview-can-open;
     // Saved searches, the Start panel and the User menu.
     in property <[SavedLineData]> saved-lines;
     in property <string> saved-notice;
@@ -424,6 +434,8 @@ export component MainWindow inherits Window {
     callback new-above-clicked();
     callback view-switched(ViewKind);
     callback preview-toggled();
+    /// The Open button of the Preview pane.
+    callback preview-open-clicked();
     /// The Preview splitter was released at this width.
     callback preview-resized(length);
     /// The thumbnail slider was released at this size.
@@ -1060,15 +1072,50 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     padding: 10px;
                     spacing: 6px;
-                    if root.preview-has-target : Rectangle {
+                    if root.preview-has-target && !root.preview-has-image : Rectangle {
                         height: 120px;
                         background: Pal.thumb;
                         border-radius: 6px;
                         Text { text: root.preview-glyph; color: Pal.muted; horizontal-alignment: center; vertical-alignment: center; }
                     }
+                    if root.preview-has-target && root.preview-has-image : Image {
+                        source: root.preview-image;
+                        image-fit: contain;
+                        max-height: 320px;
+                        min-height: 120px;
+                    }
                     if root.preview-has-target : Text { text: root.preview-name; font-weight: 700; wrap: word-wrap; }
                     if root.preview-has-target : Text { text: root.preview-details; wrap: word-wrap; }
+                    if root.preview-has-target && root.preview-meta != "" : Text { text: root.preview-meta; wrap: word-wrap; color: Pal.muted; }
+                    if root.preview-has-target && root.preview-can-open : ViewButton {
+                        label: "Open";
+                        clicked => { root.preview-open-clicked(); }
+                    }
                     if root.preview-has-target : Text { text: root.preview-path; font-size: 11px; color: Pal.subtle; wrap: word-wrap; }
+                    if root.preview-has-target && root.preview-text != "" : Rectangle {
+                        vertical-stretch: 1;
+                        background: Pal.thumb;
+                        border-radius: 6px;
+                        clip: true;
+                        ScrollView {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            content-width: self.width;
+                            // the text's own height, or the view would never scroll
+                            content-height: body.preferred-height + 12px;
+                            body := Text {
+                                x: 6px;
+                                y: 6px;
+                                width: parent.content-width - 12px;
+                                text: root.preview-text;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                    if root.preview-has-target && root.preview-note != "" : Text { text: root.preview-note; font-size: 11px; color: Pal.subtle; wrap: word-wrap; }
                     // TODO(fluent)
                     if !root.preview-has-target : Text { text: "Select a Hit to preview it"; color: Pal.muted; wrap: word-wrap; }
                     Rectangle { vertical-stretch: 1; }

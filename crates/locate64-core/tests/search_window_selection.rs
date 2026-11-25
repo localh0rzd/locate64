@@ -1037,3 +1037,77 @@ fn dragging_out_does_nothing_when_the_host_cannot_drag() {
     assert!(w.drain_commands().is_empty());
     assert!(item(&w, Action::CopyAsFile).enabled);
 }
+
+#[test]
+fn the_preview_open_button_opens_the_focused_hit_not_the_selection() {
+    let mut w = window();
+    w.send(Ev::PreviewToggled);
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    click(&mut w, "home", "/data/b.txt", ClickModifier::Toggle);
+    // b stays focused (and so previewed) but leaves the selection
+    click(&mut w, "home", "/data/b.txt", ClickModifier::Toggle);
+    assert_eq!(
+        selected_paths(&w),
+        [("home".to_string(), "/data/a.txt".to_string())]
+    );
+    assert_eq!(
+        w.view()
+            .preview_target
+            .map(|r| r.hit.published_path().to_string()),
+        Some("/data/b.txt".to_string())
+    );
+    w.drain_commands();
+    w.send(Ev::PreviewOpenRequested);
+    let cmds = w.drain_commands();
+    let [Cmd::Open { targets }] = cmds.as_slice() else {
+        panic!("{cmds:?}")
+    };
+    assert_eq!(
+        targets
+            .iter()
+            .map(|t| (t.source.as_str(), t.path.as_str()))
+            .collect::<Vec<_>>(),
+        [("home", "/data/b.txt")]
+    );
+}
+
+#[test]
+fn the_preview_open_button_does_nothing_for_a_server_hit_without_a_remap() {
+    let mut w = window();
+    w.send(Ev::PreviewToggled);
+    click(&mut w, "m@a", "/data/a.txt", ClickModifier::Plain);
+    w.drain_commands();
+    w.send(Ev::PreviewOpenRequested);
+    assert_eq!(w.drain_commands(), []);
+}
+
+#[test]
+fn rows_say_whether_a_server_hit_was_remapped_even_by_an_identity_rule() {
+    use locate64_core::search_window::SourceKind;
+    let kinds = |w: &SearchWindow| {
+        w.view()
+            .rows
+            .iter()
+            .map(|r| (r.source.as_str().to_string(), r.source_kind, r.remapped))
+            .collect::<Vec<_>>()
+    };
+    let plain = kinds(&window());
+    assert!(plain.iter().all(|(s, k, remapped)| match s.as_str() {
+        "home" => *k == SourceKind::Local && !remapped,
+        _ => *k == SourceKind::Server && !remapped,
+    }));
+    let identity = kinds(&window_with(
+        native_platform(),
+        vec![RemapRule::new("/data", "/data")],
+    ));
+    assert!(
+        identity
+            .iter()
+            .any(|(s, _, remapped)| s == "m@a" && *remapped)
+    );
+    assert!(
+        identity
+            .iter()
+            .all(|(s, _, remapped)| s != "home" || !remapped)
+    );
+}

@@ -9,8 +9,8 @@ mod archive;
 mod thumbnail;
 pub use archive::{ArchiveEntry, ArchiveError, ArchiveLimits, ArchiveListing, archive_listing};
 pub use thumbnail::{
-    THUMBNAIL_BUCKETS, Thumbnail, ThumbnailError, ThumbnailFormat, ThumbnailLimits, svg_thumbnail,
-    thumbnail,
+    Pixels, THUMBNAIL_BUCKETS, Thumbnail, ThumbnailError, ThumbnailFormat, ThumbnailLimits,
+    decode_rgba, svg_thumbnail, thumbnail,
 };
 
 /// What a file is, from its extension and magic bytes.

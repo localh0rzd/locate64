@@ -16,9 +16,11 @@ pub mod history;
 mod host;
 pub mod icons;
 pub mod input;
+pub mod latest;
 pub mod link_handling;
 #[cfg(target_os = "linux")]
 mod mime_db;
+pub mod preview;
 pub mod protocol;
 pub mod render;
 pub mod rows;
