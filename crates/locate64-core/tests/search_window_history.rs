@@ -412,3 +412,13 @@ fn history_keeps_only_the_most_recent_entries() {
     assert_eq!(shown.len(), HISTORY_LIMIT);
     assert_eq!(shown[0], format!("q{}", HISTORY_LIMIT + 4));
 }
+
+#[test]
+fn history_can_be_requested_only_on_an_empty_query_with_entries() {
+    let mut w = window();
+    assert!(!w.view().history_requestable);
+    w.send(Ev::HistoryLoaded(vec!["report".into()]));
+    assert!(w.view().history_requestable);
+    type_text(&mut w, "no");
+    assert!(!w.view().history_requestable);
+}

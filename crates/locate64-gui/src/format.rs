@@ -70,7 +70,7 @@ pub struct SidebarLine {
     /// The Source a row's checkbox toggles; `None` for headers.
     pub source: Option<SourceId>,
     pub checked: bool,
-    /// Shows the unreachable icon.
+    /// Shows the unreachable icon; on a Server's header, all its Sources are.
     pub unreachable: bool,
     /// "synced 2 hours ago, updating 40%"; empty when neither applies.
     pub detail: String,
@@ -129,7 +129,7 @@ pub fn sidebar_lines(sidebar: &Sidebar) -> Vec<SidebarLine> {
             text: group.server.clone().unwrap_or_else(|| "Local".to_string()),
             source: None,
             checked: false,
-            unreachable: false,
+            unreachable: group.unreachable,
             detail: String::new(),
             server: group.server.clone(),
             user_menu: group

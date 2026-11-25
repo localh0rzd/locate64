@@ -1644,3 +1644,35 @@ fn query_errors_have_a_message_id_per_kind() {
         assert_eq!(w.view().query_error.expect(text).id, id, "{text}");
     }
 }
+
+#[test]
+fn a_sidebar_group_is_unreachable_when_all_its_sources_are() {
+    use locate64_core::search_window::{SearchWindowEvent as Ev, SourceHealth, SourceId};
+    let mut w = SearchWindow::new(
+        vec![
+            Source::local("home"),
+            Source::server("a@x", "http://x", "a"),
+            Source::server("c@x", "http://x", "c"),
+            Source::server("b@y", "http://y", "b"),
+        ],
+        Platform::default(),
+    );
+    for id in ["a@x", "c@x", "b@y"] {
+        w.send(Ev::SourceHealthChanged {
+            source: SourceId::new(id),
+            health: SourceHealth::Unreachable,
+        });
+    }
+    w.send(Ev::SourceHealthChanged {
+        source: SourceId::new("b@y"),
+        health: SourceHealth::Reachable,
+    });
+    let down: Vec<bool> = w
+        .view()
+        .sidebar
+        .groups
+        .iter()
+        .map(|g| g.unreachable)
+        .collect();
+    assert_eq!(down, [false, true, false]);
+}

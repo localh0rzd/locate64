@@ -3,8 +3,9 @@
 //! back to model identifiers. No decisions are made here.
 
 use crate::{
-    ActionData, CheatData, ChipData, ChipKind, FocusArea, HeaderData, MainWindow, RowData,
-    SavedLineData, SegmentData, SidebarLineData, SortMark, TileData, TileRowData, ViewKind,
+    ActionData, CheatData, ChipData, ChipKind, ColumnWidthsData, FocusArea, HeaderData, MainWindow,
+    RowData, SavedLineData, SegmentData, SidebarLineData, SortMark, TileData, TileRowData,
+    ViewKind,
 };
 use locate64_core::EntryKind;
 use locate64_core::search_window::{
@@ -24,7 +25,7 @@ use locate64_gui::views::{
     PreviewContentCell, SavedLine, preview_cell, save_target_labels, saved_keys, saved_lines,
     start_cells, tile_cell, tile_columns, tile_row_height,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -363,6 +364,7 @@ fn sidebar_data(lines: Vec<SidebarLine>) -> slint::ModelRc<SidebarLineData> {
         .into_iter()
         .map(|l| SidebarLineData {
             is_header: l.is_header,
+            is_server: l.server.is_some(),
             has_menu: !l.user_menu.is_empty(),
             menu_labels: strings(l.user_menu.iter().map(|e| e.label)),
             text: l.text.into(),
@@ -420,6 +422,36 @@ pub fn show_preview_content(ui: &MainWindow, cell: Option<PreviewContentCell>) {
     }));
 }
 
+thread_local! {
+    /// The number of extra Details columns of the view on show.
+    static EXTRA_COLUMNS: Cell<usize> = const { Cell::new(0) };
+    /// What the column widths were last computed from, and the result.
+    static COLUMN_INPUTS: Cell<Option<(f32, bool, usize)>> = const { Cell::new(None) };
+}
+
+/// Gives the Details header and rows their column widths for the room the
+/// list has now; does nothing when nothing they depend on changed.
+pub fn set_column_widths(ui: &MainWindow) {
+    let inputs = (
+        ui.get_list_width() - render::LIST_GUTTER_PX,
+        ui.get_show_source_column(),
+        EXTRA_COLUMNS.with(Cell::get),
+    );
+    if COLUMN_INPUTS.with(Cell::get) == Some(inputs) {
+        return;
+    }
+    COLUMN_INPUTS.with(|c| c.set(Some(inputs)));
+    let w = render::column_widths(inputs.0, inputs.1, inputs.2);
+    ui.set_col_widths(ColumnWidthsData {
+        name: w.name,
+        path: w.path,
+        size: w.size,
+        modified: w.modified,
+        source: w.source,
+        extra: w.extra,
+    });
+}
+
 /// Shows `view`. `push` is the Query text and cursor to write into the field,
 /// when the model changed them; `reset_chip_editing` closes the chip editor;
 /// `history_highlight` is the History entry the arrow keys are on.
@@ -435,6 +467,7 @@ pub fn render(
     ui.set_show_message(message.is_some());
     ui.set_message(message.unwrap_or_default().into());
     ui.set_show_source_column(view.show_source_column);
+    EXTRA_COLUMNS.with(|c| c.set(view.columns.iter().filter(|c| !c.is_default()).count()));
     ui.set_sidebar_collapsed(view.sidebar.collapsed);
     ui.set_sidebar(sidebar_data(shown.sidebar.clone()));
     ui.set_saved_lines(saved_data(saved_lines(
@@ -511,7 +544,8 @@ pub fn render(
         })
         .collect();
     ui.set_headers(slint::ModelRc::new(slint::VecModel::from(headers)));
-    ui.set_has_sort_reset(has_sort_reset(view.sort));
+    ui.set_ranked(!has_sort_reset(view.sort));
+    ui.set_can_history(view.history_requestable);
     ui.set_addable_columns(strings(
         shown.addable.iter().copied().map(render::column_label),
     ));
@@ -520,7 +554,7 @@ pub fn render(
         .iter()
         .map(|c| ChipData {
             name: c.chip.as_str().into(),
-            text: c.text.clone().into(),
+            text: render::chip_label(&c.text).into(),
             value: c.value.clone().into(),
             kind: match c.kind {
                 render::ChipKind::Unset => ChipKind::Unset,
@@ -576,4 +610,5 @@ pub fn render(
     });
     ROWS_MODEL.with(|m| *m.borrow_mut() = Some(model.clone()));
     ui.set_rows(slint::ModelRc::from(model));
+    set_column_widths(ui);
 }

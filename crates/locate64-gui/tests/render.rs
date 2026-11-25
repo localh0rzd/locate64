@@ -88,7 +88,7 @@ mod headers {
 
 mod chips {
     use locate64_core::search_window::{Chip, ChipState, ChipView};
-    use locate64_gui::render::{ChipKind, chip_by_name, chip_cells};
+    use locate64_gui::render::{ChipKind, chip_by_name, chip_cells, chip_label};
 
     fn view(chip: Chip, state: ChipState) -> ChipView {
         ChipView { chip, state }
@@ -119,6 +119,18 @@ mod chips {
                 ChipKind::Set
             ]
         );
+    }
+
+    #[test]
+    fn chips_are_labelled_with_a_capital() {
+        let cells = chip_cells(&[
+            view(Chip::Type, ChipState::Unset),
+            view(Chip::Size, ChipState::Set(">1mb".into())),
+            view(Chip::Fold, ChipState::Set("off".into())),
+        ]);
+        let labels: Vec<_> = cells.iter().map(|c| chip_label(&c.text)).collect();
+        assert_eq!(labels, ["Type", "Size: >1mb", "Fold: off"]);
+        assert_eq!(chip_label(""), "");
     }
 
     #[test]
@@ -528,4 +540,59 @@ fn the_default_handler_is_marked_in_its_label() {
     assert_eq!(handler_label(&h), "Alpha");
     h.is_default = true;
     assert_eq!(handler_label(&h), "Alpha (default)");
+}
+
+mod column_widths {
+    use locate64_gui::render::{ColumnWidths, column_widths};
+
+    fn total(w: &ColumnWidths, source: bool, extras: usize) -> f32 {
+        w.name
+            + w.path
+            + w.size
+            + w.modified
+            + if source { w.source } else { 0.0 }
+            + w.extra * extras as f32
+    }
+
+    #[test]
+    fn a_wide_window_gives_the_fixed_columns_their_size_and_splits_the_rest() {
+        let w = column_widths(1000.0, false, 0);
+        assert_eq!((w.size, w.modified), (92.0, 136.0));
+        assert!((total(&w, false, 0) - 1000.0).abs() < 0.01);
+        assert!(w.path > w.name);
+    }
+
+    #[test]
+    fn a_1200px_window_with_sidebar_preview_source_and_an_extra_column_fits() {
+        // 1200 - 240 sidebar - 7 splitter - 360 Preview - 24 gutter.
+        let available = 569.0;
+        let w = column_widths(available, true, 1);
+        assert!(total(&w, true, 1) <= available + 0.01);
+        assert!(w.name > 0.0 && w.path > 0.0 && w.size > 0.0);
+    }
+
+    #[test]
+    fn a_640px_window_with_preview_fits() {
+        // 640 - 240 - 7 - 200 - 24.
+        let available = 169.0;
+        let w = column_widths(available, false, 0);
+        assert!(total(&w, false, 0) <= available + 0.01);
+        assert!(w.name > 0.0 && w.path > 0.0);
+    }
+
+    #[test]
+    fn the_columns_never_sum_past_the_width_at_any_size() {
+        for source in [false, true] {
+            for extras in 0..4 {
+                for available in (0..1600).step_by(7) {
+                    let a = available as f32;
+                    let w = column_widths(a, source, extras);
+                    assert!(
+                        total(&w, source, extras) <= a + 0.01,
+                        "{a} {source} {extras}"
+                    );
+                }
+            }
+        }
+    }
 }

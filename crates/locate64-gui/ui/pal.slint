@@ -1,21 +1,24 @@
 // The window colours for the light and dark schemes. Each window binds
 // `dark` to its own property, which the host sets from the OS theme.
+// The tokens are the agreed mockup's (prototype/search-window); `window` and
+// `error` are the names the Settings window uses for `bg` and `err`.
 export global Pal {
     in-out property <bool> dark;
-    out property <color> window: dark ? #242424 : #fafafa;
-    out property <color> text: dark ? #eeeeee : #000000;
-    out property <color> field: dark ? #303030 : #ffffff;
-    out property <color> panel: dark ? #2b2b2b : #f6f6f6;
-    out property <color> border: dark ? #666666 : #999999;
-    out property <color> muted: dark ? #aaaaaa : #888888;
-    out property <color> subtle: dark ? #bbbbbb : #555555;
-    out property <color> disabled: dark ? #777777 : #aaaaaa;
-    out property <color> accent: dark ? #62a0ea : #1a5fb4;
-    out property <color> error: dark ? #ff7b6b : #c0392b;
-    out property <color> hover: dark ? #3a4660 : #e0e8f5;
-    out property <color> selected: dark ? #2f4a75 : #cfe3ff;
-    out property <color> chip-set: dark ? #2f4a75 : #dbe8fb;
-    out property <color> chip-custom: dark ? #5a4a2c : #f3e3c8;
-    out property <color> thumb: dark ? #3a3a3a : #e4e4e4;
-    out property <color> splitter: dark ? #4a4a4a : #cccccc;
+    out property <color> bg: dark ? #15171b : #f6f7f9;
+    out property <color> panel: dark ? #1c1f24 : #ffffff;
+    out property <color> panel2: dark ? #22262c : #f3f4f7;
+    out property <color> zebra: dark ? #1f2227 : #fafbfc;
+    out property <color> border: dark ? #343a42 : #dadee4;
+    out property <color> text: dark ? #e5e7ea : #1b1f24;
+    out property <color> muted: dark ? #9aa3ad : #626b75;
+    out property <color> accent: dark ? #6b97ff : #2563eb;
+    out property <color> accent-weak: dark ? #24324d : #e0eaff;
+    out property <color> sel: dark ? #2c4170 : #cddcff;
+    out property <color> hl: dark ? #7a5c00 : #ffe17a;
+    out property <color> warn: dark ? #f2a64a : #a34d00;
+    out property <color> ok: dark ? #4ade80 : #16a34a;
+    out property <color> err: dark ? #f87171 : #dc2626;
+
+    out property <color> window: bg;
+    out property <color> error: err;
 }

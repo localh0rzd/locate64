@@ -129,6 +129,60 @@ pub fn header_cells(columns: &[Column], sort: Order) -> Vec<HeaderCell> {
         .collect()
 }
 
+/// The widths of the Details columns, in pixels, shared by the header and
+/// every row. `name` and `path` share what the fixed columns leave over.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColumnWidths {
+    pub name: f32,
+    pub path: f32,
+    pub size: f32,
+    pub modified: f32,
+    pub source: f32,
+    /// One extra column (Created, Ext, Type, Flags).
+    pub extra: f32,
+}
+
+/// Room at the right of the list for the scrollbar and the "+" column button.
+pub const LIST_GUTTER_PX: f32 = 24.0;
+const WIDTH_SIZE: f32 = 92.0;
+const WIDTH_MODIFIED: f32 = 136.0;
+const WIDTH_SOURCE: f32 = 160.0;
+const WIDTH_EXTRA: f32 = 100.0;
+const MIN_NAME: f32 = 80.0;
+const MIN_PATH: f32 = 50.0;
+
+/// The column widths for `available` pixels. The columns never sum past it:
+/// when the fixed columns and the minimum Name and Path do not fit, every
+/// column shrinks in proportion.
+pub fn column_widths(available: f32, show_source: bool, extras: usize) -> ColumnWidths {
+    let available = available.max(0.0);
+    let fixed = WIDTH_SIZE
+        + WIDTH_MODIFIED
+        + if show_source { WIDTH_SOURCE } else { 0.0 }
+        + WIDTH_EXTRA * extras as f32;
+    let flex = available - fixed;
+    if flex >= MIN_NAME + MIN_PATH {
+        let name = (flex * 0.42).max(MIN_NAME);
+        return ColumnWidths {
+            name,
+            path: flex - name,
+            size: WIDTH_SIZE,
+            modified: WIDTH_MODIFIED,
+            source: WIDTH_SOURCE,
+            extra: WIDTH_EXTRA,
+        };
+    }
+    let k = available / (fixed + MIN_NAME + MIN_PATH);
+    ColumnWidths {
+        name: MIN_NAME * k,
+        path: MIN_PATH * k,
+        size: WIDTH_SIZE * k,
+        modified: WIDTH_MODIFIED * k,
+        source: WIDTH_SOURCE * k,
+        extra: WIDTH_EXTRA * k,
+    }
+}
+
 /// The optional columns the picker can still add.
 pub fn addable_columns(shown: &[Column]) -> Vec<Column> {
     [Column::Created, Column::Ext, Column::Type, Column::Flags]
@@ -182,6 +236,15 @@ pub fn chip_cells(chips: &[ChipView]) -> Vec<ChipCell> {
             }
         })
         .collect()
+}
+
+/// A chip's text as it is shown: capitalised (`type` becomes `Type`).
+pub fn chip_label(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
 }
 
 /// The chip whose modifier name is `name`.

@@ -889,6 +889,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                     dispatch(SearchWindowEvent::HistoryItemChosen(entry));
                 }
             });
+            ui.on_history_requested(|| dispatch(SearchWindowEvent::HistoryRequested));
             ui.on_stream_cancelled(|| dispatch(SearchWindowEvent::StreamCancelRequested));
             ui.on_new_above_clicked(|| dispatch(SearchWindowEvent::NewAboveActivated));
             ui.on_view_switched(|kind| {
@@ -905,6 +906,11 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                 dispatch(SearchWindowEvent::ThumbnailSizeChanged(thumbnail_size_px(
                     size,
                 )));
+            });
+            ui.on_list_width_changed(|_| {
+                if let Some(ui) = current_ui() {
+                    present::set_column_widths(&ui);
+                }
             });
             ui.on_tiles_width_changed(|_| {
                 let Some(ui) = current_ui() else { return };

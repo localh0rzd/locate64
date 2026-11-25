@@ -1216,6 +1216,9 @@ pub struct SidebarGroup {
     /// The Server's ⋯ User menu on native; empty on web (the header has it)
     /// and for the local Databases.
     pub user_menu: Vec<UserMenuItem>,
+    /// A Server whose Sources are all unreachable; never set for the local
+    /// Databases.
+    pub unreachable: bool,
 }
 
 /// Everything a UI renders.
@@ -1252,6 +1255,9 @@ pub struct ViewState {
     pub suggestions: Vec<String>,
     /// The History dropdown while open (most recent first); `None` while closed.
     pub history: Option<Vec<String>>,
+    /// Whether a History request would open the dropdown: the Query is empty
+    /// and there are entries.
+    pub history_requestable: bool,
     /// Source-health warnings for the status bar, mirrored by the sidebar rows.
     pub warning: Option<Message>,
     /// Search time of the current search: the slowest Source's own search,
@@ -2359,7 +2365,7 @@ impl SearchWindow {
                 self.history.truncate(HISTORY_LIMIT);
             }
             SearchWindowEvent::HistoryRequested => {
-                self.history_open = self.typed.trim().is_empty() && !self.history.is_empty();
+                self.history_open = self.history_requestable();
             }
             SearchWindowEvent::HistoryPauseElapsed { generation } => {
                 let has_hits = self.hits_generation == Some(generation)
@@ -2878,6 +2884,7 @@ impl SearchWindow {
             sidebar: self.sidebar(),
             suggestions: self.suggestions(),
             history: self.history_open.then(|| self.history.clone()),
+            history_requestable: self.history_requestable(),
             context_menu_open: self.context_menu_open,
             focus: self.focus,
             focused_hit: self.focused_hit.clone().filter(|k| shown_keys.contains(k)),
@@ -3259,6 +3266,7 @@ impl SearchWindow {
             server: None,
             rows: Vec::new(),
             user_menu: Vec::new(),
+            unreachable: false,
         }];
         for row in &rows {
             let at = match groups.iter().position(|g| g.server == row.server) {
@@ -3268,11 +3276,15 @@ impl SearchWindow {
                         server: row.server.clone(),
                         rows: Vec::new(),
                         user_menu: self.server_user_menu(),
+                        unreachable: false,
                     });
                     groups.len() - 1
                 }
             };
             groups[at].rows.push(row.clone());
+        }
+        for g in groups.iter_mut().filter(|g| g.server.is_some()) {
+            g.unreachable = g.rows.iter().all(|r| r.health == SourceHealth::Unreachable);
         }
         if groups[0].rows.is_empty() {
             groups.remove(0);
@@ -3283,6 +3295,10 @@ impl SearchWindow {
             groups,
             saved_searches: self.saved_searches.clone(),
         }
+    }
+
+    fn history_requestable(&self) -> bool {
+        self.typed.trim().is_empty() && !self.history.is_empty()
     }
 
     /// The warning for the checked Sources that are unreachable, if any.
