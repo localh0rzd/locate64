@@ -1,6 +1,7 @@
 //! Linux: `xdg-open`, the freedesktop FileManager1 D-Bus service, and the
 //! system clipboard (X11 or Wayland data-control).
 
+use super::linux_clipboard;
 use super::linux_handlers::{self, Dirs};
 use super::os_appearance::{locale_from_env, scheme_from_portal};
 use super::{DesktopPlatform, Handler, PlatformError};
@@ -131,6 +132,18 @@ impl DesktopPlatform for LinuxPlatform {
     fn locale(&self) -> Option<String> {
         locale_from_env()
     }
+
+    fn can_copy_files(&self) -> bool {
+        linux_clipboard::can_copy_files()
+    }
+
+    fn copy_files(&self, paths: &[PathBuf]) -> Result<(), PlatformError> {
+        linux_clipboard::copy_files(paths)
+    }
+
+    // No `start_drag`: see desktop-integration/07 (the Wayland drag needs the
+    // triggering input serial, which winit does not expose; X11 needs a
+    // hand-written XDND source with a pointer grab).
 
     fn copy_paths(&self, text: &str) -> Result<(), PlatformError> {
         let mut slot = self.clipboard.lock().map_err(|_| PlatformError::Failed)?;

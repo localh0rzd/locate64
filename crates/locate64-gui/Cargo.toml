@@ -60,6 +60,8 @@ fontique = { version = "=0.12.0", features = ["fontconfig-dlopen"] }
 arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
 zbus = "5.19.0"
+# "Copy as file": offers text/uri-list and gnome-copied-files on Wayland (already in the tree through arboard).
+wl-clipboard-rs = "0.9.5"
 zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
 
 [dev-dependencies]

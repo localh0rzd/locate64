@@ -366,6 +366,7 @@ pub fn action_cells(items: &[ActionItem]) -> Vec<ActionCell> {
                 Action::OpenFolder => "Open folder",
                 Action::CopyPath => "Copy path",
                 Action::OpenWith => "Open with \u{25b8}",
+                Action::CopyAsFile => "Copy as file",
                 Action::Download => "Download",
                 Action::CopyLink => "Copy link",
             },

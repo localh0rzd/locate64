@@ -253,6 +253,7 @@ pub fn message_text(message: &Message) -> String {
         "action-disabled-path-unreachable" => {
             format!("{} cannot be reached.", arg_text(&message.args, "path"))
         }
+        "action-disabled-unsupported" => "Not available on this system.".into(),
         "action-checking-path" => "Checking that the file exists\u{2026}".into(),
         "action-disabled-no-content-permission" => "Content search permission is needed.".into(),
         "action-error-not-found" => "The file no longer exists.".into(),

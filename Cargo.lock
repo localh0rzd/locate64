@@ -3398,6 +3398,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "windows-sys 0.61.2",
+ "wl-clipboard-rs",
  "zbus",
  "zbus-secret-service-keyring-store",
 ]

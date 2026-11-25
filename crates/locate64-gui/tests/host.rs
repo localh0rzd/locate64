@@ -60,6 +60,8 @@ fn settle(w: &mut SearchWindow, searcher: &LocalSearcher) {
             | Cmd::OpenFolder { .. }
             | Cmd::OpenWith { .. }
             | Cmd::CopyToClipboard { .. }
+            | Cmd::CopyAsFile { .. }
+            | Cmd::DragOut { .. }
             | Cmd::Download { .. }
             | Cmd::CopyLink { .. }
             | Cmd::AppendHistory { .. }

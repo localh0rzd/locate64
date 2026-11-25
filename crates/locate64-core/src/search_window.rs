@@ -151,6 +151,12 @@ pub struct Platform {
     pub server_name: Option<String>,
     /// The language in use.
     pub language: Language,
+    /// The host can put files on the clipboard as files (native): without it
+    /// Copy as file is disabled.
+    pub can_copy_files: bool,
+    /// The host can start an OS drag of files (native): without it dragging
+    /// out does nothing.
+    pub can_drag_out: bool,
 }
 
 /// Whether `modifiers` are the shortcut modifier: Ctrl, or Cmd on macOS, and
@@ -326,6 +332,8 @@ pub enum Action {
     CopyPath,
     /// Open with ▸ another application (native).
     OpenWith,
+    /// Put the files on the clipboard as files (native).
+    CopyAsFile,
     /// Download from the Server (web).
     Download,
     /// Copy a `locate64://` link (web).
@@ -497,6 +505,10 @@ pub enum SearchWindowEvent {
     ContextMenuDismissed,
     /// An Action bar or context-menu item was chosen. Ignored when disabled.
     ActionInvoked(Action),
+    /// The user began dragging the selected Hits out of the window. Emits
+    /// `DragOut` when the host can drag and every selected Hit has a mapped,
+    /// existing local path, and nothing otherwise.
+    DragOutStarted,
     /// Answer to [`SearchWindowCommand::CheckPathsExist`]. The host answers
     /// every requested path, verbatim, in one event; a requested path left
     /// out counts as `Unreachable`. Answers for paths not currently
@@ -888,6 +900,17 @@ pub enum SearchWindowCommand {
     },
     /// Reveal the files in the file manager.
     OpenFolder {
+        /// The selected Hits.
+        targets: Vec<ActionTarget>,
+    },
+    /// Put the files on the clipboard as files (not their paths).
+    CopyAsFile {
+        /// The selected Hits.
+        targets: Vec<ActionTarget>,
+    },
+    /// Start an OS drag of the files into another application. The host
+    /// can turn it down on a platform that cannot drag (nothing to show).
+    DragOut {
         /// The selected Hits.
         targets: Vec<ActionTarget>,
     },
@@ -1913,6 +1936,7 @@ impl SearchWindow {
                 self.context_menu_open = false;
                 self.invoke(action);
             }
+            SearchWindowEvent::DragOutStarted => self.drag_out(),
             SearchWindowEvent::KeyPressed { key, modifiers } => self.key_pressed(key, modifiers),
             SearchWindowEvent::ContextMenuDismissed => self.context_menu_open = false,
             SearchWindowEvent::FocusChanged(focus) => {
@@ -2580,6 +2604,38 @@ impl SearchWindow {
         }
     }
 
+    /// Why file actions (and dragging out) cannot run on the selection, if
+    /// they cannot: unmapped, missing, unreachable or not yet checked paths.
+    fn file_reason(&self, targets: &[(ActionTarget, bool)]) -> Option<Message> {
+        let reason =
+            |id: &'static str, args: Vec<(&'static str, MessageArg)>| Some(Message { id, args });
+        if let Some((t, _)) = targets.iter().find(|(_, reachable)| !reachable) {
+            return reason(
+                "action-disabled-no-remap",
+                vec![("path", MessageArg::Text(t.published_path.clone()))],
+            );
+        }
+        let state_of = |t: &ActionTarget| match self.existence.get(&t.path) {
+            Some(Existence::Answered(state)) => Some(*state),
+            _ => None,
+        };
+        for (state, id) in [
+            (PathState::Missing, "action-disabled-path-missing"),
+            (PathState::Unreachable, "action-disabled-path-unreachable"),
+        ] {
+            if let Some((t, _)) = targets.iter().find(|(t, _)| state_of(t) == Some(state)) {
+                return reason(id, vec![("path", MessageArg::Text(t.path.clone()))]);
+            }
+        }
+        if targets
+            .iter()
+            .any(|(t, _)| state_of(t) != Some(PathState::Exists))
+        {
+            return reason("action-checking-path", vec![]);
+        }
+        None
+    }
+
     fn action_items(&self, rows: &[RowData]) -> Vec<ActionItem> {
         let targets: Vec<(ActionTarget, bool)> = self.selected_targets(rows).collect();
         if targets.is_empty() {
@@ -2587,33 +2643,7 @@ impl SearchWindow {
         }
         let disabled =
             |id: &'static str, args: Vec<(&'static str, MessageArg)>| Some(Message { id, args });
-        let file_reason = || {
-            if let Some((t, _)) = targets.iter().find(|(_, reachable)| !reachable) {
-                return disabled(
-                    "action-disabled-no-remap",
-                    vec![("path", MessageArg::Text(t.published_path.clone()))],
-                );
-            }
-            let state_of = |t: &ActionTarget| match self.existence.get(&t.path) {
-                Some(Existence::Answered(state)) => Some(*state),
-                _ => None,
-            };
-            for (state, id) in [
-                (PathState::Missing, "action-disabled-path-missing"),
-                (PathState::Unreachable, "action-disabled-path-unreachable"),
-            ] {
-                if let Some((t, _)) = targets.iter().find(|(t, _)| state_of(t) == Some(state)) {
-                    return disabled(id, vec![("path", MessageArg::Text(t.path.clone()))]);
-                }
-            }
-            if targets
-                .iter()
-                .any(|(t, _)| state_of(t) != Some(PathState::Exists))
-            {
-                return disabled("action-checking-path", vec![]);
-            }
-            None
-        };
+        let file_reason = || self.file_reason(&targets);
         let kinds: &[Action] = if self.platform.web {
             &[Action::CopyPath, Action::Download, Action::CopyLink]
         } else {
@@ -2622,13 +2652,19 @@ impl SearchWindow {
                 Action::OpenFolder,
                 Action::CopyPath,
                 Action::OpenWith,
+                Action::CopyAsFile,
             ]
         };
         kinds
             .iter()
             .map(|&action| {
                 let disabled_reason = match action {
-                    Action::Open | Action::OpenFolder | Action::OpenWith => file_reason(),
+                    Action::CopyAsFile if !self.platform.can_copy_files => {
+                        disabled("action-disabled-unsupported", vec![])
+                    }
+                    Action::Open | Action::OpenFolder | Action::OpenWith | Action::CopyAsFile => {
+                        file_reason()
+                    }
                     Action::Download if !self.platform.content_permission => {
                         disabled("action-disabled-no-content-permission", vec![])
                     }
@@ -2643,13 +2679,31 @@ impl SearchWindow {
             .collect()
     }
 
+    /// Whether `action` is in the Action bar and enabled.
+    fn action_enabled(&self, rows: &[RowData], action: Action) -> bool {
+        self.action_items(rows)
+            .iter()
+            .any(|i| i.action == action && i.enabled)
+    }
+
+    /// Dragging out needs the host's drag capability and the same paths as
+    /// the file actions (mapped, existing); not the clipboard capability.
+    fn drag_out(&mut self) {
+        if self.platform.web || !self.platform.can_drag_out {
+            return;
+        }
+        let rows = self.ordered_rows();
+        let selected: Vec<(ActionTarget, bool)> = self.selected_targets(&rows).collect();
+        if selected.is_empty() || self.file_reason(&selected).is_some() {
+            return;
+        }
+        let targets = selected.into_iter().map(|(t, _)| t).collect();
+        self.commands.push(SearchWindowCommand::DragOut { targets });
+    }
+
     fn invoke(&mut self, action: Action) {
         let rows = self.ordered_rows();
-        let enabled = self
-            .action_items(&rows)
-            .iter()
-            .any(|i| i.action == action && i.enabled);
-        if !enabled {
+        if !self.action_enabled(&rows, action) {
             return;
         }
         let targets: Vec<ActionTarget> = self.selected_targets(&rows).map(|(t, _)| t).collect();
@@ -2660,6 +2714,7 @@ impl SearchWindow {
             Action::Open => SearchWindowCommand::Open { targets },
             Action::OpenFolder => SearchWindowCommand::OpenFolder { targets },
             Action::OpenWith => SearchWindowCommand::OpenWith { targets },
+            Action::CopyAsFile => SearchWindowCommand::CopyAsFile { targets },
             Action::Download => SearchWindowCommand::Download { targets },
             Action::CopyLink => SearchWindowCommand::CopyLink { targets },
             Action::CopyPath => SearchWindowCommand::CopyToClipboard {

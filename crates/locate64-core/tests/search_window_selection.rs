@@ -54,8 +54,16 @@ fn window_with(platform: Platform, rules: Vec<RemapRule>) -> SearchWindow {
     w
 }
 
+fn native_platform() -> Platform {
+    Platform {
+        can_copy_files: true,
+        can_drag_out: true,
+        ..Platform::default()
+    }
+}
+
 fn window() -> SearchWindow {
-    window_with(Platform::default(), vec![])
+    window_with(native_platform(), vec![])
 }
 
 fn key(source: &str, path: &str) -> HitKey {
@@ -235,7 +243,8 @@ fn native_action_bar_lists_file_actions_and_copy_path() {
             Action::Open,
             Action::OpenFolder,
             Action::CopyPath,
-            Action::OpenWith
+            Action::OpenWith,
+            Action::CopyAsFile
         ]
     );
 }
@@ -900,4 +909,131 @@ fn same_named_folders_of_two_sources_keep_their_own_folder_sizes() {
     click(&mut w, "a", "/d/pics", ClickModifier::Plain);
     click(&mut w, "b", "/d/pics", ClickModifier::Toggle);
     assert_eq!(w.view().selection.total_size, 510);
+}
+
+fn select_local_a(w: &mut SearchWindow) {
+    click(w, "home", "/data/a.txt", ClickModifier::Plain);
+    w.drain_commands();
+}
+
+#[test]
+fn copy_as_file_is_a_native_action_enabled_like_the_file_actions() {
+    let mut w = window();
+    select_local_a(&mut w);
+    let i = item(&w, Action::CopyAsFile);
+    assert!(!i.enabled);
+    assert_eq!(i.disabled_reason.unwrap().id, "action-checking-path");
+    w.send(Ev::PathsChecked {
+        results: vec![("/data/a.txt".into(), PathState::Exists)],
+    });
+    assert!(item(&w, Action::CopyAsFile).enabled);
+    w.send(Ev::ActionInvoked(Action::CopyAsFile));
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::CopyAsFile {
+            targets: vec![ActionTarget {
+                source: SourceId::new("home"),
+                published_path: "/data/a.txt".into(),
+                server: None,
+                path: "/data/a.txt".into(),
+            }]
+        }]
+    );
+}
+
+#[test]
+fn copy_as_file_is_disabled_for_unmapped_and_missing_paths() {
+    let mut w = window();
+    click(&mut w, "m@a", "/data/a.txt", ClickModifier::Plain);
+    w.drain_commands();
+    let i = item(&w, Action::CopyAsFile);
+    assert_eq!(i.disabled_reason.unwrap().id, "action-disabled-no-remap");
+    w.send(Ev::ActionInvoked(Action::CopyAsFile));
+    assert!(w.drain_commands().is_empty());
+
+    select_local_a(&mut w);
+    w.send(Ev::PathsChecked {
+        results: vec![("/data/a.txt".into(), PathState::Missing)],
+    });
+    let i = item(&w, Action::CopyAsFile);
+    assert_eq!(
+        i.disabled_reason.unwrap().id,
+        "action-disabled-path-missing"
+    );
+    w.send(Ev::ActionInvoked(Action::CopyAsFile));
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn dragging_out_asks_the_host_to_drag_the_selection_when_every_path_exists() {
+    let mut w = window();
+    select_local_a(&mut w);
+    w.send(Ev::PathsChecked {
+        results: vec![("/data/a.txt".into(), PathState::Exists)],
+    });
+    w.send(Ev::DragOutStarted);
+    let cmds = w.drain_commands();
+    assert!(matches!(
+        &cmds[..],
+        [Cmd::DragOut { targets }] if targets.len() == 1 && targets[0].path == "/data/a.txt"
+    ));
+}
+
+#[test]
+fn dragging_out_does_nothing_for_unmapped_missing_or_unchecked_paths() {
+    let mut w = window();
+    click(&mut w, "m@a", "/data/a.txt", ClickModifier::Plain);
+    w.drain_commands();
+    w.send(Ev::DragOutStarted);
+    assert!(w.drain_commands().is_empty());
+
+    select_local_a(&mut w);
+    w.send(Ev::DragOutStarted); // not checked yet
+    assert!(w.drain_commands().is_empty());
+    w.send(Ev::PathsChecked {
+        results: vec![("/data/a.txt".into(), PathState::Missing)],
+    });
+    w.send(Ev::DragOutStarted);
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn copy_as_file_is_disabled_when_the_host_cannot_copy_files() {
+    let mut w = window_with(
+        Platform {
+            can_copy_files: false,
+            ..native_platform()
+        },
+        vec![],
+    );
+    select_local_a(&mut w);
+    w.send(Ev::PathsChecked {
+        results: vec![("/data/a.txt".into(), PathState::Exists)],
+    });
+    let i = item(&w, Action::CopyAsFile);
+    assert!(!i.enabled);
+    assert_eq!(i.disabled_reason.unwrap().id, "action-disabled-unsupported");
+    w.send(Ev::ActionInvoked(Action::CopyAsFile));
+    assert!(w.drain_commands().is_empty());
+    // Dragging only needs its own capability.
+    w.send(Ev::DragOutStarted);
+    assert!(matches!(&w.drain_commands()[..], [Cmd::DragOut { .. }]));
+}
+
+#[test]
+fn dragging_out_does_nothing_when_the_host_cannot_drag() {
+    let mut w = window_with(
+        Platform {
+            can_drag_out: false,
+            ..native_platform()
+        },
+        vec![],
+    );
+    select_local_a(&mut w);
+    w.send(Ev::PathsChecked {
+        results: vec![("/data/a.txt".into(), PathState::Exists)],
+    });
+    w.send(Ev::DragOutStarted);
+    assert!(w.drain_commands().is_empty());
+    assert!(item(&w, Action::CopyAsFile).enabled);
 }

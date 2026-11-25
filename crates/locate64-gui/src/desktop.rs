@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+mod linux_clipboard;
+#[cfg(target_os = "linux")]
 mod linux_handlers;
 pub mod os_appearance;
 #[cfg(target_os = "linux")]
@@ -144,6 +146,30 @@ pub trait DesktopPlatform {
     fn reveal(&self, paths: &[PathBuf]) -> Result<(), PlatformError>;
     /// Puts `text` on the clipboard.
     fn copy_paths(&self, text: &str) -> Result<(), PlatformError>;
+    /// Whether [`DesktopPlatform::copy_files`] works here (mirrored into the
+    /// model's `Platform::can_copy_files`).
+    fn can_copy_files(&self) -> bool {
+        false
+    }
+    /// Puts the files themselves on the clipboard ("Copy as file"), so that a
+    /// file manager can paste them. A platform without it fails.
+    // TODO(desktop-integration/07): Windows (`CF_HDROP` through the
+    // clipboard) and macOS (`NSPasteboard` file URLs); not built.
+    fn copy_files(&self, _paths: &[PathBuf]) -> Result<(), PlatformError> {
+        Err(PlatformError::Failed)
+    }
+    /// Whether [`DesktopPlatform::start_drag`] works here. Linux: no (see
+    /// desktop-integration/07), so the host does not start drags there.
+    fn can_drag_out(&self) -> bool {
+        false
+    }
+    /// Starts an OS drag of the files, with their paths as text for text
+    /// fields. Only called when [`DesktopPlatform::can_drag_out`].
+    // TODO(desktop-integration/07): Windows (`DoDragDrop` with `CF_HDROP`
+    // from the window's raw handle) and macOS (`NSDraggingSession`).
+    fn start_drag(&self, _paths: &[PathBuf]) -> Result<(), PlatformError> {
+        Err(PlatformError::Failed)
+    }
     /// The applications that handle every one of `paths` (see
     /// [`common_handlers`]). The default implementation asks
     /// [`DesktopPlatform::handlers_of`] per path; a platform that can answer
@@ -369,10 +395,15 @@ impl<P: DesktopPlatform> ActionHost<P> {
                     Err(e) => vec![HostEvent::Error(e.message())],
                 }
             }
+            SearchWindowCommand::CopyAsFile { targets } => error_events(
+                self.platform.copy_files(&local_paths(&targets)),
+                copy_failed,
+            ),
+            SearchWindowCommand::DragOut { targets } => {
+                drag_out(&self.platform, &local_paths(&targets))
+            }
             SearchWindowCommand::CopyToClipboard { text } => {
-                error_events(self.platform.copy_paths(&text), |_| {
-                    Message::plain("action-error-copy-failed")
-                })
+                error_events(self.platform.copy_paths(&text), copy_failed)
             }
             _ => Vec::new(),
         }
@@ -479,6 +510,20 @@ impl<P: DesktopPlatform> ActionHost<P> {
 
 fn local_paths(targets: &[ActionTarget]) -> Vec<PathBuf> {
     targets.iter().map(|t| PathBuf::from(&t.path)).collect()
+}
+
+/// Starts the OS drag of `paths`; nothing happens where the platform cannot
+/// drag. The GUI calls this on the UI thread, where a drag must start.
+pub fn drag_out<P: DesktopPlatform + ?Sized>(platform: &P, paths: &[PathBuf]) -> Vec<HostEvent> {
+    if !platform.can_drag_out() {
+        return Vec::new();
+    }
+    error_events(platform.start_drag(paths), PlatformError::message)
+}
+
+/// The message for a failed clipboard write.
+fn copy_failed(_: PlatformError) -> Message {
+    Message::plain("action-error-copy-failed")
 }
 
 fn error_events(

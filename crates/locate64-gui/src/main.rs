@@ -6,7 +6,9 @@ use locate64_core::search_window::{
 use locate64_core::search_window::{Source, SourceId};
 use locate64_core::settings_window::language_from_text;
 use locate64_gui::LocalSearcher;
-use locate64_gui::desktop::{DesktopPlatform, NativePlatform, PlatformError, native_locale};
+use locate64_gui::desktop::{
+    DesktopPlatform, HostEvent, NativePlatform, PlatformError, native_locale,
+};
 use locate64_gui::exists::{Checks, ExistenceChecker};
 use locate64_gui::format::message_text;
 use locate64_gui::history::HistoryFile;
@@ -341,10 +343,25 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
             command @ (SearchWindowCommand::Open { .. }
             | SearchWindowCommand::OpenFolder { .. }
             | SearchWindowCommand::OpenWith { .. }
+            | SearchWindowCommand::CopyAsFile { .. }
             | SearchWindowCommand::CopyToClipboard { .. }) => {
                 // Platform calls can block (D-Bus, a stale network mount), so
                 // the action worker runs them off the UI thread, in order.
                 let _ = actions.send(WorkerMsg::Command(Box::new(command)));
+            }
+            SearchWindowCommand::DragOut { targets } => {
+                // An OS drag must start on the UI thread, inside the pointer
+                // handler that began the gesture (the platform needs the
+                // triggering event), so it is not routed to the action
+                // worker. No platform can start one yet (see
+                // desktop-integration/07); the model only emits this when
+                // `can_drag_out` is true.
+                let paths: Vec<PathBuf> = targets.iter().map(|t| PathBuf::from(&t.path)).collect();
+                for event in locate64_gui::desktop::drag_out(&NativePlatform::default(), &paths) {
+                    if let (HostEvent::Error(message), Some(ui)) = (event, current_ui()) {
+                        ui.set_notice(message_text(&message).into());
+                    }
+                }
             }
             SearchWindowCommand::Download { .. } | SearchWindowCommand::CopyLink { .. } => {}
             // Web-only commands (search-window/17 renders them in the browser);
@@ -544,10 +561,15 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                 .chain(servers.sources())
                 .collect();
             let config_text = std::fs::read_to_string(&config_path).unwrap_or_default();
+            let native = NativePlatform::default();
             let window = SearchWindow::new(
                 sources,
                 Platform {
                     macos: MACOS,
+                    // The Wayland data-control probe behind `can_copy_files`
+                    // runs once, here at startup.
+                    can_copy_files: native.can_copy_files(),
+                    can_drag_out: native.can_drag_out(),
                     language: language_from_text(&config_text, native_locale().as_deref()),
                     ..Platform::default()
                 },

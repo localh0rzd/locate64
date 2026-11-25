@@ -20,6 +20,8 @@ enum Call {
     CopyPaths(String),
     OpenWith(String, Vec<PathBuf>),
     Dialog(PathBuf),
+    CopyFiles(Vec<PathBuf>),
+    Drag(Vec<PathBuf>),
 }
 
 #[derive(Clone, Default)]
@@ -29,6 +31,7 @@ struct Fake {
     locale: Rc<RefCell<Option<String>>>,
     watcher: Rc<RefCell<Option<ThemeCallback>>>,
     handlers: Rc<RefCell<HashMap<PathBuf, Vec<Handler>>>>,
+    can_drag: Rc<RefCell<bool>>,
 }
 
 impl Fake {
@@ -50,6 +53,15 @@ impl DesktopPlatform for Fake {
     }
     fn copy_paths(&self, text: &str) -> Result<(), PlatformError> {
         self.record(Call::CopyPaths(text.to_string()))
+    }
+    fn copy_files(&self, paths: &[PathBuf]) -> Result<(), PlatformError> {
+        self.record(Call::CopyFiles(paths.to_vec()))
+    }
+    fn can_drag_out(&self) -> bool {
+        *self.can_drag.borrow()
+    }
+    fn start_drag(&self, paths: &[PathBuf]) -> Result<(), PlatformError> {
+        self.record(Call::Drag(paths.to_vec()))
     }
     fn handlers_of(&self, path: &Path) -> Result<Vec<Handler>, PlatformError> {
         Ok(self
@@ -680,4 +692,187 @@ fn choose_another_app_is_offered_only_for_a_single_file() {
         &mut host,
         vec![target("/srv/a", "/mnt/a"), target("/srv/b", "/mnt/b")]
     ));
+}
+
+#[test]
+fn copy_as_file_hands_the_remapped_paths_to_the_platform_in_one_call() {
+    let (mut host, fake) = host();
+    let events = host.execute(Cmd::CopyAsFile {
+        targets: vec![
+            target("/srv/a.txt", "/mnt/a.txt"),
+            target("/srv/b.txt", "/mnt/b.txt"),
+        ],
+    });
+    assert!(events.is_empty());
+    assert_eq!(
+        *fake.calls.borrow(),
+        vec![Call::CopyFiles(vec![
+            "/mnt/a.txt".into(),
+            "/mnt/b.txt".into()
+        ])]
+    );
+}
+
+#[test]
+fn a_failed_copy_as_file_reports_a_copy_error() {
+    let (mut host, fake) = host();
+    *fake.fail_with.borrow_mut() = Some(PlatformError::Failed);
+    let events = host.execute(Cmd::CopyAsFile {
+        targets: vec![target("/srv/a.txt", "/mnt/a.txt")],
+    });
+    assert_eq!(
+        events,
+        [HostEvent::Error(
+            locate64_core::search_window::Message::plain("action-error-copy-failed")
+        )]
+    );
+}
+
+#[test]
+fn drag_out_starts_the_platform_drag_with_the_remapped_paths() {
+    let (mut host, fake) = host();
+    *fake.can_drag.borrow_mut() = true;
+    let events = host.execute(Cmd::DragOut {
+        targets: vec![target("/srv/a.txt", "/mnt/a.txt")],
+    });
+    assert!(events.is_empty());
+    assert_eq!(
+        *fake.calls.borrow(),
+        vec![Call::Drag(vec!["/mnt/a.txt".into()])]
+    );
+}
+
+#[test]
+fn drag_out_on_a_platform_that_cannot_drag_does_nothing_and_says_nothing() {
+    let (mut host, fake) = host();
+    let events = host.execute(Cmd::DragOut {
+        targets: vec![target("/srv/a.txt", "/mnt/a.txt")],
+    });
+    assert!(events.is_empty());
+    assert!(fake.calls.borrow().is_empty());
+}
+
+/// A window with the one Hit "report.txt" from a real local Database (`home`)
+/// and the same Hit from a Server no Remap rule maps (`n@b`).
+struct ReportWindow {
+    w: locate64_core::search_window::SearchWindow,
+    published: String,
+    _dirs: (tempfile::TempDir, tempfile::TempDir),
+}
+
+fn report_window() -> ReportWindow {
+    use locate64_core::search_window::{Platform, SearchWindow, SearchWindowEvent as Ev, Source};
+    use locate64_core::{Config, update};
+    use locate64_gui::LocalSearcher;
+
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::write(tree.path().join("report.txt"), "x").unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let config = Config::parse(&format!(
+        "[databases.home]\n[[databases.home.roots]]\nscan_path = '{}'\n",
+        tree.path().display()
+    ))
+    .unwrap();
+    update(config.database("home").unwrap(), data.path()).unwrap();
+    let searcher = LocalSearcher::open(data.path(), &config);
+    let query = locate64_core::Query::parse("report").unwrap();
+    let hits = match searcher
+        .run(1, &SourceId::new("home"), &query, Default::default())
+        .pop()
+    {
+        Some(Ev::LocalHitsReceived { hits, .. }) => hits,
+        other => panic!("unexpected {other:?}"),
+    };
+    let published = hits[0].published_path().to_string();
+    let mut w = SearchWindow::new(
+        vec![
+            Source::local("home"),
+            Source::server("n@b", "b.test", "other"),
+        ],
+        Platform {
+            can_copy_files: true,
+            can_drag_out: true,
+            ..Platform::default()
+        },
+    );
+    w.send(Ev::QueryChanged("report".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::ServerPauseElapsed { generation: 1 });
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: SourceId::new("home"),
+        hits: hits.clone(),
+        capped: false,
+    });
+    w.send(Ev::ServerPageReceived {
+        generation: 1,
+        source: SourceId::new("n@b"),
+        offset: 0,
+        hits,
+        total: 1,
+        capped: false,
+    });
+    w.drain_commands();
+    ReportWindow {
+        w,
+        published,
+        _dirs: (tree, data),
+    }
+}
+
+/// Selects the Hit of `source`, invokes Copy as file and starts a drag, and
+/// runs the resulting commands on a fake platform that can drag.
+fn copy_and_drag(
+    r: &mut ReportWindow,
+    source: &str,
+    state: Option<locate64_core::search_window::PathState>,
+) -> Vec<Call> {
+    use locate64_core::search_window::{Action, ClickModifier, HitKey, SearchWindowEvent as Ev};
+    r.w.send(Ev::HitClicked {
+        hit: HitKey::new(SourceId::new(source), r.published.clone()),
+        modifier: ClickModifier::Plain,
+    });
+    if let Some(state) = state {
+        r.w.send(Ev::PathsChecked {
+            results: vec![(r.published.clone(), state)],
+        });
+    }
+    r.w.drain_commands();
+    r.w.send(Ev::ActionInvoked(Action::CopyAsFile));
+    r.w.send(Ev::DragOutStarted);
+    let (mut host, fake) = host();
+    *fake.can_drag.borrow_mut() = true;
+    for command in r.w.drain_commands() {
+        host.execute(command);
+    }
+    fake.calls.take()
+}
+
+#[test]
+fn copy_as_file_and_drag_do_nothing_for_an_unmapped_hit() {
+    use locate64_core::search_window::PathState;
+    let mut r = report_window();
+    assert!(copy_and_drag(&mut r, "n@b", None).is_empty());
+    // An answer for another path does not enable it either.
+    assert!(copy_and_drag(&mut r, "n@b", Some(PathState::Exists)).is_empty());
+}
+
+#[test]
+fn copy_as_file_and_drag_do_nothing_for_a_missing_file() {
+    use locate64_core::search_window::PathState;
+    let mut r = report_window();
+    let calls = copy_and_drag(&mut r, "home", Some(PathState::Missing));
+    assert!(calls.is_empty(), "{calls:?}");
+}
+
+#[test]
+fn copy_as_file_and_drag_reach_the_platform_for_an_existing_file() {
+    use locate64_core::search_window::PathState;
+    let mut r = report_window();
+    let path = PathBuf::from(&r.published);
+    let calls = copy_and_drag(&mut r, "home", Some(PathState::Exists));
+    assert_eq!(
+        calls,
+        [Call::CopyFiles(vec![path.clone()]), Call::Drag(vec![path])]
+    );
 }

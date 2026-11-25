@@ -14,6 +14,7 @@
 
 use super::Image;
 use crate::desktop_entry::{Keyfile, Piece, resolve_program, tokenize_exec, try_exec_ok};
+use crate::file_uri::file_uri;
 use locate64_core::content::ThumbnailLimits;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -237,25 +238,6 @@ fn size_dirs_from(bucket: u32) -> Vec<&'static str> {
         .position(|(size, _)| *size >= bucket)
         .unwrap_or(DIRS.len() - 1);
     DIRS[start..].iter().map(|(_, name)| *name).collect()
-}
-
-/// The `file://` URI of an absolute path, percent-encoded the way GLib's
-/// `g_filename_to_uri` does (what the programs that fill the cache use, and
-/// the thumbnail's name is the MD5 of it): ASCII letters, digits and
-/// `-_.~!$&'()*+,=:@/` stay (`;` is encoded, as GLib does), every other byte is `%XX` in upper case.
-fn file_uri(path: &str) -> Option<String> {
-    if !path.starts_with('/') {
-        return None;
-    }
-    let mut uri = String::from("file://");
-    for &b in path.as_bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~!$&'()*+,=:@/".contains(&b) {
-            uri.push(char::from(b));
-        } else {
-            uri.push_str(&format!("%{b:02X}"));
-        }
-    }
-    Some(uri)
 }
 
 /// The bytes of `file`, or `None` when it cannot be read or is over
