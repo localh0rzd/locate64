@@ -13,11 +13,15 @@ The preset is `node_modules/`, `.git/`, `.hg/`, `.svn/`, `__pycache__/`, `.venv/
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Adding a valid pattern writes it to the top-level `exclude`; an invalid one shows the error and writes nothing
-- [ ] Removing a pattern, including a preset one, writes the change
-- [ ] Pressing the preset button twice gives the same list as pressing it once; existing entries keep their order
-- [ ] The Root switch writes `global_exclude = false` / removes it
-- [ ] "Update all now" emits an Update for every local Database
-- [ ] Model tested in the `tests/settings_window_databases.rs` style; GUI wiring checked by eye
+- [x] Adding a valid pattern writes it to the top-level `exclude`; an invalid one shows the error and writes nothing
+- [x] Removing a pattern, including a preset one, writes the change
+- [x] Pressing the preset button twice gives the same list as pressing it once; existing entries keep their order
+- [x] The Root switch writes `global_exclude = false` / removes it
+- [x] "Update all now" emits an Update for every local Database
+- [x] Model tested in the `tests/settings_window_databases.rs` style; GUI wiring checked by eye
+
+## Comments
+
+- Done 2026-11-26. Checked by eye on Xwayland: add/remove, invalid-pattern error under the field (field keeps its text), preset idempotent, per-Root switch writes/removes `global_exclude = false`, config comments and quote style preserved. "Update all now" stays a no-op until update-control/05 wires StartUpdate.

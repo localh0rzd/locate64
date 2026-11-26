@@ -2,7 +2,7 @@ import { Pal } from "pal.slint";
 import { LineEdit, CheckBox, Button, ScrollView, Palette } from "std-widgets.slint";
 
 // Which controls a line of the Databases section has (see settings_rows.rs).
-export enum LineKind { database-name, scan-path, published-path, exclude, root-tools, database-tools }
+export enum LineKind { database-name, scan-path, published-path, exclude, root-tools, database-tools, global-header, global-pattern, global-tools, root-global }
 
 export enum Preset { node-modules, git, caches }
 
@@ -13,6 +13,8 @@ export struct SettingsLine {
     note: string,
     published-is-default: bool,
     one-filesystem: bool,
+    global-exclude: bool,
+    update-all-enabled: bool,
 }
 
 // A text field that follows `value` even after the user typed in it (typing
@@ -72,6 +74,11 @@ export component SettingsWindow inherits Window {
     callback remove-exclude(int);
     callback add-exclude(int, string);
     callback add-preset(int, Preset);
+    callback remove-global(int);
+    callback add-global(int, string);
+    callback add-global-preset(int);
+    callback update-all(int);
+    callback root-global(int, bool);
     callback add-root(int, bool);
     callback one-filesystem(int, bool);
     callback remove-database(int);
@@ -175,6 +182,40 @@ export component SettingsWindow inherits Window {
                     }
                     Text { text: line.note; font-size: 11px; wrap: word-wrap; }
                 }
+                if line.kind == LineKind.global-header : VerticalLayout {
+                    spacing: 2px;
+                    Text { text: "Global exclusions"; font-weight: 700; }
+                    Text { text: line.note; font-size: 11px; color: Pal.muted; wrap: word-wrap; }
+                }
+                if line.kind == LineKind.global-pattern : HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: line.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                    Button { text: "Remove"; clicked => { root.remove-global(i); } }
+                }
+                if line.kind == LineKind.global-tools : VerticalLayout {
+                    spacing: 4px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        SyncedEdit {
+                            placeholder-text: "pattern to exclude everywhere, e.g. node_modules/";
+                            value: line.text;
+                            edited(t) => { root.line-edited(i, t); }
+                            accepted => { root.add-global(i, self.text); }
+                        }
+                        Button { text: "Add"; clicked => { root.add-global(i, line.text); } }
+                    }
+                    if line.error != "" : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Button { text: "Add common development folders"; clicked => { root.add-global-preset(i); } }
+                        Button { text: "Update all now"; enabled: line.update-all-enabled; clicked => { root.update-all(i); } }
+                    }
+                }
+                if line.kind == LineKind.root-global : SyncedCheck {
+                    text: "Use global exclusions";
+                    value: line.global-exclude;
+                    toggled => { root.root-global(i, self.checked); }
+                }
                 if line.kind == LineKind.exclude : HorizontalLayout {
                     spacing: 6px;
                     Text { text: "Exclude"; vertical-alignment: center; min-width: 80px; }
@@ -186,7 +227,7 @@ export component SettingsWindow inherits Window {
                 }
                 if line.kind == LineKind.root-tools : HorizontalLayout {
                     spacing: 6px;
-                    exclude-field := LineEdit { placeholder-text: "**/pattern to exclude"; }
+                    exclude-field := LineEdit { placeholder-text: "pattern to exclude, e.g. build/"; }
                     Button {
                         text: "Add exclusion";
                         clicked => { root.add-exclude(i, exclude-field.text); exclude-field.text = ""; }
@@ -210,7 +251,7 @@ export component SettingsWindow inherits Window {
                         Button { text: "Remove Database"; clicked => { root.remove-database(i); } }
                     }
                 }
-                if line.error != "" : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
+                if line.error != "" && line.kind != LineKind.global-tools : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
             }
             Button { text: "Add Database"; clicked => { root.add-database(); } }
             if root.form-errors != "" : Text { text: root.form-errors; color: Pal.error; wrap: word-wrap; }

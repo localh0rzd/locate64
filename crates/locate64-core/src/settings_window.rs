@@ -8,6 +8,7 @@
 mod access;
 mod admin;
 mod credentials;
+mod exclusions;
 mod managed;
 mod preferences;
 mod protocol;
@@ -37,6 +38,7 @@ use admin::{AdminSection, problem};
 pub use credentials::{
     CredentialAction, CredentialsView, ListedSession, ListedToken, SignInLinkView,
 };
+pub use exclusions::{GLOBAL_EXCLUDE_PRESET, GlobalExclusionsView};
 pub use managed::{ManagedBy, ManagedUser};
 use preferences::PreferencesSection;
 pub use preferences::{
@@ -381,6 +383,36 @@ pub enum SettingsWindowEvent {
         /// The preset.
         preset: ExcludePreset,
     },
+    /// Set "Use global exclusions" on a Root.
+    RootGlobalExcludeSet {
+        /// The Root row.
+        root: RootRowId,
+        /// The new value.
+        value: bool,
+    },
+    /// The user typed in the Global exclusions add field.
+    GlobalExcludeTextEdited {
+        /// The text of the add field now.
+        text: String,
+    },
+    /// Add a pattern to the global exclusion list. Acts at once: a valid one
+    /// is written to the config file, an invalid one is refused with a
+    /// message on the block (blank and repeated ones are ignored). The add
+    /// field is emptied unless the pattern was refused.
+    GlobalExcludeAdded {
+        /// The pattern as typed.
+        pattern: String,
+    },
+    /// Remove the pattern at an index of the global list (written at once).
+    GlobalExcludeRemoved {
+        /// The pattern's index.
+        index: usize,
+    },
+    /// "Add common development folders": append the preset entries that are
+    /// missing, in order (written at once).
+    GlobalExcludePresetAdded,
+    /// "Update all now": start an Update of every local Database.
+    GlobalExcludeUpdateAllRequested,
     /// Choose the Transform of a Database.
     TransformChosen {
         /// The Database row.
@@ -1279,6 +1311,8 @@ pub struct RootView {
     pub published_path_error: Option<Message>,
     /// The exclusion globs in order.
     pub exclude: Vec<ExcludeView>,
+    /// "Use global exclusions".
+    pub global_exclude: bool,
     /// Help text for the Published path: when to change it (ADR-0006).
     pub published_path_help: Message,
 }
@@ -1389,6 +1423,8 @@ pub struct ViewState {
     pub thumbnails: Option<ThumbnailsView>,
     /// Server administration; `None` unless the User is an Admin.
     pub admin: Option<AdminView>,
+    /// The Global exclusions block at the top of the Databases section.
+    pub global_exclusions: GlobalExclusionsView,
 }
 
 /// A Root as edited. While `published_edited` is false the Published path
@@ -1399,6 +1435,8 @@ struct RootState {
     published_path: String,
     published_edited: bool,
     exclude: Vec<String>,
+    /// Whether the global list applies (`global_exclude`, default true).
+    global_exclude: bool,
 }
 
 impl RootState {
@@ -1408,6 +1446,7 @@ impl RootState {
             scan_path,
             published_edited: false,
             exclude: Vec::new(),
+            global_exclude: true,
         }
     }
 }
@@ -1546,6 +1585,10 @@ pub struct SettingsWindow {
     next_row_id: u32,
     next_root_id: u32,
     pending_removal_row: Option<DatabaseRowId>,
+    /// Why the last pattern typed into the Global exclusions block was refused.
+    global_error: Option<Message>,
+    /// The text of the Global exclusions add field.
+    global_add_text: String,
     config_path: Option<PathBuf>,
     pending_close: bool,
     /// Update state per Database name.
@@ -1660,6 +1703,8 @@ impl SettingsWindow {
             next_row_id: 0,
             next_root_id: 0,
             pending_removal_row: None,
+            global_error: None,
+            global_add_text: String::new(),
             config_path: platform.config_path,
             pending_close: false,
             updates: BTreeMap::new(),
@@ -2163,11 +2208,55 @@ impl SettingsWindow {
             }
             SettingsWindowEvent::ExcludePresetAdded { root, preset } => {
                 if let Some(r) = self.root_mut(root) {
-                    for glob in preset.globs() {
-                        if !r.state.exclude.iter().any(|g| g == glob) {
-                            r.state.exclude.push((*glob).to_string());
+                    exclusions::append_missing(&mut r.state.exclude, preset.globs());
+                }
+            }
+            SettingsWindowEvent::RootGlobalExcludeSet { root, value } => {
+                if let Some(r) = self.root_mut(root) {
+                    r.state.global_exclude = value;
+                }
+            }
+            SettingsWindowEvent::GlobalExcludeTextEdited { text } => self.global_add_text = text,
+            SettingsWindowEvent::GlobalExcludeAdded { pattern } => {
+                self.global_error = None;
+                let current = exclusions::read(&self.applied);
+                match exclusions::with_pattern(&current, &pattern) {
+                    Ok(added) => {
+                        // the field is emptied; a refused pattern stays for fixing
+                        self.global_add_text.clear();
+                        if let Some(list) = added {
+                            self.write_global_exclusions(&list);
                         }
                     }
+                    Err(message) => {
+                        self.global_add_text = pattern;
+                        self.global_error = Some(message);
+                    }
+                }
+            }
+            SettingsWindowEvent::GlobalExcludeRemoved { index } => {
+                self.global_error = None;
+                let mut list = exclusions::read(&self.applied);
+                if index < list.len() {
+                    list.remove(index);
+                    self.write_global_exclusions(&list);
+                }
+            }
+            SettingsWindowEvent::GlobalExcludePresetAdded => {
+                self.global_error = None;
+                if let Some(list) = exclusions::with_preset(&exclusions::read(&self.applied)) {
+                    self.write_global_exclusions(&list);
+                }
+            }
+            SettingsWindowEvent::GlobalExcludeUpdateAllRequested => {
+                let rows: Vec<DatabaseRowId> = self
+                    .databases
+                    .iter()
+                    .filter(|d| d.live() && self.update_now_enabled(d))
+                    .map(|d| d.id)
+                    .collect();
+                for row in rows {
+                    self.start_update(row);
                 }
             }
             SettingsWindowEvent::TransformChosen { database, choice } => {
@@ -2179,16 +2268,8 @@ impl SettingsWindow {
                 let Some(d) = self.databases.iter().find(|d| d.id == database) else {
                     return;
                 };
-                if self.update_now_enabled(d)
-                    && let Some(a) = &d.applied
-                {
-                    let name = a.settings.name.clone();
-                    let state = self.updates.entry(database).or_default();
-                    state.started_as = Some(name.clone());
-                    state.progress = Some(0);
-                    state.failure = None;
-                    self.commands
-                        .push(SettingsWindowCommand::StartUpdate { database: name });
+                if self.update_now_enabled(d) {
+                    self.start_update(database);
                 }
             }
             SettingsWindowEvent::UpdateProgress {
@@ -2280,8 +2361,12 @@ impl SettingsWindow {
                 }
             }
             SettingsWindowEvent::CloseCancelled => self.pending_close = false,
-            SettingsWindowEvent::ConfigReloaded { text } => self.config_reloaded(&text),
+            SettingsWindowEvent::ConfigReloaded { text } => {
+                self.global_error = None;
+                self.config_reloaded(&text)
+            }
             SettingsWindowEvent::ExternalChangeReload => {
+                self.global_error = None;
                 if let Some(doc) = self.pending_external_doc.take() {
                     self.discard_edits();
                     self.load(doc);
@@ -2585,6 +2670,34 @@ impl SettingsWindow {
         })
     }
 
+    /// Starts an Update of an applied Database unless one is running.
+    fn start_update(&mut self, row: DatabaseRowId) {
+        let Some(name) = self
+            .databases
+            .iter()
+            .find(|d| d.id == row)
+            .and_then(|d| d.applied.as_ref())
+            .map(|a| a.settings.name.clone())
+        else {
+            return;
+        };
+        let state = self.updates.entry(row).or_default();
+        if state.running() {
+            return;
+        }
+        state.started_as = Some(name.clone());
+        state.progress = Some(0);
+        state.failure = None;
+        self.commands
+            .push(SettingsWindowCommand::StartUpdate { database: name });
+    }
+
+    /// Writes the global exclusion list to the config file at once.
+    fn write_global_exclusions(&mut self, list: &[String]) {
+        exclusions::write(&mut self.applied, list);
+        self.write_applied();
+    }
+
     fn database_view(&self, d: &DatabaseDraft, p: DbProblems) -> DatabaseView {
         let applied = d.applied.as_ref().map(|a| &a.settings);
         let update = self.updates.get(&d.id);
@@ -2611,6 +2724,7 @@ impl SettingsWindow {
                     published_path_help: Message::plain("settings-databases-published-path-help"),
                     scan_path_error: p.scan,
                     published_path_error: p.published,
+                    global_exclude: r.state.global_exclude,
                     exclude: r
                         .state
                         .exclude
@@ -3242,7 +3356,18 @@ impl SettingsWindow {
     pub fn view(&self) -> ViewState {
         let problems = self.validate(&self.edited_document());
         let apply_enabled = (self.dirty() || self.write_error.is_some()) && !problems.any();
+        let global_exclusions = GlobalExclusionsView {
+            patterns: exclusions::read(&self.applied),
+            error: self.global_error.clone().or(problems.global.clone()),
+            hint: Message::plain("settings-global-exclusions-hint"),
+            add_text: self.global_add_text.clone(),
+            update_all_enabled: self
+                .databases
+                .iter()
+                .any(|d| d.live() && self.update_now_enabled(d)),
+        };
         ViewState {
+            global_exclusions,
             databases: self
                 .databases
                 .iter()
@@ -3390,6 +3515,7 @@ impl SettingsWindow {
                 })
                 .collect(),
             form: Vec::new(),
+            global: None,
         };
         for (i, d) in self.databases.iter().enumerate() {
             if self.is_duplicate(d) {
@@ -3418,8 +3544,8 @@ impl SettingsWindow {
             Err(ConfigError::InvalidRemap { code, .. }) => {
                 problems.form.push(problem_message(code))
             }
-            Err(e @ ConfigError::InvalidGlobalExclusion { .. }) => {
-                problems.form.push(config_problem(e.to_string()))
+            Err(ConfigError::InvalidGlobalExclusion { pattern, message }) => {
+                problems.global = Some(exclusions::invalid(pattern, message));
             }
             Err(ConfigError::Syntax(msg)) => problems.form.push(config_problem(msg)),
         }
@@ -3518,11 +3644,14 @@ struct Problems {
     /// One per row of `SettingsWindow::databases`.
     databases: Vec<DbProblems>,
     form: Vec<Message>,
+    /// What is wrong with the global exclusion list.
+    global: Option<Message>,
 }
 
 impl Problems {
     fn any(&self) -> bool {
         !self.form.is_empty()
+            || self.global.is_some()
             || self.databases.iter().any(|d| {
                 d.database.is_some()
                     || d.transform.is_some()
@@ -3613,15 +3742,11 @@ fn read_roots(entry: &dyn TableLike) -> Vec<RootState> {
                 published_edited: published.is_some(),
                 published_path: published.unwrap_or_else(|| scan_path.clone()),
                 scan_path,
-                exclude: t
-                    .get("exclude")
-                    .and_then(Item::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                global_exclude: t
+                    .get("global_exclude")
+                    .and_then(Item::as_bool)
+                    .unwrap_or(true),
+                exclude: exclusions::string_array(t.get("exclude")),
             }
         })
         .collect()
@@ -3729,6 +3854,13 @@ fn write_root(table: &mut dyn TableLike, prev: Option<&RootState>, state: &RootS
             "published_path",
             Value::from(state.published_path.as_str()),
         );
+    }
+    if prev.is_none_or(|p| p.global_exclude) != state.global_exclude {
+        if state.global_exclude {
+            table.remove("global_exclude");
+        } else {
+            set_value(table, "global_exclude", Value::from(false));
+        }
     }
     if state.exclude.is_empty() {
         if exclude {

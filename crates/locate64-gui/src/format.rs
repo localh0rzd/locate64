@@ -319,6 +319,12 @@ pub fn message_text(message: &Message) -> String {
             arg_text(&message.args, "glob"),
             arg_text(&message.args, "problem")
         ),
+        "settings-error-global-exclusion-invalid" => format!(
+            "Invalid exclusion pattern \"{}\": {}",
+            arg_text(&message.args, "pattern"),
+            arg_text(&message.args, "problem")
+        ),
+        "settings-global-exclusions-hint" => "Applies at the next Update.".into(),
         "settings-error-roots-overlap" => format!(
             "This Root overlaps the Root {}.",
             arg_text(&message.args, "other")

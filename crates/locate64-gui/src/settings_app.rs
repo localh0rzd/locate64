@@ -282,6 +282,11 @@ fn wire(ui: &SettingsWindow) {
             })
         })
     });
+    ui.on_remove_global(|i| line_event(i, RowRef::global_removed));
+    ui.on_add_global(|i, pattern| line_event(i, |r| r.global_added(pattern.into())));
+    ui.on_add_global_preset(|i| line_event(i, RowRef::global_preset));
+    ui.on_update_all(|i| line_event(i, RowRef::global_update_all));
+    ui.on_root_global(|i, value| line_event(i, |r| r.root_global(value)));
     ui.on_add_root(|i, by_picking| line_event(i, |r| r.add_root(by_picking)));
     ui.on_one_filesystem(|i, value| line_event(i, |r| r.one_filesystem(value)));
     ui.on_remove_database(|i| line_event(i, RowRef::remove_database));
@@ -393,12 +398,18 @@ fn render(open: &mut Open, view: &model::ViewState) {
                     LineKind::Exclude => UiKind::Exclude,
                     LineKind::RootTools => UiKind::RootTools,
                     LineKind::DatabaseTools => UiKind::DatabaseTools,
+                    LineKind::GlobalHeader => UiKind::GlobalHeader,
+                    LineKind::GlobalPattern => UiKind::GlobalPattern,
+                    LineKind::GlobalTools => UiKind::GlobalTools,
+                    LineKind::RootGlobal => UiKind::RootGlobal,
                 },
                 text: l.text.clone().into(),
                 error: l.error.clone().into(),
                 note: l.note.clone().into(),
                 published_is_default: l.published_is_default,
                 one_filesystem: l.one_filesystem,
+                global_exclude: l.global_exclude,
+                update_all_enabled: l.update_all_enabled,
             })
             .collect(),
     );

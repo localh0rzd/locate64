@@ -241,6 +241,7 @@ fn every_databases_and_roots_message_has_english_text() {
         "settings-error-published-path-duplicate",
         "settings-databases-warning-one-filesystem-off",
         "settings-databases-published-path-help",
+        "settings-global-exclusions-hint",
     ] {
         assert_ne!(message_text(&Message::plain(id)), id, "{id}");
     }

@@ -673,3 +673,325 @@ fn emptying_the_published_path_goes_back_to_following_the_scan_path() {
     let text = apply(&mut w);
     assert!(!text.contains("published_path"));
 }
+
+// --- global exclusions ---
+
+fn global(w: &SettingsWindow) -> Vec<String> {
+    w.view().global_exclusions.patterns
+}
+
+/// Sends `ev`, which must write the config, and returns the written text
+/// (answering the write).
+fn written_at_once(w: &mut SettingsWindow, ev: Ev) -> String {
+    w.send(ev);
+    match w.drain_commands().as_slice() {
+        [Cmd::WriteConfig { id, text }] => {
+            let (id, text) = (*id, text.clone());
+            w.send(Ev::ConfigWritten { id });
+            text
+        }
+        other => panic!("expected one write, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_valid_global_pattern_is_written_to_the_top_level_list_at_once() {
+    let mut w = window();
+    let text = written_at_once(
+        &mut w,
+        Ev::GlobalExcludeAdded {
+            pattern: "node_modules/".into(),
+        },
+    );
+    assert_eq!(Config::parse(&text).unwrap().exclude(), ["node_modules/"]);
+    assert_eq!(global(&w), ["node_modules/"]);
+    assert_eq!(w.view().global_exclusions.error, None);
+    // formatting and comments survive
+    assert!(text.contains("# my locate64 config"));
+    assert!(text.contains("scan_path = \"/data/media\" # the disk"));
+    // unapplied edits are not written along
+    assert!(!w.view().dirty);
+}
+
+#[test]
+fn an_invalid_global_pattern_shows_an_inline_error_and_writes_nothing() {
+    let mut w = window();
+    w.send(Ev::GlobalExcludeAdded {
+        pattern: "[".into(),
+    });
+    assert_eq!(w.drain_commands(), []);
+    assert!(global(&w).is_empty());
+    let error = w.view().global_exclusions.error.unwrap();
+    assert_eq!(error.id, "settings-error-global-exclusion-invalid");
+    // a later valid pattern clears it
+    written_at_once(
+        &mut w,
+        Ev::GlobalExcludeAdded {
+            pattern: ".git/".into(),
+        },
+    );
+    assert_eq!(w.view().global_exclusions.error, None);
+}
+
+#[test]
+fn a_blank_or_repeated_global_pattern_changes_nothing() {
+    let mut w = window();
+    written_at_once(
+        &mut w,
+        Ev::GlobalExcludeAdded {
+            pattern: ".git/".into(),
+        },
+    );
+    w.send(Ev::GlobalExcludeAdded {
+        pattern: "  ".into(),
+    });
+    w.send(Ev::GlobalExcludeAdded {
+        pattern: ".git/".into(),
+    });
+    assert_eq!(w.drain_commands(), []);
+    assert_eq!(global(&w), [".git/"]);
+}
+
+#[test]
+fn a_global_pattern_can_be_removed_and_the_last_removal_drops_the_key() {
+    let mut w = window();
+    written_at_once(
+        &mut w,
+        Ev::GlobalExcludeAdded {
+            pattern: "a".into(),
+        },
+    );
+    written_at_once(
+        &mut w,
+        Ev::GlobalExcludeAdded {
+            pattern: "b".into(),
+        },
+    );
+    let text = written_at_once(&mut w, Ev::GlobalExcludeRemoved { index: 0 });
+    assert_eq!(Config::parse(&text).unwrap().exclude(), ["b"]);
+    let text = written_at_once(&mut w, Ev::GlobalExcludeRemoved { index: 0 });
+    let doc: toml_edit::DocumentMut = text.parse().unwrap();
+    assert!(doc.get("exclude").is_none());
+    assert!(Config::parse(&text).unwrap().exclude().is_empty());
+    w.send(Ev::GlobalExcludeRemoved { index: 5 });
+    assert_eq!(w.drain_commands(), []);
+}
+
+#[test]
+fn the_preset_appends_missing_entries_in_order_and_is_idempotent() {
+    let mut w = window();
+    written_at_once(
+        &mut w,
+        Ev::GlobalExcludeAdded {
+            pattern: "mine".into(),
+        },
+    );
+    written_at_once(
+        &mut w,
+        Ev::GlobalExcludeAdded {
+            pattern: ".git/".into(),
+        },
+    );
+    // "node_modules" (no slash) is not the same text as "node_modules/"
+    written_at_once(
+        &mut w,
+        Ev::GlobalExcludeAdded {
+            pattern: "node_modules".into(),
+        },
+    );
+    let text = written_at_once(&mut w, Ev::GlobalExcludePresetAdded);
+    let list = Config::parse(&text).unwrap().exclude().to_vec();
+    assert_eq!(&list[..3], ["mine", ".git/", "node_modules"]);
+    assert_eq!(
+        &list[3..],
+        [
+            "node_modules/",
+            ".hg/",
+            ".svn/",
+            "__pycache__/",
+            ".venv/",
+            ".tox/",
+            ".mypy_cache/",
+            ".pytest_cache/",
+            ".gradle/",
+            ".next/",
+            ".nuxt/",
+            ".terraform/"
+        ]
+    );
+    w.send(Ev::GlobalExcludePresetAdded);
+    assert_eq!(w.drain_commands(), []);
+    assert_eq!(global(&w), list);
+    // a preset entry can be removed again
+    written_at_once(&mut w, Ev::GlobalExcludeRemoved { index: 4 });
+    assert!(!global(&w).contains(&".hg/".to_string()));
+}
+
+#[test]
+fn the_block_has_a_hint() {
+    let w = window();
+    assert_eq!(
+        w.view().global_exclusions.hint.id,
+        "settings-global-exclusions-hint"
+    );
+}
+
+#[test]
+fn the_root_switch_writes_global_exclude_false_and_removes_it_again() {
+    let mut w = window();
+    let r = root(&w, "docs", 0);
+    assert!(w.view().databases[1].roots[0].global_exclude);
+    w.send(Ev::RootGlobalExcludeSet {
+        root: r,
+        value: false,
+    });
+    assert!(!w.view().databases[1].roots[0].global_exclude);
+    let text = apply(&mut w);
+    assert!(
+        !Config::parse(&text)
+            .unwrap()
+            .database("docs")
+            .unwrap()
+            .roots()[0]
+            .global_exclude()
+    );
+    assert!(text.contains("global_exclude = false"));
+    w.send(Ev::RootGlobalExcludeSet {
+        root: r,
+        value: true,
+    });
+    let text = apply(&mut w);
+    assert!(!text.contains("global_exclude"));
+    assert!(
+        Config::parse(&text)
+            .unwrap()
+            .database("docs")
+            .unwrap()
+            .roots()[0]
+            .global_exclude()
+    );
+}
+
+#[test]
+fn a_hand_written_invalid_global_list_is_shown_on_the_block_and_blocks_apply() {
+    let doc = format!("exclude = [\"[\"]\n{DOC}");
+    let mut w = SettingsWindow::new(&doc, Platform::default()).unwrap();
+    let view = w.view();
+    assert_eq!(
+        view.global_exclusions.error.map(|m| m.id),
+        Some("settings-error-global-exclusion-invalid")
+    );
+    assert!(view.form_errors.is_empty());
+    // the pattern can be removed in the block
+    written_at_once(&mut w, Ev::GlobalExcludeRemoved { index: 0 });
+    assert_eq!(w.view().global_exclusions.error, None);
+}
+
+#[test]
+fn update_all_starts_every_local_database() {
+    let mut w = window();
+    w.send(Ev::GlobalExcludeUpdateAllRequested);
+    assert_eq!(
+        w.drain_commands(),
+        [
+            Cmd::StartUpdate {
+                database: "media".into()
+            },
+            Cmd::StartUpdate {
+                database: "docs".into()
+            }
+        ]
+    );
+    // running Updates are not started twice
+    assert_eq!(w.view().databases[0].update.progress, Some(0));
+    w.send(Ev::GlobalExcludeUpdateAllRequested);
+    assert_eq!(w.drain_commands(), []);
+    w.send(Ev::UpdateFinished {
+        database: "media".into(),
+        result: Err(locate64_core::settings_window::UpdateFailure::Locked),
+    });
+    w.send(Ev::GlobalExcludeUpdateAllRequested);
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::StartUpdate {
+            database: "media".into()
+        }]
+    );
+}
+
+#[test]
+fn update_all_waits_for_the_config_write() {
+    let mut w = window();
+    w.send(Ev::GlobalExcludePresetAdded);
+    w.drain_commands();
+    assert!(!w.view().global_exclusions.update_all_enabled);
+    w.send(Ev::GlobalExcludeUpdateAllRequested);
+    assert_eq!(w.drain_commands(), []);
+}
+
+#[test]
+fn editing_the_global_list_keeps_the_comment_and_the_formatting_of_what_stays() {
+    let doc = format!("# global exclusions demo\nexclude = ['node_modules/']\n\n{DOC}");
+    let mut w = SettingsWindow::new(&doc, Platform::default()).unwrap();
+    let text = written_at_once(
+        &mut w,
+        Ev::GlobalExcludeAdded {
+            pattern: "/build".into(),
+        },
+    );
+    assert!(text.starts_with("# global exclusions demo\nexclude = ['node_modules/', \"/build\"]"));
+    let text = written_at_once(&mut w, Ev::GlobalExcludeRemoved { index: 1 });
+    assert!(text.starts_with("# global exclusions demo\nexclude = ['node_modules/']"));
+    let text = written_at_once(&mut w, Ev::GlobalExcludePresetAdded);
+    assert!(text.starts_with("# global exclusions demo\nexclude = ['node_modules/', \".git/\""));
+}
+
+#[test]
+fn the_add_field_keeps_a_refused_pattern_and_empties_after_an_accepted_one() {
+    let mut w = window();
+    w.send(Ev::GlobalExcludeTextEdited { text: "[".into() });
+    assert_eq!(w.view().global_exclusions.add_text, "[");
+    w.send(Ev::GlobalExcludeAdded {
+        pattern: "[".into(),
+    });
+    assert_eq!(w.view().global_exclusions.add_text, "[");
+    w.send(Ev::GlobalExcludeAdded {
+        pattern: "tmp/".into(),
+    });
+    assert_eq!(w.view().global_exclusions.add_text, "");
+}
+
+#[test]
+fn a_reload_clears_the_refused_pattern_message() {
+    let mut w = window();
+    w.send(Ev::GlobalExcludeAdded {
+        pattern: "[".into(),
+    });
+    assert!(w.view().global_exclusions.error.is_some());
+    w.send(Ev::ConfigReloaded { text: DOC.into() });
+    assert!(w.view().global_exclusions.error.is_none());
+}
+
+#[test]
+fn update_all_skips_a_database_with_unapplied_edits() {
+    let mut w = window();
+    let docs = db(&w, "docs");
+    edit(&mut w, FieldId::DatabaseName(docs), "papers");
+    assert!(w.view().global_exclusions.update_all_enabled);
+    w.send(Ev::GlobalExcludeUpdateAllRequested);
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::StartUpdate {
+            database: "media".into()
+        }]
+    );
+    w.send(Ev::UpdateFinished {
+        database: "media".into(),
+        result: Err(locate64_core::settings_window::UpdateFailure::Locked),
+    });
+    w.send(Ev::Cancel);
+    let (media, docs) = (db(&w, "media"), db(&w, "docs"));
+    edit(&mut w, FieldId::DatabaseName(media), "m2");
+    edit(&mut w, FieldId::DatabaseName(docs), "d2");
+    assert!(!w.view().global_exclusions.update_all_enabled);
+}

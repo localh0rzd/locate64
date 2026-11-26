@@ -22,6 +22,14 @@ pub enum LineKind {
     RootTools = 4,
     /// Add Root, "stay on one filesystem" and Remove Database.
     DatabaseTools = 5,
+    /// The "Global exclusions" title and its hint.
+    GlobalHeader = 6,
+    /// One global exclusion pattern, with Remove.
+    GlobalPattern = 7,
+    /// Adding a global pattern, the preset and "Update all now".
+    GlobalTools = 8,
+    /// A Root's "Use global exclusions" switch.
+    RootGlobal = 9,
 }
 
 /// What a line stands for in the model.
@@ -33,6 +41,10 @@ pub enum RowRef {
     Exclude(RootRowId, usize),
     RootTools(RootRowId),
     DatabaseTools(DatabaseRowId),
+    GlobalHeader,
+    GlobalPattern(usize),
+    GlobalTools,
+    RootGlobal(RootRowId),
 }
 
 /// The text of one line.
@@ -49,6 +61,10 @@ pub struct Line {
     pub published_is_default: bool,
     /// On a Database tools line: "stay on one filesystem" is on.
     pub one_filesystem: bool,
+    /// On a Root's global line: "Use global exclusions" is on.
+    pub global_exclude: bool,
+    /// On the global tools line: "Update all now" can be used.
+    pub update_all_enabled: bool,
 }
 
 fn line(kind: LineKind) -> Line {
@@ -59,6 +75,8 @@ fn line(kind: LineKind) -> Line {
         note: String::new(),
         published_is_default: false,
         one_filesystem: false,
+        global_exclude: false,
+        update_all_enabled: false,
     }
 }
 
@@ -68,6 +86,32 @@ pub fn lines(view: &ViewState) -> Vec<(RowRef, Line)> {
         m.as_ref().map(message_text).unwrap_or_default()
     };
     let mut out = Vec::new();
+    let global = &view.global_exclusions;
+    out.push((
+        RowRef::GlobalHeader,
+        Line {
+            note: message_text(&global.hint),
+            ..line(LineKind::GlobalHeader)
+        },
+    ));
+    for (i, pattern) in global.patterns.iter().enumerate() {
+        out.push((
+            RowRef::GlobalPattern(i),
+            Line {
+                text: pattern.clone(),
+                ..line(LineKind::GlobalPattern)
+            },
+        ));
+    }
+    out.push((
+        RowRef::GlobalTools,
+        Line {
+            text: global.add_text.clone(),
+            error: text(&global.error),
+            update_all_enabled: global.update_all_enabled,
+            ..line(LineKind::GlobalTools)
+        },
+    ));
     for db in &view.databases {
         out.push((
             RowRef::DatabaseName(db.id),
@@ -94,6 +138,13 @@ pub fn lines(view: &ViewState) -> Vec<(RowRef, Line)> {
                     note: message_text(&root.published_path_help),
                     published_is_default: root.published_is_default,
                     ..line(LineKind::PublishedPath)
+                },
+            ));
+            out.push((
+                RowRef::RootGlobal(root.id),
+                Line {
+                    global_exclude: root.global_exclude,
+                    ..line(LineKind::RootGlobal)
                 },
             ));
             for (i, glob) in root.exclude.iter().enumerate() {
@@ -128,6 +179,7 @@ impl RowRef {
             RowRef::ScanPath(r) => FieldId::ScanPath(r),
             RowRef::PublishedPath(r) => FieldId::PublishedPath(r),
             RowRef::Exclude(r, i) => FieldId::Exclude(r, i),
+            RowRef::GlobalTools => return Some(Ev::GlobalExcludeTextEdited { text: value }),
             _ => return None,
         };
         Some(Ev::FieldEdited { field, value })
@@ -169,6 +221,46 @@ impl RowRef {
     pub fn preset_added(self, preset: ExcludePreset) -> Option<Ev> {
         match self {
             RowRef::RootTools(root) => Some(Ev::ExcludePresetAdded { root, preset }),
+            _ => None,
+        }
+    }
+
+    /// Remove this global pattern.
+    pub fn global_removed(self) -> Option<Ev> {
+        match self {
+            RowRef::GlobalPattern(index) => Some(Ev::GlobalExcludeRemoved { index }),
+            _ => None,
+        }
+    }
+
+    /// Add a global pattern.
+    pub fn global_added(self, pattern: String) -> Option<Ev> {
+        match self {
+            RowRef::GlobalTools => Some(Ev::GlobalExcludeAdded { pattern }),
+            _ => None,
+        }
+    }
+
+    /// "Add common development folders".
+    pub fn global_preset(self) -> Option<Ev> {
+        match self {
+            RowRef::GlobalTools => Some(Ev::GlobalExcludePresetAdded),
+            _ => None,
+        }
+    }
+
+    /// "Update all now".
+    pub fn global_update_all(self) -> Option<Ev> {
+        match self {
+            RowRef::GlobalTools => Some(Ev::GlobalExcludeUpdateAllRequested),
+            _ => None,
+        }
+    }
+
+    /// Set "Use global exclusions" on the Root.
+    pub fn root_global(self, value: bool) -> Option<Ev> {
+        match self {
+            RowRef::RootGlobal(root) => Some(Ev::RootGlobalExcludeSet { root, value }),
             _ => None,
         }
     }
