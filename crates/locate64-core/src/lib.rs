@@ -10,6 +10,7 @@ mod config;
 #[cfg(feature = "content")]
 pub mod content;
 mod databases;
+mod exclude;
 mod fingerprint;
 #[cfg(feature = "native")]
 mod fsutil;

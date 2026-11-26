@@ -271,7 +271,9 @@ fn problems_carry_a_code_for_the_field_they_belong_to() {
     );
     assert_eq!(
         problem_code(&root("scan_path = \"/a\"\nexclude = [\"[\"]")),
-        P::InvalidGlob { glob: "[".into() }
+        P::InvalidExclusion {
+            pattern: "[".into()
+        }
     );
     assert_eq!(problem_code("[databases.\"bad name\"]\n"), P::DatabaseName);
     assert_eq!(

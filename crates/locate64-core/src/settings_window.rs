@@ -3479,7 +3479,7 @@ impl SettingsWindow {
                     ],
                 });
             }
-            (ConfigProblem::InvalidGlob { glob }, Some(j)) => {
+            (ConfigProblem::InvalidExclusion { pattern: glob }, Some(j)) => {
                 let k = d.roots[j].state.exclude.iter().position(|g| *g == glob);
                 let msg = Message {
                     id: "settings-error-glob-invalid",
@@ -3493,8 +3493,7 @@ impl SettingsWindow {
                     None => slot.database = Some(msg),
                 }
             }
-            // a Root that cannot be found, or a problem of the globs as a set:
-            // show it on the Database
+            // a Root that cannot be found: show it on the Database
             _ => slot.database = Some(config_problem(problem)),
         }
     }

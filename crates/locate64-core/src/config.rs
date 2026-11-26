@@ -5,8 +5,8 @@
 //! Whether a Root's Scan path actually exists is only known at Update time.
 
 use crate::Fingerprint;
+use crate::exclude::{ExclusionMatcher, compile_exclusions};
 use crate::index::normalise;
-use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -92,13 +92,11 @@ pub enum ConfigProblem {
     EmptyPublishedPath,
     /// A Root's `published_path` is not absolute.
     RelativePublishedPath,
-    /// An exclusion glob does not compile.
-    InvalidGlob {
-        /// The glob as written.
-        glob: String,
+    /// An exclusion pattern does not compile.
+    InvalidExclusion {
+        /// The pattern as written.
+        pattern: String,
     },
-    /// The Root's exclusion globs do not combine into a matcher.
-    InvalidGlobSet,
     /// Two Roots of the Database share a Published path.
     DuplicatePublishedPath {
         /// The index of the offending (later) Root.
@@ -351,9 +349,9 @@ pub struct RootDef {
     scan_path: PathBuf,
     published_path: String,
     exclude: Vec<String>,
-    /// `exclude` compiled; `*` does not cross `/`.
+    /// `exclude` compiled (ADR-0011).
     #[cfg_attr(not(feature = "native"), allow(dead_code))]
-    exclude_matcher: GlobSet,
+    exclude_matcher: ExclusionMatcher,
 }
 
 impl RootDef {
@@ -367,7 +365,7 @@ impl RootDef {
         &self.published_path
     }
 
-    /// Exclusion globs, matched against `/`-separated paths relative to the Root.
+    /// Exclusion patterns, matched against `/`-separated paths relative to the Root.
     pub fn exclude(&self) -> &[String] {
         &self.exclude
     }
@@ -375,14 +373,15 @@ impl RootDef {
     /// Whether the scan skips the Root-relative `/`-separated path `relative`
     /// (a name as found on disk): the scan tests each entry it meets this
     /// way, so callers walking down a path test each prefix in turn.
+    /// `is_dir` says whether that path is a directory.
     #[cfg(feature = "native")]
-    pub fn excludes(&self, relative: &str) -> bool {
-        self.exclude_matcher.is_match(relative)
+    pub fn excludes(&self, relative: &str, is_dir: bool) -> bool {
+        self.exclude_matcher.is_excluded(relative, is_dir)
     }
 
-    /// The compiled exclusion globs, for matching Root-relative paths.
+    /// The compiled exclusions, for matching Root-relative paths.
     #[cfg(feature = "native")]
-    pub(crate) fn exclude_matcher(&self) -> &GlobSet {
+    pub(crate) fn exclude_matcher(&self) -> &ExclusionMatcher {
         &self.exclude_matcher
     }
 }
@@ -727,25 +726,13 @@ fn validate_database(name: String, raw: RawDatabase) -> Result<DatabaseDef, Conf
                 format!("published_path `{published_path}` must be an absolute path"),
             ));
         }
-        let mut matcher = GlobSetBuilder::new();
-        for g in &r.exclude {
-            let glob = GlobBuilder::new(g)
-                .literal_separator(true)
-                .build()
-                .map_err(|e| {
-                    invalid(
-                        Some(&r.scan_path),
-                        ConfigProblem::InvalidGlob { glob: g.clone() },
-                        format!("invalid exclusion glob `{g}`: {}", e.kind()),
-                    )
-                })?;
-            matcher.add(glob);
-        }
-        let exclude_matcher = matcher.build().map_err(|e| {
+        let exclude_matcher = compile_exclusions(&r.exclude).map_err(|e| {
             invalid(
                 Some(&r.scan_path),
-                ConfigProblem::InvalidGlobSet,
-                format!("invalid exclusion globs: {e}"),
+                ConfigProblem::InvalidExclusion {
+                    pattern: e.pattern.clone(),
+                },
+                e.to_string(),
             )
         })?;
         // overlap first: the same folder twice is an overlap, not merely a

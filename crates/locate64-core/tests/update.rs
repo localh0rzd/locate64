@@ -142,7 +142,7 @@ fn exclusion_globs_remove_matching_subtrees() {
     fs::write(t.join("notes.log"), b"x").unwrap();
     fs::write(t.join("app/keep.log"), b"x").unwrap();
 
-    let toml = toml_for(t, None, &["**/node_modules", "*.log"], true);
+    let toml = toml_for(t, None, &["**/node_modules", "/*.log"], true);
     let report = run_update(&s, &toml).unwrap();
     let index = Index::open(report.index_path()).unwrap();
     let all = index.entries();
@@ -155,8 +155,83 @@ fn exclusion_globs_remove_matching_subtrees() {
                 .to_string()
         })
         .collect();
-    // `*.log` is relative to the Root and does not cross `/`, so app/keep.log stays.
+    // `/*.log` is anchored to the Root and does not cross `/`, so app/keep.log stays.
     assert_eq!(got, ["", "/app", "/app/keep.log", "/app/main.js"]);
+}
+
+/// Paths of all Entries under the tree, Root-relative, sorted.
+fn excluded_tree(s: &Setup, exclude: &[&str]) -> Vec<String> {
+    let t = s.tree.path();
+    let report = run_update(s, &toml_for(t, None, exclude, true)).unwrap();
+    let index = Index::open(report.index_path()).unwrap();
+    let mut got = rel(&search(&index, ""), t);
+    got.sort();
+    got
+}
+
+#[test]
+fn a_bare_name_excludes_at_any_depth_with_its_contents() {
+    let s = setup();
+    let t = s.tree.path();
+    fs::create_dir_all(t.join("a/b/node_modules/dep")).unwrap();
+    fs::write(t.join("a/b/node_modules/dep/x.js"), b"x").unwrap();
+    fs::write(t.join("a/b/keep.js"), b"x").unwrap();
+    assert_eq!(
+        excluded_tree(&s, &["node_modules"]),
+        ["", "/a", "/a/b", "/a/b/keep.js"]
+    );
+}
+
+#[test]
+fn a_leading_slash_anchors_to_the_root() {
+    let s = setup();
+    let t = s.tree.path();
+    fs::create_dir_all(t.join("build")).unwrap();
+    fs::create_dir_all(t.join("src/build")).unwrap();
+    assert_eq!(excluded_tree(&s, &["/build"]), ["", "/src", "/src/build"]);
+}
+
+#[test]
+fn a_trailing_slash_matches_directories_only() {
+    let s = setup();
+    let t = s.tree.path();
+    fs::create_dir_all(t.join("a/target")).unwrap();
+    fs::write(t.join("target"), b"x").unwrap();
+    assert_eq!(excluded_tree(&s, &["target/"]), ["", "/a", "/target"]);
+}
+
+#[test]
+fn an_excluded_directory_adds_nothing_to_its_parents_folder_size() {
+    let s = setup();
+    let t = s.tree.path();
+    fs::create_dir_all(t.join("p/skip")).unwrap();
+    fs::write(t.join("p/skip/big"), vec![0u8; 1000]).unwrap();
+    fs::write(t.join("p/small"), b"12345").unwrap();
+    let report = run_update(&s, &toml_for(t, None, &["skip/"], true)).unwrap();
+    let index = Index::open(report.index_path()).unwrap();
+    let p = search(&index, "type:dir p")
+        .into_iter()
+        .find(|h| h.published_path().ends_with("/p"))
+        .unwrap();
+    assert_eq!((p.folder_size(), p.entry_count()), (Some(5), Some(1)));
+    assert!(search(&index, "skip").is_empty());
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn patterns_ignore_case_on_windows_and_macos() {
+    let s = setup();
+    fs::create_dir_all(s.tree.path().join("a/.GIT")).unwrap();
+    assert_eq!(excluded_tree(&s, &[".git"]), ["", "/a"]);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[test]
+fn patterns_respect_case_on_linux() {
+    let s = setup();
+    fs::create_dir_all(s.tree.path().join("Build")).unwrap();
+    fs::create_dir_all(s.tree.path().join("build")).unwrap();
+    assert_eq!(excluded_tree(&s, &["build"]), ["", "/Build"]);
 }
 
 #[test]
@@ -255,7 +330,7 @@ fn a_root_does_not_cross_into_another_filesystem_by_default() {
         .unwrap()
         .filter_map(|e| e.unwrap().file_name().into_string().ok())
         .filter(|n| n != "proc")
-        .map(|n| escape(&n))
+        .map(|n| format!("/{}", escape(&n)))
         .collect();
     exclude.push("proc/[0-9]*".into());
     let exclude: Vec<&str> = exclude.iter().map(String::as_str).collect();

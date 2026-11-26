@@ -4,9 +4,9 @@
 //! Native only: it needs a filesystem.
 
 use crate::config::{DatabaseDef, RootDef};
+use crate::exclude::ExclusionMatcher;
 use crate::index::{Entry, EntryFlags, EntryKind, last_segment, normalise, parent_path};
 use crate::text::nfc;
-use globset::GlobSet;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fs::{self, Metadata};
@@ -81,7 +81,7 @@ pub struct ScanResult {
 }
 
 struct Ctx<'a> {
-    exclude: &'a GlobSet,
+    exclude: &'a ExclusionMatcher,
     one_filesystem: bool,
     root_device: Option<u64>,
     entries: Mutex<Vec<Entry>>,
@@ -299,7 +299,9 @@ fn walk<'s>(
         } else {
             format!("{rel}/{name}")
         };
-        if ctx.exclude.is_match(&child_rel) {
+        // d_type, no stat: an excluded child is never stat'd
+        let is_dir = child.file_type().is_ok_and(|t| t.is_dir());
+        if ctx.exclude.is_excluded(&child_rel, is_dir) {
             continue;
         }
         let meta = match fs::symlink_metadata(&path) {

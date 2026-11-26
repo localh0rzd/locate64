@@ -55,14 +55,16 @@ fn every_scanned_file_resolves_to_a_file_of_its_size_through_the_roots_covering_
             .into_iter()
             .find_map(|(i, relative)| {
                 let root = &def.roots()[i];
+                let depth = relative.split('/').count();
                 if relative
                     .split('/')
-                    .scan(String::new(), |acc, s| {
+                    .enumerate()
+                    .scan(String::new(), |acc, (n, s)| {
                         if !acc.is_empty() {
                             acc.push('/');
                         }
                         acc.push_str(s);
-                        Some(root.excludes(acc))
+                        Some(root.excludes(acc, n + 1 < depth))
                     })
                     .any(|excluded| excluded)
                 {

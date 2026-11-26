@@ -835,7 +835,7 @@ fn open_beneath(
             relative.push('/');
         }
         relative.push_str(disk_name);
-        if root.excludes(&relative) {
+        if root.excludes(&relative, is_kind(st.st_mode, libc::S_IFDIR)) {
             return Err(OpenFailure::Missing);
         }
         let wanted = if last { libc::S_IFREG } else { libc::S_IFDIR };
