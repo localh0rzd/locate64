@@ -78,7 +78,7 @@ Not stored: atime, owner, mode, inode numbers.
 
 - Periodic full rescans using a parallel directory walker (ADR-0009). The format and engine still accept incremental change sets, so watcher/journal backends can be added later.
 - Symlinks are recorded, never followed (no option changes this). By default each Root stays on one filesystem; a per-Database option can turn that off.
-- Exclusions: glob patterns per Root.
+- Exclusions: gitignore-style patterns per Root, plus one Global exclusion list per config that every Root uses unless it opts out (ADR-0011).
 - The Update writes the new Index version into a separate file and swaps it in atomically; running searches keep the previous version mapped.
 
 ### Layout

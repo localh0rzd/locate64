@@ -14,6 +14,14 @@ _Avoid_: catalog, volume, db file
 A directory tree that a Database scans, together with its exclusions.
 _Avoid_: share, mount, location
 
+**Exclusion**:
+A gitignore-style pattern for paths an Update skips. A skipped path leaves no Entry and the scan does not descend into it.
+_Avoid_: ignore rule, filter, skip list
+
+**Global exclusion**:
+An Exclusion from the config-wide list that applies to every Root unless that Root opts out.
+_Avoid_: default exclusion, ignorelist
+
 **Scan path**:
 The path under which the indexer actually reads a Root (e.g. inside a container).
 _Avoid_: real path, internal path
