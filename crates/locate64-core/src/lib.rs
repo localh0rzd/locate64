@@ -34,7 +34,7 @@ pub use text::nfc;
 mod transform;
 #[cfg(feature = "native")]
 mod update;
-#[cfg(feature = "native")]
+mod update_control;
 mod update_progress;
 
 pub use civil::{CivilTime, civil_from_unix};
@@ -60,6 +60,7 @@ pub use link::{
     FileClass, Link, LinkAction, LinkDecision, LinkError, classify_link_target, decide_link,
     percent_encode_component,
 };
+pub use message::{Message, MessageArg};
 pub use query::{
     DateRange, Expr, Modifier, ModifierName, ModifierValue, PathFilter, Query, QueryError,
     QueryErrorKind, RegexPattern, SizeRange, Term, TermKind,
@@ -74,6 +75,8 @@ pub use search::{Direction, Order, SearchContext, SearchOptions, SortKey, name_e
 pub use server_token::{normalise_server_url, token_file_path};
 #[cfg(feature = "native")]
 pub use update::{
-    ProgressSink, UpdateClock, UpdateError, UpdateOptions, UpdatePhase, UpdateProgress,
-    UpdateReport, default_data_dir, index_files, index_path, lock_path, update, update_with,
+    UpdateError, UpdateOptions, UpdateReport, default_data_dir, index_files, index_path, lock_path,
+    update, update_with,
 };
+pub use update_control::{ProgressReport, UpdateAccess, UpdateControl, UpdateField, UpdateOutcome};
+pub use update_progress::{ProgressSink, UpdateClock, UpdatePhase, UpdateProgress};

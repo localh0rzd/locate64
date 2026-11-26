@@ -4,6 +4,7 @@
 //! triggering an Update with its progress, the Update history with errors
 //! and the suggested Remap rules, driven by scripted Server responses.
 
+use crate::common::*;
 use locate64_core::settings_window::{
     AdminAction, AdminCall, AdminFailure, AdminOutcome, ListedUser, ManagedBy, ManagedUser,
     Platform, ServerDatabase, ServerDatabaseAction as Action, ServerDatabaseSpec,
@@ -330,9 +331,9 @@ fn the_status_shows_each_databases_update_state() {
     assert_eq!(main.state, Some(ServerUpdateState::Idle));
     assert_eq!(main.entries, Some(42));
     assert_eq!(main.last_updated, Some(1_800_000_000));
-    assert!(!main.updating);
-    assert!(db_view(&w, "docs").updating);
-    assert!(!db_view(&w, "notes").updating);
+    assert!(main.update.line.is_none());
+    assert!(db_view(&w, "docs").update.line.is_some());
+    assert!(!db_view(&w, "notes").update.line.is_some());
     assert_eq!(
         db_view(&w, "notes").state,
         Some(ServerUpdateState::NeverUpdated)
@@ -344,7 +345,7 @@ fn triggering_an_update_calls_the_server_and_shows_it_as_running() {
     let mut w = with_databases();
     // a managed Database can still be updated: only its definition is managed
     assert!(db_view(&w, "main").read_only);
-    assert!(db_view(&w, "main").can_update);
+    assert!(db_view(&w, "main").update.can_start);
     w.send(Ev::ServerUpdateTriggered {
         server: SRV.into(),
         database: "main".into(),
@@ -360,8 +361,8 @@ fn triggering_an_update_calls_the_server_and_shows_it_as_running() {
     );
     let main = db_view(&w, "main");
     assert_eq!(main.state, Some(ServerUpdateState::Queued));
-    assert!(main.updating);
-    assert!(!main.can_update);
+    assert!(main.update.line.is_some());
+    assert!(!main.update.can_start);
 }
 
 #[test]
@@ -389,7 +390,7 @@ fn an_update_during_one_is_reported_not_queued_twice() {
             ServerUpdateState::Running,
         )])),
     );
-    assert!(!db_view(&w, "notes").can_update);
+    assert!(!db_view(&w, "notes").update.can_start);
     w.drain_commands();
     w.send(Ev::ServerUpdateTriggered {
         server: SRV.into(),
@@ -410,7 +411,10 @@ fn progress_polling_asks_for_the_status_and_the_history_follows_a_finished_updat
         )])),
     );
     w.drain_commands();
-    w.send(Ev::ServerUpdateProgressRequested { server: SRV.into() });
+    w.send(Ev::ServerUpdateProgressRequested {
+        server: SRV.into(),
+        now: at(1),
+    });
     assert_eq!(requests(&w.drain_commands()), vec![Action::Status]);
     // still running: nothing more
     respond(
@@ -923,4 +927,210 @@ fn rules_selected_before_the_users_are_listed_become_read_only_when_they_arrive(
         permission: AccessPermission::Metadata,
     });
     assert!(w.drain_commands().is_empty());
+}
+
+fn detail(name: &str, files: u64, now: u64) -> Ev {
+    Ev::ServerUpdateDetailReceived {
+        server: SRV.into(),
+        database: name.into(),
+        report: scan_report(files, Some(1000), now),
+    }
+}
+
+fn running_notes(w: &mut SettingsWindow) {
+    respond(
+        w,
+        Action::Status,
+        Ok(AdminOutcome::ServerDatabaseStatuses(vec![status(
+            "notes",
+            ServerUpdateState::Running,
+        )])),
+    );
+    w.drain_commands();
+}
+
+#[test]
+fn a_running_server_update_has_stop_for_the_admin_and_the_detail_fills_in() {
+    let mut w = with_databases();
+    assert!(db_view(&w, "notes").update.can_start);
+    running_notes(&mut w);
+    let row = db_view(&w, "notes").update;
+    assert!(row.line.is_some() && row.can_stop && !row.can_start);
+    w.send(detail("notes", 250, 10));
+    let v = db_view(&w, "notes");
+    assert_eq!(v.update.line.unwrap().id, "update-compact-estimate");
+    assert!(
+        v.update_details
+            .iter()
+            .any(|f| f.label.id == "update-field-time-left")
+    );
+}
+
+#[test]
+fn stop_sends_the_stop_request_and_the_row_says_stopping() {
+    let mut w = with_databases();
+    running_notes(&mut w);
+    w.send(Ev::ServerUpdateStopRequested {
+        server: SRV.into(),
+        database: "notes".into(),
+    });
+    assert_eq!(
+        requests(&w.drain_commands()),
+        vec![Action::StopUpdate {
+            name: "notes".into()
+        }]
+    );
+    assert_eq!(
+        db_view(&w, "notes").update.line.unwrap().id,
+        "update-stopping"
+    );
+    // nothing to stop on an idle row
+    w.send(Ev::ServerUpdateStopRequested {
+        server: SRV.into(),
+        database: "docs".into(),
+    });
+    assert!(requests(&w.drain_commands()).is_empty());
+}
+
+#[test]
+fn a_status_without_an_update_clears_the_progress() {
+    let mut w = with_databases();
+    running_notes(&mut w);
+    respond(
+        &mut w,
+        Action::Status,
+        Ok(AdminOutcome::ServerDatabaseStatuses(vec![status(
+            "notes",
+            ServerUpdateState::Idle,
+        )])),
+    );
+    let row = db_view(&w, "notes").update;
+    assert!(row.line.is_none() && row.can_start);
+}
+
+#[test]
+fn a_server_update_finishing_notifies_a_failure_and_a_long_hand_started_run() {
+    let mut w = with_databases();
+    w.send(Ev::ServerUpdateTriggered {
+        server: SRV.into(),
+        database: "notes".into(),
+    });
+    w.drain_commands();
+    w.send(detail("notes", 5, 1));
+    w.send(Ev::ServerUpdateFinished {
+        server: SRV.into(),
+        database: "notes".into(),
+        outcome: locate64_core::UpdateOutcome::Succeeded,
+        now: at(40),
+    });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::NotifyUpdate {
+            server: Some(SRV.into()),
+            database: "notes".into(),
+            outcome: locate64_core::UpdateOutcome::Succeeded
+        }]
+    );
+    // started by the schedule: only a failure notifies
+    w.send(detail("notes", 5, 1));
+    w.send(Ev::ServerUpdateFinished {
+        server: SRV.into(),
+        database: "notes".into(),
+        outcome: locate64_core::UpdateOutcome::Succeeded,
+        now: at(400),
+    });
+    assert_eq!(w.drain_commands(), []);
+}
+
+fn poll(w: &mut SettingsWindow, state: ServerUpdateState, now: u64) {
+    w.send(Ev::ServerUpdateProgressRequested {
+        server: SRV.into(),
+        now: at(now),
+    });
+    w.drain_commands();
+    respond(
+        w,
+        Action::Status,
+        Ok(AdminOutcome::ServerDatabaseStatuses(vec![status(
+            "notes", state,
+        )])),
+    );
+    w.drain_commands();
+}
+
+#[test]
+fn a_status_poll_keeps_the_detail_of_a_running_update() {
+    let mut w = with_databases();
+    poll(&mut w, ServerUpdateState::Running, 1);
+    w.send(detail("notes", 250, 2));
+    poll(&mut w, ServerUpdateState::Running, 3);
+    assert_eq!(
+        db_view(&w, "notes").update.line.unwrap().id,
+        "update-compact-estimate"
+    );
+}
+
+#[test]
+fn a_polled_running_update_asks_for_confirmation_after_a_minute() {
+    let mut w = with_databases();
+    poll(&mut w, ServerUpdateState::Running, 100);
+    assert_eq!(
+        db_view(&w, "notes").update.line.unwrap().id,
+        "update-running"
+    );
+    poll(&mut w, ServerUpdateState::Running, 160);
+    assert!(!db_view(&w, "notes").update.stop_needs_confirmation);
+    poll(&mut w, ServerUpdateState::Running, 161);
+    assert!(db_view(&w, "notes").update.stop_needs_confirmation);
+}
+
+#[test]
+fn a_poll_that_sees_the_update_over_does_not_lose_the_notice() {
+    let mut w = with_databases();
+    w.send(Ev::ServerUpdateTriggered {
+        server: SRV.into(),
+        database: "notes".into(),
+    });
+    w.drain_commands();
+    poll(&mut w, ServerUpdateState::Running, 1);
+    poll(&mut w, ServerUpdateState::Idle, 45);
+    assert!(db_view(&w, "notes").update.line.is_none());
+    w.send(Ev::ServerUpdateFinished {
+        server: SRV.into(),
+        database: "notes".into(),
+        outcome: locate64_core::UpdateOutcome::Succeeded,
+        now: at(46),
+    });
+    assert_eq!(w.drain_commands().len(), 1);
+}
+
+#[test]
+fn a_refused_update_request_undoes_the_queued_row() {
+    let mut w = with_databases();
+    w.send(Ev::ServerUpdateTriggered {
+        server: SRV.into(),
+        database: "notes".into(),
+    });
+    w.drain_commands();
+    assert!(db_view(&w, "notes").update.line.is_some());
+    respond(
+        &mut w,
+        Action::TriggerUpdate {
+            name: "notes".into(),
+        },
+        Err(AdminFailure::NotAllowed),
+    );
+    assert!(db_view(&w, "notes").update.line.is_none());
+    assert!(db_view(&w, "notes").update.can_start);
+    // a second trigger while the first is in flight sends nothing
+    w.send(Ev::ServerUpdateTriggered {
+        server: SRV.into(),
+        database: "notes".into(),
+    });
+    w.drain_commands();
+    w.send(Ev::ServerUpdateTriggered {
+        server: SRV.into(),
+        database: "notes".into(),
+    });
+    assert!(requests(&w.drain_commands()).is_empty());
 }

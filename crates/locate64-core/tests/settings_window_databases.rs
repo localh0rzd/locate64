@@ -903,13 +903,22 @@ fn update_all_starts_every_local_database() {
         ]
     );
     // running Updates are not started twice
-    assert_eq!(w.view().databases[0].update.progress, Some(0));
+    assert_eq!(
+        w.view().databases[0].update.row.line.as_ref().map(|m| m.id),
+        Some("update-queued")
+    );
     w.send(Ev::GlobalExcludeUpdateAllRequested);
     assert_eq!(w.drain_commands(), []);
     w.send(Ev::UpdateFinished {
         database: "media".into(),
+        now: std::time::UNIX_EPOCH,
         result: Err(locate64_core::settings_window::UpdateFailure::Locked),
     });
+    // a failure notifies
+    assert!(matches!(
+        w.drain_commands().as_slice(),
+        [Cmd::NotifyUpdate { .. }]
+    ));
     w.send(Ev::GlobalExcludeUpdateAllRequested);
     assert_eq!(
         w.drain_commands(),
@@ -987,6 +996,7 @@ fn update_all_skips_a_database_with_unapplied_edits() {
     );
     w.send(Ev::UpdateFinished {
         database: "media".into(),
+        now: std::time::UNIX_EPOCH,
         result: Err(locate64_core::settings_window::UpdateFailure::Locked),
     });
     w.send(Ev::Cancel);

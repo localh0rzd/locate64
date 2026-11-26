@@ -97,3 +97,38 @@ impl SearchWithFixedClock for Index {
         self.search_with(query, &locate64_core::SearchContext { now: 1_700_000_000 })
     }
 }
+
+/// The event clock `secs` seconds after the start of the Update under test.
+pub fn at(secs: u64) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)
+}
+
+/// An Update progress snapshot of an Update that started at `at(0)`.
+pub fn update_snapshot(
+    phase: locate64_core::UpdatePhase,
+    files: u64,
+    folders: u64,
+) -> locate64_core::UpdateProgress {
+    locate64_core::UpdateProgress {
+        phase,
+        files,
+        folders,
+        bytes: 2048,
+        errors: 3,
+        recent_dir: "/home/a/docs".into(),
+        started: at(0),
+    }
+}
+
+/// A scanning snapshot with `files` files, reported at `at(now)`.
+pub fn scan_report(
+    files: u64,
+    previous_entries: Option<u64>,
+    now: u64,
+) -> locate64_core::ProgressReport {
+    locate64_core::ProgressReport {
+        progress: update_snapshot(locate64_core::UpdatePhase::Scanning, files, 0),
+        previous_entries,
+        now: at(now),
+    }
+}

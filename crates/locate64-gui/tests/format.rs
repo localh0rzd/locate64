@@ -73,16 +73,32 @@ fn sidebar_row_carries_checkbox_health_and_detail_text() {
         source: media.clone(),
         age_secs: Some(7200),
     });
-    w.send(Ev::UpdateProgressChanged {
+    let at = |secs| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+    w.send(Ev::UpdateProgressReported {
         source: media.clone(),
-        percent: Some(40),
+        report: locate64_core::ProgressReport {
+            progress: locate64_core::UpdateProgress {
+                phase: locate64_core::UpdatePhase::Scanning,
+                files: 400,
+                folders: 0,
+                bytes: 0,
+                errors: 0,
+                recent_dir: String::new(),
+                started: at(0),
+            },
+            previous_entries: Some(1000),
+            now: at(5),
+        },
     });
     let lines = sidebar_lines(&w.view().sidebar);
     let line = lines.iter().find(|l| l.text == "media").unwrap();
     assert_eq!(line.source, Some(media));
     assert!(!line.checked);
     assert!(line.unreachable);
-    assert_eq!(line.detail, "synced 2 hours ago, updating 40%");
+    assert_eq!(
+        line.detail,
+        "synced 2 hours ago, \u{2248}40 % \u{b7} 400 entries"
+    );
 }
 
 #[test]

@@ -36,7 +36,11 @@
 use super::managed::ManagedBy;
 use super::{AdminFailure, AdminOutcome};
 use crate::message::Message;
+use crate::update_control::{
+    ProgressReport, UpdateAccess, UpdateControl, UpdateField, UpdateOutcome, UpdateRowView,
+};
 use std::collections::BTreeMap;
+use std::time::SystemTime;
 
 impl ManagedBy {
     pub(super) fn database_reason(self) -> Message {
@@ -250,6 +254,13 @@ pub enum ServerDatabaseAction {
         /// The Database.
         name: String,
     },
+    /// `DELETE /api/v1/admin/databases/{name}/update`: stop a running or
+    /// queued Update (202; 409 `not_running` otherwise). Answered with
+    /// `AdminOutcome::Done`.
+    StopUpdate {
+        /// The Database.
+        name: String,
+    },
     /// `GET /api/v1/admin/databases/{name}/updates`. Answered with
     /// `AdminOutcome::ServerUpdateHistory`.
     History {
@@ -314,10 +325,11 @@ pub struct ServerDatabaseView {
     pub last_updated: Option<u64>,
     /// Entries in its Index.
     pub entries: Option<u64>,
-    /// An Update is queued or running: show progress.
-    pub updating: bool,
-    /// "Update now" is available (no Update is queued or running).
-    pub can_update: bool,
+    /// The compact line and the Admin's controls for its Update (a line
+    /// means an Update is queued or running; `can_start` is "Update now").
+    pub update: UpdateRowView,
+    /// The detailed Update progress; empty while idle.
+    pub update_details: Vec<UpdateField>,
     /// The finished Updates, newest first, as last read.
     pub history: Vec<ServerUpdateRecordView>,
     /// The suggested Remap rules.
@@ -345,11 +357,23 @@ pub struct ServerDatabasesView {
     pub pending_delete: Option<String>,
 }
 
-#[derive(Default)]
 struct DatabaseCache {
     listed: Option<ServerDatabase>,
     status: Option<ServerDatabaseStatus>,
     history: Vec<ServerUpdateRecord>,
+    /// Update progress and controls; only Admins administer, so Admin access.
+    control: UpdateControl,
+}
+
+impl Default for DatabaseCache {
+    fn default() -> DatabaseCache {
+        DatabaseCache {
+            listed: None,
+            status: None,
+            history: Vec::new(),
+            control: UpdateControl::new(UpdateAccess::ServerAdmin),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -362,6 +386,8 @@ pub(super) struct DatabasesState {
     field_errors: Vec<ServerFieldProblem>,
     remap_errors: Vec<ServerFieldProblem>,
     pending_delete: Option<String>,
+    /// The latest event clock seen (a poll or a detail).
+    clock: Option<SystemTime>,
 }
 
 type Action = ServerDatabaseAction;
@@ -376,7 +402,6 @@ impl DatabasesState {
                 .filter_map(|e| {
                     let listed = e.listed.as_ref()?;
                     let state = e.status.as_ref().map(|s| s.state);
-                    let updating = state.is_some_and(ServerUpdateState::is_updating);
                     Some(ServerDatabaseView {
                         spec: listed.spec.clone(),
                         managed_by: listed.managed_by,
@@ -390,8 +415,8 @@ impl DatabasesState {
                         state,
                         last_updated: e.status.as_ref().and_then(|s| s.last_updated),
                         entries: e.status.as_ref().map(|s| s.entries),
-                        updating,
-                        can_update: !updating,
+                        update: e.control.row_view(),
+                        update_details: e.control.details(),
                         history: e.history.iter().map(record_view).collect(),
                         remap_suggestions: listed.remap_suggestions.clone(),
                     })
@@ -415,7 +440,8 @@ impl DatabasesState {
         vec![Action::List, Action::Status]
     }
 
-    pub(super) fn status(&self) -> Action {
+    pub(super) fn status(&mut self, now: SystemTime) -> Action {
+        self.clock = Some(now);
         Action::Status
     }
 
@@ -497,18 +523,36 @@ impl DatabasesState {
     }
 
     pub(super) fn trigger(&mut self, name: &str) -> Option<Action> {
-        let running = self
-            .databases
-            .get(name)
-            .and_then(|e| e.status.as_ref())
-            .is_some_and(|s| s.state.is_updating());
-        if running {
+        if !self.databases.get_mut(name)?.control.request_start() {
             return None;
         }
         self.error = None;
         Some(Action::TriggerUpdate {
             name: name.to_string(),
         })
+    }
+
+    pub(super) fn stop(&mut self, name: &str) -> Option<Action> {
+        let entry = self.databases.get_mut(name)?;
+        entry.control.request_stop().then(|| Action::StopUpdate {
+            name: name.to_string(),
+        })
+    }
+
+    /// The full progress of a running Update (SSE `update_detail`).
+    pub(super) fn detail(&mut self, name: &str, report: ProgressReport) {
+        self.clock = Some(report.now);
+        if let Some(entry) = self.databases.get_mut(name) {
+            entry.control.progress(report);
+        }
+    }
+
+    /// An Update ended (SSE `update_finished`, `update_failed`, `update_cancelled`).
+    /// True if the user is to be notified.
+    pub(super) fn finished(&mut self, name: &str, outcome: UpdateOutcome, now: SystemTime) -> bool {
+        self.databases
+            .get_mut(name)
+            .is_some_and(|e| e.control.finished(outcome, now))
     }
 
     pub(super) fn history(&self, name: &str) -> Action {
@@ -567,6 +611,13 @@ impl DatabasesState {
                             name: s.name.clone(),
                         });
                     }
+                    match s.state {
+                        ServerUpdateState::Queued => entry.control.queued(),
+                        // the phase is not in the status: SSE tells it
+                        ServerUpdateState::Running => entry.control.phase_only(None, self.clock),
+                        state if !state.is_updating() => entry.control.settle(),
+                        _ => {}
+                    }
                     entry.status = Some(s);
                 }
                 follow
@@ -617,6 +668,11 @@ impl DatabasesState {
                         Err(AdminFailure::UpdateRunning)
                     )
                 );
+                if let Action::TriggerUpdate { name } = action
+                    && let Some(entry) = self.databases.get_mut(name)
+                {
+                    entry.control.start_rejected();
+                }
                 self.error = Some(super::admin::problem(other));
                 if running {
                     vec![Action::Status]

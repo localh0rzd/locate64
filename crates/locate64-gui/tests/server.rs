@@ -192,6 +192,8 @@ fn settle(w: &mut SearchWindow, s: &ServerSearcher) {
             | Cmd::DiscardSyncedIndex { .. }
             | Cmd::SetLanguage { .. }
             | Cmd::UserMenuAction { .. } => {}
+            // TODO(update-control/05)
+            Cmd::StartUpdate { .. } | Cmd::StopUpdate { .. } | Cmd::NotifyUpdate { .. } => {}
         }
         for e in events {
             w.send(e);

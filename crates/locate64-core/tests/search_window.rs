@@ -4,7 +4,7 @@ use locate64_core::search_window::{
     Message, MessageArg, Mode, Platform, SearchWindow, SearchWindowCommand as Cmd,
     SearchWindowEvent as Ev, Source, SourceId,
 };
-use locate64_core::{Hit, Index, Query};
+use locate64_core::{Hit, Index, Query, UpdateOutcome, UpdatePhase};
 
 fn fixture() -> Index {
     index_of([
@@ -710,7 +710,7 @@ fn the_sidebar_lists_every_source_with_checked_state_and_health() {
     );
     assert!(
         rows.iter()
-            .all(|r| r.last_synced.is_none() && r.update_progress.is_none())
+            .all(|r| r.last_synced.is_none() && r.update.line.is_none())
     );
     w.send(Ev::SourceToggled {
         source: srv(),
@@ -720,15 +720,11 @@ fn the_sidebar_lists_every_source_with_checked_state_and_health() {
 }
 
 #[test]
-fn sidebar_rows_show_last_synced_and_update_progress() {
+fn sidebar_rows_show_last_synced() {
     let mut w = mixed();
     w.send(Ev::LastSyncedChanged {
         source: srv(),
         age_secs: Some(7200),
-    });
-    w.send(Ev::UpdateProgressChanged {
-        source: home(),
-        percent: Some(40),
     });
     assert_eq!(
         row_of(&w, &srv()).last_synced,
@@ -740,12 +736,6 @@ fn sidebar_rows_show_last_synced_and_update_progress() {
             ]
         })
     );
-    assert_eq!(row_of(&w, &home()).update_progress, Some(40));
-    w.send(Ev::UpdateProgressChanged {
-        source: home(),
-        percent: None,
-    });
-    assert_eq!(row_of(&w, &home()).update_progress, None);
 }
 
 #[test]
@@ -1269,14 +1259,171 @@ fn ages_are_bucketed_into_minutes_hours_or_days() {
     }
 }
 
+fn report(source: &SourceId, files: u64, previous: Option<u64>, secs: u64) -> Ev {
+    Ev::UpdateProgressReported {
+        source: source.clone(),
+        report: scan_report(files, previous, secs),
+    }
+}
+
 #[test]
-fn update_progress_is_clamped_to_100() {
+fn a_sidebar_row_shows_the_compact_update_line() {
     let mut w = mixed();
-    w.send(Ev::UpdateProgressChanged {
+    assert!(row_of(&w, &home()).update.can_start);
+    w.send(report(&home(), 400, Some(1000), 5));
+    let row = row_of(&w, &home());
+    assert_eq!(row.update.line.unwrap().id, "update-compact-estimate");
+    assert!(row.update.can_stop && !row.update.can_start);
+    w.send(Ev::UpdateFinished {
         source: home(),
-        percent: Some(250),
+        outcome: UpdateOutcome::Succeeded,
+        now: at(6),
     });
-    assert_eq!(row_of(&w, &home()).update_progress, Some(100));
+    assert_eq!(row_of(&w, &home()).update.line, None);
+}
+
+#[test]
+fn update_now_on_a_row_starts_it_and_shows_queued() {
+    let mut w = mixed();
+    w.send(Ev::UpdateRequested { source: home() });
+    assert_eq!(w.drain_commands(), [Cmd::StartUpdate { source: home() }]);
+    assert_eq!(row_of(&w, &home()).update.line.unwrap().id, "update-queued");
+    w.send(Ev::UpdateRequested { source: home() });
+    assert_eq!(w.drain_commands(), []);
+}
+
+#[test]
+fn update_all_queues_every_idle_local_database_and_no_server_one() {
+    let mut w = SearchWindow::new(
+        vec![
+            Source::local("a"),
+            Source::local("b"),
+            Source::local("c"),
+            Source::server("srv", "Work", "media"),
+        ],
+        Platform::default(),
+    );
+    assert!(w.view().sidebar.can_update_all);
+    w.send(report(&SourceId::new("b"), 1, None, 1));
+    w.send(Ev::UpdateAllRequested);
+    assert_eq!(
+        w.drain_commands(),
+        [
+            Cmd::StartUpdate {
+                source: SourceId::new("a")
+            },
+            Cmd::StartUpdate {
+                source: SourceId::new("c")
+            },
+        ]
+    );
+    assert!(!w.view().sidebar.can_update_all);
+}
+
+#[test]
+fn stop_on_a_queued_row_dequeues_and_on_a_running_row_stops() {
+    let mut w = mixed();
+    w.send(Ev::UpdateRequested { source: home() });
+    w.drain_commands();
+    w.send(Ev::UpdateStopRequested { source: home() });
+    assert_eq!(w.drain_commands(), [Cmd::StopUpdate { source: home() }]);
+    assert_eq!(row_of(&w, &home()).update.line, None);
+    w.send(report(&home(), 5, None, 1));
+    w.send(Ev::UpdateStopRequested { source: home() });
+    assert_eq!(w.drain_commands(), [Cmd::StopUpdate { source: home() }]);
+    assert_eq!(
+        row_of(&w, &home()).update.line.unwrap().id,
+        "update-stopping"
+    );
+    // nothing to stop on an idle row
+    w.send(Ev::UpdateFinished {
+        source: home(),
+        outcome: UpdateOutcome::Cancelled,
+        now: at(2),
+    });
+    w.drain_commands();
+    w.send(Ev::UpdateStopRequested { source: home() });
+    assert_eq!(w.drain_commands(), []);
+}
+
+#[test]
+fn the_row_asks_for_confirmation_only_after_a_minute() {
+    let mut w = mixed();
+    w.send(report(&home(), 5, None, 60));
+    assert!(!row_of(&w, &home()).update.stop_needs_confirmation);
+    w.send(report(&home(), 6, None, 61));
+    assert!(row_of(&w, &home()).update.stop_needs_confirmation);
+}
+
+#[test]
+fn non_admin_server_rows_show_the_phase_and_no_controls_until_the_admin_signs_in() {
+    let mut w = mixed();
+    w.send(Ev::UpdatePhaseReported {
+        source: srv(),
+        phase: UpdatePhase::Writing,
+    });
+    let row = row_of(&w, &srv());
+    assert_eq!(row.update.line.unwrap().id, "update-phase-writing");
+    assert!(!row.update.can_start && !row.update.can_stop);
+    w.send(Ev::UpdateRequested { source: srv() });
+    w.send(Ev::UpdateStopRequested { source: srv() });
+    assert_eq!(w.drain_commands(), []);
+    w.send(Ev::UpdateFinished {
+        source: srv(),
+        outcome: UpdateOutcome::Succeeded,
+        now: at(1),
+    });
+    w.send(Ev::ServerAdminChanged {
+        server: "Work".into(),
+        admin: true,
+    });
+    assert!(row_of(&w, &srv()).update.can_start);
+    w.send(Ev::UpdateRequested { source: srv() });
+    assert_eq!(w.drain_commands(), [Cmd::StartUpdate { source: srv() }]);
+}
+
+#[test]
+fn finishing_notifies_for_a_failure_and_a_long_hand_started_update_only() {
+    let mut w = mixed();
+    w.send(report(&home(), 5, None, 1));
+    w.send(Ev::UpdateFinished {
+        source: home(),
+        outcome: UpdateOutcome::Failed,
+        now: at(2),
+    });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::NotifyUpdate {
+            server: None,
+            source: home(),
+            outcome: UpdateOutcome::Failed
+        }]
+    );
+    // timer-started: silent
+    w.send(report(&home(), 5, None, 1));
+    w.send(Ev::UpdateFinished {
+        source: home(),
+        outcome: UpdateOutcome::Succeeded,
+        now: at(100),
+    });
+    assert_eq!(w.drain_commands(), []);
+    // by hand, 31 s
+    w.send(Ev::UpdateRequested { source: home() });
+    w.drain_commands();
+    w.send(report(&home(), 5, None, 1));
+    w.send(Ev::UpdateFinished {
+        source: home(),
+        outcome: UpdateOutcome::Succeeded,
+        now: at(31),
+    });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::NotifyUpdate {
+            server: None,
+            source: home(),
+            outcome: UpdateOutcome::Succeeded
+        }]
+    );
 }
 
 #[test]

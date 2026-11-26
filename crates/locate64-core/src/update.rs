@@ -9,7 +9,7 @@ use crate::config::DatabaseDef;
 use crate::index::{BuildError, IndexBuilder};
 use crate::scanner::{ErrorReport, ScanError, ScanStop, scan_tracked};
 use crate::update_progress::Tracker;
-pub use crate::update_progress::{ProgressSink, UpdateClock, UpdatePhase, UpdateProgress};
+pub use crate::update_progress::{ProgressSink, UpdateClock, UpdatePhase};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 

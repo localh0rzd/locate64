@@ -58,4 +58,5 @@ mod structural_modifiers;
 mod text_matching;
 mod transform;
 mod update;
+mod update_control;
 mod wasm_fixture;

@@ -76,6 +76,8 @@ fn settle(w: &mut SearchWindow, searcher: &LocalSearcher) {
             | Cmd::DiscardSyncedIndex { .. }
             | Cmd::SetLanguage { .. }
             | Cmd::UserMenuAction { .. } => None,
+            // TODO(update-control/05)
+            Cmd::StartUpdate { .. } | Cmd::StopUpdate { .. } | Cmd::NotifyUpdate { .. } => None,
         };
         if let Some(event) = event {
             w.send(event);

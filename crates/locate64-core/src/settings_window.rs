@@ -21,6 +21,9 @@ use crate::config::{set_pin, set_server};
 pub use crate::message::{Message, MessageArg};
 use crate::search_window::{Language, PathState};
 use crate::server_token::normalise_server_url;
+use crate::update_control::{
+    ProgressReport, UpdateControl, UpdateField, UpdateOutcome, UpdateRowView,
+};
 use crate::{
     Config, ConfigError, ConfigProblem, Fingerprint, RemapProblem, ServerDef, TokenStorage,
     TransformPreset,
@@ -67,6 +70,7 @@ pub use server_databases::{
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::SystemTime;
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 
 /// The API token name used when the host gives no device name.
@@ -284,6 +288,8 @@ impl UpdateResult {
 pub enum UpdateFailure {
     /// Another Update of the Database is running.
     Locked,
+    /// The Update was stopped; the previous Index is kept.
+    Cancelled,
     /// The Update failed; the previous Index is kept.
     Failed {
         /// What went wrong, for the message.
@@ -425,19 +431,29 @@ pub enum SettingsWindowEvent {
         /// The Database row.
         database: DatabaseRowId,
     },
-    /// A running Update scanned more Entries.
+    /// "Stop" on a queued or running Update of a Database. The window asks
+    /// for a confirmation first when the view said so.
+    UpdateStopRequested {
+        /// The Database row.
+        database: DatabaseRowId,
+    },
+    /// A snapshot of a running Update, also of one started by `locate64
+    /// update` or the OS timer.
     UpdateProgress {
         /// The Database's name.
         database: String,
-        /// Entries scanned so far.
-        entries_scanned: u64,
+        /// The snapshot, with the previous Entry count and the event clock.
+        report: ProgressReport,
     },
-    /// An Update started by `StartUpdate` ended (successfully or not).
+    /// An Update ended (successfully or not): one started by `StartUpdate`,
+    /// or one started elsewhere that `UpdateProgress` showed.
     UpdateFinished {
         /// The Database's name.
         database: String,
         /// What it did, or why it did not.
         result: Result<UpdateResult, UpdateFailure>,
+        /// Now, by the event clock.
+        now: SystemTime,
     },
     /// The host knows the result of an earlier Update (sent at startup).
     LastUpdateReported {
@@ -825,6 +841,35 @@ pub enum SettingsWindowEvent {
         /// The Server's base URL.
         server: String,
     },
+    /// Databases: "Stop" on a queued or running Update of a Database.
+    ServerUpdateStopRequested {
+        /// The Server's base URL.
+        server: String,
+        /// The Database.
+        database: String,
+    },
+    /// Databases: the full progress of a running Update (SSE `update_detail`,
+    /// sent to the Admin only).
+    ServerUpdateDetailReceived {
+        /// The Server's base URL.
+        server: String,
+        /// The Database.
+        database: String,
+        /// The snapshot, with the previous Entry count and the event clock.
+        report: ProgressReport,
+    },
+    /// Databases: an Update ended (SSE `update_finished`, `update_failed`,
+    /// `update_cancelled`).
+    ServerUpdateFinished {
+        /// The Server's base URL.
+        server: String,
+        /// The Database.
+        database: String,
+        /// How it ended.
+        outcome: UpdateOutcome,
+        /// Now, by the event clock.
+        now: SystemTime,
+    },
     /// Databases: "Update now" on a Database.
     ServerUpdateTriggered {
         /// The Server's base URL.
@@ -833,11 +878,14 @@ pub enum SettingsWindowEvent {
         database: String,
     },
     /// Databases: the host's progress timer fired (send while any Database
-    /// of the view is `updating`). Emits the status call; when an Update has
+    /// of the view has an Update line). Emits the status call; when an Update has
     /// finished, the Database's history is read as well.
     ServerUpdateProgressRequested {
         /// The Server's base URL.
         server: String,
+        /// Now, by the event clock (a status poll tells a running Update
+        /// by when it was first seen).
+        now: SystemTime,
     },
     /// Databases: the history of a Database is wanted.
     ServerUpdateHistoryRequested {
@@ -1141,6 +1189,23 @@ pub enum SettingsWindowCommand {
         /// The Database's name.
         database: String,
     },
+    /// Stop the Update of a Database. A running one ends with
+    /// `UpdateFinished` (`UpdateFailure::Cancelled`); a queued one just
+    /// leaves the host's queue and nothing is reported (the window has
+    /// already dropped it).
+    StopUpdate {
+        /// The Database's name.
+        database: String,
+    },
+    /// Tell the user how an Update ended (a desktop notification).
+    NotifyUpdate {
+        /// The Server's base URL; `None` for a local Database.
+        server: Option<String>,
+        /// The Database's name.
+        database: String,
+        /// How it ended.
+        outcome: UpdateOutcome,
+    },
     /// Register the OS timer: `locate64 schedule install --daily HH:MM` or
     /// `--every Nh`. Answer with `ScheduleChanged`.
     InstallSchedule {
@@ -1320,8 +1385,10 @@ pub struct RootView {
 /// The Update state of a Database.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UpdateView {
-    /// Entries scanned so far while an Update runs (`Some(0)` at the start).
-    pub progress: Option<u64>,
+    /// The compact line and controls of the Update.
+    pub row: UpdateRowView,
+    /// The detailed Update progress; empty while idle.
+    pub details: Vec<UpdateField>,
     /// The last finished Update.
     pub last: Option<UpdateResult>,
     /// Why the last Update attempt did not finish.
@@ -1355,8 +1422,6 @@ pub struct DatabaseView {
     /// "A change of Transform needs a full Update", while the Index does not
     /// have the Transform of the config yet.
     pub transform_notice: Option<Message>,
-    /// Whether "Update now" can be used (applied, unedited, not running).
-    pub update_now_enabled: bool,
     /// Progress and last result.
     pub update: UpdateView,
 }
@@ -1610,14 +1675,14 @@ struct UpdateState {
     /// The name the running Update was started under (the Database may be
     /// renamed meanwhile).
     started_as: Option<String>,
-    progress: Option<u64>,
+    control: UpdateControl,
     last: Option<UpdateResult>,
     failure: Option<UpdateFailure>,
 }
 
 impl UpdateState {
     fn running(&self) -> bool {
-        self.progress.is_some()
+        self.control.is_active()
     }
 }
 
@@ -2020,8 +2085,42 @@ impl SettingsWindow {
                     .and_then(|d| d.trigger(&database));
                 self.database_calls(&server, action);
             }
-            SettingsWindowEvent::ServerUpdateProgressRequested { server } => {
-                let action = self.admin.databases(&server).map(|d| d.status());
+            SettingsWindowEvent::ServerUpdateStopRequested { server, database } => {
+                let action = self
+                    .admin
+                    .databases(&server)
+                    .and_then(|d| d.stop(&database));
+                self.database_calls(&server, action);
+            }
+            SettingsWindowEvent::ServerUpdateDetailReceived {
+                server,
+                database,
+                report,
+            } => {
+                if let Some(d) = self.admin.databases(&server) {
+                    d.detail(&database, report);
+                }
+            }
+            SettingsWindowEvent::ServerUpdateFinished {
+                server,
+                database,
+                outcome,
+                now,
+            } => {
+                let notify = self
+                    .admin
+                    .databases(&server)
+                    .is_some_and(|d| d.finished(&database, outcome, now));
+                if notify {
+                    self.commands.push(SettingsWindowCommand::NotifyUpdate {
+                        server: Some(server),
+                        database,
+                        outcome,
+                    });
+                }
+            }
+            SettingsWindowEvent::ServerUpdateProgressRequested { server, now } => {
+                let action = self.admin.databases(&server).map(|d| d.status(now));
                 self.database_calls(&server, action);
             }
             SettingsWindowEvent::ServerUpdateHistoryRequested { server, database } => {
@@ -2272,26 +2371,59 @@ impl SettingsWindow {
                     self.start_update(database);
                 }
             }
-            SettingsWindowEvent::UpdateProgress {
-                database,
-                entries_scanned,
-            } => {
-                if let Some(s) = self.running_update(&database) {
-                    s.progress = Some(entries_scanned);
+            SettingsWindowEvent::UpdateStopRequested { database } => {
+                let Some(state) = self.updates.get_mut(&database) else {
+                    return;
+                };
+                if state.control.request_stop() {
+                    if let Some(name) = state.started_as.clone() {
+                        self.commands
+                            .push(SettingsWindowCommand::StopUpdate { database: name });
+                    }
+                    // a dequeued Update is gone at once
+                    if !state.control.is_active() {
+                        state.started_as = None;
+                    }
                 }
             }
-            SettingsWindowEvent::UpdateFinished { database, result } => {
+            SettingsWindowEvent::UpdateProgress { database, report } => {
+                if let Some(s) = self.running_update(&database) {
+                    s.control.progress(report);
+                } else if let Some(row) = self.applied_row(&database) {
+                    // started elsewhere: `locate64 update` or the OS timer
+                    let s = self.updates.entry(row).or_default();
+                    s.started_as = Some(database);
+                    s.control.progress(report);
+                }
+            }
+            SettingsWindowEvent::UpdateFinished {
+                database,
+                result,
+                now,
+            } => {
                 let Some(state) = self.running_update(&database) else {
                     return;
                 };
-                state.progress = None;
                 state.started_as = None;
+                let outcome = match &result {
+                    Ok(_) => UpdateOutcome::Succeeded,
+                    Err(UpdateFailure::Cancelled) => UpdateOutcome::Cancelled,
+                    Err(_) => UpdateOutcome::Failed,
+                };
+                let notify = state.control.finished(outcome, now);
                 match result {
                     Ok(r) => {
                         state.last = Some(r);
                         state.failure = None;
                     }
                     Err(f) => state.failure = Some(f),
+                }
+                if notify {
+                    self.commands.push(SettingsWindowCommand::NotifyUpdate {
+                        server: None,
+                        database,
+                        outcome,
+                    });
                 }
             }
             SettingsWindowEvent::LastUpdateReported { database, result } => {
@@ -2654,6 +2786,14 @@ impl SettingsWindow {
             .find(|u| u.running() && u.started_as.as_deref() == Some(name))
     }
 
+    /// The row of the applied Database named `name`.
+    fn applied_row(&self, name: &str) -> Option<DatabaseRowId> {
+        self.databases
+            .iter()
+            .find(|d| d.applied.as_ref().is_some_and(|a| a.settings.name == name))
+            .map(|d| d.id)
+    }
+
     /// Drops the update state of rows that are gone for good.
     fn prune_updates(&mut self) {
         let rows: Vec<DatabaseRowId> = self.databases.iter().map(|d| d.id).collect();
@@ -2682,11 +2822,10 @@ impl SettingsWindow {
             return;
         };
         let state = self.updates.entry(row).or_default();
-        if state.running() {
+        if !state.control.request_start() {
             return;
         }
         state.started_as = Some(name.clone());
-        state.progress = Some(0);
         state.failure = None;
         self.commands
             .push(SettingsWindowCommand::StartUpdate { database: name });
@@ -2747,9 +2886,14 @@ impl SettingsWindow {
             transform_error: p.transform,
             transform_notice: (edited || stale)
                 .then_some(Message::plain("settings-databases-transform-needs-update")),
-            update_now_enabled: self.update_now_enabled(d),
             update: UpdateView {
-                progress: update.and_then(|u| u.progress),
+                row: UpdateRowView {
+                    // "Update now" also needs an applied, unedited Database
+                    can_start: self.update_now_enabled(d)
+                        && update.is_none_or(|u| u.control.can_start()),
+                    ..update.map(|u| u.control.row_view()).unwrap_or_default()
+                },
+                details: update.map(|u| u.control.details()).unwrap_or_default(),
                 last: update.and_then(|u| u.last.clone()),
                 failure: update
                     .and_then(|u| u.failure.as_ref())
@@ -3667,6 +3811,7 @@ impl Problems {
 fn update_failure_message(f: &UpdateFailure) -> Message {
     match f {
         UpdateFailure::Locked => Message::plain("settings-databases-update-locked"),
+        UpdateFailure::Cancelled => Message::plain("settings-databases-update-cancelled"),
         UpdateFailure::Failed { problem } => Message {
             id: "settings-databases-update-failed",
             args: vec![("problem", MessageArg::Text(problem.clone()))],

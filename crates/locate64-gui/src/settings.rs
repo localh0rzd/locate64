@@ -293,7 +293,10 @@ impl SettingsHost {
             // TODO(export-sync): Synced indexes do not exist yet, so there is nothing to delete.
             SettingsWindowCommand::DeleteSyncedIndexes { .. } => Vec::new(),
             // TODO(settings-window/16): run the Update and answer UpdateProgress / UpdateFinished.
-            SettingsWindowCommand::StartUpdate { .. } => Vec::new(),
+            // TODO(update-control/05): stop it, and show the notification.
+            SettingsWindowCommand::StartUpdate { .. }
+            | SettingsWindowCommand::StopUpdate { .. }
+            | SettingsWindowCommand::NotifyUpdate { .. } => Vec::new(),
             // TODO(settings-window/16): run `locate64 schedule install|remove|status` and answer
             // ScheduleChanged / ScheduleStatusReported.
             SettingsWindowCommand::InstallSchedule { .. }
@@ -709,6 +712,9 @@ impl SettingsHost {
             }
             ServerDatabaseAction::TriggerUpdate { name } => {
                 self.request(Method::Post, url, &format!("{}/update", database(name)))
+            }
+            ServerDatabaseAction::StopUpdate { name } => {
+                self.request(Method::Delete, url, &format!("{}/update", database(name)))
             }
             ServerDatabaseAction::History { name } => {
                 self.request(Method::Get, url, &format!("{}/updates", database(name)))

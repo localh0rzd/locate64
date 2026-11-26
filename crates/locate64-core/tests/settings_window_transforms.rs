@@ -1,5 +1,6 @@
 //! Transform choice, "Update now" and last Update results of the settings model.
 
+use crate::common::*;
 use locate64_core::settings_window::{
     DatabaseRowId, FieldId, PathError, Platform, SettingsWindow, SettingsWindowCommand as Cmd,
     SettingsWindowEvent as Ev, UpdateFailure, UpdateResult,
@@ -193,6 +194,7 @@ fn the_notice_follows_the_transform_the_index_was_built_with() {
     w.drain_commands();
     w.send(Ev::UpdateFinished {
         database: "media".into(),
+        now: std::time::UNIX_EPOCH,
         result: Ok(result_with(5, &[], Some(ACCENT_ID))),
     });
     assert_eq!(view_of(&w, "media").transform_notice, None);
@@ -238,7 +240,7 @@ fn going_back_from_a_typed_custom_id_is_not_an_edit() {
     });
     choose(&mut w, "docs", TransformPreset::None);
     assert!(!w.view().apply_enabled);
-    assert!(view_of(&w, "docs").update_now_enabled);
+    assert!(view_of(&w, "docs").update.row.can_start);
 }
 
 #[test]
@@ -295,14 +297,14 @@ fn update_state_follows_a_rename_and_goes_with_a_removed_database() {
 fn update_now_emits_a_start_command_only_for_an_applied_unchanged_database() {
     let mut w = window();
     let docs = db(&w, "docs");
-    assert!(view_of(&w, "docs").update_now_enabled);
+    assert!(view_of(&w, "docs").update.row.can_start);
     choose(&mut w, "docs", TransformPreset::AccentFolding);
     // the Update reads the config file, so unapplied edits must be applied first
-    assert!(!view_of(&w, "docs").update_now_enabled);
+    assert!(!view_of(&w, "docs").update.row.can_start);
     w.send(Ev::UpdateNowRequested { database: docs });
     assert_eq!(w.drain_commands(), []);
     apply(&mut w);
-    assert!(view_of(&w, "docs").update_now_enabled);
+    assert!(view_of(&w, "docs").update.row.can_start);
     w.send(Ev::UpdateNowRequested { database: docs });
     assert_eq!(
         w.drain_commands(),
@@ -312,6 +314,13 @@ fn update_now_emits_a_start_command_only_for_an_applied_unchanged_database() {
     );
 }
 
+fn progress(database: &str, files: u64, now: u64) -> Ev {
+    Ev::UpdateProgress {
+        database: database.into(),
+        report: scan_report(files, Some(2000), now),
+    }
+}
+
 #[test]
 fn a_running_update_shows_progress_and_blocks_a_second_start() {
     let mut w = window();
@@ -319,21 +328,21 @@ fn a_running_update_shows_progress_and_blocks_a_second_start() {
     w.send(Ev::UpdateNowRequested { database: docs });
     w.drain_commands();
     let view = view_of(&w, "docs");
-    assert_eq!(view.update.progress, Some(0));
-    assert!(!view.update_now_enabled);
-    w.send(Ev::UpdateProgress {
-        database: "docs".into(),
-        entries_scanned: 1234,
-    });
-    assert_eq!(view_of(&w, "docs").update.progress, Some(1234));
+    assert_eq!(view.update.row.line.map(|m| m.id), Some("update-queued"));
+    assert!(!view.update.row.can_start);
+    w.send(progress("docs", 1234, 5));
+    let row = view_of(&w, "docs").update.row;
+    assert_eq!(row.line.unwrap().id, "update-compact-estimate");
+    assert!(row.can_stop && !row.can_start);
     w.send(Ev::UpdateNowRequested { database: docs });
     assert_eq!(w.drain_commands(), []);
-    // progress of a Database that is not updating is ignored
-    w.send(Ev::UpdateProgress {
-        database: "media".into(),
-        entries_scanned: 5,
-    });
-    assert_eq!(view_of(&w, "media").update.progress, None);
+    // progress of an Update started elsewhere (the OS timer) is shown too
+    w.send(progress("media", 5, 5));
+    let media = view_of(&w, "media");
+    assert!(media.update.row.line.is_some() && !media.update.row.can_start);
+    // progress of an unknown Database is ignored
+    w.send(progress("nosuch", 5, 5));
+    assert!(w.view().databases.iter().all(|d| d.name != "nosuch"));
 }
 
 #[test]
@@ -344,6 +353,7 @@ fn a_finished_update_shows_time_entries_duration_and_per_path_errors() {
     w.drain_commands();
     w.send(Ev::UpdateFinished {
         database: "docs".into(),
+        now: std::time::UNIX_EPOCH,
         result: Ok(result(
             42,
             &[
@@ -353,8 +363,8 @@ fn a_finished_update_shows_time_entries_duration_and_per_path_errors() {
         )),
     });
     let view = view_of(&w, "docs");
-    assert_eq!(view.update.progress, None);
-    assert!(view.update_now_enabled);
+    assert_eq!(view.update.row.line, None);
+    assert!(view.update.row.can_start);
     let last = view.update.last.unwrap();
     assert_eq!(last.finished_at, 1_700_000_000);
     assert_eq!(last.entries, 42);
@@ -378,6 +388,7 @@ fn the_last_result_known_at_startup_is_shown_and_a_failed_update_keeps_it() {
     w.drain_commands();
     w.send(Ev::UpdateFinished {
         database: "media".into(),
+        now: std::time::UNIX_EPOCH,
         result: Err(UpdateFailure::Locked),
     });
     let view = view_of(&w, "media");
@@ -386,7 +397,7 @@ fn the_last_result_known_at_startup_is_shown_and_a_failed_update_keeps_it() {
         view.update.failure.map(|m| m.id),
         Some("settings-databases-update-locked")
     );
-    assert!(view.update_now_enabled);
+    assert!(view.update.row.can_start);
     // the next start clears the failure
     w.send(Ev::UpdateNowRequested { database: media });
     assert_eq!(view_of(&w, "media").update.failure, None);
@@ -401,6 +412,7 @@ fn a_failed_update_carries_its_problem_as_a_message_argument() {
     w.drain_commands();
     w.send(Ev::UpdateFinished {
         database: "docs".into(),
+        now: std::time::UNIX_EPOCH,
         result: Err(UpdateFailure::Failed {
             problem: "disk full".into(),
         }),
@@ -425,15 +437,19 @@ fn an_update_started_before_a_rename_finishes_under_its_old_name() {
         panic!()
     };
     w.send(Ev::ConfigWritten { id });
-    assert_eq!(view_of(&w, "papers").update.progress, Some(0));
+    assert_eq!(
+        view_of(&w, "papers").update.row.line.map(|m| m.id),
+        Some("update-queued")
+    );
     w.send(Ev::UpdateFinished {
         database: "docs".into(),
+        now: std::time::UNIX_EPOCH,
         result: Ok(result(9, &[])),
     });
     let view = view_of(&w, "papers");
-    assert_eq!(view.update.progress, None);
+    assert_eq!(view.update.row.line, None);
     assert_eq!(view.update.last.unwrap().entries, 9);
-    assert!(view.update_now_enabled);
+    assert!(view.update.row.can_start);
 }
 
 #[test]
@@ -489,4 +505,104 @@ fn a_result_for_an_unknown_database_is_ignored() {
     });
     apply(&mut w);
     assert_eq!(view_of(&w, "ghost").update.last, None);
+}
+
+#[test]
+fn the_running_update_lists_its_detailed_fields_and_estimate() {
+    let mut w = window();
+    let docs = db(&w, "docs");
+    w.send(Ev::UpdateNowRequested { database: docs });
+    w.send(progress("docs", 500, 10));
+    let ids: Vec<&str> = view_of(&w, "docs")
+        .update
+        .details
+        .iter()
+        .map(|f| f.label.id)
+        .collect();
+    assert!(ids.contains(&"update-field-files"));
+    assert!(ids.contains(&"update-field-percent"));
+}
+
+#[test]
+fn stop_on_a_queued_update_dequeues_and_on_a_running_one_stops_after_confirmation_time() {
+    let mut w = window();
+    let docs = db(&w, "docs");
+    w.send(Ev::UpdateNowRequested { database: docs });
+    w.drain_commands();
+    w.send(Ev::UpdateStopRequested { database: docs });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::StopUpdate {
+            database: "docs".into()
+        }]
+    );
+    assert_eq!(view_of(&w, "docs").update.row.line, None);
+    assert!(view_of(&w, "docs").update.row.can_start);
+    w.send(Ev::UpdateNowRequested { database: docs });
+    w.drain_commands();
+    w.send(progress("docs", 5, 61));
+    assert!(view_of(&w, "docs").update.row.stop_needs_confirmation);
+    w.send(Ev::UpdateStopRequested { database: docs });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::StopUpdate {
+            database: "docs".into()
+        }]
+    );
+    assert_eq!(
+        view_of(&w, "docs").update.row.line.unwrap().id,
+        "update-stopping"
+    );
+    w.send(Ev::UpdateFinished {
+        database: "docs".into(),
+        result: Err(UpdateFailure::Cancelled),
+        now: at(62),
+    });
+    let view = view_of(&w, "docs");
+    assert_eq!(
+        view.update.failure.map(|m| m.id),
+        Some("settings-databases-update-cancelled")
+    );
+    assert!(view.update.row.can_start);
+    // a hand-started Update that ran over 30 s and was cancelled notifies
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::NotifyUpdate {
+            server: None,
+            database: "docs".into(),
+            outcome: locate64_core::UpdateOutcome::Cancelled
+        }]
+    );
+}
+
+#[test]
+fn a_failure_notifies_and_a_short_success_does_not() {
+    let mut w = window();
+    let docs = db(&w, "docs");
+    w.send(Ev::UpdateNowRequested { database: docs });
+    w.drain_commands();
+    w.send(progress("docs", 5, 2));
+    w.send(Ev::UpdateFinished {
+        database: "docs".into(),
+        result: Ok(result(5, &[])),
+        now: at(3),
+    });
+    assert_eq!(w.drain_commands(), []);
+    w.send(Ev::UpdateNowRequested { database: docs });
+    w.drain_commands();
+    w.send(Ev::UpdateFinished {
+        database: "docs".into(),
+        result: Err(UpdateFailure::Failed {
+            problem: "disk full".into(),
+        }),
+        now: at(4),
+    });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::NotifyUpdate {
+            server: None,
+            database: "docs".into(),
+            outcome: locate64_core::UpdateOutcome::Failed
+        }]
+    );
 }

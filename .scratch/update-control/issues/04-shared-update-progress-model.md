@@ -4,11 +4,11 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Update all queues every local Database; Stop on a queued row removes it; Stop on a running row emits the stop command
-- [ ] Confirmation asked only after 60 s of running
-- [ ] Estimate absent without previous Entries, capped at 99 %, absent outside scanning
-- [ ] Non-Admin Server rows show the phase and no controls
-- [ ] Notify rules: failure always; hand-started > 30 s; scheduled/timer-started success silent
-- [ ] Settings' existing `UpdateProgress { entries_scanned }` event is replaced by the snapshot
+- [x] Update all queues every local Database; Stop on a queued row removes it; Stop on a running row emits the stop command
+- [x] Confirmation asked only after 60 s of running
+- [x] Estimate absent without previous Entries, capped at 99 %, absent outside scanning
+- [x] Non-Admin Server rows show the phase and no controls
+- [x] Notify rules: failure always; hand-started > 30 s; scheduled/timer-started success silent
+- [x] Settings' existing `UpdateProgress { entries_scanned }` event is replaced by the snapshot

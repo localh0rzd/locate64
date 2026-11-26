@@ -15,12 +15,16 @@ use crate::query::{ModifierName, Query, QueryErrorKind};
 use crate::remap::{RemappedPrefix, remap_path};
 use crate::search::{Direction, Order, SortKey, compare_hits, hit_fold_key};
 use crate::server_token::normalise_server_url;
+use crate::update_control::{UpdateAccess, UpdateControl};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 pub use crate::remap::RemapRule;
+pub use crate::update_control::{ProgressReport, UpdateOutcome, UpdateRowView};
+pub use crate::update_progress::{UpdatePhase, UpdateProgress};
 pub use chips::{Chip, ChipState, ChipView};
 use narrow::NarrowState;
 pub use saved::{
@@ -775,12 +779,55 @@ pub enum SearchWindowEvent {
         /// Age in seconds.
         age_secs: Option<u64>,
     },
-    /// An Update of a Source's Database made progress; `None` when it is not updating.
-    UpdateProgressChanged {
+    /// "Update now" on a Database row.
+    UpdateRequested {
         /// The Source.
         source: SourceId,
-        /// Progress, 0 to 100.
-        percent: Option<u8>,
+    },
+    /// "Update all" on the local header.
+    UpdateAllRequested,
+    /// "Stop" on a Database row; the host asks first when the row said so.
+    UpdateStopRequested {
+        /// The Source.
+        source: SourceId,
+    },
+    /// An Update of a Source's Database waits its turn.
+    UpdateQueued {
+        /// The Source.
+        source: SourceId,
+    },
+    /// A snapshot of a running Update, with the previous Index's Entry count
+    /// and the event clock.
+    UpdateProgressReported {
+        /// The Source.
+        source: SourceId,
+        /// The snapshot, with the previous Entry count and the event clock.
+        report: ProgressReport,
+    },
+    /// Only the phase of a running Update is known (a Server Database seen
+    /// by a User who is not the Admin).
+    UpdatePhaseReported {
+        /// The Source.
+        source: SourceId,
+        /// The phase.
+        phase: UpdatePhase,
+    },
+    /// An Update ended.
+    UpdateFinished {
+        /// The Source.
+        source: SourceId,
+        /// How it ended.
+        outcome: UpdateOutcome,
+        /// Now, by the event clock.
+        now: SystemTime,
+    },
+    /// Whether the signed-in User is the Admin of a Server (its Databases
+    /// then have Update controls and full progress).
+    ServerAdminChanged {
+        /// The Server's name.
+        server: String,
+        /// Whether the User is its Admin.
+        admin: bool,
     },
     /// "Index updated" arrived for a Source's Database: refresh its Hits.
     IndexUpdated {
@@ -832,6 +879,28 @@ pub enum SearchWindowEvent {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SearchWindowCommand {
+    /// Start an Update of the Source's Database (local: queue it behind any
+    /// running one; Server: the Admin's `POST`). Progress arrives as
+    /// `UpdateProgressReported`, the end as `UpdateFinished`.
+    StartUpdate {
+        /// The Database's Source.
+        source: SourceId,
+    },
+    /// Stop (or dequeue) the Source's Update.
+    StopUpdate {
+        /// The Database's Source.
+        source: SourceId,
+    },
+    /// Tell the user how an Update ended (a desktop notification, or an
+    /// in-page message on the web).
+    NotifyUpdate {
+        /// The Database's Source.
+        source: SourceId,
+        /// The Server's name; `None` for a local Database.
+        server: Option<String>,
+        /// How it ended.
+        outcome: UpdateOutcome,
+    },
     /// Look up the Database's Export size for the User, from the Server's
     /// Databases list (export-sync/05), and answer with `ExportSizeReceived`
     /// or `ExportSizeFailed` (web).
@@ -1183,8 +1252,8 @@ pub struct SourceRow {
     pub server: Option<String>,
     /// The Database's name as the sidebar shows it.
     pub display_name: String,
-    /// Update progress, 0 to 100, while its Database is updating.
-    pub update_progress: Option<u8>,
+    /// Update progress line and controls.
+    pub update: UpdateRowView,
     /// Sync progress, 0 to 100, while its Synced index is syncing.
     pub sync_progress: Option<u8>,
     /// The "search locally" toggle: web only, for a Server's Databases.
@@ -1198,6 +1267,8 @@ pub struct Sidebar {
     pub collapsed: bool,
     /// One row per Source, in the order the Sources were given.
     pub rows: Vec<SourceRow>,
+    /// "Update all" on the local header is offered.
+    pub can_update_all: bool,
     /// The same rows grouped for display: local Databases first, then one
     /// group per Server in the order its first Source was given.
     pub groups: Vec<SidebarGroup>,
@@ -1353,7 +1424,7 @@ struct SourceState {
     local_in_flight: bool,
     health: SourceHealth,
     last_synced_age_secs: Option<u64>,
-    update_progress: Option<u8>,
+    update: UpdateControl,
     sync_progress: Option<u8>,
     /// The web "search locally" toggle and its sync.
     local_sync: web::LocalSync,
@@ -1677,6 +1748,10 @@ impl SearchWindow {
                 .into_iter()
                 .map(|source| SourceState {
                     column_name: source.column_name().into(),
+                    update: UpdateControl::new(match source.kind {
+                        SourceKind::Local => UpdateAccess::Local,
+                        SourceKind::Server => UpdateAccess::ServerUser,
+                    }),
                     source,
                     checked: true,
                     hits: Vec::new(),
@@ -1687,7 +1762,6 @@ impl SearchWindow {
                     local_in_flight: false,
                     health: SourceHealth::Reachable,
                     last_synced_age_secs: None,
-                    update_progress: None,
                     sync_progress: None,
                     local_sync: web::LocalSync::default(),
                     refresh_pending: false,
@@ -2325,9 +2399,72 @@ impl SearchWindow {
                     }
                 }
             }
-            SearchWindowEvent::UpdateProgressChanged { source, percent } => {
+            SearchWindowEvent::UpdateRequested { source } => {
+                if let Some(pos) = self.position_of(&source)
+                    && self.sources[pos].update.request_start()
+                {
+                    self.commands
+                        .push(SearchWindowCommand::StartUpdate { source });
+                }
+            }
+            SearchWindowEvent::UpdateAllRequested => {
+                for s in &mut self.sources {
+                    if s.source.kind == SourceKind::Local && s.update.request_start() {
+                        self.commands.push(SearchWindowCommand::StartUpdate {
+                            source: s.source.id.clone(),
+                        });
+                    }
+                }
+            }
+            SearchWindowEvent::UpdateStopRequested { source } => {
+                if let Some(pos) = self.position_of(&source)
+                    && self.sources[pos].update.request_stop()
+                {
+                    self.commands
+                        .push(SearchWindowCommand::StopUpdate { source });
+                }
+            }
+            SearchWindowEvent::UpdateQueued { source } => {
                 if let Some(pos) = self.position_of(&source) {
-                    self.sources[pos].update_progress = percent.map(|p| p.min(100));
+                    self.sources[pos].update.queued();
+                }
+            }
+            SearchWindowEvent::UpdateProgressReported { source, report } => {
+                if let Some(pos) = self.position_of(&source) {
+                    self.sources[pos].update.progress(report);
+                }
+            }
+            SearchWindowEvent::UpdatePhaseReported { source, phase } => {
+                if let Some(pos) = self.position_of(&source) {
+                    self.sources[pos].update.phase_only(Some(phase), None);
+                }
+            }
+            SearchWindowEvent::UpdateFinished {
+                source,
+                outcome,
+                now,
+            } => {
+                if let Some(pos) = self.position_of(&source)
+                    && self.sources[pos].update.finished(outcome, now)
+                {
+                    let server = self.sources[pos].source.server.clone();
+                    self.commands.push(SearchWindowCommand::NotifyUpdate {
+                        source,
+                        server,
+                        outcome,
+                    });
+                }
+            }
+            SearchWindowEvent::ServerAdminChanged { server, admin } => {
+                let access = if admin {
+                    UpdateAccess::ServerAdmin
+                } else {
+                    UpdateAccess::ServerUser
+                };
+                for s in &mut self.sources {
+                    if s.source.server.as_deref() == Some(server.as_str()) {
+                        s.update.set_access(access);
+                    }
                 }
             }
             SearchWindowEvent::IndexUpdated { source } => {
@@ -3257,7 +3394,7 @@ impl SearchWindow {
                 }),
                 server: s.source.server.clone(),
                 display_name: s.source.display_name.clone(),
-                update_progress: s.update_progress,
+                update: s.update.row_view(),
                 sync_progress: s.sync_progress,
                 search_locally: self.search_locally_view(s),
             })
@@ -3291,6 +3428,10 @@ impl SearchWindow {
         }
         Sidebar {
             collapsed: self.sidebar_collapsed,
+            can_update_all: self
+                .sources
+                .iter()
+                .any(|s| s.source.kind == SourceKind::Local && s.update.can_start()),
             rows,
             groups,
             saved_searches: self.saved_searches.clone(),

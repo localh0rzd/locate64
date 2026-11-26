@@ -105,8 +105,8 @@ pub fn source_line(row: &SourceRow) -> SidebarLine {
     if let Some(m) = &row.last_synced {
         detail.push(message_text(m));
     }
-    if let Some(p) = row.update_progress {
-        detail.push(format!("updating {p}%"));
+    if let Some(m) = &row.update.line {
+        detail.push(message_text(m));
     }
     SidebarLine {
         is_header: false,
@@ -171,6 +171,17 @@ fn compact_count(n: u64) -> String {
     }
 }
 
+/// `1234` as `1.2 k`, `1_200_000` as `1.2 M`; small counts as they are.
+fn entries_text(n: u64) -> String {
+    for (size, unit) in [(1_000_000_000, "G"), (1_000_000, "M"), (1_000, "k")] {
+        if n >= size {
+            let tenths = n * 10 / size;
+            return format!("{}.{} {unit}", tenths / 10, tenths % 10);
+        }
+    }
+    n.to_string()
+}
+
 /// English text of a Query error message.
 fn query_error_text(message: &Message) -> String {
     let at = arg_number(&message.args, "position") + 1;
@@ -229,6 +240,18 @@ pub fn message_text(message: &Message) -> String {
         "cheat-fold" => "Turn off folding of accents and case".into(),
         "cheat-db" => "Only this Database".into(),
         "cheat-source" => "Only local or Server Sources".into(),
+        // TODO(fluent)
+        "update-queued" => "Queued".into(),
+        "update-stopping" => "Stopping\u{2026}".into(),
+        "update-phase-scanning" => "Scanning".into(),
+        "update-phase-building" => "Building index".into(),
+        "update-phase-writing" => "Writing index".into(),
+        "update-compact-estimate" => format!(
+            "\u{2248}{} % \u{b7} {} entries",
+            arg_text(&message.args, "percent"),
+            entries_text(arg_number(&message.args, "entries"))
+        ),
+        "update-running" => "Updating".into(),
         "sidebar-last-synced" => format!("synced {age} {unit} ago"),
         "status-selection" => format!(
             "{count} selected ({})",

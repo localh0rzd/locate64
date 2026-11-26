@@ -483,6 +483,10 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
                 }
             }
             SearchWindowCommand::Download { .. } | SearchWindowCommand::CopyLink { .. } => {}
+            // TODO(update-control/05)
+            SearchWindowCommand::StartUpdate { .. }
+            | SearchWindowCommand::StopUpdate { .. }
+            | SearchWindowCommand::NotifyUpdate { .. } => {}
             // Web-only commands (search-window/17 renders them in the browser);
             // the native GUI never receives them, as its Platform is not web.
             // TODO(search-window/16): native sync/Export size host commands
