@@ -222,11 +222,12 @@ fn run_updates(env: &Env, args: &UpdateArgs, failures: &mut Vec<String>) -> Resu
                 emit(|o| {
                     writeln!(
                         o,
-                        "{}: {} entries in {:.2?}, {} errors",
+                        "{}: {} entries in {:.2?}, {} errors, skipped {} excluded directories",
                         db.name(),
                         report.entries(),
                         started.elapsed(),
-                        errors.count()
+                        errors.count(),
+                        report.excluded_dirs()
                     )
                 })?;
                 for e in errors.paths() {

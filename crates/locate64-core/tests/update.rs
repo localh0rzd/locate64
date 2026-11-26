@@ -625,6 +625,41 @@ fn the_global_list_applies_to_every_root_of_every_database() {
     }
 }
 
+#[test]
+fn report_counts_excluded_directories_but_not_their_contents_or_files() {
+    let s = setup();
+    let t = s.tree.path();
+    fs::create_dir_all(t.join("a/node_modules/deep/node_modules")).unwrap();
+    fs::create_dir_all(t.join("node_modules/x")).unwrap();
+    fs::create_dir(t.join("keep")).unwrap();
+    fs::write(t.join("keep/skip.log"), b"x").unwrap();
+    let report = run_update(&s, &toml_for(t, None, &["node_modules", "*.log"], true)).unwrap();
+    assert_eq!(report.excluded_dirs(), 2);
+}
+
+#[test]
+fn report_counts_no_excluded_directories_without_exclusions() {
+    let s = setup();
+    fs::create_dir(s.tree.path().join("sub")).unwrap();
+    let (report, _) = update_tree(&s);
+    assert_eq!(report.excluded_dirs(), 0);
+}
+
+#[test]
+fn report_sums_excluded_directories_over_roots() {
+    let s = setup();
+    let (a, b) = (s.tree.path().join("a"), s.tree.path().join("b"));
+    fs::create_dir_all(a.join("skipme")).unwrap();
+    fs::create_dir_all(b.join("sub/skipme")).unwrap();
+    fs::create_dir_all(b.join("skipme2")).unwrap();
+    let toml = format!(
+        "[databases.test]\n[[databases.test.roots]]\nscan_path = '{}'\nexclude = ['skipme']\n[[databases.test.roots]]\nscan_path = '{}'\nexclude = ['skipme', 'skipme2']\n",
+        a.display(),
+        b.display()
+    );
+    assert_eq!(run_update(&s, &toml).unwrap().excluded_dirs(), 3);
+}
+
 mod runtime_files {
     use super::{fs, toml_for};
     use locate64_core::{

@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// One path that could not be scanned, with the reason.
@@ -79,6 +80,8 @@ impl std::error::Error for ScanError {
 pub struct ScanResult {
     pub entries: Vec<Entry>,
     pub errors: ErrorReport,
+    /// Directories skipped by an Exclusion (their contents are not counted).
+    pub excluded_dirs: usize,
 }
 
 /// Children handled between cancel checks inside one directory.
@@ -97,6 +100,7 @@ struct Ctx<'a> {
     root_device: Option<u64>,
     entries: Mutex<Vec<Entry>>,
     errors: Mutex<Vec<PathError>>,
+    excluded_dirs: AtomicUsize,
 }
 
 impl Ctx<'_> {
@@ -113,6 +117,7 @@ struct RootScan {
     published: String,
     entries: Vec<Entry>,
     errors: Vec<PathError>,
+    excluded_dirs: usize,
 }
 
 /// Scans every Root of `db`, in parallel. A missing or unreadable Root fails
@@ -148,6 +153,7 @@ pub(crate) fn scan_tracked(db: &DatabaseDef, track: &Tracker) -> Result<ScanResu
     let mut scans = scans.map_err(ScanStop::Failed)?;
 
     let mut errors: Vec<PathError> = Vec::new();
+    let excluded_dirs = scans.iter().map(|r| r.excluded_dirs).sum();
     for r in &mut scans {
         errors.append(&mut r.errors);
     }
@@ -185,6 +191,7 @@ pub(crate) fn scan_tracked(db: &DatabaseDef, track: &Tracker) -> Result<ScanResu
     Ok(ScanResult {
         entries,
         errors: ErrorReport { paths: errors },
+        excluded_dirs,
     })
 }
 
@@ -268,6 +275,7 @@ fn scan_root(root: &RootDef, one_filesystem: bool, track: &Tracker) -> Result<Ro
         root_device: device(&meta),
         entries: Mutex::new(vec![]),
         errors: Mutex::new(Vec::new()),
+        excluded_dirs: AtomicUsize::new(0),
     };
     let published = normalise(root.published_path());
     let root_entry = dir_entry(published.to_string(), &meta);
@@ -288,6 +296,7 @@ fn scan_root(root: &RootDef, one_filesystem: bool, track: &Tracker) -> Result<Ro
         published: published.to_string(),
         entries: ctx.entries.into_inner().unwrap(),
         errors: ctx.errors.into_inner().unwrap(),
+        excluded_dirs: ctx.excluded_dirs.into_inner(),
     })
 }
 
@@ -338,6 +347,9 @@ fn walk<'s>(
         // d_type, no stat: an excluded child is never stat'd
         let is_dir = child.file_type().is_ok_and(|t| t.is_dir());
         if ctx.exclude.is_excluded(&child_rel, is_dir) {
+            if is_dir {
+                ctx.excluded_dirs.fetch_add(1, Ordering::Relaxed);
+            }
             continue;
         }
         let meta = match fs::symlink_metadata(&path) {

@@ -17,6 +17,7 @@ use std::sync::atomic::AtomicBool;
 #[derive(Debug)]
 pub struct UpdateReport {
     entries: usize,
+    excluded_dirs: usize,
     errors: ErrorReport,
     index_path: PathBuf,
     index_version: u64,
@@ -31,6 +32,12 @@ impl UpdateReport {
     /// Number of Entries in the new Index.
     pub fn entries(&self) -> usize {
         self.entries
+    }
+
+    /// Directories skipped by an Exclusion; their contents and excluded
+    /// files are not counted.
+    pub fn excluded_dirs(&self) -> usize {
+        self.excluded_dirs
     }
 
     /// Per-path scan errors (the Update still succeeded).
@@ -286,6 +293,7 @@ fn update_locked(
 
     Ok(UpdateReport {
         entries: scanned_entries - built.dropped_collisions,
+        excluded_dirs: scanned.excluded_dirs,
         errors: scanned.errors,
         index_path: final_path,
         index_version,

@@ -1150,3 +1150,23 @@ fn the_binary_renders_an_svg_in_its_hidden_mode() {
         .unwrap();
     assert!(!String::from_utf8_lossy(&help.stdout).contains("svg-render"));
 }
+
+#[test]
+fn update_prints_the_number_of_excluded_directories() {
+    let env = Env::new();
+    populate(&env);
+    fs::create_dir_all(env.root().join("a/node_modules/x")).unwrap();
+    fs::create_dir(env.root().join("node_modules")).unwrap();
+    let text = format!(
+        "[databases.main]\n[[databases.main.roots]]\nscan_path = '{}'\nexclude = ['node_modules']\n",
+        env.root().display()
+    );
+    fs::write(env.config_path(), text).unwrap();
+    let up = env.run(&["update"]);
+    assert_eq!(up.status.code(), Some(0), "{}", stderr(&up));
+    assert!(
+        stdout(&up).contains("skipped 2 excluded directories"),
+        "{}",
+        stdout(&up)
+    );
+}

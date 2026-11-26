@@ -4,8 +4,8 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `UpdateReport` gives the number of excluded directories for a fixture tree
-- [ ] Contents under an excluded directory are not counted again
-- [ ] `locate64 update` prints the count
+- [x] `UpdateReport` gives the number of excluded directories for a fixture tree
+- [x] Contents under an excluded directory are not counted again
+- [x] `locate64 update` prints the count
