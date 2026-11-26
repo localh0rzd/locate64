@@ -75,6 +75,7 @@ impl Env {
             .arg(self.home.path())
             .args(args)
             .env("PATH", self.path_with_fake())
+            .env("LOCATE64_RUNTIME_DIR", self.data.path().join("run"))
             .output()
             .unwrap()
     }
@@ -119,7 +120,7 @@ fn dry_run_daily_renders_service_and_timer_without_writing() {
     assert!(text.contains("IOSchedulingClass=idle"), "{text}");
     assert!(
         text.contains(&format!(
-            "ExecStart={exe} --data-dir {} update --log {}",
+            "ExecStart={exe} --data-dir {} update --trigger timer --log {}",
             env.data.path().display(),
             log.display()
         )),
@@ -272,6 +273,7 @@ fn update_log_appends_a_result_line_that_status_reports() {
         .arg(env.data.path())
         .args(["update", "--log"])
         .arg(&log)
+        .env("LOCATE64_RUNTIME_DIR", env.data.path().join("run"))
         .output()
         .unwrap();
     assert_eq!(update.status.code(), Some(0), "{}", stderr(&update));
@@ -287,6 +289,7 @@ fn update_log_appends_a_result_line_that_status_reports() {
         .arg(env.data.path())
         .args(["update", "nope", "--log"])
         .arg(&log)
+        .env("LOCATE64_RUNTIME_DIR", env.data.path().join("run"))
         .output()
         .unwrap();
     assert_eq!(failed.status.code(), Some(2));
@@ -324,6 +327,7 @@ fn status_without_systemctl_still_reports_the_schedule() {
         .arg(env.home.path())
         .arg("status")
         .env("PATH", empty.path())
+        .env("LOCATE64_RUNTIME_DIR", env.data.path().join("run"))
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
@@ -343,6 +347,7 @@ fn dry_run_quotes_a_data_dir_with_a_space_and_a_percent() {
         .args(["schedule", "--home"])
         .arg(env.home.path())
         .args(["install", "--daily", "03:00", "--dry-run"])
+        .env("LOCATE64_RUNTIME_DIR", env.data.path().join("run"))
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
@@ -350,7 +355,7 @@ fn dry_run_quotes_a_data_dir_with_a_space_and_a_percent() {
     let dir = odd.display().to_string().replace('%', "%%");
     assert!(
         text.contains(&format!(
-            "--data-dir \"{dir}\" update --log \"{dir}/update.log\""
+            "--data-dir \"{dir}\" update --trigger timer --log \"{dir}/update.log\""
         )),
         "{text}"
     );
@@ -367,6 +372,7 @@ fn a_non_utf8_data_dir_is_rejected() {
         .args(["schedule", "--home"])
         .arg(env.home.path())
         .args(["install", "--daily", "03:00", "--dry-run"])
+        .env("LOCATE64_RUNTIME_DIR", env.data.path().join("run"))
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
@@ -386,6 +392,7 @@ fn update_log_records_a_config_failure() {
         .arg(env.data.path())
         .args(["update", "--log"])
         .arg(&log)
+        .env("LOCATE64_RUNTIME_DIR", env.data.path().join("run"))
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));

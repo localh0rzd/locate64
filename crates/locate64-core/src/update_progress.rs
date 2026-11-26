@@ -4,7 +4,10 @@
 use std::time::{Duration, SystemTime};
 
 /// The stage of an Update that a progress snapshot describes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum UpdatePhase {
     Scanning,
     Building,
@@ -53,6 +56,7 @@ mod tracker {
     pub(crate) struct Tracker<'a> {
         sink: Option<ProgressSink<'a>>,
         cancel: Option<&'a AtomicBool>,
+        also_cancel: Option<&'a AtomicBool>,
         clock: Option<UpdateClock<'a>>,
         started: SystemTime,
         t0: Instant,
@@ -70,11 +74,13 @@ mod tracker {
         pub(crate) fn new(
             sink: Option<ProgressSink<'a>>,
             cancel: Option<&'a AtomicBool>,
+            also_cancel: Option<&'a AtomicBool>,
             clock: Option<UpdateClock<'a>>,
         ) -> Self {
             Tracker {
                 sink,
                 cancel,
+                also_cancel,
                 clock,
                 started: SystemTime::now(),
                 t0: Instant::now(),
@@ -110,7 +116,10 @@ mod tracker {
         }
 
         pub(crate) fn cancelled(&self) -> bool {
-            self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            [self.cancel, self.also_cancel]
+                .into_iter()
+                .flatten()
+                .any(|c| c.load(Ordering::Relaxed))
         }
 
         fn now_ms(&self) -> u64 {

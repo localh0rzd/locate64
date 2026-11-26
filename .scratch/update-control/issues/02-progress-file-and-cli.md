@@ -4,10 +4,10 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The progress file appears during an Update with the listed fields and is gone afterwards (temp runtime dir in tests)
-- [ ] A stop file cancels the Update within about a second, and is removed
-- [ ] A progress file without a held lock is ignored and deleted by the reader
-- [ ] `--stop` on a running Update stops it; on an idle Database prints "not running"
-- [ ] No progress line when stderr is not a terminal
+- [x] The progress file appears during an Update with the listed fields and is gone afterwards (temp runtime dir in tests)
+- [x] A stop file cancels the Update within about a second, and is removed
+- [x] A progress file without a held lock is ignored and deleted by the reader
+- [x] `--stop` on a running Update stops it; on an idle Database prints "not running"
+- [x] No progress line when stderr is not a terminal

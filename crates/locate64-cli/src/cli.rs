@@ -165,6 +165,21 @@ pub struct UpdateArgs {
     /// Append one result line per run to this file
     #[arg(long, value_name = "FILE")]
     pub log: Option<PathBuf>,
+    /// Stop the running Update of each named Database (whoever started it)
+    /// instead of starting one; waits up to 10 s for it to end
+    #[arg(long, requires = "databases", conflicts_with_all = ["wait", "log", "trigger"])]
+    pub stop: bool,
+    /// Who started this Update: `hand`, `timer` or `gui`. Without it,
+    /// `--log` means `timer` (units installed by older versions), else `hand`
+    #[arg(long, value_enum, hide = true)]
+    pub trigger: Option<TriggerArg>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum TriggerArg {
+    Hand,
+    Timer,
+    Gui,
 }
 
 #[derive(Clone, Copy, ValueEnum)]

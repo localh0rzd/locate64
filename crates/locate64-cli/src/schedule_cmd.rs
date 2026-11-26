@@ -89,7 +89,7 @@ fn log_path(cli: &Cli) -> Result<PathBuf, Failure> {
 }
 
 /// The argv the timer runs: the absolute binary, the flags the user gave, and
-/// `update --log`. No `--wait`: a running Update makes the run skip.
+/// `update --trigger timer --log`. No `--wait`: a running Update makes the run skip.
 fn update_command(cli: &Cli) -> Result<Vec<String>, Failure> {
     let exe = std::env::current_exe()?;
     let path = |p: &Path| {
@@ -107,6 +107,8 @@ fn update_command(cli: &Cli) -> Result<Vec<String>, Failure> {
         argv.push(path(&std::path::absolute(p)?)?);
     }
     argv.push("update".into());
+    argv.push("--trigger".into());
+    argv.push("timer".into());
     argv.push("--log".into());
     argv.push(path(&std::path::absolute(log_path(cli)?)?)?);
     Ok(argv)

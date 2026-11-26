@@ -127,7 +127,7 @@ struct RootScan {
 /// directory has the same Published path as a file or symlink of another Root,
 /// the directory wins.
 pub fn scan(db: &DatabaseDef) -> Result<ScanResult, ScanError> {
-    match scan_tracked(db, &Tracker::new(None, None, None)) {
+    match scan_tracked(db, &Tracker::new(None, None, None, None)) {
         Ok(r) => Ok(r),
         Err(ScanStop::Failed(e)) => Err(e),
         Err(ScanStop::Cancelled) => unreachable!("no cancel flag"),

@@ -624,3 +624,309 @@ fn the_global_list_applies_to_every_root_of_every_database() {
         assert_eq!(got, ["", "/keep"], "{name}");
     }
 }
+
+mod runtime_files {
+    use super::{fs, toml_for};
+    use locate64_core::{
+        Config, UpdateError, UpdateOptions, UpdatePhase, UpdateTrigger, lock_path, request_stop,
+        running_updates, update_published, wait_until_idle,
+    };
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    struct Dirs {
+        tree: TempDir,
+        data: TempDir,
+        runtime: TempDir,
+    }
+
+    fn dirs() -> Dirs {
+        let d = Dirs {
+            tree: TempDir::new().unwrap(),
+            data: TempDir::new().unwrap(),
+            runtime: TempDir::new().unwrap(),
+        };
+        fs::create_dir(d.tree.path().join("sub")).unwrap();
+        fs::write(d.tree.path().join("sub/a.txt"), b"abc").unwrap();
+        d
+    }
+
+    fn config(d: &Dirs) -> Config {
+        Config::parse(&toml_for(d.tree.path(), None, &[], true)).unwrap()
+    }
+
+    fn progress_file(d: &Dirs) -> std::path::PathBuf {
+        d.runtime.path().join("test.progress")
+    }
+
+    #[test]
+    fn progress_file_is_written_during_an_update_and_gone_afterwards() {
+        let d = dirs();
+        let config = config(&d);
+        // a first Update, so the next one has a previous Entry count
+        update_published(
+            config.database("test").unwrap(),
+            d.data.path(),
+            d.runtime.path(),
+            UpdateTrigger::Timer,
+            &UpdateOptions::default(),
+        )
+        .unwrap();
+        assert!(!progress_file(&d).exists());
+
+        let seen = std::sync::Mutex::new(None);
+        let observe = |_: &locate64_core::UpdateProgress| {
+            let mut seen = seen.lock().unwrap();
+            if seen.is_none() {
+                *seen = Some(running_updates(d.runtime.path(), d.data.path()));
+            }
+        };
+        let options = UpdateOptions::default().progress(&observe);
+        update_published(
+            config.database("test").unwrap(),
+            d.data.path(),
+            d.runtime.path(),
+            UpdateTrigger::Gui,
+            &options,
+        )
+        .unwrap();
+
+        let during = seen.into_inner().unwrap().expect("observer ran");
+        assert_eq!(during.len(), 1);
+        let u = &during[0];
+        assert_eq!(u.database, "test");
+        assert_eq!(u.pid, std::process::id());
+        assert_eq!(u.trigger, UpdateTrigger::Gui);
+        assert!(u.started_by_hand());
+        // root + sub + a.txt
+        assert_eq!(u.previous_entries, Some(3));
+        assert_eq!(u.progress.phase, UpdatePhase::Scanning);
+        assert!(!progress_file(&d).exists());
+    }
+
+    #[test]
+    fn the_progress_file_follows_every_phase_change() {
+        let d = dirs();
+        let config = config(&d);
+        let in_file = std::sync::Mutex::new(Vec::new());
+        let observe = |p: &locate64_core::UpdateProgress| {
+            // runs right after the file write for this snapshot
+            let text = fs::read_to_string(progress_file(&d)).unwrap_or_default();
+            let phase = ["scanning", "building", "writing"]
+                .into_iter()
+                .find(|n| text.contains(&format!("\"phase\":\"{n}\"")));
+            in_file.lock().unwrap().push((p.phase, phase));
+        };
+        update_published(
+            config.database("test").unwrap(),
+            d.data.path(),
+            d.runtime.path(),
+            UpdateTrigger::Hand,
+            &UpdateOptions::default().progress(&observe),
+        )
+        .unwrap();
+        let seen = in_file.into_inner().unwrap();
+        for (want, name) in [
+            (UpdatePhase::Building, "building"),
+            (UpdatePhase::Writing, "writing"),
+        ] {
+            let hit = seen
+                .iter()
+                .find(|(p, _)| *p == want)
+                .expect("phase emitted");
+            assert_eq!(hit.1, Some(name), "{seen:?}");
+        }
+    }
+
+    #[test]
+    fn stop_with_an_invalid_name_is_invalid_input() {
+        let d = dirs();
+        let e = request_stop(d.runtime.path(), d.data.path(), "../x").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn a_stop_file_cancels_the_update_within_a_poll_and_is_removed() {
+        let d = dirs();
+        let config = config(&d);
+        let (tx, rx) = mpsc::channel();
+        let first = std::sync::atomic::AtomicBool::new(true);
+        // Holds the first snapshot for longer than one stop poll.
+        let hold = |_: &locate64_core::UpdateProgress| {
+            if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(2500));
+            }
+        };
+        let options = UpdateOptions::default().progress(&hold);
+        let result = std::thread::scope(|s| {
+            let run = s.spawn(|| {
+                update_published(
+                    config.database("test").unwrap(),
+                    d.data.path(),
+                    d.runtime.path(),
+                    UpdateTrigger::Hand,
+                    &options,
+                )
+            });
+            rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(request_stop(d.runtime.path(), d.data.path(), "test").unwrap());
+            run.join().unwrap()
+        });
+        assert!(matches!(result, Err(UpdateError::Cancelled)), "{result:?}");
+        assert!(!d.runtime.path().join("test.stop").exists());
+        assert!(!progress_file(&d).exists());
+    }
+
+    #[test]
+    fn a_stale_stop_file_does_not_cancel_a_new_update() {
+        let d = dirs();
+        fs::write(d.runtime.path().join("test.stop"), b"").unwrap();
+        let config = config(&d);
+        update_published(
+            config.database("test").unwrap(),
+            d.data.path(),
+            d.runtime.path(),
+            UpdateTrigger::Hand,
+            &UpdateOptions::default(),
+        )
+        .unwrap();
+        assert!(!d.runtime.path().join("test.stop").exists());
+    }
+
+    fn hold_lock(d: &Dirs) -> fs::File {
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path(d.data.path(), "test"))
+            .unwrap();
+        fs4::FileExt::lock(&lock).unwrap();
+        lock
+    }
+
+    const FILE: &str = r#"{"phase":"building","files":5,"folders":2,"bytes":99,"errors":1,"recent_dir":"/x","started_ms":1000,"pid":42,"trigger":"timer","previous_entries":null}"#;
+
+    #[test]
+    fn a_progress_file_without_a_held_lock_is_ignored_and_deleted() {
+        let d = dirs();
+        fs::write(progress_file(&d), FILE).unwrap();
+        assert!(running_updates(d.runtime.path(), d.data.path()).is_empty());
+        assert!(!progress_file(&d).exists());
+    }
+
+    #[test]
+    fn a_progress_file_with_a_held_lock_is_listed() {
+        let d = dirs();
+        fs::write(progress_file(&d), FILE).unwrap();
+        let _lock = hold_lock(&d);
+        let list = running_updates(d.runtime.path(), d.data.path());
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].database, "test");
+        assert_eq!(list[0].pid, 42);
+        assert_eq!(list[0].trigger, UpdateTrigger::Timer);
+        assert!(!list[0].started_by_hand());
+        assert_eq!(list[0].previous_entries, None);
+        assert_eq!(list[0].progress.phase, UpdatePhase::Building);
+        assert_eq!(
+            (
+                list[0].progress.files,
+                list[0].progress.folders,
+                list[0].progress.bytes
+            ),
+            (5, 2, 99)
+        );
+        assert_eq!(list[0].progress.errors, 1);
+        assert_eq!(list[0].progress.recent_dir, "/x");
+        assert!(progress_file(&d).exists());
+    }
+
+    #[test]
+    fn an_update_refused_the_lock_leaves_the_stop_and_progress_files_alone() {
+        let d = dirs();
+        let config = config(&d);
+        let _lock = hold_lock(&d);
+        fs::write(d.runtime.path().join("test.stop"), b"").unwrap();
+        fs::write(progress_file(&d), FILE).unwrap();
+        let result = update_published(
+            config.database("test").unwrap(),
+            d.data.path(),
+            d.runtime.path(),
+            UpdateTrigger::Hand,
+            &UpdateOptions::default(),
+        );
+        assert!(matches!(result, Err(UpdateError::Locked)), "{result:?}");
+        assert!(d.runtime.path().join("test.stop").exists());
+        assert!(progress_file(&d).exists());
+    }
+
+    #[test]
+    fn an_update_waiting_for_the_lock_does_not_consume_the_stop_file() {
+        let d = dirs();
+        let config = config(&d);
+        let lock = hold_lock(&d);
+        let stop = d.runtime.path().join("test.stop");
+        fs::write(&stop, b"").unwrap();
+        let waiting = UpdateOptions::default().wait(true);
+        std::thread::scope(|s| {
+            let run = s.spawn(|| {
+                update_published(
+                    config.database("test").unwrap(),
+                    d.data.path(),
+                    d.runtime.path(),
+                    UpdateTrigger::Hand,
+                    &waiting,
+                )
+            });
+            // longer than one stop poll: an unarmed poller would have taken it
+            std::thread::sleep(Duration::from_millis(1500));
+            assert!(stop.exists(), "the waiting Update ate the stop request");
+            drop(lock);
+            // it then runs to the end: the stale request was not for it
+            assert!(run.join().unwrap().is_ok());
+        });
+        assert!(!stop.exists());
+    }
+
+    #[test]
+    fn a_held_lock_with_an_unreadable_progress_file_is_still_listed() {
+        let d = dirs();
+        fs::write(progress_file(&d), "{ torn").unwrap();
+        let _lock = hold_lock(&d);
+        let list = running_updates(d.runtime.path(), d.data.path());
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].database, "test");
+        assert_eq!(list[0].progress.files, 0);
+        assert!(progress_file(&d).exists());
+    }
+
+    #[test]
+    fn stop_on_an_idle_database_says_not_running_and_leaves_no_file() {
+        let d = dirs();
+        assert!(!request_stop(d.runtime.path(), d.data.path(), "test").unwrap());
+        assert!(!d.runtime.path().join("test.stop").exists());
+        assert!(wait_until_idle(
+            d.data.path(),
+            "test",
+            Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn wait_until_idle_times_out_while_the_lock_is_held() {
+        let d = dirs();
+        let lock = hold_lock(&d);
+        assert!(!wait_until_idle(
+            d.data.path(),
+            "test",
+            Duration::from_millis(200)
+        ));
+        drop(lock);
+        assert!(wait_until_idle(
+            d.data.path(),
+            "test",
+            Duration::from_secs(1)
+        ));
+    }
+}

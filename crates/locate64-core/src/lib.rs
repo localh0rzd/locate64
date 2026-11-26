@@ -36,6 +36,8 @@ mod transform;
 mod update;
 mod update_control;
 mod update_progress;
+#[cfg(feature = "native")]
+mod update_runtime;
 
 pub use civil::{CivilTime, civil_from_unix};
 pub use config::{
@@ -80,3 +82,8 @@ pub use update::{
 };
 pub use update_control::{ProgressReport, UpdateAccess, UpdateControl, UpdateField, UpdateOutcome};
 pub use update_progress::{ProgressSink, UpdateClock, UpdatePhase, UpdateProgress};
+#[cfg(feature = "native")]
+pub use update_runtime::{
+    RunningUpdate, UpdateTrigger, default_runtime_dir, progress_path, request_stop,
+    running_updates, stop_path, update_published, wait_until_idle,
+};

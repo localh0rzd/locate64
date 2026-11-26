@@ -9,6 +9,8 @@ struct Env {
     tree: TempDir,
     data: TempDir,
     cfg: TempDir,
+    /// The runtime directory (`LOCATE64_RUNTIME_DIR`).
+    runtime: TempDir,
 }
 
 impl Env {
@@ -17,6 +19,7 @@ impl Env {
             tree: TempDir::new().unwrap(),
             data: TempDir::new().unwrap(),
             cfg: TempDir::new().unwrap(),
+            runtime: TempDir::new().unwrap(),
         }
     }
 
@@ -49,7 +52,8 @@ impl Env {
             .arg(self.config_path())
             .arg("--data-dir")
             .arg(self.data.path())
-            .args(args);
+            .args(args)
+            .env("LOCATE64_RUNTIME_DIR", self.runtime.path());
         c
     }
 
@@ -196,6 +200,161 @@ fn update_refuses_while_locked_unless_wait_is_given() {
     assert!(waiting.try_wait().unwrap().is_none(), "should still wait");
     drop(lock);
     assert_eq!(waiting.wait().unwrap().code(), Some(0));
+}
+
+fn hold_lock(env: &Env) -> fs::File {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(locate64_core::lock_path(env.data.path(), "main"))
+        .unwrap();
+    fs4::FileExt::lock(&lock).unwrap();
+    lock
+}
+
+#[test]
+fn update_stop_on_an_idle_database_says_not_running() {
+    let env = Env::new();
+    let out = env.run(&["update", "--stop", "main"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stdout(&out).contains("main: not running"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(!env.runtime.path().join("main.stop").exists());
+}
+
+#[test]
+fn update_stop_asks_a_running_update_to_stop_and_waits_for_its_lock() {
+    let env = Env::new();
+    let lock = hold_lock(&env);
+    let stop_file = env.runtime.path().join("main.stop");
+    // The fake Update: lets go of the lock once the stop request appears.
+    let fake = std::thread::spawn({
+        let stop_file = stop_file.clone();
+        move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while !stop_file.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let seen = stop_file.exists();
+            drop(lock);
+            seen
+        }
+    });
+    let out = env.run(&["update", "--stop", "main"]);
+    assert!(fake.join().unwrap(), "a stop request was written");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("main: stopped"), "{}", stdout(&out));
+}
+
+/// A real `locate64 update` stopped through `update --stop`. The Update is
+/// held with its lock taken by a FIFO standing where it writes its first
+/// progress snapshot (`main.progress.tmp`): the write blocks until a reader
+/// opens the FIFO, so the scan cannot finish before the stop is polled.
+#[cfg(unix)]
+#[test]
+fn a_stopped_update_reports_cancelled_and_exits_130() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    /// Leaves no child behind on any failure path: frees the FIFO, kills, reaps.
+    struct Guard(std::process::Child, PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&self.1);
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let env = Env::new();
+    populate(&env);
+    let other = TempDir::new().unwrap();
+    fs::write(other.path().join("x.txt"), b"x").unwrap();
+    env.write_config(&[("main", &env.root()), ("other", other.path())]);
+    let fifo = env.runtime.path().join("main.progress.tmp");
+    let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+    let log = env.cfg.path().join("update.log");
+    let mut child = Guard(
+        env.command(&["update", "main", "other", "--log", log.to_str().unwrap()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+        fifo.clone(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let lock_path = locate64_core::lock_path(env.data.path(), "main");
+    let held = || {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .is_ok_and(|f| fs4::FileExt::try_lock(&f).is_err())
+    };
+    while !held() {
+        assert!(Instant::now() < deadline, "the Update never took its lock");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // There is no event for "blocked on the FIFO": give the child ample time
+    // to clear stale stop files and reach it, then ask for the stop.
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(locate64_core::request_stop(env.runtime.path(), env.data.path(), "main").unwrap());
+    // the Update polls for stop files once a second: let it poll at least once
+    std::thread::sleep(Duration::from_millis(2500));
+    // release the FIFO; keep this reader open until the child is gone
+    let _reader = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(s) = child.0.try_wait().unwrap() {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "the stopped Update did not end");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut out = String::new();
+    std::io::Read::read_to_string(&mut child.0.stdout.take().unwrap(), &mut out).unwrap();
+    assert_eq!(status.code(), Some(130));
+    assert!(out.contains("main: cancelled"), "{out}");
+    // the stop was for `main` only: the next Database still ran
+    assert!(out.contains("other: 2 entries"), "{out}");
+    // a cancelled timer run is logged as such, not as an error
+    let logged = fs::read_to_string(&log).unwrap();
+    assert!(logged.trim_end().ends_with(" main: cancelled"), "{logged}");
+    let left: Vec<_> = fs::read_dir(env.runtime.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn update_prints_no_progress_line_when_stderr_is_not_a_terminal() {
+    let env = Env::new();
+    populate(&env);
+    env.write_config(&[("main", &env.root())]);
+    let out = env.run(&["update"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(!stderr(&out).contains('\r'), "{:?}", stderr(&out));
+    assert!(!stderr(&out).contains("scanning"), "{:?}", stderr(&out));
+    // and the progress file is gone afterwards
+    let left = fs::read_dir(env.runtime.path())
+        .map(|d| d.count())
+        .unwrap_or(0);
+    assert_eq!(left, 0);
 }
 
 /// Search output as a sorted list of root-relative paths.

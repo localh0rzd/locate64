@@ -149,6 +149,7 @@ impl World {
             .arg("--data-dir")
             .arg(self.data.path())
             .args(args)
+            .env("LOCATE64_RUNTIME_DIR", self.data.path().join("run"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

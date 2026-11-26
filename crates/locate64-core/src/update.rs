@@ -103,6 +103,12 @@ pub struct UpdateOptions<'a> {
     sink: Option<ProgressSink<'a>>,
     cancel: Option<&'a AtomicBool>,
     clock: Option<UpdateClock<'a>>,
+    /// A second cancel flag, ORed with `cancel` (set by the stop-file poller).
+    also_cancel: Option<&'a AtomicBool>,
+    /// Runs once the lock is held, before anything is scanned.
+    locked: Option<&'a (dyn Fn() + Sync)>,
+    /// Runs when the Update is over, while the lock is still held.
+    finished: Option<&'a (dyn Fn() + Sync)>,
 }
 
 impl std::fmt::Debug for UpdateOptions<'_> {
@@ -133,6 +139,25 @@ impl<'a> UpdateOptions<'a> {
     /// The clock that throttles the sink (time since any fixed point).
     pub fn clock(mut self, clock: UpdateClock<'a>) -> Self {
         self.clock = Some(clock);
+        self
+    }
+
+    pub(crate) fn sink(&self) -> Option<ProgressSink<'a>> {
+        self.sink
+    }
+
+    pub(crate) fn also_cancel(mut self, flag: &'a AtomicBool) -> Self {
+        self.also_cancel = Some(flag);
+        self
+    }
+
+    pub(crate) fn locked(mut self, hook: &'a (dyn Fn() + Sync)) -> Self {
+        self.locked = Some(hook);
+        self
+    }
+
+    pub(crate) fn finished(mut self, hook: &'a (dyn Fn() + Sync)) -> Self {
+        self.finished = Some(hook);
         self
     }
 
@@ -185,18 +210,52 @@ pub fn update_with(
     if options.wait {
         fs4::FileExt::lock(&lock).map_err(UpdateError::Lock)?;
     } else {
-        fs4::FileExt::try_lock(&lock).map_err(|e| match e {
-            fs4::TryLockError::WouldBlock => UpdateError::Locked,
-            fs4::TryLockError::Error(e) => UpdateError::Lock(e),
-        })?;
+        // A reader's lock probe holds the lock for an instant: retry briefly
+        // so it cannot make a scheduled run skip.
+        let mut tries = 0;
+        loop {
+            match fs4::FileExt::try_lock(&lock) {
+                Ok(()) => break,
+                Err(fs4::TryLockError::WouldBlock) if tries < LOCK_RETRIES => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(fs4::TryLockError::WouldBlock) => return Err(UpdateError::Locked),
+                Err(fs4::TryLockError::Error(e)) => return Err(UpdateError::Lock(e)),
+            }
+        }
     }
 
+    if let Some(hook) = options.locked {
+        hook();
+    }
+    let result = update_locked(db, data_dir, options);
+    if let Some(hook) = options.finished {
+        hook();
+    }
+    result
+}
+
+/// About 100 ms of retries for a lock that is busy.
+const LOCK_RETRIES: u32 = 10;
+
+/// The body of an Update, with the Database lock held by the caller.
+fn update_locked(
+    db: &DatabaseDef,
+    data_dir: &Path,
+    options: &UpdateOptions,
+) -> Result<UpdateReport, UpdateError> {
     // Under the lock, any temp file is debris from an interrupted Update.
     let final_path = index_path(data_dir, db.name());
     crate::fsutil::remove_tmp_debris(&final_path);
     crate::fsutil::remove_tmp_debris(&crate::index::totals_cache_path(&final_path));
 
-    let track = Tracker::new(options.sink, options.cancel, options.clock);
+    let track = Tracker::new(
+        options.sink,
+        options.cancel,
+        options.also_cancel,
+        options.clock,
+    );
     track.emit(UpdatePhase::Scanning);
     let scanned = scan_tracked(db, &track).map_err(|e| match e {
         ScanStop::Failed(e) => UpdateError::Scan(e),
