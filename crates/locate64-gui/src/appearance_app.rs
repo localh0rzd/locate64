@@ -87,3 +87,47 @@ fn show(changed: Option<ColorScheme>) {
         crate::present::icons_scheme_changed(scheme == ColorScheme::Dark);
     }
 }
+
+/// Gives `ui` the system's monospace family name. Slint matches
+/// `font-family` literally, so the generic "monospace" names no font. The
+/// font scan runs off the UI thread. UI thread.
+pub fn start_mono_font(ui: &MainWindow) {
+    let ui = ui.as_weak();
+    std::thread::spawn(move || {
+        let Some(family) = mono_family() else { return };
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.global::<crate::Fonts>().set_mono(family.into());
+            }
+        });
+    });
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn mono_family() -> Option<String> {
+    let mut fonts = fontique::Collection::new(fontique::CollectionOptions::default());
+    let id = fonts
+        .generic_families(fontique::GenericFamily::Monospace)
+        .next()?;
+    fonts.family_name(id).map(str::to_owned)
+}
+
+#[cfg(target_os = "windows")]
+fn mono_family() -> Option<String> {
+    Some("Consolas".to_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn mono_family() -> Option<String> {
+    Some("Menlo".to_owned())
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "windows",
+    target_os = "macos"
+)))]
+fn mono_family() -> Option<String> {
+    None
+}

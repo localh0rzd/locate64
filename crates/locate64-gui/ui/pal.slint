@@ -22,3 +22,9 @@ export global Pal {
     out property <color> window: bg;
     out property <color> error: err;
 }
+
+// The monospace family. Slint takes `font-family` as a literal family name,
+// so the generic "monospace" finds nothing; the host sets the system's own.
+export global Fonts {
+    in-out property <string> mono: "monospace";
+}

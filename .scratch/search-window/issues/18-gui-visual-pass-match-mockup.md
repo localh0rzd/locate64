@@ -102,3 +102,45 @@ Remaining differences, per scenario:
 ### Orchestrator, close-out 2026-11-26
 
 Seen by eye after the second review (dark, 1200x750, demo index): the Start panel and Ranked results (scenario B) both match the mockup's layout. Columns line up, Size is right-aligned and the "Ranked order" badge shows. The History clock greys out while the Query has text. The criterion "Checked by eye" stays partial: scenarios C, D, F, H, I and the popups (menus, History dropdown, ☆ dialog, context menu) still need a look with a mouse, which only a human may do on this desktop. The status stays `ready-for-human` for that check.
+
+### By-eye pass with the mouse, 2026-11-26
+
+The user allowed mouse use. The GUI ran on an isolated fullscreen Xwayland (`:7`) with the demo index, at 1200x750 and 640x480, in both dark and light themes. Clicks and keys went through xdotool.
+
+Seen and now matching the mockup:
+- the menus (View, Search, Tools)
+- the context menu
+- the ☆ save dialog
+- chip editing (scenario C: a chip sets its key in the Query and turns accent)
+- "+ filter" and the column "+" popup
+- the History dropdown
+- the Preview pane (D) for a folder and a text file
+- List and Thumbnails (G)
+- column sort with "Back to Ranked order"
+- the sidebar toggle
+- the Ctrl-click selection fill and the Action bar
+
+Fixed in this pass:
+- **Monospace text.** Slint matches `font-family` literally, so `"monospace"` drew in the proportional UI font everywhere. The new `Fonts.mono` global in `pal.slint` is set at startup by `appearance_app::start_mono_font`:
+  - Linux and FreeBSD: fontique's generic monospace family, looked up off the UI thread.
+  - Windows: Consolas.
+  - macOS: Menlo.
+
+  The Query, Start-panel Recent and syntax keys, History entries, the Saved-search Query and the preview text are now monospace, as in the mockup.
+- **View menu checkmarks.** They sit in a fixed check column (`MenuItem.checkable`), so checked and unchecked labels line up. Menus without checks keep the plain indent.
+- **Chip value editor.** It shows a muted mono `key:` prefix (for example `ext:`) instead of a bare unlabeled field.
+- **Cursor row outline.** It is drawn over the cells, so the path ellipsis box no longer hides it.
+- **Preview art box.** It shows the row's file-type icon (OS or bundled, folder icon for folders) instead of the words FILE/DIR. It is hidden for a text preview, as in the mockup, which shows only the text there.
+- **Status bar.** It says "Ready" on the Start panel (`render::status_line`, tested).
+- **Thumbnails.** Tile rows split their gap above and below, so the first row no longer touches the header.
+- **640x480.** With the sidebar and Preview open, the results kept about 36 px.
+  - The Preview pane now gives way first: it is drawn between its 200 px minimum and its set width, and the results keep at least 180 px.
+  - The stored pane width is unchanged.
+
+Remaining differences:
+- Menu items have no shortcut hints or separators, and there is no Theme item. A menu-bar title is not highlighted while its menu is open, because Slint 1.19's PopupWindow reports no open state.
+- The History dropdown has no "History" header and no "Clear history" item. Core has no clear-history event.
+- A chip click opens the inline editor, not the mockup's preset menu. Core has no presets.
+- The Preview pane shows name, a details line and path, not the mockup's Size / Modified / Source / Local path table. Its text block sits below the name, not above it.
+- Scenarios F (streaming), H (folder sizes) and I (capped and unreachable) were still not reproduced. The demo has no Server and no huge result.
+- The results area draws a 2 px accent focus ring while it has focus. The mockup has none, but story 74 requires a visible focus ring, so it stays.

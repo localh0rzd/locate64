@@ -22,8 +22,8 @@ use locate64_gui::render::{
     has_sort_reset, header_cells, new_above_text, row_view, status_line,
 };
 use locate64_gui::views::{
-    PreviewContentCell, SavedLine, preview_cell, save_target_labels, saved_keys, saved_lines,
-    start_cells, tile_cell, tile_columns, tile_row_height,
+    PreviewContentCell, PreviewKind, SavedLine, preview_cell, save_target_labels, saved_keys,
+    saved_lines, start_cells, tile_cell, tile_columns, tile_row_height,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -514,6 +514,13 @@ pub fn render(
             ui.set_preview_details(cell.details.into());
             // TODO(content-access/08): the thumbnail image itself.
             ui.set_preview_glyph(cell.glyph.into());
+            let icon = view
+                .preview_target
+                .as_ref()
+                .and_then(|row| row_icon(row, icon_size_for(64)));
+            ui.set_preview_has_icon(icon.is_some());
+            ui.set_preview_icon(icon.unwrap_or_default());
+            ui.set_preview_folder(cell.kind == PreviewKind::Folder);
         }
         None => ui.set_preview_has_target(false),
     }

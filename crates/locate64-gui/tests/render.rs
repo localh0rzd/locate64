@@ -313,6 +313,12 @@ mod window {
     }
 
     #[test]
+    fn status_line_says_ready_on_the_start_panel() {
+        let w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+        assert_eq!(status_line(&w.view()).hits, "Ready");
+    }
+
+    #[test]
     fn status_line_marks_an_incomplete_result_from_the_view_and_reports_query_errors() {
         let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
         w.send(Ev::QueryChanged("a".into()));

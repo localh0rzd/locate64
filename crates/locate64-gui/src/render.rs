@@ -350,7 +350,8 @@ pub fn row_view(row: &Row, columns: &[Column]) -> RowView {
 /// The status bar's texts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StatusLine {
-    /// "1,234 Hits" or "10k+ Hits - refine your Query"; empty while no result is shown.
+    /// "1,234 Hits" or "10k+ Hits - refine your Query"; "Ready" on the Start
+    /// panel; empty while a result is pending.
     pub hits: String,
     /// "..." while the result is not complete (pending or capped), from `ViewState::complete`.
     pub marker: String,
@@ -368,7 +369,12 @@ pub struct StatusLine {
 /// The status bar for `view`.
 pub fn status_line(view: &ViewState) -> StatusLine {
     StatusLine {
-        hits: view.status.as_ref().map(message_text).unwrap_or_default(),
+        hits: match (&view.status, view.mode) {
+            (Some(status), _) => message_text(status),
+            // TODO(fluent)
+            (None, Mode::StartPanel) => "Ready".to_string(),
+            (None, Mode::Results) => String::new(),
+        },
         // Only a search that is running or capped has a marker, not the Start panel.
         marker: if view.complete || view.mode != Mode::Results {
             String::new()

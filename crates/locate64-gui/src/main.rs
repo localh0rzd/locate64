@@ -655,6 +655,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
     #[cfg(not(unix))]
     drop(received_tx);
     let ui = MainWindow::new()?;
+    appearance_app::start_mono_font(&ui);
     // Links the guard received since launch, and the later ones. They run on
     // the UI thread once the loop starts, by when the link worker is up; with
     // no worker (the config did not load) the window just comes forward.

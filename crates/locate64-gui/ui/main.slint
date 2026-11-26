@@ -1,4 +1,5 @@
-import { Pal } from "pal.slint";
+import { Pal, Fonts } from "pal.slint";
+export { Fonts } from "pal.slint";
 import { ListView, Palette, CheckBox, Button, Slider, ScrollView } from "std-widgets.slint";
 export { SettingsWindow, SettingsLine, LineKind, Preset, ServerRowData } from "settings.slint";
 
@@ -276,6 +277,14 @@ component Chip inherits Rectangle {
             width: 12px;
             Icon { source: @image-url("icons/chevron.svg"); size: 12px; colorize: Pal.muted; }
         }
+        // The key being edited, so the bare input says what it sets.
+        if root.editing : Text {
+            text: root.data.name + ":";
+            font-size: 12.5px;
+            font-family: Fonts.mono;
+            color: Pal.muted;
+            vertical-alignment: center;
+        }
         if root.editing : TextInput {
             text: root.data.value;
             width: 120px;
@@ -400,15 +409,26 @@ component MenuItem inherits Rectangle {
     in property <bool> enabled: true;
     in property <string> tooltip;
     in property <bool> checked;
+    // Reserves the check column; set on every item of a menu with checks.
+    in property <bool> checkable;
     callback activated();
     callback hint(string);
     height: 28px;
     border-radius: 5px;
     background: ta.has-hover && root.enabled ? Pal.accent-weak : transparent;
+    // A fixed check column, so checked and unchecked labels line up.
+    if root.checkable : Text {
+        x: 8px;
+        width: 16px;
+        text: root.checked ? "\u{2713}" : "";
+        font-size: 13px;
+        vertical-alignment: center;
+        color: Pal.accent;
+    }
     Text {
-        x: 10px;
-        width: parent.width - 20px;
-        text: (root.checked ? "\u{2713}  " : "") + root.label;
+        x: root.checkable ? 26px : 10px;
+        width: parent.width - self.x - 10px;
+        text: root.label;
         font-size: 13px;
         overflow: elide;
         vertical-alignment: center;
@@ -602,6 +622,9 @@ export component MainWindow inherits Window {
     in property <string> preview-path;
     in property <string> preview-details;
     in property <string> preview-glyph;
+    in property <image> preview-icon;
+    in property <bool> preview-has-icon;
+    in property <bool> preview-folder;
     // The content of the focused Hit (content-access/10).
     /// Text, an archive listing or a notice.
     in property <string> preview-text;
@@ -754,11 +777,11 @@ export component MainWindow inherits Window {
                 // TODO(fluent)
                 view-menu := MenuTitle {
                     title: "View";
-                    MenuItem { label: "Details"; checked: root.view-mode == ViewKind.details; activated => { view-menu.close(); root.view-switched(ViewKind.details); } }
-                    MenuItem { label: "List"; checked: root.view-mode == ViewKind.list; activated => { view-menu.close(); root.view-switched(ViewKind.list); } }
-                    MenuItem { label: "Thumbnails"; checked: root.view-mode == ViewKind.thumbnails; activated => { view-menu.close(); root.view-switched(ViewKind.thumbnails); } }
-                    MenuItem { label: "Sources sidebar"; checked: !root.sidebar-collapsed; activated => { view-menu.close(); root.sidebar-toggled(); } }
-                    MenuItem { label: "Preview pane"; checked: root.preview-open; activated => { view-menu.close(); root.preview-toggled(); } }
+                    MenuItem { label: "Details"; checkable: true; checked: root.view-mode == ViewKind.details; activated => { view-menu.close(); root.view-switched(ViewKind.details); } }
+                    MenuItem { label: "List"; checkable: true; checked: root.view-mode == ViewKind.list; activated => { view-menu.close(); root.view-switched(ViewKind.list); } }
+                    MenuItem { label: "Thumbnails"; checkable: true; checked: root.view-mode == ViewKind.thumbnails; activated => { view-menu.close(); root.view-switched(ViewKind.thumbnails); } }
+                    MenuItem { label: "Sources sidebar"; checkable: true; checked: !root.sidebar-collapsed; activated => { view-menu.close(); root.sidebar-toggled(); } }
+                    MenuItem { label: "Preview pane"; checkable: true; checked: root.preview-open; activated => { view-menu.close(); root.preview-toggled(); } }
                 }
                 search-menu := MenuTitle {
                     title: "Search";
@@ -814,7 +837,7 @@ export component MainWindow inherits Window {
                             height: parent.height;
                             single-line: true;
                             vertical-alignment: center;
-                            font-family: "monospace";
+                            font-family: Fonts.mono;
                             font-size: 13.5px;
                             color: Pal.text;
                             text <=> root.query-text;
@@ -1176,7 +1199,7 @@ export component MainWindow inherits Window {
                                 }
                                 Text {
                                     text: saved.tooltip;
-                                    font-family: "monospace";
+                                    font-family: Fonts.mono;
                                     font-size: 12px;
                                     color: Pal.muted;
                                     overflow: elide;
@@ -1194,6 +1217,8 @@ export component MainWindow inherits Window {
             // The results: a header row over the list.
             VerticalLayout {
                 horizontal-stretch: 1;
+                // Keeps some results in view; the Preview pane gives way first.
+                min-width: 180px;
                 spacing: 0px;
                 if root.view-mode == ViewKind.details && !root.show-start && !root.show-message : Rectangle {
                     height: 29px;
@@ -1302,7 +1327,7 @@ export component MainWindow inherits Window {
                                             x: 0px;
                                             width: parent.width;
                                             text: h;
-                                            font-family: "monospace";
+                                            font-family: Fonts.mono;
                                             font-size: 12px;
                                             color: Pal.accent;
                                             overflow: elide;
@@ -1319,7 +1344,7 @@ export component MainWindow inherits Window {
                                         background: Math.mod(i, 2) == 1 ? Pal.zebra : transparent;
                                         HorizontalLayout {
                                             spacing: 12px;
-                                            Text { text: c.syntax; width: 150px; font-family: "monospace"; font-size: 12px; color: Pal.text; overflow: elide; vertical-alignment: center; }
+                                            Text { text: c.syntax; width: 150px; font-family: Fonts.mono; font-size: 12px; color: Pal.text; overflow: elide; vertical-alignment: center; }
                                             Text { text: c.text; horizontal-stretch: 1; font-size: 13px; color: Pal.muted; overflow: elide; vertical-alignment: center; }
                                         }
                                     }
@@ -1374,6 +1399,9 @@ export component MainWindow inherits Window {
                         for trow in root.tile-rows : HorizontalLayout {
                             height: root.tile-row-height;
                             padding-left: 10px;
+                            // The row's gap, split so the first row clears the header.
+                            padding-top: 6px;
+                            padding-bottom: 6px;
                             spacing: 12px;
                             alignment: start;
                             for tile in trow.tiles : Rectangle {
@@ -1444,8 +1472,6 @@ export component MainWindow inherits Window {
                             height: root.row-height;
                             property <color> row-bg: row.selected ? Pal.sel : Math.mod(i, 2) == 1 && root.view-mode == ViewKind.details ? Pal.zebra : Pal.panel;
                             background: row-bg;
-                            border-width: row.focused ? 1px : 0px;
-                            border-color: Pal.accent;
                             row-ta := TouchArea {
                                 pointer-event(e) => {
                                     if e.kind == PointerEventKind.move {
@@ -1527,6 +1553,11 @@ export component MainWindow inherits Window {
                                     Cell { x: 8px; width: parent.width - 16px; text: e; }
                                 }
                             }
+                            // The cursor outline, drawn over the cells (an ellipsis box would hide it).
+                            if row.focused : Rectangle {
+                                border-width: 1px;
+                                border-color: Pal.accent;
+                            }
                         }
                     }
                     // "N new above" pill: jumps to the top.
@@ -1570,20 +1601,31 @@ export component MainWindow inherits Window {
                 }
             }
             if root.preview-open : Rectangle {
-                width: root.live-preview-width;
+                // Drawn narrower than the set width (which is kept) when the
+                // window is too small to also show the results.
+                preferred-width: root.live-preview-width;
+                max-width: root.live-preview-width;
+                min-width: root.preview-min-width;
+                horizontal-stretch: 0;
                 background: Pal.panel;
                 clip: true;
                 VerticalLayout {
                     padding: 12px;
                     padding-left: 6px;
                     spacing: 8px;
-                    if root.preview-has-target && !root.preview-has-image : Rectangle {
+                    // The file-type art; a text preview shows only its text.
+                    if root.preview-has-target && !root.preview-has-image && root.preview-text == "" : Rectangle {
                         height: 150px;
                         background: Pal.panel2;
                         border-width: 1px;
                         border-color: Pal.border;
                         border-radius: 6px;
-                        Text { text: root.preview-glyph; color: Pal.muted; horizontal-alignment: center; vertical-alignment: center; }
+                        FileIcon {
+                            icon: root.preview-icon;
+                            has-icon: root.preview-has-icon;
+                            folder: root.preview-folder;
+                            size: 56px;
+                        }
                     }
                     if root.preview-has-target && root.preview-has-image : Image {
                         source: root.preview-image;
@@ -1623,7 +1665,7 @@ export component MainWindow inherits Window {
                                 y: 8px;
                                 width: parent.content-width - 16px;
                                 text: root.preview-text;
-                                font-family: "monospace";
+                                font-family: Fonts.mono;
                                 font-size: 11.5px;
                                 wrap: word-wrap;
                             }
@@ -1745,7 +1787,7 @@ export component MainWindow inherits Window {
             for text[i] in root.history-entries : Rectangle {
                 height: root.row-height;
                 background: i == root.history-highlight ? Pal.accent-weak : transparent;
-                Text { x: 8px; width: parent.width - 16px; text: text; font-family: "monospace"; font-size: 12.5px; vertical-alignment: center; overflow: elide; }
+                Text { x: 8px; width: parent.width - 16px; text: text; font-family: Fonts.mono; font-size: 12.5px; vertical-alignment: center; overflow: elide; }
                 TouchArea {
                     // Pressing, not clicking: focus must not leave the field first.
                     pointer-event(e) => {
