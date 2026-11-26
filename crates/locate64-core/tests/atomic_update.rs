@@ -2,11 +2,14 @@
 //! Atomic swap, Index versions, locking and failed-Update safety.
 use fs4::FileExt;
 use locate64_core::{
-    Config, Index, OpenError, Query, UpdateError, UpdateOptions, UpdateReport, lock_path,
-    open_index, update, update_with,
+    Config, Index, OpenError, Query, UpdateClock, UpdateError, UpdateOptions, UpdatePhase,
+    UpdateProgress, UpdateReport, lock_path, open_index, update, update_with,
 };
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 use tempfile::TempDir;
 
 struct Setup {
@@ -206,4 +209,191 @@ fn updating_a_database_leaves_files_of_a_database_with_a_dotted_name_alone() {
     }
     let idx = open_index(data.path(), "db.l64.tmp").unwrap();
     assert_eq!(idx.search(&Query::parse("a.txt").unwrap()).len(), 1);
+}
+
+fn tree_with_folders(s: &Setup) {
+    for d in ["a", "b", "c"] {
+        fs::create_dir(s.tree.path().join(d)).unwrap();
+        fs::write(s.tree.path().join(d).join("f.bin"), "12345").unwrap();
+    }
+}
+
+/// A clock that moves one second on every reading.
+fn ticking_clock() -> impl Fn() -> Duration + Sync {
+    let n = AtomicU64::new(0);
+    move || Duration::from_secs(n.fetch_add(1, Ordering::Relaxed))
+}
+
+#[test]
+fn progress_arrives_in_phase_order_with_growing_counts_and_ends_at_the_report() {
+    let s = setup();
+    tree_with_folders(&s);
+    let seen = Mutex::new(Vec::<UpdateProgress>::new());
+    let sink = |p: &UpdateProgress| seen.lock().unwrap().push(p.clone());
+    let clock = ticking_clock();
+    let config = config_for(s.tree.path());
+    let report = update_with(
+        config.database("test").unwrap(),
+        s.data.path(),
+        &UpdateOptions::default().progress(&sink).clock(&clock),
+    )
+    .unwrap();
+
+    let seen = seen.into_inner().unwrap();
+    let phases: Vec<_> = seen.iter().map(|p| p.phase).collect();
+    assert!(phases.windows(2).all(|w| w[0] <= w[1]), "{phases:?}");
+    for phase in [
+        UpdatePhase::Scanning,
+        UpdatePhase::Building,
+        UpdatePhase::Writing,
+    ] {
+        assert!(phases.contains(&phase), "{phases:?}");
+    }
+    for w in seen.windows(2) {
+        assert!(w[0].files <= w[1].files && w[0].folders <= w[1].folders);
+        assert!(w[0].bytes <= w[1].bytes && w[0].errors <= w[1].errors);
+    }
+    let last = seen.last().unwrap();
+    assert_eq!(last.phase, UpdatePhase::Writing);
+    assert_eq!((last.files, last.folders, last.bytes), (4, 4, 5 * 3 + 1));
+    assert_eq!((last.files + last.folders) as usize, report.entries());
+    assert_eq!(last.errors, 0);
+    assert!(!last.recent_dir.is_empty());
+}
+
+#[test]
+fn sink_calls_while_scanning_are_throttled_by_the_injected_clock() {
+    let s = setup();
+    tree_with_folders(&s);
+    let config = config_for(s.tree.path());
+    let count_calls = |clock: UpdateClock<'_>| {
+        let calls = AtomicU64::new(0);
+        let sink = |_: &UpdateProgress| {
+            calls.fetch_add(1, Ordering::Relaxed);
+        };
+        update_with(
+            config.database("test").unwrap(),
+            s.data.path(),
+            &UpdateOptions::default().progress(&sink).clock(clock),
+        )
+        .unwrap();
+        calls.load(Ordering::Relaxed)
+    };
+    // Time stands still: only the three phase changes.
+    assert_eq!(count_calls(&|| Duration::from_secs(5)), 3);
+    // Time moves on: scanning snapshots in between.
+    assert!(count_calls(&ticking_clock()) > 3);
+}
+
+fn index_bytes(s: &Setup) -> Vec<u8> {
+    fs::read(s.data.path().join("test.l64")).unwrap()
+}
+
+fn assert_no_temp_debris(s: &Setup) {
+    let left: Vec<_> = fs::read_dir(s.data.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(left.iter().all(|n| !n.contains(".tmp")), "{left:?}");
+}
+
+#[test]
+fn a_flag_set_before_the_update_cancels_it_and_keeps_the_previous_index() {
+    let s = setup();
+    run(&s).unwrap();
+    let before = index_bytes(&s);
+    fs::write(s.tree.path().join("new.txt"), "x").unwrap();
+    let flag = AtomicBool::new(true);
+    let config = config_for(s.tree.path());
+    let err = update_with(
+        config.database("test").unwrap(),
+        s.data.path(),
+        &UpdateOptions::default().cancel(&flag),
+    )
+    .unwrap_err();
+    assert!(matches!(err, UpdateError::Cancelled), "{err}");
+    assert_eq!(index_bytes(&s), before);
+    assert_no_temp_debris(&s);
+    // The lock was released.
+    run(&s).unwrap();
+}
+
+#[test]
+fn a_flag_set_during_the_scan_cancels_it_and_keeps_the_previous_index() {
+    let s = setup();
+    tree_with_folders(&s);
+    run(&s).unwrap();
+    let before = index_bytes(&s);
+    let flag = AtomicBool::new(false);
+    let sink = |p: &UpdateProgress| {
+        if p.phase == UpdatePhase::Scanning && !p.recent_dir.is_empty() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        assert_eq!(p.phase, UpdatePhase::Scanning, "scan should have stopped");
+    };
+    let clock = ticking_clock();
+    let config = config_for(s.tree.path());
+    let err = update_with(
+        config.database("test").unwrap(),
+        s.data.path(),
+        &UpdateOptions::default()
+            .progress(&sink)
+            .cancel(&flag)
+            .clock(&clock),
+    )
+    .unwrap_err();
+    assert!(matches!(err, UpdateError::Cancelled), "{err}");
+    assert_eq!(index_bytes(&s), before);
+    assert_no_temp_debris(&s);
+    run(&s).unwrap();
+}
+
+#[test]
+fn nested_roots_end_with_a_snapshot_equal_to_the_report() {
+    let s = setup();
+    let inner = TempDir::new().unwrap();
+    fs::write(inner.path().join("deep.txt"), "123").unwrap();
+    let config = Config::parse(&format!(
+        "[databases.test]\n\
+         [[databases.test.roots]]\nscan_path = '{}'\npublished_path = '/top'\n\
+         [[databases.test.roots]]\nscan_path = '{}'\npublished_path = '/top/x/y/inner'\n",
+        s.tree.path().display(),
+        inner.path().display()
+    ))
+    .unwrap();
+    let seen = Mutex::new(Vec::<UpdateProgress>::new());
+    let sink = |p: &UpdateProgress| seen.lock().unwrap().push(p.clone());
+    let report = update_with(
+        config.database("test").unwrap(),
+        s.data.path(),
+        &UpdateOptions::default().progress(&sink),
+    )
+    .unwrap();
+    let seen = seen.into_inner().unwrap();
+    let last = seen.last().unwrap();
+    assert_eq!((last.files + last.folders) as usize, report.entries());
+    assert_eq!(last.bytes, 1 + 3);
+}
+
+#[test]
+fn a_flag_set_while_building_cancels_without_writing() {
+    let s = setup();
+    run(&s).unwrap();
+    let before = index_bytes(&s);
+    let flag = AtomicBool::new(false);
+    let sink = |p: &UpdateProgress| {
+        if p.phase == UpdatePhase::Building {
+            flag.store(true, Ordering::Relaxed);
+        }
+    };
+    let config = config_for(s.tree.path());
+    let err = update_with(
+        config.database("test").unwrap(),
+        s.data.path(),
+        &UpdateOptions::default().progress(&sink).cancel(&flag),
+    )
+    .unwrap_err();
+    assert!(matches!(err, UpdateError::Cancelled), "{err}");
+    assert_eq!(index_bytes(&s), before);
+    assert_no_temp_debris(&s);
 }

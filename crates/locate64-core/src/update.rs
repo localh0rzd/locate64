@@ -7,8 +7,11 @@
 
 use crate::config::DatabaseDef;
 use crate::index::{BuildError, IndexBuilder};
-use crate::scanner::{ErrorReport, ScanError, scan};
+use crate::scanner::{ErrorReport, ScanError, ScanStop, scan_tracked};
+use crate::update_progress::Tracker;
+pub use crate::update_progress::{ProgressSink, UpdateClock, UpdatePhase, UpdateProgress};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 /// What an Update did.
 #[derive(Debug)]
@@ -51,6 +54,8 @@ pub enum UpdateError {
     Lock(std::io::Error),
     /// Another Update of the same Database holds the lock (and `wait` was off).
     Locked,
+    /// Stopped by the cancel flag; nothing was written.
+    Cancelled,
 }
 
 impl std::fmt::Display for UpdateError {
@@ -61,6 +66,7 @@ impl std::fmt::Display for UpdateError {
             UpdateError::Io(e) => write!(f, "cannot write index: {e}"),
             UpdateError::Lock(e) => write!(f, "cannot lock database: {e}"),
             UpdateError::Locked => write!(f, "another update of this database is running"),
+            UpdateError::Cancelled => write!(f, "update cancelled"),
         }
     }
 }
@@ -91,12 +97,45 @@ pub fn lock_path(data_dir: &Path, database: &str) -> PathBuf {
 }
 
 /// How an Update behaves.
-#[derive(Debug, Default, Clone)]
-pub struct UpdateOptions {
+#[derive(Default, Clone)]
+pub struct UpdateOptions<'a> {
     wait: bool,
+    sink: Option<ProgressSink<'a>>,
+    cancel: Option<&'a AtomicBool>,
+    clock: Option<UpdateClock<'a>>,
 }
 
-impl UpdateOptions {
+impl std::fmt::Debug for UpdateOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateOptions")
+            .field("wait", &self.wait)
+            .field("sink", &self.sink.is_some())
+            .field("cancel", &self.cancel.is_some())
+            .field("clock", &self.clock.is_some())
+            .finish()
+    }
+}
+
+impl<'a> UpdateOptions<'a> {
+    /// Receive [`UpdateProgress`] snapshots: at most about four a second
+    /// while scanning, and one at each phase change.
+    pub fn progress(mut self, sink: ProgressSink<'a>) -> Self {
+        self.sink = Some(sink);
+        self
+    }
+
+    /// Stop the Update with [`UpdateError::Cancelled`] once this is set.
+    pub fn cancel(mut self, flag: &'a AtomicBool) -> Self {
+        self.cancel = Some(flag);
+        self
+    }
+
+    /// The clock that throttles the sink (time since any fixed point).
+    pub fn clock(mut self, clock: UpdateClock<'a>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
     /// Wait for a running Update of the same Database instead of failing
     /// with [`UpdateError::Locked`].
     pub fn wait(mut self, wait: bool) -> Self {
@@ -119,6 +158,9 @@ fn new_index_version() -> u64 {
     h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
     h.finish()
 }
+
+/// Entries added to the builder between cancel checks.
+const BUILD_CANCEL_CHECK_EVERY: usize = 8192;
 
 /// Scans the Database's Roots and stores a new Index in `data_dir`.
 /// Fails with [`UpdateError::Locked`] if another Update is running.
@@ -154,7 +196,14 @@ pub fn update_with(
     crate::fsutil::remove_tmp_debris(&final_path);
     crate::fsutil::remove_tmp_debris(&crate::index::totals_cache_path(&final_path));
 
-    let scanned = scan(db).map_err(UpdateError::Scan)?;
+    let track = Tracker::new(options.sink, options.cancel, options.clock);
+    track.emit(UpdatePhase::Scanning);
+    let scanned = scan_tracked(db, &track).map_err(|e| match e {
+        ScanStop::Failed(e) => UpdateError::Scan(e),
+        ScanStop::Cancelled => UpdateError::Cancelled,
+    })?;
+    track.correct(&scanned.entries, scanned.errors.paths());
+    track.emit(UpdatePhase::Building);
     let scanned_entries = scanned.entries.len();
     let index_version = new_index_version();
     let mut builder = IndexBuilder::new().version(index_version);
@@ -162,11 +211,18 @@ pub fn update_with(
     if let Some(id) = db.transform_id() {
         builder = builder.transform_id(id);
     }
-    for e in scanned.entries {
+    for (i, e) in scanned.entries.into_iter().enumerate() {
+        if i % BUILD_CANCEL_CHECK_EVERY == 0 && track.cancelled() {
+            return Err(UpdateError::Cancelled);
+        }
         builder.add(e);
     }
     let built = builder.build_report().map_err(UpdateError::Build)?;
 
+    if track.cancelled() {
+        return Err(UpdateError::Cancelled);
+    }
+    track.emit(UpdatePhase::Writing);
     crate::fsutil::atomic_write(&final_path, &built.bytes).map_err(UpdateError::Io)?;
 
     Ok(UpdateReport {

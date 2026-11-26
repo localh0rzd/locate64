@@ -34,6 +34,8 @@ pub use text::nfc;
 mod transform;
 #[cfg(feature = "native")]
 mod update;
+#[cfg(feature = "native")]
+mod update_progress;
 
 pub use civil::{CivilTime, civil_from_unix};
 pub use config::{
@@ -72,6 +74,6 @@ pub use search::{Direction, Order, SearchContext, SearchOptions, SortKey, name_e
 pub use server_token::{normalise_server_url, token_file_path};
 #[cfg(feature = "native")]
 pub use update::{
-    UpdateError, UpdateOptions, UpdateReport, default_data_dir, index_files, index_path, lock_path,
-    update, update_with,
+    ProgressSink, UpdateClock, UpdateError, UpdateOptions, UpdatePhase, UpdateProgress,
+    UpdateReport, default_data_dir, index_files, index_path, lock_path, update, update_with,
 };

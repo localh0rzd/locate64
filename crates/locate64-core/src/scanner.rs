@@ -7,6 +7,7 @@ use crate::config::{DatabaseDef, RootDef};
 use crate::exclude::ExclusionMatcher;
 use crate::index::{Entry, EntryFlags, EntryKind, last_segment, normalise, parent_path};
 use crate::text::nfc;
+use crate::update_progress::Tracker;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fs::{self, Metadata};
@@ -80,7 +81,17 @@ pub struct ScanResult {
     pub errors: ErrorReport,
 }
 
+/// Children handled between cancel checks inside one directory.
+const CANCEL_CHECK_EVERY: usize = 10_000;
+
+/// Why a controlled scan stopped.
+pub(crate) enum ScanStop {
+    Failed(ScanError),
+    Cancelled,
+}
+
 struct Ctx<'a> {
+    track: &'a Tracker<'a>,
     exclude: &'a ExclusionMatcher,
     one_filesystem: bool,
     root_device: Option<u64>,
@@ -90,6 +101,7 @@ struct Ctx<'a> {
 
 impl Ctx<'_> {
     fn error(&self, path: &Path, message: impl ToString) {
+        self.track.count_error();
         self.errors.lock().unwrap().push(PathError {
             path: path.display().to_string(),
             message: message.to_string(),
@@ -115,12 +127,25 @@ struct RootScan {
 /// directory has the same Published path as a file or symlink of another Root,
 /// the directory wins.
 pub fn scan(db: &DatabaseDef) -> Result<ScanResult, ScanError> {
+    match scan_tracked(db, &Tracker::new(None, None, None)) {
+        Ok(r) => Ok(r),
+        Err(ScanStop::Failed(e)) => Err(e),
+        Err(ScanStop::Cancelled) => unreachable!("no cancel flag"),
+    }
+}
+
+/// [`scan`] counting into `track` and stopping when its flag is set.
+pub(crate) fn scan_tracked(db: &DatabaseDef, track: &Tracker) -> Result<ScanResult, ScanStop> {
     let one_fs = db.one_filesystem();
-    let mut scans = db
+    let scans = db
         .roots()
         .par_iter()
-        .map(|root| scan_root(root, one_fs))
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|root| scan_root(root, one_fs, track))
+        .collect::<Result<Vec<_>, _>>();
+    if track.cancelled() {
+        return Err(ScanStop::Cancelled);
+    }
+    let mut scans = scans.map_err(ScanStop::Failed)?;
 
     let mut errors: Vec<PathError> = Vec::new();
     for r in &mut scans {
@@ -223,7 +248,7 @@ fn missing_ancestors(published: &str, have: &HashMap<String, bool>) -> Vec<Entry
         .collect()
 }
 
-fn scan_root(root: &RootDef, one_filesystem: bool) -> Result<RootScan, ScanError> {
+fn scan_root(root: &RootDef, one_filesystem: bool, track: &Tracker) -> Result<RootScan, ScanError> {
     let fail = |source| ScanError {
         root: root.scan_path().to_path_buf(),
         source,
@@ -237,6 +262,7 @@ fn scan_root(root: &RootDef, one_filesystem: bool) -> Result<RootScan, ScanError
     fs::read_dir(root.scan_path()).map_err(fail)?;
 
     let ctx = Ctx {
+        track,
         exclude: root.exclude_matcher(),
         one_filesystem,
         root_device: device(&meta),
@@ -244,10 +270,9 @@ fn scan_root(root: &RootDef, one_filesystem: bool) -> Result<RootScan, ScanError
         errors: Mutex::new(Vec::new()),
     };
     let published = normalise(root.published_path());
-    ctx.entries
-        .lock()
-        .unwrap()
-        .push(dir_entry(published.to_string(), &meta));
+    let root_entry = dir_entry(published.to_string(), &meta);
+    track.count(&root_entry);
+    ctx.entries.lock().unwrap().push(root_entry);
     // Directories are scheduled as separate tasks, so tree depth does not
     // translate into stack depth.
     rayon::scope(|s| {
@@ -273,6 +298,11 @@ fn walk<'s>(
     published: String,
     rel: String,
 ) {
+    if ctx.track.cancelled() {
+        return;
+    }
+    ctx.track.enter(&published);
+    ctx.track.tick();
     let read = match fs::read_dir(&dir) {
         Ok(rd) => rd,
         Err(err) => {
@@ -281,7 +311,13 @@ fn walk<'s>(
         }
     };
     let mut found = Vec::new();
-    for child in read {
+    for (i, child) in read.enumerate() {
+        if i % CANCEL_CHECK_EVERY == CANCEL_CHECK_EVERY - 1 {
+            if ctx.track.cancelled() {
+                break;
+            }
+            ctx.track.tick();
+        }
         let child = match child {
             Ok(c) => c,
             Err(err) => {
@@ -316,7 +352,9 @@ fn walk<'s>(
         } else {
             format!("{published}/{name}")
         };
-        found.push(entry_for(child_published.clone(), &name, &meta));
+        let entry = entry_for(child_published.clone(), &name, &meta);
+        ctx.track.count(&entry);
+        found.push(entry);
         let descend = meta.is_dir()
             && !(ctx.one_filesystem
                 && ctx.root_device.is_some()

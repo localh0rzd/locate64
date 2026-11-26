@@ -4,9 +4,13 @@
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Snapshots arrive in phase order with monotonic counts; the last one matches the `UpdateReport`
-- [ ] Sink calls are throttled (driven by an injectable clock, not sleeps)
-- [ ] A flag set before or during the scan gives `Cancelled`; the previous Index file is byte-identical and no temp file remains
-- [ ] `update`/`update_with` without sink and flag behave as before
+- [x] Snapshots arrive in phase order with monotonic counts; the last one matches the `UpdateReport`
+- [x] Sink calls are throttled (driven by an injectable clock, not sleeps)
+- [x] A flag set before or during the scan gives `Cancelled`; the previous Index file is byte-identical and no temp file remains
+- [x] `update`/`update_with` without sink and flag behave as before
+
+## Comments
+
+Building cannot be stopped while `build_report` runs, so the cancel flag is checked right after it, before the write.
