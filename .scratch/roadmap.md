@@ -64,3 +64,7 @@ Result: the desktop GUI searches local Databases and a Server together.
 ## After that
 
 Everything else in blocker order, roughly: the rest of server (09, 10, 11, 12, 14, 15), folder-size/09–12, the rest of search-window (08, 13, 14, 15, 16 final, 17), settings-window, desktop-integration, export-sync, content-access, packaging-deployment.
+
+## Update control
+
+`.scratch/update-control/`: 01 → 02, 03, 04 (independent of each other) → 05 → 06; 07 needs 03, 04, search-window/17 and settings-window/17.

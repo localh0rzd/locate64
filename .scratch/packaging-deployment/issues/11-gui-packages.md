@@ -10,3 +10,7 @@
 - [ ] Windows CI: silent install registers the protocol; uninstall with the cleanup option removes protocol and schedule
 - [ ] The AppImage starts on a clean Linux CI image (smoke test with a virtual display)
 - [ ] Linux first-run prompt emits the register and schedule commands only on consent
+
+## Comments
+
+- From update-control (ADR-0012): the GUI runs every local Update as a `locate64 update` process found next to its own executable, so each GUI package must ship the `locate64` CLI binary beside `locate64-gui`.

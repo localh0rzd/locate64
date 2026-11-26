@@ -47,8 +47,12 @@ The total size of all Entries under a directory that the viewer can see, derived
 _Avoid_: directory size, du size, disk usage
 
 **Update**:
-A scan that produces a new Index version of a Database.
+A scan that produces a new Index version of a Database. It ends succeeded, failed or cancelled. A cancelled Update was stopped on request and, like a failed one, leaves the previous Index version in place.
 _Avoid_: refresh, reindex, sync
+
+**Update progress**:
+A running Update's live snapshot: phase (scanning, building, writing), files and folders scanned, their total size, a recently scanned directory, errors so far and start time. Percent and time left are only estimates from the previous Update.
+_Avoid_: status, indexing state
 
 **Transform**:
 An ICU text transform (e.g. accent folding, transliteration) configured per Database and applied to names at Update time.
