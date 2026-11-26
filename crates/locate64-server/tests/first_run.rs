@@ -256,7 +256,7 @@ async fn the_seed_file_alone_can_set_everything() {
             "transform": "und-t-und-latn-d0-ascii", "schedule": null, "remap_suggestions": [],
             "managed_by": "seed", "schedule_managed_by": null,
             "one_filesystem": false,
-            "roots": [{"scan_path": "/mnt/a", "published_path": "/srv/a", "exclude": ["*.tmp"]}],
+            "roots": [{"scan_path": "/mnt/a", "published_path": "/srv/a", "exclude": ["*.tmp"], "global_exclude": true}],
         }])
     );
 }
@@ -301,8 +301,8 @@ async fn environment_variables_replace_or_override_each_seed_setting() {
             "name": "shares", "transform": null, "schedule": null, "remap_suggestions": [], "one_filesystem": true,
             "managed_by": "env", "schedule_managed_by": null,
             "roots": [
-                {"scan_path": "/mnt/b", "published_path": "/srv/b", "exclude": ["*.tmp", "cache"]},
-                {"scan_path": "/mnt/c", "published_path": "/mnt/c", "exclude": ["*.tmp", "cache"]},
+                {"scan_path": "/mnt/b", "published_path": "/srv/b", "exclude": ["*.tmp", "cache"], "global_exclude": true},
+                {"scan_path": "/mnt/c", "published_path": "/mnt/c", "exclude": ["*.tmp", "cache"], "global_exclude": true},
             ],
         })
     );
@@ -772,4 +772,186 @@ async fn an_environment_admin_password_is_reported_as_env() {
         entry(&s.users("from-env").await, "admin")["managed"]["password"],
         "env"
     );
+}
+
+impl Running {
+    async fn exclude(&self, password: &str) -> Value {
+        let token = self.token(password).await;
+        let r = self
+            .http
+            .get(self.url("/api/v1/admin/exclude"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        r.json().await.unwrap()
+    }
+
+    async fn put_exclude(&self, password: &str, patterns: Value) -> (u16, Value) {
+        let token = self.token(password).await;
+        let r = self
+            .http
+            .put(self.url("/api/v1/admin/exclude"))
+            .bearer_auth(token)
+            .json(&json!({"patterns": patterns}))
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+}
+
+fn exclude_vars(state: &Path, extra: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
+    let mut pairs = vec![
+        ("LOCATE64_DATA_DIR", toml_path(state)),
+        ("LOCATE64_BIND", "127.0.0.1:0".into()),
+    ];
+    pairs.extend(extra.iter().map(|(k, v)| (*k, v.to_string())));
+    env(&pairs)
+}
+
+#[tokio::test]
+async fn the_global_exclusion_list_is_editable_until_the_seed_or_environment_manages_it() {
+    let state = tempfile::tempdir().unwrap();
+    let file = "admin_password = 'pw'\n";
+    let s = start(ServerOptions::resolve(Some(file), &exclude_vars(state.path(), &[])).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        s.exclude("pw").await,
+        json!({"patterns": [], "managed_by": null})
+    );
+    let (status, body) = s
+        .put_exclude("pw", json!(["node_modules/", "/build"]))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({"patterns": ["node_modules/", "/build"], "managed_by": null})
+    );
+    // an unmanaged list survives a restart
+    drop(s);
+    let s = start(ServerOptions::resolve(Some(file), &exclude_vars(state.path(), &[])).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        s.exclude("pw").await["patterns"],
+        json!(["node_modules/", "/build"])
+    );
+
+    let (status, body) = s.put_exclude("pw", json!(["ok", "[", ""])).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["code"], "invalid_exclude");
+    let errors = body["args"]["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 2);
+    assert_eq!(errors[0]["field"], "patterns[1]");
+    assert!(errors[0]["problem"].as_str().unwrap().contains('['));
+    assert_eq!(errors[1]["field"], "patterns[2]");
+    // nothing was saved
+    assert_eq!(
+        s.exclude("pw").await["patterns"],
+        json!(["node_modules/", "/build"])
+    );
+}
+
+#[tokio::test]
+async fn a_seeded_global_list_is_managed_by_the_seed_and_refuses_edits() {
+    let state = tempfile::tempdir().unwrap();
+    let file = "admin_password = 'pw'\nexclude = ['.git/', '*.tmp']\n";
+    let s = start(ServerOptions::resolve(Some(file), &exclude_vars(state.path(), &[])).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        s.exclude("pw").await,
+        json!({"patterns": [".git/", "*.tmp"], "managed_by": "seed"})
+    );
+    let (status, body) = s.put_exclude("pw", json!(["other"])).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["code"], "exclude_managed");
+    assert_eq!(s.exclude("pw").await["patterns"], json!([".git/", "*.tmp"]));
+    drop(s);
+
+    // a managed list is overwritten on every start, and an empty one clears it
+    let file = "admin_password = 'pw'\nexclude = []\n";
+    let s = start(ServerOptions::resolve(Some(file), &exclude_vars(state.path(), &[])).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        s.exclude("pw").await,
+        json!({"patterns": [], "managed_by": "seed"})
+    );
+}
+
+#[tokio::test]
+async fn the_environment_list_beats_the_seed_and_an_empty_variable_is_unset() {
+    let state = tempfile::tempdir().unwrap();
+    let file = "admin_password = 'pw'\nexclude = ['.git/']\n";
+    let vars = exclude_vars(
+        state.path(),
+        &[("LOCATE64_EXCLUDE", " node_modules/ , /build ")],
+    );
+    let s = start(ServerOptions::resolve(Some(file), &vars).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        s.exclude("pw").await,
+        json!({"patterns": ["node_modules/", "/build"], "managed_by": "env"})
+    );
+    assert_eq!(s.put_exclude("pw", json!([])).await.0, 409);
+    drop(s);
+
+    let vars = exclude_vars(state.path(), &[("LOCATE64_EXCLUDE", "")]);
+    let s = start(ServerOptions::resolve(Some(file), &vars).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        s.exclude("pw").await,
+        json!({"patterns": [".git/"], "managed_by": "seed"})
+    );
+}
+
+#[tokio::test]
+async fn an_environment_value_without_a_pattern_counts_as_unset() {
+    let state = tempfile::tempdir().unwrap();
+    let file = "admin_password = 'pw'\nexclude = ['.git/']\n";
+    for blank in [",", " , "] {
+        let vars = exclude_vars(state.path(), &[("LOCATE64_EXCLUDE", blank)]);
+        let s = start(ServerOptions::resolve(Some(file), &vars).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            s.exclude("pw").await,
+            json!({"patterns": [".git/"], "managed_by": "seed"})
+        );
+    }
+}
+
+#[test]
+fn an_invalid_environment_pattern_stops_the_server_naming_it() {
+    let state = tempfile::tempdir().unwrap();
+    let vars = exclude_vars(state.path(), &[("LOCATE64_EXCLUDE", "ok,[")]);
+    let Err(e) = ServerOptions::resolve(None, &vars) else {
+        panic!("an invalid pattern must be refused");
+    };
+    let text = e.to_string();
+    assert!(
+        text.contains("global exclusion list") && text.contains('['),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_seeded_root_can_opt_out_of_the_global_list() {
+    let state = tempfile::tempdir().unwrap();
+    let file = "admin_password = 'pw'\nexclude = ['.git/']\n\
+        [databases.d]\n\
+        [[databases.d.roots]]\nscan_path = '/mnt/a'\nglobal_exclude = false\n\
+        [[databases.d.roots]]\nscan_path = '/mnt/b'\n";
+    let s = start(ServerOptions::resolve(Some(file), &exclude_vars(state.path(), &[])).unwrap())
+        .await
+        .unwrap();
+    let dbs = s.databases("pw").await;
+    assert_eq!(entry(&dbs, "d")["roots"][0]["global_exclude"], false);
+    assert_eq!(entry(&dbs, "d")["roots"][1]["global_exclude"], true);
 }

@@ -342,6 +342,14 @@ pub struct Seed {
     /// `disabled`, `rules`) is made to match the seed on every start; what it
     /// leaves out is left alone.
     pub users: Vec<SeedUser>,
+    /// The Global exclusion list, applied to every Root of every Database.
+    /// `None` leaves the stored list alone and editable; a stated list (even
+    /// an empty one) is made the stored one on every start and is read-only
+    /// in the Admin API. If the seed or variable is later removed, the last
+    /// stored list stays and becomes editable.
+    pub exclude: Option<Vec<String>>,
+    /// `exclude` came from `LOCATE64_EXCLUDE` (reported as `managed_by: env`).
+    pub exclude_from_env: bool,
 }
 
 /// A User to register.
@@ -374,6 +382,8 @@ pub struct SeedRoot {
     pub scan_path: PathBuf,
     pub published_path: String,
     pub exclude: Vec<String>,
+    /// Whether the Server's Global exclusion list also applies to the Root.
+    pub global_exclude: bool,
 }
 
 /// A Database to register.

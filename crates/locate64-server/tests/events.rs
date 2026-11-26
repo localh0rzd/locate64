@@ -152,6 +152,7 @@ async fn harness_with(events: EventSettings, updates: UpdateSettings) -> Harness
                     scan_path: scan,
                     published_path: "/r".into(),
                     exclude: vec![],
+                    global_exclude: true,
                 }],
                 ..SeedDatabase::default()
             }
@@ -194,6 +195,7 @@ async fn harness_with(events: EventSettings, updates: UpdateSettings) -> Harness
                             }]),
                         },
                     ],
+                    ..Seed::default()
                 },
             )
         },

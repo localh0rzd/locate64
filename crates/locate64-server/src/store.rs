@@ -116,7 +116,7 @@ pub enum UserChanged {
 }
 
 /// The latest schema version (`PRAGMA user_version`).
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 /// Brings the database up to [`SCHEMA_VERSION`] in one immediate
 /// transaction (so two starts cannot migrate at once); the version is read
@@ -275,6 +275,14 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
              PRAGMA user_version = 8;",
         )?;
     }
+    if version < 9 {
+        // Server-wide settings as key/value text; the Global exclusion list
+        // is a JSON array under `global_exclude`.
+        tx.execute_batch(
+            "CREATE TABLE server_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             PRAGMA user_version = 9;",
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -366,6 +374,10 @@ pub struct StoredRoot {
     pub scan_path: PathBuf,
     pub published_path: String,
     pub exclude: Vec<String>,
+    /// Whether the Global exclusion list applies to the Root (stored Roots
+    /// from before the list existed have it).
+    #[serde(default = "crate::definitions::default_global_exclude")]
+    pub global_exclude: bool,
 }
 
 /// A suggested Remap rule (ADR-0006): a prefix of a Published path and the
@@ -387,6 +399,9 @@ pub struct StoredDatabase {
     pub schedule: Option<String>,
     pub remap_suggestions: Vec<StoredRemap>,
 }
+
+/// The `server_settings` key of the Global exclusion list.
+const GLOBAL_EXCLUDE_KEY: &str = "global_exclude";
 
 const DATABASE_COLUMNS: &str =
     "name, transform, one_filesystem, roots, schedule, remap_suggestions";
@@ -585,6 +600,7 @@ impl Store {
                     scan_path: r.scan_path.clone(),
                     published_path: r.published_path.clone(),
                     exclude: r.exclude.clone(),
+                    global_exclude: r.global_exclude,
                 })
                 .collect();
             let roots =
@@ -610,6 +626,20 @@ impl Store {
                 )
                 .map_err(store_err)?;
             }
+        }
+        if let Some(list) = &seed.exclude {
+            // a seed built in code is checked here; `resolve` checks its own earlier
+            locate64_core::compile_exclusions(list).map_err(|e| StartError::Seed {
+                entity: "global exclusion list".into(),
+                problem: e.to_string(),
+            })?;
+            let text = serde_json::to_string(list).map_err(|e| StartError::Store(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO server_settings (key, value) VALUES (?2, ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![text, GLOBAL_EXCLUDE_KEY],
+            )
+            .map_err(store_err)?;
         }
         for user in &seed.users {
             let entity = format!("user `{}`", user.name);
@@ -714,6 +744,36 @@ impl Store {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// The Server's Global exclusion list (empty when none was set).
+    pub fn global_exclude(&self) -> Result<Vec<String>, StoreError> {
+        let text: Option<String> = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM server_settings WHERE key = ?1",
+                params![GLOBAL_EXCLUDE_KEY],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match text {
+            None => Ok(Vec::new()),
+            Some(t) => serde_json::from_str(&t)
+                .map_err(|e| StoreError(format!("corrupt global exclusion list: {e}"))),
+        }
+    }
+
+    /// Replaces the Server's Global exclusion list (not validated here).
+    pub fn set_global_exclude(&self, patterns: &[String]) -> Result<(), StoreError> {
+        let text = serde_json::to_string(patterns).map_err(|e| StoreError(e.to_string()))?;
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO server_settings (key, value) VALUES (?2, ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![text, GLOBAL_EXCLUDE_KEY],
+        )?;
         Ok(())
     }
 

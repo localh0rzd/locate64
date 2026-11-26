@@ -670,7 +670,9 @@ fn open_entry(
         .database_definition(database)?
         .ok_or_else(ApiError::not_found)?;
     // the Root definitions as they are now, with their compiled exclusions
-    let definition = crate::definitions::database_def(&stored).map_err(|_| ApiError::internal())?;
+    let global = app.store.global_exclude()?;
+    let definition =
+        crate::definitions::database_def(&stored, &global).map_err(|_| ApiError::internal())?;
     // The Roots in the order the scan lets them win a Published path; the
     // first that has the file (and does not exclude it) is its source. If
     // the winning Root's file was deleted after the Update, a shadowed file

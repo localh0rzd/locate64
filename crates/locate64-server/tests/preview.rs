@@ -213,6 +213,7 @@ async fn harness() -> Harness {
                 scan_path: scan,
                 published_path: "/pub".into(),
                 exclude: vec![],
+                global_exclude: true,
             }],
             ..SeedDatabase::default()
         }],
@@ -231,6 +232,7 @@ async fn harness() -> Harness {
                 ],
             ),
         ],
+        ..Seed::default()
     };
     let mut options = ServerOptions::new(state.path().to_path_buf(), seed);
     options.content = ContentSettings {

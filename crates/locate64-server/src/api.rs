@@ -115,6 +115,8 @@ pub struct ManagedUser {
 pub struct Managed {
     databases: std::collections::HashMap<String, DatabaseManaged>,
     users: std::collections::HashMap<String, ManagedUser>,
+    /// What manages the Global exclusion list.
+    exclude: Option<ManagedBy>,
 }
 
 impl Managed {
@@ -122,7 +124,10 @@ impl Managed {
     /// password came from the environment rather than the seed file.
     pub fn of(seed: &crate::Seed, admin_password_from_env: bool) -> Managed {
         let by = |env: bool| if env { ManagedBy::Env } else { ManagedBy::Seed };
-        let mut m = Managed::default();
+        let mut m = Managed {
+            exclude: seed.exclude.as_ref().map(|_| by(seed.exclude_from_env)),
+            ..Managed::default()
+        };
         for db in &seed.databases {
             m.databases.insert(
                 db.name.clone(),
@@ -153,6 +158,11 @@ impl Managed {
             );
         }
         m
+    }
+
+    /// What manages the Global exclusion list; nothing when it is editable.
+    pub fn exclude(&self) -> Option<ManagedBy> {
+        self.exclude
     }
 
     /// What manages the Database; nothing for one the seed does not define.

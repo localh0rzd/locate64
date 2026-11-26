@@ -8,7 +8,7 @@
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] A Server Update skips paths matching the global list in every Database
 - [ ] `global_exclude = false` on a Root (seed or admin PUT) opts it out

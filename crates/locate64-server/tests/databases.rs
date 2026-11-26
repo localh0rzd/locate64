@@ -62,6 +62,7 @@ async fn harness() -> Harness {
         scan_path: "/scan/main".into(),
         published_path: "/r".into(),
         exclude: vec![],
+        global_exclude: true,
     };
     let seed = Seed {
         admin_password: Some("pw".into()),
@@ -97,6 +98,7 @@ async fn harness() -> Harness {
                 rule("main", Some("/r/pub/secret"), Effect::Deny),
             ]),
         }],
+        ..Seed::default()
     };
     let server = Server::start(ServerOptions::new(state.path().to_path_buf(), seed))
         .await
@@ -583,8 +585,16 @@ async fn a_published_path_used_by_two_roots_is_reported_on_the_second() {
 async fn database_administration_is_admin_only() {
     let h = harness().await;
     let k = &h.kid;
-    let body = || Some(json!({"name": "x", "roots": [root_json("/a", "/a")]}));
+    let body = |path: &str| {
+        Some(if path.ends_with("/exclude") {
+            json!({"patterns": []})
+        } else {
+            json!({"name": "x", "roots": [root_json("/a", "/a")]})
+        })
+    };
     for (method, path) in [
+        (Method::GET, "/api/v1/admin/exclude"),
+        (Method::PUT, "/api/v1/admin/exclude"),
         (Method::GET, "/api/v1/admin/databases"),
         (Method::POST, "/api/v1/admin/databases"),
         (Method::GET, "/api/v1/admin/databases/main"),
@@ -598,7 +608,7 @@ async fn database_administration_is_admin_only() {
             "/api/v1/admin/databases/main/remap-suggestions",
         ),
     ] {
-        let (s, _) = h.send(method.clone(), path, k, body()).await;
+        let (s, _) = h.send(method.clone(), path, k, body(path)).await;
         assert_eq!(s, 403, "{method} {path}");
     }
 }

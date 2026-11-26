@@ -91,10 +91,12 @@ async fn harness_with(header: Option<&str>, trusted: &[&str], auto_create: bool)
                             scan_path: scan,
                             published_path: "/r".into(),
                             exclude: vec![],
+                            global_exclude: true,
                         }],
                         ..SeedDatabase::default()
                     }],
                     users: vec![user("alice", false), user("dormant", true)],
+                    ..Seed::default()
                 },
             )
         },

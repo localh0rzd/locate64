@@ -133,6 +133,7 @@ async fn harness(setup: Setup) -> Harness {
                     scan_path: scan,
                     published_path: "/r".into(),
                     exclude: vec![],
+                    global_exclude: true,
                 }],
                 schedule: schedule.map(str::to_string),
                 ..SeedDatabase::default()
@@ -154,6 +155,7 @@ async fn harness(setup: Setup) -> Harness {
                         disabled: None,
                         rules: None,
                     }],
+                    ..Seed::default()
                 },
             )
         },
@@ -884,6 +886,7 @@ async fn a_seeded_schedule_shows_in_the_definition_and_an_absent_one_leaves_the_
                     scan_path: scan_dir(h.fixtures.path(), "main"),
                     published_path: "/r".into(),
                     exclude: vec![],
+                    global_exclude: true,
                 }],
                 ..SeedDatabase::default()
             }],
@@ -922,6 +925,7 @@ async fn restarted(h: &Harness, clock_at: u64) -> locate64_server::RunningServer
                             scan_path: scan_dir(h.fixtures.path(), "main"),
                             published_path: "/r".into(),
                             exclude: vec![],
+                            global_exclude: true,
                         }],
                         schedule: Some("every 1h".into()),
                         ..SeedDatabase::default()
@@ -1173,4 +1177,75 @@ async fn an_update_stopped_during_the_scan_keeps_the_previous_index() {
     // nothing left to stop
     let (s, body) = h.stop(&h.admin, "main").await;
     assert_eq!((s, &body["code"]), (409, &json!("not_running")));
+}
+
+#[tokio::test]
+async fn a_server_update_skips_the_global_list_unless_the_root_opts_out() {
+    let h = harness(Setup {
+        databases: vec![("main", None), ("other", None)],
+        settings: fast_settings(),
+    })
+    .await;
+    for name in ["main", "other"] {
+        let scan = scan_dir(h.fixtures.path(), name);
+        std::fs::create_dir_all(scan.join("deep/node_modules")).unwrap();
+        std::fs::write(scan.join("deep/node_modules/inner.bin"), b"1").unwrap();
+        std::fs::write(scan.join("deep/keep.bin"), b"1").unwrap();
+    }
+    let scan = scan_dir(h.fixtures.path(), "main");
+    let (s, body) = h
+        .admin_send(
+            Method::PUT,
+            "/api/v1/admin/exclude",
+            json!({"patterns": ["node_modules/"]}),
+        )
+        .await;
+    assert_eq!(s, 200, "{body}");
+
+    for name in ["main", "other"] {
+        assert_eq!(h.trigger(&h.admin, name).await.0, 202);
+        h.settled(name).await;
+    }
+    // every Database skips it: both Indexes hold only the two kept files
+    let mut paths = h.hit_paths(&h.admin, "bin").await;
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            "/r/deep/keep.bin",
+            "/r/deep/keep.bin",
+            "/r/new.bin",
+            "/r/new.bin"
+        ]
+    );
+    assert_eq!(
+        h.hit_paths(&h.admin, "node_modules").await,
+        Vec::<String>::new()
+    );
+
+    // the Root opts out
+    let (s, body) = h
+        .admin_send(
+            Method::PUT,
+            "/api/v1/admin/databases/main/roots/0",
+            json!({"scan_path": scan.display().to_string(), "published_path": "/r", "global_exclude": false}),
+        )
+        .await;
+    assert_eq!(s, 200, "{body}");
+    assert_eq!(body["roots"][0]["global_exclude"], false);
+    assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
+    h.settled("main").await;
+    let mut paths = h.hit_paths(&h.admin, "bin").await;
+    paths.sort();
+    // `other` still skips it, `main` no longer does
+    assert_eq!(
+        paths,
+        [
+            "/r/deep/keep.bin",
+            "/r/deep/keep.bin",
+            "/r/deep/node_modules/inner.bin",
+            "/r/new.bin",
+            "/r/new.bin"
+        ]
+    );
 }

@@ -553,6 +553,11 @@ const MAX_THUMBNAIL_NEGATIVE_TTL_SECONDS: u64 = 30 * 24 * 3600;
 ///
 /// - `LOCATE64_DATA_DIR` / `data_dir`, `LOCATE64_BIND` / `bind`,
 ///   `LOCATE64_ADMIN_PASSWORD` / `admin_password`;
+/// - `LOCATE64_EXCLUDE` / `exclude` (the Global exclusion list; the variable
+///   is comma-separated, and one without a pattern means unset). A list
+///   either sets is stored on every start and read-only in the Admin API;
+///   when it is later removed, the last stored list stays and becomes
+///   editable;
 /// - `LOCATE64_MAX_HITS` / `max_hits` (Hits kept per search, default 1000000),
 ///   `LOCATE64_RESULT_TTL_SECONDS` / `result_ttl_seconds` (how long a search
 ///   result stays available for later pages, default 300),
@@ -964,6 +969,20 @@ pub fn resolve(
         schedules.insert(name.clone(), text);
     }
     table.insert("databases".into(), toml::Value::Table(databases));
+    // `LOCATE64_EXCLUDE` (comma-separated; empty means unset) replaces the
+    // file's global list; core parses and validates it with the rest.
+    let env_exclude: Vec<toml::Value> = env("LOCATE64_EXCLUDE")
+        .iter()
+        .flat_map(|t| t.split(','))
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .map(|g| g.into())
+        .collect();
+    let exclude_from_env = !env_exclude.is_empty();
+    if exclude_from_env {
+        table.insert("exclude".into(), toml::Value::Array(env_exclude));
+    }
+    let exclude_set = table.contains_key("exclude");
     let config = locate64_core::Config::parse(&table.to_string()).map_err(|e| {
         let (entity, problem) = entity_of(&e);
         seed_error(&entity, problem)
@@ -982,6 +1001,7 @@ pub fn resolve(
                     scan_path: r.scan_path().to_path_buf(),
                     published_path: r.published_path().to_string(),
                     exclude: r.exclude().to_vec(),
+                    global_exclude: r.global_exclude(),
                 })
                 .collect(),
             transform: d.transform_id().map(str::to_string),
@@ -1001,6 +1021,8 @@ pub fn resolve(
             admin_password: admin_password.filter(|p| !p.is_empty()),
             databases,
             users,
+            exclude: exclude_set.then(|| config.exclude().to_vec()),
+            exclude_from_env,
         },
         admin_password_from_env,
         log: None,

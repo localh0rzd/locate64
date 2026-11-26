@@ -27,6 +27,13 @@ pub struct RootInput {
     pub published_path: Option<String>,
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// Whether the Server's Global exclusion list applies (default true).
+    #[serde(default = "default_global_exclude")]
+    pub global_exclude: bool,
+}
+
+pub(crate) fn default_global_exclude() -> bool {
+    true
 }
 
 impl From<&StoredRoot> for RootInput {
@@ -35,6 +42,7 @@ impl From<&StoredRoot> for RootInput {
             scan_path: r.scan_path.display().to_string(),
             published_path: Some(r.published_path.clone()),
             exclude: r.exclude.clone(),
+            global_exclude: r.global_exclude,
         }
     }
 }
@@ -61,6 +69,7 @@ fn config_text(
     transform: Option<&str>,
     one_filesystem: bool,
     roots: &[&RootInput],
+    global: &[String],
 ) -> String {
     let mut db = toml::Table::new();
     db.insert("one_filesystem".into(), one_filesystem.into());
@@ -79,6 +88,7 @@ fn config_text(
                 "exclude".into(),
                 toml::Value::Array(r.exclude.iter().map(|g| g.clone().into()).collect()),
             );
+            t.insert("global_exclude".into(), r.global_exclude.into());
             toml::Value::Table(t)
         })
         .collect();
@@ -86,6 +96,10 @@ fn config_text(
     let mut databases = toml::Table::new();
     databases.insert(name.into(), toml::Value::Table(db));
     let mut top = toml::Table::new();
+    top.insert(
+        "exclude".into(),
+        toml::Value::Array(global.iter().map(|g| g.clone().into()).collect()),
+    );
     top.insert("databases".into(), toml::Value::Table(databases));
     top.to_string()
 }
@@ -102,7 +116,7 @@ fn problem_of(e: ConfigError) -> String {
 
 /// Whether the core accepts this much of a definition.
 fn probe(name: &str, transform: Option<&str>, roots: &[&RootInput]) -> Result<Config, String> {
-    Config::parse(&config_text(name, transform, true, roots)).map_err(problem_of)
+    Config::parse(&config_text(name, transform, true, roots, &[])).map_err(problem_of)
 }
 
 const PROBE_ROOT: &str = "/probe";
@@ -116,6 +130,7 @@ pub fn check_definition(input: &DefinitionInput) -> Result<Checked, Vec<FieldErr
         scan_path: PROBE_ROOT.into(),
         published_path: None,
         exclude: vec![],
+        global_exclude: true,
     };
     let mut errors = Vec::new();
     if let Err(p) = probe(input.name, None, &[&good_root]) {
@@ -138,6 +153,7 @@ pub fn check_definition(input: &DefinitionInput) -> Result<Checked, Vec<FieldErr
                 scan_path: r.scan_path.clone(),
                 published_path,
                 exclude,
+                global_exclude: r.global_exclude,
             };
             match probe("probe", None, &[&partial]) {
                 Ok(c) => resolved = Some(c.databases()[0].roots()[0].published_path().to_string()),
@@ -161,7 +177,13 @@ pub fn check_definition(input: &DefinitionInput) -> Result<Checked, Vec<FieldErr
         return Err(errors);
     }
     let refs: Vec<&RootInput> = input.roots.iter().collect();
-    let text = config_text(input.name, input.transform, input.one_filesystem, &refs);
+    let text = config_text(
+        input.name,
+        input.transform,
+        input.one_filesystem,
+        &refs,
+        &[],
+    );
     let config = Config::parse(&text).map_err(|e| {
         // the core refuses a Published path used twice: blame the second
         let norm = |p: &Option<String>| p.as_deref().and_then(|p| normalise_path(p).ok());
@@ -187,6 +209,7 @@ pub fn check_definition(input: &DefinitionInput) -> Result<Checked, Vec<FieldErr
                 scan_path: r.scan_path().to_path_buf(),
                 published_path: r.published_path().to_string(),
                 exclude: r.exclude().to_vec(),
+                global_exclude: r.global_exclude(),
             })
             .collect(),
         schedule,
@@ -199,8 +222,12 @@ pub fn check_schedule(text: &str) -> Result<String, FieldError> {
     crate::schedule::Schedule::normalised(text).map_err(|problem| field("schedule", problem))
 }
 
-/// The core Database definition of a stored one, to run an Update with.
-pub fn database_def(db: &crate::store::StoredDatabase) -> Result<DatabaseDef, String> {
+/// The core Database definition of a stored one, to run an Update with;
+/// `global` is the Server's Global exclusion list.
+pub fn database_def(
+    db: &crate::store::StoredDatabase,
+    global: &[String],
+) -> Result<DatabaseDef, String> {
     let roots: Vec<RootInput> = db.roots.iter().map(RootInput::from).collect();
     let refs: Vec<&RootInput> = roots.iter().collect();
     let config = Config::parse(&config_text(
@@ -208,6 +235,7 @@ pub fn database_def(db: &crate::store::StoredDatabase) -> Result<DatabaseDef, St
         db.transform.as_deref(),
         db.one_filesystem,
         &refs,
+        global,
     ))
     .map_err(problem_of)?;
     config
@@ -271,6 +299,25 @@ pub fn check_remap(
     }
     if errors.is_empty() {
         Ok(out)
+    } else {
+        Err(errors)
+    }
+}
+
+/// Checks each pattern of the Global exclusion list on its own with the core
+/// compile function; `patterns[i]` names a rejected one.
+pub fn check_exclude(patterns: &[String]) -> Result<(), Vec<FieldError>> {
+    let errors: Vec<FieldError> = patterns
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            locate64_core::compile_exclusions(&[p])
+                .err()
+                .map(|e| field(format!("patterns[{i}]"), e.to_string()))
+        })
+        .collect();
+    if errors.is_empty() {
+        Ok(())
     } else {
         Err(errors)
     }

@@ -520,7 +520,8 @@ fn scan(app: &AppState, name: &str, cancel: &AtomicBool) -> Result<(UpdateOutcom
         }
         Err(e) => return Err(e.0.into()),
     };
-    let def = crate::definitions::database_def(&def)?;
+    let global = app.store.global_exclude().map_err(|e| e.0)?;
+    let def = crate::definitions::database_def(&def, &global)?;
     let previous_entries = locate64_core::open_index(app.data_dir(), name)
         .ok()
         .map(|i| i.len() as u64);

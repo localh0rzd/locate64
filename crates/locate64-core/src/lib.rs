@@ -11,6 +11,7 @@ mod config;
 pub mod content;
 mod databases;
 mod exclude;
+pub use exclude::{ExclusionMatcher, ExclusionProblem, compile_exclusions};
 mod fingerprint;
 #[cfg(feature = "native")]
 mod fsutil;

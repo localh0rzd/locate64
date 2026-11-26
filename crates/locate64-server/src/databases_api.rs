@@ -22,6 +22,7 @@ use std::time::SystemTime;
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/v1/databases", get(list_databases))
+        .route("/api/v1/admin/exclude", get(get_exclude).put(put_exclude))
         .route(
             "/api/v1/admin/databases",
             get(admin_databases).post(create_database),
@@ -108,6 +109,39 @@ async fn list_databases(State(app): Shared, user: AuthUser) -> Result<Json<Value
     .map_err(|_| ApiError::internal())?
 }
 
+fn exclude_json(app: &AppState, patterns: &[String]) -> Value {
+    json!({"patterns": patterns, "managed_by": app.deployment.managed.exclude()})
+}
+
+/// The Server's Global exclusion list, applied to every Root of every
+/// Database at its next Update, and what manages it.
+async fn get_exclude(State(app): Shared, _admin: AdminUser) -> Result<Json<Value>, ApiError> {
+    Ok(Json(exclude_json(&app, &app.store.global_exclude()?)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExcludeBody {
+    patterns: Vec<String>,
+}
+
+/// Replaces the Global exclusion list: refused while the seed file or an
+/// environment variable manages it, a 400 naming each invalid pattern.
+async fn put_exclude(
+    State(app): Shared,
+    admin: AdminUser,
+    ApiJson(body): ApiJson<ExcludeBody>,
+) -> Result<Json<Value>, ApiError> {
+    if app.deployment.managed.exclude().is_some() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "exclude_managed"));
+    }
+    crate::definitions::check_exclude(&body.patterns)
+        .map_err(|e| ApiError::invalid_fields("invalid_exclude", e))?;
+    app.store.set_global_exclude(&body.patterns)?;
+    app.audit_record(admin.record(&app, "exclude.change", "global"));
+    Ok(Json(exclude_json(&app, &body.patterns)))
+}
+
 fn definition_json(app: &AppState, d: &StoredDatabase) -> Value {
     let managed = app.deployment.managed.database(&d.name);
     json!({
@@ -121,6 +155,7 @@ fn definition_json(app: &AppState, d: &StoredDatabase) -> Value {
             "scan_path": r.scan_path.display().to_string(),
             "published_path": r.published_path,
             "exclude": r.exclude,
+            "global_exclude": r.global_exclude,
         })).collect::<Vec<_>>(),
         "remap_suggestions": d.remap_suggestions,
     })

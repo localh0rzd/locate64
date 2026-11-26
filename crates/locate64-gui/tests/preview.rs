@@ -899,6 +899,7 @@ mod end_to_end {
                     scan_path: dir.path().to_path_buf(),
                     published_path: "/pub".into(),
                     exclude: vec![],
+                    global_exclude: true,
                 }],
                 ..SeedDatabase::default()
             }],
@@ -913,6 +914,7 @@ mod end_to_end {
                     permission: Permission::Content,
                 }]),
             }],
+            ..Seed::default()
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let server = runtime

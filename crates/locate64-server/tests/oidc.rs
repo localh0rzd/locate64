@@ -217,6 +217,7 @@ async fn harness(opts: Opts) -> Harness {
                             scan_path: scan,
                             published_path: "/r".into(),
                             exclude: vec![],
+                            global_exclude: true,
                         }],
                         ..SeedDatabase::default()
                     }],
@@ -234,6 +235,7 @@ async fn harness(opts: Opts) -> Harness {
                             rules: Some(allow_pub()),
                         },
                     ],
+                    ..Seed::default()
                 },
             )
         },

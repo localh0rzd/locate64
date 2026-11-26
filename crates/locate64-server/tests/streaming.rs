@@ -74,6 +74,7 @@ async fn harness(entries: Vec<Entry>, search: SearchSettings) -> Harness {
                         permission: locate64_server::Permission::Metadata,
                     }]),
                 }],
+                ..Seed::default()
             },
         )
     })

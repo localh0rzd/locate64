@@ -143,11 +143,13 @@ async fn harness_at(base_path: &str) -> Harness {
                     scan_path: scan.clone(),
                     published_path: "/pub".into(),
                     exclude: vec![],
+                    global_exclude: true,
                 },
                 SeedRoot {
                     scan_path: deep,
                     published_path: "/pub/deep".into(),
                     exclude: vec!["*.key".into(), "e\u{301}.kx".into()],
+                    global_exclude: true,
                 },
             ],
             ..SeedDatabase::default()
@@ -164,6 +166,7 @@ async fn harness_at(base_path: &str) -> Harness {
                 ],
             ),
         ],
+        ..Seed::default()
     };
     let (audit, sink) = support::audit_capture();
     let mut options = ServerOptions::new(state.path().to_path_buf(), seed);

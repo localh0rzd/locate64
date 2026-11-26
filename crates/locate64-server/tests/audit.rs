@@ -111,11 +111,13 @@ async fn harness_with(opts: Opts) -> Harness {
                             scan_path: scan.clone(),
                             published_path: "/r".into(),
                             exclude: vec![],
+                            global_exclude: true,
                         }],
                         schedule: opts.schedule.map(str::to_string),
                         ..SeedDatabase::default()
                     }],
                     users: vec![],
+                    ..Seed::default()
                 },
             )
         },
@@ -648,6 +650,35 @@ async fn database_and_root_changes_are_audited() {
         h.records("root.replace")[0].detail.as_deref(),
         Some("root 1")
     );
+}
+
+#[tokio::test]
+async fn global_exclusion_changes_are_audited() {
+    let h = harness(8).await;
+    let admin = h.admin_token().await;
+    let (s, _) = h
+        .send(
+            Method::PUT,
+            "/api/v1/admin/exclude",
+            Some(&admin),
+            Some(json!({"patterns": ["node_modules/"]})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    // a refused change leaves no record
+    let (s, _) = h
+        .send(
+            Method::PUT,
+            "/api/v1/admin/exclude",
+            Some(&admin),
+            Some(json!({"patterns": ["["]})),
+        )
+        .await;
+    assert_eq!(s, 400);
+    let r = h.records("exclude.change");
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0].actor, "admin");
+    assert_eq!(r[0].client_ip.as_deref(), Some("127.0.0.1"));
 }
 
 #[tokio::test]

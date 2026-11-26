@@ -380,6 +380,7 @@ async fn shutdown_during_an_update_keeps_the_previous_index_usable_after_restart
             scan_path: scan.clone(),
             published_path: "/r".into(),
             exclude: vec![],
+            global_exclude: true,
         }];
         ServerOptions::new(state.path().to_path_buf(), s)
     };
@@ -536,6 +537,7 @@ async fn debris_of_an_update_killed_while_writing_blocks_neither_searches_nor_th
         scan_path: scan,
         published_path: "/r".into(),
         exclude: vec![],
+        global_exclude: true,
     }];
     let server = Server::start(ServerOptions::new(state.path().to_path_buf(), s))
         .await
@@ -617,6 +619,7 @@ async fn shutdown_after_the_index_is_written_but_before_the_update_is_recorded_l
             scan_path: scan.clone(),
             published_path: "/r".into(),
             exclude: vec![],
+            global_exclude: true,
         }];
         ServerOptions::new(state.path().to_path_buf(), s)
     };
