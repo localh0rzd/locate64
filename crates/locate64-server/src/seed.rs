@@ -216,6 +216,7 @@ fn entity_of(e: &locate64_core::ConfigError) -> (String, String) {
     match e {
         Syntax(msg) => ("seed file".into(), msg.clone()),
         InvalidRemap { server, .. } => (format!("server `{server}`"), e.to_string()),
+        InvalidGlobalExclusion { .. } => ("global exclusion list".into(), e.to_string()),
         Invalid {
             database,
             root: None,

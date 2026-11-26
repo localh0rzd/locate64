@@ -16,3 +16,7 @@
 - [ ] PUT on a managed list is refused; PUT with an invalid pattern is a 400 naming it
 - [ ] Non-Admins get the usual 403
 - [ ] Tested in the existing `seed.rs` and admin-endpoint test styles
+
+## Comments
+
+- From global-exclusions/02 review: `seed.rs` passes the whole seed table to `Config::parse`, so the seed's top-level `exclude` is already validated (an invalid pattern stops the Server with the "global exclusion list" error), but valid patterns and a Root's `global_exclude = false` are dropped because `SeedRoot` only copies `r.exclude()`. Carry `Config::exclude()` and `RootDef::global_exclude()` through `SeedDatabase`/`SeedRoot` here.

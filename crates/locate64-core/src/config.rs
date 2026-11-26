@@ -199,6 +199,13 @@ pub enum ConfigError {
         /// What is wrong.
         code: RemapProblem,
     },
+    /// A pattern of the top-level (global) exclusion list does not compile.
+    InvalidGlobalExclusion {
+        /// The pattern as written.
+        pattern: String,
+        /// Why it was rejected.
+        message: String,
+    },
     /// Not valid TOML, or not the expected shape.
     Syntax(String),
     /// A well-formed config with an invalid Database or Root.
@@ -221,6 +228,10 @@ impl std::fmt::Display for ConfigError {
                 index,
                 code,
             } => write!(f, "server `{server}`, remap rule {}: {code:?}", index + 1),
+            ConfigError::InvalidGlobalExclusion { pattern, message } => write!(
+                f,
+                "invalid exclusion `{pattern}` in the global exclusion list: {message}"
+            ),
             ConfigError::Invalid {
                 database,
                 root: None,
@@ -243,6 +254,9 @@ impl std::error::Error for ConfigError {}
 /// and hand-added keys must survive Settings.
 #[derive(Deserialize)]
 struct RawConfig {
+    /// The Global exclusion list (ADR-0011).
+    #[serde(default)]
+    exclude: Vec<String>,
     #[serde(default)]
     databases: BTreeMap<String, RawDatabase>,
     #[serde(default)]
@@ -337,6 +351,9 @@ struct RawRoot {
     published_path: Option<String>,
     #[serde(default)]
     exclude: Vec<String>,
+    /// Whether the Global exclusion list applies to this Root.
+    #[serde(default = "default_true")]
+    global_exclude: bool,
 }
 
 fn default_true() -> bool {
@@ -349,7 +366,9 @@ pub struct RootDef {
     scan_path: PathBuf,
     published_path: String,
     exclude: Vec<String>,
-    /// `exclude` compiled (ADR-0011).
+    global_exclude: bool,
+    /// The effective Exclusions compiled: the global list (unless opted
+    /// out) and `exclude` (ADR-0011).
     #[cfg_attr(not(feature = "native"), allow(dead_code))]
     exclude_matcher: ExclusionMatcher,
 }
@@ -368,6 +387,11 @@ impl RootDef {
     /// Exclusion patterns, matched against `/`-separated paths relative to the Root.
     pub fn exclude(&self) -> &[String] {
         &self.exclude
+    }
+
+    /// Whether the Global exclusion list applies to this Root (default true).
+    pub fn global_exclude(&self) -> bool {
+        self.global_exclude
     }
 
     /// Whether the scan skips the Root-relative `/`-separated path `relative`
@@ -432,6 +456,7 @@ impl DatabaseDef {
 /// The validated config: Database definitions in name order.
 #[derive(Clone, Debug)]
 pub struct Config {
+    exclude: Vec<String>,
     databases: Vec<DatabaseDef>,
     servers: Vec<ServerDef>,
 }
@@ -502,13 +527,23 @@ impl Config {
     pub fn parse(toml_text: &str) -> Result<Config, ConfigError> {
         let raw: RawConfig =
             toml::from_str(toml_text).map_err(|e| ConfigError::Syntax(e.to_string()))?;
+        // compiled up front only so its errors are attributed to the global list
+        compile_exclusions(&raw.exclude).map_err(|e| ConfigError::InvalidGlobalExclusion {
+            message: e.message,
+            pattern: e.pattern,
+        })?;
+        let global = raw.exclude;
         let databases = raw
             .databases
             .into_iter()
-            .map(|(name, db)| validate_database(name, db))
+            .map(|(name, db)| validate_database(name, db, &global))
             .collect::<Result<_, _>>()?;
         let servers = server_defs(raw.servers)?;
-        Ok(Config { databases, servers })
+        Ok(Config {
+            exclude: global,
+            databases,
+            servers,
+        })
     }
 
     /// The Servers of `toml_text` alone, in URL order, whether or not the
@@ -554,6 +589,11 @@ impl Config {
     /// The Servers, in URL order.
     pub fn servers(&self) -> &[ServerDef] {
         &self.servers
+    }
+
+    /// The Global exclusion list: patterns every Root uses unless it opts out.
+    pub fn exclude(&self) -> &[String] {
+        &self.exclude
     }
 
     pub fn databases(&self) -> &[DatabaseDef] {
@@ -666,7 +706,11 @@ pub(crate) fn set_server(
     entry.insert("token_storage", toml_edit::value(storage.as_str()));
 }
 
-fn validate_database(name: String, raw: RawDatabase) -> Result<DatabaseDef, ConfigError> {
+fn validate_database(
+    name: String,
+    raw: RawDatabase,
+    global: &[String],
+) -> Result<DatabaseDef, ConfigError> {
     let invalid = |root: Option<&str>, code: ConfigProblem, problem: String| ConfigError::Invalid {
         database: name.clone(),
         root: root.map(str::to_string),
@@ -726,7 +770,12 @@ fn validate_database(name: String, raw: RawDatabase) -> Result<DatabaseDef, Conf
                 format!("published_path `{published_path}` must be an absolute path"),
             ));
         }
-        let exclude_matcher = compile_exclusions(&r.exclude).map_err(|e| {
+        let effective: Vec<&String> = if r.global_exclude {
+            global.iter().chain(&r.exclude).collect()
+        } else {
+            r.exclude.iter().collect()
+        };
+        let exclude_matcher = compile_exclusions(&effective).map_err(|e| {
             invalid(
                 Some(&r.scan_path),
                 ConfigProblem::InvalidExclusion {
@@ -768,6 +817,7 @@ fn validate_database(name: String, raw: RawDatabase) -> Result<DatabaseDef, Conf
             scan_path: PathBuf::from(r.scan_path),
             published_path,
             exclude: r.exclude,
+            global_exclude: r.global_exclude,
             exclude_matcher,
         });
     }

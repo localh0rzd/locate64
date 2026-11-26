@@ -3418,6 +3418,9 @@ impl SettingsWindow {
             Err(ConfigError::InvalidRemap { code, .. }) => {
                 problems.form.push(problem_message(code))
             }
+            Err(e @ ConfigError::InvalidGlobalExclusion { .. }) => {
+                problems.form.push(config_problem(e.to_string()))
+            }
             Err(ConfigError::Syntax(msg)) => problems.form.push(config_problem(msg)),
         }
         problems

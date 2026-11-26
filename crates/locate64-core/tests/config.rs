@@ -368,3 +368,38 @@ fn with_server_adds_or_updates_an_entry_and_keeps_the_rest_of_the_text() {
         Some(3)
     );
 }
+
+#[test]
+fn the_global_exclusion_list_is_read_and_roots_use_it_unless_they_opt_out() {
+    let config = Config::parse(
+        "exclude = [\"node_modules/\", \"*.tmp\"]\n\
+         [databases.d]\n\
+         [[databases.d.roots]]\nscan_path = \"/a\"\n\
+         [[databases.d.roots]]\nscan_path = \"/b\"\nglobal_exclude = false\nexclude = [\"/x\"]\n",
+    )
+    .unwrap();
+    assert_eq!(config.exclude(), ["node_modules/", "*.tmp"]);
+    let roots = config.database("d").unwrap().roots();
+    assert!(roots[0].global_exclude());
+    assert!(!roots[1].global_exclude());
+    assert_eq!(roots[1].exclude(), ["/x"]);
+}
+
+#[test]
+fn a_config_without_a_global_list_has_an_empty_one() {
+    assert!(Config::parse(VALID).unwrap().exclude().is_empty());
+}
+
+#[test]
+fn an_invalid_global_pattern_is_refused_naming_it_and_the_global_list() {
+    let e = Config::parse(
+        "exclude = [\"a[b\"]\n[databases.d]\n[[databases.d.roots]]\nscan_path = \"/a\"\n",
+    )
+    .unwrap_err();
+    assert!(matches!(
+        e,
+        ConfigError::InvalidGlobalExclusion { ref pattern, .. } if pattern == "a[b"
+    ));
+    let text = e.to_string();
+    assert!(text.contains("a[b") && text.contains("global"), "{text}");
+}

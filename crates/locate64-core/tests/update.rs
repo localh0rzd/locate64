@@ -554,3 +554,73 @@ fn nfd_and_nfc_spellings_of_a_shadowed_file_still_build() {
             .any(|e| e.published_path == "/P/caf\u{e9}/w/w.txt")
     );
 }
+
+fn entries_after_update(toml_head: &str, root_extra: &str, s: &Setup) -> Vec<String> {
+    let t = s.tree.path();
+    fs::create_dir_all(t.join("a/node_modules")).unwrap();
+    fs::write(t.join("a/node_modules/x.js"), b"x").unwrap();
+    fs::write(t.join("a/keep.log"), b"x").unwrap();
+    fs::write(t.join("a/own.tmp"), b"x").unwrap();
+    let toml = format!(
+        "{toml_head}[databases.test]\n[[databases.test.roots]]\nscan_path = '{}'\n{root_extra}",
+        t.display()
+    );
+    let report = run_update(s, &toml).unwrap();
+    let index = Index::open(report.index_path()).unwrap();
+    let mut got = rel(&search(&index, ""), t);
+    got.sort();
+    got
+}
+
+#[test]
+fn the_global_list_and_a_roots_own_list_both_apply() {
+    let s = setup();
+    assert_eq!(
+        entries_after_update("exclude = ['node_modules/']\n", "exclude = ['*.tmp']\n", &s),
+        ["", "/a", "/a/keep.log"]
+    );
+}
+
+#[test]
+fn global_exclude_false_keeps_only_the_roots_own_patterns() {
+    let s = setup();
+    assert_eq!(
+        entries_after_update(
+            "exclude = ['node_modules/']\n",
+            "global_exclude = false\nexclude = ['*.tmp']\n",
+            &s
+        ),
+        [
+            "",
+            "/a",
+            "/a/keep.log",
+            "/a/node_modules",
+            "/a/node_modules/x.js"
+        ]
+    );
+}
+
+#[test]
+fn the_global_list_applies_to_every_root_of_every_database() {
+    let s = setup();
+    let other = TempDir::new().unwrap();
+    for t in [s.tree.path(), other.path()] {
+        fs::create_dir_all(t.join("node_modules")).unwrap();
+        fs::write(t.join("keep"), b"x").unwrap();
+    }
+    let toml = format!(
+        "exclude = ['node_modules/']\n\
+         [databases.test]\n[[databases.test.roots]]\nscan_path = '{}'\n\
+         [databases.second]\n[[databases.second.roots]]\nscan_path = '{}'\n",
+        s.tree.path().display(),
+        other.path().display()
+    );
+    let config = Config::parse(&toml).unwrap();
+    for (name, t) in [("test", s.tree.path()), ("second", other.path())] {
+        let report = update(config.database(name).unwrap(), s.data.path()).unwrap();
+        let index = Index::open(report.index_path()).unwrap();
+        let mut got = rel(&search(&index, ""), t);
+        got.sort();
+        assert_eq!(got, ["", "/keep"], "{name}");
+    }
+}

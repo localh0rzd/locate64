@@ -4,11 +4,11 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] A global pattern excludes paths in every Root of every Database
-- [ ] Global and Root patterns both apply to a Root
-- [ ] `global_exclude = false` on a Root ignores the global list but keeps the Root's own patterns
-- [ ] Omitting `global_exclude` means `true`
-- [ ] An invalid global pattern fails `Config::parse` with an error naming it
-- [ ] Tested through `Config::parse` and Update → search
+- [x] A global pattern excludes paths in every Root of every Database
+- [x] Global and Root patterns both apply to a Root
+- [x] `global_exclude = false` on a Root ignores the global list but keeps the Root's own patterns
+- [x] Omitting `global_exclude` means `true`
+- [x] An invalid global pattern fails `Config::parse` with an error naming it
+- [x] Tested through `Config::parse` and Update → search
