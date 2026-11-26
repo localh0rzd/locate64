@@ -14,6 +14,9 @@ pub enum UpdatePhase {
     Writing,
 }
 
+/// The exit code of `locate64 update` when it was stopped on request.
+pub const UPDATE_CANCELLED_EXIT: u8 = 130;
+
 /// A snapshot of a running Update. Counts grow while scanning; the one
 /// final correction after the scan (to the exact Entries and errors kept)
 /// can lower them.

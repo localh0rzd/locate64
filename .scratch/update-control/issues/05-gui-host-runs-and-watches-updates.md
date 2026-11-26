@@ -4,13 +4,13 @@
 
 **Blocked by:** 02, 03, 04
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Process runner behind a trait; tests drive a fake `locate64 update` (no real long scans)
-- [ ] Two requested Updates run one after another
-- [ ] An Update started outside the GUI shows up and can be stopped
-- [ ] Closing the GUI doesn't kill a running child
-- [ ] Server SSE events reach the sidebar and Settings for the Admin
+- [x] Process runner behind a trait; tests drive a fake `locate64 update` (no real long scans)
+- [x] Two requested Updates run one after another
+- [x] An Update started outside the GUI shows up and can be stopped
+- [x] Closing the GUI doesn't kill a running child
+- [x] Server SSE events reach the sidebar and Settings for the Admin
 
 ## Note from ticket 04: one notification per Update end
 

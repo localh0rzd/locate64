@@ -8,7 +8,7 @@ use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant};
 
 /// Exit code of an Update stopped on request (as after SIGINT).
-const EXIT_CANCELLED: u8 = 130;
+use locate64_core::UPDATE_CANCELLED_EXIT as EXIT_CANCELLED;
 /// How long `--stop` waits for the Update to let go of its lock.
 const STOP_WAIT: Duration = Duration::from_secs(10);
 

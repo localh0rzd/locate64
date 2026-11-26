@@ -10,3 +10,7 @@
 - [ ] Settings shows every detailed field, with ≈ on estimates
 - [ ] Stop after 60 s opens the confirmation; before, it stops at once
 - [ ] Non-Admin Server rows show no controls
+
+## Comments
+
+**From 05 (open items for this ticket):** the desktop notification text in `crates/locate64-gui/src/update_host.rs` is plain English and only Linux (`notify-send`) has a backend; localise it with the other Update messages and add the macOS and Windows backends. The host also does not read the CLI's result line, so a successful local Update's Settings result has no per-path errors; pass them through if the window shows them.

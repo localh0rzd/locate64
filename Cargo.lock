@@ -3379,6 +3379,7 @@ dependencies = [
  "base64",
  "clap",
  "fontique",
+ "fs4",
  "gethostname",
  "keyring-core",
  "libc",

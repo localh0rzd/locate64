@@ -34,6 +34,7 @@ pub mod single_instance;
 pub mod sso;
 pub mod storage;
 pub mod thumbnails;
+pub mod update_host;
 pub mod view_settings;
 pub mod views;
 #[cfg(unix)]

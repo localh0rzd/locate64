@@ -76,7 +76,7 @@ fn settle(w: &mut SearchWindow, searcher: &LocalSearcher) {
             | Cmd::DiscardSyncedIndex { .. }
             | Cmd::SetLanguage { .. }
             | Cmd::UserMenuAction { .. } => None,
-            // TODO(update-control/05)
+            // Updates run in the host service (update_host.rs), not in this test host.
             Cmd::StartUpdate { .. } | Cmd::StopUpdate { .. } | Cmd::NotifyUpdate { .. } => None,
         };
         if let Some(event) = event {

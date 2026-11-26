@@ -333,6 +333,12 @@ fn line_event(index: i32, event: impl FnOnce(RowRef) -> Option<Ev>) {
     }
 }
 
+/// Hands an Update event of the host to the open Settings window, if any.
+/// Must run on the UI thread.
+pub fn deliver_update_event(event: Ev) {
+    dispatch(Some(event));
+}
+
 /// Feeds an event to the model (if any), renders, and queues the commands it
 /// emits. Must run on the UI thread.
 fn dispatch(event: Option<Ev>) {

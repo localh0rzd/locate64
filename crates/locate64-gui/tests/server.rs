@@ -192,7 +192,7 @@ fn settle(w: &mut SearchWindow, s: &ServerSearcher) {
             | Cmd::DiscardSyncedIndex { .. }
             | Cmd::SetLanguage { .. }
             | Cmd::UserMenuAction { .. } => {}
-            // TODO(update-control/05)
+            // Updates run in the host service (update_host.rs), not in this test host.
             Cmd::StartUpdate { .. } | Cmd::StopUpdate { .. } | Cmd::NotifyUpdate { .. } => {}
         }
         for e in events {

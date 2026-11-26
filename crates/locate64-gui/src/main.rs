@@ -483,10 +483,26 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
                 }
             }
             SearchWindowCommand::Download { .. } | SearchWindowCommand::CopyLink { .. } => {}
-            // TODO(update-control/05)
-            SearchWindowCommand::StartUpdate { .. }
-            | SearchWindowCommand::StopUpdate { .. }
-            | SearchWindowCommand::NotifyUpdate { .. } => {}
+            SearchWindowCommand::StartUpdate { source } => {
+                if let Some(service) = locate64_gui::update_host::service() {
+                    // A Server's Update is an HTTP call: off the UI thread.
+                    std::thread::spawn(move || service.start_source(&source));
+                }
+            }
+            SearchWindowCommand::StopUpdate { source } => {
+                if let Some(service) = locate64_gui::update_host::service() {
+                    std::thread::spawn(move || service.stop_source(&source));
+                }
+            }
+            SearchWindowCommand::NotifyUpdate {
+                source,
+                server,
+                outcome,
+            } => {
+                if let Some(service) = locate64_gui::update_host::service() {
+                    service.notify_source(&source, server.as_deref(), outcome);
+                }
+            }
             // Web-only commands (search-window/17 renders them in the browser);
             // the native GUI never receives them, as its Platform is not web.
             // TODO(search-window/16): native sync/Export size host commands
@@ -589,6 +605,59 @@ enum Instance {
     /// Another instance holds the lock but did not take the link: do not
     /// start a second GUI.
     Refused(String),
+}
+
+/// Starts the host that runs local Updates as `locate64 update` processes,
+/// watches them and the Servers' event streams, and feeds both windows.
+fn start_update_service(
+    config_path: &std::path::Path,
+    data_dir: &std::path::Path,
+    servers: &ServerSearcher,
+) {
+    use locate64_gui::update_host::{
+        Announcement, DesktopNotifier, ExeRunner, ServerLink, UpdateHost, UpdateService, install,
+    };
+    let Ok(gui_exe) = std::env::current_exe() else {
+        return;
+    };
+    let runtime_dir = locate64_core::default_runtime_dir(data_dir);
+    let host = UpdateHost::new(
+        Box::new(ExeRunner::new(
+            ExeRunner::cli_next_to(&gui_exe),
+            config_path.to_path_buf(),
+            data_dir.to_path_buf(),
+        )),
+        runtime_dir,
+        data_dir.to_path_buf(),
+        Box::new(std::time::SystemTime::now),
+    );
+    let links = servers
+        .connections()
+        .into_iter()
+        .map(|(url, token)| ServerLink { url, token })
+        .collect();
+    let sink = Box::new(|news: Vec<Announcement>| {
+        let _ = slint::invoke_from_event_loop(move || {
+            for n in &news {
+                for event in n.search_events() {
+                    dispatch(event);
+                }
+                for event in n.settings_events() {
+                    settings_app::deliver_update_event(event);
+                }
+            }
+        });
+    });
+    let service = Arc::new(UpdateService::new(
+        host,
+        Box::new(DesktopNotifier),
+        Arc::new(HttpTransport::new()),
+        links,
+        servers.update_targets(),
+        sink,
+    ));
+    install(service.clone());
+    service.spawn_watchers();
 }
 
 /// Becomes the one instance, or hands the link to the running one. The
@@ -699,6 +768,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                 },
             );
             install_icons(searcher.source_ids());
+            start_update_service(&config_path, &data_dir, &servers);
             let history = HistoryFile::in_dir(&config_dir);
             let stored_history = history.load();
             let storage = Storage::new(&config_dir, servers.clone());

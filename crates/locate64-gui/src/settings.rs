@@ -292,11 +292,31 @@ impl SettingsHost {
                 .collect(),
             // TODO(export-sync): Synced indexes do not exist yet, so there is nothing to delete.
             SettingsWindowCommand::DeleteSyncedIndexes { .. } => Vec::new(),
-            // TODO(settings-window/16): run the Update and answer UpdateProgress / UpdateFinished.
-            // TODO(update-control/05): stop it, and show the notification.
-            SettingsWindowCommand::StartUpdate { .. }
-            | SettingsWindowCommand::StopUpdate { .. }
-            | SettingsWindowCommand::NotifyUpdate { .. } => Vec::new(),
+            // Local Updates run as `locate64 update` processes (update_host.rs); their
+            // progress and end come back through the service's news, not as answers here.
+            SettingsWindowCommand::StartUpdate { database } => {
+                if let Some(service) = crate::update_host::service() {
+                    // Starting a process: not on the caller's thread.
+                    std::thread::spawn(move || service.start_local(&database));
+                }
+                Vec::new()
+            }
+            SettingsWindowCommand::StopUpdate { database } => {
+                if let Some(service) = crate::update_host::service() {
+                    service.stop_local(&database);
+                }
+                Vec::new()
+            }
+            SettingsWindowCommand::NotifyUpdate {
+                server,
+                database,
+                outcome,
+            } => {
+                if let Some(service) = crate::update_host::service() {
+                    service.notify(server.as_deref(), &database, outcome);
+                }
+                Vec::new()
+            }
             // TODO(settings-window/16): run `locate64 schedule install|remove|status` and answer
             // ScheduleChanged / ScheduleStatusReported.
             SettingsWindowCommand::InstallSchedule { .. }

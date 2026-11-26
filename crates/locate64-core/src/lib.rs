@@ -81,7 +81,9 @@ pub use update::{
     update, update_with,
 };
 pub use update_control::{ProgressReport, UpdateAccess, UpdateControl, UpdateField, UpdateOutcome};
-pub use update_progress::{ProgressSink, UpdateClock, UpdatePhase, UpdateProgress};
+pub use update_progress::{
+    ProgressSink, UPDATE_CANCELLED_EXIT, UpdateClock, UpdatePhase, UpdateProgress,
+};
 #[cfg(feature = "native")]
 pub use update_runtime::{
     RunningUpdate, UpdateTrigger, default_runtime_dir, progress_path, request_stop,

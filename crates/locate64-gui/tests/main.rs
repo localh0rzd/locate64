@@ -26,5 +26,6 @@ mod single_instance;
 mod sso;
 mod sso_end_to_end;
 mod storage;
+mod update_host;
 mod view_settings;
 mod views;

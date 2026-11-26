@@ -310,11 +310,13 @@ fn response_meta(
     (status.as_u16(), cookie)
 }
 
-fn is_ndjson(headers: &reqwest::header::HeaderMap) -> bool {
+fn is_line_stream(headers: &reqwest::header::HeaderMap) -> bool {
     headers
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("application/x-ndjson"))
+        .is_some_and(|v| {
+            v.starts_with("application/x-ndjson") || v.starts_with("text/event-stream")
+        })
 }
 
 impl Transport for HttpTransport {
@@ -405,7 +407,7 @@ impl HttpTransport {
                 .map_err(|_| "the Server did not answer in time".to_string())?
                 .map_err(|e| e.to_string())?,
         };
-        if !is_ndjson(response.headers()) {
+        if !is_line_stream(response.headers()) {
             let (status, cookie) = response_meta(response.status(), response.headers());
             let body = tokio::select! {
                 () = cancel.cancelled() => return Ok(StreamReply::Cancelled),
@@ -605,6 +607,27 @@ impl ServerSearcher {
             &conn.token,
             &s.database,
         ))
+    }
+
+    /// The signed-in Servers with their tokens, for the Update watchers.
+    pub fn connections(&self) -> Vec<(String, String)> {
+        self.conns
+            .iter()
+            .map(|c| (c.url.clone(), c.token.clone()))
+            .collect()
+    }
+
+    /// Each Server Source's Server (normal URL) and Database name.
+    pub fn update_targets(&self) -> HashMap<SourceId, (String, String)> {
+        self.sources
+            .iter()
+            .map(|s| {
+                (
+                    s.id.clone(),
+                    (normal_url(&self.conns[s.conn].url), s.database.clone()),
+                )
+            })
+            .collect()
     }
 
     /// The normal URLs of the signed-in Servers that were reachable at startup.
@@ -933,7 +956,7 @@ pub fn endpoint(base: &str, path: &str) -> String {
 }
 
 /// A Server's URL in its normal form, the form used in Source ids.
-fn normal_url(url: &str) -> String {
+pub fn normal_url(url: &str) -> String {
     normalise_server_url(url).unwrap_or_else(|| url.trim_end_matches('/').to_string())
 }
 

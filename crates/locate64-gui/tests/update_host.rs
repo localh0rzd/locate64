@@ -1,0 +1,749 @@
+//! The GUI host that runs and watches Updates, driven by fakes: no real scan,
+//! no window, no desktop notification.
+
+use locate64_core::search_window::{SearchWindowEvent as Ev, SourceId};
+use locate64_core::settings_window::{SettingsWindowEvent as SEv, UpdateFailure};
+use locate64_core::{UpdateOutcome, UpdatePhase, lock_path};
+use locate64_gui::server::{
+    CancelSignal, Method, Request, Response, StreamReply, Transport, server_source_id,
+};
+use locate64_gui::update_host::{
+    Announcement, BUSY_POLL, ChildExit, IDLE_POLL, NewsKind, Notices, Notifier, ProcessRunner,
+    ServerLink, UpdateChild, UpdateHost, UpdateNews, search_event, server_news, server_update_call,
+    settings_event, watch_server_events,
+};
+use std::collections::VecDeque;
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn t(secs: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(secs)
+}
+
+/// What the fake `locate64 update` processes did, shared with the test.
+#[derive(Default)]
+struct Spawns {
+    started: Vec<String>,
+    /// Exit codes of the started children, set by the test; `None` = still running.
+    exits: Vec<Arc<Mutex<Option<i32>>>>,
+}
+
+struct FakeRunner(Arc<Mutex<Spawns>>);
+
+struct FakeChild(Arc<Mutex<Option<i32>>>);
+
+impl UpdateChild for FakeChild {
+    fn try_wait(&mut self) -> io::Result<Option<ChildExit>> {
+        Ok(self.0.lock().unwrap().map(|c| ChildExit { code: Some(c) }))
+    }
+}
+
+impl ProcessRunner for FakeRunner {
+    fn spawn(&self, database: &str) -> io::Result<Box<dyn UpdateChild>> {
+        let mut s = self.0.lock().unwrap();
+        s.started.push(database.to_string());
+        let exit = Arc::new(Mutex::new(None));
+        s.exits.push(exit.clone());
+        Ok(Box::new(FakeChild(exit)))
+    }
+}
+
+struct Fixture {
+    spawns: Arc<Mutex<Spawns>>,
+    runtime: tempfile::TempDir,
+    data: tempfile::TempDir,
+    host: UpdateHost,
+}
+
+fn fixture() -> Fixture {
+    let spawns = Arc::new(Mutex::new(Spawns::default()));
+    let runtime = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let host = UpdateHost::new(
+        Box::new(FakeRunner(spawns.clone())),
+        runtime.path().to_path_buf(),
+        data.path().to_path_buf(),
+        Box::new(|| t(1_000)),
+    );
+    Fixture {
+        spawns,
+        runtime,
+        data,
+        host,
+    }
+}
+
+impl Fixture {
+    fn started(&self) -> Vec<String> {
+        self.spawns.lock().unwrap().started.clone()
+    }
+
+    fn exit(&self, child: usize, code: i32) {
+        *self.spawns.lock().unwrap().exits[child].lock().unwrap() = Some(code);
+    }
+}
+
+fn finished(news: &[UpdateNews]) -> Vec<(String, UpdateOutcome)> {
+    news.iter()
+        .filter_map(|n| match &n.kind {
+            NewsKind::Finished { outcome, .. } => Some((n.database.clone(), *outcome)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Plays an Update started outside the GUI: holds the Database's lock and
+/// publishes a progress file, until dropped.
+struct External {
+    _lock: std::fs::File,
+    progress: std::path::PathBuf,
+}
+
+fn external_update(runtime: &Path, data: &Path, database: &str) -> External {
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path(data, database))
+        .unwrap();
+    fs4::FileExt::lock(&lock).unwrap();
+    let progress = locate64_core::progress_path(runtime, database);
+    std::fs::write(
+        &progress,
+        r#"{"phase":"scanning","files":7,"folders":3,"bytes":99,"errors":0,
+            "recent_dir":"/srv/a","started_ms":900000,"pid":1,"trigger":"timer",
+            "started_by_hand":false,"previous_entries":100}"#,
+    )
+    .unwrap();
+    External {
+        _lock: lock,
+        progress,
+    }
+}
+
+impl External {
+    fn end(self) {
+        std::fs::remove_file(&self.progress).unwrap();
+        // the lock is released as the file closes
+    }
+}
+
+#[test]
+fn a_requested_update_runs_the_cli_and_its_exit_becomes_finished() {
+    let mut f = fixture();
+    assert!(f.host.start("home").is_empty());
+    assert!(f.host.poll().is_empty());
+    assert_eq!(f.started(), ["home"]);
+
+    f.exit(0, 0);
+    let news = f.host.poll();
+    assert_eq!(
+        finished(&news),
+        [("home".to_string(), UpdateOutcome::Succeeded)]
+    );
+}
+
+#[test]
+fn two_requested_updates_run_one_after_another() {
+    let mut f = fixture();
+    f.host.start("home");
+    let queued = f.host.start("media");
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].kind, NewsKind::Queued);
+    assert_eq!(queued[0].database, "media");
+
+    f.host.poll();
+    assert_eq!(f.started(), ["home"], "media waits");
+
+    f.exit(0, 0);
+    let news = f.host.poll();
+    assert_eq!(
+        finished(&news),
+        [("home".to_string(), UpdateOutcome::Succeeded)]
+    );
+    assert_eq!(f.started(), ["home", "media"]);
+}
+
+#[test]
+fn exit_codes_map_to_outcomes() {
+    let mut f = fixture();
+    f.host.start("a");
+    f.host.start("b");
+    f.host.start("c");
+    f.host.poll();
+    f.exit(0, 130);
+    assert_eq!(
+        finished(&f.host.poll()),
+        [("a".into(), UpdateOutcome::Cancelled)]
+    );
+    f.exit(1, 1);
+    let news = f.host.poll();
+    assert_eq!(finished(&news), [("b".into(), UpdateOutcome::Failed)]);
+    let NewsKind::Finished { problem, .. } = &news[0].kind else {
+        panic!()
+    };
+    assert!(problem.as_deref().unwrap().contains("code 1"));
+}
+
+#[test]
+fn stopping_a_queued_update_removes_it_without_a_stop_file() {
+    let mut f = fixture();
+    f.host.start("home");
+    f.host.start("media");
+    f.host.poll();
+    let news = f.host.stop("media");
+    assert_eq!(
+        finished(&news),
+        [("media".to_string(), UpdateOutcome::Cancelled)]
+    );
+    f.exit(0, 0);
+    f.host.poll();
+    assert_eq!(f.started(), ["home"]);
+    assert!(!locate64_core::stop_path(f.runtime.path(), "media").exists());
+}
+
+#[test]
+fn an_update_started_outside_the_gui_shows_up_and_can_be_stopped() {
+    let mut f = fixture();
+    let ext = external_update(f.runtime.path(), f.data.path(), "home");
+
+    let news = f.host.poll();
+    let [
+        UpdateNews {
+            server: None,
+            database,
+            kind: NewsKind::Progress(report),
+        },
+    ] = news.as_slice()
+    else {
+        panic!("{news:?}")
+    };
+    assert_eq!(database, "home");
+    assert_eq!(report.progress.files, 7);
+    assert_eq!(report.previous_entries, Some(100));
+    assert_eq!(report.now, t(1_000));
+    assert_eq!(f.host.poll_interval(), BUSY_POLL);
+
+    assert!(f.host.stop("home").is_empty());
+    assert!(locate64_core::stop_path(f.runtime.path(), "home").exists());
+
+    ext.end();
+    let news = f.host.poll();
+    assert_eq!(finished(&news), [("home".into(), UpdateOutcome::Cancelled)]);
+    assert_eq!(f.host.poll_interval(), IDLE_POLL);
+}
+
+#[test]
+fn an_external_update_that_ends_unasked_is_done_if_it_left_a_newer_index() {
+    let mut f = fixture();
+    let ext = external_update(f.runtime.path(), f.data.path(), "home");
+    f.host.poll();
+    // the Update started at 900 s after the epoch; any file written now is newer
+    std::fs::write(locate64_core::index_path(f.data.path(), "home"), b"x").unwrap();
+    ext.end();
+    assert_eq!(
+        finished(&f.host.poll()),
+        [("home".into(), UpdateOutcome::Succeeded)]
+    );
+}
+
+#[test]
+fn an_external_update_that_ends_unasked_without_a_newer_index_is_unknown() {
+    let mut f = fixture();
+    let ext = external_update(f.runtime.path(), f.data.path(), "home");
+    f.host.poll();
+    ext.end();
+    let news = f.host.poll();
+    assert_eq!(finished(&news), [("home".into(), UpdateOutcome::Failed)]);
+    let NewsKind::Finished { problem, .. } = &news[0].kind else {
+        panic!()
+    };
+    assert!(problem.as_deref().unwrap().contains("unknown"));
+}
+
+#[test]
+fn a_stop_before_the_child_holds_its_lock_is_retried() {
+    let mut f = fixture();
+    f.host.start("home");
+    f.host.poll();
+    // spawned, but no lock yet: nothing to write the request for
+    assert!(f.host.stop("home").is_empty());
+    assert!(!locate64_core::stop_path(f.runtime.path(), "home").exists());
+
+    let _ext = external_update(f.runtime.path(), f.data.path(), "home");
+    f.host.poll();
+    assert!(locate64_core::stop_path(f.runtime.path(), "home").exists());
+}
+
+#[test]
+fn starting_an_update_that_runs_outside_the_gui_is_ignored() {
+    let mut f = fixture();
+    let _ext = external_update(f.runtime.path(), f.data.path(), "home");
+    f.host.poll();
+    assert!(f.host.start("home").is_empty());
+    f.host.poll();
+    assert!(
+        f.started().is_empty(),
+        "no second child, so no Locked failure"
+    );
+}
+
+#[test]
+fn polling_is_slow_while_nothing_runs_and_fast_while_something_does() {
+    let mut f = fixture();
+    assert_eq!(f.host.poll_interval(), IDLE_POLL);
+    f.host.start("home");
+    assert_eq!(f.host.poll_interval(), BUSY_POLL);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_real_runner_starts_the_cli_with_config_data_dir_and_gui_trigger() {
+    use locate64_gui::update_host::ExeRunner;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("locate64");
+    let out = dir.path().join("args");
+    std::fs::write(
+        &exe,
+        format!("#!/bin/sh\necho \"$@\" > {}\nexit 130\n", out.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        ExeRunner::cli_next_to(&dir.path().join("locate64-gui")),
+        exe
+    );
+    let runner = ExeRunner::new(exe, "/c/config.toml".into(), "/d".into());
+    let mut child = runner.spawn("home").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let exit = loop {
+        if let Some(e) = child.try_wait().unwrap() {
+            break e;
+        }
+        assert!(Instant::now() < deadline, "the stub did not exit in time");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(exit.code, Some(130));
+    assert_eq!(
+        std::fs::read_to_string(out).unwrap().trim(),
+        "--config /c/config.toml --data-dir /d update --trigger gui home"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn closing_the_gui_leaves_a_running_child_running() {
+    use locate64_gui::update_host::ExeRunner;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("locate64");
+    let marker = dir.path().join("finished");
+    std::fs::write(
+        &exe,
+        format!("#!/bin/sh\nsleep 0.3\necho done > {}\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut host = UpdateHost::new(
+        Box::new(ExeRunner::new(exe, "/c".into(), "/d".into())),
+        dir.path().join("run"),
+        dir.path().join("data"),
+        Box::new(SystemTime::now),
+    );
+    host.start("home");
+    host.poll();
+    drop(host);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !marker.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the child did not finish its work"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// ------------------------------------------------------------ notifications
+
+type Shown = Vec<(Option<String>, String, UpdateOutcome)>;
+
+#[derive(Clone, Default)]
+struct FakeNotifier(Arc<Mutex<Shown>>);
+
+impl Notifier for FakeNotifier {
+    fn notify(&self, server: Option<&str>, database: &str, outcome: UpdateOutcome) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((server.map(str::to_string), database.to_string(), outcome));
+    }
+}
+
+fn end_of(server: Option<&str>, database: &str, outcome: UpdateOutcome) -> UpdateNews {
+    UpdateNews {
+        server: server.map(str::to_string),
+        database: database.to_string(),
+        kind: NewsKind::Finished {
+            outcome,
+            problem: None,
+            result: None,
+            now: t(5),
+        },
+    }
+}
+
+#[test]
+fn both_models_asking_for_one_end_show_one_notification() {
+    let fake = FakeNotifier::default();
+    let mut notices = Notices::new(Box::new(fake.clone()));
+    notices.observe(&end_of(None, "home", UpdateOutcome::Failed));
+    notices.show(None, "home", UpdateOutcome::Failed);
+    notices.show(None, "home", UpdateOutcome::Failed);
+    assert_eq!(fake.0.lock().unwrap().len(), 1);
+
+    // the next end notifies again
+    notices.observe(&end_of(None, "home", UpdateOutcome::Failed));
+    notices.show(None, "home", UpdateOutcome::Failed);
+    assert_eq!(fake.0.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_silenced_end_shows_no_notification_but_the_next_one_does() {
+    let fake = FakeNotifier::default();
+    let mut notices = Notices::new(Box::new(fake.clone()));
+    notices.observe(&end_of(Some("http://s"), "docs", UpdateOutcome::Failed));
+    // a Resync said the end of that Update is unknown
+    notices.silence(Some("http://s"), "docs");
+    notices.show(Some("http://s"), "docs", UpdateOutcome::Failed);
+    assert!(fake.0.lock().unwrap().is_empty());
+
+    notices.observe(&end_of(Some("http://s"), "docs", UpdateOutcome::Failed));
+    notices.show(Some("http://s"), "docs", UpdateOutcome::Failed);
+    assert_eq!(fake.0.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn notifications_are_per_server_and_database() {
+    let fake = FakeNotifier::default();
+    let mut notices = Notices::new(Box::new(fake.clone()));
+    notices.observe(&end_of(Some("http://s/"), "docs", UpdateOutcome::Failed));
+    notices.observe(&end_of(None, "docs", UpdateOutcome::Failed));
+    // the search window names the Server in its normal form, Settings as given
+    notices.show(Some("http://s"), "docs", UpdateOutcome::Failed);
+    notices.show(Some("http://s/"), "docs", UpdateOutcome::Failed);
+    notices.show(None, "docs", UpdateOutcome::Failed);
+    assert_eq!(fake.0.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_notify_for_an_end_the_host_never_announced_is_dropped() {
+    let fake = FakeNotifier::default();
+    let mut notices = Notices::new(Box::new(fake.clone()));
+    notices.show(None, "home", UpdateOutcome::Failed);
+    assert!(fake.0.lock().unwrap().is_empty());
+}
+
+// ------------------------------------------------------------ model events
+
+#[test]
+fn news_maps_to_search_and_settings_events() {
+    let local = end_of(None, "home", UpdateOutcome::Cancelled);
+    assert_eq!(
+        search_event(&local),
+        Some(Ev::UpdateFinished {
+            source: SourceId::new("home"),
+            outcome: UpdateOutcome::Cancelled,
+            now: t(5),
+        })
+    );
+    assert_eq!(
+        settings_event(&local),
+        Some(SEv::UpdateFinished {
+            database: "home".into(),
+            result: Err(UpdateFailure::Cancelled),
+            now: t(5),
+        })
+    );
+
+    let remote = end_of(Some("http://s"), "docs", UpdateOutcome::Succeeded);
+    assert_eq!(
+        search_event(&remote),
+        Some(Ev::UpdateFinished {
+            source: server_source_id("http://s", "docs"),
+            outcome: UpdateOutcome::Succeeded,
+            now: t(5),
+        })
+    );
+    assert_eq!(
+        settings_event(&remote),
+        Some(SEv::ServerUpdateFinished {
+            server: "http://s".into(),
+            database: "docs".into(),
+            outcome: UpdateOutcome::Succeeded,
+            now: t(5),
+        })
+    );
+}
+
+// ------------------------------------------------------------------ Server
+
+#[derive(Default)]
+struct FakeServer {
+    requests: Mutex<Vec<(Method, String)>>,
+    status: Mutex<u16>,
+    /// Streams to play, one per connection; the signal is cancelled after the last.
+    streams: Mutex<VecDeque<Vec<&'static str>>>,
+    /// The headers of each stream request.
+    stream_headers: Mutex<Vec<Vec<(String, String)>>>,
+    cancel: CancelSignal,
+}
+
+impl Transport for FakeServer {
+    fn send(&self, request: &Request) -> Result<Response, String> {
+        self.requests
+            .lock()
+            .unwrap()
+            .push((request.method, request.url.clone()));
+        let status = *self.status.lock().unwrap();
+        Ok(Response {
+            status: if status == 0 { 200 } else { status },
+            body: serde_json::json!({"username": "a", "is_admin": true}),
+            cookie: None,
+        })
+    }
+
+    fn send_streaming(
+        &self,
+        request: &Request,
+        _cancel: &CancelSignal,
+        on_line: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<StreamReply, String> {
+        self.requests
+            .lock()
+            .unwrap()
+            .push((request.method, request.url.clone()));
+        self.stream_headers
+            .lock()
+            .unwrap()
+            .push(request.headers.clone());
+        let lines = self.streams.lock().unwrap().pop_front().unwrap_or_default();
+        for l in lines {
+            on_line(l);
+        }
+        if self.streams.lock().unwrap().is_empty() {
+            self.cancel.cancel();
+        }
+        Ok(StreamReply::Lines)
+    }
+}
+
+fn link() -> ServerLink {
+    ServerLink {
+        url: "http://s".into(),
+        token: "tok".into(),
+    }
+}
+
+#[test]
+fn sse_events_reach_the_models_as_news() {
+    let server = FakeServer::default();
+    server.streams.lock().unwrap().push_back(vec![
+        "id: 1-1",
+        "event: update_started",
+        r#"data: {"database":"docs","trigger":"manual"}"#,
+        "event: update_progress",
+        r#"data: {"database":"docs","phase":"building"}"#,
+        "event: update_detail",
+        r#"data: {"database":"docs","phase":"scanning","files":5,"folders":2,"bytes":10,"errors":1,"recent_dir":"/x","started":900,"previous_entries":50}"#,
+        "event: update_cancelled",
+        r#"data: {"database":"docs"}"#,
+        "event: index_updated",
+        r#"data: {"database":"docs","index_version":"v"}"#,
+    ]);
+    let mut all = Vec::new();
+    watch_server_events(
+        &server,
+        &link(),
+        &server.cancel,
+        &|| t(1_000),
+        Duration::ZERO,
+        &mut |n| all.push(n),
+    );
+
+    assert_eq!(
+        all[0],
+        Announcement::Admin {
+            server: "http://s".into(),
+            admin: true
+        }
+    );
+    let got: Vec<UpdateNews> = all[1..]
+        .iter()
+        .map(|a| match a {
+            Announcement::Update(n) => n.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(got[0].kind, NewsKind::Phase(UpdatePhase::Scanning));
+    assert_eq!(got[1].kind, NewsKind::Phase(UpdatePhase::Building));
+    let NewsKind::Progress(report) = &got[2].kind else {
+        panic!("{:?}", got[2])
+    };
+    assert_eq!(
+        (
+            report.progress.files,
+            report.progress.folders,
+            report.progress.errors
+        ),
+        (5, 2, 1)
+    );
+    assert_eq!(report.progress.recent_dir, "/x");
+    assert_eq!(report.progress.started, t(900));
+    assert_eq!(report.previous_entries, Some(50));
+    assert_eq!(report.now, t(1_000));
+    assert_eq!(
+        finished(&got),
+        [("docs".to_string(), UpdateOutcome::Cancelled)]
+    );
+    assert_eq!(got.len(), 4, "index_updated is not Update progress");
+    assert!(got.iter().all(|n| n.server.as_deref() == Some("http://s")));
+
+    // detail reaches the sidebar and Settings for the Admin
+    assert!(matches!(
+        search_event(&got[2]),
+        Some(Ev::UpdateProgressReported { .. })
+    ));
+    assert!(matches!(
+        settings_event(&got[2]),
+        Some(SEv::ServerUpdateDetailReceived { .. })
+    ));
+    assert!(matches!(
+        all[0].search_events().as_slice(),
+        [Ev::ServerAdminChanged { admin: true, .. }]
+    ));
+}
+
+#[test]
+fn a_lost_stream_is_reopened_with_the_last_event_id() {
+    let server = FakeServer::default();
+    {
+        let mut streams = server.streams.lock().unwrap();
+        streams.push_back(vec![
+            "id: 7-1",
+            "event: update_started",
+            r#"data: {"database":"a"}"#,
+            "id: 7-2",
+            "event: update_finished",
+            r#"data: {"database":"a","duration_ms":1}"#,
+        ]);
+        streams.push_back(vec![
+            "id: 7-3",
+            "event: update_started",
+            r#"data: {"database":"b"}"#,
+        ]);
+    }
+    let mut all = Vec::new();
+    watch_server_events(
+        &server,
+        &link(),
+        &server.cancel,
+        &|| t(1),
+        Duration::ZERO,
+        &mut |n| all.push(n),
+    );
+    let names: Vec<_> = all
+        .iter()
+        .filter_map(|a| match a {
+            Announcement::Update(n) => Some(n.database.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, ["a", "a", "b"]);
+    let headers = server.stream_headers.lock().unwrap().clone();
+    assert_eq!(headers.len(), 2);
+    assert!(!headers[0].iter().any(|(n, _)| n == "Last-Event-ID"));
+    assert!(headers[1].contains(&("Last-Event-ID".to_string(), "7-2".to_string())));
+}
+
+#[test]
+fn a_resync_settles_the_rows_the_host_thought_were_updating() {
+    let server = FakeServer::default();
+    server.streams.lock().unwrap().push_back(vec![
+        "event: update_started",
+        r#"data: {"database":"a"}"#,
+        "event: update_started",
+        r#"data: {"database":"b"}"#,
+        "event: update_finished",
+        r#"data: {"database":"b"}"#,
+        "event: resync",
+        r#"data: {}"#,
+    ]);
+    let mut all = Vec::new();
+    watch_server_events(
+        &server,
+        &link(),
+        &server.cancel,
+        &|| t(2),
+        Duration::ZERO,
+        &mut |n| all.push(n),
+    );
+    let resync = all
+        .iter()
+        .find(|a| matches!(a, Announcement::Resync { .. }))
+        .unwrap();
+    assert_eq!(
+        resync.search_events(),
+        [Ev::UpdateFinished {
+            source: server_source_id("http://s", "a"),
+            outcome: UpdateOutcome::Cancelled,
+            now: t(2),
+        }]
+    );
+    assert_eq!(
+        resync.settings_events(),
+        [SEv::ServerUpdateProgressRequested {
+            server: "http://s".into(),
+            now: t(2),
+        }]
+    );
+}
+
+#[test]
+fn admin_start_and_stop_call_the_update_endpoint() {
+    let server = FakeServer::default();
+    server_update_call(&server, &link(), "docs", true).unwrap();
+    server_update_call(&server, &link(), "docs", false).unwrap();
+    let requests = server.requests.lock().unwrap().clone();
+    assert_eq!(
+        requests,
+        [
+            (
+                Method::Post,
+                "http://s/api/v1/admin/databases/docs/update".to_string()
+            ),
+            (
+                Method::Delete,
+                "http://s/api/v1/admin/databases/docs/update".to_string()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_refused_start_is_an_error_and_not_running_on_stop_is_not() {
+    let server = FakeServer::default();
+    *server.status.lock().unwrap() = 403;
+    assert!(server_update_call(&server, &link(), "docs", true).is_err());
+    *server.status.lock().unwrap() = 409;
+    assert!(server_update_call(&server, &link(), "docs", false).is_ok());
+}
+
+#[test]
+fn server_news_ignores_unknown_events_and_bad_data() {
+    assert!(server_news("http://s", "resync", "{}", t(1)).is_none());
+    assert!(server_news("http://s", "update_failed", "not json", t(1)).is_none());
+}
