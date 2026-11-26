@@ -5,9 +5,22 @@
 //! `text/event-stream`. Each event has an `id`, an `event` name and a JSON
 //! `data` object naming the `database`:
 //!
-//! - `update_started` (`trigger`), `update_progress` (`stage`: `scanning`),
-//!   then `update_finished` (`duration_ms`) or `update_failed`, in that order
-//!   for one Update;
+//! - `update_started` (`trigger`), `update_progress` (`phase`: `scanning`,
+//!   `building` or `writing`; sent when the phase changes), then
+//!   `update_finished` (`duration_ms`), `update_failed` or `update_cancelled`
+//!   (an Admin stopped it; the previous Index stays), in that order for one
+//!   Update. An Update stopped while queued sends only `update_cancelled`;
+//! - `update_detail`: the running Update's full snapshot (`phase`, `files`,
+//!   `folders`, `bytes`, `errors`, `recent_dir`, `started` in Unix seconds,
+//!   `previous_entries` or null), at most about four a second. Sent only to
+//!   subscribers whose Rule set for the Database is unrestricted (in
+//!   practice the Admin), because counts and paths could leak what lies
+//!   outside a restricted view. It has no `id` and is not kept for
+//!   `Last-Event-ID` replay: only the newest one per Database is held, and a
+//!   new stream starts with the next one. A stream sends it right after the
+//!   event that was newest when it was published (or first, if the stream is
+//!   past that event), so for one Update it comes after `update_started` and
+//!   before `update_finished`/`update_failed`/`update_cancelled`;
 //! - `index_updated` (`index_version`), after `update_finished`, the last
 //!   event of a successful Update. All events of an Update are published
 //!   while the Database is still reserved, so those of two Updates of one
@@ -17,7 +30,8 @@
 //!
 //! Only events of Databases the subscriber can see are sent, judged by their
 //! Rule set at the moment of sending. No event carries counts or paths, so a
-//! restricted User learns nothing about what lies outside their view.
+//! restricted User learns nothing about what lies outside their view
+//! (`update_detail` is the exception, and only unrestricted subscribers get it).
 //!
 //! Event ids look like `<boot>-<seq>`: `boot` is random per Server run and
 //! `seq` counts events from 1. The bus keeps the last events
@@ -38,7 +52,7 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::Response;
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -74,6 +88,7 @@ pub enum EventKind {
     UpdateFinished,
     IndexUpdated,
     UpdateFailed,
+    UpdateCancelled,
     Resync,
 }
 
@@ -86,6 +101,7 @@ impl EventKind {
             EventKind::UpdateFinished => "update_finished",
             EventKind::IndexUpdated => "index_updated",
             EventKind::UpdateFailed => "update_failed",
+            EventKind::UpdateCancelled => "update_cancelled",
             EventKind::Resync => "resync",
         }
     }
@@ -100,9 +116,23 @@ struct Event {
     data: Value,
 }
 
+#[derive(Clone)]
+struct Detail {
+    generation: u64,
+    anchor: u64,
+    database: String,
+    data: Value,
+}
+
 struct Buffer {
     next_seq: u64,
     events: VecDeque<Event>,
+    /// The newest `update_detail` per Database (so at most one entry per
+    /// Database), with a counter that grows with each and the seq of the
+    /// newest event when it was published (its anchor); outside `events`, so
+    /// it is never replayed.
+    details: HashMap<String, Detail>,
+    detail_gen: u64,
 }
 
 pub struct EventBus {
@@ -122,6 +152,8 @@ impl EventBus {
             buffer: Mutex::new(Buffer {
                 next_seq: 1,
                 events: VecDeque::new(),
+                details: HashMap::new(),
+                detail_gen: 0,
             }),
             capacity: settings.replay_buffer.max(1),
             keepalive_secs: settings.keepalive.as_secs().max(1),
@@ -148,6 +180,50 @@ impl EventBus {
         self.latest.send_replace(seq);
     }
 
+    /// Offers the running Update's snapshot to the subscribers entitled to
+    /// it. Only the newest is kept (a slow subscriber skips ahead), and not
+    /// in the replay buffer.
+    pub fn publish_detail(&self, database: &str, mut data: Value) {
+        data["database"] = json!(database);
+        let mut buffer = self.buffer.lock().unwrap();
+        buffer.detail_gen += 1;
+        let generation = buffer.detail_gen;
+        let anchor = buffer.next_seq - 1;
+        buffer.details.insert(
+            database.to_string(),
+            Detail {
+                generation,
+                anchor,
+                database: database.to_string(),
+                data,
+            },
+        );
+        let newest = buffer.next_seq - 1;
+        drop(buffer);
+        self.latest.send_replace(newest);
+    }
+
+    /// The counter of the newest detail published so far.
+    fn detail_generation(&self) -> u64 {
+        self.buffer.lock().unwrap().detail_gen
+    }
+
+    /// What a subscriber at `cursor` is owed, read under one lock so the two
+    /// are consistent: the events after the cursor (`None` when they cannot
+    /// all be given) and the held details newer than `seen`, oldest first.
+    fn snapshot(&self, cursor: Option<u64>, seen: u64) -> (Option<Vec<Event>>, Vec<Detail>) {
+        let buffer = self.buffer.lock().unwrap();
+        let events = cursor.and_then(|c| Self::events_after(&buffer, c));
+        let mut details: Vec<Detail> = buffer
+            .details
+            .values()
+            .filter(|d| d.generation > seen)
+            .cloned()
+            .collect();
+        details.sort_by_key(|d| d.generation);
+        (events, details)
+    }
+
     fn newest(&self) -> u64 {
         self.buffer.lock().unwrap().next_seq - 1
     }
@@ -165,8 +241,7 @@ impl EventBus {
 
     /// The events after `cursor`, or `None` when they cannot all be given:
     /// the cursor is older than the buffer or from the future.
-    fn after(&self, cursor: u64) -> Option<Vec<Event>> {
-        let buffer = self.buffer.lock().unwrap();
+    fn events_after(buffer: &Buffer, cursor: u64) -> Option<Vec<Event>> {
         let newest = buffer.next_seq - 1;
         if cursor > newest {
             return None;
@@ -185,6 +260,11 @@ impl EventBus {
             ),
             _ => None,
         }
+    }
+
+    /// An event without an id: it does not move the client's replay cursor.
+    fn render_detail(data: &Value) -> Bytes {
+        Bytes::from(format!("event: update_detail\ndata: {data}\n\n"))
     }
 
     fn render(&self, e: &Event) -> Bytes {
@@ -255,14 +335,48 @@ async fn pump(
         Some(id) => id,
     };
     let mut last_sent = app.clock.now();
+    let mut detail_seen = bus.detail_generation();
     loop {
         // a disabled User, a revoked token or an ended session closes the stream
         if !app.still_signed_in(&user) {
             return;
         }
         let mut out: Vec<Bytes> = Vec::new();
-        match cursor.and_then(|c| bus.after(c)) {
+        // One snapshot of the events and the details owed, so a detail is
+        // placed against exactly the events that were there when it was
+        // published: right after the event it was anchored to.
+        let (events, details) = bus.snapshot(cursor, detail_seen);
+        if let Some(d) = details.last() {
+            detail_seen = d.generation;
+        }
+        // unrestricted only; judged now, like the buffered events, and
+        // outside the lock
+        let mut entitled: HashSet<String> = HashSet::new();
+        if !details.is_empty() {
+            let names: Vec<String> = details.iter().map(|d| d.database.clone()).collect();
+            if let Ok(visible) = app.visibility_of(&username, &names) {
+                entitled = visible
+                    .into_iter()
+                    .filter(|(_, v)| *v == crate::access::Visibility::Full)
+                    .map(|(db, _)| db)
+                    .collect();
+            }
+        }
+        let mut pending = details
+            .into_iter()
+            .filter(|d| entitled.contains(&d.database))
+            .peekable();
+        let mut flush = |through: u64, out: &mut Vec<Bytes>| {
+            while let Some(d) = pending.next_if(|d| d.anchor <= through) {
+                out.push(EventBus::render_detail(&d.data));
+            }
+        };
+        match events {
             Some(events) => {
+                // details published since the cursor, before its next event
+                if let Some(c) = cursor {
+                    flush(c, &mut out);
+                }
                 // the Rule set is read once per Database and event batch, but
                 // on every batch, so a revoked rule applies at once
                 let mut visible: HashMap<String, bool> = HashMap::new();
@@ -278,6 +392,7 @@ async fn pump(
                     if shown {
                         out.push(bus.render(&e));
                     }
+                    flush(e.seq, &mut out);
                 }
             }
             None => {
@@ -289,6 +404,7 @@ async fn pump(
                     database: None,
                     data: json!({}),
                 }));
+                flush(u64::MAX, &mut out);
             }
         }
         if !out.is_empty() {

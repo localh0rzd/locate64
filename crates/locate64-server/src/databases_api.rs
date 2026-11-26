@@ -8,7 +8,7 @@ use crate::definitions::{
 };
 use crate::error::ApiError;
 use crate::store::{StoredDatabase, Trigger, UpdateOutcome};
-use crate::updates::{Phase, TriggerError};
+use crate::updates::{Phase, StopError, TriggerError};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
@@ -47,7 +47,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         )
         .route(
             "/api/v1/admin/databases/{name}/update",
-            post(trigger_update),
+            post(trigger_update).delete(stop_update),
         )
         .route(
             "/api/v1/admin/databases/{name}/updates",
@@ -75,7 +75,7 @@ async fn list_databases(State(app): Shared, user: AuthUser) -> Result<Json<Value
                 Some(phase @ (Phase::Queued | Phase::Running)) => phase.name(),
                 // an Admin change in progress is not an Update state
                 Some(Phase::Busy) | None => match app.store.last_update(&def.name)? {
-                    Some(u) if !u.succeeded() => "failed",
+                    Some(u) if matches!(u.outcome, UpdateOutcome::Failed { .. }) => "failed",
                     _ => match (index, file_exists) {
                         (Some(_), _) => "idle",
                         (None, true) => "unreadable",
@@ -567,6 +567,28 @@ async fn trigger_update(
     }
 }
 
+/// Stops the Database's Update, running or queued (202). The previous Index
+/// stays in place and the history records `cancelled`. 409 `not_running`
+/// when there is none.
+async fn stop_update(
+    State(app): Shared,
+    admin: AdminUser,
+    Path(name): Path<String>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    match app.stop_update(&name) {
+        Ok(()) => {
+            app.audit_record(app.record_by(&admin.requester(), "update.stop", &name));
+            Ok((StatusCode::ACCEPTED, Json(json!({"state": "stopping"}))))
+        }
+        Err(StopError::UnknownDatabase) => Err(ApiError::not_found()),
+        Err(StopError::NotRunning) => {
+            Err(ApiError::new(StatusCode::CONFLICT, "not_running")
+                .with_args(json!({"database": name})))
+        }
+        Err(StopError::Store(e)) => Err(e.into()),
+    }
+}
+
 #[derive(Deserialize)]
 struct HistoryParams {
     limit: Option<usize>,
@@ -599,6 +621,7 @@ async fn update_history(
                     errors,
                 } => ("succeeded", Some(*entries), *error_count, errors.as_slice(), None),
                 UpdateOutcome::Failed { why } => ("failed", None, 0, &[][..], Some(why)),
+                UpdateOutcome::Cancelled => ("cancelled", None, 0, &[][..], None),
             };
             json!({
                 "started": u.started,

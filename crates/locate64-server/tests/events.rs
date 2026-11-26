@@ -21,7 +21,33 @@ struct Harness {
     base: String,
     admin: String,
     kid: String,
+    /// Sees only `/r/sub` of `main`.
+    limited: String,
     clock: Arc<ManualClock>,
+}
+
+/// Holds an Update where a hook runs, until opened.
+#[derive(Default)]
+struct Gate {
+    open: std::sync::Mutex<bool>,
+    changed: std::sync::Condvar,
+}
+
+impl Gate {
+    fn hook(self: &Arc<Gate>) -> Arc<dyn Fn(&str) + Send + Sync> {
+        let gate = self.clone();
+        Arc::new(move |_| {
+            let mut open = gate.open.lock().unwrap();
+            while !*open {
+                open = gate.changed.wait(open).unwrap();
+            }
+        })
+    }
+
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.changed.notify_all();
+    }
 }
 
 /// One server event.
@@ -98,6 +124,10 @@ impl Sse {
 }
 
 async fn harness(events: EventSettings) -> Harness {
+    harness_with(events, UpdateSettings::default()).await
+}
+
+async fn harness_with(events: EventSettings, updates: UpdateSettings) -> Harness {
     let fixtures = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let databases = ["main", "secret"]
@@ -133,24 +163,37 @@ async fn harness(events: EventSettings) -> Harness {
             events,
             updates: UpdateSettings {
                 scheduler_tick: Duration::from_millis(10),
-                ..UpdateSettings::default()
+                ..updates
             },
             ..ServerOptions::new(
                 state.path().to_path_buf(),
                 Seed {
                     admin_password: Some("pw".into()),
                     databases,
-                    users: vec![SeedUser {
-                        name: "kid".into(),
-                        password: Some("kidpw".into()),
-                        disabled: None,
-                        rules: Some(vec![SeedRule {
-                            database: "main".into(),
-                            path: None,
-                            effect: Effect::Allow,
-                            permission: Permission::Metadata,
-                        }]),
-                    }],
+                    users: vec![
+                        SeedUser {
+                            name: "limited".into(),
+                            password: Some("limpw".into()),
+                            disabled: None,
+                            rules: Some(vec![SeedRule {
+                                database: "main".into(),
+                                path: Some("/r/sub".into()),
+                                effect: Effect::Allow,
+                                permission: Permission::Metadata,
+                            }]),
+                        },
+                        SeedUser {
+                            name: "kid".into(),
+                            password: Some("kidpw".into()),
+                            disabled: None,
+                            rules: Some(vec![SeedRule {
+                                database: "main".into(),
+                                path: None,
+                                effect: Effect::Allow,
+                                permission: Permission::Metadata,
+                            }]),
+                        },
+                    ],
                 },
             )
         },
@@ -162,6 +205,7 @@ async fn harness(events: EventSettings) -> Harness {
     let base = format!("http://{}", server.addr());
     let admin = support::api_token_for(&http, &base, "admin", "pw", "t").await;
     let kid = support::api_token_for(&http, &base, "kid", "kidpw", "t").await;
+    let limited = support::api_token_for(&http, &base, "limited", "limpw", "t").await;
     Harness {
         _server: server,
         _dirs: (fixtures, state),
@@ -169,6 +213,7 @@ async fn harness(events: EventSettings) -> Harness {
         base,
         admin,
         kid,
+        limited,
         clock,
     }
 }
@@ -215,6 +260,20 @@ impl Harness {
             .await
             .unwrap();
         assert_eq!(r.status(), 202);
+    }
+
+    async fn stop(&self, database: &str) -> u16 {
+        self.http
+            .delete(format!(
+                "{}/api/v1/admin/databases/{database}/update",
+                self.base
+            ))
+            .bearer_auth(&self.admin)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
     }
 
     /// Waits until the Database has no Update in progress; its events are
@@ -325,6 +384,11 @@ async fn a_failed_update_sends_a_failed_event_and_no_index_updated() {
     h.update("main").await;
 
     let events = sse.until("update_failed").await;
+    // the Admin also gets `update_detail`, which is timing-dependent noise here
+    let events: Vec<Event> = events
+        .into_iter()
+        .filter(|e| e.name != "update_detail")
+        .collect();
     assert_eq!(
         names(&events),
         ["update_started", "update_progress", "update_failed"]
@@ -338,7 +402,12 @@ async fn reconnecting_with_last_event_id_replays_the_missed_events() {
     let h = harness(EventSettings::default()).await;
     let mut first = h.subscribe(&h.admin, None).await;
     h.update("main").await;
-    let all = first.until("index_updated").await;
+    let all: Vec<Event> = first
+        .until("index_updated")
+        .await
+        .into_iter()
+        .filter(|e| e.name != "update_detail")
+        .collect();
     let ids: Vec<String> = all.iter().map(|e| e.id.clone().unwrap()).collect();
     let seqs: Vec<u64> = ids.iter().map(|i| seq(i)).collect();
     assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{ids:?}");
@@ -387,7 +456,10 @@ async fn a_gap_beyond_the_replay_buffer_sends_a_resync_event() {
     h.update("main").await;
     // the next event, whatever it is (a `resync` too if this stream lags),
     // is newer
-    let next = again.event(Duration::from_secs(10)).await.unwrap();
+    let mut next = again.event(Duration::from_secs(10)).await.unwrap();
+    while next.name == "update_detail" {
+        next = again.event(Duration::from_secs(10)).await.unwrap();
+    }
     assert!(seq(next.id.as_ref().unwrap()) > seq(&latest));
 }
 
@@ -537,4 +609,133 @@ async fn disabling_the_user_ends_their_open_stream() {
     })
     .await;
     assert!(end.is_ok(), "the stream stayed open");
+}
+
+#[tokio::test]
+async fn the_admin_gets_update_detail_and_a_restricted_user_only_the_phase() {
+    let h = harness(EventSettings::default()).await;
+    let mut admin = h.subscribe(&h.admin, None).await;
+    let mut kid = h.subscribe(&h.kid, None).await;
+    let mut limited = h.subscribe(&h.limited, None).await;
+    h.update("main").await;
+
+    let seen = admin.until("index_updated").await;
+    let details: Vec<_> = seen.iter().filter(|e| e.name == "update_detail").collect();
+    assert!(!details.is_empty(), "{seen:?}");
+    // a detail comes after `update_started` and before the end of the Update
+    let at = |n: &str| names(&seen).iter().position(|x| *x == n).unwrap();
+    let first_detail = at("update_detail");
+    assert!(at("update_started") < first_detail, "{seen:?}");
+    assert!(
+        seen.iter()
+            .rposition(|e| e.name == "update_detail")
+            .unwrap()
+            < at("update_finished"),
+        "{seen:?}"
+    );
+    let first = &details[0].data;
+    assert_eq!(first["database"], "main");
+    // only the newest snapshot is held, so a slow reader may skip phases
+    assert!(["scanning", "building", "writing"].contains(&first["phase"].as_str().unwrap()));
+    assert_eq!(first["previous_entries"], 2);
+    for k in [
+        "files",
+        "folders",
+        "bytes",
+        "errors",
+        "recent_dir",
+        "started",
+    ] {
+        assert!(!first[k].is_null(), "{k} in {first}");
+    }
+    // detail events carry no id: they are not replayable
+    assert!(details.iter().all(|e| e.id.is_none()));
+    // the phase-only event is there for everyone
+    let progress: Vec<_> = seen
+        .iter()
+        .filter(|e| e.name == "update_progress")
+        .collect();
+    assert_eq!(progress[0].data["phase"], "scanning");
+    assert!(progress[0].data.get("files").is_none());
+
+    // a whole-Database grant is unrestricted, so it gets the detail too
+    let seen = kid.until("index_updated").await;
+    assert!(names(&seen).contains(&"update_detail"), "{seen:?}");
+
+    let seen = limited.until("index_updated").await;
+    assert!(!names(&seen).contains(&"update_detail"), "{seen:?}");
+    assert!(names(&seen).contains(&"update_progress"));
+    assert!(seen.iter().all(|e| e.data.get("files").is_none()));
+}
+
+#[tokio::test]
+async fn update_detail_is_not_replayed_after_a_reconnect() {
+    let hold = Arc::new(Gate::default());
+    let h = harness_with(
+        EventSettings::default(),
+        UpdateSettings {
+            after_write: Some(hold.hook()),
+            ..UpdateSettings::default()
+        },
+    )
+    .await;
+    let mut live = h.subscribe(&h.admin, None).await;
+    h.update("main").await;
+    // a detail may come before or after the buffered events of the same wake
+    let mut seen = live.until("update_progress").await;
+    if !names(&seen).contains(&"update_detail") {
+        seen.extend(live.until("update_detail").await);
+    }
+    let started = seen.iter().find(|e| e.name == "update_started").unwrap();
+    let before = seq(started.id.as_ref().unwrap()) - 1;
+    let id = format!(
+        "{}-{before}",
+        started.id.as_ref().unwrap().rsplit_once('-').unwrap().0
+    );
+
+    // the Update is held after writing, so its details have all been sent
+    let mut again = h.subscribe(&h.admin, Some(&id)).await;
+    let mut replayed = Vec::new();
+    while let Some(e) = again.event(Duration::from_millis(400)).await {
+        replayed.push(e);
+    }
+    let replayed_names = names(&replayed);
+    assert!(
+        replayed_names.contains(&"update_started"),
+        "{replayed_names:?}"
+    );
+    assert!(
+        !replayed_names.contains(&"update_detail"),
+        "{replayed_names:?}"
+    );
+    hold.open();
+}
+
+#[tokio::test]
+async fn a_stopped_update_sends_update_cancelled_and_no_index_updated() {
+    let hold = Arc::new(Gate::default());
+    let h = harness_with(
+        EventSettings::default(),
+        UpdateSettings {
+            before_scan: Some(hold.hook()),
+            ..UpdateSettings::default()
+        },
+    )
+    .await;
+    let mut admin = h.subscribe(&h.admin, None).await;
+    let mut limited = h.subscribe(&h.limited, None).await;
+    h.update("main").await;
+    admin.until("update_progress").await;
+    let before = h.index_version("main").await;
+
+    assert_eq!(h.stop("main").await, 202);
+    hold.open();
+    let seen = admin.until("update_cancelled").await;
+    assert_eq!(seen.last().unwrap().data["database"], "main");
+    assert!(!names(&seen).contains(&"update_failed"));
+    assert!(admin.event(Duration::from_millis(300)).await.is_none());
+    assert_eq!(h.index_version("main").await, before);
+
+    let seen = limited.until("update_cancelled").await;
+    assert!(!names(&seen).contains(&"update_detail"), "{seen:?}");
 }

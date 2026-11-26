@@ -6,8 +6,9 @@ use crate::events::EventKind;
 use crate::schedule::Schedule;
 use crate::store::{PathProblem, StoredDatabase, Trigger, UpdateOutcome, UpdateRecord};
 use crate::{UpdateHook, UpdateSettings};
-use locate64_core::{UpdateOptions, update_with};
+use locate64_core::{UpdateError, UpdateOptions, UpdatePhase, UpdateProgress, update_with};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -39,10 +40,44 @@ impl Phase {
 
 type Active = Arc<Mutex<HashMap<String, Phase>>>;
 
+/// A stop request for one Update, queued or running.
+#[derive(Default)]
+struct StopFlag {
+    flag: AtomicBool,
+    wake: tokio::sync::Notify,
+}
+
+impl StopFlag {
+    fn request(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        // keeps a permit when nobody waits yet
+        self.wake.notify_one();
+    }
+
+    fn is_requested(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    /// The flag core's Update polls.
+    fn flag(&self) -> &AtomicBool {
+        &self.flag
+    }
+
+    /// Resolves once a stop is requested.
+    async fn wait_requested(&self) {
+        while !self.is_requested() {
+            self.wake.notified().await;
+        }
+    }
+}
+
+type Stops = Arc<Mutex<HashMap<String, Arc<StopFlag>>>>;
+
 /// Holds a Database's [`Phase`]; dropping it (also when a task panics)
 /// frees the Database.
 pub struct Reservation {
     active: Active,
+    stops: Stops,
     name: String,
 }
 
@@ -57,7 +92,21 @@ impl Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
+        self.stops.lock().unwrap().remove(&self.name);
         self.active.lock().unwrap().remove(&self.name);
+    }
+}
+
+pub enum StopError {
+    UnknownDatabase,
+    /// The Database has no Update queued or running.
+    NotRunning,
+    Store(crate::store::StoreError),
+}
+
+impl From<crate::store::StoreError> for StopError {
+    fn from(e: crate::store::StoreError) -> Self {
+        StopError::Store(e)
     }
 }
 
@@ -83,16 +132,19 @@ struct Planned {
 
 pub struct Updates {
     active: Active,
+    stops: Stops,
     slots: Arc<tokio::sync::Semaphore>,
     planned: Mutex<HashMap<String, Planned>>,
     before_scan: Option<UpdateHook>,
     after_write: Option<UpdateHook>,
+    during_scan: Option<UpdateHook>,
 }
 
 impl Updates {
     pub fn new(settings: &UpdateSettings) -> Updates {
         Updates {
             active: Arc::new(Mutex::new(HashMap::new())),
+            stops: Arc::new(Mutex::new(HashMap::new())),
             slots: Arc::new(tokio::sync::Semaphore::new(
                 settings
                     .max_concurrent
@@ -101,6 +153,7 @@ impl Updates {
             planned: Mutex::new(HashMap::new()),
             before_scan: settings.before_scan.clone(),
             after_write: settings.after_write.clone(),
+            during_scan: settings.during_scan.clone(),
         }
     }
 
@@ -123,6 +176,7 @@ impl Updates {
         active.insert(name.to_string(), phase);
         Some(Reservation {
             active: self.active.clone(),
+            stops: self.stops.clone(),
             name: name.to_string(),
         })
     }
@@ -220,10 +274,34 @@ impl AppState {
             .updates
             .try_reserve(name, Phase::Queued)
             .ok_or(TriggerError::AlreadyRunning)?;
+        let stop = Arc::new(StopFlag::default());
+        self.updates
+            .stops
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), stop.clone());
         let app = self.clone();
         let name = name.to_string();
-        tokio::spawn(async move { run_update(app, name, trigger, requester, reservation).await });
+        tokio::spawn(
+            async move { run_update(app, name, trigger, requester, reservation, stop).await },
+        );
         Ok(Phase::Queued)
+    }
+
+    /// Asks the Database's queued or running Update to stop. A queued one
+    /// never runs; a running one ends at the next check, leaving the
+    /// previous Index in place.
+    pub fn stop_update(&self, name: &str) -> Result<(), StopError> {
+        if !self.store.database_exists(name)? {
+            return Err(StopError::UnknownDatabase);
+        }
+        match self.updates.stops.lock().unwrap().get(name) {
+            Some(stop) => {
+                stop.request();
+                Ok(())
+            }
+            None => Err(StopError::NotRunning),
+        }
     }
 
     /// Plans the stored schedules from now on; called when Databases change,
@@ -274,11 +352,19 @@ async fn run_update(
     trigger: Trigger,
     requester: Requester,
     reservation: Reservation,
+    stop: Arc<StopFlag>,
 ) {
     // The semaphore is never closed. Both are released on every exit,
     // including a panic.
-    let _permit = app.updates.slots.clone().acquire_owned().await.ok();
-    reservation.running();
+    // `None`: stopped while queued, so it never runs
+    let permit = tokio::select! {
+        permit = app.updates.slots.clone().acquire_owned() => permit.ok(),
+        () = stop.wait_requested() => None,
+    };
+    let removed_from_queue = permit.is_none();
+    if !removed_from_queue {
+        reservation.running();
+    }
     let started = app.clock.now();
     let timer = Instant::now();
     let schedule = app
@@ -287,32 +373,38 @@ async fn run_update(
         .ok()
         .flatten()
         .and_then(|d| d.schedule);
-    (app.log)(&format!("update of `{name}` started ({})", trigger.name()));
-    app.audit_record(
-        app.record_by(&requester, "update.start", &name)
-            .detail(format!("trigger: {}", trigger.name())),
-    );
-    app.events.publish(
-        EventKind::UpdateStarted,
-        &name,
-        serde_json::json!({"trigger": trigger.name()}),
-    );
-    app.events.publish(
-        EventKind::UpdateProgress,
-        &name,
-        serde_json::json!({"stage": "scanning"}),
-    );
-    let worker = {
-        let app = app.clone();
-        let name = name.clone();
-        tokio::task::spawn_blocking(move || scan(&app, &name))
+    let result = if removed_from_queue {
+        Err(ScanStop::Cancelled)
+    } else {
+        (app.log)(&format!("update of `{name}` started ({})", trigger.name()));
+        app.audit_record(
+            app.record_by(&requester, "update.start", &name)
+                .detail(format!("trigger: {}", trigger.name())),
+        );
+        app.events.publish(
+            EventKind::UpdateStarted,
+            &name,
+            serde_json::json!({"trigger": trigger.name()}),
+        );
+        app.events.publish(
+            EventKind::UpdateProgress,
+            &name,
+            serde_json::json!({"phase": "scanning"}),
+        );
+        let worker = {
+            let app = app.clone();
+            let name = name.clone();
+            let stop = stop.clone();
+            tokio::task::spawn_blocking(move || scan(&app, &name, stop.flag()))
+        };
+        worker
+            .await
+            .unwrap_or_else(|_| Err(ScanStop::Failed("the Update stopped unexpectedly".into())))
     };
-    let result = worker
-        .await
-        .unwrap_or_else(|_| Err("the Update stopped unexpectedly".into()));
     let (outcome, version) = match result {
         Ok((outcome, version)) => (outcome, Some(version)),
-        Err(why) => (UpdateOutcome::Failed { why }, None),
+        Err(ScanStop::Failed(why)) => (UpdateOutcome::Failed { why }, None),
+        Err(ScanStop::Cancelled) => (UpdateOutcome::Cancelled, None),
     };
     let record = UpdateRecord {
         database: name.clone(),
@@ -347,6 +439,10 @@ async fn run_update(
                     .detail(why.clone()),
             );
         }
+        UpdateOutcome::Cancelled => {
+            (app.log)(&format!("update of `{name}` cancelled"));
+            app.audit_record(app.record_by(&requester, "update.cancel", &name));
+        }
     }
     if let Err(e) = app.store.record_update(&record) {
         (app.log)(&format!("cannot record the update of `{name}`: {}", e.0));
@@ -368,31 +464,95 @@ async fn run_update(
                 serde_json::json!({"index_version": version}),
             );
         }
-        None => app
-            .events
-            .publish(EventKind::UpdateFailed, &name, serde_json::json!({})),
+        None => {
+            let kind = match record.outcome {
+                UpdateOutcome::Cancelled => EventKind::UpdateCancelled,
+                _ => EventKind::UpdateFailed,
+            };
+            app.events.publish(kind, &name, serde_json::json!({}));
+        }
     }
     drop(reservation);
 }
 
+/// Why an Update did not produce a new Index.
+enum ScanStop {
+    Failed(String),
+    Cancelled,
+}
+
+impl From<String> for ScanStop {
+    fn from(why: String) -> Self {
+        ScanStop::Failed(why)
+    }
+}
+
+/// What the Admin sees of a running Update, as an `update_detail` body.
+fn detail_json(p: &UpdateProgress, previous_entries: Option<u64>) -> serde_json::Value {
+    serde_json::json!({
+        "phase": p.phase,
+        "files": p.files,
+        "folders": p.folders,
+        "bytes": p.bytes,
+        "errors": p.errors,
+        "recent_dir": p.recent_dir,
+        "started": p
+            .started
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+        "previous_entries": previous_entries,
+    })
+}
+
 /// The blocking part: the core Update. The previous Index stays in place
 /// whenever it fails.
-fn scan(app: &AppState, name: &str) -> Result<(UpdateOutcome, u64), String> {
+fn scan(app: &AppState, name: &str, cancel: &AtomicBool) -> Result<(UpdateOutcome, u64), ScanStop> {
     if let Some(hook) = &app.updates.before_scan {
         hook(name);
     }
     if app.is_shutting_down() {
-        return Err("the Server is shutting down".into());
+        return Err(ScanStop::Failed("the Server is shutting down".into()));
     }
     let def = match app.store.database_definition(name) {
         Ok(Some(def)) => def,
         Ok(None) => {
-            return Err("the Database no longer exists".into());
+            return Err(ScanStop::Failed("the Database no longer exists".into()));
         }
-        Err(e) => return Err(e.0),
+        Err(e) => return Err(e.0.into()),
     };
     let def = crate::definitions::database_def(&def)?;
-    let written = update_with(&def, app.data_dir(), &UpdateOptions::default());
+    let previous_entries = locate64_core::open_index(app.data_dir(), name)
+        .ok()
+        .map(|i| i.len() as u64);
+    // The phase-only event goes to everyone who sees the Database; the
+    // counts and paths only to unrestricted subscribers (see `events`).
+    // `scanning` was announced when the Update started.
+    let last_phase = Mutex::new(UpdatePhase::Scanning);
+    let hooked = AtomicBool::new(false);
+    let sink = |p: &UpdateProgress| {
+        if let Some(hook) = &app.updates.during_scan {
+            if p.phase == UpdatePhase::Scanning && !hooked.swap(true, Ordering::SeqCst) {
+                hook(name);
+            }
+        }
+        let changed = std::mem::replace(&mut *last_phase.lock().unwrap(), p.phase) != p.phase;
+        if changed {
+            app.events.publish(
+                EventKind::UpdateProgress,
+                name,
+                serde_json::json!({"phase": p.phase}),
+            );
+        }
+        app.events
+            .publish_detail(name, detail_json(p, previous_entries));
+    };
+    let written = update_with(
+        &def,
+        app.data_dir(),
+        &UpdateOptions::default().progress(&sink).cancel(cancel),
+    );
+    // too late to stop: a later stop request is `not_running`
+    app.updates.stops.lock().unwrap().remove(name);
     if let Some(hook) = &app.updates.after_write {
         hook(name);
     }
@@ -414,7 +574,8 @@ fn scan(app: &AppState, name: &str) -> Result<(UpdateOutcome, u64), String> {
             },
             report.index_version(),
         )),
-        Err(e) => Err(e.to_string()),
+        Err(UpdateError::Cancelled) => Err(ScanStop::Cancelled),
+        Err(e) => Err(ScanStop::Failed(e.to_string())),
     }
 }
 

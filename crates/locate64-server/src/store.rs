@@ -213,6 +213,8 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     }
     if version < 6 {
         // Update history: one row per finished Update, newest last.
+        // `succeeded = 0` with a NULL `failure` is a cancelled Update (a
+        // failed one always has a message, possibly empty).
         tx.execute_batch(
             "CREATE TABLE updates (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -327,6 +329,9 @@ pub enum UpdateOutcome {
     },
     /// The previous Index stayed in place.
     Failed { why: String },
+    /// An Admin stopped it; the previous Index stayed in place. Stored as an
+    /// unsuccessful Update without a failure message.
+    Cancelled,
 }
 
 /// One finished Update, as kept in the history.
@@ -807,6 +812,7 @@ impl Store {
                 errors,
             } => (Some(*entries), *error_count, errors.as_slice(), None),
             UpdateOutcome::Failed { why } => (None, 0, &[][..], Some(why.as_str())),
+            UpdateOutcome::Cancelled => (None, 0, &[][..], None),
         };
         let errors = serde_json::to_string(errors).map_err(|e| StoreError(e.to_string()))?;
         let n = tx.execute(
@@ -894,8 +900,10 @@ impl Store {
                         errors: serde_json::from_str(&errors).unwrap_or_default(),
                     }
                 } else {
-                    UpdateOutcome::Failed {
-                        why: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                    // failed rows always have a message; none means cancelled
+                    match r.get::<_, Option<String>>(10)? {
+                        Some(why) => UpdateOutcome::Failed { why },
+                        None => UpdateOutcome::Cancelled,
                     }
                 };
                 Ok(UpdateRecord {

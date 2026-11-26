@@ -4,10 +4,10 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] DELETE stops a running Update; history records `cancelled`; the previous Index version keeps serving
-- [ ] DELETE on a queued Update removes it without running; 409 when idle; 403 for non-Admins
-- [ ] A cancelled scheduled Update does not run again before its next tick (clock-driven)
-- [ ] The Admin receives `update_detail`; a User with a restricted Rule set receives only phase `update_progress` and `update_cancelled`
-- [ ] `update_detail` is throttled and absent from `Last-Event-ID` replay
+- [x] DELETE stops a running Update; history records `cancelled`; the previous Index version keeps serving
+- [x] DELETE on a queued Update removes it without running; 409 when idle; 403 for non-Admins
+- [x] A cancelled scheduled Update does not run again before its next tick (clock-driven)
+- [x] The Admin receives `update_detail`; a User with a restricted Rule set receives only phase `update_progress` and `update_cancelled`
+- [x] `update_detail` is throttled and absent from `Last-Event-ID` replay

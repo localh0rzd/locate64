@@ -213,6 +213,16 @@ impl Harness {
         .await
     }
 
+    async fn stop(&self, token: &str, database: &str) -> (u16, Value) {
+        self.send(
+            Method::DELETE,
+            &format!("/api/v1/admin/databases/{database}/update"),
+            token,
+            None,
+        )
+        .await
+    }
+
     async fn history(&self, database: &str) -> Vec<Value> {
         let (s, v) = self
             .send(
@@ -1022,4 +1032,145 @@ fn the_update_limit_is_capped() {
             .max_concurrent,
         64
     );
+}
+
+#[tokio::test]
+async fn stopping_a_running_update_records_cancelled_and_keeps_the_previous_index() {
+    let gate = Gate::closed();
+    let h = harness(Setup {
+        settings: UpdateSettings {
+            before_scan: Some(gate.hook()),
+            ..fast_settings()
+        },
+        ..Setup::one()
+    })
+    .await;
+    assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
+    eventually(|| async { gate.entered().len() == 1 }).await;
+
+    let (s, body) = h.stop(&h.admin, "main").await;
+    assert_eq!(s, 202, "{body}");
+    gate.allow(1);
+    h.settled("main").await;
+
+    let history = h.history("main").await;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["state"], "cancelled");
+    assert_eq!(history[0]["failure"], Value::Null);
+    assert_eq!(h.listed(&h.admin, "main").await["index_version"], 11);
+    assert_eq!(h.hit_paths(&h.admin, "bin").await, ["/r/old.bin"]);
+    // a cancelled Update is not a failure
+    assert_eq!(h.listed(&h.admin, "main").await["update_state"], "idle");
+    // a new Update is accepted afterwards
+    gate.allow(1);
+    assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
+    h.settled("main").await;
+}
+
+#[tokio::test]
+async fn stopping_a_queued_update_removes_it_without_running() {
+    let gate = Gate::closed();
+    let h = harness(Setup {
+        databases: vec![("a", None), ("b", None)],
+        settings: UpdateSettings {
+            max_concurrent: 1,
+            before_scan: Some(gate.hook()),
+            ..fast_settings()
+        },
+    })
+    .await;
+    assert_eq!(h.trigger(&h.admin, "a").await.0, 202);
+    eventually(|| async { gate.entered().len() == 1 }).await;
+    assert_eq!(h.trigger(&h.admin, "b").await.0, 202);
+    assert_eq!(h.listed(&h.admin, "b").await["update_state"], "queued");
+
+    assert_eq!(h.stop(&h.admin, "b").await.0, 202);
+    h.settled("b").await;
+    assert_eq!(h.history("b").await[0]["state"], "cancelled");
+    gate.allow(1);
+    h.settled("a").await;
+    assert_eq!(h.history("a").await[0]["state"], "succeeded");
+    // b never reached the scan
+    assert_eq!(gate.entered(), ["a"]);
+}
+
+#[tokio::test]
+async fn stopping_needs_an_admin_and_a_running_update() {
+    let gate = Gate::closed();
+    let h = harness(Setup {
+        settings: UpdateSettings {
+            before_scan: Some(gate.hook()),
+            ..fast_settings()
+        },
+        ..Setup::one()
+    })
+    .await;
+    let (s, body) = h.stop(&h.admin, "main").await;
+    assert_eq!((s, &body["code"]), (409, &json!("not_running")));
+    assert_eq!(h.stop(&h.admin, "ghost").await.0, 404);
+    assert_eq!(h.stop("not-a-token", "main").await.0, 401);
+
+    assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
+    eventually(|| async { gate.entered().len() == 1 }).await;
+    let (s, body) = h.stop(&h.kid, "main").await;
+    assert_eq!((s, &body["code"]), (403, &json!("forbidden")));
+    // the Update was not stopped
+    gate.allow(1);
+    h.settled("main").await;
+    assert_eq!(h.history("main").await[0]["state"], "succeeded");
+}
+
+#[tokio::test]
+async fn a_cancelled_scheduled_update_does_not_run_again_before_its_next_tick() {
+    let gate = Gate::closed();
+    let h = harness(Setup {
+        databases: vec![("main", Some("every 1h"))],
+        settings: UpdateSettings {
+            before_scan: Some(gate.hook()),
+            ..fast_settings()
+        },
+    })
+    .await;
+    h.clock.advance(60 * MINUTE);
+    eventually(|| async { gate.entered().len() == 1 }).await;
+    assert_eq!(h.stop(&h.admin, "main").await.0, 202);
+    gate.allow(1);
+    h.settled("main").await;
+    let history = h.history("main").await;
+    assert_eq!(history[0]["state"], "cancelled");
+    assert_eq!(history[0]["trigger"], "schedule");
+
+    h.clock.advance(59 * MINUTE);
+    a_few_ticks().await;
+    assert_eq!(h.history("main").await.len(), 1);
+    assert_eq!(gate.entered().len(), 1);
+    h.clock.advance(MINUTE);
+    gate.allow(1);
+    eventually(|| async { h.history("main").await.len() == 2 }).await;
+}
+
+#[tokio::test]
+async fn an_update_stopped_during_the_scan_keeps_the_previous_index() {
+    let gate = Gate::closed();
+    let h = harness(Setup {
+        settings: UpdateSettings {
+            during_scan: Some(gate.hook()),
+            ..fast_settings()
+        },
+        ..Setup::one()
+    })
+    .await;
+    assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
+    // the scan is under way: it is held at its first progress snapshot
+    eventually(|| async { gate.entered().len() == 1 }).await;
+    assert_eq!(h.stop(&h.admin, "main").await.0, 202);
+    gate.allow(1);
+    h.settled("main").await;
+
+    assert_eq!(h.history("main").await[0]["state"], "cancelled");
+    assert_eq!(h.listed(&h.admin, "main").await["index_version"], 11);
+    assert_eq!(h.hit_paths(&h.admin, "bin").await, ["/r/old.bin"]);
+    // nothing left to stop
+    let (s, body) = h.stop(&h.admin, "main").await;
+    assert_eq!((s, &body["code"]), (409, &json!("not_running")));
 }
