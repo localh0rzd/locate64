@@ -10,6 +10,29 @@ export enum Preset { node-modules, git, caches }
 // settings_admin_rows.rs).
 export enum AdminKind { server, global-header, global-pattern, global-tools, database, delete-confirm, update, new-database, form-header, form-name, form-schedule, form-one-filesystem, form-scan, form-published, form-global, form-exclude, form-root-tools, form-tools, form-transform }
 
+// Which controls a line of the Server administration Users part has (see
+// settings_users_rows.rs).
+export enum UserKind { server, user, delete-confirm, reset, add-name, add-password }
+
+// What a button of a Users line asks for.
+export enum UserAct { refresh, submit, delete, confirm, keep, open-reset, cancel }
+
+export struct UserLineData {
+    kind: UserKind,
+    text: string,
+    note: string,
+    reason: string,
+    error: string,
+    busy: bool,
+    disabled: bool,
+    prompt: string,
+    show-disable: bool,
+    show-delete: bool,
+    can-disable: bool,
+    can-delete: bool,
+    can-reset: bool,
+}
+
 // What a button of an admin line asks for.
 export enum AdminAct { remove, add, preset, update-all, update-now, stop, refresh, new-database, edit, delete, confirm, keep, add-root, save, cancel }
 
@@ -204,6 +227,7 @@ export component SettingsWindow inherits Window {
 
     in property <[SettingsLine]> lines;
     in property <[AdminLineData]> admin-lines;
+    in property <[UserLineData]> user-lines;
     in property <string> form-errors;
     in property <bool> apply-enabled;
     in property <[ServerRowData]> servers;
@@ -250,6 +274,9 @@ export component SettingsWindow inherits Window {
     callback admin-edited(int, string);
     callback admin-toggled(int, bool);
     callback admin-selected(int, int);
+    callback user-press(int, UserAct);
+    callback user-edited(int, string);
+    callback user-toggled(int, bool);
     callback close-confirmed();
     callback close-cancelled();
     callback external-reload();
@@ -683,6 +710,64 @@ export component SettingsWindow inherits Window {
                         Button { text: "Save"; enabled: line.enabled; primary: true; clicked => { root.admin-press(i, AdminAct.save, ""); } }
                         Button { text: "Cancel"; clicked => { root.admin-press(i, AdminAct.cancel, ""); } }
                     }
+                }
+            }
+            if root.user-lines.length > 0 : Text { text: "Users"; font-weight: 700; }
+            for line[i] in root.user-lines : VerticalLayout {
+                spacing: 2px;
+                if line.kind == UserKind.server : VerticalLayout {
+                    spacing: 2px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: line.text; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                        if line.busy : Text { text: "Loading\u{2026}"; vertical-alignment: center; font-size: 11px; color: Pal.muted; }
+                        Button { text: "Refresh"; enabled: !line.busy; clicked => { root.user-press(i, UserAct.refresh); } }
+                    }
+                    if line.error != "" : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
+                }
+                if line.kind == UserKind.user : VerticalLayout {
+                    spacing: 2px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: line.text; font-weight: 700; vertical-alignment: center; }
+                        Text { text: line.note; font-size: 11.5px; color: Pal.muted; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                        if line.show-disable : SyncedCheck {
+                            text: "Disabled";
+                            enabled: line.can-disable;
+                            value: line.disabled;
+                            toggled => { root.user-toggled(i, self.checked); }
+                        }
+                        Button { text: "Reset password"; enabled: line.can-reset; clicked => { root.user-press(i, UserAct.open-reset); } }
+                        if line.show-delete : Button { text: "Delete"; enabled: line.can-delete; clicked => { root.user-press(i, UserAct.delete); } }
+                    }
+                    if line.reason != "" : Text { text: line.reason; font-size: 11px; color: Pal.warn; wrap: word-wrap; }
+                }
+                if line.kind == UserKind.delete-confirm : VerticalLayout {
+                    spacing: 4px;
+                    Text { text: line.prompt; wrap: word-wrap; font-weight: 700; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Button { text: "Delete"; clicked => { root.user-press(i, UserAct.confirm); } }
+                        Button { text: "Keep"; clicked => { root.user-press(i, UserAct.keep); } }
+                    }
+                }
+                if line.kind == UserKind.reset : HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: "New password"; vertical-alignment: center; min-width: 80px; }
+                    SyncedEdit { input-type: password; value: line.text; edited(t) => { root.user-edited(i, t); } accepted => { root.user-press(i, UserAct.submit); } }
+                    Button { text: "Set password"; primary: true; clicked => { root.user-press(i, UserAct.submit); } }
+                    Button { text: "Cancel"; clicked => { root.user-press(i, UserAct.cancel); } }
+                }
+                if line.kind == UserKind.add-name : HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: "New User"; vertical-alignment: center; min-width: 80px; }
+                    SyncedEdit { placeholder-text: "Name"; value: line.text; edited(t) => { root.user-edited(i, t); } }
+                }
+                if line.kind == UserKind.add-password : HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: "Password"; vertical-alignment: center; min-width: 80px; }
+                    SyncedEdit { input-type: password; value: line.text; edited(t) => { root.user-edited(i, t); } accepted => { root.user-press(i, UserAct.submit); } }
+                    Button { text: "Add User"; primary: true; clicked => { root.user-press(i, UserAct.submit); } }
                 }
             }
         }

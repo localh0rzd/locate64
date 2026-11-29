@@ -3,7 +3,8 @@
 
 use crate::{
     AdminAct, AdminKind as UiAdminKind, AdminLineData, LineKind as UiKind, Preset, ServerRowData,
-    SettingsLine, SettingsWindow, UpdateFieldData,
+    SettingsLine, SettingsWindow, UpdateFieldData, UserAct as UiUserAct, UserKind as UiUserKind,
+    UserLineData,
 };
 use locate64_core::settings_window::{
     self as model, ExcludePreset, Platform, Secret, SettingsWindowCommand,
@@ -23,6 +24,7 @@ use locate64_gui::settings_admin_rows::{Act, AdminKind, AdminLine, AdminRef, Adm
 use locate64_gui::settings_rows::{
     Line, LineKind, RowRef, UpdateBlock, confirmed_stop, lines, stop_step,
 };
+use locate64_gui::settings_users_rows::{UserAct, UserKind, UserLine, UserRef, UsersUi};
 use locate64_gui::views::StopStep;
 use slint::{ComponentHandle, VecModel};
 use std::cell::RefCell;
@@ -55,6 +57,11 @@ struct Open {
     admin_shown: Vec<(AdminRef, AdminLine)>,
     /// The Database form and what the section remembers between renders.
     admin: AdminUi,
+    user_lines: Rc<VecModel<UserLineData>>,
+    /// What each line of the Users part stands for.
+    users_shown: Vec<(UserRef, UserLine)>,
+    /// The Users part's add form and open password reset.
+    users: UsersUi,
     /// Polls the status of Servers while one of their Databases updates.
     _progress_timer: slint::Timer,
     /// What each line of the last rendered view stands for, by line index.
@@ -224,6 +231,8 @@ pub fn open(env: &Environment) {
     ui.set_servers(servers.clone().into());
     let admin_lines = Rc::new(VecModel::default());
     ui.set_admin_lines(admin_lines.clone().into());
+    let user_lines = Rc::new(VecModel::default());
+    ui.set_user_lines(user_lines.clone().into());
     wire(&ui);
     // The model decides whether closing needs a confirmation; it answers with
     // `CloseWindow`, which hides the window.
@@ -255,6 +264,9 @@ pub fn open(env: &Environment) {
             admin_lines,
             admin_shown: Vec::new(),
             admin: AdminUi::default(),
+            user_lines,
+            users_shown: Vec::new(),
+            users: UsersUi::default(),
             _progress_timer: progress_timer,
             shown: Vec::new(),
             pending_stop: None,
@@ -397,6 +409,22 @@ fn wire(ui: &SettingsWindow) {
     ui.on_admin_edited(|i, text| admin_act(i, Act::Edited(text.into())));
     ui.on_admin_selected(|i, choice| admin_act(i, Act::Chosen(choice.max(0) as usize)));
     ui.on_admin_toggled(|i, value| admin_act(i, Act::Toggled(value)));
+    ui.on_user_press(|i, act| {
+        user_act(
+            i,
+            match act {
+                UiUserAct::Refresh => UserAct::Refresh,
+                UiUserAct::Submit => UserAct::Submit,
+                UiUserAct::Delete => UserAct::Delete,
+                UiUserAct::Confirm => UserAct::Confirm,
+                UiUserAct::Keep => UserAct::Keep,
+                UiUserAct::OpenReset => UserAct::OpenReset,
+                UiUserAct::Cancel => UserAct::Cancel,
+            },
+        )
+    });
+    ui.on_user_edited(|i, text| user_act(i, UserAct::Edited(text.into())));
+    ui.on_user_toggled(|i, disabled| user_act(i, UserAct::SetDisabled(disabled)));
     ui.on_close_confirmed(|| dispatch(Some(Ev::CloseConfirmed)));
     ui.on_close_cancelled(|| dispatch(Some(Ev::CloseCancelled)));
     ui.on_external_reload(|| dispatch(Some(Ev::ExternalChangeReload)));
@@ -467,6 +495,23 @@ fn admin_act(index: i32, act: Act) {
     dispatch(event);
 }
 
+/// What a control on line `index` of the Users part does: a model event, or
+/// an edit of its add or reset form (rendered again either way).
+fn user_act(index: i32, act: UserAct) {
+    let event = OPEN.with(|o| {
+        let mut o = o.borrow_mut();
+        let open = o.as_mut()?;
+        let target = open
+            .users_shown
+            .get(usize::try_from(index).ok()?)?
+            .0
+            .clone();
+        let view = open.model.view();
+        open.users.act(&target, act, &view)
+    });
+    dispatch(event);
+}
+
 /// Sends the model event a control on line `index` stands for.
 fn line_event(index: i32, event: impl FnOnce(RowRef) -> Option<Ev>) {
     let row = OPEN.with(|o| {
@@ -496,11 +541,13 @@ fn dispatch(event: Option<Ev>) {
         let mut close = false;
         if let Some(event) = event {
             open.admin.observe(&event);
+            open.users.observe(&event);
             open.model.send(event);
         }
         let mut view = open.model.view();
         // the Admin section was shown: ask each administered Server for its Databases
-        let opened = open.admin.sections_to_open(&view);
+        let mut opened = open.admin.sections_to_open(&view);
+        opened.extend(open.users.sections_to_open(&view));
         if !opened.is_empty() {
             for event in opened {
                 open.model.send(event);
@@ -619,6 +666,12 @@ fn render(open: &mut Open, view: &model::ViewState) {
             .collect(),
     );
     open.admin_shown = admin_shown;
+    let users_shown = open.users.lines(view);
+    sync_rows(
+        &open.user_lines,
+        users_shown.iter().map(|(_, l)| user_line_data(l)).collect(),
+    );
+    open.users_shown = users_shown;
     sync_rows(
         &open.servers,
         view.servers
@@ -707,6 +760,31 @@ fn update_props(block: Option<&UpdateBlock>) -> UpdateProps {
         last: text(|u| &u.last),
         last_errors: text(|u| &u.last_errors),
         failure: text(|u| &u.failure),
+    }
+}
+
+fn user_line_data(l: &UserLine) -> UserLineData {
+    UserLineData {
+        kind: match l.kind {
+            UserKind::Server => UiUserKind::Server,
+            UserKind::User => UiUserKind::User,
+            UserKind::DeleteConfirm => UiUserKind::DeleteConfirm,
+            UserKind::Reset => UiUserKind::Reset,
+            UserKind::AddName => UiUserKind::AddName,
+            UserKind::AddPassword => UiUserKind::AddPassword,
+        },
+        text: l.text.clone().into(),
+        note: l.note.clone().into(),
+        reason: l.reason.clone().into(),
+        error: l.error.clone().into(),
+        busy: l.busy,
+        disabled: l.disabled,
+        prompt: l.prompt.clone().into(),
+        show_disable: l.show_disable,
+        show_delete: l.show_delete,
+        can_disable: l.can_disable,
+        can_delete: l.can_delete,
+        can_reset: l.can_reset,
     }
 }
 

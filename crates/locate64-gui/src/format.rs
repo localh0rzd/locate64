@@ -327,6 +327,24 @@ pub fn server_database_delete_prompt(name: &str) -> String {
     format!("Delete the Database {name} and its Index from the Server?")
 }
 
+/// The markers beside a User's name: "Admin", "disabled".
+// TODO(fluent)
+pub fn user_detail(is_admin: bool, disabled: bool) -> String {
+    match (is_admin, disabled) {
+        (true, true) => "Admin, disabled",
+        (true, false) => "Admin",
+        (false, true) => "disabled",
+        (false, false) => "",
+    }
+    .into()
+}
+
+/// The question of deleting a User from a Server.
+// TODO(fluent)
+pub fn user_delete_prompt(name: &str) -> String {
+    format!("Delete the User {name}? Their sessions and API tokens end too.")
+}
+
 /// The title of the Server Database form.
 // TODO(fluent)
 pub fn database_form_title(editing: Option<&str>) -> String {
@@ -600,6 +618,21 @@ pub fn message_text(message: &Message) -> String {
         "settings-admin-error-not-found" => "The Server does not know that User.".into(),
         "settings-admin-error-invalid" => "The Server did not accept that.".into(),
         "settings-admin-error-server" => "The Server answered with an error.".into(),
+        "settings-admin-error-name-empty" => "Give the new User a name.".into(),
+        "settings-admin-error-password-empty" => "Give the password.".into(),
+        "settings-users-managed-seed" => {
+            "Set by the seed file; changes here would be overwritten.".into()
+        }
+        "settings-users-managed-env" => {
+            "Set by an environment variable; changes here would be overwritten.".into()
+        }
+        "settings-users-exists-managed-seed" => {
+            "This User comes from the seed file and would be created again on restart.".into()
+        }
+        "settings-users-exists-managed-env" => {
+            "This User comes from an environment variable and would be created again on restart."
+                .into()
+        }
         "settings-error-roots-overlap" => format!(
             "This Root overlaps the Root {}.",
             arg_text(&message.args, "other")

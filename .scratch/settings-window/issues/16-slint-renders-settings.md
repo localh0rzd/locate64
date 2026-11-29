@@ -58,3 +58,20 @@ Deferred from settings-window/11: wiring `opens_settings(key, modifiers, macos)`
 - Fixed: the Admin section appeared after sign-in only once Test was pressed. `TestConnection` raced `StoreSecret`; it now goes through the worker queue (`Job::Spawn`), which starts its thread after the earlier commands.
 - Checked by eye on X11: sign-in shows the section; create, edit, delete; schedule-only edit; Update now.
 - Not done: Remap suggestions, the Update history panel, Users, Access rules and credentials in Slint; SSE progress; the per-OS manual checklist.
+
+**Pass (Server administration → Users, from settings-window/13):**
+- The Slint Settings window renders a Users part under Server administration, one block per administered Server. Lines are built headless in `settings_users_rows.rs` (`UsersUi`, tests in `tests/settings_users_rows.rs`).
+- Each block has a header with Refresh, loading and the model's last error. Each User row shows the Admin and disabled markers, a Disabled switch, Reset password and Delete, plus the seed/env managed reasons.
+  - The Admin has no switch and no Delete.
+  - A managed flag shows its switch read-only, keeping its value.
+  - A managed password or existence greys out Reset password or Delete.
+- Delete asks for confirmation (Delete / Keep). Reset password opens a per-User form, which stays open on a refusal and closes when the host answers that the call was accepted.
+- The add form (Name, Password, Add User) is kept per Server. It empties only once the new User is listed, so a failed or refused add keeps what was typed.
+- English text for the `settings-admin-error-*-empty`, `settings-users-*` ids and the User markers is in `format.rs` (`TODO(fluent)`).
+- Checked by eye on X11 against a seeded local Server:
+  - sign-in shows the section;
+  - markers and managed reasons; add; duplicate name ("A User with that name exists.", fields kept);
+  - disable/enable; reset password (curl: new password signs in, old refused); delete with confirmation;
+  - a read-only switch for a seed-disabled User.
+- The model keeps the Users error after Delete → Keep and after other sections' actions (`delete_requested` and `list` in core `admin.rs` don't clear it). Left as is.
+- Not done: Remap suggestions, the Update history panel, Access rules and credentials in Slint; SSE progress; the per-OS manual checklist.

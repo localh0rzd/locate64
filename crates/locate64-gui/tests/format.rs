@@ -373,3 +373,27 @@ fn the_transform_choices_and_the_delete_question_have_english_text() {
         "settings-databases-update-failed-unknown"
     );
 }
+
+#[test]
+fn user_markers_and_the_delete_question_have_english_text() {
+    use locate64_gui::format::{user_delete_prompt, user_detail};
+    for id in [
+        "settings-admin-error-name-empty",
+        "settings-admin-error-password-empty",
+        "settings-users-managed-seed",
+        "settings-users-managed-env",
+        "settings-users-exists-managed-seed",
+        "settings-users-exists-managed-env",
+    ] {
+        assert_ne!(
+            message_text(&locate64_core::settings_window::Message::plain(id)),
+            id,
+            "{id}"
+        );
+    }
+    assert_eq!(user_detail(true, false), "Admin");
+    assert_eq!(user_detail(false, true), "disabled");
+    assert_eq!(user_detail(true, true), "Admin, disabled");
+    assert_eq!(user_detail(false, false), "");
+    assert!(user_delete_prompt("bob").contains("bob"));
+}
