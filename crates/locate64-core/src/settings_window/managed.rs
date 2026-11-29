@@ -42,6 +42,13 @@ impl ManagedBy {
         )
     }
 
+    pub(super) fn exclude_reason(self) -> Message {
+        self.reason(
+            "settings-global-exclusions-managed-seed",
+            "settings-global-exclusions-managed-env",
+        )
+    }
+
     pub(super) fn rules_reason(self) -> Message {
         self.reason(
             "settings-access-managed-seed",

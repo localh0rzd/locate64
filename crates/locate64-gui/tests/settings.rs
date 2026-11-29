@@ -1615,6 +1615,7 @@ fn spec() -> ServerDatabaseSpec {
             scan_path: "/scan/main".into(),
             published_path: "/pub/main".into(),
             exclude: vec!["*.tmp".into()],
+            global_exclude: false,
         }],
     }
 }
@@ -1623,7 +1624,7 @@ fn spec_json() -> Value {
     json!({
         "name": "main", "transform": "und-t-und-latn-d0-ascii", "one_filesystem": false,
         "schedule": "every 6h",
-        "roots": [{"scan_path": "/scan/main", "published_path": "/pub/main", "exclude": ["*.tmp"]}],
+        "roots": [{"scan_path": "/scan/main", "published_path": "/pub/main", "exclude": ["*.tmp"], "global_exclude": false}],
     })
 }
 
@@ -1698,6 +1699,68 @@ fn databases_status_reads_the_update_state_of_each() {
                 entries: 0,
             },
         ]))
+    );
+}
+
+#[test]
+fn the_servers_global_exclusions_are_read_and_replaced() {
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Get,
+        "/api/v1/admin/exclude",
+        200,
+        json!({"patterns": ["a/"], "managed_by": "env"}),
+    );
+    assert_eq!(
+        databases(&f, Db::GetExclude),
+        Ok(AdminOutcome::ServerExclusions(
+            locate64_core::settings_window::ServerGlobalExclusions {
+                patterns: vec!["a/".into()],
+                managed_by: Some(ManagedBy::Env),
+            }
+        ))
+    );
+    f.server.reply(
+        Method::Put,
+        "/api/v1/admin/exclude",
+        200,
+        json!({"patterns": ["a/", "b/"], "managed_by": null}),
+    );
+    assert!(matches!(
+        databases(&f, Db::SetExclude(vec!["a/".into(), "b/".into()])),
+        Ok(AdminOutcome::ServerExclusions(e)) if e.patterns.len() == 2 && e.managed_by.is_none()
+    ));
+    assert_eq!(
+        f.server.seen()[1].body,
+        Some(json!({"patterns": ["a/", "b/"]}))
+    );
+    // the fixture answers with the first scripted reply of a route: a new one
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Put,
+        "/api/v1/admin/exclude",
+        400,
+        json!({"code": "invalid_exclude", "args": {"errors": [{"field": "patterns[0]", "problem": "bad"}]}}),
+    );
+    let rejected = databases(&f, Db::SetExclude(vec!["[".into()]));
+    assert!(
+        matches!(&rejected, Ok(AdminOutcome::Rejected(p)) if p[0].field == "patterns[0]"),
+        "{rejected:?}"
+    );
+}
+
+#[test]
+fn a_managed_global_exclusion_list_is_told_apart_from_other_conflicts() {
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Put,
+        "/api/v1/admin/exclude",
+        409,
+        json!({"code": "exclude_managed"}),
+    );
+    assert_eq!(
+        databases(&f, Db::SetExclude(vec!["a/".into()])),
+        Err(AdminFailure::ExcludeManaged)
     );
 }
 

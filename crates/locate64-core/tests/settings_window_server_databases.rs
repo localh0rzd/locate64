@@ -8,10 +8,10 @@ use crate::common::*;
 use locate64_core::settings_window::{
     AdminAction, AdminCall, AdminFailure, AdminOutcome, ListedUser, ManagedBy, ManagedUser,
     Platform, ServerDatabase, ServerDatabaseAction as Action, ServerDatabaseSpec,
-    ServerDatabaseStatus, ServerDatabaseView, ServerFieldProblem, ServerPathProblem,
-    ServerRemapSuggestion, ServerRootSpec, ServerUpdateOutcome, ServerUpdateRecord,
-    ServerUpdateState, ServerUpdateTrigger, SettingsWindow, SettingsWindowCommand as Cmd,
-    SettingsWindowEvent as Ev,
+    ServerDatabaseStatus, ServerDatabaseView, ServerFieldProblem, ServerGlobalExclusions,
+    ServerPathProblem, ServerRemapSuggestion, ServerRootSpec, ServerUpdateOutcome,
+    ServerUpdateRecord, ServerUpdateState, ServerUpdateTrigger, SettingsWindow,
+    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev,
 };
 
 const SRV: &str = "http://srv.test";
@@ -77,6 +77,7 @@ fn spec(name: &str) -> ServerDatabaseSpec {
             scan_path: format!("/scan/{name}"),
             published_path: format!("/pub/{name}"),
             exclude: vec![],
+            global_exclude: true,
         }],
     }
 }
@@ -114,7 +115,10 @@ fn opening_the_section_lists_the_databases_and_their_update_status() {
     let mut w = window();
     w.send(Ev::ServerDatabasesRequested { server: SRV.into() });
     let wanted = requests(&w.drain_commands());
-    assert_eq!(wanted, vec![Action::List, Action::Status]);
+    assert_eq!(
+        wanted,
+        vec![Action::List, Action::Status, Action::GetExclude]
+    );
     assert!(view(&w).loading);
 }
 
@@ -1133,4 +1137,364 @@ fn a_refused_update_request_undoes_the_queued_row() {
         database: "notes".into(),
     });
     assert!(requests(&w.drain_commands()).is_empty());
+}
+
+fn exclusions(patterns: &[&str], managed_by: Option<ManagedBy>) -> AdminOutcome {
+    AdminOutcome::ServerExclusions(ServerGlobalExclusions {
+        patterns: patterns.iter().map(|p| p.to_string()).collect(),
+        managed_by,
+    })
+}
+
+/// `with_databases` plus the Server's Global exclusions as `patterns`.
+fn with_exclusions(patterns: &[&str], managed_by: Option<ManagedBy>) -> SettingsWindow {
+    let mut w = with_databases();
+    respond(
+        &mut w,
+        Action::GetExclude,
+        Ok(exclusions(patterns, managed_by)),
+    );
+    w.drain_commands();
+    w
+}
+
+fn patterns(s: &[&str]) -> Vec<String> {
+    s.iter().map(|p| p.to_string()).collect()
+}
+
+#[test]
+fn the_global_exclusions_block_lists_the_servers_patterns() {
+    let w = with_exclusions(&["node_modules/", "*.tmp"], None);
+    let g = view(&w).global_exclusions;
+    assert_eq!(g.block.patterns, patterns(&["node_modules/", "*.tmp"]));
+    assert_eq!(g.pattern_errors, vec![None, None]);
+    assert!(g.loaded && !g.read_only && !g.saving);
+    assert_eq!(g.managed_reason, None);
+    assert_eq!(g.block.hint.id, "settings-global-exclusions-hint");
+    assert!(g.block.update_all_enabled);
+}
+
+#[test]
+fn adding_a_pattern_sends_the_whole_list_and_shows_the_servers_answer() {
+    let mut w = with_exclusions(&["a/"], None);
+    w.send(Ev::ServerGlobalExcludeTextEdited {
+        server: SRV.into(),
+        text: " b/ ".into(),
+    });
+    w.send(Ev::ServerGlobalExcludeAdded {
+        server: SRV.into(),
+        pattern: " b/ ".into(),
+    });
+    let sent = requests(&w.drain_commands());
+    assert_eq!(sent, vec![Action::SetExclude(patterns(&["a/", "b/"]))]);
+    respond(&mut w, sent[0].clone(), Ok(exclusions(&["a/", "b/"], None)));
+    let g = view(&w).global_exclusions;
+    assert_eq!(g.block.patterns, patterns(&["a/", "b/"]));
+    assert_eq!(g.block.add_text, "");
+    assert!(!g.saving);
+}
+
+#[test]
+fn the_block_is_inert_until_the_server_has_told_the_list() {
+    let mut w = with_databases();
+    let g = view(&w).global_exclusions;
+    assert!(!g.loaded && g.read_only);
+    w.send(Ev::ServerGlobalExcludeAdded {
+        server: SRV.into(),
+        pattern: "b/".into(),
+    });
+    w.send(Ev::ServerGlobalExcludePresetAdded { server: SRV.into() });
+    assert!(requests(&w.drain_commands()).is_empty());
+}
+
+#[test]
+fn a_second_edit_before_the_answer_sends_nothing() {
+    let mut w = with_exclusions(&["a/"], None);
+    w.send(Ev::ServerGlobalExcludeAdded {
+        server: SRV.into(),
+        pattern: "b/".into(),
+    });
+    assert_eq!(requests(&w.drain_commands()).len(), 1);
+    assert!(view(&w).global_exclusions.saving);
+    w.send(Ev::ServerGlobalExcludeAdded {
+        server: SRV.into(),
+        pattern: "c/".into(),
+    });
+    w.send(Ev::ServerGlobalExcludeRemoved {
+        server: SRV.into(),
+        index: 0,
+    });
+    assert!(requests(&w.drain_commands()).is_empty());
+}
+
+#[test]
+fn removing_or_the_preset_does_not_wipe_typed_text() {
+    let mut w = with_exclusions(&["a/"], None);
+    w.send(Ev::ServerGlobalExcludeTextEdited {
+        server: SRV.into(),
+        text: "typed/".into(),
+    });
+    w.send(Ev::ServerGlobalExcludeRemoved {
+        server: SRV.into(),
+        index: 0,
+    });
+    let sent = requests(&w.drain_commands());
+    respond(&mut w, sent[0].clone(), Ok(exclusions(&[], None)));
+    assert_eq!(view(&w).global_exclusions.block.add_text, "typed/");
+}
+
+#[test]
+fn a_pattern_the_core_check_refuses_stays_in_the_field_and_sends_nothing() {
+    let mut w = with_exclusions(&["a/"], None);
+    w.send(Ev::ServerGlobalExcludeAdded {
+        server: SRV.into(),
+        pattern: "[".into(),
+    });
+    assert!(requests(&w.drain_commands()).is_empty());
+    let g = view(&w).global_exclusions;
+    assert_eq!(
+        g.block.error.unwrap().id,
+        "settings-error-global-exclusion-invalid"
+    );
+    assert_eq!(g.block.add_text, "[");
+    assert!(!g.saving);
+}
+
+#[test]
+fn a_blank_or_repeated_pattern_sends_nothing() {
+    let mut w = with_exclusions(&["a/"], None);
+    for pattern in ["  ", "a/"] {
+        w.send(Ev::ServerGlobalExcludeAdded {
+            server: SRV.into(),
+            pattern: pattern.into(),
+        });
+    }
+    assert!(requests(&w.drain_commands()).is_empty());
+}
+
+#[test]
+fn the_servers_400_at_the_added_pattern_is_the_add_fields_error() {
+    let mut w = with_exclusions(&["a/"], None);
+    w.send(Ev::ServerGlobalExcludeAdded {
+        server: SRV.into(),
+        pattern: "b/".into(),
+    });
+    let sent = requests(&w.drain_commands());
+    respond(
+        &mut w,
+        sent[0].clone(),
+        Ok(AdminOutcome::Rejected(vec![ServerFieldProblem {
+            field: "patterns[1]".into(),
+            problem: "server dislikes it".into(),
+        }])),
+    );
+    let g = view(&w).global_exclusions;
+    let error = g.block.error.unwrap();
+    assert_eq!(error.id, "settings-error-global-exclusion-invalid");
+    assert!(
+        error
+            .args
+            .iter()
+            .any(|(k, v)| *k == "pattern" && format!("{v:?}").contains("b/"))
+    );
+    assert_eq!(g.block.add_text, "b/");
+    assert_eq!(g.block.patterns, patterns(&["a/"]));
+    assert_eq!(g.pattern_errors, vec![None]);
+    assert!(!g.saving);
+    assert!(view(&w).field_errors.is_empty());
+}
+
+#[test]
+fn the_servers_400_at_a_listed_pattern_marks_its_row() {
+    let mut w = with_exclusions(&["a/", "c/"], None);
+    w.send(Ev::ServerGlobalExcludeAdded {
+        server: SRV.into(),
+        pattern: "b/".into(),
+    });
+    let sent = requests(&w.drain_commands());
+    respond(
+        &mut w,
+        sent[0].clone(),
+        Ok(AdminOutcome::Rejected(vec![ServerFieldProblem {
+            field: "patterns[1]".into(),
+            problem: "bad".into(),
+        }])),
+    );
+    let g = view(&w).global_exclusions;
+    assert_eq!(g.pattern_errors, vec![None, Some("bad".into())]);
+    assert!(g.block.error.is_none());
+    // the next change clears the problems
+    w.send(Ev::ServerGlobalExcludeRemoved {
+        server: SRV.into(),
+        index: 0,
+    });
+    assert_eq!(view(&w).global_exclusions.pattern_errors, vec![None, None]);
+}
+
+#[test]
+fn removing_a_pattern_and_the_preset_send_the_changed_list() {
+    let mut w = with_exclusions(&["a/", "node_modules/"], None);
+    w.send(Ev::ServerGlobalExcludeRemoved {
+        server: SRV.into(),
+        index: 0,
+    });
+    w.send(Ev::ServerGlobalExcludeRemoved {
+        server: SRV.into(),
+        index: 9,
+    });
+    let sent = requests(&w.drain_commands());
+    assert_eq!(sent, vec![Action::SetExclude(patterns(&["node_modules/"]))]);
+    respond(
+        &mut w,
+        sent[0].clone(),
+        Ok(exclusions(&["node_modules/"], None)),
+    );
+    w.send(Ev::ServerGlobalExcludePresetAdded { server: SRV.into() });
+    let sent = requests(&w.drain_commands());
+    let Action::SetExclude(list) = &sent[0] else {
+        panic!("expected a PUT, got {sent:?}");
+    };
+    // the preset in its order, after what was there, without a repeat
+    assert_eq!(list[0], "node_modules/");
+    assert_eq!(list[1], ".git/");
+    assert_eq!(list.len(), 13);
+}
+
+#[test]
+fn a_managed_list_is_read_only_with_the_reason_and_sends_nothing() {
+    for (by, reason) in [
+        (ManagedBy::Seed, "settings-global-exclusions-managed-seed"),
+        (ManagedBy::Env, "settings-global-exclusions-managed-env"),
+    ] {
+        let mut w = with_exclusions(&["a/"], Some(by));
+        let g = view(&w).global_exclusions;
+        assert!(g.read_only);
+        assert_eq!(g.managed_by, Some(by));
+        assert_eq!(g.managed_reason.unwrap().id, reason);
+        w.send(Ev::ServerGlobalExcludeAdded {
+            server: SRV.into(),
+            pattern: "b/".into(),
+        });
+        w.send(Ev::ServerGlobalExcludeRemoved {
+            server: SRV.into(),
+            index: 0,
+        });
+        w.send(Ev::ServerGlobalExcludePresetAdded { server: SRV.into() });
+        assert!(requests(&w.drain_commands()).is_empty());
+        assert_eq!(view(&w).global_exclusions.block.error.unwrap().id, reason);
+    }
+}
+
+#[test]
+fn a_failed_exclusion_call_says_why() {
+    let mut w = with_exclusions(&["a/"], None);
+    w.send(Ev::ServerGlobalExcludeRemoved {
+        server: SRV.into(),
+        index: 0,
+    });
+    let sent = requests(&w.drain_commands());
+    respond(&mut w, sent[0].clone(), Err(AdminFailure::NotAllowed));
+    assert_eq!(
+        view(&w).global_exclusions.block.error.unwrap().id,
+        "settings-admin-error-not-allowed"
+    );
+    // the list is read again, so that a changed `managed_by` shows
+    let follow = requests(&w.drain_commands());
+    assert_eq!(follow, vec![Action::GetExclude]);
+    assert!(!view(&w).global_exclusions.saving);
+    // the re-read keeps the reason the change failed
+    respond(&mut w, Action::GetExclude, Ok(exclusions(&["a/"], None)));
+    assert_eq!(
+        view(&w).global_exclusions.block.error.unwrap().id,
+        "settings-admin-error-not-allowed"
+    );
+}
+
+#[test]
+fn update_all_now_triggers_an_update_of_every_database() {
+    let mut w = with_exclusions(&["a/"], None);
+    w.send(Ev::ServerGlobalExcludeUpdateAllRequested { server: SRV.into() });
+    let mut sent = requests(&w.drain_commands());
+    sent.sort_by_key(|a| format!("{a:?}"));
+    assert_eq!(
+        sent,
+        vec![
+            Action::TriggerUpdate {
+                name: "docs".into()
+            },
+            Action::TriggerUpdate {
+                name: "main".into()
+            },
+            Action::TriggerUpdate {
+                name: "notes".into()
+            },
+        ]
+    );
+    // all are queued now: nothing more can start
+    assert!(!view(&w).global_exclusions.block.update_all_enabled);
+    w.send(Ev::ServerGlobalExcludeUpdateAllRequested { server: SRV.into() });
+    assert!(requests(&w.drain_commands()).is_empty());
+}
+
+#[test]
+fn a_roots_use_global_exclusions_switch_round_trips_in_the_definition() {
+    let mut w = with_databases();
+    let mut changed = spec("notes");
+    assert!(db_view(&w, "notes").spec.roots[0].global_exclude);
+    changed.roots[0].global_exclude = false;
+    w.send(Ev::ServerDatabaseReplaced {
+        server: SRV.into(),
+        spec: changed.clone(),
+    });
+    assert_eq!(
+        requests(&w.drain_commands())[0],
+        Action::Replace(changed.clone())
+    );
+    let mut listed_notes = listed("notes", None);
+    listed_notes.spec = changed.clone();
+    respond(
+        &mut w,
+        Action::List,
+        Ok(AdminOutcome::ServerDatabases(vec![listed_notes])),
+    );
+    assert!(!db_view(&w, "notes").spec.roots[0].global_exclude);
+}
+
+#[test]
+fn a_read_of_the_list_does_not_end_a_change_in_flight() {
+    let mut w = with_exclusions(&["a/"], None);
+    w.send(Ev::ServerGlobalExcludeAdded {
+        server: SRV.into(),
+        pattern: "b/".into(),
+    });
+    assert_eq!(requests(&w.drain_commands()).len(), 1);
+    respond(&mut w, Action::GetExclude, Ok(exclusions(&["a/"], None)));
+    assert!(view(&w).global_exclusions.saving);
+    w.send(Ev::ServerGlobalExcludeAdded {
+        server: SRV.into(),
+        pattern: "c/".into(),
+    });
+    assert!(requests(&w.drain_commands()).is_empty());
+}
+
+#[test]
+fn a_problem_that_names_no_pattern_is_shown_without_one() {
+    let mut w = with_exclusions(&["a/"], None);
+    w.send(Ev::ServerGlobalExcludeAdded {
+        server: SRV.into(),
+        pattern: "b/".into(),
+    });
+    let sent = requests(&w.drain_commands());
+    respond(
+        &mut w,
+        sent[0].clone(),
+        Ok(AdminOutcome::Rejected(vec![ServerFieldProblem {
+            field: "patterns".into(),
+            problem: "odd".into(),
+        }])),
+    );
+    assert_eq!(
+        view(&w).global_exclusions.block.error.unwrap().id,
+        "settings-admin-error-invalid"
+    );
 }

@@ -5,7 +5,7 @@
 //!
 //! Endpoints (host side, all Admin-only): `GET /api/v1/admin/databases`
 //! (`[{name, transform, one_filesystem, schedule, roots: [{scan_path,
-//! published_path, exclude}], remap_suggestions: [{from, to}], managed_by:
+//! published_path, exclude, global_exclude}], remap_suggestions: [{from, to}], managed_by:
 //! "seed"|"env"|null, schedule_managed_by: "seed"|"env"|null}]`), `POST /api/v1/admin/databases` and `PUT
 //! /api/v1/admin/databases/{name}` with `{name, transform, one_filesystem,
 //! schedule, roots}`, `DELETE /api/v1/admin/databases/{name}`, `GET
@@ -15,6 +15,13 @@
 //! /api/v1/admin/databases/{name}/remap-suggestions` with `{rules}`. A 400
 //! `invalid_database` carries field problems; the host answers it with
 //! `AdminOutcome::Rejected`.
+//!
+//! The Server's Global exclusions: `GET /api/v1/admin/exclude` and `PUT
+//! /api/v1/admin/exclude` with `{patterns}` (both answer `{patterns,
+//! managed_by}`); a 400 `invalid_exclude` carries one problem per pattern
+//! (`patterns[2]`) and a 409 `exclude_managed` means the seed file or an
+//! environment variable manages the list. Each Root of a definition carries
+//! `global_exclude` (whether the list applies to it).
 //!
 //! A Database that the seed file or an environment variable defines
 //! (`managed_by`) is overwritten on every restart, so its definition is
@@ -31,8 +38,13 @@
 //! the host's progress timer (while any Database is updating)
 //! `ServerUpdateProgressRequested`; the history panel
 //! `ServerUpdateHistoryRequested`; the suggested Remap rules editor
-//! `ServerRemapSuggestionsSet`.
+//! `ServerRemapSuggestionsSet`. The Global exclusions block: the add field
+//! `ServerGlobalExcludeTextEdited` and `ServerGlobalExcludeAdded`, a pattern's
+//! Remove `ServerGlobalExcludeRemoved`, "Add common development folders"
+//! `ServerGlobalExcludePresetAdded`, "Update all now"
+//! `ServerGlobalExcludeUpdateAllRequested`.
 
+use super::exclusions::{self, GlobalExclusionsView};
 use super::managed::ManagedBy;
 use super::{AdminFailure, AdminOutcome};
 use crate::message::Message;
@@ -67,6 +79,41 @@ pub struct ServerRootSpec {
     pub published_path: String,
     /// Exclusion globs.
     pub exclude: Vec<String>,
+    /// Whether the Server's Global exclusions apply to this Root.
+    pub global_exclude: bool,
+}
+
+/// The Server's Global exclusion list and what manages it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerGlobalExclusions {
+    /// The patterns in order.
+    pub patterns: Vec<String>,
+    /// What manages the list (the seed file or an environment variable), if
+    /// anything.
+    pub managed_by: Option<ManagedBy>,
+}
+
+/// The Global exclusions block at the top of the Databases part: the shape
+/// of the local block (`block`) plus what only the Server has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerGlobalExclusionsView {
+    /// The block as the local one renders: `error` is why the last pattern
+    /// was refused (here by the core check or by the Server's 400) or the
+    /// call failed; `add_text` is kept while it shows.
+    pub block: GlobalExclusionsView,
+    /// What the Server's problem with a listed pattern is, aligned with
+    /// `block.patterns`.
+    pub pattern_errors: Vec<Option<String>>,
+    /// What manages the list, if anything.
+    pub managed_by: Option<ManagedBy>,
+    /// Why the list is read-only (`settings-global-exclusions-managed-seed|env`).
+    pub managed_reason: Option<Message>,
+    /// The list is not to be edited: managed, or not read yet.
+    pub read_only: bool,
+    /// The Server has told the list (until then the controls are inert).
+    pub loaded: bool,
+    /// A change is on its way to the Server; further edits wait for its answer.
+    pub saving: bool,
 }
 
 /// A Database definition as sent to and listed by the Server.
@@ -236,6 +283,13 @@ pub enum ServerDatabaseAction {
     /// `GET /api/v1/admin/databases`. Answered with
     /// `AdminOutcome::ServerDatabases`.
     List,
+    /// `GET /api/v1/admin/exclude`. Answered with
+    /// `AdminOutcome::ServerExclusions`.
+    GetExclude,
+    /// `PUT /api/v1/admin/exclude` with `{patterns}`: the whole list.
+    /// Answered with `AdminOutcome::ServerExclusions`; a 400
+    /// `invalid_exclude` with `AdminOutcome::Rejected`.
+    SetExclude(Vec<String>),
     /// `GET /api/v1/databases`. Answered with
     /// `AdminOutcome::ServerDatabaseStatuses`.
     Status,
@@ -337,8 +391,10 @@ pub struct ServerDatabaseView {
 }
 
 /// The Databases part of the section, for one Server.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerDatabasesView {
+    /// The Global exclusions block.
+    pub global_exclusions: ServerGlobalExclusionsView,
     /// The Databases.
     pub databases: Vec<ServerDatabaseView>,
     /// The Databases are being listed.
@@ -378,6 +434,13 @@ impl Default for DatabaseCache {
 
 #[derive(Default)]
 pub(super) struct DatabasesState {
+    exclusions: Option<ServerGlobalExclusions>,
+    /// Problems with the listed patterns, by pattern.
+    exclude_row_errors: BTreeMap<String, String>,
+    exclude_error: Option<Message>,
+    exclude_add_text: String,
+    /// The change sent and not answered yet.
+    exclude_saving: Option<SavingExclusions>,
     databases: BTreeMap<String, DatabaseCache>,
     /// Registration order of the last listing.
     order: Vec<String>,
@@ -390,11 +453,44 @@ pub(super) struct DatabasesState {
     clock: Option<SystemTime>,
 }
 
+/// A `SetExclude` on its way.
+struct SavingExclusions {
+    /// The list sent.
+    list: Vec<String>,
+    /// The pattern the change added, if it was an add.
+    added: Option<String>,
+}
+
 type Action = ServerDatabaseAction;
 
 impl DatabasesState {
     pub(super) fn view(&self) -> ServerDatabasesView {
+        let managed_by = self.exclusions.as_ref().and_then(|e| e.managed_by);
+        let loaded = self.exclusions.is_some();
+        let patterns = self
+            .exclusions
+            .as_ref()
+            .map(|e| e.patterns.clone())
+            .unwrap_or_default();
         ServerDatabasesView {
+            global_exclusions: ServerGlobalExclusionsView {
+                pattern_errors: patterns
+                    .iter()
+                    .map(|p| self.exclude_row_errors.get(p).cloned())
+                    .collect(),
+                block: GlobalExclusionsView {
+                    patterns,
+                    error: self.exclude_error.clone(),
+                    add_text: self.exclude_add_text.clone(),
+                    hint: Message::plain("settings-global-exclusions-hint"),
+                    update_all_enabled: self.update_all_enabled(),
+                },
+                managed_by,
+                managed_reason: managed_by.map(ManagedBy::exclude_reason),
+                read_only: managed_by.is_some() || !loaded,
+                loaded,
+                saving: self.exclude_saving.is_some(),
+            },
             databases: self
                 .order
                 .iter()
@@ -437,7 +533,7 @@ impl DatabasesState {
     /// Lists the Databases and their Update status.
     pub(super) fn list(&mut self) -> Vec<Action> {
         self.loading = true;
-        vec![Action::List, Action::Status]
+        vec![Action::List, Action::Status, Action::GetExclude]
     }
 
     pub(super) fn status(&mut self, now: SystemTime) -> Action {
@@ -520,6 +616,110 @@ impl DatabasesState {
         }
         self.begin();
         Some(Action::Delete { name })
+    }
+
+    /// Sends the new list. Nothing is sent before the Server has told the
+    /// list, while another change is on its way, or while the seed file or an
+    /// environment variable manages the list (the reason is shown).
+    fn set_exclude(&mut self, list: Vec<String>, added: Option<String>) -> Option<Action> {
+        if self.exclude_saving.is_some() {
+            return None;
+        }
+        if let Some(by) = self.exclusions.as_ref()?.managed_by {
+            self.exclude_error = Some(by.exclude_reason());
+            return None;
+        }
+        self.exclude_error = None;
+        self.exclude_row_errors.clear();
+        self.exclude_saving = Some(SavingExclusions {
+            list: list.clone(),
+            added,
+        });
+        Some(Action::SetExclude(list))
+    }
+
+    pub(super) fn exclude_text_edited(&mut self, text: String) {
+        self.exclude_add_text = text;
+    }
+
+    /// Adds a pattern: checked with the core function first (a refused one
+    /// stays in the field with the reason); blank and repeated ones are
+    /// ignored. The Server's own problems come back with its answer.
+    pub(super) fn exclude_added(&mut self, pattern: &str) -> Option<Action> {
+        if self.exclude_saving.is_some() {
+            return None;
+        }
+        let current = &self.exclusions.as_ref()?.patterns;
+        match exclusions::with_pattern(current, pattern) {
+            Ok(None) => None,
+            Ok(Some(list)) => {
+                self.exclude_add_text = pattern.trim().to_string();
+                self.set_exclude(list, Some(pattern.trim().to_string()))
+            }
+            Err(message) => {
+                self.exclude_add_text = pattern.to_string();
+                self.exclude_error = Some(message);
+                None
+            }
+        }
+    }
+
+    pub(super) fn exclude_removed(&mut self, index: usize) -> Option<Action> {
+        let mut list = self.exclusions.as_ref()?.patterns.clone();
+        if index >= list.len() {
+            return None;
+        }
+        list.remove(index);
+        self.set_exclude(list, None)
+    }
+
+    pub(super) fn exclude_preset_added(&mut self) -> Option<Action> {
+        let list = exclusions::with_preset(&self.exclusions.as_ref()?.patterns)?;
+        self.set_exclude(list, None)
+    }
+
+    /// Takes the Server's 400 on the list sent: the problem at the added
+    /// pattern becomes the add field's error, one at a listed pattern is
+    /// kept for its row, any other is shown on the block.
+    fn exclude_rejected(&mut self, problems: Vec<ServerFieldProblem>) {
+        let Some(sent) = self.exclude_saving.take() else {
+            return;
+        };
+        self.exclude_error = None;
+        for p in problems {
+            let index = p
+                .field
+                .strip_prefix("patterns[")
+                .and_then(|r| r.strip_suffix(']'))
+                .and_then(|n| n.parse::<usize>().ok());
+            let Some(pattern) = index.and_then(|i| sent.list.get(i)).cloned() else {
+                self.exclude_error = Some(super::admin::problem(Err(AdminFailure::Invalid)));
+                continue;
+            };
+            let listed = self
+                .exclusions
+                .as_ref()
+                .is_some_and(|e| e.patterns.contains(&pattern));
+            if listed {
+                self.exclude_row_errors.insert(pattern, p.problem);
+            } else {
+                self.exclude_error = Some(exclusions::invalid(pattern, p.problem));
+            }
+        }
+    }
+
+    /// Some Database can start an Update.
+    fn update_all_enabled(&self) -> bool {
+        self.order
+            .iter()
+            .filter_map(|n| self.databases.get(n))
+            .any(|e| e.control.can_start())
+    }
+
+    /// "Update all now": an Update of every Database that can start one.
+    pub(super) fn trigger_all(&mut self) -> Vec<Action> {
+        let names: Vec<String> = self.order.clone();
+        names.iter().filter_map(|n| self.trigger(n)).collect()
     }
 
     pub(super) fn trigger(&mut self, name: &str) -> Option<Action> {
@@ -640,6 +840,35 @@ impl DatabasesState {
             Ok(AdminOutcome::ServerUpdateHistory { name, records }) => {
                 self.databases.entry(name).or_default().history = records;
                 Vec::new()
+            }
+            Ok(AdminOutcome::ServerExclusions(list)) => {
+                if matches!(action, Action::SetExclude(_)) {
+                    if let Some(sent) = self.exclude_saving.take()
+                        && sent
+                            .added
+                            .is_some_and(|a| a == self.exclude_add_text.trim())
+                    {
+                        self.exclude_add_text.clear();
+                    }
+                    self.exclude_row_errors.clear();
+                    self.exclude_error = None;
+                }
+                self.exclusions = Some(list);
+                Vec::new()
+            }
+            Ok(AdminOutcome::Rejected(problems)) if matches!(action, Action::SetExclude(_)) => {
+                self.exclude_rejected(problems);
+                Vec::new()
+            }
+            Err(failure) if matches!(action, Action::GetExclude | Action::SetExclude(_)) => {
+                self.exclude_error = Some(super::admin::problem(Err(failure)));
+                if matches!(action, Action::SetExclude(_)) {
+                    // the list may have changed under the Admin: read it again
+                    self.exclude_saving = None;
+                    vec![Action::GetExclude]
+                } else {
+                    Vec::new()
+                }
             }
             Ok(AdminOutcome::Rejected(problems)) => {
                 if matches!(action, Action::SetRemapSuggestions { .. }) {

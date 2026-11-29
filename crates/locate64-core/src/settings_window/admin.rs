@@ -30,7 +30,8 @@ use super::credentials::{
 use super::managed::{ManagedBy, ManagedUser};
 use super::server_databases::{
     DatabasesState, ServerDatabase, ServerDatabaseAction, ServerDatabaseStatus,
-    ServerDatabasesView, ServerFieldProblem, ServerUpdateRecord, ServerUpdateState,
+    ServerDatabasesView, ServerFieldProblem, ServerGlobalExclusions, ServerUpdateRecord,
+    ServerUpdateState,
 };
 use crate::message::Message;
 use std::collections::BTreeMap;
@@ -181,6 +182,9 @@ pub enum AdminOutcome {
     },
     /// The Databases' definitions, for `ServerDatabaseAction::List`.
     ServerDatabases(Vec<ServerDatabase>),
+    /// The Server's Global exclusions, for `ServerDatabaseAction::GetExclude`
+    /// and `SetExclude`.
+    ServerExclusions(ServerGlobalExclusions),
     /// The Databases' Update status, for `ServerDatabaseAction::Status`.
     ServerDatabaseStatuses(Vec<ServerDatabaseStatus>),
     /// An Update was accepted (202), for `ServerDatabaseAction::TriggerUpdate`.
@@ -214,6 +218,9 @@ pub enum AdminFailure {
     /// The Database has an Update queued or running (409
     /// `update_already_running`).
     UpdateRunning,
+    /// The Global exclusions are managed by the seed file or an environment
+    /// variable (409 `exclude_managed`).
+    ExcludeManaged,
     /// Another create or delete of the Database is running (409
     /// `database_busy`).
     DatabaseBusy,
@@ -236,6 +243,7 @@ impl AdminFailure {
             AdminFailure::UserExists => "settings-admin-error-user-exists",
             AdminFailure::DatabaseExists => "settings-admin-error-database-exists",
             AdminFailure::UpdateRunning => "settings-admin-error-update-running",
+            AdminFailure::ExcludeManaged => "settings-admin-error-exclude-managed",
             AdminFailure::DatabaseBusy => "settings-admin-error-database-busy",
             AdminFailure::AdminProtected => "settings-admin-error-admin-protected",
             AdminFailure::NotFound => "settings-admin-error-not-found",

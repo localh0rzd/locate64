@@ -14,9 +14,9 @@ use locate64_core::settings_window::{
     ListedSession, ListedToken, ListedUser, ManagedBy, ManagedUser, PreviewAccess, PreviewAllow,
     RemapRuleText, RemapSuggestionsFailure, RevokeFailure, RuleSpec, Secret, ServerDatabase,
     ServerDatabaseAction, ServerDatabaseSpec, ServerDatabaseStatus, ServerFieldProblem,
-    ServerPathProblem, ServerRemapSuggestion, ServerRootSpec, ServerUpdateOutcome,
-    ServerUpdateRecord, ServerUpdateState, ServerUpdateTrigger, SettingsWindowCommand,
-    SettingsWindowEvent, SignInFailure,
+    ServerGlobalExclusions, ServerPathProblem, ServerRemapSuggestion, ServerRootSpec,
+    ServerUpdateOutcome, ServerUpdateRecord, ServerUpdateState, ServerUpdateTrigger,
+    SettingsWindowCommand, SettingsWindowEvent, SignInFailure,
 };
 use locate64_core::{WriteMode as Mode, replace_user_file};
 use serde_json::{Value, json};
@@ -666,6 +666,7 @@ impl SettingsHost {
                     Some("database_exists") => AdminFailure::DatabaseExists,
                     Some("update_already_running") => AdminFailure::UpdateRunning,
                     Some("database_busy") => AdminFailure::DatabaseBusy,
+                    Some("exclude_managed") => AdminFailure::ExcludeManaged,
                     _ => AdminFailure::ServerError,
                 });
             }
@@ -721,6 +722,12 @@ impl SettingsHost {
         match action {
             ServerDatabaseAction::List => self.request(Method::Get, url, "/api/v1/admin/databases"),
             ServerDatabaseAction::Status => self.request(Method::Get, url, "/api/v1/databases"),
+            ServerDatabaseAction::GetExclude => {
+                self.request(Method::Get, url, "/api/v1/admin/exclude")
+            }
+            ServerDatabaseAction::SetExclude(patterns) => self
+                .request(Method::Put, url, "/api/v1/admin/exclude")
+                .json(json!({"patterns": patterns})),
             ServerDatabaseAction::Create(spec) => self
                 .request(Method::Post, url, "/api/v1/admin/databases")
                 .json(spec_json(spec)),
@@ -840,6 +847,7 @@ fn spec_json(spec: &ServerDatabaseSpec) -> Value {
             "scan_path": r.scan_path,
             "published_path": r.published_path,
             "exclude": r.exclude,
+            "global_exclude": r.global_exclude,
         })).collect::<Vec<_>>(),
     })
 }
@@ -893,6 +901,9 @@ fn database_outcome(
                                         scan_path: r["scan_path"].as_str()?.to_string(),
                                         published_path: r["published_path"].as_str()?.to_string(),
                                         exclude: strings(&r["exclude"]),
+                                        global_exclude: r["global_exclude"]
+                                            .as_bool()
+                                            .unwrap_or(true),
                                     })
                                 })
                                 .collect(),
@@ -904,6 +915,12 @@ fn database_outcome(
                 })
                 .collect(),
         )),
+        ServerDatabaseAction::GetExclude | ServerDatabaseAction::SetExclude(_) => {
+            Ok(AdminOutcome::ServerExclusions(ServerGlobalExclusions {
+                patterns: strings(&body["patterns"]),
+                managed_by: managed_by(&body["managed_by"]),
+            }))
+        }
         ServerDatabaseAction::Status => Ok(AdminOutcome::ServerDatabaseStatuses(
             items()?
                 .iter()

@@ -6,9 +6,16 @@
 
 **Status:** ready-for-agent
 
-- [ ] The block lists the Server's patterns and saves edits through `PUT /api/v1/admin/exclude`
-- [ ] A 400 shows per-pattern problems inline
-- [ ] A managed list is read-only with "set by the seed file" / "set by an environment variable"
-- [ ] "Update all now" triggers an Update of every Server Database
-- [ ] The Root form's switch round-trips `global_exclude`
-- [ ] Model tested in the `server_databases` test style; GUI and web checked by eye
+- [x] The block lists the Server's patterns and saves edits through `PUT /api/v1/admin/exclude`
+- [x] A 400 shows per-pattern problems inline
+- [x] A managed list is read-only with "set by the seed file" / "set by an environment variable"
+- [x] "Update all now" triggers an Update of every Server Database
+- [x] The Root form's switch round-trips `global_exclude`
+- [x] Model tested in the `server_databases` test style
+- [ ] GUI and web checked by eye
+
+## Comments
+
+- 2026-11-29: Model and GUI host wire done. `ServerGlobalExclusionsView` embeds the local `GlobalExclusionsView` (plus `pattern_errors`, `managed_by`/`managed_reason`, `read_only`, `loaded`, `saving`), so one renderer can serve both blocks. Add is checked with `exclusions::with_pattern` before any PUT; the server's 400 `patterns[N]` problems are mapped onto the add field or the listed rows; a 409 `exclude_managed` is its own `AdminFailure::ExcludeManaged` and triggers a re-read; one change in flight at a time. The host maps `GetExclude`/`SetExclude` to `GET`/`PUT /api/v1/admin/exclude` and round-trips each Root's `global_exclude` (missing = true).
+- Still open: rendering. The Slint settings window has no Server Admin section yet (`admin_servers` is empty in `settings_app.rs`), so there is nowhere to put the block; that comes with settings-window/16's Admin pass. The web part waits for settings-window/17. Reuse the local block's `LineKind::Global*` lines and callbacks when rendering.
+

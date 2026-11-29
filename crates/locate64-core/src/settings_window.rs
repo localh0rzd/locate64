@@ -64,9 +64,10 @@ pub use schedule::{
 };
 pub use server_databases::{
     ServerDatabase, ServerDatabaseAction, ServerDatabaseSpec, ServerDatabaseStatus,
-    ServerDatabaseView, ServerDatabasesView, ServerFieldProblem, ServerPathProblem,
-    ServerRemapSuggestion, ServerRootSpec, ServerUpdateOutcome, ServerUpdateRecord,
-    ServerUpdateRecordView, ServerUpdateState, ServerUpdateTrigger,
+    ServerDatabaseView, ServerDatabasesView, ServerFieldProblem, ServerGlobalExclusions,
+    ServerGlobalExclusionsView, ServerPathProblem, ServerRemapSuggestion, ServerRootSpec,
+    ServerUpdateOutcome, ServerUpdateRecord, ServerUpdateRecordView, ServerUpdateState,
+    ServerUpdateTrigger,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -872,6 +873,40 @@ pub enum SettingsWindowEvent {
         outcome: UpdateOutcome,
         /// Now, by the event clock.
         now: SystemTime,
+    },
+    /// Databases: the user typed in the Server's Global exclusions add field.
+    ServerGlobalExcludeTextEdited {
+        /// The Server's base URL.
+        server: String,
+        /// The text of the add field now.
+        text: String,
+    },
+    /// Databases: add a pattern to the Server's Global exclusions (sent at
+    /// once; the Server's 400 shows per pattern). Blank and repeated ones
+    /// are ignored; refused with the reason while the seed file or an
+    /// environment variable manages the list.
+    ServerGlobalExcludeAdded {
+        /// The Server's base URL.
+        server: String,
+        /// The pattern as typed.
+        pattern: String,
+    },
+    /// Databases: remove the pattern at an index of the Server's list.
+    ServerGlobalExcludeRemoved {
+        /// The Server's base URL.
+        server: String,
+        /// The pattern's index.
+        index: usize,
+    },
+    /// Databases: "Add common development folders" on the Server's list.
+    ServerGlobalExcludePresetAdded {
+        /// The Server's base URL.
+        server: String,
+    },
+    /// Databases: "Update all now": an Update of every Server Database.
+    ServerGlobalExcludeUpdateAllRequested {
+        /// The Server's base URL.
+        server: String,
     },
     /// Databases: "Update now" on a Database.
     ServerUpdateTriggered {
@@ -2080,6 +2115,36 @@ impl SettingsWindow {
                 if let Some(d) = self.admin.databases(&server) {
                     d.delete_answered(false);
                 }
+            }
+            SettingsWindowEvent::ServerGlobalExcludeTextEdited { server, text } => {
+                if let Some(d) = self.admin.databases(&server) {
+                    d.exclude_text_edited(text);
+                }
+            }
+            SettingsWindowEvent::ServerGlobalExcludeAdded { server, pattern } => {
+                let action = self
+                    .admin
+                    .databases(&server)
+                    .and_then(|d| d.exclude_added(&pattern));
+                self.database_calls(&server, action);
+            }
+            SettingsWindowEvent::ServerGlobalExcludeRemoved { server, index } => {
+                let action = self
+                    .admin
+                    .databases(&server)
+                    .and_then(|d| d.exclude_removed(index));
+                self.database_calls(&server, action);
+            }
+            SettingsWindowEvent::ServerGlobalExcludePresetAdded { server } => {
+                let action = self
+                    .admin
+                    .databases(&server)
+                    .and_then(|d| d.exclude_preset_added());
+                self.database_calls(&server, action);
+            }
+            SettingsWindowEvent::ServerGlobalExcludeUpdateAllRequested { server } => {
+                let actions = self.admin.databases(&server).map(|d| d.trigger_all());
+                self.database_calls(&server, actions.into_iter().flatten());
             }
             SettingsWindowEvent::ServerUpdateTriggered { server, database } => {
                 let action = self
