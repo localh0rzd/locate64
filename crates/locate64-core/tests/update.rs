@@ -740,6 +740,99 @@ mod runtime_files {
         assert!(!progress_file(&d).exists());
     }
 
+    /// A scan that goes quiet inside the scanning phase (its snapshots come
+    /// early, then the work continues for seconds) must still show its last
+    /// counts in the progress file, at least once per poll.
+    #[test]
+    fn the_progress_file_shows_scanning_counts_while_the_scan_is_quiet() {
+        let d = dirs();
+        let config = config(&d);
+        let calls = std::sync::atomic::AtomicU64::new(0);
+        let (tx, rx) = mpsc::channel::<()>();
+        let tx = std::sync::Mutex::new(tx);
+        // a clock that moves a second per reading, so every tick passes the throttle
+        let n = std::sync::atomic::AtomicU64::new(0);
+        let clock =
+            move || Duration::from_secs(n.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let quiet = |p: &locate64_core::UpdateProgress| {
+            // the second snapshot has counts; the scan then stalls
+            if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+                assert!(p.folders > 0);
+                tx.lock().unwrap().send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(2500));
+            }
+        };
+        let options = UpdateOptions::default().progress(&quiet).clock(&clock);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                update_published(
+                    config.database("test").unwrap(),
+                    d.data.path(),
+                    d.runtime.path(),
+                    UpdateTrigger::Gui,
+                    &options,
+                )
+                .unwrap();
+            });
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("a quiet snapshot");
+            let mut shown = 0;
+            for _ in 0..22 {
+                std::thread::sleep(Duration::from_millis(100));
+                if let Some(u) = running_updates(d.runtime.path(), d.data.path()).first() {
+                    assert_eq!(u.progress.phase, UpdatePhase::Scanning);
+                    shown = u.progress.files + u.progress.folders;
+                    if shown > 0 {
+                        break;
+                    }
+                }
+            }
+            assert!(
+                shown > 0,
+                "the file kept the zero counts of the first snapshot"
+            );
+        });
+    }
+
+    /// A quiet stretch writes the file once for the snapshot it missed, then
+    /// leaves it alone (on a slow disk, rewriting it every second is a cost).
+    #[test]
+    fn a_quiet_scan_does_not_rewrite_an_unchanged_progress_file() {
+        let d = dirs();
+        let config = config(&d);
+        let calls = std::sync::atomic::AtomicU64::new(0);
+        let n = std::sync::atomic::AtomicU64::new(0);
+        let clock =
+            move || Duration::from_secs(n.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let quiet = |_: &locate64_core::UpdateProgress| {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+                std::thread::sleep(Duration::from_millis(5000));
+            }
+        };
+        let options = UpdateOptions::default().progress(&quiet).clock(&clock);
+        let stamp = || {
+            fs::metadata(progress_file(&d))
+                .and_then(|m| m.modified())
+                .ok()
+        };
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                update_published(
+                    config.database("test").unwrap(),
+                    d.data.path(),
+                    d.runtime.path(),
+                    UpdateTrigger::Gui,
+                    &options,
+                )
+                .unwrap();
+            });
+            std::thread::sleep(Duration::from_millis(3000));
+            let first = stamp().expect("the file exists");
+            std::thread::sleep(Duration::from_millis(1500));
+            assert_eq!(stamp(), Some(first), "rewritten with nothing new");
+        });
+    }
+
     #[test]
     fn the_progress_file_follows_every_phase_change() {
         let d = dirs();

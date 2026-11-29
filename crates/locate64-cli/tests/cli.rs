@@ -163,6 +163,25 @@ fn update_exits_non_zero_when_a_database_fails_but_updates_the_others() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
 }
 
+#[cfg(unix)]
+#[test]
+fn update_survives_its_stderr_reader_going_away() {
+    // The GUI pipes the Update's stderr and may exit before it ends.
+    let env = Env::new();
+    populate(&env);
+    let missing = env.root().join("does-not-exist");
+    env.write_config(&[("bad", &missing), ("main", &env.root())]);
+    let mut child = env
+        .command(&["update"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take());
+    // 2 = a Database failed; 101 would be a panic on the broken pipe
+    assert_eq!(child.wait().unwrap().code(), Some(2));
+}
+
 #[test]
 fn update_of_an_unknown_database_is_an_error() {
     let env = Env::new();

@@ -43,6 +43,7 @@ fn a_database_is_flattened_into_lines_in_display_order() {
             LineKind::RootGlobal,
             LineKind::RootTools,
             LineKind::DatabaseTools,
+            LineKind::UpdateTools,
         ]
     );
     let text = |i: usize| lines[i].1.text.as_str();
@@ -74,7 +75,7 @@ fn errors_show_on_the_line_they_belong_to() {
 fn the_one_filesystem_line_has_the_checkbox_and_the_warning() {
     let view = window().view();
     let lines = lines(&view);
-    let last = &lines.last().unwrap().1;
+    let last = &lines[lines.len() - 2].1;
     assert_eq!(last.kind, LineKind::DatabaseTools);
     assert!(!last.one_filesystem);
     assert!(last.note.contains("/proc"));
@@ -223,4 +224,222 @@ fn the_global_block_comes_first_and_its_controls_turn_into_events() {
         lines[6].0.root_global(false),
         Some(Ev::RootGlobalExcludeSet { root, value: false })
     );
+}
+
+mod update_block {
+    use super::*;
+    use locate64_core::settings_window::{PathError, UpdateFailure, UpdateResult};
+    use locate64_core::{ProgressReport, UpdatePhase, UpdateProgress};
+    use locate64_gui::settings_rows::{confirmed_stop, stop_step};
+    use locate64_gui::views::StopStep;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn at(secs: u64) -> std::time::SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn report(started: u64, now: u64) -> ProgressReport {
+        ProgressReport {
+            progress: UpdateProgress {
+                phase: UpdatePhase::Scanning,
+                files: 1200,
+                folders: 300,
+                bytes: 3 * 1024 * 1024,
+                errors: 2,
+                recent_dir: "/data/docs/a".into(),
+                started: at(started),
+            },
+            previous_entries: Some(3000),
+            now: at(now),
+        }
+    }
+
+    fn block(
+        w: &SettingsWindow,
+    ) -> (
+        locate64_gui::settings_rows::RowRef,
+        locate64_gui::settings_rows::Line,
+    ) {
+        lines(&w.view())
+            .into_iter()
+            .find(|(_, l)| l.kind == LineKind::UpdateTools)
+            .unwrap()
+    }
+
+    #[test]
+    fn an_idle_database_offers_update_now_only() {
+        let w = window();
+        let (_, l) = block(&w);
+        let u = l.update.unwrap();
+        assert!(u.can_start && !u.can_stop);
+        assert!(u.fields.is_empty());
+        assert_eq!(u.line, "");
+    }
+
+    #[test]
+    fn update_now_and_stop_become_model_events() {
+        let w = window();
+        let db = w.view().databases[0].id;
+        let (r, _) = block(&w);
+        assert_eq!(
+            r.update_now(),
+            Some(Ev::UpdateNowRequested { database: db })
+        );
+        assert_eq!(
+            r.update_stop(),
+            Some(Ev::UpdateStopRequested { database: db })
+        );
+        assert_eq!(lines(&w.view())[0].0.update_now(), None);
+    }
+
+    #[test]
+    fn a_running_update_shows_every_detail_field_with_approximations() {
+        let mut w = window();
+        let db = w.view().databases[0].id;
+        w.send(Ev::UpdateNowRequested { database: db });
+        w.send(Ev::UpdateProgress {
+            database: "docs".into(),
+            report: report(0, 20),
+        });
+        let (_, l) = block(&w);
+        let u = l.update.unwrap();
+        assert!(u.can_stop && !u.can_start);
+        assert_eq!(u.line, "\u{2248}50 % \u{b7} 1.5 k entries");
+        let fields: Vec<(&str, &str)> = u
+            .fields
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                ("Phase", "Scanning"),
+                ("Files", "1,200"),
+                ("Folders", "300"),
+                ("Total size", "3.0 MiB"),
+                ("Recently scanned", "/data/docs/a"),
+                ("Errors so far", "2"),
+                ("Time elapsed", "20 s"),
+                ("Progress", "\u{2248}50 %"),
+                ("Time left", "\u{2248}20 s"),
+            ]
+        );
+    }
+
+    #[test]
+    fn stop_asks_only_after_a_minute() {
+        let mut w = window();
+        let db = w.view().databases[0].id;
+        w.send(Ev::UpdateNowRequested { database: db });
+        w.send(Ev::UpdateProgress {
+            database: "docs".into(),
+            report: report(0, 60),
+        });
+        let (r, l) = block(&w);
+        assert_eq!(
+            stop_step(r, &l),
+            StopStep::Now(Ev::UpdateStopRequested { database: db })
+        );
+        w.send(Ev::UpdateProgress {
+            database: "docs".into(),
+            report: report(0, 61),
+        });
+        let (r, l) = block(&w);
+        assert_eq!(
+            stop_step(r, &l),
+            StopStep::Confirm {
+                target: db,
+                name: "docs".into()
+            }
+        );
+    }
+
+    #[test]
+    fn the_last_result_lists_per_path_errors_and_a_failure_shows() {
+        let mut w = window();
+        w.send(Ev::LastUpdateReported {
+            database: "docs".into(),
+            result: UpdateResult {
+                finished_at: 1_700_000_000,
+                entries: 1234,
+                duration_ms: 3200,
+                omitted_errors: 0,
+                errors: vec![PathError {
+                    path: "/data/docs/x".into(),
+                    message: "denied".into(),
+                }],
+                transform_id: None,
+            },
+        });
+        let u = block(&w).1.update.unwrap();
+        assert_eq!(
+            u.last,
+            "Last Update: 2023-11-14 22:13, 1,234 entries in 3.2 s, 1 error"
+        );
+        assert_eq!(u.last_errors, "/data/docs/x: denied");
+        let db = w.view().databases[0].id;
+        w.send(Ev::UpdateNowRequested { database: db });
+        w.send(Ev::UpdateFinished {
+            database: "docs".into(),
+            result: Err(UpdateFailure::Cancelled),
+            now: at(5),
+        });
+        let u = block(&w).1.update.unwrap();
+        assert_eq!(
+            u.failure,
+            "The Update was cancelled; the previous Index is kept."
+        );
+    }
+
+    #[test]
+    fn a_stale_confirmation_never_stops_a_newer_update() {
+        let mut w = window();
+        let db = w.view().databases[0].id;
+        let asked = |w: &SettingsWindow| confirmed_stop(&lines(&w.view()), db);
+        w.send(Ev::UpdateNowRequested { database: db });
+        w.send(Ev::UpdateProgress {
+            database: "docs".into(),
+            report: report(0, 61),
+        });
+        assert_eq!(asked(&w), Some(Ev::UpdateStopRequested { database: db }));
+        // it ends; the answer comes late
+        w.send(Ev::UpdateFinished {
+            database: "docs".into(),
+            result: Err(UpdateFailure::Cancelled),
+            now: at(70),
+        });
+        assert_eq!(asked(&w), None);
+        // a newer, young Update is not stopped by it
+        w.send(Ev::UpdateNowRequested { database: db });
+        w.send(Ev::UpdateProgress {
+            database: "docs".into(),
+            report: report(100, 105),
+        });
+        assert_eq!(asked(&w), None);
+    }
+
+    #[test]
+    fn omitted_errors_count_in_the_total_and_in_the_more_line() {
+        let mut w = window();
+        w.send(Ev::LastUpdateReported {
+            database: "docs".into(),
+            result: UpdateResult {
+                finished_at: 1_700_000_000,
+                entries: 10,
+                duration_ms: 1000,
+                errors: (0..200)
+                    .map(|i| PathError {
+                        path: format!("/p/{i}"),
+                        message: "denied".into(),
+                    })
+                    .collect(),
+                omitted_errors: 4_800,
+                transform_id: None,
+            },
+        });
+        let u = block(&w).1.update.unwrap();
+        assert!(u.last.ends_with(", 5000 errors"), "{}", u.last);
+        assert_eq!(u.last_errors.lines().count(), 6);
+        assert!(u.last_errors.ends_with("\u{2026} and 4995 more"));
+    }
 }

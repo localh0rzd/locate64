@@ -376,6 +376,11 @@ fn sidebar_data(lines: Vec<SidebarLine>) -> slint::ModelRc<SidebarLineData> {
             checked: l.checked,
             unreachable: l.unreachable,
             detail: l.detail.into(),
+            has_update_menu: l.has_update_menu,
+            can_start: l.can_start,
+            can_stop: l.can_stop,
+            has_update_all: l.has_update_all,
+            can_update_all: l.can_update_all,
         })
         .collect();
     slint::ModelRc::new(slint::VecModel::from(data))

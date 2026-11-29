@@ -33,6 +33,13 @@ pub fn run(cli: &Cli, args: &UpdateArgs) -> Result<u8, Failure> {
     result
 }
 
+/// One line on stderr. A reader that has gone (the GUI that started this
+/// Update has exited) must not turn a finished Update into a panic.
+fn warn_line(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 /// One line `<UTC time> <result>`, newlines in `result` flattened.
 fn append_log_line(log: &std::path::Path, result: &str) -> Result<(), Failure> {
     use std::io::Write;
@@ -83,14 +90,14 @@ fn stop(cli: &Cli, args: &UpdateArgs) -> Result<u8, Failure> {
             }
             Ok(true) => {
                 failed += 1;
-                eprintln!(
+                warn_line(&format!(
                     "error: {name}: still running after {} s",
                     STOP_WAIT.as_secs()
-                );
+                ));
             }
             Err(e) => {
                 failed += 1;
-                eprintln!("error: {name}: cannot request a stop: {e}");
+                warn_line(&format!("error: {name}: cannot request a stop: {e}"));
             }
         }
     }
@@ -231,12 +238,12 @@ fn run_updates(env: &Env, args: &UpdateArgs, failures: &mut Vec<String>) -> Resu
                     )
                 })?;
                 for e in errors.paths() {
-                    eprintln!("  {}: {}", e.path, e.message);
+                    warn_line(&locate64_core::format_path_error_line(&e.path, &e.message));
                 }
             }
             Err(e) => {
                 failed += 1;
-                eprintln!("error: {}: {e}", db.name());
+                warn_line(&format!("error: {}: {e}", db.name()));
                 failures.push(format!("{}: {e}", db.name()));
             }
         }

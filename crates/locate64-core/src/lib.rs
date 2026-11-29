@@ -84,6 +84,7 @@ pub use update::{
 pub use update_control::{ProgressReport, UpdateAccess, UpdateControl, UpdateField, UpdateOutcome};
 pub use update_progress::{
     ProgressSink, UPDATE_CANCELLED_EXIT, UpdateClock, UpdatePhase, UpdateProgress,
+    format_path_error_line, parse_path_error_line,
 };
 #[cfg(feature = "native")]
 pub use update_runtime::{

@@ -78,6 +78,19 @@ pub struct SidebarLine {
     pub server: Option<String>,
     /// On a Server's header, its ⋯ User menu items; empty elsewhere.
     pub user_menu: Vec<UserMenuEntry>,
+    /// A Database row has a ⋯ menu with Update now / Stop (not for a Server's
+    /// Database seen by a User who is not its Admin).
+    pub has_update_menu: bool,
+    /// "Update now" is offered.
+    pub can_start: bool,
+    /// "Stop" is offered.
+    pub can_stop: bool,
+    /// Stop must be confirmed first (the Update ran for over a minute).
+    pub stop_needs_confirmation: bool,
+    /// The local header has a ⋯ menu with "Update all".
+    pub has_update_all: bool,
+    /// "Update all" is offered.
+    pub can_update_all: bool,
 }
 
 /// An item of a Server's ⋯ menu with its name: the label and the item the
@@ -117,6 +130,12 @@ pub fn source_line(row: &SourceRow) -> SidebarLine {
         detail: detail.join(", "),
         server: None,
         user_menu: Vec::new(),
+        has_update_menu: row.update.can_start || row.update.can_stop,
+        can_start: row.update.can_start,
+        can_stop: row.update.can_stop,
+        stop_needs_confirmation: row.update.stop_needs_confirmation,
+        has_update_all: false,
+        can_update_all: false,
     }
 }
 
@@ -138,6 +157,12 @@ pub fn sidebar_lines(sidebar: &Sidebar) -> Vec<SidebarLine> {
                 .copied()
                 .map(user_menu_entry)
                 .collect(),
+            has_update_menu: false,
+            can_start: false,
+            can_stop: false,
+            stop_needs_confirmation: false,
+            has_update_all: group.server.is_none(),
+            can_update_all: group.server.is_none() && sidebar.can_update_all,
         });
         lines.extend(group.rows.iter().map(source_line));
     }
@@ -180,6 +205,77 @@ fn entries_text(n: u64) -> String {
         }
     }
     n.to_string()
+}
+
+/// "Update of <database>[ on <server>] <what>".
+fn update_notice(message: &Message, what: &str) -> String {
+    let server = match arg_text(&message.args, "server") {
+        s if s.is_empty() => s,
+        s => format!(" on {s}"),
+    };
+    format!(
+        "Update of {}{server} {what}",
+        arg_text(&message.args, "database")
+    )
+}
+
+/// `1234567` as `1,234,567`.
+// TODO(fluent)
+pub fn count_text(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A duration in milliseconds: tenths of a second under a minute (`3.2 s`),
+/// else as `duration_text`.
+// TODO(fluent)
+pub fn duration_ms_text(ms: u64) -> String {
+    if ms < 60_000 {
+        format!("{:.1} s", ms as f64 / 1000.0)
+    } else {
+        duration_text(ms / 1000)
+    }
+}
+
+/// The "last Update" line of Settings.
+// TODO(fluent)
+pub fn last_update_text(finished_at: u64, entries: u64, duration_ms: u64, errors: usize) -> String {
+    let errors = match errors {
+        0 => String::new(),
+        1 => ", 1 error".to_string(),
+        n => format!(", {n} errors"),
+    };
+    format!(
+        "Last Update: {}, {} entries in {}{errors}",
+        modified_text(finished_at as i64),
+        count_text(entries),
+        duration_ms_text(duration_ms)
+    )
+}
+
+/// The line that says how many per-path errors are not listed.
+// TODO(fluent)
+pub fn more_errors_text(more: usize) -> String {
+    format!("\u{2026} and {more} more")
+}
+
+/// `42` as `42 s`, `185` as `3 min 05 s`, `3720` as `1 h 02 min`.
+// TODO(fluent)
+pub fn duration_text(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("{seconds} s")
+    } else if seconds < 3600 {
+        format!("{} min {:02} s", seconds / 60, seconds % 60)
+    } else {
+        format!("{} h {:02} min", seconds / 3600, seconds % 3600 / 60)
+    }
 }
 
 /// English text of a Query error message.
@@ -252,6 +348,44 @@ pub fn message_text(message: &Message) -> String {
             entries_text(arg_number(&message.args, "entries"))
         ),
         "update-running" => "Updating".into(),
+        "update-field-phase" => "Phase".into(),
+        "update-field-files" => "Files".into(),
+        "update-field-folders" => "Folders".into(),
+        "update-field-size" => "Total size".into(),
+        "update-field-recent" => "Recently scanned".into(),
+        "update-field-errors" => "Errors so far".into(),
+        "update-field-elapsed" => "Time elapsed".into(),
+        "update-field-percent" => "Progress".into(),
+        "update-field-time-left" => "Time left".into(),
+        "update-value-count" => count_text(arg_number(&message.args, "value")),
+        "update-value-size" => size_text(Some(arg_number(&message.args, "bytes"))),
+        "update-value-text" => arg_text(&message.args, "value"),
+        "update-value-duration" => duration_text(arg_number(&message.args, "seconds")),
+        "update-value-approx-percent" => {
+            format!("\u{2248}{} %", arg_text(&message.args, "value"))
+        }
+        "update-value-approx-duration" => {
+            format!("\u{2248}{}", duration_text(arg_number(&message.args, "seconds")))
+        }
+        "settings-databases-update-locked" => {
+            "Another Update of this Database is running.".into()
+        }
+        "settings-databases-update-cancelled" => {
+            "The Update was cancelled; the previous Index is kept.".into()
+        }
+        "settings-databases-update-failed" => format!(
+            "The Update failed: {}. The previous Index is kept.",
+            arg_text(&message.args, "problem")
+        ),
+        "update-notify-succeeded" | "update-notify-succeeded-server" => {
+            update_notice(message, "finished")
+        }
+        "update-notify-failed" | "update-notify-failed-server" => {
+            update_notice(message, "failed")
+        }
+        "update-notify-cancelled" | "update-notify-cancelled-server" => {
+            update_notice(message, "was cancelled")
+        }
         "sidebar-last-synced" => format!("synced {age} {unit} ago"),
         "status-selection" => format!(
             "{count} selected ({})",
@@ -399,6 +533,21 @@ pub fn sign_in_button_text(pending: bool) -> &'static str {
     } else {
         "Sign in"
     }
+}
+
+/// The button that confirms stopping a long Update, in both windows.
+// TODO(fluent)
+pub const STOP_CONFIRM_TEXT: &str = "Stop the Update";
+/// The button that keeps a long Update running.
+// TODO(fluent)
+pub const STOP_KEEP_TEXT: &str = "Keep running";
+
+/// The question of the Stop confirmation of a long Update.
+// TODO(fluent)
+pub fn stop_prompt(database: &str) -> String {
+    format!(
+        "Stop the Update of {database}? It has been running for a while; its scan is discarded and the previous Index is kept."
+    )
 }
 
 /// The question of the Database removal confirmation.

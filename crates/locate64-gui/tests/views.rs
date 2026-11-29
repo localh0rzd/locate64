@@ -306,3 +306,167 @@ fn dragged_widths_and_sizes_become_whole_pixels_within_range() {
     assert_eq!(thumbnail_size_px(1.0), MIN_THUMBNAIL_SIZE);
     assert_eq!(thumbnail_size_px(9999.0), MAX_THUMBNAIL_SIZE);
 }
+
+mod update_controls {
+    use super::*;
+    use locate64_core::search_window::{ProgressReport, UpdatePhase, UpdateProgress};
+    use locate64_gui::format::sidebar_lines;
+    use locate64_gui::views::{
+        StopStep, confirmed_stop_event, update_all_event, update_start_event, update_stop_step,
+    };
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn at(secs: u64) -> std::time::SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn report(started: u64, now: u64) -> ProgressReport {
+        ProgressReport {
+            progress: UpdateProgress {
+                phase: UpdatePhase::Scanning,
+                files: 100,
+                folders: 10,
+                bytes: 5,
+                errors: 0,
+                recent_dir: "/x".into(),
+                started: at(started),
+            },
+            previous_entries: Some(1000),
+            now: at(now),
+        }
+    }
+
+    fn mixed() -> SearchWindow {
+        let mut w = SearchWindow::new(
+            vec![
+                Source::local("home"),
+                Source::server("media@srv", SERVER, "media"),
+            ],
+            Platform::default(),
+        );
+        w.send(Ev::QueryChanged(String::new()));
+        w
+    }
+
+    // Lines: Local header, home, server header, media.
+    fn lines(w: &mut SearchWindow) -> Vec<locate64_gui::format::SidebarLine> {
+        sidebar_lines(&w.view().sidebar)
+    }
+
+    #[test]
+    fn an_idle_local_row_offers_update_now_and_the_local_header_update_all() {
+        let mut w = mixed();
+        let l = lines(&mut w);
+        assert!(l[0].has_update_all && l[0].can_update_all);
+        assert!(!l[2].has_update_all);
+        assert!(l[1].can_start && !l[1].can_stop);
+        assert_eq!(
+            update_start_event(&l, 1),
+            Some(Ev::UpdateRequested {
+                source: SourceId::new("home")
+            })
+        );
+        assert_eq!(update_all_event(&l), Some(Ev::UpdateAllRequested));
+        assert_eq!(update_start_event(&l, 0), None);
+    }
+
+    #[test]
+    fn non_admin_server_rows_have_no_controls() {
+        let mut w = mixed();
+        let l = lines(&mut w);
+        let media = &l[3];
+        assert!(!media.has_update_menu);
+        assert_eq!(update_start_event(&l, 3), None);
+        assert_eq!(update_stop_step(&l, 3), StopStep::Nothing);
+        w.send(Ev::ServerAdminChanged {
+            server: SERVER.into(),
+            admin: true,
+        });
+        assert!(lines(&mut w)[3].has_update_menu);
+    }
+
+    #[test]
+    fn stop_is_immediate_before_a_minute_and_asks_after() {
+        let mut w = mixed();
+        let home = SourceId::new("home");
+        w.send(Ev::UpdateRequested {
+            source: home.clone(),
+        });
+        w.send(Ev::UpdateProgressReported {
+            source: home.clone(),
+            report: report(0, 59),
+        });
+        let l = lines(&mut w);
+        assert!(l[1].can_stop && !l[1].can_start);
+        assert_eq!(
+            update_stop_step(&l, 1),
+            StopStep::Now(Ev::UpdateStopRequested {
+                source: home.clone()
+            })
+        );
+        w.send(Ev::UpdateProgressReported {
+            source: home.clone(),
+            report: report(0, 61),
+        });
+        let l = lines(&mut w);
+        assert_eq!(
+            update_stop_step(&l, 1),
+            StopStep::Confirm {
+                target: home,
+                name: "home".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_queued_row_shows_queued_and_stops_at_once() {
+        let mut w = mixed();
+        let home = SourceId::new("home");
+        w.send(Ev::UpdateRequested {
+            source: home.clone(),
+        });
+        let l = lines(&mut w);
+        assert_eq!(l[1].detail, "Queued");
+        assert!(matches!(update_stop_step(&l, 1), StopStep::Now(_)));
+    }
+
+    #[test]
+    fn a_stale_confirmation_never_stops_a_newer_update() {
+        let mut w = mixed();
+        let home = SourceId::new("home");
+        w.send(Ev::UpdateRequested {
+            source: home.clone(),
+        });
+        w.send(Ev::UpdateProgressReported {
+            source: home.clone(),
+            report: report(0, 61),
+        });
+        // the question is up for this long Update
+        assert_eq!(
+            confirmed_stop_event(&lines(&mut w), &home),
+            Some(Ev::UpdateStopRequested {
+                source: home.clone()
+            })
+        );
+        // it ends; the answer comes late
+        w.send(Ev::UpdateFinished {
+            source: home.clone(),
+            outcome: locate64_core::search_window::UpdateOutcome::Succeeded,
+            now: at(70),
+        });
+        assert_eq!(confirmed_stop_event(&lines(&mut w), &home), None);
+        // a newer, young Update of the same Database is not stopped by it
+        w.send(Ev::UpdateRequested {
+            source: home.clone(),
+        });
+        w.send(Ev::UpdateProgressReported {
+            source: home.clone(),
+            report: report(100, 105),
+        });
+        assert_eq!(confirmed_stop_event(&lines(&mut w), &home), None);
+        assert_eq!(
+            confirmed_stop_event(&lines(&mut w), &SourceId::new("zzz")),
+            None
+        );
+    }
+}

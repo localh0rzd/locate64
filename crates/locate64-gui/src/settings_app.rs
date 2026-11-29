@@ -1,7 +1,9 @@
 //! The Settings window: renders the settings model's view state, forwards
 //! input as model events and runs the commands on a worker thread.
 
-use crate::{LineKind as UiKind, Preset, ServerRowData, SettingsLine, SettingsWindow};
+use crate::{
+    LineKind as UiKind, Preset, ServerRowData, SettingsLine, SettingsWindow, UpdateFieldData,
+};
 use locate64_core::settings_window::{
     self as model, ExcludePreset, Platform, Secret, SettingsWindowCommand,
     SettingsWindowEvent as Ev,
@@ -9,14 +11,15 @@ use locate64_core::settings_window::{
 use locate64_gui::config_watch::{ConfigPoller, watch};
 use locate64_gui::desktop::{NativePlatform, native_locale};
 use locate64_gui::format::{
-    connection_text, database_removal_prompt, message_text, remove_prompt, server_title,
-    sign_in_button_text,
+    STOP_CONFIRM_TEXT, STOP_KEEP_TEXT, connection_text, database_removal_prompt, message_text,
+    remove_prompt, server_title, sign_in_button_text, stop_prompt,
 };
 use locate64_gui::rows::sync_rows;
 use locate64_gui::secrets::SecretStore;
 use locate64_gui::server::HttpTransport;
 use locate64_gui::settings::{NativeFolderDialog, SettingsHost, device_name, read_config_text};
-use locate64_gui::settings_rows::{LineKind, RowRef, lines};
+use locate64_gui::settings_rows::{Line, LineKind, RowRef, confirmed_stop, lines, stop_step};
+use locate64_gui::views::StopStep;
 use slint::{ComponentHandle, VecModel};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -44,7 +47,9 @@ struct Open {
     lines: Rc<VecModel<SettingsLine>>,
     servers: Rc<VecModel<ServerRowData>>,
     /// What each line of the last rendered view stands for, by line index.
-    line_refs: Vec<RowRef>,
+    shown: Vec<(RowRef, Line)>,
+    /// The Update whose Stop awaits the user's confirmation.
+    pending_stop: Option<(model::DatabaseRowId, String)>,
 }
 
 thread_local! {
@@ -215,7 +220,8 @@ pub fn open(env: &Environment) {
             ui,
             lines,
             servers,
-            line_refs: Vec::new(),
+            shown: Vec::new(),
+            pending_stop: None,
         })
     });
     dispatch(Some(Ev::OsColorSchemeChanged(
@@ -286,6 +292,21 @@ fn wire(ui: &SettingsWindow) {
     ui.on_add_global(|i, pattern| line_event(i, |r| r.global_added(pattern.into())));
     ui.on_add_global_preset(|i| line_event(i, RowRef::global_preset));
     ui.on_update_all(|i| line_event(i, RowRef::global_update_all));
+    ui.on_update_now(|i| line_event(i, RowRef::update_now));
+    ui.on_update_stop(request_stop);
+    ui.on_stop_confirmed(|| {
+        let event = OPEN.with(|o| {
+            let mut o = o.borrow_mut();
+            let open = o.as_mut()?;
+            let (id, _) = open.pending_stop.take()?;
+            confirmed_stop(&open.shown, id)
+        });
+        dispatch(event);
+    });
+    ui.on_stop_cancelled(|| {
+        OPEN.with(|o| o.borrow_mut().as_mut().map(|o| o.pending_stop = None));
+        dispatch(None);
+    });
     ui.on_root_global(|i, value| line_event(i, |r| r.root_global(value)));
     ui.on_add_root(|i, by_picking| line_event(i, |r| r.add_root(by_picking)));
     ui.on_one_filesystem(|i, value| line_event(i, |r| r.one_filesystem(value)));
@@ -321,12 +342,39 @@ fn wire(ui: &SettingsWindow) {
     ui.on_proceed_without_revoking(|| dispatch(Some(Ev::ProceedWithoutRevoking)));
 }
 
+/// "Stop" on Update line `index`: at once, or after asking when the Update
+/// has run for over a minute.
+fn request_stop(index: i32) {
+    let step = OPEN.with(|o| {
+        let o = o.borrow();
+        let open = o.as_ref()?;
+        let i = usize::try_from(index).ok()?;
+        let (row, line) = open.shown.get(i)?;
+        Some(stop_step(*row, line))
+    });
+    match step {
+        Some(StopStep::Now(event)) => dispatch(Some(event)),
+        Some(StopStep::Confirm {
+            target: database,
+            name,
+        }) => {
+            OPEN.with(|o| {
+                if let Some(open) = o.borrow_mut().as_mut() {
+                    open.pending_stop = Some((database, name));
+                }
+            });
+            dispatch(None);
+        }
+        Some(StopStep::Nothing) | None => {}
+    }
+}
+
 /// Sends the model event a control on line `index` stands for.
 fn line_event(index: i32, event: impl FnOnce(RowRef) -> Option<Ev>) {
     let row = OPEN.with(|o| {
         o.borrow()
             .as_ref()
-            .and_then(|open| open.line_refs.get(index as usize).copied())
+            .and_then(|open| open.shown.get(index as usize).map(|(r, _)| *r))
     });
     if let Some(event) = row.and_then(event) {
         dispatch(Some(event));
@@ -408,6 +456,7 @@ fn render(open: &mut Open, view: &model::ViewState) {
                     LineKind::GlobalPattern => UiKind::GlobalPattern,
                     LineKind::GlobalTools => UiKind::GlobalTools,
                     LineKind::RootGlobal => UiKind::RootGlobal,
+                    LineKind::UpdateTools => UiKind::UpdateTools,
                 },
                 text: l.text.clone().into(),
                 error: l.error.clone().into(),
@@ -416,10 +465,61 @@ fn render(open: &mut Open, view: &model::ViewState) {
                 one_filesystem: l.one_filesystem,
                 global_exclude: l.global_exclude,
                 update_all_enabled: l.update_all_enabled,
+                can_start: l.update.as_ref().is_some_and(|u| u.can_start),
+                can_stop: l.update.as_ref().is_some_and(|u| u.can_stop),
+                update_line: l
+                    .update
+                    .as_ref()
+                    .map(|u| u.line.clone())
+                    .unwrap_or_default()
+                    .into(),
+                fields: slint::ModelRc::new(slint::VecModel::from(
+                    l.update
+                        .iter()
+                        .flat_map(|u| &u.fields)
+                        .map(|(label, value)| UpdateFieldData {
+                            label: label.clone().into(),
+                            value: value.clone().into(),
+                        })
+                        .collect::<Vec<_>>(),
+                )),
+                last: l
+                    .update
+                    .as_ref()
+                    .map(|u| u.last.clone())
+                    .unwrap_or_default()
+                    .into(),
+                last_errors: l
+                    .update
+                    .as_ref()
+                    .map(|u| u.last_errors.clone())
+                    .unwrap_or_default()
+                    .into(),
+                failure: l
+                    .update
+                    .as_ref()
+                    .map(|u| u.failure.clone())
+                    .unwrap_or_default()
+                    .into(),
             })
             .collect(),
     );
-    open.line_refs = shown.into_iter().map(|(r, _)| r).collect();
+    // A pending Stop confirmation ends with its Update.
+    if let Some((id, _)) = &open.pending_stop
+        && confirmed_stop(&shown, *id).is_none()
+    {
+        open.pending_stop = None;
+    }
+    ui.set_stop_confirm_text(STOP_CONFIRM_TEXT.into());
+    ui.set_stop_keep_text(STOP_KEEP_TEXT.into());
+    ui.set_stop_prompt(
+        open.pending_stop
+            .as_ref()
+            .map(|(_, name)| stop_prompt(name))
+            .unwrap_or_default()
+            .into(),
+    );
+    open.shown = shown;
     sync_rows(
         &open.servers,
         view.servers

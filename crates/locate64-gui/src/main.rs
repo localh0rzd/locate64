@@ -28,7 +28,10 @@ use locate64_gui::server::{HttpTransport, ServerSearcher};
 use locate64_gui::storage::{
     Storage, StorageJob, StorageQueue, UserMenuResult, job_for, user_menu_action,
 };
-use locate64_gui::views::{preview_content, preview_width_px, thumbnail_size_px, user_menu_event};
+use locate64_gui::views::{
+    StopStep, confirmed_stop_event, preview_content, preview_width_px, thumbnail_size_px,
+    update_all_event, update_start_event, update_stop_step, user_menu_event,
+};
 use present::{Shown, area_of, at, cursor_byte, focus_of, hit_key, mode_of};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -46,6 +49,7 @@ mod appearance_app;
 mod link_app;
 mod present;
 mod settings_app;
+mod stop_app;
 mod worker;
 
 struct App {
@@ -395,6 +399,7 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
     }) = rendered
     {
         present::render(&ui, view, &shown, push, chips_changed, effects.highlight);
+        stop_app::dismiss_if_over(&shown.sidebar);
         apply_effects(&ui, effects);
         if preview_changed {
             // The new Hit's content is loading: show none of the last one's.
@@ -1025,6 +1030,37 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                     )
                 });
                 event.into_iter().for_each(dispatch);
+            });
+            ui.on_update_start_chosen(|line| {
+                let event = shown(|s| update_start_event(&s.sidebar, usize::try_from(line).ok()?));
+                event.into_iter().for_each(dispatch);
+            });
+            ui.on_update_all_chosen(|| {
+                shown(|s| update_all_event(&s.sidebar))
+                    .into_iter()
+                    .for_each(dispatch);
+            });
+            ui.on_update_stop_chosen(|line| {
+                let step =
+                    shown(|s| Some(update_stop_step(&s.sidebar, usize::try_from(line).ok()?)));
+                match step {
+                    Some(StopStep::Now(event)) => dispatch(event),
+                    Some(StopStep::Confirm {
+                        target: source,
+                        name,
+                    }) => {
+                        // Long Updates ask first: the answer is the same event.
+                        let asked = source.clone();
+                        if let Err(e) = stop_app::ask_stop(asked, &name, move || {
+                            // Only while it is still the long Update that was asked about.
+                            let event = shown(|s| confirmed_stop_event(&s.sidebar, &source));
+                            event.into_iter().for_each(dispatch);
+                        }) {
+                            eprintln!("locate64-gui: cannot ask to stop: {e}");
+                        }
+                    }
+                    Some(StopStep::Nothing) | None => {}
+                }
             });
             let chip_ui = ui.as_weak();
             ui.on_chip_edit_ended(move || {

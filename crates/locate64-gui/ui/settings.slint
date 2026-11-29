@@ -2,9 +2,14 @@ import { Pal } from "pal.slint";
 import { LineEdit, CheckBox, Button, ScrollView, Palette } from "std-widgets.slint";
 
 // Which controls a line of the Databases section has (see settings_rows.rs).
-export enum LineKind { database-name, scan-path, published-path, exclude, root-tools, database-tools, global-header, global-pattern, global-tools, root-global }
+export enum LineKind { database-name, scan-path, published-path, exclude, root-tools, database-tools, global-header, global-pattern, global-tools, root-global, update-tools }
 
 export enum Preset { node-modules, git, caches }
+
+export struct UpdateFieldData {
+    label: string,
+    value: string,
+}
 
 export struct SettingsLine {
     kind: LineKind,
@@ -15,6 +20,14 @@ export struct SettingsLine {
     one-filesystem: bool,
     global-exclude: bool,
     update-all-enabled: bool,
+    // The Update line of a Database (kind update-tools).
+    can-start: bool,
+    can-stop: bool,
+    update-line: string,
+    fields: [UpdateFieldData],
+    last: string,
+    last-errors: string,
+    failure: string,
 }
 
 // A text field that follows `value` even after the user typed in it (typing
@@ -67,6 +80,9 @@ export component SettingsWindow inherits Window {
     in property <string> external-error;
     in property <bool> open-config-enabled;
     in property <string> database-removal-prompt;
+    in property <string> stop-prompt;
+    in property <string> stop-confirm-text;
+    in property <string> stop-keep-text;
 
     callback line-edited(int, string);
     callback browse(int);
@@ -78,6 +94,10 @@ export component SettingsWindow inherits Window {
     callback add-global(int, string);
     callback add-global-preset(int);
     callback update-all(int);
+    callback update-now(int);
+    callback update-stop(int);
+    callback stop-confirmed();
+    callback stop-cancelled();
     callback root-global(int, bool);
     callback add-root(int, bool);
     callback one-filesystem(int, bool);
@@ -123,6 +143,15 @@ export component SettingsWindow inherits Window {
                     spacing: 6px;
                     Button { text: "Reload"; clicked => { root.external-reload(); } }
                     Button { text: "Overwrite"; clicked => { root.external-overwrite(); } }
+                }
+            }
+            if root.stop-prompt != "" : VerticalLayout {
+                spacing: 4px;
+                Text { text: root.stop-prompt; wrap: word-wrap; font-weight: 700; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Button { text: root.stop-confirm-text; clicked => { root.stop-confirmed(); } }
+                    Button { text: root.stop-keep-text; clicked => { root.stop-cancelled(); } }
                 }
             }
             if root.database-removal-prompt != "" : VerticalLayout {
@@ -250,6 +279,40 @@ export component SettingsWindow inherits Window {
                         Button { text: "Add Root\u{2026}"; clicked => { root.add-root(i, true); } }
                         Button { text: "Remove Database"; clicked => { root.remove-database(i); } }
                     }
+                }
+                if line.kind == LineKind.update-tools : VerticalLayout {
+                    spacing: 4px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Button { text: "Update now"; enabled: line.can-start; clicked => { root.update-now(i); } }
+                        Button { text: "Stop"; enabled: line.can-stop; clicked => { root.update-stop(i); } }
+                        Text {
+                            text: line.update-line;
+                            vertical-alignment: center;
+                            font-size: 11.5px;
+                            color: Pal.muted;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    if line.fields.length > 0 : Rectangle {
+                        background: Pal.panel2;
+                        border-width: 1px;
+                        border-color: Pal.border;
+                        border-radius: 6px;
+                        VerticalLayout {
+                            padding: 8px;
+                            spacing: 3px;
+                            for f in line.fields : HorizontalLayout {
+                                spacing: 10px;
+                                Text { text: f.label; min-width: 110px; max-width: 110px; font-size: 12px; color: Pal.muted; vertical-alignment: top; }
+                                Text { text: f.value; font-size: 12px; wrap: word-wrap; horizontal-stretch: 1; }
+                            }
+                        }
+                    }
+                    if line.last != "" : Text { text: line.last; font-size: 11px; color: Pal.muted; wrap: word-wrap; }
+                    if line.last-errors != "" : Text { text: line.last-errors; font-size: 11px; color: Pal.warn; wrap: word-wrap; }
+                    if line.failure != "" : Text { text: line.failure; font-size: 11px; color: Pal.error; wrap: word-wrap; }
                 }
                 if line.error != "" && line.kind != LineKind.global-tools : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
             }

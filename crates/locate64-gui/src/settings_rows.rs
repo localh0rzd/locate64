@@ -2,9 +2,11 @@
 //! keeps text fields alive across edits (see `rows::sync_rows`); each line
 //! remembers what it stands for, so a control on it becomes a model event.
 
-use crate::format::message_text;
+use crate::format::{last_update_text, message_text, more_errors_text};
+use crate::views::{StopStep, confirmed_stop_if, stop_decision};
 use locate64_core::settings_window::{
-    DatabaseRowId, ExcludePreset, FieldId, RootRowId, SettingsWindowEvent as Ev, ViewState,
+    DatabaseRowId, ExcludePreset, FieldId, RootRowId, SettingsWindowEvent as Ev, UpdateView,
+    ViewState,
 };
 
 /// What a line shows. The numbers are the `kind` the Slint list switches on.
@@ -30,6 +32,8 @@ pub enum LineKind {
     GlobalTools = 8,
     /// A Root's "Use global exclusions" switch.
     RootGlobal = 9,
+    /// A Database's Update now / Stop and its Update progress.
+    UpdateTools = 10,
 }
 
 /// What a line stands for in the model.
@@ -45,6 +49,7 @@ pub enum RowRef {
     GlobalPattern(usize),
     GlobalTools,
     RootGlobal(RootRowId),
+    UpdateTools(DatabaseRowId),
 }
 
 /// The text of one line.
@@ -65,6 +70,100 @@ pub struct Line {
     pub global_exclude: bool,
     /// On the global tools line: "Update all now" can be used.
     pub update_all_enabled: bool,
+    /// On an Update line: the Database's Update controls and progress.
+    pub update: Option<UpdateBlock>,
+}
+
+/// What the Update line of a Database shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpdateBlock {
+    /// "Update now" is offered.
+    pub can_start: bool,
+    /// "Stop" is offered.
+    pub can_stop: bool,
+    /// Stop must be confirmed first.
+    pub stop_needs_confirmation: bool,
+    /// The compact line; empty while idle.
+    pub line: String,
+    /// The detailed progress as (label, value); empty while idle.
+    pub fields: Vec<(String, String)>,
+    /// The last finished Update, one line; empty if none is known.
+    pub last: String,
+    /// The paths it could not scan, one per line (the first few).
+    pub last_errors: String,
+    /// Why the last Update did not finish; empty if it did.
+    pub failure: String,
+}
+
+/// What "Stop" on `row` does, given its line.
+pub fn stop_step(row: RowRef, line: &Line) -> StopStep<DatabaseRowId, Ev> {
+    let (RowRef::UpdateTools(database), Some(u)) = (row, &line.update) else {
+        return StopStep::Nothing;
+    };
+    match row.update_stop() {
+        Some(stop) => stop_decision(
+            u.can_stop,
+            u.stop_needs_confirmation,
+            database,
+            &line.text,
+            stop,
+        ),
+        None => StopStep::Nothing,
+    }
+}
+
+/// The stop event for an answered confirmation of Database `id`'s Update.
+pub fn confirmed_stop(shown: &[(RowRef, Line)], id: DatabaseRowId) -> Option<Ev> {
+    let (row, line) = shown.iter().find(|(r, _)| *r == RowRef::UpdateTools(id))?;
+    let u = line.update.as_ref()?;
+    confirmed_stop_if(u.can_stop, u.stop_needs_confirmation, row.update_stop()?)
+}
+
+/// At most this many per-path errors are listed.
+const SHOWN_PATH_ERRORS: usize = 5;
+
+fn update_block(update: &UpdateView) -> UpdateBlock {
+    let last = update
+        .last
+        .as_ref()
+        .map(|r| last_update_text(r.finished_at, r.entries, r.duration_ms, r.error_count()));
+    let mut errors: Vec<String> = update
+        .last
+        .iter()
+        .flat_map(|r| &r.errors)
+        .take(SHOWN_PATH_ERRORS)
+        .map(|e| format!("{}: {}", e.path, e.message))
+        .collect();
+    let more = update
+        .last
+        .as_ref()
+        .map_or(0, |r| r.error_count().saturating_sub(SHOWN_PATH_ERRORS));
+    if more > 0 {
+        errors.push(more_errors_text(more));
+    }
+    UpdateBlock {
+        can_start: update.row.can_start,
+        can_stop: update.row.can_stop,
+        stop_needs_confirmation: update.row.stop_needs_confirmation,
+        line: update
+            .row
+            .line
+            .as_ref()
+            .map(message_text)
+            .unwrap_or_default(),
+        fields: update
+            .details
+            .iter()
+            .map(|f| (message_text(&f.label), message_text(&f.value)))
+            .collect(),
+        last: last.unwrap_or_default(),
+        last_errors: errors.join("\n"),
+        failure: update
+            .failure
+            .as_ref()
+            .map(message_text)
+            .unwrap_or_default(),
+    }
 }
 
 fn line(kind: LineKind) -> Line {
@@ -77,6 +176,7 @@ fn line(kind: LineKind) -> Line {
         one_filesystem: false,
         global_exclude: false,
         update_all_enabled: false,
+        update: None,
     }
 }
 
@@ -167,6 +267,14 @@ pub fn lines(view: &ViewState) -> Vec<(RowRef, Line)> {
                 ..line(LineKind::DatabaseTools)
             },
         ));
+        out.push((
+            RowRef::UpdateTools(db.id),
+            Line {
+                text: db.name.clone(),
+                update: Some(update_block(&db.update)),
+                ..line(LineKind::UpdateTools)
+            },
+        ));
     }
     out
 }
@@ -253,6 +361,22 @@ impl RowRef {
     pub fn global_update_all(self) -> Option<Ev> {
         match self {
             RowRef::GlobalTools => Some(Ev::GlobalExcludeUpdateAllRequested),
+            _ => None,
+        }
+    }
+
+    /// "Update now" on a Database's Update line.
+    pub fn update_now(self) -> Option<Ev> {
+        match self {
+            RowRef::UpdateTools(database) => Some(Ev::UpdateNowRequested { database }),
+            _ => None,
+        }
+    }
+
+    /// "Stop" on a Database's Update line, asked or not.
+    pub fn update_stop(self) -> Option<Ev> {
+        match self {
+            RowRef::UpdateTools(database) => Some(Ev::UpdateStopRequested { database }),
             _ => None,
         }
     }

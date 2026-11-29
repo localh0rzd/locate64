@@ -45,6 +45,13 @@ export struct SidebarLineData {
     checked: bool,
     unreachable: bool,
     detail: string,
+    /// A Database row's ⋯ menu: Update now / Stop.
+    has-update-menu: bool,
+    can-start: bool,
+    can-stop: bool,
+    /// The local header's ⋯ menu: Update all.
+    has-update-all: bool,
+    can-update-all: bool,
 }
 
 export struct TileData {
@@ -501,6 +508,8 @@ export component ConfirmWindow inherits Window {
     init => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     changed dark => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     in property <string> question;
+    in property <string> confirm-text: "Open";
+    in property <string> cancel-text: "Cancel";
     callback confirmed();
     callback cancelled();
     preferred-width: 320px;
@@ -511,8 +520,8 @@ export component ConfirmWindow inherits Window {
         HorizontalLayout {
             alignment: end;
             spacing: 8px;
-            Button { text: "Cancel"; clicked => { root.cancelled(); } }
-            Button { text: "Open"; primary: true; clicked => { root.confirmed(); } }
+            Button { text: root.cancel-text; clicked => { root.cancelled(); } }
+            Button { text: root.confirm-text; primary: true; clicked => { root.confirmed(); } }
         }
     }
 }
@@ -700,6 +709,10 @@ export component MainWindow inherits Window {
     callback save-requested(string, int);
     /// An item of a Server group's ⋯ menu: the sidebar line and the item.
     callback user-menu-chosen(int, int);
+    /// "Update now", "Stop" on a Database row (the sidebar line), "Update all" on the local header.
+    callback update-start-chosen(int);
+    callback update-stop-chosen(int);
+    callback update-all-chosen();
     callback chip-edit-ended();
     /// The list scrolled or resized: scrolled distance and visible height.
     callback scrolled(length, length);
@@ -1072,12 +1085,17 @@ export component MainWindow inherits Window {
                     VerticalLayout {
                         padding-top: 4px;
                         padding-bottom: 12px;
+                        // Rows keep their own height: the spare height of the
+                        // panel goes below the last row, not into a row that
+                        // has a wrapping line of text.
+                        alignment: start;
                         Rectangle {
                             height: 28px;
                             // TODO(fluent)
                             SectionHeader { x: 12px; y: 10px; text: "SOURCES"; }
                         }
                         for line[i] in root.sidebar : VerticalLayout {
+                            vertical-stretch: 0;
                             if line.is-header : Rectangle {
                                 height: 28px;
                                 Rectangle {
@@ -1090,7 +1108,7 @@ export component MainWindow inherits Window {
                                 }
                                 Text {
                                     x: 26px;
-                                    width: parent.width - 26px - (line.has-menu ? 34px : 8px);
+                                    width: parent.width - 26px - (line.has-menu || line.has-update-all ? 34px : 8px);
                                     text: line.text;
                                     font-weight: 600;
                                     font-size: 13px;
@@ -1121,12 +1139,37 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                 }
+                                // The local header's menu: Update all.
+                                if line.has-update-all : Rectangle {
+                                    x: parent.width - 32px;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 24px;
+                                    height: 24px;
+                                    border-radius: 6px;
+                                    background: all-ta.has-hover ? Pal.accent-weak : transparent;
+                                    Text { text: "\u{22ef}"; font-size: 13px; color: Pal.muted; horizontal-alignment: center; vertical-alignment: center; }
+                                    all-ta := TouchArea { clicked => { all-popup.show(); } }
+                                    all-popup := PopupWindow {
+                                        x: parent.width - 170px;
+                                        y: parent.height + 2px;
+                                        width: 170px;
+                                        MenuPanel {}
+                                        VerticalLayout {
+                                            padding: 4px;
+                                            MenuItem {
+                                                label: "Update all";
+                                                enabled: line.can-update-all;
+                                                activated => { all-popup.close(); root.update-all-chosen(); }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             if !line.is-header : Rectangle {
                                 background: src-ta.has-hover ? Pal.accent-weak : transparent;
                                 VerticalLayout {
                                     padding-left: 24px;
-                                    padding-right: 10px;
+                                    padding-right: line.has-update-menu ? 32px : 10px;
                                     padding-top: 3px;
                                     padding-bottom: 4px;
                                     HorizontalLayout {
@@ -1175,6 +1218,36 @@ export component MainWindow inherits Window {
                                     clicked => {
                                         root.source-toggled(line.source, !line.checked);
                                         src-fs.focus();
+                                    }
+                                }
+                                // The row's menu: Update now / Stop (above the row's own click).
+                                if line.has-update-menu : Rectangle {
+                                    x: parent.width - 30px;
+                                    y: 2px;
+                                    width: 24px;
+                                    height: 22px;
+                                    border-radius: 6px;
+                                    background: row-menu-ta.has-hover ? Pal.accent-weak : transparent;
+                                    Text { text: "\u{22ef}"; font-size: 13px; color: Pal.muted; horizontal-alignment: center; vertical-alignment: center; }
+                                    row-menu-ta := TouchArea { clicked => { row-popup.show(); } }
+                                    row-popup := PopupWindow {
+                                        x: parent.width - 150px;
+                                        y: parent.height + 2px;
+                                        width: 150px;
+                                        MenuPanel {}
+                                        VerticalLayout {
+                                            padding: 4px;
+                                            MenuItem {
+                                                label: "Update now";
+                                                enabled: line.can-start;
+                                                activated => { row-popup.close(); root.update-start-chosen(i); }
+                                            }
+                                            MenuItem {
+                                                label: "Stop";
+                                                enabled: line.can-stop;
+                                                activated => { row-popup.close(); root.update-stop-chosen(i); }
+                                            }
+                                        }
                                     }
                                 }
                             }

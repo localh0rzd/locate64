@@ -4,10 +4,11 @@
 //! all of it into model events. Processes, notifications and the clock sit
 //! behind traits so this is testable without a scan, a window or a desktop.
 
+use crate::format::message_text;
 use crate::server::{CancelSignal, Method, Request, StreamReply, Transport, endpoint, normal_url};
 use locate64_core::search_window::{SearchWindowEvent, SourceId};
 use locate64_core::settings_window::{
-    SettingsWindowEvent, UpdateFailure, UpdateResult as SettingsUpdateResult,
+    PathError, SettingsWindowEvent, UpdateFailure, UpdateResult as SettingsUpdateResult,
 };
 use locate64_core::{
     ProgressReport, UPDATE_CANCELLED_EXIT, UpdateOutcome, UpdatePhase, UpdateProgress, open_index,
@@ -17,7 +18,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How often the progress directory is read while an Update runs or waits.
@@ -142,6 +143,12 @@ pub struct ChildExit {
 pub trait UpdateChild: Send {
     /// Its exit, once it has ended.
     fn try_wait(&mut self) -> io::Result<Option<ChildExit>>;
+
+    /// The paths the Update could not scan, once it has ended (the CLI lists
+    /// them on its stderr). A child that cannot tell has none.
+    fn path_errors(&mut self) -> PathErrors {
+        PathErrors::default()
+    }
 }
 
 /// Starts `locate64 update <database>`.
@@ -181,12 +188,68 @@ impl ExeRunner {
     }
 }
 
-struct OsChild(std::process::Child);
+/// The per-path errors of one Update: the first few and how many more there were.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PathErrors {
+    pub listed: Vec<PathError>,
+    /// Errors beyond `listed`, counted but not kept.
+    pub omitted: u64,
+}
+
+/// At most this many per-path error lines are kept from a child.
+const MAX_PATH_ERRORS: usize = 200;
+
+struct OsChild {
+    child: std::process::Child,
+    /// Reads the child's stderr to its end.
+    stderr: Option<std::thread::JoinHandle<PathErrors>>,
+}
 
 impl UpdateChild for OsChild {
     fn try_wait(&mut self) -> io::Result<Option<ChildExit>> {
-        Ok(self.0.try_wait()?.map(|s| ChildExit { code: s.code() }))
+        Ok(self.child.try_wait()?.map(|s| ChildExit { code: s.code() }))
     }
+
+    fn path_errors(&mut self) -> PathErrors {
+        self.stderr
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default()
+    }
+}
+
+/// The per-path errors in the stderr of `locate64 update`: its lines of the
+/// form `  <path>: <message>` (two spaces). Every one is counted, only the
+/// first `MAX_PATH_ERRORS` are kept.
+pub fn read_path_errors(mut reader: impl io::BufRead) -> PathErrors {
+    let mut out = PathErrors::default();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if !matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+            break;
+        }
+        let text = String::from_utf8_lossy(&line);
+        let Some((path, message)) =
+            locate64_core::parse_path_error_line(text.trim_end_matches(['\n', '\r']))
+        else {
+            continue;
+        };
+        if out.listed.len() < MAX_PATH_ERRORS {
+            out.listed.push(PathError {
+                path: path.to_string(),
+                message: message.to_string(),
+            });
+        } else {
+            out.omitted += 1;
+        }
+    }
+    out
+}
+
+/// `read_path_errors` of a string.
+pub fn parse_path_errors(stderr: &str) -> PathErrors {
+    read_path_errors(stderr.as_bytes())
 }
 
 impl ProcessRunner for ExeRunner {
@@ -200,7 +263,7 @@ impl ProcessRunner for ExeRunner {
             .args(["update", "--trigger", "gui", database])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+            .stderr(std::process::Stdio::piped());
         // Its own process group: a signal to the GUI's group (Ctrl+C in the
         // terminal that started it) does not reach the Update.
         #[cfg(unix)]
@@ -214,8 +277,13 @@ impl ProcessRunner for ExeRunner {
                 CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS,
             );
         }
-        let child = command.spawn()?;
-        Ok(Box::new(OsChild(child)))
+        let mut child = command.spawn()?;
+        // Read to the end on a thread, so a chatty child never blocks on a
+        // full pipe; only the first lines are kept, all are counted.
+        let stderr = child.stderr.take().map(|pipe| {
+            std::thread::spawn(move || read_path_errors(std::io::BufReader::new(pipe)))
+        });
+        Ok(Box::new(OsChild { child, stderr }))
     }
 }
 
@@ -390,7 +458,10 @@ impl UpdateHost {
             Err(e) => Err(e.to_string()),
         };
         let Active {
-            database, started, ..
+            database,
+            started,
+            mut child,
+            ..
         } = self.active.take().expect("checked above");
         self.seen.remove(&database);
         let now = (self.clock)();
@@ -409,8 +480,8 @@ impl UpdateHost {
             ),
             Err(e) => (UpdateOutcome::Failed, Some(e)),
         };
-        let result =
-            (outcome == UpdateOutcome::Succeeded).then(|| self.result_of(&database, started, now));
+        let result = (outcome == UpdateOutcome::Succeeded)
+            .then(|| self.result_of(&database, started, now, child.path_errors()));
         news.push(self.local(
             &database,
             NewsKind::Finished {
@@ -427,6 +498,7 @@ impl UpdateHost {
         database: &str,
         started: SystemTime,
         now: SystemTime,
+        errors: PathErrors,
     ) -> SettingsUpdateResult {
         let index = open_index(&self.data_dir, database).ok();
         SettingsUpdateResult {
@@ -435,9 +507,8 @@ impl UpdateHost {
             duration_ms: now
                 .duration_since(started)
                 .map_or(0, |d| d.as_millis() as u64),
-            // TODO(update-control/06): per-path errors live in the CLI's
-            // result line, which the host does not read.
-            errors: Vec::new(),
+            errors: errors.listed,
+            omitted_errors: errors.omitted,
             transform_id: index.and_then(|i| i.transform_id().map(str::to_string)),
         }
     }
@@ -487,7 +558,12 @@ impl UpdateHost {
                 NewsKind::Finished {
                     outcome: UpdateOutcome::Succeeded,
                     problem: None,
-                    result: Some(self.result_of(&database, seen.started, now)),
+                    result: Some(self.result_of(
+                        &database,
+                        seen.started,
+                        now,
+                        PathErrors::default(),
+                    )),
                     now,
                 }
             } else {
@@ -560,31 +636,104 @@ impl Notices {
     }
 }
 
-/// Desktop notifications of the running system.
+/// The text of the desktop notification for an Update's end.
+pub fn notification_text(server: Option<&str>, database: &str, outcome: UpdateOutcome) -> String {
+    use locate64_core::search_window::{Message, MessageArg};
+    let mut args = vec![("database", MessageArg::Text(database.to_string()))];
+    if let Some(s) = server {
+        args.push(("server", MessageArg::Text(s.to_string())));
+    }
+    message_text(&Message {
+        id: match (outcome, server.is_some()) {
+            (UpdateOutcome::Succeeded, false) => "update-notify-succeeded",
+            (UpdateOutcome::Succeeded, true) => "update-notify-succeeded-server",
+            (UpdateOutcome::Failed, false) => "update-notify-failed",
+            (UpdateOutcome::Failed, true) => "update-notify-failed-server",
+            (UpdateOutcome::Cancelled, false) => "update-notify-cancelled",
+            (UpdateOutcome::Cancelled, true) => "update-notify-cancelled-server",
+        },
+        args,
+    })
+}
+
+/// `osascript` arguments that show `text`; the text is an argument of the
+/// script, never part of its source.
+pub fn macos_notify_args(text: &str) -> Vec<String> {
+    [
+        "-e",
+        "on run argv",
+        "-e",
+        "display notification (item 1 of argv) with title \"locate64\"",
+        "-e",
+        "end run",
+        text,
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// A PowerShell script that shows a toast with the text of the environment
+/// variable it names, and that variable: the text never enters the script.
+pub fn windows_notify_script(text: &str) -> (String, (&'static str, String)) {
+    let script = "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
+$xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent('ToastText02'); \
+$nodes = $xml.GetElementsByTagName('text'); \
+$nodes.Item(0).AppendChild($xml.CreateTextNode('locate64')) | Out-Null; \
+$nodes.Item(1).AppendChild($xml.CreateTextNode($env:LOCATE64_NOTIFY_TEXT)) | Out-Null; \
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast)";
+    (
+        script.to_string(),
+        ("LOCATE64_NOTIFY_TEXT", text.to_string()),
+    )
+}
+
+/// Desktop notifications of the running system: `notify-send` on Linux,
+/// `osascript` on macOS, a PowerShell toast on Windows.
 pub struct DesktopNotifier;
 
 impl Notifier for DesktopNotifier {
     fn notify(&self, server: Option<&str>, database: &str, outcome: UpdateOutcome) {
-        // TODO(update-control/06): localised text with the other Update messages.
-        let what = match outcome {
-            UpdateOutcome::Succeeded => "finished",
-            UpdateOutcome::Failed => "failed",
-            UpdateOutcome::Cancelled => "was cancelled",
-        };
-        let place = server.map_or(String::new(), |s| format!(" on {s}"));
-        let text = format!("Update of {database}{place} {what}");
+        let text = notification_text(server, database, outcome);
         #[cfg(target_os = "linux")]
-        {
-            let _ = std::process::Command::new("notify-send")
-                .args(["locate64", &text])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+        let command = {
+            let mut c = std::process::Command::new("notify-send");
+            c.args(["locate64", &text]);
+            Some(c)
+        };
+        #[cfg(target_os = "macos")]
+        let command = {
+            let mut c = std::process::Command::new("osascript");
+            c.args(macos_notify_args(&text));
+            Some(c)
+        };
+        #[cfg(windows)]
+        let command = {
+            let (script, (name, value)) = windows_notify_script(&text);
+            let mut c = std::process::Command::new("powershell");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .env(name, value);
+            std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
+            Some(c)
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        let command: Option<std::process::Command> = None;
+        match command {
+            Some(mut c) => {
+                let child = c
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+                // Wait for it on a short thread, so it never stays a zombie.
+                if let Ok(mut child) = child {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                }
+            }
+            None => eprintln!("locate64-gui: {text}"),
         }
-        // TODO(update-control/06): macOS and Windows notifications.
-        #[cfg(not(target_os = "linux"))]
-        eprintln!("locate64-gui: {text}");
     }
 }
 
@@ -834,6 +983,9 @@ pub struct UpdateService {
     server_sources: HashMap<SourceId, (String, String)>,
     sink: NewsSink,
     cancel: CancelSignal,
+    /// Set when the watcher should poll now, not when its sleep ends.
+    wake: Mutex<bool>,
+    woken: Condvar,
 }
 
 static SERVICE: OnceLock<Arc<UpdateService>> = OnceLock::new();
@@ -865,6 +1017,8 @@ impl UpdateService {
             server_sources,
             sink,
             cancel: CancelSignal::default(),
+            wake: Mutex::new(false),
+            woken: Condvar::new(),
         }
     }
 
@@ -905,6 +1059,10 @@ impl UpdateService {
         let news = self.host.lock().unwrap().start(database);
         self.deliver_news(news);
         self.tick();
+        // The watcher sleeps for the idle interval it chose before this
+        // Update existed; it must look at the progress files soon.
+        *self.wake.lock().unwrap() = true;
+        self.woken.notify_all();
     }
 
     /// Stops (or dequeues) the Update of a local Database.
@@ -973,6 +1131,33 @@ impl UpdateService {
         wait
     }
 
+    /// Ends the watchers: their sleep stops at once.
+    pub fn shutdown(&self) {
+        self.cancel.cancel();
+        *self.wake.lock().unwrap() = true;
+        self.woken.notify_all();
+    }
+
+    /// Sleeps for `wait` or until an Update is started, whichever is first;
+    /// true if the service was cancelled meanwhile.
+    pub fn pause(&self, wait: Duration) -> bool {
+        let end = std::time::Instant::now() + wait;
+        let mut woken = self.wake.lock().unwrap();
+        loop {
+            if self.cancel.is_cancelled() {
+                return true;
+            }
+            if std::mem::take(&mut *woken) {
+                return false;
+            }
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            woken = self.woken.wait_timeout(woken, left).unwrap().0;
+        }
+    }
+
     /// Starts the threads that poll and follow the Servers' event streams.
     /// Production only.
     pub fn spawn_watchers(self: &Arc<Self>) {
@@ -980,7 +1165,7 @@ impl UpdateService {
         std::thread::spawn(move || {
             while !me.cancel.is_cancelled() {
                 let wait = me.tick();
-                if me.cancel.wait_timeout(wait) {
+                if me.pause(wait) {
                     break;
                 }
             }

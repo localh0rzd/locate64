@@ -346,3 +346,14 @@ fn a_rejected_start_goes_back_to_idle_without_a_notice() {
     c.phase_only(None, Some(at(1)));
     assert!(!c.finished(UpdateOutcome::Succeeded, at(100)));
 }
+
+#[test]
+fn a_path_error_line_reads_back_as_the_path_and_message_it_was_made_from() {
+    let line =
+        locate64_core::format_path_error_line("/srv/a b: c", "Permission denied (os error 13)");
+    assert_eq!(
+        locate64_core::parse_path_error_line(&line),
+        Some(("/srv/a b: c", "Permission denied (os error 13)"))
+    );
+    assert_eq!(locate64_core::parse_path_error_line("error: x: boom"), None);
+}

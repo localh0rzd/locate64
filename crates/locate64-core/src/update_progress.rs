@@ -17,6 +17,18 @@ pub enum UpdatePhase {
 /// The exit code of `locate64 update` when it was stopped on request.
 pub const UPDATE_CANCELLED_EXIT: u8 = 130;
 
+/// The line `locate64 update` prints on stderr for a path it could not scan.
+/// The GUI host reads it back with [`parse_path_error_line`].
+pub fn format_path_error_line(path: &str, message: &str) -> String {
+    format!("  {path}: {message}")
+}
+
+/// The path and message of a line made by [`format_path_error_line`].
+pub fn parse_path_error_line(line: &str) -> Option<(&str, &str)> {
+    let (path, message) = line.strip_prefix("  ")?.rsplit_once(": ")?;
+    (!path.is_empty()).then_some((path, message))
+}
+
 /// A snapshot of a running Update. Counts grow while scanning; the one
 /// final correction after the scan (to the exact Entries and errors kept)
 /// can lower them.

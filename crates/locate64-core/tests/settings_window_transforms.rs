@@ -72,6 +72,7 @@ fn result_with(entries: u64, errors: &[(&str, &str)], transform_id: Option<&str>
         finished_at: 1_700_000_000,
         entries,
         duration_ms: 2500,
+        omitted_errors: 0,
         errors: errors
             .iter()
             .map(|(p, m)| PathError {

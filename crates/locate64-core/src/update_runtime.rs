@@ -274,9 +274,39 @@ pub fn update_published(
             .map(|i| i.len() as u64);
         armed.store(true, Ordering::SeqCst);
     };
+    // The newest snapshot the throttle kept back, handled under the same lock
+    // as the file writes, so the poll thread below can publish it when the
+    // scan goes quiet (it has long stretches without a tick). A snapshot that
+    // is on disk is not kept: nothing is rewritten without news.
+    let latest: Mutex<Option<UpdateProgress>> = Mutex::new(None);
     let on_finished = || {
+        // Nothing is published after the file is gone: the poll thread's
+        // write takes this same `last_write` lock and finds `latest` empty.
+        let _guard = last_write.lock().unwrap();
+        *latest.lock().unwrap() = None;
         let _ = std::fs::remove_file(&progress_file);
         let _ = std::fs::remove_file(&progress_tmp);
+    };
+    let write_file = |p: &UpdateProgress| {
+        let f = ProgressFile {
+            phase: p.phase,
+            files: p.files,
+            folders: p.folders,
+            bytes: p.bytes,
+            errors: p.errors,
+            recent_dir: p.recent_dir.clone(),
+            started_ms: unix_ms(p.started),
+            pid: std::process::id(),
+            trigger,
+            started_by_hand: trigger.started_by_hand(),
+            previous_entries: *previous_entries.lock().unwrap(),
+        };
+        // write aside and rename, so a reader never sees half a file
+        if let Ok(text) = serde_json::to_string(&f)
+            && std::fs::write(&progress_tmp, text).is_ok()
+        {
+            let _ = std::fs::rename(&progress_tmp, &progress_file);
+        }
     };
     let sink = |p: &UpdateProgress| {
         {
@@ -284,29 +314,26 @@ pub fn update_published(
             // every phase change is written; the throttle is within a phase
             if last.is_none_or(|(t, phase)| phase != p.phase || t.elapsed() >= POLL) {
                 *last = Some((Instant::now(), p.phase));
-                let f = ProgressFile {
-                    phase: p.phase,
-                    files: p.files,
-                    folders: p.folders,
-                    bytes: p.bytes,
-                    errors: p.errors,
-                    recent_dir: p.recent_dir.clone(),
-                    started_ms: unix_ms(p.started),
-                    pid: std::process::id(),
-                    trigger,
-                    started_by_hand: trigger.started_by_hand(),
-                    previous_entries: *previous_entries.lock().unwrap(),
-                };
-                // write aside and rename, so a reader never sees half a file
-                if let Ok(text) = serde_json::to_string(&f)
-                    && std::fs::write(&progress_tmp, text).is_ok()
-                {
-                    let _ = std::fs::rename(&progress_tmp, &progress_file);
-                }
+                *latest.lock().unwrap() = None;
+                write_file(p);
+            } else {
+                *latest.lock().unwrap() = Some(p.clone());
             }
         }
         if let Some(outer) = outer {
             outer(p);
+        }
+    };
+    // Called once per POLL: writes a kept-back snapshot once the file is
+    // older than that.
+    let publish_latest = || {
+        let mut last = last_write.lock().unwrap();
+        if let Some((t, _)) = *last
+            && t.elapsed() >= POLL
+            && let Some(p) = latest.lock().unwrap().take()
+        {
+            *last = Some((Instant::now(), p.phase));
+            write_file(&p);
         }
     };
     let options = options
@@ -319,9 +346,11 @@ pub fn update_published(
     let (done_tx, done_rx) = mpsc::channel::<()>();
     std::thread::scope(|s| {
         let (stop_file, stop_requested, armed) = (&stop_file, &stop_requested, &armed);
+        let publish_latest = &publish_latest;
         s.spawn(move || {
             // wakes at once when the Update ends (sender dropped)
             while let Err(mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(POLL) {
+                publish_latest();
                 if armed.load(Ordering::SeqCst) && stop_file.exists() {
                     stop_requested.store(true, Ordering::Relaxed);
                     let _ = std::fs::remove_file(stop_file);

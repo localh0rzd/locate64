@@ -747,3 +747,241 @@ fn server_news_ignores_unknown_events_and_bad_data() {
     assert!(server_news("http://s", "resync", "{}", t(1)).is_none());
     assert!(server_news("http://s", "update_failed", "not json", t(1)).is_none());
 }
+
+mod notifications_and_errors {
+    use super::*;
+    use locate64_core::settings_window::PathError;
+    use locate64_gui::update_host::{
+        PathErrors, macos_notify_args, notification_text, parse_path_errors, windows_notify_script,
+    };
+
+    #[test]
+    fn notification_text_names_the_database_server_and_outcome() {
+        assert_eq!(
+            notification_text(None, "home", UpdateOutcome::Succeeded),
+            "Update of home finished"
+        );
+        assert_eq!(
+            notification_text(None, "home", UpdateOutcome::Failed),
+            "Update of home failed"
+        );
+        assert_eq!(
+            notification_text(Some("http://s"), "docs", UpdateOutcome::Cancelled),
+            "Update of docs on http://s was cancelled"
+        );
+    }
+
+    #[test]
+    fn macos_text_is_an_argument_not_script_source() {
+        let args = macos_notify_args("Update of \"x\" failed");
+        assert_eq!(args.last().unwrap(), "Update of \"x\" failed");
+        assert!(args[..args.len() - 1].iter().all(|a| !a.contains("x\"")));
+    }
+
+    #[test]
+    fn windows_script_reads_the_text_from_the_environment() {
+        let (script, env) = windows_notify_script("it's \"odd\"");
+        assert_eq!(env, ("LOCATE64_NOTIFY_TEXT", "it's \"odd\"".to_string()));
+        assert!(script.contains("$env:LOCATE64_NOTIFY_TEXT"));
+        assert!(!script.contains("odd"));
+    }
+
+    #[test]
+    fn the_clis_error_lines_become_per_path_errors() {
+        let stderr =
+            "error: x: boom\n  /srv/a b: Permission denied (os error 13)\n  /srv/c: gone\nnoise\n";
+        let errors = parse_path_errors(stderr).listed;
+        assert_eq!(
+            errors
+                .iter()
+                .map(|e| (e.path.as_str(), e.message.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("/srv/a b", "Permission denied (os error 13)"),
+                ("/srv/c", "gone")
+            ]
+        );
+    }
+
+    #[test]
+    fn thousands_of_error_lines_are_all_counted_but_only_the_first_are_kept() {
+        let stderr: String = (0..5_000).map(|i| format!("  /p/{i}: denied\n")).collect();
+        let errors = parse_path_errors(&stderr);
+        assert_eq!(errors.listed.len(), 200);
+        assert_eq!(errors.listed[0].path, "/p/0");
+        assert_eq!(errors.omitted, 4_800);
+    }
+
+    struct ErrChild {
+        exit: Arc<Mutex<Option<i32>>>,
+        errors: Vec<PathError>,
+    }
+
+    impl UpdateChild for ErrChild {
+        fn try_wait(&mut self) -> io::Result<Option<ChildExit>> {
+            Ok(self
+                .exit
+                .lock()
+                .unwrap()
+                .map(|c| ChildExit { code: Some(c) }))
+        }
+        fn path_errors(&mut self) -> PathErrors {
+            PathErrors {
+                listed: self.errors.clone(),
+                omitted: 4_800,
+            }
+        }
+    }
+
+    struct ErrRunner(Arc<Mutex<Option<i32>>>);
+
+    impl ProcessRunner for ErrRunner {
+        fn spawn(&self, _: &str) -> io::Result<Box<dyn UpdateChild>> {
+            Ok(Box::new(ErrChild {
+                exit: self.0.clone(),
+                errors: vec![PathError {
+                    path: "/srv/a".into(),
+                    message: "denied".into(),
+                }],
+            }))
+        }
+    }
+
+    #[test]
+    fn a_successful_updates_result_carries_the_per_path_errors_of_the_child() {
+        let exit = Arc::new(Mutex::new(None));
+        let runtime = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mut host = UpdateHost::new(
+            Box::new(ErrRunner(exit.clone())),
+            runtime.path().to_path_buf(),
+            data.path().to_path_buf(),
+            Box::new(|| t(1_000)),
+        );
+        host.start("home");
+        host.poll();
+        *exit.lock().unwrap() = Some(0);
+        let news = host.poll();
+        let result = news
+            .iter()
+            .find_map(|n| match &n.kind {
+                NewsKind::Finished { result, .. } => result.clone(),
+                _ => None,
+            })
+            .expect("a result");
+        assert_eq!(result.errors.len(), 1);
+        assert_eq!(result.error_count(), 4_801);
+        assert_eq!(result.errors[0].path, "/srv/a");
+        assert_eq!(result.errors[0].message, "denied");
+    }
+}
+
+mod sidebar_row_over_runs {
+    use super::*;
+    use locate64_core::search_window::{Platform, SearchWindow, Source};
+    use locate64_gui::format::sidebar_lines;
+
+    fn feed(w: &mut SearchWindow, news: &[UpdateNews]) {
+        for n in news {
+            if let Some(e) = search_event(n) {
+                w.send(e);
+            }
+        }
+    }
+
+    fn row_detail(w: &mut SearchWindow) -> String {
+        sidebar_lines(&w.view().sidebar)
+            .into_iter()
+            .find(|l| l.text == "home")
+            .unwrap()
+            .detail
+    }
+
+    #[test]
+    fn start_finish_start_again_then_progress_moves_the_row_out_of_queued() {
+        let mut f = fixture();
+        let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+        w.send(Ev::QueryChanged(String::new()));
+        for run in 0..2 {
+            // the row asks, the host is told (as `StartUpdate` does)
+            w.send(Ev::UpdateRequested {
+                source: SourceId::new("home"),
+            });
+            assert_eq!(row_detail(&mut w), "Queued", "run {run}");
+            let news = f.host.start("home");
+            feed(&mut w, &news);
+            feed(&mut w, &f.host.poll());
+            // the child holds its lock and publishes progress
+            let external = external_update(f.runtime.path(), f.data.path(), "home");
+            let news = f.host.poll();
+            feed(&mut w, &news);
+            assert!(
+                row_detail(&mut w).contains('%') || row_detail(&mut w) == "Scanning",
+                "run {run}: {}",
+                row_detail(&mut w)
+            );
+            // it ends
+            external.end();
+            f.exit(run, 0);
+            let news = f.host.poll();
+            feed(&mut w, &news);
+            assert_eq!(row_detail(&mut w), "", "run {run}");
+        }
+    }
+}
+
+mod watcher_wake {
+    use super::*;
+    use locate64_gui::update_host::UpdateService;
+
+    fn service() -> (UpdateService, Fixture) {
+        let f = fixture();
+        // a second host over the same fake: the service owns its own
+        let spawns = f.spawns.clone();
+        let host = UpdateHost::new(
+            Box::new(FakeRunner(spawns)),
+            f.runtime.path().to_path_buf(),
+            f.data.path().to_path_buf(),
+            Box::new(|| t(1_000)),
+        );
+        let s = UpdateService::new(
+            host,
+            Box::new(FakeNotifier::default()),
+            Arc::new(FakeServer::default()),
+            Vec::new(),
+            Default::default(),
+            Box::new(|_| {}),
+        );
+        (s, f)
+    }
+
+    #[test]
+    fn starting_an_update_ends_the_watchers_idle_sleep_once() {
+        let (s, _f) = service();
+        let idle = s.tick();
+        assert_eq!(idle, IDLE_POLL);
+        s.start_local("home");
+        let t0 = Instant::now();
+        assert!(!s.pause(idle), "not cancelled");
+        assert!(t0.elapsed() < Duration::from_secs(1), "woken at once");
+        // the wake was used up: the next pause sleeps its time
+        let t1 = Instant::now();
+        s.pause(Duration::from_millis(150));
+        assert!(t1.elapsed() >= Duration::from_millis(140));
+    }
+
+    #[test]
+    fn shutdown_ends_a_long_sleep_at_once() {
+        let (s, _f) = service();
+        let s = Arc::new(s);
+        let sleeper = {
+            let s = s.clone();
+            std::thread::spawn(move || s.pause(Duration::from_secs(60)))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        let t0 = Instant::now();
+        s.shutdown();
+        assert!(sleeper.join().unwrap(), "cancelled");
+        assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+}

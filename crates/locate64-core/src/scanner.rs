@@ -292,6 +292,8 @@ fn scan_root(root: &RootDef, one_filesystem: bool, track: &Tracker) -> Result<Ro
             String::new(),
         )
     });
+    // the walk's last counts, before the work that follows it (throttled)
+    track.tick();
     Ok(RootScan {
         published: published.to_string(),
         entries: ctx.entries.into_inner().unwrap(),

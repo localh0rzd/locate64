@@ -8,7 +8,8 @@ use locate64_core::EntryKind;
 use locate64_core::content::{Pixels, decode_rgba, mime_for};
 use locate64_core::search_window::{
     HitKey, MAX_PREVIEW_WIDTH, MAX_THUMBNAIL_SIZE, MIN_PREVIEW_WIDTH, MIN_THUMBNAIL_SIZE, Row,
-    SavedSearch, SavedSearchKey, SavedSearchStore, SearchWindowEvent, StartPanel, ViewState,
+    SavedSearch, SavedSearchKey, SavedSearchStore, SearchWindowEvent, SourceId, StartPanel,
+    ViewState,
 };
 
 /// What kind of Entry the Preview pane shows.
@@ -315,6 +316,96 @@ pub fn user_menu_event(
         item: line.user_menu.get(item)?.item,
         server: Some(line.server.clone()?),
     })
+}
+
+/// What choosing "Stop" does, in either window: `T` names the Update and
+/// `E` is the model event that stops it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StopStep<T, E> {
+    /// Stop now: the Update is queued or young.
+    Now(E),
+    /// Ask first (the Update ran for over a minute); the stop event follows
+    /// if the user confirms.
+    Confirm { target: T, name: String },
+    /// There is nothing to stop.
+    Nothing,
+}
+
+/// The one rule of Stop: absent without `can_stop`, asked first when the
+/// model says the Update ran long, else at once.
+pub fn stop_decision<T, E>(
+    can_stop: bool,
+    needs_confirmation: bool,
+    target: T,
+    name: &str,
+    stop: E,
+) -> StopStep<T, E> {
+    if !can_stop {
+        StopStep::Nothing
+    } else if needs_confirmation {
+        StopStep::Confirm {
+            target,
+            name: name.to_string(),
+        }
+    } else {
+        StopStep::Now(stop)
+    }
+}
+
+/// `stop` for an answered confirmation, only while the Update is still the
+/// long one that was asked about (`stop_decision` still says Confirm): a
+/// dialog that outlives its Update must never stop a newer one.
+pub fn confirmed_stop_if<E>(can_stop: bool, needs_confirmation: bool, stop: E) -> Option<E> {
+    matches!(
+        stop_decision(can_stop, needs_confirmation, (), "", ()),
+        StopStep::Confirm { .. }
+    )
+    .then_some(stop)
+}
+
+/// The event for "Update now" on sidebar line `line`, if it offers it.
+pub fn update_start_event(lines: &[SidebarLine], line: usize) -> Option<SearchWindowEvent> {
+    let line = lines.get(line).filter(|l| l.can_start)?;
+    Some(SearchWindowEvent::UpdateRequested {
+        source: line.source.clone()?,
+    })
+}
+
+/// The event for "Update all" on the local header, if it offers it.
+pub fn update_all_event(lines: &[SidebarLine]) -> Option<SearchWindowEvent> {
+    lines
+        .iter()
+        .any(|l| l.is_header && l.can_update_all)
+        .then_some(SearchWindowEvent::UpdateAllRequested)
+}
+
+/// What "Stop" on sidebar line `line` does.
+pub fn update_stop_step(
+    lines: &[SidebarLine],
+    line: usize,
+) -> StopStep<SourceId, SearchWindowEvent> {
+    let Some((l, source)) = lines.get(line).and_then(|l| Some((l, l.source.clone()?))) else {
+        return StopStep::Nothing;
+    };
+    stop_decision(
+        l.can_stop,
+        l.stop_needs_confirmation,
+        source.clone(),
+        &l.text,
+        SearchWindowEvent::UpdateStopRequested { source },
+    )
+}
+
+/// The stop event for an answered confirmation of `source`'s Update.
+pub fn confirmed_stop_event(lines: &[SidebarLine], source: &SourceId) -> Option<SearchWindowEvent> {
+    let l = lines.iter().find(|l| l.source.as_ref() == Some(source))?;
+    confirmed_stop_if(
+        l.can_stop,
+        l.stop_needs_confirmation,
+        SearchWindowEvent::UpdateStopRequested {
+            source: source.clone(),
+        },
+    )
 }
 
 /// `value` as whole pixels within `min..=max`; NaN is `min`.

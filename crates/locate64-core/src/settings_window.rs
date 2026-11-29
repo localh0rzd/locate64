@@ -270,8 +270,11 @@ pub struct UpdateResult {
     pub entries: u64,
     /// How long it took, in milliseconds.
     pub duration_ms: u64,
-    /// Per-path errors (the Update still succeeded).
+    /// Per-path errors (the Update still succeeded); the host may list only
+    /// the first few.
     pub errors: Vec<PathError>,
+    /// Further errors the host counted but did not list.
+    pub omitted_errors: u64,
     /// The ID of the Transform the Index was built with (`Index::transform_id`).
     pub transform_id: Option<String>,
 }
@@ -279,7 +282,7 @@ pub struct UpdateResult {
 impl UpdateResult {
     /// Number of per-path errors.
     pub fn error_count(&self) -> usize {
-        self.errors.len()
+        self.errors.len() + self.omitted_errors as usize
     }
 }
 
