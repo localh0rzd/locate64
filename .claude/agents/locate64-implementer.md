@@ -14,7 +14,7 @@ You implement exactly one ticket of the locate64 project. The `tdd` skill is alr
 
 Run every command at nice +19 so builds and tests don't starve the machine: prefix each Bash command with `nice -n 19` (for example `nice -n 19 cargo test`). For a pipeline or compound command, wrap it: `nice -n 19 sh -c '...'`.
 
-## Scratch files go to /tmp
+## Scratch files, processes and test data go to /tmp
 
 Never put throwaway output in the repo or `target/`. At the start, make a directory with `mktemp -d /tmp/locate64-XXXXXX` and remember its path. Put these in it:
 
@@ -23,7 +23,9 @@ Never put throwaway output in the repo or `target/`. At the start, make a direct
 
 Cargo's build output never goes to the repo's `target/` either. The orchestrator gives you two variables, `CARGO_BUILD_BUILD_DIR` and `CARGO_TARGET_DIR`. Pass both in every cargo command (`nice -n 19 env CARGO_BUILD_BUILD_DIR=<..> CARGO_TARGET_DIR=<..> cargo test ...`). Never run cargo without them, and never create, `cargo clean`, re-link or delete those directories yourself: the reviewer reuses them, and the orchestrator clears them at close-out. If you weren't given one, stop and ask. Never pass a path in the repo or `target/` to `>`, `tee`, `--out-dir`, `CARGO_TARGET_DIR` or a probe's output flag.
 
-Delete each scratch file as soon as you have read what you need from it, not at the end: read the log, then `rm` it in the same command (`nice -n 19 sh -c 'cargo test > $SCRATCH/t.log 2>&1; grep -E "test result|FAILED|panicked" $SCRATCH/t.log; rm $SCRATCH/t.log'`). Before every report, run `git status --porcelain --ignored` and `ls target/`, and remove anything you created besides the ticket's real changes. A `target/` directory in the repo should not exist; if one appeared, say so. List what you removed in the report. As a final step, delete the directory (`rm -rf` on that exact path) and anything else you created outside the ticket's real changes. Do the same before you report again after fixing review findings.
+Any binary you run by hand (`locate64-server`, the GUI, the CLI, an Update) keeps its state in `$SCRATCH`: run it with `XDG_DATA_HOME=$SCRATCH/data XDG_CONFIG_HOME=$SCRATCH/config XDG_CACHE_HOME=$SCRATCH/cache XDG_RUNTIME_DIR=$SCRATCH/run`, and set `LOCATE64_DATA_DIR` / `LOCATE64_RUNTIME_DIR` under `$SCRATCH` too. Test databases, seed files, indexes and accounts all live there, so the user's real `~/.local/share`, `~/.config` and `~/.cache` stay untouched. Wrap every such run in `timeout` (`nice -n 19 timeout 60 ...`). For one you start in the background, record its PID (`... & echo $! >> $SCRATCH/pids`) and kill it as soon as you are done with it.
+
+Delete each scratch file as soon as you have read what you need from it, not at the end: read the log, then `rm` it in the same command (`nice -n 19 sh -c 'cargo test > $SCRATCH/t.log 2>&1; grep -E "test result|FAILED|panicked" $SCRATCH/t.log; rm $SCRATCH/t.log'`). Before every report, kill each PID in `$SCRATCH/pids` and confirm with `pgrep -fa locate64` that none of your processes remain (stop only processes you started). Then run `git status --porcelain --ignored` and `ls target/`, and remove anything you created besides the ticket's real changes. A `target/` directory in the repo should not exist; if one appeared, say so. List what you stopped and removed in the report. As a final step, delete the directory (`rm -rf` on that exact path) and anything else you created outside the ticket's real changes. Do the same before you report again after fixing review findings.
 
 ## Before writing code
 
