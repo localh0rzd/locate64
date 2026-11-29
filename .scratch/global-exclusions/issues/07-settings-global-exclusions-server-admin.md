@@ -19,3 +19,11 @@
 - 2026-11-29: Model and GUI host wire done. `ServerGlobalExclusionsView` embeds the local `GlobalExclusionsView` (plus `pattern_errors`, `managed_by`/`managed_reason`, `read_only`, `loaded`, `saving`), so one renderer can serve both blocks. Add is checked with `exclusions::with_pattern` before any PUT; the server's 400 `patterns[N]` problems are mapped onto the add field or the listed rows; a 409 `exclude_managed` is its own `AdminFailure::ExcludeManaged` and triggers a re-read; one change in flight at a time. The host maps `GetExclude`/`SetExclude` to `GET`/`PUT /api/v1/admin/exclude` and round-trips each Root's `global_exclude` (missing = true).
 - Still open: rendering. The Slint settings window has no Server Admin section yet (`admin_servers` is empty in `settings_app.rs`), so there is nowhere to put the block; that comes with settings-window/16's Admin pass. The web part waits for settings-window/17. Reuse the local block's `LineKind::Global*` lines and callbacks when rendering.
 
+
+- GUI pass (Slint, Server administration → Databases): the Server's Global exclusions block renders through Slint components shared with the local block (`GlobalHeaderView`, `GlobalPatternView`, `GlobalToolsView`, `UpdateControls`); the Admin rows use their own `AdminKind`/`AdminAct` vocabulary (`settings_admin_rows.rs`) instead of reusing `LineKind::Global*`. Checked by eye in the GUI against a local Server:
+  - adding a pattern; the inline error for an invalid one, which clears when the field is cleared;
+  - the preset adds its entries in order and is idempotent; Remove works;
+  - "Update all now" applies the list;
+  - a Root's "Use global exclusions" switch round-trips;
+  - an env-managed list shows read-only with its reason, and "Update all now" stays enabled.
+  An add-field error now clears on edit in both blocks, while list and call errors stay (model flag `exclude_error_is_about_add`). Still open: the web half (waits for settings-window/17), so "GUI and web checked by eye" stays unticked.

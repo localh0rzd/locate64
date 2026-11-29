@@ -1,0 +1,944 @@
+//! The Admin → Databases part of the Settings window as flat lines (one
+//! list for every administered Server), and what each control on them does:
+//! a model event, or an edit of the Database form that the window keeps. A
+//! flat list keeps text fields alive across edits (see `rows::sync_rows`).
+
+use crate::format::{
+    database_form_title, message_text, server_database_delete_prompt, server_database_detail,
+    stop_prompt, transform_choice_labels,
+};
+use crate::settings_rows::{LastUpdate, UpdateBlock, build_update_block};
+use crate::views::{StopStep, confirmed_stop_if, stop_decision};
+use locate64_core::TransformPreset;
+use locate64_core::settings_window::MessageArg;
+use locate64_core::settings_window::{
+    AdminCall, AdminServerView, Message, ServerDatabaseAction, ServerDatabaseSpec,
+    ServerDatabaseView, ServerDatabasesView, ServerFieldProblem, ServerRootSpec,
+    SettingsWindowEvent as Ev, TRANSFORM_CHOICES, ViewState,
+};
+use std::collections::HashSet;
+
+/// What a line shows. The numbers are the `kind` the Slint list switches on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdminKind {
+    /// A Server's title, Refresh and the section's error.
+    Server = 0,
+    /// The "Global exclusions" title, its hint and why it is read-only.
+    GlobalHeader = 1,
+    /// One global pattern, with Remove.
+    GlobalPattern = 2,
+    /// Adding a pattern, the preset and "Update all now".
+    GlobalTools = 3,
+    /// A Database's name, state, and Edit / Delete.
+    Database = 4,
+    /// "Delete this Database?" with its answers.
+    DeleteConfirm = 5,
+    /// A Database's Update now / Stop and its progress.
+    Update = 6,
+    /// The "New Database" button.
+    NewDatabase = 7,
+    /// The form's title.
+    FormHeader = 8,
+    /// The form's name field.
+    FormName = 9,
+    /// The form's schedule field.
+    FormSchedule = 10,
+    /// The form's "stay on one filesystem" switch.
+    FormOneFilesystem = 11,
+    /// A Root's Scan path, with Remove Root.
+    FormScan = 12,
+    /// A Root's Published path.
+    FormPublished = 13,
+    /// A Root's "Use global exclusions" switch.
+    FormGlobal = 14,
+    /// One exclusion glob of a Root, with Remove.
+    FormExclude = 15,
+    /// Adding an exclusion glob to a Root.
+    FormRootTools = 16,
+    /// Add Root, Save and Cancel.
+    FormTools = 17,
+    /// The form's Transform choice and custom ID.
+    FormTransform = 18,
+}
+
+/// What a line stands for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdminRow {
+    Server,
+    GlobalHeader,
+    GlobalPattern(usize),
+    GlobalTools,
+    Database(String),
+    DeleteConfirm(String),
+    Update(String),
+    NewDatabase,
+    FormHeader,
+    FormName,
+    FormSchedule,
+    FormOneFilesystem,
+    FormTransform,
+    FormScan(usize),
+    FormPublished(usize),
+    FormGlobal(usize),
+    FormExclude(usize, usize),
+    FormRootTools(usize),
+    FormTools,
+}
+
+/// A line and the Server it belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminRef {
+    pub server: String,
+    pub row: AdminRow,
+}
+
+/// The text of one line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminLine {
+    pub kind: AdminKind,
+    /// The field's content, or the line's title.
+    pub text: String,
+    /// The error under the field; empty when fine.
+    pub error: String,
+    /// Help, hint or detail text.
+    pub note: String,
+    /// Why the line is read-only (the seed file or an environment variable).
+    pub reason: String,
+    /// A switch is on.
+    pub checked: bool,
+    /// On a Server line: its Databases are being listed.
+    pub busy: bool,
+    /// On an Update line: Stop awaits its confirmation, with `prompt`.
+    pub asking: bool,
+    /// The question of a confirmation.
+    pub prompt: String,
+    /// On the Transform line: the index of the choice in `TRANSFORM_CHOICES`.
+    pub choice: usize,
+    /// On the Transform line: the labels of the choices.
+    pub choices: Vec<String>,
+    /// On the Transform line: the custom ID field is shown.
+    pub custom_id_shown: bool,
+    /// The line's main controls can be used.
+    pub enabled: bool,
+    /// A second control can be used: "Update all now", a Database's Edit.
+    pub enabled_extra: bool,
+    /// On an Update line: the Database's Update controls and progress.
+    pub update: Option<UpdateBlock>,
+}
+
+fn line(kind: AdminKind) -> AdminLine {
+    AdminLine {
+        kind,
+        text: String::new(),
+        error: String::new(),
+        note: String::new(),
+        reason: String::new(),
+        checked: false,
+        busy: false,
+        asking: false,
+        prompt: String::new(),
+        choice: 0,
+        choices: Vec::new(),
+        custom_id_shown: false,
+        enabled: true,
+        enabled_extra: false,
+        update: None,
+    }
+}
+
+/// What a control does. A control sends only what its line stands for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Act {
+    /// The text of the field was edited.
+    Edited(String),
+    /// A switch was set.
+    Toggled(bool),
+    /// A Remove button (a pattern, a glob, a Root).
+    Remove,
+    /// An Add button with the text of its field.
+    Add(String),
+    /// "Add common development folders".
+    Preset,
+    /// "Update all now".
+    UpdateAll,
+    /// "Update now".
+    UpdateNow,
+    /// "Stop".
+    Stop,
+    /// Refresh the Server's Databases.
+    Refresh,
+    /// "New Database".
+    New,
+    /// A Database's Edit.
+    Edit,
+    /// A Database's Delete.
+    Delete,
+    /// The question of a confirmation was answered yes.
+    Confirm,
+    /// The question of a confirmation was answered no.
+    Keep,
+    /// A choice of a list was made (the index).
+    Chosen(usize),
+    /// "Add Root".
+    AddRoot,
+    /// Save the form.
+    Save,
+    /// Close the form.
+    Cancel,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DraftRoot {
+    scan_path: String,
+    published_path: String,
+    exclude: Vec<String>,
+    /// What was typed in the Root's add-exclusion field.
+    add_text: String,
+    global_exclude: bool,
+}
+
+impl DraftRoot {
+    fn empty() -> DraftRoot {
+        DraftRoot {
+            scan_path: String::new(),
+            published_path: String::new(),
+            exclude: Vec::new(),
+            add_text: String::new(),
+            global_exclude: true,
+        }
+    }
+}
+
+/// The Database form: a new Database, or the definition of a listed one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminDraft {
+    server: String,
+    /// The Database being edited; its name cannot change.
+    editing: Option<String>,
+    name: String,
+    schedule: String,
+    transform: TransformPreset,
+    /// The custom Transform ID (used while the choice is `Custom`).
+    transform_custom: String,
+    one_filesystem: bool,
+    roots: Vec<DraftRoot>,
+    /// The Server manages the definition: only the schedule can change.
+    locked: bool,
+    /// The schedule is managed too.
+    schedule_locked: bool,
+    /// Why the schedule is read-only.
+    schedule_reason: String,
+    /// Saved, and the answer is not in yet.
+    saving: bool,
+    /// `ServerDatabasesView::saved` when it was saved.
+    saved_base: u64,
+}
+
+impl AdminDraft {
+    fn new(server: &str) -> AdminDraft {
+        AdminDraft {
+            server: server.to_string(),
+            editing: None,
+            name: String::new(),
+            schedule: String::new(),
+            transform: TransformPreset::None,
+            transform_custom: String::new(),
+            one_filesystem: true,
+            roots: vec![DraftRoot::empty()],
+            locked: false,
+            schedule_locked: false,
+            schedule_reason: String::new(),
+            saving: false,
+            saved_base: 0,
+        }
+    }
+
+    fn edit(server: &str, db: &ServerDatabaseView) -> AdminDraft {
+        AdminDraft {
+            server: server.to_string(),
+            editing: Some(db.spec.name.clone()),
+            name: db.spec.name.clone(),
+            schedule: db.spec.schedule.clone().unwrap_or_default(),
+            transform: match db.spec.transform.as_deref() {
+                None => TransformPreset::None,
+                Some(id) if Some(id) == TransformPreset::AccentFolding.id() => {
+                    TransformPreset::AccentFolding
+                }
+                Some(_) => TransformPreset::Custom,
+            },
+            transform_custom: match db.spec.transform.as_deref() {
+                Some(id) if Some(id) != TransformPreset::AccentFolding.id() => id.to_string(),
+                _ => String::new(),
+            },
+            one_filesystem: db.spec.one_filesystem,
+            roots: db
+                .spec
+                .roots
+                .iter()
+                .map(|r| DraftRoot {
+                    scan_path: r.scan_path.clone(),
+                    published_path: r.published_path.clone(),
+                    exclude: r.exclude.clone(),
+                    add_text: String::new(),
+                    global_exclude: r.global_exclude,
+                })
+                .collect(),
+            locked: db.read_only,
+            schedule_locked: db.schedule_read_only,
+            schedule_reason: db
+                .schedule_managed_reason
+                .as_ref()
+                .map(message_text)
+                .unwrap_or_default(),
+            saving: false,
+            saved_base: 0,
+        }
+    }
+
+    /// The definition to send. An empty Published path follows the Scan path.
+    pub fn spec(&self) -> ServerDatabaseSpec {
+        let schedule = self.schedule.trim();
+        ServerDatabaseSpec {
+            name: self
+                .editing
+                .clone()
+                .unwrap_or_else(|| self.name.trim().to_string()),
+            transform: match self.transform {
+                TransformPreset::Custom => Some(self.transform_custom.trim().to_string()),
+                preset => preset.id().map(String::from),
+            },
+            one_filesystem: self.one_filesystem,
+            schedule: (!schedule.is_empty()).then(|| schedule.to_string()),
+            roots: self
+                .roots
+                .iter()
+                .map(|r| {
+                    let scan = r.scan_path.trim();
+                    let published = r.published_path.trim();
+                    ServerRootSpec {
+                        scan_path: scan.to_string(),
+                        published_path: if published.is_empty() {
+                            scan
+                        } else {
+                            published
+                        }
+                        .to_string(),
+                        exclude: r.exclude.clone(),
+                        global_exclude: r.global_exclude,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// Every field the form shows has a name the Server's problems use.
+    fn field_names(&self) -> HashSet<String> {
+        let mut names: HashSet<String> = ["name", "schedule", "transform"].map(String::from).into();
+        for i in 0..self.roots.len() {
+            for what in ["scan_path", "published_path", "exclude"] {
+                names.insert(format!("roots[{i}].{what}"));
+            }
+        }
+        names
+    }
+}
+
+/// What the Admin → Databases part keeps between renders: the open form, a
+/// Stop that awaits its answer and the Servers already asked for their
+/// Databases.
+#[derive(Debug, Default)]
+pub struct AdminUi {
+    draft: Option<AdminDraft>,
+    pending_stop: Option<PendingStop>,
+    requested: HashSet<String>,
+    /// Servers whose status call is not answered yet.
+    status_in_flight: HashSet<String>,
+}
+
+/// The Update whose Stop awaits the Admin's answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingStop {
+    server: String,
+    name: String,
+}
+
+fn problem_text(problems: &[ServerFieldProblem], field: &str) -> String {
+    problems
+        .iter()
+        .filter(|p| p.field == field)
+        .map(|p| p.problem.as_str())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// A Database's form can be opened: its definition is free, or at least its
+/// schedule is.
+fn editable_database(db: &ServerDatabaseView) -> bool {
+    !db.read_only || !db.schedule_read_only
+}
+
+fn update_block(db: &ServerDatabaseView) -> UpdateBlock {
+    // the last good result stays beside a newer failure, as in the local block
+    let last = db.history.iter().find(|r| r.succeeded).map(|r| LastUpdate {
+        finished_at: r.finished,
+        entries: r.entries,
+        duration_ms: r.duration_ms,
+        error_count: r.error_count as usize,
+        errors: r
+            .errors
+            .iter()
+            .map(|e| (e.path.clone(), e.message.clone()))
+            .collect(),
+    });
+    let failure = db
+        .history
+        .first()
+        .filter(|r| !r.succeeded)
+        .map(|r| match &r.failure {
+            Some(why) => Message {
+                id: "settings-databases-update-failed",
+                args: vec![("problem", MessageArg::Text(why.clone()))],
+            },
+            None => Message::plain("settings-databases-update-failed-unknown"),
+        });
+    build_update_block(
+        &db.update,
+        &db.update_details,
+        last.as_ref(),
+        failure.as_ref(),
+    )
+}
+
+/// The Servers with an Update queued or running somewhere: the timer asks
+/// each for its Databases' status.
+pub fn progress_servers(view: &ViewState) -> Vec<String> {
+    view.admin
+        .iter()
+        .flat_map(|a| &a.servers)
+        .filter(|s| {
+            s.databases
+                .databases
+                .iter()
+                .any(|d| d.update.line.is_some())
+        })
+        .map(|s| s.server.clone())
+        .collect()
+}
+
+fn server_of<'a>(view: &'a ViewState, server: &str) -> Option<&'a AdminServerView> {
+    view.admin
+        .as_ref()?
+        .servers
+        .iter()
+        .find(|s| s.server == server)
+}
+
+impl AdminUi {
+    /// The open form, if any.
+    pub fn draft(&self) -> Option<&AdminDraft> {
+        self.draft.as_ref()
+    }
+
+    /// "Open the section" for each administered Server not asked yet.
+    pub fn sections_to_open(&mut self, view: &ViewState) -> Vec<Ev> {
+        let servers: Vec<&str> = view
+            .admin
+            .iter()
+            .flat_map(|a| a.servers.iter().map(|s| s.server.as_str()))
+            .collect();
+        self.requested.retain(|s| servers.contains(&s.as_str()));
+        servers
+            .into_iter()
+            .filter(|s| self.requested.insert(s.to_string()))
+            .map(|server| Ev::ServerDatabasesRequested {
+                server: server.to_string(),
+            })
+            .collect()
+    }
+
+    /// The Servers to ask for their Databases' status now: one whose Update
+    /// runs and whose last status call has been answered.
+    pub fn progress_due(&mut self, view: &ViewState) -> Vec<String> {
+        let running = progress_servers(view);
+        self.status_in_flight.retain(|s| running.contains(s));
+        running
+            .into_iter()
+            .filter(|s| self.status_in_flight.insert(s.clone()))
+            .collect()
+    }
+
+    /// An event is on its way to the model: a status answer frees its Server
+    /// for the next poll.
+    pub fn observe(&mut self, event: &Ev) {
+        if let Ev::AdminResponded {
+            server,
+            call: AdminCall::Databases(ServerDatabaseAction::Status),
+            ..
+        } = event
+        {
+            self.status_in_flight.remove(server);
+        }
+    }
+
+    /// Lets go of what the view no longer has: a saved form, a Stop whose
+    /// Update ended, a Server that is gone.
+    fn settle(&mut self, view: &ViewState) {
+        if let Some(draft) = &mut self.draft {
+            match server_of(view, &draft.server) {
+                None => self.draft = None,
+                Some(s) if draft.saving => {
+                    let d = &s.databases;
+                    if d.error.is_some() || !d.field_errors.is_empty() {
+                        draft.saving = false;
+                    } else if d.saved > draft.saved_base {
+                        self.draft = None;
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        if let Some(PendingStop { server, name }) = &self.pending_stop {
+            let still = server_of(view, server)
+                .and_then(|s| s.databases.databases.iter().find(|d| d.spec.name == *name))
+                .is_some_and(|d| d.update.can_stop && d.update.stop_needs_confirmation);
+            if !still {
+                self.pending_stop = None;
+            }
+        }
+    }
+
+    /// The lines of every administered Server, in display order.
+    pub fn lines(&mut self, view: &ViewState) -> Vec<(AdminRef, AdminLine)> {
+        self.settle(view);
+        let mut out = Vec::new();
+        for s in view.admin.iter().flat_map(|a| &a.servers) {
+            self.server_lines(s, &mut out);
+        }
+        out
+    }
+
+    fn server_lines(&self, s: &AdminServerView, out: &mut Vec<(AdminRef, AdminLine)>) {
+        let d = &s.databases;
+        let mut push = |row: AdminRow, l: AdminLine| {
+            out.push((
+                AdminRef {
+                    server: s.server.clone(),
+                    row,
+                },
+                l,
+            ))
+        };
+        let text = |m: &Option<locate64_core::settings_window::Message>| {
+            m.as_ref().map(message_text).unwrap_or_default()
+        };
+        push(
+            AdminRow::Server,
+            AdminLine {
+                text: s.server.clone(),
+                error: text(&d.error),
+                busy: d.loading,
+                ..line(AdminKind::Server)
+            },
+        );
+        let g = &d.global_exclusions;
+        let editable = !g.read_only && !g.saving;
+        push(
+            AdminRow::GlobalHeader,
+            AdminLine {
+                note: message_text(&g.block.hint),
+                reason: text(&g.managed_reason),
+                ..line(AdminKind::GlobalHeader)
+            },
+        );
+        for (i, pattern) in g.block.patterns.iter().enumerate() {
+            push(
+                AdminRow::GlobalPattern(i),
+                AdminLine {
+                    text: pattern.clone(),
+                    error: g
+                        .pattern_errors
+                        .get(i)
+                        .cloned()
+                        .flatten()
+                        .unwrap_or_default(),
+                    enabled: editable,
+                    ..line(AdminKind::GlobalPattern)
+                },
+            );
+        }
+        push(
+            AdminRow::GlobalTools,
+            AdminLine {
+                text: g.block.add_text.clone(),
+                error: text(&g.block.error),
+                enabled: editable,
+                enabled_extra: g.block.update_all_enabled,
+                ..line(AdminKind::GlobalTools)
+            },
+        );
+        for db in &d.databases {
+            let name = db.spec.name.clone();
+            push(
+                AdminRow::Database(name.clone()),
+                AdminLine {
+                    text: name.clone(),
+                    note: server_database_detail(db.state, db.last_updated, db.entries),
+                    reason: text(&db.managed_reason),
+                    enabled: !db.read_only,
+                    enabled_extra: self.draft.is_none() && editable_database(db),
+                    ..line(AdminKind::Database)
+                },
+            );
+            if d.pending_delete.as_deref() == Some(name.as_str()) {
+                push(
+                    AdminRow::DeleteConfirm(name.clone()),
+                    AdminLine {
+                        text: name.clone(),
+                        prompt: server_database_delete_prompt(&name),
+                        ..line(AdminKind::DeleteConfirm)
+                    },
+                );
+            }
+            let stop_asked = self
+                .pending_stop
+                .as_ref()
+                .is_some_and(|p| p.server == s.server && p.name == name);
+            push(
+                AdminRow::Update(name.clone()),
+                AdminLine {
+                    text: name.clone(),
+                    prompt: if stop_asked {
+                        stop_prompt(&name)
+                    } else {
+                        String::new()
+                    },
+                    asking: stop_asked,
+                    update: Some(update_block(db)),
+                    ..line(AdminKind::Update)
+                },
+            );
+        }
+        push(
+            AdminRow::NewDatabase,
+            AdminLine {
+                enabled: self.draft.is_none(),
+                ..line(AdminKind::NewDatabase)
+            },
+        );
+        if let Some(draft) = self.draft.as_ref().filter(|dr| dr.server == s.server) {
+            form_lines(draft, d, &mut push);
+        }
+    }
+
+    /// What the control `act` on the line `target` does; the model event it
+    /// stands for, if it sends one.
+    pub fn act(&mut self, target: &AdminRef, act: Act, view: &ViewState) -> Option<Ev> {
+        let server = target.server.clone();
+        match (&target.row, act) {
+            (AdminRow::Server, Act::Refresh) => Some(Ev::ServerDatabasesRequested { server }),
+            (AdminRow::GlobalPattern(index), Act::Remove) => Some(Ev::ServerGlobalExcludeRemoved {
+                server,
+                index: *index,
+            }),
+            (AdminRow::GlobalTools, Act::Edited(text)) => {
+                Some(Ev::ServerGlobalExcludeTextEdited { server, text })
+            }
+            (AdminRow::GlobalTools, Act::Add(pattern)) => {
+                Some(Ev::ServerGlobalExcludeAdded { server, pattern })
+            }
+            (AdminRow::GlobalTools, Act::Preset) => {
+                Some(Ev::ServerGlobalExcludePresetAdded { server })
+            }
+            (AdminRow::GlobalTools, Act::UpdateAll) => {
+                Some(Ev::ServerGlobalExcludeUpdateAllRequested { server })
+            }
+            (AdminRow::Database(name), Act::Edit) => {
+                let db = server_of(view, &server)?
+                    .databases
+                    .databases
+                    .iter()
+                    .find(|d| d.spec.name == *name)
+                    .filter(|d| editable_database(d))?;
+                if self.draft.is_some() {
+                    return None;
+                }
+                self.draft = Some(AdminDraft::edit(&server, db));
+                None
+            }
+            (AdminRow::Database(name), Act::Delete) => Some(Ev::ServerDatabaseDeleteRequested {
+                server,
+                name: name.clone(),
+            }),
+            (AdminRow::DeleteConfirm(_), Act::Confirm) => {
+                Some(Ev::ServerDatabaseDeleteConfirmed { server })
+            }
+            (AdminRow::DeleteConfirm(_), Act::Keep) => {
+                Some(Ev::ServerDatabaseDeleteCancelled { server })
+            }
+            (AdminRow::Update(database), Act::UpdateNow) => Some(Ev::ServerUpdateTriggered {
+                server,
+                database: database.clone(),
+            }),
+            (AdminRow::Update(database), Act::Stop) => {
+                let u = server_of(view, &server)?
+                    .databases
+                    .databases
+                    .iter()
+                    .find(|d| d.spec.name == *database)?
+                    .update
+                    .clone();
+                let stop = Ev::ServerUpdateStopRequested {
+                    server: server.clone(),
+                    database: database.clone(),
+                };
+                match stop_decision(
+                    u.can_stop,
+                    u.stop_needs_confirmation,
+                    (server, database.clone()),
+                    database,
+                    stop,
+                ) {
+                    StopStep::Now(event) => Some(event),
+                    StopStep::Confirm { target, .. } => {
+                        self.pending_stop = Some(PendingStop {
+                            server: target.0,
+                            name: target.1,
+                        });
+                        None
+                    }
+                    StopStep::Nothing => None,
+                }
+            }
+            (AdminRow::Update(database), Act::Confirm) => {
+                let asked = self.pending_stop.take()?;
+                if asked.server != server || asked.name != *database {
+                    return None;
+                }
+                let u = &server_of(view, &server)?
+                    .databases
+                    .databases
+                    .iter()
+                    .find(|d| d.spec.name == *database)?
+                    .update;
+                confirmed_stop_if(
+                    u.can_stop,
+                    u.stop_needs_confirmation,
+                    Ev::ServerUpdateStopRequested {
+                        server,
+                        database: database.clone(),
+                    },
+                )
+            }
+            (AdminRow::Update(_), Act::Keep) => {
+                self.pending_stop = None;
+                None
+            }
+            (AdminRow::NewDatabase, Act::New) => {
+                self.draft = Some(AdminDraft::new(&server));
+                None
+            }
+            (row, act) => self.form_act(&server, row, act, view),
+        }
+    }
+
+    fn form_act(&mut self, server: &str, row: &AdminRow, act: Act, view: &ViewState) -> Option<Ev> {
+        if matches!((row, &act), (AdminRow::FormTools, Act::Cancel)) {
+            self.draft = None;
+            return None;
+        }
+        let draft = self.draft.as_mut().filter(|d| d.server == server)?;
+        // a managed definition keeps its fields; a managed schedule its own
+        let schedule_row = matches!(row, AdminRow::FormSchedule);
+        if (draft.locked && !schedule_row && !matches!(row, AdminRow::FormTools))
+            || (draft.schedule_locked && schedule_row)
+            || (draft.locked && matches!((row, &act), (AdminRow::FormTools, Act::AddRoot)))
+        {
+            return None;
+        }
+        match (row, act) {
+            (AdminRow::FormTransform, Act::Chosen(i)) => {
+                draft.transform = *TRANSFORM_CHOICES.get(i)?
+            }
+            (AdminRow::FormTransform, Act::Edited(t)) => draft.transform_custom = t,
+            (AdminRow::FormName, Act::Edited(t)) => draft.name = t,
+            (AdminRow::FormSchedule, Act::Edited(t)) => draft.schedule = t,
+            (AdminRow::FormOneFilesystem, Act::Toggled(v)) => draft.one_filesystem = v,
+            (AdminRow::FormScan(r), Act::Edited(t)) => draft.roots.get_mut(*r)?.scan_path = t,
+            (AdminRow::FormScan(r), Act::Remove) => {
+                if *r < draft.roots.len() {
+                    draft.roots.remove(*r);
+                }
+            }
+            (AdminRow::FormPublished(r), Act::Edited(t)) => {
+                draft.roots.get_mut(*r)?.published_path = t
+            }
+            (AdminRow::FormGlobal(r), Act::Toggled(v)) => {
+                draft.roots.get_mut(*r)?.global_exclude = v
+            }
+            (AdminRow::FormExclude(r, i), Act::Edited(t)) => {
+                *draft.roots.get_mut(*r)?.exclude.get_mut(*i)? = t
+            }
+            (AdminRow::FormExclude(r, i), Act::Remove) => {
+                let list = &mut draft.roots.get_mut(*r)?.exclude;
+                if *i < list.len() {
+                    list.remove(*i);
+                }
+            }
+            (AdminRow::FormRootTools(r), Act::Edited(t)) => draft.roots.get_mut(*r)?.add_text = t,
+            (AdminRow::FormRootTools(r), Act::Add(glob)) => {
+                let glob = glob.trim().to_string();
+                let root = draft.roots.get_mut(*r)?;
+                if !glob.is_empty() {
+                    if !root.exclude.contains(&glob) {
+                        root.exclude.push(glob);
+                    }
+                    root.add_text.clear();
+                }
+            }
+            (AdminRow::FormTools, Act::AddRoot) => draft.roots.push(DraftRoot::empty()),
+            (AdminRow::FormTools, Act::Save) => {
+                if draft.saving {
+                    return None;
+                }
+                draft.saving = true;
+                draft.saved_base = server_of(view, server).map_or(0, |s| s.databases.saved);
+                let spec = draft.spec();
+                let server = draft.server.clone();
+                return Some(if draft.editing.is_some() {
+                    Ev::ServerDatabaseReplaced { server, spec }
+                } else {
+                    Ev::ServerDatabaseCreated { server, spec }
+                });
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+fn form_lines(
+    draft: &AdminDraft,
+    d: &ServerDatabasesView,
+    push: &mut impl FnMut(AdminRow, AdminLine),
+) {
+    let errors = &d.field_errors;
+    push(
+        AdminRow::FormHeader,
+        AdminLine {
+            text: database_form_title(draft.editing.as_deref()),
+            ..line(AdminKind::FormHeader)
+        },
+    );
+    push(
+        AdminRow::FormName,
+        AdminLine {
+            text: draft.name.clone(),
+            error: problem_text(errors, "name"),
+            enabled: draft.editing.is_none(),
+            ..line(AdminKind::FormName)
+        },
+    );
+    let free = !draft.locked;
+    push(
+        AdminRow::FormSchedule,
+        AdminLine {
+            text: draft.schedule.clone(),
+            error: problem_text(errors, "schedule"),
+            reason: draft.schedule_reason.clone(),
+            enabled: !draft.schedule_locked,
+            ..line(AdminKind::FormSchedule)
+        },
+    );
+    push(
+        AdminRow::FormTransform,
+        AdminLine {
+            text: draft.transform_custom.clone(),
+            error: problem_text(errors, "transform"),
+            choices: transform_choice_labels(),
+            custom_id_shown: draft.transform == TransformPreset::Custom,
+            choice: TRANSFORM_CHOICES
+                .iter()
+                .position(|c| *c == draft.transform)
+                .unwrap_or(0),
+            enabled: free,
+            ..line(AdminKind::FormTransform)
+        },
+    );
+    push(
+        AdminRow::FormOneFilesystem,
+        AdminLine {
+            checked: draft.one_filesystem,
+            enabled: free,
+            ..line(AdminKind::FormOneFilesystem)
+        },
+    );
+    for (r, root) in draft.roots.iter().enumerate() {
+        push(
+            AdminRow::FormScan(r),
+            AdminLine {
+                text: root.scan_path.clone(),
+                error: problem_text(errors, &format!("roots[{r}].scan_path")),
+                enabled: free,
+                ..line(AdminKind::FormScan)
+            },
+        );
+        push(
+            AdminRow::FormPublished(r),
+            AdminLine {
+                text: root.published_path.clone(),
+                error: problem_text(errors, &format!("roots[{r}].published_path")),
+                note: message_text(&Message::plain("settings-databases-published-path-help")),
+                enabled: free,
+                ..line(AdminKind::FormPublished)
+            },
+        );
+        push(
+            AdminRow::FormGlobal(r),
+            AdminLine {
+                checked: root.global_exclude,
+                enabled: free,
+                ..line(AdminKind::FormGlobal)
+            },
+        );
+        for (i, glob) in root.exclude.iter().enumerate() {
+            push(
+                AdminRow::FormExclude(r, i),
+                AdminLine {
+                    text: glob.clone(),
+                    enabled: free,
+                    ..line(AdminKind::FormExclude)
+                },
+            );
+        }
+        push(
+            AdminRow::FormRootTools(r),
+            AdminLine {
+                text: root.add_text.clone(),
+                error: problem_text(errors, &format!("roots[{r}].exclude")),
+                enabled: free,
+                ..line(AdminKind::FormRootTools)
+            },
+        );
+    }
+    let known = draft.field_names();
+    let rest: Vec<String> = errors
+        .iter()
+        .filter(|p| !known.contains(&p.field))
+        .map(|p| {
+            if p.field.is_empty() {
+                p.problem.clone()
+            } else {
+                format!("{}: {}", p.field, p.problem)
+            }
+        })
+        .collect();
+    push(
+        AdminRow::FormTools,
+        AdminLine {
+            error: rest.join("\n"),
+            enabled: !draft.saving,
+            enabled_extra: free,
+            ..line(AdminKind::FormTools)
+        },
+    );
+}

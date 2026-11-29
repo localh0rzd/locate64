@@ -2383,7 +2383,11 @@ impl SettingsWindow {
                     r.state.global_exclude = value;
                 }
             }
-            SettingsWindowEvent::GlobalExcludeTextEdited { text } => self.global_add_text = text,
+            SettingsWindowEvent::GlobalExcludeTextEdited { text } => {
+                // `global_error` is only ever about the pattern that was tried
+                self.global_error = None;
+                self.global_add_text = text;
+            }
             SettingsWindowEvent::GlobalExcludeAdded { pattern } => {
                 self.global_error = None;
                 let current = exclusions::read(&self.applied);

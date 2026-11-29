@@ -28,6 +28,7 @@ pub mod saved_searches;
 pub mod secrets;
 pub mod server;
 pub mod settings;
+pub mod settings_admin_rows;
 pub mod settings_rows;
 #[cfg(unix)]
 pub mod single_instance;

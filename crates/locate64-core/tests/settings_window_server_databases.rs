@@ -1498,3 +1498,118 @@ fn a_problem_that_names_no_pattern_is_shown_without_one() {
         "settings-admin-error-invalid"
     );
 }
+
+#[test]
+fn a_saved_definition_is_counted_so_the_form_knows_its_answer_came() {
+    let mut w = with_databases();
+    assert_eq!(view(&w).saved, 0);
+    respond(
+        &mut w,
+        Action::Replace(spec("notes")),
+        Ok(AdminOutcome::Done),
+    );
+    assert_eq!(view(&w).saved, 1);
+    respond(
+        &mut w,
+        Action::Create(spec("fresh")),
+        Ok(AdminOutcome::Done),
+    );
+    assert_eq!(view(&w).saved, 2);
+    // a refusal and other changes are not saves
+    respond(
+        &mut w,
+        Action::Replace(spec("notes")),
+        Ok(AdminOutcome::Rejected(vec![])),
+    );
+    respond(
+        &mut w,
+        Action::Delete {
+            name: "notes".into(),
+        },
+        Ok(AdminOutcome::Done),
+    );
+    assert_eq!(view(&w).saved, 2);
+}
+
+fn exclusions_error_id(w: &SettingsWindow) -> Option<&'static str> {
+    view(w).global_exclusions.block.error.map(|e| e.id)
+}
+
+#[test]
+fn editing_the_add_field_clears_an_error_about_it() {
+    let mut w = with_databases();
+    respond(
+        &mut w,
+        Action::GetExclude,
+        Ok(AdminOutcome::ServerExclusions(ServerGlobalExclusions {
+            patterns: vec![],
+            managed_by: None,
+        })),
+    );
+    // refused by the core check
+    w.send(Ev::ServerGlobalExcludeAdded {
+        server: SRV.into(),
+        pattern: "[".into(),
+    });
+    assert!(exclusions_error_id(&w).is_some());
+    w.send(Ev::ServerGlobalExcludeTextEdited {
+        server: SRV.into(),
+        text: String::new(),
+    });
+    assert_eq!(exclusions_error_id(&w), None);
+
+    // refused by the Server's 400 on the added pattern
+    w.send(Ev::ServerGlobalExcludeAdded {
+        server: SRV.into(),
+        pattern: "bad".into(),
+    });
+    respond(
+        &mut w,
+        Action::SetExclude(vec!["bad".into()]),
+        Ok(AdminOutcome::Rejected(vec![ServerFieldProblem {
+            field: "patterns[0]".into(),
+            problem: "no".into(),
+        }])),
+    );
+    assert!(exclusions_error_id(&w).is_some());
+    w.send(Ev::ServerGlobalExcludeTextEdited {
+        server: SRV.into(),
+        text: "ba".into(),
+    });
+    assert_eq!(exclusions_error_id(&w), None);
+}
+
+#[test]
+fn editing_the_add_field_keeps_an_error_about_the_list_or_a_call() {
+    let mut w = with_databases();
+    respond(
+        &mut w,
+        Action::GetExclude,
+        Ok(AdminOutcome::ServerExclusions(ServerGlobalExclusions {
+            patterns: vec!["a/".into()],
+            managed_by: Some(ManagedBy::Seed),
+        })),
+    );
+    // removing from a managed list shows the reason
+    w.send(Ev::ServerGlobalExcludeRemoved {
+        server: SRV.into(),
+        index: 0,
+    });
+    let reason = exclusions_error_id(&w);
+    assert_eq!(reason, Some("settings-global-exclusions-managed-seed"));
+    w.send(Ev::ServerGlobalExcludeTextEdited {
+        server: SRV.into(),
+        text: "x".into(),
+    });
+    assert_eq!(exclusions_error_id(&w), reason);
+
+    // a failed call
+    respond(&mut w, Action::GetExclude, Err(AdminFailure::Unreachable));
+    let failed = exclusions_error_id(&w);
+    assert_eq!(failed, Some("settings-admin-error-unreachable"));
+    w.send(Ev::ServerGlobalExcludeTextEdited {
+        server: SRV.into(),
+        text: "y".into(),
+    });
+    assert_eq!(exclusions_error_id(&w), failed);
+}

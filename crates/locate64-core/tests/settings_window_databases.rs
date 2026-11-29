@@ -1005,3 +1005,23 @@ fn update_all_skips_a_database_with_unapplied_edits() {
     edit(&mut w, FieldId::DatabaseName(docs), "d2");
     assert!(!w.view().global_exclusions.update_all_enabled);
 }
+
+#[test]
+fn editing_the_add_field_clears_its_own_error_but_not_a_problem_of_the_list() {
+    let mut w = window();
+    w.send(Ev::GlobalExcludeAdded {
+        pattern: "[".into(),
+    });
+    assert!(w.view().global_exclusions.error.is_some());
+    w.send(Ev::GlobalExcludeTextEdited {
+        text: String::new(),
+    });
+    assert_eq!(w.view().global_exclusions.error, None);
+
+    // an invalid pattern already in the file is about the list, not the field
+    let mut w = SettingsWindow::new("exclude = [\"[\"]\n", Platform::default()).unwrap();
+    let before = w.view().global_exclusions.error.clone();
+    assert!(before.is_some());
+    w.send(Ev::GlobalExcludeTextEdited { text: "x".into() });
+    assert_eq!(w.view().global_exclusions.error, before);
+}

@@ -1,10 +1,13 @@
 //! What the results table and empty state show, as plain text.
 
+use locate64_core::TransformPreset;
 use locate64_core::civil_from_unix;
 use locate64_core::search_window::{
     Message, MessageArg, Row, Sidebar, SourceHealth, SourceId, SourceRow, UserMenuItem, ViewState,
 };
-use locate64_core::settings_window::{ConnectionFailure, ConnectionStatus};
+use locate64_core::settings_window::{
+    ConnectionFailure, ConnectionStatus, ServerUpdateState, TRANSFORM_CHOICES,
+};
 
 /// The text cells of one result row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,18 +249,91 @@ pub fn duration_ms_text(ms: u64) -> String {
 
 /// The "last Update" line of Settings.
 // TODO(fluent)
-pub fn last_update_text(finished_at: u64, entries: u64, duration_ms: u64, errors: usize) -> String {
+pub fn last_update_text(
+    finished_at: u64,
+    entries: Option<u64>,
+    duration_ms: u64,
+    errors: usize,
+) -> String {
     let errors = match errors {
         0 => String::new(),
         1 => ", 1 error".to_string(),
         n => format!(", {n} errors"),
     };
+    let entries = entries
+        .map(|n| format!(", {} entries", count_text(n)))
+        .unwrap_or_default();
     format!(
-        "Last Update: {}, {} entries in {}{errors}",
+        "Last Update: {}{entries} in {}{errors}",
         modified_text(finished_at as i64),
-        count_text(entries),
         duration_ms_text(duration_ms)
     )
+}
+
+/// Where a Server's Database stands, as a few words; empty before the status is known.
+// TODO(fluent)
+pub fn server_state_text(state: Option<ServerUpdateState>) -> &'static str {
+    match state {
+        Some(ServerUpdateState::Idle) => "Idle",
+        Some(ServerUpdateState::Queued) => "Update queued",
+        Some(ServerUpdateState::Running) => "Updating",
+        Some(ServerUpdateState::Failed) => "Last Update failed",
+        Some(ServerUpdateState::NeverUpdated) => "Never updated",
+        Some(ServerUpdateState::Unreadable) => "Index unreadable",
+        None => "",
+    }
+}
+
+/// "Idle, last updated 2023-11-14 22:13, 1,234 entries".
+// TODO(fluent)
+pub fn server_database_detail(
+    state: Option<ServerUpdateState>,
+    last_updated: Option<u64>,
+    entries: Option<u64>,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let state = server_state_text(state);
+    if !state.is_empty() {
+        parts.push(state.to_string());
+    }
+    if let Some(at) = last_updated {
+        parts.push(format!("last updated {}", modified_text(at as i64)));
+    }
+    if let Some(entries) = entries {
+        parts.push(format!("{} entries", count_text(entries)));
+    }
+    parts.join(", ")
+}
+
+/// The labels of the Transform choices, in the order of `TRANSFORM_CHOICES`.
+// TODO(fluent)
+pub fn transform_choice_labels() -> Vec<String> {
+    TRANSFORM_CHOICES
+        .iter()
+        .map(|c| {
+            match c {
+                TransformPreset::None => "None",
+                TransformPreset::AccentFolding => "Accent folding",
+                TransformPreset::Custom => "Custom ID",
+            }
+            .to_string()
+        })
+        .collect()
+}
+
+/// The question of deleting a Database from a Server.
+// TODO(fluent)
+pub fn server_database_delete_prompt(name: &str) -> String {
+    format!("Delete the Database {name} and its Index from the Server?")
+}
+
+/// The title of the Server Database form.
+// TODO(fluent)
+pub fn database_form_title(editing: Option<&str>) -> String {
+    match editing {
+        Some(name) => format!("Edit {name}"),
+        None => "New Database".to_string(),
+    }
 }
 
 /// The line that says how many per-path errors are not listed.
@@ -373,6 +449,9 @@ pub fn message_text(message: &Message) -> String {
         "settings-databases-update-cancelled" => {
             "The Update was cancelled; the previous Index is kept.".into()
         }
+        "settings-databases-update-failed-unknown" => {
+            "The Update failed. The previous Index is kept.".into()
+        }
         "settings-databases-update-failed" => format!(
             "The Update failed: {}. The previous Index is kept.",
             arg_text(&message.args, "problem")
@@ -482,6 +561,45 @@ pub fn message_text(message: &Message) -> String {
             arg_text(&message.args, "problem")
         ),
         "settings-global-exclusions-hint" => "Applies at the next Update.".into(),
+        "settings-databases-managed-seed" | "settings-global-exclusions-managed-seed" => {
+            "Set by the seed file; changes here would be overwritten.".into()
+        }
+        "settings-databases-managed-env" | "settings-global-exclusions-managed-env" => {
+            "Set by an environment variable; changes here would be overwritten.".into()
+        }
+        "settings-databases-schedule-managed-seed" => {
+            "The schedule is set by the seed file; changes here would be overwritten.".into()
+        }
+        "settings-databases-schedule-managed-env" => {
+            "The schedule is set by an environment variable; changes here would be overwritten."
+                .into()
+        }
+        "settings-databases-error-name" => "Give the Database a name.".into(),
+        "settings-databases-error-remap" => {
+            "A suggested Remap rule needs both a prefix and a target.".into()
+        }
+        "settings-admin-error-unreachable" => "The Server could not be reached.".into(),
+        "settings-admin-error-not-signed-in" => {
+            "You are not signed in to this Server: sign in again.".into()
+        }
+        "settings-admin-error-not-allowed" => "Only the Admin may do this.".into(),
+        "settings-admin-error-user-exists" => "A User with that name exists.".into(),
+        "settings-admin-error-database-exists" => "A Database with that name exists.".into(),
+        "settings-admin-error-update-running" => {
+            "An Update of this Database is queued or running.".into()
+        }
+        "settings-admin-error-exclude-managed" => {
+            "The Global exclusions are set by the seed file or an environment variable, so \
+             they cannot be changed here."
+                .into()
+        }
+        "settings-admin-error-database-busy" => {
+            "Another change of this Database is running; try again in a moment.".into()
+        }
+        "settings-admin-error-admin-protected" => "The Admin cannot be changed this way.".into(),
+        "settings-admin-error-not-found" => "The Server does not know that User.".into(),
+        "settings-admin-error-invalid" => "The Server did not accept that.".into(),
+        "settings-admin-error-server" => "The Server answered with an error.".into(),
         "settings-error-roots-overlap" => format!(
             "This Root overlaps the Root {}.",
             arg_text(&message.args, "other")

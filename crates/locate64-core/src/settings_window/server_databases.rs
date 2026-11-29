@@ -411,6 +411,9 @@ pub struct ServerDatabasesView {
     pub remap_errors: Vec<ServerFieldProblem>,
     /// The Database whose deletion awaits the Admin's confirmation.
     pub pending_delete: Option<String>,
+    /// How many creates and replaces the Server has accepted so far: the
+    /// form is done when this grows after its Save.
+    pub saved: u64,
 }
 
 struct DatabaseCache {
@@ -438,6 +441,9 @@ pub(super) struct DatabasesState {
     /// Problems with the listed patterns, by pattern.
     exclude_row_errors: BTreeMap<String, String>,
     exclude_error: Option<Message>,
+    /// `exclude_error` is about the pattern in the add field (editing the
+    /// field clears it), not about the list or a call.
+    exclude_error_is_about_add: bool,
     exclude_add_text: String,
     /// The change sent and not answered yet.
     exclude_saving: Option<SavingExclusions>,
@@ -449,6 +455,7 @@ pub(super) struct DatabasesState {
     field_errors: Vec<ServerFieldProblem>,
     remap_errors: Vec<ServerFieldProblem>,
     pending_delete: Option<String>,
+    saved: u64,
     /// The latest event clock seen (a poll or a detail).
     clock: Option<SystemTime>,
 }
@@ -523,6 +530,7 @@ impl DatabasesState {
             field_errors: self.field_errors.clone(),
             remap_errors: self.remap_errors.clone(),
             pending_delete: self.pending_delete.clone(),
+            saved: self.saved,
         }
     }
 
@@ -627,9 +635,11 @@ impl DatabasesState {
         }
         if let Some(by) = self.exclusions.as_ref()?.managed_by {
             self.exclude_error = Some(by.exclude_reason());
+            self.exclude_error_is_about_add = false;
             return None;
         }
         self.exclude_error = None;
+        self.exclude_error_is_about_add = false;
         self.exclude_row_errors.clear();
         self.exclude_saving = Some(SavingExclusions {
             list: list.clone(),
@@ -640,6 +650,10 @@ impl DatabasesState {
 
     pub(super) fn exclude_text_edited(&mut self, text: String) {
         self.exclude_add_text = text;
+        if self.exclude_error_is_about_add {
+            self.exclude_error = None;
+            self.exclude_error_is_about_add = false;
+        }
     }
 
     /// Adds a pattern: checked with the core function first (a refused one
@@ -659,6 +673,7 @@ impl DatabasesState {
             Err(message) => {
                 self.exclude_add_text = pattern.to_string();
                 self.exclude_error = Some(message);
+                self.exclude_error_is_about_add = true;
                 None
             }
         }
@@ -686,6 +701,7 @@ impl DatabasesState {
             return;
         };
         self.exclude_error = None;
+        self.exclude_error_is_about_add = false;
         for p in problems {
             let index = p
                 .field
@@ -694,6 +710,7 @@ impl DatabasesState {
                 .and_then(|n| n.parse::<usize>().ok());
             let Some(pattern) = index.and_then(|i| sent.list.get(i)).cloned() else {
                 self.exclude_error = Some(super::admin::problem(Err(AdminFailure::Invalid)));
+                self.exclude_error_is_about_add = false;
                 continue;
             };
             let listed = self
@@ -704,6 +721,7 @@ impl DatabasesState {
                 self.exclude_row_errors.insert(pattern, p.problem);
             } else {
                 self.exclude_error = Some(exclusions::invalid(pattern, p.problem));
+                self.exclude_error_is_about_add = true;
             }
         }
     }
@@ -852,6 +870,7 @@ impl DatabasesState {
                     }
                     self.exclude_row_errors.clear();
                     self.exclude_error = None;
+                    self.exclude_error_is_about_add = false;
                 }
                 self.exclusions = Some(list);
                 Vec::new()
@@ -862,6 +881,7 @@ impl DatabasesState {
             }
             Err(failure) if matches!(action, Action::GetExclude | Action::SetExclude(_)) => {
                 self.exclude_error = Some(super::admin::problem(Err(failure)));
+                self.exclude_error_is_about_add = false;
                 if matches!(action, Action::SetExclude(_)) {
                     // the list may have changed under the Admin: read it again
                     self.exclude_saving = None;
@@ -881,6 +901,9 @@ impl DatabasesState {
             }
             Ok(AdminOutcome::Done) => {
                 self.error = None;
+                if matches!(action, Action::Create(_) | Action::Replace(_)) {
+                    self.saved += 1;
+                }
                 if let Action::Delete { name } = action {
                     self.databases.remove(name);
                     self.order.retain(|n| n != name);

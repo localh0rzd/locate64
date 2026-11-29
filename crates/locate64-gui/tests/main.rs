@@ -21,6 +21,7 @@ mod rows;
 mod saved_searches;
 mod server;
 mod settings;
+mod settings_admin_rows;
 mod settings_rows;
 mod single_instance;
 mod sso;

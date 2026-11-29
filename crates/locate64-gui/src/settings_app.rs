@@ -2,7 +2,8 @@
 //! input as model events and runs the commands on a worker thread.
 
 use crate::{
-    LineKind as UiKind, Preset, ServerRowData, SettingsLine, SettingsWindow, UpdateFieldData,
+    AdminAct, AdminKind as UiAdminKind, AdminLineData, LineKind as UiKind, Preset, ServerRowData,
+    SettingsLine, SettingsWindow, UpdateFieldData,
 };
 use locate64_core::settings_window::{
     self as model, ExcludePreset, Platform, Secret, SettingsWindowCommand,
@@ -18,7 +19,10 @@ use locate64_gui::rows::sync_rows;
 use locate64_gui::secrets::SecretStore;
 use locate64_gui::server::HttpTransport;
 use locate64_gui::settings::{NativeFolderDialog, SettingsHost, device_name, read_config_text};
-use locate64_gui::settings_rows::{Line, LineKind, RowRef, confirmed_stop, lines, stop_step};
+use locate64_gui::settings_admin_rows::{Act, AdminKind, AdminLine, AdminRef, AdminUi};
+use locate64_gui::settings_rows::{
+    Line, LineKind, RowRef, UpdateBlock, confirmed_stop, lines, stop_step,
+};
 use locate64_gui::views::StopStep;
 use slint::{ComponentHandle, VecModel};
 use std::cell::RefCell;
@@ -27,7 +31,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// What opening Settings needs, fixed at startup.
 pub struct Environment {
@@ -46,6 +50,13 @@ struct Open {
     ui: SettingsWindow,
     lines: Rc<VecModel<SettingsLine>>,
     servers: Rc<VecModel<ServerRowData>>,
+    admin_lines: Rc<VecModel<AdminLineData>>,
+    /// What each line of the Server administration section stands for.
+    admin_shown: Vec<(AdminRef, AdminLine)>,
+    /// The Database form and what the section remembers between renders.
+    admin: AdminUi,
+    /// Polls the status of Servers while one of their Databases updates.
+    _progress_timer: slint::Timer,
     /// What each line of the last rendered view stands for, by line index.
     shown: Vec<(RowRef, Line)>,
     /// The Update whose Stop awaits the user's confirmation.
@@ -63,6 +74,12 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 
 enum Job {
     Run {
+        generation: u64,
+        host: Arc<SettingsHost>,
+        command: SettingsWindowCommand,
+    },
+    /// Runs a command on a thread of its own, once the jobs before it are done.
+    Spawn {
         generation: u64,
         host: Arc<SettingsHost>,
         command: SettingsWindowCommand,
@@ -90,6 +107,13 @@ fn worker() -> &'static Sender<Job> {
                         command,
                     } => {
                         run(generation, &host, command);
+                    }
+                    Job::Spawn {
+                        generation,
+                        host,
+                        command,
+                    } => {
+                        std::thread::spawn(move || run(generation, &host, command));
                     }
                     Job::Discard {
                         host,
@@ -198,6 +222,8 @@ pub fn open(env: &Environment) {
     let servers = Rc::new(VecModel::default());
     ui.set_lines(lines.clone().into());
     ui.set_servers(servers.clone().into());
+    let admin_lines = Rc::new(VecModel::default());
+    ui.set_admin_lines(admin_lines.clone().into());
     wire(&ui);
     // The model decides whether closing needs a confirmation; it answers with
     // `CloseWindow`, which hides the window.
@@ -212,6 +238,12 @@ pub fn open(env: &Environment) {
     let generation = NEXT.fetch_add(1, Ordering::SeqCst);
     CURRENT.store(generation, Ordering::SeqCst);
     let _ = ui.show();
+    let progress_timer = slint::Timer::default();
+    progress_timer.start(
+        slint::TimerMode::Repeated,
+        Duration::from_secs(1),
+        move || progress_tick(generation),
+    );
     OPEN.with(|o| {
         *o.borrow_mut() = Some(Open {
             generation,
@@ -220,6 +252,10 @@ pub fn open(env: &Environment) {
             ui,
             lines,
             servers,
+            admin_lines,
+            admin_shown: Vec::new(),
+            admin: AdminUi::default(),
+            _progress_timer: progress_timer,
             shown: Vec::new(),
             pending_stop: None,
         })
@@ -229,6 +265,25 @@ pub fn open(env: &Environment) {
     )));
     dispatch(Some(Ev::Opened));
     watch_config(generation, env.config_path.clone(), text);
+}
+
+/// While a Server's Database updates, asks the Server for the status.
+fn progress_tick(generation: u64) {
+    if CURRENT.load(Ordering::SeqCst) != generation {
+        return;
+    }
+    let servers = OPEN.with(|o| {
+        o.borrow_mut()
+            .as_mut()
+            .map(|open| open.admin.progress_due(&open.model.view()))
+            .unwrap_or_default()
+    });
+    for server in servers {
+        dispatch(Some(Ev::ServerUpdateProgressRequested {
+            server,
+            now: SystemTime::now(),
+        }));
+    }
 }
 
 /// Sends `ConfigReloaded` when the config file changes behind the window's back.
@@ -316,6 +371,32 @@ fn wire(ui: &SettingsWindow) {
         dispatch(Some(Ev::RemoveDatabaseConfirmed { delete_index }))
     });
     ui.on_database_removal_cancelled(|| dispatch(Some(Ev::RemoveDatabaseCancelled)));
+    ui.on_admin_press(|i, act, text| {
+        let text: String = text.into();
+        admin_act(
+            i,
+            match act {
+                AdminAct::Remove => Act::Remove,
+                AdminAct::Add => Act::Add(text),
+                AdminAct::Preset => Act::Preset,
+                AdminAct::UpdateAll => Act::UpdateAll,
+                AdminAct::UpdateNow => Act::UpdateNow,
+                AdminAct::Stop => Act::Stop,
+                AdminAct::Refresh => Act::Refresh,
+                AdminAct::NewDatabase => Act::New,
+                AdminAct::Edit => Act::Edit,
+                AdminAct::Delete => Act::Delete,
+                AdminAct::Confirm => Act::Confirm,
+                AdminAct::Keep => Act::Keep,
+                AdminAct::AddRoot => Act::AddRoot,
+                AdminAct::Save => Act::Save,
+                AdminAct::Cancel => Act::Cancel,
+            },
+        )
+    });
+    ui.on_admin_edited(|i, text| admin_act(i, Act::Edited(text.into())));
+    ui.on_admin_selected(|i, choice| admin_act(i, Act::Chosen(choice.max(0) as usize)));
+    ui.on_admin_toggled(|i, value| admin_act(i, Act::Toggled(value)));
     ui.on_close_confirmed(|| dispatch(Some(Ev::CloseConfirmed)));
     ui.on_close_cancelled(|| dispatch(Some(Ev::CloseCancelled)));
     ui.on_external_reload(|| dispatch(Some(Ev::ExternalChangeReload)));
@@ -369,6 +450,23 @@ fn request_stop(index: i32) {
     }
 }
 
+/// What a control on line `index` of the Server administration section does:
+/// a model event, or an edit of the Database form (rendered again either way).
+fn admin_act(index: i32, act: Act) {
+    let event = OPEN.with(|o| {
+        let mut o = o.borrow_mut();
+        let open = o.as_mut()?;
+        let target = open
+            .admin_shown
+            .get(usize::try_from(index).ok()?)?
+            .0
+            .clone();
+        let view = open.model.view();
+        open.admin.act(&target, act, &view)
+    });
+    dispatch(event);
+}
+
 /// Sends the model event a control on line `index` stands for.
 fn line_event(index: i32, event: impl FnOnce(RowRef) -> Option<Ev>) {
     let row = OPEN.with(|o| {
@@ -397,9 +495,18 @@ fn dispatch(event: Option<Ev>) {
         };
         let mut close = false;
         if let Some(event) = event {
+            open.admin.observe(&event);
             open.model.send(event);
         }
-        let view = open.model.view();
+        let mut view = open.model.view();
+        // the Admin section was shown: ask each administered Server for its Databases
+        let opened = open.admin.sections_to_open(&view);
+        if !opened.is_empty() {
+            for event in opened {
+                open.model.send(event);
+            }
+            view = open.model.view();
+        }
         render(open, &view);
         for command in open.model.drain_commands() {
             match command {
@@ -409,13 +516,22 @@ fn dispatch(event: Option<Ev>) {
                 }
                 // The dialog stays up as long as the user likes, and the browser
                 // sign-in waits for minutes (its cancel must get past it): neither
-                // may hold up the worker's other commands; nor may a connection test
-                // of a Server that does not answer (it takes up to 15 s to give up).
+                // may hold up the worker's other commands.
                 command @ (SettingsWindowCommand::PickFolder { .. }
-                | SettingsWindowCommand::SsoSignIn { .. }
-                | SettingsWindowCommand::TestConnection { .. }) => {
+                | SettingsWindowCommand::SsoSignIn { .. }) => {
                     let (generation, host) = (open.generation, open.host.clone());
                     std::thread::spawn(move || run(generation, &host, command));
+                }
+                // A Server that does not answer takes up to 15 s to give up, so the
+                // test must not hold up the worker; it may read what an earlier
+                // command (StoreSecret after a sign-in) stores, so it starts from
+                // the worker, after those ran.
+                command @ SettingsWindowCommand::TestConnection { .. } => {
+                    let _ = worker().send(Job::Spawn {
+                        generation: open.generation,
+                        host: open.host.clone(),
+                        command,
+                    });
                 }
                 command => {
                     let _ = worker().send(Job::Run {
@@ -444,63 +560,37 @@ fn render(open: &mut Open, view: &model::ViewState) {
         &open.lines,
         shown
             .iter()
-            .map(|(_, l)| SettingsLine {
-                kind: match l.kind {
-                    LineKind::DatabaseName => UiKind::DatabaseName,
-                    LineKind::ScanPath => UiKind::ScanPath,
-                    LineKind::PublishedPath => UiKind::PublishedPath,
-                    LineKind::Exclude => UiKind::Exclude,
-                    LineKind::RootTools => UiKind::RootTools,
-                    LineKind::DatabaseTools => UiKind::DatabaseTools,
-                    LineKind::GlobalHeader => UiKind::GlobalHeader,
-                    LineKind::GlobalPattern => UiKind::GlobalPattern,
-                    LineKind::GlobalTools => UiKind::GlobalTools,
-                    LineKind::RootGlobal => UiKind::RootGlobal,
-                    LineKind::UpdateTools => UiKind::UpdateTools,
-                },
-                text: l.text.clone().into(),
-                error: l.error.clone().into(),
-                note: l.note.clone().into(),
-                published_is_default: l.published_is_default,
-                one_filesystem: l.one_filesystem,
-                global_exclude: l.global_exclude,
-                update_all_enabled: l.update_all_enabled,
-                can_start: l.update.as_ref().is_some_and(|u| u.can_start),
-                can_stop: l.update.as_ref().is_some_and(|u| u.can_stop),
-                update_line: l
-                    .update
-                    .as_ref()
-                    .map(|u| u.line.clone())
-                    .unwrap_or_default()
-                    .into(),
-                fields: slint::ModelRc::new(slint::VecModel::from(
-                    l.update
-                        .iter()
-                        .flat_map(|u| &u.fields)
-                        .map(|(label, value)| UpdateFieldData {
-                            label: label.clone().into(),
-                            value: value.clone().into(),
-                        })
-                        .collect::<Vec<_>>(),
-                )),
-                last: l
-                    .update
-                    .as_ref()
-                    .map(|u| u.last.clone())
-                    .unwrap_or_default()
-                    .into(),
-                last_errors: l
-                    .update
-                    .as_ref()
-                    .map(|u| u.last_errors.clone())
-                    .unwrap_or_default()
-                    .into(),
-                failure: l
-                    .update
-                    .as_ref()
-                    .map(|u| u.failure.clone())
-                    .unwrap_or_default()
-                    .into(),
+            .map(|(_, l)| {
+                let update = update_props(l.update.as_ref());
+                SettingsLine {
+                    kind: match l.kind {
+                        LineKind::DatabaseName => UiKind::DatabaseName,
+                        LineKind::ScanPath => UiKind::ScanPath,
+                        LineKind::PublishedPath => UiKind::PublishedPath,
+                        LineKind::Exclude => UiKind::Exclude,
+                        LineKind::RootTools => UiKind::RootTools,
+                        LineKind::DatabaseTools => UiKind::DatabaseTools,
+                        LineKind::GlobalHeader => UiKind::GlobalHeader,
+                        LineKind::GlobalPattern => UiKind::GlobalPattern,
+                        LineKind::GlobalTools => UiKind::GlobalTools,
+                        LineKind::RootGlobal => UiKind::RootGlobal,
+                        LineKind::UpdateTools => UiKind::UpdateTools,
+                    },
+                    text: l.text.clone().into(),
+                    error: l.error.clone().into(),
+                    note: l.note.clone().into(),
+                    published_is_default: l.published_is_default,
+                    one_filesystem: l.one_filesystem,
+                    global_exclude: l.global_exclude,
+                    update_all_enabled: l.update_all_enabled,
+                    can_start: update.can_start,
+                    can_stop: update.can_stop,
+                    update_line: update.line,
+                    fields: update.fields,
+                    last: update.last,
+                    last_errors: update.last_errors,
+                    failure: update.failure,
+                }
             })
             .collect(),
     );
@@ -520,6 +610,15 @@ fn render(open: &mut Open, view: &model::ViewState) {
             .into(),
     );
     open.shown = shown;
+    let admin_shown = open.admin.lines(view);
+    sync_rows(
+        &open.admin_lines,
+        admin_shown
+            .iter()
+            .map(|(_, l)| admin_line_data(l))
+            .collect(),
+    );
+    open.admin_shown = admin_shown;
     sync_rows(
         &open.servers,
         view.servers
@@ -574,4 +673,91 @@ fn render(open: &mut Open, view: &model::ViewState) {
             .unwrap_or_default()
             .into(),
     );
+}
+
+/// An Update block as the Slint properties of an Update line.
+struct UpdateProps {
+    can_start: bool,
+    can_stop: bool,
+    line: slint::SharedString,
+    fields: slint::ModelRc<UpdateFieldData>,
+    last: slint::SharedString,
+    last_errors: slint::SharedString,
+    failure: slint::SharedString,
+}
+
+fn update_props(block: Option<&UpdateBlock>) -> UpdateProps {
+    let text = |f: fn(&UpdateBlock) -> &String| -> slint::SharedString {
+        block.map(|u| f(u).clone()).unwrap_or_default().into()
+    };
+    UpdateProps {
+        can_start: block.is_some_and(|u| u.can_start),
+        can_stop: block.is_some_and(|u| u.can_stop),
+        line: text(|u| &u.line),
+        fields: slint::ModelRc::new(slint::VecModel::from(
+            block
+                .iter()
+                .flat_map(|u| &u.fields)
+                .map(|(label, value)| UpdateFieldData {
+                    label: label.clone().into(),
+                    value: value.clone().into(),
+                })
+                .collect::<Vec<_>>(),
+        )),
+        last: text(|u| &u.last),
+        last_errors: text(|u| &u.last_errors),
+        failure: text(|u| &u.failure),
+    }
+}
+
+fn admin_line_data(l: &AdminLine) -> AdminLineData {
+    let update = update_props(l.update.as_ref());
+    AdminLineData {
+        kind: match l.kind {
+            AdminKind::Server => UiAdminKind::Server,
+            AdminKind::GlobalHeader => UiAdminKind::GlobalHeader,
+            AdminKind::GlobalPattern => UiAdminKind::GlobalPattern,
+            AdminKind::GlobalTools => UiAdminKind::GlobalTools,
+            AdminKind::Database => UiAdminKind::Database,
+            AdminKind::DeleteConfirm => UiAdminKind::DeleteConfirm,
+            AdminKind::Update => UiAdminKind::Update,
+            AdminKind::NewDatabase => UiAdminKind::NewDatabase,
+            AdminKind::FormHeader => UiAdminKind::FormHeader,
+            AdminKind::FormName => UiAdminKind::FormName,
+            AdminKind::FormSchedule => UiAdminKind::FormSchedule,
+            AdminKind::FormOneFilesystem => UiAdminKind::FormOneFilesystem,
+            AdminKind::FormScan => UiAdminKind::FormScan,
+            AdminKind::FormPublished => UiAdminKind::FormPublished,
+            AdminKind::FormGlobal => UiAdminKind::FormGlobal,
+            AdminKind::FormExclude => UiAdminKind::FormExclude,
+            AdminKind::FormRootTools => UiAdminKind::FormRootTools,
+            AdminKind::FormTools => UiAdminKind::FormTools,
+            AdminKind::FormTransform => UiAdminKind::FormTransform,
+        },
+        text: l.text.clone().into(),
+        error: l.error.clone().into(),
+        note: l.note.clone().into(),
+        reason: l.reason.clone().into(),
+        checked: l.checked,
+        enabled: l.enabled,
+        enabled_extra: l.enabled_extra,
+        busy: l.busy,
+        asking: l.asking,
+        prompt: l.prompt.clone().into(),
+        choice: l.choice as i32,
+        choices: slint::ModelRc::new(slint::VecModel::from(
+            l.choices
+                .iter()
+                .map(|c| c.clone().into())
+                .collect::<Vec<slint::SharedString>>(),
+        )),
+        custom_id_shown: l.custom_id_shown,
+        can_start: update.can_start,
+        can_stop: update.can_stop,
+        update_line: update.line,
+        fields: update.fields,
+        last: update.last,
+        last_errors: update.last_errors,
+        failure: update.failure,
+    }
 }

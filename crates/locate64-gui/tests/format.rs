@@ -258,6 +258,26 @@ fn every_databases_and_roots_message_has_english_text() {
         "settings-databases-warning-one-filesystem-off",
         "settings-databases-published-path-help",
         "settings-global-exclusions-hint",
+        "settings-databases-managed-seed",
+        "settings-databases-managed-env",
+        "settings-global-exclusions-managed-seed",
+        "settings-global-exclusions-managed-env",
+        "settings-databases-schedule-managed-seed",
+        "settings-databases-schedule-managed-env",
+        "settings-databases-error-name",
+        "settings-databases-error-remap",
+        "settings-admin-error-unreachable",
+        "settings-admin-error-not-signed-in",
+        "settings-admin-error-not-allowed",
+        "settings-admin-error-user-exists",
+        "settings-admin-error-database-exists",
+        "settings-admin-error-update-running",
+        "settings-admin-error-exclude-managed",
+        "settings-admin-error-database-busy",
+        "settings-admin-error-admin-protected",
+        "settings-admin-error-not-found",
+        "settings-admin-error-invalid",
+        "settings-admin-error-server",
     ] {
         assert_ne!(message_text(&Message::plain(id)), id, "{id}");
     }
@@ -315,4 +335,41 @@ mod streaming_text {
             "42 Hits (incomplete)"
         );
     }
+}
+
+#[test]
+fn a_server_databases_state_line_names_state_age_and_size() {
+    use locate64_core::settings_window::ServerUpdateState;
+    use locate64_gui::format::{database_form_title, server_database_detail};
+    assert_eq!(
+        server_database_detail(
+            Some(ServerUpdateState::Idle),
+            Some(1_700_000_000),
+            Some(1234)
+        ),
+        "Idle, last updated 2023-11-14 22:13, 1,234 entries"
+    );
+    assert_eq!(
+        server_database_detail(Some(ServerUpdateState::NeverUpdated), None, Some(0)),
+        "Never updated, 0 entries"
+    );
+    assert_eq!(server_database_detail(None, None, None), "");
+    assert_eq!(database_form_title(None), "New Database");
+    assert_eq!(database_form_title(Some("docs")), "Edit docs");
+}
+
+#[test]
+fn the_transform_choices_and_the_delete_question_have_english_text() {
+    use locate64_gui::format::{server_database_delete_prompt, transform_choice_labels};
+    assert_eq!(
+        transform_choice_labels(),
+        ["None", "Accent folding", "Custom ID"]
+    );
+    assert!(server_database_delete_prompt("docs").contains("docs"));
+    assert_ne!(
+        message_text(&locate64_core::settings_window::Message::plain(
+            "settings-databases-update-failed-unknown"
+        )),
+        "settings-databases-update-failed-unknown"
+    );
 }

@@ -4,9 +4,11 @@
 
 use crate::format::{last_update_text, message_text, more_errors_text};
 use crate::views::{StopStep, confirmed_stop_if, stop_decision};
+use locate64_core::UpdateField;
+use locate64_core::search_window::UpdateRowView;
 use locate64_core::settings_window::{
-    DatabaseRowId, ExcludePreset, FieldId, RootRowId, SettingsWindowEvent as Ev, UpdateView,
-    ViewState,
+    DatabaseRowId, ExcludePreset, FieldId, Message, RootRowId, SettingsWindowEvent as Ev,
+    UpdateView, ViewState,
 };
 
 /// What a line shows. The numbers are the `kind` the Slint list switches on.
@@ -122,48 +124,71 @@ pub fn confirmed_stop(shown: &[(RowRef, Line)], id: DatabaseRowId) -> Option<Ev>
 /// At most this many per-path errors are listed.
 const SHOWN_PATH_ERRORS: usize = 5;
 
-fn update_block(update: &UpdateView) -> UpdateBlock {
-    let last = update
-        .last
-        .as_ref()
-        .map(|r| last_update_text(r.finished_at, r.entries, r.duration_ms, r.error_count()));
-    let mut errors: Vec<String> = update
-        .last
+/// The last finished Update of a Database, local or on a Server.
+pub struct LastUpdate {
+    pub finished_at: u64,
+    /// `None` when the host did not say.
+    pub entries: Option<u64>,
+    pub duration_ms: u64,
+    /// All the paths it could not scan, listed or not.
+    pub error_count: usize,
+    /// The ones that are listed, as (path, message).
+    pub errors: Vec<(String, String)>,
+}
+
+/// The Update block of a Database: one builder for both sections, so their
+/// wording and limits cannot drift apart.
+pub fn build_update_block(
+    row: &UpdateRowView,
+    details: &[UpdateField],
+    last: Option<&LastUpdate>,
+    failure: Option<&Message>,
+) -> UpdateBlock {
+    let mut errors: Vec<String> = last
         .iter()
         .flat_map(|r| &r.errors)
         .take(SHOWN_PATH_ERRORS)
-        .map(|e| format!("{}: {}", e.path, e.message))
+        .map(|(path, message)| format!("{path}: {message}"))
         .collect();
-    let more = update
-        .last
-        .as_ref()
-        .map_or(0, |r| r.error_count().saturating_sub(SHOWN_PATH_ERRORS));
+    let more = last.map_or(0, |r| r.error_count.saturating_sub(SHOWN_PATH_ERRORS));
     if more > 0 {
         errors.push(more_errors_text(more));
     }
     UpdateBlock {
-        can_start: update.row.can_start,
-        can_stop: update.row.can_stop,
-        stop_needs_confirmation: update.row.stop_needs_confirmation,
-        line: update
-            .row
-            .line
-            .as_ref()
-            .map(message_text)
-            .unwrap_or_default(),
-        fields: update
-            .details
+        can_start: row.can_start,
+        can_stop: row.can_stop,
+        stop_needs_confirmation: row.stop_needs_confirmation,
+        line: row.line.as_ref().map(message_text).unwrap_or_default(),
+        fields: details
             .iter()
             .map(|f| (message_text(&f.label), message_text(&f.value)))
             .collect(),
-        last: last.unwrap_or_default(),
-        last_errors: errors.join("\n"),
-        failure: update
-            .failure
-            .as_ref()
-            .map(message_text)
+        last: last
+            .map(|r| last_update_text(r.finished_at, r.entries, r.duration_ms, r.error_count))
             .unwrap_or_default(),
+        last_errors: errors.join("\n"),
+        failure: failure.map(message_text).unwrap_or_default(),
     }
+}
+
+fn update_block(update: &UpdateView) -> UpdateBlock {
+    let last = update.last.as_ref().map(|r| LastUpdate {
+        finished_at: r.finished_at,
+        entries: Some(r.entries),
+        duration_ms: r.duration_ms,
+        error_count: r.error_count(),
+        errors: r
+            .errors
+            .iter()
+            .map(|e| (e.path.clone(), e.message.clone()))
+            .collect(),
+    });
+    build_update_block(
+        &update.row,
+        &update.details,
+        last.as_ref(),
+        update.failure.as_ref(),
+    )
 }
 
 fn line(kind: LineKind) -> Line {
