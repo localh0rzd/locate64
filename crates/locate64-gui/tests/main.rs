@@ -27,6 +27,7 @@ mod settings_users_rows;
 mod single_instance;
 mod sso;
 mod sso_end_to_end;
+mod startup_config;
 mod storage;
 mod update_host;
 mod view_settings;

@@ -578,6 +578,9 @@ export component MainWindow inherits Window {
     in property <[RowData]> rows;
     in property <string> message;
     in property <bool> show-message;
+    // The config could not be read or parsed: offer to open the file.
+    in property <bool> show-open-config;
+    callback open-config-file();
     in property <[SidebarLineData]> sidebar;
     in property <bool> sidebar-collapsed;
     in property <bool> show-source-column;
@@ -1374,12 +1377,21 @@ export component MainWindow inherits Window {
                         border-width: fs.has-focus ? 2px : 0px;
                         border-color: Pal.accent;
                     }
-                    if root.show-message : Text {
-                        text: root.message;
-                        color: Pal.muted;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                        wrap: word-wrap;
+                    if root.show-message : VerticalLayout {
+                        alignment: center;
+                        spacing: 12px;
+                        padding: 18px;
+                        Text {
+                            text: root.message;
+                            color: Pal.muted;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        if root.show-open-config : HorizontalLayout {
+                            alignment: center;
+                            // TODO(fluent)
+                            PushButton { label: "Open config file"; clicked => { root.open-config-file(); } }
+                        }
                     }
                     // Start panel: what to do before there is a Query.
                     if root.show-start && !root.show-message : ScrollView {

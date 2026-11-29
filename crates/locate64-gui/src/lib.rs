@@ -34,6 +34,7 @@ pub mod settings_users_rows;
 #[cfg(unix)]
 pub mod single_instance;
 pub mod sso;
+pub mod startup_config;
 pub mod storage;
 pub mod thumbnails;
 pub mod update_host;

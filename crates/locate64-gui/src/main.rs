@@ -25,6 +25,7 @@ use locate64_gui::render::{
 };
 use locate64_gui::secrets::{SecretStore, system_keychain};
 use locate64_gui::server::{HttpTransport, ServerSearcher};
+use locate64_gui::startup_config::{StartupConfig, startup_config};
 use locate64_gui::storage::{
     Storage, StorageJob, StorageQueue, UserMenuResult, job_for, user_menu_action,
 };
@@ -694,12 +695,18 @@ fn single_instance(link: &str, received: mpsc::Sender<String>) -> Instance {
     }
 }
 
-fn load(args: Args) -> Result<(Config, PathBuf, PathBuf, PathBuf), String> {
+/// Where the config and the data live.
+struct Paths {
+    data_dir: PathBuf,
+    config_dir: PathBuf,
+    config_path: PathBuf,
+}
+
+fn load(args: Args) -> Result<(Paths, StartupConfig), String> {
     let config_path = args
         .config
         .or_else(locate64_core::default_config_path)
         .ok_or("cannot determine the config directory; use --config")?;
-    let config = Config::load(&config_path).map_err(|e| e.to_string())?;
     let data_dir = args
         .data_dir
         .or_else(locate64_core::default_data_dir)
@@ -709,7 +716,57 @@ fn load(args: Args) -> Result<(Config, PathBuf, PathBuf, PathBuf), String> {
         .map(PathBuf::from)
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or_else(|| PathBuf::from("."));
-    Ok((config, data_dir, config_dir, config_path))
+    let startup = startup_config(&config_path);
+    Ok((
+        Paths {
+            data_dir,
+            config_dir,
+            config_path,
+        },
+        startup,
+    ))
+}
+
+/// Makes Settings reachable from the gear: it opens on the config file, or
+/// says why it cannot.
+fn install_settings(ui: &MainWindow, paths: &Paths, secrets: Arc<SecretStore>) {
+    let notify_ui = ui.as_weak();
+    let env = Rc::new(settings_app::Environment {
+        config_path: paths.config_path.clone(),
+        data_dir: paths.data_dir.clone(),
+        secrets,
+        notify: Box::new(move |message| {
+            if let Some(ui) = notify_ui.upgrade() {
+                ui.set_notice(message.into());
+            }
+        }),
+    });
+    SETTINGS.with(|s| *s.borrow_mut() = Some(env));
+    ui.on_open_settings(open_settings);
+}
+
+/// The main window for a config that did not load: the message, Settings
+/// when it can open the file, otherwise a button to open the file.
+fn show_unloaded(
+    ui: &MainWindow,
+    paths: &Paths,
+    secrets: Arc<SecretStore>,
+    message: String,
+    settings_can_open: bool,
+) {
+    let config_text = std::fs::read_to_string(&paths.config_path).unwrap_or_default();
+    appearance_app::start(ui, paths.config_path.clone(), config_text);
+    install_settings(ui, paths, secrets);
+    let config_path = paths.config_path.clone();
+    ui.on_open_config_file(move || {
+        let platform = NativePlatform::default();
+        if let Err(e) = platform.open(std::slice::from_ref(&config_path)) {
+            eprintln!("locate64-gui: cannot open {}: {e:?}", config_path.display());
+        }
+    });
+    ui.set_show_open_config(!settings_can_open);
+    ui.set_show_message(true);
+    ui.set_message(message.into());
 }
 
 fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
@@ -745,8 +802,31 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
         }
     });
     match load(args) {
-        Ok((config, data_dir, config_dir, config_path)) => {
-            let secrets = Arc::new(SecretStore::new(config_dir.clone(), system_keychain()));
+        Ok((paths, startup)) => {
+            let secrets = Arc::new(SecretStore::new(
+                paths.config_dir.clone(),
+                system_keychain(),
+            ));
+            let config = match startup {
+                StartupConfig::Loaded(config) => config,
+                // First run: an empty config; Apply in Settings creates the file.
+                StartupConfig::Missing => Config::parse("").expect("an empty config is valid"),
+                StartupConfig::Invalid(message) => {
+                    show_unloaded(&ui, &paths, secrets, message, true);
+                    ui.run()?;
+                    return Ok(std::process::ExitCode::SUCCESS);
+                }
+                StartupConfig::Unparseable(message) => {
+                    show_unloaded(&ui, &paths, secrets, message, false);
+                    ui.run()?;
+                    return Ok(std::process::ExitCode::SUCCESS);
+                }
+            };
+            let Paths {
+                data_dir,
+                config_dir,
+                config_path,
+            } = paths;
             let searcher = Arc::new(LocalSearcher::open(&data_dir, &config));
             let servers = Arc::new(ServerSearcher::discover(
                 &config,
@@ -815,25 +895,20 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
             });
             appearance_app::start(&ui, config_path.clone(), config_text.clone());
             // Servers added in Settings appear in the sidebar after a restart.
-            let notify_ui = ui.as_weak();
-            let env_config_path = config_path.clone();
-            let env = Rc::new(settings_app::Environment {
-                config_path,
-                data_dir: data_dir.clone(),
+            install_settings(
+                &ui,
+                &Paths {
+                    data_dir: data_dir.clone(),
+                    config_dir: config_dir.clone(),
+                    config_path: config_path.clone(),
+                },
                 secrets,
-                notify: Box::new(move |message| {
-                    if let Some(ui) = notify_ui.upgrade() {
-                        ui.set_notice(message.into());
-                    }
-                }),
-            });
-            SETTINGS.with(|s| *s.borrow_mut() = Some(env));
-            link_app::start(ui.as_weak(), env_config_path);
+            );
+            link_app::start(ui.as_weak(), config_path.clone());
             if !link.is_empty() {
                 link_app::handle(link, &ui.as_weak());
             }
             ui.set_row_height(ROW_HEIGHT_PX);
-            ui.on_open_settings(open_settings);
             ui.on_sidebar_toggled(|| dispatch(SearchWindowEvent::SidebarToggled));
             let query_ui = ui.as_weak();
             ui.on_query_edited(move |text| {
