@@ -75,3 +75,16 @@ Deferred from settings-window/11: wiring `opens_settings(key, modifiers, macos)`
   - a read-only switch for a seed-disabled User.
 - The model keeps the Users error after Delete → Keep and after other sections' actions (`delete_requested` and `list` in core `admin.rs` don't clear it). Left as is.
 - Not done: Remap suggestions, the Update history panel, Access rules and credentials in Slint; SSE progress; the per-OS manual checklist.
+
+**Pass (Server administration → Access rules, from settings-window/14):**
+- The Slint Settings window renders an Access rules part under Server administration, one block per administered Server. Lines are built headless in `settings_access_rows.rs` (`AccessUi`, tests in `tests/settings_access_rows.rs`).
+- Per Server: a User chooser (`AccessUserSelected`; the Admin shows the model's admin-protected error and no form), a Database filter (`AccessDatabaseSelected`), the model's last error, the rules list with each rule's note and the "deny wins" explanation once when `overlap`, Edit and Delete per rule.
+- The rule form (Database, Path, Effect, Permission, Add rule / Save rule with Cancel) is kept per Server and User. Edit loads a rule into it and sends `AccessRuleReplaced`; an empty path means the whole Database. It empties only when the Server accepted the add or replacement (`observe` on `AdminResponded`), so a refused rule keeps what was typed.
+- `managed_reason` is shown, and the form's controls plus Edit and Delete are disabled while it is set.
+- Preview button (`AccessPreviewRequested` for the filtered Database, or all) with loading and the indented tree of allowed and denied subtrees per Database.
+- Subtree picker: the Folder button of the path field sends `AccessPickerOpened` for the form's Database; the picker lists folders (Open sends `AccessPickerEntered`), Up enters `parent`, Close sends `AccessPickerClosed`, "Use this folder" puts the picker's `path` (and Database) into the form and closes it. It shows a loading mark, the truncated note and the picker's error.
+- English text for the `settings-access-*` ids and notes, the preview and rule lines and the choices is in `format.rs` (`TODO(fluent)`).
+- Checked by eye on X11 against a seeded local Server: User chooser, the Admin error, seed-managed read-only rules for a seeded User, picker open/enter/use, add allow + deny with notes and the one-time deny-wins line, edit/save, delete, the preview tree refreshing by itself after changes, and a relative path error keeping the typed text.
+- Not checked by eye: the picker's truncated note and error, Up beyond one level.
+- After review: a late answer for a previous User no longer empties another User's form; a refused delete keeps the rule in the form; the Permission chooser is disabled for a Deny; the preview status sits in a fixed column; the effect and permission choices share one value/label table in `format.rs`.
+- Not done: credentials (tokens, sessions, sign-in links), the Update history panel, Remap suggestions, the web host; SSE progress; the per-OS manual checklist.

@@ -6,7 +6,8 @@ use locate64_core::search_window::{
     Message, MessageArg, Row, Sidebar, SourceHealth, SourceId, SourceRow, UserMenuItem, ViewState,
 };
 use locate64_core::settings_window::{
-    ConnectionFailure, ConnectionStatus, ServerUpdateState, TRANSFORM_CHOICES,
+    AccessEffect, AccessPermission, ConnectionFailure, ConnectionStatus, PreviewAccess,
+    PreviewNodeKind, ServerUpdateState, TRANSFORM_CHOICES,
 };
 
 /// The text cells of one result row.
@@ -339,6 +340,122 @@ pub fn user_detail(is_admin: bool, disabled: bool) -> String {
     .into()
 }
 
+/// The first entry of the Access rules User chooser.
+// TODO(fluent)
+pub const ACCESS_CHOOSE_USER: &str = "Choose a User\u{2026}";
+/// The first entry of the Access rules Database filter.
+// TODO(fluent)
+pub const ACCESS_ALL_DATABASES: &str = "All Databases";
+/// Shown once above rules that overlap.
+// TODO(fluent)
+pub const ACCESS_DENY_WINS: &str =
+    "Where rules overlap, a deny wins over any allow, whatever the order.";
+/// Shown when the subtree picker's search was cut off.
+// TODO(fluent)
+pub const ACCESS_PICKER_TRUNCATED: &str =
+    "The Database is large: some folders may be missing from this list.";
+
+/// The effect choices of the Access rule form, with their labels.
+// TODO(fluent)
+pub const ACCESS_EFFECT_CHOICES: [(AccessEffect, &str); 2] =
+    [(AccessEffect::Allow, "Allow"), (AccessEffect::Deny, "Deny")];
+
+/// The permission choices of the Access rule form, with their labels.
+// TODO(fluent)
+pub const ACCESS_PERMISSION_CHOICES: [(AccessPermission, &str); 2] = [
+    (AccessPermission::Metadata, "Metadata only"),
+    (AccessPermission::Content, "Metadata and content"),
+];
+
+pub fn access_effect_labels() -> Vec<String> {
+    ACCESS_EFFECT_CHOICES
+        .iter()
+        .map(|(_, l)| (*l).into())
+        .collect()
+}
+
+pub fn access_permission_labels() -> Vec<String> {
+    ACCESS_PERMISSION_CHOICES
+        .iter()
+        .map(|(_, l)| (*l).into())
+        .collect()
+}
+
+/// The effect of the chooser's entry `i`.
+pub fn access_effect_at(i: usize) -> Option<AccessEffect> {
+    ACCESS_EFFECT_CHOICES.get(i).map(|(e, _)| *e)
+}
+
+/// The chooser's entry for `effect`.
+pub fn access_effect_index(effect: AccessEffect) -> usize {
+    ACCESS_EFFECT_CHOICES
+        .iter()
+        .position(|(e, _)| *e == effect)
+        .unwrap_or(0)
+}
+
+/// The permission of the chooser's entry `i`.
+pub fn access_permission_at(i: usize) -> Option<AccessPermission> {
+    ACCESS_PERMISSION_CHOICES.get(i).map(|(p, _)| *p)
+}
+
+/// The chooser's entry for `permission`.
+pub fn access_permission_index(permission: AccessPermission) -> usize {
+    ACCESS_PERMISSION_CHOICES
+        .iter()
+        .position(|(p, _)| *p == permission)
+        .unwrap_or(0)
+}
+
+/// A rule of the list: "Allow main: /srv/pub (metadata only)", "Deny main:
+/// /srv/pub", "Allow main: whole Database (metadata only)".
+// TODO(fluent)
+pub fn access_rule_text(
+    database: &str,
+    path: Option<&str>,
+    effect: AccessEffect,
+    permission: AccessPermission,
+) -> String {
+    let place = match path {
+        Some(p) => format!("{database}: {p}"),
+        None => format!("{database}: whole Database"),
+    };
+    match (effect, permission) {
+        (AccessEffect::Allow, AccessPermission::Metadata) => {
+            format!("Allow {place} (metadata only)")
+        }
+        (AccessEffect::Allow, AccessPermission::Content) => {
+            format!("Allow {place} (metadata and content)")
+        }
+        (AccessEffect::Deny, _) => format!("Deny {place}"),
+    }
+}
+
+/// A previewed Database: what the User sees of it.
+// TODO(fluent)
+pub fn access_preview_text(database: &str, access: PreviewAccess, entries: Option<u64>) -> String {
+    let what = match access {
+        PreviewAccess::None => "nothing",
+        PreviewAccess::Full => "everything",
+        PreviewAccess::Restricted => "only these folders",
+    };
+    match entries {
+        Some(n) => format!("{database}: {what} ({} Entries)", count_text(n)),
+        None => format!("{database}: {what}"),
+    }
+}
+
+/// What a preview node is.
+// TODO(fluent)
+pub fn access_preview_node(kind: PreviewNodeKind) -> String {
+    match kind {
+        PreviewNodeKind::Allowed(AccessPermission::Metadata) => "allowed, metadata only",
+        PreviewNodeKind::Allowed(AccessPermission::Content) => "allowed, metadata and content",
+        PreviewNodeKind::Denied => "denied",
+    }
+    .into()
+}
+
 /// The question of deleting a User from a Server.
 // TODO(fluent)
 pub fn user_delete_prompt(name: &str) -> String {
@@ -620,6 +737,34 @@ pub fn message_text(message: &Message) -> String {
         "settings-admin-error-server" => "The Server answered with an error.".into(),
         "settings-admin-error-name-empty" => "Give the new User a name.".into(),
         "settings-admin-error-password-empty" => "Give the password.".into(),
+        "settings-access-error-database" => "Choose a Database for the rule.".into(),
+        "settings-access-error-path" => {
+            "The path must be absolute, with / separators (for example /srv/pub).".into()
+        }
+        "settings-access-managed-seed" => {
+            "This User's rules are set by the seed file; changes here would be overwritten."
+                .into()
+        }
+        "settings-access-managed-env" => {
+            "This User's rules are set by an environment variable; changes here would be \
+             overwritten."
+                .into()
+        }
+        "settings-access-deny-inside-allow" => format!(
+            "Denied inside the allowed {}.",
+            arg_text(&message.args, "allow")
+        ),
+        "settings-access-deny-inside-database-allow" => {
+            "Denied inside an allow of the whole Database.".into()
+        }
+        "settings-access-allow-has-deny" => "Some of this is denied by another rule.".into(),
+        "settings-access-allow-overridden" => format!(
+            "Overridden: {} is denied.",
+            arg_text(&message.args, "deny")
+        ),
+        "settings-access-allow-overridden-database" => {
+            "Overridden: the whole Database is denied.".into()
+        }
         "settings-users-managed-seed" => {
             "Set by the seed file; changes here would be overwritten.".into()
         }

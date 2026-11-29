@@ -2,7 +2,8 @@
 //! input as model events and runs the commands on a worker thread.
 
 use crate::{
-    AdminAct, AdminKind as UiAdminKind, AdminLineData, LineKind as UiKind, Preset, ServerRowData,
+    AccessAct as UiAccessAct, AccessKind as UiAccessKind, AccessLineData, AdminAct,
+    AdminKind as UiAdminKind, AdminLineData, LineKind as UiKind, Preset, ServerRowData,
     SettingsLine, SettingsWindow, UpdateFieldData, UserAct as UiUserAct, UserKind as UiUserKind,
     UserLineData,
 };
@@ -20,6 +21,7 @@ use locate64_gui::rows::sync_rows;
 use locate64_gui::secrets::SecretStore;
 use locate64_gui::server::HttpTransport;
 use locate64_gui::settings::{NativeFolderDialog, SettingsHost, device_name, read_config_text};
+use locate64_gui::settings_access_rows::{AccessAct, AccessKind, AccessLine, AccessRef, AccessUi};
 use locate64_gui::settings_admin_rows::{Act, AdminKind, AdminLine, AdminRef, AdminUi};
 use locate64_gui::settings_rows::{
     Line, LineKind, RowRef, UpdateBlock, confirmed_stop, lines, stop_step,
@@ -57,6 +59,11 @@ struct Open {
     admin_shown: Vec<(AdminRef, AdminLine)>,
     /// The Database form and what the section remembers between renders.
     admin: AdminUi,
+    access_lines: Rc<VecModel<AccessLineData>>,
+    /// What each line of the Access rules part stands for.
+    access_shown: Vec<(AccessRef, AccessLine)>,
+    /// The Access rules part's rule form.
+    access: AccessUi,
     user_lines: Rc<VecModel<UserLineData>>,
     /// What each line of the Users part stands for.
     users_shown: Vec<(UserRef, UserLine)>,
@@ -233,6 +240,8 @@ pub fn open(env: &Environment) {
     ui.set_admin_lines(admin_lines.clone().into());
     let user_lines = Rc::new(VecModel::default());
     ui.set_user_lines(user_lines.clone().into());
+    let access_lines = Rc::new(VecModel::default());
+    ui.set_access_lines(access_lines.clone().into());
     wire(&ui);
     // The model decides whether closing needs a confirmation; it answers with
     // `CloseWindow`, which hides the window.
@@ -264,6 +273,9 @@ pub fn open(env: &Environment) {
             admin_lines,
             admin_shown: Vec::new(),
             admin: AdminUi::default(),
+            access_lines,
+            access_shown: Vec::new(),
+            access: AccessUi::default(),
             user_lines,
             users_shown: Vec::new(),
             users: UsersUi::default(),
@@ -425,6 +437,25 @@ fn wire(ui: &SettingsWindow) {
     });
     ui.on_user_edited(|i, text| user_act(i, UserAct::Edited(text.into())));
     ui.on_user_toggled(|i, disabled| user_act(i, UserAct::SetDisabled(disabled)));
+    ui.on_access_press(|i, act| {
+        access_act(
+            i,
+            match act {
+                UiAccessAct::Submit => AccessAct::Submit,
+                UiAccessAct::CancelEdit => AccessAct::CancelEdit,
+                UiAccessAct::Edit => AccessAct::Edit,
+                UiAccessAct::Delete => AccessAct::Delete,
+                UiAccessAct::Preview => AccessAct::Preview,
+                UiAccessAct::Browse => AccessAct::Browse,
+                UiAccessAct::Enter => AccessAct::Enter,
+                UiAccessAct::Up => AccessAct::Up,
+                UiAccessAct::Use => AccessAct::Use,
+                UiAccessAct::Close => AccessAct::Close,
+            },
+        )
+    });
+    ui.on_access_edited(|i, text| access_act(i, AccessAct::Edited(text.into())));
+    ui.on_access_selected(|i, choice| access_act(i, AccessAct::Chosen(choice.max(0) as usize)));
     ui.on_close_confirmed(|| dispatch(Some(Ev::CloseConfirmed)));
     ui.on_close_cancelled(|| dispatch(Some(Ev::CloseCancelled)));
     ui.on_external_reload(|| dispatch(Some(Ev::ExternalChangeReload)));
@@ -512,6 +543,23 @@ fn user_act(index: i32, act: UserAct) {
     dispatch(event);
 }
 
+/// What a control on line `index` of the Access rules part does: a model
+/// event, or an edit of its rule form (rendered again either way).
+fn access_act(index: i32, act: AccessAct) {
+    let event = OPEN.with(|o| {
+        let mut o = o.borrow_mut();
+        let open = o.as_mut()?;
+        let target = open
+            .access_shown
+            .get(usize::try_from(index).ok()?)?
+            .0
+            .clone();
+        let view = open.model.view();
+        open.access.act(&target, act, &view)
+    });
+    dispatch(event);
+}
+
 /// Sends the model event a control on line `index` stands for.
 fn line_event(index: i32, event: impl FnOnce(RowRef) -> Option<Ev>) {
     let row = OPEN.with(|o| {
@@ -542,6 +590,7 @@ fn dispatch(event: Option<Ev>) {
         if let Some(event) = event {
             open.admin.observe(&event);
             open.users.observe(&event);
+            open.access.observe(&event);
             open.model.send(event);
         }
         let mut view = open.model.view();
@@ -672,6 +721,15 @@ fn render(open: &mut Open, view: &model::ViewState) {
         users_shown.iter().map(|(_, l)| user_line_data(l)).collect(),
     );
     open.users_shown = users_shown;
+    let access_shown = open.access.lines(view);
+    sync_rows(
+        &open.access_lines,
+        access_shown
+            .iter()
+            .map(|(_, l)| access_line_data(l))
+            .collect(),
+    );
+    open.access_shown = access_shown;
     sync_rows(
         &open.servers,
         view.servers
@@ -760,6 +818,53 @@ fn update_props(block: Option<&UpdateBlock>) -> UpdateProps {
         last: text(|u| &u.last),
         last_errors: text(|u| &u.last_errors),
         failure: text(|u| &u.failure),
+    }
+}
+
+fn access_line_data(l: &AccessLine) -> AccessLineData {
+    AccessLineData {
+        kind: match l.kind {
+            AccessKind::Server => UiAccessKind::Server,
+            AccessKind::UserChoice => UiAccessKind::UserChoice,
+            AccessKind::DatabaseFilter => UiAccessKind::DatabaseFilter,
+            AccessKind::Error => UiAccessKind::Error,
+            AccessKind::Managed => UiAccessKind::Managed,
+            AccessKind::Explain => UiAccessKind::Explain,
+            AccessKind::Rule => UiAccessKind::Rule,
+            AccessKind::FormHeader => UiAccessKind::FormHeader,
+            AccessKind::FormDatabase => UiAccessKind::FormDatabase,
+            AccessKind::FormPath => UiAccessKind::FormPath,
+            AccessKind::FormEffect => UiAccessKind::FormEffect,
+            AccessKind::FormPermission => UiAccessKind::FormPermission,
+            AccessKind::FormTools => UiAccessKind::FormTools,
+            AccessKind::PreviewTools => UiAccessKind::PreviewTools,
+            AccessKind::PreviewDatabase => UiAccessKind::PreviewDatabase,
+            AccessKind::PreviewNode => UiAccessKind::PreviewNode,
+            AccessKind::PickerHeader => UiAccessKind::PickerHeader,
+            AccessKind::PickerChild => UiAccessKind::PickerChild,
+            AccessKind::PickerNote => UiAccessKind::PickerNote,
+        },
+        text: l.text.clone().into(),
+        note: l.note.clone().into(),
+        error: l.error.clone().into(),
+        choices: slint::ModelRc::new(slint::VecModel::from(
+            l.choices
+                .iter()
+                .map(|c| c.clone().into())
+                .collect::<Vec<slint::SharedString>>(),
+        )),
+        choice: l.choice as i32,
+        enabled: l.enabled,
+        loading: l.loading,
+        picker_open: l.picker_open,
+        can_browse: l.can_browse,
+        can_go_up: l.can_go_up,
+        denied: l.denied,
+        editing: l.editing,
+        saves: l.saves,
+        depth: l.depth as i32,
+        database: l.database.clone().into(),
+        status: l.status.clone().into(),
     }
 }
 

@@ -33,6 +33,33 @@ export struct UserLineData {
     can-reset: bool,
 }
 
+// Which controls a line of the Server administration Access rules part has
+// (see settings_access_rows.rs).
+export enum AccessKind { server, user-choice, database-filter, error, managed, explain, rule, form-header, form-database, form-path, form-effect, form-permission, form-tools, preview-tools, preview-database, preview-node, picker-header, picker-child, picker-note }
+
+// What a button of an Access rules line asks for.
+export enum AccessAct { submit, cancel-edit, edit, delete, preview, browse, enter, up, use, close }
+
+export struct AccessLineData {
+    kind: AccessKind,
+    text: string,
+    note: string,
+    error: string,
+    choices: [string],
+    choice: int,
+    enabled: bool,
+    loading: bool,
+    picker-open: bool,
+    can-browse: bool,
+    can-go-up: bool,
+    denied: bool,
+    editing: bool,
+    saves: bool,
+    depth: int,
+    database: string,
+    status: string,
+}
+
 // What a button of an admin line asks for.
 export enum AdminAct { remove, add, preset, update-all, update-now, stop, refresh, new-database, edit, delete, confirm, keep, add-root, save, cancel }
 
@@ -101,6 +128,23 @@ component SyncedCombo inherits ComboBox {
     in property <int> value;
     init => { self.current-index = self.value; }
     changed value => { self.current-index = self.value; }
+}
+
+// A label and a chooser.
+component LabelledCombo inherits HorizontalLayout {
+    in property <string> label;
+    in property <[string]> choices;
+    in property <int> value;
+    in property <bool> combo-enabled: true;
+    callback selected(int);
+    spacing: 6px;
+    Text { text: root.label; vertical-alignment: center; min-width: 80px; }
+    SyncedCombo {
+        enabled: root.combo-enabled;
+        model: root.choices;
+        value: root.value;
+        selected(_) => { root.selected(self.current-index); }
+    }
 }
 
 component SyncedCheck inherits CheckBox {
@@ -228,6 +272,7 @@ export component SettingsWindow inherits Window {
     in property <[SettingsLine]> lines;
     in property <[AdminLineData]> admin-lines;
     in property <[UserLineData]> user-lines;
+    in property <[AccessLineData]> access-lines;
     in property <string> form-errors;
     in property <bool> apply-enabled;
     in property <[ServerRowData]> servers;
@@ -277,6 +322,9 @@ export component SettingsWindow inherits Window {
     callback user-press(int, UserAct);
     callback user-edited(int, string);
     callback user-toggled(int, bool);
+    callback access-press(int, AccessAct);
+    callback access-edited(int, string);
+    callback access-selected(int, int);
     callback close-confirmed();
     callback close-cancelled();
     callback external-reload();
@@ -768,6 +816,100 @@ export component SettingsWindow inherits Window {
                     Text { text: "Password"; vertical-alignment: center; min-width: 80px; }
                     SyncedEdit { input-type: password; value: line.text; edited(t) => { root.user-edited(i, t); } accepted => { root.user-press(i, UserAct.submit); } }
                     Button { text: "Add User"; primary: true; clicked => { root.user-press(i, UserAct.submit); } }
+                }
+            }
+            if root.access-lines.length > 0 : Text { text: "Access rules"; font-weight: 700; }
+            for line[i] in root.access-lines : VerticalLayout {
+                spacing: 2px;
+                if line.kind == AccessKind.server : Text { text: line.text; overflow: elide; }
+                if line.kind == AccessKind.user-choice : LabelledCombo {
+                    label: "User";
+                    choices: line.choices;
+                    value: line.choice;
+                    selected(c) => { root.access-selected(i, c); }
+                }
+                if line.kind == AccessKind.database-filter : LabelledCombo {
+                    label: "Database";
+                    choices: line.choices;
+                    value: line.choice;
+                    selected(c) => { root.access-selected(i, c); }
+                }
+                if line.kind == AccessKind.error : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
+                if line.kind == AccessKind.managed : Text { text: line.text; font-size: 11px; color: Pal.warn; wrap: word-wrap; }
+                if line.kind == AccessKind.explain : Text { text: line.text; font-size: 11px; color: Pal.muted; wrap: word-wrap; }
+                if line.kind == AccessKind.rule : VerticalLayout {
+                    spacing: 1px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: line.text; font-weight: line.editing ? 700 : 400; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                        Button { text: "Edit"; enabled: line.enabled; clicked => { root.access-press(i, AccessAct.edit); } }
+                        Button { text: "Delete"; enabled: line.enabled; clicked => { root.access-press(i, AccessAct.delete); } }
+                    }
+                    if line.note != "" : Text { text: line.note; font-size: 11px; color: Pal.muted; wrap: word-wrap; }
+                }
+                if line.kind == AccessKind.form-header : Text { text: line.saves ? "Edit the rule" : "Add a rule"; font-weight: 700; }
+                if line.kind == AccessKind.form-database : LabelledCombo {
+                    label: "Database";
+                    combo-enabled: line.enabled;
+                    choices: line.choices;
+                    value: line.choice;
+                    selected(c) => { root.access-selected(i, c); }
+                }
+                if line.kind == AccessKind.form-path : HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: "Path"; vertical-alignment: center; min-width: 80px; }
+                    SyncedEdit { enabled: line.enabled; placeholder-text: "empty: the whole Database"; value: line.text; edited(t) => { root.access-edited(i, t); } }
+                    Button { text: "Folder\u{2026}"; enabled: line.can-browse && !line.picker-open; clicked => { root.access-press(i, AccessAct.browse); } }
+                }
+                if line.kind == AccessKind.form-effect : LabelledCombo {
+                    label: "Effect";
+                    combo-enabled: line.enabled;
+                    choices: line.choices;
+                    value: line.choice;
+                    selected(c) => { root.access-selected(i, c); }
+                }
+                if line.kind == AccessKind.form-permission : LabelledCombo {
+                    label: "Permission";
+                    combo-enabled: line.enabled;
+                    choices: line.choices;
+                    value: line.choice;
+                    selected(c) => { root.access-selected(i, c); }
+                }
+                if line.kind == AccessKind.form-tools : HorizontalLayout {
+                    spacing: 6px;
+                    Button { text: line.saves ? "Save rule" : "Add rule"; enabled: line.enabled; primary: true; clicked => { root.access-press(i, AccessAct.submit); } }
+                    if line.saves : Button { text: "Cancel"; clicked => { root.access-press(i, AccessAct.cancel-edit); } }
+                }
+                if line.kind == AccessKind.picker-header : HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: line.database + ": " + line.text; font-weight: 700; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                    if line.loading : Text { text: "Loading\u{2026}"; vertical-alignment: center; font-size: 11px; color: Pal.muted; }
+                    Button { text: "Up"; enabled: line.can-go-up; clicked => { root.access-press(i, AccessAct.up); } }
+                    Button { text: "Use this folder"; primary: true; clicked => { root.access-press(i, AccessAct.use); } }
+                    Button { text: "Close"; clicked => { root.access-press(i, AccessAct.close); } }
+                }
+                if line.kind == AccessKind.picker-child : HorizontalLayout {
+                    spacing: 6px;
+                    padding-left: 16px;
+                    Text { text: line.text; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                    Button { text: "Open"; clicked => { root.access-press(i, AccessAct.enter); } }
+                }
+                if line.kind == AccessKind.picker-note : VerticalLayout {
+                    padding-left: 16px;
+                    if line.text != "" : Text { text: line.text; font-size: 11px; color: Pal.warn; wrap: word-wrap; }
+                    if line.error != "" : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
+                }
+                if line.kind == AccessKind.preview-tools : HorizontalLayout {
+                    spacing: 6px;
+                    Button { text: "Preview"; enabled: line.enabled; clicked => { root.access-press(i, AccessAct.preview); } }
+                    if line.loading : Text { text: "Loading\u{2026}"; vertical-alignment: center; font-size: 11px; color: Pal.muted; }
+                }
+                if line.kind == AccessKind.preview-database : Text { text: line.text; font-weight: 700; wrap: word-wrap; }
+                if line.kind == AccessKind.preview-node : HorizontalLayout {
+                    spacing: 6px;
+                    padding-left: 16px + line.depth * 16px;
+                    Text { text: line.text; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
+                    Text { text: line.status; font-size: 11px; color: line.denied ? Pal.error : Pal.muted; vertical-alignment: center; width: 190px; }
                 }
             }
         }
