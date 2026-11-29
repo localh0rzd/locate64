@@ -744,7 +744,8 @@ fn leaves_root_filesystem(one_filesystem: bool, root_device: u64, directory_devi
 /// must then be the one looked at. A component that is missing under its NFC
 /// spelling is looked up by the one directory name that has that NFC form
 /// (several such names refuse: none is the right one). The Root's exclusions
-/// are matched against the names as found on disk, like the scan does, and a
+/// are matched against the names as found on disk, like the scan does, even
+/// where a normalizing filesystem finds a name under another spelling, and a
 /// directory on another filesystem counts as missing under `one_filesystem`.
 #[cfg(unix)]
 fn open_beneath(
@@ -820,14 +821,28 @@ fn open_beneath(
         let mut name = CString::new(*segment).map_err(|_| OpenFailure::Refused)?;
         let st = match look(&dir, &name) {
             Err(OpenFailure::Missing) => {
-                let mut matches = nfc_matches(&dir, segment)?;
+                let mut matches = nfc_matches(&dir, &locate64_core::nfc(segment))?;
                 if matches.len() > 1 {
                     return Err(OpenFailure::Refused);
                 }
                 name = matches.pop().ok_or(OpenFailure::Missing)?;
                 look(&dir, &name)?
             }
-            other => other?,
+            Ok(st) if segment.is_ascii() => st,
+            Ok(_) => {
+                // a normalizing filesystem (ZFS `normalization=formD`, APFS)
+                // finds a name under spellings other than the one on disk,
+                // and the exclusions must see the one on disk
+                let mut matches = nfc_matches(&dir, &locate64_core::nfc(segment))?;
+                if !matches.contains(&name) {
+                    if matches.len() > 1 {
+                        return Err(OpenFailure::Refused);
+                    }
+                    name = matches.pop().ok_or(OpenFailure::Missing)?;
+                }
+                look(&dir, &name)?
+            }
+            Err(other) => return Err(other),
         };
         // the name on disk, which is what the scan matched its exclusions on
         let Ok(disk_name) = name.to_str() else {

@@ -585,8 +585,16 @@ async fn unicode_spellings_are_matched_by_nfc_and_ambiguity_is_refused() {
     let r = h.fetch("/pub/cafe\u{301}.txt").await;
     assert_eq!(r.status(), 200);
     assert_eq!(r.text().await.unwrap(), "nfd");
-    // two on-disk spellings of the one NFC name: neither is guessed
-    assert_eq!(h.fetch("/pub/\u{1ec7}.txt").await.status(), 404);
+    // two on-disk spellings of the one NFC name: neither is guessed. A
+    // normalizing filesystem (ZFS `normalization=formD`, APFS) cannot hold
+    // both, and its one file is served.
+    let spellings = std::fs::read_dir(&h.scan)
+        .unwrap()
+        .flatten()
+        .filter(|e| locate64_core::nfc(e.file_name().to_str().unwrap_or("")) == "\u{1ec7}.txt")
+        .count();
+    let expected = if spellings > 1 { 404 } else { 200 };
+    assert_eq!(h.fetch("/pub/\u{1ec7}.txt").await.status(), expected);
 }
 
 #[tokio::test]
