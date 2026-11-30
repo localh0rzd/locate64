@@ -581,10 +581,21 @@ export component SettingsWindow inherits Window {
             }
 
             Text { text: "Add a Server"; font-weight: 700; }
-            url-field := LineEdit { placeholder-text: "http://server.example"; }
+            // Return in URL / User name moves focus to the next field (it does not
+            // submit); Return in Password signs in, like the button, unless disabled.
+            url-field := LineEdit { placeholder-text: "http://server.example"; accepted => { user-field.focus(); } }
             if root.url-error != "" : Text { text: root.url-error; color: Pal.error; }
-            user-field := LineEdit { placeholder-text: "User name"; }
-            password-field := LineEdit { placeholder-text: "Password"; input-type: password; }
+            user-field := LineEdit { placeholder-text: "User name"; accepted => { password-field.focus(); } }
+            password-field := LineEdit {
+                placeholder-text: "Password";
+                input-type: password;
+                accepted => {
+                    if (root.sign-in-enabled) {
+                        root.sign-in(url-field.text, user-field.text, password-field.text);
+                        password-field.text = "";
+                    }
+                }
+            }
             if root.token-note != "" : Text { text: root.token-note; font-size: 11px; wrap: word-wrap; }
             if root.sign-in-error != "" : Text { text: root.sign-in-error; color: Pal.error; wrap: word-wrap; }
             Button {
