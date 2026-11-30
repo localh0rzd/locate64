@@ -425,7 +425,8 @@ pub fn progress_servers(view: &ViewState) -> Vec<String> {
         .collect()
 }
 
-fn server_of<'a>(view: &'a ViewState, server: &str) -> Option<&'a AdminServerView> {
+/// The administered Server `server` in the view.
+pub(crate) fn server_of<'a>(view: &'a ViewState, server: &str) -> Option<&'a AdminServerView> {
     view.admin
         .as_ref()?
         .servers

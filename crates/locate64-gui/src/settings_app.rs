@@ -3,16 +3,16 @@
 
 use crate::{
     AccessAct as UiAccessAct, AccessKind as UiAccessKind, AccessLineData, AdminAct,
-    AdminKind as UiAdminKind, AdminLineData, LineKind as UiKind, Preset, ServerRowData,
-    SettingsLine, SettingsWindow, UpdateFieldData, UserAct as UiUserAct, UserKind as UiUserKind,
-    UserLineData,
+    AdminKind as UiAdminKind, AdminLineData, CredAct as UiCredAct, CredKind as UiCredKind,
+    CredLineData, LineKind as UiKind, Preset, ServerRowData, SettingsLine, SettingsWindow,
+    UpdateFieldData, UserAct as UiUserAct, UserKind as UiUserKind, UserLineData,
 };
 use locate64_core::settings_window::{
     self as model, ExcludePreset, Platform, Secret, SettingsWindowCommand,
     SettingsWindowEvent as Ev,
 };
 use locate64_gui::config_watch::{ConfigPoller, watch};
-use locate64_gui::desktop::{NativePlatform, native_locale};
+use locate64_gui::desktop::{DesktopPlatform, NativePlatform, native_locale};
 use locate64_gui::format::{
     STOP_CONFIRM_TEXT, STOP_KEEP_TEXT, connection_text, database_removal_prompt, message_text,
     remove_prompt, server_title, sign_in_button_text, stop_prompt,
@@ -23,6 +23,9 @@ use locate64_gui::server::HttpTransport;
 use locate64_gui::settings::{NativeFolderDialog, SettingsHost, device_name, read_config_text};
 use locate64_gui::settings_access_rows::{AccessAct, AccessKind, AccessLine, AccessRef, AccessUi};
 use locate64_gui::settings_admin_rows::{Act, AdminKind, AdminLine, AdminRef, AdminUi};
+use locate64_gui::settings_credentials_rows::{
+    CredAct, CredKind, CredLine, CredRef, CredentialsUi,
+};
 use locate64_gui::settings_rows::{
     Line, LineKind, RowRef, UpdateBlock, confirmed_stop, lines, stop_step,
 };
@@ -65,6 +68,11 @@ struct Open {
     /// The Access rules part's rule form.
     access: AccessUi,
     user_lines: Rc<VecModel<UserLineData>>,
+    /// What each line of the credentials part stands for.
+    cred_shown: Vec<(CredRef, CredLine)>,
+    /// The credentials part's clipboard note.
+    cred: CredentialsUi,
+    cred_lines: Rc<VecModel<CredLineData>>,
     /// What each line of the Users part stands for.
     users_shown: Vec<(UserRef, UserLine)>,
     /// The Users part's add form and open password reset.
@@ -240,6 +248,8 @@ pub fn open(env: &Environment) {
     ui.set_admin_lines(admin_lines.clone().into());
     let user_lines = Rc::new(VecModel::default());
     ui.set_user_lines(user_lines.clone().into());
+    let cred_lines = Rc::new(VecModel::default());
+    ui.set_cred_lines(cred_lines.clone().into());
     let access_lines = Rc::new(VecModel::default());
     ui.set_access_lines(access_lines.clone().into());
     wire(&ui);
@@ -277,6 +287,9 @@ pub fn open(env: &Environment) {
             access_shown: Vec::new(),
             access: AccessUi::default(),
             user_lines,
+            cred_shown: Vec::new(),
+            cred: CredentialsUi::default(),
+            cred_lines,
             users_shown: Vec::new(),
             users: UsersUi::default(),
             _progress_timer: progress_timer,
@@ -437,6 +450,13 @@ fn wire(ui: &SettingsWindow) {
     });
     ui.on_user_edited(|i, text| user_act(i, UserAct::Edited(text.into())));
     ui.on_user_toggled(|i, disabled| user_act(i, UserAct::SetDisabled(disabled)));
+    ui.on_cred_press(|i, act| match act {
+        UiCredAct::Open => cred_act(i, CredAct::Open),
+        UiCredAct::Remove => cred_act(i, CredAct::Remove),
+        UiCredAct::SignInLink => cred_act(i, CredAct::SignInLink),
+        UiCredAct::Dismiss => cred_act(i, CredAct::Dismiss),
+        UiCredAct::Copy => cred_copy(i),
+    });
     ui.on_access_press(|i, act| {
         access_act(
             i,
@@ -541,6 +561,47 @@ fn user_act(index: i32, act: UserAct) {
         open.users.act(&target, act, &view)
     });
     dispatch(event);
+}
+
+/// What a control on line `index` of the credentials part does: a model
+/// event.
+fn cred_act(index: i32, act: CredAct) {
+    let event = OPEN.with(|o| {
+        let mut o = o.borrow_mut();
+        let open = o.as_mut()?;
+        let target = open.cred_shown.get(usize::try_from(index).ok()?)?.0.clone();
+        let view = open.model.view();
+        open.cred.act(&target, act, &view)
+    });
+    dispatch(event);
+}
+
+/// The platform that copies, kept for the whole run: on X11 the clipboard's
+/// content dies with its owner.
+static CLIPBOARD: std::sync::OnceLock<NativePlatform> = std::sync::OnceLock::new();
+
+/// The sign-in link's Copy: its URL goes to the clipboard the way the other
+/// windows copy text; the window shows how it went.
+fn cred_copy(index: i32) {
+    OPEN.with(|o| {
+        let mut o = o.borrow_mut();
+        let Some(open) = o.as_mut() else { return };
+        let Some(target) = usize::try_from(index)
+            .ok()
+            .and_then(|i| open.cred_shown.get(i))
+            .map(|(t, _)| t.clone())
+        else {
+            return;
+        };
+        let view = open.model.view();
+        open.cred.copy(&target, &view, |text| {
+            CLIPBOARD
+                .get_or_init(NativePlatform::default)
+                .copy_paths(text)
+                .is_ok()
+        });
+    });
+    dispatch(None);
 }
 
 /// What a control on line `index` of the Access rules part does: a model
@@ -721,6 +782,12 @@ fn render(open: &mut Open, view: &model::ViewState) {
         users_shown.iter().map(|(_, l)| user_line_data(l)).collect(),
     );
     open.users_shown = users_shown;
+    let cred_shown = open.cred.lines(view);
+    sync_rows(
+        &open.cred_lines,
+        cred_shown.iter().map(|(_, l)| cred_line_data(l)).collect(),
+    );
+    open.cred_shown = cred_shown;
     let access_shown = open.access.lines(view);
     sync_rows(
         &open.access_lines,
@@ -865,6 +932,30 @@ fn access_line_data(l: &AccessLine) -> AccessLineData {
         depth: l.depth as i32,
         database: l.database.clone().into(),
         status: l.status.clone().into(),
+    }
+}
+
+fn cred_line_data(l: &CredLine) -> CredLineData {
+    CredLineData {
+        kind: match l.kind {
+            CredKind::Server => UiCredKind::Server,
+            CredKind::User => UiCredKind::User,
+            CredKind::Error => UiCredKind::Error,
+            CredKind::Heading => UiCredKind::Heading,
+            CredKind::Note => UiCredKind::Note,
+            CredKind::Token => UiCredKind::Token,
+            CredKind::Session => UiCredKind::Session,
+            CredKind::Link => UiCredKind::Link,
+        },
+        text: l.text.clone().into(),
+        note: l.note.clone().into(),
+        error: l.error.clone().into(),
+        prompt: l.prompt.clone().into(),
+        copy_note: l.copy_note.clone().into(),
+        selected: l.selected,
+        busy: l.busy,
+        can_link: l.can_link,
+        open_label: l.open_label.clone().into(),
     }
 }
 

@@ -30,6 +30,7 @@ pub mod server;
 pub mod settings;
 pub mod settings_access_rows;
 pub mod settings_admin_rows;
+pub mod settings_credentials_rows;
 pub mod settings_rows;
 pub mod settings_users_rows;
 #[cfg(unix)]

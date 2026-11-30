@@ -23,6 +23,7 @@ mod server;
 mod settings;
 mod settings_access_rows;
 mod settings_admin_rows;
+mod settings_credentials_rows;
 mod settings_rows;
 mod settings_users_rows;
 mod single_instance;

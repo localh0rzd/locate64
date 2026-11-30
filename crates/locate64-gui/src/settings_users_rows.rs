@@ -5,8 +5,9 @@
 //! or reset, and every error, comes from the model's view.
 
 use crate::format::{message_text, user_delete_prompt, user_detail};
+use crate::settings_admin_rows::server_of;
 use locate64_core::settings_window::{
-    AdminCall, AdminServerView, AdminUserView, Secret, SettingsWindowEvent as Ev, ViewState,
+    AdminCall, AdminUserView, Secret, SettingsWindowEvent as Ev, ViewState,
 };
 use std::collections::{BTreeMap, HashSet};
 
@@ -141,14 +142,6 @@ pub struct UsersUi {
     add: BTreeMap<String, AddForm>,
     reset: Option<ResetForm>,
     requested: HashSet<String>,
-}
-
-fn server_of<'a>(view: &'a ViewState, server: &str) -> Option<&'a AdminServerView> {
-    view.admin
-        .as_ref()?
-        .servers
-        .iter()
-        .find(|s| s.server == server)
 }
 
 fn user_of<'a>(view: &'a ViewState, server: &str, name: &str) -> Option<&'a AdminUserView> {

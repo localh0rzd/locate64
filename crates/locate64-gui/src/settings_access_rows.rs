@@ -11,9 +11,10 @@ use crate::format::{
     access_permission_index, access_permission_labels, access_preview_node, access_preview_text,
     access_rule_text, message_text,
 };
+use crate::settings_admin_rows::server_of;
 use locate64_core::settings_window::{
     AccessAction, AccessEffect, AccessPermission, AccessRuleView, AccessView, AdminCall,
-    AdminServerView, PreviewNodeKind, SettingsWindowEvent as Ev, ViewState,
+    PreviewNodeKind, SettingsWindowEvent as Ev, ViewState,
 };
 use std::collections::BTreeMap;
 
@@ -221,14 +222,6 @@ impl Form {
 #[derive(Debug, Default)]
 pub struct AccessUi {
     forms: BTreeMap<String, Form>,
-}
-
-fn server_of<'a>(view: &'a ViewState, server: &str) -> Option<&'a AdminServerView> {
-    view.admin
-        .as_ref()?
-        .servers
-        .iter()
-        .find(|s| s.server == server)
 }
 
 fn rule_of(access: &AccessView, id: i64) -> Option<&AccessRuleView> {

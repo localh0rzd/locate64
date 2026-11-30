@@ -33,6 +33,26 @@ export struct UserLineData {
     can-reset: bool,
 }
 
+// Which controls a line of the Server administration tokens, sessions and
+// sign-in links part has (see settings_credentials_rows.rs).
+export enum CredKind { server, user, error, heading, note, token, session, link }
+
+// What a button of such a line asks for.
+export enum CredAct { open, remove, sign-in-link, dismiss, copy }
+
+export struct CredLineData {
+    kind: CredKind,
+    text: string,
+    note: string,
+    error: string,
+    prompt: string,
+    copy-note: string,
+    selected: bool,
+    busy: bool,
+    can-link: bool,
+    open-label: string,
+}
+
 // Which controls a line of the Server administration Access rules part has
 // (see settings_access_rows.rs).
 export enum AccessKind { server, user-choice, database-filter, error, managed, explain, rule, form-header, form-database, form-path, form-effect, form-permission, form-tools, preview-tools, preview-database, preview-node, picker-header, picker-child, picker-note }
@@ -273,6 +293,7 @@ export component SettingsWindow inherits Window {
     in property <[AdminLineData]> admin-lines;
     in property <[UserLineData]> user-lines;
     in property <[AccessLineData]> access-lines;
+    in property <[CredLineData]> cred-lines;
     in property <string> form-errors;
     in property <bool> apply-enabled;
     in property <[ServerRowData]> servers;
@@ -322,6 +343,7 @@ export component SettingsWindow inherits Window {
     callback user-press(int, UserAct);
     callback user-edited(int, string);
     callback user-toggled(int, bool);
+    callback cred-press(int, CredAct);
     callback access-press(int, AccessAct);
     callback access-edited(int, string);
     callback access-selected(int, int);
@@ -816,6 +838,44 @@ export component SettingsWindow inherits Window {
                     Text { text: "Password"; vertical-alignment: center; min-width: 80px; }
                     SyncedEdit { input-type: password; value: line.text; edited(t) => { root.user-edited(i, t); } accepted => { root.user-press(i, UserAct.submit); } }
                     Button { text: "Add User"; primary: true; clicked => { root.user-press(i, UserAct.submit); } }
+                }
+            }
+            if root.cred-lines.length > 0 : Text { text: "Tokens and sessions"; font-weight: 700; }
+            for line[i] in root.cred-lines : VerticalLayout {
+                spacing: 2px;
+                if line.kind == CredKind.server : Text { text: line.text; overflow: elide; }
+                if line.kind == CredKind.link : Rectangle {
+                    border-width: 1px;
+                    border-color: Pal.muted;
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 4px;
+                        Text { text: line.prompt; font-weight: 700; wrap: word-wrap; }
+                        Text { text: line.text; wrap: word-wrap; }
+                        Text { text: line.note; font-size: 11px; color: Pal.muted; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Button { text: "Copy"; clicked => { root.cred-press(i, CredAct.copy); } }
+                            Button { text: "Close"; primary: true; clicked => { root.cred-press(i, CredAct.dismiss); } }
+                            if line.copy-note != "" : Text { text: line.copy-note; vertical-alignment: center; font-size: 11px; color: Pal.muted; }
+                        }
+                    }
+                }
+                if line.kind == CredKind.user : HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: line.text; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                    if line.busy : Text { text: "Loading\u{2026}"; vertical-alignment: center; font-size: 11px; color: Pal.muted; }
+                    Button { text: line.open-label; enabled: !line.busy; clicked => { root.cred-press(i, CredAct.open); } }
+                    if line.can-link : Button { text: "Sign-in link"; clicked => { root.cred-press(i, CredAct.sign-in-link); } }
+                }
+                if line.kind == CredKind.error : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
+                if line.kind == CredKind.heading : Text { text: line.text; font-size: 11.5px; color: Pal.muted; }
+                if line.kind == CredKind.note : Text { text: line.text; font-size: 11px; color: Pal.muted; }
+                if line.kind == CredKind.token || line.kind == CredKind.session : HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: line.text; vertical-alignment: center; overflow: elide; }
+                    Text { text: line.note; font-size: 11.5px; color: Pal.muted; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                    Button { text: line.kind == CredKind.token ? "Revoke" : "End"; clicked => { root.cred-press(i, CredAct.remove); } }
                 }
             }
             if root.access-lines.length > 0 : Text { text: "Access rules"; font-weight: 700; }

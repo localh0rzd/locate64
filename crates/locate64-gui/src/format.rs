@@ -462,6 +462,71 @@ pub fn user_delete_prompt(name: &str) -> String {
     format!("Delete the User {name}? Their sessions and API tokens end too.")
 }
 
+/// The Admin credentials part's "Tokens and sessions" button of a User, and
+/// its Refresh once that User's lists are shown.
+// TODO(fluent)
+pub fn credentials_open_label(selected: bool) -> &'static str {
+    if selected {
+        "Refresh"
+    } else {
+        "Tokens and sessions"
+    }
+}
+
+/// The heading of a User's API token list.
+// TODO(fluent)
+pub const CREDENTIALS_TOKENS_HEADING: &str = "API tokens";
+/// The heading of a User's session list.
+// TODO(fluent)
+pub const CREDENTIALS_SESSIONS_HEADING: &str = "Sessions";
+/// An empty token list.
+// TODO(fluent)
+pub const CREDENTIALS_NO_TOKENS: &str = "No API tokens.";
+/// An empty session list.
+// TODO(fluent)
+pub const CREDENTIALS_NO_SESSIONS: &str = "No sessions.";
+/// The note of a clipboard copy that worked.
+// TODO(fluent)
+pub const CREDENTIALS_COPIED: &str = "Copied.";
+
+/// A Unix timestamp in seconds, as `modified_text` shows it.
+fn unix_text(seconds: u64) -> String {
+    modified_text(i64::try_from(seconds).unwrap_or(i64::MAX))
+}
+
+/// When an API token was made.
+// TODO(fluent)
+pub fn token_created_text(created: u64) -> String {
+    format!("created {}", unix_text(created))
+}
+
+/// When a session expires.
+// TODO(fluent)
+pub fn session_expires_text(expires: u64) -> String {
+    format!("expires {}", unix_text(expires))
+}
+
+/// A session's name: the Server lists only its id.
+// TODO(fluent)
+pub fn session_title(id: i64) -> String {
+    format!("Session {id}")
+}
+
+/// The title of the one-time sign-in link's dialog.
+// TODO(fluent)
+pub fn sign_in_link_title(user: &str) -> String {
+    format!("Sign-in link for {user}")
+}
+
+/// Until when a sign-in link works.
+// TODO(fluent)
+pub fn sign_in_link_expiry_text(expires: u64) -> String {
+    format!(
+        "Works once, until {}. It is not shown again.",
+        unix_text(expires)
+    )
+}
+
 /// The title of the Server Database form.
 // TODO(fluent)
 pub fn database_form_title(editing: Option<&str>) -> String {
