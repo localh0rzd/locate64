@@ -26,27 +26,55 @@ struct Harness {
     clock: Arc<ManualClock>,
 }
 
-/// Holds an Update where a hook runs, until opened.
+/// Holds an Update where a hook runs, until opened. Opens in `Drop`, so a
+/// test that fails while holding an Update does not hang the binary.
 #[derive(Default)]
 struct Gate {
+    shared: Arc<GateShared>,
+}
+
+#[derive(Default)]
+struct GateShared {
     open: std::sync::Mutex<bool>,
     changed: std::sync::Condvar,
+    /// Hook calls that have reached the gate.
+    entered: std::sync::atomic::AtomicUsize,
+}
+
+impl GateShared {
+    fn open(&self) {
+        *self.open.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.changed.notify_all();
+    }
 }
 
 impl Gate {
-    fn hook(self: &Arc<Gate>) -> Arc<dyn Fn(&str) + Send + Sync> {
-        let gate = self.clone();
+    fn hook(&self) -> Arc<dyn Fn(&str) + Send + Sync> {
+        let gate = self.shared.clone();
         Arc::new(move |_| {
-            let mut open = gate.open.lock().unwrap();
+            gate.entered
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut open = gate.open.lock().unwrap_or_else(|e| e.into_inner());
             while !*open {
-                open = gate.changed.wait(open).unwrap();
+                open = gate.changed.wait(open).unwrap_or_else(|e| e.into_inner());
             }
         })
     }
 
     fn open(&self) {
-        *self.open.lock().unwrap() = true;
-        self.changed.notify_all();
+        self.shared.open();
+    }
+
+    fn entered(&self) -> usize {
+        self.shared
+            .entered
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.shared.open();
     }
 }
 
@@ -672,7 +700,7 @@ async fn the_admin_gets_update_detail_and_a_restricted_user_only_the_phase() {
 
 #[tokio::test]
 async fn update_detail_is_not_replayed_after_a_reconnect() {
-    let hold = Arc::new(Gate::default());
+    let hold = Gate::default();
     let h = harness_with(
         EventSettings::default(),
         UpdateSettings {
@@ -715,7 +743,7 @@ async fn update_detail_is_not_replayed_after_a_reconnect() {
 
 #[tokio::test]
 async fn a_stopped_update_sends_update_cancelled_and_no_index_updated() {
-    let hold = Arc::new(Gate::default());
+    let hold = Gate::default();
     let h = harness_with(
         EventSettings::default(),
         UpdateSettings {
@@ -740,4 +768,29 @@ async fn a_stopped_update_sends_update_cancelled_and_no_index_updated() {
 
     let seen = limited.until("update_cancelled").await;
     assert!(!names(&seen).contains(&"update_detail"), "{seen:?}");
+}
+
+#[test]
+fn a_gate_dropped_by_a_failing_test_releases_the_held_hook() {
+    let gate = Gate::default();
+    let hook = gate.hook();
+    let (done, released) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        hook("main");
+        let _ = done.send(());
+    });
+    // the hook is parked in the gate before the "test" fails
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while gate.entered() == 0 {
+        assert!(std::time::Instant::now() < deadline, "the hook never ran");
+        std::thread::yield_now();
+    }
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _gate = gate;
+        panic!("a test assertion failed while the Update was held");
+    }));
+    assert!(failed.is_err());
+    released
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the held hook was not released");
 }

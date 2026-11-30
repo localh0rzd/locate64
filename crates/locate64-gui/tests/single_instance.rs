@@ -59,24 +59,50 @@ fn marker(line: &str) -> Option<String> {
     line.split_once("L64 ").map(|(_, m)| m.trim().to_string())
 }
 
-fn spawn(role: &str, dir: &Path, link: &str, test: &str) -> Child {
+/// A spawned test process, killed and reaped on drop so a failing test
+/// leaves none behind.
+struct KillOnDrop(Child);
+
+impl std::ops::Deref for KillOnDrop {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for KillOnDrop {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn(role: &str, dir: &Path, link: &str, test: &str) -> KillOnDrop {
     // Test names carry this module's path inside the one test binary.
     let test = format!(
         "{}::{test}",
         module_path!().split_once("::").map_or("", |(_, m)| m)
     );
-    Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &test, "--nocapture", "--test-threads=1"])
-        .env("L64_SI_ROLE", role)
-        .env("L64_SI_DIR", dir)
-        .env("L64_SI_LINK", link)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap()
+    KillOnDrop(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture", "--test-threads=1"])
+            .env("L64_SI_ROLE", role)
+            .env("L64_SI_DIR", dir)
+            .env("L64_SI_LINK", link)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    )
 }
 
 /// Waits for the child to exit, killing it after `WAIT`; its `L64 ` lines.
-fn finish(mut child: Child) -> (bool, Vec<String>) {
+fn finish(mut child: KillOnDrop) -> (bool, Vec<String>) {
     let out = child.stdout.take().unwrap();
     let reader = std::thread::spawn(move || {
         BufReader::new(out)

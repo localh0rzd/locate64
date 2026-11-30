@@ -17,9 +17,14 @@ use std::time::Duration;
 const T0: u64 = 1_767_225_600;
 
 /// Lets a test hold Updates at the point where they are about to scan, and
-/// release them one by one.
-#[derive(Default)]
+/// release them one by one. Dropping it lets every Update through, so a test
+/// that fails while holding Updates does not hang the binary.
 struct Gate {
+    shared: Arc<GateShared>,
+}
+
+#[derive(Default)]
+struct GateShared {
     state: Mutex<GateState>,
     changed: Condvar,
 }
@@ -31,18 +36,26 @@ struct GateState {
     entered: Vec<String>,
 }
 
+impl GateShared {
+    fn state(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 impl Gate {
-    fn closed() -> Arc<Gate> {
-        let g = Gate::default();
-        g.state.lock().unwrap().permits = Some(0);
-        Arc::new(g)
+    fn closed() -> Gate {
+        let g = GateShared::default();
+        g.state().permits = Some(0);
+        Gate {
+            shared: Arc::new(g),
+        }
     }
 
     /// The hook to give the Server.
-    fn hook(self: &Arc<Gate>) -> Arc<dyn Fn(&str) + Send + Sync> {
-        let gate = self.clone();
+    fn hook(&self) -> Arc<dyn Fn(&str) + Send + Sync> {
+        let gate = self.shared.clone();
         Arc::new(move |database: &str| {
-            let mut s = gate.state.lock().unwrap();
+            let mut s = gate.state();
             s.entered.push(database.to_string());
             gate.changed.notify_all();
             loop {
@@ -52,21 +65,53 @@ impl Gate {
                         s.permits = Some(n - 1);
                         return;
                     }
-                    Some(_) => s = gate.changed.wait(s).unwrap(),
+                    Some(_) => s = gate.changed.wait(s).unwrap_or_else(|e| e.into_inner()),
                 }
             }
         })
     }
 
     fn allow(&self, n: usize) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.shared.state();
         s.permits = Some(s.permits.unwrap_or(0) + n);
-        self.changed.notify_all();
+        self.shared.changed.notify_all();
     }
 
     fn entered(&self) -> Vec<String> {
-        self.state.lock().unwrap().entered.clone()
+        self.shared.state().entered.clone()
     }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.shared.state().permits = None;
+        self.shared.changed.notify_all();
+    }
+}
+
+#[test]
+fn a_gate_dropped_by_a_failing_test_releases_the_held_updates() {
+    let gate = Gate::closed();
+    let hook = gate.hook();
+    let (done, released) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        hook("main");
+        let _ = done.send(());
+    });
+    // the hook is parked in the gate before the "test" fails
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while gate.entered().len() != 1 {
+        assert!(std::time::Instant::now() < deadline, "the hook never ran");
+        std::thread::yield_now();
+    }
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _gate = gate;
+        panic!("a test assertion failed while the Update was held");
+    }));
+    assert!(failed.is_err());
+    released
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the held Update was not released");
 }
 
 struct Harness {

@@ -660,6 +660,14 @@ mod streaming {
         assert_eq!(*fake.lines_read.lock().unwrap(), 2, "header and one batch");
     }
 
+    struct CancelOnDrop<F: Fn()>(F);
+
+    impl<F: Fn()> Drop for CancelOnDrop<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+
     #[test]
     fn cancelling_ends_a_stream_that_has_gone_silent_promptly() {
         use std::sync::atomic::Ordering;
@@ -674,12 +682,15 @@ mod streaming {
                 s.run(1, &id, "q", Order::Ranked, &mut |e| events.push(e));
                 events
             });
+            // Cancels when dropped, so a failed wait does not leave the
+            // scope joining a stream that stays silent for ever.
+            let cancel = CancelOnDrop(|| s.cancel(1, &id));
             // Wait until the stream is open and silent.
             while *fake.lines_read.lock().unwrap() < 2 {
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 assert!(started.elapsed().as_secs() < 5, "the stream never opened");
             }
-            s.cancel(1, &id);
+            drop(cancel);
             run.join().unwrap()
         });
         assert!(

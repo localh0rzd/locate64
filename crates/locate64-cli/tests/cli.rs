@@ -208,17 +208,42 @@ fn update_refuses_while_locked_unless_wait_is_given() {
     assert_eq!(refused.status.code(), Some(2));
     assert!(stderr(&refused).contains("running"), "{}", stderr(&refused));
 
-    let mut waiting = env
-        .command(&["update", "--wait"])
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut waiting = KillOnDrop(
+        env.command(&["update", "--wait"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     // There is no event to wait on for "still blocked": give the child time
     // to reach the lock, then check it has not finished.
     std::thread::sleep(std::time::Duration::from_millis(400));
     assert!(waiting.try_wait().unwrap().is_none(), "should still wait");
     drop(lock);
     assert_eq!(waiting.wait().unwrap().code(), Some(0));
+}
+
+/// A spawned child that is killed and reaped when the test ends, however it
+/// ends, so a failing assertion leaves no process behind.
+struct KillOnDrop(std::process::Child);
+
+impl std::ops::Deref for KillOnDrop {
+    type Target = std::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for KillOnDrop {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 fn hold_lock(env: &Env) -> fs::File {
@@ -281,16 +306,15 @@ fn a_stopped_update_reports_cancelled_and_exits_130() {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
-    /// Leaves no child behind on any failure path: frees the FIFO, kills, reaps.
-    struct Guard(std::process::Child, PathBuf);
+    /// Leaves no child behind on any failure path: frees the FIFO, then
+    /// kills and reaps (the `KillOnDrop` field drops after this runs).
+    struct Guard(KillOnDrop, PathBuf);
     impl Drop for Guard {
         fn drop(&mut self) {
             let _ = fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NONBLOCK)
                 .open(&self.1);
-            let _ = self.0.kill();
-            let _ = self.0.wait();
         }
     }
 
@@ -305,11 +329,13 @@ fn a_stopped_update_reports_cancelled_and_exits_130() {
 
     let log = env.cfg.path().join("update.log");
     let mut child = Guard(
-        env.command(&["update", "main", "other", "--log", log.to_str().unwrap()])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
+        KillOnDrop(
+            env.command(&["update", "main", "other", "--log", log.to_str().unwrap()])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        ),
         fifo.clone(),
     );
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -852,15 +878,17 @@ fn serve_fails_cleanly_on_an_invalid_seed() {
 fn serve_starts_from_the_environment_alone_and_answers_healthz() {
     use std::io::{BufRead, BufReader, Read, Write};
     let dir = TempDir::new().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_locate64"))
-        .arg("serve")
-        .env("LOCATE64_DATA_DIR", dir.path())
-        .env("LOCATE64_BIND", "127.0.0.1:0")
-        .env("LOCATE64_TLS", "off")
-        .env("LOCATE64_ADMIN_PASSWORD", "pw")
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_locate64"))
+            .arg("serve")
+            .env("LOCATE64_DATA_DIR", dir.path())
+            .env("LOCATE64_BIND", "127.0.0.1:0")
+            .env("LOCATE64_TLS", "off")
+            .env("LOCATE64_ADMIN_PASSWORD", "pw")
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     let mut lines = BufReader::new(child.stderr.take().unwrap());
     let mut line = String::new();
     lines.read_line(&mut line).unwrap();
@@ -879,15 +907,17 @@ fn serve_starts_from_the_environment_alone_and_answers_healthz() {
 fn serve_defaults_to_its_own_subdirectory_of_the_data_dir() {
     use std::io::{BufRead, BufReader};
     let dir = TempDir::new().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_locate64"))
-        .arg("serve")
-        .env("XDG_DATA_HOME", dir.path())
-        .env("LOCATE64_BIND", "127.0.0.1:0")
-        .env("LOCATE64_ADMIN_PASSWORD", "pw")
-        .env_remove("LOCATE64_DATA_DIR")
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_locate64"))
+            .arg("serve")
+            .env("XDG_DATA_HOME", dir.path())
+            .env("LOCATE64_BIND", "127.0.0.1:0")
+            .env("LOCATE64_ADMIN_PASSWORD", "pw")
+            .env_remove("LOCATE64_DATA_DIR")
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     let mut line = String::new();
     BufReader::new(child.stderr.take().unwrap())
         .read_line(&mut line)
@@ -909,7 +939,7 @@ fn spawn_serve(
     dir: &Path,
     args: &[&str],
     env: &[(&str, &str)],
-) -> (std::process::Child, std::sync::mpsc::Receiver<String>) {
+) -> (KillOnDrop, std::sync::mpsc::Receiver<String>) {
     use std::io::{BufRead, BufReader};
     let mut command = Command::new(env!("CARGO_BIN_EXE_locate64"));
     command
@@ -922,7 +952,7 @@ fn spawn_serve(
     for (k, v) in env {
         command.env(k, v);
     }
-    let mut child = command.spawn().unwrap();
+    let mut child = KillOnDrop(command.spawn().unwrap());
     let stderr = child.stderr.take().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {

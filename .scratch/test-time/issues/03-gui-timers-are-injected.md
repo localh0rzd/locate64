@@ -15,3 +15,4 @@ Sleeps in `crates/locate64-gui/tests/`: `exists.rs` (1.7 s past a 1.5 s TTL, and
 - [ ] `cargo test -p locate64-gui` is faster than before; report before/after
 
 ## Comments
+- `desktop::linux_clipboard_round_trip_where_a_display_is_available` (`tests/desktop.rs` ~300) reads back the real desktop clipboard, polling 20 × 100 ms; it is flaky (failed in full runs and 1 of 4 runs alone, 2026-11-30). Decide whether it waits on a clipboard-owner event, gets a longer bounded wait, or moves to the per-OS manual checklist.

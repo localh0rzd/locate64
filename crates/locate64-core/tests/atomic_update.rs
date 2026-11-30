@@ -120,11 +120,13 @@ fn concurrent_update_is_refused_without_wait_and_runs_after_the_first_with_wait(
     assert!(matches!(err, UpdateError::Locked), "{err}");
 
     let report = std::thread::scope(|scope| {
+        // moved in: a failed assertion drops it, releasing the waiter
+        let lock = lock;
         let waiter =
             scope.spawn(|| update_with(db, s.data.path(), &UpdateOptions::default().wait(true)));
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!waiter.is_finished(), "should still be waiting");
-        FileExt::unlock(&lock).unwrap();
+        drop(lock);
         waiter.join().unwrap()
     });
     assert_eq!(report.unwrap().entries(), 2);
