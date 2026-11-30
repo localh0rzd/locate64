@@ -16,3 +16,12 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Password hashing at the shipped Argon2 cost is seconds of CPU in an
+# unoptimized build, and every test Server seeds a User; build the hash
+# crates with optimizations.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
