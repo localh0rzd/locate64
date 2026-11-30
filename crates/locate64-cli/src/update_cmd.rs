@@ -225,7 +225,7 @@ fn run_updates(env: &Env, args: &UpdateArgs, failures: &mut Vec<String>) -> Resu
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
         {
-            options = options.lock_retry(n, std::time::Duration::from_millis(10));
+            options = options.lock_retry(n, locate64_core::LOCK_RETRY_PAUSE);
         }
         if live {
             options = options.progress(&show);

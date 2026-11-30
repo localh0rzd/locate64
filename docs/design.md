@@ -137,7 +137,7 @@ One grammar, parsed in the core and shared by every client. GUI and web filter w
 ### Configuration and scheduling
 
 - State lives in SQLite under the data directory: Users, Access rules, Databases, Roots, schedules, Saved searches.
-- `locate64 serve --config seed.toml` seeds state declaratively. Every key also has a `LOCATE64_*` environment variable.
+- `locate64 serve --config seed.toml` seeds state declaratively. Every key also has a `LOCATE64_*` environment variable. The exceptions are `LOCATE64_UPDATE_POLL_MS` and `LOCATE64_UPDATE_LOCK_RETRIES`, undocumented test-only hooks of `locate64 update`.
 - Desktop and standalone setups use a TOML config, which the GUI edits.
 - The Server runs Updates with its own scheduler. On the desktop, the installer offers to register an OS timer (systemd user timer, Task Scheduler or launchd) that runs `locate64 update`.
 

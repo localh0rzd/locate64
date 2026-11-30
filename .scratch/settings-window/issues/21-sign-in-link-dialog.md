@@ -49,3 +49,4 @@ If built:
   - After Close, pasting into the main search field gave the full URL, so the clipboard owner outlives the dialog.
   - A WM_DELETE_WINDOW sent to the dialog unmapped it.
   - Closing Settings removed the dialog.
+- The dialog is a separate top-level window, not modal, and not set as a transient of Settings: Slint has no API to make one window the owner of another. Settings owns it in the code: closing Settings closes the dialog. With two Servers, it shows the first Server's link; the second Server's link appears once the first is dismissed.

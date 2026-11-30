@@ -43,3 +43,4 @@ If built:
 - The locale comes from `LC_ALL`, then `LC_TIME`, then `LANG` on Linux, and from `native_locale()` elsewhere. Script subtags are dropped, a bare language maps to its home region, and anything else falls back to en_US.
 - Tests pin en-US (`11/14/2023 05:13 PM` at UTC-5), de-DE (`14.11.2023 22:13`), ja-JP (`2023年11月15日 07:13` at UTC+9), the fallback, the env order and out-of-range timestamps, which print as the plain number. Tests that check dates use `pin_date_format`; the `LC_ALL=ja_JP.UTF-8 TZ=Asia/Tokyo` run passes too.
 - Not hand-checked in the GUI window; the strings are pinned by the tests.
+- On Linux, dates read `LC_ALL` → `LC_TIME` → `LANG` instead of `Platform::locale()`. That function follows `LC_MESSAGES`, the UI language, so a setup with `LANG=en_US.UTF-8` and `LC_TIME=de_DE.UTF-8` would show US dates. On other OSes, dates use `native_locale()`.

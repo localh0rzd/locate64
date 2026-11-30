@@ -283,7 +283,7 @@ pub fn update_with(
         // so it cannot make a scheduled run skip.
         let (retries, pause) = options
             .lock_retry
-            .unwrap_or((LOCK_RETRIES, std::time::Duration::from_millis(10)));
+            .unwrap_or((LOCK_RETRIES, LOCK_RETRY_PAUSE));
         let mut tries = 0;
         loop {
             match fs4::FileExt::try_lock(&lock) {
@@ -310,6 +310,10 @@ pub fn update_with(
 
 /// About 100 ms of retries for a lock that is busy.
 const LOCK_RETRIES: u32 = 10;
+
+/// The pause between two tries of a busy lock.
+#[doc(hidden)]
+pub const LOCK_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// The body of an Update, with the Database lock held by the caller.
 fn update_locked(
