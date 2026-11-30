@@ -1,14 +1,14 @@
 # 12: Web settings page
 
-**What to build:** With the web platform input, native-only sections (Databases/Roots, Servers, thumbnails, schedules) are hidden; the page shows Remap rules, Appearance/language, History, API tokens and account Saved searches links, and "Search locally": Databases with toggles, Export sizes, storage used and the browser's quota from a storage-estimate command (stories 45, 50–51).
+**What to build:** With the web platform input, native-only sections (Databases/Roots, Servers, thumbnails, schedules) are hidden; the page shows Remap rules, Appearance/language, History, API tokens and account Saved searches links (story 45). The "Search locally" section (stories 50–51) moved to settings-window/23 on 2026-11-30, so that the first web release ships without local search.
 
-**Blocked by:** 10, 11; external prerequisite: `.scratch/export-sync/issues/10`
+**Blocked by:** 10, 11
 
 **Status:** ready-for-agent
 
 - [ ] Native-only sections are absent on web
-- [ ] Storage estimate and per-Database usage render
-- [ ] Toggles emit the same sync/delete commands as the sidebar toggle
+- [ ] Appearance, language and History persist in web storage across reloads (see the comment from settings-window/11)
+- [ ] No "Search locally" section while `Platform.local_search` is off (add `local_search: bool` to `settings_window::Platform`, false on native and in the first web release)
 
 ## Comments
 

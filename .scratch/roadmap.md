@@ -61,6 +61,27 @@ Result: the desktop GUI searches local Databases and a Server together.
 33. packaging-deployment/05: PUID/PGID
 34. packaging-deployment/01: `locate64 schedule` for systemd
 
+## Milestone 6 (MVP): a working Server and web app
+
+Decided 2026-11-30: the MVP is the self-hosted Server plus the Svelte web app, searching the Server only. Local search in the browser (export-sync, OPFS, Synced indexes) is out of the MVP. The desktop GUI stays as built, and the GUI polish, Windows/macOS work and native packaging tickets are not part of the MVP.
+
+35. content-access/12: bound 7z header sizes (the Server opens archives it is given)
+36. search-window/19: Query dates in the searcher's time zone (core, so web clients get it too)
+37. server/18: the Server serves the web app (embedded bundle, SPA fallback, base path, cache and CSP headers); can start with a placeholder `index.html`
+38. search-window/17: `locate64-wasm` and the Svelte search window, Server search only (`Platform.local_search` false; see its "MVP scope")
+39. settings-window/12: web settings inputs, without "Search locally"
+40. settings-window/17: Svelte settings page, including the Admin sections (Users, Access rules, Databases, tokens, sign-in links)
+41. update-control/07: web Update controls and progress (an Admin starts and stops Updates from the browser)
+42. packaging-deployment/07: Traefik, Caddy and nginx examples with streaming tests
+43. packaging-deployment/08: deployment documentation
+44. packaging-deployment/10: GHCR publishing
+
+Optional in the MVP: content-access/07 (web Preview and thumbnails).
+
+Result: `docker run` a Server, open its URL, sign in, search and administer it from the browser.
+
+After the MVP: search-window/20 and settings-window/23 ("Search locally" on the web), once export-sync/01–10 are done.
+
 ## After that
 
 Everything else in blocker order, roughly: the rest of server (09, 10, 11, 12, 14, 15), folder-size/09–12, the rest of search-window (08, 13, 14, 15, 16 final, 17), settings-window, desktop-integration, export-sync, content-access, packaging-deployment.
