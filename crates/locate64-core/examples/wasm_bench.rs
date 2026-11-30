@@ -64,7 +64,7 @@ fn run(path: &str) {
         times[0],
         times[2]
     );
-    let ctx = SearchContext { now: 1_700_000_000 };
+    let ctx = SearchContext::utc(1_700_000_000);
     for (name, text) in synthetic::QUERIES {
         let query = Query::parse(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
         let count = index.count_with(&query, &ctx); // warm-up, also the Hit count

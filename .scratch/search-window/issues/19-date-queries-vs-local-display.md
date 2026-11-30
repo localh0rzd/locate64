@@ -4,7 +4,7 @@
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
 `docs/design.md` says date modifiers compare whole **UTC** days. Since settings-window/22, the GUI shows every date in the OS locale and the local zone. In Tokyo, a file shown as `2023年11月15日 07:13` was modified on 2023-11-14 UTC, so `modified:2023-11-15` does not find it. Near midnight, a file's shown date and the day a query matches can disagree.
 
@@ -50,13 +50,13 @@ See ADR 0013. In short:
 - Pick one time zone crate for core that works natively and on wasm32-unknown-unknown and wasm32-wasip1, and on Windows (bundled tzdb where the OS has none). `jiff` is the expected choice. Do not add a second time library alongside the GUI's chrono only to convert; if the GUI can drop chrono's zone handling in favour of the core crate cheaply, do it, otherwise leave the GUI alone.
 
 **Acceptance criteria:**
-- [ ] Write a failing test first: with the zone pinned to `Asia/Tokyo`, `modified:2023-11-15` matches a file modified at 2023-11-14 22:13 UTC and does not match one at 2023-11-15 15:30 UTC.
-- [ ] A range across a DST change in `Europe/Berlin` (`2024-03..2024-04`) starts and ends at local midnight. Test both ends to the second.
-- [ ] With the zone pinned to UTC, every existing date-query test passes unchanged.
-- [ ] Server search: the same query and Database with zone `Asia/Tokyo` and with no zone give the two different Hit sets above. An unknown zone name is a request error.
-- [ ] The GUI's Server searches and the web host send their zone (tested at the request boundary).
-- [ ] The core still builds and its tests pass for wasm32 as the other wasm tickets do.
-- [ ] `docs/design.md` §4 no longer says all Query times are UTC. It describes the Query time zone and points to ADR 0013, and the `DateRange` doc comment matches.
+- [x] Write a failing test first: with the zone pinned to `Asia/Tokyo`, `modified:2023-11-15` matches a file modified at 2023-11-14 22:13 UTC and does not match one at 2023-11-15 15:30 UTC.
+- [x] A range across a DST change in `Europe/Berlin` (`2024-03..2024-04`) starts and ends at local midnight. Test both ends to the second.
+- [x] With the zone pinned to UTC, every existing date-query test passes unchanged.
+- [x] Server search: the same query and Database with zone `Asia/Tokyo` and with no zone give the two different Hit sets above. An unknown zone name is a request error.
+- [x] The GUI's Server searches and the web host send their zone (tested at the request boundary).
+- [x] The core still builds and its tests pass for wasm32 as the other wasm tickets do.
+- [x] `docs/design.md` §4 no longer says all Query times are UTC. It describes the Query time zone and points to ADR 0013, and the `DateRange` doc comment matches.
 
 **Out of scope:**
 - How dates are *displayed* (format, locale, 12/24 h): settings-window/22 owns that.

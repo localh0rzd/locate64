@@ -202,6 +202,36 @@ async fn an_empty_database_list_is_a_bad_request() {
     assert_eq!(err["code"], "invalid_request");
 }
 
+fn tokyo_fixture() -> Vec<Entry> {
+    let file = |path: &str, mtime| common::file(path, 1, mtime);
+    vec![
+        common::dir("/d", 1),
+        file("/d/seen_as_15th_in_tokyo", 1_699_999_980), // 2023-11-14 22:13Z
+        file("/d/seen_as_16th_in_tokyo", 1_700_062_200), // 2023-11-15 15:30Z
+    ]
+}
+
+#[tokio::test]
+async fn calendar_dates_count_days_in_the_zone_the_request_names_and_in_utc_without_one() {
+    let h = harness(vec![("main", tokyo_fixture())]).await;
+    let tokyo = h
+        .search(json!({"query": "modified:2023-11-15", "time_zone": "Asia/Tokyo"}))
+        .await;
+    assert_eq!(paths(&tokyo), ["/d/seen_as_15th_in_tokyo"]);
+    let none = h.search(json!({"query": "modified:2023-11-15"})).await;
+    assert_eq!(paths(&none), ["/d/seen_as_16th_in_tokyo"]);
+}
+
+#[tokio::test]
+async fn an_unknown_time_zone_is_a_bad_request() {
+    let h = harness(vec![("main", tokyo_fixture())]).await;
+    let (status, err) = h
+        .post(json!({"query": "modified:2023", "time_zone": "Mars/Olympus_Mons"}))
+        .await;
+    assert_eq!(status, 400);
+    assert_eq!(err["code"], "invalid_request");
+}
+
 #[tokio::test]
 async fn an_unknown_sort_column_or_direction_is_a_bad_request() {
     let h = harness(vec![("main", sort_fixture())]).await;

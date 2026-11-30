@@ -18,6 +18,7 @@ mod locate64_link;
 mod multi_database;
 mod path_matching;
 mod query_grammar;
+mod query_time_zone;
 mod ranked_order;
 mod root_resolution;
 mod rule_set_identity;

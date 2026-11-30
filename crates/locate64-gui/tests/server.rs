@@ -167,7 +167,15 @@ fn settle(w: &mut SearchWindow, s: &ServerSearcher) {
                 source,
                 query,
                 order,
-            } => s.run(generation, &source, &query, order, &mut |e| events.push(e)),
+                time_zone,
+            } => s.run(
+                generation,
+                &source,
+                &query,
+                order,
+                time_zone.as_deref(),
+                &mut |e| events.push(e),
+            ),
             Cmd::CancelServerSearch { generation, source } => s.cancel(generation, &source),
             // This host has no local Sources; selection actions are not exercised.
             Cmd::RunLocalSearch { .. }
@@ -304,7 +312,7 @@ fn a_cancelled_search_emits_nothing() {
     let id = server_source_id(URL, "media");
     s.cancel(4, &id);
     let mut events = Vec::new();
-    s.run(4, &id, "a", Order::Ranked, &mut |e| events.push(e));
+    s.run(4, &id, "a", Order::Ranked, None, &mut |e| events.push(e));
     assert!(events.is_empty());
 }
 
@@ -348,6 +356,7 @@ fn run_events(fake: &FakeServer, generation: u64) -> Vec<Ev> {
         &server_source_id(URL, "media"),
         "q",
         Order::Ranked,
+        None,
         &mut |e| events.push(e),
     );
     events
@@ -440,8 +449,8 @@ fn cancelling_a_newer_generation_also_abandons_older_ones() {
     let id = server_source_id(URL, "media");
     s.cancel(5, &id);
     let mut events = Vec::new();
-    s.run(3, &id, "q", Order::Ranked, &mut |e| events.push(e));
-    s.run(6, &id, "q", Order::Ranked, &mut |e| events.push(e));
+    s.run(3, &id, "q", Order::Ranked, None, &mut |e| events.push(e));
+    s.run(6, &id, "q", Order::Ranked, None, &mut |e| events.push(e));
     assert_eq!(
         events.len(),
         3,
@@ -514,7 +523,14 @@ fn a_column_order_goes_to_the_server_as_sort_and_direction() {
         fake.on(Method::Get, "/api/v1/databases", databases(&["media"]));
         fake.on(Method::Post, "/api/v1/search", page("r1", 0, vec![], 0));
         let s = searcher(&fake);
-        s.run(1, &server_source_id(URL, "media"), "q", order, &mut |_| {});
+        s.run(
+            1,
+            &server_source_id(URL, "media"),
+            "q",
+            order,
+            None,
+            &mut |_| {},
+        );
         assert_eq!(
             fake.seen()[1].body,
             Some(
@@ -522,6 +538,29 @@ fn a_column_order_goes_to_the_server_as_sort_and_direction() {
             )
         );
     }
+}
+
+#[test]
+fn a_search_names_the_searchers_time_zone_when_the_host_knows_it() {
+    let fake = FakeServer::default();
+    fake.on(Method::Get, "/api/v1/databases", databases(&["media"]));
+    fake.on(Method::Post, "/api/v1/search", page("r1", 0, vec![], 0));
+    let s = searcher(&fake);
+    s.run(
+        1,
+        &server_source_id(URL, "media"),
+        "modified:2023-11-15",
+        Order::Ranked,
+        Some("Asia/Tokyo"),
+        &mut |_| {},
+    );
+    assert_eq!(
+        fake.seen()[1].body,
+        Some(json!({
+            "query": "modified:2023-11-15", "databases": ["media"], "sort": "ranked",
+            "time_zone": "Asia/Tokyo"
+        }))
+    );
 }
 
 mod streaming {
@@ -650,7 +689,7 @@ mod streaming {
         let s = searcher(&fake);
         let id = server_source_id(URL, "media");
         let mut events = Vec::new();
-        s.run(1, &id, "q", Order::Ranked, &mut |e| {
+        s.run(1, &id, "q", Order::Ranked, None, &mut |e| {
             if matches!(e, Ev::StreamBatchReceived { .. }) {
                 s.cancel(1, &id);
             }
@@ -679,7 +718,7 @@ mod streaming {
         let events = std::thread::scope(|scope| {
             let run = scope.spawn(|| {
                 let mut events = Vec::new();
-                s.run(1, &id, "q", Order::Ranked, &mut |e| events.push(e));
+                s.run(1, &id, "q", Order::Ranked, None, &mut |e| events.push(e));
                 events
             });
             // Cancels when dropped, so a failed wait does not leave the

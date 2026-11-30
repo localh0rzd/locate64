@@ -1,5 +1,5 @@
 use locate64_core::search_window::{LOCAL_HIT_LIMIT, SearchWindowEvent, Source, SourceId};
-use locate64_core::{Config, Databases, Order, Query, SearchContext, SearchOptions};
+use locate64_core::{Config, Databases, Order, Query, QueryZone, SearchContext, SearchOptions};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,6 +10,8 @@ pub struct LocalSearcher {
     databases: Vec<(SourceId, Databases)>,
     /// Newest search counter announced by the model; older searches are stale.
     latest: AtomicU64,
+    /// The Query time zone of every search.
+    zone: QueryZone,
 }
 
 impl LocalSearcher {
@@ -28,7 +30,17 @@ impl LocalSearcher {
         LocalSearcher {
             databases,
             latest: AtomicU64::new(0),
+            zone: QueryZone::system(),
         }
+    }
+
+    /// Counts calendar dates in `zone` instead of the system zone. The host
+    /// passes the zone the model was given (`Platform::time_zone`), so
+    /// narrowing held Hits and a fresh Local search agree even when the
+    /// system zone has no IANA name (ADR 0013).
+    pub fn in_zone(mut self, zone: QueryZone) -> LocalSearcher {
+        self.zone = zone;
+        self
     }
 
     /// The model's Sources, in config order.
@@ -101,7 +113,7 @@ impl LocalSearcher {
             .and_then(|(_, dbs)| {
                 dbs.search(
                     query,
-                    &SearchContext::system_clock(),
+                    &SearchContext::system_clock_in(self.zone.clone()),
                     &SearchOptions::new().order(order).limit(LOCAL_HIT_LIMIT + 1),
                 )
                 .ok()

@@ -728,13 +728,16 @@ impl ServerSearcher {
     /// `ServerPageReceived` per page, then `ServerSearchFinished`, or
     /// `ServerSearchFailed` if the Server stops answering. A cancelled search
     /// emits nothing more. A Query the Server rejects yields no Hits, as a
-    /// local Query that does not parse does.
+    /// local Query that does not parse does. `time_zone` is the searcher's
+    /// IANA zone from the `StartServerSearch` command, sent with the request
+    /// so calendar dates count days there (ADR 0013).
     pub fn run(
         &self,
         generation: u64,
         source: &SourceId,
         query: &str,
         order: Order,
+        time_zone: Option<&str>,
         emit: &mut dyn FnMut(SearchWindowEvent),
     ) {
         let signal = CancelSignal::default();
@@ -748,7 +751,7 @@ impl ServerSearcher {
         if self.is_cancelled(generation, source) {
             signal.cancel();
         }
-        self.run_registered(generation, source, query, order, &signal, emit);
+        self.run_registered(generation, source, query, order, time_zone, &signal, emit);
         if let Some(running) = self.running.lock().unwrap().get_mut(source) {
             running.retain(|(g, _)| *g != generation);
         }
@@ -760,6 +763,7 @@ impl ServerSearcher {
         source: &SourceId,
         query: &str,
         order: Order,
+        time_zone: Option<&str>,
         signal: &CancelSignal,
         emit: &mut dyn FnMut(SearchWindowEvent),
     ) {
@@ -804,7 +808,7 @@ impl ServerSearcher {
         )
         .bearer(&conn.token)
         .header("Accept", SEARCH_ACCEPT)
-        .json(search_body(query, &s.database, order));
+        .json(search_body(query, &s.database, order, time_zone));
         let mut next_offset = 0u64;
         loop {
             let reply = if next_offset == 0 {
@@ -967,9 +971,13 @@ pub fn server_source_id(server_url: &str, database: &str) -> SourceId {
 }
 
 /// The body of `POST /api/v1/search`: `sort` is `ranked` or a column name, and
-/// `direction` (`asc` or `desc`) accompanies a column.
-fn search_body(query: &str, database: &str, order: Order) -> Value {
+/// `direction` (`asc` or `desc`) accompanies a column. `time_zone` is the
+/// searcher's IANA zone.
+fn search_body(query: &str, database: &str, order: Order, time_zone: Option<&str>) -> Value {
     let mut body = json!({"query": query, "databases": [database]});
+    if let Some(zone) = time_zone {
+        body["time_zone"] = json!(zone);
+    }
     match order {
         Order::Ranked => body["sort"] = json!("ranked"),
         Order::By(key, direction) => {

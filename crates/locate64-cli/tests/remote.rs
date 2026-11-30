@@ -143,6 +143,10 @@ impl World {
     /// The binary with this World's `--config` and `--data-dir`; `stdin` is
     /// piped in, or closed.
     fn run(&self, args: &[&str], stdin: Option<&str>) -> Output {
+        self.run_with_env(args, stdin, &[])
+    }
+
+    fn run_with_env(&self, args: &[&str], stdin: Option<&str>, env: &[(&str, &str)]) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_locate64"))
             .arg("--config")
             .arg(self.config_path())
@@ -150,6 +154,7 @@ impl World {
             .arg(self.data.path())
             .args(args)
             .env("LOCATE64_RUNTIME_DIR", self.data.path().join("run"))
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -807,4 +812,74 @@ fn the_old_token_stays_valid_when_the_new_login_could_not_be_stored() {
             .as_u16()
     });
     assert_eq!(status, 200);
+}
+
+/// A Server that answers the first request with an empty page and hands the
+/// JSON body of that request to the returned channel.
+fn recording_server() -> (
+    std::net::SocketAddr,
+    std::sync::mpsc::Receiver<serde_json::Value>,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            let body = loop {
+                let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                request.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&request).to_string();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let wanted = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= wanted {
+                        break body.to_string();
+                    }
+                }
+                if n == 0 {
+                    break String::new();
+                }
+            };
+            let _ = tx.send(serde_json::from_str(&body).unwrap_or_default());
+            let page = r#"{"result_id":"r","offset":0,"hits":[],"total":0,"capped":false,"complete":true,"warnings":[],"index_versions":{}}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                page.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    (addr, rx)
+}
+
+#[test]
+fn a_remote_search_names_the_systems_time_zone() {
+    let w = World::start(Tls::Off, Duration::from_secs(3600));
+    let (addr, requests) = recording_server();
+    let url = format!("http://{addr}");
+    let token = locate64_core::token_file_path(w.cfg.path(), &url);
+    std::fs::create_dir_all(token.parent().unwrap()).unwrap();
+    std::fs::write(&token, "l64_x").unwrap();
+    std::fs::write(
+        w.config_path(),
+        format!("[servers.\"{url}\"]\nusername = \"a\"\ntoken_id = 1\ntoken_storage = \"file\"\n"),
+    )
+    .unwrap();
+    w.run_with_env(
+        &["remote", "search", "modified:2023-11-15"],
+        None,
+        &[("TZ", "Asia/Tokyo")],
+    );
+    let body = requests.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(body["time_zone"], "Asia/Tokyo", "{body}");
+    assert_eq!(body["query"], "modified:2023-11-15");
 }

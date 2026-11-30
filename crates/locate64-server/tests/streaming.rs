@@ -180,6 +180,37 @@ async fn over_the_threshold_the_response_is_ndjson_with_header_batches_and_trail
 }
 
 #[tokio::test]
+async fn a_stream_counts_calendar_dates_in_the_zone_the_request_names_and_in_utc_without_one() {
+    let h = harness(
+        vec![
+            common::dir("/d", 1),
+            common::file("/d/seen_as_15th_in_tokyo", 1, 1_699_999_980), // 2023-11-14 22:13Z
+            common::file("/d/seen_as_16th_in_tokyo", 1, 1_700_062_200), // 2023-11-15 15:30Z
+        ],
+        forced(),
+    )
+    .await;
+    let streamed = |body: Value| {
+        let h = &h;
+        async move {
+            let reply = h.send(&h.admin, body).await;
+            assert_eq!(reply.status(), 200);
+            let lines = read_lines(reply).await;
+            assert_eq!(lines[0]["mode"], "stream");
+            hit_paths(&lines)
+        }
+    };
+    assert_eq!(
+        streamed(json!({"query": "modified:2023-11-15", "time_zone": "Asia/Tokyo"})).await,
+        ["/d/seen_as_15th_in_tokyo"]
+    );
+    assert_eq!(
+        streamed(json!({"query": "modified:2023-11-15"})).await,
+        ["/d/seen_as_16th_in_tokyo"]
+    );
+}
+
+#[tokio::test]
 async fn the_streamed_hits_are_exactly_the_paged_result_for_the_same_query() {
     let h = harness(many_files(2500), forced()).await;
     let streamed = read_lines(h.send(&h.admin, json!({"query": "f*.dat"})).await).await;

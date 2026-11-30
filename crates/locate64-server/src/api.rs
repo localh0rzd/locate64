@@ -20,8 +20,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use locate64_core::{
-    Databases, Direction, FilterError, Order, Query, SearchContext, SearchOptions, SearchWarning,
-    SortKey,
+    Databases, Direction, FilterError, Order, Query, QueryZone, SearchContext, SearchOptions,
+    SearchWarning, SortKey,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -1282,6 +1282,11 @@ struct SearchRequest {
     /// `false` always gets JSON pages, never an NDJSON stream.
     #[serde(default = "yes")]
     stream: bool,
+    /// The searcher's IANA time zone (`Asia/Tokyo`), in which calendar dates
+    /// of `modified:` / `created:` count days (ADR 0013). UTC when absent;
+    /// the Server's own zone is never used. An unknown name is an invalid
+    /// request.
+    time_zone: Option<String>,
 }
 
 fn yes() -> bool {
@@ -1451,7 +1456,7 @@ fn run_stream(
     if let Some(hook) = &app.before_stream_scan {
         (hook.0)(cancel);
     }
-    let ctx = SearchContext::system_clock();
+    let ctx = prepared.context();
     let outcome = prepared.databases.search_streaming(
         &prepared.query,
         &ctx,
@@ -1548,9 +1553,18 @@ fn warning_json(w: &SearchWarning) -> Value {
 struct Prepared {
     query: Query,
     order: Order,
+    /// The Query time zone the request named (UTC when it named none).
+    zone: QueryZone,
     databases: Arc<Databases>,
     visibility: VisibleSet,
     index_versions: Value,
+}
+
+impl Prepared {
+    /// The Server's clock with the client's zone: never the Server's own.
+    fn context(&self) -> SearchContext {
+        SearchContext::system_clock_in(self.zone.clone())
+    }
 }
 
 fn bad_query(e: locate64_core::QueryError) -> ApiError {
@@ -1563,6 +1577,10 @@ fn bad_query(e: locate64_core::QueryError) -> ApiError {
 /// JSON error before any stream starts.
 fn prepare(app: &AppState, username: &str, req: &SearchRequest) -> Result<Prepared, ApiError> {
     let order = req.order();
+    let zone = match req.time_zone.as_deref() {
+        None => QueryZone::UTC,
+        Some(name) => QueryZone::from_name(name).ok_or_else(ApiError::invalid_request)?,
+    };
     let query = Query::parse(&req.query).map_err(bad_query)?;
     if req.databases.as_ref().is_some_and(Vec::is_empty) {
         return Err(ApiError::invalid_request());
@@ -1573,6 +1591,7 @@ fn prepare(app: &AppState, username: &str, req: &SearchRequest) -> Result<Prepar
     Ok(Prepared {
         query,
         order,
+        zone,
         databases,
         visibility,
         index_versions,
@@ -1587,7 +1606,7 @@ fn run_paged(
     prepared: &Prepared,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<Option<Value>, ApiError> {
-    let ctx = SearchContext::system_clock();
+    let ctx = prepared.context();
     // one more than the cap tells whether the cap cut anything off
     let Some(results) = prepared
         .databases

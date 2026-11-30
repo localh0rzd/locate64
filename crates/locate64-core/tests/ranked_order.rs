@@ -2,7 +2,7 @@ use crate::common;
 use common::*;
 use locate64_core::{Direction, Index, Query, RankClass, SearchContext, SearchOptions, SortKey};
 
-const CTX: SearchContext = SearchContext { now: 1_000_000 };
+const CTX: SearchContext = SearchContext::utc(1_000_000);
 
 fn tree() -> Index {
     index_of([

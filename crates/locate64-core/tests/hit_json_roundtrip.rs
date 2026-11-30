@@ -2,7 +2,7 @@ use crate::common;
 use common::*;
 use locate64_core::{Hit, Query, SearchContext, WireHit};
 
-const CTX: SearchContext = SearchContext { now: 1_000_000 };
+const CTX: SearchContext = SearchContext::utc(1_000_000);
 
 fn hits(q: &str) -> Vec<Hit> {
     let mut f = file("/d/a.txt", 42, 7);

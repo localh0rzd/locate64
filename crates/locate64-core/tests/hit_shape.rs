@@ -4,7 +4,7 @@ use crate::common;
 use common::*;
 use locate64_core::{Hit, Query, SearchContext};
 
-const CTX: SearchContext = SearchContext { now: 1_000_000 };
+const CTX: SearchContext = SearchContext::utc(1_000_000);
 
 fn hit(entries: Vec<locate64_core::Entry>, q: &str) -> Hit {
     let mut hits = index_of(entries).search_with(&Query::parse(q).unwrap(), &CTX);

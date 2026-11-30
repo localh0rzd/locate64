@@ -49,7 +49,7 @@ fn search_benches(c: &mut Criterion) {
         index.len(),
         started.elapsed()
     );
-    let ctx = SearchContext { now: 1_700_000_000 };
+    let ctx = SearchContext::utc(1_700_000_000);
 
     let top = SearchOptions::new().limit(100);
     let by_size = SearchOptions::new()

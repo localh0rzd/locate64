@@ -5,7 +5,7 @@ use common::*;
 use locate64_core::{Databases, Query, SearchContext, SearchOptions};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const CTX: SearchContext = SearchContext { now: 1_000_000 };
+const CTX: SearchContext = SearchContext::utc(1_000_000);
 
 fn many(prefix: &str, n: usize) -> Vec<locate64_core::Entry> {
     let mut v = vec![dir(&format!("/{prefix}"), 1)];

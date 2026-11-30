@@ -13,7 +13,7 @@ use locate64_core::{Index, Query, SearchContext};
 
 const PLAIN: &[u8] = include_bytes!("fixtures/sample.l64");
 const ACCENT: &[u8] = include_bytes!("fixtures/accent.l64");
-const CTX: SearchContext = SearchContext { now: 1_700_000_000 };
+const CTX: SearchContext = SearchContext::utc(1_700_000_000);
 
 fn run(index: &Index, q: &str) -> Vec<String> {
     paths(&index.search_with(&Query::parse(q).unwrap(), &CTX))

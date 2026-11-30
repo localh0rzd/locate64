@@ -301,6 +301,7 @@ fn a_capped_server_result_is_searched_again_with_the_new_order_and_the_old_searc
         source: srv,
         query: "report".into(),
         order: Order::By(SortKey::Size, Direction::Ascending),
+        time_zone: None,
     }));
 }
 
@@ -401,6 +402,7 @@ fn sorting_while_a_server_search_is_in_flight_cancels_it_and_searches_again() {
         source: srv,
         query: "report".into(),
         order: Order::By(SortKey::Size, Direction::Ascending),
+        time_zone: None,
     }));
 }
 

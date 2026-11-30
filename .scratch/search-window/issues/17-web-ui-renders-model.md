@@ -26,3 +26,5 @@ The first web release is Server search only (see the MVP milestone in `.scratch/
 ## Note (settings-window/22)
 
 The web host formats dates with the browser's `Intl.DateTimeFormat`, not the Rust `format::date_time_text` the desktop GUI uses (chrono with OS locale).
+
+- 2026-11-30, from search-window/19: the web host must fill `Platform::time_zone` from `Intl.DateTimeFormat().resolvedOptions().timeZone`. The model then carries it on `StartServerSearch.time_zone`, and the host sends it as the request's `"time_zone"` field. Nothing reads the browser zone yet.

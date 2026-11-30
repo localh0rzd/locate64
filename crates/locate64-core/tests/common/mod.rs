@@ -94,7 +94,7 @@ pub trait SearchWithFixedClock {
 #[cfg(not(feature = "native"))]
 impl SearchWithFixedClock for Index {
     fn search(&self, query: &locate64_core::Query) -> Vec<locate64_core::Hit> {
-        self.search_with(query, &locate64_core::SearchContext { now: 1_700_000_000 })
+        self.search_with(query, &locate64_core::SearchContext::utc(1_700_000_000))
     }
 }
 

@@ -16,6 +16,7 @@ use crate::remap::{RemappedPrefix, remap_path};
 use crate::search::{Direction, Order, SortKey, compare_hits, hit_fold_key};
 use crate::server_token::normalise_server_url;
 use crate::update_control::{UpdateAccess, UpdateControl};
+use crate::zone::QueryZone;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -161,6 +162,12 @@ pub struct Platform {
     /// The host can start an OS drag of files (native): without it dragging
     /// out does nothing.
     pub can_drag_out: bool,
+    /// The searcher's IANA time zone (the browser's
+    /// `Intl.DateTimeFormat().resolvedOptions().timeZone`, or the system's):
+    /// the Query time zone of narrowing on held Hits, which must agree with
+    /// the zone the host sends with its Server searches (ADR 0013). `None`
+    /// or an unknown name means UTC.
+    pub time_zone: Option<String>,
 }
 
 /// Whether `modifiers` are the shortcut modifier: Ctrl, or Cmd on macOS, and
@@ -1063,6 +1070,10 @@ pub enum SearchWindowCommand {
         query: String,
         /// The order to return the Hits in.
         order: Order,
+        /// The searcher's IANA time zone (`Platform::time_zone`), to send as
+        /// the request's `time_zone` so calendar dates count days there; the
+        /// Server uses UTC when `None`.
+        time_zone: Option<String>,
     },
     /// Abandon a Server search that a newer one superseded.
     CancelServerSearch {
@@ -1560,6 +1571,8 @@ pub struct SearchWindow {
     /// Remap rules per Server (keyed by its normalised URL), first match wins.
     remap_rules: HashMap<String, Vec<RemapRule>>,
     platform: Platform,
+    /// The platform's time zone as a [`QueryZone`].
+    query_zone: QueryZone,
     selection: HashSet<HitKey>,
     /// The Hit a Shift-click range starts from.
     range_anchor: Option<HitKey>,
@@ -1743,6 +1756,11 @@ impl LoadEdits {
 impl SearchWindow {
     /// A window over the given Sources, showing the Start panel.
     pub fn new(sources: Vec<Source>, platform: Platform) -> SearchWindow {
+        let query_zone = platform
+            .time_zone
+            .as_deref()
+            .and_then(QueryZone::from_name)
+            .unwrap_or(QueryZone::UTC);
         let mut window = SearchWindow {
             sources: sources
                 .into_iter()
@@ -1788,6 +1806,7 @@ impl SearchWindow {
             chip_notice: None,
             remap_rules: HashMap::new(),
             platform,
+            query_zone,
             selection: HashSet::new(),
             range_anchor: None,
             existence: HashMap::new(),
@@ -3644,6 +3663,7 @@ impl SearchWindow {
             source: self.sources[pos].source.id.clone(),
             query: self.query.clone(),
             order: self.settings.sort,
+            time_zone: self.platform.time_zone.clone(),
         });
     }
 

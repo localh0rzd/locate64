@@ -28,7 +28,7 @@ fn main() {
         synthetic::synthetic_bytes(entries)
     };
     let index = Index::load(bytes).expect("index loads");
-    let ctx = SearchContext { now: 1_700_000_000 };
+    let ctx = SearchContext::utc(1_700_000_000);
     let top = SearchOptions::new().limit(100);
     let queries: Vec<String> = match std::env::args().nth(1) {
         Some(list) => list.split(';').map(str::to_string).collect(),

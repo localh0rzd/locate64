@@ -449,12 +449,20 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
                 source,
                 query,
                 order,
+                time_zone,
             } => {
                 let servers = servers.clone();
                 std::thread::spawn(move || {
-                    servers.run(generation, &source, &query, order, &mut |event| {
-                        let _ = slint::invoke_from_event_loop(move || dispatch(event));
-                    });
+                    servers.run(
+                        generation,
+                        &source,
+                        &query,
+                        order,
+                        time_zone.as_deref(),
+                        &mut |event| {
+                            let _ = slint::invoke_from_event_loop(move || dispatch(event));
+                        },
+                    );
                 });
             }
             SearchWindowCommand::CancelServerSearch { generation, source } => {
@@ -827,7 +835,18 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                 config_dir,
                 config_path,
             } = paths;
-            let searcher = Arc::new(LocalSearcher::open(&data_dir, &config));
+            // The system zone by name: the model sends it with Server searches
+            // and narrows in it. Local searches use the zone the model reads
+            // from that name (UTC when the system zone has none), so every
+            // way of answering a Query agrees (ADR 0013).
+            let time_zone = locate64_core::QueryZone::system()
+                .name()
+                .map(str::to_string);
+            let query_zone = time_zone
+                .as_deref()
+                .and_then(locate64_core::QueryZone::from_name)
+                .unwrap_or(locate64_core::QueryZone::UTC);
+            let searcher = Arc::new(LocalSearcher::open(&data_dir, &config).in_zone(query_zone));
             let servers = Arc::new(ServerSearcher::discover(
                 &config,
                 &*secrets,
@@ -849,6 +868,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                     can_copy_files: native.can_copy_files(),
                     can_drag_out: native.can_drag_out(),
                     language: language_from_text(&config_text, native_locale().as_deref()),
+                    time_zone,
                     ..Platform::default()
                 },
             );

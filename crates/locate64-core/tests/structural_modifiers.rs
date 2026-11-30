@@ -146,7 +146,7 @@ fn times() -> Index {
 }
 
 fn at(q: &str) -> Vec<String> {
-    let ctx = SearchContext { now: NOW };
+    let ctx = SearchContext::utc(NOW);
     let hits = times().search_with(&Query::parse(q).unwrap(), &ctx);
     let mut names: Vec<String> = hits.iter().map(|h| h.name().to_string()).collect();
     names.sort();
@@ -227,7 +227,7 @@ fn created_excludes_entries_without_a_birth_time() {
 #[test]
 fn modified_works_on_directories_and_links_and_combines_with_or() {
     let idx = index_of([dir("/a", 10), link("/l", 20), file("/f", 1, 30)]);
-    let ctx = SearchContext { now: 100 };
+    let ctx = SearchContext::utc(100);
     let run = |q: &str| paths(&idx.search_with(&Query::parse(q).unwrap(), &ctx));
     assert_eq!(
         run("modified:<=1970-01-02 type:dir OR type:link"),
@@ -262,7 +262,7 @@ fn search_without_a_context_uses_the_system_clock() {
 fn leap_days_are_validated() {
     assert_eq!(at("modified:2024-02-29"), Vec::<String>::new());
     let idx = index_of([dated_file("/leap", 1_709_164_800 + 86_399)]);
-    let ctx = SearchContext { now: 0 };
+    let ctx = SearchContext::utc(0);
     let n = |q: &str| idx.search_with(&Query::parse(q).unwrap(), &ctx).len();
     assert_eq!(n("modified:2024-02-29"), 1);
     assert_eq!(n("modified:2024-02"), 1);
@@ -281,7 +281,7 @@ fn december_ends_at_the_last_second_of_the_31st() {
         dated_file("/out", 1_735_689_600),
         dated_file("/before", 1_733_011_199),
     ]);
-    let ctx = SearchContext { now: 0 };
+    let ctx = SearchContext::utc(0);
     let got = paths(&idx.search_with(&Query::parse("modified:2024-12").unwrap(), &ctx));
     assert_eq!(got, ["/in"]);
 }

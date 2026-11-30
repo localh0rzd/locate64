@@ -1,5 +1,6 @@
 use crate::index::EntryKind;
 use crate::text::{case_fold, nfc};
+use crate::zone::QueryZone;
 use regex::{Regex, RegexBuilder};
 use std::ops::Range;
 
@@ -372,36 +373,59 @@ impl PathFilter {
     }
 }
 
-/// One end of a [`DateRange`], inclusive, in seconds since the Unix epoch.
+/// One end of a [`DateRange`], inclusive, in seconds since the Unix epoch
+/// once resolved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Edge {
-    At(i64),
+    /// `shift` seconds after the first instant of a calendar day, which
+    /// depends on the Query time zone and so stays a date until a search
+    /// resolves it. `days` counts from 1970-01-01.
+    DayStart { days: i64, shift: i64 },
     /// `now + offset`.
     Rel(i64),
 }
 
 impl Edge {
-    fn resolve(self, now: i64) -> i64 {
+    fn resolve(self, now: i64, zone: &QueryZone) -> i64 {
         match self {
-            Edge::At(t) => t,
+            Edge::DayStart { days, shift } => zone
+                .start_of_day(days)
+                // beyond the zone database's years: UTC days
+                .unwrap_or_else(|| days.saturating_mul(86_400))
+                .saturating_add(shift),
             Edge::Rel(offset) => now.saturating_add(offset),
         }
     }
 
     fn shift(self, by: i64) -> Edge {
         match self {
-            Edge::At(t) => Edge::At(t.saturating_add(by)),
+            Edge::DayStart { days, shift } => Edge::DayStart {
+                days,
+                shift: shift.saturating_add(by),
+            },
             Edge::Rel(o) => Edge::Rel(o.saturating_add(by)),
+        }
+    }
+
+    /// The edge's place in a zone-free ordering, for rejecting a range that
+    /// ends before it starts.
+    fn order_key(self) -> i64 {
+        match self {
+            Edge::DayStart { days, shift } => days.saturating_mul(86_400).saturating_add(shift),
+            Edge::Rel(o) => o,
         }
     }
 }
 
 /// A `modified:` / `created:` value: an inclusive time range whose ends may
-/// depend on "now" (relative values). Times are UTC, with one-second
-/// resolution.
+/// depend on "now" (relative values), with one-second resolution.
 ///
-/// Forms: a date (`2024`, `2024-03`, `2024-03-15`, meaning that whole UTC
-/// year, month or day), a relative age (`N` + `h`, `d` or `w`), each with an
+/// Calendar dates stay dates in the parsed range: they become instants only
+/// when a search names the Query time zone (see [`QueryZone`], ADR 0013), so
+/// one parsed Query serves searchers in different zones.
+///
+/// Forms: a date (`2024`, `2024-03`, `2024-03-15`, meaning that whole year,
+/// month or day in the Query time zone), a relative age (`N` + `h`, `d` or `w`), each with an
 /// optional `>`, `>=`, `<`, `<=`, or `A..B` with both ends required.
 ///
 /// - A date with `>` / `<` compares whole periods: `>2024-03` is after the
@@ -416,6 +440,21 @@ impl Edge {
 pub struct DateRange {
     lo: Option<Edge>,
     hi: Option<Edge>,
+}
+
+/// A [`DateRange`] resolved for one "now" and one Query time zone: each test
+/// is an integer comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedRange {
+    lo: Option<i64>,
+    hi: Option<i64>,
+}
+
+impl ResolvedRange {
+    /// Whether `time` lies in the range.
+    pub fn contains(&self, time: i64) -> bool {
+        self.lo.is_none_or(|lo| lo <= time) && self.hi.is_none_or(|hi| time <= hi)
+    }
 }
 
 fn date_err<T>(what: &str, position: usize) -> Result<T, QueryError> {
@@ -507,8 +546,14 @@ impl Point {
             (Some(_), Some(_)) => start + 1,
         };
         Ok(Point {
-            first: Edge::At(start * 86_400),
-            last: Edge::At(next * 86_400 - 1),
+            first: Edge::DayStart {
+                days: start,
+                shift: 0,
+            },
+            last: Edge::DayStart {
+                days: next,
+                shift: -1,
+            },
         })
     }
 }
@@ -523,10 +568,19 @@ impl DateRange {
             .any(|e| matches!(e, Edge::Rel(_)))
     }
 
-    /// Whether `time` lies in the range, given the current time `now`.
-    pub fn contains(&self, time: i64, now: i64) -> bool {
-        self.lo.is_none_or(|e| e.resolve(now) <= time)
-            && self.hi.is_none_or(|e| time <= e.resolve(now))
+    /// Whether `time` lies in the range, given the current time `now` and
+    /// the zone in which calendar dates count days. A search resolves the
+    /// range once instead ([`DateRange::resolve`]).
+    pub fn contains(&self, time: i64, now: i64, zone: &QueryZone) -> bool {
+        self.resolve(now, zone).contains(time)
+    }
+
+    /// The range as plain instants, for a search that tests many times.
+    pub fn resolve(&self, now: i64, zone: &QueryZone) -> ResolvedRange {
+        ResolvedRange {
+            lo: self.lo.map(|e| e.resolve(now, zone)),
+            hi: self.hi.map(|e| e.resolve(now, zone)),
+        }
     }
 
     /// `base` is the byte offset of `text` in the Query, for error positions.
@@ -535,7 +589,9 @@ impl DateRange {
             let lo = Point::parse(a, base)?.first;
             let hi = Point::parse(b, base + a.len() + 2)?.last;
             let inverted = match (lo, hi) {
-                (Edge::At(x), Edge::At(y)) | (Edge::Rel(x), Edge::Rel(y)) => x > y,
+                (Edge::DayStart { .. }, Edge::DayStart { .. }) | (Edge::Rel(_), Edge::Rel(_)) => {
+                    lo.order_key() > hi.order_key()
+                }
                 _ => false,
             };
             if inverted {

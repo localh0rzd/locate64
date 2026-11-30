@@ -35,6 +35,8 @@ globset = "0.4.21"
 # its API is unstable. `icu_locale_core` must stay on the version it uses.
 icu_experimental = "=0.7.0"
 icu_locale_core = "=2.4.0"
+# Query time zone (ADR 0013): IANA rules, bundled where the OS has none (Windows, wasm32).
+jiff = "1.0.3"
 memchr = "2.8.3"
 memmap2 = { version = "0.9.12", optional = true }
 rayon = { version = "1.12.0", optional = true }

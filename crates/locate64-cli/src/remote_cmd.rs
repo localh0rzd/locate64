@@ -747,14 +747,20 @@ async fn fetch(
     };
     let mut request = Request::new(Method::POST, "/api/v1/search");
     request.bearer = Some(token);
-    request.json = Some(json!({
+    let mut body = json!({
         "query": query,
         "sort": match order {
             Order::Ranked => "ranked",
             Order::By(key, _) => key.wire_name(),
         },
         "direction": direction.wire_name(),
-    }));
+    });
+    // Calendar dates count days in the searcher's zone (ADR 0013); the Server
+    // uses UTC when none is named.
+    if let Some(zone) = locate64_core::QueryZone::system().name() {
+        body["time_zone"] = json!(zone);
+    }
+    request.json = Some(body);
     let reply = client.send(request).await?;
     match reply.status {
         200 => {}

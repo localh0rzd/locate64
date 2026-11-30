@@ -872,3 +872,31 @@ fn narrowing_by_birth_time_and_by_a_non_ascii_path_equals_a_fresh_search() {
     let in_strasse = narrow(&index, "txt", "txt path:strasse").unwrap();
     assert_eq!(in_strasse.len(), 2);
 }
+
+#[test]
+fn narrowing_by_a_calendar_date_counts_days_in_the_platforms_time_zone() {
+    let index = index_of([
+        dir("/d", 1),
+        file("/d/r-seen_as_15th_in_tokyo", 1, 1_699_999_980), // 2023-11-14 22:13Z
+        file("/d/r-seen_as_16th_in_tokyo", 1, 1_700_062_200), // 2023-11-15 15:30Z
+    ]);
+    let narrowed_in = |time_zone: Option<&str>| {
+        let mut w = SearchWindow::new(
+            vec![Source::server("srv", "Work", "media")],
+            Platform {
+                time_zone: time_zone.map(str::to_string),
+                ..Platform::default()
+            },
+        );
+        answer_server(&mut w, "r-", search(&index, "r-"), false);
+        w.send(Ev::QueryChanged("r- modified:2023-11-15".into()));
+        w.send(Ev::EnterPressed);
+        assert!(
+            !starts_server_search(&w.drain_commands()),
+            "a calendar date narrows on the client"
+        );
+        names(&w)
+    };
+    assert_eq!(narrowed_in(Some("Asia/Tokyo")), ["r-seen_as_15th_in_tokyo"]);
+    assert_eq!(narrowed_in(None), ["r-seen_as_16th_in_tokyo"]);
+}

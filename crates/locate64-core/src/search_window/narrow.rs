@@ -10,6 +10,7 @@ use super::{SearchWindow, SourceState};
 use crate::hit::Hit;
 use crate::query::{Expr, ModifierValue, Query};
 use crate::search::{HitMatcher, scopes_to_dirs};
+use crate::zone::QueryZone;
 
 /// A Query as typed, with its parse.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,6 +89,7 @@ impl NarrowingFilter<'_> {
 fn narrowing_filter<'q>(
     old: &SearchedQuery,
     new: &'q SearchedQuery,
+    zone: &QueryZone,
 ) -> Option<NarrowingFilter<'q>> {
     let old_expr = old.parsed.expr()?;
     let new_expr = new.parsed.expr()?;
@@ -108,7 +110,7 @@ fn narrowing_filter<'q>(
     }
     let dir_scope = scopes_to_dirs(new_expr);
     let added: Vec<&Expr> = remaining.into_iter().map(|(_, e)| *e).collect();
-    let matcher = HitMatcher::new(&new.parsed, &added)?;
+    let matcher = HitMatcher::new(&new.parsed, &added, zone.clone())?;
     let (mut has_size, mut has_relative_date) = (false, false);
     old_expr.for_each_modifier(&mut |m| match m.parsed() {
         ModifierValue::Size(_) => has_size = true,
@@ -183,7 +185,7 @@ impl SearchWindow {
                     .held
                     .as_ref()
                     .filter(|_| s.checked && s.can_narrow())?;
-                narrowing_filter(held, &current)
+                narrowing_filter(held, &current, &self.query_zone)
             })
             .collect();
         if filters.iter().all(Option::is_none) {

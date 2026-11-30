@@ -337,7 +337,8 @@ fn server_search_starts_only_on_the_typing_pause_not_per_keystroke() {
             order: locate64_core::Order::Ranked,
             generation: g1,
             source: srv(),
-            query: "r".into()
+            query: "r".into(),
+            time_zone: None,
         }]
     );
 }
@@ -361,7 +362,8 @@ fn enter_starts_server_search_at_once_and_the_later_timers_do_not_repeat_it() {
         order: locate64_core::Order::Ranked,
         generation: g,
         source: srv(),
-        query: "report".into()
+        query: "report".into(),
+        time_zone: None,
     }));
     assert!(cmds.contains(&Cmd::RunLocalSearch {
         order: locate64_core::Order::Ranked,
@@ -789,7 +791,8 @@ fn rechecking_a_server_source_searches_only_that_source() {
             order: locate64_core::Order::Ranked,
             generation: g,
             source: srv(),
-            query: "report".into()
+            query: "report".into(),
+            time_zone: None,
         }]
     );
 }
@@ -876,7 +879,8 @@ fn index_updated_refreshes_only_that_database() {
             order: locate64_core::Order::Ranked,
             generation: g,
             source: srv(),
-            query: "report".into()
+            query: "report".into(),
+            time_zone: None,
         }]
     );
     w.send(Ev::IndexUpdated { source: home() });
@@ -1126,7 +1130,8 @@ fn rechecking_a_server_after_typing_while_it_was_unchecked_schedules_its_pause()
             order: locate64_core::Order::Ranked,
             generation: g,
             source: srv(),
-            query: "report".into()
+            query: "report".into(),
+            time_zone: None,
         }]
     );
 }
@@ -1171,7 +1176,8 @@ fn an_index_updated_during_a_running_search_refreshes_when_it_answers() {
             order: locate64_core::Order::Ranked,
             generation: g,
             source: srv(),
-            query: "report".into()
+            query: "report".into(),
+            time_zone: None,
         }]
     );
     w.send(Ev::ServerSearchFinished {
@@ -1223,7 +1229,8 @@ fn a_source_turning_reachable_again_is_searched_again() {
             order: locate64_core::Order::Ranked,
             generation: g,
             source: srv(),
-            query: "report".into()
+            query: "report".into(),
+            time_zone: None,
         }]
     );
     w.send(Ev::SourceHealthChanged {
@@ -1456,7 +1463,8 @@ fn a_server_back_during_its_synced_fallback_is_searched_after_the_fallback_answe
             order: locate64_core::Order::Ranked,
             generation: g,
             source: srv(),
-            query: "report".into()
+            query: "report".into(),
+            time_zone: None,
         }]
     );
 }

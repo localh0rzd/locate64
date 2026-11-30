@@ -761,7 +761,7 @@ fn a_local_answer_for_the_old_path_is_ignored_after_a_same_generation_switch() {
         .unwrap()
         .search_with(
             &locate64_core::Query::parse("txt").unwrap(),
-            &locate64_core::SearchContext { now: 0 },
+            &locate64_core::SearchContext::utc(0),
         )
     };
     w.send(Ev::ServerPageReceived {
@@ -1190,4 +1190,31 @@ fn index_updated_after_a_restore_syncs_automatically() {
         syncs(&w.drain_commands()),
         [(media(), SyncTrigger::Automatic)]
     );
+}
+
+#[test]
+fn a_server_search_carries_the_platforms_time_zone() {
+    let zone_of = |time_zone: Option<&str>| {
+        let mut w = SearchWindow::new(
+            vec![Source::server("media", "srv", "Media")],
+            Platform {
+                time_zone: time_zone.map(str::to_string),
+                ..web_platform(false)
+            },
+        );
+        w.send(Ev::QueryChanged("modified:2023-11-15".into()));
+        w.send(Ev::EnterPressed);
+        let sent: Vec<Option<String>> = w
+            .drain_commands()
+            .into_iter()
+            .filter_map(|c| match c {
+                Cmd::StartServerSearch { time_zone, .. } => Some(time_zone),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent.len(), 1);
+        sent.into_iter().next().unwrap()
+    };
+    assert_eq!(zone_of(Some("Asia/Tokyo")), Some("Asia/Tokyo".to_string()));
+    assert_eq!(zone_of(None), None);
 }

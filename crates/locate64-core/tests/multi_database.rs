@@ -7,7 +7,7 @@ use locate64_core::{
     SortKey,
 };
 
-const CTX: SearchContext = SearchContext { now: 1_000_000 };
+const CTX: SearchContext = SearchContext::utc(1_000_000);
 
 fn two() -> Databases {
     let home = index_of([

@@ -31,6 +31,7 @@ pub mod search_window;
 mod server_token;
 pub mod settings_window;
 mod text;
+mod zone;
 pub use text::nfc;
 mod transform;
 #[cfg(feature = "native")]
@@ -66,7 +67,7 @@ pub use link::{
 pub use message::{Message, MessageArg};
 pub use query::{
     DateRange, Expr, Modifier, ModifierName, ModifierValue, PathFilter, Query, QueryError,
-    QueryErrorKind, RegexPattern, SizeRange, Term, TermKind,
+    QueryErrorKind, RegexPattern, ResolvedRange, SizeRange, Term, TermKind,
 };
 pub use remap::{RemapRule, RemappedPrefix, remap_path};
 pub use rules::{FilterError, InvalidRulePath, RulePath, RuleSet};
@@ -91,3 +92,4 @@ pub use update_runtime::{
     RunningUpdate, UpdateTrigger, default_runtime_dir, progress_path, request_stop,
     running_updates, stop_path, update_published, wait_until_idle,
 };
+pub use zone::QueryZone;

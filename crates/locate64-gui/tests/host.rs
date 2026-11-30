@@ -253,3 +253,34 @@ fn local_search_returns_hits_in_the_requested_order() {
         ["report.txt", "report-big.txt"]
     );
 }
+
+#[test]
+fn a_local_search_counts_calendar_dates_in_the_zone_it_was_given() {
+    let setup = setup(false);
+    let file = std::fs::File::options()
+        .write(true)
+        .open(setup._tree.path().join("report.txt"))
+        .unwrap();
+    // 2023-11-14 22:13:00 UTC, which is 07:13 on the 15th in Tokyo
+    file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_699_999_980))
+        .unwrap();
+    drop(file);
+    update(setup.config.database("home").unwrap(), setup.data.path()).unwrap();
+    let found = |zone: locate64_core::QueryZone| {
+        let searcher = LocalSearcher::open(setup.data.path(), &setup.config).in_zone(zone);
+        let query = Query::parse("report modified:2023-11-15").unwrap();
+        let events = searcher.run(1, &SourceId::new("home"), &query, Order::Ranked);
+        events
+            .into_iter()
+            .find_map(|e| match e {
+                Ev::LocalHitsReceived { hits, .. } => Some(hits.len()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        found(locate64_core::QueryZone::from_name("Asia/Tokyo").unwrap()),
+        1
+    );
+    assert_eq!(found(locate64_core::QueryZone::UTC), 0);
+}

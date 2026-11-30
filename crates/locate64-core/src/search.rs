@@ -1,8 +1,11 @@
 use crate::hit::{Hit, HitExtras, RankClass};
 use crate::index::{EntryKind, Index, path_order};
-use crate::query::{Expr, ModifierValue, Query, RegexPattern, Term, TermKind};
+use crate::query::{
+    Expr, Modifier, ModifierValue, Query, RegexPattern, ResolvedRange, Term, TermKind,
+};
 use crate::text::{FoldedText, case_fold, nfc};
 use crate::transform::Transform;
+use crate::zone::QueryZone;
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::cmp::Ordering;
@@ -13,22 +16,41 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 
 /// What a search needs from outside the Index. Keeping it explicit lets tests
 /// (and callers that cache results) fix the clock.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchContext {
     /// The current time in seconds since the Unix epoch, the reference point
     /// of relative `modified:` / `created:` values.
     pub now: i64,
+    /// The Query time zone: calendar dates in `modified:` / `created:` count
+    /// days in it (ADR 0013).
+    pub zone: QueryZone,
 }
 
 impl SearchContext {
-    /// A context using the system clock (the time is read here, once).
+    /// A context at `now` that counts calendar dates in UTC.
+    pub const fn utc(now: i64) -> SearchContext {
+        SearchContext {
+            now,
+            zone: QueryZone::UTC,
+        }
+    }
+
+    /// A context using the system clock (the time is read here, once) and
+    /// the system's time zone, or UTC when that cannot be found.
     /// Not available without `native`: `SystemTime::now` panics on wasm32.
     #[cfg(feature = "native")]
     pub fn system_clock() -> SearchContext {
+        SearchContext::system_clock_in(QueryZone::system())
+    }
+
+    /// A context using the system clock and the given Query time zone, for a
+    /// Server evaluating in the zone its client named.
+    #[cfg(feature = "native")]
+    pub fn system_clock_in(zone: QueryZone) -> SearchContext {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-        SearchContext { now }
+        SearchContext { now, zone }
     }
 }
 
@@ -371,14 +393,14 @@ impl Index {
         chunk: usize,
         cancel: Option<&AtomicBool>,
     ) -> Option<Vec<Hit>> {
-        let plan_data = PlanData::new(self, query);
+        let plan_data = PlanData::new(self, query, ctx);
         let plan = plan_data.plan();
         let params = ScanParams {
             mode,
             chunk,
             cancel,
         };
-        let mut matched = self.scan_matches(query, ctx, options, plan, params);
+        let mut matched = self.scan_matches(query, options, plan, params);
         if is_cancelled(cancel) {
             return None;
         }
@@ -400,32 +422,24 @@ impl Index {
             hits.extend(run.iter().map(|m| {
                 let rank = match m.key {
                     Key::Rank(rank) => rank,
-                    _ => query.match_rank(self, m.i, ctx, plan).unwrap_or_default(),
+                    _ => query.match_rank(self, m.i, plan).unwrap_or_default(),
                 };
-                self.hit_at(query, ctx, plan, m.i, rank)
+                self.hit_at(query, plan, m.i, rank)
             }));
         }
         Some(hits)
     }
 
     /// The Hit for Entry `i`, which matches with `rank`.
-    fn hit_at(
-        &self,
-        query: &Query,
-        ctx: &SearchContext,
-        plan: Plan<'_>,
-        i: usize,
-        rank: RankClass,
-    ) -> Hit {
+    fn hit_at(&self, query: &Query, plan: Plan<'_>, i: usize, rank: RankClass) -> Hit {
         let path = self.published_path(i);
-        let (name_ranges, path_ranges) = query.match_ranges(self, i, &path, ctx, plan);
+        let (name_ranges, path_ranges) = query.match_ranges(self, i, &path, plan);
         // A Hit matched only through its Folded name when the Query
         // matches with Folded names but not without them.
         let folded_only = !plan.folds.is_empty()
             && !query.matches(
                 self,
                 i,
-                ctx,
                 Plan {
                     folds: &TermFolds::default(),
                     ..plan
@@ -458,7 +472,7 @@ impl Index {
         cancel: &AtomicBool,
         sink: &mut dyn FnMut(Vec<Hit>) -> bool,
     ) -> bool {
-        let plan_data = PlanData::new(self, query);
+        let plan_data = PlanData::new(self, query, ctx);
         let plan = plan_data.plan();
         // A window of chunks runs at once; its Hits are handed over when all
         // of it is done.
@@ -483,11 +497,11 @@ impl Index {
                 plan.prefilter
                     .survivors(self, range)
                     .filter_map(|i| {
-                        let rank = query.match_rank(self, i, ctx, plan)?;
+                        let rank = query.match_rank(self, i, plan)?;
                         Some((i, rank))
                     })
                     .take_while(|_| built.fetch_add(1, AtomicOrdering::Relaxed) <= window_room)
-                    .map(|(i, rank)| self.hit_at(&query, ctx, plan, i, rank))
+                    .map(|(i, rank)| self.hit_at(&query, plan, i, rank))
                     .collect::<Vec<Hit>>()
             });
             // a cancelled window may be incomplete
@@ -516,14 +530,14 @@ impl Index {
         mode: ScanMode,
         chunk: usize,
     ) -> usize {
-        let plan_data = PlanData::new(self, query);
+        let plan_data = PlanData::new(self, query, ctx);
         let plan = plan_data.plan();
         map_chunks(self.len(), mode, chunk, |range| {
             // A clone per chunk gives each thread its own regex cache pool.
             let query = query.clone();
             plan.prefilter
                 .survivors(self, range)
-                .filter(|&i| query.matches(self, i, ctx, plan))
+                .filter(|&i| query.matches(self, i, plan))
                 .count()
         })
         .into_iter()
@@ -536,7 +550,6 @@ impl Index {
     fn scan_matches(
         &self,
         query: &Query,
-        ctx: &SearchContext,
         options: &SearchOptions,
         plan: Plan<'_>,
         ScanParams {
@@ -555,12 +568,12 @@ impl Index {
             });
             for i in plan.prefilter.survivors(self, range) {
                 let key = match options.order {
-                    Order::Ranked => match query.match_rank(self, i, ctx, plan) {
+                    Order::Ranked => match query.match_rank(self, i, plan) {
                         Some(rank) => Key::Rank(rank),
                         None => continue,
                     },
                     Order::By(sort, _) => {
-                        if !query.matches(self, i, ctx, plan) {
+                        if !query.matches(self, i, plan) {
                             continue;
                         }
                         self.sort_key(sort, i)
@@ -774,7 +787,6 @@ impl<'a> ComparableText<'a> {
 /// so) and the Index holds their case-folded forms, derived at load.
 struct Candidate<'a> {
     index: &'a Index,
-    ctx: &'a SearchContext,
     i: usize,
     /// A bare `case:` applies to the whole Query.
     case_all: bool,
@@ -783,6 +795,7 @@ struct Candidate<'a> {
     folds: &'a TermFolds,
     needles: &'a TermNeedles,
     and_order: &'a AndOrder,
+    dates: &'a ResolvedDates,
     /// The Published path and its case-folded form, each built on first use:
     /// a Query needs only the form its path terms compare in, and most need
     /// neither.
@@ -1216,16 +1229,18 @@ struct PlanData {
     needles: TermNeedles,
     prefilter: Prefilter,
     and_order: AndOrder,
+    dates: ResolvedDates,
     rankless: bool,
 }
 
 impl PlanData {
-    fn new(index: &Index, query: &Query) -> PlanData {
+    fn new(index: &Index, query: &Query, ctx: &SearchContext) -> PlanData {
         let folds = query.term_folds(index);
         let needles = TermNeedles::collect(query);
         let prefilter = Prefilter::new(query, &folds, &needles);
         PlanData {
             and_order: AndOrder::collect(query),
+            dates: ResolvedDates::collect(query.expr().into_iter(), ctx.now, &ctx.zone),
             rankless: query.expr().is_none_or(|e| !has_rank_leaf(e)),
             folds,
             needles,
@@ -1239,6 +1254,7 @@ impl PlanData {
             needles: &self.needles,
             prefilter: &self.prefilter,
             and_order: &self.and_order,
+            dates: &self.dates,
             rankless: self.rankless,
         }
     }
@@ -1252,6 +1268,7 @@ struct Plan<'p> {
     needles: &'p TermNeedles,
     prefilter: &'p Prefilter,
     and_order: &'p AndOrder,
+    dates: &'p ResolvedDates,
     /// The Query has no leaf that ranks (a term or a regex): every Hit has
     /// the default rank, so `rank_of` need not walk the Query per Hit.
     rankless: bool,
@@ -1263,7 +1280,7 @@ struct Plan<'p> {
 /// engine.
 trait Subject {
     fn case_all(&self) -> bool;
-    fn now(&self) -> i64;
+    fn dates(&self) -> &ResolvedDates;
     fn kind(&self) -> EntryKind;
     /// A file's size.
     fn file_size(&self) -> u64;
@@ -1284,8 +1301,8 @@ impl Subject for Candidate<'_> {
     fn case_all(&self) -> bool {
         self.case_all
     }
-    fn now(&self) -> i64 {
-        self.ctx.now
+    fn dates(&self) -> &ResolvedDates {
+        self.dates
     }
     fn kind(&self) -> EntryKind {
         self.index.kind(self.i)
@@ -1330,6 +1347,7 @@ impl Subject for Candidate<'_> {
 /// what [`narrowable_on_hits`] accepts.
 struct HitSubject<'a> {
     hit: &'a Hit,
+    dates: &'a ResolvedDates,
     case_all: bool,
     needles: &'a TermNeedles,
     and_order: &'a AndOrder,
@@ -1343,11 +1361,8 @@ impl Subject for HitSubject<'_> {
     fn case_all(&self) -> bool {
         self.case_all
     }
-    /// Never meaningful: only a relative date reads the clock, and
-    /// `narrowable_on_hits` refuses those, so `HitMatcher` cannot hold one. An
-    /// absolute date ignores the value.
-    fn now(&self) -> i64 {
-        i64::MIN
+    fn dates(&self) -> &ResolvedDates {
+        self.dates
     }
     fn kind(&self) -> EntryKind {
         self.hit.kind()
@@ -1437,6 +1452,9 @@ pub(crate) fn narrowable_on_hits(e: &Expr) -> bool {
 /// [`narrowable_on_hits`] accepts, so nothing it evaluates reads a term, the
 /// clock or a Database name.
 pub(crate) struct HitMatcher {
+    /// The dates of the narrowing parts, resolved in the zone the Server
+    /// evaluated in.
+    dates: ResolvedDates,
     case_all: bool,
     /// Never read: a narrowable part holds no term. Present for the trait.
     needles: TermNeedles,
@@ -1446,11 +1464,13 @@ pub(crate) struct HitMatcher {
 impl HitMatcher {
     /// The matcher for `parts` of `query`, or `None` when one of them cannot
     /// be decided from Hits alone.
-    pub(crate) fn new(query: &Query, parts: &[&Expr]) -> Option<HitMatcher> {
+    pub(crate) fn new(query: &Query, parts: &[&Expr], zone: QueryZone) -> Option<HitMatcher> {
         parts
             .iter()
             .all(|e| narrowable_on_hits(e))
             .then(|| HitMatcher {
+                // `now` is never read: narrowable_on_hits refuses relative dates.
+                dates: ResolvedDates::collect(parts.iter().copied(), i64::MIN, &zone),
                 case_all: query.is_case_sensitive(),
                 needles: TermNeedles::default(),
                 and_order: AndOrder::default(),
@@ -1463,6 +1483,7 @@ impl HitMatcher {
     pub(crate) fn matches(&self, e: &Expr, hit: &Hit, dir_scope: bool) -> bool {
         let subject = HitSubject {
             hit,
+            dates: &self.dates,
             case_all: self.case_all,
             needles: &self.needles,
             and_order: &self.and_order,
@@ -1632,6 +1653,36 @@ impl AndOrder {
     }
 }
 
+/// The `modified:` / `created:` values of a Query resolved to instants for
+/// one search (its "now" and Query time zone), by the value's place in the
+/// Query text, which also holds for the per-chunk clones of the Query.
+#[derive(Default)]
+struct ResolvedDates(HashMap<u64, ResolvedRange, BuildHasherDefault<StartHasher>>);
+
+impl ResolvedDates {
+    fn collect<'e>(exprs: impl Iterator<Item = &'e Expr>, now: i64, zone: &QueryZone) -> Self {
+        let mut dates = ResolvedDates::default();
+        for e in exprs {
+            e.for_each_modifier(&mut |m| {
+                if let ModifierValue::Modified(r) | ModifierValue::Created(r) = m.parsed() {
+                    dates
+                        .0
+                        .insert(AndOrder::key(&m.range()), r.resolve(now, zone));
+                }
+            });
+        }
+        dates
+    }
+
+    /// The resolved value of the `modified:` / `created:` modifier `m`.
+    fn range(&self, m: &Modifier) -> ResolvedRange {
+        *self
+            .0
+            .get(&AndOrder::key(&m.range()))
+            .expect("every date of the Query is resolved when the plan is built")
+    }
+}
+
 /// `dir_scope`: a `size:` here matches directories by Folder size. It is set
 /// by a positive `type:dir` among the operands of an enclosing AND (and
 /// inherited by everything nested in that AND, including under `-` and `OR`);
@@ -1647,8 +1698,8 @@ fn expr_matches(e: &Expr, c: &impl Subject, dir_scope: bool) -> bool {
             ModifierValue::Ext(exts) => {
                 name_extension(c.name_text(false)).is_some_and(|ext| exts.iter().any(|e| e == ext))
             }
-            ModifierValue::Modified(range) => range.contains(c.mtime(), c.now()),
-            ModifierValue::Created(range) => c.btime().is_some_and(|t| range.contains(t, c.now())),
+            ModifierValue::Modified(_) => c.dates().range(m).contains(c.mtime()),
+            ModifierValue::Created(_) => c.btime().is_some_and(|t| c.dates().range(m).contains(t)),
             ModifierValue::Size(range) => match c.kind() {
                 EntryKind::File => range.contains(c.file_size()),
                 EntryKind::Dir if dir_scope => c.folder_size().is_some_and(|s| range.contains(s)),
@@ -1983,22 +2034,16 @@ impl Query {
         folds
     }
 
-    fn candidate<'a>(
-        &self,
-        index: &'a Index,
-        i: usize,
-        ctx: &'a SearchContext,
-        plan: Plan<'a>,
-    ) -> Candidate<'a> {
+    fn candidate<'a>(&self, index: &'a Index, i: usize, plan: Plan<'a>) -> Candidate<'a> {
         Candidate {
             index,
-            ctx,
             i,
             case_all: self.is_case_sensitive(),
             folded_name: OnceCell::new(),
             folds: plan.folds,
             needles: plan.needles,
             and_order: plan.and_order,
+            dates: plan.dates,
             path_exact: OnceCell::new(),
             path_folded: OnceCell::new(),
             path_exact_chars: OnceCell::new(),
@@ -2006,26 +2051,20 @@ impl Query {
         }
     }
 
-    fn matches(&self, index: &Index, i: usize, ctx: &SearchContext, plan: Plan<'_>) -> bool {
+    fn matches(&self, index: &Index, i: usize, plan: Plan<'_>) -> bool {
         let Some(expr) = self.expr() else {
             return true;
         };
-        expr_matches(expr, &self.candidate(index, i, ctx, plan), false)
+        expr_matches(expr, &self.candidate(index, i, plan), false)
     }
 
     /// `None` when Entry `i` does not match; otherwise its Ranked-order class
     /// (the best among its name terms, `Substring` when there are none).
-    fn match_rank(
-        &self,
-        index: &Index,
-        i: usize,
-        ctx: &SearchContext,
-        plan: Plan<'_>,
-    ) -> Option<RankClass> {
+    fn match_rank(&self, index: &Index, i: usize, plan: Plan<'_>) -> Option<RankClass> {
         let Some(expr) = self.expr() else {
             return Some(RankClass::default());
         };
-        let c = self.candidate(index, i, ctx, plan);
+        let c = self.candidate(index, i, plan);
         if plan.rankless {
             return expr_matches(expr, &c, false).then(RankClass::default);
         }
@@ -2048,10 +2087,9 @@ impl Query {
         index: &Index,
         i: usize,
         path: &str,
-        ctx: &SearchContext,
         plan: Plan<'_>,
     ) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
-        let c = self.candidate(index, i, ctx, plan);
+        let c = self.candidate(index, i, plan);
         let name = index.name(i);
         let name_offset = path.len() - name.len();
         let (mut name_ranges, mut path_ranges) = (Vec::new(), Vec::new());
@@ -2309,7 +2347,7 @@ mod scan_tests {
     /// the count of matching every Entry one by one.
     #[test]
     fn prefiltered_count_equals_matching_every_entry() {
-        let ctx = SearchContext { now: 1000 };
+        let ctx = SearchContext::utc(1000);
         let queries = [
             "report",
             "re*rt",
@@ -2388,15 +2426,17 @@ mod scan_tests {
                 // No prefilter: every Entry is matched one by one.
                 let none = Prefilter(Vec::new());
                 let and_order = AndOrder::collect(&query);
+                let dates = ResolvedDates::collect(query.expr().into_iter(), ctx.now, &ctx.zone);
                 let plan = Plan {
                     folds: &folds,
                     needles: &needles,
                     prefilter: &none,
                     and_order: &and_order,
+                    dates: &dates,
                     rankless: false,
                 };
                 let brute: Vec<String> = (0..index.len())
-                    .filter(|&i| query.matches(&index, i, &ctx, plan))
+                    .filter(|&i| query.matches(&index, i, plan))
                     .map(|i| index.published_path(i))
                     .collect();
                 let mut brute = brute;
@@ -2443,7 +2483,7 @@ mod scan_tests {
         b.add(entry("/home/x", EntryKind::Dir));
         b.add(entry("/home/x/home.txt", EntryKind::File));
         let index = Index::load(b.build().unwrap()).unwrap();
-        let ctx = SearchContext { now: 1000 };
+        let ctx = SearchContext::utc(1000);
         let hits = |q: &str| -> Vec<String> {
             index
                 .search_scanned(
@@ -2520,7 +2560,7 @@ mod scan_tests {
 
     #[test]
     fn parallel_scan_gives_the_same_hits_in_the_same_order_as_sequential() {
-        let ctx = SearchContext { now: 1000 };
+        let ctx = SearchContext::utc(1000);
         let queries = [
             "",
             "report",
