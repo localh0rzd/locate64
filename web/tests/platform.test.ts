@@ -15,10 +15,16 @@ describe("buildPlatform", () => {
       local_search: false,
       content_permission: true,
       metered_connection: false,
+      phone: false,
       server_name: "Home",
       language: "de",
       time_zone: "Europe/Berlin",
     });
+  });
+
+  it("passes a phone screen on to the model", () => {
+    const p = buildPlatform({ navigator: {}, timeZone: null, serverName: null, contentPermission: true, phone: true });
+    expect(p.phone).toBe(true);
   });
 
   it("falls back to English for languages without a catalog", () => {

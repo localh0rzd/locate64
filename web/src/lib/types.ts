@@ -172,6 +172,12 @@ export interface ViewState {
   can_save: boolean;
   start_panel: StartPanel | null;
   header: Header | null;
+  /** The phone layout is in force (`Platform.phone`). */
+  phone: boolean;
+  /** On a phone, the sheet that covers the results (at most one). */
+  sheet: "Sources" | "Preview" | null;
+  /** The view modes the switcher offers (no Details on a phone). */
+  view_modes: ViewMode[];
   /** The History entry the arrow keys highlight (kept by the host, as native's `Keyboard` does). */
   history_highlight: number | null;
 }
@@ -231,6 +237,7 @@ export interface PlatformJson {
   local_search: false;
   content_permission: boolean;
   metered_connection: boolean;
+  phone: boolean;
   server_name: string | null;
   language: Language;
   time_zone: string | null;

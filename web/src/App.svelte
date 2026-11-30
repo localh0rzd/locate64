@@ -5,7 +5,7 @@
   import { Host } from "./lib/host";
   import { page, setLanguage, t } from "./lib/i18n.svelte";
   import { render } from "./lib/messages";
-  import { buildPlatform, isMetered } from "./lib/platform";
+  import { PHONE_QUERY, buildPlatform, isMetered } from "./lib/platform";
   import { LocalState } from "./lib/storage";
   import type { ViewState } from "./lib/types";
   import { createModel } from "./lib/wasm";
@@ -29,6 +29,7 @@
   if (chosen) setLanguage(chosen);
 
   let stopMetered: (() => void) | null = null;
+  let stopScreen: (() => void) | null = null;
   // After a `resync` the Query is run again in the rebuilt window.
   let resumeQuery = "";
 
@@ -59,6 +60,8 @@
   function teardown() {
     stopMetered?.();
     stopMetered = null;
+    stopScreen?.();
+    stopScreen = null;
     host?.close();
   }
 
@@ -70,6 +73,7 @@
       // The Server has no endpoint for the User's `content` Permission yet: ask
       // and let a 403 say no (Download, previews).
       contentPermission: true,
+      phone: window.matchMedia?.(PHONE_QUERY).matches ?? false,
       chosenLanguage: local.language(),
     });
     setLanguage(platform.language);
@@ -124,6 +128,11 @@
     const changed = () => host?.send({ MeteredConnectionChanged: isMetered(navigator) });
     connection?.addEventListener?.("change", changed);
     stopMetered = () => connection?.removeEventListener?.("change", changed);
+    // Crossing the phone breakpoint (a rotation, a resized window) is an input to the model; the session carries on.
+    const screenQuery = window.matchMedia?.(PHONE_QUERY);
+    const crossed = () => host?.send({ PhoneLayoutChanged: screenQuery?.matches ?? false });
+    screenQuery?.addEventListener?.("change", crossed);
+    stopScreen = () => screenQuery?.removeEventListener?.("change", crossed);
   }
 
   onMount(() => {

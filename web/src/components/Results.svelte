@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { formatDate, highlight } from "../lib/format";
+  import { formatDate, formatDay, highlight } from "../lib/format";
   import { hitKey, sameHit } from "../lib/ids";
   import { m, page, t } from "../lib/i18n.svelte";
   import { apiUrl } from "../lib/base";
@@ -9,6 +9,7 @@
   let { view, send, base }: { view: ViewState; send: (e: ModelEvent) => void; base: string } = $props();
 
   const ROW_H = 28;
+  const PHONE_ROW_H = 56;
   const OVERSCAN = 6;
   const OPTIONAL: Column[] = ["created", "ext", "type", "flags"];
 
@@ -22,7 +23,9 @@
   const thumbs = $derived(view.view_mode === "thumbnails");
   const cell = $derived((view.thumbnail_size ?? 128) + 36);
   const perRow = $derived(thumbs ? Math.max(1, Math.floor(viewportW / cell)) : 1);
-  const lineH = $derived(thumbs ? cell : ROW_H);
+  const twoLine = $derived(view.phone && view.view_mode === "list");
+  const rowH = $derived(twoLine ? PHONE_ROW_H : ROW_H);
+  const lineH = $derived(thumbs ? cell : rowH);
   const lines = $derived(Math.ceil(view.rows.length / perRow));
   const firstLine = $derived(Math.max(0, Math.floor(scrollTop / lineH) - OVERSCAN));
   const lastLine = $derived(Math.min(lines, Math.ceil((scrollTop + viewportH) / lineH) + OVERSCAN));
@@ -53,12 +56,67 @@
   });
 
   function click(e: MouseEvent, row: Row) {
+    if (longPressed) {
+      // the lift of a long press is not a tap
+      longPressed = false;
+      return;
+    }
     send({ HitClicked: { hit: hitKey(row), modifier: e.shiftKey ? "Range" : e.ctrlKey || e.metaKey ? "Toggle" : "Plain" } });
+  }
+  function openMenu(row: Row, x: number, y: number) {
+    menuAt = { x, y };
+    send({ ContextMenuRequested: { hit: hitKey(row) } });
   }
   function context(e: MouseEvent, row: Row) {
     e.preventDefault();
-    menuAt = { x: e.clientX, y: e.clientY };
-    send({ ContextMenuRequested: { hit: hitKey(row) } });
+    // Android sends contextmenu for a long press too: that one is this one
+    pressEnd();
+    openMenu(row, e.clientX, e.clientY);
+  }
+
+  // iOS Safari sends no contextmenu on a long press: a touch held for
+  // LONG_PRESS_MS without moving asks for the same menu.
+  const LONG_PRESS_MS = 500;
+  const LONG_PRESS_SLOP_PX = 10;
+  let pressTimer: number | undefined;
+  let pressFrom = { x: 0, y: 0 };
+  let longPressed = false;
+  function pressEnd() {
+    window.clearTimeout(pressTimer);
+    pressTimer = undefined;
+  }
+  /** Svelte action: a touch held on `node` opens the menu, as `contextmenu` does elsewhere. */
+  function touchHold(node: HTMLElement, fire: (x: number, y: number) => void) {
+    const down = (e: PointerEvent) => {
+      longPressed = false;
+      if (e.pointerType !== "touch") return;
+      pressFrom = { x: e.clientX, y: e.clientY };
+      window.clearTimeout(pressTimer);
+      pressTimer = window.setTimeout(() => {
+        pressTimer = undefined;
+        longPressed = true;
+        fire(pressFrom.x, pressFrom.y);
+      }, LONG_PRESS_MS);
+    };
+    const move = (e: PointerEvent) => {
+      if (pressTimer !== undefined && Math.hypot(e.clientX - pressFrom.x, e.clientY - pressFrom.y) > LONG_PRESS_SLOP_PX) pressEnd();
+    };
+    node.addEventListener("pointerdown", down);
+    node.addEventListener("pointermove", move);
+    node.addEventListener("pointerup", pressEnd);
+    node.addEventListener("pointercancel", pressEnd);
+    return {
+      update(next: (x: number, y: number) => void) {
+        fire = next;
+      },
+      destroy() {
+        node.removeEventListener("pointerdown", down);
+        node.removeEventListener("pointermove", move);
+        node.removeEventListener("pointerup", pressEnd);
+        node.removeEventListener("pointercancel", pressEnd);
+        pressEnd();
+      },
+    };
   }
   function sortMark(column: Column): string {
     if (typeof view.sort === "string" || view.sort.key !== column) return "";
@@ -170,6 +228,7 @@
               onclick={(e) => click(e, row)}
               onkeydown={() => {}}
               oncontextmenu={(e) => context(e, row)}
+              use:touchHold={(x, y) => openMenu(row, x, y)}
             >
               <span class="thumb-image">
                 <span class="icon" aria-hidden="true">{icon(row)}</span>
@@ -185,13 +244,15 @@
               aria-selected={row.selected}
               tabindex="-1"
               class="row row-grid"
+              class:two-line={twoLine}
               class:selected={row.selected}
               class:focused={sameHit(row, view.focused_hit)}
-              style:height="{ROW_H}px"
+              style:height="{rowH}px"
               style:grid-template-columns={view.view_mode === "details" ? gridColumns : undefined}
               onclick={(e) => click(e, row)}
               onkeydown={() => {}}
               oncontextmenu={(e) => context(e, row)}
+              use:touchHold={(x, y) => openMenu(row, x, y)}
             >
               {#if view.view_mode === "details"}
                 {#each view.columns as column (column)}
@@ -204,6 +265,9 @@
                   {/if}
                 {/each}
                 {#if view.show_source_column}<span class="cell">{row.source_name}</span>{/if}
+              {:else if twoLine}
+                <span class="cell name-cell">{@render nameCell(row)}</span>
+                <span class="cell second-line">{[row.path, row.display.size, formatDay(page.language, row.hit.mtime)].filter(Boolean).join(" · ")}</span>
               {:else}
                 <span class="cell name-cell">{@render nameCell(row)}</span>
                 <span class="cell path-cell">{row.path}</span>

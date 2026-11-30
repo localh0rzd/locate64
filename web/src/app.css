@@ -111,3 +111,36 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 .action-bar { display: flex; gap: 8px; padding: 6px 12px; border-top: 1px solid var(--line); background: var(--panel); }
 .status-bar { display: flex; gap: 16px; align-items: center; padding: 4px 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
 .status-bar .warning { color: var(--warn); }
+
+/* The phone layout. The model decides it (`ViewState.phone`, one sheet at a
+   time); this is only how it looks. */
+.sheet-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.4); z-index: 30; }
+.sheet { position: fixed; left: 0; right: 0; bottom: 0; max-height: 80vh; display: flex; flex-direction: column; background: var(--bg); border-top: 1px solid var(--line); border-radius: 12px 12px 0 0; z-index: 31; padding-bottom: env(safe-area-inset-bottom); }
+.sheet-bar { display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.sheet-body { overflow: auto; }
+.sheet-body .sidebar { width: auto; border-right: 0; background: none; }
+.preview.in-sheet { width: auto; border-left: 0; background: none; }
+
+.phone .top { padding: 6px 8px 0; }
+.phone .chips { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; padding-bottom: 4px; }
+.phone .chip { flex: none; white-space: nowrap; }
+/* the chips scroll, so their editor and menu open in the flow below the row */
+.phone .chip-editor, .phone .chip-menu { position: static; box-shadow: none; }
+.phone .chip-editor input { flex: 1; min-width: 0; }
+.phone .chip-menu { display: flex; flex-wrap: wrap; gap: 4px; }
+.phone .chip-menu li button { width: auto; }
+.window-layout > .underlay { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.phone .toolbar { overflow-x: auto; }
+.phone .toolbar button { flex: none; }
+.phone button, .phone select, .phone .chip { min-height: 44px; }
+.phone .sidebar label, .phone .sheet-body label { min-height: 44px; display: flex; align-items: center; gap: 8px; }
+.phone input[type="checkbox"] { width: 22px; height: 22px; }
+.phone .query { font-size: 16px; min-height: 44px; }
+.phone .row.two-line { display: flex; flex-direction: column; justify-content: center; align-items: stretch; padding: 4px 12px; gap: 2px; }
+.phone .row.two-line .second-line { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.phone .body { flex-direction: column; }
+.phone .action-bar { position: sticky; bottom: 0; order: 10; padding-bottom: calc(6px + env(safe-area-inset-bottom)); overflow-x: auto; }
+.phone .action-bar button { flex: none; }
+.phone .status-bar { order: 9; flex-wrap: wrap; }
+.phone .new-above { top: 8px; }
+.phone .row, .phone .thumb { -webkit-touch-callout: none; }

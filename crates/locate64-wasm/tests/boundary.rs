@@ -354,3 +354,36 @@ fn the_selection_line_carries_its_total_size_worded() {
     assert_eq!(v["selection_status"]["id"], "status-selection");
     assert_eq!(v["selection_status"]["args"]["size_text"], "3.0 MiB");
 }
+
+#[test]
+fn the_phone_layout_is_a_platform_input_and_shows_as_sheets() {
+    let mut m = Model::new(SOURCES, r#"{"web": true, "phone": true}"#).expect("model");
+    let v = view(&m);
+    assert_eq!(v["phone"], true);
+    assert_eq!(
+        v["focus"], "Results",
+        "a phone does not open with the Query focused"
+    );
+    assert_eq!(v["sheet"], Value::Null);
+    assert_eq!(v["sidebar"]["collapsed"], true);
+    dispatch(&mut m, json!("SidebarToggled"));
+    assert_eq!(view(&m)["sheet"], "Sources");
+    dispatch(&mut m, json!("QueryBlurred"));
+    dispatch(&mut m, json!("PreviewToggled"));
+    assert_eq!(view(&m)["sheet"], "Preview");
+    dispatch(&mut m, json!({"ViewSwitched": "details"}));
+    assert_eq!(view(&m)["view_mode"], "list");
+    assert_eq!(view(&m)["view_modes"], json!(["list", "thumbnails"]));
+    // the layout can change under a running window
+    dispatch(&mut m, json!({"PhoneLayoutChanged": false}));
+    let v = view(&m);
+    assert_eq!(v["phone"], false);
+    assert_eq!(v["sheet"], Value::Null);
+    assert_eq!(v["view_modes"], json!(["details", "list", "thumbnails"]));
+    dispatch(&mut m, json!({"PhoneLayoutChanged": true}));
+    dispatch(&mut m, json!("SidebarToggled"));
+    dispatch(&mut m, json!({"SheetClosed": "Sources"}));
+    assert_eq!(view(&m)["sheet"], Value::Null);
+    // a desktop is not a phone
+    assert_eq!(view(&web_model())["phone"], false);
+}

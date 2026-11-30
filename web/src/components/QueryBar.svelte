@@ -46,6 +46,7 @@
       onkeyup={cursor}
       onclick={cursor}
       onfocus={() => send({ FocusChanged: "Query" })}
+      onblur={() => send("QueryBlurred")}
     />
     {#if view.can_save}
       <span class="save-wrap">

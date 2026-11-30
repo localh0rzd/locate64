@@ -29,6 +29,7 @@ mod search_window_chips;
 mod search_window_history;
 mod search_window_keyboard;
 mod search_window_narrow;
+mod search_window_phone;
 mod search_window_rows;
 mod search_window_saved;
 mod search_window_selection;

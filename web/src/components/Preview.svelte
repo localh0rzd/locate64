@@ -50,8 +50,8 @@
   }
 </script>
 
-<aside class="preview" aria-label={t("ui-preview")} style:width="{width ?? view.preview_width}px">
-  <div class="resize-handle" role="separator" aria-orientation="vertical" onpointerdown={startResize}></div>
+<aside class="preview" class:in-sheet={view.phone} aria-label={view.phone ? undefined : t("ui-preview")} style:width={view.phone ? undefined : `${width ?? view.preview_width}px`}>
+  {#if !view.phone}<div class="resize-handle" role="separator" aria-orientation="vertical" onpointerdown={startResize}></div>{/if}
   {#if row}
     <h2 class="preview-name">{row.hit.name}</h2>
     <p class="preview-path">{row.path}</p>

@@ -3,7 +3,7 @@
   import type { ModelEvent, ViewMode, ViewState } from "../lib/types";
 
   let { view, send }: { view: ViewState; send: (e: ModelEvent) => void } = $props();
-  const modes: ViewMode[] = ["details", "list", "thumbnails"];
+  const modes: ViewMode[] = $derived(view.view_modes);
 </script>
 
 <div class="toolbar">

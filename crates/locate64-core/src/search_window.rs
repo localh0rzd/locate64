@@ -138,7 +138,7 @@ impl Source {
     }
 }
 
-/// Platform inputs. A later issue adds the phone layout.
+/// Platform inputs.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(default)]
 pub struct Platform {
@@ -169,6 +169,13 @@ pub struct Platform {
     /// The host can start an OS drag of files (native): without it dragging
     /// out does nothing.
     pub can_drag_out: bool,
+    /// A phone-sized web layout: no Details table, Sources and Preview are
+    /// sheets of which one shows at a time (`ViewState::sheet`), and the Query
+    /// is never focused by the window itself (that raises the soft keyboard).
+    /// The host sets it from the screen when it builds the window and tells
+    /// the model when the screen changes (`PhoneLayoutChanged`); native hosts
+    /// leave it off.
+    pub phone: bool,
     /// The searcher's IANA time zone (the browser's
     /// `Intl.DateTimeFormat().resolvedOptions().timeZone`, or the system's):
     /// the Query time zone of narrowing on held Hits, which must agree with
@@ -759,6 +766,19 @@ pub enum SearchWindowEvent {
         /// Its health.
         health: SourceHealth,
     },
+    /// A sheet was dismissed (its close button, a tap outside it). Closes that
+    /// sheet if it is the open one, and does nothing otherwise, so a second
+    /// close for the same sheet cannot reopen or close another (phone).
+    SheetClosed(Sheet),
+    /// The Query field lost the page's focus (a tap elsewhere, the keyboard
+    /// dismissed). On a phone the focus then rests in the results instead of
+    /// the model still saying Query (which would pull it back and raise the
+    /// keyboard); on a desktop nothing changes.
+    QueryBlurred,
+    /// The screen became a phone's, or stopped being one (a rotation, a
+    /// resized window): the layout changes and the session carries on. A
+    /// sheet closes, and each layout keeps its own sidebar and Preview state.
+    PhoneLayoutChanged(bool),
     /// The sidebar was collapsed or expanded (Ctrl+B).
     SidebarToggled,
     /// A column header was clicked: sort by it, ascending first, then reversing.
@@ -1423,6 +1443,13 @@ pub struct ViewState {
     /// The web header; `None` on native, where its items live in each
     /// Server's ⋯ menu.
     pub header: Option<Header>,
+    /// The phone layout is in force (`Platform::phone`).
+    pub phone: bool,
+    /// On a phone, the sheet that covers the results, if one is open. At
+    /// most one: `sidebar.collapsed` and `preview_open` agree with it.
+    pub sheet: Option<Sheet>,
+    /// The view modes the switcher offers: a phone has no Details table.
+    pub view_modes: Vec<ViewMode>,
 }
 
 /// Which search path serves a Source: the Local one (as-you-type) or the
@@ -1554,6 +1581,15 @@ fn age_args(secs: u64) -> [(&'static str, MessageArg); 2] {
     ]
 }
 
+/// A sheet that covers the results on a phone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Sheet {
+    /// The Sources and Saved searches.
+    Sources,
+    /// The Preview of the focused Hit.
+    Preview,
+}
+
 /// What a key press does (see `SearchWindow::key_action`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeyAction {
@@ -1586,7 +1622,14 @@ pub struct SearchWindow {
     commands: Vec<SearchWindowCommand>,
     local_started: bool,
     server_started: bool,
+    /// The desktop sidebar is collapsed (a phone has `sheet` instead).
     sidebar_collapsed: bool,
+    /// On a phone, the sheet that covers the results. It is the only phone
+    /// state: the desktop's `sidebar_collapsed` and `settings.preview_open`
+    /// are left as they are, and so is what is stored for the Database.
+    sheet: Option<Sheet>,
+    /// Where the focus was when the sheet opened, to give back on close.
+    sheet_opener: Option<Focus>,
     /// A Server-search pause timer is scheduled for the current Query.
     server_pause_scheduled: bool,
     /// The view settings in force: view, sort, optional columns, Preview
@@ -1793,6 +1836,7 @@ impl SearchWindow {
             .as_deref()
             .and_then(QueryZone::from_name)
             .unwrap_or(QueryZone::UTC);
+        let phone = platform.phone;
         let mut window = SearchWindow {
             sources: sources
                 .into_iter()
@@ -1831,6 +1875,8 @@ impl SearchWindow {
             local_started: false,
             server_started: false,
             sidebar_collapsed: false,
+            sheet: None,
+            sheet_opener: None,
             server_pause_scheduled: false,
             settings: ViewSettings::default(),
             cursor: 0,
@@ -1851,7 +1897,8 @@ impl SearchWindow {
             scroll_top: 0,
             visible_rows: 0,
             new_above: 0,
-            focus: Focus::Query,
+            // a phone's Query takes the focus only when it is tapped or asked for
+            focus: if phone { Focus::Results } else { Focus::Query },
             selection_touched: false,
             focused_hit: None,
             context_menu_open: false,
@@ -2042,8 +2089,31 @@ impl SearchWindow {
                         size.clamp(MIN_THUMBNAIL_SIZE, MAX_THUMBNAIL_SIZE);
                 }
             }
+            SearchWindowEvent::PreviewToggled if self.platform.phone => {
+                self.toggle_sheet(Sheet::Preview)
+            }
             SearchWindowEvent::PreviewToggled => {
                 self.settings.preview_open = !self.settings.preview_open
+            }
+            SearchWindowEvent::QueryBlurred => {
+                if self.platform.phone && self.focus == Focus::Query {
+                    self.focus = Focus::Results;
+                }
+            }
+            SearchWindowEvent::SheetClosed(sheet) => {
+                if self.sheet == Some(sheet) {
+                    self.close_sheet();
+                }
+            }
+            SearchWindowEvent::PhoneLayoutChanged(phone) => {
+                if self.platform.phone != phone {
+                    self.platform.phone = phone;
+                    self.close_sheet();
+                    self.leave_panel();
+                    if phone && self.focus == Focus::Query {
+                        self.focus = Focus::Results;
+                    }
+                }
             }
             SearchWindowEvent::PreviewWidthChanged(width) => {
                 self.settings.preview_width = width.clamp(MIN_PREVIEW_WIDTH, MAX_PREVIEW_WIDTH);
@@ -2376,10 +2446,13 @@ impl SearchWindow {
                     }
                 }
             }
+            SearchWindowEvent::SidebarToggled if self.platform.phone => {
+                self.toggle_sheet(Sheet::Sources)
+            }
             SearchWindowEvent::SidebarToggled => {
                 self.sidebar_collapsed = !self.sidebar_collapsed;
-                if self.sidebar_collapsed && self.focus == Focus::Panel {
-                    self.focus = Focus::Query;
+                if self.sidebar_collapsed {
+                    self.leave_panel();
                 }
             }
             SearchWindowEvent::ColumnClicked(column) => {
@@ -2704,7 +2777,7 @@ impl SearchWindow {
 
     /// Opens the Hit the Preview pane shows.
     fn open_preview_target(&mut self) {
-        if self.platform.web || !self.settings.preview_open {
+        if self.platform.web || !self.preview_shown() {
             return;
         }
         let Some(focused) = self.focused_hit.clone() else {
@@ -3002,8 +3075,7 @@ impl SearchWindow {
                 }],
             });
         let preview_target = self
-            .settings
-            .preview_open
+            .preview_shown()
             .then(|| {
                 let focused = self.focused_hit.as_ref()?;
                 rows.iter().find(|r| &r.key() == focused).cloned()
@@ -3076,8 +3148,8 @@ impl SearchWindow {
             context_menu_open: self.context_menu_open,
             focus: self.focus,
             focused_hit: self.focused_hit.clone().filter(|k| shown_keys.contains(k)),
-            view_mode: self.settings.view,
-            preview_open: self.settings.preview_open,
+            view_mode: self.shown_view_mode(),
+            preview_open: self.preview_shown(),
             preview_width: self.settings.preview_width,
             preview_target,
             thumbnail_size: (self.settings.view == ViewMode::Thumbnails)
@@ -3088,6 +3160,9 @@ impl SearchWindow {
             can_save: self.can_save(),
             start_panel: self.start_panel(),
             header: self.header(),
+            phone: self.platform.phone,
+            sheet: self.sheet,
+            view_modes: self.view_modes(),
         }
     }
 
@@ -3107,6 +3182,82 @@ impl SearchWindow {
         command_modifier(modifiers, self.platform.macos)
     }
 
+    /// Whether the Preview shows: the sheet on a phone, the stored setting
+    /// of the Database elsewhere.
+    fn preview_shown(&self) -> bool {
+        if self.platform.phone {
+            self.sheet == Some(Sheet::Preview)
+        } else {
+            self.settings.preview_open
+        }
+    }
+
+    /// Opens `sheet` (or closes it, when it is the open one). The open sheet
+    /// has the focus (not the Query: that would raise a phone's keyboard);
+    /// where the focus was is given back on close.
+    fn toggle_sheet(&mut self, sheet: Sheet) {
+        if self.sheet == Some(sheet) {
+            self.close_sheet();
+            return;
+        }
+        if self.sheet.is_none() {
+            self.sheet_opener = Some(self.focus);
+        }
+        self.sheet = Some(sheet);
+        self.context_menu_open = false;
+        self.focus = Focus::Panel;
+    }
+
+    /// Closes the open sheet and gives the focus back, never leaving it in the
+    /// panel that just went away.
+    fn close_sheet(&mut self) {
+        if self.sheet.take().is_none() {
+            return;
+        }
+        let back = self.sheet_opener.take().unwrap_or(Focus::Query);
+        // never into the Query on a phone: that raises the soft keyboard
+        self.focus = if self.platform.phone && back != Focus::Results {
+            Focus::Results
+        } else {
+            back
+        };
+        self.leave_panel();
+    }
+
+    /// Where the focus rests when nothing else has it: the Query, except on a
+    /// phone, where the Query has it only when asked (the keyboard).
+    fn rest_focus(&self) -> Focus {
+        if self.platform.phone {
+            Focus::Results
+        } else {
+            Focus::Query
+        }
+    }
+
+    /// The panel went away (collapsed, closed): the focus goes to its rest.
+    fn leave_panel(&mut self) {
+        if self.focus == Focus::Panel {
+            self.focus = self.rest_focus();
+        }
+    }
+
+    /// The view modes on offer.
+    fn view_modes(&self) -> Vec<ViewMode> {
+        if self.platform.phone {
+            vec![ViewMode::List, ViewMode::Thumbnails]
+        } else {
+            vec![ViewMode::Details, ViewMode::List, ViewMode::Thumbnails]
+        }
+    }
+
+    /// The view mode the window shows: a phone has no Details table.
+    fn shown_view_mode(&self) -> ViewMode {
+        match self.settings.view {
+            ViewMode::Details if self.platform.phone => ViewMode::List,
+            view => view,
+        }
+    }
+
     fn key_pressed(&mut self, key: Key, modifiers: Modifiers) {
         let Some(action) = self.key_action(key, modifiers) else {
             return;
@@ -3115,12 +3266,14 @@ impl SearchWindow {
             KeyAction::Cancel => {
                 if self.context_menu_open {
                     self.context_menu_open = false;
+                } else if self.sheet.is_some() {
+                    self.close_sheet();
                 } else if self.history_open {
                     self.history_open = false;
                 } else if self.sources.iter().any(|s| s.streaming) {
                     self.cancel_streams();
                 } else {
-                    self.focus = Focus::Query;
+                    self.focus = self.rest_focus();
                 }
             }
             KeyAction::QueryDown => {
@@ -3149,6 +3302,8 @@ impl SearchWindow {
                 text.push(c);
                 let end = text.chars().count();
                 self.replace_query(text, end);
+                // the User typed it
+                self.focus = Focus::Query;
             }
         }
     }
@@ -3178,6 +3333,8 @@ impl SearchWindow {
             Key::Char(c) if command => {
                 let c = c.to_ascii_lowercase();
                 match c {
+                    // the focus would leave the open sheet, behind the page's inert backdrop
+                    'l' if self.sheet.is_some() => None,
                     'l' | 'b' | 's' | '1' | '2' | '3' => Some(KeyAction::Shortcut(c)),
                     'h' if query => Some(KeyAction::Shortcut(c)),
                     // In the Query field these belong to the text field.
@@ -3185,7 +3342,12 @@ impl SearchWindow {
                     _ => None,
                 }
             }
-            Key::Char(c) if !query && !modifiers.meta && (!modifiers.ctrl || modifiers.alt) => {
+            Key::Char(c)
+                if !query
+                    && self.sheet.is_none()
+                    && !modifiers.meta
+                    && (!modifiers.ctrl || modifiers.alt) =>
+            {
                 Some(KeyAction::Type(c))
             }
             _ => None,
@@ -3283,8 +3445,15 @@ impl SearchWindow {
     }
 
     /// Replaces the Query text and puts the cursor at `cursor` (characters).
+    ///
+    /// Not the User typing: on a phone the focus stays where it is (the Query
+    /// would raise the keyboard).
     fn replace_query(&mut self, text: String, cursor: usize) {
+        let focus = self.focus;
         self.handle(SearchWindowEvent::QueryChanged(text));
+        if self.platform.phone {
+            self.focus = focus;
+        }
         self.cursor = cursor;
         self.clamp_cursor();
     }
@@ -3512,7 +3681,11 @@ impl SearchWindow {
             groups.remove(0);
         }
         Sidebar {
-            collapsed: self.sidebar_collapsed,
+            collapsed: if self.platform.phone {
+                self.sheet != Some(Sheet::Sources)
+            } else {
+                self.sidebar_collapsed
+            },
             can_update_all: self
                 .sources
                 .iter()

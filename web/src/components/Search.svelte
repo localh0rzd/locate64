@@ -8,6 +8,7 @@
   import Preview from "./Preview.svelte";
   import QueryBar from "./QueryBar.svelte";
   import Results from "./Results.svelte";
+  import Sheet from "./Sheet.svelte";
   import Sidebar from "./Sidebar.svelte";
   import StartPanel from "./StartPanel.svelte";
   import StatusBar from "./StatusBar.svelte";
@@ -32,6 +33,7 @@
   let queryBar: ReturnType<typeof QueryBar> | undefined = $state();
   let results: ReturnType<typeof Results> | undefined = $state();
   let sidebar: ReturnType<typeof Sidebar> | undefined = $state();
+  let sheet: ReturnType<typeof Sheet> | undefined = $state();
 
   const TEXT_INPUTS = new Set(["text", "search", "password", "email", "url", "tel", "number", "range", ""]);
 
@@ -50,6 +52,13 @@
   // not pulled away when results arrive; a field the User types into is left alone.
   let appliedFocus: string | null = null;
   let userAction = false;
+  // The view that follows a blur of the Query field: the User has already moved the
+  // focus (Tab, a tap); the page does not move it again, it only takes note of the model's.
+  let blurView = false;
+  function sendFromQuery(e: Parameters<Host["send"]>[0]) {
+    if (e === "QueryBlurred") blurView = true;
+    host.send(e);
+  }
   function noteUserAction() {
     userAction = true;
     // the view the action causes is built in the same task; later ones are not the User's
@@ -61,15 +70,25 @@
     untrack(() => {
       const changed = target !== appliedFocus;
       appliedFocus = target;
+      if (blurView) {
+        blurView = false;
+        userAction = false;
+        return;
+      }
       if (!changed && !userAction) return;
       userAction = false;
       const active = document.activeElement;
       if (isOtherEditor(active)) return;
       const inside =
-        target === "Query" ? !!queryBar?.owns(active) : target === "Results" ? !!results?.owns(active) : !!sidebar?.owns(active);
+        target === "Query"
+          ? !!queryBar?.owns(active)
+          : target === "Results"
+            ? !!results?.owns(active)
+            : !!(sheet?.owns(active) || sidebar?.owns(active));
       if (inside) return;
       if (target === "Query") queryBar?.focus();
       else if (target === "Results") results?.focus();
+      else if (sheet) sheet.focus();
       else sidebar?.focus();
     });
   });
@@ -106,16 +125,22 @@
 
 <svelte:window onkeydown={onwindowkeydown} onkeydowncapture={noteUserAction} onclickcapture={noteUserAction} />
 
-<div class="window-layout">
+{#snippet preview()}
+  <Preview {view} {send} load={(row, signal) => host.loadPreview(row, signal)} resolve={(url) => host.resolve(url)} />
+{/snippet}
+
+<div class="window-layout" class:phone={view.phone}>
+  <!-- inert while a sheet is open: the sheet is the only thing the User can reach -->
+  <div class="underlay" inert={view.sheet !== null}>
   {#if view.header}<Header header={view.header} {send} />{/if}
   {#if notice}<p class="notice banner" role="alert">{notice} <button type="button" class="small" aria-label={t("ui-dismiss")} onclick={ondismiss}>×</button></p>{/if}
   <div class="top">
-    <QueryBar bind:this={queryBar} {view} {send} />
-    <Chips chips={view.chips} filterMenu={view.filter_menu} notice={view.chip_notice} {send} />
+    <QueryBar bind:this={queryBar} {view} send={sendFromQuery} />
+    <Chips chips={view.chips} filterMenu={view.filter_menu} notice={view.chip_notice} phone={view.phone} {send} />
     <Toolbar {view} {send} />
   </div>
   <div class="body">
-    {#if !view.sidebar.collapsed}<Sidebar bind:this={sidebar} {view} {send} />{/if}
+    {#if !view.phone && !view.sidebar.collapsed}<Sidebar bind:this={sidebar} {view} {send} />{/if}
     <main class="main">
       {#if view.mode === "StartPanel" && view.start_panel}
         <StartPanel panel={view.start_panel} notice={view.notice} {send} />
@@ -124,8 +149,18 @@
         <Results bind:this={results} {view} {send} {base} />
       {/if}
     </main>
-    {#if view.preview_open}<Preview {view} {send} load={(row, signal) => host.loadPreview(row, signal)} resolve={(url) => host.resolve(url)} />{/if}
+    {#if !view.phone && view.preview_open}{@render preview()}{/if}
   </div>
   <ActionBar {view} {send} />
   <StatusBar {view} {send} />
+  </div>
+  {#if view.phone && view.sheet === "Sources"}
+    <Sheet bind:this={sheet} label={t("ui-sources")} onclose={() => send({ SheetClosed: "Sources" })}>
+      <Sidebar bind:this={sidebar} {view} {send} />
+    </Sheet>
+  {:else if view.phone && view.sheet === "Preview"}
+    <Sheet bind:this={sheet} label={t("ui-preview")} onclose={() => send({ SheetClosed: "Preview" })}>
+      {@render preview()}
+    </Sheet>
+  {/if}
 </div>

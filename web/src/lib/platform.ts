@@ -16,12 +16,18 @@ export function isMetered(nav: NavigatorLike): boolean {
   return !!c && (c.saveData === true || c.effectiveType === "slow-2g" || c.effectiveType === "2g");
 }
 
+/** Screens up to this width (CSS pixels) get the phone layout. */
+export const PHONE_MAX_WIDTH_PX = 640;
+export const PHONE_QUERY = `(max-width: ${PHONE_MAX_WIDTH_PX}px)`;
+
 export interface PlatformInputs {
   navigator: NavigatorLike;
   timeZone: string | null;
   serverName: string | null;
   /** The signed-in User's `content` Permission. */
   contentPermission: boolean;
+  /** The screen is a phone's (`PHONE_QUERY` matched): the model then lays the window out in sheets. */
+  phone?: boolean;
   /** A language the User chose earlier; wins over the browser's. */
   chosenLanguage?: Language | null;
 }
@@ -33,6 +39,7 @@ export function buildPlatform(inputs: PlatformInputs): PlatformJson {
     local_search: false,
     content_permission: inputs.contentPermission,
     metered_connection: isMetered(inputs.navigator),
+    phone: inputs.phone ?? false,
     server_name: inputs.serverName,
     language: inputs.chosenLanguage ?? languageFromTag(inputs.navigator.language),
     time_zone: inputs.timeZone,

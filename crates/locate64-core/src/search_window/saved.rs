@@ -356,6 +356,10 @@ impl SearchWindow {
         let end = saved.query.chars().count();
         self.replace_query(saved.query, end);
         self.handle(SearchWindowEvent::EnterPressed);
+        // chosen from the phone's Sources sheet: the sheet has done its job
+        if self.sheet == Some(super::Sheet::Sources) {
+            self.close_sheet();
+        }
     }
 
     /// The host's answer to a save.

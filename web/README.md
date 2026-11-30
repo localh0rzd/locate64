@@ -59,6 +59,11 @@ its own.
 `LOCATE64_REQUIRE_WEB_DIST=1 cargo test -p locate64-server --test integration
 web_app` fails instead of skipping when `web/dist` is not built.
 
+The phone layout is a `Platform.phone` input (`(max-width: 640px)`), and
+`PhoneLayoutChanged(bool)` when the screen crosses it. The model then shows at
+most one sheet (`ViewState.sheet`: Sources or Preview), focuses it, offers no
+Details view (`view_modes`) and stores nothing for it; the page only draws that.
+
 Every API call is resolved against `document.baseURI` (the `<base href>` the
 Server fills in). `vite.config.ts` builds with `base: "./"`, no modulepreload
 polyfill and no inlined assets, so `dist/index.html` has no inline script or

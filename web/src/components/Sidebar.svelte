@@ -39,7 +39,7 @@
   </li>
 {/snippet}
 
-<aside class="sidebar" aria-label={t("ui-sidebar")} tabindex="-1" bind:this={element} onfocusin={() => send({ FocusChanged: "Panel" })}>
+<aside class="sidebar" aria-label={view.phone ? undefined : t("ui-sidebar")} tabindex="-1" bind:this={element} onfocusin={() => send({ FocusChanged: "Panel" })}>
   <h2>{t("ui-sources")}</h2>
   {#each view.sidebar.groups as group (group.server ?? "local")}
     <ul class="sources">

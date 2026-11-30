@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/sv
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tick } from "svelte";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import Search from "../src/components/Search.svelte";
 import { Host } from "../src/lib/host";
 import { setLanguage } from "../src/lib/i18n.svelte";
@@ -27,10 +27,10 @@ const HIT = {
   rank_class: "prefix",
 };
 
-async function open(contentPermission = true) {
+async function open(contentPermission = true, phone = false) {
   const wasm: any = await import("../src/lib/wasm/locate64_wasm.js");
   wasm.initSync({ module: readFileSync(wasmFile) });
-  const platform = buildPlatform({ navigator: { language: "en-US" }, timeZone: "Europe/Berlin", serverName: "Home", contentPermission });
+  const platform = buildPlatform({ navigator: { language: "en-US" }, timeZone: "Europe/Berlin", serverName: "Home", contentPermission, phone });
   const model: Model = new wasm.SearchWindowModel(
     JSON.stringify([{ id: "media", server: "https://h.example", display_name: "Media" }]),
     JSON.stringify(platform),
@@ -247,6 +247,20 @@ describe.skipIf(!built)("the search window renders the model's view", () => {
     expect(document.activeElement).toBe(created);
   });
 
+  it("keeps the focus where the User put it when Tab leaves the Query on a desktop", async () => {
+    await open();
+    const field = screen.getByLabelText("Search files…");
+    field.focus();
+    expect(document.activeElement).toBe(field);
+    const list = screen.getByRole("button", { name: "List" }) as HTMLButtonElement;
+    // one task, as in a browser: the keydown, then the browser's own Tab
+    field.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+    list.focus();
+    await tick();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(document.activeElement).toBe(list);
+  });
+
   it("leaves a button's Enter and Space to the button, and a chip's text field to itself", async () => {
     await open();
     const toggle = screen.getByRole("button", { name: /Sources/ });
@@ -271,5 +285,237 @@ describe.skipIf(!built)("the search window renders the model's view", () => {
     await open();
     await fireEvent.change(screen.getByLabelText("Language"), { target: { value: "de" } });
     await waitFor(() => expect(screen.getByText("Suchsyntax")).toBeTruthy());
+  });
+});
+
+describe.skipIf(!built)("the phone layout renders the model's sheets and two-line rows", () => {
+  async function results() {
+    const opened = await open(true, true);
+    await fireEvent.input(screen.getByLabelText("Search files…"), { target: { value: "beach" } });
+    await opened.runTimers();
+    await waitFor(() => screen.getByText("Beach.jpg", { exact: false }));
+    return opened;
+  }
+
+  it("has no Details table and no Details button, and no sidebar or Preview until a sheet opens", async () => {
+    await results();
+    expect(document.querySelector(".window-layout.phone")).not.toBeNull();
+    expect(document.querySelector(".details-header")).toBeNull();
+    expect([...document.querySelectorAll(".segmented button")].map((b) => b.textContent)).toEqual(["List", "Thumbnails"]);
+    expect(document.querySelector(".sidebar")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("shows each Hit on two lines: the name with its icon, then path, size and date", async () => {
+    await results();
+    const row = document.querySelector(".row.two-line")!;
+    expect(row.querySelector(".name")?.textContent).toBe("Beach.jpg");
+    const date = new Intl.DateTimeFormat("en", { dateStyle: "medium" }).format(new Date(1_700_000_000 * 1000));
+    expect(row.querySelector(".second-line")?.textContent).toBe(`/pics/Beach.jpg · 2.0 KiB · ${date}`);
+  });
+
+  it("opens Sources and Preview as sheets, one at a time, and Esc closes the open one", async () => {
+    await results();
+    await fireEvent.click(screen.getByRole("button", { name: /Sources/ }));
+    const sources = screen.getByRole("dialog", { name: "Sources" });
+    expect(sources.querySelector(".sidebar")).not.toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    await waitFor(() => expect(screen.getByRole("dialog", { name: "Preview" })).toBeTruthy());
+    expect(screen.queryByRole("dialog", { name: "Sources" })).toBeNull();
+    expect(document.querySelector(".resize-handle")).toBeNull();
+    await fireEvent.keyDown(document.body, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("gives the open sheet the focus, not the Query, and makes the rest of the page inert", async () => {
+    await results();
+    const field = screen.getByLabelText("Search files…");
+    await fireEvent.click(screen.getByRole("button", { name: /Sources/ }));
+    const dialog = screen.getByRole("dialog", { name: "Sources" });
+    await waitFor(() => expect(document.activeElement).toBe(dialog));
+    expect(document.activeElement).not.toBe(field);
+    expect((document.querySelector(".underlay") as HTMLElement & { inert: boolean }).inert).toBe(true);
+    // one label for the dialog, from its heading
+    expect(dialog.getAttribute("aria-labelledby")).toBeTruthy();
+    expect(dialog.querySelector("aside")?.hasAttribute("aria-label")).toBe(false);
+    // Tab stays inside the sheet
+    const last = [...dialog.querySelectorAll<HTMLElement>("button, input")].at(-1)!;
+    last.focus();
+    expect(await fireEvent.keyDown(last, { key: "Tab" })).toBe(false);
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    // closing gives the page its focus back
+    await fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect((document.querySelector(".underlay") as HTMLElement & { inert: boolean }).inert).toBe(false);
+    // not into the Query: that would raise the soft keyboard
+    await waitFor(() => expect(document.activeElement).toBe(document.querySelector(".scroller")));
+    expect(document.activeElement).not.toBe(field);
+  });
+
+  it("never puts the focus into the Query by itself: not after a view-mode, Save or filter tap, nor when a sheet closes", async () => {
+    await results();
+    const field = screen.getByLabelText("Search files…");
+    // typing put the focus in the field; the User dismisses the keyboard
+    (document.activeElement as HTMLElement).blur();
+    expect(document.activeElement).not.toBe(field);
+    await fireEvent.click(screen.getByRole("button", { name: "Thumbnails" }));
+    expect(document.activeElement).not.toBe(field);
+    await fireEvent.click(screen.getByRole("button", { name: "Save search" }));
+    await fireEvent.click(screen.getAllByRole("menuitem")[0]!);
+    expect(document.activeElement).not.toBe(field);
+    await fireEvent.click(screen.getByRole("button", { name: "+ filter" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Created" }));
+    expect(document.activeElement).not.toBe(field);
+    await fireEvent.click(screen.getByRole("button", { name: /Sources/ }));
+    await fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(document.activeElement).not.toBe(field);
+  });
+
+  it("does not raise the keyboard when a chip is applied or cleared on a phone", async () => {
+    await open(true, true);
+    const field = screen.getByLabelText("Search files…");
+    await fireEvent.click(screen.getByRole("button", { name: /^Size/ }));
+    await fireEvent.input(screen.getByLabelText("Size"), { target: { value: ">1M" } });
+    await fireEvent.click(screen.getByRole("button", { name: "OK" }));
+    await waitFor(() => expect(field).toHaveProperty("value", "size:>1M"));
+    expect(document.activeElement).not.toBe(field);
+    await fireEvent.click(screen.getByRole("button", { name: /^Size: >1M/ }));
+    await fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    await waitFor(() => expect(field).toHaveProperty("value", ""));
+    expect(document.activeElement).not.toBe(field);
+  });
+
+  it("lets the focus leave the Query when a button is tapped after it, without taking it back", async () => {
+    await results();
+    const field = screen.getByLabelText("Search files…");
+    field.focus(); // the User taps the field
+    expect(document.activeElement).toBe(field);
+    const list = screen.getByRole("button", { name: "List" }) as HTMLButtonElement;
+    list.focus();
+    await fireEvent.click(list);
+    expect(document.activeElement).not.toBe(field);
+  });
+
+  it("leaves the focus on the control a phone's User tapped after the Query, and the model's focus becomes the results", async () => {
+    const { host } = await open(true, true);
+    const field = screen.getByLabelText("Search files…");
+    await fireEvent.click(screen.getByRole("button", { name: /^Size/ }));
+    const chipInput = screen.getByLabelText("Size") as HTMLInputElement;
+    field.focus();
+    expect(host.view().focus).toBe("Query");
+    chipInput.focus();
+    await tick();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(document.activeElement).toBe(chipInput);
+    expect(host.view().focus).toBe("Results");
+  });
+
+  it("asks for the Query only when told to (Ctrl+L)", async () => {
+    await results();
+    const field = screen.getByLabelText("Search files…");
+    await fireEvent.keyDown(document.body, { key: "l", ctrlKey: true });
+    await waitFor(() => expect(document.activeElement).toBe(field));
+  });
+
+  it("closes a sheet once when its backdrop and its button are both tapped", async () => {
+    const { host } = await results();
+    await fireEvent.click(screen.getByRole("button", { name: /Sources/ }));
+    await fireEvent.click(document.querySelector(".sheet-backdrop")!);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // the second tap of the pair arrives late: it must not reopen the sheet, nor close another
+    host.send({ SheetClosed: "Sources" });
+    host.send("PreviewToggled");
+    host.send({ SheetClosed: "Sources" });
+    await waitFor(() => expect(screen.getByRole("dialog", { name: "Preview" })).toBeTruthy());
+  });
+
+  it("offers the view modes the model lists", async () => {
+    await open(true, true);
+    expect([...document.querySelectorAll(".segmented button")].map((b) => b.textContent)).toEqual(["List", "Thumbnails"]);
+  });
+
+  it("keeps the session when the layout changes under it", async () => {
+    const { host } = await results();
+    host.send({ PhoneLayoutChanged: false });
+    await waitFor(() => expect(document.querySelector(".window-layout.phone")).toBeNull());
+    expect(document.querySelector<HTMLInputElement>(".query")!.value).toBe("beach");
+    expect(screen.getByText("Beach.jpg", { exact: false })).toBeTruthy();
+    expect([...document.querySelectorAll(".segmented button")].map((b) => b.textContent)).toEqual(["Details", "List", "Thumbnails"]);
+  });
+
+  it("opens the context menu on a long touch, as the contextmenu event would, and not on a short tap", async () => {
+    await results();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const row = document.querySelector<HTMLElement>(".scroller [role=option]")!;
+      await fireEvent.pointerDown(row, { pointerType: "touch", clientX: 5, clientY: 5 });
+      await vi.advanceTimersByTimeAsync(600);
+      expect(document.querySelector(".context-menu")).not.toBeNull();
+      // the lift of that touch is not a tap
+      await fireEvent.pointerUp(row, { pointerType: "touch" });
+      await fireEvent.click(row);
+      expect(document.querySelector(".context-menu")).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not open it when the finger moves or lifts early", async () => {
+    await results();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const row = document.querySelector<HTMLElement>(".scroller [role=option]")!;
+      await fireEvent.pointerDown(row, { pointerType: "touch", clientX: 5, clientY: 5 });
+      await fireEvent.pointerMove(row, { pointerType: "touch", clientX: 5, clientY: 40 });
+      await vi.advanceTimersByTimeAsync(600);
+      expect(document.querySelector(".context-menu")).toBeNull();
+      await fireEvent.pointerDown(row, { pointerType: "touch", clientX: 5, clientY: 5 });
+      await vi.advanceTimersByTimeAsync(200);
+      await fireEvent.pointerUp(row, { pointerType: "touch" });
+      await vi.advanceTimersByTimeAsync(600);
+      expect(document.querySelector(".context-menu")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("closes a sheet from its close button", async () => {
+    await results();
+    await fireEvent.click(screen.getByRole("button", { name: /Sources/ }));
+    await fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("puts the Action bar after the results, for the bottom of the screen", async () => {
+    await results();
+    await fireEvent.click(document.querySelector<HTMLElement>(".scroller [role=option]")!);
+    const bar = screen.getByRole("toolbar", { name: "Actions" });
+    const body = document.querySelector(".body")!;
+    expect(body.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(bar.querySelectorAll("button").length).toBeGreaterThan(0);
+  });
+
+  it("opens the chip editor below the row of chips, which scrolls sideways", async () => {
+    await open(true, true);
+    await fireEvent.click(screen.getByRole("button", { name: /^Size/ }));
+    const chips = document.querySelector(".chips")!;
+    const editor = document.querySelector(".chip-editor")!;
+    expect(chips.contains(editor)).toBe(false);
+    expect(chips.compareDocumentPosition(editor) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("opens a chip's editor under its own chip on a desktop, and below the row on a phone", async () => {
+    await open(true, false);
+    await fireEvent.click(screen.getByRole("button", { name: /^Size/ }));
+    const wrap = screen.getByRole("button", { name: /^Size/ }).closest(".chip-wrap")!;
+    expect(wrap.querySelector(".chip-editor.popover")).not.toBeNull();
+    expect(document.querySelectorAll(".chips ~ .chip-editor")).toHaveLength(0);
+  });
+
+  it("keeps the desktop layout on a desktop", async () => {
+    await open(true, false);
+    expect(document.querySelector(".window-layout.phone")).toBeNull();
+    expect(document.querySelector(".sidebar")).not.toBeNull();
   });
 });
