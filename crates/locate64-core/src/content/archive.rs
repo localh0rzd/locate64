@@ -228,8 +228,7 @@ fn list_7z<R: Read + Seek>(
     /// The 7z method id of AES-256.
     const AES: [u8; 4] = [0x06, 0xF1, 0x07, 0x01];
     // The start header says where the next header is and how big; refuse
-    // before the library allocates from it. (The sizes inside an encoded
-    // header are not checked: .scratch/content-access/issues/12.)
+    // before the library allocates from it.
     let len = reader.seek(SeekFrom::End(0)).map_err(|_| failure(budget))?;
     reader
         .seek(SeekFrom::Start(0))
@@ -251,6 +250,28 @@ fn list_7z<R: Read + Seek>(
     if next_size > limits.max_bytes {
         return Err(ArchiveError::LimitExceeded);
     }
+    // `Archive::read` allocates by the counts and sizes it finds in the
+    // header and decodes with an unlimited memory limit. So walk the header
+    // first. After this: every count fits the header's own bytes; count times
+    // the library's in-memory size of the item is at most `max_bytes` (files,
+    // folders, coders, streams, summed over the whole header); a folder has
+    // at most 64 coders and 64 in and out streams (7-Zip's own caps); no
+    // LZMA/LZMA2 dictionary is over `max_memory_kb`; and an encoded header's
+    // declared output is at most `max_bytes` and was decoded within that.
+    // Accepted for now: the byte budget is charged twice, because the header
+    // is read here and again by `Archive::read`; and those are separate
+    // reads, so a file rewritten between them is not re-checked.
+    validate_7z_header(
+        &mut reader,
+        32 + next_offset,
+        next_size,
+        len,
+        limits,
+        budget,
+    )?;
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| failure(budget))?;
     let archive = Archive::read(&mut reader, &Password::empty()).map_err(|e| match e {
         Error::PasswordRequired | Error::MaybeBadPassword(_) => ArchiveError::Encrypted,
         Error::UnsupportedVersion { .. }
@@ -282,6 +303,541 @@ fn list_7z<R: Read + Seek>(
         remaining: (total - listed) as u64,
         remaining_is_lower_bound: false,
     })
+}
+
+/// A cursor over header bytes. Running out of bytes is `Corrupt`.
+struct HeaderBytes<'a>(&'a [u8]);
+
+impl HeaderBytes<'_> {
+    fn u8(&mut self) -> Result<u8, ArchiveError> {
+        let (&b, rest) = self.0.split_first().ok_or(ArchiveError::Corrupt)?;
+        self.0 = rest;
+        Ok(b)
+    }
+
+    /// A 7z variable-length number.
+    fn number(&mut self) -> Result<u64, ArchiveError> {
+        let first = u64::from(self.u8()?);
+        let mut value = 0u64;
+        let mut mask = 0x80u64;
+        for i in 0..8 {
+            if first & mask == 0 {
+                return Ok(value | ((first & (mask - 1)) << (8 * i)));
+            }
+            value |= u64::from(self.u8()?) << (8 * i);
+            mask >>= 1;
+        }
+        Ok(value)
+    }
+
+    /// A count of things that each take at least one more byte of the
+    /// header: more than the bytes left is a `LimitExceeded`.
+    fn count(&mut self) -> Result<usize, ArchiveError> {
+        let n = self.number()?;
+        if n > self.0.len() as u64 {
+            return Err(ArchiveError::LimitExceeded);
+        }
+        Ok(n as usize)
+    }
+
+    /// Like `count`, for a count the library turns into a reservation of
+    /// `item` bytes each: more than `max_bytes` of them is a `LimitExceeded`.
+    fn reserving(&mut self, item: usize, limits: &ArchiveLimits) -> Result<usize, ArchiveError> {
+        let n = self.count()?;
+        check_reservation(n, item, limits)?;
+        Ok(n)
+    }
+
+    fn skip(&mut self, n: usize) -> Result<(), ArchiveError> {
+        if n > self.0.len() {
+            return Err(ArchiveError::Corrupt);
+        }
+        self.0 = &self.0[n..];
+        Ok(())
+    }
+
+    /// An "all defined" byte, or a bit vector of `n` bits (padding bits in
+    /// the last byte are ignored): which of the `n` items are defined.
+    fn defined(&mut self, n: usize) -> Result<Vec<bool>, ArchiveError> {
+        if self.u8()? != 0 {
+            return Ok(vec![true; n]);
+        }
+        let bits = self.0.get(..n.div_ceil(8)).ok_or(ArchiveError::Corrupt)?;
+        let defined = (0..n)
+            .map(|i| bits[i / 8] & (0x80 >> (i % 8)) != 0)
+            .collect();
+        self.skip(n.div_ceil(8))?;
+        Ok(defined)
+    }
+
+    /// `defined`, then 4 bytes (a CRC) for each defined item.
+    fn skip_defined_crcs(&mut self, n: usize) -> Result<(), ArchiveError> {
+        let set = self.defined(n)?.into_iter().filter(|d| *d).count();
+        self.skip(set.checked_mul(4).ok_or(ArchiveError::Corrupt)?)
+    }
+}
+
+/// Refuses `count` reservations of `item` bytes that together exceed
+/// `max_bytes`.
+fn check_reservation(
+    count: usize,
+    item: usize,
+    limits: &ArchiveLimits,
+) -> Result<(), ArchiveError> {
+    match (count as u64).checked_mul(item as u64) {
+        Some(bytes) if bytes <= limits.max_bytes => Ok(()),
+        _ => Err(ArchiveError::LimitExceeded),
+    }
+}
+
+/// Bytes the library reserves per file, folder and coder. A stream (a pack
+/// stream, an output stream with its unpack size, a bind pair, a sub-stream
+/// with its size and CRC) is charged a flat 32 bytes, at or above what any of
+/// those takes.
+const FILE_BYTES: usize = std::mem::size_of::<sevenz_rust2::ArchiveEntry>();
+const FOLDER_BYTES: usize = std::mem::size_of::<sevenz_rust2::Block>();
+const CODER_BYTES: usize = std::mem::size_of::<sevenz_rust2::Coder>();
+const STREAM_BYTES: usize = 32;
+
+/// Counts over every folder of one UnpackInfo: the library keeps a `Vec` per
+/// folder for each, so what matters is their sum.
+#[derive(Default)]
+struct FolderTotals {
+    coders: usize,
+    bind_pairs: usize,
+    packed: usize,
+}
+
+/// What the validator keeps of a folder (a 7z "block").
+struct FolderFacts {
+    /// The one coder's method and properties, when it has just one.
+    single: Option<(Vec<u8>, Vec<u8>)>,
+    has_aes: bool,
+    unpack_sizes: Vec<u64>,
+    has_crc: bool,
+}
+
+/// What the validator keeps of a StreamsInfo.
+struct StreamsFacts {
+    pack_pos: u64,
+    pack_sizes: Vec<u64>,
+    folders: Vec<FolderFacts>,
+}
+
+/// Reads the 7z next header at `offset` (`size` bytes, already checked to
+/// lie in the file and within `max_bytes`) through the metered `reader` and
+/// walks it: see `list_7z`.
+fn validate_7z_header<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    size: u64,
+    file_len: u64,
+    limits: &ArchiveLimits,
+    budget: &Budget,
+) -> Result<(), ArchiveError> {
+    const K_HEADER: u8 = 0x01;
+    const K_ENCODED_HEADER: u8 = 0x17;
+    reader
+        .seek(SeekFrom::Start(offset))
+        .map_err(|_| failure(budget))?;
+    let mut next = Vec::new();
+    reader
+        .take(size)
+        .read_to_end(&mut next)
+        .map_err(|_| failure(budget))?;
+    if next.len() as u64 != size {
+        return Err(ArchiveError::Corrupt);
+    }
+    let mut h = HeaderBytes(&next);
+    match h.u8()? {
+        K_HEADER => walk_7z_header(&mut h, limits),
+        K_ENCODED_HEADER => {
+            let streams = walk_7z_streams_info(&mut h, limits)?;
+            let plain = decode_7z_header(reader, &streams, file_len, budget)?;
+            let mut h = HeaderBytes(&plain);
+            if h.u8()? != K_HEADER {
+                return Err(ArchiveError::Corrupt);
+            }
+            walk_7z_header(&mut h, limits)
+        }
+        _ => Err(ArchiveError::Corrupt),
+    }
+}
+
+/// Decodes the encoded header: one LZMA or LZMA2 coder, its output no more
+/// than `max_bytes`, its decoder no more than `max_memory_kb`.
+fn decode_7z_header<R: Read + Seek>(
+    reader: &mut R,
+    streams: &StreamsFacts,
+    file_len: u64,
+    budget: &Budget,
+) -> Result<Vec<u8>, ArchiveError> {
+    use lzma_rust2::{Lzma2Reader, LzmaReader};
+    let folder = streams.folders.first().ok_or(ArchiveError::Corrupt)?;
+    if streams.folders.iter().any(|f| f.has_aes) {
+        return Err(ArchiveError::Encrypted);
+    }
+    let (method, props) = folder.single.as_ref().ok_or(ArchiveError::Unsupported)?;
+    let declared = *folder.unpack_sizes.first().ok_or(ArchiveError::Corrupt)?;
+    let pack_size = *streams.pack_sizes.first().ok_or(ArchiveError::Corrupt)?;
+    let start = 32u64.saturating_add(streams.pack_pos);
+    match start.checked_add(pack_size) {
+        Some(end) if end <= file_len => {}
+        _ => return Err(ArchiveError::Corrupt),
+    }
+    reader
+        .seek(SeekFrom::Start(start))
+        .map_err(|_| failure(budget))?;
+    let input = reader.take(pack_size);
+    let decoder: Box<dyn Read + '_> = match method.as_slice() {
+        LZMA2_ID => {
+            let dict = lzma2_dictionary(props)?;
+            Box::new(Lzma2Reader::new(input, dict, None))
+        }
+        LZMA_ID => {
+            let (props_byte, dict) = lzma_dictionary(props)?;
+            Box::new(
+                LzmaReader::new_with_props(input, declared, props_byte, dict, None)
+                    .map_err(|_| ArchiveError::Corrupt)?,
+            )
+        }
+        _ => return Err(ArchiveError::Unsupported),
+    };
+    let mut plain = Vec::new();
+    decoder
+        .take(declared + 1)
+        .read_to_end(&mut plain)
+        .map_err(|_| failure(budget))?;
+    if plain.len() as u64 != declared {
+        return Err(ArchiveError::Corrupt);
+    }
+    Ok(plain)
+}
+
+const LZMA_ID: &[u8] = &[0x03, 0x01, 0x01];
+const LZMA2_ID: &[u8] = &[0x21];
+const AES_ID: &[u8] = &[0x06, 0xF1, 0x07, 0x01];
+const K_END: u8 = 0x00;
+const K_SIZE: u8 = 0x09;
+const K_CRC: u8 = 0x0A;
+const K_NAME: u8 = 0x11;
+/// 7-Zip's own scan caps (7zIn.cpp): coders, and in and out streams, per folder.
+const MAX_CODERS_PER_FOLDER: usize = 64;
+const MAX_STREAMS_PER_FOLDER: u64 = 64;
+
+fn lzma2_dictionary(props: &[u8]) -> Result<u32, ArchiveError> {
+    match props.first() {
+        Some(&b) if b < 40 => Ok((2 | u32::from(b & 1)) << (b / 2 + 11)),
+        Some(&40) => Ok(u32::MAX),
+        _ => Err(ArchiveError::Corrupt),
+    }
+}
+
+fn lzma_dictionary(props: &[u8]) -> Result<(u8, u32), ArchiveError> {
+    match props {
+        [b, d @ ..] if d.len() >= 4 => Ok((*b, u32::from_le_bytes(d[..4].try_into().unwrap()))),
+        _ => Err(ArchiveError::Corrupt),
+    }
+}
+
+/// Walks a plain `Header` (after its id byte).
+fn walk_7z_header(h: &mut HeaderBytes, limits: &ArchiveLimits) -> Result<(), ArchiveError> {
+    const K_ARCHIVE_PROPERTIES: u8 = 0x02;
+    const K_MAIN_STREAMS_INFO: u8 = 0x04;
+    const K_FILES_INFO: u8 = 0x05;
+    let mut nid = h.u8()?;
+    if nid == K_ARCHIVE_PROPERTIES {
+        loop {
+            if h.u8()? == K_END {
+                break;
+            }
+            let n = h.count()?;
+            h.skip(n)?;
+        }
+        nid = h.u8()?;
+    }
+    if nid == K_MAIN_STREAMS_INFO {
+        walk_7z_streams_info(h, limits)?;
+        nid = h.u8()?;
+    }
+    if nid == K_FILES_INFO {
+        h.reserving(FILE_BYTES, limits)?;
+        loop {
+            let id = h.u8()?;
+            if id == K_END {
+                break;
+            }
+            let n = h.count()?;
+            // the library reads a name block as `size - 1`
+            if id == K_NAME && n == 0 {
+                return Err(ArchiveError::Corrupt);
+            }
+            h.skip(n)?;
+        }
+        nid = h.u8()?;
+    }
+    if nid != K_END {
+        return Err(ArchiveError::Corrupt);
+    }
+    Ok(())
+}
+
+/// Walks a StreamsInfo (PackInfo, UnpackInfo, SubStreamsInfo).
+fn walk_7z_streams_info(
+    h: &mut HeaderBytes,
+    limits: &ArchiveLimits,
+) -> Result<StreamsFacts, ArchiveError> {
+    const K_PACK_INFO: u8 = 0x06;
+    const K_UNPACK_INFO: u8 = 0x07;
+    const K_SUB_STREAMS_INFO: u8 = 0x08;
+    let mut facts = StreamsFacts {
+        pack_pos: 0,
+        pack_sizes: Vec::new(),
+        folders: Vec::new(),
+    };
+    let mut nid = h.u8()?;
+    if nid == K_PACK_INFO {
+        walk_7z_pack_info(h, &mut facts, limits)?;
+        nid = h.u8()?;
+    }
+    if nid == K_UNPACK_INFO {
+        walk_7z_unpack_info(h, &mut facts, limits)?;
+        nid = h.u8()?;
+    }
+    if nid == K_SUB_STREAMS_INFO {
+        walk_7z_sub_streams_info(h, &facts, limits)?;
+        nid = h.u8()?;
+    }
+    if nid != K_END {
+        return Err(ArchiveError::Corrupt);
+    }
+    Ok(facts)
+}
+
+fn walk_7z_pack_info(
+    h: &mut HeaderBytes,
+    facts: &mut StreamsFacts,
+    limits: &ArchiveLimits,
+) -> Result<(), ArchiveError> {
+    facts.pack_pos = h.number()?;
+    let n = h.reserving(STREAM_BYTES, limits)?;
+    let mut nid = h.u8()?;
+    if nid == K_SIZE {
+        for _ in 0..n {
+            facts.pack_sizes.push(h.number()?);
+        }
+        nid = h.u8()?;
+    }
+    if nid == K_CRC {
+        h.skip_defined_crcs(n)?;
+        nid = h.u8()?;
+    }
+    if nid != K_END {
+        return Err(ArchiveError::Corrupt);
+    }
+    Ok(())
+}
+
+fn walk_7z_unpack_info(
+    h: &mut HeaderBytes,
+    facts: &mut StreamsFacts,
+    limits: &ArchiveLimits,
+) -> Result<(), ArchiveError> {
+    const K_FOLDER: u8 = 0x0B;
+    const K_CODERS_UNPACK_SIZE: u8 = 0x0C;
+    if h.u8()? != K_FOLDER {
+        return Err(ArchiveError::Corrupt);
+    }
+    let num_folders = h.reserving(FOLDER_BYTES, limits)?;
+    if h.u8()? != 0 {
+        return Err(ArchiveError::Unsupported);
+    }
+    // Output streams over all folders: each needs a size further on.
+    let mut total_out = 0usize;
+    let mut out_streams = Vec::new();
+    let mut totals = FolderTotals::default();
+    for _ in 0..num_folders {
+        let (folder, outs) = walk_7z_folder(h, limits, &mut totals)?;
+        total_out = total_out.checked_add(outs).ok_or(ArchiveError::Corrupt)?;
+        check_reservation(total_out, STREAM_BYTES, limits)?;
+        if total_out > h.0.len() {
+            return Err(ArchiveError::LimitExceeded);
+        }
+        out_streams.push(outs);
+        facts.folders.push(folder);
+    }
+    if h.u8()? != K_CODERS_UNPACK_SIZE {
+        return Err(ArchiveError::Corrupt);
+    }
+    for (folder, outs) in facts.folders.iter_mut().zip(out_streams) {
+        for _ in 0..outs {
+            let size = h.number()?;
+            if size > limits.max_bytes {
+                return Err(ArchiveError::LimitExceeded);
+            }
+            folder.unpack_sizes.push(size);
+        }
+    }
+    let mut nid = h.u8()?;
+    if nid == K_CRC {
+        let defined = h.defined(num_folders)?;
+        for (folder, d) in facts.folders.iter_mut().zip(defined) {
+            folder.has_crc = d;
+            if d {
+                h.skip(4)?;
+            }
+        }
+        nid = h.u8()?;
+    }
+    if nid != K_END {
+        return Err(ArchiveError::Corrupt);
+    }
+    Ok(())
+}
+
+/// Walks one folder: its coders and bind pairs. Returns the facts and the
+/// number of output streams.
+fn walk_7z_folder(
+    h: &mut HeaderBytes,
+    limits: &ArchiveLimits,
+    totals: &mut FolderTotals,
+) -> Result<(FolderFacts, usize), ArchiveError> {
+    let num_coders = h.count()?;
+    if num_coders > MAX_CODERS_PER_FOLDER {
+        return Err(ArchiveError::Unsupported);
+    }
+    totals.coders += num_coders;
+    check_reservation(totals.coders, CODER_BYTES, limits)?;
+    let mut total_in = 0u64;
+    let mut total_out = 0u64;
+    let mut single = None;
+    let mut has_aes = false;
+    for _ in 0..num_coders {
+        let bits = h.u8()?;
+        let id_size = usize::from(bits & 0x0F);
+        let complex = bits & 0x10 != 0;
+        let has_props = bits & 0x20 != 0;
+        if bits & 0x80 != 0 {
+            return Err(ArchiveError::Corrupt);
+        }
+        let id = h.0.get(..id_size).ok_or(ArchiveError::Corrupt)?.to_vec();
+        h.skip(id_size)?;
+        if complex {
+            total_in = total_in
+                .checked_add(h.number()?)
+                .ok_or(ArchiveError::Corrupt)?;
+            total_out = total_out
+                .checked_add(h.number()?)
+                .ok_or(ArchiveError::Corrupt)?;
+        } else {
+            total_in = total_in.checked_add(1).ok_or(ArchiveError::Corrupt)?;
+            total_out = total_out.checked_add(1).ok_or(ArchiveError::Corrupt)?;
+        }
+        let mut props = Vec::new();
+        if has_props {
+            let n = h.count()?;
+            props = h.0[..n].to_vec();
+            h.skip(n)?;
+        }
+        match id.as_slice() {
+            LZMA2_ID => {
+                let kb = lzma_rust2::lzma2_get_memory_usage(lzma2_dictionary(&props)?);
+                if kb > limits.max_memory_kb {
+                    return Err(ArchiveError::LimitExceeded);
+                }
+            }
+            LZMA_ID => {
+                let (props_byte, dict) = lzma_dictionary(&props)?;
+                let kb = lzma_rust2::lzma_get_memory_usage_by_props(dict, props_byte)
+                    .map_err(|_| ArchiveError::Corrupt)?;
+                if kb > limits.max_memory_kb {
+                    return Err(ArchiveError::LimitExceeded);
+                }
+            }
+            AES_ID => has_aes = true,
+            _ => {}
+        }
+        if num_coders == 1 {
+            single = Some((id, props));
+        }
+    }
+    if total_out == 0 {
+        return Err(ArchiveError::Corrupt);
+    }
+    if total_in > MAX_STREAMS_PER_FOLDER || total_out > MAX_STREAMS_PER_FOLDER {
+        return Err(ArchiveError::Unsupported);
+    }
+    let bind_pairs = total_out - 1;
+    let packed = total_in
+        .checked_sub(bind_pairs)
+        .ok_or(ArchiveError::Corrupt)?;
+    // Both are at most 64 now; what they add up to over every folder is
+    // what the library reserves.
+    totals.bind_pairs += bind_pairs as usize;
+    totals.packed += packed as usize;
+    check_reservation(totals.bind_pairs, STREAM_BYTES, limits)?;
+    check_reservation(totals.packed, STREAM_BYTES, limits)?;
+    for _ in 0..bind_pairs {
+        h.number()?;
+        h.number()?;
+    }
+    if packed != 1 {
+        for _ in 0..packed {
+            h.number()?;
+        }
+    }
+    let folder = FolderFacts {
+        single,
+        has_aes,
+        unpack_sizes: Vec::new(),
+        has_crc: false,
+    };
+    Ok((folder, total_out as usize))
+}
+
+fn walk_7z_sub_streams_info(
+    h: &mut HeaderBytes,
+    facts: &StreamsFacts,
+    limits: &ArchiveLimits,
+) -> Result<(), ArchiveError> {
+    const K_NUM_UNPACK_STREAM: u8 = 0x0D;
+    let mut per_folder = vec![1usize; facts.folders.len()];
+    let mut nid = h.u8()?;
+    if nid == K_NUM_UNPACK_STREAM {
+        let mut total = 0usize;
+        for n in per_folder.iter_mut() {
+            // Each stream is a file, which has a name further on.
+            *n = h.count()?;
+            total = total.checked_add(*n).ok_or(ArchiveError::Corrupt)?;
+            check_reservation(total, STREAM_BYTES, limits)?;
+            if total > h.0.len() {
+                return Err(ArchiveError::LimitExceeded);
+            }
+        }
+        nid = h.u8()?;
+    }
+    if nid == K_SIZE {
+        for n in &per_folder {
+            for _ in 1..*n {
+                h.number()?;
+            }
+        }
+        nid = h.u8()?;
+    }
+    let digests: usize = per_folder
+        .iter()
+        .zip(&facts.folders)
+        .filter(|(n, f)| **n != 1 || !f.has_crc)
+        .map(|(n, _)| *n)
+        .sum();
+    if nid == K_CRC {
+        h.skip_defined_crcs(digests)?;
+        nid = h.u8()?;
+    }
+    if nid != K_END {
+        return Err(ArchiveError::Corrupt);
+    }
+    Ok(())
 }
 
 /// A Windows FILETIME (100 ns ticks since 1601) as Unix seconds; 0 is unset.
@@ -841,6 +1397,392 @@ mod tests {
             ),
             Err(ArchiveError::LimitExceeded)
         );
+    }
+
+    /// A 7z file: start header, `pack` bytes, then `next` as the next header.
+    /// Both CRCs are valid, so only the validator can refuse it.
+    fn sevenz_file(pack: &[u8], next: &[u8]) -> Vec<u8> {
+        let crc = |b: &[u8]| {
+            let mut c = flate2::Crc::new();
+            c.update(b);
+            c.sum()
+        };
+        let mut tail = Vec::new();
+        tail.extend((pack.len() as u64).to_le_bytes());
+        tail.extend((next.len() as u64).to_le_bytes());
+        tail.extend(crc(next).to_le_bytes());
+        let mut b = b"7z\xbc\xaf\x27\x1c\0\x04".to_vec();
+        b.extend(crc(&tail).to_le_bytes());
+        b.extend(tail);
+        b.extend(pack);
+        b.extend(next);
+        b
+    }
+
+    /// A 7z variable-length number (always the 9-byte form above 127).
+    fn num(n: u64) -> Vec<u8> {
+        if n < 0x80 {
+            vec![n as u8]
+        } else {
+            let mut v = vec![0xFF];
+            v.extend(n.to_le_bytes());
+            v
+        }
+    }
+
+    /// A plain header whose UnpackInfo holds `folders` (already encoded).
+    fn plain_header_with_folders(folders: &[u8], count: u64) -> Vec<u8> {
+        // Header, MainStreamsInfo, UnpackInfo, Folder, count, not external
+        let mut h = vec![0x01, 0x04, 0x07, 0x0B];
+        h.extend(num(count));
+        h.push(0);
+        h.extend(folders);
+        h
+    }
+
+    /// One simple LZMA2 coder with the given properties byte, as a folder.
+    fn lzma2_folder(prop: u8) -> Vec<u8> {
+        vec![1, 0x21, 0x21, 1, prop]
+    }
+
+    fn limits_kb(max_memory_kb: u32) -> ArchiveLimits {
+        ArchiveLimits {
+            max_memory_kb,
+            ..ArchiveLimits::default()
+        }
+    }
+
+    /// An encoded-header 7z whose single LZMA2 folder declares `declared`
+    /// bytes of output and whose pack stream is `pack`.
+    fn encoded_header_7z(declared: u64, pack: &[u8]) -> Vec<u8> {
+        let mut next = vec![0x17, 0x06, 0x00, 0x01, 0x09];
+        next.extend(num(pack.len() as u64));
+        next.push(0x00);
+        next.extend([0x07, 0x0B, 1, 0]);
+        next.extend(lzma2_folder(0x10));
+        next.push(0x0C);
+        next.extend(num(declared));
+        next.extend([0x00, 0x00]);
+        sevenz_file(pack, &next)
+    }
+
+    fn lzma2(bytes: &[u8]) -> Vec<u8> {
+        let mut w =
+            lzma_rust2::Lzma2Writer::new(Vec::new(), lzma_rust2::Lzma2Options::with_preset(1));
+        w.write_all(bytes).unwrap();
+        w.finish().unwrap()
+    }
+
+    #[test]
+    fn an_encoded_header_declaring_a_huge_unpack_size_is_refused_before_it_is_allocated() {
+        let small = ArchiveLimits {
+            max_bytes: 1 << 20,
+            ..ArchiveLimits::default()
+        };
+        // 2 GiB first: the unfixed code survives it and fails the assertion
+        // (and so never reaches 1 TiB, which would abort the process there).
+        for declared in [2u64 << 30, 1 << 40] {
+            let started = Instant::now();
+            assert_eq!(
+                archive_listing(
+                    Cursor::new(encoded_header_7z(declared, &[0u8; 10])),
+                    "a.7z",
+                    &small
+                ),
+                Err(ArchiveError::LimitExceeded),
+                "declared {declared}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(1));
+        }
+    }
+
+    #[test]
+    fn crafted_plain_7z_headers_are_refused_before_they_allocate() {
+        let huge = 1u64 << 40;
+        let mut many_coders = plain_header_with_folders(&[], 1);
+        many_coders.extend(num(huge));
+        let mut big_props = plain_header_with_folders(&[], 1);
+        big_props.extend([1, 0x21, 0x21]);
+        big_props.extend(num(huge));
+        let many_folders = plain_header_with_folders(&[], huge);
+        let mut many_pack_streams = vec![0x01, 0x04, 0x06, 0x00];
+        many_pack_streams.extend(num(huge));
+        let mut many_files = vec![0x01, 0x05];
+        many_files.extend(num(huge));
+        let mut many_substreams = plain_header_with_folders(&lzma2_folder(0x10), 1);
+        many_substreams.extend([0x0C, 5, 0x00, 0x08, 0x0D]);
+        many_substreams.extend(num(huge));
+        let mut big_file_property = vec![0x01, 0x05, 1, 0x19];
+        big_file_property.extend(num(huge));
+        // a 16 MiB LZMA2 dictionary against a 1 MiB limit
+        let big_lzma2 = plain_header_with_folders(&lzma2_folder(0x18), 1);
+        // an LZMA dictionary of 1 GiB
+        let mut big_lzma = plain_header_with_folders(&[], 1);
+        big_lzma.extend([1, 0x23, 3, 1, 1, 5, 0x5D]);
+        big_lzma.extend((1u32 << 30).to_le_bytes());
+        let limits = limits_kb(1024);
+        for (what, header) in [
+            ("coders", many_coders),
+            ("coder properties", big_props),
+            ("folders", many_folders),
+            ("pack streams", many_pack_streams),
+            ("files", many_files),
+            ("sub-streams", many_substreams),
+            ("file property", big_file_property),
+            ("lzma2 dictionary", big_lzma2),
+            ("lzma dictionary", big_lzma),
+        ] {
+            assert_eq!(
+                archive_listing(Cursor::new(sevenz_file(&[], &header)), "a.7z", &limits),
+                Err(ArchiveError::LimitExceeded),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_count_that_would_reserve_more_than_the_byte_limit_is_refused() {
+        // Files cost no header bytes without names, so a few KiB of zeros
+        // inside an encoded header can declare millions of them.
+        let limits = ArchiveLimits {
+            max_bytes: 16 << 20,
+            ..ArchiveLimits::default()
+        };
+        let zeros = vec![0u8; 12 << 20];
+        let mut plain = vec![0x01, 0x05];
+        plain.extend(num(zeros.len() as u64 - 100));
+        plain.push(0x19);
+        plain.extend(num(zeros.len() as u64 - 200));
+        plain.extend(&zeros[..zeros.len() - 200]);
+        plain.extend([0x00, 0x00]);
+        let pack = lzma2(&plain);
+        assert!(pack.len() < 1 << 20);
+        assert_eq!(
+            archive_listing(
+                Cursor::new(encoded_header_7z(plain.len() as u64, &pack)),
+                "a.7z",
+                &limits
+            ),
+            Err(ArchiveError::LimitExceeded)
+        );
+    }
+
+    /// `n` bytes of header past the point where a count is read, so the
+    /// count fits the header but its reservation does not fit `max_bytes`.
+    fn padded(mut header: Vec<u8>, n: usize) -> Vec<u8> {
+        header.extend(vec![0u8; n]);
+        header
+    }
+
+    #[test]
+    fn a_count_that_fits_the_header_but_not_the_byte_limit_is_refused() {
+        let limits = ArchiveLimits {
+            max_bytes: 512,
+            ..ArchiveLimits::default()
+        };
+        let mut files = vec![0x01, 0x05];
+        files.extend(num(200));
+        let folders = plain_header_with_folders(&[], 200);
+        let mut coders = plain_header_with_folders(&[], 1);
+        coders.extend(num(40));
+        let mut pack = vec![0x01, 0x04, 0x06, 0x00];
+        pack.extend(num(100));
+        let mut subs = plain_header_with_folders(&lzma2_folder(0x10), 1);
+        subs.extend([0x0C, 10, 0x00, 0x08, 0x0D]);
+        subs.extend(num(100));
+        // one complex coder with 40 input and 40 output streams
+        let mut outs = plain_header_with_folders(&[], 1);
+        outs.extend([1, 0x11, 0x04]);
+        outs.extend(num(40));
+        outs.extend(num(40));
+        for (what, header) in [
+            ("files", files),
+            ("folders", folders),
+            ("coders", coders),
+            ("pack streams", pack),
+            ("sub-streams", subs),
+            ("output streams", outs),
+        ] {
+            assert_eq!(
+                list_with(sevenz_file(&[], &padded(header, 150)), &limits),
+                Err(ArchiveError::LimitExceeded),
+                "{what}"
+            );
+        }
+    }
+
+    fn list_with(bytes: Vec<u8>, limits: &ArchiveLimits) -> Result<ArchiveListing, ArchiveError> {
+        archive_listing(Cursor::new(bytes), "a.7z", limits)
+    }
+
+    #[test]
+    fn counts_that_pass_per_folder_but_not_over_all_folders_are_refused() {
+        // 63 coders that take no streams, and one that takes one
+        let coders_folder = || {
+            let mut f = vec![64];
+            for _ in 0..63 {
+                f.extend([0x10, 0, 0]);
+            }
+            f.push(0x00);
+            f
+        };
+        // one coder taking 64 packed streams
+        let packed_folder = || {
+            let mut f = vec![1, 0x11, 0x04];
+            f.extend(num(64));
+            f.extend(num(1));
+            f.extend(vec![0u8; 64]);
+            f
+        };
+        type Folder = Box<dyn Fn() -> Vec<u8>>;
+        let cases: [(&str, Folder, usize); 2] = [
+            ("coders", Box::new(coders_folder), 64 * CODER_BYTES),
+            ("packed streams", Box::new(packed_folder), 64 * STREAM_BYTES),
+        ];
+        for (what, folder, per_folder) in cases {
+            let limits = ArchiveLimits {
+                max_bytes: (per_folder * 3 / 2) as u64,
+                ..ArchiveLimits::default()
+            };
+            let header = |n: u64| {
+                let mut folders = Vec::new();
+                for _ in 0..n {
+                    folders.extend(folder());
+                }
+                padded(plain_header_with_folders(&folders, n), 100)
+            };
+            // one folder fits (and is then found incomplete), three do not
+            assert_ne!(
+                list_with(sevenz_file(&[], &header(1)), &limits),
+                Err(ArchiveError::LimitExceeded),
+                "{what}: one folder"
+            );
+            assert_eq!(
+                list_with(sevenz_file(&[], &header(3)), &limits),
+                Err(ArchiveError::LimitExceeded),
+                "{what}: three folders"
+            );
+        }
+    }
+
+    #[test]
+    fn a_folder_over_7zips_scan_caps_is_unsupported() {
+        let mut coders = plain_header_with_folders(&[], 1);
+        coders.push(65);
+        coders.extend(vec![0x00; 65]);
+        let mut streams = plain_header_with_folders(&[], 1);
+        streams.extend([1, 0x11, 0x04]);
+        streams.extend(num(1));
+        streams.extend(num(65));
+        let mut huge_streams = plain_header_with_folders(&[], 1);
+        huge_streams.extend([1, 0x11, 0x04]);
+        huge_streams.extend(num(1));
+        huge_streams.extend(num(1 << 40));
+        for (what, header) in [
+            ("coders", coders),
+            ("streams", streams),
+            ("huge streams", huge_streams),
+        ] {
+            assert_eq!(
+                list(sevenz_file(&[], &padded(header, 200)), "a.7z"),
+                Err(ArchiveError::Unsupported),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_crc_bit_vector_with_padding_bits_set_still_lists() {
+        // three pack streams; CRC bits 1,0,0 then five padding bits set
+        let mut header = vec![0x01, 0x04, 0x06, 0x00, 3, 0x09, 0, 0, 0, 0x0A, 0, 0x9F];
+        header.extend([0xAA; 4]);
+        header.extend([0x00, 0x00, 0x00]);
+        let l = list(sevenz_file(&[], &header), "a.7z").unwrap();
+        assert!(l.entries.is_empty());
+    }
+
+    #[test]
+    fn an_empty_name_property_is_corrupt() {
+        let header = vec![0x01, 0x05, 1, 0x11, 0, 0x00, 0x00];
+        assert_eq!(
+            list(sevenz_file(&[], &header), "a.7z"),
+            Err(ArchiveError::Corrupt)
+        );
+    }
+
+    #[test]
+    fn structurally_impossible_7z_headers_are_corrupt() {
+        let truncated = plain_header_with_folders(&[], 1);
+        let mut overflowing = plain_header_with_folders(&[], 1);
+        // two coders of u64::MAX output streams each
+        overflowing.push(2);
+        for _ in 0..2 {
+            overflowing.extend([0x11, 0x04]);
+            overflowing.extend(num(1));
+            overflowing.extend(num(u64::MAX));
+        }
+        // a complex coder with u64::MAX input streams, then a simple coder
+        let mut in_overflow = plain_header_with_folders(&[], 1);
+        in_overflow.push(2);
+        in_overflow.extend([0x11, 0x04]);
+        in_overflow.extend(num(u64::MAX));
+        in_overflow.extend(num(1));
+        in_overflow.extend([0x01, 0x04]);
+        let unknown_property = vec![0x01, 0x42];
+        for (what, header) in [
+            ("truncated", truncated),
+            ("overflow", overflowing),
+            ("input overflow", in_overflow),
+            ("unknown", unknown_property),
+        ] {
+            assert_eq!(
+                list(sevenz_file(&[], &header), "a.7z"),
+                Err(ArchiveError::Corrupt),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_encoded_header_that_lies_about_its_size_or_is_cut_short_is_corrupt() {
+        let plain = [0x01, 0x00];
+        let pack = lzma2(&plain);
+        assert_eq!(
+            list(encoded_header_7z(2, &pack), "a.7z").map(|l| l.entries.len()),
+            Ok(0)
+        );
+        // decodes to more than declared
+        assert_eq!(
+            list(encoded_header_7z(1, &pack), "a.7z"),
+            Err(ArchiveError::Corrupt)
+        );
+        // decodes to less than declared
+        assert_eq!(
+            list(encoded_header_7z(100, &pack), "a.7z"),
+            Err(ArchiveError::Corrupt)
+        );
+        // cut short
+        assert_eq!(
+            list(encoded_header_7z(2, &pack[..pack.len() - 3]), "a.7z"),
+            Err(ArchiveError::Corrupt)
+        );
+    }
+
+    #[test]
+    fn a_7z_with_an_encoded_header_lists_its_entries() {
+        // many similar names make the writer compress the header
+        let names: Vec<String> = (0..60)
+            .map(|i| format!("some/long/dir/file_{i:03}.txt"))
+            .collect();
+        let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"x"[..])).collect();
+        let bytes = sevenz_of(&files, None);
+        // the next header starts with kEncodedHeader
+        let next_offset = u64::from_le_bytes(bytes[12..20].try_into().unwrap()) as usize;
+        assert_eq!(bytes[32 + next_offset], 0x17);
+        let l = list(bytes, "a.7z").unwrap();
+        assert_eq!(l.entries.len(), 60);
+        assert_eq!(l.entries[59].name, "some/long/dir/file_059.txt");
+        assert_eq!(l.entries[59].size, 1);
     }
 
     #[test]

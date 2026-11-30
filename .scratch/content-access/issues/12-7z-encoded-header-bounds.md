@@ -4,10 +4,10 @@
 
 **Blocked by:** 03
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] A crafted 7z with a small encoded header declaring a huge unpack size returns `LimitExceeded` quickly, without a large allocation
-- [ ] Ordinary 7z fixtures (plain and encoded headers) still list correctly
+- [x] A crafted 7z with a small encoded header declaring a huge unpack size returns `LimitExceeded` quickly, without a large allocation
+- [x] Ordinary 7z fixtures (plain and encoded headers) still list correctly
 
 ## Comments
 
@@ -49,11 +49,11 @@ For an encoded header, the validator decodes it itself, as one LZMA/LZMA2 stream
 - The validator is private to the archive listing code. It is a reader of the 7z header format, not a general 7z parser: it never builds file names or entries.
 
 **Acceptance criteria:**
-- [ ] Write a failing test first: a hand-built 7z of a few hundred bytes whose encoded header declares an unpack size of 1 TiB returns `LimitExceeded` in well under a second. Today the same test aborts or runs out of memory, so to show the red state safely, use a declared size the test machine can survive (say 2 GiB, with a small `max_bytes`) and check that `Archive::read` was never reached. Do not run the 1 TiB case against the unfixed code.
-- [ ] Crafted plain-header fixtures each return `LimitExceeded` (or `Corrupt` where they are structurally impossible) without a large allocation: a huge coder count, a huge coder property size, a huge folder count, and an LZMA dictionary over `max_memory_kb`.
-- [ ] An encoded header whose LZMA stream decodes to more than its declared size, or that is truncated, is `Corrupt`.
-- [ ] The existing 7z tests still pass: plain listing, encrypted with and without encrypted names, the corrupt and garbage cases, the over-limit entry count, and the crafted start headers. Add an ordinary 7z with an encoded header, made with the dev-dependency writer and header compression on, and check that it lists its entries correctly.
-- [ ] The comment in `list_7z` that points at this ticket is replaced by one that says what the validator guarantees.
+- [x] Write a failing test first: a hand-built 7z of a few hundred bytes whose encoded header declares an unpack size of 1 TiB returns `LimitExceeded` in well under a second. Today the same test aborts or runs out of memory, so to show the red state safely, use a declared size the test machine can survive (say 2 GiB, with a small `max_bytes`) and check that `Archive::read` was never reached. Do not run the 1 TiB case against the unfixed code.
+- [x] Crafted plain-header fixtures each return `LimitExceeded` (or `Corrupt` where they are structurally impossible) without a large allocation: a huge coder count, a huge coder property size, a huge folder count, and an LZMA dictionary over `max_memory_kb`.
+- [x] An encoded header whose LZMA stream decodes to more than its declared size, or that is truncated, is `Corrupt`.
+- [x] The existing 7z tests still pass: plain listing, encrypted with and without encrypted names, the corrupt and garbage cases, the over-limit entry count, and the crafted start headers. Add an ordinary 7z with an encoded header, made with the dev-dependency writer and header compression on, and check that it lists its entries correctly.
+- [x] The comment in `list_7z` that points at this ticket is replaced by one that says what the validator guarantees.
 
 **Out of scope:**
 - Forking, patching or upgrading `sevenz-rust2`.
