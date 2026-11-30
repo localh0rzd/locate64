@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { Host, type HostDeps } from "../src/lib/host";
 import { LocalState } from "../src/lib/storage";
 import { locateLink, percentEncode } from "../src/lib/links";
-import { modelEventFor } from "../src/lib/server-events";
+import { modelEventFor, settingsEventFor } from "../src/lib/server-events";
 
 const BASE = "https://h.example/locate64/";
 
@@ -21,7 +21,7 @@ function fakeModel(script: (event: any) => any[] = () => [], claims = false) {
       events.push(event);
       return JSON.stringify(script(event));
     },
-    view: () => JSON.stringify({ query: "", suggestions: [], history: null, focus: "Query" }),
+    view: () => JSON.stringify({ query: "", suggestions: [], history: null, focus: "Query", sidebar: { groups: [] } }),
     claims_key: () => claims,
   };
 }
@@ -175,6 +175,16 @@ describe("Host commands", () => {
       ["POST", `${BASE}api/v1/admin/databases/media/update`],
       ["DELETE", `${BASE}api/v1/admin/databases/media/update`],
     ]);
+  });
+
+  it("treats a start the Server refuses as a failed Update, and ignores a failed Stop", async () => {
+    const t = setup((e) => (e === "Opened" ? [{ StartUpdate: { source: "media" } }, { StopUpdate: { source: "media" } }] : []), {
+      fetch: (async () => new Response("{}", { status: 409 })) as unknown as typeof fetch,
+    });
+    t.host.send("Opened");
+    await flush();
+    expect(t.model.events.slice(1)).toEqual([{ UpdateFinished: { source: "media", outcome: "Failed", now: 1_700_000_000 } }]);
+    expect(t.deps.onNotice).not.toHaveBeenCalled();
   });
 
   it("applies a language choice but leaves storing it to Settings", () => {
@@ -473,6 +483,17 @@ describe("Host key routing", () => {
 });
 
 describe("modelEventFor", () => {
+  it("maps the Admin's detail and the Update ends to Settings events, and nothing else", () => {
+    const S = "https://h.example/locate64";
+    const detail = settingsEventFor("update_detail", { database: "m", phase: "scanning", files: 3, folders: 1, bytes: 9, errors: 0, recent_dir: "/x", started: 2, previous_entries: 10 }, S, 5) as any;
+    expect(detail.ServerUpdateDetailReceived).toMatchObject({ server: S, database: "m", report: { previous_entries: 10, now: 5, progress: { files: 3, started: 2 } } });
+    expect(settingsEventFor("update_cancelled", { database: "m" }, S, 7)).toEqual({
+      ServerUpdateFinished: { server: S, database: "m", outcome: "Cancelled", now: { secs_since_epoch: 7, nanos_since_epoch: 0 } },
+    });
+    expect(settingsEventFor("update_progress", { database: "m", phase: "writing" }, S, 7)).toBeNull();
+    expect(settingsEventFor("index_updated", { database: "m" }, S, 7)).toBeNull();
+  });
+
   it("maps update progress and outcomes, and ignores resync", () => {
     expect(modelEventFor("update_failed", { database: "m" }, 5)).toEqual({ UpdateFinished: { source: "m", outcome: "Failed", now: 5 } });
     expect(modelEventFor("update_progress", { database: "m", phase: "building" }, 5)).toEqual({ UpdatePhaseReported: { source: "m", phase: "building" } });

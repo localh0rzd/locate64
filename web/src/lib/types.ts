@@ -324,7 +324,7 @@ export type SettingsCommand =
   | { LanguageChanged: { language: Language } }
   | { FetchRemapSuggestions: { server: string } }
   | { AdminRequest: { server: string; action: AdminAction } }
-  | { NotifyUpdate: unknown };
+  | { NotifyUpdate: { server: string | null; database: string; outcome: "Succeeded" | "Failed" | "Cancelled" } };
 // The model emits others too (native-only ones); the host leaves those alone.
 
 export interface SettingsModel {

@@ -5,11 +5,13 @@
   import { Host } from "./lib/host";
   import { page, setLanguage, t } from "./lib/i18n.svelte";
   import { render } from "./lib/messages";
+  import { settingsEventFor } from "./lib/server-events";
+  import { UpdateEnds } from "./lib/update-ends";
   import { AdminResponses } from "./lib/admin-responses";
   import { SettingsHost } from "./lib/settings-host";
   import { PHONE_QUERY, buildPlatform, buildSettingsPlatform, isMetered } from "./lib/platform";
   import { LocalState } from "./lib/storage";
-  import type { SettingsViewState, TransformPresetChoice, ViewState } from "./lib/types";
+  import type { Message, SettingsViewState, TransformPresetChoice, ViewState } from "./lib/types";
   import { createModel, createSettingsModel, loadTransformPresets } from "./lib/wasm";
   import LinkInvalid from "./components/LinkInvalid.svelte";
   import Search from "./components/Search.svelte";
@@ -26,6 +28,11 @@
   let notice = $state<{ id: string; text: string } | null>(null);
   // Each boot() takes a number; a boot that is no longer the latest drops what it fetched.
   let bootId = 0;
+  const updateEnds = new UpdateEnds();
+
+  function tell(message: Message) {
+    notice = { id: message.id, text: render(page.language, message) };
+  }
   let host = $state.raw<Host | null>(null);
   let settingsHost = $state.raw<SettingsHost | null>(null);
   const adminResponses = new AdminResponses();
@@ -141,7 +148,7 @@
         now: () => Math.floor(Date.now() / 1000),
         eventSource: (url) => new EventSource(url),
         onView: (v) => (view = v),
-        onNotice: (message) => (notice = { id: message.id, text: render(page.language, message) }),
+        onNotice: tell,
         onNoticeEnd: (id) => {
           if (notice?.id === id) notice = null;
         },
@@ -154,6 +161,11 @@
           goTo(true, item === "ApiTokens" ? "api-tokens" : "saved-searches");
         },
         onSignedOut: signedOut,
+        updateEnds,
+        onServerEvent(name, data, now) {
+          const event = settingsEventFor(name, data, server, now);
+          if (event) settingsHost?.send(event);
+        },
         onResync(query) {
           resumeQuery = query;
           void boot();
@@ -184,7 +196,8 @@
         if (preferences.history_limit !== null) host?.send({ HistoryLimitChanged: preferences.history_limit });
       },
       onHistoryCleared: () => host?.send({ HistoryLoaded: [] }),
-      onNotice: (message) => (notice = { id: message.id, text: render(page.language, message) }),
+      onNotice: tell,
+      updateEnds,
       onRemapRules: (remapServer, rules) => host?.send({ RemapRulesChanged: { server: remapServer, rules } }),
       onSignedOut: signedOut,
       responses: adminResponses,

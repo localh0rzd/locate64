@@ -2,6 +2,7 @@ import { apiUrl } from "./base";
 import type { AdminResponses } from "./admin-responses";
 import { callOf, fetchRemapSuggestions, runAdminAction } from "./admin-api";
 import { WRITE_HEADERS } from "./http";
+import type { UpdateEnds } from "./update-ends";
 import { ModelRunner } from "./model-runner";
 import type { LocalState } from "./storage";
 import type {
@@ -42,6 +43,8 @@ export interface SettingsHostDeps {
   responses?: AdminResponses;
   /** Milliseconds since the epoch, for the model's event clock. */
   clock?: () => number;
+  /** Shared with the search window: an Update end both models ask a notice for is told once. */
+  updateEnds?: UpdateEnds;
 }
 
 /** How often the Server is asked for the status of its running Updates. */
@@ -146,6 +149,11 @@ export class SettingsHost extends ModelRunner<SettingsCommand> {
     }
     if ("RevokeOwnToken" in command) return void this.revokeToken(command.RevokeOwnToken.id);
     if ("LanguageChanged" in command) return this.deps.onLanguage(command.LanguageChanged.language);
+    if ("NotifyUpdate" in command) {
+      const { outcome, database, server } = command.NotifyUpdate;
+      if (this.deps.updateEnds && !this.deps.updateEnds.first(server, database, outcome)) return;
+      return this.deps.onNotice({ id: `update-notify-${outcome.toLowerCase()}`, args: { database } });
+    }
     if ("FetchRemapSuggestions" in command) return void this.suggestions(command.FetchRemapSuggestions.server);
     if ("AdminRequest" in command) return void this.admin(command.AdminRequest.server, command.AdminRequest.action);
     // ThemeChanged and ColorSchemeChanged: the page reads the scheme from the view.

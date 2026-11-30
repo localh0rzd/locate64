@@ -213,3 +213,27 @@ writes or removes it. The search host's `SetLanguage` only sets the page
 language; a pick in the search header is sent to Settings as `LanguageChosen`,
 and the language Settings sends the search window is not sent back as a choice,
 so "Follow the browser" is not turned into a stored language.
+
+## Update control in the browser (update-control/07)
+
+The Sources sidebar draws `SourceRow.update` (the model's compact line and
+flags): a ⋯ menu per Database row with Update now / Stop, only where the model
+offers them (an Admin's Server rows; a non-Admin sees the phase and no
+controls). "Update all" is local-only (`can_update_all`), so the web app has no
+header menu. The menu takes the focus on open, arrows move between items,
+Escape closes it. A Stop the model says needs confirmation
+(`stop_needs_confirmation`) opens the in-page `StopConfirm` alertdialog (also
+used by Server administration), focused on Keep running; Escape keeps the
+Update running. `StartUpdate` / `StopUpdate` are `POST` / `DELETE
+api/v1/admin/databases/{name}/update` with the CSRF header. As in the GUI, a
+start the Server refuses or cannot be reached for is sent back as
+`UpdateFinished` (Failed), so the model's notify rule tells the User; a failed
+Stop is ignored. The Host's event stream feeds `update_started`,
+`update_progress` (phase), `update_detail` and the end events to the search
+model, and `onServerEvent` hands them to Settings (`settingsEventFor`:
+`ServerUpdateDetailReceived`, `ServerUpdateFinished`; the Settings model has no
+phase-only event, so a timer-started Update shows in Server administration at
+its first `update_detail` or the next status poll), whose Server
+administration Databases list draws the detailed fields. `NotifyUpdate` of
+either model becomes an in-page notice; `UpdateEnds` (shared by both hosts)
+makes it one notice per Update end.

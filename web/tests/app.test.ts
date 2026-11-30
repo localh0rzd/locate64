@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -14,6 +14,19 @@ vi.mock("../src/lib/wasm", async () => {
       new wasm.SearchWindowModel(JSON.stringify(sources), JSON.stringify(platform)),
     createSettingsModel: async (platform: unknown) => new wasm.SettingsWindowModel(JSON.stringify(platform)),
     loadTransformPresets: async () => JSON.parse(wasm.transformPresets()),
+  };
+});
+
+/** The ids of every message the page rendered, to count the notices it asked for. */
+const notices: string[] = [];
+vi.mock("../src/lib/messages", async (original) => {
+  const actual: any = await original();
+  return {
+    ...actual,
+    render: (language: string, message: { id: string }) => {
+      notices.push(message.id);
+      return actual.render(language, message);
+    },
   };
 });
 
@@ -228,5 +241,265 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     await fireEvent.keyDown(screen.getByLabelText("Search files…"), { key: "Enter" });
     await new Promise((r) => setTimeout(r, 100));
     expect(JSON.parse(localStorage.getItem("locate64:/:history") ?? "[]")).toEqual([]);
+  });
+
+  describe("Update control", () => {
+    const nowSecs = () => Math.floor(Date.now() / 1000);
+    const DOCS = {
+      name: "docs",
+      transform: null,
+      one_filesystem: true,
+      schedule: "daily",
+      roots: [{ scan_path: "/srv/docs", published_path: "/srv/docs", exclude: [], global_exclude: false }],
+      managed_by: null,
+      schedule_managed_by: null,
+      remap_suggestions: [],
+    };
+
+    interface Call {
+      method: string;
+      path: string;
+      csrf: string | undefined;
+    }
+
+    /** Starts the app as an Admin or as another User of a Server with one Database, `media`. */
+    async function start(admin: boolean, answer: (call: Call) => Response | undefined = () => undefined) {
+      const calls: Call[] = [];
+      vi.stubGlobal("EventSource", FakeEventSource);
+      vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+        const call: Call = {
+          method: init?.method ?? "GET",
+          path: new URL(url).pathname,
+          csrf: (init?.headers as Record<string, string> | undefined)?.["x-locate64-csrf"],
+        };
+        calls.push(call);
+        const own = answer(call);
+        if (own) return own;
+        if (call.path.endsWith("api/v1/user")) return new Response(JSON.stringify({ username: "u", is_admin: admin }), { status: 200 });
+        if (call.path.endsWith("api/v1/databases")) {
+          const idle = (name: string) => ({ name, update_state: "idle", last_updated: 1_700_000_000, entries: 1000 });
+          return new Response(JSON.stringify([idle("media"), idle("docs")]), { status: 200 });
+        }
+        if (call.path.endsWith("api/v1/admin/exclude")) return new Response(JSON.stringify({ patterns: [], managed_by: null }), { status: 200 });
+        if (call.path.endsWith("api/v1/admin/databases") && call.method === "GET") return new Response(JSON.stringify([DOCS, { ...DOCS, name: "media" }]), { status: 200 });
+        if (call.path.includes("api/v1/admin/databases/")) return new Response(JSON.stringify({ state: "queued" }), { status: 202 });
+        return new Response("[]", { status: 200 });
+      });
+      const { default: App } = await import("../src/App.svelte");
+      render(App);
+      await screen.findByRole("button", { name: /Account/ });
+      const stream = FakeEventSource.all.find((e) => !e.closed)!;
+      const emit = (name: string, data: unknown) => stream.listeners.get(name)!({ data: JSON.stringify(data) });
+      return { calls, emit };
+    }
+
+    const detail = (database: string, over: Record<string, unknown> = {}) => ({
+      database,
+      phase: "scanning",
+      files: 400,
+      folders: 20,
+      bytes: 5000,
+      errors: 2,
+      recent_dir: "/srv/media/new",
+      started: nowSecs() - 10,
+      previous_entries: 1000,
+      ...over,
+    });
+
+    const rowOf = (name: string) => within(document.querySelector<HTMLElement>(".sidebar")!).getByText(name).closest("li") as HTMLElement;
+    const menuOf = (name: string) => within(rowOf(name)).getByRole("button", { name: `More for ${name}` });
+
+    it("lets the Admin start an Update from the row menu and shows the compact line the SSE events feed", async () => {
+      const { calls, emit } = await start(true);
+      await fireEvent.click(menuOf("media"));
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Update now" }));
+      await waitFor(() => expect(calls.find((c) => c.method === "POST")).toBeTruthy());
+      expect(calls.find((c) => c.method === "POST")).toMatchObject({ path: "/api/v1/admin/databases/media/update", csrf: "1" });
+      expect(within(rowOf("media")).getByText("Update queued")).toBeTruthy();
+      emit("update_detail", detail("media"));
+      await waitFor(() => expect(within(rowOf("media")).getByText("42% (420 Entries)")).toBeTruthy());
+    });
+
+    it("treats a start the Server refuses as a failed Update: the row is idle again and the User is told", async () => {
+      const { calls } = await start(true, (c) => (c.method === "POST" ? new Response(JSON.stringify({ error: "update_already_running" }), { status: 409 }) : undefined));
+      await fireEvent.click(menuOf("media"));
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Update now" }));
+      await waitFor(() => expect(calls.some((c) => c.method === "POST")).toBe(true));
+      expect((await screen.findByRole("alert")).textContent).toContain("Update of media failed");
+      expect(within(rowOf("media")).queryByText("Update queued")).toBeNull();
+    });
+
+    it("says nothing when a Stop fails", async () => {
+      const { calls, emit } = await start(true, (c) => (c.method === "DELETE" ? new Response("{}", { status: 409 }) : undefined));
+      emit("update_detail", detail("media"));
+      await fireEvent.click(await within(rowOf("media")).findByRole("button", { name: "More for media" }));
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Stop" }));
+      await waitFor(() => expect(calls.some((c) => c.method === "DELETE")).toBe(true));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+
+    it("moves the focus into the row menu, between its items, and Escape closes it without the page seeing the key", async () => {
+      const { emit } = await start(true);
+      emit("update_detail", detail("media"));
+      const button = await within(rowOf("media")).findByRole("button", { name: "More for media" });
+      await fireEvent.click(button);
+      await waitFor(() => expect(document.activeElement?.getAttribute("role")).toBe("menuitem"));
+      const first = document.activeElement as HTMLElement;
+      const seen = vi.fn();
+      window.addEventListener("keydown", seen);
+      await fireEvent.keyDown(first, { key: "ArrowDown" });
+      // a running Update offers only Stop: the arrows keep the focus on it, and the page does not see them
+      expect(document.activeElement).toBe(first);
+      await fireEvent.keyDown(first, { key: "ArrowUp" });
+      expect(document.activeElement).toBe(first);
+      await fireEvent.keyDown(first, { key: "Escape" });
+      window.removeEventListener("keydown", seen);
+      expect(seen).not.toHaveBeenCalled();
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(document.activeElement).toBe(button);
+    });
+
+    it("opens the Stop confirmation on Keep running, and Escape keeps the Update running", async () => {
+      const { calls, emit } = await start(true);
+      emit("update_detail", detail("media", { started: nowSecs() - 120 }));
+      await fireEvent.click(await within(rowOf("media")).findByRole("button", { name: "More for media" }));
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Stop" }));
+      const dialog = await screen.findByRole("alertdialog", { name: "Stop the Update of media" });
+      await waitFor(() => expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "Keep running" })));
+      expect(dialog.getAttribute("aria-describedby")).toBeTruthy();
+      expect(document.getElementById(dialog.getAttribute("aria-describedby")!)!.textContent).toContain("previous Index is kept");
+      await fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(calls.some((c) => c.method === "DELETE")).toBe(false);
+    });
+
+    it("does not bring back a confirmation left open when its Update ended, for a later Update past a minute", async () => {
+      const { emit } = await start(true);
+      emit("update_detail", detail("media", { started: nowSecs() - 120 }));
+      await fireEvent.click(await within(rowOf("media")).findByRole("button", { name: "More for media" }));
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Stop" }));
+      await screen.findByRole("alertdialog");
+      emit("update_finished", { database: "media" });
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+      emit("update_detail", detail("media", { started: nowSecs() - 200 }));
+      await waitFor(() => expect(within(rowOf("media")).getByText("42% (420 Entries)")).toBeTruthy());
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+    });
+
+    it("stops a young Update at once and asks first after a minute, in the page", async () => {
+      const { calls, emit } = await start(true);
+      emit("update_detail", detail("media"));
+      await fireEvent.click(await within(rowOf("media")).findByRole("button", { name: "More for media" }));
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Stop" }));
+      await waitFor(() => expect(calls.some((c) => c.method === "DELETE")).toBe(true));
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(calls.find((c) => c.method === "DELETE")).toMatchObject({ path: "/api/v1/admin/databases/media/update", csrf: "1" });
+    });
+
+    it("asks before stopping an Update that ran over a minute", async () => {
+      const { calls, emit } = await start(true);
+      emit("update_detail", detail("media", { started: nowSecs() - 120 }));
+      await fireEvent.click(await within(rowOf("media")).findByRole("button", { name: "More for media" }));
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Stop" }));
+      const dialog = await screen.findByRole("alertdialog", { name: "Stop the Update of media" });
+      expect(calls.some((c) => c.method === "DELETE")).toBe(false);
+      await fireEvent.click(within(dialog).getByRole("button", { name: "Keep running" }));
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      await fireEvent.click(within(rowOf("media")).getByRole("button", { name: "More for media" }));
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Stop" }));
+      await fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Stop" }));
+      await waitFor(() => expect(calls.some((c) => c.method === "DELETE")).toBe(true));
+      expect(within(rowOf("media")).getByText("Stopping…")).toBeTruthy();
+    });
+
+    it("shows a User who is not the Admin the phase and no controls", async () => {
+      const { emit } = await start(false);
+      expect(within(rowOf("media")).queryByRole("button", { name: /More for/ })).toBeNull();
+      emit("update_progress", { database: "media", phase: "building" });
+      await waitFor(() => expect(within(rowOf("media")).getByText("Building…")).toBeTruthy());
+      expect(within(rowOf("media")).queryByRole("button")).toBeNull();
+    });
+
+    it("tells in the page that an Update failed, once, wherever the User is", async () => {
+      const { emit } = await start(false);
+      emit("update_progress", { database: "media", phase: "scanning" });
+      emit("update_failed", { database: "media" });
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toContain("Update of media failed");
+      expect(screen.getAllByRole("alert")).toHaveLength(1);
+    });
+
+    it("asks for one notice when both models see the same Update end", async () => {
+      const { emit } = await start(true);
+      // Settings knows `media` too (its page is open): both models notify for this one event
+      await fireEvent.click(screen.getByRole("button", { name: /Account/ }));
+      await fireEvent.click(screen.getAllByRole("menuitem")[0]!);
+      await screen.findByRole("heading", { name: "Settings" });
+      await within(await screen.findByRole("list", { name: "Databases" })).findByText("media");
+      notices.length = 0;
+      emit("update_failed", { database: "media" });
+      await screen.findByRole("alert");
+      expect(notices.filter((id) => id === "update-notify-failed")).toHaveLength(1);
+      // the next end of the same Update is a new one
+      emit("update_failed", { database: "media" });
+      await waitFor(() => expect(notices.filter((id) => id === "update-notify-failed")).toHaveLength(2));
+    });
+
+    it("tells every refused start, also two in a row", async () => {
+      const { calls } = await start(true, (c) => (c.method === "POST" ? new Response("{}", { status: 500 }) : undefined));
+      notices.length = 0;
+      for (const n of [1, 2]) {
+        await fireEvent.click(await within(rowOf("media")).findByRole("button", { name: "More for media" }));
+        await fireEvent.click(screen.getByRole("menuitem", { name: "Update now" }));
+        await waitFor(() => expect(notices.filter((id) => id === "update-notify-failed")).toHaveLength(n));
+      }
+      expect(calls.filter((c) => c.method === "POST")).toHaveLength(2);
+    });
+
+    it("leaves Escape to the page while the row menu is closed", async () => {
+      const { emit } = await start(true);
+      emit("update_detail", detail("media"));
+      const button = await within(rowOf("media")).findByRole("button", { name: "More for media" });
+      const seen = vi.fn();
+      window.addEventListener("keydown", seen);
+      await fireEvent.keyDown(button, { key: "Escape" });
+      await fireEvent.keyDown(button, { key: "ArrowDown" });
+      window.removeEventListener("keydown", seen);
+      expect(seen).toHaveBeenCalledTimes(2);
+    });
+
+    it("tells about a hand-started Update that took over 30 s, and stays silent for a short one", async () => {
+      const { emit } = await start(true);
+      await fireEvent.click(menuOf("media"));
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Update now" }));
+      emit("update_detail", detail("media", { started: nowSecs() - 5 }));
+      emit("update_finished", { database: "media" });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(screen.queryByRole("alert")).toBeNull();
+      await fireEvent.click(await within(rowOf("media")).findByRole("button", { name: "More for media" }));
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Update now" }));
+      emit("update_detail", detail("media", { started: nowSecs() - 40 }));
+      emit("update_finished", { database: "media" });
+      expect((await screen.findByRole("alert")).textContent).toContain("Update of media finished");
+    });
+
+    it("shows the Admin the detailed progress in Server administration from the same events", async () => {
+      const { emit } = await start(true);
+      await fireEvent.click(screen.getByRole("button", { name: /Account/ }));
+      const items = screen.getAllByRole("menuitem");
+      await fireEvent.click(items[0]!);
+      await screen.findByRole("heading", { name: "Settings" });
+      const databases = await screen.findByRole("list", { name: "Databases" });
+      emit("update_detail", detail("docs"));
+      await waitFor(() => expect(within(databases).getByText("Recently scanned")).toBeTruthy());
+      const block = within(databases).getByText("Recently scanned").closest("dl") as HTMLElement;
+      expect(block.textContent).toContain("/srv/media/new");
+      expect(block.textContent).toContain("Files");
+      expect(block.textContent).toContain("400");
+      expect(block.textContent).toContain("≈42 %");
+      emit("update_failed", { database: "docs" });
+      expect((await screen.findByRole("alert")).textContent).toContain("Update of docs failed");
+    });
   });
 });

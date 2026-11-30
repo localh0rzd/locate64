@@ -2,6 +2,7 @@
   import { formatDate } from "../../lib/format";
   import { m, page, t } from "../../lib/i18n.svelte";
   import type { AdminServerView, ModelEvent, ServerDatabaseView, TransformPresetChoice } from "../../lib/types";
+  import StopConfirm from "../StopConfirm.svelte";
   import DatabaseForm from "./DatabaseForm.svelte";
   import RemapSuggestions from "./RemapSuggestions.svelte";
 
@@ -100,11 +101,7 @@
           <button type="button" aria-label={t("ui-admin-db-delete-of", { name })} disabled={db.read_only} onclick={() => send({ ServerDatabaseDeleteRequested: { server, name } })}>{t("ui-admin-user-delete")}</button>
         </div>
         {#if confirmingStop === name}
-          <div role="alertdialog" aria-label={t("ui-admin-db-stop-of", { name })}>
-            {t("ui-admin-db-stop-confirm", { name })}
-            <button type="button" onclick={() => { confirmingStop = null; send({ ServerUpdateStopRequested: { server, database: name } }); }}>{t("ui-admin-db-stop")}</button>
-            <button type="button" onclick={() => (confirmingStop = null)}>{t("ui-admin-db-keep-running")}</button>
-          </div>
+          <StopConfirm {name} onstop={() => { confirmingStop = null; send({ ServerUpdateStopRequested: { server, database: name } }); }} onkeep={() => (confirmingStop = null)} />
         {/if}
         {#if databases.pending_delete === name}
           <div role="alertdialog" aria-label={t("ui-admin-db-delete-of", { name })}>

@@ -7,6 +7,7 @@ import { locateLink } from "./links";
 import { runServerSearch } from "./search";
 import { SERVER_EVENT_NAMES, modelEventFor } from "./server-events";
 import { isSavedSearch, type LocalState } from "./storage";
+import type { UpdateEnds } from "./update-ends";
 import type { ActionTarget, Language, Message, Model, ModelCommand, ModelEvent, Row, SavedSearch, ViewState } from "./types";
 
 export interface EventSourceLike {
@@ -40,6 +41,10 @@ export interface HostDeps {
   onOpenSettings?(item: "ApiTokens" | "AccountSavedSearches"): void;
   /** The Server lost events it cannot replay: reload state from it. `query` is the Query to run again. */
   onResync?(query: string): void;
+  /** A Server event arrived (before the search window's model sees it): the page passes it on to Settings. */
+  onServerEvent?(name: string, data: unknown, now: number): void;
+  /** Shared with Settings: an Update end that both models ask a notice for is told once. */
+  updateEnds?: UpdateEnds;
 }
 
 /** What the preview endpoint answers (`GET /api/v1/databases/{db}/preview`), or a stand-in when it cannot. */
@@ -236,8 +241,12 @@ export class Host extends ModelRunner<ModelCommand> {
           this.deps.onResync?.(this.latest?.query ?? "");
           return;
         }
-        const event = modelEventFor(name, data, this.deps.now());
-        if (event) this.send(event);
+        const now = this.deps.now();
+        this.oneEnd(() => {
+          this.deps.onServerEvent?.(name, data, now);
+          const event = modelEventFor(name, data, now);
+          if (event) this.send(event);
+        });
       });
     }
     source.addEventListener("open", () => {
@@ -327,7 +336,8 @@ export class Host extends ModelRunner<ModelCommand> {
     if ("StartUpdate" in command) return void this.requestUpdate("POST", command.StartUpdate.source);
     if ("StopUpdate" in command) return void this.requestUpdate("DELETE", command.StopUpdate.source);
     if ("NotifyUpdate" in command) {
-      const { outcome, source } = command.NotifyUpdate;
+      const { outcome, source, server } = command.NotifyUpdate;
+      if (this.deps.updateEnds && !this.deps.updateEnds.first(server, source, outcome)) return;
       return this.deps.onNotice({ id: `update-notify-${outcome.toLowerCase()}`, args: { database: source } });
     }
     if ("SetLanguage" in command) {
@@ -392,17 +402,34 @@ export class Host extends ModelRunner<ModelCommand> {
     }
   }
 
-  /** Starts (POST) or stops (DELETE) the Update of a Database; progress and the outcome arrive as Server events. */
+  /** Runs the work that hands one event to the models, so that an Update end both ask a notice for is told once. */
+  private oneEnd(work: () => void): void {
+    if (this.deps.updateEnds) this.deps.updateEnds.during(work);
+    else work();
+  }
+
+  /**
+   * Starts (POST) or stops (DELETE) the Update of a Database; progress and the
+   * outcome arrive as Server events. As the GUI does, a start the Server refuses
+   * or cannot be asked is an Update that failed (the model tells the User); a
+   * Stop that fails is not told.
+   */
   private async requestUpdate(method: "POST" | "DELETE", database: string): Promise<void> {
+    let failed = false;
     try {
       const response = await this.deps.fetch(apiUrl(this.deps.base, `api/v1/admin/databases/${encodeURIComponent(database)}/update`), {
         method,
         headers: WRITE_HEADERS,
         credentials: "same-origin",
       });
-      if (response.status === 401) this.signedOut();
+      if (response.status === 401) return this.signedOut();
+      failed = !response.ok;
     } catch {
-      // the events say how it went
+      failed = true;
+    }
+    if (failed && method === "POST" && !this.closed) {
+      const now = this.deps.now();
+      this.oneEnd(() => this.send({ UpdateFinished: { source: database, outcome: "Failed", now } }));
     }
   }
 
