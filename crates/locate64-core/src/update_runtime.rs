@@ -226,17 +226,19 @@ pub fn request_stop(runtime_dir: &Path, data_dir: &Path, database: &str) -> std:
 }
 
 /// Waits up to `timeout` for no Update of `database` to hold its lock;
-/// false if one still does. Polls every 100 ms.
+/// false if one still does. Polls every 100 ms (less when `timeout` is
+/// nearer).
 pub fn wait_until_idle(data_dir: &Path, database: &str, timeout: Duration) -> bool {
     let start = Instant::now();
     loop {
         if !lock_held(data_dir, database) {
             return true;
         }
-        if start.elapsed() >= timeout {
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep((timeout - elapsed).min(Duration::from_millis(100)));
     }
 }
 
@@ -264,7 +266,11 @@ pub fn update_published(
     let stop_requested = AtomicBool::new(false);
     // set under the lock: before it, a stop file is another Update's
     let armed = AtomicBool::new(false);
-    let last_write: Mutex<Option<(Instant, UpdatePhase)>> = Mutex::new(None);
+    let last_write: Mutex<Option<(Duration, UpdatePhase)>> = Mutex::new(None);
+    // the options' clock when there is one, else real time since the start
+    let t0 = Instant::now();
+    let now = || options.clock_fn().map_or_else(|| t0.elapsed(), |c| c());
+    let poll = options.poll_interval_override().unwrap_or(POLL);
     let outer = options.sink();
     let on_locked = || {
         // a stop request from before this Update is not for it
@@ -312,8 +318,8 @@ pub fn update_published(
         {
             let mut last = last_write.lock().unwrap();
             // every phase change is written; the throttle is within a phase
-            if last.is_none_or(|(t, phase)| phase != p.phase || t.elapsed() >= POLL) {
-                *last = Some((Instant::now(), p.phase));
+            if last.is_none_or(|(t, phase)| phase != p.phase || now().saturating_sub(t) >= POLL) {
+                *last = Some((now(), p.phase));
                 *latest.lock().unwrap() = None;
                 write_file(p);
             } else {
@@ -324,18 +330,24 @@ pub fn update_published(
             outer(p);
         }
     };
-    // Called once per POLL: writes a kept-back snapshot once the file is
-    // older than that.
+    // Called on every stop poll: writes a kept-back snapshot once the file is
+    // older than POLL. A write in progress (a slow disk) holds the lock: skip
+    // it this poll, so the stop file is still looked at on time.
     let publish_latest = || {
-        let mut last = last_write.lock().unwrap();
+        let mut last = match last_write.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(e @ std::sync::TryLockError::Poisoned(_)) => panic!("{e}"),
+        };
         if let Some((t, _)) = *last
-            && t.elapsed() >= POLL
+            && now().saturating_sub(t) >= POLL
             && let Some(p) = latest.lock().unwrap().take()
         {
-            *last = Some((Instant::now(), p.phase));
+            *last = Some((now(), p.phase));
             write_file(&p);
         }
     };
+    let polled = options.polled_hook();
     let options = options
         .clone()
         .progress(&sink)
@@ -349,11 +361,14 @@ pub fn update_published(
         let publish_latest = &publish_latest;
         s.spawn(move || {
             // wakes at once when the Update ends (sender dropped)
-            while let Err(mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(POLL) {
+            while let Err(mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(poll) {
                 publish_latest();
                 if armed.load(Ordering::SeqCst) && stop_file.exists() {
                     stop_requested.store(true, Ordering::Relaxed);
                     let _ = std::fs::remove_file(stop_file);
+                }
+                if let Some(polled) = polled {
+                    polled();
                 }
             }
         });

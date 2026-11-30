@@ -750,6 +750,9 @@ mod runtime_files {
         let calls = std::sync::atomic::AtomicU64::new(0);
         let (tx, rx) = mpsc::channel::<()>();
         let tx = std::sync::Mutex::new(tx);
+        // holds the scan; dropping the sender (a failed assertion) frees it
+        let (release, held) = mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
         // a clock that moves a second per reading, so every tick passes the throttle
         let n = std::sync::atomic::AtomicU64::new(0);
         let clock =
@@ -759,11 +762,15 @@ mod runtime_files {
             if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
                 assert!(p.folders > 0);
                 tx.lock().unwrap().send(()).unwrap();
-                std::thread::sleep(Duration::from_millis(2500));
+                let _ = held.lock().unwrap().recv();
             }
         };
-        let options = UpdateOptions::default().progress(&quiet).clock(&clock);
+        let options = UpdateOptions::default()
+            .progress(&quiet)
+            .clock(&clock)
+            .poll_interval(Duration::from_millis(10));
         std::thread::scope(|s| {
+            let release = release;
             s.spawn(|| {
                 update_published(
                     config.database("test").unwrap(),
@@ -777,8 +784,9 @@ mod runtime_files {
             rx.recv_timeout(Duration::from_secs(10))
                 .expect("a quiet snapshot");
             let mut shown = 0;
-            for _ in 0..22 {
-                std::thread::sleep(Duration::from_millis(100));
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
                 if let Some(u) = running_updates(d.runtime.path(), d.data.path()).first() {
                     assert_eq!(u.progress.phase, UpdatePhase::Scanning);
                     shown = u.progress.files + u.progress.folders;
@@ -791,6 +799,7 @@ mod runtime_files {
                 shown > 0,
                 "the file kept the zero counts of the first snapshot"
             );
+            drop(release);
         });
     }
 
@@ -804,12 +813,26 @@ mod runtime_files {
         let n = std::sync::atomic::AtomicU64::new(0);
         let clock =
             move || Duration::from_secs(n.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let (tx, rx) = mpsc::channel::<()>();
+        let tx = std::sync::Mutex::new(tx);
+        // holds the scan; dropping the sender (a failed assertion) frees it
+        let (release, held) = mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let polls = std::sync::atomic::AtomicU64::new(0);
+        let polled = || {
+            polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        };
         let quiet = |_: &locate64_core::UpdateProgress| {
             if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
-                std::thread::sleep(Duration::from_millis(5000));
+                tx.lock().unwrap().send(()).unwrap();
+                let _ = held.lock().unwrap().recv();
             }
         };
-        let options = UpdateOptions::default().progress(&quiet).clock(&clock);
+        let options = UpdateOptions::default()
+            .progress(&quiet)
+            .clock(&clock)
+            .poll_interval(Duration::from_millis(5))
+            .polled(&polled);
         let stamp = || {
             fs::metadata(progress_file(&d))
                 .and_then(|m| m.modified())
@@ -826,10 +849,22 @@ mod runtime_files {
                 )
                 .unwrap();
             });
-            std::thread::sleep(Duration::from_millis(3000));
+            let release = release;
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("a quiet snapshot");
+            let at = |n: u64| {
+                crate::common::until("the poller keeps polling", || {
+                    polls.load(std::sync::atomic::Ordering::SeqCst) >= n
+                })
+            };
+            // let the poller publish what the throttle kept back, then watch
+            // several more polls go by
+            at(3);
             let first = stamp().expect("the file exists");
-            std::thread::sleep(Duration::from_millis(1500));
+            let seen = polls.load(std::sync::atomic::Ordering::SeqCst);
+            at(seen + 5);
             assert_eq!(stamp(), Some(first), "rewritten with nothing new");
+            drop(release);
         });
     }
 
@@ -880,14 +915,18 @@ mod runtime_files {
         let config = config(&d);
         let (tx, rx) = mpsc::channel();
         let first = std::sync::atomic::AtomicBool::new(true);
-        // Holds the first snapshot for longer than one stop poll.
+        // Holds the first snapshot until the stop file has been polled.
+        let (release, held) = mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
         let hold = |_: &locate64_core::UpdateProgress| {
             if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 tx.send(()).unwrap();
-                std::thread::sleep(Duration::from_millis(2500));
+                let _ = held.lock().unwrap().recv();
             }
         };
-        let options = UpdateOptions::default().progress(&hold);
+        let options = UpdateOptions::default()
+            .progress(&hold)
+            .poll_interval(Duration::from_millis(10));
         let result = std::thread::scope(|s| {
             let run = s.spawn(|| {
                 update_published(
@@ -899,7 +938,12 @@ mod runtime_files {
                 )
             });
             rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let release = release;
             assert!(request_stop(d.runtime.path(), d.data.path(), "test").unwrap());
+            // the poller takes the request: the Update now knows it is stopped
+            let stop = d.runtime.path().join("test.stop");
+            crate::common::until("the stop file is polled", || !stop.exists());
+            drop(release);
             run.join().unwrap()
         });
         assert!(matches!(result, Err(UpdateError::Cancelled)), "{result:?}");
@@ -996,7 +1040,14 @@ mod runtime_files {
         let lock = hold_lock(&d);
         let stop = d.runtime.path().join("test.stop");
         fs::write(&stop, b"").unwrap();
-        let waiting = UpdateOptions::default().wait(true);
+        let polls = std::sync::atomic::AtomicU64::new(0);
+        let polled = || {
+            polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        };
+        let waiting = UpdateOptions::default()
+            .wait(true)
+            .poll_interval(Duration::from_millis(5))
+            .polled(&polled);
         std::thread::scope(|s| {
             let run = s.spawn(|| {
                 update_published(
@@ -1007,8 +1058,10 @@ mod runtime_files {
                     &waiting,
                 )
             });
-            // longer than one stop poll: an unarmed poller would have taken it
-            std::thread::sleep(Duration::from_millis(1500));
+            // after several stop polls: an unarmed poller would have taken it
+            crate::common::until("the poller polls while waiting", || {
+                polls.load(std::sync::atomic::Ordering::SeqCst) >= 5
+            });
             assert!(stop.exists(), "the waiting Update ate the stop request");
             drop(lock);
             // it then runs to the end: the stale request was not for it
@@ -1048,7 +1101,7 @@ mod runtime_files {
         assert!(!wait_until_idle(
             d.data.path(),
             "test",
-            Duration::from_millis(200)
+            Duration::from_millis(20)
         ));
         drop(lock);
         assert!(wait_until_idle(

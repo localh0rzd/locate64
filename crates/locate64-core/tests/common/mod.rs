@@ -132,3 +132,13 @@ pub fn scan_report(
         now: at(now),
     }
 }
+
+/// Polls `cond` every few ms until it holds; fails the test after 10 s.
+/// Costs nothing when it passes: it only bounds a failure.
+pub fn until(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !cond() {
+        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}

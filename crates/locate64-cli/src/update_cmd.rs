@@ -211,6 +211,22 @@ fn run_updates(env: &Env, args: &UpdateArgs, failures: &mut Vec<String>) -> Resu
             let _ = e.flush();
         };
         let mut options = UpdateOptions::default().wait(args.wait);
+        // Test-only: LOCATE64_UPDATE_POLL_MS shortens the stop-file poll, so
+        // tests need not wait a second for it. Not documented for users.
+        if let Some(ms) = std::env::var("LOCATE64_UPDATE_POLL_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+        {
+            options = options.poll_interval(std::time::Duration::from_millis(ms));
+        }
+        // Test-only: LOCATE64_UPDATE_LOCK_RETRIES=0 fails on a busy lock at once.
+        if let Some(n) = std::env::var("LOCATE64_UPDATE_LOCK_RETRIES")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+        {
+            options = options.lock_retry(n, std::time::Duration::from_millis(10));
+        }
         if live {
             options = options.progress(&show);
         }

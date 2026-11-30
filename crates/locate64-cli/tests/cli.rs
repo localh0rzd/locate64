@@ -204,22 +204,49 @@ fn update_refuses_while_locked_unless_wait_is_given() {
         .unwrap();
     fs4::FileExt::lock(&lock).unwrap();
 
-    let refused = env.run(&["update"]);
+    // test-only: no lock retries, so the refusal is not delayed 100 ms
+    let refused = env
+        .command(&["update"])
+        .env("LOCATE64_UPDATE_LOCK_RETRIES", "0")
+        .output()
+        .unwrap();
     assert_eq!(refused.status.code(), Some(2));
     assert!(stderr(&refused).contains("running"), "{}", stderr(&refused));
 
     let mut waiting = KillOnDrop(
         env.command(&["update", "--wait"])
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    // There is no event to wait on for "still blocked": give the child time
-    // to reach the lock, then check it has not finished.
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    // "updating main..." is printed just before the child takes the lock
+    // (and blocks on it): wait for that line, then check it has not finished.
+    let mut out = std::io::BufReader::new(waiting.0.stdout.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = std::io::BufRead::read_line(&mut out, &mut line);
+        let _ = tx.send(line);
+        // keep reading so the child never blocks on a full pipe
+        let _ = std::io::copy(&mut out, &mut std::io::sink());
+    });
+    let line = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the child announced its Update");
+    assert!(line.starts_with("updating"), "{line}");
     assert!(waiting.try_wait().unwrap().is_none(), "should still wait");
     drop(lock);
     assert_eq!(waiting.wait().unwrap().code(), Some(0));
+}
+
+/// Polls `cond` every few ms until it holds; fails the test after 10 s.
+/// Costs nothing when it passes: it only bounds a failure.
+fn until(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !cond() {
+        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 /// A spawned child that is killed and reaped when the test ends, however it
@@ -323,6 +350,10 @@ fn a_stopped_update_reports_cancelled_and_exits_130() {
     let other = TempDir::new().unwrap();
     fs::write(other.path().join("x.txt"), b"x").unwrap();
     env.write_config(&[("main", &env.root()), ("other", other.path())]);
+    // a stale stop file: its removal shows the Update holds the lock and is
+    // clearing requests from before it
+    let stale = env.runtime.path().join("main.stop");
+    fs::write(&stale, b"").unwrap();
     let fifo = env.runtime.path().join("main.progress.tmp");
     let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
@@ -331,6 +362,8 @@ fn a_stopped_update_reports_cancelled_and_exits_130() {
     let mut child = Guard(
         KillOnDrop(
             env.command(&["update", "main", "other", "--log", log.to_str().unwrap()])
+                // test-only short stop-file poll
+                .env("LOCATE64_UPDATE_POLL_MS", "10")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -338,24 +371,11 @@ fn a_stopped_update_reports_cancelled_and_exits_130() {
         ),
         fifo.clone(),
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let lock_path = locate64_core::lock_path(env.data.path(), "main");
-    let held = || {
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&lock_path)
-            .is_ok_and(|f| fs4::FileExt::try_lock(&f).is_err())
-    };
-    while !held() {
-        assert!(Instant::now() < deadline, "the Update never took its lock");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // There is no event for "blocked on the FIFO": give the child ample time
-    // to clear stale stop files and reach it, then ask for the stop.
-    std::thread::sleep(Duration::from_millis(1000));
+    until("the Update took its lock", || !stale.exists());
     assert!(locate64_core::request_stop(env.runtime.path(), env.data.path(), "main").unwrap());
-    // the Update polls for stop files once a second: let it poll at least once
-    std::thread::sleep(Duration::from_millis(2500));
+    // the stop file going away is the poll taking the request
+    let stop = env.runtime.path().join("main.stop");
+    until("the stop was polled", || !stop.exists());
     // release the FIFO; keep this reader open until the child is gone
     let _reader = fs::OpenOptions::new()
         .read(true)

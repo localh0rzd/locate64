@@ -116,15 +116,25 @@ fn concurrent_update_is_refused_without_wait_and_runs_after_the_first_with_wait(
         .unwrap();
     FileExt::lock(&lock).unwrap();
 
-    let err = update(db, s.data.path()).unwrap_err();
+    let no_retry = UpdateOptions::default().lock_retry(0, std::time::Duration::ZERO);
+    let err = update_with(db, s.data.path(), &no_retry).unwrap_err();
     assert!(matches!(err, UpdateError::Locked), "{err}");
 
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let at_lock = || tx.lock().unwrap().send(()).unwrap();
     let report = std::thread::scope(|scope| {
         // moved in: a failed assertion drops it, releasing the waiter
         let lock = lock;
-        let waiter =
-            scope.spawn(|| update_with(db, s.data.path(), &UpdateOptions::default().wait(true)));
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        let waiter = scope.spawn(|| {
+            update_with(
+                db,
+                s.data.path(),
+                &UpdateOptions::default().wait(true).waiting(&at_lock),
+            )
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the waiter reached the lock");
         assert!(!waiter.is_finished(), "should still be waiting");
         drop(lock);
         waiter.join().unwrap()

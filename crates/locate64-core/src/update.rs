@@ -116,6 +116,15 @@ pub struct UpdateOptions<'a> {
     locked: Option<&'a (dyn Fn() + Sync)>,
     /// Runs when the Update is over, while the lock is still held.
     finished: Option<&'a (dyn Fn() + Sync)>,
+    /// How often a published Update polls for a stop file (default 1 s).
+    poll_interval: Option<std::time::Duration>,
+    /// Called after each such poll.
+    polled: Option<&'a (dyn Fn() + Sync)>,
+    /// Retries and pause between them when the lock is busy and `wait` is
+    /// off (default 10 retries, 10 ms apart).
+    lock_retry: Option<(u32, std::time::Duration)>,
+    /// Called just before an Update with `wait` blocks on the lock.
+    waiting: Option<&'a (dyn Fn() + Sync)>,
 }
 
 impl std::fmt::Debug for UpdateOptions<'_> {
@@ -143,10 +152,60 @@ impl<'a> UpdateOptions<'a> {
         self
     }
 
-    /// The clock that throttles the sink (time since any fixed point).
+    /// The clock that throttles the sink and the progress file (time since
+    /// any fixed point).
     pub fn clock(mut self, clock: UpdateClock<'a>) -> Self {
         self.clock = Some(clock);
         self
+    }
+
+    /// Test seam: how often [`update_published`](crate::update_published)
+    /// polls for a stop file, instead of every second. Tests set it small and
+    /// wait on an observable event (the stop file going away) instead of
+    /// sleeping. Not for production use.
+    #[doc(hidden)]
+    pub fn poll_interval(mut self, interval: std::time::Duration) -> Self {
+        self.poll_interval = Some(interval);
+        self
+    }
+
+    /// Test seam: called after every stop-file poll of
+    /// [`update_published`](crate::update_published), so a test can tell the
+    /// poller has run (even while the Update waits for its lock) before it
+    /// asserts that something did not happen. Not for production use.
+    #[doc(hidden)]
+    pub fn polled(mut self, hook: &'a (dyn Fn() + Sync)) -> Self {
+        self.polled = Some(hook);
+        self
+    }
+
+    /// Test seam: how often, and how far apart, an Update without `wait`
+    /// retries a busy lock before it fails with [`UpdateError::Locked`]
+    /// (default 10 times, 10 ms apart). Not for production use.
+    #[doc(hidden)]
+    pub fn lock_retry(mut self, retries: u32, pause: std::time::Duration) -> Self {
+        self.lock_retry = Some((retries, pause));
+        self
+    }
+
+    /// Test seam: called just before a waiting Update blocks on the lock, so
+    /// a test knows it is about to wait. Not for production use.
+    #[doc(hidden)]
+    pub fn waiting(mut self, hook: &'a (dyn Fn() + Sync)) -> Self {
+        self.waiting = Some(hook);
+        self
+    }
+
+    pub(crate) fn clock_fn(&self) -> Option<UpdateClock<'a>> {
+        self.clock
+    }
+
+    pub(crate) fn poll_interval_override(&self) -> Option<std::time::Duration> {
+        self.poll_interval
+    }
+
+    pub(crate) fn polled_hook(&self) -> Option<&'a (dyn Fn() + Sync)> {
+        self.polled
     }
 
     pub(crate) fn sink(&self) -> Option<ProgressSink<'a>> {
@@ -215,17 +274,23 @@ pub fn update_with(
         .map_err(UpdateError::Lock)?;
     // Released when `lock` is dropped, including on every error path.
     if options.wait {
+        if let Some(hook) = options.waiting {
+            hook();
+        }
         fs4::FileExt::lock(&lock).map_err(UpdateError::Lock)?;
     } else {
         // A reader's lock probe holds the lock for an instant: retry briefly
         // so it cannot make a scheduled run skip.
+        let (retries, pause) = options
+            .lock_retry
+            .unwrap_or((LOCK_RETRIES, std::time::Duration::from_millis(10)));
         let mut tries = 0;
         loop {
             match fs4::FileExt::try_lock(&lock) {
                 Ok(()) => break,
-                Err(fs4::TryLockError::WouldBlock) if tries < LOCK_RETRIES => {
+                Err(fs4::TryLockError::WouldBlock) if tries < retries => {
                     tries += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    std::thread::sleep(pause);
                 }
                 Err(fs4::TryLockError::WouldBlock) => return Err(UpdateError::Locked),
                 Err(fs4::TryLockError::Error(e)) => return Err(UpdateError::Lock(e)),
