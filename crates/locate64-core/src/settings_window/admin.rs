@@ -38,6 +38,7 @@ use std::collections::BTreeMap;
 
 /// A User as the Server lists them.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct ListedUser {
     /// The User's name.
     pub name: String,
@@ -51,6 +52,7 @@ pub struct ListedUser {
 
 /// One call to the Server's Admin endpoints.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub enum AdminAction {
     /// `GET /api/v1/users`. Answered with `AdminOutcome::Users`.
     ListUsers,
@@ -112,6 +114,7 @@ impl AdminAction {
 /// An [`AdminAction`] as echoed in `AdminResponded`: the same call, without
 /// the password.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum AdminCall {
     /// `AdminAction::ListUsers`.
     ListUsers,
@@ -147,6 +150,7 @@ pub enum AdminCall {
 
 /// What a successful Admin call returned.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum AdminOutcome {
     /// The Users, for `ListUsers`.
     Users(Vec<ListedUser>),
@@ -204,6 +208,7 @@ pub enum AdminOutcome {
 
 /// Why an Admin call failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum AdminFailure {
     /// The Server could not be reached.
     Unreachable,
@@ -255,6 +260,7 @@ impl AdminFailure {
 
 /// A User row of the list.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct AdminUserView {
     /// The User's name.
     pub name: String,
@@ -281,6 +287,7 @@ pub struct AdminUserView {
 
 /// The Users part of the section, for one Server.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct AdminServerView {
     /// The Server's base URL.
     pub server: String,
@@ -304,6 +311,7 @@ pub struct AdminServerView {
 
 /// The Server administration section; present only for an Admin.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct AdminView {
     /// One entry per administered Server.
     pub servers: Vec<AdminServerView>,

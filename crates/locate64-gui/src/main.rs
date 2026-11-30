@@ -4,7 +4,7 @@ use locate64_core::search_window::{
     Focus, HitKey, Platform, SearchWindow, SearchWindowCommand, SearchWindowEvent,
 };
 use locate64_core::search_window::{Source, SourceId};
-use locate64_core::settings_window::language_from_text;
+use locate64_core::settings_window::{history_limit_from_text, language_from_text};
 use locate64_gui::LocalSearcher;
 use locate64_gui::desktop::{
     DesktopPlatform, HostEvent, NativePlatform, PlatformError, native_locale,
@@ -543,6 +543,8 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
                     dispatch(SearchWindowEvent::HistoryPauseElapsed { generation });
                 });
             }
+            // The History file takes lines (`AppendHistory`); the whole list is for the web.
+            SearchWindowCommand::StoreHistory { .. } => {}
             // Every SaveSearch is answered with SaveSearchStored or SaveSearchFailed.
             command @ (SearchWindowCommand::SaveSearch { .. }
             | SearchWindowCommand::AppendHistory { .. }
@@ -859,6 +861,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                 .collect();
             let config_text = std::fs::read_to_string(&config_path).unwrap_or_default();
             let native = NativePlatform::default();
+            let history_limit = history_limit_from_text(&config_text);
             let window = SearchWindow::new(
                 sources,
                 Platform {
@@ -869,14 +872,16 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                     can_drag_out: native.can_drag_out(),
                     language: language_from_text(&config_text, native_locale().as_deref()),
                     time_zone,
+                    history_limit: Some(history_limit),
                     ..Platform::default()
                 },
             );
             install_icons(searcher.source_ids());
             start_update_service(&config_path, &data_dir, &servers);
-            let history = HistoryFile::in_dir(&config_dir);
+            let history = HistoryFile::in_dir(&config_dir).with_limit(history_limit as usize);
             let stored_history = history.load();
-            let storage = Storage::new(&config_dir, servers.clone());
+            let storage = Storage::new(&config_dir, servers.clone())
+                .with_history_limit(history_limit as usize);
             let startup_jobs = storage.startup_jobs();
             let storage_tx = spawn_storage(storage);
             let media = Arc::new(media_executor(

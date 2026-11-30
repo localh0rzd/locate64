@@ -50,7 +50,7 @@ async function open(contentPermission = true, phone = false) {
       return new Response("[]", { status: 200 });
     }) as unknown as typeof fetch,
     base: BASE,
-    state: new LocalState({ getItem: (k) => store.get(k) ?? null, setItem: (k, v) => void store.set(k, v) }, "/"),
+    state: new LocalState({ getItem: (k) => store.get(k) ?? null, setItem: (k, v) => void store.set(k, v), removeItem: (k) => void store.delete(k) }, "/"),
     clipboard: { writeText: async () => {} },
     download: () => {},
     setTimeout: (fn) => (timers.push(fn), timers.length),

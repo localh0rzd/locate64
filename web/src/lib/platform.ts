@@ -1,4 +1,4 @@
-import type { Language, PlatformJson } from "./types";
+import type { Language, PlatformJson, SettingsPlatformJson } from "./types";
 
 export interface NavigatorLike {
   language?: string;
@@ -30,6 +30,8 @@ export interface PlatformInputs {
   phone?: boolean;
   /** A language the User chose earlier; wins over the browser's. */
   chosenLanguage?: Language | null;
+  /** The History limit of Settings (null: the model's default). */
+  historyLimit?: number | null;
 }
 
 /** The `Platform` the web host passes to the model. */
@@ -43,5 +45,25 @@ export function buildPlatform(inputs: PlatformInputs): PlatformJson {
     server_name: inputs.serverName,
     language: inputs.chosenLanguage ?? languageFromTag(inputs.navigator.language),
     time_zone: inputs.timeZone,
+    ...(inputs.historyLimit == null ? {} : { history_limit: inputs.historyLimit }),
+  };
+}
+
+export interface SettingsPlatformInputs {
+  navigator: NavigatorLike;
+  /** The Server this page belongs to (`serverKey(base)`): the one whose Remap rules the browser keeps. */
+  server: string;
+  /** The signed-in User is the Server's Admin (`GET /api/v1/user`). */
+  admin: boolean;
+}
+
+/** The settings model's `Platform` on the web. */
+export function buildSettingsPlatform(inputs: SettingsPlatformInputs): SettingsPlatformJson {
+  return {
+    web: true,
+    local_search: false,
+    remap_servers: [inputs.server],
+    os_language: inputs.navigator.language ?? null,
+    admin_servers: inputs.admin ? [inputs.server] : [],
   };
 }

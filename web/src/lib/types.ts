@@ -203,6 +203,7 @@ export type ModelCommand =
   | { LoadViewSettings: { database: string } }
   | { PersistViewSettings: { database: string; settings: ViewSettings } }
   | { AppendHistory: { query: string } }
+  | { StoreHistory: { entries: string[] } }
   | { SaveSearch: { search: SavedSearch } }
   | { CopyToClipboard: { text: string } }
   | { CopyLink: { targets: ActionTarget[] } }
@@ -241,4 +242,91 @@ export interface PlatformJson {
   server_name: string | null;
   language: Language;
   time_zone: string | null;
+  history_limit?: number;
+}
+
+// ---- The settings model (`SettingsWindowModel`, crates/locate64-wasm) ----
+
+export type Theme = "System" | "Light" | "Dark";
+
+/** What the web keeps in the browser's storage (`StoredPreferences`). */
+export interface StoredPreferences {
+  theme: Theme;
+  language: Language | null;
+  history_limit: number | null;
+}
+
+export interface RemapRuleText {
+  from: string;
+  to: string;
+}
+
+export interface ListedToken {
+  id: number;
+  name: string;
+  /** Unix seconds. */
+  created: number;
+}
+
+export type SettingsSection =
+  | "Databases"
+  | "Servers"
+  | "Schedule"
+  | "Thumbnails"
+  | "Protocol"
+  | "Remap"
+  | "Appearance"
+  | "History"
+  | "ApiTokens"
+  | "SavedSearches"
+  | "SearchLocally"
+  | "Admin";
+
+export interface RemapServerView {
+  url: string;
+  /** The add-a-rule row, kept by the model. */
+  new_from: string;
+  new_to: string;
+  rules: { from: string; to: string; target_warning: Message | null }[];
+  error: Message | null;
+  test_path: string;
+  test: { matched: number | null; result: string } | null;
+}
+
+/** The part of the settings model's `ViewState` the non-Admin web sections read. */
+export interface SettingsViewState {
+  sections: SettingsSection[];
+  remap: { first_match_wins: Message; servers: RemapServerView[] };
+  appearance: { theme: Theme; language: Language; language_from_os: boolean; color_scheme: "Light" | "Dark" };
+  history: { limit: number; limit_text: string; limit_error: Message | null; clear_pending: boolean };
+  own_tokens: { tokens: ListedToken[]; loading: boolean; error: Message | null; revoking: number[] } | null;
+}
+
+/** The commands the web host executes for the non-Admin sections (`SettingsWindowCommand`). */
+export type SettingsCommand =
+  | "LoadPreferences"
+  | "ListOwnTokens"
+  | "ClearHistory"
+  | { StorePreferences: StoredPreferences }
+  | { LoadRemapRules: { server: string } }
+  | { StoreRemapRules: { server: string; rules: RemapRuleText[] } }
+  | { RevokeOwnToken: { id: number } }
+  | { ThemeChanged: { theme: Theme } }
+  | { ColorSchemeChanged: { scheme: "Light" | "Dark" } }
+  | { LanguageChanged: { language: Language } };
+// The model emits others too (native-only ones, the Admin sections' calls of
+// settings-window/17 pass B); the host leaves those alone.
+
+export interface SettingsModel {
+  dispatch(eventJson: string): string;
+  drain_commands(): string;
+  view(): string;
+}
+
+export interface SettingsPlatformJson {
+  web: true;
+  local_search: false;
+  remap_servers: string[];
+  os_language: string | null;
+  admin_servers: string[];
 }

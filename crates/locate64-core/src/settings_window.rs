@@ -50,8 +50,8 @@ use preferences::PreferencesSection;
 pub use preferences::{
     AppearanceView, ColorScheme, HISTORY_LIMIT_DEFAULT, HISTORY_LIMIT_MAX, HistoryView,
     MountLimitView, THUMBNAIL_LIMIT_DEFAULT_MB, THUMBNAIL_LIMIT_MAX_MB, Theme, ThumbnailSettings,
-    ThumbnailsView, language_from_text, opens_settings, theme_from_text, thumbnail_settings,
-    thumbnail_settings_from_text, try_theme_from_text,
+    ThumbnailsView, history_limit_from_text, language_from_text, opens_settings, theme_from_text,
+    thumbnail_settings, thumbnail_settings_from_text, try_theme_from_text,
 };
 use protocol::ProtocolSection;
 pub use protocol::ProtocolView;
@@ -82,6 +82,8 @@ pub const DEFAULT_TOKEN_NAME: &str = "locate64";
 
 /// What differs between hosts: native or web, keychain, OS timer, Admin.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "json", serde(default))]
 pub struct Platform {
     /// Whether the host has an OS keychain to store API tokens in.
     pub keychain: bool,
@@ -122,6 +124,7 @@ pub struct Platform {
 
 /// A part of the settings page the host renders, in page order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub enum SettingsSection {
     /// Databases, Roots and Global exclusions (native).
     Databases,
@@ -151,6 +154,7 @@ pub enum SettingsSection {
 
 /// The preferences the web keeps in the browser's storage, whole.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct StoredPreferences {
     /// The theme.
     pub theme: Theme,
@@ -161,7 +165,13 @@ pub struct StoredPreferences {
 }
 
 /// A password or API token: `Debug` never shows it.
+///
+/// With the `json` feature (the wasm boundary only) `Serialize` writes the
+/// plain value, because a command that carries a secret must reach the host
+/// that sends it to the Server; it exposes the value, so nothing else should
+/// enable the feature or serialize a `Secret` into a log or a view.
 #[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Deserialize, serde::Serialize))]
 pub struct Secret(String);
 
 impl Secret {
@@ -184,6 +194,7 @@ impl std::fmt::Debug for Secret {
 
 /// Why a sign-in failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum SignInFailure {
     /// The Server rejected the user name or password.
     InvalidCredentials,
@@ -209,6 +220,7 @@ pub enum SignInFailure {
 
 /// Why revoking an API token failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum RevokeFailure {
     /// The Server could not be reached.
     Unreachable,
@@ -218,6 +230,7 @@ pub enum RevokeFailure {
 
 /// Why a connection test failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum ConnectionFailure {
     /// The Server could not be reached.
     Unreachable,
@@ -227,6 +240,7 @@ pub enum ConnectionFailure {
 
 /// What a successful connection test found out.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct ConnectionInfo {
     /// The Server's version; `None` for Servers without `/api/v1/version`.
     pub version: Option<String>,
@@ -239,6 +253,7 @@ pub struct ConnectionInfo {
 
 /// The state of a Server's connection test.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub enum ConnectionStatus {
     /// Not tested yet.
     #[default]
@@ -253,14 +268,17 @@ pub enum ConnectionStatus {
 
 /// Opaque identity of a Database row, stable across edits and Applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct DatabaseRowId(u32);
 
 /// Opaque identity of a Root row, stable across edits and Applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct RootRowId(u32);
 
 /// A field the user can edit.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum FieldId {
     /// The name of a Database row.
     DatabaseName(DatabaseRowId),
@@ -276,6 +294,7 @@ pub enum FieldId {
 
 /// A set of common exclusion globs a Root can take in one click.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum ExcludePreset {
     /// `**/node_modules`.
     NodeModules,
@@ -306,6 +325,7 @@ pub const TRANSFORM_CHOICES: [TransformPreset; 3] = [
 
 /// A path an Update could not scan, with the reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct PathError {
     /// The path (Scan path).
     pub path: String,
@@ -315,6 +335,7 @@ pub struct PathError {
 
 /// What an Update did, as the host reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct UpdateResult {
     /// When it finished, in seconds since the Unix epoch.
     pub finished_at: u64,
@@ -340,6 +361,7 @@ impl UpdateResult {
 
 /// Why an Update did not produce an Index.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum UpdateFailure {
     /// Another Update of the Database is running.
     Locked,
@@ -354,6 +376,7 @@ pub enum UpdateFailure {
 
 /// What a folder picked by the user is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum PickTarget {
     /// A new Root of this Database.
     NewRoot(DatabaseRowId),
@@ -363,6 +386,7 @@ pub enum PickTarget {
 
 /// Something that happened, reported by the host.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum SettingsWindowEvent {
     /// A field was edited to a new value.
     FieldEdited {
@@ -543,6 +567,17 @@ pub enum SettingsWindowEvent {
         /// The Published-path prefix.
         from: String,
         /// The target on this machine.
+        to: String,
+    },
+    /// The "add a rule" row of the Server's list was typed into (the model
+    /// keeps the text, `RemapServerView::new_from` / `new_to`, until the rule
+    /// is added).
+    RemapNewRuleEdited {
+        /// The Server's base URL.
+        server: String,
+        /// The Published-path prefix as typed.
+        from: String,
+        /// The target as typed.
         to: String,
     },
     /// A `locate64://` link names a Published path no Remap rule maps: open
@@ -1199,6 +1234,7 @@ pub enum SettingsWindowEvent {
 
 /// A side effect the host should perform.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub enum SettingsWindowCommand {
     /// Write the config file (atomically) with this document.
     WriteConfig {
@@ -1445,6 +1481,7 @@ pub enum SettingsWindowCommand {
 
 /// One Server of the Servers section.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct ServerView {
     /// The Server's base URL.
     pub url: String,
@@ -1471,6 +1508,7 @@ pub struct ServerView {
 /// A Server whose certificate failed verification and has no pin yet: the
 /// user compares the fingerprint with the one the Server printed.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct CertificatePrompt {
     /// The Server's base URL.
     pub url: String,
@@ -1480,6 +1518,7 @@ pub struct CertificatePrompt {
 
 /// A pinned Server that presents another certificate.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct CertificateChange {
     /// The fingerprint that is pinned.
     pub pinned: Fingerprint,
@@ -1489,6 +1528,7 @@ pub struct CertificateChange {
 
 /// One exclusion glob of a Root.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct ExcludeView {
     /// The glob as edited.
     pub glob: String,
@@ -1498,6 +1538,7 @@ pub struct ExcludeView {
 
 /// One Root of a Database.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct RootView {
     /// The row's identity, for edits.
     pub id: RootRowId,
@@ -1521,6 +1562,7 @@ pub struct RootView {
 
 /// The Update state of a Database.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct UpdateView {
     /// The compact line and controls of the Update.
     pub row: UpdateRowView,
@@ -1534,6 +1576,7 @@ pub struct UpdateView {
 
 /// One Database row of the Databases section.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct DatabaseView {
     /// The row's identity, for edits.
     pub id: DatabaseRowId,
@@ -1565,6 +1608,7 @@ pub struct DatabaseView {
 
 /// Everything a UI renders.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct ViewState {
     /// Databases in config-file order.
     pub databases: Vec<DatabaseView>,
@@ -2386,7 +2430,14 @@ impl SettingsWindow {
                 }
             }
             SettingsWindowEvent::RemapRuleAdded { server, from, to } => {
-                self.remap_change(&server, RemapChange::Add(RemapRuleText::new(from, to)))
+                if self
+                    .remap_change_accepted(&server, RemapChange::Add(RemapRuleText::new(from, to)))
+                {
+                    self.remap.new_rule_added(&server);
+                }
+            }
+            SettingsWindowEvent::RemapNewRuleEdited { server, from, to } => {
+                self.remap.edit_new_rule(server, from, to)
             }
             SettingsWindowEvent::RemapRuleDraftRequested { server, prefix } => {
                 // The link's Server is normalised; the config may spell it otherwise.
@@ -2993,14 +3044,21 @@ impl SettingsWindow {
     }
 
     fn remap_change(&mut self, server: &str, change: RemapChange) {
+        self.remap_change_accepted(server, change);
+    }
+
+    /// Applies the change; whether it was accepted.
+    fn remap_change_accepted(&mut self, server: &str, change: RemapChange) -> bool {
         let Some(mut rules) = self.remap_rules(server) else {
-            return;
+            return false;
         };
-        if self.remap.change(server, &mut rules, change) {
+        let accepted = self.remap.change(server, &mut rules, change);
+        if accepted {
             // a target may have changed: look at every target again
             self.remap.refresh_checks();
             self.remap_store(server, rules);
         }
+        accepted
     }
 
     /// Keeps the Server's rules: in the browser on the web, otherwise in the

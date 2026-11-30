@@ -605,3 +605,19 @@ fn a_config_text_that_does_not_parse_has_no_theme() {
         Some(Theme::Dark)
     );
 }
+
+#[test]
+fn the_history_limit_of_config_text_is_the_default_unless_valid() {
+    use locate64_core::settings_window::{HISTORY_LIMIT_DEFAULT, history_limit_from_text};
+    assert_eq!(history_limit_from_text(""), HISTORY_LIMIT_DEFAULT);
+    assert_eq!(history_limit_from_text("[history]\nlimit = 25\n"), 25);
+    assert_eq!(history_limit_from_text("[history]\nlimit = 0\n"), 0);
+    assert_eq!(
+        history_limit_from_text("[history]\nlimit = -1\n"),
+        HISTORY_LIMIT_DEFAULT
+    );
+    assert_eq!(
+        history_limit_from_text("not = [toml"),
+        HISTORY_LIMIT_DEFAULT
+    );
+}

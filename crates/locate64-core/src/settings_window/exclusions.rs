@@ -29,6 +29,7 @@ pub const GLOBAL_EXCLUDE_PRESET: [&str; 13] = [
 
 /// The Global exclusions block.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct GlobalExclusionsView {
     /// The patterns in order.
     pub patterns: Vec<String>,

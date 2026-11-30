@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug)]
 pub struct HistoryFile {
     path: PathBuf,
+    /// How many Queries are kept (the configured History limit).
+    limit: usize,
 }
 
 impl HistoryFile {
@@ -17,7 +19,14 @@ impl HistoryFile {
     pub fn in_dir(config_dir: &Path) -> HistoryFile {
         HistoryFile {
             path: config_dir.join("history"),
+            limit: HISTORY_LIMIT,
         }
+    }
+
+    /// The same file, keeping `limit` Queries instead of the default.
+    pub fn with_limit(mut self, limit: usize) -> HistoryFile {
+        self.limit = limit;
+        self
     }
 
     /// The stored Queries, most recent first. A missing or unreadable file is
@@ -32,12 +41,12 @@ impl HistoryFile {
             .map(str::to_string)
             .collect();
         queries.reverse();
-        queries.truncate(HISTORY_LIMIT);
+        queries.truncate(self.limit);
         queries
     }
 
     /// Adds `query` as the most recent entry: an equal entry is removed and
-    /// only the last [`HISTORY_LIMIT`] are kept. A Query that spans lines
+    /// only the last `limit` are kept. A Query that spans lines
     /// cannot be stored and is skipped. The file is replaced atomically.
     pub fn append(&self, query: &str) -> std::io::Result<()> {
         if query.contains(['\n', '\r']) {
@@ -47,7 +56,7 @@ impl HistoryFile {
         queries.reverse();
         queries.retain(|q| q != query);
         queries.push(query.to_string());
-        let start = queries.len().saturating_sub(HISTORY_LIMIT);
+        let start = queries.len().saturating_sub(self.limit);
         let mut text = queries[start..].join("\n");
         text.push('\n');
         write_atomic(&self.path, text.as_bytes())

@@ -189,6 +189,7 @@ fn settle(w: &mut SearchWindow, s: &ServerSearcher) {
             | Cmd::Download { .. }
             | Cmd::CopyLink { .. }
             | Cmd::AppendHistory { .. }
+            | Cmd::StoreHistory { .. }
             | Cmd::ScheduleHistoryPause { .. }
             | Cmd::SaveSearch { .. }
             | Cmd::LoadViewSettings { .. }

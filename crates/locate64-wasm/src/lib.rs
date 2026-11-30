@@ -1,4 +1,4 @@
-//! The search-window model for the browser.
+//! The search-window and settings models for the browser.
 //!
 //! All behaviour lives in `locate64_core::search_window`. This crate only
 //! turns JSON into the model's inputs and its outputs back into JSON, so the
@@ -11,6 +11,9 @@
 
 use locate64_core::search_window::{
     Platform, SearchWindow, SearchWindowCommand, SearchWindowEvent, Source,
+};
+use locate64_core::settings_window::{
+    Platform as SettingsPlatform, SettingsWindow, SettingsWindowCommand, SettingsWindowEvent,
 };
 use locate64_core::{
     Hit, duration_ms_text, hit_flags_text, hit_type_text, size_text, thumbnail_bucket_for,
@@ -122,6 +125,48 @@ impl Model {
     }
 }
 
+/// The settings model behind a JSON boundary: the same `SettingsWindow` the
+/// native GUI drives, with the same events, commands and view state. The web
+/// has no config file, so the model starts over an empty config document.
+pub struct SettingsModel {
+    window: SettingsWindow,
+}
+
+impl SettingsModel {
+    /// Builds the model from `platform_json` (a settings `Platform` object;
+    /// missing fields take their defaults). What the model asks of the host
+    /// on start (`LoadPreferences`, `ListOwnTokens`, `LoadRemapRules`) is
+    /// waiting in [`SettingsModel::drain_commands`].
+    pub fn new(platform_json: &str) -> Result<SettingsModel, String> {
+        let platform: SettingsPlatform =
+            serde_json::from_str(platform_json).map_err(|e| format!("platform: {e}"))?;
+        let window =
+            SettingsWindow::new("", platform).map_err(|e| format!("settings model: {e}"))?;
+        Ok(SettingsModel { window })
+    }
+
+    /// Sends one `SettingsWindowEvent` (JSON) and returns the
+    /// `SettingsWindowCommand`s now waiting, as a JSON array.
+    pub fn dispatch(&mut self, event_json: &str) -> Result<String, String> {
+        let event: SettingsWindowEvent =
+            serde_json::from_str(event_json).map_err(|e| format!("event: {e}"))?;
+        self.window.send(event);
+        self.drain_commands()
+    }
+
+    /// The commands waiting for the host (those `new` queued, until the
+    /// first `dispatch`), as a JSON array.
+    pub fn drain_commands(&mut self) -> Result<String, String> {
+        let commands: Vec<SettingsWindowCommand> = self.window.drain_commands();
+        serde_json::to_string(&commands).map_err(|e| format!("commands: {e}"))
+    }
+
+    /// The current `ViewState`, as JSON.
+    pub fn view(&self) -> Result<String, String> {
+        serde_json::to_string(&self.window.view()).map_err(|e| format!("view: {e}"))
+    }
+}
+
 fn row_display(hit: &Hit) -> Value {
     serde_json::json!({
         "size": size_text(hit.display_size()),
@@ -160,5 +205,37 @@ impl SearchWindowModel {
     /// then calls `preventDefault`). Ask before `dispatch`.
     pub fn claims_key(&self, event_json: &str) -> Result<bool, JsError> {
         self.0.claims_key(event_json).map_err(|e| JsError::new(&e))
+    }
+}
+
+/// The settings model as JavaScript sees it. Every argument and result is a
+/// JSON string; errors throw.
+#[wasm_bindgen]
+pub struct SettingsWindowModel(SettingsModel);
+
+#[wasm_bindgen]
+impl SettingsWindowModel {
+    /// `new SettingsWindowModel(platformJson)`.
+    #[wasm_bindgen(constructor)]
+    pub fn new(platform_json: &str) -> Result<SettingsWindowModel, JsError> {
+        SettingsModel::new(platform_json)
+            .map(SettingsWindowModel)
+            .map_err(|e| JsError::new(&e))
+    }
+
+    /// Sends an event, returns the commands it caused (JSON array).
+    pub fn dispatch(&mut self, event_json: &str) -> Result<String, JsError> {
+        self.0.dispatch(event_json).map_err(|e| JsError::new(&e))
+    }
+
+    /// The commands the model queued when it was made (JSON array); call once
+    /// right after the constructor.
+    pub fn drain_commands(&mut self) -> Result<String, JsError> {
+        self.0.drain_commands().map_err(|e| JsError::new(&e))
+    }
+
+    /// The view state (JSON object).
+    pub fn view(&self) -> Result<String, JsError> {
+        self.0.view().map_err(|e| JsError::new(&e))
     }
 }

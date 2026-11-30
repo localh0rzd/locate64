@@ -32,6 +32,7 @@ use crate::message::{Message, MessageArg};
 
 /// Whether a rule grants or withholds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum AccessEffect {
     /// The User may see the subtree.
     Allow,
@@ -41,6 +42,7 @@ pub enum AccessEffect {
 
 /// What an allow grants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum AccessPermission {
     /// Names, sizes and times.
     Metadata,
@@ -50,6 +52,7 @@ pub enum AccessPermission {
 
 /// An Access rule as sent to the Server.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct RuleSpec {
     /// The Database.
     pub database: String,
@@ -63,6 +66,7 @@ pub struct RuleSpec {
 
 /// An Access rule as the Server lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct ListedRule {
     /// The Server's id of the rule.
     pub id: i64,
@@ -72,6 +76,7 @@ pub struct ListedRule {
 
 /// What a User can see of a Database.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum PreviewAccess {
     /// Nothing.
     None,
@@ -83,6 +88,7 @@ pub enum PreviewAccess {
 
 /// An allowed subtree in a preview.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct PreviewAllow {
     /// The Published path.
     pub path: String,
@@ -92,6 +98,7 @@ pub struct PreviewAllow {
 
 /// The effective Rule set for one Database, as the Server computed it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct DatabasePreview {
     /// The Database.
     pub database: String,
@@ -107,6 +114,7 @@ pub struct DatabasePreview {
 
 /// A call to the Access rule endpoints.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum AccessAction {
     /// `GET /api/v1/databases`. Answered with `AdminOutcome::Databases`.
     ListDatabases,
@@ -158,6 +166,7 @@ pub enum AccessAction {
 
 /// A row of the rule list.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct AccessRuleView {
     /// The Server's id of the rule.
     pub id: i64,
@@ -177,6 +186,7 @@ pub struct AccessRuleView {
 
 /// What a preview node is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub enum PreviewNodeKind {
     /// An allowed subtree.
     Allowed(AccessPermission),
@@ -186,6 +196,7 @@ pub enum PreviewNodeKind {
 
 /// A node of the preview tree, in path order.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct PreviewNode {
     /// The Published path.
     pub path: String,
@@ -197,6 +208,7 @@ pub struct PreviewNode {
 
 /// The preview for one Database.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct PreviewView {
     /// The Database.
     pub database: String,
@@ -210,6 +222,7 @@ pub struct PreviewView {
 
 /// A folder in the picker.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct PickerEntry {
     /// The folder's name.
     pub name: String,
@@ -219,6 +232,7 @@ pub struct PickerEntry {
 
 /// The subtree picker.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct PickerView {
     /// The Database browsed.
     pub database: String,
@@ -238,6 +252,7 @@ pub struct PickerView {
 
 /// The Access rules part of the section, for one Server.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct AccessView {
     /// The Server's Databases.
     pub databases: Vec<String>,

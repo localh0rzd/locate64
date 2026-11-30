@@ -15,6 +15,7 @@ use std::path::PathBuf;
 /// The transliteration preset is reserved: it is not shipped yet, and a
 /// config naming it is rejected.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Deserialize, serde::Serialize))]
 pub enum TransformPreset {
     #[default]
     None,
@@ -127,6 +128,7 @@ pub enum RemapProblem {
 /// A Remap rule as written in the config (`from` prefix, `to` target), not
 /// yet checked.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Deserialize, serde::Serialize))]
 pub struct RemapRuleText {
     /// The Published-path prefix (absolute, `/`-separated).
     pub from: String,
@@ -295,6 +297,7 @@ struct RawRemap {
 
 /// Where a Server's API token is kept.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 #[serde(rename_all = "lowercase")]
 pub enum TokenStorage {
     /// The OS keychain.

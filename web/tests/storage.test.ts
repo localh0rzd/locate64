@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { HISTORY_LIMIT, LocalState } from "../src/lib/storage";
+import { LocalState } from "../src/lib/storage";
 import type { SavedSearch, ViewSettings } from "../src/lib/types";
 
 function memory() {
@@ -8,6 +8,7 @@ function memory() {
     map,
     getItem: (k: string) => map.get(k) ?? null,
     setItem: (k: string, v: string) => void map.set(k, v),
+    removeItem: (k: string) => void map.delete(k),
   };
 }
 
@@ -68,15 +69,12 @@ describe("LocalState", () => {
     expect(state.viewSettings("x")).toBeNull();
   });
 
-  it("moves a repeated Query to the end of History and caps it", () => {
+  it("keeps the whole History as the model says it, most recent first", () => {
     const state = new LocalState(memory(), "/");
-    state.appendHistory("a");
-    state.appendHistory("b");
-    state.appendHistory("a");
+    state.saveHistory(["b", "a"]);
     expect(state.history()).toEqual(["b", "a"]);
-    for (let i = 0; i < HISTORY_LIMIT + 5; i++) state.appendHistory(`q${i}`);
-    expect(state.history()).toHaveLength(HISTORY_LIMIT);
-    expect(state.history().at(-1)).toBe(`q${HISTORY_LIMIT + 4}`);
+    state.saveHistory([]);
+    expect(state.history()).toEqual([]);
   });
 
   it("replaces a local Saved search of the same name", () => {
@@ -85,5 +83,35 @@ describe("LocalState", () => {
     state.saveLocalSearch(search);
     state.saveLocalSearch({ ...search, query: "ext:png" });
     expect(state.localSavedSearches()).toEqual({ searches: [{ ...search, query: "ext:png" }], skipped: 0 });
+  });
+
+  it("reads preferences with defaults for what is missing or not valid", () => {
+    const store = memory();
+    const state = new LocalState(store, "/");
+    expect(state.preferences()).toEqual({ theme: "System", language: null, history_limit: null });
+    store.setItem("locate64:/:preferences", JSON.stringify({ theme: "Blue", history_limit: -3 }));
+    expect(state.preferences()).toEqual({ theme: "System", language: null, history_limit: null });
+    state.savePreferences({ theme: "Dark", language: "de", history_limit: 0 });
+    expect(state.preferences()).toEqual({ theme: "Dark", language: "de", history_limit: 0 });
+    // "follow the browser" removes the chosen language
+    state.savePreferences({ theme: "Dark", language: null, history_limit: 0 });
+    expect(state.language()).toBeNull();
+  });
+
+  it("clears History", () => {
+    const state = new LocalState(memory(), "/");
+    state.saveHistory(["a"]);
+    state.clearHistory();
+    expect(state.history()).toEqual([]);
+  });
+
+  it("keeps Remap rules per Server and skips entries that are not rules", () => {
+    const store = memory();
+    const state = new LocalState(store, "/");
+    state.saveRemapRules("https://h", [{ from: "/a", to: "/b" }]);
+    expect(state.remapRules("https://h")).toEqual([{ from: "/a", to: "/b" }]);
+    expect(state.remapRules("https://other")).toEqual([]);
+    store.setItem("locate64:/:remap:https://h", JSON.stringify([{ from: "/a", to: "/b" }, 3, { from: "/x" }]));
+    expect(state.remapRules("https://h")).toEqual([{ from: "/a", to: "/b" }]);
   });
 });

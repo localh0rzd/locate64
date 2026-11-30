@@ -9,6 +9,8 @@ autotests = false
 
 [features]
 default = ["native"]
+# serde derives on the settings model's events, commands and views (the JSON boundary of locate64-wasm).
+json = []
 # Filesystem-specific code (Scanner, Update, mmap, platform dirs); off for WASM.
 native = ["dep:dirs", "dep:memmap2", "dep:rayon", "dep:fs4"]
 # Content sniffing, text previews, archive listings and image thumbnails, shared by the Server and the GUI; no

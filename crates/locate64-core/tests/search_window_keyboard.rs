@@ -84,7 +84,12 @@ fn names(w: &SearchWindow) -> Vec<String> {
 fn effects(w: &mut SearchWindow) -> Vec<Cmd> {
     w.drain_commands()
         .into_iter()
-        .filter(|c| !matches!(c, Cmd::CheckPathsExist { .. } | Cmd::AppendHistory { .. }))
+        .filter(|c| {
+            !matches!(
+                c,
+                Cmd::CheckPathsExist { .. } | Cmd::AppendHistory { .. } | Cmd::StoreHistory { .. }
+            )
+        })
         .collect()
 }
 

@@ -1,29 +1,20 @@
 :root {
+  /* light-dark() picks by `color-scheme`: the page sets `data-scheme` from the model's resolved scheme
+     (Settings theme against the browser's preference); before that the browser's own applies. */
   color-scheme: light dark;
-  --bg: #fff;
-  --fg: #1c1e21;
-  --muted: #6b7280;
-  --line: #d9dce1;
-  --accent: #2563eb;
-  --select: #dbeafe;
-  --panel: #f6f7f9;
-  --warn: #b45309;
-  --danger: #b91c1c;
+  --bg: light-dark(#fff, #16181c);
+  --fg: light-dark(#1c1e21, #e5e7eb);
+  --muted: light-dark(#6b7280, #9ca3af);
+  --line: light-dark(#d9dce1, #2f343b);
+  --accent: light-dark(#2563eb, #60a5fa);
+  --select: light-dark(#dbeafe, #1e3a5f);
+  --panel: light-dark(#f6f7f9, #1d2025);
+  --warn: light-dark(#b45309, #fbbf24);
+  --danger: light-dark(#b91c1c, #f87171);
   font: 14px/1.4 system-ui, sans-serif;
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #16181c;
-    --fg: #e5e7eb;
-    --muted: #9ca3af;
-    --line: #2f343b;
-    --accent: #60a5fa;
-    --select: #1e3a5f;
-    --panel: #1d2025;
-    --warn: #fbbf24;
-    --danger: #f87171;
-  }
-}
+:root[data-scheme="dark"] { color-scheme: dark; }
+:root[data-scheme="light"] { color-scheme: light; }
 * { box-sizing: border-box; }
 html, body, #app { height: 100%; margin: 0; }
 body { background: var(--bg); color: var(--fg); }
@@ -144,3 +135,19 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 .phone .status-bar { order: 9; flex-wrap: wrap; }
 .phone .new-above { top: 8px; }
 .phone .row, .phone .thumb { -webkit-touch-callout: none; }
+
+.settings-page { display: flex; flex-direction: column; height: 100%; }
+.settings-page .app-header h1 { font-size: 16px; margin: 0; }
+.settings { padding: 12px 16px; max-width: 760px; width: 100%; overflow: auto; display: flex; flex-direction: column; gap: 20px; }
+.settings section { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
+.settings h2 { font-size: 16px; margin: 0; }
+.settings label { display: flex; flex-direction: column; gap: 2px; }
+.settings .warn { color: var(--warn); }
+.remap-rules, .tokens { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; width: 100%; }
+.remap-rules li { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.remap-rules input { min-width: 14em; }
+.remap-add { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; }
+.tokens li { display: flex; gap: 12px; align-items: center; }
+@media (max-width: 640px) {
+  .settings button, .settings select, .settings input { min-height: 44px; }
+}

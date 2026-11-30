@@ -422,3 +422,86 @@ fn history_can_be_requested_only_on_an_empty_query_with_entries() {
     type_text(&mut w, "no");
     assert!(!w.view().history_requestable);
 }
+
+fn limited(limit: u32) -> SearchWindow {
+    SearchWindow::new(
+        vec![Source::local("home")],
+        Platform {
+            history_limit: Some(limit),
+            ..Platform::default()
+        },
+    )
+}
+
+fn use_queries(w: &mut SearchWindow, queries: &[&str]) -> Vec<Cmd> {
+    let mut all = Vec::new();
+    for q in queries {
+        type_text(w, q);
+        w.send(Ev::EnterPressed);
+        all.extend(w.drain_commands());
+    }
+    all
+}
+
+fn shown_history(w: &mut SearchWindow) -> Vec<String> {
+    type_text(w, "");
+    w.send(Ev::HistoryRequested);
+    w.view().history.unwrap_or_default()
+}
+
+fn stored(cmds: &[Cmd]) -> Vec<Vec<String>> {
+    cmds.iter()
+        .filter_map(|c| match c {
+            Cmd::StoreHistory { entries } => Some(entries.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_platform_sets_how_many_entries_history_keeps() {
+    let mut w = limited(2);
+    use_queries(&mut w, &["a", "b", "c"]);
+    assert_eq!(shown_history(&mut w), ["c", "b"]);
+}
+
+#[test]
+fn a_history_limit_of_zero_keeps_nothing() {
+    let mut w = limited(0);
+    let cmds = use_queries(&mut w, &["a"]);
+    assert_eq!(stored(&cmds), [Vec::<String>::new()]);
+    assert!(shown_history(&mut w).is_empty());
+}
+
+#[test]
+fn a_used_query_stores_the_whole_history_most_recent_first() {
+    let mut w = limited(5);
+    let cmds = use_queries(&mut w, &["a", "b"]);
+    assert_eq!(
+        stored(&cmds),
+        [vec!["a".to_string()], vec!["b".into(), "a".into()]]
+    );
+}
+
+#[test]
+fn a_lower_limit_cuts_history_and_stores_it_a_higher_one_does_not() {
+    let mut w = limited(5);
+    use_queries(&mut w, &["a", "b", "c"]);
+    w.send(Ev::HistoryLimitChanged(2));
+    assert_eq!(
+        stored(&w.drain_commands()),
+        [vec!["c".to_string(), "b".into()]]
+    );
+    assert_eq!(shown_history(&mut w), ["c", "b"]);
+    w.send(Ev::HistoryLimitChanged(10));
+    assert!(stored(&w.drain_commands()).is_empty());
+    use_queries(&mut w, &["d"]);
+    assert_eq!(shown_history(&mut w), ["d", "c", "b"]);
+}
+
+#[test]
+fn loaded_history_is_cut_to_the_limit() {
+    let mut w = limited(2);
+    w.send(Ev::HistoryLoaded(vec!["x".into(), "y".into(), "z".into()]));
+    assert_eq!(shown_history(&mut w), ["x", "y"]);
+}

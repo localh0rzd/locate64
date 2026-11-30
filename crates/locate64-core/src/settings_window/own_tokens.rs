@@ -7,6 +7,7 @@ use crate::message::Message;
 
 /// The User's own API tokens, as the page shows them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct OwnTokensView {
     /// The tokens, as the Server listed them.
     pub tokens: Vec<ListedToken>,

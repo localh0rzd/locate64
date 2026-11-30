@@ -29,6 +29,7 @@ use crate::message::Message;
 
 /// One call to the credentials endpoints.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum CredentialAction {
     /// `GET /api/v1/users/{user}/tokens`. Answered with `AdminOutcome::Tokens`.
     ListTokens {
@@ -64,6 +65,7 @@ pub enum CredentialAction {
 
 /// An API token as the Server lists it (never its value).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct ListedToken {
     /// The token's id.
     pub id: i64,
@@ -75,6 +77,7 @@ pub struct ListedToken {
 
 /// A session as the Server lists it (never its secret).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct ListedSession {
     /// The session's id.
     pub id: i64,
@@ -84,6 +87,7 @@ pub struct ListedSession {
 
 /// A one-time sign-in link, ready to show.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct SignInLinkView {
     /// The User it signs in.
     pub user: String,
@@ -96,6 +100,7 @@ pub struct SignInLinkView {
 
 /// The credentials part, for one Server.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct CredentialsView {
     /// The User whose tokens and sessions are shown.
     pub user: Option<String>,

@@ -72,6 +72,7 @@ impl ManagedBy {
 
 /// A Root as the Server stores it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct ServerRootSpec {
     /// The path the indexer reads.
     pub scan_path: String,
@@ -85,6 +86,7 @@ pub struct ServerRootSpec {
 
 /// The Server's Global exclusion list and what manages it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct ServerGlobalExclusions {
     /// The patterns in order.
     pub patterns: Vec<String>,
@@ -96,6 +98,7 @@ pub struct ServerGlobalExclusions {
 /// The Global exclusions block at the top of the Databases part: the shape
 /// of the local block (`block`) plus what only the Server has.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct ServerGlobalExclusionsView {
     /// The block as the local one renders: `error` is why the last pattern
     /// was refused (here by the core check or by the Server's 400) or the
@@ -118,6 +121,7 @@ pub struct ServerGlobalExclusionsView {
 
 /// A Database definition as sent to and listed by the Server.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct ServerDatabaseSpec {
     /// The Database's name.
     pub name: String,
@@ -134,6 +138,7 @@ pub struct ServerDatabaseSpec {
 /// A suggested Remap rule: a prefix of a Published path and where clients
 /// might reach the same files.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct ServerRemapSuggestion {
     /// The Published path prefix.
     pub from: String,
@@ -143,6 +148,7 @@ pub struct ServerRemapSuggestion {
 
 /// A Database as the Admin endpoint lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct ServerDatabase {
     /// Its definition.
     pub spec: ServerDatabaseSpec,
@@ -157,6 +163,7 @@ pub struct ServerDatabase {
 
 /// Where a Database stands with its Updates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum ServerUpdateState {
     /// Nothing is running.
     Idle,
@@ -194,6 +201,7 @@ impl ServerUpdateState {
 
 /// The Update side of a Database, from the Databases list.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct ServerDatabaseStatus {
     /// The Database.
     pub name: String,
@@ -207,6 +215,7 @@ pub struct ServerDatabaseStatus {
 
 /// A path the scan could not read.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct ServerPathProblem {
     /// The path.
     pub path: String,
@@ -216,6 +225,7 @@ pub struct ServerPathProblem {
 
 /// How an Update ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum ServerUpdateOutcome {
     /// A new Index version was made.
     Succeeded {
@@ -235,6 +245,7 @@ pub enum ServerUpdateOutcome {
 
 /// What started an Update.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum ServerUpdateTrigger {
     /// The Admin asked for it.
     Manual,
@@ -255,6 +266,7 @@ impl ServerUpdateTrigger {
 
 /// One finished Update.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct ServerUpdateRecord {
     /// Clock seconds when it started.
     pub started: u64,
@@ -270,6 +282,7 @@ pub struct ServerUpdateRecord {
 
 /// A problem with one submitted field.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct ServerFieldProblem {
     /// The field (`schedule`, `roots[0].scan_path`).
     pub field: String,
@@ -279,6 +292,7 @@ pub struct ServerFieldProblem {
 
 /// A call to the Databases endpoints.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum ServerDatabaseAction {
     /// `GET /api/v1/admin/databases`. Answered with
     /// `AdminOutcome::ServerDatabases`.
@@ -332,6 +346,7 @@ pub enum ServerDatabaseAction {
 
 /// A finished Update in the history.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct ServerUpdateRecordView {
     /// Clock seconds when it started.
     pub started: u64,
@@ -355,6 +370,7 @@ pub struct ServerUpdateRecordView {
 
 /// A Database row of the section.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct ServerDatabaseView {
     /// Its definition (the name is `spec.name`).
     pub spec: ServerDatabaseSpec,
@@ -392,6 +408,7 @@ pub struct ServerDatabaseView {
 
 /// The Databases part of the section, for one Server.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct ServerDatabasesView {
     /// The Global exclusions block.
     pub global_exclusions: ServerGlobalExclusionsView,

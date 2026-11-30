@@ -27,6 +27,7 @@ use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
 
 /// Why suggested Remap rules could not be fetched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum RemapSuggestionsFailure {
     /// There is no API token for the Server.
     NotSignedIn,
@@ -38,6 +39,7 @@ pub enum RemapSuggestionsFailure {
 
 /// One Remap rule of the list.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct RemapRuleView {
     /// The Published-path prefix.
     pub from: String,
@@ -52,6 +54,7 @@ pub struct RemapRuleView {
 
 /// What "test a path" found.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct RemapTestView {
     /// The position of the rule that matched; `None` when no rule does.
     pub matched: Option<usize>,
@@ -61,6 +64,7 @@ pub struct RemapTestView {
 
 /// A suggested rule offered for import.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct RemapSuggestionView {
     /// The Published-path prefix.
     pub from: String,
@@ -74,6 +78,7 @@ pub struct RemapSuggestionView {
 
 /// The Remap rules of one Server.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct RemapServerView {
     /// The Server's base URL.
     pub url: String,
@@ -81,6 +86,10 @@ pub struct RemapServerView {
     pub rules: Vec<RemapRuleView>,
     /// Why the last edit was refused (`settings-remap-error-*`).
     pub error: Option<Message>,
+    /// What the "add a rule" row holds: the Published-path prefix typed so far.
+    pub new_from: String,
+    /// What the "add a rule" row holds: the target typed so far.
+    pub new_to: String,
     /// A rule in the config file that Config refuses (hand-edited), with its
     /// position; the rule is not in `rules`. The message is the one the same
     /// rule gets when typed.
@@ -103,6 +112,7 @@ pub struct RemapServerView {
 /// A rule being added from a link: Settings opens at the Remap rules with it
 /// half-filled (`from` is the Published-path folder, `to` is still to type).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct RemapDraftView {
     /// The Server whose rules get it.
     pub server: String,
@@ -116,6 +126,7 @@ pub struct RemapDraftView {
 
 /// The Remap rules section.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct RemapView {
     /// A rule waiting to be completed; when present, the window opens at the
     /// Remap rules and shows it.
@@ -147,6 +158,8 @@ enum Import {
 #[derive(Default)]
 struct ServerUi {
     error: Option<Message>,
+    new_from: String,
+    new_to: String,
     test_path: String,
     import: Import,
 }
@@ -188,6 +201,21 @@ impl RemapSection {
             from: prefix,
             to: String::new(),
         });
+    }
+
+    /// The "add a rule" row was typed into.
+    pub(super) fn edit_new_rule(&mut self, server: String, from: String, to: String) {
+        let ui = self.servers.entry(server).or_default();
+        ui.new_from = from;
+        ui.new_to = to;
+    }
+
+    /// The rule of the "add a rule" row was added: the row is empty again.
+    pub(super) fn new_rule_added(&mut self, server: &str) {
+        if let Some(ui) = self.servers.get_mut(server) {
+            ui.new_from.clear();
+            ui.new_to.clear();
+        }
     }
 
     pub(super) fn edit_draft_target(&mut self, to: String) {
@@ -484,6 +512,8 @@ impl RemapSection {
                 })
                 .collect(),
             error: ui.error.clone(),
+            new_from: ui.new_from.clone(),
+            new_to: ui.new_to.clone(),
             config_error,
             test_path: ui.test_path.clone(),
             test,

@@ -6,6 +6,7 @@ use crate::message::Message;
 
 /// What keeps overwriting a Database's or User's settings on restart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum ManagedBy {
     /// The seed file.
     Seed,
@@ -60,6 +61,7 @@ impl ManagedBy {
 /// What manages each of a User's settings (the seed overwrites only what it
 /// states).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct ManagedUser {
     /// The User's password.
     pub password: Option<ManagedBy>,

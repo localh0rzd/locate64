@@ -182,6 +182,9 @@ pub struct Platform {
     /// the zone the host sends with its Server searches (ADR 0013). `None`
     /// or an unknown name means UTC.
     pub time_zone: Option<String>,
+    /// How many used Queries History keeps (the Settings History limit; 0
+    /// keeps none). `None` is [`HISTORY_LIMIT`].
+    pub history_limit: Option<u32>,
 }
 
 /// Whether `modifiers` are the shortcut modifier: Ctrl, or Cmd on macOS, and
@@ -400,6 +403,7 @@ pub struct Selection {
 
 /// What the host found out about a local path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub enum PathState {
     /// The path exists.
     Exists,
@@ -874,6 +878,9 @@ pub enum SearchWindowEvent {
     SuggestionAccepted(String),
     /// The saved History, most recent first, loaded by the host at startup.
     HistoryLoaded(Vec<String>),
+    /// The History limit of Settings changed (0 keeps none). A shorter History
+    /// is cut and stored (`StoreHistory`).
+    HistoryLimitChanged(u32),
     /// ↓ or Ctrl+H was pressed: open History. Ignored unless the Query is empty.
     HistoryRequested,
     /// The History dropdown was dismissed (Esc, focus lost).
@@ -1059,11 +1066,20 @@ pub enum SearchWindowCommand {
         search: SavedSearch,
     },
     /// Add `query` to the saved History as its most recent entry: remove an
-    /// equal entry, keep at most [`HISTORY_LIMIT`]. Emitted only for Queries
-    /// that were used, never for every typed prefix.
+    /// equal entry, keep at most the History limit. Emitted only for Queries
+    /// that were used, never for every typed prefix. Always followed by
+    /// `StoreHistory`, for a host that keeps the list whole.
     AppendHistory {
         /// The Query text.
         query: String,
+    },
+    /// The whole saved History, most recent first, after the model changed it
+    /// (a used Query, or a lower History limit): a host that keeps the list
+    /// as one value (the web) writes exactly this. Natives that append lines
+    /// use `AppendHistory` and ignore it.
+    StoreHistory {
+        /// The entries to keep.
+        entries: Vec<String>,
     },
     /// Send `HistoryPauseElapsed` back after `delay_ms`. Scheduled once the
     /// current search first returns Hits; if the Query is still the same when
@@ -1659,6 +1675,8 @@ pub struct SearchWindow {
     hits_revision: u64,
     /// Used Queries, most recent first.
     history: Vec<String>,
+    /// How many entries `history` keeps.
+    history_limit: usize,
     history_open: bool,
     /// Search counter whose Query was already added to History.
     history_recorded: Option<u64>,
@@ -1837,6 +1855,7 @@ impl SearchWindow {
             .and_then(QueryZone::from_name)
             .unwrap_or(QueryZone::UTC);
         let phone = platform.phone;
+        let history_limit = platform.history_limit.map_or(HISTORY_LIMIT, |n| n as usize);
         let mut window = SearchWindow {
             sources: sources
                 .into_iter()
@@ -1891,6 +1910,7 @@ impl SearchWindow {
             next_check_batch: 0,
             hits_revision: 0,
             history: Vec::new(),
+            history_limit,
             history_open: false,
             history_recorded: None,
             history_pause_scheduled: None,
@@ -2623,7 +2643,16 @@ impl SearchWindow {
                         self.history.push(entry);
                     }
                 }
-                self.history.truncate(HISTORY_LIMIT);
+                self.history.truncate(self.history_limit);
+            }
+            SearchWindowEvent::HistoryLimitChanged(limit) => {
+                self.history_limit = limit as usize;
+                if self.history.len() > self.history_limit {
+                    self.history.truncate(self.history_limit);
+                    self.commands.push(SearchWindowCommand::StoreHistory {
+                        entries: self.history.clone(),
+                    });
+                }
             }
             SearchWindowEvent::HistoryRequested => {
                 self.history_open = self.history_requestable();
@@ -3483,9 +3512,12 @@ impl SearchWindow {
         }
         self.history.retain(|q| *q != query);
         self.history.insert(0, query.clone());
-        self.history.truncate(HISTORY_LIMIT);
+        self.history.truncate(self.history_limit);
         self.commands
             .push(SearchWindowCommand::AppendHistory { query });
+        self.commands.push(SearchWindowCommand::StoreHistory {
+            entries: self.history.clone(),
+        });
     }
 
     fn chip_state(&self, chip: Chip) -> ChipState {

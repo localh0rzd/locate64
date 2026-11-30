@@ -304,6 +304,9 @@ fn local_hit_file_actions_wait_for_the_existence_check() {
             Cmd::AppendHistory {
                 query: "txt".into()
             },
+            Cmd::StoreHistory {
+                entries: vec!["txt".into()]
+            },
             Cmd::CheckPathsExist {
                 paths: vec!["/data/a.txt".into()]
             }
@@ -347,6 +350,9 @@ fn remapped_remote_hit_checks_the_remapped_path() {
         [
             Cmd::AppendHistory {
                 query: "txt".into()
+            },
+            Cmd::StoreHistory {
+                entries: vec!["txt".into()]
             },
             Cmd::CheckPathsExist {
                 paths: vec!["/mnt/nas/a.txt".into()]

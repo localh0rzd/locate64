@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { apiUrl, routeOf, serverKey } from "../src/lib/base";
-import { buildPlatform, isMetered, languageFromTag } from "../src/lib/platform";
+import { buildPlatform, buildSettingsPlatform, isMetered, languageFromTag } from "../src/lib/platform";
 
 describe("buildPlatform", () => {
   it("is a web platform without local search, with the browser's inputs", () => {
@@ -60,5 +60,18 @@ describe("base href", () => {
   it("finds the client route below the base", () => {
     expect(routeOf("https://h.example/locate64/", { pathname: "/locate64/sign-in-link-invalid" })).toBe("sign-in-link-invalid");
     expect(routeOf("https://h.example/", { pathname: "/" })).toBe("");
+  });
+});
+
+describe("buildSettingsPlatform", () => {
+  it("is the web platform of the Server the page belongs to, with the browser's language", () => {
+    expect(buildSettingsPlatform({ navigator: { language: "de-AT" }, server: "https://h/locate64", admin: false })).toEqual({
+      web: true,
+      local_search: false,
+      remap_servers: ["https://h/locate64"],
+      os_language: "de-AT",
+      admin_servers: [],
+    });
+    expect(buildSettingsPlatform({ navigator: {}, server: "https://h", admin: true })).toMatchObject({ os_language: null, admin_servers: ["https://h"] });
   });
 });

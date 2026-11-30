@@ -8,7 +8,7 @@ const BASE = "https://h.example/locate64/";
 
 function memory() {
   const map = new Map<string, string>();
-  return { getItem: (k: string) => map.get(k) ?? null, setItem: (k: string, v: string) => void map.set(k, v) };
+  return { getItem: (k: string) => map.get(k) ?? null, setItem: (k: string, v: string) => void map.set(k, v), removeItem: (k: string) => void map.delete(k) };
 }
 
 /** A model that answers each event with the commands queued for it. */
@@ -177,11 +177,17 @@ describe("Host commands", () => {
     ]);
   });
 
-  it("applies and remembers a language choice", () => {
+  it("applies a language choice but leaves storing it to Settings", () => {
     const t = setup((e) => (e === "Opened" ? [{ SetLanguage: { language: "de" } }] : []));
     t.host.send("Opened");
     expect(t.deps.onLanguage).toHaveBeenCalledWith("de");
-    expect(t.deps.state.language()).toBe("de");
+    expect(t.deps.state.language()).toBeNull();
+  });
+
+  it("writes the History the model says to keep, whole", () => {
+    const t = setup((e) => (e === "Opened" ? [{ AppendHistory: { query: "b" } }, { StoreHistory: { entries: ["b", "a"] } }] : []));
+    t.host.send("Opened");
+    expect(t.deps.state.history()).toEqual(["b", "a"]);
   });
 
   it("signs out through the session endpoint", async () => {
@@ -193,10 +199,26 @@ describe("Host commands", () => {
     expect(t.deps.onSignedOut).toHaveBeenCalled();
   });
 
+  it("opens the settings page for the User menu's API tokens and Saved searches items, and says so when it cannot", () => {
+    const onOpenSettings = vi.fn();
+    const t = setup(
+      (e) =>
+        e === "Opened"
+          ? [{ UserMenuAction: { item: "ApiTokens", server: null } }, { UserMenuAction: { item: "AccountSavedSearches", server: null } }]
+          : [],
+      { onOpenSettings },
+    );
+    t.host.send("Opened");
+    expect(onOpenSettings.mock.calls).toEqual([["ApiTokens"], ["AccountSavedSearches"]]);
+    const bare = setup((e) => (e === "Opened" ? [{ UserMenuAction: { item: "ApiTokens", server: null } }] : []));
+    bare.host.send("Opened");
+    expect(bare.deps.onNotice).toHaveBeenCalledWith({ id: "user-menu-unavailable", args: {} });
+  });
+
   it("loads local History and Saved searches and account ones when it starts", async () => {
     const store = memory();
     const state = new LocalState(store, "/locate64/");
-    state.appendHistory("old");
+    state.saveHistory(["old"]);
     const t = setup(undefined, {
       state,
       fetch: (async () => new Response(JSON.stringify([{ id: 1, name: "A", query: "q", view_settings: {} }]), { status: 200 })) as unknown as typeof fetch,
@@ -204,10 +226,20 @@ describe("Host commands", () => {
     t.host.start({ admin: true });
     await flush();
     const names = t.model.events.map((e) => (typeof e === "string" ? e : Object.keys(e)[0]));
-    expect(names).toEqual(["Opened", "HistoryLoaded", "SavedSearchesLoaded", "ServerAdminChanged", "SavedSearchesLoaded"]);
+    expect(names).toEqual(["Opened", "HistoryLoaded", "SavedSearchesLoaded", "RemapRulesChanged", "ServerAdminChanged", "SavedSearchesLoaded"]);
     expect(t.model.events[1]).toEqual({ HistoryLoaded: ["old"] });
-    expect(t.model.events[4].SavedSearchesLoaded.store).toEqual({ Account: { server: "https://h.example/locate64" } });
-    expect(t.model.events[4].SavedSearchesLoaded.searches[0].store).toEqual({ Account: { server: "https://h.example/locate64" } });
+    expect(t.model.events[5].SavedSearchesLoaded.store).toEqual({ Account: { server: "https://h.example/locate64" } });
+    expect(t.model.events[5].SavedSearchesLoaded.searches[0].store).toEqual({ Account: { server: "https://h.example/locate64" } });
+  });
+
+  it("tells the model the Remap rules Settings stored, at start", () => {
+    const state = new LocalState(memory(), "/locate64/");
+    state.saveRemapRules("https://h.example/locate64", [{ from: "/media", to: "/mnt/media" }]);
+    const t = setup(undefined, { state });
+    t.host.start({ admin: false });
+    expect(t.model.events).toContainEqual({
+      RemapRulesChanged: { server: "https://h.example/locate64", rules: [{ from: "/media", to: "/mnt/media" }] },
+    });
   });
 
   it("turns Server events into model events", () => {

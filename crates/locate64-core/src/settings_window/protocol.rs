@@ -11,6 +11,7 @@ use crate::message::Message;
 
 /// The link handler part of the settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct ProtocolView {
     /// Whether this program is the registered handler; `None` until known.
     pub registered: Option<bool>,

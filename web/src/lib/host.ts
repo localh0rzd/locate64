@@ -1,6 +1,7 @@
 import { apiUrl, serverKey } from "./base";
 import { JSON_WRITE_HEADERS, WRITE_HEADERS } from "./http";
 import { savedKey } from "./ids";
+import { ModelRunner } from "./model-runner";
 import { keyEvent, type KeyLike } from "./keys";
 import { locateLink } from "./links";
 import { runServerSearch } from "./search";
@@ -35,6 +36,8 @@ export interface HostDeps {
   onLanguage(language: Language): void;
   /** The session is over: signed out, or the Server answered 401. */
   onSignedOut(): void;
+  /** The User menu asked for a page of the app: the settings page, at the section of the item. */
+  onOpenSettings?(item: "ApiTokens" | "AccountSavedSearches"): void;
   /** The Server lost events it cannot replay: reload state from it. `query` is the Query to run again. */
   onResync?(query: string): void;
 }
@@ -56,12 +59,10 @@ const EVENT_SOURCE_CLOSED = 2;
  * protocol. It decides nothing; each command maps to one browser or Server
  * call, and the answer goes back as an event.
  */
-export class Host {
-  private depth = 0;
+export class Host extends ModelRunner<ModelCommand> {
   private searches = new Map<string, AbortController>();
   private timers = new Set<unknown>();
   private source: EventSourceLike | null = null;
-  private closed = false;
   private latest: ViewState | null = null;
   // TODO(search-window/21): the History highlight and Tab completion belong in the model; the GUI has a copy of this in `Keyboard::route`.
   private highlight: number | null = null;
@@ -69,10 +70,12 @@ export class Host {
   private eventsFailedShown = false;
 
   constructor(
-    private model: Model,
+    protected model: Model,
     private deps: HostDeps,
     private timeZoneFallback: string | null = null,
-  ) {}
+  ) {
+    super(model);
+  }
 
   /** The current view, with the host's own History highlight. */
   view(): ViewState {
@@ -83,20 +86,13 @@ export class Host {
     return view;
   }
 
-  /** Sends an event to the model, executes the commands it causes, and publishes the new view. */
-  send(event: ModelEvent): void {
-    if (this.closed) return;
-    this.depth++;
-    try {
-      const commands = JSON.parse(this.model.dispatch(JSON.stringify(event))) as ModelCommand[];
-      for (const command of commands) this.execute(command);
-    } catch {
-      // A model that refuses an event (stored state it cannot read, say) must not blank the page.
-      this.deps.onNotice({ id: "ui-state-error", args: {} });
-    } finally {
-      this.depth--;
-    }
-    if (this.depth === 0 && !this.closed) this.deps.onView(this.view());
+  protected publish(): void {
+    this.deps.onView(this.view());
+  }
+
+  protected refused(): void {
+    // A model that refuses an event (stored state it cannot read, say) must not blank the page.
+    this.deps.onNotice({ id: "ui-state-error", args: {} });
   }
 
   /**
@@ -159,6 +155,7 @@ export class Host {
     this.send("Opened");
     this.send({ HistoryLoaded: this.deps.state.history() });
     this.send({ SavedSearchesLoaded: { store: "Local", ...this.deps.state.localSavedSearches() } });
+    this.send({ RemapRulesChanged: { server, rules: this.deps.state.remapRules(server) } });
     this.send({ ServerAdminChanged: { server, admin: options.admin } });
     void this.loadAccountSearches(server);
     this.listen();
@@ -293,7 +290,7 @@ export class Host {
     this.timers.add(handle);
   }
 
-  private execute(command: ModelCommand): void {
+  protected execute(command: ModelCommand): void {
     if ("ScheduleDebounce" in command) {
       return this.after(command.ScheduleDebounce.delay_ms, { DebounceElapsed: { generation: command.ScheduleDebounce.generation } });
     }
@@ -314,7 +311,8 @@ export class Host {
     if ("PersistViewSettings" in command) {
       return this.deps.state.saveViewSettings(command.PersistViewSettings.database, command.PersistViewSettings.settings);
     }
-    if ("AppendHistory" in command) return this.deps.state.appendHistory(command.AppendHistory.query);
+    // History is kept whole: what StoreHistory says (AppendHistory is the lines natives append).
+    if ("StoreHistory" in command) return this.deps.state.saveHistory(command.StoreHistory.entries);
     if ("SaveSearch" in command) return void this.saveSearch(command.SaveSearch.search);
     if ("CopyToClipboard" in command) return void this.deps.clipboard.writeText(command.CopyToClipboard.text).catch(() => {});
     if ("CopyLink" in command) {
@@ -333,13 +331,16 @@ export class Host {
       return this.deps.onNotice({ id: `update-notify-${outcome.toLowerCase()}`, args: { database: source } });
     }
     if ("SetLanguage" in command) {
-      this.deps.state.saveLanguage(command.SetLanguage.language);
+      // Settings owns the stored language: a pick is its `LanguageChosen`, the page's callback sends it.
       return this.deps.onLanguage(command.SetLanguage.language);
     }
     if ("UserMenuAction" in command) {
-      return command.UserMenuAction.item === "SignOut"
-        ? void this.signOut()
-        : this.deps.onNotice({ id: "user-menu-unavailable", args: {} });
+      const item = command.UserMenuAction.item;
+      if (item === "SignOut") return void this.signOut();
+      if (item === "ApiTokens" || item === "AccountSavedSearches") {
+        if (this.deps.onOpenSettings) return this.deps.onOpenSettings(item);
+      }
+      return this.deps.onNotice({ id: "user-menu-unavailable", args: {} });
     }
     // File actions, path checks, local search and sync are native or
     // search-window/20; the model does not emit them for this platform.

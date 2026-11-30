@@ -1,16 +1,18 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { baseUrl, routeOf } from "./lib/base";
+  import { baseUrl, routeOf, serverKey } from "./lib/base";
   import { loadSession, signIn, type Session } from "./lib/bootstrap";
   import { Host } from "./lib/host";
   import { page, setLanguage, t } from "./lib/i18n.svelte";
   import { render } from "./lib/messages";
-  import { PHONE_QUERY, buildPlatform, isMetered } from "./lib/platform";
+  import { SettingsHost } from "./lib/settings-host";
+  import { PHONE_QUERY, buildPlatform, buildSettingsPlatform, isMetered } from "./lib/platform";
   import { LocalState } from "./lib/storage";
-  import type { ViewState } from "./lib/types";
-  import { createModel } from "./lib/wasm";
+  import type { SettingsViewState, ViewState } from "./lib/types";
+  import { createModel, createSettingsModel } from "./lib/wasm";
   import LinkInvalid from "./components/LinkInvalid.svelte";
   import Search from "./components/Search.svelte";
+  import Settings from "./components/Settings.svelte";
   import SignIn from "./components/SignIn.svelte";
 
   const base = baseUrl();
@@ -24,12 +26,21 @@
   // Each boot() takes a number; a boot that is no longer the latest drops what it fetched.
   let bootId = 0;
   let host = $state.raw<Host | null>(null);
+  let settingsHost = $state.raw<SettingsHost | null>(null);
+  let settingsView = $state.raw<SettingsViewState | null>(null);
+  // The page the client route names: the search window, or the settings page (`settings` below the base).
+  let onSettings = $state(routeOf(base, location) === "settings");
+  let settingsSection = $state<string | null>(null);
+  const server = serverKey(base);
 
   const chosen = local.language();
   if (chosen) setLanguage(chosen);
 
   let stopMetered: (() => void) | null = null;
   let stopScreen: (() => void) | null = null;
+  let stopColors: (() => void) | null = null;
+  // Settings is sending the search window the language in use (see the two `onLanguage`s).
+  let fromSettings = false;
   // After a `resync` the Query is run again in the rebuilt window.
   let resumeQuery = "";
 
@@ -54,7 +65,22 @@
   function dropWindow() {
     teardown();
     host = null;
+    settingsHost = null;
     view = null;
+    settingsView = null;
+  }
+
+  /** Moves between the search window and the settings page; the Server serves the same bundle for both paths. */
+  function goTo(settings: boolean, section: string | null = null) {
+    if (settings !== onSettings) {
+      history.pushState({}, "", new URL(settings ? "settings" : "", base));
+    }
+    if (!settings && onSettings) {
+      // History may have been cleared on the settings page
+      host?.send({ HistoryLoaded: local.history() });
+    }
+    settingsSection = section;
+    onSettings = settings;
   }
 
   function teardown() {
@@ -62,7 +88,10 @@
     stopMetered = null;
     stopScreen?.();
     stopScreen = null;
+    stopColors?.();
+    stopColors = null;
     host?.close();
+    settingsHost?.close();
   }
 
   async function open(session: Session, id: number) {
@@ -75,11 +104,16 @@
       contentPermission: true,
       phone: window.matchMedia?.(PHONE_QUERY).matches ?? false,
       chosenLanguage: local.language(),
+      historyLimit: local.preferences().history_limit,
     });
     setLanguage(platform.language);
     const model = await createModel(session.sources, platform);
     if (id !== bootId) return;
     // The old window goes right before the new one takes its place.
+    const settingsModel = await createSettingsModel(
+      buildSettingsPlatform({ navigator, server, admin: session.admin }),
+    );
+    if (id !== bootId) return;
     teardown();
     notice = null;
     host = new Host(
@@ -106,14 +140,15 @@
         onNoticeEnd: (id) => {
           if (notice?.id === id) notice = null;
         },
-        onLanguage: setLanguage,
-        onSignedOut() {
-          bootId++; // a boot still waiting must not bring the window back
-          teardown();
-          view = null;
-          host = null;
-          screen = "sign-in";
+        onLanguage(language) {
+          setLanguage(language);
+          // A pick in the header is a choice, and Settings stores it; what Settings itself sent here is not.
+          if (!fromSettings) settingsHost?.send({ LanguageChosen: language });
         },
+        onOpenSettings(item) {
+          goTo(true, item === "ApiTokens" ? "api-tokens" : "saved-searches");
+        },
+        onSignedOut: signedOut,
         onResync(query) {
           resumeQuery = query;
           void boot();
@@ -121,6 +156,40 @@
       },
       platform.time_zone,
     );
+    settingsHost = new SettingsHost(settingsModel, {
+      fetch: doFetch,
+      base,
+      state: local,
+      onView(next) {
+        settingsView = next;
+        // the colours in use: the theme resolved against the browser's preference, by the model
+        document.documentElement.dataset.scheme = next.appearance.color_scheme.toLowerCase();
+      },
+      onLanguage(language) {
+        setLanguage(language);
+        // the search window follows without its pick coming back to Settings as a choice (it would pin a followed language)
+        fromSettings = true;
+        try {
+          host?.send({ LanguageChosen: language });
+        } finally {
+          fromSettings = false;
+        }
+      },
+      onPreferences(preferences) {
+        if (preferences.history_limit !== null) host?.send({ HistoryLimitChanged: preferences.history_limit });
+      },
+      onHistoryCleared: () => host?.send({ HistoryLoaded: [] }),
+      onNotice: (message) => (notice = { id: message.id, text: render(page.language, message) }),
+      onRemapRules: (remapServer, rules) => host?.send({ RemapRulesChanged: { server: remapServer, rules } }),
+      onSignedOut: signedOut,
+    });
+    // the browser's colours first, so the first view has the right scheme
+    const colors = window.matchMedia?.("(prefers-color-scheme: dark)");
+    const colorsChanged = () => settingsHost?.send({ OsColorSchemeChanged: colors?.matches ? "Dark" : "Light" });
+    colorsChanged();
+    settingsHost.start();
+    colors?.addEventListener?.("change", colorsChanged);
+    stopColors = () => colors?.removeEventListener?.("change", colorsChanged);
     screen = "ready";
     host.start({ admin: session.admin, query: resumeQuery });
     resumeQuery = "";
@@ -135,9 +204,27 @@
     stopScreen = () => screenQuery?.removeEventListener?.("change", crossed);
   }
 
+  function signedOut() {
+    bootId++; // a boot still waiting must not bring the window back
+    teardown();
+    view = null;
+    host = null;
+    settingsHost = null;
+    settingsView = null;
+    screen = "sign-in";
+  }
+
   onMount(() => {
     void boot();
-    return teardown;
+    const popped = () => {
+      onSettings = routeOf(base, location) === "settings";
+      if (!onSettings) host?.send({ HistoryLoaded: local.history() });
+    };
+    window.addEventListener("popstate", popped);
+    return () => {
+      window.removeEventListener("popstate", popped);
+      teardown();
+    };
   });
 
   async function submit(username: string, password: string) {
@@ -159,6 +246,16 @@
   <SignIn onsubmit={submit} failure={signInFailure} />
 {:else if screen === "link-invalid"}
   <LinkInvalid />
+{:else if onSettings && settingsView && settingsHost}
+  <Settings
+    view={settingsView}
+    {server}
+    send={(e) => settingsHost?.send(e)}
+    onback={() => goTo(false)}
+    focusSection={settingsSection}
+    notice={notice?.text ?? null}
+    ondismiss={() => (notice = null)}
+  />
 {:else if view && host}
   <Search {view} {host} {base} notice={notice?.text ?? null} ondismiss={() => (notice = null)} />
 {/if}

@@ -439,3 +439,48 @@ fn web_rules_go_through_the_storage_command_and_never_the_config() {
             .all(|c| matches!(c, Cmd::StoreRemapRules { .. }))
     );
 }
+
+fn new_row(w: &SettingsWindow) -> (String, String) {
+    let s = server(w);
+    (s.new_from, s.new_to)
+}
+
+fn typed(from: &str, to: &str) -> Ev {
+    Ev::RemapNewRuleEdited {
+        server: SRV.into(),
+        from: from.into(),
+        to: to.into(),
+    }
+}
+
+#[test]
+fn the_model_keeps_the_text_of_the_add_row_until_the_rule_is_accepted() {
+    let mut w = web();
+    w.send(Ev::RemapRulesLoaded {
+        server: SRV.into(),
+        rules: vec![],
+    });
+    assert_eq!(new_row(&w), (String::new(), String::new()));
+    w.send(typed("media", "/mnt/media"));
+    assert_eq!(new_row(&w), ("media".into(), "/mnt/media".into()));
+    // refused: the text stays, with the reason
+    w.send(add("media", "/mnt/media"));
+    assert!(server(&w).error.is_some());
+    assert_eq!(new_row(&w), ("media".into(), "/mnt/media".into()));
+    // accepted: the row is empty again
+    w.send(typed("/media", "/mnt/media"));
+    w.send(add("/media", "/mnt/media"));
+    assert_eq!(pairs(&w), vec![pair("/media", "/mnt/media")]);
+    assert_eq!(new_row(&w), (String::new(), String::new()));
+}
+
+#[test]
+fn a_late_rules_loaded_does_not_wipe_what_was_typed() {
+    let mut w = web();
+    w.send(typed("/new", "/mnt/new"));
+    w.send(Ev::RemapRulesLoaded {
+        server: SRV.into(),
+        rules: vec![RemapRuleText::new("/a", "/b")],
+    });
+    assert_eq!(new_row(&w), ("/new".into(), "/mnt/new".into()));
+}

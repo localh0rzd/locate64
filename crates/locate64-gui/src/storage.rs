@@ -170,6 +170,12 @@ impl Storage {
         }
     }
 
+    /// Keep `limit` Queries in the History file (the configured limit).
+    pub fn with_history_limit(mut self, limit: usize) -> Storage {
+        self.history = self.history.with_limit(limit);
+        self
+    }
+
     /// The loads to run at startup: the local Saved searches, then each
     /// signed-in Server's.
     pub fn startup_jobs(&self) -> Vec<StorageJob> {

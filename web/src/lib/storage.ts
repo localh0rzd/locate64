@@ -1,12 +1,11 @@
-import type { SavedSearch, ViewSettings } from "./types";
+import type { Language, RemapRuleText, SavedSearch, StoredPreferences, ViewSettings } from "./types";
 
 /** The subset of `Storage` the app uses. */
 export interface KeyValueStore {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  removeItem(key: string): void;
 }
-
-export const HISTORY_LIMIT = 100;
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -67,11 +66,45 @@ export class LocalState {
     return Array.isArray(list) ? list.filter((q): q is string => typeof q === "string") : [];
   }
 
-  /** The Query becomes the most recent entry: an equal one is removed, at most HISTORY_LIMIT are kept. */
-  appendHistory(query: string): void {
-    const list = this.history().filter((q) => q !== query);
-    list.push(query);
-    this.write("history", list.slice(-HISTORY_LIMIT));
+  /** The whole History, most recent first, as the model says (it owns the limit). */
+  saveHistory(entries: string[]): void {
+    this.write("history", entries);
+  }
+
+  /** "Clear History" of Settings. */
+  clearHistory(): void {
+    this.remove("history");
+  }
+
+  /** What Settings keeps in the browser: defaults where nothing (valid) is stored. The language is the one the page reads at boot. */
+  preferences(): StoredPreferences {
+    const stored = this.read<unknown>("preferences");
+    const o = isObject(stored) ? stored : {};
+    const limit = o.history_limit;
+    return {
+      theme: o.theme === "Light" || o.theme === "Dark" ? o.theme : "System",
+      language: this.language(),
+      history_limit: typeof limit === "number" && Number.isInteger(limit) && limit >= 0 ? limit : null,
+    };
+  }
+
+  savePreferences(preferences: StoredPreferences): void {
+    this.write("preferences", { theme: preferences.theme, history_limit: preferences.history_limit });
+    if (preferences.language) this.saveLanguage(preferences.language);
+    else this.remove("language");
+  }
+
+  /** The Remap rules the browser keeps for a Server (the web app's own). */
+  remapRules(server: string): RemapRuleText[] {
+    const list = this.read<unknown>(`remap:${server}`);
+    if (!Array.isArray(list)) return [];
+    return list.filter(
+      (r): r is RemapRuleText => isObject(r) && typeof r.from === "string" && typeof r.to === "string",
+    ).map((r) => ({ from: r.from, to: r.to }));
+  }
+
+  saveRemapRules(server: string, rules: RemapRuleText[]): void {
+    this.write(`remap:${server}`, rules);
   }
 
   /** The stored local Saved searches that are well formed, and how many entries were not. */
@@ -89,12 +122,20 @@ export class LocalState {
     this.write("saved-searches", list);
   }
 
-  language(): "en" | "de" | null {
+  private remove(name: string): void {
+    try {
+      this.store.removeItem(this.key(name));
+    } catch {
+      // blocked storage: nothing to remove
+    }
+  }
+
+  language(): Language | null {
     const code = this.read<string>("language");
     return code === "en" || code === "de" ? code : null;
   }
 
-  saveLanguage(code: "en" | "de"): void {
+  saveLanguage(code: Language): void {
     this.write("language", code);
   }
 }

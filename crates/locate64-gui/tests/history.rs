@@ -91,3 +91,13 @@ fn appending_creates_the_config_directory_when_it_does_not_exist_yet() {
     h.append("a").unwrap();
     assert_eq!(h.load(), ["a"]);
 }
+
+#[test]
+fn the_configured_limit_decides_how_many_queries_are_kept() {
+    let (_dir, h) = file();
+    let h = h.with_limit(3);
+    for i in 0..5 {
+        h.append(&format!("q{i}")).unwrap();
+    }
+    assert_eq!(h.load(), ["q4", "q3", "q2"]);
+}

@@ -32,6 +32,7 @@ use toml_edit::{DocumentMut, Item, Table, TableLike, value};
 
 /// The theme setting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum Theme {
     /// Follow the OS.
     #[default]
@@ -44,6 +45,7 @@ pub enum Theme {
 
 /// What the OS or a fixed theme makes the window look like.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum ColorScheme {
     /// Light colours.
     #[default]
@@ -90,6 +92,7 @@ pub const THUMBNAIL_LIMIT_DEFAULT_MB: u32 = 16;
 
 /// The `[thumbnails]` config table as the GUI's thumbnail policy reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct ThumbnailSettings {
     /// Local generation for network shares is off.
     pub slow_link: bool,
@@ -166,6 +169,13 @@ pub fn language_from_text(text: &str, os_language: Option<&str>) -> Language {
     language_of(&doc, os_language).0
 }
 
+/// The `[history] limit` of config text; missing, invalid or unparsable gives
+/// [`HISTORY_LIMIT_DEFAULT`].
+pub fn history_limit_from_text(text: &str) -> u32 {
+    let doc = text.parse::<DocumentMut>().unwrap_or_default();
+    read_number(&doc, "history", "limit", 0, HISTORY_LIMIT_MAX).unwrap_or(HISTORY_LIMIT_DEFAULT)
+}
+
 /// The `[appearance] theme` of config text, or `None` when it does not parse.
 pub fn try_theme_from_text(text: &str) -> Option<Theme> {
     text.parse::<DocumentMut>().ok().map(|doc| theme(&doc))
@@ -204,6 +214,7 @@ fn mount_limits(doc: &DocumentMut) -> Vec<MountLimitView> {
 
 /// The Appearance and language part of the section.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct AppearanceView {
     /// The theme chosen.
     pub theme: Theme,
@@ -217,6 +228,7 @@ pub struct AppearanceView {
 
 /// The History part of the section.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct HistoryView {
     /// How many entries are kept.
     pub limit: u32,
@@ -230,6 +242,7 @@ pub struct HistoryView {
 
 /// A per-mount thumbnail size limit.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct MountLimitView {
     /// The mount's path.
     pub mount: String,
@@ -239,6 +252,7 @@ pub struct MountLimitView {
 
 /// The native thumbnail part of the section.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct ThumbnailsView {
     /// Local generation for network shares is off.
     pub slow_link: bool,

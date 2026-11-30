@@ -17,6 +17,7 @@ use crate::message::{Message, MessageArg};
 /// A schedule the OS timer can run Updates on. The one type of the CLI and
 /// the model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum ScheduleSetting {
     /// Every day at this time.
     Daily {
@@ -34,6 +35,7 @@ pub const EVERY_HOURS_CHOICES: [u32; 8] = [1, 2, 3, 4, 6, 8, 12, 24];
 
 /// Why a schedule text was not taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub enum ScheduleParseError {
     /// Not of the form `HH:MM` / `Nh` (or the numbers are out of range).
     BadFormat,
@@ -96,6 +98,7 @@ pub fn parse_every(text: &str) -> Result<ScheduleSetting, ScheduleParseError> {
 
 /// What the user typed into the schedule controls.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum ScheduleRequest {
     /// No schedule: remove the OS timer.
     Off,
@@ -114,6 +117,7 @@ pub enum ScheduleRequest {
 /// What the OS timer reports when installed, as `locate64 schedule status`
 /// prints it. The host maps the CLI's `-` (unknown) to `None`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct ScheduleStatus {
     /// The installed schedule (parse the CLI's `daily 03:00` with
     /// [`ScheduleSetting::from_display`]); pre-fill the controls with it.
@@ -131,6 +135,7 @@ pub struct ScheduleStatus {
 
 /// Why `locate64 schedule` did not work.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct ScheduleFailure {
     /// What went wrong, for the message.
     pub problem: String,
@@ -138,6 +143,7 @@ pub struct ScheduleFailure {
 
 /// What is known about the OS timer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub enum ScheduleState {
     /// Not asked yet, or the last query failed.
     #[default]
@@ -152,6 +158,7 @@ pub enum ScheduleState {
 
 /// The Schedule section.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct ScheduleView {
     /// Whether the host has an OS-timer backend.
     pub available: bool,

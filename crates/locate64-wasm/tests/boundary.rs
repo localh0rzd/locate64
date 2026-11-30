@@ -387,3 +387,140 @@ fn the_phone_layout_is_a_platform_input_and_shows_as_sheets() {
     // a desktop is not a phone
     assert_eq!(view(&web_model())["phone"], false);
 }
+
+// ---- the settings model ----
+
+use locate64_wasm::SettingsModel;
+
+fn settings_model() -> SettingsModel {
+    let mut m = unstarted_settings_model();
+    m.drain_commands().unwrap(); // what `new` asks of the host is tested on its own
+    m
+}
+
+fn unstarted_settings_model() -> SettingsModel {
+    SettingsModel::new(
+        r#"{"web": true, "remap_servers": ["https://h.example"], "os_language": "de-AT"}"#,
+    )
+    .expect("settings model")
+}
+
+fn settings_dispatch(m: &mut SettingsModel, event: Value) -> Value {
+    serde_json::from_str(&m.dispatch(&event.to_string()).expect("dispatch")).unwrap()
+}
+
+fn settings_view(m: &SettingsModel) -> Value {
+    serde_json::from_str(&m.view().expect("view")).unwrap()
+}
+
+#[test]
+fn a_new_web_settings_model_asks_the_host_for_its_stored_state() {
+    let mut m = unstarted_settings_model();
+    let first: Value = serde_json::from_str(&m.drain_commands().unwrap()).unwrap();
+    assert_eq!(
+        first,
+        json!([
+            "LoadPreferences",
+            "ListOwnTokens",
+            {"LoadRemapRules": {"server": "https://h.example"}}
+        ])
+    );
+    // asked once
+    assert_eq!(m.drain_commands().unwrap(), "[]");
+}
+
+#[test]
+fn the_web_settings_view_lists_the_non_native_sections() {
+    let v = settings_view(&settings_model());
+    assert_eq!(
+        v["sections"],
+        json!([
+            "Remap",
+            "Appearance",
+            "History",
+            "ApiTokens",
+            "SavedSearches"
+        ])
+    );
+}
+
+#[test]
+fn remap_rules_loaded_and_edited_are_stored_for_the_browser() {
+    let mut m = settings_model();
+    settings_dispatch(
+        &mut m,
+        json!({"RemapRulesLoaded": {"server": "https://h.example", "rules": [{"from": "/a", "to": "/mnt/a"}]}}),
+    );
+    let v = settings_view(&m);
+    assert_eq!(v["remap"]["servers"][0]["rules"][0]["from"], "/a");
+    let commands = settings_dispatch(
+        &mut m,
+        json!({"RemapRuleAdded": {"server": "https://h.example", "from": "/b", "to": "/mnt/b"}}),
+    );
+    assert_eq!(
+        commands,
+        json!([{"StoreRemapRules": {"server": "https://h.example", "rules": [
+            {"from": "/a", "to": "/mnt/a"}, {"from": "/b", "to": "/mnt/b"}
+        ]}}])
+    );
+}
+
+#[test]
+fn preferences_use_serde_shapes_the_host_can_store() {
+    let mut m = settings_model();
+    settings_dispatch(
+        &mut m,
+        json!({"PreferencesLoaded": {"theme": "Dark", "language": null, "history_limit": null}}),
+    );
+    assert_eq!(settings_view(&m)["appearance"]["theme"], "Dark");
+    assert_eq!(settings_view(&m)["appearance"]["language"], "de");
+    let commands = settings_dispatch(&mut m, json!({"LanguageChosen": "en"}));
+    assert!(
+        commands
+            .as_array()
+            .unwrap()
+            .contains(&json!({"StorePreferences":
+        {"theme": "Dark", "language": "en", "history_limit": null}}))
+    );
+}
+
+#[test]
+fn own_tokens_list_and_revoke() {
+    let mut m = settings_model();
+    settings_dispatch(
+        &mut m,
+        json!({"OwnTokensListed": [{"id": 4, "name": "laptop", "created": 1700000000}]}),
+    );
+    assert_eq!(
+        settings_view(&m)["own_tokens"]["tokens"][0]["name"],
+        "laptop"
+    );
+    let commands = settings_dispatch(&mut m, json!({"OwnTokenRevokeRequested": {"id": 4}}));
+    assert_eq!(commands, json!([{"RevokeOwnToken": {"id": 4}}]));
+}
+
+#[test]
+fn a_malformed_settings_event_throws_and_leaves_the_model_alone() {
+    let mut m = settings_model();
+    let before = m.view().unwrap();
+    assert!(m.dispatch("{").is_err());
+    assert!(m.dispatch(r#""NoSuchEvent""#).is_err());
+    assert_eq!(m.view().unwrap(), before);
+    assert!(SettingsModel::new("{").is_err());
+}
+
+#[test]
+fn a_fingerprint_is_its_colon_text_in_json() {
+    use locate64_core::Fingerprint;
+    let text = (0..32)
+        .map(|i| format!("{:02X}", i * 7))
+        .collect::<Vec<_>>()
+        .join(":");
+    let fp: Fingerprint = serde_json::from_value(json!(text)).unwrap();
+    assert_eq!(serde_json::to_value(&fp).unwrap(), json!(text));
+    // any spelling parses; it is written back canonically
+    let loose: Fingerprint =
+        serde_json::from_value(json!(text.replace(':', "").to_lowercase())).unwrap();
+    assert_eq!(serde_json::to_value(&loose).unwrap(), json!(text));
+    assert!(serde_json::from_value::<Fingerprint>(json!("not a fingerprint")).is_err());
+}

@@ -35,6 +35,7 @@ pub enum UpdateOutcome {
 
 /// One labelled line of the detailed Update progress.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub struct UpdateField {
     /// The field's name.
     pub label: Message,

@@ -40,6 +40,13 @@ npm run check   # svelte-check
 npm run dev     # Vite dev server; run `npm run wasm` first. API calls go to the dev origin, so proxy /api yourself or use the built bundle
 ```
 
+Pages: the search window at the base, the settings page at `settings` below
+it (a client route; the Server serves `index.html` for it). The User menu's
+"API tokens" and "Saved searches" items open the settings page, at those
+sections; its Back button and its Saved searches link return to the search
+window. `src/lib/settings-host.ts` executes the settings model's commands
+(see below), `src/components/Settings.svelte` renders its view.
+
 Layout: `src/lib/host.ts` executes the model's commands (timers, Server search
 with NDJSON and AbortController, SSE, clipboard, downloads, `locate64://`
 links, localStorage for view settings, History and local Saved searches);
@@ -136,3 +143,73 @@ object (`{ "count": 3 }`) for the host's Fluent catalog. `RunLocalSearch`
 leaves out its parsed `Query` (local Databases are native-only, so a web host never receives one). Timers are commands (`ScheduleDebounce`, `ScheduleServerPause`,
 `ScheduleHistoryPause`) the host answers after `delay_ms` with the matching
 event; the model never reads a clock.
+
+## The settings model in the browser
+
+The same module also holds the Settings model (settings-window/17):
+`SettingsWindowModel`, over core's `settings_window::SettingsWindow` with no
+config file (it starts over an empty one). Same wire conventions as above
+(serde defaults on core's types; a unit variant is a string, a variant with
+fields `{ "Name": { ... } }`, a newtype variant wraps its value).
+
+```js
+const model = new SettingsWindowModel(
+  JSON.stringify({ web: true, remap_servers: ["https://h.example"], os_language: "de-AT" }),
+);
+const first = JSON.parse(model.drain_commands()); // what the model asks on start, once
+const commands = JSON.parse(model.dispatch(JSON.stringify({ ThemeChosen: "Dark" })));
+const view = JSON.parse(model.view());
+```
+
+- `new SettingsWindowModel(platformJson)`: core's settings `Platform` as an
+  object, every field optional. The web host passes `web: true`,
+  `remap_servers: [<the Server's URL>]` (the origin plus base path, as
+  `serverKey`), `os_language` (the browser's `navigator.language`) and
+  `admin_servers` (that URL when the User is the Server's Admin).
+- `model.drain_commands() -> commandsJson`: the commands `new` queued
+  (`LoadPreferences`, `ListOwnTokens`, `LoadRemapRules`); call it once, right
+  after the constructor.
+- `model.dispatch(eventJson) -> commandsJson` and `model.view() -> viewJson`
+  as for the search window; the view is core's settings `ViewState` as is
+  (`sections` lists what the page shows: Remap, Appearance, History, ApiTokens,
+  SavedSearches, and Admin for an Admin). Errors throw and leave the model
+  unchanged.
+- Preferences are `StoredPreferences`: `{ "theme": "System" | "Light" | "Dark",
+  "language": "en" | "de" | null, "history_limit": number | null }`. A Remap
+  rule is `{ "from", "to" }`. A listed token is `{ "id", "name", "created" }`
+  (Unix seconds, the Server's `GET /api/v1/tokens` body).
+- The serde derives of the settings model sit behind core's `json` feature,
+  which only `locate64-wasm` enables. With it a `Secret` (an Admin call's
+  password) serializes as its plain string: the host must send it to the
+  Server. A `Fingerprint` is its `AA:BB:..` text.
+- The model keeps the add-a-rule row of Remap rules (`remap.servers[].new_from`
+  / `new_to`, event `RemapNewRuleEdited`); `RemapRuleAdded` empties it when the
+  rule is accepted, a refusal keeps the text.
+
+What `settings-host.ts` does for each command: `LoadPreferences` /
+`StorePreferences` read and write `locate64:<base path>:preferences`
+(theme, History limit; the language is the page's own `language` key);
+`LoadRemapRules` / `StoreRemapRules` the `remap:<Server URL>` key;
+`ClearHistory` removes the stored History (and the search window loads it
+again on return); `ListOwnTokens` / `RevokeOwnToken` are `GET` / `DELETE
+api/v1/tokens[/{id}]` on the same origin under the base path (the CSRF header
+on the `DELETE`); `LanguageChanged` sets the page language (and the search
+window's); the colours in use come from the view
+(`appearance.color_scheme`, written to `<html data-scheme>`; the model
+resolves "System" against the browser's `prefers-color-scheme`, which the page
+sends as `OsColorSchemeChanged`). The Admin sections' commands are
+settings-window/17 pass B.
+
+The search window's History is the search model's: `Platform.history_limit`
+(the stored Settings limit, absent: the default of 100) and the event
+`HistoryLimitChanged(n)` (sent when Settings stores a limit) make the model keep
+at most that many Queries (0 keeps none); `StoreHistory { entries }` is the
+whole list, most recent first, which the host writes (`AppendHistory`, the
+line a native appends, is ignored). The stored Remap rules go to the search
+model as `RemapRulesChanged` at start and whenever Settings stores them.
+
+Settings owns the stored language (the `language` key): `StorePreferences`
+writes or removes it. The search host's `SetLanguage` only sets the page
+language; a pick in the search header is sent to Settings as `LanguageChosen`,
+and the language Settings sends the search window is not sent back as a choice,
+so "Follow the browser" is not turned into a stored language.
