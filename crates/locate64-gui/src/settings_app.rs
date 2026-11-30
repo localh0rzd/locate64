@@ -224,6 +224,8 @@ pub fn open(env: &Environment) {
         native_thumbnails: true,
         // Only Linux can register yet (desktop-integration/09).
         protocol_registration: cfg!(target_os = "linux"),
+        web: false,
+        local_search: false,
         admin_servers: Vec::new(),
     };
     let model = match model::SettingsWindow::new(&text, platform) {

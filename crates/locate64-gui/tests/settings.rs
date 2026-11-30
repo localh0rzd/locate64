@@ -480,6 +480,8 @@ fn adding_then_signing_out_of_a_server_walks_through_the_model() {
             native_thumbnails: true,
             admin_servers: Vec::new(),
             protocol_registration: false,
+            web: false,
+            local_search: false,
         },
     )
     .unwrap();

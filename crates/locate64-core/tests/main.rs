@@ -53,6 +53,7 @@ mod settings_window_schedule;
 mod settings_window_server_databases;
 mod settings_window_sso;
 mod settings_window_transforms;
+mod settings_window_web;
 mod size_filter;
 mod skeleton;
 mod sort_hits;

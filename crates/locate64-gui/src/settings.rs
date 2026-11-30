@@ -279,6 +279,14 @@ impl SettingsHost {
             SettingsWindowCommand::LoadRemapRules { .. } => Vec::new(),
             // Web only: the desktop keeps Remap rules in the config.
             SettingsWindowCommand::StoreRemapRules { .. } => Vec::new(),
+            // Web only: the desktop keeps these in the config.
+            SettingsWindowCommand::LoadPreferences | SettingsWindowCommand::StorePreferences(_) => {
+                Vec::new()
+            }
+            // Web only: the desktop lists tokens per Server.
+            SettingsWindowCommand::ListOwnTokens | SettingsWindowCommand::RevokeOwnToken { .. } => {
+                Vec::new()
+            }
             // The windows' colours follow in settings_app.rs.
             // TODO(settings-window/16): re-localise the open windows, and clear the saved
             // search History (stored by the search-window host).

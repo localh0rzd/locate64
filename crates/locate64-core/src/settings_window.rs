@@ -10,6 +10,7 @@ mod admin;
 mod credentials;
 mod exclusions;
 mod managed;
+mod own_tokens;
 mod preferences;
 mod protocol;
 mod remap;
@@ -43,6 +44,8 @@ pub use credentials::{
 };
 pub use exclusions::{GLOBAL_EXCLUDE_PRESET, GlobalExclusionsView};
 pub use managed::{ManagedBy, ManagedUser};
+use own_tokens::OwnTokens;
+pub use own_tokens::OwnTokensView;
 use preferences::PreferencesSection;
 pub use preferences::{
     AppearanceView, ColorScheme, HISTORY_LIMIT_DEFAULT, HISTORY_LIMIT_MAX, HistoryView,
@@ -77,7 +80,7 @@ use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value
 /// The API token name used when the host gives no device name.
 pub const DEFAULT_TOKEN_NAME: &str = "locate64";
 
-/// Platform inputs. Later issues add native/web, Admin, etc.
+/// What differs between hosts: native or web, keychain, OS timer, Admin.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Platform {
     /// Whether the host has an OS keychain to store API tokens in.
@@ -107,6 +110,54 @@ pub struct Platform {
     pub admin_servers: Vec<String>,
     /// The host can register the `locate64://` link handler for the user.
     pub protocol_registration: bool,
+    /// Web: the page has no config file and no native-only sections
+    /// (Databases/Roots, Servers, schedules, thumbnails); Appearance,
+    /// language and History live in the browser's storage (`LoadPreferences`
+    /// / `StorePreferences`).
+    pub web: bool,
+    /// Web: the browser can search Databases locally (Synced indexes). While
+    /// off the "Search locally" section is not offered; never offered natively.
+    pub local_search: bool,
+}
+
+/// A part of the settings page the host renders, in page order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsSection {
+    /// Databases, Roots and Global exclusions (native).
+    Databases,
+    /// Servers (native).
+    Servers,
+    /// The OS-timer schedule (native).
+    Schedule,
+    /// Thumbnail settings (native).
+    Thumbnails,
+    /// The `locate64://` handler registration (where the host can).
+    Protocol,
+    /// Remap rules.
+    Remap,
+    /// Theme and language.
+    Appearance,
+    /// History limit and Clear History.
+    History,
+    /// The User's API tokens (web).
+    ApiTokens,
+    /// A link to the account's Saved searches (web).
+    SavedSearches,
+    /// Per-Database local search (web, while `Platform::local_search`).
+    SearchLocally,
+    /// Server administration (an Admin).
+    Admin,
+}
+
+/// The preferences the web keeps in the browser's storage, whole.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredPreferences {
+    /// The theme.
+    pub theme: Theme,
+    /// The chosen language; `None` follows the browser's.
+    pub language: Option<Language>,
+    /// The History limit; `None` is the default.
+    pub history_limit: Option<u32>,
 }
 
 /// A password or API token: `Debug` never shows it.
@@ -591,22 +642,52 @@ pub enum SettingsWindowEvent {
         /// What was found.
         state: PathState,
     },
-    /// A theme was picked. Writes `[appearance] theme` at once and emits
-    /// `ThemeChanged`.
+    /// Web: the answer to `LoadPreferences` (defaults when nothing is
+    /// stored). Only the first answer counts, and it leaves the fields the user
+    /// chose before it arrived alone (when there were any, the merged result
+    /// is stored with `StorePreferences`); ignored natively.
+    PreferencesLoaded(StoredPreferences),
+    /// Web: the answer to `ListOwnTokens`.
+    OwnTokensListed(Vec<ListedToken>),
+    /// Web: `ListOwnTokens` failed.
+    OwnTokensListFailed,
+    /// Web: the user asked to revoke one of their own tokens. Emits
+    /// `RevokeOwnToken`.
+    OwnTokenRevokeRequested {
+        /// The token's id.
+        id: i64,
+    },
+    /// Web: the Server revoked the token; its row goes.
+    OwnTokenRevoked {
+        /// The token's id.
+        id: i64,
+    },
+    /// Web: revoking the token failed; its row stays.
+    OwnTokenRevokeFailed {
+        /// The token's id.
+        id: i64,
+    },
+    /// Web: the user asked to list their own tokens again. Emits
+    /// `ListOwnTokens`.
+    OwnTokensReloadRequested,
+    /// A theme was picked. Natively writes `[appearance] theme` at once; on
+    /// the web emits `StorePreferences` instead. Emits `ThemeChanged`.
     ThemeChosen(Theme),
     /// The OS's light/dark preference, at start and whenever it changes. A
     /// `System` theme follows it: emits `ColorSchemeChanged` when the colours
     /// in use change.
     OsColorSchemeChanged(ColorScheme),
     /// A language was picked, or `None` for "follow the OS or browser"
-    /// (removes the key). Writes `[appearance] language` at once and emits
-    /// `LanguageChanged` when the language in use changes.
+    /// (removes the key). Natively writes `[appearance] language` at once; on
+    /// the web emits `StorePreferences` instead. Emits `LanguageChanged` when
+    /// the language in use changes.
     LanguageChosen(Option<Language>),
     /// The History limit field changed (text as typed). Validates only; the
     /// view shows the error while it is typed.
     HistoryLimitEdited(String),
     /// The History limit field was committed (Enter or focus lost): a valid
-    /// value is written, an invalid one is put back.
+    /// value is written (natively to the config, on the web with
+    /// `StorePreferences`), an invalid one is put back.
     HistoryLimitCommitted,
     /// "Clear History" was pressed; the user is asked to confirm.
     HistoryClearRequested,
@@ -1317,6 +1398,24 @@ pub enum SettingsWindowCommand {
         /// The new language.
         language: Language,
     },
+    /// Web: read the stored preferences and answer with `PreferencesLoaded`.
+    /// Emitted once, when the model is made.
+    LoadPreferences,
+    /// Web: keep these preferences in the browser's storage (`localStorage`),
+    /// replacing what is there. Emitted instead of `WriteConfig` when the
+    /// theme, language or History limit is set.
+    StorePreferences(StoredPreferences),
+    /// Web: list the signed-in User's own API tokens (`GET /api/v1/tokens`).
+    /// Answer with `OwnTokensListed` or `OwnTokensListFailed`. Emitted once,
+    /// when the model is made.
+    ListOwnTokens,
+    /// Web: revoke one of the User's own API tokens
+    /// (`DELETE /api/v1/tokens/{id}`). Answer with `OwnTokenRevoked` or
+    /// `OwnTokenRevokeFailed`.
+    RevokeOwnToken {
+        /// The token's id.
+        id: i64,
+    },
     /// Delete the saved History (search-window Queries), after the user
     /// confirmed.
     ClearHistory,
@@ -1522,6 +1621,10 @@ pub struct ViewState {
     pub appearance: AppearanceView,
     /// History limit and Clear History.
     pub history: HistoryView,
+    /// The User's own API tokens; `None` natively.
+    pub own_tokens: Option<OwnTokensView>,
+    /// The parts of the page to show, in order.
+    pub sections: Vec<SettingsSection>,
     /// Native thumbnail settings; `None` on the web.
     pub thumbnails: Option<ThumbnailsView>,
     /// Server administration; `None` unless the User is an Admin.
@@ -1703,6 +1806,12 @@ pub struct SettingsWindow {
     remap: RemapSection,
     protocol: ProtocolSection,
     preferences: PreferencesSection,
+    web: bool,
+    local_search: bool,
+    /// The web's stored preferences were answered, or the user chose one.
+    preferences_answered: bool,
+    chosen: preferences::Chosen,
+    own_tokens: OwnTokens,
     admin: AdminSection,
     /// Theme and language the host was last told (or started with).
     announced: preferences::Effective,
@@ -1798,7 +1907,14 @@ impl Leaving {
 
 impl SettingsWindow {
     /// A model over the config document `config_text`.
-    pub fn new(config_text: &str, platform: Platform) -> Result<SettingsWindow, ConfigError> {
+    pub fn new(config_text: &str, mut platform: Platform) -> Result<SettingsWindow, ConfigError> {
+        if platform.web {
+            // the web has Remap rules in the browser and no native thumbnails
+            platform.remap_in_web_storage = true;
+            platform.native_thumbnails = false;
+            platform.schedule_backend = false;
+            platform.protocol_registration = false;
+        }
         let applied: DocumentMut = config_text
             .parse()
             .map_err(|e: toml_edit::TomlError| ConfigError::Syntax(e.to_string()))?;
@@ -1820,6 +1936,11 @@ impl SettingsWindow {
                 !platform.native_thumbnails,
                 platform.os_language.clone(),
             ),
+            web: platform.web,
+            local_search: platform.local_search,
+            preferences_answered: false,
+            chosen: preferences::Chosen::default(),
+            own_tokens: OwnTokens::default(),
             admin: AdminSection::new(&platform.admin_servers),
             announced: preferences::Effective::default(),
             server_defs: Vec::new(),
@@ -1846,6 +1967,10 @@ impl SettingsWindow {
         };
         window.databases = window.drafts_for(&window.applied.clone(), &[]);
         window.set_applied(window.applied.clone());
+        if platform.web {
+            window.commands.push(SettingsWindowCommand::LoadPreferences);
+            window.list_own_tokens();
+        }
         if platform.remap_in_web_storage {
             for server in platform.remap_servers {
                 window
@@ -1879,27 +2004,72 @@ impl SettingsWindow {
     fn handle(&mut self, event: SettingsWindowEvent) {
         match event {
             SettingsWindowEvent::ThemeChosen(theme) => {
+                self.chosen.theme = true;
                 if self.preferences.choose_theme(&mut self.applied, theme) {
-                    self.write_applied();
+                    self.preferences_changed();
+                }
+            }
+            SettingsWindowEvent::PreferencesLoaded(stored) => {
+                if self.web && !self.preferences_answered {
+                    self.preferences_answered = true;
+                    self.preferences
+                        .load(&mut self.applied, &stored, self.chosen);
+                    if self.chosen.any() {
+                        // the choices made before the answer, merged with it
+                        self.preferences_changed();
+                    }
+                }
+            }
+            SettingsWindowEvent::OwnTokensListed(tokens) => {
+                if self.web {
+                    self.own_tokens.listed(tokens)
+                }
+            }
+            SettingsWindowEvent::OwnTokensListFailed => {
+                if self.web {
+                    self.own_tokens.list_failed()
+                }
+            }
+            SettingsWindowEvent::OwnTokensReloadRequested => {
+                if self.web {
+                    self.list_own_tokens();
+                }
+            }
+            SettingsWindowEvent::OwnTokenRevokeRequested { id } => {
+                if self.web && self.own_tokens.revoke_requested(id) {
+                    self.commands
+                        .push(SettingsWindowCommand::RevokeOwnToken { id });
+                }
+            }
+            SettingsWindowEvent::OwnTokenRevoked { id } => {
+                if self.web {
+                    self.own_tokens.revoked(id)
+                }
+            }
+            SettingsWindowEvent::OwnTokenRevokeFailed { id } => {
+                if self.web {
+                    self.own_tokens.revoke_failed(id)
                 }
             }
             SettingsWindowEvent::OsColorSchemeChanged(scheme) => {
                 self.preferences.set_os_scheme(scheme);
             }
             SettingsWindowEvent::LanguageChosen(language) => {
+                self.chosen.language = true;
                 if self
                     .preferences
                     .choose_language(&mut self.applied, language)
                 {
-                    self.write_applied();
+                    self.preferences_changed();
                 }
             }
             SettingsWindowEvent::HistoryLimitEdited(text) => {
                 self.preferences.edit_history_limit(text)
             }
             SettingsWindowEvent::HistoryLimitCommitted => {
+                self.chosen.history_limit = true;
                 if self.preferences.commit_history_limit(&mut self.applied) {
-                    self.write_applied();
+                    self.preferences_changed();
                 }
             }
             SettingsWindowEvent::HistoryClearRequested => self.preferences.clear_requested(),
@@ -3557,6 +3727,24 @@ impl SettingsWindow {
         }
     }
 
+    /// Starts listing the User's own tokens.
+    fn list_own_tokens(&mut self) {
+        self.own_tokens.start_loading();
+        self.commands.push(SettingsWindowCommand::ListOwnTokens);
+    }
+
+    /// Keeps a changed theme, language or History limit: in the browser's
+    /// storage on the web (`StorePreferences`), in the config file otherwise.
+    fn preferences_changed(&mut self) {
+        if self.web {
+            let stored = self.preferences.stored(&self.applied);
+            self.commands
+                .push(SettingsWindowCommand::StorePreferences(stored));
+        } else {
+            self.write_applied();
+        }
+    }
+
     /// Writes the last applied document (without unapplied edits).
     fn write_applied(&mut self) {
         self.set_applied(self.applied.clone());
@@ -3649,11 +3837,38 @@ impl SettingsWindow {
             schedule: self.schedule.view(),
             remap: self.remap.view(self.remap_servers(), &self.remap_problems),
             protocol: self.protocol.view(),
+            own_tokens: self.web.then(|| self.own_tokens.view()),
+            sections: self.sections(),
             appearance: self.preferences.appearance_view(&self.applied),
             history: self.preferences.history_view(&self.applied),
             thumbnails: self.preferences.thumbnails_view(&self.applied),
             admin: self.admin.view(),
         }
+    }
+
+    fn sections(&self) -> Vec<SettingsSection> {
+        use SettingsSection as S;
+        let mut sections = Vec::new();
+        if !self.web {
+            sections.extend([S::Databases, S::Servers, S::Schedule]);
+            if self.preferences.has_thumbnails() {
+                sections.push(S::Thumbnails);
+            }
+            if self.protocol.view().is_some() {
+                sections.push(S::Protocol);
+            }
+        }
+        sections.extend([S::Remap, S::Appearance, S::History]);
+        if self.web {
+            sections.extend([S::ApiTokens, S::SavedSearches]);
+            if self.local_search {
+                sections.push(S::SearchLocally);
+            }
+        }
+        if self.admin.view().is_some() {
+            sections.push(S::Admin);
+        }
+        sections
     }
 
     fn dirty(&self) -> bool {

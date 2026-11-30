@@ -7,10 +7,12 @@
 //! (content-access spec: default 16 MB).
 //!
 //! Like Remap rules these act at once and are written to the config file
-//! directly, not on Apply: a theme or language change must show at once, and
-//! the host learns of it with `ThemeChanged` / `LanguageChanged`. A value
-//! that is not valid is not written; the section keeps what was typed and
-//! says why. A hand-written value that is not valid reads as the default.
+//! directly (on the web, where there is none, the host stores theme,
+//! language and History limit with `StorePreferences`), not on Apply: a
+//! theme or language change must show at once, and the host learns of it
+//! with `ThemeChanged` / `LanguageChanged`. A value that is not valid is not
+//! written; the section keeps what was typed and says why. A hand-written
+//! value that is not valid reads as the default.
 //!
 //! Which control sends what: the theme and language pickers send
 //! `ThemeChosen` / `LanguageChosen`; the History field `HistoryLimitEdited`
@@ -23,7 +25,7 @@
 //!
 //! [`opens_settings`] is the shortcut that opens the Settings window.
 
-use super::set_value;
+use super::{StoredPreferences, set_value};
 use crate::message::Message;
 use crate::search_window::{HISTORY_LIMIT, Key, Language, Modifiers, command_modifier};
 use toml_edit::{DocumentMut, Item, Table, TableLike, value};
@@ -145,12 +147,7 @@ pub fn thumbnail_settings_from_text(text: &str) -> ThumbnailSettings {
 /// of the OS locale (`de-DE`, `de_DE.UTF-8`), else English. The flag says
 /// whether it came from the OS.
 fn language_of(doc: &DocumentMut, os_language: Option<&str>) -> (Language, bool) {
-    let chosen = doc
-        .get("appearance")
-        .and_then(|a| a.get("language"))
-        .and_then(Item::as_str)
-        .and_then(Language::from_code);
-    match chosen {
+    match raw_language(doc) {
         Some(l) => (l, false),
         None => {
             let os = os_language
@@ -271,6 +268,20 @@ pub(super) struct PreferencesSection {
     mount_error: Option<Message>,
 }
 
+/// The web preferences the user chose since startup.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Chosen {
+    pub theme: bool,
+    pub language: bool,
+    pub history_limit: bool,
+}
+
+impl Chosen {
+    pub fn any(self) -> bool {
+        self.theme || self.language || self.history_limit
+    }
+}
+
 /// What the host must be told about, to see a change.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Effective {
@@ -306,6 +317,38 @@ impl PreferencesSection {
         language_of(doc, self.os_language.as_deref())
     }
 
+    pub fn has_thumbnails(&self) -> bool {
+        !self.no_thumbnails
+    }
+
+    /// The theme, language and History limit as the web keeps them.
+    pub fn stored(&self, doc: &DocumentMut) -> StoredPreferences {
+        StoredPreferences {
+            theme: theme(doc),
+            language: raw_language(doc),
+            history_limit: read_number(doc, "history", "limit", 0, HISTORY_LIMIT_MAX),
+        }
+    }
+
+    /// Takes what the web had stored, as if the config said so, except the
+    /// fields already `chosen` since startup.
+    pub fn load(&mut self, doc: &mut DocumentMut, stored: &StoredPreferences, chosen: Chosen) {
+        if !chosen.theme {
+            self.choose_theme(doc, stored.theme);
+        }
+        if !chosen.language {
+            self.choose_language(doc, stored.language);
+        }
+        if !chosen.history_limit {
+            match stored.history_limit.filter(|n| *n <= HISTORY_LIMIT_MAX) {
+                Some(n) => set_key(doc, "history", "limit", value(i64::from(n))),
+                None => {
+                    remove_key(doc.as_table_mut(), "history", "limit");
+                }
+            }
+        }
+    }
+
     pub fn choose_theme(&mut self, doc: &mut DocumentMut, theme_: Theme) -> bool {
         if raw_theme(doc) == Some(theme_) {
             return false;
@@ -323,19 +366,7 @@ impl PreferencesSection {
                 set_key(doc, "appearance", "language", value(l.code()));
                 true
             }
-            None => {
-                let Some(root) = doc.as_table_mut().get_mut("appearance") else {
-                    return false;
-                };
-                let Some(appearance) = root.as_table_like_mut() else {
-                    return false;
-                };
-                let removed = appearance.remove("language").is_some();
-                if removed && appearance.is_empty() {
-                    doc.as_table_mut().remove("appearance");
-                }
-                removed
-            }
+            None => remove_key(doc.as_table_mut(), "appearance", "language"),
         }
     }
 
@@ -450,17 +481,7 @@ impl PreferencesSection {
         let Some(table) = doc.get_mut("thumbnails").and_then(Item::as_table_like_mut) else {
             return false;
         };
-        let Some(mounts) = table
-            .get_mut("mount_limit_mb")
-            .and_then(Item::as_table_like_mut)
-        else {
-            return false;
-        };
-        let removed = mounts.remove(mount.trim()).is_some();
-        if removed && mounts.is_empty() {
-            table.remove("mount_limit_mb");
-        }
-        removed
+        remove_key(table, "mount_limit_mb", mount.trim())
     }
 
     pub fn appearance_view(&self, doc: &DocumentMut) -> AppearanceView {
@@ -514,6 +535,26 @@ fn raw_theme(doc: &DocumentMut) -> Option<Theme> {
         .and_then(|a| a.get("theme"))
         .and_then(Item::as_str)
         .and_then(Theme::from_code)
+}
+
+/// Removes `key` from the table `table` of `parent`, and the table too when
+/// that leaves it empty; whether the key was there.
+fn remove_key(parent: &mut dyn TableLike, table: &str, key: &str) -> bool {
+    let Some(t) = parent.get_mut(table).and_then(Item::as_table_like_mut) else {
+        return false;
+    };
+    let removed = t.remove(key).is_some();
+    if removed && t.is_empty() {
+        parent.remove(table);
+    }
+    removed
+}
+
+fn raw_language(doc: &DocumentMut) -> Option<Language> {
+    doc.get("appearance")
+        .and_then(|a| a.get("language"))
+        .and_then(Item::as_str)
+        .and_then(Language::from_code)
 }
 
 fn theme(doc: &DocumentMut) -> Theme {
