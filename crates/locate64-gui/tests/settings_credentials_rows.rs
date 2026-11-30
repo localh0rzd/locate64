@@ -399,9 +399,8 @@ const SRV2: &str = "http://two.test";
 
 /// Two administered Servers, each listing admin, ann and bob.
 fn two_servers() -> SettingsWindow {
-    let doc = format!(
-        "{DOC}[servers.\"{SRV2}\"]\nusername = \"admin\"\ntoken_storage = \"file\"\n"
-    );
+    let doc =
+        format!("{DOC}[servers.\"{SRV2}\"]\nusername = \"admin\"\ntoken_storage = \"file\"\n");
     let mut w = SettingsWindow::new(
         &doc,
         Platform {

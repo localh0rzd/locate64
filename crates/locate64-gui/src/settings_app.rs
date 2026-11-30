@@ -5,8 +5,7 @@ use crate::{
     AccessAct as UiAccessAct, AccessKind as UiAccessKind, AccessLineData, AdminAct,
     AdminKind as UiAdminKind, AdminLineData, CredAct as UiCredAct, CredKind as UiCredKind,
     CredLineData, LineKind as UiKind, Preset, ServerRowData, SettingsLine, SettingsWindow,
-    SignInLinkDialog,
-    UpdateFieldData, UserAct as UiUserAct, UserKind as UiUserKind, UserLineData,
+    SignInLinkDialog, UpdateFieldData, UserAct as UiUserAct, UserKind as UiUserKind, UserLineData,
 };
 use locate64_core::settings_window::{
     self as model, ExcludePreset, Platform, Secret, SettingsWindowCommand,
