@@ -1,0 +1,58 @@
+import { describe, expect, it } from "vitest";
+import { apiUrl, routeOf, serverKey } from "../src/lib/base";
+import { buildPlatform, isMetered, languageFromTag } from "../src/lib/platform";
+
+describe("buildPlatform", () => {
+  it("is a web platform without local search, with the browser's inputs", () => {
+    const platform = buildPlatform({
+      navigator: { language: "de-AT", connection: { saveData: false, effectiveType: "4g" } },
+      timeZone: "Europe/Berlin",
+      serverName: "Home",
+      contentPermission: true,
+    });
+    expect(platform).toEqual({
+      web: true,
+      local_search: false,
+      content_permission: true,
+      metered_connection: false,
+      server_name: "Home",
+      language: "de",
+      time_zone: "Europe/Berlin",
+    });
+  });
+
+  it("falls back to English for languages without a catalog", () => {
+    expect(languageFromTag("fr-FR")).toBe("en");
+    expect(languageFromTag(undefined)).toBe("en");
+  });
+
+  it("prefers a language the User chose", () => {
+    const p = buildPlatform({ navigator: { language: "en-US" }, timeZone: null, serverName: null, contentPermission: false, chosenLanguage: "de" });
+    expect(p.language).toBe("de");
+  });
+
+  it("treats Data Saver and 2G-class connections as metered, and a missing API as not", () => {
+    expect(isMetered({ connection: { saveData: true } })).toBe(true);
+    expect(isMetered({ connection: { effectiveType: "2g" } })).toBe(true);
+    expect(isMetered({ connection: { effectiveType: "slow-2g" } })).toBe(true);
+    expect(isMetered({ connection: { effectiveType: "3g" } })).toBe(false);
+    expect(isMetered({})).toBe(false);
+  });
+});
+
+describe("base href", () => {
+  it("resolves API paths against the base, not the page", () => {
+    expect(apiUrl("https://h.example/locate64/", "api/v1/search")).toBe("https://h.example/locate64/api/v1/search");
+    expect(apiUrl("https://h.example/", "api/v1/search")).toBe("https://h.example/api/v1/search");
+  });
+
+  it("names the Server by origin and base path", () => {
+    expect(serverKey("https://h.example/locate64/")).toBe("https://h.example/locate64");
+    expect(serverKey("https://h.example/")).toBe("https://h.example");
+  });
+
+  it("finds the client route below the base", () => {
+    expect(routeOf("https://h.example/locate64/", { pathname: "/locate64/sign-in-link-invalid" })).toBe("sign-in-link-invalid");
+    expect(routeOf("https://h.example/", { pathname: "/" })).toBe("");
+  });
+});

@@ -192,3 +192,165 @@ fn local_sources_are_rejected_on_the_web() {
     // Native hosts have local Databases.
     assert!(Model::new(local, "{}").is_ok());
 }
+
+fn media_only() -> Model {
+    let mut m = web_model();
+    dispatch(
+        &mut m,
+        json!({"SourceToggled": {"source": "docs", "checked": false}}),
+    );
+    m
+}
+
+fn show_hits(m: &mut Model, hits: Value, elapsed_ms: u64) {
+    dispatch(m, json!({"QueryChanged": "x"}));
+    let commands = dispatch(m, json!("EnterPressed"));
+    let g = commands
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|c| c.get("StartServerSearch"))
+        .unwrap()["generation"]
+        .clone();
+    let total = hits.as_array().unwrap().len();
+    dispatch(
+        m,
+        json!({"ServerPageReceived": {"generation": g, "source": "media", "offset": 0,
+            "hits": hits, "total": total, "capped": false}}),
+    );
+    dispatch(
+        m,
+        json!({"SearchTimed": {"generation": g, "source": "media", "elapsed_ms": elapsed_ms}}),
+    );
+    dispatch(
+        m,
+        json!({"ServerSearchFinished": {"generation": g, "source": "media"}}),
+    );
+}
+
+#[test]
+fn rows_carry_the_texts_native_shows_so_the_ui_formats_nothing() {
+    let mut m = media_only();
+    let hit = |path: &str, kind: &str, size: Value, folder: Value, flags: Value| {
+        json!({
+            "database": "media", "path": path, "type": kind, "flags": flags, "size": size,
+            "folder_size": folder, "entry_count": if folder.is_null() { Value::Null } else { json!(7) }, "mtime": 1700000000, "btime": null,
+            "name_match_ranges": [], "path_match_ranges": [], "rank_class": "substring"
+        })
+    };
+    show_hits(
+        &mut m,
+        json!([
+            hit(
+                "/a/photo.jpg",
+                "file",
+                json!(1536),
+                Value::Null,
+                json!({"hidden": true, "readonly": true})
+            ),
+            hit(
+                "/a/dir",
+                "dir",
+                Value::Null,
+                json!(5_368_709_120u64),
+                json!({})
+            ),
+            hit("/a/.profile", "file", json!(10), Value::Null, json!({})),
+            hit(
+                "/a/link",
+                "link",
+                Value::Null,
+                Value::Null,
+                json!({"symlink": true})
+            ),
+        ]),
+        1500,
+    );
+    let v = view(&m);
+    let by_name = |name: &str| {
+        v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["hit"]["name"] == name)
+            .unwrap()["display"]
+            .clone()
+    };
+    assert_eq!(
+        by_name("photo.jpg"),
+        json!({"size": "1.5 KiB", "ext": "jpg", "type": "file", "flags": "hidden, readonly"})
+    );
+    assert_eq!(
+        by_name("dir"),
+        json!({"size": "5.0 GiB", "ext": "", "type": "folder", "flags": ""})
+    );
+    assert_eq!(by_name(".profile")["ext"], "");
+    assert_eq!(by_name(".profile")["size"], "10 B");
+    assert_eq!(by_name("link")["type"], "link");
+    assert_eq!(by_name("link")["size"], "");
+    assert_eq!(v["elapsed_text"], "1.5 s");
+}
+
+#[test]
+fn elapsed_time_reads_like_the_native_status_bar() {
+    let mut m = media_only();
+    let one = || {
+        json!([{"database": "media", "path": "/a/x", "type": "file", "flags": {}, "size": 1,
+            "folder_size": null, "entry_count": null, "mtime": 1, "btime": null,
+            "name_match_ranges": [], "path_match_ranges": [], "rank_class": "substring"}])
+    };
+    show_hits(&mut m, one(), 59_940);
+    assert_eq!(view(&m)["elapsed_text"], "59.9 s");
+    let mut m = media_only();
+    show_hits(&mut m, one(), 125_000);
+    assert_eq!(view(&m)["elapsed_text"], "2 min 05 s");
+    assert!(view(&web_model())["elapsed_text"].is_null());
+}
+
+#[test]
+fn the_thumbnail_bucket_is_the_smallest_the_server_offers_that_holds_the_size() {
+    let mut m = web_model();
+    assert!(view(&m)["thumbnail_bucket"].is_null());
+    dispatch(&mut m, json!({"ViewSwitched": "thumbnails"}));
+    for (size, bucket) in [
+        (48, 128),
+        (128, 128),
+        (129, 256),
+        (256, 256),
+        (257, 512),
+        (320, 512),
+    ] {
+        dispatch(&mut m, json!({"ThumbnailSizeChanged": size}));
+        assert_eq!(view(&m)["thumbnail_bucket"], bucket, "size {size}");
+    }
+}
+
+#[test]
+fn the_host_asks_which_keys_the_model_claims() {
+    let m = web_model();
+    let key = |k: Value, ctrl: bool| {
+        json!({"KeyPressed": {"key": k, "modifiers": {"ctrl": ctrl, "shift": false, "alt": false, "meta": false}}}).to_string()
+    };
+    assert!(!m.claims_key(&key(json!({"Char": "v"}), true)).unwrap());
+    assert!(m.claims_key(&key(json!({"Char": "l"}), true)).unwrap());
+    assert!(m.claims_key(&key(json!("Down"), false)).unwrap());
+    assert!(m.claims_key(r#"{"QueryChanged":"x"}"#).is_err());
+}
+
+#[test]
+fn the_selection_line_carries_its_total_size_worded() {
+    let mut m = media_only();
+    let hit = json!({
+        "database": "media", "path": "/a/x.bin", "type": "file", "flags": {}, "size": 3 * 1024 * 1024,
+        "folder_size": null, "entry_count": null, "mtime": 1, "btime": null,
+        "name_match_ranges": [], "path_match_ranges": [], "rank_class": "substring"
+    });
+    show_hits(&mut m, json!([hit]), 10);
+    dispatch(
+        &mut m,
+        json!({"HitClicked": {"hit": {"source": "media", "published_path": "/a/x.bin"}, "modifier": "Plain"}}),
+    );
+    let v = view(&m);
+    assert_eq!(v["selection_status"]["id"], "status-selection");
+    assert_eq!(v["selection_status"]["args"]["size_text"], "3.0 MiB");
+}

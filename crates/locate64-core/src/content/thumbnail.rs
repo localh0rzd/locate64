@@ -11,8 +11,7 @@ use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageReader, Limits};
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 
-/// The sizes a thumbnail may be asked for: the longest side in pixels.
-pub const THUMBNAIL_BUCKETS: [u32; 3] = [128, 256, 512];
+pub use crate::display::THUMBNAIL_BUCKETS;
 
 /// Bounds on what `thumbnail` will decode.
 #[derive(Clone, Copy, Debug)]

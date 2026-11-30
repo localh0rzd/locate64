@@ -1,0 +1,31 @@
+/**
+ * Where the app is served from. index.html carries `<base href>` (the Server
+ * writes the base path into it), so `document.baseURI` is the base: every API
+ * call and link is resolved against it, never against the page's own path.
+ */
+export function baseUrl(doc: { baseURI: string } = document): string {
+  const url = new URL(doc.baseURI);
+  url.search = "";
+  url.hash = "";
+  if (!url.pathname.endsWith("/")) url.pathname += "/";
+  return url.toString();
+}
+
+/** `path` (no leading slash) below the base. */
+export function apiUrl(base: string, path: string): string {
+  return new URL(path, base).toString();
+}
+
+/** The Server's own URL for the model's Source `server` field and `locate64://` links: origin plus base path, no trailing slash. */
+export function serverKey(base: string): string {
+  return base.replace(/\/+$/, "");
+}
+
+/** The client route (the path below the base, no slashes at the ends). */
+export function routeOf(base: string, location: { pathname: string }): string {
+  const basePath = new URL(base).pathname;
+  const path = location.pathname.startsWith(basePath)
+    ? location.pathname.slice(basePath.length)
+    : location.pathname.replace(/^\/+/, "");
+  return path.replace(/^\/+|\/+$/g, "");
+}

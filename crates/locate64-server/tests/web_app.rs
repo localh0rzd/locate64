@@ -257,3 +257,130 @@ async fn a_post_to_the_base_root_is_a_json_404() {
     assert_eq!(r.status(), 404);
     assert_eq!(r.headers()["content-type"], "application/json");
 }
+
+/// Every file of the built web app (`web/dist`, `npm run build`), keyed by its
+/// path below the bundle root; `None` when the app has not been built, and
+/// the test that asked then passes without checking anything. Set
+/// `LOCATE64_REQUIRE_WEB_DIST` (to anything) to fail instead, as CI should
+/// after building the app.
+fn built_bundle() -> Option<Vec<(String, Vec<u8>)>> {
+    fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, root, out);
+            } else {
+                let name = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push((name, std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/dist");
+    if !root.join("index.html").is_file() {
+        assert!(
+            std::env::var_os("LOCATE64_REQUIRE_WEB_DIST").is_none(),
+            "LOCATE64_REQUIRE_WEB_DIST is set but web/dist is not built (run `npm run build` in web/)"
+        );
+        eprintln!("web/dist is not built; skipping (run `npm run build` in web/)");
+        return None;
+    }
+    let mut files = Vec::new();
+    walk(&root, &root, &mut files);
+    Some(files)
+}
+
+#[tokio::test]
+async fn the_built_web_app_fits_the_content_security_policy_and_the_bundle_contract() {
+    let Some(files) = built_bundle() else { return };
+    let h = start("/locate64", Some(WebApp::from_files(files.clone()))).await;
+    let index = h.get("/").await.text().await.unwrap();
+
+    // the Server's base path is written in; nothing else is left to replace
+    assert!(index.contains("<base href=\"/locate64/\""), "{index}");
+    assert!(!index.contains("%LOCATE64"), "{index}");
+    // CSP: no inline script, no inline style, no style attribute, no event handler
+    for tag in index.split("<script").skip(1) {
+        let open_end = tag.find('>').unwrap();
+        let (open, rest) = (&tag[..open_end], &tag[open_end + 1..]);
+        assert!(
+            open.contains(" src=\"./assets/"),
+            "inline script: <script{open}>"
+        );
+        assert!(rest.starts_with("</script>"), "script with a body: {rest}");
+    }
+    assert!(!index.contains("<style"), "inline style element");
+    assert!(!index.contains(" style="), "style attribute");
+    assert!(
+        !index.contains(" onload=") && !index.contains(" onclick="),
+        "event handler attribute"
+    );
+    assert!(!index.contains("javascript:"));
+
+    // every URL the page loads is relative, below assets/, and served with its type
+    let mut urls = Vec::new();
+    for attr in ["src=\"", "href=\""] {
+        for part in index.split(attr).skip(1) {
+            let url = &part[..part.find('"').unwrap()];
+            if url != "/locate64/" {
+                urls.push(url.to_string());
+            }
+        }
+    }
+    assert!(urls.len() >= 2, "{urls:?}");
+    for url in &urls {
+        assert!(
+            url.starts_with("./assets/"),
+            "{url} is not a relative asset URL"
+        );
+        let r = h.get(&format!("/{}", url.trim_start_matches("./"))).await;
+        assert_eq!(r.status(), 200, "{url}");
+        assert!(
+            r.headers()["cache-control"]
+                .to_str()
+                .unwrap()
+                .contains("immutable"),
+            "{url}"
+        );
+    }
+
+    // the model module is part of the bundle and served as WebAssembly
+    let wasm = files
+        .iter()
+        .find(|(n, _)| n.ends_with(".wasm"))
+        .expect("a .wasm file")
+        .0
+        .clone();
+    assert!(wasm.starts_with("assets/"), "{wasm}");
+    let r = h.get(&format!("/{wasm}")).await;
+    assert_eq!(r.headers()["content-type"], "application/wasm");
+
+    // no script in the bundle builds code from strings
+    for (name, body) in files.iter().filter(|(n, _)| n.ends_with(".js")) {
+        let js = String::from_utf8_lossy(body);
+        assert!(!js.contains("new Function("), "{name}");
+        assert!(!js.contains("eval("), "{name}");
+        assert!(!js.contains("setAttribute(\"style\""), "{name}");
+    }
+
+    // a client route (the bad sign-in link page) serves the same app
+    let r = h.get("/sign-in-link-invalid").await;
+    assert_eq!(r.status(), 200);
+    assert!(
+        r.text()
+            .await
+            .unwrap()
+            .contains("<base href=\"/locate64/\"")
+    );
+    let csp = h.get("/").await.headers()["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        csp.contains("script-src 'self' 'wasm-unsafe-eval'") && !csp.contains("unsafe-inline"),
+        "{csp}"
+    );
+}

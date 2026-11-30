@@ -25,7 +25,6 @@
 //! Preview pane share it, or the network-class limit of two would apply per
 //! caller instead of per machine.
 
-use locate64_core::content::THUMBNAIL_BUCKETS;
 pub use locate64_core::settings_window::ThumbnailSettings;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -245,14 +244,6 @@ pub enum Outcome {
     IconOnly,
 }
 
-/// The smallest bucket that holds `wanted` pixels, else the largest.
-pub fn bucket_for(wanted: u32) -> u32 {
-    THUMBNAIL_BUCKETS
-        .into_iter()
-        .find(|b| *b >= wanted)
-        .unwrap_or(THUMBNAIL_BUCKETS[THUMBNAIL_BUCKETS.len() - 1])
-}
-
 /// Counting gate for network-class generation.
 struct Gate {
     running: Mutex<usize>,
@@ -323,7 +314,7 @@ impl<B: Backends, P: FsKindProbe> Executor<B, P> {
         *lock(&self.settings) = settings;
     }
 
-    /// The thumbnail of `request` at `bucket` pixels (see [`bucket_for`]).
+    /// The thumbnail of `request` at `bucket` pixels (see `locate64_core::thumbnail_bucket_for`).
     pub fn thumbnail(&self, request: &Request, bucket: u32) -> Outcome {
         let settings = lock(&self.settings).clone();
         let path = request.local_path.as_deref().unwrap_or_default();
@@ -829,14 +820,6 @@ pub(crate) mod tests {
             pick(&r, &ThumbnailSettings::default(), &FD),
             Decision::IconOnly
         );
-    }
-
-    #[test]
-    fn buckets_round_up_and_cap() {
-        assert_eq!(bucket_for(100), 128);
-        assert_eq!(bucket_for(128), 128);
-        assert_eq!(bucket_for(129), 256);
-        assert_eq!(bucket_for(9999), 512);
     }
 
     #[test]

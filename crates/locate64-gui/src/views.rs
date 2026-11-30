@@ -1,7 +1,7 @@
 //! What the view switcher's views, the Preview pane, Saved searches, the
 //! Start panel and the User menu show, as plain data for the window.
 
-use crate::format::{SidebarLine, message_text, modified_text, size_text, source_line};
+use crate::format::{SidebarLine, message_text, modified_text, source_line};
 use crate::preview::{Body, MediaKind, Notice};
 use crate::render::{HighlightRun, highlight_segments};
 use locate64_core::EntryKind;
@@ -11,6 +11,7 @@ use locate64_core::search_window::{
     SavedSearch, SavedSearchKey, SavedSearchStore, SearchWindowEvent, SourceId, StartPanel,
     ViewState,
 };
+use locate64_core::size_text;
 
 /// What kind of Entry the Preview pane shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

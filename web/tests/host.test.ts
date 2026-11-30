@@ -1,0 +1,463 @@
+import { describe, expect, it, vi } from "vitest";
+import { Host, type HostDeps } from "../src/lib/host";
+import { LocalState } from "../src/lib/storage";
+import { locateLink, percentEncode } from "../src/lib/links";
+import { modelEventFor } from "../src/lib/server-events";
+
+const BASE = "https://h.example/locate64/";
+
+function memory() {
+  const map = new Map<string, string>();
+  return { getItem: (k: string) => map.get(k) ?? null, setItem: (k: string, v: string) => void map.set(k, v) };
+}
+
+/** A model that answers each event with the commands queued for it. */
+function fakeModel(script: (event: any) => any[] = () => [], claims = false) {
+  const events: any[] = [];
+  return {
+    events,
+    dispatch(json: string) {
+      const event = JSON.parse(json);
+      events.push(event);
+      return JSON.stringify(script(event));
+    },
+    view: () => JSON.stringify({ query: "", suggestions: [], history: null, focus: "Query" }),
+    claims_key: () => claims,
+  };
+}
+
+function setup(script?: (e: any) => any[], overrides: Partial<HostDeps> = {}) {
+  const model = fakeModel(script);
+  const timers: { fn: () => void; ms: number }[] = [];
+  const fetchCalls: { url: string; init?: RequestInit }[] = [];
+  const written: string[] = [];
+  const downloads: [string, string][] = [];
+  const deps: HostDeps = {
+    fetch: (async (url: string, init?: RequestInit) => {
+      fetchCalls.push({ url, init });
+      return new Response(JSON.stringify({ id: 7 }), { status: 200, headers: { "content-type": "application/json" } });
+    }) as unknown as typeof fetch,
+    base: BASE,
+    state: new LocalState(memory(), "/locate64/"),
+    clipboard: { writeText: async (t) => void written.push(t) },
+    download: (url, name) => void downloads.push([url, name]),
+    setTimeout: (fn, ms) => {
+      timers.push({ fn, ms });
+      return timers.length;
+    },
+    clearTimeout: () => {},
+    now: () => 1_700_000_000,
+    onView: vi.fn(),
+    onNotice: vi.fn(),
+    onLanguage: vi.fn(),
+    onSignedOut: vi.fn(),
+    ...overrides,
+  };
+  return { host: new Host(model, deps), model, deps, timers, fetchCalls, written, downloads };
+}
+
+const flush = () => new Promise((r) => setTimeout(r, 0));
+
+describe("Host commands", () => {
+  it("answers a scheduled timer with the matching event after the delay", () => {
+    const t = setup((e) => (e === "Opened" ? [{ ScheduleDebounce: { generation: 4, delay_ms: 150 } }, { ScheduleServerPause: { generation: 4, delay_ms: 400 } }] : []));
+    t.host.send("Opened");
+    expect(t.timers.map((x) => x.ms)).toEqual([150, 400]);
+    t.timers.forEach((x) => x.fn());
+    expect(t.model.events.slice(1)).toEqual([{ DebounceElapsed: { generation: 4 } }, { ServerPauseElapsed: { generation: 4 } }]);
+  });
+
+  it("publishes the view once after a send, including events the commands caused", () => {
+    const t = setup((e) => (e === "Opened" ? [{ LoadViewSettings: { database: "media" } }] : []));
+    t.host.send("Opened");
+    expect(t.model.events[1]).toEqual({ ViewSettingsLoaded: { database: "media", settings: null } });
+    expect(t.deps.onView).toHaveBeenCalledTimes(1);
+  });
+
+  it("persists view settings and loads them back in the wire shape", () => {
+    const settings = { view: "list", optional_columns: [], sort: "ranked", preview_open: false, preview_width: 360, thumbnail_size: 128 };
+    const t = setup((e) => (e === "Opened" ? [{ PersistViewSettings: { database: "media", settings } }, { LoadViewSettings: { database: "media" } }] : []));
+    t.host.send("Opened");
+    expect(t.model.events[1]).toEqual({ ViewSettingsLoaded: { database: "media", settings } });
+  });
+
+  it("saves a local Saved search in storage and confirms it", () => {
+    const search = { name: "Pics", store: "Local", query: "ext:jpg", view_settings: {}, id: null };
+    const t = setup((e) => (e === "Opened" ? [{ SaveSearch: { search } }] : []));
+    t.host.send("Opened");
+    expect(t.deps.state.localSavedSearches().searches).toHaveLength(1);
+    expect(t.model.events[1]).toEqual({ SaveSearchStored: { key: { store: "Local", name: "Pics", id: null }, id: null } });
+  });
+
+  it("creates an account Saved search with POST and reports the new id", async () => {
+    const store = { Account: { server: "https://h.example/locate64" } };
+    const search = { name: "Pics", store, query: "ext:jpg", view_settings: { view: "list" }, id: null };
+    const t = setup((e) => (e === "Opened" ? [{ SaveSearch: { search } }] : []));
+    t.host.send("Opened");
+    await flush();
+    expect(t.fetchCalls[0]!.url).toBe(`${BASE}api/v1/saved-searches`);
+    expect(t.fetchCalls[0]!.init!.method).toBe("POST");
+    expect(JSON.parse(t.fetchCalls[0]!.init!.body as string)).toEqual({ name: "Pics", query: "ext:jpg", view_settings: { view: "list" } });
+    expect(t.model.events[1]).toEqual({ SaveSearchStored: { key: { store, name: "Pics", id: null }, id: 7 } });
+  });
+
+  it("updates an existing account Saved search with PUT and reports a failure", async () => {
+    const store = { Account: { server: "s" } };
+    const search = { name: "Pics", store, query: "q", view_settings: {}, id: 5 };
+    const t = setup((e) => (e === "Opened" ? [{ SaveSearch: { search } }] : []), {
+      fetch: (async () => new Response("{}", { status: 500 })) as unknown as typeof fetch,
+    });
+    t.host.send("Opened");
+    await flush();
+    expect(t.model.events[1]).toEqual({ SaveSearchFailed: { key: { store, name: "Pics", id: 5 } } });
+  });
+
+  it("copies paths as text and as locate64:// links", async () => {
+    const targets = [{ source: "media", published_path: "/a b/é.txt", server: null, path: "/a b/é.txt" }];
+    const t = setup((e) => (e === "Opened" ? [{ CopyToClipboard: { text: "/a b/é.txt" } }, { CopyLink: { targets } }] : []));
+    t.host.send("Opened");
+    await flush();
+    expect(t.written).toEqual([
+      "/a b/é.txt",
+      "locate64://open?server=https%3A%2F%2Fh.example%2Flocate64&db=media&path=%2Fa%20b%2F%C3%A9.txt",
+    ]);
+  });
+
+  it("downloads each target from the content endpoint below the base", () => {
+    const targets = [{ source: "my media", published_path: "/a/b c.txt", server: null, path: "/a/b c.txt" }];
+    const t = setup((e) => (e === "Opened" ? [{ Download: { targets } }] : []));
+    t.host.send("Opened");
+    expect(t.downloads).toEqual([[`${BASE}api/v1/databases/my%20media/content?path=%2Fa%2Fb%20c.txt&download=1`, "b c.txt"]]);
+  });
+
+  it("starts a Server search and cancels it through the AbortController", async () => {
+    let signal: AbortSignal | undefined;
+    const t = setup(
+      (e) =>
+        e === "Opened"
+          ? [{ StartServerSearch: { generation: 2, source: "media", query: "q", order: "ranked", time_zone: "Asia/Tokyo" } }]
+          : e === "Cancel"
+            ? [{ CancelServerSearch: { generation: 2, source: "media" } }]
+            : [],
+      {
+        fetch: ((_u: string, init: RequestInit) => {
+          signal = init.signal as AbortSignal;
+          return new Promise(() => {});
+        }) as unknown as typeof fetch,
+      },
+    );
+    t.host.send("Opened");
+    expect(signal!.aborted).toBe(false);
+    t.host.send("Cancel");
+    expect(signal!.aborted).toBe(true);
+  });
+
+  it("falls back to the host's own time zone when the model sends none", async () => {
+    let body = "";
+    const model = fakeModel((e) => (e === "Opened" ? [{ StartServerSearch: { generation: 1, source: "m", query: "q", order: "ranked", time_zone: null } }] : []));
+    const t = setup(undefined, {
+      fetch: (async (_u: string, init: RequestInit) => {
+        body = init.body as string;
+        return new Response("{}", { status: 400 });
+      }) as unknown as typeof fetch,
+    });
+    const host = new Host(model, t.deps, "Europe/Paris");
+    host.send("Opened");
+    await flush();
+    expect(JSON.parse(body).time_zone).toBe("Europe/Paris");
+  });
+
+  it("starts and stops Updates through the admin API", async () => {
+    const t = setup((e) => (e === "Opened" ? [{ StartUpdate: { source: "media" } }, { StopUpdate: { source: "media" } }] : []));
+    t.host.send("Opened");
+    await flush();
+    expect(t.fetchCalls.map((c) => [c.init!.method, c.url])).toEqual([
+      ["POST", `${BASE}api/v1/admin/databases/media/update`],
+      ["DELETE", `${BASE}api/v1/admin/databases/media/update`],
+    ]);
+  });
+
+  it("applies and remembers a language choice", () => {
+    const t = setup((e) => (e === "Opened" ? [{ SetLanguage: { language: "de" } }] : []));
+    t.host.send("Opened");
+    expect(t.deps.onLanguage).toHaveBeenCalledWith("de");
+    expect(t.deps.state.language()).toBe("de");
+  });
+
+  it("signs out through the session endpoint", async () => {
+    const t = setup((e) => (e === "Opened" ? [{ UserMenuAction: { item: "SignOut", server: null } }] : []));
+    t.host.send("Opened");
+    await flush();
+    expect(t.fetchCalls[0]!.init!.method).toBe("DELETE");
+    expect(t.fetchCalls[0]!.url).toBe(`${BASE}api/v1/session`);
+    expect(t.deps.onSignedOut).toHaveBeenCalled();
+  });
+
+  it("loads local History and Saved searches and account ones when it starts", async () => {
+    const store = memory();
+    const state = new LocalState(store, "/locate64/");
+    state.appendHistory("old");
+    const t = setup(undefined, {
+      state,
+      fetch: (async () => new Response(JSON.stringify([{ id: 1, name: "A", query: "q", view_settings: {} }]), { status: 200 })) as unknown as typeof fetch,
+    });
+    t.host.start({ admin: true });
+    await flush();
+    const names = t.model.events.map((e) => (typeof e === "string" ? e : Object.keys(e)[0]));
+    expect(names).toEqual(["Opened", "HistoryLoaded", "SavedSearchesLoaded", "ServerAdminChanged", "SavedSearchesLoaded"]);
+    expect(t.model.events[1]).toEqual({ HistoryLoaded: ["old"] });
+    expect(t.model.events[4].SavedSearchesLoaded.store).toEqual({ Account: { server: "https://h.example/locate64" } });
+    expect(t.model.events[4].SavedSearchesLoaded.searches[0].store).toEqual({ Account: { server: "https://h.example/locate64" } });
+  });
+
+  it("turns Server events into model events", () => {
+    const listeners = new Map<string, (e: { data: string }) => void>();
+    const t = setup(undefined, {
+      eventSource: (url) => {
+        expect(url).toBe(`${BASE}api/v1/events`);
+        return { addEventListener: (n, l) => void listeners.set(n, l), close: () => {} };
+      },
+    });
+    t.host.start({ admin: false });
+    listeners.get("index_updated")!({ data: JSON.stringify({ database: "media", index_version: 3 }) });
+    expect(t.model.events.at(-1)).toEqual({ IndexUpdated: { source: "media" } });
+  });
+});
+
+describe("Host robustness", () => {
+  it("reports skipped Saved searches to the model", () => {
+    const store = memory();
+    store.setItem("locate64:/locate64/:saved-searches", JSON.stringify([{ name: "ok", query: "q" }, 7]));
+    const t = setup(undefined, { state: new LocalState(store, "/locate64/") });
+    t.host.start({ admin: false });
+    const loaded = t.model.events.find((e) => e.SavedSearchesLoaded?.store === "Local");
+    expect(loaded.SavedSearchesLoaded.skipped).toBe(1);
+    expect(loaded.SavedSearchesLoaded.searches).toHaveLength(1);
+  });
+
+  it("survives a model that refuses an event", () => {
+    const model = {
+      dispatch: () => {
+        throw new Error("event: invalid type");
+      },
+      view: () => JSON.stringify({ query: "" }),
+      claims_key: () => false,
+    };
+    const t = setup();
+    const host = new Host(model, t.deps);
+    expect(() => host.send({ ViewSettingsLoaded: { database: "x", settings: "junk" } })).not.toThrow();
+    expect(t.deps.onNotice).toHaveBeenCalledWith({ id: "ui-state-error", args: {} });
+    expect(t.deps.onView).toHaveBeenCalled();
+  });
+
+  it("does nothing after close: no events, no view, no timers", async () => {
+    const t = setup((e) => (e === "Opened" ? [{ ScheduleDebounce: { generation: 1, delay_ms: 5 } }] : []));
+    t.host.send("Opened");
+    t.host.close();
+    t.timers.forEach((x) => x.fn());
+    t.host.send("Opened");
+    expect(t.model.events).toEqual(["Opened"]);
+    expect(t.deps.onView).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts over when the Server says events were lost", () => {
+    const listeners = new Map<string, (e: { data: string }) => void>();
+    const onResync = vi.fn();
+    const t = setup(undefined, {
+      onResync,
+      eventSource: () => ({ addEventListener: (n, l) => void listeners.set(n, l), close: () => {} }),
+    });
+    t.host.start({ admin: false });
+    listeners.get("resync")!({ data: "{}" });
+    expect(onResync).toHaveBeenCalledWith("");
+  });
+
+  function refusedStream(overrides: Partial<HostDeps> = {}) {
+    const streams: Map<string, (e: { data: string }) => void>[] = [];
+    const t = setup(undefined, {
+      eventSource: () => {
+        const listeners = new Map<string, (e: { data: string }) => void>();
+        streams.push(listeners);
+        return { readyState: 2, addEventListener: (n, l) => void listeners.set(n, l), close: () => {} };
+      },
+      onNoticeEnd: vi.fn(),
+      ...overrides,
+    });
+    return { t, streams };
+  }
+
+  it("says so once when the event stream is refused, and retries with growing pauses up to a cap", async () => {
+    const { t, streams } = refusedStream();
+    t.host.start({ admin: false });
+    const delays: number[] = [];
+    for (let i = 0; i < 8; i++) {
+      streams.at(-1)!.get("error")!({ data: "" });
+      const retry = t.timers.at(-1)!;
+      delays.push(retry.ms);
+      retry.fn();
+      await flush();
+    }
+    expect(delays).toEqual([2000, 4000, 8000, 16000, 32000, 60000, 60000, 60000]);
+    expect(streams).toHaveLength(9);
+    const failed = (t.deps.onNotice as any).mock.calls.filter(([m]: any) => m.id === "ui-events-failed");
+    expect(failed).toHaveLength(1);
+    expect(failed[0][0].args).toEqual({});
+  });
+
+  it("takes the notice down and starts over on the pauses when the stream is back", async () => {
+    const { t, streams } = refusedStream();
+    t.host.start({ admin: false });
+    streams[0]!.get("error")!({ data: "" });
+    t.timers.at(-1)!.fn();
+    await flush();
+    streams[1]!.get("open")!({ data: "" });
+    expect(t.deps.onNoticeEnd).toHaveBeenCalledWith("ui-events-failed");
+    streams[1]!.get("error")!({ data: "" });
+    expect(t.timers.at(-1)!.ms).toBe(2000);
+  });
+
+  it("checks the session before retrying the stream: a 401 means signed out", async () => {
+    const urls: string[] = [];
+    const { t, streams } = refusedStream({
+      fetch: (async (url: string) => {
+        urls.push(url);
+        return new Response("{}", { status: url.endsWith("api/v1/user") ? 401 : 200 });
+      }) as unknown as typeof fetch,
+    });
+    t.host.start({ admin: false });
+    streams[0]!.get("error")!({ data: "" });
+    t.timers.at(-1)!.fn();
+    await flush();
+    expect(urls).toContain(`${BASE}api/v1/user`);
+    expect(t.deps.onSignedOut).toHaveBeenCalledTimes(1);
+    expect(streams).toHaveLength(1);
+  });
+
+  it("signs out cleanly even when the sign-out request fails", async () => {
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    const t = setup((e) => (e === "Opened" ? [{ UserMenuAction: { item: "SignOut", server: null } }] : []), {
+      fetch: (async () => {
+        throw new TypeError("network");
+      }) as unknown as typeof fetch,
+    });
+    t.host.send("Opened");
+    await flush();
+    await flush();
+    process.off("unhandledRejection", unhandled);
+    expect(unhandled).not.toHaveBeenCalled();
+    expect(t.deps.onSignedOut).toHaveBeenCalledTimes(1);
+  });
+
+  it("validates account Saved searches like stored ones and counts the bad", async () => {
+    const t = setup(undefined, {
+      fetch: (async () =>
+        new Response(JSON.stringify([{ id: 1, name: "A", query: "q", view_settings: {} }, { id: 2 }, { id: 3, name: "B", query: 7 }, { name: "NoId", query: "q" }]), { status: 200 })) as unknown as typeof fetch,
+    });
+    t.host.start({ admin: false });
+    await flush();
+    const account = t.model.events.filter((e) => e.SavedSearchesLoaded?.store?.Account).at(-1).SavedSearchesLoaded;
+    expect(account.searches.map((s: any) => s.name)).toEqual(["A"]);
+    expect(account.skipped).toBe(3);
+  });
+
+  it("treats a 401 as signed out in Saved search calls and the preview", async () => {
+    const store = { Account: { server: "s" } };
+    const search = { name: "A", store, query: "q", view_settings: {}, id: null };
+    const t = setup((e) => (e === "Opened" ? [{ SaveSearch: { search } }] : []), {
+      fetch: (async () => new Response("{}", { status: 401 })) as unknown as typeof fetch,
+    });
+    t.host.send("Opened");
+    await flush();
+    expect(t.deps.onSignedOut).toHaveBeenCalledTimes(1);
+  });
+
+  it("loads a preview through the host", async () => {
+    const t = setup(undefined, {
+      fetch: (async (url: string) => {
+        expect(url).toBe(`${BASE}api/v1/databases/media/preview?path=%2Fa.txt`);
+        return new Response(JSON.stringify({ kind: "text", text: "hi" }), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    const row = { source: "media", hit: { path: "/a.txt" } } as any;
+    expect(await t.host.loadPreview(row, new AbortController().signal)).toEqual({ kind: "text", text: "hi" });
+  });
+});
+
+describe("Host key routing", () => {
+  const key = (k: string, extra: Partial<{ ctrlKey: boolean; shiftKey: boolean; altKey: boolean; metaKey: boolean }> = {}) => ({
+    key: k,
+    ctrlKey: false,
+    shiftKey: false,
+    altKey: false,
+    metaKey: false,
+    ...extra,
+  });
+
+  it("forwards every key to the model and stops the browser only for keys the model claims", () => {
+    const claimed = setup(undefined);
+    const model = fakeModel(() => [], true);
+    const t = new Host(model, claimed.deps);
+    expect(t.pressKey(key("l", { ctrlKey: true }))).toBe(true);
+    expect(model.events[0]).toEqual({ KeyPressed: { key: { Char: "l" }, modifiers: { ctrl: true, shift: false, alt: false, meta: false } } });
+
+    const unclaimed = setup();
+    expect(unclaimed.host.pressKey(key("v", { ctrlKey: true }))).toBe(false);
+    expect(unclaimed.model.events).toHaveLength(1);
+  });
+
+  it("ignores keys the model has no name for", () => {
+    const t = setup();
+    expect(t.host.pressKey(key("Shift"))).toBe(false);
+    expect(t.model.events).toEqual([]);
+  });
+
+  it("takes the first suggestion on Tab, and leaves Tab alone without one", () => {
+    const model = fakeModel();
+    model.view = () => JSON.stringify({ query: "si", suggestions: ["size:"], history: null, focus: "Query" });
+    const t = new Host(model, setup().deps);
+    expect(t.pressKey(key("Tab"))).toBe(true);
+    expect(model.events).toEqual([{ SuggestionAccepted: "size:" }]);
+    const none = setup();
+    expect(none.host.pressKey(key("Tab"))).toBe(false);
+  });
+
+  it("walks the History dropdown with the arrows and chooses with Enter", () => {
+    const model = fakeModel();
+    model.view = () => JSON.stringify({ query: "", suggestions: [], history: ["a", "b", "c"], focus: "Query" });
+    const t = new Host(model, setup().deps);
+    t.view();
+    expect(t.pressKey(key("ArrowDown"))).toBe(true);
+    expect(t.view().history_highlight).toBe(0);
+    t.pressKey(key("ArrowDown"));
+    t.pressKey(key("ArrowDown"));
+    t.pressKey(key("ArrowDown"));
+    expect(t.view().history_highlight).toBe(2);
+    t.pressKey(key("ArrowUp"));
+    expect(t.view().history_highlight).toBe(1);
+    expect(t.pressKey(key("Enter"))).toBe(true);
+    expect(model.events.at(-1)).toEqual({ HistoryItemChosen: "b" });
+  });
+});
+
+describe("modelEventFor", () => {
+  it("maps update progress and outcomes, and ignores resync", () => {
+    expect(modelEventFor("update_failed", { database: "m" }, 5)).toEqual({ UpdateFinished: { source: "m", outcome: "Failed", now: 5 } });
+    expect(modelEventFor("update_progress", { database: "m", phase: "building" }, 5)).toEqual({ UpdatePhaseReported: { source: "m", phase: "building" } });
+    const detail = modelEventFor("update_detail", { database: "m", phase: "scanning", files: 3, folders: 1, bytes: 9, errors: 0, recent_dir: "/x", started: 2, previous_entries: null }, 5) as any;
+    expect(detail.UpdateProgressReported.report).toEqual({
+      progress: { phase: "scanning", files: 3, folders: 1, bytes: 9, errors: 0, recent_dir: "/x", started: 2 },
+      previous_entries: null,
+      now: 5,
+    });
+    expect(modelEventFor("resync", {}, 5)).toBeNull();
+  });
+});
+
+describe("links", () => {
+  it("encodes like the core's link builder", () => {
+    expect(percentEncode("a b/ü!'()*~-._")).toBe("a%20b%2F%C3%BC%21%27%28%29%2A~-._");
+    expect(locateLink("https://s", "db", "/p")).toBe("locate64://open?server=https%3A%2F%2Fs&db=db&path=%2Fp");
+  });
+});
+

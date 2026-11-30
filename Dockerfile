@@ -11,6 +11,36 @@
 # `stop_grace_period: 30s` in compose). LOCATE64_SHUTDOWN_GRACE_SECONDS (default
 # 10) must stay below that timeout.
 
+# The web app (web/): Svelte + Vite, with the search-window model compiled to
+# WebAssembly. It needs Node (copied from the node image, which keeps the apt
+# layer out), the wasm32 target and the wasm-bindgen CLI at the version in
+# Cargo.lock. The result is web/dist, which the Server embeds.
+FROM --platform=$BUILDPLATFORM node:26-bookworm-slim AS node
+
+FROM --platform=$BUILDPLATFORM rust:1.100.0-bookworm AS web
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+# jq (or python3) is what scripts/build-wasm.sh reads `cargo metadata` with.
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+ && rustup target add wasm32-unknown-unknown \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends jq \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    version="$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;q}' Cargo.lock)" \
+ && cargo install --locked wasm-bindgen-cli --version "$version"
+COPY web/package.json web/package-lock.json web/.npmrc ./web/
+RUN --mount=type=cache,target=/root/.npm \
+    cd web && npm ci
+COPY crates ./crates
+COPY scripts/build-wasm.sh ./scripts/build-wasm.sh
+COPY web ./web
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cd web && npm run build
+
 FROM --platform=$BUILDPLATFORM rust:1.100.0-bookworm AS build
 ARG TARGETARCH
 RUN apt-get update \
@@ -22,9 +52,8 @@ RUN rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-# web/dist (the built web app, see web/README.md) is embedded in the binary when
-# present; without it the image serves the API only.
-COPY web ./web
+# web/dist (the built web app, see web/README.md) is embedded in the binary.
+COPY --from=web /src/web/dist ./web/dist
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     case "$TARGETARCH" in \

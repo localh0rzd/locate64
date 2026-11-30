@@ -12,7 +12,11 @@
 use locate64_core::search_window::{
     Platform, SearchWindow, SearchWindowCommand, SearchWindowEvent, Source,
 };
+use locate64_core::{
+    Hit, duration_ms_text, hit_flags_text, hit_type_text, size_text, thumbnail_bucket_for,
+};
 use serde::Deserialize;
+use serde_json::Value;
 use wasm_bindgen::prelude::*;
 
 /// A Source as the host lists it: a Database of `server`. A spec without
@@ -70,10 +74,61 @@ impl Model {
         serde_json::to_string(&commands).map_err(|e| format!("commands: {e}"))
     }
 
-    /// The current `ViewState`, as JSON.
+    /// The current `ViewState`, as JSON, with the texts a host would
+    /// otherwise have to work out: each row's `display` (Size, Ext, Type and
+    /// Flags cells, as native shows them), `elapsed_text`, and the
+    /// Server's `thumbnail_bucket` for the Thumbnails size.
     pub fn view(&self) -> Result<String, String> {
-        serde_json::to_string(&self.window.view()).map_err(|e| format!("view: {e}"))
+        let view = self.window.view();
+        let mut value = serde_json::to_value(&view).map_err(|e| format!("view: {e}"))?;
+        if let Some(rows) = value["rows"].as_array_mut() {
+            for (json, row) in rows.iter_mut().zip(&view.rows) {
+                json["display"] = row_display(&row.hit);
+            }
+        }
+        if let Some(target) = &view.preview_target {
+            value["preview_target"]["display"] = row_display(&target.hit);
+        }
+        // The selection line says the total in bytes; the page gets it worded.
+        if let Some(size) = view
+            .selection_status
+            .as_ref()
+            .and_then(|m| m.args.iter().find(|(name, _)| *name == "size"))
+            .and_then(|(_, arg)| serde_json::to_value(arg).ok())
+            .and_then(|v| v.as_u64())
+        {
+            value["selection_status"]["args"]["size_text"] = size_text(Some(size)).into();
+        }
+        value["elapsed_text"] = view
+            .elapsed_ms
+            .map_or(Value::Null, |ms| duration_ms_text(ms).into());
+        value["thumbnail_bucket"] = view
+            .thumbnail_size
+            .map_or(Value::Null, |s| thumbnail_bucket_for(s).into());
+        serde_json::to_string(&value).map_err(|e| format!("view: {e}"))
     }
+
+    /// Whether the model acts on the key of this `KeyPressed` event JSON now
+    /// (see `SearchWindow::claims_key`): the host calls `preventDefault` for
+    /// those and leaves every other key to the browser. Call it before
+    /// `dispatch`.
+    pub fn claims_key(&self, event_json: &str) -> Result<bool, String> {
+        match serde_json::from_str(event_json).map_err(|e| format!("event: {e}"))? {
+            SearchWindowEvent::KeyPressed { key, modifiers } => {
+                Ok(self.window.claims_key(key, modifiers))
+            }
+            _ => Err("claims_key takes a KeyPressed event".into()),
+        }
+    }
+}
+
+fn row_display(hit: &Hit) -> Value {
+    serde_json::json!({
+        "size": size_text(hit.display_size()),
+        "ext": hit.ext().unwrap_or_default(),
+        "type": hit_type_text(hit),
+        "flags": hit_flags_text(hit),
+    })
 }
 
 /// The model as JavaScript sees it. Every argument and result is a JSON
@@ -99,5 +154,11 @@ impl SearchWindowModel {
     /// The view state (JSON object).
     pub fn view(&self) -> Result<String, JsError> {
         self.0.view().map_err(|e| JsError::new(&e))
+    }
+
+    /// Whether the model acts on this `KeyPressed` event's key now (the host
+    /// then calls `preventDefault`). Ask before `dispatch`.
+    pub fn claims_key(&self, event_json: &str) -> Result<bool, JsError> {
+        self.0.claims_key(event_json).map_err(|e| JsError::new(&e))
     }
 }

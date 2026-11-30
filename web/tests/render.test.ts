@@ -1,0 +1,275 @@
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { tick } from "svelte";
+import { afterEach, describe, expect, it } from "vitest";
+import Search from "../src/components/Search.svelte";
+import { Host } from "../src/lib/host";
+import { setLanguage } from "../src/lib/i18n.svelte";
+import { buildPlatform } from "../src/lib/platform";
+import { LocalState } from "../src/lib/storage";
+import type { Model, ViewState } from "../src/lib/types";
+
+// These tests run the real model: they need `npm run wasm` (scripts/build-wasm.sh).
+const wasmFile = join(process.cwd(), "src/lib/wasm/locate64_wasm_bg.wasm");
+const built = existsSync(wasmFile);
+
+const BASE = "https://h.example/";
+const HIT = {
+  database: "media",
+  path: "/pics/Beach.jpg",
+  name: "Beach.jpg",
+  type: "file",
+  flags: {},
+  size: 2048,
+  mtime: 1_700_000_000,
+  name_match_ranges: [[0, 5]],
+  rank_class: "prefix",
+};
+
+async function open(contentPermission = true) {
+  const wasm: any = await import("../src/lib/wasm/locate64_wasm.js");
+  wasm.initSync({ module: readFileSync(wasmFile) });
+  const platform = buildPlatform({ navigator: { language: "en-US" }, timeZone: "Europe/Berlin", serverName: "Home", contentPermission });
+  const model: Model = new wasm.SearchWindowModel(
+    JSON.stringify([{ id: "media", server: "https://h.example", display_name: "Media" }]),
+    JSON.stringify(platform),
+  );
+  let alive = true;
+  let rerender: ((props: any) => Promise<void>) | undefined;
+  const store = new Map<string, string>();
+  const requests: { url: string; body?: any }[] = [];
+  const timers: (() => void)[] = [];
+  const host: Host = new Host(model, {
+    fetch: (async (url: string, init?: RequestInit) => {
+      requests.push({ url, body: init?.body ? JSON.parse(init.body as string) : undefined });
+      if (url.includes("/preview")) return new Response(JSON.stringify({ kind: "text", text: "hello preview" }), { status: 200 });
+      if (url.endsWith("api/v1/search")) {
+        return new Response(JSON.stringify({ result_id: null, offset: 0, hits: [HIT], total: 1, capped: false }), { status: 200 });
+      }
+      return new Response("[]", { status: 200 });
+    }) as unknown as typeof fetch,
+    base: BASE,
+    state: new LocalState({ getItem: (k) => store.get(k) ?? null, setItem: (k, v) => void store.set(k, v) }, "/"),
+    clipboard: { writeText: async () => {} },
+    download: () => {},
+    setTimeout: (fn) => (timers.push(fn), timers.length),
+    clearTimeout: () => {},
+    now: () => 1_700_000_000,
+    // Not inside the effect that sent the event: the page applies props between effect runs.
+    onView: (v) => queueMicrotask(() => alive && void rerender?.({ view: v })),
+    onNotice: () => {},
+    onLanguage: setLanguage,
+    onSignedOut: () => {},
+  });
+  host.start({ admin: false });
+  const result = render(Search, { view: host.view(), host, base: BASE, notice: null, ondismiss: () => {} });
+  rerender = result.rerender as any;
+  open_.push(host);
+  stops.push(() => (alive = false));
+  const runTimers = async () => {
+    while (timers.length) timers.shift()!();
+    await new Promise((r) => setTimeout(r, 0));
+  };
+  return { host, requests, runTimers, store };
+}
+
+// Hosts opened by a test: closed before the components go, so no late
+// answer touches a torn-down page.
+const open_: Host[] = [];
+const stops: (() => void)[] = [];
+
+afterEach(async () => {
+  for (const stop of stops.splice(0)) stop();
+  for (const host of open_.splice(0)) host.close();
+  // Let the last prop update reach the components before they are torn down.
+  await tick();
+  cleanup();
+  await tick();
+  await new Promise((r) => setTimeout(r, 0));
+  setLanguage("en");
+});
+
+describe.skipIf(!built)("the search window renders the model's view", () => {
+  it("shows the web header: Server name, User menu and language picker", async () => {
+    await open();
+    expect(screen.getByText("Home")).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: /Account/ }));
+    expect(screen.getAllByRole("menuitem").map((e) => e.textContent)).toEqual(["API tokens", "Saved searches", "Sign out"]);
+    const language = screen.getByLabelText("Language") as HTMLSelectElement;
+    expect([...language.options].map((o) => o.value)).toEqual(["en", "de"]);
+  });
+
+  it("shows the Start panel with the cheat sheet while the Query is empty, and no search-locally toggle", async () => {
+    await open();
+    expect(screen.getByText("Search syntax")).toBeTruthy();
+    expect(screen.getByText("size:>1M")).toBeTruthy();
+    expect(screen.queryByText(/search locally/i)).toBeNull();
+  });
+
+  it("searches the Server with the browser's time zone and renders the Hit with its match highlighted", async () => {
+    const { requests, runTimers } = await open();
+    await fireEvent.input(screen.getByLabelText("Search files…"), { target: { value: "beach" } });
+    await runTimers();
+    await waitFor(() => expect(screen.getByText("Beach.jpg", { exact: false })).toBeTruthy());
+    const search = requests.find((r) => r.url.endsWith("api/v1/search"))!;
+    expect(search.body).toMatchObject({ query: "beach", databases: ["media"], time_zone: "Europe/Berlin" });
+    expect(document.querySelector("mark")?.textContent).toBe("Beach");
+    expect(screen.getByText("1 Hit")).toBeTruthy();
+  });
+
+  it("offers Download and the link on a selected Hit, enabled with the content Permission", async () => {
+    const { runTimers } = await open(true);
+    await fireEvent.input(screen.getByLabelText("Search files…"), { target: { value: "beach" } });
+    await runTimers();
+    await waitFor(() => screen.getByText("Beach.jpg", { exact: false }));
+    await fireEvent.click(document.querySelector<HTMLElement>(".scroller [role=option]")!);
+    const bar = screen.getByRole("toolbar", { name: "Actions" });
+    const labels = [...bar.querySelectorAll("button")].map((b) => [b.textContent, (b as HTMLButtonElement).disabled]);
+    expect(labels).toEqual([
+      ["Copy path", false],
+      ["Download", false],
+      ["Copy link", false],
+    ]);
+    expect(screen.getByText("1 selected, 2.0 KiB")).toBeTruthy();
+  });
+
+  it("disables Download with the model's reason when the User lacks the content Permission", async () => {
+    const { runTimers } = await open(false);
+    await fireEvent.input(screen.getByLabelText("Search files…"), { target: { value: "beach" } });
+    await runTimers();
+    await waitFor(() => screen.getByText("Beach.jpg", { exact: false }));
+    await fireEvent.click(document.querySelector<HTMLElement>(".scroller [role=option]")!);
+    const download = screen.getByRole("button", { name: "Download" }) as HTMLButtonElement;
+    expect(download.disabled).toBe(true);
+    expect(download.title).toContain("content");
+  });
+
+  it("writes a chip value into the Query through the model", async () => {
+    await open();
+    await fireEvent.click(screen.getByRole("button", { name: /^Size/ }));
+    await fireEvent.input(screen.getByLabelText("Size"), { target: { value: ">1M" } });
+    await fireEvent.click(screen.getByRole("button", { name: "OK" }));
+    await waitFor(() => expect((screen.getByLabelText("Search files…") as HTMLInputElement).value).toBe("size:>1M"));
+    expect(screen.getByRole("button", { name: /^Size: >1M/ })).toBeTruthy();
+  });
+
+  it("shows the texts the model's boundary worked out, not ones made up in the page", async () => {
+    const { runTimers } = await open();
+    await fireEvent.input(screen.getByLabelText("Search files…"), { target: { value: "beach" } });
+    await runTimers();
+    await waitFor(() => screen.getByText("2.0 KiB"));
+  });
+
+  it("leaves Ctrl+V and Ctrl+A in the Query field to the browser but stops the window's own shortcuts", async () => {
+    await open();
+    const field = screen.getByLabelText("Search files…");
+    // fireEvent returns false when a listener called preventDefault
+    expect(await fireEvent.keyDown(field, { key: "v", ctrlKey: true })).toBe(true);
+    expect(await fireEvent.keyDown(field, { key: "a", ctrlKey: true })).toBe(true);
+    expect(await fireEvent.keyDown(field, { key: "l", ctrlKey: true })).toBe(false);
+  });
+
+  it("moves focus to the results on Down, then Space opens the Preview pane", async () => {
+    const { runTimers } = await open();
+    const field = screen.getByLabelText("Search files…");
+    await fireEvent.input(field, { target: { value: "beach" } });
+    await runTimers();
+    await waitFor(() => screen.getByText("Beach.jpg", { exact: false }));
+    expect(document.activeElement).toBe(field);
+    await fireEvent.keyDown(field, { key: "ArrowDown" });
+    const scroller = document.querySelector(".scroller")!;
+    await waitFor(() => expect(document.activeElement).toBe(scroller));
+    await fireEvent.keyDown(scroller, { key: " " });
+    await waitFor(() => expect(screen.getByRole("complementary", { name: "Preview" })).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("hello preview")).toBeTruthy());
+    // Esc in the results goes back to the Query
+    await fireEvent.keyDown(scroller, { key: "Escape" });
+    await waitFor(() => expect(document.activeElement).toBe(field));
+  });
+
+  it("forwards keys from wherever the page's focus is: Ctrl+L after a toolbar click goes to the Query", async () => {
+    const { runTimers } = await open();
+    const field = screen.getByLabelText("Search files…");
+    await fireEvent.input(field, { target: { value: "beach" } });
+    await runTimers();
+    await waitFor(() => screen.getByText("Beach.jpg", { exact: false }));
+    await fireEvent.keyDown(field, { key: "ArrowDown" });
+    const scroller = document.querySelector(".scroller")!;
+    await waitFor(() => expect(document.activeElement).toBe(scroller));
+    // A click leaves the page's focus on the button; the model's focus (the results) is applied again.
+    const list = screen.getByRole("button", { name: "List" }) as HTMLButtonElement;
+    list.focus();
+    await fireEvent.click(list);
+    await waitFor(() => expect(document.activeElement).toBe(scroller));
+    // With the focus on a button, Ctrl+L still reaches the model (and not the browser), and the Query gets the focus.
+    list.focus();
+    expect(await fireEvent.keyDown(list, { key: "l", ctrlKey: true })).toBe(false);
+    await waitFor(() => expect(document.activeElement).toBe(field));
+    // Esc and Ctrl+B reach the model from the sidebar's checkbox too
+    const box = screen.getByRole("checkbox") as HTMLInputElement;
+    await fireEvent.keyDown(field, { key: "ArrowDown" });
+    await waitFor(() => expect(document.activeElement).toBe(scroller));
+    box.focus();
+    expect(await fireEvent.keyDown(box, { key: "Escape" })).toBe(false);
+    await waitFor(() => expect(document.activeElement).toBe(field));
+    box.focus();
+    await fireEvent.keyDown(box, { key: "b", ctrlKey: true });
+    await waitFor(() => expect(document.querySelector(".sidebar")).toBeNull());
+  });
+
+  it("does not pull the Tab focus back when results arrive from a timer or a search page", async () => {
+    const { runTimers } = await open();
+    await fireEvent.input(screen.getByLabelText("Search files…"), { target: { value: "beach" } });
+    const view = screen.getByRole("button", { name: "List" }) as HTMLButtonElement;
+    view.focus();
+    // the debounce, the Server search and its page all rebuild the view
+    await runTimers();
+    await waitFor(() => screen.getByText("Beach.jpg", { exact: false }));
+    expect(document.activeElement).toBe(view);
+  });
+
+  it("leaves Space on a checkbox to the checkbox, in the results too", async () => {
+    const { runTimers } = await open();
+    const field = screen.getByLabelText("Search files…");
+    await fireEvent.input(field, { target: { value: "beach" } });
+    await runTimers();
+    await waitFor(() => screen.getByText("Beach.jpg", { exact: false }));
+    await fireEvent.keyDown(field, { key: "ArrowDown" });
+    const scroller = document.querySelector(".scroller")!;
+    await waitFor(() => expect(document.activeElement).toBe(scroller));
+    await fireEvent.click(screen.getByRole("button", { name: "+ column" }));
+    const created = screen.getByRole("checkbox", { name: "Created" }) as HTMLInputElement;
+    created.focus();
+    // Space would toggle the Preview pane in the results; on a checkbox it is the checkbox's
+    expect(await fireEvent.keyDown(created, { key: " " })).toBe(true);
+    expect(screen.queryByRole("complementary", { name: "Preview" })).toBeNull();
+    expect(document.activeElement).toBe(created);
+  });
+
+  it("leaves a button's Enter and Space to the button, and a chip's text field to itself", async () => {
+    await open();
+    const toggle = screen.getByRole("button", { name: /Sources/ });
+    expect(await fireEvent.keyDown(toggle, { key: "Enter" })).toBe(true);
+    await fireEvent.click(screen.getByRole("button", { name: /^Size/ }));
+    const chipField = screen.getByLabelText("Size");
+    expect(await fireEvent.keyDown(chipField, { key: "l", ctrlKey: true })).toBe(true);
+  });
+
+  it("asks the Server for the thumbnail size it offers", async () => {
+    const { runTimers } = await open();
+    await fireEvent.input(screen.getByLabelText("Search files…"), { target: { value: "beach" } });
+    await runTimers();
+    await waitFor(() => screen.getByText("Beach.jpg", { exact: false }));
+    await fireEvent.click(screen.getByRole("button", { name: "Thumbnails" }));
+    const slider = screen.getByRole("slider") as HTMLInputElement;
+    await fireEvent.change(slider, { target: { value: "200" } });
+    await waitFor(() => expect(document.querySelector("img")?.getAttribute("src")).toContain("size=256"));
+  });
+
+  it("switches the page language when the picker changes", async () => {
+    await open();
+    await fireEvent.change(screen.getByLabelText("Language"), { target: { value: "de" } });
+    await waitFor(() => expect(screen.getByText("Suchsyntax")).toBeTruthy());
+  });
+});

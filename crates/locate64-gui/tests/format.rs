@@ -1,10 +1,9 @@
 use chrono::FixedOffset;
-use locate64_gui::format::{
-    chrono_locale, date_time_text, modified_text, pin_date_format, size_text,
-};
+use locate64_gui::format::{chrono_locale, date_time_text, modified_text, pin_date_format};
 
 #[test]
 fn sizes_are_human_readable() {
+    use locate64_core::size_text;
     assert_eq!(size_text(None), "");
     assert_eq!(size_text(Some(512)), "512 B");
     assert_eq!(size_text(Some(1536)), "1.5 KiB");

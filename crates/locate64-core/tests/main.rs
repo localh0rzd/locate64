@@ -8,6 +8,7 @@ mod atomic_update;
 mod build_pinning;
 mod civil_time;
 mod config;
+mod display_texts;
 mod fingerprint;
 mod folder_size;
 mod folder_size_cache;

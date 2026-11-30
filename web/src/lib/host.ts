@@ -1,0 +1,421 @@
+import { apiUrl, serverKey } from "./base";
+import { JSON_WRITE_HEADERS, WRITE_HEADERS } from "./http";
+import { savedKey } from "./ids";
+import { keyEvent, type KeyLike } from "./keys";
+import { locateLink } from "./links";
+import { runServerSearch } from "./search";
+import { SERVER_EVENT_NAMES, modelEventFor } from "./server-events";
+import { isSavedSearch, type LocalState } from "./storage";
+import type { ActionTarget, Language, Message, Model, ModelCommand, ModelEvent, Row, SavedSearch, ViewState } from "./types";
+
+export interface EventSourceLike {
+  readonly readyState?: number;
+  addEventListener(name: string, listener: (event: { data: string }) => void): void;
+  close(): void;
+}
+
+export interface HostDeps {
+  fetch: typeof fetch;
+  /** The base URL (`document.baseURI`); every API call is relative to it. */
+  base: string;
+  state: LocalState;
+  clipboard: { writeText(text: string): Promise<void> };
+  /** Starts a browser download of `url`. */
+  download(url: string, filename: string): void;
+  setTimeout(handler: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+  /** Unix seconds. */
+  now(): number;
+  eventSource?: (url: string) => EventSourceLike;
+  onView(view: ViewState): void;
+  /** A message for the User that the model has no place for (failed sign-out and the like). */
+  onNotice(message: Message): void;
+  /** The condition a notice told about is over (the event stream is back): take that notice down. */
+  onNoticeEnd?(id: string): void;
+  onLanguage(language: Language): void;
+  /** The session is over: signed out, or the Server answered 401. */
+  onSignedOut(): void;
+  /** The Server lost events it cannot replay: reload state from it. `query` is the Query to run again. */
+  onResync?(query: string): void;
+}
+
+/** What the preview endpoint answers (`GET /api/v1/databases/{db}/preview`), or a stand-in when it cannot. */
+export interface PreviewDescriptor {
+  kind: string;
+  text?: string;
+  content_url?: string;
+  reason?: string;
+}
+
+const EVENT_RETRY_FIRST_MS = 2_000;
+const EVENT_RETRY_CAP_MS = 60_000;
+const EVENT_SOURCE_CLOSED = 2;
+
+/**
+ * Runs the model and does what it asks: the host side of the command
+ * protocol. It decides nothing; each command maps to one browser or Server
+ * call, and the answer goes back as an event.
+ */
+export class Host {
+  private depth = 0;
+  private searches = new Map<string, AbortController>();
+  private timers = new Set<unknown>();
+  private source: EventSourceLike | null = null;
+  private closed = false;
+  private latest: ViewState | null = null;
+  // TODO(search-window/21): the History highlight and Tab completion belong in the model; the GUI has a copy of this in `Keyboard::route`.
+  private highlight: number | null = null;
+  private eventAttempts = 0;
+  private eventsFailedShown = false;
+
+  constructor(
+    private model: Model,
+    private deps: HostDeps,
+    private timeZoneFallback: string | null = null,
+  ) {}
+
+  /** The current view, with the host's own History highlight. */
+  view(): ViewState {
+    const view = JSON.parse(this.model.view()) as ViewState;
+    this.syncHighlight(view);
+    view.history_highlight = this.highlight;
+    this.latest = view;
+    return view;
+  }
+
+  /** Sends an event to the model, executes the commands it causes, and publishes the new view. */
+  send(event: ModelEvent): void {
+    if (this.closed) return;
+    this.depth++;
+    try {
+      const commands = JSON.parse(this.model.dispatch(JSON.stringify(event))) as ModelCommand[];
+      for (const command of commands) this.execute(command);
+    } catch {
+      // A model that refuses an event (stored state it cannot read, say) must not blank the page.
+      this.deps.onNotice({ id: "ui-state-error", args: {} });
+    } finally {
+      this.depth--;
+    }
+    if (this.depth === 0 && !this.closed) this.deps.onView(this.view());
+  }
+
+  /**
+   * Routes a key press as native's `Keyboard::route` does: every key goes to
+   * the model; the History dropdown's highlight and Tab on a suggestion are
+   * driven here. Returns whether the caller must stop the browser's own
+   * handling (`preventDefault`): only for keys the model claims, so paste,
+   * select-all and the like keep working in the Query field.
+   */
+  pressKey(e: KeyLike): boolean {
+    const view = this.latest ?? this.view();
+    const plain = !(e.ctrlKey || e.altKey || e.metaKey);
+    if (e.key === "Tab" && plain && !e.shiftKey) {
+      const first = view.suggestions[0];
+      if (first !== undefined && view.focus === "Query") {
+        this.send({ SuggestionAccepted: first });
+        return true;
+      }
+      return false;
+    }
+    const event = keyEvent(e);
+    if (event === null) return false;
+    const entries = view.history && view.history.length > 0 ? view.history : null;
+    if (entries && plain && !e.shiftKey) {
+      if (e.key === "ArrowDown") {
+        this.highlight = this.highlight === null ? 0 : Math.min(this.highlight + 1, entries.length - 1);
+        this.send(event);
+        return true;
+      }
+      if (e.key === "ArrowUp") {
+        this.highlight = this.highlight === null ? null : Math.max(this.highlight - 1, 0);
+        this.send(event);
+        return true;
+      }
+      const entry = this.highlight === null ? undefined : entries[this.highlight];
+      if (e.key === "Enter" && entry !== undefined) {
+        this.send({ HistoryItemChosen: entry });
+        return true;
+      }
+    }
+    let claimed = false;
+    try {
+      claimed = this.model.claims_key(JSON.stringify(event));
+    } catch {
+      claimed = false;
+    }
+    this.send(event);
+    return claimed;
+  }
+
+  /** Native drops a highlight that History no longer has. */
+  private syncHighlight(view: ViewState): void {
+    const n = view.history?.length ?? 0;
+    this.highlight = n === 0 || this.highlight === null ? null : Math.min(this.highlight, n - 1);
+  }
+
+  /** Opens the window: Opened, History, local and account Saved searches, the event stream. */
+  start(options: { admin: boolean; query?: string }): void {
+    const server = serverKey(this.deps.base);
+    this.send("Opened");
+    this.send({ HistoryLoaded: this.deps.state.history() });
+    this.send({ SavedSearchesLoaded: { store: "Local", ...this.deps.state.localSavedSearches() } });
+    this.send({ ServerAdminChanged: { server, admin: options.admin } });
+    void this.loadAccountSearches(server);
+    this.listen();
+    if (options.query) {
+      this.send({ QueryChanged: options.query });
+      this.send("EnterPressed");
+    }
+  }
+
+  close(): void {
+    this.closed = true;
+    for (const c of this.searches.values()) c.abort();
+    this.searches.clear();
+    for (const t of this.timers) this.deps.clearTimeout(t);
+    this.timers.clear();
+    this.source?.close();
+    this.source = null;
+  }
+
+  /** The Server's description of what to show for a Hit in the Preview pane. */
+  async loadPreview(row: Row, signal: AbortSignal): Promise<PreviewDescriptor> {
+    const path = `api/v1/databases/${encodeURIComponent(row.source)}/preview?path=${encodeURIComponent(row.hit.path)}`;
+    try {
+      const response = await this.deps.fetch(apiUrl(this.deps.base, path), { credentials: "same-origin", signal });
+      if (response.status === 401) {
+        this.signedOut();
+        return { kind: "none", reason: "401" };
+      }
+      return response.ok ? ((await response.json()) as PreviewDescriptor) : { kind: "none", reason: String(response.status) };
+    } catch {
+      return { kind: "none", reason: "unreachable" };
+    }
+  }
+
+  /** The absolute URL of a path the Server gave below the base (a preview's `content_url`). */
+  resolve(url: string): string {
+    return new URL(url, this.deps.base).toString();
+  }
+
+  private signedOut(): void {
+    if (this.closed) return;
+    this.close();
+    this.deps.onSignedOut();
+  }
+
+  private async loadAccountSearches(server: string): Promise<void> {
+    const store = { Account: { server } };
+    try {
+      const response = await this.deps.fetch(apiUrl(this.deps.base, "api/v1/saved-searches"), { credentials: "same-origin" });
+      if (response.status === 401) return this.signedOut();
+      if (!response.ok) throw new Error(String(response.status));
+      const list = (await response.json()) as unknown[];
+      // an account entry always has the Server's numeric id
+      const searches = list
+        .filter((s): s is SavedSearch => isSavedSearch(s) && typeof (s as { id?: unknown }).id === "number")
+        .map((s) => ({ ...s, store }));
+      this.send({ SavedSearchesLoaded: { store, searches, skipped: list.length - searches.length } });
+    } catch {
+      this.send({ SavedSearchesLoaded: { store, searches: [], skipped: 0 } });
+    }
+  }
+
+  private listen(): void {
+    if (!this.deps.eventSource || this.closed) return;
+    this.source?.close();
+    const source = this.deps.eventSource(apiUrl(this.deps.base, "api/v1/events"));
+    this.source = source;
+    for (const name of SERVER_EVENT_NAMES) {
+      source.addEventListener(name, (message) => {
+        let data: unknown = null;
+        try {
+          data = JSON.parse(message.data);
+        } catch {
+          return;
+        }
+        if (name === "resync") {
+          // Events were lost and cannot be replayed: start over from the Server's state.
+          this.deps.onResync?.(this.latest?.query ?? "");
+          return;
+        }
+        const event = modelEventFor(name, data, this.deps.now());
+        if (event) this.send(event);
+      });
+    }
+    source.addEventListener("open", () => {
+      this.eventAttempts = 0;
+      if (this.eventsFailedShown) {
+        this.eventsFailedShown = false;
+        this.deps.onNoticeEnd?.("ui-events-failed");
+      }
+    });
+    // A refused stream (`too_many_streams`, a proxy that cuts it) closes the
+    // source for good: say so once, and try again with growing pauses. A
+    // dropped one reconnects by itself.
+    source.addEventListener("error", () => {
+      if (source.readyState !== EVENT_SOURCE_CLOSED || this.closed) return;
+      if (!this.eventsFailedShown) {
+        this.eventsFailedShown = true;
+        this.deps.onNotice({ id: "ui-events-failed", args: {} });
+      }
+      this.retryEvents();
+    });
+  }
+
+  /** Opens the event stream again after a pause that doubles up to a cap; a 401 on the way means the session is over. */
+  private retryEvents(): void {
+    const delay = Math.min(EVENT_RETRY_FIRST_MS * 2 ** this.eventAttempts, EVENT_RETRY_CAP_MS);
+    this.eventAttempts++;
+    const handle = this.deps.setTimeout(() => {
+      this.timers.delete(handle);
+      void this.checkSessionThenListen();
+    }, delay);
+    this.timers.add(handle);
+  }
+
+  private async checkSessionThenListen(): Promise<void> {
+    if (this.closed) return;
+    try {
+      const response = await this.deps.fetch(apiUrl(this.deps.base, "api/v1/user"), { credentials: "same-origin" });
+      if (response.status === 401) return this.signedOut();
+    } catch {
+      // unreachable: try the stream anyway, it fails again and backs off further
+    }
+    this.listen();
+  }
+
+  private after(ms: number, event: ModelEvent): void {
+    const handle = this.deps.setTimeout(() => {
+      this.timers.delete(handle);
+      this.send(event);
+    }, ms);
+    this.timers.add(handle);
+  }
+
+  private execute(command: ModelCommand): void {
+    if ("ScheduleDebounce" in command) {
+      return this.after(command.ScheduleDebounce.delay_ms, { DebounceElapsed: { generation: command.ScheduleDebounce.generation } });
+    }
+    if ("ScheduleServerPause" in command) {
+      return this.after(command.ScheduleServerPause.delay_ms, { ServerPauseElapsed: { generation: command.ScheduleServerPause.generation } });
+    }
+    if ("ScheduleHistoryPause" in command) {
+      return this.after(command.ScheduleHistoryPause.delay_ms, { HistoryPauseElapsed: { generation: command.ScheduleHistoryPause.generation } });
+    }
+    if ("StartServerSearch" in command) return this.startSearch(command.StartServerSearch);
+    if ("CancelServerSearch" in command) {
+      return this.searches.get(`${command.CancelServerSearch.generation}:${command.CancelServerSearch.source}`)?.abort();
+    }
+    if ("LoadViewSettings" in command) {
+      const database = command.LoadViewSettings.database;
+      return this.send({ ViewSettingsLoaded: { database, settings: this.deps.state.viewSettings(database) } });
+    }
+    if ("PersistViewSettings" in command) {
+      return this.deps.state.saveViewSettings(command.PersistViewSettings.database, command.PersistViewSettings.settings);
+    }
+    if ("AppendHistory" in command) return this.deps.state.appendHistory(command.AppendHistory.query);
+    if ("SaveSearch" in command) return void this.saveSearch(command.SaveSearch.search);
+    if ("CopyToClipboard" in command) return void this.deps.clipboard.writeText(command.CopyToClipboard.text).catch(() => {});
+    if ("CopyLink" in command) {
+      const server = serverKey(this.deps.base);
+      const links = command.CopyLink.targets.map((t) => locateLink(server, t.source, t.published_path));
+      return void this.deps.clipboard.writeText(links.join("\n")).catch(() => {});
+    }
+    if ("Download" in command) {
+      for (const t of command.Download.targets) this.download(t);
+      return;
+    }
+    if ("StartUpdate" in command) return void this.requestUpdate("POST", command.StartUpdate.source);
+    if ("StopUpdate" in command) return void this.requestUpdate("DELETE", command.StopUpdate.source);
+    if ("NotifyUpdate" in command) {
+      const { outcome, source } = command.NotifyUpdate;
+      return this.deps.onNotice({ id: `update-notify-${outcome.toLowerCase()}`, args: { database: source } });
+    }
+    if ("SetLanguage" in command) {
+      this.deps.state.saveLanguage(command.SetLanguage.language);
+      return this.deps.onLanguage(command.SetLanguage.language);
+    }
+    if ("UserMenuAction" in command) {
+      return command.UserMenuAction.item === "SignOut"
+        ? void this.signOut()
+        : this.deps.onNotice({ id: "user-menu-unavailable", args: {} });
+    }
+    // File actions, path checks, local search and sync are native or
+    // search-window/20; the model does not emit them for this platform.
+  }
+
+  private download(t: ActionTarget): void {
+    const path = `api/v1/databases/${encodeURIComponent(t.source)}/content?path=${encodeURIComponent(t.published_path)}&download=1`;
+    this.deps.download(apiUrl(this.deps.base, path), t.published_path.split("/").pop() || t.source);
+  }
+
+  private startSearch(body: Extract<ModelCommand, { StartServerSearch: unknown }>["StartServerSearch"]): void {
+    const key = `${body.generation}:${body.source}`;
+    const controller = new AbortController();
+    this.searches.set(key, controller);
+    void runServerSearch({
+      fetch: this.deps.fetch,
+      base: this.deps.base,
+      generation: body.generation,
+      source: body.source,
+      query: body.query,
+      order: body.order,
+      timeZone: body.time_zone ?? this.timeZoneFallback,
+      signal: controller.signal,
+      emit: (event) => this.send(event),
+      onUnauthorized: () => this.signedOut(),
+    }).finally(() => this.searches.delete(key));
+  }
+
+  private async saveSearch(search: SavedSearch): Promise<void> {
+    const key = savedKey(search);
+    if (search.store === "Local") {
+      this.deps.state.saveLocalSearch(search);
+      return this.send({ SaveSearchStored: { key, id: null } });
+    }
+    try {
+      const path = search.id === null ? "api/v1/saved-searches" : `api/v1/saved-searches/${search.id}`;
+      const response = await this.deps.fetch(apiUrl(this.deps.base, path), {
+        method: search.id === null ? "POST" : "PUT",
+        headers: JSON_WRITE_HEADERS,
+        body: JSON.stringify({ name: search.name, query: search.query, view_settings: search.view_settings }),
+        credentials: "same-origin",
+      });
+      if (response.status === 401) return this.signedOut();
+      if (!response.ok) throw new Error(String(response.status));
+      const saved = (await response.json()) as { id?: number };
+      this.send({ SaveSearchStored: { key, id: saved.id ?? search.id } });
+    } catch {
+      this.send({ SaveSearchFailed: { key } });
+    }
+  }
+
+  /** Starts (POST) or stops (DELETE) the Update of a Database; progress and the outcome arrive as Server events. */
+  private async requestUpdate(method: "POST" | "DELETE", database: string): Promise<void> {
+    try {
+      const response = await this.deps.fetch(apiUrl(this.deps.base, `api/v1/admin/databases/${encodeURIComponent(database)}/update`), {
+        method,
+        headers: WRITE_HEADERS,
+        credentials: "same-origin",
+      });
+      if (response.status === 401) this.signedOut();
+    } catch {
+      // the events say how it went
+    }
+  }
+
+  private async signOut(): Promise<void> {
+    try {
+      await this.deps.fetch(apiUrl(this.deps.base, "api/v1/session"), {
+        method: "DELETE",
+        headers: WRITE_HEADERS,
+        credentials: "same-origin",
+      });
+    } catch {
+      // the session may still be open on the Server; this page is done with it
+    } finally {
+      this.signedOut();
+    }
+  }
+}

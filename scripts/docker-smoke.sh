@@ -4,7 +4,8 @@
 # HTTP, that the process runs as nonroot (65532) by default without changing the
 # ownership of /config, that `docker stop`
 # exits cleanly within the timeout, that /config survives a restart, that with
-# the base path is honoured, and that with PUID/PGID set /config is handed over
+# the base path is honoured, that GET / serves the web app with its security
+# headers (and the base path in its index.html), and that with PUID/PGID set /config is handed over
 # to that user and the process is not root.
 #
 #   scripts/docker-smoke.sh [IMAGE]     (default: build ./Dockerfile as locate64:smoke)
@@ -78,6 +79,24 @@ api "" POST /api/v1/admin/databases/fx/update >/dev/null
 search_finds_needle ""
 token="$(api "" POST /api/v1/tokens '{"name":"smoke"}' | sed -E 's/.*"token":"([^"]+)".*/\1/')"
 
+echo "== web app: GET / serves the app with the CSP"
+page="$(curl -sS -m 10 -f -D "$work/headers" "http://127.0.0.1:$port/")"
+grep -q '<base href="/"' <<<"$page" || { echo "index.html has no base href" >&2; exit 1; }
+grep -q '%LOCATE64_BASE_HREF%' <<<"$page" && { echo "base placeholder not replaced" >&2; exit 1; }
+asset="$(grep -o -m1 'src="\./assets/[^"]*"' <<<"$page" | sed 's/^src="\.\///; s/"$//')"
+[ -n "$asset" ] || { echo "index.html loads no script from assets/" >&2; exit 1; }
+grep -qi "^content-security-policy:.*script-src 'self' 'wasm-unsafe-eval'" "$work/headers" \
+  || { echo "missing Content-Security-Policy on /" >&2; cat "$work/headers" >&2; exit 1; }
+# the model's module is served as WebAssembly (streaming instantiation needs the type)
+# (to a file first: a pipe into `grep -m1` or `grep -q` can end in SIGPIPE under pipefail)
+curl -sS -m 10 -f -o "$work/app.js" "http://127.0.0.1:$port/$asset"
+wasm_asset="$(grep -o -m1 'locate64_wasm_bg-[A-Za-z0-9_-]*\.wasm' "$work/app.js")"
+[ -n "$wasm_asset" ] || { echo "the app's script does not name a .wasm asset" >&2; exit 1; }
+[ "$(curl -sS -m 10 -f -o /dev/null -w '%{content_type}' "http://127.0.0.1:$port/assets/$wasm_asset")" = application/wasm ] \
+  || { echo "$wasm_asset is not served as application/wasm" >&2; exit 1; }
+curl -sS -m 10 -f -o "$work/route.html" "http://127.0.0.1:$port/sign-in-link-invalid"
+grep -q '<base href="/"' "$work/route.html" || { echo "/sign-in-link-invalid does not serve the app" >&2; exit 1; }
+
 echo "== runs as nonroot (65532) by default"
 assert_process_ids() { # uid gid
   local pid
@@ -110,6 +129,9 @@ echo "== base path"
 rm -f "$work/jar"
 start -e LOCATE64_BASE_PATH=/locate
 wait_healthy
+curl -sS -m 10 -f -o "$work/base.html" "http://127.0.0.1:$port/locate/"
+grep -q '<base href="/locate/"' "$work/base.html" \
+  || { echo "index.html under the base path has the wrong base href" >&2; exit 1; }
 api /locate POST /api/v1/session '{"username":"admin","password":"smoke-pw"}' >/dev/null
 search_finds_needle /locate
 docker rm -f "$name" >/dev/null

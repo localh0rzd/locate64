@@ -573,3 +573,86 @@ fn a_folder_becomes_the_preview_target_by_keyboard_like_a_file() {
     assert!(kinds.contains(&locate64_core::EntryKind::Dir));
     assert!(kinds.contains(&locate64_core::EntryKind::File));
 }
+
+// A host that lets the browser (or toolkit) handle keys needs to know which
+// ones the model took, so that it stops only those: Ctrl+V in the Query field
+// is a paste, Ctrl+L is the window's.
+#[test]
+fn the_model_claims_the_keys_it_acts_on_and_leaves_text_editing_to_the_field() {
+    let mut w = window();
+    assert_eq!(w.view().focus, Focus::Query);
+    // text editing belongs to the field
+    for c in ['v', 'x', 'c', 'a', 'z'] {
+        assert!(
+            !w.claims_key(Key::Char(c), CTRL),
+            "Ctrl+{c} in the Query field"
+        );
+    }
+    assert!(!w.claims_key(Key::Up, NONE));
+    assert!(!w.claims_key(Key::Char('a'), NONE), "typing in the field");
+    assert!(!w.claims_key(Key::Space, NONE));
+    // the window's shortcuts and keys
+    for c in ['l', 'b', 'h', 's', '1', '2', '3'] {
+        assert!(w.claims_key(Key::Char(c), CTRL), "Ctrl+{c}");
+    }
+    assert!(w.claims_key(Key::Down, NONE));
+    assert!(w.claims_key(Key::Enter, NONE));
+    assert!(!w.claims_key(Key::Enter, CTRL));
+    assert!(w.claims_key(Key::Escape, NONE));
+
+    press(&mut w, Key::Down, NONE);
+    assert_eq!(w.view().focus, Focus::Results);
+    // in the results Ctrl+C and Ctrl+A are the window's; typing goes to the Query
+    assert!(w.claims_key(Key::Char('c'), CTRL));
+    assert!(w.claims_key(Key::Char('a'), CTRL));
+    assert!(!w.claims_key(Key::Char('v'), CTRL));
+    assert!(w.claims_key(Key::Char('x'), NONE));
+    assert!(w.claims_key(Key::Space, NONE));
+    assert!(w.claims_key(Key::Up, NONE) && w.claims_key(Key::Down, SHIFT));
+    assert!(w.claims_key(Key::Enter, CTRL));
+    assert!(!w.claims_key(Key::Char('x'), META));
+}
+
+#[test]
+fn cmd_replaces_ctrl_for_claims_on_macos() {
+    let w = mac();
+    assert!(w.claims_key(Key::Char('l'), META));
+    assert!(!w.claims_key(Key::Char('l'), CTRL));
+}
+
+// One source of truth: a key the model does not claim changes nothing, in any focus.
+#[test]
+fn an_unclaimed_key_changes_nothing() {
+    let keys = [
+        Key::Char('a'),
+        Key::Char('v'),
+        Key::Char('h'),
+        Key::Char('c'),
+        Key::Space,
+        Key::Up,
+        Key::Down,
+        Key::Enter,
+        Key::Menu,
+        Key::F10,
+        Key::Escape,
+    ];
+    for focus in [Focus::Query, Focus::Results, Focus::Panel] {
+        for key in keys {
+            for modifiers in [NONE, CTRL, SHIFT, META] {
+                let mut w = window();
+                w.send(Ev::FocusChanged(focus));
+                w.drain_commands();
+                if w.claims_key(key, modifiers) {
+                    continue;
+                }
+                let before = w.view();
+                press(&mut w, key, modifiers);
+                assert_eq!(w.view(), before, "{key:?} {modifiers:?} in {focus:?}");
+                assert!(
+                    w.drain_commands().is_empty(),
+                    "{key:?} {modifiers:?} in {focus:?}"
+                );
+            }
+        }
+    }
+}

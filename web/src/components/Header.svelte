@@ -1,0 +1,44 @@
+<script lang="ts">
+  import { t } from "../lib/i18n.svelte";
+  import type { Header, ModelEvent } from "../lib/types";
+
+  let { header, send }: { header: Header; send: (e: ModelEvent) => void } = $props();
+  let open = $state(false);
+</script>
+
+<header class="app-header">
+  <strong class="server-name">{header.server_name ?? "locate64"}</strong>
+  <span class="spacer"></span>
+  <label class="language">
+    <span class="sr-only">{t("ui-language")}</span>
+    <select
+      aria-label={t("ui-language")}
+      onchange={(e) => send({ LanguageChosen: e.currentTarget.value })}
+    >
+      {#each header.languages as choice (choice.language)}
+        <option value={choice.language} selected={choice.selected}>{choice.language.toUpperCase()}</option>
+      {/each}
+    </select>
+  </label>
+  <div class="user-menu">
+    <button type="button" aria-haspopup="menu" aria-expanded={open} onclick={() => (open = !open)}>
+      {t("ui-user-menu")} ▾
+    </button>
+    {#if open}
+      <ul role="menu" class="menu">
+        {#each header.user_menu as item (item)}
+          <li role="none">
+            <button
+              type="button"
+              role="menuitem"
+              onclick={() => {
+                open = false;
+                send({ UserMenuItemChosen: { item, server: null } });
+              }}>{t(`ui-${item}`)}</button
+            >
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  </div>
+</header>

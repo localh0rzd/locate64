@@ -1554,6 +1554,20 @@ fn age_args(secs: u64) -> [(&'static str, MessageArg); 2] {
     ]
 }
 
+/// What a key press does (see `SearchWindow::key_action`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyAction {
+    Cancel,
+    QueryDown,
+    MoveFocus { step: isize, extend: bool },
+    SubmitQuery,
+    Invoke(Action),
+    TogglePreview,
+    ContextMenu { plain_f10: bool },
+    Shortcut(char),
+    Type(char),
+}
+
 /// The search-window model.
 pub struct SearchWindow {
     sources: Vec<SourceState>,
@@ -3094,10 +3108,11 @@ impl SearchWindow {
     }
 
     fn key_pressed(&mut self, key: Key, modifiers: Modifiers) {
-        let command = self.command_modifier(modifiers);
-        let results = self.focus == Focus::Results;
-        match key {
-            Key::Escape => {
+        let Some(action) = self.key_action(key, modifiers) else {
+            return;
+        };
+        match action {
+            KeyAction::Cancel => {
                 if self.context_menu_open {
                     self.context_menu_open = false;
                 } else if self.history_open {
@@ -3108,7 +3123,7 @@ impl SearchWindow {
                     self.focus = Focus::Query;
                 }
             }
-            Key::Down if self.focus == Focus::Query => {
+            KeyAction::QueryDown => {
                 if self.history_open {
                     return; // the dropdown moves its own highlight
                 }
@@ -3119,53 +3134,86 @@ impl SearchWindow {
                     self.move_focus_hit(0, false);
                 }
             }
-            Key::Down | Key::Up if results => {
-                let step = if key == Key::Down { 1 } else { -1 };
-                self.move_focus_hit(step, modifiers.shift);
-            }
-            Key::Enter if self.focus == Focus::Query && !command => {
-                self.handle(SearchWindowEvent::EnterPressed);
-            }
-            Key::Enter if results && command => self.invoke(Action::OpenFolder),
-            Key::Enter if results => self.invoke(Action::Open),
-            Key::Space if results && !command => self.handle(SearchWindowEvent::PreviewToggled),
-            Key::Menu | Key::F10 if results => {
-                let plain_f10 = key == Key::F10 && !modifiers.shift;
+            KeyAction::MoveFocus { step, extend } => self.move_focus_hit(step, extend),
+            KeyAction::SubmitQuery => self.handle(SearchWindowEvent::EnterPressed),
+            KeyAction::Invoke(action) => self.invoke(action),
+            KeyAction::TogglePreview => self.handle(SearchWindowEvent::PreviewToggled),
+            KeyAction::ContextMenu { plain_f10 } => {
                 if !plain_f10 && let Some(hit) = self.focused_hit.clone() {
                     self.handle(SearchWindowEvent::ContextMenuRequested { hit });
                 }
             }
-            Key::Char(c) if command => self.shortcut(c.to_ascii_lowercase()),
-            Key::Char(c)
-                if self.focus != Focus::Query
-                    && !modifiers.meta
-                    && (!modifiers.ctrl || modifiers.alt) =>
-            {
+            KeyAction::Shortcut(c) => self.shortcut(c),
+            KeyAction::Type(c) => {
                 let mut text = self.typed.clone();
                 text.push(c);
                 let end = text.chars().count();
                 self.replace_query(text, end);
             }
-            _ => {}
         }
     }
 
+    /// What a key press does now, or `None` when the model leaves it alone
+    /// (text editing in the Query field: Ctrl+V, Ctrl+A, arrows, typing). The
+    /// one place that decides it: `key_pressed` carries the action out and
+    /// `claims_key` reports whether there is one.
+    fn key_action(&self, key: Key, modifiers: Modifiers) -> Option<KeyAction> {
+        let command = self.command_modifier(modifiers);
+        let results = self.focus == Focus::Results;
+        let query = self.focus == Focus::Query;
+        match key {
+            Key::Escape => Some(KeyAction::Cancel),
+            Key::Down if query => Some(KeyAction::QueryDown),
+            Key::Down | Key::Up if results => Some(KeyAction::MoveFocus {
+                step: if key == Key::Down { 1 } else { -1 },
+                extend: modifiers.shift,
+            }),
+            Key::Enter if query && !command => Some(KeyAction::SubmitQuery),
+            Key::Enter if results && command => Some(KeyAction::Invoke(Action::OpenFolder)),
+            Key::Enter if results => Some(KeyAction::Invoke(Action::Open)),
+            Key::Space if results && !command => Some(KeyAction::TogglePreview),
+            Key::Menu | Key::F10 if results => Some(KeyAction::ContextMenu {
+                plain_f10: key == Key::F10 && !modifiers.shift,
+            }),
+            Key::Char(c) if command => {
+                let c = c.to_ascii_lowercase();
+                match c {
+                    'l' | 'b' | 's' | '1' | '2' | '3' => Some(KeyAction::Shortcut(c)),
+                    'h' if query => Some(KeyAction::Shortcut(c)),
+                    // In the Query field these belong to the text field.
+                    'c' | 'a' if results => Some(KeyAction::Shortcut(c)),
+                    _ => None,
+                }
+            }
+            Key::Char(c) if !query && !modifiers.meta && (!modifiers.ctrl || modifiers.alt) => {
+                Some(KeyAction::Type(c))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the model acts on a key press now: the keys a host must stop
+    /// from also doing their own thing (a browser's Ctrl+L, the character the
+    /// model moves to the Query). Everything else is left to the text field.
+    pub fn claims_key(&self, key: Key, modifiers: Modifiers) -> bool {
+        self.key_action(key, modifiers).is_some()
+    }
+
     /// A Ctrl+letter/digit shortcut (Cmd on macOS).
+    ///
+    /// `key_action` has already decided which letters are shortcuts in which
+    /// focus (`c` and `a` belong to the text field in the Query field).
     fn shortcut(&mut self, c: char) {
-        let focus = self.focus;
         match c {
             'l' => self.focus = Focus::Query,
             'b' => self.handle(SearchWindowEvent::SidebarToggled),
-            'h' if focus == Focus::Query => {
-                self.handle(SearchWindowEvent::HistoryRequested);
-            }
+            'h' => self.handle(SearchWindowEvent::HistoryRequested),
             's' => self.save_search(None, SavedSearchStore::Local),
             '1' => self.handle(SearchWindowEvent::ViewSwitched(ViewMode::Details)),
             '2' => self.handle(SearchWindowEvent::ViewSwitched(ViewMode::List)),
             '3' => self.handle(SearchWindowEvent::ViewSwitched(ViewMode::Thumbnails)),
-            // In the Query field these belong to the text field.
-            'c' if focus == Focus::Results => self.invoke(Action::CopyPath),
-            'a' if focus == Focus::Results => self.handle(SearchWindowEvent::SelectAll),
+            'c' => self.invoke(Action::CopyPath),
+            'a' => self.handle(SearchWindowEvent::SelectAll),
             _ => {}
         }
     }

@@ -1,0 +1,236 @@
+<script lang="ts">
+  import { untrack } from "svelte";
+  import { formatDate, highlight } from "../lib/format";
+  import { hitKey, sameHit } from "../lib/ids";
+  import { m, page, t } from "../lib/i18n.svelte";
+  import { apiUrl } from "../lib/base";
+  import type { Column, ModelEvent, Row, ViewState } from "../lib/types";
+
+  let { view, send, base }: { view: ViewState; send: (e: ModelEvent) => void; base: string } = $props();
+
+  const ROW_H = 28;
+  const OVERSCAN = 6;
+  const OPTIONAL: Column[] = ["created", "ext", "type", "flags"];
+
+  let scroller: HTMLDivElement | undefined = $state();
+  let viewportH = $state(600);
+  let viewportW = $state(800);
+  let scrollTop = $state(0);
+  let columnMenu = $state(false);
+  let menuAt = $state({ x: 0, y: 0 });
+
+  const thumbs = $derived(view.view_mode === "thumbnails");
+  const cell = $derived((view.thumbnail_size ?? 128) + 36);
+  const perRow = $derived(thumbs ? Math.max(1, Math.floor(viewportW / cell)) : 1);
+  const lineH = $derived(thumbs ? cell : ROW_H);
+  const lines = $derived(Math.ceil(view.rows.length / perRow));
+  const firstLine = $derived(Math.max(0, Math.floor(scrollTop / lineH) - OVERSCAN));
+  const lastLine = $derived(Math.min(lines, Math.ceil((scrollTop + viewportH) / lineH) + OVERSCAN));
+  const visible = $derived(view.rows.slice(firstLine * perRow, lastLine * perRow));
+  const topRow = $derived(Math.floor(scrollTop / lineH) * perRow);
+  const gridColumns = $derived(
+    [
+      "minmax(160px, 2fr)",
+      ...view.columns.slice(1).map((c) => (c === "path" ? "minmax(120px, 3fr)" : c === "size" ? "90px" : c === "modified" ? "150px" : "80px")),
+      ...(view.show_source_column ? ["150px"] : []),
+    ].join(" "),
+  );
+
+  // Reported when it changes; the report itself must not re-run the effect.
+  let lastReported = "";
+  $effect(() => {
+    const top_row = topRow;
+    const visible_rows = Math.ceil(viewportH / lineH) * perRow;
+    const key = `${top_row}:${visible_rows}`;
+    if (key === lastReported) return;
+    lastReported = key;
+    untrack(() => send({ ScrollPositionChanged: { top_row, visible_rows } }));
+  });
+
+  // The model moves the scroll position to keep the anchor row still.
+  $effect(() => {
+    if (scroller && view.scroll_top !== topRow) scroller.scrollTop = Math.floor(view.scroll_top / perRow) * lineH;
+  });
+
+  function click(e: MouseEvent, row: Row) {
+    send({ HitClicked: { hit: hitKey(row), modifier: e.shiftKey ? "Range" : e.ctrlKey || e.metaKey ? "Toggle" : "Plain" } });
+  }
+  function context(e: MouseEvent, row: Row) {
+    e.preventDefault();
+    menuAt = { x: e.clientX, y: e.clientY };
+    send({ ContextMenuRequested: { hit: hitKey(row) } });
+  }
+  function sortMark(column: Column): string {
+    if (typeof view.sort === "string" || view.sort.key !== column) return "";
+    return view.sort.direction === "asc" ? " ▲" : " ▼";
+  }
+  function icon(row: Row): string {
+    return row.hit.type === "dir" ? "📁" : row.hit.type === "link" ? "🔗" : "📄";
+  }
+  function thumbUrl(row: Row): string {
+    const p = `api/v1/databases/${encodeURIComponent(row.source)}/thumbnail?path=${encodeURIComponent(row.hit.path)}&size=${view.thumbnail_bucket ?? 128}`;
+    return apiUrl(base, p);
+  }
+  function cell_text(row: Row, column: Column): string {
+    switch (column) {
+      case "size":
+        return row.display.size;
+      case "modified":
+        return formatDate(page.language, row.hit.mtime);
+      case "created":
+        return row.hit.btime === null ? "" : formatDate(page.language, row.hit.btime);
+      case "ext":
+        return row.display.ext;
+      case "type":
+        return row.display.type;
+      case "flags":
+        return row.display.flags;
+      default:
+        return "";
+    }
+  }
+
+  export function focus() {
+    scroller?.focus();
+  }
+  /** Whether `element` is inside the list. */
+  export function owns(element: Element | null): boolean {
+    return element !== null && !!scroller?.contains(element);
+  }
+</script>
+
+{#snippet marked(text: string, ranges: [number, number][])}
+  {#each highlight(text, ranges) as run, i (i)}{#if run.match}<mark>{run.text}</mark>{:else}{run.text}{/if}{/each}
+{/snippet}
+
+{#snippet nameCell(row: Row)}
+  <span class="icon" aria-hidden="true">{icon(row)}</span>
+  <span class="name">{@render marked(row.hit.name, row.hit.name_match_ranges)}</span>
+  {#if row.hit.matched_via_folded_name}
+    <span class="folded" title={t("ui-folded-match", { name: row.hit.folded_name ?? "" })}>≈</span>
+  {/if}
+{/snippet}
+
+<div class="results" class:thumbnails={thumbs}>
+  {#if view.view_mode === "details"}
+    <div class="details-header row-grid" role="row" style:grid-template-columns={gridColumns}>
+      {#each view.columns as column (column)}
+        <button type="button" role="columnheader" class="column-header" onclick={() => send({ ColumnClicked: column })}>
+          {t(`ui-col-${column}`)}{sortMark(column)}
+        </button>
+      {/each}
+      {#if view.show_source_column}<span role="columnheader" class="column-header">{t("ui-col-source")}</span>{/if}
+      <span class="header-tools">
+        {#if view.sort !== "ranked"}<button type="button" class="small" onclick={() => send("SortReset")}>{t("ui-ranked")}</button>{/if}
+        <button type="button" class="small" aria-haspopup="menu" aria-expanded={columnMenu} onclick={() => (columnMenu = !columnMenu)}>{t("ui-add-column")}</button>
+        {#if columnMenu}
+          <ul class="menu popover" role="menu">
+            {#each OPTIONAL as column (column)}
+              <li role="none">
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={view.columns.includes(column)}
+                    onchange={(e) => send(e.currentTarget.checked ? { ColumnAdded: column } : { ColumnRemoved: column })}
+                  />
+                  {t(`ui-col-${column}`)}
+                </label>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </span>
+    </div>
+  {/if}
+  <div
+    class="scroller"
+    role="listbox"
+    aria-multiselectable="true"
+    aria-label={t("ui-hits")}
+    tabindex="0"
+    bind:this={scroller}
+    bind:clientHeight={viewportH}
+    bind:clientWidth={viewportW}
+    onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}
+    onfocus={() => send({ FocusChanged: "Results" })}
+  >
+    <div class="spacer" style:height="{lines * lineH}px">
+      <div class="window" class:grid={thumbs} style:transform="translateY({firstLine * lineH}px)" style:grid-template-columns={thumbs ? `repeat(${perRow}, ${cell}px)` : undefined}>
+        {#each visible as row (row.source + "\u0000" + row.hit.path)}
+          {#if thumbs}
+            <div
+              role="option"
+              aria-selected={row.selected}
+              tabindex="-1"
+              class="thumb"
+              class:selected={row.selected}
+              class:focused={sameHit(row, view.focused_hit)}
+              style:width="{cell}px"
+              style:height="{cell}px"
+              onclick={(e) => click(e, row)}
+              onkeydown={() => {}}
+              oncontextmenu={(e) => context(e, row)}
+            >
+              <span class="thumb-image">
+                <span class="icon" aria-hidden="true">{icon(row)}</span>
+                {#if row.hit.type === "file"}
+                  <img src={thumbUrl(row)} alt="" loading="lazy" onerror={(e) => e.currentTarget.remove()} />
+                {/if}
+              </span>
+              <span class="name">{@render marked(row.hit.name, row.hit.name_match_ranges)}</span>
+            </div>
+          {:else}
+            <div
+              role="option"
+              aria-selected={row.selected}
+              tabindex="-1"
+              class="row row-grid"
+              class:selected={row.selected}
+              class:focused={sameHit(row, view.focused_hit)}
+              style:height="{ROW_H}px"
+              style:grid-template-columns={view.view_mode === "details" ? gridColumns : undefined}
+              onclick={(e) => click(e, row)}
+              onkeydown={() => {}}
+              oncontextmenu={(e) => context(e, row)}
+            >
+              {#if view.view_mode === "details"}
+                {#each view.columns as column (column)}
+                  {#if column === "name"}
+                    <span class="cell name-cell">{@render nameCell(row)}</span>
+                  {:else if column === "path"}
+                    <span class="cell path-cell" title={row.remapped ? t("ui-published-path", { path: row.hit.path }) : row.path}>{@render marked(row.path, row.path_ranges)}</span>
+                  {:else}
+                    <span class="cell">{cell_text(row, column)}</span>
+                  {/if}
+                {/each}
+                {#if view.show_source_column}<span class="cell">{row.source_name}</span>{/if}
+              {:else}
+                <span class="cell name-cell">{@render nameCell(row)}</span>
+                <span class="cell path-cell">{row.path}</span>
+              {/if}
+            </div>
+          {/if}
+        {/each}
+      </div>
+    </div>
+  </div>
+  {#if view.new_above > 0}
+    <button type="button" class="new-above" onclick={() => send("NewAboveActivated")}>{t("ui-new-above", { count: view.new_above })}</button>
+  {/if}
+  {#if view.context_menu_open}
+    <ul class="menu context-menu" role="menu" style:left="{menuAt.x}px" style:top="{menuAt.y}px">
+      {#each view.context_menu as item (item.action)}
+        <li role="none">
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!item.enabled}
+            title={item.disabled_reason ? m(item.disabled_reason) : undefined}
+            onclick={() => send({ ActionInvoked: item.action })}>{t(`ui-${item.action}`)}</button
+          >
+        </li>
+      {/each}
+      <li role="none"><button type="button" role="menuitem" onclick={() => send("ContextMenuDismissed")}>{t("ui-cancel")}</button></li>
+    </ul>
+  {/if}
+</div>

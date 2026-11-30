@@ -26,6 +26,44 @@ the embedded list changed).
 After first creating `web/dist`, touch `crates/locate64-server/build.rs` if
 cargo does not pick it up.
 
+## The app (Svelte + Vite + TypeScript)
+
+Needs Node 22+ (developed on 26), the Rust `wasm32-unknown-unknown` target and
+the `wasm-bindgen` CLI (see below).
+
+```sh
+cd web
+npm ci
+npm run build   # scripts/build-wasm.sh, then vite build -> web/dist
+npm test        # vitest (jsdom); tests/render.test.ts runs the real model, so it needs `npm run wasm` once
+npm run check   # svelte-check
+npm run dev     # Vite dev server; run `npm run wasm` first. API calls go to the dev origin, so proxy /api yourself or use the built bundle
+```
+
+Layout: `src/lib/host.ts` executes the model's commands (timers, Server search
+with NDJSON and AbortController, SSE, clipboard, downloads, `locate64://`
+links, localStorage for view settings, History and local Saved searches);
+`src/lib/search.ts` and `ndjson.ts` are the Server search; `platform.ts`
+builds `Platform`; `messages.ts` is the text table for the model's message ids
+(there are no shared Fluent catalogs yet); `src/components/` only render the
+`ViewState` and forward input as events. Nothing in Svelte sorts, derives
+chips or decides what is enabled.
+
+Keys: one window-level handler (`Search.svelte`) sends every key press to the model, wherever the page's focus is, except those of a text field of its own (the chip value, the sign-in fields, the language select) and Enter/Space on a button (`Host.pressKey`, mirroring native's
+`Keyboard::route`: the History highlight and Tab on a suggestion live in the
+host, as they do natively), and the page stops the browser's own handling only
+when `claims_key` says the model took the key. After every view the page moves its focus to the region `view.focus` names
+(Query, results list, sidebar) unless it is already there or in a text field of
+its own.
+
+`LOCATE64_REQUIRE_WEB_DIST=1 cargo test -p locate64-server --test integration
+web_app` fails instead of skipping when `web/dist` is not built.
+
+Every API call is resolved against `document.baseURI` (the `<base href>` the
+Server fills in). `vite.config.ts` builds with `base: "./"`, no modulepreload
+polyfill and no inlined assets, so `dist/index.html` has no inline script or
+style. Dynamic sizes use `style:` directives (CSSOM), never `style=` markup.
+
 ## The model in the browser (`locate64-wasm`)
 
 All search-window behaviour is the Rust model in `locate64-core`; the browser
@@ -62,7 +100,15 @@ const view = JSON.parse(model.view());
   `SearchWindowEvent` and returns the `SearchWindowCommand`s it caused, a JSON
   array the host executes (and answers with further events).
 - `model.view() -> viewJson`: the current `ViewState`.
-- All three throw an `Error` on malformed JSON or an unknown event; the model
+- `model.claims_key(keyPressedEventJson) -> bool`: whether the model acts on
+  that key now (ask before `dispatch`). The host calls `preventDefault` only
+  for those keys; paste, copy and select-all in the Query field are not
+  claimed, Ctrl+L and typing while the results have focus are.
+- `view()` adds to core's `ViewState`: each row's `display` (`size`, `ext`,
+  `type`, `flags`, the texts native shows), `preview_target.display`,
+  `elapsed_text` and `thumbnail_bucket` (128, 256 or 512: what the Server's
+  thumbnail endpoint accepts for the Thumbnails size).
+- `dispatch`, `view` and `claims_key` throw an `Error` on malformed JSON or an unknown event; the model
   is left unchanged.
 
 `ViewSettings`, `Order`, `ViewMode`, `Column` and a Saved search's `view_settings`

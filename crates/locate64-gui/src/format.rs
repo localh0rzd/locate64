@@ -1,7 +1,6 @@
 //! What the results table and empty state show, as plain text.
 
 use chrono::{FixedOffset, Local, Locale, TimeZone};
-use locate64_core::TransformPreset;
 use locate64_core::search_window::{
     Message, MessageArg, Row, Sidebar, SourceHealth, SourceId, SourceRow, UserMenuItem, ViewState,
 };
@@ -9,6 +8,7 @@ use locate64_core::settings_window::{
     AccessEffect, AccessPermission, ConnectionFailure, ConnectionStatus, PreviewAccess,
     PreviewNodeKind, ServerUpdateState, TRANSFORM_CHOICES,
 };
+use locate64_core::{TransformPreset, duration_ms_text, duration_text, size_text};
 
 /// The text cells of one result row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,26 +33,6 @@ pub fn row_cells(row: &Row) -> RowCells {
 /// The Start panel has its own content (`views::start_cells`).
 pub fn empty_state_text(view: &ViewState) -> Option<String> {
     view.notice.as_ref().map(message_text)
-}
-
-/// A size such as `1.5 KiB`; empty when there is none.
-pub fn size_text(size: Option<u64>) -> String {
-    let Some(bytes) = size else {
-        return String::new();
-    };
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut value = bytes as f64;
-    let mut unit = "B";
-    for next in ["KiB", "MiB", "GiB", "TiB", "PiB"] {
-        value /= 1024.0;
-        unit = next;
-        if value < 1024.0 {
-            break;
-        }
-    }
-    format!("{value:.1} {unit}")
 }
 
 /// The `chrono` locale for an OS locale string such as `de_DE.UTF-8`,
@@ -370,17 +350,6 @@ pub fn count_text(n: u64) -> String {
     out
 }
 
-/// A duration in milliseconds: tenths of a second under a minute (`3.2 s`),
-/// else as `duration_text`.
-// TODO(fluent)
-pub fn duration_ms_text(ms: u64) -> String {
-    if ms < 60_000 {
-        format!("{:.1} s", ms as f64 / 1000.0)
-    } else {
-        duration_text(ms / 1000)
-    }
-}
-
 /// The "last Update" line of Settings.
 // TODO(fluent)
 pub fn last_update_text(
@@ -673,18 +642,6 @@ pub fn database_form_title(editing: Option<&str>) -> String {
 // TODO(fluent)
 pub fn more_errors_text(more: usize) -> String {
     format!("\u{2026} and {more} more")
-}
-
-/// `42` as `42 s`, `185` as `3 min 05 s`, `3720` as `1 h 02 min`.
-// TODO(fluent)
-pub fn duration_text(seconds: u64) -> String {
-    if seconds < 60 {
-        format!("{seconds} s")
-    } else if seconds < 3600 {
-        format!("{} min {:02} s", seconds / 60, seconds % 60)
-    } else {
-        format!("{} h {:02} min", seconds / 3600, seconds % 3600 / 60)
-    }
 }
 
 /// English text of a Query error message.

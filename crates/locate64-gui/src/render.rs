@@ -9,7 +9,7 @@ use locate64_core::search_window::{
     SearchWindowEvent, ViewState,
 };
 
-use locate64_core::{Direction, EntryKind, Order};
+use locate64_core::{Direction, Order};
 use std::ops::Range;
 
 /// A run of text, highlighted or not.
@@ -288,25 +288,8 @@ fn extra_cell(hit: &Hit, column: Column) -> String {
         Column::Created => hit.btime().map(modified_text).unwrap_or_default(),
         Column::Ext => hit.ext().unwrap_or_default().to_string(),
         // TODO(fluent): Type and Flags names.
-        Column::Type => match hit.kind() {
-            EntryKind::File => "file",
-            EntryKind::Dir => "folder",
-            EntryKind::Link => "link",
-        }
-        .to_string(),
-        Column::Flags => {
-            let f = hit.flags();
-            [
-                (f.hidden, "hidden"),
-                (f.system, "system"),
-                (f.readonly, "readonly"),
-                (f.symlink, "symlink"),
-            ]
-            .into_iter()
-            .filter_map(|(on, name)| on.then_some(name))
-            .collect::<Vec<_>>()
-            .join(", ")
-        }
+        Column::Type => locate64_core::hit_type_text(hit).to_string(),
+        Column::Flags => locate64_core::hit_flags_text(hit),
         Column::Name | Column::Path | Column::Size | Column::Modified => String::new(),
     }
 }

@@ -10,6 +10,7 @@ mod config;
 #[cfg(feature = "content")]
 pub mod content;
 mod databases;
+mod display;
 mod exclude;
 pub use exclude::{ExclusionMatcher, ExclusionProblem, compile_exclusions};
 mod fingerprint;
@@ -49,6 +50,10 @@ pub use config::{
 #[cfg(feature = "native")]
 pub use config::{ConfigLoadError, default_config_path, default_thumbnail_cache_dir};
 pub use databases::{CountResults, Databases, SearchResults, SearchWarning, StreamOutcome};
+pub use display::{
+    THUMBNAIL_BUCKETS, duration_ms_text, duration_text, hit_flags_text, hit_type_text, size_text,
+    thumbnail_bucket_for,
+};
 pub use fingerprint::Fingerprint;
 #[cfg(feature = "native")]
 pub use fsutil::{WriteMode, replace_user_file};
