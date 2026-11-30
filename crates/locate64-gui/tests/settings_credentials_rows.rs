@@ -297,53 +297,56 @@ fn with_link() -> SettingsWindow {
 }
 
 #[test]
-fn a_sign_in_link_is_shown_with_its_url_and_expiry_until_dismissed() {
+fn a_sign_in_link_opens_a_dialog_with_its_url_and_expiry_until_dismissed() {
     let mut w = with_link();
     let mut ui = CredentialsUi::default();
+    // the link is no row of the Settings page: only the dialog shows it
     let lines = ui.lines(&w.view());
-    // the dialog comes right after the Server's title
-    assert_eq!(lines[1].0.row, CredRow::Link);
-    let link = line(&lines, CredRow::Link);
-    assert_eq!(link.kind, CredKind::Link);
-    assert_eq!(link.text, "http://srv.test/sign-in?t=abc");
+    assert_eq!(lines.len(), 3); // the Server and its two Users, nothing else
+    assert_eq!(lines[1].0.row, CredRow::User("admin".into()));
+    let (at, link) = ui.link_dialog(&w.view()).expect("a dialog");
+    assert_eq!(at.server, SRV);
+    assert_eq!(link.url, "http://srv.test/sign-in?t=abc");
     assert_eq!(link.prompt, "Sign-in link for ann");
     assert_eq!(
         link.note,
         "Works once, until 2027-01-15 08:10. It is not shown again."
     );
     assert_eq!(
-        act(&mut ui, &w, CredRow::Link, CredAct::Dismiss),
+        ui.act(&at, CredAct::Dismiss, &w.view()),
         Some(Ev::AdminSignInLinkDismissed { server: SRV.into() })
     );
     w.send(Ev::AdminSignInLinkDismissed { server: SRV.into() });
-    assert!(!kinds(&ui.lines(&w.view())).contains(&CredKind::Link));
+    assert!(ui.link_dialog(&w.view()).is_none());
+}
+
+#[test]
+fn no_dialog_while_no_link_was_made() {
+    let w = listed();
+    assert!(CredentialsUi::default().link_dialog(&w.view()).is_none());
 }
 
 #[test]
 fn copying_the_link_puts_its_url_on_the_clipboard_and_says_how_it_went() {
     let mut w = with_link();
     let mut ui = CredentialsUi::default();
-    ui.lines(&w.view());
     let mut put = Vec::new();
     ui.copy(&target(CredRow::Link), &w.view(), |t| {
         put.push(t.to_string());
         true
     });
     assert_eq!(put, ["http://srv.test/sign-in?t=abc"]);
-    assert_eq!(
-        line(&ui.lines(&w.view()), CredRow::Link).copy_note,
-        "Copied."
-    );
+    assert_eq!(ui.link_dialog(&w.view()).unwrap().1.copy_note, "Copied.");
     ui.copy(&target(CredRow::Link), &w.view(), |_| false);
     assert_eq!(
-        line(&ui.lines(&w.view()), CredRow::Link).copy_note,
+        ui.link_dialog(&w.view()).unwrap().1.copy_note,
         "The clipboard is not available."
     );
     // the note goes with the link
     w.send(Ev::AdminSignInLinkDismissed { server: SRV.into() });
-    ui.lines(&w.view());
-    w = with_link();
-    assert_eq!(line(&ui.lines(&w.view()), CredRow::Link).copy_note, "");
+    assert!(ui.link_dialog(&w.view()).is_none());
+    make_link(&mut w, SRV, "ann", "another", 1_800_000_600);
+    assert_eq!(ui.link_dialog(&w.view()).unwrap().1.copy_note, "");
 }
 
 fn headings(lines: &[(CredRef, CredLine)]) -> Vec<&str> {
@@ -388,4 +391,110 @@ fn an_error_with_no_user_chosen_is_shown_after_the_server_line() {
     let lines = CredentialsUi::default().lines(&w.view());
     assert_eq!(lines[1].0.row, CredRow::Error);
     assert_eq!(lines[1].1.error, "The Server could not be reached.");
+}
+
+const SRV2: &str = "http://two.test";
+
+/// Two administered Servers, each listing admin, ann and bob.
+fn two_servers() -> SettingsWindow {
+    let doc = format!(
+        "{DOC}[servers.\"{SRV2}\"]\nusername = \"admin\"\ntoken_storage = \"file\"\n"
+    );
+    let mut w = SettingsWindow::new(
+        &doc,
+        Platform {
+            admin_servers: vec![SRV.into(), SRV2.into()],
+            ..Platform::default()
+        },
+    )
+    .unwrap();
+    for server in [SRV, SRV2] {
+        w.send(Ev::AdminResponded {
+            server: server.into(),
+            call: AdminAction::ListUsers.call(),
+            result: Ok(AdminOutcome::Users(vec![
+                user("admin", true),
+                user("ann", false),
+                user("bob", false),
+            ])),
+        });
+    }
+    w.drain_commands();
+    w
+}
+
+/// A link for `who` on `server`, as the Server answers it.
+fn make_link(w: &mut SettingsWindow, server: &str, who: &str, token: &str, expires: u64) {
+    w.send(Ev::AdminSignInLinkRequested {
+        server: server.into(),
+        user: who.into(),
+    });
+    let action = AdminAction::Credentials(CredentialAction::CreateSignInLink { user: who.into() });
+    w.send(Ev::AdminResponded {
+        server: server.into(),
+        call: action.call(),
+        result: Ok(AdminOutcome::SignInLink {
+            path: format!("/sign-in?t={token}"),
+            expires,
+        }),
+    });
+}
+
+#[test]
+fn with_two_servers_the_first_links_dialog_shows_and_then_the_second() {
+    let mut w = two_servers();
+    make_link(&mut w, SRV2, "bob", "two", 1_800_000_900);
+    make_link(&mut w, SRV, "ann", "one", 1_800_000_600);
+    let ui = CredentialsUi::default();
+    let (at, d) = ui.link_dialog(&w.view()).unwrap();
+    assert_eq!(at.server, SRV);
+    assert_eq!(d.url, "http://srv.test/sign-in?t=one");
+    // Close on the dialog's own ref ends that Server's link, not the other
+    let mut ui = ui;
+    assert_eq!(
+        ui.act(&at, CredAct::Dismiss, &w.view()),
+        Some(Ev::AdminSignInLinkDismissed { server: SRV.into() })
+    );
+    w.send(Ev::AdminSignInLinkDismissed { server: SRV.into() });
+    let (at, d) = ui.link_dialog(&w.view()).unwrap();
+    assert_eq!(at.server, SRV2);
+    assert_eq!(d.url, "http://two.test/sign-in?t=two");
+    assert_eq!(d.prompt, "Sign-in link for bob");
+    assert_eq!(
+        ui.act(&at, CredAct::Dismiss, &w.view()),
+        Some(Ev::AdminSignInLinkDismissed {
+            server: SRV2.into()
+        })
+    );
+    w.send(Ev::AdminSignInLinkDismissed {
+        server: SRV2.into(),
+    });
+    assert!(ui.link_dialog(&w.view()).is_none());
+}
+
+#[test]
+fn a_replaced_link_shows_with_no_copy_note_of_the_old_one() {
+    let mut w = two_servers();
+    let mut ui = CredentialsUi::default();
+    make_link(&mut w, SRV, "ann", "old", 1_800_000_600);
+    ui.copy(&target(CredRow::Link), &w.view(), |_| true);
+    assert_eq!(ui.link_dialog(&w.view()).unwrap().1.copy_note, "Copied.");
+    make_link(&mut w, SRV, "bob", "new", 1_800_000_700);
+    let (_, d) = ui.link_dialog(&w.view()).unwrap();
+    assert_eq!(d.url, "http://srv.test/sign-in?t=new");
+    assert_eq!(d.prompt, "Sign-in link for bob");
+    assert_eq!(d.copy_note, "");
+}
+
+#[test]
+fn choosing_another_user_closes_the_dialog() {
+    let mut w = two_servers();
+    make_link(&mut w, SRV, "ann", "one", 1_800_000_600);
+    let ui = CredentialsUi::default();
+    assert!(ui.link_dialog(&w.view()).is_some());
+    w.send(Ev::AdminCredentialsRequested {
+        server: SRV.into(),
+        user: "bob".into(),
+    });
+    assert!(ui.link_dialog(&w.view()).is_none());
 }

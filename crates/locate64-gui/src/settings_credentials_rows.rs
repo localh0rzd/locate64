@@ -34,11 +34,9 @@ pub enum CredKind {
     Token = 5,
     /// A session with its End button.
     Session = 6,
-    /// The one-time sign-in link's dialog.
-    Link = 7,
 }
 
-/// What a line stands for.
+/// What a line, or the sign-in link's dialog (`Link`), stands for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CredRow {
     Server,
@@ -53,7 +51,7 @@ pub enum CredRow {
     Link,
 }
 
-/// A line and the Server it belongs to.
+/// A line (or the dialog) and the Server it belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredRef {
     pub server: String,
@@ -65,16 +63,12 @@ pub struct CredRef {
 pub struct CredLine {
     pub kind: CredKind,
     /// The Server's URL, the User's name, the token's name, "Session 3", a
-    /// heading or note, or the link's URL.
+    /// heading or note.
     pub text: String,
-    /// A date, or the link's expiry.
+    /// A date.
     pub note: String,
     /// The Error line's text.
     pub error: String,
-    /// The dialog's title.
-    pub prompt: String,
-    /// The outcome of the last copy of the link.
-    pub copy_note: String,
     /// On a User line: their tokens and sessions are the ones shown (the
     /// control is then the Refresh), and are being listed when `busy`.
     pub selected: bool,
@@ -91,8 +85,6 @@ fn line(kind: CredKind) -> CredLine {
         text: String::new(),
         note: String::new(),
         error: String::new(),
-        prompt: String::new(),
-        copy_note: String::new(),
         selected: false,
         busy: false,
         can_link: false,
@@ -116,9 +108,21 @@ pub enum CredAct {
 /// The clipboard note of the last copy of one link.
 #[derive(Debug)]
 struct Copied {
-    user: String,
-    expires: u64,
+    /// The link that was copied: its URL is its identity.
+    url: String,
     ok: bool,
+}
+
+/// What the sign-in link's dialog shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignInLinkDialogData {
+    /// The dialog's title, naming the User.
+    pub prompt: String,
+    pub url: String,
+    /// When the link expires, and that it is shown once.
+    pub note: String,
+    /// The outcome of the last copy of this link; empty before any.
+    pub copy_note: String,
 }
 
 /// What the credentials part keeps between renders: the outcome of a copy.
@@ -128,13 +132,9 @@ pub struct CredentialsUi {
 }
 
 impl CredentialsUi {
-    /// The lines of every administered Server, in display order.
+    /// The lines of every administered Server, in display order. The
+    /// sign-in link is not one of them: see [`Self::link_dialog`].
     pub fn lines(&mut self, view: &ViewState) -> Vec<(CredRef, CredLine)> {
-        self.copied.retain(|server, c| {
-            server_of(view, server)
-                .and_then(|s| s.credentials.sign_in_link.as_ref())
-                .is_some_and(|l| l.user == c.user && l.expires == c.expires)
-        });
         let mut out = Vec::new();
         for s in view.admin.iter().flat_map(|a| &a.servers) {
             let mut push = |row: CredRow, l: CredLine| {
@@ -162,28 +162,6 @@ impl CredentialsUi {
                     CredLine {
                         error: message_text(error),
                         ..line(CredKind::Error)
-                    },
-                );
-            }
-            if let Some(link) = &c.sign_in_link {
-                push(
-                    CredRow::Link,
-                    CredLine {
-                        text: link.url.clone(),
-                        note: sign_in_link_expiry_text(link.expires),
-                        prompt: sign_in_link_title(&link.user),
-                        copy_note: self
-                            .copied
-                            .get(&s.server)
-                            .map(|c| {
-                                if c.ok {
-                                    CREDENTIALS_COPIED.to_string()
-                                } else {
-                                    message_text(&Message::plain("action-error-copy-failed"))
-                                }
-                            })
-                            .unwrap_or_default(),
-                        ..line(CredKind::Link)
                     },
                 );
             }
@@ -270,6 +248,41 @@ impl CredentialsUi {
         out
     }
 
+    /// The sign-in link to show in its own dialog window (the first Server's
+    /// that has one) and what its buttons act on. It only reads: the copy
+    /// note shows only if it was made for this very link.
+    pub fn link_dialog(&self, view: &ViewState) -> Option<(CredRef, SignInLinkDialogData)> {
+        let (server, link) = view
+            .admin
+            .iter()
+            .flat_map(|a| &a.servers)
+            .find_map(|s| s.credentials.sign_in_link.as_ref().map(|l| (&s.server, l)))?;
+        let copy_note = self
+            .copied
+            .get(server)
+            .filter(|c| c.url == link.url)
+            .map(|c| {
+                if c.ok {
+                    CREDENTIALS_COPIED.to_string()
+                } else {
+                    message_text(&Message::plain("action-error-copy-failed"))
+                }
+            })
+            .unwrap_or_default();
+        Some((
+            CredRef {
+                server: server.clone(),
+                row: CredRow::Link,
+            },
+            SignInLinkDialogData {
+                prompt: sign_in_link_title(&link.user),
+                url: link.url.clone(),
+                note: sign_in_link_expiry_text(link.expires),
+                copy_note,
+            },
+        ))
+    }
+
     /// What the control `act` on the line `target` does: the model event it
     /// stands for.
     pub fn act(&mut self, target: &CredRef, act: CredAct, view: &ViewState) -> Option<Ev> {
@@ -311,11 +324,16 @@ impl CredentialsUi {
             return;
         };
         let ok = put(&link.url);
+        // notes of links that are gone go with them
+        self.copied.retain(|server, c| {
+            server_of(view, server)
+                .and_then(|s| s.credentials.sign_in_link.as_ref())
+                .is_some_and(|l| l.url == c.url)
+        });
         self.copied.insert(
             target.server.clone(),
             Copied {
-                user: link.user.clone(),
-                expires: link.expires,
+                url: link.url.clone(),
                 ok,
             },
         );

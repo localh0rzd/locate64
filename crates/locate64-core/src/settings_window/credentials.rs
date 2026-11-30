@@ -14,7 +14,7 @@
 //! Refresh) `AdminCredentialsRequested`; a token row's revoke button
 //! `AdminTokenRevoked`; a session row's end button `AdminSessionEnded`; the
 //! "Sign-in link" button `AdminSignInLinkRequested`; closing the link's
-//! dialog `AdminSignInLinkDismissed`. After a revoke or end the list is
+//! dialog window `AdminSignInLinkDismissed`. After a revoke or end the list is
 //! fetched again.
 //!
 //! The link is shown once: the Server returns its value only in the answer

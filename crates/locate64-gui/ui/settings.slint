@@ -35,18 +35,16 @@ export struct UserLineData {
 
 // Which controls a line of the Server administration tokens, sessions and
 // sign-in links part has (see settings_credentials_rows.rs).
-export enum CredKind { server, user, error, heading, note, token, session, link }
+export enum CredKind { server, user, error, heading, note, token, session }
 
 // What a button of such a line asks for.
-export enum CredAct { open, remove, sign-in-link, dismiss, copy }
+export enum CredAct { open, remove, sign-in-link }
 
 export struct CredLineData {
     kind: CredKind,
     text: string,
     note: string,
     error: string,
-    prompt: string,
-    copy-note: string,
     selected: bool,
     busy: bool,
     can-link: bool,
@@ -278,6 +276,37 @@ export struct ServerRowData {
     test-enabled: bool,
     sign-out-enabled: bool,
     remove-enabled: bool,
+}
+
+// The one-time sign-in link an Admin made for a User: a small window owned
+// by the Settings window, shown while the model has the link.
+export component SignInLinkDialog inherits Window {
+    title: "Sign-in link";
+    background: Pal.window;
+    in property <bool> dark;
+    init => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    changed dark => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    preferred-width: 420px;
+    in property <string> prompt;
+    in property <string> url;
+    in property <string> note;
+    in property <string> copy-note;
+    callback copy();
+    callback dismiss();
+    VerticalLayout {
+        padding: 12px;
+        spacing: 6px;
+        Text { text: root.prompt; font-weight: 700; wrap: word-wrap; }
+        Text { text: root.url; wrap: word-wrap; }
+        Text { text: root.note; font-size: 11px; color: Pal.muted; wrap: word-wrap; }
+        HorizontalLayout {
+            spacing: 6px;
+            Button { text: "Copy"; clicked => { root.copy(); } }
+            Button { text: "Close"; primary: true; clicked => { root.dismiss(); } }
+        }
+        // Its own line, always laid out, so Copy and Close never move when it appears.
+        Text { text: root.copy-note; font-size: 11px; color: Pal.muted; }
+    }
 }
 
 export component SettingsWindow inherits Window {
@@ -855,23 +884,6 @@ export component SettingsWindow inherits Window {
             for line[i] in root.cred-lines : VerticalLayout {
                 spacing: 2px;
                 if line.kind == CredKind.server : Text { text: line.text; overflow: elide; }
-                if line.kind == CredKind.link : Rectangle {
-                    border-width: 1px;
-                    border-color: Pal.muted;
-                    VerticalLayout {
-                        padding: 8px;
-                        spacing: 4px;
-                        Text { text: line.prompt; font-weight: 700; wrap: word-wrap; }
-                        Text { text: line.text; wrap: word-wrap; }
-                        Text { text: line.note; font-size: 11px; color: Pal.muted; wrap: word-wrap; }
-                        HorizontalLayout {
-                            spacing: 6px;
-                            Button { text: "Copy"; clicked => { root.cred-press(i, CredAct.copy); } }
-                            Button { text: "Close"; primary: true; clicked => { root.cred-press(i, CredAct.dismiss); } }
-                            if line.copy-note != "" : Text { text: line.copy-note; vertical-alignment: center; font-size: 11px; color: Pal.muted; }
-                        }
-                    }
-                }
                 if line.kind == CredKind.user : HorizontalLayout {
                     spacing: 6px;
                     Text { text: line.text; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }

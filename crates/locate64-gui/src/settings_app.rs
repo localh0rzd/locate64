@@ -5,6 +5,7 @@ use crate::{
     AccessAct as UiAccessAct, AccessKind as UiAccessKind, AccessLineData, AdminAct,
     AdminKind as UiAdminKind, AdminLineData, CredAct as UiCredAct, CredKind as UiCredKind,
     CredLineData, LineKind as UiKind, Preset, ServerRowData, SettingsLine, SettingsWindow,
+    SignInLinkDialog,
     UpdateFieldData, UserAct as UiUserAct, UserKind as UiUserKind, UserLineData,
 };
 use locate64_core::settings_window::{
@@ -72,6 +73,10 @@ struct Open {
     cred_shown: Vec<(CredRef, CredLine)>,
     /// The credentials part's clipboard note.
     cred: CredentialsUi,
+    /// The sign-in link's own window, owned by this one.
+    link_dialog: SignInLinkDialog,
+    /// What its buttons act on while it is shown.
+    link_shown: Option<CredRef>,
     cred_lines: Rc<VecModel<CredLineData>>,
     /// What each line of the Users part stands for.
     users_shown: Vec<(UserRef, UserLine)>,
@@ -253,6 +258,11 @@ pub fn open(env: &Environment) {
     let access_lines = Rc::new(VecModel::default());
     ui.set_access_lines(access_lines.clone().into());
     wire(&ui);
+    let link_dialog = match SignInLinkDialog::new() {
+        Ok(d) => d,
+        Err(e) => return refuse(e.to_string()),
+    };
+    wire_link_dialog(&link_dialog);
     // The model decides whether closing needs a confirmation; it answers with
     // `CloseWindow`, which hides the window.
     ui.window().on_close_requested(|| {
@@ -289,6 +299,8 @@ pub fn open(env: &Environment) {
             user_lines,
             cred_shown: Vec::new(),
             cred: CredentialsUi::default(),
+            link_dialog,
+            link_shown: None,
             cred_lines,
             users_shown: Vec::new(),
             users: UsersUi::default(),
@@ -354,6 +366,7 @@ fn close_window() {
         if let Some(open) = o.borrow().as_ref() {
             // a browser sign-in nobody waits for any more
             open.host.cancel_sso_sign_ins();
+            let _ = open.link_dialog.hide();
             let _ = open.ui.hide();
         }
     });
@@ -454,8 +467,6 @@ fn wire(ui: &SettingsWindow) {
         UiCredAct::Open => cred_act(i, CredAct::Open),
         UiCredAct::Remove => cred_act(i, CredAct::Remove),
         UiCredAct::SignInLink => cred_act(i, CredAct::SignInLink),
-        UiCredAct::Dismiss => cred_act(i, CredAct::Dismiss),
-        UiCredAct::Copy => cred_copy(i),
     });
     ui.on_access_press(|i, act| {
         access_act(
@@ -580,17 +591,37 @@ fn cred_act(index: i32, act: CredAct) {
 /// content dies with its owner.
 static CLIPBOARD: std::sync::OnceLock<NativePlatform> = std::sync::OnceLock::new();
 
-/// The sign-in link's Copy: its URL goes to the clipboard the way the other
-/// windows copy text; the window shows how it went.
-fn cred_copy(index: i32) {
+/// The sign-in link dialog's buttons. Closing it by its title bar is the
+/// same as its Close button.
+fn wire_link_dialog(dialog: &SignInLinkDialog) {
+    dialog.on_copy(link_copy);
+    dialog.on_dismiss(link_dismiss);
+    dialog.window().on_close_requested(|| {
+        link_dismiss();
+        slint::CloseRequestResponse::KeepWindowShown
+    });
+}
+
+/// The dialog's Close: the model forgets the link, and the next render hides
+/// the dialog.
+fn link_dismiss() {
+    let event = OPEN.with(|o| {
+        let mut o = o.borrow_mut();
+        let open = o.as_mut()?;
+        let target = open.link_shown.clone()?;
+        let view = open.model.view();
+        open.cred.act(&target, CredAct::Dismiss, &view)
+    });
+    dispatch(event);
+}
+
+/// The dialog's Copy: the URL goes to the clipboard the way the other
+/// windows copy text; the dialog shows how it went.
+fn link_copy() {
     OPEN.with(|o| {
         let mut o = o.borrow_mut();
         let Some(open) = o.as_mut() else { return };
-        let Some(target) = usize::try_from(index)
-            .ok()
-            .and_then(|i| open.cred_shown.get(i))
-            .map(|(t, _)| t.clone())
-        else {
+        let Some(target) = open.link_shown.clone() else {
             return;
         };
         let view = open.model.view();
@@ -788,6 +819,29 @@ fn render(open: &mut Open, view: &model::ViewState) {
         cred_shown.iter().map(|(_, l)| cred_line_data(l)).collect(),
     );
     open.cred_shown = cred_shown;
+    match open.cred.link_dialog(view) {
+        Some((target, l)) => {
+            let d = &open.link_dialog;
+            // a link of another Server, User or expiry raises the window again
+            let fresh = d.get_url().as_str() != l.url
+                || d.get_note().as_str() != l.note
+                || open.link_shown.as_ref() != Some(&target);
+            d.set_dark(ui.get_dark());
+            d.set_prompt(l.prompt.into());
+            d.set_url(l.url.into());
+            d.set_note(l.note.into());
+            d.set_copy_note(l.copy_note.into());
+            if fresh {
+                let _ = d.show();
+            }
+            open.link_shown = Some(target);
+        }
+        None => {
+            if open.link_shown.take().is_some() {
+                let _ = open.link_dialog.hide();
+            }
+        }
+    }
     let access_shown = open.access.lines(view);
     sync_rows(
         &open.access_lines,
@@ -945,13 +999,10 @@ fn cred_line_data(l: &CredLine) -> CredLineData {
             CredKind::Note => UiCredKind::Note,
             CredKind::Token => UiCredKind::Token,
             CredKind::Session => UiCredKind::Session,
-            CredKind::Link => UiCredKind::Link,
         },
         text: l.text.clone().into(),
         note: l.note.clone().into(),
         error: l.error.clone().into(),
-        prompt: l.prompt.clone().into(),
-        copy_note: l.copy_note.clone().into(),
         selected: l.selected,
         busy: l.busy,
         can_link: l.can_link,
