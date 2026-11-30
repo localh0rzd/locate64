@@ -1,4 +1,7 @@
-use locate64_gui::format::{modified_text, size_text};
+use chrono::FixedOffset;
+use locate64_gui::format::{
+    chrono_locale, date_time_text, modified_text, pin_date_format, size_text,
+};
 
 #[test]
 fn sizes_are_human_readable() {
@@ -9,9 +12,42 @@ fn sizes_are_human_readable() {
 }
 
 #[test]
-fn modified_time_is_shown_in_utc() {
-    assert_eq!(modified_text(0), "1970-01-01 00:00");
-    assert_eq!(modified_text(1_700_000_000), "2023-11-14 22:13");
+fn dates_follow_the_locale_and_the_time_zone() {
+    let t = 1_700_000_000; // 11/14/2023 10:13 PM UTC
+    let utc = FixedOffset::east_opt(0).unwrap();
+    let tokyo = FixedOffset::east_opt(9 * 3600).unwrap();
+    let ny = FixedOffset::west_opt(5 * 3600).unwrap();
+    let en = chrono_locale(Some("en_US.UTF-8"));
+    let de = chrono_locale(Some("de-DE"));
+    let ja = chrono_locale(Some("ja_JP"));
+    assert_eq!(date_time_text(t, en, &ny), "11/14/2023 05:13 PM");
+    assert_eq!(date_time_text(t, de, &utc), "14.11.2023 22:13");
+    assert_eq!(date_time_text(t, ja, &tokyo), "2023年11月15日 07:13");
+    assert_eq!(date_time_text(0, en, &utc), "01/01/1970 12:00 AM");
+}
+
+#[test]
+fn an_unknown_locale_falls_back_to_en_us() {
+    let utc = FixedOffset::east_opt(0).unwrap();
+    let t = 1_700_000_000;
+    for text in [None, Some(""), Some("C"), Some("xx_YY.UTF-8"), Some("tlh")] {
+        assert_eq!(
+            date_time_text(t, chrono_locale(text), &utc),
+            "11/14/2023 10:13 PM",
+            "{text:?}"
+        );
+    }
+    // a bare language maps to its home region
+    assert_eq!(
+        date_time_text(t, chrono_locale(Some("de")), &utc),
+        "14.11.2023 22:13"
+    );
+}
+
+#[test]
+fn modified_text_uses_the_pinned_locale_and_zone() {
+    let _pin = pin_date_format("de_DE.UTF-8", 3600);
+    assert_eq!(modified_text(1_700_000_000), "14.11.2023 23:13");
 }
 
 use locate64_core::search_window::{
@@ -339,6 +375,7 @@ mod streaming_text {
 
 #[test]
 fn a_server_databases_state_line_names_state_age_and_size() {
+    let _pin = locate64_gui::format::pin_date_format("en_US.UTF-8", 0);
     use locate64_core::settings_window::ServerUpdateState;
     use locate64_gui::format::{database_form_title, server_database_detail};
     assert_eq!(
@@ -347,7 +384,7 @@ fn a_server_databases_state_line_names_state_age_and_size() {
             Some(1_700_000_000),
             Some(1234)
         ),
-        "Idle, last updated 2023-11-14 22:13, 1,234 entries"
+        "Idle, last updated 11/14/2023 10:13 PM, 1,234 entries"
     );
     assert_eq!(
         server_database_detail(Some(ServerUpdateState::NeverUpdated), None, Some(0)),
@@ -396,4 +433,59 @@ fn user_markers_and_the_delete_question_have_english_text() {
     assert_eq!(user_detail(true, true), "Admin, disabled");
     assert_eq!(user_detail(false, false), "");
     assert!(user_delete_prompt("bob").contains("bob"));
+}
+
+#[test]
+fn en_us_times_are_twelve_hour_and_de_de_times_are_twenty_four() {
+    let utc = FixedOffset::east_opt(0).unwrap();
+    let en = chrono_locale(Some("en_US"));
+    let de = chrono_locale(Some("de_DE"));
+    assert_eq!(
+        date_time_text(1_700_000_000 - 36_000, en, &utc),
+        "11/14/2023 12:13 PM"
+    );
+    assert_eq!(
+        date_time_text(1_700_000_000 - 36_000, de, &utc),
+        "14.11.2023 12:13"
+    );
+}
+
+#[test]
+fn script_subtags_are_dropped_and_unlisted_languages_fall_back() {
+    assert_eq!(
+        chrono_locale(Some("zh-Hans-CN")),
+        chrono_locale(Some("zh_CN"))
+    );
+    assert_eq!(
+        chrono_locale(Some("sr-Latn-RS")),
+        chrono_locale(Some("sr_RS"))
+    );
+    assert_eq!(chrono_locale(Some("xx")), chrono_locale(None));
+}
+
+#[test]
+fn the_linux_date_locale_prefers_lc_all_then_lc_time_then_lang() {
+    use locate64_gui::format::time_locale_from_env as f;
+    assert_eq!(
+        f(Some("de_DE"), Some("fr_FR"), Some("ja_JP")).as_deref(),
+        Some("de_DE")
+    );
+    assert_eq!(
+        f(None, Some("fr_FR"), Some("ja_JP")).as_deref(),
+        Some("fr_FR")
+    );
+    assert_eq!(f(Some(""), None, Some("ja_JP")).as_deref(), Some("ja_JP"));
+    assert_eq!(f(None, None, None), None);
+}
+
+#[test]
+fn out_of_range_times_still_show_something() {
+    let ny = FixedOffset::west_opt(5 * 3600).unwrap();
+    let en = chrono_locale(None);
+    assert_eq!(date_time_text(i64::MAX, en, &ny), i64::MAX.to_string());
+    assert_eq!(
+        date_time_text(10_000_000_000_000, en, &ny),
+        "10000000000000"
+    );
+    assert_eq!(date_time_text(-1, en, &ny), "12/31/1969 06:59 PM");
 }

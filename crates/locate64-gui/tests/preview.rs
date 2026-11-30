@@ -698,6 +698,7 @@ mod rendering {
 
     #[test]
     fn an_archive_lists_names_sizes_and_dates_and_counts_what_is_left() {
+        let _pin = locate64_gui::format::pin_date_format("en_US.UTF-8", 0);
         use locate64_core::content::ArchiveEntry;
         let cell = preview_content(
             "a.tar",
@@ -722,7 +723,7 @@ mod rendering {
         );
         assert_eq!(
             cell.text,
-            "docs/ \u{b7} 2023-11-14 22:13\ndocs/a.txt \u{b7} 2.0 KiB"
+            "docs/ \u{b7} 11/14/2023 10:13 PM\ndocs/a.txt \u{b7} 2.0 KiB"
         );
         assert_eq!(cell.note, "at least 40 more entries");
     }

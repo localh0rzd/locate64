@@ -4,7 +4,7 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
 Every date in the GUI goes through `format::modified_text` (`crates/locate64-gui/src/format.rs`): the search window's Modified column and details, the Databases' "last updated", Update finish times, and now the Admin token and session dates and the sign-in link's expiry. It prints UTC in one fixed form. The desktop-integration spec gives the Platform trait a `locale()` that feeds the model inputs, but no date formatter uses it yet.
 
@@ -16,9 +16,9 @@ Questions for triage:
 
 If built:
 
-- [ ] One formatting function takes the locale and the time zone; `modified_text` and its callers use it
-- [ ] Tests pin the output for a few fixed locales (e.g. en-US, de-DE, ja-JP) and time zones
-- [ ] The web host formats the same way, or the ticket says why not
+- [x] One formatting function takes the locale and the time zone; `modified_text` and its callers use it
+- [x] Tests pin the output for a few fixed locales (e.g. en-US, de-DE, ja-JP) and time zones
+- [x] The web host formats the same way, or the ticket says why not
 
 ## Triage (2026-11-30)
 
@@ -31,3 +31,15 @@ If built:
 ## Comments
 
 - Filed from settings-window/16's tokens-and-sessions pass, which listed it under "Not done" (2026-11-30).
+
+## Notes (implementation)
+
+- chrono's ja-JP short date (`2023年11月15日`) is longer than the OS short form; accepted under the chrono decision.
+- Displayed dates are now in local time, while `modified:` / `created:` queries are whole UTC days (`docs/design.md`). Known mismatch, left for a follow-up.
+
+### Done 2026-11-30
+
+- `format::date_time_text(unix, locale, tz)` is the one formatter. It prints the locale's `%x` short date and the time without seconds, using the 12-hour form with AM/PM where the locale has one. `modified_text` now feeds it the OS locale and `chrono::Local`, so every GUI date goes through it: Modified and Created, preview details, archive entries, Update finish times, "last updated", tokens, sessions and the sign-in link expiry.
+- The locale comes from `LC_ALL`, then `LC_TIME`, then `LANG` on Linux, and from `native_locale()` elsewhere. Script subtags are dropped, a bare language maps to its home region, and anything else falls back to en_US.
+- Tests pin en-US (`11/14/2023 05:13 PM` at UTC-5), de-DE (`14.11.2023 22:13`), ja-JP (`2023年11月15日 07:13` at UTC+9), the fallback, the env order and out-of-range timestamps, which print as the plain number. Tests that check dates use `pin_date_format`; the `LC_ALL=ja_JP.UTF-8 TZ=Asia/Tokyo` run passes too.
+- Not hand-checked in the GUI window; the strings are pinned by the tests.

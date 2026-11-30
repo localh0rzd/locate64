@@ -164,6 +164,7 @@ fn the_tokens_and_sessions_control_asks_the_model_and_is_the_refresh() {
 
 #[test]
 fn the_chosen_users_tokens_and_sessions_are_listed_with_dates() {
+    let _pin = locate64_gui::format::pin_date_format("en_US.UTF-8", 0);
     let w = listed();
     let lines = CredentialsUi::default().lines(&w.view());
     assert_eq!(
@@ -183,14 +184,14 @@ fn the_chosen_users_tokens_and_sessions_are_listed_with_dates() {
     assert_eq!(lines[2].0.row, CredRow::User("ann".into()));
     let phone = line(&lines, CredRow::Token(7));
     assert_eq!(phone.text, "phone");
-    assert_eq!(phone.note, "created 2027-01-15 08:00");
+    assert_eq!(phone.note, "created 01/15/2027 08:00 AM");
     assert_eq!(
         line(&lines, CredRow::Token(9)).note,
-        "created 2027-01-16 08:00"
+        "created 01/16/2027 08:00 AM"
     );
     let session = line(&lines, CredRow::Session(3));
     assert_eq!(session.text, "Session 3");
-    assert_eq!(session.note, "expires 2027-01-15 08:16");
+    assert_eq!(session.note, "expires 01/15/2027 08:16 AM");
 }
 
 #[test]
@@ -298,6 +299,7 @@ fn with_link() -> SettingsWindow {
 
 #[test]
 fn a_sign_in_link_opens_a_dialog_with_its_url_and_expiry_until_dismissed() {
+    let _pin = locate64_gui::format::pin_date_format("en_US.UTF-8", 0);
     let mut w = with_link();
     let mut ui = CredentialsUi::default();
     // the link is no row of the Settings page: only the dialog shows it
@@ -310,7 +312,7 @@ fn a_sign_in_link_opens_a_dialog_with_its_url_and_expiry_until_dismissed() {
     assert_eq!(link.prompt, "Sign-in link for ann");
     assert_eq!(
         link.note,
-        "Works once, until 2027-01-15 08:10. It is not shown again."
+        "Works once, until 01/15/2027 08:10 AM. It is not shown again."
     );
     assert_eq!(
         ui.act(&at, CredAct::Dismiss, &w.view()),

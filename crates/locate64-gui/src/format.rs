@@ -1,7 +1,7 @@
 //! What the results table and empty state show, as plain text.
 
+use chrono::{FixedOffset, Local, Locale, TimeZone};
 use locate64_core::TransformPreset;
-use locate64_core::civil_from_unix;
 use locate64_core::search_window::{
     Message, MessageArg, Row, Sidebar, SourceHealth, SourceId, SourceRow, UserMenuItem, ViewState,
 };
@@ -55,12 +55,145 @@ pub fn size_text(size: Option<u64>) -> String {
     format!("{value:.1} {unit}")
 }
 
-/// A Unix timestamp as `YYYY-MM-DD HH:MM` in UTC.
+/// The `chrono` locale for an OS locale string such as `de_DE.UTF-8`,
+/// `de-DE`, `zh-Hans-CN` or `ja_JP@x`; en_US for anything chrono has no
+/// patterns for.
+pub fn chrono_locale(os_locale: Option<&str>) -> Locale {
+    let Some(text) = os_locale else {
+        return Locale::en_US;
+    };
+    let tag = text
+        .split(['.', '@'])
+        .next()
+        .unwrap_or("")
+        .replace('-', "_");
+    let mut parts = tag.split('_');
+    let language = parts.next().unwrap_or("");
+    // drop a BCP 47 script subtag ("Latn", "Hans")
+    let rest: Vec<&str> = parts
+        .filter(|p| !(p.len() == 4 && p.chars().all(|c| c.is_ascii_alphabetic())))
+        .collect();
+    if let Some(region) = rest.first()
+        && let Ok(locale) = Locale::try_from(format!("{language}_{region}").as_str())
+    {
+        return locale;
+    }
+    // a bare language, or a region chrono lacks: the language's home region
+    let home = match language {
+        "en" => "US",
+        "de" => "DE",
+        "fr" => "FR",
+        "es" => "ES",
+        "it" => "IT",
+        "nl" => "NL",
+        "pl" => "PL",
+        "pt" => "BR",
+        "ru" => "RU",
+        "tr" => "TR",
+        "fi" => "FI",
+        "hu" => "HU",
+        "ja" => "JP",
+        "ko" => "KR",
+        "zh" => "CN",
+        "cs" => "CZ",
+        "da" => "DK",
+        "el" => "GR",
+        "sv" => "SE",
+        "uk" => "UA",
+        _ => return Locale::en_US,
+    };
+    Locale::try_from(format!("{language}_{home}").as_str()).unwrap_or(Locale::en_US)
+}
+
+/// The locale string dates use on Linux: `LC_ALL`, then `LC_TIME`, then
+/// `LANG`; the first that is set and non-empty.
+pub fn time_locale_from_env(
+    lc_all: Option<&str>,
+    lc_time: Option<&str>,
+    lang: Option<&str>,
+) -> Option<String> {
+    [lc_all, lc_time, lang]
+        .into_iter()
+        .flatten()
+        .find(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
+/// A Unix timestamp as the locale's short date and time (12 or 24 hours as
+/// the locale does it), in `tz`. Out of chrono's range: the plain number.
+pub fn date_time_text<Tz: TimeZone>(unix_seconds: i64, locale: Locale, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    match tz.timestamp_opt(unix_seconds, 0).single() {
+        Some(t) => {
+            // a locale with no AM/PM marker (de_DE) has no 12-hour form
+            let twelve_hour = !t.format_localized("%p", locale).to_string().is_empty()
+                && t.format_localized("%X", locale).to_string()
+                    == t.format_localized("%r", locale).to_string();
+            let pattern = if twelve_hour { "%x %I:%M %p" } else { "%x %R" };
+            t.format_localized(pattern, locale).to_string()
+        }
+        // out of chrono's range, which is wider than any four-digit year
+        None => unix_seconds.to_string(),
+    }
+}
+
+thread_local! {
+    static PINNED: std::cell::RefCell<Option<(Locale, FixedOffset)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Makes `modified_text` on this thread use `os_locale` and a fixed zone of
+/// `utc_offset_secs` east of UTC until the guard drops. Exists only for tests.
+#[doc(hidden)]
+pub fn pin_date_format(os_locale: &str, utc_offset_secs: i32) -> PinnedDateFormat {
+    let zone = FixedOffset::east_opt(utc_offset_secs).expect("offset within a day");
+    PINNED.with(|p| *p.borrow_mut() = Some((chrono_locale(Some(os_locale)), zone)));
+    PinnedDateFormat
+}
+
+/// Undoes `pin_date_format` when dropped. Exists only for tests.
+#[doc(hidden)]
+pub struct PinnedDateFormat;
+
+impl Drop for PinnedDateFormat {
+    fn drop(&mut self) {
+        PINNED.with(|p| *p.borrow_mut() = None);
+    }
+}
+
+/// The OS locale string dates use: on Linux the `LC_TIME` chain, elsewhere
+/// the UI language.
+fn os_time_locale() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        ENV.get_or_init(|| {
+            let var = |k| std::env::var(k).ok();
+            time_locale_from_env(
+                var("LC_ALL").as_deref(),
+                var("LC_TIME").as_deref(),
+                var("LANG").as_deref(),
+            )
+        })
+        .clone()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        crate::desktop::native_locale()
+    }
+}
+
+/// A Unix timestamp in the OS locale's short date + time and the local zone.
 pub fn modified_text(unix_seconds: i64) -> String {
-    let t = civil_from_unix(unix_seconds);
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}",
-        t.year, t.month, t.day, t.hour, t.minute
+    if let Some((locale, zone)) = PINNED.with(|p| *p.borrow()) {
+        return date_time_text(unix_seconds, locale, &zone);
+    }
+    date_time_text(
+        unix_seconds,
+        chrono_locale(os_time_locale().as_deref()),
+        &Local,
     )
 }
 

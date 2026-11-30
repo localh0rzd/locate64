@@ -356,6 +356,7 @@ mod update_block {
 
     #[test]
     fn the_last_result_lists_per_path_errors_and_a_failure_shows() {
+        let _pin = locate64_gui::format::pin_date_format("en_US.UTF-8", 0);
         let mut w = window();
         w.send(Ev::LastUpdateReported {
             database: "docs".into(),
@@ -374,7 +375,7 @@ mod update_block {
         let u = block(&w).1.update.unwrap();
         assert_eq!(
             u.last,
-            "Last Update: 2023-11-14 22:13, 1,234 entries in 3.2 s, 1 error"
+            "Last Update: 11/14/2023 10:13 PM, 1,234 entries in 3.2 s, 1 error"
         );
         assert_eq!(u.last_errors, "/data/docs/x: denied");
         let db = w.view().databases[0].id;

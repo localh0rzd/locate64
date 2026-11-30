@@ -12,3 +12,7 @@
 ## Notes
 
 - The one-time sign-in link of a User (settings-window/21) shows as a modal dialog over the settings page, with the User's name, the URL, the expiry, Copy and Close; Close sends `AdminSignInLinkDismissed`.
+
+## Note (settings-window/22)
+
+The web host formats dates with the browser's `Intl.DateTimeFormat`, not the Rust `format::date_time_text` the desktop GUI uses (chrono with OS locale).

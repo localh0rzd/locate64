@@ -17,6 +17,8 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "0.23.1"
+# Dates in the OS locale: `unstable-locales` brings the per-locale patterns; `clock` brings `Local`.
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "unstable-locales"] }
 clap = { version = "4.6.8", features = ["derive"] }
 gethostname = "1.1.0"
 keyring-core = "1"

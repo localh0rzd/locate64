@@ -84,12 +84,13 @@ mod preview {
 
     #[test]
     fn a_file_shows_its_name_path_size_and_time() {
+        let _pin = locate64_gui::format::pin_date_format("en_US.UTF-8", 0);
         let v = previewed(wire("/m/a.txt", "file", 2048, None));
         let cell = preview_cell(&v).unwrap();
         assert_eq!((cell.kind, cell.glyph), (PreviewKind::File, "FILE"));
         assert_eq!(cell.name, "a.txt");
         assert_eq!(cell.path, "/m/a.txt");
-        assert_eq!(cell.details, "2.0 KiB \u{b7} 2023-11-14 22:13");
+        assert_eq!(cell.details, "2.0 KiB \u{b7} 11/14/2023 10:13 PM");
     }
 
     #[test]

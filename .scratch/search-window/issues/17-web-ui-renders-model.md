@@ -13,3 +13,7 @@
 - [ ] No sorting, chip or enablement logic in Svelte code
 
 **Pass scope from search-window/15:** build `Platform { web: true, metered_connection, server_name, language }` (metered from `navigator.connection`; send `MeteredConnectionChanged(bool)` on change; language via `Language::from_code`). Render `ViewState.header` (Server name, User menu → `UserMenuItemChosen { item, server: None }`, language picker → `LanguageChosen`), each web Source row's `search_locally` toggle and `sync_progress`, and the confirmation (Export size, stored bytes, metered warning, lookup failure). Forward `SearchLocallyToggled`, `SearchLocallyConfirmed/Declined`, `SyncRequested`. Execute `LookUpExportSize` (answer `ExportSizeReceived { export_bytes, stored_bytes }` / `ExportSizeFailed` from the Server's Databases list), `SyncSource { trigger }` (OPFS sync; report `SyncProgressChanged`, then `SyncFinished` or `SyncFailed`, and `LastSyncedChanged` for the age), `CancelSync` (stop and report nothing more), `DiscardSyncedIndex`, `SetLanguage`, `UserMenuAction`. At startup send `SearchLocallyRestored { source, age_secs }` from localStorage/OPFS.
+
+## Note (settings-window/22)
+
+The web host formats dates with the browser's `Intl.DateTimeFormat`, not the Rust `format::date_time_text` the desktop GUI uses (chrono with OS locale).
