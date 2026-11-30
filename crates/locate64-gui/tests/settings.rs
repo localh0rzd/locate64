@@ -783,7 +783,11 @@ fn sso_fixture(platform: &FakePlatform, timeout: Duration) -> Fixture {
 #[test]
 fn an_sso_sign_in_opens_the_browser_at_the_servers_login() {
     let platform = FakePlatform::default();
-    let f = sso_fixture(&platform, Duration::from_millis(200));
+    let mut f = sso_fixture(&platform, Duration::from_millis(200));
+    // The browser never comes back: the clock jumps to the timeout.
+    let clock = Arc::new(locate64_gui::clock::ManualClock::new());
+    clock.advance_waits_while(|| true);
+    f.host = f.host.with_sso_clock(clock);
     assert_eq!(
         f.host.execute(sso_cmd()),
         vec![Ev::SignInFailed {
@@ -820,14 +824,9 @@ fn cancelling_an_sso_sign_in_ends_it_with_a_cancelled_answer() {
 impl FakePlatform {
     /// Waits (at most 10 s) until the browser has been opened `count` times.
     fn wait_for_urls(&self, count: usize) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while self.urls.lock().unwrap().len() < count {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the browser was not opened {count} times"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        crate::support::until(&format!("the browser opened {count} times"), || {
+            self.urls.lock().unwrap().len() >= count
+        });
     }
 }
 

@@ -35,6 +35,19 @@ impl<J: Send + 'static> Latest<J> {
     /// long job should check it between steps and before publishing.
     pub fn spawn(
         debounce: Duration,
+        work: impl FnMut(J, &dyn Fn() -> bool) + Send + 'static,
+    ) -> Latest<J> {
+        Self::spawn_observing(debounce, || {}, work)
+    }
+
+    /// [`Latest::spawn`], calling `debouncing` each time the worker is about
+    /// to wait out the debounce of a job (for tests: a drop is then known to
+    /// find a job still debouncing). The hook runs with the queue locked: it
+    /// must not call `submit`, `clear` or drop the `Latest`.
+    #[doc(hidden)]
+    pub fn spawn_observing(
+        debounce: Duration,
+        debouncing: impl Fn() + Send + 'static,
         mut work: impl FnMut(J, &dyn Fn() -> bool) + Send + 'static,
     ) -> Latest<J> {
         let shared = Arc::new(Shared {
@@ -57,6 +70,7 @@ impl<J: Send + 'static> Latest<J> {
                     return;
                 }
                 let seen = slot.generation;
+                debouncing();
                 slot = shared
                     .wake
                     .wait_timeout(slot, debounce)

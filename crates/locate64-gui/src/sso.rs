@@ -6,6 +6,7 @@
 //! The flow has no knowledge of the settings model. The browser opener and
 //! the Server's transport are injected, so the whole of it runs in a test.
 
+use crate::clock::Clock;
 use crate::desktop::PlatformError;
 use crate::server::{CancelSignal, Method, Request, Transport, endpoint};
 use base64::Engine;
@@ -58,6 +59,11 @@ pub struct SsoFlow<'a> {
     pub timeout: Duration,
     /// Ends the wait.
     pub cancel: &'a CancelSignal,
+    /// The time `timeout` is counted in.
+    pub clock: &'a dyn Clock,
+    /// Called when the loopback listener has been closed (for tests).
+    #[doc(hidden)]
+    pub listener_closed: Option<&'a dyn Fn()>,
 }
 
 impl SsoFlow<'_> {
@@ -71,12 +77,19 @@ impl SsoFlow<'_> {
         let server = parse_server(server_url)?;
         // Before a browser tab is opened for nothing: has the Server SSO at all?
         self.probe(server_url)?;
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .map_err(|_| SignInFailure::SsoUnavailable)?;
+        let listener = Listener {
+            socket: Some(
+                TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                    .map_err(|_| SignInFailure::SsoUnavailable)?,
+            ),
+            closed: self.listener_closed,
+        };
         listener
+            .socket()
             .set_nonblocking(true)
             .map_err(|_| SignInFailure::SsoUnavailable)?;
         let port = listener
+            .socket()
             .local_addr()
             .map_err(|_| SignInFailure::SsoUnavailable)?
             .port();
@@ -89,7 +102,7 @@ impl SsoFlow<'_> {
             return Err(SignInFailure::Cancelled);
         }
         (self.open_url)(&login).map_err(|_| SignInFailure::SsoUnavailable)?;
-        let code = self.wait_for_code(&listener, &state)?;
+        let code = self.wait_for_code(listener.socket(), &state)?;
         drop(listener);
         // a cancel that came with the callback must not mint a token
         if self.cancel.is_cancelled() {
@@ -158,14 +171,14 @@ impl SsoFlow<'_> {
     /// Accepts connections until one is the Server's redirect with this
     /// `state`; the code it carries. Anything else is answered and ignored.
     fn wait_for_code(&self, listener: &TcpListener, state: &str) -> Result<String, SignInFailure> {
-        let deadline = Instant::now() + self.timeout;
+        let deadline = self.clock.now() + self.timeout;
         let (heads, received) = mpsc::channel();
         let readers = Arc::new(AtomicUsize::new(0));
         loop {
             if self.cancel.is_cancelled() {
                 return Err(SignInFailure::Cancelled);
             }
-            if Instant::now() >= deadline {
+            if self.clock.now() >= deadline {
                 return Err(SignInFailure::TimedOut);
             }
             match listener.accept() {
@@ -188,7 +201,8 @@ impl SsoFlow<'_> {
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                 Err(_) => return Err(SignInFailure::SsoUnavailable),
             }
-            let Ok((request, mut stream)) = received.recv_timeout(POLL) else {
+            let Ok((request, mut stream)) = received.recv_timeout(self.clock.real_wait(POLL))
+            else {
                 continue;
             };
             match classify(&request, state) {
@@ -213,6 +227,27 @@ impl SsoFlow<'_> {
                     respond(&mut stream, 400, "This is not the sign-in that is pending.")
                 }
             }
+        }
+    }
+}
+
+/// The loopback listener; reports to `closed` once the socket is closed.
+struct Listener<'a> {
+    socket: Option<TcpListener>,
+    closed: Option<&'a dyn Fn()>,
+}
+
+impl Listener<'_> {
+    fn socket(&self) -> &TcpListener {
+        self.socket.as_ref().expect("closed only on drop")
+    }
+}
+
+impl Drop for Listener<'_> {
+    fn drop(&mut self) {
+        self.socket = None;
+        if let Some(closed) = self.closed {
+            closed();
         }
     }
 }

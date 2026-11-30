@@ -16,13 +16,32 @@ const LOCK_NAME: &str = "locate64-gui.lock";
 const SOCKET_NAME: &str = "locate64-gui.sock";
 /// Longest message accepted; a link is far shorter. Longer ones are dropped.
 const MAX_MESSAGE: usize = 16 * 1024;
-/// How long one connection may take in all to send its message.
-const PEER_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long a later launch waits for the first to start listening.
-const CONNECT_WAIT: Duration = Duration::from_secs(5);
-/// How long a later launch waits for the first to take the message (the
-/// first may still be starting up).
-const ACK_WAIT: Duration = Duration::from_secs(10);
+
+/// The waits of the handshake. The shipped values are [`Timing::default`];
+/// a test passes short ones.
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    /// How long one connection may take in all to send its message.
+    pub peer_timeout: Duration,
+    /// How long a later launch waits for the first to start listening.
+    pub connect_wait: Duration,
+    /// How long a later launch waits for the first to take the message (the
+    /// first may still be starting up).
+    pub ack_wait: Duration,
+    /// How long a later launch pauses before it looks at the lock again.
+    pub retry: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing {
+            peer_timeout: Duration::from_secs(2),
+            connect_wait: Duration::from_secs(5),
+            ack_wait: Duration::from_secs(10),
+            retry: Duration::from_millis(25),
+        }
+    }
+}
 
 /// What a launch turned out to be.
 pub enum Launch {
@@ -36,6 +55,7 @@ pub enum Launch {
 pub struct Primary {
     lock: std::fs::File,
     listener: UnixListener,
+    peer_timeout: Duration,
 }
 
 /// Why a launch could not tell whether it is the first.
@@ -92,6 +112,11 @@ pub fn runtime_dir() -> io::Result<PathBuf> {
 /// another instance holds the lock this never becomes the instance: it
 /// retries (the instance may be starting, or exiting) and then fails.
 pub fn acquire(dir: &Path, message: &str) -> Result<Launch, AcquireError> {
+    acquire_with(dir, message, Timing::default())
+}
+
+/// [`acquire`] with the given waits.
+pub fn acquire_with(dir: &Path, message: &str, timing: Timing) -> Result<Launch, AcquireError> {
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -107,22 +132,26 @@ pub fn acquire(dir: &Path, message: &str) -> Result<Launch, AcquireError> {
             // What is left by an instance that died.
             crate::protocol::remove_if_exists(&socket).map_err(AcquireError::Setup)?;
             let listener = UnixListener::bind(&socket).map_err(AcquireError::Setup)?;
-            return Ok(Launch::Primary(Primary { lock, listener }));
+            return Ok(Launch::Primary(Primary {
+                lock,
+                listener,
+                peer_timeout: timing.peer_timeout,
+            }));
         }
-        match forward(&socket, message) {
+        match forward(&socket, message, timing) {
             Ok(()) => return Ok(Launch::Forwarded),
             // Not listening (yet, or any more): look at the lock again.
-            Err(Forward::NotListening(_)) if start.elapsed() < CONNECT_WAIT => {
-                std::thread::sleep(Duration::from_millis(25));
+            Err(Forward::NotListening(_)) if start.elapsed() < timing.connect_wait => {
+                std::thread::sleep(timing.retry);
             }
             // The instance went away mid-handshake: the same, while waiting.
             Err(Forward::Failed(e))
                 if matches!(
                     e.kind(),
                     io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
-                ) && start.elapsed() < CONNECT_WAIT =>
+                ) && start.elapsed() < timing.connect_wait =>
             {
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(timing.retry);
             }
             Err(Forward::NotListening(e) | Forward::Failed(e)) => {
                 return Err(AcquireError::Forward(e));
@@ -139,11 +168,13 @@ enum Forward {
 }
 
 /// Sends `message` and waits for the instance to take it.
-fn forward(socket: &Path, message: &str) -> Result<(), Forward> {
+fn forward(socket: &Path, message: &str, timing: Timing) -> Result<(), Forward> {
     let mut stream = UnixStream::connect(socket).map_err(Forward::NotListening)?;
     let io = |e| Forward::Failed(e);
-    stream.set_write_timeout(Some(PEER_TIMEOUT)).map_err(io)?;
-    stream.set_read_timeout(Some(ACK_WAIT)).map_err(io)?;
+    stream
+        .set_write_timeout(Some(timing.peer_timeout))
+        .map_err(io)?;
+    stream.set_read_timeout(Some(timing.ack_wait)).map_err(io)?;
     stream.write_all(message.as_bytes()).map_err(io)?;
     stream.shutdown(std::net::Shutdown::Write).map_err(io)?;
     // The instance closes the connection once it has the message.
@@ -153,8 +184,8 @@ fn forward(socket: &Path, message: &str) -> Result<(), Forward> {
 }
 
 /// The message of one connection, if it arrives whole, in time and not too long.
-fn read_message(stream: &mut UnixStream) -> Option<String> {
-    let deadline = Instant::now() + PEER_TIMEOUT;
+fn read_message(stream: &mut UnixStream, peer_timeout: Duration) -> Option<String> {
+    let deadline = Instant::now() + peer_timeout;
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {
@@ -186,9 +217,10 @@ impl Primary {
         std::thread::spawn(move || {
             // Keeps the lock for as long as it listens.
             let _lock = self.lock;
+            let peer_timeout = self.peer_timeout;
             for stream in self.listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
-                let message = read_message(&mut stream);
+                let message = read_message(&mut stream, peer_timeout);
                 // Taken (or refused): let the sender go before handling it.
                 drop(stream);
                 if let Some(text) = message {

@@ -2,6 +2,7 @@
 //! and token storage. HTTP sits behind [`Transport`], so this is testable
 //! without a network or a keychain.
 
+use crate::clock::{Clock, SystemClock};
 use crate::desktop::DesktopPlatform;
 use crate::exists::ExistenceChecker;
 use crate::secrets::SecretStore;
@@ -64,6 +65,8 @@ pub struct SettingsHost {
     platform: Option<Arc<dyn DesktopPlatform + Send + Sync>>,
     /// How long an SSO sign-in waits for the browser.
     sso_timeout: Duration,
+    /// The time the sign-in timeout is counted in.
+    sso_clock: Arc<dyn Clock>,
     /// The SSO sign-in in progress for each Server, to cancel it.
     sso: Mutex<HashMap<String, CancelSignal>>,
     /// Looks at Remap targets without hanging on a dead share.
@@ -92,6 +95,7 @@ impl SettingsHost {
             folder_dialog: None,
             platform: None,
             sso_timeout: SIGN_IN_TIMEOUT,
+            sso_clock: Arc::new(SystemClock),
             sso: Mutex::new(HashMap::new()),
             checker: ExistenceChecker::native(),
         }
@@ -100,6 +104,12 @@ impl SettingsHost {
     /// How long an SSO sign-in waits for the browser (default: a few minutes).
     pub fn with_sso_timeout(mut self, timeout: Duration) -> SettingsHost {
         self.sso_timeout = timeout;
+        self
+    }
+
+    /// The clock the SSO sign-in timeout runs on (default: the real time).
+    pub fn with_sso_clock(mut self, clock: Arc<dyn Clock>) -> SettingsHost {
+        self.sso_clock = clock;
         self
     }
 
@@ -414,6 +424,8 @@ impl SettingsHost {
             open_url: &open,
             timeout: self.sso_timeout,
             cancel: &cancel,
+            clock: &*self.sso_clock,
+            listener_closed: None,
         }
         .sign_in(&url, token_name);
         let current = {

@@ -3,6 +3,7 @@
 //! is testable headless.
 
 pub mod appearance;
+pub mod clock;
 pub mod config_watch;
 pub mod desktop;
 #[cfg(unix)]

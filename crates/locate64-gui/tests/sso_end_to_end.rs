@@ -250,6 +250,10 @@ fn sso_sign_in_ends_with_a_stored_token_and_a_server_entry() {
 fn a_user_who_never_returns_leaves_no_token_and_no_server_entry() {
     let world = world();
     let mut app = app(&world, Trip::Abandon, Duration::from_millis(300));
+    // The user never returns: the clock jumps to the timeout.
+    let clock = std::sync::Arc::new(locate64_gui::clock::ManualClock::new());
+    clock.advance_waits_while(|| true);
+    app.host = app.host.with_sso_clock(clock);
     app.model.send(Ev::SsoSignInSubmitted {
         url: world.base.clone(),
     });

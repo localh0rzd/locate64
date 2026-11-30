@@ -1,18 +1,22 @@
+use crate::support::until;
 use locate64_core::search_window::PathState;
 use locate64_core::search_window::SearchWindowEvent;
+use locate64_gui::clock::{Clock, ManualClock};
 use locate64_gui::exists::{
     CheckerConfig, Checks, ExistenceChecker, FsProbe, KeyResolver, MountTable, StdProbe,
     answer_batches, prefix_of,
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// A filesystem where everything under `/mnt/hung` blocks until released.
 #[derive(Default)]
 struct HangingFs {
     calls: AtomicUsize,
     hung_calls: AtomicUsize,
+    /// The time the checker under test counts timeouts and ttls in.
+    clock: Arc<ManualClock>,
     /// Extra path prefixes that hang (shares that die mid-test).
     dead: Mutex<Vec<String>>,
     /// Hung probes that have returned.
@@ -24,6 +28,12 @@ struct HangingFs {
 }
 
 impl HangingFs {
+    /// Whether the `running` probes the checker has not heard from are all
+    /// hung ones: it is only waiting for its timeout, no answer is coming.
+    fn only_hung_probes_are_running(&self, running: usize) -> bool {
+        running == self.hung_calls.load(Ordering::SeqCst) - self.returned.load(Ordering::SeqCst)
+    }
+
     fn release(&self) {
         *self.released.lock().unwrap_or_else(|e| e.into_inner()) = true;
         self.wake.notify_all();
@@ -75,25 +85,27 @@ fn patient() -> CheckerConfig {
     }
 }
 
-/// A short timeout for tests with hung probes; healthy fake probes answer at
-/// once, so even a loaded machine stays far below it.
-fn config() -> CheckerConfig {
+/// For tests with hung probes: the checker counts on the fake's manual clock
+/// (see [`watching`]).
+fn config(fs: &Arc<HangingFs>) -> CheckerConfig {
     CheckerConfig {
         timeout: Duration::from_millis(400),
+        clock: fs.clock.clone(),
         ..CheckerConfig::default()
     }
 }
 
-/// Retries `check` for up to ten seconds.
-fn eventually(mut check: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < end {
-        if check() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    false
+/// Makes `checker` (built with [`config`]) wait for no timeout: the fake's
+/// clock jumps to the timeout as soon as every probe the checker has running
+/// is a hung one, so no test waits for a timeout to pass.
+fn watching(fs: &Arc<HangingFs>, checker: ExistenceChecker) -> ExistenceChecker {
+    let running = checker.running_probes();
+    let weak = Arc::downgrade(fs);
+    fs.clock.advance_waits_while(move || {
+        weak.upgrade()
+            .is_some_and(|fs| fs.only_hung_probes_are_running(running()))
+    });
+    checker
 }
 
 fn paths(list: &[&str]) -> Vec<String> {
@@ -104,8 +116,8 @@ fn paths(list: &[&str]) -> Vec<String> {
 fn a_hanging_path_is_unreachable_at_the_timeout_without_blocking_other_checks() {
     let fs = Arc::new(HangingFs::default());
     let _release = ReleaseOnDrop(fs.clone());
-    let checker = ExistenceChecker::new(fs.clone(), config());
-    let started = Instant::now();
+    let checker = watching(&fs, ExistenceChecker::new(fs.clone(), config(&fs)));
+    let started = fs.clock.now();
     let results = checker.exists(&paths(&[
         "/mnt/hung/a.txt",
         "/data/a.txt",
@@ -120,7 +132,7 @@ fn a_hanging_path_is_unreachable_at_the_timeout_without_blocking_other_checks() 
         ]
     );
     // Not before the timeout; the fake itself would hang until released.
-    assert!(started.elapsed() >= Duration::from_millis(400));
+    assert!(fs.clock.now() - started >= Duration::from_millis(400));
     fs.release();
 }
 
@@ -128,7 +140,7 @@ fn a_hanging_path_is_unreachable_at_the_timeout_without_blocking_other_checks() 
 fn later_checks_under_an_unreachable_prefix_answer_from_the_cache() {
     let fs = Arc::new(HangingFs::default());
     let _release = ReleaseOnDrop(fs.clone());
-    let checker = ExistenceChecker::new(fs.clone(), config());
+    let checker = watching(&fs, ExistenceChecker::new(fs.clone(), config(&fs)));
     checker.exists(&paths(&["/mnt/hung/a.txt"]));
     let calls = fs.calls.load(Ordering::SeqCst);
     let results = checker.exists(&paths(&["/mnt/hung/b.txt", "/mnt/hung/sub/c.txt"]));
@@ -147,31 +159,36 @@ fn later_checks_under_an_unreachable_prefix_answer_from_the_cache() {
 fn a_probe_that_returns_late_clears_the_mark() {
     let fs = Arc::new(HangingFs::default());
     let _release = ReleaseOnDrop(fs.clone());
-    let checker = ExistenceChecker::new(fs.clone(), config());
+    let checker = watching(&fs, ExistenceChecker::new(fs.clone(), config(&fs)));
     checker.exists(&paths(&["/mnt/hung/a.txt"]));
     fs.release(); // the share comes back and the hung probe returns
-    assert!(eventually(|| {
+    until("the late probe clears the mark", || {
         checker.exists(&paths(&["/mnt/hung/b.txt"]))[0].1 == PathState::Exists
-    }));
+    });
 }
 
 #[test]
 fn a_late_failure_keeps_the_mark_for_a_ttl_counted_from_the_failure() {
     let fs = Arc::new(HangingFs::default());
     let _release = ReleaseOnDrop(fs.clone());
-    let checker = ExistenceChecker::new(
-        fs.clone(),
-        CheckerConfig {
-            ttl: Duration::from_millis(1500),
-            ..config()
-        },
+    let checker = watching(
+        &fs,
+        ExistenceChecker::new(
+            fs.clone(),
+            CheckerConfig {
+                ttl: Duration::from_millis(1500),
+                ..config(&fs)
+            },
+        ),
     );
     checker.exists(&paths(&["/mnt/hung/a.txt"]));
     // The probe fails only after more than a ttl since the timeout.
-    std::thread::sleep(Duration::from_millis(1700));
+    fs.clock.advance(Duration::from_millis(1700));
     *fs.late.lock().unwrap() = Some(PathState::Unreachable);
     fs.release();
-    assert!(eventually(|| fs.returned.load(Ordering::SeqCst) == 1));
+    until("the hung probe returns", || {
+        fs.returned.load(Ordering::SeqCst) == 1
+    });
     let calls = fs.calls.load(Ordering::SeqCst);
     let results = checker.exists(&paths(&["/mnt/hung/b.txt"]));
     assert_eq!(results[0].1, PathState::Unreachable);
@@ -186,16 +203,19 @@ fn a_late_failure_keeps_the_mark_for_a_ttl_counted_from_the_failure() {
 fn a_dead_key_is_not_probed_again_while_its_probe_hangs_even_after_the_ttl() {
     let fs = Arc::new(HangingFs::default());
     let _release = ReleaseOnDrop(fs.clone());
-    let checker = ExistenceChecker::new(
-        fs.clone(),
-        CheckerConfig {
-            ttl: Duration::from_millis(20),
-            ..config()
-        },
+    let checker = watching(
+        &fs,
+        ExistenceChecker::new(
+            fs.clone(),
+            CheckerConfig {
+                ttl: Duration::from_millis(20),
+                ..config(&fs)
+            },
+        ),
     );
     checker.exists(&paths(&["/mnt/hung/a.txt"]));
     for _ in 0..3 {
-        std::thread::sleep(Duration::from_millis(40));
+        fs.clock.advance(Duration::from_millis(40));
         let results = checker.exists(&paths(&["/mnt/hung/b.txt"]));
         assert_eq!(results[0].1, PathState::Unreachable);
     }
@@ -207,7 +227,7 @@ fn a_dead_key_is_not_probed_again_while_its_probe_hangs_even_after_the_ttl() {
 fn a_huge_batch_under_a_hung_prefix_probes_a_bounded_number_of_paths() {
     let fs = Arc::new(HangingFs::default());
     let _release = ReleaseOnDrop(fs.clone());
-    let checker = ExistenceChecker::new(fs.clone(), config());
+    let checker = watching(&fs, ExistenceChecker::new(fs.clone(), config(&fs)));
     let batch: Vec<String> = (0..10_000).map(|i| format!("/mnt/hung/f{i}")).collect();
     let results = checker.exists(&batch);
     assert_eq!(results.len(), 10_000);
@@ -226,7 +246,10 @@ fn dead_mounts_cannot_starve_healthy_paths() {
     // Sibling directories of one dead mount, and three more dead mounts.
     let table =
         MountTable::new(["/mnt/hung", "/mnt/hung2", "/mnt/hung3", "/mnt/hung4"].map(String::from));
-    let checker = ExistenceChecker::with_resolver(fs.clone(), table, config());
+    let checker = watching(
+        &fs,
+        ExistenceChecker::with_resolver(fs.clone(), table, config(&fs)),
+    );
     let mut batch: Vec<String> = (0..40).map(|i| format!("/mnt/hung/d{i}/x")).collect();
     batch.extend(["/mnt/hung2/x", "/mnt/hung3/x", "/mnt/hung4/x"].map(String::from));
     batch.push("/data/ok.txt".to_string());
@@ -253,13 +276,16 @@ fn healthy_paths_keep_answering_through_many_ttl_rounds_of_dead_mounts() {
     let fs = Arc::new(HangingFs::default());
     let _release = ReleaseOnDrop(fs.clone());
     let mounts: Vec<String> = (0..4).map(|i| format!("/mnt/hung{i}")).collect();
-    let checker = ExistenceChecker::with_resolver(
-        fs.clone(),
-        MountTable::new(mounts.clone()),
-        CheckerConfig {
-            ttl: Duration::from_millis(10),
-            ..config()
-        },
+    let checker = watching(
+        &fs,
+        ExistenceChecker::with_resolver(
+            fs.clone(),
+            MountTable::new(mounts.clone()),
+            CheckerConfig {
+                ttl: Duration::from_millis(10),
+                ..config(&fs)
+            },
+        ),
     );
     let mut batch: Vec<String> = mounts.iter().map(|m| format!("{m}/x")).collect();
     batch.extend(["/data/ok.txt", "/home/a/b.txt", "/data/missing"].map(String::from));
@@ -273,7 +299,7 @@ fn healthy_paths_keep_answering_through_many_ttl_rounds_of_dead_mounts() {
                 .iter()
                 .all(|(_, s)| *s == PathState::Unreachable)
         );
-        std::thread::sleep(Duration::from_millis(30));
+        fs.clock.advance(Duration::from_millis(30));
     }
     assert_eq!(
         fs.hung_calls.load(Ordering::SeqCst),
@@ -287,7 +313,7 @@ fn healthy_paths_keep_answering_through_many_ttl_rounds_of_dead_mounts() {
 fn a_cold_start_with_many_dead_keys_still_answers_never_seen_local_keys() {
     let fs = Arc::new(HangingFs::default());
     let _release = ReleaseOnDrop(fs.clone());
-    let checker = ExistenceChecker::new(fs.clone(), config());
+    let checker = watching(&fs, ExistenceChecker::new(fs.clone(), config(&fs)));
     let dead: Vec<String> = (0..20).map(|i| format!("/mnt/hung{i}/x")).collect();
     let results = checker.exists(&dead);
     assert!(results.iter().all(|(_, s)| *s == PathState::Unreachable));
@@ -318,7 +344,7 @@ fn a_cold_start_with_many_dead_keys_still_answers_never_seen_local_keys() {
 fn two_known_shares_dying_mid_selection_do_not_break_other_keys() {
     let fs = Arc::new(HangingFs::default());
     let _release = ReleaseOnDrop(fs.clone());
-    let checker = ExistenceChecker::new(fs.clone(), config());
+    let checker = watching(&fs, ExistenceChecker::new(fs.clone(), config(&fs)));
     assert_eq!(
         checker
             .exists(&paths(&["/mnt/a/warm", "/mnt/b/warm"]))
@@ -350,12 +376,15 @@ fn a_known_key_stays_correct_across_rounds_while_many_probes_hang() {
     let fs = Arc::new(HangingFs::default());
     let _release = ReleaseOnDrop(fs.clone());
     // A small safety valve, so it is reached.
-    let checker = ExistenceChecker::new(
-        fs.clone(),
-        CheckerConfig {
-            max_hung: 2,
-            ..config()
-        },
+    let checker = watching(
+        &fs,
+        ExistenceChecker::new(
+            fs.clone(),
+            CheckerConfig {
+                max_hung: 2,
+                ..config(&fs)
+            },
+        ),
     );
     assert_eq!(
         checker.exists(&paths(&["/data/warm"]))[0].1,
@@ -402,26 +431,38 @@ fn keys_take_turns_when_workers_are_scarce() {
 
 #[test]
 fn a_key_at_its_cap_does_not_hold_up_other_keys() {
-    struct Slow(Arc<AtomicUsize>);
+    /// Slow paths return only once the other key's paths have all been
+    /// probed: they do not wait for time to pass.
+    #[derive(Default)]
+    struct Slow {
+        fast: Mutex<usize>,
+        fast_done: Condvar,
+        hold: AtomicBool,
+    }
     impl FsProbe for Slow {
         fn probe(&self, path: &str) -> PathState {
             if path.starts_with("/slow") {
-                std::thread::sleep(Duration::from_millis(150));
+                let mut fast = self.fast.lock().unwrap();
+                while self.hold.load(Ordering::SeqCst) && *fast < 6 {
+                    fast = self.fast_done.wait(fast).unwrap();
+                }
             } else {
-                self.0.fetch_add(1, Ordering::SeqCst);
+                *self.fast.lock().unwrap() += 1;
+                self.fast_done.notify_all();
             }
             PathState::Exists
         }
     }
-    let fast = Arc::new(AtomicUsize::new(0));
-    let checker = ExistenceChecker::new(Slow(fast.clone()), patient());
+    let probe = Arc::new(Slow::default());
+    let checker = ExistenceChecker::new(probe.clone(), patient());
     // Warm both keys so the slow one runs at its cap of 4.
     checker.exists(&paths(&["/slow/a", "/data/a"]));
+    probe.hold.store(true, Ordering::SeqCst);
     let mut batch: Vec<String> = (0..12).map(|i| format!("/slow/f{i}")).collect();
     batch.extend((0..5).map(|i| format!("/data/f{i}")));
     let results = checker.exists(&batch);
     assert!(results.iter().all(|(_, s)| *s == PathState::Exists));
-    assert_eq!(fast.load(Ordering::SeqCst), 6);
+    assert_eq!(*probe.fast.lock().unwrap(), 6);
 }
 
 #[test]
@@ -438,7 +479,10 @@ fn a_mount_inside_a_healthy_tree_does_not_share_fate_with_it() {
     let fs = Arc::new(HangingFs::default());
     let _release = ReleaseOnDrop(fs.clone());
     let table = MountTable::new(["/mnt/hung".to_string()]);
-    let checker = ExistenceChecker::with_resolver(fs.clone(), table, config());
+    let checker = watching(
+        &fs,
+        ExistenceChecker::with_resolver(fs.clone(), table, config(&fs)),
+    );
     let results = checker.exists(&paths(&["/mnt/hung/sub/a", "/mnt/other/b"]));
     assert_eq!(results[0].1, PathState::Unreachable);
     assert_eq!(results[1].1, PathState::Exists);
@@ -499,7 +543,7 @@ fn queued_batches_are_answered_one_event_each_probing_shared_paths_once() {
 fn check_batches_reach_the_deliver_callback_as_paths_checked_events() {
     let fs = Arc::new(HangingFs::default());
     let _release = ReleaseOnDrop(fs.clone());
-    let checker = ExistenceChecker::new(fs.clone(), config());
+    let checker = watching(&fs, ExistenceChecker::new(fs.clone(), config(&fs)));
     let (tx, rx) = std::sync::mpsc::channel();
     let tx = Mutex::new(tx);
     let checks = Checks::spawn(checker, move |event| {

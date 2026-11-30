@@ -686,10 +686,9 @@ mod streaming {
             // scope joining a stream that stays silent for ever.
             let cancel = CancelOnDrop(|| s.cancel(1, &id));
             // Wait until the stream is open and silent.
-            while *fake.lines_read.lock().unwrap() < 2 {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-                assert!(started.elapsed().as_secs() < 5, "the stream never opened");
-            }
+            crate::support::until("the stream is open and silent", || {
+                *fake.lines_read.lock().unwrap() >= 2
+            });
             drop(cancel);
             run.join().unwrap()
         });
@@ -791,10 +790,7 @@ mod http_stream {
                     lines.push(l.to_string());
                     // The header is in: cancel from outside while the Server is quiet.
                     let cancel = cancel.clone();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_millis(200));
-                        cancel.cancel();
-                    });
+                    std::thread::spawn(move || cancel.cancel());
                     true
                 })
             });

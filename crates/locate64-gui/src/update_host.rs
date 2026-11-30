@@ -4,6 +4,7 @@
 //! all of it into model events. Processes, notifications and the clock sit
 //! behind traits so this is testable without a scan, a window or a desktop.
 
+use crate::clock::{Clock, SystemClock};
 use crate::format::message_text;
 use crate::server::{CancelSignal, Method, Request, StreamReply, Transport, endpoint, normal_url};
 use locate64_core::search_window::{SearchWindowEvent, SourceId};
@@ -986,6 +987,8 @@ pub struct UpdateService {
     /// Set when the watcher should poll now, not when its sleep ends.
     wake: Mutex<bool>,
     woken: Condvar,
+    /// The time the watcher's pauses are counted in.
+    clock: Arc<dyn Clock>,
 }
 
 static SERVICE: OnceLock<Arc<UpdateService>> = OnceLock::new();
@@ -1019,7 +1022,14 @@ impl UpdateService {
             cancel: CancelSignal::default(),
             wake: Mutex::new(false),
             woken: Condvar::new(),
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// The same service with the watcher's pauses counted on `clock`.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> UpdateService {
+        self.clock = clock;
+        self
     }
 
     fn deliver(&self, news: Vec<Announcement>) {
@@ -1141,7 +1151,7 @@ impl UpdateService {
     /// Sleeps for `wait` or until an Update is started, whichever is first;
     /// true if the service was cancelled meanwhile.
     pub fn pause(&self, wait: Duration) -> bool {
-        let end = std::time::Instant::now() + wait;
+        let end = self.clock.now() + wait;
         let mut woken = self.wake.lock().unwrap();
         loop {
             if self.cancel.is_cancelled() {
@@ -1150,11 +1160,15 @@ impl UpdateService {
             if std::mem::take(&mut *woken) {
                 return false;
             }
-            let left = end.saturating_duration_since(std::time::Instant::now());
+            let left = end.saturating_duration_since(self.clock.now());
             if left.is_zero() {
                 return false;
             }
-            woken = self.woken.wait_timeout(woken, left).unwrap().0;
+            woken = self
+                .woken
+                .wait_timeout(woken, self.clock.real_wait(left))
+                .unwrap()
+                .0;
         }
     }
 

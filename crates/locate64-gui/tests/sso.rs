@@ -5,6 +5,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use locate64_core::settings_window::SignInFailure;
+use locate64_gui::clock::{Clock, ManualClock, SystemClock};
 use locate64_gui::desktop::PlatformError;
 use locate64_gui::server::{CancelSignal, Method, Request, Response, Transport};
 use locate64_gui::sso::SsoFlow;
@@ -13,8 +14,9 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const SERVER: &str = "http://srv.test";
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -129,6 +131,18 @@ fn run(
     cancel: &CancelSignal,
     browser: impl Fn(Opened) + Send + Sync + 'static,
 ) -> Result<locate64_gui::sso::SsoToken, SignInFailure> {
+    run_on(&SystemClock, None, server, timeout, cancel, browser)
+}
+
+/// [`run`] with the flow's timeout counted on `clock`.
+fn run_on(
+    clock: &dyn Clock,
+    listener_closed: Option<&dyn Fn()>,
+    server: &Scripted,
+    timeout: Duration,
+    cancel: &CancelSignal,
+    browser: impl Fn(Opened) + Send + Sync + 'static,
+) -> Result<locate64_gui::sso::SsoToken, SignInFailure> {
     let browser = Arc::new(browser);
     let threads = Mutex::new(Vec::new());
     let open = |url: &str| {
@@ -144,6 +158,8 @@ fn run(
         open_url: &open,
         timeout,
         cancel,
+        clock,
+        listener_closed,
     }
     .sign_in(SERVER, "desktop");
     // what the browser saw is complete once it has finished
@@ -227,12 +243,21 @@ fn a_callback_with_another_state_is_refused_and_never_redeemed() {
     let (server, seen) = server_with(minted);
     let answer = Arc::new(Mutex::new(None));
     let sink = answer.clone();
-    let result = run(
+    // The clock moves to the timeout once the foreign callback is answered.
+    let answered = Arc::new(AtomicBool::new(false));
+    let clock = ManualClock::new();
+    let done = answered.clone();
+    clock.advance_waits_while(move || done.load(Ordering::SeqCst));
+    let done = answered.clone();
+    let result = run_on(
+        &clock,
+        None,
         &server,
         Duration::from_millis(600),
         &CancelSignal::default(),
         move |o| {
             *sink.lock().unwrap() = Some(get(&o.callback("code=stolen&state=not-the-state")));
+            done.store(true, Ordering::SeqCst);
         },
     );
     assert_eq!(result.unwrap_err(), SignInFailure::TimedOut);
@@ -272,24 +297,23 @@ fn a_connection_that_says_nothing_does_not_block_the_callback() {
 #[test]
 fn without_a_callback_the_flow_times_out_and_closes_the_listener() {
     let (server, seen) = server_with(minted);
-    let loopback = Arc::new(Mutex::new(String::new()));
-    let sink = loopback.clone();
-    let started = Instant::now();
-    let result = run(
+    // Nothing ever comes back from the browser: the clock jumps to the timeout.
+    let clock = ManualClock::new();
+    clock.advance_waits_while(|| true);
+    let started = clock.now();
+    let closed = AtomicBool::new(false);
+    let result = run_on(
+        &clock,
+        Some(&|| closed.store(true, Ordering::SeqCst)),
         &server,
         Duration::from_millis(300),
         &CancelSignal::default(),
-        move |o| *sink.lock().unwrap() = o.params["loopback"].clone(),
+        |_| {},
     );
     assert_eq!(result.unwrap_err(), SignInFailure::TimedOut);
-    assert!(started.elapsed() >= Duration::from_millis(300));
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(clock.now() - started >= Duration::from_millis(300));
     assert!(redeems(&seen).is_empty());
-    let url = reqwest::Url::parse(&loopback.lock().unwrap()).unwrap();
-    assert!(
-        TcpStream::connect((url.host_str().unwrap(), url.port().unwrap())).is_err(),
-        "the listener is closed"
-    );
+    assert!(closed.load(Ordering::SeqCst), "the listener is closed");
 }
 
 #[test]
@@ -297,13 +321,17 @@ fn cancelling_ends_the_wait_and_closes_the_listener() {
     let (server, seen) = server_with(minted);
     let cancel = CancelSignal::default();
     let trigger = cancel.clone();
-    let started = Instant::now();
-    let result = run(&server, TIMEOUT, &cancel, move |_| {
-        std::thread::sleep(Duration::from_millis(100));
-        trigger.cancel();
-    });
+    let closed = AtomicBool::new(false);
+    let result = run_on(
+        &SystemClock,
+        Some(&|| closed.store(true, Ordering::SeqCst)),
+        &server,
+        TIMEOUT,
+        &cancel,
+        move |_| trigger.cancel(),
+    );
     assert_eq!(result.unwrap_err(), SignInFailure::Cancelled);
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(closed.load(Ordering::SeqCst), "the listener is closed");
     assert!(redeems(&seen).is_empty());
 }
 
@@ -318,6 +346,8 @@ fn a_cancel_before_the_browser_opens_never_opens_it() {
         open_url: &open,
         timeout: TIMEOUT,
         cancel: &cancel,
+        clock: &SystemClock,
+        listener_closed: None,
     }
     .sign_in(SERVER, "desktop");
     assert_eq!(result.unwrap_err(), SignInFailure::Cancelled);
@@ -347,12 +377,19 @@ fn an_error_redirect_is_a_refusal_and_is_not_redeemed() {
 #[test]
 fn an_error_redirect_with_another_state_is_ignored() {
     let (server, _) = server_with(minted);
-    let result = run(
+    let answered = Arc::new(AtomicBool::new(false));
+    let clock = ManualClock::new();
+    let done = answered.clone();
+    clock.advance_waits_while(move || done.load(Ordering::SeqCst));
+    let result = run_on(
+        &clock,
+        None,
         &server,
         Duration::from_millis(400),
         &CancelSignal::default(),
-        |o| {
+        move |o| {
             get(&o.callback("error=oidc_denied&state=forged"));
+            answered.store(true, Ordering::SeqCst);
         },
     );
     assert_eq!(result.unwrap_err(), SignInFailure::TimedOut);
@@ -398,6 +435,8 @@ fn a_server_without_oidc_is_unavailable_and_no_browser_opens() {
         open_url: &open,
         timeout: TIMEOUT,
         cancel: &CancelSignal::default(),
+        clock: &SystemClock,
+        listener_closed: None,
     }
     .sign_in(SERVER, "desktop");
     assert_eq!(result.unwrap_err(), SignInFailure::SsoUnavailable);
@@ -415,6 +454,8 @@ fn an_unreachable_server_is_reported_before_the_browser_opens() {
         open_url: &open,
         timeout: TIMEOUT,
         cancel: &CancelSignal::default(),
+        clock: &SystemClock,
+        listener_closed: None,
     }
     .sign_in(SERVER, "desktop");
     assert_eq!(result.unwrap_err(), SignInFailure::Unreachable);
@@ -429,6 +470,8 @@ fn a_browser_that_cannot_open_is_unavailable() {
         open_url: &open,
         timeout: TIMEOUT,
         cancel: &CancelSignal::default(),
+        clock: &SystemClock,
+        listener_closed: None,
     }
     .sign_in(SERVER, "desktop");
     assert_eq!(result.unwrap_err(), SignInFailure::SsoUnavailable);
@@ -451,6 +494,8 @@ fn a_cancel_during_the_probe_never_opens_the_browser() {
         open_url: &open,
         timeout: TIMEOUT,
         cancel: &cancel,
+        clock: &SystemClock,
+        listener_closed: None,
     }
     .sign_in(SERVER, "desktop");
     assert_eq!(result.unwrap_err(), SignInFailure::Cancelled);
@@ -488,6 +533,8 @@ fn a_server_url_that_is_not_http_is_refused_before_anything_is_sent() {
             open_url: &open,
             timeout: TIMEOUT,
             cancel: &CancelSignal::default(),
+            clock: &SystemClock,
+            listener_closed: None,
         }
         .sign_in(url, "desktop");
         assert_eq!(result.unwrap_err(), SignInFailure::ServerError, "{url}");

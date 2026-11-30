@@ -25,16 +25,24 @@ struct Fake {
 }
 
 impl Fake {
+    /// The calls the tests made; the sentinels of [`flush`] are left out.
     fn calls(&self) -> Vec<String> {
-        self.calls.lock().unwrap().clone()
+        let calls = self.calls.lock().unwrap();
+        calls.iter().filter(|c| !is_sentinel(c)).cloned().collect()
     }
+}
+
+/// The lookups [`flush`] makes: a type `sentinelN` and a file `sentinelN.l64sentinel`
+/// (a per-file extension no other test uses).
+fn is_sentinel(call: &str) -> bool {
+    call.contains("sentinel")
 }
 
 struct Shared(Arc<Fake>);
 
 impl DesktopPlatform for Shared {
     fn per_file_icon_extensions() -> &'static [&'static str] {
-        &["exe", "ico", "lnk", "desktop", "app"]
+        &["exe", "ico", "lnk", "desktop", "app", "l64sentinel"]
     }
     fn open(&self, _: &[PathBuf]) -> Result<(), PlatformError> {
         Ok(())
@@ -49,12 +57,17 @@ impl DesktopPlatform for Shared {
         let mut calls = self.0.calls.lock().unwrap();
         match target {
             IconTarget::Type(key) => {
-                calls.push(format!("type {key:?} {size} dark={dark}"));
-                (!self.0.fail).then(|| image(1))
+                let call = format!("type {key:?} {size} dark={dark}");
+                let sentinel = is_sentinel(&call);
+                calls.push(call);
+                (sentinel || !self.0.fail).then(|| image(if sentinel { 9 } else { 1 }))
             }
             IconTarget::File(path) => {
-                calls.push(format!("file {} {size}", path.display()));
-                (!self.0.fail && self.0.per_file).then(|| image(2))
+                let call = format!("file {} {size}", path.display());
+                let sentinel = is_sentinel(&call);
+                calls.push(call);
+                (sentinel || (!self.0.fail && self.0.per_file))
+                    .then(|| image(if sentinel { 8 } else { 2 }))
             }
         }
     }
@@ -75,22 +88,45 @@ fn service(fake: &Arc<Fake>) -> (IconService, Receiver<()>) {
     (service, rx)
 }
 
-/// Looks up until the icon is there or the lookup has settled as failed.
+/// Returns once every lookup queued before it has finished, on both worker
+/// threads: it queues a lookup of each kind that always succeeds and waits for
+/// the `ready` wake-ups until both have. Jobs of a worker run in order.
+fn flush(service: &IconService, ready: &Receiver<()>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    // Removed when this returns, or unwinds.
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(format!("sentinel{n}.l64sentinel"));
+    std::fs::write(&file, b"x").unwrap();
+    let by_type = IconRequest::server(&format!("s.sentinel{n}"), false);
+    let by_file = IconRequest::local(&format!("sentinel{n}.l64sentinel"), false, file, 1);
+    // (The file's own icon is 8; its type's, shown meanwhile, is 9.)
+    let done = |request: &IconRequest, tag: u8| {
+        service
+            .lookup(request, 16)
+            .is_some_and(|icon| icon.rgba[0] == tag)
+    };
+    while !(done(&by_type, 9) & done(&by_file, 8)) {
+        ready
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the icon workers finished nothing");
+    }
+}
+
+/// Looks up and waits until the lookup has settled: the icon, or `None` when
+/// it failed.
 fn wait_for(
     service: &IconService,
     ready: &Receiver<()>,
     request: &IconRequest,
     size: u32,
 ) -> Option<Arc<IconImage>> {
-    for _ in 0..50 {
-        if let Some(icon) = service.lookup(request, size) {
-            return Some(icon);
-        }
-        if ready.recv_timeout(Duration::from_millis(200)).is_err() {
-            return service.lookup(request, size);
-        }
+    if let Some(icon) = service.lookup(request, size) {
+        return Some(icon);
     }
-    None
+    flush(service, ready);
+    service.lookup(request, size)
 }
 
 fn tmp_file(dir: &tempfile::TempDir, name: &str) -> PathBuf {
@@ -196,7 +232,7 @@ fn a_missing_local_file_gets_the_type_icon_without_a_per_file_lookup() {
     let icon = wait_for(&service, &ready, &request, 16).unwrap();
     assert_eq!(icon.rgba[0], 1);
     // Let a possible per-file job finish before looking at the calls.
-    std::thread::sleep(Duration::from_millis(100));
+    flush(&service, &ready);
     assert!(fake.calls().iter().all(|c| c.starts_with("type ")));
 }
 
@@ -212,7 +248,7 @@ fn a_failed_lookup_shows_the_bundled_icon_and_is_not_retried() {
     for _ in 0..20 {
         assert!(service.lookup(&request, 16).is_none());
     }
-    std::thread::sleep(Duration::from_millis(50));
+    flush(&service, &ready);
     assert_eq!(fake.calls().len(), 1);
 }
 
@@ -383,7 +419,7 @@ fn a_folder_named_like_an_executable_gets_no_per_file_lookup() {
         &IconRequest::local("y.exe", true, path, 1),
         16,
     );
-    std::thread::sleep(Duration::from_millis(100));
+    flush(&service, &ready);
     assert!(fake.calls().iter().all(|c| c.starts_with("type Folder")));
 }
 

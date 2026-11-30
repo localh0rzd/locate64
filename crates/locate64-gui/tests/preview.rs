@@ -810,7 +810,8 @@ mod latest {
             latest.submit(job);
         }
         assert_eq!(done.recv_timeout(WAIT), Ok(5));
-        assert!(done.recv_timeout(Duration::from_millis(200)).is_err());
+        // Nothing else of the burst runs after it: the next job to run is the
+        // next one submitted.
         latest.submit(6);
         assert_eq!(done.recv_timeout(WAIT), Ok(6));
     }
@@ -1006,11 +1007,19 @@ mod latest_drop {
     #[test]
     fn dropping_it_ends_the_worker_and_skips_a_job_still_debouncing() {
         let (ran_tx, ran) = mpsc::channel::<u32>();
-        let latest = Latest::spawn(Duration::from_secs(30), move |job: u32, _| {
-            ran_tx.send(job).unwrap();
-        });
+        let (debouncing_tx, debouncing) = mpsc::channel::<()>();
+        let latest = Latest::spawn_observing(
+            Duration::from_secs(30),
+            move || {
+                let _ = debouncing_tx.send(());
+            },
+            move |job: u32, _| {
+                ran_tx.send(job).unwrap();
+            },
+        );
         latest.submit(1);
-        std::thread::sleep(Duration::from_millis(50));
+        // The worker holds the job and is about to wait out its debounce.
+        debouncing.recv_timeout(Duration::from_secs(5)).unwrap();
         drop(latest);
         // the worker ended (its closure, and the sender in it, is gone) without running the job
         assert_eq!(

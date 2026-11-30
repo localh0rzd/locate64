@@ -14,9 +14,9 @@ use locate64_gui::update_host::{
 };
 use std::collections::VecDeque;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn t(secs: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(secs)
@@ -319,14 +319,12 @@ fn the_real_runner_starts_the_cli_with_config_data_dir_and_gui_trigger() {
     );
     let runner = ExeRunner::new(exe, "/c/config.toml".into(), "/d".into());
     let mut child = runner.spawn("home").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let exit = loop {
-        if let Some(e) = child.try_wait().unwrap() {
-            break e;
-        }
-        assert!(Instant::now() < deadline, "the stub did not exit in time");
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let mut exit = None;
+    crate::support::until("the stub exits", || {
+        exit = child.try_wait().unwrap();
+        exit.is_some()
+    });
+    let exit = exit.unwrap();
     assert_eq!(exit.code, Some(130));
     assert_eq!(
         std::fs::read_to_string(out).unwrap().trim(),
@@ -342,9 +340,23 @@ fn closing_the_gui_leaves_a_running_child_running() {
     let dir = tempfile::tempdir().unwrap();
     let exe = dir.path().join("locate64");
     let marker = dir.path().join("finished");
+    // The stub works only once the test lets it, so it is running when the
+    // host is dropped; the guard lets it go however the test ends.
+    let go = dir.path().join("go");
+    struct Go(PathBuf);
+    impl Drop for Go {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "");
+        }
+    }
+    let go = Go(go);
     std::fs::write(
         &exe,
-        format!("#!/bin/sh\nsleep 0.3\necho done > {}\n", marker.display()),
+        format!(
+            "#!/bin/sh\nwhile [ ! -e {} ]; do sleep 0.01; done\necho done > {}\n",
+            go.0.display(),
+            marker.display()
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -357,14 +369,8 @@ fn closing_the_gui_leaves_a_running_child_running() {
     host.start("home");
     host.poll();
     drop(host);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !marker.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "the child did not finish its work"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    drop(go);
+    crate::support::until("the child finishes its work", || marker.exists());
 }
 
 // ------------------------------------------------------------ notifications
@@ -957,29 +963,68 @@ mod watcher_wake {
 
     #[test]
     fn starting_an_update_ends_the_watchers_idle_sleep_once() {
+        use locate64_gui::clock::{Clock, ManualClock};
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let (s, _f) = service();
+        // Every wait on the clock is counted and jumps to its end at once.
+        let clock = Arc::new(ManualClock::new());
+        let waits = Arc::new(AtomicUsize::new(0));
+        let counted = waits.clone();
+        clock.on_wait(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        clock.advance_waits_while(|| true);
+        let s = s.with_clock(clock.clone());
         let idle = s.tick();
         assert_eq!(idle, IDLE_POLL);
         s.start_local("home");
-        let t0 = Instant::now();
         assert!(!s.pause(idle), "not cancelled");
-        assert!(t0.elapsed() < Duration::from_secs(1), "woken at once");
-        // the wake was used up: the next pause sleeps its time
-        let t1 = Instant::now();
+        assert_eq!(waits.load(Ordering::SeqCst), 0, "woken without waiting");
+        // the wake was used up: the next pause waits out its time
+        let t1 = clock.now();
         s.pause(Duration::from_millis(150));
-        assert!(t1.elapsed() >= Duration::from_millis(140));
+        assert!(waits.load(Ordering::SeqCst) > 0);
+        assert!(clock.now() - t1 >= Duration::from_millis(150));
+    }
+
+    /// A clock that stands still and lets a waiter really wait out its time,
+    /// saying when one is waiting.
+    #[derive(Debug)]
+    struct FrozenClock {
+        at: std::time::Instant,
+        waiting: std::sync::atomic::AtomicBool,
+    }
+
+    impl locate64_gui::clock::Clock for FrozenClock {
+        fn now(&self) -> std::time::Instant {
+            self.at
+        }
+        fn real_wait(&self, wait: Duration) -> Duration {
+            self.waiting
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            wait
+        }
     }
 
     #[test]
     fn shutdown_ends_a_long_sleep_at_once() {
+        use std::sync::atomic::Ordering;
         let (s, _f) = service();
-        let s = Arc::new(s);
+        // The clock never moves and the sleep is a real 60 s wait: only the
+        // shutdown can end it.
+        let clock = Arc::new(FrozenClock {
+            at: std::time::Instant::now(),
+            waiting: Default::default(),
+        });
+        let s = Arc::new(s.with_clock(clock.clone()));
         let sleeper = {
             let s = s.clone();
             std::thread::spawn(move || s.pause(Duration::from_secs(60)))
         };
-        std::thread::sleep(Duration::from_millis(100));
-        let t0 = Instant::now();
+        crate::support::until("the watcher is sleeping", || {
+            clock.waiting.load(Ordering::SeqCst)
+        });
+        let t0 = std::time::Instant::now();
         s.shutdown();
         assert!(sleeper.join().unwrap(), "cancelled");
         assert!(t0.elapsed() < Duration::from_secs(1));

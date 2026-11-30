@@ -41,6 +41,7 @@
 //! * [`ExistenceChecker::exists`] blocks its caller: run it on a thread of its
 //!   own, never the UI thread or the action worker (see [`Checks`]).
 
+use crate::clock::{Clock, SystemClock};
 use locate64_core::search_window::{PathState, SearchWindowEvent};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
@@ -90,6 +91,8 @@ pub struct CheckerConfig {
     pub max_hung: usize,
     /// Concurrent probes of one known key.
     pub key_cap: usize,
+    /// The time the timeout and the ttl are counted in.
+    pub clock: Arc<dyn Clock>,
 }
 
 impl Default for CheckerConfig {
@@ -100,6 +103,7 @@ impl Default for CheckerConfig {
             workers: 8,
             max_hung: 64,
             key_cap: 4,
+            clock: Arc::new(SystemClock),
         }
     }
 }
@@ -329,6 +333,7 @@ struct State {
 
 struct Shared {
     ttl: Duration,
+    clock: Arc<dyn Clock>,
     probe: Box<dyn FsProbe>,
     state: Mutex<State>,
 }
@@ -361,7 +366,7 @@ impl Finisher {
         let Some(info) = st.probes.remove(&self.id) else {
             return;
         };
-        let now = Instant::now();
+        let now = self.shared.clock.now();
         if !info.abandoned {
             if returned {
                 st.keys.entry(info.key).or_default().last_ok = Some(now);
@@ -445,6 +450,7 @@ impl ExistenceChecker {
         ExistenceChecker {
             shared: Arc::new(Shared {
                 ttl: config.ttl,
+                clock: config.clock.clone(),
                 probe: Box::new(probe),
                 state: Mutex::new(State::default()),
             }),
@@ -456,6 +462,15 @@ impl ExistenceChecker {
     /// The checker for this machine: real filesystem, real mount table.
     pub fn native() -> Self {
         Self::with_resolver(StdProbe, SystemMounts::default(), CheckerConfig::default())
+    }
+
+    /// How many probes have been started and have not returned, hung ones
+    /// included; read through the returned function, which does not keep the
+    /// checker alive. For tests that move a clock only while all of them hang.
+    #[doc(hidden)]
+    pub fn running_probes(&self) -> impl Fn() -> usize + Send + Sync + 'static {
+        let shared = Arc::downgrade(&self.shared);
+        move || shared.upgrade().map_or(0, |s| s.state().running)
     }
 
     /// The state of every path, in the order given. Blocks for about one
@@ -536,7 +551,7 @@ impl ExistenceChecker {
     /// Decides what to do with the next path of `key`, reserving a probe slot
     /// when it may start.
     fn admit(&self, batch: &Batch, key: &str) -> Admission {
-        let now = Instant::now();
+        let now = self.config.clock.now();
         let mut st = self.shared.state();
         if st.keys.len() > MAX_KEYS {
             st.keys.retain(|_, k| !k.forgettable(now));
@@ -594,7 +609,7 @@ impl ExistenceChecker {
             index,
             id,
             key,
-            deadline: Instant::now() + self.config.timeout,
+            deadline: self.config.clock.now() + self.config.timeout,
         });
         // If the thread cannot start, the dropped finisher answers Unreachable.
         let _ = std::thread::Builder::new()
@@ -611,8 +626,13 @@ impl ExistenceChecker {
     fn settle(&self, batch: &mut Batch, wait: Duration) {
         let mut wait = wait;
         if let Some(next) = batch.in_flight.iter().map(|f| f.deadline).min() {
-            wait = wait.min(next.saturating_duration_since(Instant::now()));
+            wait = wait.min(next.saturating_duration_since(self.config.clock.now()));
         }
+        let wait = if wait.is_zero() {
+            wait
+        } else {
+            self.config.clock.real_wait(wait)
+        };
         let mut next = if wait.is_zero() {
             batch.replies.try_recv().ok()
         } else {
@@ -622,7 +642,7 @@ impl ExistenceChecker {
             batch.take_reply(index, state);
             next = batch.replies.try_recv().ok();
         }
-        let now = Instant::now();
+        let now = self.config.clock.now();
         let expired: Vec<u64> = batch
             .in_flight
             .iter()

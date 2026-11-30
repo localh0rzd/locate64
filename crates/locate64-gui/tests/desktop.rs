@@ -289,7 +289,10 @@ fn linux_clipboard_round_trip_where_a_display_is_available() {
         return skip("no display for the clipboard".into());
     }
     let text = "/tmp/locate64-smoke-1\n/tmp/locate64-smoke-2";
-    if let Err(e) = LinuxPlatform::new().copy_paths(text) {
+    // The platform owns the clipboard selection: it stays alive until the
+    // text is read back, since an owner that is gone takes its text with it.
+    let platform = LinuxPlatform::new();
+    if let Err(e) = platform.copy_paths(text) {
         return skip(format!("clipboard unavailable for writing ({e:?})"));
     }
     let mut clipboard = match arboard::Clipboard::new() {
@@ -298,16 +301,12 @@ fn linux_clipboard_round_trip_where_a_display_is_available() {
             return skip(format!("no clipboard to read back ({e})"));
         }
     };
-    // The clipboard may take a moment to propagate (Xwayland, managers).
-    let mut got = clipboard.get_text();
-    for _ in 0..20 {
-        if got.as_ref().ok().map(String::as_str) == Some(text) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        got = clipboard.get_text();
-    }
-    assert_eq!(got.unwrap(), text);
+    // The clipboard may take a moment to propagate (Xwayland, managers), and
+    // there is no event for it: a deadline-bounded poll.
+    crate::support::until("the clipboard shows the copied text", || {
+        clipboard.get_text().ok().as_deref() == Some(text)
+    });
+    drop(platform);
 }
 
 #[test]
