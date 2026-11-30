@@ -14,6 +14,10 @@ You implement exactly one ticket of the locate64 project. The `tdd` skill is alr
 
 Run every command at nice +19 so builds and tests don't starve the machine: prefix each Bash command with `nice -n 19` (for example `nice -n 19 cargo test`). For a pipeline or compound command, wrap it: `nice -n 19 sh -c '...'`.
 
+## Stale processes
+
+A process that has used no CPU and done no IO for 5 minutes is stale and must be terminated. Run every cargo command, test run and binary you start by hand under `scripts/stale-guard.sh` (from the repo root), which does this for the command and every process it starts: `nice -n 19 scripts/stale-guard.sh cargo test ...`, `nice -n 19 scripts/stale-guard.sh sh -c '...'`, `nice -n 19 scripts/stale-guard.sh timeout 60 <binary> ... &`. It exits 124 with a `stale-guard:` line on stderr when it killed something. Treat that as a hang: don't rerun the same command unchanged; find out what waited (a lock, a server nobody calls, a prompt on stdin, a test that never finishes), fix it or say so in the report. If you find a process of yours that is idle like that without the guard, kill it.
+
 ## Scratch files, processes and test data go to /tmp
 
 Never put throwaway output in the repo or `target/`. At the start, make a directory with `mktemp -d /tmp/locate64-XXXXXX` and remember its path. Put these in it:
