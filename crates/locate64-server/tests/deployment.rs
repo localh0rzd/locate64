@@ -17,12 +17,31 @@ use std::time::Duration;
 
 /// Log lines of a Server.
 #[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<String>>>);
+struct Log(Arc<Mutex<Vec<String>>>, Arc<tokio::sync::Notify>);
 
 impl Log {
     fn sink(&self) -> locate64_server::LogSink {
-        let lines = self.0.clone();
-        Arc::new(move |l: &str| lines.lock().unwrap().push(l.to_string()))
+        let (lines, logged) = (self.0.clone(), self.1.clone());
+        Arc::new(move |l: &str| {
+            lines.lock().unwrap().push(l.to_string());
+            logged.notify_waiters();
+        })
+    }
+
+    /// Waits for a line that contains `text`, and returns it.
+    async fn line_containing(&self, text: &str) -> String {
+        let wait = async {
+            loop {
+                let logged = self.1.notified();
+                if let Some(l) = self.lines().into_iter().find(|l| l.contains(text)) {
+                    return l;
+                }
+                logged.await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .unwrap_or_else(|_| panic!("no log line with `{text}`; got {:?}", self.lines()))
     }
 
     fn lines(&self) -> Vec<String> {
@@ -294,29 +313,23 @@ async fn an_ndjson_stream_and_its_cancel_work_over_http2() {
 
     // closing the request (a stream reset) cancels it and frees the slot
     drop(first);
-    let mut freed = false;
-    for _ in 0..100 {
+    support::until("the slot was freed", || async {
         let r = search(json!({"query": "old", "stream": false}))
             .await
             .unwrap();
-        if r.status() == 200 {
-            freed = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(freed);
+        r.status() == 200
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn shutdown_cancels_in_flight_searches_and_stops_accepting() {
     let (state, fixtures) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let seen = cancelled.clone();
+    let (seen, mut cancelled) = tokio::sync::mpsc::unbounded_channel();
     let hold = SearchHook(Arc::new(move |cancel: &AtomicBool| {
         for _ in 0..2000 {
             if cancel.load(Ordering::Relaxed) {
-                seen.store(true, Ordering::SeqCst);
+                let _ = seen.send(());
                 return;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -357,13 +370,8 @@ async fn shutdown_cancels_in_flight_searches_and_stops_accepting() {
         rest.extend_from_slice(&chunk);
     }
     assert!(!String::from_utf8_lossy(&rest).contains("trailer"));
-    for _ in 0..200 {
-        if cancelled.load(Ordering::SeqCst) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(cancelled.load(Ordering::SeqCst), "the search was cancelled");
+    let seen = tokio::time::timeout(Duration::from_secs(10), cancelled.recv()).await;
+    assert!(matches!(seen, Ok(Some(()))), "the search was cancelled");
     let fresh = reqwest::Client::new();
     assert!(fresh.get(format!("{base}/healthz")).send().await.is_err());
 }
@@ -374,6 +382,7 @@ async fn shutdown_during_an_update_keeps_the_previous_index_usable_after_restart
     let scan = fixtures.path().join("scan");
     std::fs::create_dir_all(&scan).unwrap();
     std::fs::write(scan.join("new.bin"), b"12345").unwrap();
+    let log = Log::default();
     let make_options = || {
         let mut s = seed(fixtures.path());
         s.databases[0].roots = vec![SeedRoot {
@@ -382,24 +391,17 @@ async fn shutdown_during_an_update_keeps_the_previous_index_usable_after_restart
             exclude: vec![],
             global_exclude: true,
         }];
-        ServerOptions::new(state.path().to_path_buf(), s)
+        ServerOptions {
+            log: Some(log.sink()),
+            ..ServerOptions::new(state.path().to_path_buf(), s)
+        }
     };
 
     // the Update is held just before it scans
-    let release = Arc::new(AtomicBool::new(false));
-    let entered = Arc::new(AtomicBool::new(false));
-    let (r, e) = (release.clone(), entered.clone());
+    let held = support::Gate::closed();
     let server = Server::start(ServerOptions {
         updates: UpdateSettings {
-            before_scan: Some(Arc::new(move |_: &str| {
-                e.store(true, Ordering::SeqCst);
-                for _ in 0..2000 {
-                    if r.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            })),
+            before_scan: Some(held.hook()),
             ..UpdateSettings::default()
         },
         shutdown_grace: Duration::from_millis(100),
@@ -417,20 +419,23 @@ async fn shutdown_during_an_update_keeps_the_previous_index_usable_after_restart
         .await
         .unwrap();
     assert!(r.status().is_success(), "{}", r.status());
-    for _ in 0..500 {
-        if entered.load(Ordering::SeqCst) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(entered.load(Ordering::SeqCst));
+    held.wait_entered(1).await;
 
     tokio::time::timeout(Duration::from_secs(10), server.shutdown())
         .await
         .expect("shutdown finishes");
     // the held Update wakes up after the shutdown and must not scan
-    release.store(true, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    held.open();
+    // the woken Update is recorded as failed, not as a finished scan; it has
+    // ended by then, so a scan by it would have happened before the restart
+    log.line_containing("update of `main` failed").await;
+    assert!(
+        !log.lines()
+            .iter()
+            .any(|l| l.contains("update of `main` finished")),
+        "{:?}",
+        log.lines()
+    );
 
     let server = Server::start(make_options()).await.unwrap();
     let base = format!("http://{}", server.addr());
@@ -567,27 +572,23 @@ async fn debris_of_an_update_killed_while_writing_blocks_neither_searches_nor_th
         .await
         .unwrap();
     assert!(r.status().is_success());
-    let mut cleaned = false;
-    for _ in 0..200 {
-        if !debris.exists() && search().await == 1 {
-            let paths = http
-                .post(format!("{base}/api/v1/search"))
-                .bearer_auth(&token)
-                .json(&json!({"query": "new", "stream": false}))
-                .send()
-                .await
-                .unwrap()
-                .json::<Value>()
-                .await
-                .unwrap();
-            if paths["total"] == 1 {
-                cleaned = true;
-                break;
-            }
+    support::until("the Update ran and removed the debris", || async {
+        if debris.exists() || search().await != 1 {
+            return false;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert!(cleaned, "the Update ran and removed the debris");
+        let paths = http
+            .post(format!("{base}/api/v1/search"))
+            .bearer_auth(&token)
+            .json(&json!({"query": "new", "stream": false}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        paths["total"] == 1
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -623,20 +624,10 @@ async fn shutdown_after_the_index_is_written_but_before_the_update_is_recorded_l
         }];
         ServerOptions::new(state.path().to_path_buf(), s)
     };
-    let release = Arc::new(AtomicBool::new(false));
-    let entered = Arc::new(AtomicBool::new(false));
-    let (r, e) = (release.clone(), entered.clone());
+    let held = support::Gate::closed();
     let server = Server::start(ServerOptions {
         updates: UpdateSettings {
-            after_write: Some(Arc::new(move |_: &str| {
-                e.store(true, Ordering::SeqCst);
-                for _ in 0..2000 {
-                    if r.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            })),
+            after_write: Some(held.hook()),
             ..UpdateSettings::default()
         },
         shutdown_grace: Duration::from_millis(100),
@@ -654,13 +645,7 @@ async fn shutdown_after_the_index_is_written_but_before_the_update_is_recorded_l
         .await
         .unwrap();
     assert!(r.status().is_success());
-    for _ in 0..500 {
-        if entered.load(Ordering::SeqCst) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(entered.load(Ordering::SeqCst));
+    held.wait_entered(1).await;
 
     tokio::time::timeout(Duration::from_secs(10), server.shutdown())
         .await
@@ -695,5 +680,5 @@ async fn shutdown_after_the_index_is_written_but_before_the_update_is_recorded_l
         .filter(|n| n.contains(".tmp"))
         .collect();
     assert!(strays.is_empty(), "{strays:?}");
-    release.store(true, Ordering::SeqCst);
+    held.open();
 }

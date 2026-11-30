@@ -378,12 +378,25 @@ async fn next_chunk(r: &mut reqwest::Response) -> Option<String> {
 async fn a_header_users_event_stream_stays_open_and_ends_when_they_are_disabled() {
     let h = harness(&["127.0.0.0/8"], false).await;
     let mut stream = open_stream(&h, "alice").await;
-    // open: a keepalive arrives once the interval has passed
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), stream.chunk())
+    // open: no keepalive before the interval has passed, so an Update run
+    // after 14 s is announced ahead of any comment
+    h.clock.advance(Duration::from_secs(14));
+    let r = h
+        .http
+        .post(format!("{}/api/v1/admin/databases/main/update", h.base))
+        .bearer_auth(&h.admin)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    let mut seen = String::new();
+    while !seen.contains("index_updated") {
+        seen += &next_chunk(&mut stream)
             .await
-            .is_err()
-    );
+            .expect("the stream stays open");
+    }
+    assert!(!seen.contains(": keepalive"), "{seen}");
+    // and a keepalive arrives once the interval has passed
     h.clock.advance(Duration::from_secs(15));
     assert!(next_chunk(&mut stream).await.unwrap().starts_with(':'));
 

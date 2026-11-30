@@ -629,15 +629,10 @@ async fn a_hanging_ffmpeg_is_killed_at_the_timeout_and_reaped() {
         .parse()
         .unwrap();
     // gone, not a zombie waiting to be reaped (a zombie still has a /proc entry)
-    let mut gone = false;
-    for _ in 0..50 {
-        if !Path::new(&format!("/proc/{pid}")).exists() {
-            gone = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(gone, "ffmpeg (pid {pid}) is still there");
+    support::until(&format!("ffmpeg (pid {pid}) is gone"), || {
+        std::future::ready(!Path::new(&format!("/proc/{pid}")).exists())
+    })
+    .await;
     // the permit is free again
     assert_eq!(h.thumb("photo.png", 128).await.status, 200);
 }
@@ -744,15 +739,10 @@ async fn a_slow_svg_renderer_is_killed_at_the_timeout_reaped_and_frees_its_permi
         .trim()
         .parse()
         .unwrap();
-    let mut gone = false;
-    for _ in 0..50 {
-        if !Path::new(&format!("/proc/{pid}")).exists() {
-            gone = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(gone, "the renderer (pid {pid}) is still there");
+    support::until(&format!("the renderer (pid {pid}) is gone"), || {
+        std::future::ready(!Path::new(&format!("/proc/{pid}")).exists())
+    })
+    .await;
     assert_eq!(h.thumb("photo.png", 128).await.status, 200);
 }
 

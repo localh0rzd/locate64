@@ -131,6 +131,9 @@ pub enum Tls {
 /// Update has a slot and is about to scan.
 pub type UpdateHook = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Called after each look of the scheduler at the clock.
+pub type TickHook = Arc<dyn Fn() + Send + Sync>;
+
 /// How the Server runs Updates.
 #[derive(Clone)]
 pub struct UpdateSettings {
@@ -152,6 +155,11 @@ pub struct UpdateSettings {
     /// `None` in production.
     #[doc(hidden)]
     pub during_scan: Option<UpdateHook>,
+    /// For tests only: runs after each look of the scheduler at the clock,
+    /// so that a test can tell the scheduler has seen a clock it moved.
+    /// `None` in production.
+    #[doc(hidden)]
+    pub after_scheduler_tick: Option<TickHook>,
 }
 
 impl Default for UpdateSettings {
@@ -162,6 +170,7 @@ impl Default for UpdateSettings {
             before_scan: None,
             after_write: None,
             during_scan: None,
+            after_scheduler_tick: None,
         }
     }
 }

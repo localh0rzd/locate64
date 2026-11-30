@@ -264,7 +264,7 @@ async fn a_search_still_running_at_the_threshold_switches_to_a_stream() {
     let h = harness(
         many_files(200),
         SearchSettings {
-            stream_threshold: Duration::from_millis(50),
+            stream_threshold: Duration::from_millis(1),
             before_paged_scan: hold_until_cancelled(),
             ..SearchSettings::default()
         },
@@ -305,11 +305,10 @@ async fn a_malformed_query_is_a_json_error_even_when_streaming() {
     assert!(body["position"].is_u64());
 }
 
-/// Waits (a bounded number of short sleeps) for a search by `token` to be
-/// accepted again, which it is once the Server has stopped the searches that
-/// held the User's slots.
-async fn accepted_within_a_few_seconds(h: &Harness, token: &str) -> bool {
-    for _ in 0..100 {
+/// Waits for a search by `token` to be accepted again, which it is once the
+/// Server has stopped the searches that held the User's slots.
+async fn accepted_once_the_slots_are_freed(h: &Harness, token: &str) {
+    support::until("the User's search slots were freed", || async {
         let r = h
             .send(token, json!({"query": "zzz-no-such-file", "stream": false}))
             .await;
@@ -317,9 +316,9 @@ async fn accepted_within_a_few_seconds(h: &Harness, token: &str) -> bool {
             return true;
         }
         assert_eq!(r.status(), 429);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    false
+        false
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -354,7 +353,7 @@ async fn searches_over_the_per_user_limit_are_refused_and_closing_a_stream_frees
 
     // closing the request cancels the evaluation, which frees the slot
     drop(first);
-    assert!(accepted_within_a_few_seconds(&h, &h.admin).await);
+    accepted_once_the_slots_are_freed(&h, &h.admin).await;
 }
 
 #[tokio::test]

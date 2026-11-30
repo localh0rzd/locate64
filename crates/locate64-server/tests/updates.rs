@@ -3,6 +3,7 @@
 use crate::common;
 
 use crate::support;
+use crate::support::Gate;
 
 use locate64_server::{
     ManualClock, Seed, SeedDatabase, SeedRoot, SeedUser, Server, ServerOptions, UpdateSettings,
@@ -10,84 +11,11 @@ use locate64_server::{
 use reqwest::Method;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// 2026-01-01 00:00:00 UTC.
 const T0: u64 = 1_767_225_600;
-
-/// Lets a test hold Updates at the point where they are about to scan, and
-/// release them one by one. Dropping it lets every Update through, so a test
-/// that fails while holding Updates does not hang the binary.
-struct Gate {
-    shared: Arc<GateShared>,
-}
-
-#[derive(Default)]
-struct GateShared {
-    state: Mutex<GateState>,
-    changed: Condvar,
-}
-
-#[derive(Default)]
-struct GateState {
-    /// How many Updates may pass; `None` lets every one through.
-    permits: Option<usize>,
-    entered: Vec<String>,
-}
-
-impl GateShared {
-    fn state(&self) -> std::sync::MutexGuard<'_, GateState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-impl Gate {
-    fn closed() -> Gate {
-        let g = GateShared::default();
-        g.state().permits = Some(0);
-        Gate {
-            shared: Arc::new(g),
-        }
-    }
-
-    /// The hook to give the Server.
-    fn hook(&self) -> Arc<dyn Fn(&str) + Send + Sync> {
-        let gate = self.shared.clone();
-        Arc::new(move |database: &str| {
-            let mut s = gate.state();
-            s.entered.push(database.to_string());
-            gate.changed.notify_all();
-            loop {
-                match s.permits {
-                    None => return,
-                    Some(n) if n > 0 => {
-                        s.permits = Some(n - 1);
-                        return;
-                    }
-                    Some(_) => s = gate.changed.wait(s).unwrap_or_else(|e| e.into_inner()),
-                }
-            }
-        })
-    }
-
-    fn allow(&self, n: usize) {
-        let mut s = self.shared.state();
-        s.permits = Some(s.permits.unwrap_or(0) + n);
-        self.shared.changed.notify_all();
-    }
-
-    fn entered(&self) -> Vec<String> {
-        self.shared.state().entered.clone()
-    }
-}
-
-impl Drop for Gate {
-    fn drop(&mut self) {
-        self.shared.state().permits = None;
-        self.shared.changed.notify_all();
-    }
-}
 
 #[test]
 fn a_gate_dropped_by_a_failing_test_releases_the_held_updates() {
@@ -123,6 +51,35 @@ struct Harness {
     admin: String,
     kid: String,
     clock: Arc<ManualClock>,
+    ticks: Ticks,
+}
+
+/// Counts the looks of the Server's scheduler at the clock.
+#[derive(Clone)]
+struct Ticks(Arc<tokio::sync::watch::Sender<usize>>);
+
+impl Ticks {
+    fn new() -> Ticks {
+        Ticks(Arc::new(tokio::sync::watch::channel(0).0))
+    }
+
+    fn hook(&self) -> locate64_server::TickHook {
+        let sender = self.0.clone();
+        Arc::new(move || sender.send_modify(|n| *n += 1))
+    }
+
+    /// Waits until the scheduler has looked at the clock twice more. The
+    /// first look may have started before the caller moved the clock, the
+    /// second started after; so a schedule due by the clock has been taken
+    /// by then, and "nothing was started" can be asserted.
+    async fn a_few(&self) {
+        let mut rx = self.0.subscribe();
+        let target = *rx.borrow() + 2;
+        tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|n| *n >= target))
+            .await
+            .expect("the scheduler did not tick")
+            .expect("the Server is gone");
+    }
 }
 
 struct Setup {
@@ -186,9 +143,13 @@ async fn harness(setup: Setup) -> Harness {
         })
         .collect();
     let clock = Arc::new(ManualClock::new(T0));
+    let ticks = Ticks::new();
     let server = Server::start_with_clock(
         ServerOptions {
-            updates: setup.settings,
+            updates: UpdateSettings {
+                after_scheduler_tick: Some(ticks.hook()),
+                ..setup.settings
+            },
             ..ServerOptions::new(
                 state.path().to_path_buf(),
                 Seed {
@@ -221,6 +182,7 @@ async fn harness(setup: Setup) -> Harness {
         admin,
         kid,
         clock,
+        ticks,
     }
 }
 
@@ -345,9 +307,16 @@ impl Harness {
             .collect()
     }
 
+    /// The Database has no Update queued or running: a schedule that was
+    /// not due has not started one (history is only written at the end).
+    async fn assert_idle(&self, database: &str) {
+        let state = self.listed(&self.admin, database).await["update_state"].clone();
+        assert!(state != "running" && state != "queued", "{state}");
+    }
+
     /// Waits until the Database is no longer queued or running.
     async fn settled(&self, database: &str) {
-        eventually(|| async {
+        eventually("the Database is neither queued nor running", || async {
             let state = self.listed(&self.admin, database).await["update_state"].clone();
             state != "running" && state != "queued"
         })
@@ -355,19 +324,13 @@ impl Harness {
     }
 }
 
-/// Polls `condition` until it holds (a few seconds at most).
-async fn eventually<F, Fut>(mut condition: F)
+/// Polls `condition` until it holds (see `support::until`).
+async fn eventually<F, Fut>(what: &str, condition: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    for _ in 0..1000 {
-        if condition().await {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    panic!("the condition never held");
+    support::until(what, condition).await;
 }
 
 #[tokio::test]
@@ -430,7 +393,10 @@ async fn a_trigger_during_a_running_update_reports_already_running() {
     })
     .await;
     assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
-    eventually(|| async { gate.entered().len() == 1 }).await;
+    eventually("gate.entered().len() == 1", || async {
+        gate.entered().len() == 1
+    })
+    .await;
     assert_eq!(h.listed(&h.admin, "main").await["update_state"], "running");
 
     let (s, body) = h.trigger(&h.admin, "main").await;
@@ -463,13 +429,19 @@ async fn updates_of_different_databases_respect_the_global_limit() {
     for name in ["a", "b", "c"] {
         assert_eq!(h.trigger(&h.admin, name).await.0, 202);
     }
-    eventually(|| async { gate.entered().len() == 2 }).await;
+    eventually("gate.entered().len() == 2", || async {
+        gate.entered().len() == 2
+    })
+    .await;
     assert_eq!(h.states().await, ["queued", "running", "running"]);
     // the third waits for a slot: nothing else got in
     assert_eq!(gate.entered().len(), 2);
 
     gate.allow(1);
-    eventually(|| async { gate.entered().len() == 3 }).await;
+    eventually("gate.entered().len() == 3", || async {
+        gate.entered().len() == 3
+    })
+    .await;
     gate.allow(2);
     for name in ["a", "b", "c"] {
         h.settled(name).await;
@@ -489,7 +461,10 @@ async fn searches_during_an_update_see_the_old_index_and_afterwards_the_new() {
     })
     .await;
     assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
-    eventually(|| async { gate.entered().len() == 1 }).await;
+    eventually("gate.entered().len() == 1", || async {
+        gate.entered().len() == 1
+    })
+    .await;
 
     assert_eq!(h.hit_paths(&h.admin, "bin").await, ["/r/old.bin"]);
     assert_eq!(h.listed(&h.admin, "main").await["index_version"], 11);
@@ -571,12 +546,6 @@ async fn unreadable_paths_are_counted_in_the_history_and_do_not_fail_the_update(
 
 const MINUTE: Duration = Duration::from_secs(60);
 
-/// Lets the scheduler look at the clock a few times without anything to
-/// find, to back an assertion that nothing happened.
-async fn a_few_ticks() {
-    tokio::time::sleep(Duration::from_millis(150)).await;
-}
-
 fn definition(h: &Harness, name: &str, schedule: Value) -> Value {
     json!({
         "schedule": schedule,
@@ -592,11 +561,15 @@ async fn an_interval_schedule_fires_an_update_when_the_clock_reaches_it() {
     })
     .await;
     h.clock.advance(59 * MINUTE);
-    a_few_ticks().await;
+    h.ticks.a_few().await;
+    h.assert_idle("main").await;
     assert!(h.history("main").await.is_empty());
 
     h.clock.advance(MINUTE);
-    eventually(|| async { h.history("main").await.len() == 1 }).await;
+    eventually("h.history(\"main\").await.len() == 1", || async {
+        h.history("main").await.len() == 1
+    })
+    .await;
     let u = &h.history("main").await[0];
     assert_eq!(u["trigger"], "schedule");
     assert_eq!(u["state"], "succeeded");
@@ -606,10 +579,14 @@ async fn an_interval_schedule_fires_an_update_when_the_clock_reaches_it() {
     // and again an hour after that, not before
     h.settled("main").await;
     h.clock.advance(59 * MINUTE);
-    a_few_ticks().await;
+    h.ticks.a_few().await;
+    h.assert_idle("main").await;
     assert_eq!(h.history("main").await.len(), 1);
     h.clock.advance(MINUTE);
-    eventually(|| async { h.history("main").await.len() == 2 }).await;
+    eventually("h.history(\"main\").await.len() == 2", || async {
+        h.history("main").await.len() == 2
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -620,9 +597,13 @@ async fn a_clock_that_jumps_over_many_periods_fires_one_update() {
     })
     .await;
     h.clock.advance(10 * 60 * MINUTE);
-    eventually(|| async { !h.history("main").await.is_empty() }).await;
+    eventually("!h.history(\"main\").await.is_empty()", || async {
+        !h.history("main").await.is_empty()
+    })
+    .await;
     h.settled("main").await;
-    a_few_ticks().await;
+    h.ticks.a_few().await;
+    h.assert_idle("main").await;
     assert_eq!(h.history("main").await.len(), 1);
 }
 
@@ -641,19 +622,27 @@ async fn a_cron_schedule_fires_at_its_utc_time() {
     assert_eq!(body["schedule"], "30 3 * * *");
 
     h.clock.advance(209 * MINUTE);
-    a_few_ticks().await;
+    h.ticks.a_few().await;
+    h.assert_idle("main").await;
     assert!(h.history("main").await.is_empty());
     h.clock.advance(MINUTE);
-    eventually(|| async { h.history("main").await.len() == 1 }).await;
+    eventually("h.history(\"main\").await.len() == 1", || async {
+        h.history("main").await.len() == 1
+    })
+    .await;
     assert_eq!(h.history("main").await[0]["started"], T0 + 210 * 60);
 
     // the next one is the following day
     h.settled("main").await;
     h.clock.advance(24 * 60 * MINUTE - MINUTE);
-    a_few_ticks().await;
+    h.ticks.a_few().await;
+    h.assert_idle("main").await;
     assert_eq!(h.history("main").await.len(), 1);
     h.clock.advance(MINUTE);
-    eventually(|| async { h.history("main").await.len() == 2 }).await;
+    eventually("h.history(\"main\").await.len() == 2", || async {
+        h.history("main").await.len() == 2
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -672,10 +661,14 @@ async fn cron_day_of_week_and_month_fields_are_honoured() {
     // 2026-01-05 11:59
     h.clock
         .advance(Duration::from_secs(4 * 86_400 + 11 * 3600 + 59 * 60));
-    a_few_ticks().await;
+    h.ticks.a_few().await;
+    h.assert_idle("main").await;
     assert!(h.history("main").await.is_empty());
     h.clock.advance(MINUTE);
-    eventually(|| async { h.history("main").await.len() == 1 }).await;
+    eventually("h.history(\"main\").await.len() == 1", || async {
+        h.history("main").await.len() == 1
+    })
+    .await;
     assert_eq!(
         h.history("main").await[0]["started"],
         T0 + 4 * 86_400 + 12 * 3600
@@ -699,10 +692,14 @@ async fn changing_or_removing_a_schedule_takes_effect_without_a_restart() {
         .await;
     assert_eq!(s, 200);
     h.clock.advance(119 * MINUTE);
-    a_few_ticks().await;
+    h.ticks.a_few().await;
+    h.assert_idle("main").await;
     assert!(h.history("main").await.is_empty());
     h.clock.advance(MINUTE);
-    eventually(|| async { h.history("main").await.len() == 1 }).await;
+    eventually("h.history(\"main\").await.len() == 1", || async {
+        h.history("main").await.len() == 1
+    })
+    .await;
     h.settled("main").await;
 
     // removed: nothing fires any more
@@ -715,7 +712,8 @@ async fn changing_or_removing_a_schedule_takes_effect_without_a_restart() {
         .await;
     assert_eq!(s, 200);
     h.clock.advance(100 * 60 * MINUTE);
-    a_few_ticks().await;
+    h.ticks.a_few().await;
+    h.assert_idle("main").await;
     assert_eq!(h.history("main").await.len(), 1);
 }
 
@@ -731,13 +729,17 @@ async fn a_due_schedule_skips_a_database_whose_update_is_still_running() {
     })
     .await;
     assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
-    eventually(|| async { gate.entered().len() == 1 }).await;
+    eventually("gate.entered().len() == 1", || async {
+        gate.entered().len() == 1
+    })
+    .await;
     h.clock.advance(60 * MINUTE);
-    a_few_ticks().await;
+    h.ticks.a_few().await;
     // the schedule was due but not queued behind the running Update
     gate.allow(1);
     h.settled("main").await;
-    a_few_ticks().await;
+    h.ticks.a_few().await;
+    h.assert_idle("main").await;
     assert_eq!(h.history("main").await.len(), 1);
     assert_eq!(gate.entered().len(), 1);
 }
@@ -799,7 +801,10 @@ async fn a_database_cannot_be_deleted_while_its_update_runs() {
     })
     .await;
     assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
-    eventually(|| async { gate.entered().len() == 1 }).await;
+    eventually("gate.entered().len() == 1", || async {
+        gate.entered().len() == 1
+    })
+    .await;
     let (s, body) = h
         .admin_send(Method::DELETE, "/api/v1/admin/databases/main", Value::Null)
         .await;
@@ -956,10 +961,14 @@ async fn a_seeded_schedule_shows_in_the_definition_and_an_absent_one_leaves_the_
 }
 
 /// Starts a second Server on the first one's data, with its own clock.
-async fn restarted(h: &Harness, clock_at: u64) -> locate64_server::RunningServer {
-    Server::start_with_clock(
+async fn restarted(h: &Harness, clock_at: u64) -> (locate64_server::RunningServer, Ticks) {
+    let ticks = Ticks::new();
+    let server = Server::start_with_clock(
         ServerOptions {
-            updates: fast_settings(),
+            updates: UpdateSettings {
+                after_scheduler_tick: Some(ticks.hook()),
+                ..fast_settings()
+            },
             ..ServerOptions::new(
                 h.state.path().to_path_buf(),
                 Seed {
@@ -982,7 +991,23 @@ async fn restarted(h: &Harness, clock_at: u64) -> locate64_server::RunningServer
         Arc::new(ManualClock::new(clock_at)),
     )
     .await
-    .unwrap()
+    .unwrap();
+    (server, ticks)
+}
+
+async fn assert_idle_at(h: &Harness, server: &locate64_server::RunningServer) {
+    let list: Vec<Value> = h
+        .http
+        .get(format!("http://{}/api/v1/databases", server.addr()))
+        .bearer_auth(&h.admin)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let state = list.iter().find(|d| d["name"] == "main").unwrap()["update_state"].clone();
+    assert!(state != "running" && state != "queued", "{state}");
 }
 
 async fn history_at(h: &Harness, server: &locate64_server::RunningServer) -> Vec<Value> {
@@ -1008,14 +1033,21 @@ async fn an_interval_schedule_counts_from_the_last_scheduled_update_across_a_res
     })
     .await;
     h.clock.advance(60 * MINUTE);
-    eventually(|| async { h.history("main").await.len() == 1 }).await;
+    eventually("h.history(\"main\").await.len() == 1", || async {
+        h.history("main").await.len() == 1
+    })
+    .await;
     h.settled("main").await;
 
     // the Server restarts two hours after that Update: the next one is
     // overdue and runs once, not another hour after the start
-    let server = restarted(&h, T0 + 3600 + 7200).await;
-    eventually(|| async { history_at(&h, &server).await.len() == 2 }).await;
-    a_few_ticks().await;
+    let (server, ticks) = restarted(&h, T0 + 3600 + 7200).await;
+    eventually("history_at(&h, &server).await.len() == 2", || async {
+        history_at(&h, &server).await.len() == 2
+    })
+    .await;
+    ticks.a_few().await;
+    assert_idle_at(&h, &server).await;
     let history = history_at(&h, &server).await;
     assert_eq!(history.len(), 2);
     assert_eq!(history[0]["trigger"], "schedule");
@@ -1033,8 +1065,9 @@ async fn a_manual_update_does_not_move_the_schedule_across_a_restart() {
     h.settled("main").await;
     // no scheduled Update has run, so the schedule counts from the start
     // (as it does in a running Server), not from the manual one
-    let server = restarted(&h, T0 + 7200).await;
-    a_few_ticks().await;
+    let (server, ticks) = restarted(&h, T0 + 7200).await;
+    ticks.a_few().await;
+    assert_idle_at(&h, &server).await;
     assert_eq!(history_at(&h, &server).await.len(), 1);
 }
 
@@ -1095,7 +1128,10 @@ async fn stopping_a_running_update_records_cancelled_and_keeps_the_previous_inde
     })
     .await;
     assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
-    eventually(|| async { gate.entered().len() == 1 }).await;
+    eventually("gate.entered().len() == 1", || async {
+        gate.entered().len() == 1
+    })
+    .await;
 
     let (s, body) = h.stop(&h.admin, "main").await;
     assert_eq!(s, 202, "{body}");
@@ -1129,7 +1165,10 @@ async fn stopping_a_queued_update_removes_it_without_running() {
     })
     .await;
     assert_eq!(h.trigger(&h.admin, "a").await.0, 202);
-    eventually(|| async { gate.entered().len() == 1 }).await;
+    eventually("gate.entered().len() == 1", || async {
+        gate.entered().len() == 1
+    })
+    .await;
     assert_eq!(h.trigger(&h.admin, "b").await.0, 202);
     assert_eq!(h.listed(&h.admin, "b").await["update_state"], "queued");
 
@@ -1160,7 +1199,10 @@ async fn stopping_needs_an_admin_and_a_running_update() {
     assert_eq!(h.stop("not-a-token", "main").await.0, 401);
 
     assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
-    eventually(|| async { gate.entered().len() == 1 }).await;
+    eventually("gate.entered().len() == 1", || async {
+        gate.entered().len() == 1
+    })
+    .await;
     let (s, body) = h.stop(&h.kid, "main").await;
     assert_eq!((s, &body["code"]), (403, &json!("forbidden")));
     // the Update was not stopped
@@ -1181,7 +1223,10 @@ async fn a_cancelled_scheduled_update_does_not_run_again_before_its_next_tick() 
     })
     .await;
     h.clock.advance(60 * MINUTE);
-    eventually(|| async { gate.entered().len() == 1 }).await;
+    eventually("gate.entered().len() == 1", || async {
+        gate.entered().len() == 1
+    })
+    .await;
     assert_eq!(h.stop(&h.admin, "main").await.0, 202);
     gate.allow(1);
     h.settled("main").await;
@@ -1190,12 +1235,16 @@ async fn a_cancelled_scheduled_update_does_not_run_again_before_its_next_tick() 
     assert_eq!(history[0]["trigger"], "schedule");
 
     h.clock.advance(59 * MINUTE);
-    a_few_ticks().await;
+    h.ticks.a_few().await;
+    h.assert_idle("main").await;
     assert_eq!(h.history("main").await.len(), 1);
     assert_eq!(gate.entered().len(), 1);
     h.clock.advance(MINUTE);
     gate.allow(1);
-    eventually(|| async { h.history("main").await.len() == 2 }).await;
+    eventually("h.history(\"main\").await.len() == 2", || async {
+        h.history("main").await.len() == 2
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1211,7 +1260,10 @@ async fn an_update_stopped_during_the_scan_keeps_the_previous_index() {
     .await;
     assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
     // the scan is under way: it is held at its first progress snapshot
-    eventually(|| async { gate.entered().len() == 1 }).await;
+    eventually("gate.entered().len() == 1", || async {
+        gate.entered().len() == 1
+    })
+    .await;
     assert_eq!(h.stop(&h.admin, "main").await.0, 202);
     gate.allow(1);
     h.settled("main").await;

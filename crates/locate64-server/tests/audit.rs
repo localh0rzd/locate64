@@ -223,14 +223,8 @@ impl Harness {
     }
 }
 
-async fn eventually(mut condition: impl FnMut() -> bool) {
-    for _ in 0..1000 {
-        if condition() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    panic!("the condition never held");
+async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
+    support::until(what, || std::future::ready(condition())).await;
 }
 
 #[tokio::test]
@@ -462,7 +456,10 @@ async fn updates_are_audited_from_start_to_finish_and_failure() {
         )
         .await;
     assert_eq!(s, 202);
-    eventually(|| !h.records("update.finish").is_empty()).await;
+    eventually("!h.records(\"update.finish\").is_empty()", || {
+        !h.records("update.finish").is_empty()
+    })
+    .await;
     let start = h.records("update.start");
     assert_eq!(start.len(), 1);
     assert_eq!(
@@ -482,7 +479,10 @@ async fn updates_are_audited_from_start_to_finish_and_failure() {
         )
         .await;
     assert_eq!(s, 202);
-    eventually(|| !h.records("update.fail").is_empty()).await;
+    eventually("!h.records(\"update.fail\").is_empty()", || {
+        !h.records("update.fail").is_empty()
+    })
+    .await;
     let failed = h.records("update.fail");
     assert_eq!(failed[0].target, "main");
     assert_eq!(failed[0].outcome, Outcome::Failure);
@@ -689,8 +689,10 @@ async fn a_scheduled_update_is_audited_under_the_scheduler_not_a_user() {
     })
     .await;
     h.clock.advance(Duration::from_secs(61));
-    eventually(|| !h.records("update.finish").is_empty() || !h.records("update.fail").is_empty())
-        .await;
+    eventually("an Update finished or failed", || {
+        !h.records("update.finish").is_empty() || !h.records("update.fail").is_empty()
+    })
+    .await;
     let start = h.records("update.start");
     assert_eq!(start.len(), 1, "{start:?}");
     assert_eq!(start[0].actor_kind, ActorKind::System);

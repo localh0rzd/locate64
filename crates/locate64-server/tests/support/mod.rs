@@ -4,6 +4,24 @@ use serde_json::{Value, json};
 
 pub mod oidc_stub;
 
+use std::sync::{Arc, Condvar, Mutex};
+
+/// Polls `cond` every few ms until it holds; fails the test after 10 s.
+/// Costs nothing when it passes: it only bounds a failure. For waiting on
+/// something that has no event to wait on (a file, another process, a state
+/// the Server only shows over HTTP).
+pub async fn until<F, Fut>(what: &str, mut cond: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !cond().await {
+        assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+}
+
 /// An audit sink that keeps what it is given, for `ServerOptions::audit`.
 pub fn audit_capture() -> (
     std::sync::Arc<std::sync::Mutex<Vec<locate64_server::AuditRecord>>>,
@@ -73,4 +91,92 @@ pub async fn api_token_for(
         .as_str()
         .unwrap()
         .to_string()
+}
+
+/// Lets a test hold Updates (or any hook called with a Database's name) at
+/// the point where they run, and
+/// release them one by one. Dropping it lets every Update through, so a test
+/// that fails while holding Updates does not hang the binary.
+pub struct Gate {
+    shared: Arc<GateShared>,
+}
+
+#[derive(Default)]
+pub struct GateShared {
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+pub struct GateState {
+    /// How many Updates may pass; `None` lets every one through.
+    permits: Option<usize>,
+    entered: Vec<String>,
+}
+
+impl GateShared {
+    fn state(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Gate {
+    pub fn closed() -> Gate {
+        let g = GateShared::default();
+        g.state().permits = Some(0);
+        Gate {
+            shared: Arc::new(g),
+        }
+    }
+
+    /// The hook to give the Server.
+    pub fn hook(&self) -> Arc<dyn Fn(&str) + Send + Sync> {
+        let gate = self.shared.clone();
+        Arc::new(move |database: &str| {
+            let mut s = gate.state();
+            s.entered.push(database.to_string());
+            gate.changed.notify_all();
+            loop {
+                match s.permits {
+                    None => return,
+                    Some(n) if n > 0 => {
+                        s.permits = Some(n - 1);
+                        return;
+                    }
+                    Some(_) => s = gate.changed.wait(s).unwrap_or_else(|e| e.into_inner()),
+                }
+            }
+        })
+    }
+
+    pub fn allow(&self, n: usize) {
+        let mut s = self.shared.state();
+        s.permits = Some(s.permits.unwrap_or(0) + n);
+        self.shared.changed.notify_all();
+    }
+
+    /// Lets every held and every later call through.
+    pub fn open(&self) {
+        self.shared.state().permits = None;
+        self.shared.changed.notify_all();
+    }
+
+    /// Waits until `n` calls are held at the gate.
+    pub async fn wait_entered(&self, n: usize) {
+        until("calls reached the gate", || {
+            std::future::ready(self.entered().len() >= n)
+        })
+        .await;
+    }
+
+    pub fn entered(&self) -> Vec<String> {
+        self.shared.state().entered.clone()
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.shared.state().permits = None;
+        self.shared.changed.notify_all();
+    }
 }

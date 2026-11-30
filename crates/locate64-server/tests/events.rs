@@ -26,58 +26,6 @@ struct Harness {
     clock: Arc<ManualClock>,
 }
 
-/// Holds an Update where a hook runs, until opened. Opens in `Drop`, so a
-/// test that fails while holding an Update does not hang the binary.
-#[derive(Default)]
-struct Gate {
-    shared: Arc<GateShared>,
-}
-
-#[derive(Default)]
-struct GateShared {
-    open: std::sync::Mutex<bool>,
-    changed: std::sync::Condvar,
-    /// Hook calls that have reached the gate.
-    entered: std::sync::atomic::AtomicUsize,
-}
-
-impl GateShared {
-    fn open(&self) {
-        *self.open.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        self.changed.notify_all();
-    }
-}
-
-impl Gate {
-    fn hook(&self) -> Arc<dyn Fn(&str) + Send + Sync> {
-        let gate = self.shared.clone();
-        Arc::new(move |_| {
-            gate.entered
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let mut open = gate.open.lock().unwrap_or_else(|e| e.into_inner());
-            while !*open {
-                open = gate.changed.wait(open).unwrap_or_else(|e| e.into_inner());
-            }
-        })
-    }
-
-    fn open(&self) {
-        self.shared.open();
-    }
-
-    fn entered(&self) -> usize {
-        self.shared
-            .entered
-            .load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
-impl Drop for Gate {
-    fn drop(&mut self) {
-        self.shared.open();
-    }
-}
-
 /// One server event.
 #[derive(Debug)]
 struct Event {
@@ -278,6 +226,15 @@ impl Harness {
         r
     }
 
+    /// Runs an Update of `secret` and returns the events of the stream up to
+    /// its `index_updated`. A stream is ordered, so whatever a test rules out
+    /// before this point would have arrived ahead of these events. The Admin
+    /// sees both Databases; the stream must belong to the Admin.
+    async fn marker(&self, sse: &mut Sse) -> Vec<Event> {
+        self.update("secret").await;
+        sse.until("index_updated").await
+    }
+
     async fn update(&self, database: &str) {
         let r = self
             .http
@@ -309,8 +266,7 @@ impl Harness {
     /// Waits until the Database has no Update in progress; its events are
     /// all published by then.
     async fn wait_until_idle(&self, database: &str) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
+        support::until("the Update finished", || async {
             let v: Value = self
                 .http
                 .get(format!("{}/api/v1/databases", self.base))
@@ -328,15 +284,9 @@ impl Harness {
                 .find(|d| d["name"] == database)
                 .unwrap()["update_state"]
                 .clone();
-            if state != "queued" && state != "running" {
-                return;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the Update did not finish"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+            state != "queued" && state != "running"
+        })
+        .await;
     }
 
     async fn index_version(&self, database: &str) -> u64 {
@@ -424,7 +374,13 @@ async fn a_failed_update_sends_a_failed_event_and_no_index_updated() {
         ["update_started", "update_progress", "update_failed"]
     );
     assert_eq!(events[2].data["database"], "main");
-    assert!(sse.event(Duration::from_millis(300)).await.is_none());
+    // nothing of `main` follows: the next events are those of the marker
+    h.wait_until_idle("main").await;
+    let after = h.marker(&mut sse).await;
+    assert!(
+        after.iter().all(|e| e.data["database"] == "secret"),
+        "{after:?}"
+    );
 }
 
 #[tokio::test]
@@ -501,14 +457,33 @@ async fn keepalives_arrive_at_the_configured_interval_of_the_clock() {
     })
     .await;
     let mut sse = h.subscribe(&h.admin, None).await;
-    assert!(sse.block(Duration::from_millis(300)).await.is_none());
+    // A silent stream gets nothing before the interval: no comment comes
+    // ahead of the events of an Update run after 14 s (which also restart
+    // the stream's silence, counted from the clock's 14 s).
     h.clock.advance(Duration::from_secs(14));
-    assert!(sse.block(Duration::from_millis(300)).await.is_none());
-    h.clock.advance(Duration::from_secs(1));
-    let block = sse.block(Duration::from_secs(5)).await.unwrap();
+    h.update("secret").await;
+    let mut blocks = Vec::new();
+    loop {
+        let b = sse
+            .block(Duration::from_secs(10))
+            .await
+            .expect("index_updated");
+        let done = b.contains("index_updated");
+        blocks.push(b);
+        if done {
+            break;
+        }
+    }
+    assert!(blocks.iter().all(|b| !b.starts_with(':')), "{blocks:?}");
+    // a full interval of silence after the last event gives the comment
+    h.clock.advance(Duration::from_secs(15));
+    let block = sse.block(Duration::from_secs(10)).await.unwrap();
     assert!(block.starts_with(':'), "{block}");
-    // and then it waits for another interval
-    assert!(sse.block(Duration::from_millis(300)).await.is_none());
+    // and then it waits for another interval: the next block is an event
+    h.clock.advance(Duration::from_secs(14));
+    h.update("main").await;
+    let first = sse.block(Duration::from_secs(10)).await.unwrap();
+    assert!(first.contains("update_started"), "{first}");
 }
 
 #[tokio::test]
@@ -555,16 +530,10 @@ async fn a_user_may_hold_only_so_many_event_streams() {
     // another User is not affected, and closing a stream frees a slot
     let _admin = h.subscribe(&h.admin, None).await;
     drop(a);
-    let mut freed = None;
-    for _ in 0..100 {
-        let r = h.try_subscribe(&h.kid, None).await;
-        if r.status() == 200 {
-            freed = Some(r);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(freed.is_some(), "the slot was never freed");
+    support::until("the slot was freed", || async {
+        h.try_subscribe(&h.kid, None).await.status() == 200
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -700,7 +669,7 @@ async fn the_admin_gets_update_detail_and_a_restricted_user_only_the_phase() {
 
 #[tokio::test]
 async fn update_detail_is_not_replayed_after_a_reconnect() {
-    let hold = Gate::default();
+    let hold = support::Gate::closed();
     let h = harness_with(
         EventSettings::default(),
         UpdateSettings {
@@ -723,12 +692,12 @@ async fn update_detail_is_not_replayed_after_a_reconnect() {
         started.id.as_ref().unwrap().rsplit_once('-').unwrap().0
     );
 
-    // the Update is held after writing, so its details have all been sent
+    // the Update is held after writing, so its details have all been sent;
+    // it publishes no more once released
     let mut again = h.subscribe(&h.admin, Some(&id)).await;
-    let mut replayed = Vec::new();
-    while let Some(e) = again.event(Duration::from_millis(400)).await {
-        replayed.push(e);
-    }
+    // the rest of the Update follows the replay on the same stream
+    hold.open();
+    let replayed = again.until("index_updated").await;
     let replayed_names = names(&replayed);
     assert!(
         replayed_names.contains(&"update_started"),
@@ -738,12 +707,11 @@ async fn update_detail_is_not_replayed_after_a_reconnect() {
         !replayed_names.contains(&"update_detail"),
         "{replayed_names:?}"
     );
-    hold.open();
 }
 
 #[tokio::test]
 async fn a_stopped_update_sends_update_cancelled_and_no_index_updated() {
-    let hold = Gate::default();
+    let hold = support::Gate::closed();
     let h = harness_with(
         EventSettings::default(),
         UpdateSettings {
@@ -763,34 +731,15 @@ async fn a_stopped_update_sends_update_cancelled_and_no_index_updated() {
     let seen = admin.until("update_cancelled").await;
     assert_eq!(seen.last().unwrap().data["database"], "main");
     assert!(!names(&seen).contains(&"update_failed"));
-    assert!(admin.event(Duration::from_millis(300)).await.is_none());
+    // nothing of `main` follows: the next events are those of the marker
+    h.wait_until_idle("main").await;
+    let after = h.marker(&mut admin).await;
+    assert!(
+        after.iter().all(|e| e.data["database"] == "secret"),
+        "{after:?}"
+    );
     assert_eq!(h.index_version("main").await, before);
 
     let seen = limited.until("update_cancelled").await;
     assert!(!names(&seen).contains(&"update_detail"), "{seen:?}");
-}
-
-#[test]
-fn a_gate_dropped_by_a_failing_test_releases_the_held_hook() {
-    let gate = Gate::default();
-    let hook = gate.hook();
-    let (done, released) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        hook("main");
-        let _ = done.send(());
-    });
-    // the hook is parked in the gate before the "test" fails
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while gate.entered() == 0 {
-        assert!(std::time::Instant::now() < deadline, "the hook never ran");
-        std::thread::yield_now();
-    }
-    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        let _gate = gate;
-        panic!("a test assertion failed while the Update was held");
-    }));
-    assert!(failed.is_err());
-    released
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the held hook was not released");
 }

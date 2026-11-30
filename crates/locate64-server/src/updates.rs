@@ -5,7 +5,7 @@ use crate::audit::{Actor, Outcome, Requester};
 use crate::events::EventKind;
 use crate::schedule::Schedule;
 use crate::store::{PathProblem, StoredDatabase, Trigger, UpdateOutcome, UpdateRecord};
-use crate::{UpdateHook, UpdateSettings};
+use crate::{TickHook, UpdateHook, UpdateSettings};
 use locate64_core::{UpdateError, UpdateOptions, UpdatePhase, UpdateProgress, update_with};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -138,6 +138,7 @@ pub struct Updates {
     before_scan: Option<UpdateHook>,
     after_write: Option<UpdateHook>,
     during_scan: Option<UpdateHook>,
+    after_scheduler_tick: Option<TickHook>,
 }
 
 impl Updates {
@@ -154,6 +155,7 @@ impl Updates {
             before_scan: settings.before_scan.clone(),
             after_write: settings.after_write.clone(),
             during_scan: settings.during_scan.clone(),
+            after_scheduler_tick: settings.after_scheduler_tick.clone(),
         }
     }
 
@@ -592,6 +594,9 @@ pub fn spawn_scheduler(app: Arc<AppState>, tick: Duration) -> tokio::task::JoinH
         loop {
             interval.tick().await;
             app.run_due_updates();
+            if let Some(hook) = &app.updates.after_scheduler_tick {
+                hook();
+            }
         }
     })
 }
