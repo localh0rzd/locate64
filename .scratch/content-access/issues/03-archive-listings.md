@@ -16,3 +16,4 @@
 - `.rar` files (extension and `Rar!` magic) are sniffed as archives so that they preview as `archive_unsupported` instead of `binary`.
 - The archive descriptor has two additions UI tickets must handle: the reason `archive_limit` (a byte, time or memory limit stopped the listing before any entry; besides `archive_encrypted`, `archive_corrupt`, `archive_unsupported`) and the field `remaining_exact` (false when a limit stopped the count, so `remaining` is only a lower bound and "N more" should read "at least N more").
 - Encoded 7z headers are not bounded beyond the start-header check; see issue 12.
+- 2026-11-30, triage of 12: the 7z part of "a crafted archive stays within the time limit" does not hold yet. The library also allocates by counts declared in plain headers (coders, property sizes, LZMA dictionary). Issue 12 now covers all of them.

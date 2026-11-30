@@ -68,6 +68,10 @@ _Avoid_: alias, ascii name
 A text expression in the shared query language, e.g. `*.mkv size:>1G -sample`.
 _Avoid_: search string, filter
 
+**Query time zone**:
+The time zone a Query's calendar dates (`modified:2024-03-15`) are read in: the searcher's own, which a client sends with a Server search. A Server search that sends no zone uses UTC.
+_Avoid_: server time, local time (ambiguous between client and Server)
+
 **Hit**:
 An Entry that matches a Query.
 _Avoid_: result (for a single match), match
