@@ -38,7 +38,8 @@ fn big() -> Vec<u8> {
 fn user(name: &str, rules: Vec<(Option<&str>, Effect, Permission)>) -> SeedUser {
     SeedUser {
         name: name.into(),
-        password: Some(format!("{name}-pw")),
+        // tokens come from `support::api_tokens_without_sign_in`
+        password: None,
         disabled: None,
         rules: Some(
             rules
@@ -133,8 +134,20 @@ async fn harness_at(base_path: &str) -> Harness {
 
     let index = fixtures.path().join("main.l64");
     std::fs::write(&index, common::bytes_of(tree(), None)).unwrap();
+    // the order must match the tokens destructured below
+    let users = [
+        user("meta", vec![(None, Effect::Allow, Permission::Metadata)]),
+        user("meta2", vec![(None, Effect::Allow, Permission::Metadata)]),
+        user("reader", vec![(None, Effect::Allow, Permission::Content)]),
+        user(
+            "partial",
+            vec![
+                (Some("/pub"), Effect::Allow, Permission::Content),
+                (Some("/pub/secret"), Effect::Deny, Permission::Content),
+            ],
+        ),
+    ];
     let seed = Seed {
-        admin_password: Some("pw".into()),
         databases: vec![SeedDatabase {
             name: "main".into(),
             index_source: Some(index),
@@ -154,18 +167,7 @@ async fn harness_at(base_path: &str) -> Harness {
             ],
             ..SeedDatabase::default()
         }],
-        users: vec![
-            user("meta", vec![(None, Effect::Allow, Permission::Metadata)]),
-            user("meta2", vec![(None, Effect::Allow, Permission::Metadata)]),
-            user("reader", vec![(None, Effect::Allow, Permission::Content)]),
-            user(
-                "partial",
-                vec![
-                    (Some("/pub"), Effect::Allow, Permission::Content),
-                    (Some("/pub/secret"), Effect::Deny, Permission::Content),
-                ],
-            ),
-        ],
+        users: users.to_vec(),
         ..Seed::default()
     };
     let (audit, sink) = support::audit_capture();
@@ -175,11 +177,10 @@ async fn harness_at(base_path: &str) -> Harness {
     let server = Server::start(options).await.unwrap();
     let http = reqwest::Client::new();
     let base = format!("http://{}{base_path}", server.addr());
-    let admin = support::api_token_for(&http, &base, "admin", "pw", "t").await;
-    let meta = support::api_token_for(&http, &base, "meta", "meta-pw", "t").await;
-    let meta2 = support::api_token_for(&http, &base, "meta2", "meta2-pw", "t").await;
-    let reader = support::api_token_for(&http, &base, "reader", "reader-pw", "t").await;
-    let partial = support::api_token_for(&http, &base, "partial", "partial-pw", "t").await;
+    let support::ApiTokens {
+        admin,
+        users: [meta, meta2, reader, partial],
+    } = support::api_tokens_without_sign_in(state.path(), &users);
     Harness {
         _server: server,
         _state: state,

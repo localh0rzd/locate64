@@ -209,7 +209,6 @@ async fn harness(opts: Opts) -> Harness {
             ..ServerOptions::new(
                 state.path().to_path_buf(),
                 Seed {
-                    admin_password: Some("pw".into()),
                     databases: vec![SeedDatabase {
                         name: "main".into(),
                         index_source: Some(index),
@@ -248,14 +247,8 @@ async fn harness(opts: Opts) -> Harness {
         .build()
         .unwrap();
     let base = format!("http://{}", server.addr());
-    let admin = support::api_token_for(
-        &http,
-        &format!("{base}{}", opts.base_path),
-        "admin",
-        "pw",
-        "t",
-    )
-    .await;
+    // only the Admin calls the API with a token; alice and dormant come in through OIDC
+    let admin = support::api_tokens_without_sign_in(state.path(), &[]).admin;
     Harness {
         _server: server,
         _dirs: (fixtures, state),

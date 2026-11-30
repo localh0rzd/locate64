@@ -93,6 +93,52 @@ pub async fn api_token_for(
         .to_string()
 }
 
+/// API tokens of a started Server's Users, minted without signing in.
+pub struct ApiTokens<const N: usize> {
+    /// The Admin's token.
+    pub admin: String,
+    /// One per User of the seed, in the seed's order.
+    pub users: [String; N],
+}
+
+/// Gives the Admin and each of `users` an API token by writing its hash into
+/// the store, so no password is hashed or verified (Argon2 at the shipped cost
+/// is the bulk of a harness's CPU). Call it after `Server::start` on
+/// `state_dir` (the seed has created the Users by then), and seed the Users
+/// with `password: None`: the Admin then has no password either, which
+/// the tests that use this never need. With no Admin password the Server logs
+/// a one-time setup token and stays in first-run state (setup pending). The
+/// token values are fixed, derived from the name.
+pub fn api_tokens_without_sign_in<const N: usize>(
+    state_dir: &std::path::Path,
+    users: &[locate64_server::SeedUser; N],
+) -> ApiTokens<N> {
+    use sha2::{Digest, Sha256};
+    let conn = rusqlite::Connection::open(state_dir.join("state.sqlite3")).unwrap();
+    conn.busy_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    // as `Store::open` does, so a misspelled User name fails at the insert
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    let mint = |name: &str| {
+        let token = format!("test-token-of-{name}");
+        // hex SHA-256, must match `store::hash_secret`
+        let hash: String = Sha256::digest(token.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        conn.execute(
+            "INSERT INTO api_tokens (username, name, hash, created) VALUES (?1, 't', ?2, 0)",
+            rusqlite::params![name, hash],
+        )
+        .unwrap();
+        token
+    };
+    ApiTokens {
+        admin: mint("admin"),
+        users: std::array::from_fn(|i| mint(&users[i].name)),
+    }
+}
+
 /// Lets a test hold Updates (or any hook called with a Database's name) at
 /// the point where they run, and
 /// release them one by one. Dropping it lets every Update through, so a test
