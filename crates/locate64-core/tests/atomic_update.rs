@@ -116,7 +116,10 @@ fn concurrent_update_is_refused_without_wait_and_runs_after_the_first_with_wait(
         .unwrap();
     FileExt::lock(&lock).unwrap();
 
-    let no_retry = UpdateOptions::default().lock_retry(0, std::time::Duration::ZERO);
+    let no_retry = UpdateOptions::default().lock_retry(locate64_core::LockRetry {
+        retries: 0,
+        pause: std::time::Duration::ZERO,
+    });
     let err = update_with(db, s.data.path(), &no_retry).unwrap_err();
     assert!(matches!(err, UpdateError::Locked), "{err}");
 

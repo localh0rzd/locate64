@@ -316,21 +316,12 @@ impl Harness {
 
     /// Waits until the Database is no longer queued or running.
     async fn settled(&self, database: &str) {
-        eventually("the Database is neither queued nor running", || async {
+        support::until("the Database is neither queued nor running", || async {
             let state = self.listed(&self.admin, database).await["update_state"].clone();
             state != "running" && state != "queued"
         })
         .await;
     }
-}
-
-/// Polls `condition` until it holds (see `support::until`).
-async fn eventually<F, Fut>(what: &str, condition: F)
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    support::until(what, condition).await;
 }
 
 #[tokio::test]
@@ -393,7 +384,7 @@ async fn a_trigger_during_a_running_update_reports_already_running() {
     })
     .await;
     assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
-    eventually("gate.entered().len() == 1", || async {
+    support::until("gate.entered().len() == 1", || async {
         gate.entered().len() == 1
     })
     .await;
@@ -429,7 +420,7 @@ async fn updates_of_different_databases_respect_the_global_limit() {
     for name in ["a", "b", "c"] {
         assert_eq!(h.trigger(&h.admin, name).await.0, 202);
     }
-    eventually("gate.entered().len() == 2", || async {
+    support::until("gate.entered().len() == 2", || async {
         gate.entered().len() == 2
     })
     .await;
@@ -438,7 +429,7 @@ async fn updates_of_different_databases_respect_the_global_limit() {
     assert_eq!(gate.entered().len(), 2);
 
     gate.allow(1);
-    eventually("gate.entered().len() == 3", || async {
+    support::until("gate.entered().len() == 3", || async {
         gate.entered().len() == 3
     })
     .await;
@@ -461,7 +452,7 @@ async fn searches_during_an_update_see_the_old_index_and_afterwards_the_new() {
     })
     .await;
     assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
-    eventually("gate.entered().len() == 1", || async {
+    support::until("gate.entered().len() == 1", || async {
         gate.entered().len() == 1
     })
     .await;
@@ -566,7 +557,7 @@ async fn an_interval_schedule_fires_an_update_when_the_clock_reaches_it() {
     assert!(h.history("main").await.is_empty());
 
     h.clock.advance(MINUTE);
-    eventually("h.history(\"main\").await.len() == 1", || async {
+    support::until("h.history(\"main\").await.len() == 1", || async {
         h.history("main").await.len() == 1
     })
     .await;
@@ -583,7 +574,7 @@ async fn an_interval_schedule_fires_an_update_when_the_clock_reaches_it() {
     h.assert_idle("main").await;
     assert_eq!(h.history("main").await.len(), 1);
     h.clock.advance(MINUTE);
-    eventually("h.history(\"main\").await.len() == 2", || async {
+    support::until("h.history(\"main\").await.len() == 2", || async {
         h.history("main").await.len() == 2
     })
     .await;
@@ -597,7 +588,7 @@ async fn a_clock_that_jumps_over_many_periods_fires_one_update() {
     })
     .await;
     h.clock.advance(10 * 60 * MINUTE);
-    eventually("!h.history(\"main\").await.is_empty()", || async {
+    support::until("!h.history(\"main\").await.is_empty()", || async {
         !h.history("main").await.is_empty()
     })
     .await;
@@ -626,7 +617,7 @@ async fn a_cron_schedule_fires_at_its_utc_time() {
     h.assert_idle("main").await;
     assert!(h.history("main").await.is_empty());
     h.clock.advance(MINUTE);
-    eventually("h.history(\"main\").await.len() == 1", || async {
+    support::until("h.history(\"main\").await.len() == 1", || async {
         h.history("main").await.len() == 1
     })
     .await;
@@ -639,7 +630,7 @@ async fn a_cron_schedule_fires_at_its_utc_time() {
     h.assert_idle("main").await;
     assert_eq!(h.history("main").await.len(), 1);
     h.clock.advance(MINUTE);
-    eventually("h.history(\"main\").await.len() == 2", || async {
+    support::until("h.history(\"main\").await.len() == 2", || async {
         h.history("main").await.len() == 2
     })
     .await;
@@ -665,7 +656,7 @@ async fn cron_day_of_week_and_month_fields_are_honoured() {
     h.assert_idle("main").await;
     assert!(h.history("main").await.is_empty());
     h.clock.advance(MINUTE);
-    eventually("h.history(\"main\").await.len() == 1", || async {
+    support::until("h.history(\"main\").await.len() == 1", || async {
         h.history("main").await.len() == 1
     })
     .await;
@@ -696,7 +687,7 @@ async fn changing_or_removing_a_schedule_takes_effect_without_a_restart() {
     h.assert_idle("main").await;
     assert!(h.history("main").await.is_empty());
     h.clock.advance(MINUTE);
-    eventually("h.history(\"main\").await.len() == 1", || async {
+    support::until("h.history(\"main\").await.len() == 1", || async {
         h.history("main").await.len() == 1
     })
     .await;
@@ -729,7 +720,7 @@ async fn a_due_schedule_skips_a_database_whose_update_is_still_running() {
     })
     .await;
     assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
-    eventually("gate.entered().len() == 1", || async {
+    support::until("gate.entered().len() == 1", || async {
         gate.entered().len() == 1
     })
     .await;
@@ -801,7 +792,7 @@ async fn a_database_cannot_be_deleted_while_its_update_runs() {
     })
     .await;
     assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
-    eventually("gate.entered().len() == 1", || async {
+    support::until("gate.entered().len() == 1", || async {
         gate.entered().len() == 1
     })
     .await;
@@ -1033,7 +1024,7 @@ async fn an_interval_schedule_counts_from_the_last_scheduled_update_across_a_res
     })
     .await;
     h.clock.advance(60 * MINUTE);
-    eventually("h.history(\"main\").await.len() == 1", || async {
+    support::until("h.history(\"main\").await.len() == 1", || async {
         h.history("main").await.len() == 1
     })
     .await;
@@ -1042,7 +1033,7 @@ async fn an_interval_schedule_counts_from_the_last_scheduled_update_across_a_res
     // the Server restarts two hours after that Update: the next one is
     // overdue and runs once, not another hour after the start
     let (server, ticks) = restarted(&h, T0 + 3600 + 7200).await;
-    eventually("history_at(&h, &server).await.len() == 2", || async {
+    support::until("history_at(&h, &server).await.len() == 2", || async {
         history_at(&h, &server).await.len() == 2
     })
     .await;
@@ -1128,7 +1119,7 @@ async fn stopping_a_running_update_records_cancelled_and_keeps_the_previous_inde
     })
     .await;
     assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
-    eventually("gate.entered().len() == 1", || async {
+    support::until("gate.entered().len() == 1", || async {
         gate.entered().len() == 1
     })
     .await;
@@ -1165,7 +1156,7 @@ async fn stopping_a_queued_update_removes_it_without_running() {
     })
     .await;
     assert_eq!(h.trigger(&h.admin, "a").await.0, 202);
-    eventually("gate.entered().len() == 1", || async {
+    support::until("gate.entered().len() == 1", || async {
         gate.entered().len() == 1
     })
     .await;
@@ -1199,7 +1190,7 @@ async fn stopping_needs_an_admin_and_a_running_update() {
     assert_eq!(h.stop("not-a-token", "main").await.0, 401);
 
     assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
-    eventually("gate.entered().len() == 1", || async {
+    support::until("gate.entered().len() == 1", || async {
         gate.entered().len() == 1
     })
     .await;
@@ -1223,7 +1214,7 @@ async fn a_cancelled_scheduled_update_does_not_run_again_before_its_next_tick() 
     })
     .await;
     h.clock.advance(60 * MINUTE);
-    eventually("gate.entered().len() == 1", || async {
+    support::until("gate.entered().len() == 1", || async {
         gate.entered().len() == 1
     })
     .await;
@@ -1241,7 +1232,7 @@ async fn a_cancelled_scheduled_update_does_not_run_again_before_its_next_tick() 
     assert_eq!(gate.entered().len(), 1);
     h.clock.advance(MINUTE);
     gate.allow(1);
-    eventually("h.history(\"main\").await.len() == 2", || async {
+    support::until("h.history(\"main\").await.len() == 2", || async {
         h.history("main").await.len() == 2
     })
     .await;
@@ -1260,7 +1251,7 @@ async fn an_update_stopped_during_the_scan_keeps_the_previous_index() {
     .await;
     assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
     // the scan is under way: it is held at its first progress snapshot
-    eventually("gate.entered().len() == 1", || async {
+    support::until("gate.entered().len() == 1", || async {
         gate.entered().len() == 1
     })
     .await;

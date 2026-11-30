@@ -5,6 +5,11 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// A source of `Instant`s for code that compares them with deadlines.
+///
+/// Why this shape: UI timers (a TTL, a timeout) need monotonic time that a
+/// wall-clock change cannot move, and the threads that wait on them need
+/// [`Clock::real_wait`] to notice a test moving the clock. Core (wasm-safe
+/// `Duration`) and the Server (Unix seconds, async waits) differ on purpose.
 pub trait Clock: Send + Sync + std::fmt::Debug + 'static {
     /// The current time.
     fn now(&self) -> Instant;
@@ -37,26 +42,20 @@ pub struct ManualClock {
     /// While it answers true, a wait on this clock moves the clock by the
     /// whole wait at once: the test says that nothing the waiter waits for
     /// can still arrive.
-    idle: Mutex<Option<IdleHook>>,
+    idle: Mutex<Option<Hook<dyn Fn() -> bool + Send + Sync>>>,
     /// Called on every wait: how a test sees that a waiter is waiting.
-    on_wait: Mutex<Option<Observer>>,
+    on_wait: Mutex<Option<Hook<dyn Fn() + Send + Sync>>>,
     /// The real time of the last move of the clock.
     last_move: Mutex<Instant>,
 }
 
-struct Observer(Box<dyn Fn() + Send + Sync>);
+/// A boxed test hook with a placeholder `Debug`, so a struct holding one can
+/// still derive `Debug`.
+struct Hook<F: ?Sized>(Box<F>);
 
-impl std::fmt::Debug for Observer {
+impl<F: ?Sized> std::fmt::Debug for Hook<F> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Observer")
-    }
-}
-
-struct IdleHook(Box<dyn Fn() -> bool + Send + Sync>);
-
-impl std::fmt::Debug for IdleHook {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("IdleHook")
+        f.write_str("Hook")
     }
 }
 
@@ -84,13 +83,13 @@ impl ManualClock {
 
     /// Calls `observer` on every wait on this clock.
     pub fn on_wait(&self, observer: impl Fn() + Send + Sync + 'static) {
-        *self.on_wait.lock().unwrap() = Some(Observer(Box::new(observer)));
+        *self.on_wait.lock().unwrap() = Some(Hook(Box::new(observer)));
     }
 
     /// Makes every wait on this clock end at its deadline at once while
     /// `idle` holds.
     pub fn advance_waits_while(&self, idle: impl Fn() -> bool + Send + Sync + 'static) {
-        *self.idle.lock().unwrap() = Some(IdleHook(Box::new(idle)));
+        *self.idle.lock().unwrap() = Some(Hook(Box::new(idle)));
     }
 }
 

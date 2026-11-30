@@ -122,9 +122,20 @@ pub struct UpdateOptions<'a> {
     polled: Option<&'a (dyn Fn() + Sync)>,
     /// Retries and pause between them when the lock is busy and `wait` is
     /// off (default 10 retries, 10 ms apart).
-    lock_retry: Option<(u32, std::time::Duration)>,
+    lock_retry: Option<LockRetry>,
     /// Called just before an Update with `wait` blocks on the lock.
     waiting: Option<&'a (dyn Fn() + Sync)>,
+}
+
+/// How an Update without `wait` retries a busy lock (a test seam of
+/// [`UpdateOptions::lock_retry`]).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct LockRetry {
+    /// Retries after the first try.
+    pub retries: u32,
+    /// The pause between tries.
+    pub pause: std::time::Duration,
 }
 
 impl std::fmt::Debug for UpdateOptions<'_> {
@@ -183,8 +194,8 @@ impl<'a> UpdateOptions<'a> {
     /// retries a busy lock before it fails with [`UpdateError::Locked`]
     /// (default 10 times, 10 ms apart). Not for production use.
     #[doc(hidden)]
-    pub fn lock_retry(mut self, retries: u32, pause: std::time::Duration) -> Self {
-        self.lock_retry = Some((retries, pause));
+    pub fn lock_retry(mut self, retry: LockRetry) -> Self {
+        self.lock_retry = Some(retry);
         self
     }
 
@@ -281,9 +292,10 @@ pub fn update_with(
     } else {
         // A reader's lock probe holds the lock for an instant: retry briefly
         // so it cannot make a scheduled run skip.
-        let (retries, pause) = options
-            .lock_retry
-            .unwrap_or((LOCK_RETRIES, LOCK_RETRY_PAUSE));
+        let LockRetry { retries, pause } = options.lock_retry.unwrap_or(LockRetry {
+            retries: LOCK_RETRIES,
+            pause: LOCK_RETRY_PAUSE,
+        });
         let mut tries = 0;
         loop {
             match fs4::FileExt::try_lock(&lock) {

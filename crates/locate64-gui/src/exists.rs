@@ -797,6 +797,7 @@ impl Checks {
 
     /// Checks over an existing channel (for tests: a dead receiver stands for
     /// a dead checking thread).
+    #[doc(hidden)]
     pub fn over(
         sender: Sender<Vec<String>>,
         deliver: impl Fn(SearchWindowEvent) + Send + Sync + 'static,

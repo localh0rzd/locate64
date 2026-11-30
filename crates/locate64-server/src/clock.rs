@@ -6,6 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Whole seconds since the Unix epoch.
+///
+/// Why this shape: sessions, tokens and rate limits are wall-clock facts (they
+/// are stored and compared as Unix seconds), and the Server's timers are async,
+/// so a test clock must also complete `wait_until` when it is moved. The GUI
+/// (monotonic `Instant`) and core (wasm-safe `Duration`) differ on purpose.
 pub trait Clock: Send + Sync {
     fn now(&self) -> u64;
 

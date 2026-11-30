@@ -51,6 +51,12 @@ pub struct UpdateProgress {
 /// Where snapshots go. Called from scan threads.
 pub type ProgressSink<'a> = &'a (dyn Fn(&UpdateProgress) + Sync);
 /// Time since some fixed point; injectable so throttling is testable.
+///
+/// Why this shape: core builds for wasm32, where `Instant::now` panics, so
+/// time is a plain `Duration` from a caller-chosen origin. It is a borrowed
+/// `Fn` (not a trait) because it is borrowed for the length of one Update,
+/// never owned, and a test needs only a closure over a cell. The GUI and Server have their own clocks
+/// for their own needs (see `docs/agents/test-seams.md`).
 pub type UpdateClock<'a> = &'a (dyn Fn() -> Duration + Sync);
 
 #[cfg(feature = "native")]

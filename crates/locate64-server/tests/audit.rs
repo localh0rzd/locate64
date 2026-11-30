@@ -223,10 +223,6 @@ impl Harness {
     }
 }
 
-async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
-    support::until(what, || std::future::ready(condition())).await;
-}
-
 #[tokio::test]
 async fn password_sign_ins_are_audited_with_actor_address_and_outcome_but_never_the_password() {
     let h = harness(8).await;
@@ -456,7 +452,7 @@ async fn updates_are_audited_from_start_to_finish_and_failure() {
         )
         .await;
     assert_eq!(s, 202);
-    eventually("!h.records(\"update.finish\").is_empty()", || {
+    support::until("!h.records(\"update.finish\").is_empty()", || async {
         !h.records("update.finish").is_empty()
     })
     .await;
@@ -479,7 +475,7 @@ async fn updates_are_audited_from_start_to_finish_and_failure() {
         )
         .await;
     assert_eq!(s, 202);
-    eventually("!h.records(\"update.fail\").is_empty()", || {
+    support::until("!h.records(\"update.fail\").is_empty()", || async {
         !h.records("update.fail").is_empty()
     })
     .await;
@@ -689,7 +685,7 @@ async fn a_scheduled_update_is_audited_under_the_scheduler_not_a_user() {
     })
     .await;
     h.clock.advance(Duration::from_secs(61));
-    eventually("an Update finished or failed", || {
+    support::until("an Update finished or failed", || async {
         !h.records("update.finish").is_empty() || !h.records("update.fail").is_empty()
     })
     .await;

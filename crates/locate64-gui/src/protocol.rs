@@ -85,6 +85,7 @@ pub mod freedesktop {
         /// A profile entirely under `root` (for tests): `data`, `config`,
         /// `cache` and `home`, and an `xdg-mime` that sees no desktop
         /// session variables.
+        #[doc(hidden)]
         pub fn sandboxed(root: &Path) -> Profile {
             let set = |k: &str, v: PathBuf| (OsString::from(k), Some(v.into_os_string()));
             let clear = |k: &str| (OsString::from(k), None);

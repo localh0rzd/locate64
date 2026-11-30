@@ -270,7 +270,7 @@ pub fn update_published(
     // the options' clock when there is one, else real time since the start
     let t0 = Instant::now();
     let now = || options.clock_fn().map_or_else(|| t0.elapsed(), |c| c());
-    let poll = options.poll_interval_override().unwrap_or(POLL);
+    let stop_poll = options.poll_interval_override().unwrap_or(POLL);
     let outer = options.sink();
     let on_locked = || {
         // a stop request from before this Update is not for it
@@ -364,7 +364,7 @@ pub fn update_published(
             // from another process, which a fake clock cannot make appear
             // sooner. Tests shorten the wait through the poll interval. The
             // wait ends at once when the Update ends (sender dropped).
-            while let Err(mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(poll) {
+            while let Err(mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(stop_poll) {
                 publish_latest();
                 if armed.load(Ordering::SeqCst) && stop_file.exists() {
                     stop_requested.store(true, Ordering::Relaxed);

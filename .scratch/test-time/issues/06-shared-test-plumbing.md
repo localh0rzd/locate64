@@ -4,7 +4,7 @@
 
 **Blocked by:** 07 (it removes the CLI caller of `lock_retry` that this ticket would otherwise have to change)
 
-**Status:** ready-for-agent
+**Status:** done
 
 The code review of test-time/02–05 (2026-11-30) found these:
 
@@ -87,13 +87,13 @@ Decided with the maintainer:
 - No production behavior changes.
 
 **Acceptance criteria:**
-- [ ] No `eventually` helper remains in the Server tests, and every `until` copy has the same deadline, interval and message.
-- [ ] `lock_retry` takes a named struct, and the tests that call it compile and pass.
-- [ ] The GUI clock module has one `Debug` wrapper type for boxed hooks.
-- [ ] `stop_poll` replaces the ambiguous local name.
-- [ ] Each of the three clock types has a doc comment saying why its shape differs.
-- [ ] `docs/agents/test-seams.md` exists, is linked from the implementation workflow doc, and every hidden hook in the crates follows it (or the doc names the exception and why).
-- [ ] All crates' tests pass.
+- [x] No `eventually` helper remains in the Server tests, and every `until` copy has the same deadline, interval and message.
+- [x] `lock_retry` takes a named struct, and the tests that call it compile and pass.
+- [x] The GUI clock module has one `Debug` wrapper type for boxed hooks.
+- [x] `stop_poll` replaces the ambiguous local name.
+- [x] Each of the three clock types has a doc comment saying why its shape differs.
+- [x] `docs/agents/test-seams.md` exists, is linked from the implementation workflow doc, and every hidden hook in the crates follows it (or the doc names the exception and why).
+- [x] All crates' tests pass.
 
 **Out of scope:**
 - A shared test-support crate, or merging the clock types.

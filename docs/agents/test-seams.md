@@ -1,0 +1,26 @@
+# Test seams
+
+How tests wait, tell time and reach into components. Reuse these; don't add a new shape.
+
+## Waits
+
+Each crate's integration tests have one `until(what, cond)` in their test support (core `tests/common/mod.rs`, GUI `tests/support.rs`, Server `tests/support/mod.rs` (async), CLI `tests/cli.rs`). All four give up after 10 s, poll every 2 ms and fail with `timed out: {what}`. Call it directly; don't wrap it. Never sleep a fixed time in a test: wait on an observable event, or on `until`.
+
+## Clocks
+
+Use the crate's own clock type; add one only for a new crate.
+
+- core: `UpdateClock`, a borrowed `Fn() -> Duration` (core builds for wasm32, where `Instant::now` panics).
+- GUI: `Clock` / `ManualClock`, monotonic `Instant` with `real_wait`, for UI timers.
+- Server: `Clock` / `ManualClock`, Unix seconds with an async `wait_until`.
+
+## Hooks
+
+- A hook a test **injects** is `#[doc(hidden)]` and set on whatever the component is built from: a builder method on core's `UpdateOptions`, a field of the Server's `UpdateSettings` / `SearchSettings`, a field of the GUI's `SsoFlow`. A constructor variant (`Latest::spawn_observing`) counts as built from.
+- A hook a test **observes** is a `#[doc(hidden)]` method on the component (`running_probes`, `cached_entries`).
+- Values with several parts are a named struct, not a tuple (`LockRetry`, like the GUI's `single_instance::Timing`).
+
+Exceptions, kept on purpose:
+
+- `format::pin_date_format` (GUI): the date format is read from a thread-local deep inside rendering, with no component to build, so the test pins it for its thread; a guard undoes it.
+- `Index::folder_size_pass_for_bench` and `FolderSizePass` (core): for the benchmarks (`docs/benchmarks.md`), not tests; they time private work.
