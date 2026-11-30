@@ -204,12 +204,7 @@ fn update_refuses_while_locked_unless_wait_is_given() {
         .unwrap();
     fs4::FileExt::lock(&lock).unwrap();
 
-    // test-only: no lock retries, so the refusal is not delayed 100 ms
-    let refused = env
-        .command(&["update"])
-        .env("LOCATE64_UPDATE_LOCK_RETRIES", "0")
-        .output()
-        .unwrap();
+    let refused = env.command(&["update"]).output().unwrap();
     assert_eq!(refused.status.code(), Some(2));
     assert!(stderr(&refused).contains("running"), "{}", stderr(&refused));
 

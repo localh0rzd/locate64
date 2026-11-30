@@ -4,7 +4,7 @@
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
 test-time/02 asked that the Update's timers "go through a clock/ticker the tests can drive". The throttle uses `options.clock`, but the stop-file check still blocks on `recv_timeout(poll)` in real time (`crates/locate64-core/src/update_runtime.rs`). Only the interval got shorter, through the hidden `poll_interval` option and the CLI's test-only `LOCATE64_UPDATE_POLL_MS`. A test that stops an Update therefore still waits up to one real poll interval.
 
@@ -57,10 +57,10 @@ Decided with the maintainer:
 - `UpdateOptions::lock_retry`, `UpdateOptions::poll_interval`: unchanged.
 
 **Acceptance criteria:**
-- [ ] `grep -r LOCATE64_UPDATE_LOCK_RETRIES crates docs` finds nothing.
-- [ ] The CLI "busy lock refuses the Update" test passes without the env var.
-- [ ] The CLI and core update tests pass.
-- [ ] The stop-poll comment and the test-time/02 note are in place.
+- [x] `grep -r LOCATE64_UPDATE_LOCK_RETRIES crates docs` finds nothing.
+- [x] The CLI "busy lock refuses the Update" test passes without the env var.
+- [x] The CLI and core update tests pass.
+- [x] The stop-poll comment and the test-time/02 note are in place.
 
 **Out of scope:**
 - Changing how the stop file is polled, or adding a filesystem watcher.

@@ -360,7 +360,10 @@ pub fn update_published(
         let (stop_file, stop_requested, armed) = (&stop_file, &stop_requested, &armed);
         let publish_latest = &publish_latest;
         s.spawn(move || {
-            // wakes at once when the Update ends (sender dropped)
+            // Real time, not options.clock: a stop comes as a `<db>.stop` file
+            // from another process, which a fake clock cannot make appear
+            // sooner. Tests shorten the wait through the poll interval. The
+            // wait ends at once when the Update ends (sender dropped).
             while let Err(mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(poll) {
                 publish_latest();
                 if armed.load(Ordering::SeqCst) && stop_file.exists() {

@@ -78,8 +78,8 @@ pub use search::{Direction, Order, SearchContext, SearchOptions, SortKey, name_e
 pub use server_token::{normalise_server_url, token_file_path};
 #[cfg(feature = "native")]
 pub use update::{
-    LOCK_RETRY_PAUSE, UpdateError, UpdateOptions, UpdateReport, default_data_dir, index_files,
-    index_path, lock_path, update, update_with,
+    UpdateError, UpdateOptions, UpdateReport, default_data_dir, index_files, index_path, lock_path,
+    update, update_with,
 };
 pub use update_control::{ProgressReport, UpdateAccess, UpdateControl, UpdateField, UpdateOutcome};
 pub use update_progress::{

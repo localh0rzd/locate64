@@ -220,13 +220,6 @@ fn run_updates(env: &Env, args: &UpdateArgs, failures: &mut Vec<String>) -> Resu
         {
             options = options.poll_interval(std::time::Duration::from_millis(ms));
         }
-        // Test-only: LOCATE64_UPDATE_LOCK_RETRIES=0 fails on a busy lock at once.
-        if let Some(n) = std::env::var("LOCATE64_UPDATE_LOCK_RETRIES")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-        {
-            options = options.lock_retry(n, locate64_core::LOCK_RETRY_PAUSE);
-        }
         if live {
             options = options.progress(&show);
         }

@@ -312,8 +312,7 @@ pub fn update_with(
 const LOCK_RETRIES: u32 = 10;
 
 /// The pause between two tries of a busy lock.
-#[doc(hidden)]
-pub const LOCK_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+const LOCK_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// The body of an Update, with the Database lock held by the caller.
 fn update_locked(

@@ -21,3 +21,4 @@
 - Behaviour change: `publish_latest` uses `try_lock` (skips only on `WouldBlock`), so a blocked progress-file write no longer delays the stop-file poll; the kept-back snapshot is written on the next poll, phase changes and the file's removal still take a blocking lock.
 - "Still waiting" checks fire just before the lock call (core `waiting` hook; CLI `updating main...` line), so they can only pass wrongly, never fail wrongly. `wait_until_idle` still sleeps real time, bounded by the 20 ms timeout the test now passes.
 - Integration binary wall time: core 26.0 s → 19.8 s, CLI 12.3 s → 11.1 s; the `update::` and `atomic_update::` tests alone run in ~0.35 s.
+- 2026-11-30: `publish_latest`'s `try_lock` and `wait_until_idle`'s capped sleep were reviewed and kept (see test-time/07). The `LOCATE64_UPDATE_LOCK_RETRIES` hook was removed there.
