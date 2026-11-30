@@ -13,7 +13,8 @@ use super::{
 };
 
 /// The languages the window is available in at launch (Fluent catalogs).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Language {
     /// English.
     #[default]
@@ -41,7 +42,7 @@ impl Language {
 }
 
 /// An item of the User menu.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum UserMenuItem {
     /// The User's API tokens.
     ApiTokens,
@@ -61,7 +62,7 @@ impl UserMenuItem {
 }
 
 /// One entry of the language picker.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct LanguageChoice {
     /// The language.
     pub language: Language,
@@ -70,7 +71,7 @@ pub struct LanguageChoice {
 }
 
 /// The web header.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Header {
     /// The Server's name.
     pub server_name: Option<String>,
@@ -81,7 +82,7 @@ pub struct Header {
 }
 
 /// Why a sync was started.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum SyncTrigger {
     /// The user asked for it (a confirmed toggle, or "sync now").
     Manual,
@@ -90,7 +91,7 @@ pub enum SyncTrigger {
 }
 
 /// The question shown when "search locally" is turned on.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SyncConfirmation {
     /// The Export size in bytes; `None` until the host has answered.
     pub export_size: Option<u64>,
@@ -104,7 +105,7 @@ pub struct SyncConfirmation {
 }
 
 /// A Database's "search locally" toggle.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct SearchLocally {
     /// Whether the Database is searched locally (once it is synced).
     pub enabled: bool,
@@ -155,9 +156,9 @@ impl SearchWindow {
     }
 
     /// Whether a Source has a "search locally" toggle: web only, for a
-    /// Server's Databases.
+    /// Server's Databases, when the host supports local search.
     fn has_toggle(&self, state: &SourceState) -> bool {
-        self.platform.web && state.source.kind == SourceKind::Server
+        self.platform.web && self.platform.local_search && state.source.kind == SourceKind::Server
     }
 
     /// The toggle of a Source's row.
@@ -172,11 +173,14 @@ impl SearchWindow {
         self.has_toggle(&self.sources[pos]).then_some(pos)
     }
 
-    /// Sync and Synced-index reports about a Database whose toggle is off
-    /// are leftovers of a sync that was cancelled or discarded.
+    /// Sync and Synced-index reports about a web Server Database whose toggle
+    /// is off (or that has none, `local_search` off) are leftovers of a sync
+    /// that was cancelled or discarded, or never wanted.
     pub(super) fn ignores_sync_reports(&self, pos: usize) -> bool {
         let state = &self.sources[pos];
-        self.has_toggle(state) && !state.local_sync.view.enabled
+        self.platform.web
+            && state.source.kind == SourceKind::Server
+            && !(self.platform.local_search && state.local_sync.view.enabled)
     }
 
     pub(super) fn handle_web(&mut self, event: SearchWindowEvent) {

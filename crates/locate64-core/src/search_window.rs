@@ -63,7 +63,7 @@ pub const DEFAULT_PREVIEW_WIDTH: u32 = 360;
 const HISTORY_PAUSE_MS: u32 = 2000;
 
 /// Identifies a Source within one search window.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct SourceId(String);
 
 impl SourceId {
@@ -101,7 +101,7 @@ impl Source {
 }
 
 /// Where a Source is searched.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum SourceKind {
     /// A local Database, searched by Local search.
     Local,
@@ -139,7 +139,8 @@ impl Source {
 }
 
 /// Platform inputs. A later issue adds the phone layout.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
 pub struct Platform {
     /// Running on macOS: Cmd replaces Ctrl in every shortcut, and Ctrl
     /// chords do nothing.
@@ -147,6 +148,12 @@ pub struct Platform {
     /// Running in the browser rather than natively. The web Action bar has
     /// Download and a `locate64://` link instead of the file actions.
     pub web: bool,
+    /// The host can search locally what it syncs from a Server (web: OPFS
+    /// Synced indexes). When false the model leaves `search_locally` empty on
+    /// every Source row, never emits `LookUpExportSize`, `SyncSource`,
+    /// `CancelSync` or `DiscardSyncedIndex`, and ignores
+    /// `SearchLocallyToggled` and `SyncRequested`. Native hosts leave it off.
+    pub local_search: bool,
     /// The signed-in User has the `content` Permission (web: enables Download).
     pub content_permission: bool,
     /// The connection is metered (`saveData` or a slow effective type): sync
@@ -186,7 +193,7 @@ pub fn command_modifier(modifiers: Modifiers, macos: bool) -> bool {
 
 /// The identity of a Hit across re-sorts, pages and Streaming batches: its
 /// Source and Published path (never a row index).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct HitKey {
     /// The Source the Hit came from.
     pub source: SourceId,
@@ -205,7 +212,7 @@ impl HitKey {
 }
 
 /// How a click on a row combines with the selection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 pub enum ClickModifier {
     /// A plain click: select only this Hit and make it the anchor.
     Plain,
@@ -217,7 +224,7 @@ pub enum ClickModifier {
 
 /// A key, platform-neutral. Letters and digits are `Char` (case does not
 /// matter for shortcuts); Space is its own key because it is a shortcut.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 pub enum Key {
     /// A character key.
     Char(char),
@@ -238,7 +245,7 @@ pub enum Key {
 }
 
 /// The modifier keys held with a [`Key`]. `meta` is Cmd on macOS.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct Modifiers {
     /// Ctrl.
     pub ctrl: bool,
@@ -251,7 +258,7 @@ pub struct Modifiers {
 }
 
 /// Where keyboard focus is.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Focus {
     /// The Query field.
     #[default]
@@ -333,7 +340,7 @@ impl Default for ViewSettings {
 }
 
 /// An Action bar / context-menu item.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Action {
     /// Open the file (native).
     Open,
@@ -352,7 +359,7 @@ pub enum Action {
 }
 
 /// An Action bar item with its enablement.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ActionItem {
     /// The action.
     pub action: Action,
@@ -363,7 +370,7 @@ pub struct ActionItem {
 }
 
 /// A selected Hit as an action's target.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ActionTarget {
     /// The Source of the Hit.
     pub source: SourceId,
@@ -376,7 +383,7 @@ pub struct ActionTarget {
 }
 
 /// The selection as shown in the status bar.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Selection {
     /// How many shown Hits are selected.
     pub count: u64,
@@ -385,7 +392,7 @@ pub struct Selection {
 }
 
 /// What the host found out about a local path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 pub enum PathState {
     /// The path exists.
     Exists,
@@ -411,7 +418,7 @@ struct RowData {
 }
 
 /// Something that happened, reported by the host.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub enum SearchWindowEvent {
     /// The window opened: ask the host for the stored view settings of the
     /// active Database (see [`SearchWindowCommand::LoadViewSettings`], which a
@@ -826,6 +833,7 @@ pub enum SearchWindowEvent {
         /// How it ended.
         outcome: UpdateOutcome,
         /// Now, by the event clock.
+        #[serde(with = "crate::update_progress::unix_secs")]
         now: SystemTime,
     },
     /// Whether the signed-in User is the Admin of a Server (its Databases
@@ -884,7 +892,7 @@ pub enum SearchWindowEvent {
 /// A side effect the host should perform.
 // RunLocalSearch carries the parsed Query; commands are short-lived.
 #[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum SearchWindowCommand {
     /// Start an Update of the Source's Database (local: queue it behind any
     /// running one; Server: the Admin's `POST`). Progress arrives as
@@ -1091,10 +1099,19 @@ pub enum SearchWindowCommand {
         /// The Query text.
         query: String,
         /// The same Query, parsed once by the model.
+        #[serde(skip)]
         parsed: Query,
         /// The order to return the Hits in (applied before the host's limit).
         order: Order,
     },
+}
+
+/// Byte ranges as `[start, end]` pairs, the shape of a Hit's match ranges.
+fn ranges_as_pairs<S: serde::Serializer>(
+    ranges: &[Range<usize>],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(ranges.iter().map(|r| [r.start, r.end]))
 }
 
 /// Position of the row of the Hit `key` among `rows`.
@@ -1180,7 +1197,7 @@ pub fn sort_hits(order: Order, hits: &mut Vec<Hit>) {
 }
 
 /// What the window shows in its main area.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum Mode {
     /// The Start panel (no Query).
     StartPanel,
@@ -1189,7 +1206,7 @@ pub enum Mode {
 }
 
 /// One visible row of the result list.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Row {
     /// The Source the Hit came from.
     pub source: SourceId,
@@ -1207,6 +1224,7 @@ pub struct Row {
     pub remapped: bool,
     /// Byte ranges of the Query terms in `path`, for highlighting. Text
     /// replaced by a Remap rule is not highlighted.
+    #[serde(serialize_with = "ranges_as_pairs")]
     pub path_ranges: Vec<Range<usize>>,
     /// The Source's readable name for the Source column, e.g. `media (srv.test)`.
     pub source_name: Arc<str>,
@@ -1222,7 +1240,7 @@ impl Row {
 }
 
 /// Whether a Source can be reached.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SourceHealth {
     /// The Source answers.
     Reachable,
@@ -1238,7 +1256,7 @@ struct Anchor {
 }
 
 /// The Streaming part of the status bar.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Streaming {
     /// The progress text (`status-streaming`, arg `count`: Hits received by
     /// running streams so far). The status bar shows a Cancel action next to
@@ -1247,7 +1265,7 @@ pub struct Streaming {
 }
 
 /// One sidebar row.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SourceRow {
     /// The Source.
     pub source: SourceId,
@@ -1272,7 +1290,7 @@ pub struct SourceRow {
 }
 
 /// The Sources sidebar.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Sidebar {
     /// Whether the sidebar is collapsed.
     pub collapsed: bool,
@@ -1289,7 +1307,7 @@ pub struct Sidebar {
 }
 
 /// A group of sidebar rows under one heading.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SidebarGroup {
     /// The Server's name; `None` for the local Databases.
     pub server: Option<String>,
@@ -1304,7 +1322,7 @@ pub struct SidebarGroup {
 }
 
 /// Everything a UI renders.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ViewState {
     /// The Query text.
     pub query: String,

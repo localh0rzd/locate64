@@ -3,6 +3,7 @@
 
 use super::{Column, SavedSearch, SavedSearchStore, ViewMode, ViewSettings};
 use crate::search::{Direction, Order, SortKey};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 use serde_json::{Value, json};
 
 fn view_name(view: ViewMode) -> &'static str {
@@ -145,4 +146,67 @@ pub fn saved_search_from_json(
         settings: view_settings_from_json(&value["view_settings"]).unwrap_or_default(),
         id,
     })
+}
+
+// The model's own serde JSON is this shape too, so a host sending events and
+// reading view state sees what the stores and the Server API hold.
+
+impl Serialize for ViewMode {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(view_name(*self))
+    }
+}
+
+impl<'de> Deserialize<'de> for ViewMode {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<ViewMode, D::Error> {
+        let name = String::deserialize(d)?;
+        view_from_name(&name).ok_or_else(|| D::Error::custom(format!("unknown view {name:?}")))
+    }
+}
+
+impl Serialize for Column {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(column_name(*self))
+    }
+}
+
+impl<'de> Deserialize<'de> for Column {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Column, D::Error> {
+        let name = String::deserialize(d)?;
+        column_from_name(&name).ok_or_else(|| D::Error::custom(format!("unknown column {name:?}")))
+    }
+}
+
+impl Serialize for Order {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        sort_to_json(*self).serialize(s)
+    }
+}
+
+impl Serialize for ViewSettings {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        view_settings_to_json(self).serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for ViewSettings {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<ViewSettings, D::Error> {
+        view_settings_from_json(&Value::deserialize(d)?)
+            .ok_or_else(|| D::Error::custom("view settings must be an object"))
+    }
+}
+
+impl<'de> Deserialize<'de> for SavedSearch {
+    /// The wire body (`name`, `query`, `view_settings`, read by
+    /// [`saved_search_from_json`]) plus `store` (default `Local`) and `id`.
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<SavedSearch, D::Error> {
+        let value = Value::deserialize(d)?;
+        let store = match value.get("store") {
+            None | Some(Value::Null) => SavedSearchStore::default(),
+            Some(store) => SavedSearchStore::deserialize(store).map_err(D::Error::custom)?,
+        };
+        let id = value.get("id").and_then(Value::as_i64);
+        saved_search_from_json(store, &value, id)
+            .ok_or_else(|| D::Error::custom("a Saved search needs a name"))
+    }
 }

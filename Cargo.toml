@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/locate64-core", "crates/locate64-cli", "crates/locate64-server", "crates/locate64-gui"]
+members = ["crates/locate64-core", "crates/locate64-cli", "crates/locate64-server", "crates/locate64-gui", "crates/locate64-wasm"]
 
 [workspace.package]
 edition = "2024"

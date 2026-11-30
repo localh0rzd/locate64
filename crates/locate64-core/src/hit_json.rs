@@ -116,3 +116,15 @@ impl From<WireHit> for Hit {
         Hit::new(entry, folder, extras)
     }
 }
+
+impl Serialize for Hit {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.json_view().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Hit {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Hit, D::Error> {
+        WireHit::deserialize(deserializer).map(Hit::from)
+    }
+}

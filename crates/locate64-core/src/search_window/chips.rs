@@ -6,7 +6,7 @@ use crate::query::{Expr, Modifier, ModifierName, ModifierValue, Query};
 use std::ops::Range;
 
 /// A filter chip.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Chip {
     /// `type:`
     Type,
@@ -68,7 +68,7 @@ impl Chip {
 }
 
 /// What a chip shows.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum ChipState {
     /// The Query has no such modifier.
     Unset,
@@ -82,7 +82,7 @@ pub enum ChipState {
 }
 
 /// A shown chip.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ChipView {
     /// The chip.
     pub chip: Chip,

@@ -14,6 +14,25 @@ pub enum UpdatePhase {
     Writing,
 }
 
+/// `SystemTime` as whole Unix seconds in JSON, the shape of the Server's
+/// `update_progress` event.
+pub(crate) mod unix_secs {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    pub fn serialize<S: Serializer>(time: &SystemTime, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u64(
+            time.duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        )
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<SystemTime, D::Error> {
+        Ok(UNIX_EPOCH + Duration::from_secs(u64::deserialize(d)?))
+    }
+}
+
 /// The exit code of `locate64 update` when it was stopped on request.
 pub const UPDATE_CANCELLED_EXIT: u8 = 130;
 
@@ -32,7 +51,7 @@ pub fn parse_path_error_line(line: &str) -> Option<(&str, &str)> {
 /// A snapshot of a running Update. Counts grow while scanning; the one
 /// final correction after the scan (to the exact Entries and errors kept)
 /// can lower them.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UpdateProgress {
     pub phase: UpdatePhase,
     /// Files, symlinks and other non-directories seen so far.
@@ -45,6 +64,7 @@ pub struct UpdateProgress {
     pub errors: u64,
     /// A recently entered directory (sampled; the scan is parallel).
     pub recent_dir: String,
+    #[serde(with = "crate::update_progress::unix_secs")]
     pub started: SystemTime,
 }
 

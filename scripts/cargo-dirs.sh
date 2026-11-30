@@ -27,9 +27,10 @@ link() { # $1: a path relative to $BUILD that should live under $RAM
     ln -s "$dst" "$src"
 }
 
-for profile in debug release wasm32-wasip1/debug wasm32-wasip1/release; do
+for profile in debug release wasm32-wasip1/debug wasm32-wasip1/release \
+    wasm32-unknown-unknown/debug wasm32-unknown-unknown/release; do
     link "$profile/incremental"
-    for crate in locate64-core locate64-cli locate64-server locate64-gui; do
+    for crate in locate64-core locate64-cli locate64-server locate64-gui locate64-wasm; do
         link "$profile/build/$crate"
     done
 done

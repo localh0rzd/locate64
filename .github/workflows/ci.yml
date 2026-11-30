@@ -42,6 +42,7 @@ jobs:
         with:
           node-version: 22
       - run: cargo build -p locate64-core --no-default-features --target wasm32-unknown-unknown
+      - run: cargo build -p locate64-wasm --target wasm32-unknown-unknown
       # Runs under Node's WASI via scripts/wasm-runner.mjs (.cargo/config.toml).
       - run: cargo test -p locate64-core --no-default-features --target wasm32-wasip1
 

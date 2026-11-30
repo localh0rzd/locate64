@@ -20,9 +20,10 @@ pub const START_PANEL_HISTORY: usize = 10;
 pub const MAX_SAVED_SEARCH_NAME_CHARS: usize = 200;
 
 /// Where a Saved search is stored.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SavedSearchStore {
     /// On this machine.
+    #[default]
     Local,
     /// In the User's account on a Server (through the Server API).
     Account {
@@ -34,7 +35,7 @@ pub enum SavedSearchStore {
 /// A Saved search's identity: the Server's `id` when it has one, otherwise
 /// the store and name. Local ones are unique by name; names are not unique
 /// on a Server.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SavedSearchKey {
     /// Where it is stored.
     pub store: SavedSearchStore,
@@ -71,15 +72,17 @@ impl SavedSearchKey {
 
 /// A named Query with its view settings. The view settings are keyed per
 /// Saved search: they travel with it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SavedSearch {
     /// The name; the Query text unless the User named it.
     pub name: String,
-    /// Where it is stored.
+    /// Where it is stored (JSON: `Local` when left out).
     pub store: SavedSearchStore,
     /// The Query text (the chips are a projection of it).
     pub query: String,
     /// The view, columns, sort, Preview state and thumbnail size to restore.
+    /// JSON: `view_settings`, the shape of [`saved_search_to_json`](super::saved_search_to_json).
+    #[serde(rename = "view_settings")]
     pub settings: ViewSettings,
     /// The Server's id of an account Saved search; `None` for local ones and
     /// until the Server has created it (see `SaveSearchStored`).
@@ -111,7 +114,7 @@ impl SavedSearch {
 }
 
 /// One line of the Start panel's syntax cheat sheet.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct CheatSheetEntry {
     /// An example of the syntax, e.g. `size:>1M`.
     pub syntax: &'static str,
@@ -135,7 +138,7 @@ const CHEAT_SHEET: [(&str, &str); 11] = [
 ];
 
 /// What the window shows while there is no Query.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct StartPanel {
     /// The most recent History, at most [`START_PANEL_HISTORY`] Queries.
     /// Choose one with `HistoryItemChosen` to run it.

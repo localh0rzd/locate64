@@ -26,7 +26,7 @@ pub enum UpdateAccess {
 }
 
 /// How an Update ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum UpdateOutcome {
     Succeeded,
     Failed,
@@ -43,18 +43,19 @@ pub struct UpdateField {
 }
 
 /// A snapshot of a running Update with what the model needs to read it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProgressReport {
     /// The snapshot.
     pub progress: UpdateProgress,
     /// Entries of the Index before this Update, if there was one.
     pub previous_entries: Option<u64>,
     /// Now, by the event clock.
+    #[serde(with = "crate::update_progress::unix_secs")]
     pub now: SystemTime,
 }
 
 /// What a sidebar row shows and offers.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct UpdateRowView {
     /// The compact line; none while idle.
     pub line: Option<Message>,

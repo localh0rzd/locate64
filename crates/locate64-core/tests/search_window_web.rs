@@ -13,6 +13,7 @@ fn media() -> SourceId {
 fn web_platform(metered: bool) -> Platform {
     Platform {
         web: true,
+        local_search: true,
         metered_connection: metered,
         server_name: Some("Home server".into()),
         ..Platform::default()
@@ -1217,4 +1218,116 @@ fn a_server_search_carries_the_platforms_time_zone() {
     };
     assert_eq!(zone_of(Some("Asia/Tokyo")), Some("Asia/Tokyo".to_string()));
     assert_eq!(zone_of(None), None);
+}
+
+// --- Platform::local_search off (the first web release) ------------------
+
+fn server_only() -> SearchWindow {
+    SearchWindow::new(
+        vec![
+            Source::server("media", "srv", "Media"),
+            Source::server("docs", "srv", "Docs"),
+        ],
+        Platform {
+            local_search: false,
+            ..web_platform(false)
+        },
+    )
+}
+
+#[test]
+fn without_local_search_no_row_has_a_search_locally_toggle() {
+    let w = server_only();
+    for r in w.view().sidebar.rows {
+        assert_eq!(r.search_locally, None, "{:?}", r.source);
+    }
+    for g in w.view().sidebar.groups {
+        for r in g.rows {
+            assert_eq!(r.search_locally, None);
+        }
+    }
+}
+
+#[test]
+fn without_local_search_toggling_and_syncing_events_are_ignored() {
+    let mut w = server_only();
+    w.send(Ev::Opened);
+    w.drain_commands();
+    toggle_on(&mut w, &media());
+    w.send(Ev::SyncRequested { source: media() });
+    w.send(Ev::SearchLocallyRestored {
+        source: media(),
+        age_secs: Some(5),
+    });
+    w.send(Ev::SearchLocallyConfirmed { source: media() });
+    w.send(Ev::SearchLocallyToggled {
+        source: media(),
+        enabled: false,
+    });
+    let commands = w.drain_commands();
+    assert!(
+        !commands.iter().any(|c| matches!(
+            c,
+            Cmd::LookUpExportSize { .. }
+                | Cmd::SyncSource { .. }
+                | Cmd::CancelSync { .. }
+                | Cmd::DiscardSyncedIndex { .. }
+        )),
+        "{commands:?}"
+    );
+    assert_eq!(row(&w, &media()).search_locally, None);
+    assert_eq!(row(&w, &media()).last_synced, None);
+}
+
+#[test]
+fn without_local_search_index_updated_never_syncs() {
+    let mut w = server_only();
+    w.send(Ev::IndexUpdated { source: media() });
+    assert!(syncs(&w.drain_commands()).is_empty());
+}
+
+#[test]
+fn without_local_search_the_header_and_user_menu_still_work() {
+    let mut w = server_only();
+    assert!(w.view().header.is_some());
+    w.send(Ev::LanguageChosen(Language::De));
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::SetLanguage {
+            language: Language::De
+        }]
+    );
+    w.send(Ev::MeteredConnectionChanged(true));
+}
+
+#[test]
+fn without_local_search_sync_reports_are_ignored_and_never_fall_back_to_a_synced_index() {
+    let mut w = server_only();
+    w.send(Ev::QueryChanged("report".into()));
+    w.drain_commands();
+    w.send(Ev::SyncProgressChanged {
+        source: media(),
+        percent: Some(40),
+    });
+    w.send(Ev::LastSyncedChanged {
+        source: media(),
+        age_secs: Some(60),
+    });
+    w.send(Ev::SyncFinished { source: media() });
+    w.send(Ev::SyncFailed { source: media() });
+    w.send(Ev::SourceHealthChanged {
+        source: media(),
+        health: locate64_core::search_window::SourceHealth::Unreachable,
+    });
+    let r = row(&w, &media());
+    assert_eq!(r.sync_progress, None);
+    assert_eq!(r.last_synced, None);
+    assert_eq!(r.search_locally, None);
+    let commands = w.drain_commands();
+    assert!(
+        !commands
+            .iter()
+            .any(|c| matches!(c, Cmd::RunLocalSearch { .. } | Cmd::SyncSource { .. })),
+        "{commands:?}"
+    );
 }

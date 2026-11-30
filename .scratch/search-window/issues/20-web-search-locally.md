@@ -10,3 +10,7 @@
 - [ ] Turning a Source on syncs it into OPFS, and Hits for that Source then come from Local search; turning it off discards the Synced index
 - [ ] A reload restores the Sources that were searched locally and their age
 - [ ] No sync is started automatically on a metered connection
+
+## Comments
+
+- 2026-11-30, from search-window/17 pass A: the wasm model (`locate64-wasm`) carries `RunLocalSearch` without its parsed `Query`, and `Model::new` rejects Sources without `server` (local Databases are native-only; `local_search` on the web only unlocks Synced indexes of Server Databases). Synced-index search on the web must run inside wasm (the search engine over the OPFS Chunks, called from the wasm side), not as a JS-executed `RunLocalSearch` command. Turning `local_search` on also means revisiting how `locate64-wasm` answers that command.

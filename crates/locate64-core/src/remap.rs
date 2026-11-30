@@ -3,7 +3,7 @@
 
 /// A Remap rule. Rules are kept per Server and tried in order; the first
 /// that matches a Published path wins.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct RemapRule {
     /// The Published-path prefix the rule applies to, matched on whole path
     /// segments.
