@@ -5,11 +5,12 @@
   import { Host } from "./lib/host";
   import { page, setLanguage, t } from "./lib/i18n.svelte";
   import { render } from "./lib/messages";
+  import { AdminResponses } from "./lib/admin-responses";
   import { SettingsHost } from "./lib/settings-host";
   import { PHONE_QUERY, buildPlatform, buildSettingsPlatform, isMetered } from "./lib/platform";
   import { LocalState } from "./lib/storage";
-  import type { SettingsViewState, ViewState } from "./lib/types";
-  import { createModel, createSettingsModel } from "./lib/wasm";
+  import type { SettingsViewState, TransformPresetChoice, ViewState } from "./lib/types";
+  import { createModel, createSettingsModel, loadTransformPresets } from "./lib/wasm";
   import LinkInvalid from "./components/LinkInvalid.svelte";
   import Search from "./components/Search.svelte";
   import Settings from "./components/Settings.svelte";
@@ -27,7 +28,9 @@
   let bootId = 0;
   let host = $state.raw<Host | null>(null);
   let settingsHost = $state.raw<SettingsHost | null>(null);
+  const adminResponses = new AdminResponses();
   let settingsView = $state.raw<SettingsViewState | null>(null);
+  let transformPresets = $state.raw<TransformPresetChoice[]>([]);
   // The page the client route names: the search window, or the settings page (`settings` below the base).
   let onSettings = $state(routeOf(base, location) === "settings");
   let settingsSection = $state<string | null>(null);
@@ -113,8 +116,10 @@
     const settingsModel = await createSettingsModel(
       buildSettingsPlatform({ navigator, server, admin: session.admin }),
     );
+    const presets = await loadTransformPresets();
     if (id !== bootId) return;
     teardown();
+    transformPresets = presets;
     notice = null;
     host = new Host(
       model,
@@ -182,6 +187,7 @@
       onNotice: (message) => (notice = { id: message.id, text: render(page.language, message) }),
       onRemapRules: (remapServer, rules) => host?.send({ RemapRulesChanged: { server: remapServer, rules } }),
       onSignedOut: signedOut,
+      responses: adminResponses,
     });
     // the browser's colours first, so the first view has the right scheme
     const colors = window.matchMedia?.("(prefers-color-scheme: dark)");
@@ -255,6 +261,8 @@
     focusSection={settingsSection}
     notice={notice?.text ?? null}
     ondismiss={() => (notice = null)}
+    responses={adminResponses}
+    {transformPresets}
   />
 {:else if view && host}
   <Search {view} {host} {base} notice={notice?.text ?? null} ondismiss={() => (notice = null)} />

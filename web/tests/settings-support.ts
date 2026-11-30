@@ -1,0 +1,118 @@
+import { cleanup, render } from "@testing-library/svelte";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { tick } from "svelte";
+import { afterEach, vi } from "vitest";
+import Settings from "../src/components/Settings.svelte";
+import { AdminResponses } from "../src/lib/admin-responses";
+import type { TransformPresetChoice } from "../src/lib/types";
+import { setLanguage } from "../src/lib/i18n.svelte";
+import { buildSettingsPlatform } from "../src/lib/platform";
+import { SettingsHost } from "../src/lib/settings-host";
+import { LocalState } from "../src/lib/storage";
+import type { SettingsModel, SettingsViewState } from "../src/lib/types";
+
+// These tests run the real settings model: they need `npm run wasm` (scripts/build-wasm.sh).
+export const wasmFile = join(process.cwd(), "src/lib/wasm/locate64_wasm_bg.wasm");
+export const built = existsSync(wasmFile);
+
+export const BASE = "https://h.example/locate64/";
+export const SERVER = "https://h.example/locate64";
+
+export interface Request {
+  url: string;
+  /** The path below the base (`api/v1/users`), with the query. */
+  path: string;
+  method: string;
+  headers: Record<string, string>;
+  body: any;
+}
+
+/** What the fake Server answers: a status and a JSON body (or `undefined` for none). */
+export type Answer = { status?: number; body?: unknown } | undefined;
+export type Route = (request: Request) => Answer | Promise<Answer>;
+
+export const json = (body: unknown, status = 200) => ({ status, body });
+
+const stops: (() => void)[] = [];
+export function stopAll() {
+  for (const stop of stops.splice(0)) stop();
+}
+
+afterEach(async () => {
+  stopAll();
+  await tick();
+  cleanup();
+  await tick();
+  setLanguage("en");
+  vi.useRealTimers();
+});
+
+export interface OpenOptions {
+  admin: boolean;
+  /** Answers the Server's API; a request nobody answers gets 404. */
+  route?: Route;
+  /** Timers for the progress polling; the default is the browser's. */
+  timers?: { setTimeout: (fn: () => void, ms: number) => unknown; clearTimeout: (h: unknown) => void };
+}
+
+/** Opens the settings page over the real model, with a fake fetch; returns what it asked of the Server. */
+export async function openSettings(options: OpenOptions) {
+  const wasm: any = await import("../src/lib/wasm/locate64_wasm.js");
+  wasm.initSync({ module: readFileSync(wasmFile) });
+  const model: SettingsModel = new wasm.SettingsWindowModel(
+    JSON.stringify(buildSettingsPlatform({ navigator: { language: "en-US" }, server: SERVER, admin: options.admin })),
+  );
+  const requests: Request[] = [];
+  const map = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => map.get(k) ?? null,
+    setItem: (k: string, v: string) => void map.set(k, v),
+    removeItem: (k: string) => void map.delete(k),
+  };
+  const notices: string[] = [];
+  const responses = new AdminResponses();
+  const signedOut = vi.fn();
+  let alive = true;
+  let rerender: ((props: any) => Promise<void>) | undefined;
+  const host: SettingsHost = new SettingsHost(model, {
+    fetch: (async (url: string, init?: RequestInit) => {
+      const request: Request = {
+        url,
+        path: url.slice(BASE.length),
+        method: init?.method ?? "GET",
+        headers: (init?.headers ?? {}) as Record<string, string>,
+        body: init?.body === undefined ? undefined : JSON.parse(init.body as string),
+      };
+      requests.push(request);
+      const answer = (await options.route?.(request)) ?? { status: 404 };
+      return new Response(answer.body === undefined ? null : JSON.stringify(answer.body), { status: answer.status ?? 200 });
+    }) as unknown as typeof fetch,
+    base: BASE,
+    state: new LocalState(storage, "/locate64/"),
+    onView: (v: SettingsViewState) => queueMicrotask(() => alive && void rerender?.({ view: v })),
+    onNotice: (m) => void notices.push(m.id),
+    onLanguage: setLanguage,
+    onSignedOut: signedOut,
+    responses,
+    ...(options.timers ?? {}),
+  });
+  host.start();
+  const transformPresets: TransformPresetChoice[] = JSON.parse(wasm.transformPresets());
+  const result = render(Settings, { view: host.view(), server: SERVER, send: (e: any) => host.send(e), onback: () => {}, responses, transformPresets });
+  rerender = result.rerender as any;
+  stops.push(() => {
+    alive = false;
+    host.close();
+  });
+  await settle();
+  return { host, requests, notices, signedOut };
+}
+
+/** Lets the pending answers and re-renders happen. */
+export async function settle() {
+  for (let i = 0; i < 5; i++) {
+    await new Promise((r) => setTimeout(r, 0));
+    await tick();
+  }
+}

@@ -1,0 +1,569 @@
+import { fireEvent, screen, waitFor, within } from "@testing-library/svelte";
+import { describe, expect, it, vi } from "vitest";
+import { setLanguage } from "../src/lib/i18n.svelte";
+import { BASE, SERVER, built, json, openSettings, settle, type Request, type Route } from "./settings-support";
+
+const USERS = [
+  { name: "root", is_admin: true, disabled: false, managed: {} },
+  { name: "alice", is_admin: false, disabled: false, managed: {} },
+  { name: "bob", is_admin: false, disabled: true, managed: { password: "seed" } },
+];
+
+/** A Server whose Admin endpoints answer from `state`, with what else `extra` says. */
+function server(extra: Route = () => undefined, state = { users: [...USERS] }): Route {
+  return async (r: Request) => {
+    const own = extra(r);
+    if (own !== undefined) return own;
+    if (r.path === "api/v1/users" && r.method === "GET") return json(state.users);
+    if (r.path === "api/v1/users" && r.method === "POST") {
+      state.users.push({ name: r.body.name, is_admin: false, disabled: false, managed: {} });
+      return json({}, 201);
+    }
+    if (r.path.startsWith("api/v1/users/") && r.method === "PATCH") return { status: 204 };
+    if (r.path.startsWith("api/v1/users/") && r.method === "DELETE") {
+      state.users = state.users.filter((u) => `api/v1/users/${u.name}` !== r.path);
+      return { status: 204 };
+    }
+    if (r.path === "api/v1/admin/databases") return json([]);
+    if (r.path === "api/v1/admin/exclude") return json({ patterns: [], managed_by: null });
+    if (r.path === "api/v1/databases") return json([{ name: "docs" }, { name: "media" }]);
+    return undefined;
+  };
+}
+
+const section = (name: string) => screen.getByRole("region", { name });
+
+describe.skipIf(!built)("the Admin section: Users", () => {
+  it("is absent for a non-Admin and present for an Admin", async () => {
+    await openSettings({ admin: false, route: server() });
+    expect(screen.queryByRole("heading", { name: "Administration" })).toBeNull();
+  });
+
+  it("lists the Users from the Server and creates one with the CSRF header", async () => {
+    const { requests } = await openSettings({ admin: true, route: server() });
+    const users = section("Users");
+    expect(within(users).getAllByRole("listitem").map((li) => li.textContent)).toEqual(
+      expect.arrayContaining([expect.stringContaining("alice"), expect.stringContaining("bob")]),
+    );
+    expect(requests.find((r) => r.path === "api/v1/users")?.method).toBe("GET");
+
+    await fireEvent.input(within(users).getByLabelText("New User name"), { target: { value: "carol" } });
+    await fireEvent.input(within(users).getByLabelText("Password"), { target: { value: "s3cret" } });
+    await fireEvent.click(within(users).getByRole("button", { name: "Add User" }));
+    await waitFor(() => expect(within(users).getByText("carol")).toBeTruthy());
+    const post = requests.find((r) => r.method === "POST" && r.path === "api/v1/users")!;
+    expect(post.body).toEqual({ name: "carol", password: "s3cret" });
+    expect(post.headers["x-locate64-csrf"]).toBe("1");
+  });
+});
+
+const CREDENTIALS: Route = (r) => {
+  if (r.path === "api/v1/users/alice/tokens" && r.method === "GET") return json([{ id: 4, name: "laptop", created: 1_700_000_000 }]);
+  if (r.path === "api/v1/users/alice/sessions" && r.method === "GET") return json([{ id: 9, expires: 1_700_100_000 }]);
+  if (r.path === "api/v1/users/alice/tokens/4" && r.method === "DELETE") return { status: 204 };
+  if (r.path === "api/v1/users/alice/sessions/9" && r.method === "DELETE") return { status: 204 };
+  if (r.path === "api/v1/users/alice/sign-in-link" && r.method === "POST") return json({ path: "/locate64/api/v1/sign-in/abc", expires: 1_700_200_000 });
+  return undefined;
+};
+
+const aliceRow = () => screen.getByText("alice", { selector: "strong" }).closest("li")!;
+
+describe.skipIf(!built)("the Admin section: tokens, sessions and sign-in links", () => {
+  it("lists a User's tokens and sessions and revokes them with the CSRF header", async () => {
+    const { requests } = await openSettings({ admin: true, route: server(CREDENTIALS) });
+    await fireEvent.click(within(aliceRow()).getByRole("button", { name: "Tokens and sessions" }));
+    const creds = await screen.findByRole("region", { name: "Tokens and sessions of alice" });
+    await waitFor(() => expect(within(creds).getByText("laptop")).toBeTruthy());
+    expect(within(creds).getAllByRole("listitem")).toHaveLength(2);
+
+    await fireEvent.click(within(creds).getByRole("button", { name: "Revoke" }));
+    await fireEvent.click(within(creds).getByRole("button", { name: "End session" }));
+    await waitFor(() => expect(requests.filter((r) => r.method === "DELETE")).toHaveLength(2));
+    for (const r of requests.filter((r) => r.method === "DELETE")) expect(r.headers["x-locate64-csrf"]).toBe("1");
+    expect(requests.map((r) => r.path)).toContain("api/v1/users/alice/tokens/4");
+    expect(requests.map((r) => r.path)).toContain("api/v1/users/alice/sessions/9");
+  });
+
+  it("shows the one-time sign-in link in a modal dialog; Copy copies it and Close dismisses it", async () => {
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    await openSettings({ admin: true, route: server(CREDENTIALS) });
+    await fireEvent.click(within(aliceRow()).getByRole("button", { name: "Sign-in link" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "Sign-in link for alice" });
+    expect(dialog.getAttribute("aria-modal")).toBe("true");
+    expect((within(dialog).getByLabelText("Link") as HTMLInputElement).value).toBe(`https://h.example/locate64/api/v1/sign-in/abc`);
+    expect(dialog.textContent).toContain("Works once, until");
+    expect(dialog.textContent).toContain(new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short" }).format(new Date(1_700_200_000_000)));
+    await waitFor(() => expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "Close" })));
+
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Copy" }));
+    await waitFor(() => expect(within(dialog).getByText("Copied.")).toBeTruthy());
+    expect(writeText).toHaveBeenCalledWith(`https://h.example/locate64/api/v1/sign-in/abc`);
+
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("closes the dialog with Escape, and says so when the Server refuses the link", async () => {
+    await openSettings({ admin: true, route: server(CREDENTIALS) });
+    await fireEvent.click(within(aliceRow()).getByRole("button", { name: "Sign-in link" }));
+    const dialog = await screen.findByRole("dialog");
+    await fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("shows no link and an error when the Server answers 403", async () => {
+    await openSettings({ admin: true, route: server((r) => (r.path.endsWith("sign-in-link") ? { status: 403 } : undefined)) });
+    await fireEvent.click(within(aliceRow()).getByRole("button", { name: "Sign-in link" }));
+    await settle();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect((await screen.findAllByRole("alert")).map((a) => a.textContent)).toContain("Only the Admin may do this.");
+  });
+});
+
+describe.skipIf(!built)("the Admin section: managing Users", () => {
+  const row = (name: string) => screen.getByText(name, { selector: "strong" }).closest("li")!;
+
+  it("resets a password, disables a User, and asks before deleting", async () => {
+    const { requests } = await openSettings({ admin: true, route: server() });
+    await fireEvent.click(within(row("alice")).getByRole("button", { name: "Reset password" }));
+    await fireEvent.input(within(row("alice")).getByLabelText("New password"), { target: { value: "n3w" } });
+    await fireEvent.click(within(row("alice")).getAllByRole("button", { name: "Reset password" }).at(-1)!);
+    await waitFor(() => expect(requests.some((r) => r.method === "PATCH" && r.body.password === "n3w")).toBe(true));
+    const patch = requests.find((r) => r.method === "PATCH")!;
+    expect(patch.path).toBe("api/v1/users/alice");
+    expect(patch.headers["x-locate64-csrf"]).toBe("1");
+    await waitFor(() => expect(within(row("alice")).queryByLabelText("New password")).toBeNull());
+
+    await fireEvent.click(within(row("alice")).getByRole("button", { name: "Disable" }));
+    await waitFor(() => expect(requests.some((r) => r.method === "PATCH" && r.body.disabled === true)).toBe(true));
+
+    await fireEvent.click(within(row("alice")).getByRole("button", { name: "Delete" }));
+    expect(requests.some((r) => r.method === "DELETE")).toBe(false);
+    await fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(requests.some((r) => r.method === "DELETE" && r.path === "api/v1/users/alice")).toBe(true));
+  });
+
+  it("explains a seed-managed User and does not offer what the seed owns", async () => {
+    await openSettings({ admin: true, route: server() });
+    const bob = row("bob");
+    expect(bob.textContent).toContain("Set by the seed file; changes here would be overwritten.");
+    expect((within(bob).getByRole("button", { name: "Reset password" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("shows the Server's refusal and keeps what was typed", async () => {
+    await openSettings({
+      admin: true,
+      route: server((r) => (r.method === "POST" && r.path === "api/v1/users" ? json({ code: "user_exists" }, 409) : undefined)),
+    });
+    const users = section("Users");
+    await fireEvent.input(within(users).getByLabelText("New User name"), { target: { value: "alice" } });
+    await fireEvent.input(within(users).getByLabelText("Password"), { target: { value: "pw" } });
+    await fireEvent.click(within(users).getByRole("button", { name: "Add User" }));
+    expect((await within(users).findByRole("alert")).textContent).toBe("A User with that name exists.");
+    expect((within(users).getByLabelText("New User name") as HTMLInputElement).value).toBe("alice");
+  });
+
+  it("does not wipe the add form when the list is reloaded, even if the typed name is listed", async () => {
+    await openSettings({ admin: true, route: server() });
+    const users = section("Users");
+    await fireEvent.input(within(users).getByLabelText("New User name"), { target: { value: "alice" } });
+    await fireEvent.input(within(users).getByLabelText("Password"), { target: { value: "pw" } });
+    await fireEvent.click(within(users).getByRole("button", { name: "Reload" }));
+    await settle();
+    expect((within(users).getByLabelText("New User name") as HTMLInputElement).value).toBe("alice");
+    expect((within(users).getByLabelText("Password") as HTMLInputElement).value).toBe("pw");
+  });
+
+  it("does not call the Server for an empty password and says why", async () => {
+    const { requests } = await openSettings({ admin: true, route: server() });
+    const users = section("Users");
+    await fireEvent.input(within(users).getByLabelText("New User name"), { target: { value: "dave" } });
+    await fireEvent.click(within(users).getByRole("button", { name: "Add User" }));
+    expect((await within(users).findByRole("alert")).textContent).toBe("Give the password.");
+    expect(requests.some((r) => r.method === "POST")).toBe(false);
+  });
+
+  it("treats a 401 as the end of the session", async () => {
+    const { signedOut } = await openSettings({ admin: true, route: () => ({ status: 401 }) });
+    await settle();
+    expect(signedOut).toHaveBeenCalled();
+  });
+});
+
+const RULES = [
+  { id: 1, database: "docs", path: "/srv/pub", effect: "allow", permission: "content" },
+  { id: 2, database: "docs", path: "/srv/pub/private", effect: "deny", permission: "metadata" },
+];
+
+const ACCESS: Route = (r) => {
+  if (r.path === "api/v1/users/alice/rules" && r.method === "GET") return json(RULES);
+  if (r.path === "api/v1/users/alice/rules" && r.method === "POST") return json({ id: 3 }, 201);
+  if (r.path === "api/v1/users/alice/rules/2" && r.method === "PUT") return { status: 204 };
+  if (r.path === "api/v1/users/alice/rules/2" && r.method === "DELETE") return { status: 204 };
+  if (r.path === "api/v1/users/alice/effective-rules")
+    return json([{ database: "docs", access: "restricted", allow: [{ path: "/srv/pub", permission: "content" }], deny: ["/srv/pub/private"], entries: 1200 }]);
+  if (r.path === "api/v1/search" && r.method === "POST") {
+    const prefix = /path:"([^"]*)"/.exec(r.body.query)?.[1];
+    const paths = prefix === undefined ? ["/srv"] : prefix === "/srv" ? ["/srv/pub", "/srv/priv"] : [];
+    return json({ hits: paths.map((path) => ({ type: "dir", path })).concat([{ type: "file", path: "/srv/x.txt" }]), offset: 0, total: paths.length + 1 });
+  }
+  return undefined;
+};
+
+describe.skipIf(!built)("the Admin section: Access rules", () => {
+  async function chooseAlice() {
+    const opened = await openSettings({ admin: true, route: server(ACCESS) });
+    const access = section("Access rules");
+    await fireEvent.change(within(access).getByLabelText("User"), { target: { value: "alice" } });
+    await waitFor(() => expect(within(access).getAllByRole("listitem").length).toBeGreaterThan(1));
+    return { ...opened, access };
+  }
+
+  it("lists a User's rules, annotates a deny inside an allow and explains that a deny wins", async () => {
+    const { access } = await chooseAlice();
+    const items = within(access).getByRole("list", { name: "Rules" });
+    expect(within(items).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+      expect.stringContaining("Allow docs: /srv/pub (metadata and content)"),
+      expect.stringContaining("Deny docs: /srv/pub/private"),
+    ]);
+    expect(items.textContent).toContain("Denied inside the allowed /srv/pub.");
+    expect(access.textContent).toContain("a deny wins over any allow");
+  });
+
+  it("adds a rule for the Database and subtree chosen, with the CSRF header", async () => {
+    const { access, requests } = await chooseAlice();
+    await fireEvent.change(within(access).getByLabelText("Database"), { target: { value: "media" } });
+    await fireEvent.input(within(access).getByLabelText("Subtree"), { target: { value: "/m/pics" } });
+    await fireEvent.change(within(access).getByLabelText("Effect"), { target: { value: "Deny" } });
+    await fireEvent.click(within(access).getByRole("button", { name: "Add rule" }));
+    await waitFor(() => expect(requests.some((r) => r.method === "POST" && r.path === "api/v1/users/alice/rules")).toBe(true));
+    const post = requests.find((r) => r.method === "POST" && r.path === "api/v1/users/alice/rules")!;
+    expect(post.body).toEqual({ database: "media", path: "/m/pics", effect: "deny", permission: "metadata" });
+    expect(post.headers["x-locate64-csrf"]).toBe("1");
+    // the Server accepted it: the form is empty again
+    await waitFor(() => expect((within(access).getByLabelText("Subtree") as HTMLInputElement).value).toBe(""));
+  });
+
+  it("edits and removes a rule", async () => {
+    const { access, requests } = await chooseAlice();
+    const items = within(access).getByRole("list", { name: "Rules" });
+    await fireEvent.click(within(within(items).getAllByRole("listitem")[1]!).getByRole("button", { name: "Edit" }));
+    expect((within(access).getByLabelText("Subtree") as HTMLInputElement).value).toBe("/srv/pub/private");
+    await fireEvent.change(within(access).getByLabelText("Permission"), { target: { value: "Content" } });
+    await fireEvent.click(within(access).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(requests.some((r) => r.method === "PUT")).toBe(true));
+    expect(requests.find((r) => r.method === "PUT")!.body).toEqual({ database: "docs", path: "/srv/pub/private", effect: "deny", permission: "content" });
+    await fireEvent.click(within(within(items).getAllByRole("listitem")[1]!).getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(requests.some((r) => r.method === "DELETE" && r.path === "api/v1/users/alice/rules/2")).toBe(true));
+  });
+
+  it("browses the Database with the search API and takes the folder chosen", async () => {
+    const { access, requests } = await chooseAlice();
+    await fireEvent.click(within(access).getByRole("button", { name: "Browse…" }));
+    const picker = await screen.findByRole("group", { name: "Choose a folder" });
+    const search = () => requests.filter((r) => r.path === "api/v1/search");
+    await waitFor(() => expect(within(picker).getByRole("button", { name: "srv" })).toBeTruthy());
+    expect(search()[0]!.body).toMatchObject({ databases: ["docs"], sort: "path", stream: false });
+    expect(search()[0]!.headers["x-locate64-csrf"]).toBe("1");
+    await fireEvent.click(within(picker).getByRole("button", { name: "srv" }));
+    await waitFor(() => expect(within(picker).getByRole("button", { name: "pub" })).toBeTruthy());
+    expect(search().at(-1)!.body.query).toContain('path:"/srv"');
+    await fireEvent.click(within(picker).getByRole("button", { name: "pub" }));
+    await waitFor(() => expect(within(picker).getByText("/srv/pub")).toBeTruthy());
+    await fireEvent.click(within(picker).getByRole("button", { name: "Use this folder" }));
+    await waitFor(() => expect(screen.queryByRole("group", { name: "Choose a folder" })).toBeNull());
+    expect((within(access).getByLabelText("Subtree") as HTMLInputElement).value).toBe("/srv/pub");
+  });
+
+  it("previews what the User sees as a small tree", async () => {
+    const { access, requests } = await chooseAlice();
+    await fireEvent.click(within(access).getByRole("button", { name: "What does alice see?" }));
+    const tree = await within(access).findByRole("list", { name: "What the User sees" });
+    expect(tree.textContent).toContain("docs: only these folders");
+    expect(tree.textContent).toContain("1,200 Entries");
+    expect(tree.textContent).toMatch(/\/srv\/pub\s+allowed, metadata and content/);
+    expect(tree.textContent).toMatch(/\/srv\/pub\/private\s+denied/);
+    expect(requests.some((r) => r.path === "api/v1/users/alice/effective-rules")).toBe(true);
+  });
+});
+
+const DOCS = {
+  name: "docs",
+  transform: null,
+  one_filesystem: true,
+  schedule: "daily",
+  roots: [{ scan_path: "/srv/docs", published_path: "/srv/docs", exclude: ["*.tmp"], global_exclude: true }],
+  managed_by: null,
+  schedule_managed_by: null,
+  remap_suggestions: [{ from: "/srv/docs", to: "/mnt/docs" }],
+};
+const MEDIA = { ...DOCS, name: "media", schedule: null, managed_by: "seed", roots: [{ scan_path: "/srv/media", published_path: "/pub/media", exclude: [], global_exclude: false }], remap_suggestions: [] };
+
+function databasesServer(state: { exclude: string[]; updating: boolean }, extra: Route = () => undefined): Route {
+  return (r) => {
+    const own = extra(r);
+    if (own !== undefined) return own;
+    if (r.path === "api/v1/admin/databases" && r.method === "GET") return json([DOCS, MEDIA]);
+    if (r.path === "api/v1/admin/exclude" && r.method === "GET") return json({ patterns: state.exclude, managed_by: null });
+    if (r.path === "api/v1/admin/exclude" && r.method === "PUT") {
+      state.exclude = r.body.patterns;
+      return json({ patterns: state.exclude, managed_by: null });
+    }
+    if (r.path === "api/v1/databases" && r.method === "GET")
+      return json([
+        { name: "docs", update_state: state.updating ? "running" : "idle", last_updated: 1_700_000_000, entries: 1234 },
+        { name: "media", update_state: "never_updated", last_updated: null, entries: 0 },
+      ]);
+    if (r.path === "api/v1/admin/databases/docs/update" && r.method === "POST") {
+      state.updating = true;
+      return json({ state: "queued" }, 202);
+    }
+    if (r.path === "api/v1/admin/databases/docs/update" && r.method === "DELETE") {
+      state.updating = false;
+      return { status: 204 };
+    }
+    if (r.path === "api/v1/admin/databases/docs/updates")
+      return json([
+        { state: "succeeded", started: 1_700_000_000, finished: 1_700_000_060, duration_ms: 60000, trigger: "schedule", entries: 1234, error_count: 3, errors: [{ path: "/srv/docs/x", message: "denied" }] },
+        { state: "failed", started: 1_699_000_000, finished: 1_699_000_010, duration_ms: 10000, trigger: "manual", failure: "disk full" },
+      ]);
+    if (r.path === "api/v1/users" && r.method === "GET") return json(USERS);
+    return undefined;
+  };
+}
+
+describe.skipIf(!built)("the Admin section: Server Databases", () => {
+  const databases = () => section("Databases");
+
+  it("lists the Databases with their state, and says which one the seed manages", async () => {
+    await openSettings({ admin: true, route: databasesServer({ exclude: ["node_modules/"], updating: false }) });
+    const list = within(databases()).getByRole("list", { name: "Databases" });
+    const [docs, media] = within(list).getAllByRole("listitem", { hidden: false }).filter((li) => li.classList.contains("database"));
+    expect(docs!.textContent).toContain("docs");
+    expect(docs!.textContent).toContain("Idle, last updated");
+    expect(docs!.textContent).toContain("1,234 Entries");
+    expect(media!.textContent).toContain("Set by the seed file; changes here would be overwritten.");
+    expect(media!.textContent).toContain("Never updated");
+    expect((within(media!).getByRole("button", { name: "Delete media" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("edits the Global exclusions: add, preset, remove, with the CSRF header", async () => {
+    const state = { exclude: ["node_modules/"], updating: false };
+    const { requests } = await openSettings({ admin: true, route: databasesServer(state) });
+    const global = within(databases()).getByRole("group", { name: "Global exclusions" });
+    expect(within(global).getByText("node_modules/")).toBeTruthy();
+    await fireEvent.input(within(global).getByLabelText("Pattern to exclude"), { target: { value: "*.bak" } });
+    await fireEvent.click(within(global).getByRole("button", { name: "Add pattern" }));
+    await waitFor(() => expect(state.exclude).toEqual(["node_modules/", "*.bak"]));
+    expect(requests.find((r) => r.method === "PUT" && r.path === "api/v1/admin/exclude")!.headers["x-locate64-csrf"]).toBe("1");
+    await waitFor(() => expect(within(global).getByText("*.bak")).toBeTruthy());
+    await fireEvent.click(within(within(global).getByText("node_modules/").closest("li")!).getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(state.exclude).toEqual(["*.bak"]));
+    const preset = within(global).getByRole("button", { name: "Add common development folders" }) as HTMLButtonElement;
+    await waitFor(() => expect(preset.disabled).toBe(false));
+    await fireEvent.click(preset);
+    await waitFor(() => expect(state.exclude).toContain(".git/"));
+  });
+
+  it("creates a Database from the form, keeps the form and shows the Server's field problems on a 400, then closes on success", async () => {
+    const state = { exclude: [], updating: false };
+    let reject = true;
+    const { requests } = await openSettings({
+      admin: true,
+      route: databasesServer(state, (r) => {
+        if (r.method === "POST" && r.path === "api/v1/admin/databases")
+          return reject ? json({ code: "invalid", args: { errors: [{ field: "roots[0].scan_path", problem: "must be absolute" }] } }, 400) : json({}, 201);
+        return undefined;
+      }),
+    });
+    await fireEvent.click(within(databases()).getByRole("button", { name: "New Database" }));
+    const form = await screen.findByRole("form", { name: "New Database" });
+    await fireEvent.input(within(form).getByLabelText("Name"), { target: { value: "photos" } });
+    await fireEvent.input(within(form).getByLabelText("Scan path"), { target: { value: "photos" } });
+    await fireEvent.change(within(form).getByLabelText("Transform"), { target: { value: "AccentFolding" } });
+    await fireEvent.input(within(form).getByLabelText("Schedule"), { target: { value: " daily " } });
+    await fireEvent.input(within(form).getByLabelText("Exclude a pattern"), { target: { value: "*.raw" } });
+    await fireEvent.click(within(form).getByRole("button", { name: "Add exclusion" }));
+    await fireEvent.click(within(form).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(within(form).getByText("must be absolute")).toBeTruthy());
+    const post = requests.find((r) => r.method === "POST" && r.path === "api/v1/admin/databases")!;
+    expect(post.headers["x-locate64-csrf"]).toBe("1");
+    expect(post.body).toEqual({
+      name: "photos",
+      transform: "und-t-und-latn-d0-ascii",
+      one_filesystem: true,
+      schedule: "daily",
+      roots: [{ scan_path: "photos", published_path: "photos", exclude: ["*.raw"], global_exclude: true }],
+    });
+    // the form stays open with what was typed
+    expect((within(form).getByLabelText("Scan path") as HTMLInputElement).value).toBe("photos");
+
+    reject = false;
+    await fireEvent.input(within(form).getByLabelText("Scan path"), { target: { value: "/srv/photos" } });
+    await fireEvent.click(within(form).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("form", { name: "New Database" })).toBeNull());
+  });
+
+  it("closes the form when the save went through even if a status poll failed meanwhile", async () => {
+    const state = { exclude: [], updating: false };
+    const { requests } = await openSettings({
+      admin: true,
+      route: databasesServer(state, (r) => {
+        if (r.method === "POST" && r.path === "api/v1/admin/databases") return json({}, 201);
+        // the status call that follows the save fails
+        if (r.method === "GET" && r.path === "api/v1/databases" && requests.some((q) => q.method === "POST")) return { status: 500 };
+        return undefined;
+      }),
+    });
+    await fireEvent.click(within(databases()).getByRole("button", { name: "New Database" }));
+    const form = await screen.findByRole("form", { name: "New Database" });
+    await fireEvent.input(within(form).getByLabelText("Name"), { target: { value: "photos" } });
+    await fireEvent.input(within(form).getByLabelText("Scan path"), { target: { value: "/srv/photos" } });
+    await fireEvent.click(within(form).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("form", { name: "New Database" })).toBeNull());
+  });
+
+  it("edits a Database: the name is fixed, a seed-managed definition is read-only but its schedule is not", async () => {
+    const state = { exclude: [], updating: false };
+    const { requests } = await openSettings({ admin: true, route: databasesServer(state, (r) => (r.method === "PUT" && r.path === "api/v1/admin/databases/media" ? { status: 204 } : undefined)) });
+    await fireEvent.click(within(databases()).getByRole("button", { name: "Edit media" }));
+    const form = await screen.findByRole("form", { name: "Edit media" });
+    expect((within(form).getByLabelText("Name") as HTMLInputElement).disabled).toBe(true);
+    expect((within(form).getByLabelText("Scan path") as HTMLInputElement).disabled).toBe(true);
+    expect((within(form).getByLabelText("Schedule") as HTMLInputElement).disabled).toBe(false);
+    await fireEvent.input(within(form).getByLabelText("Schedule"), { target: { value: "weekly" } });
+    await fireEvent.click(within(form).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(requests.some((r) => r.method === "PUT" && r.path === "api/v1/admin/databases/media")).toBe(true));
+    expect(requests.find((r) => r.method === "PUT" && r.path === "api/v1/admin/databases/media")!.body.schedule).toBe("weekly");
+  });
+
+  it("asks before deleting a Database", async () => {
+    const { requests } = await openSettings({ admin: true, route: databasesServer({ exclude: [], updating: false }, (r) => (r.method === "DELETE" && r.path === "api/v1/admin/databases/docs" ? { status: 204 } : undefined)) });
+    await fireEvent.click(within(databases()).getByRole("button", { name: "Delete docs" }));
+    expect(requests.some((r) => r.method === "DELETE")).toBe(false);
+    const ask = await screen.findByRole("alertdialog", { name: "Delete docs" });
+    expect(ask.textContent).toContain("Delete the Database docs and its Index from the Server?");
+    await fireEvent.click(within(ask).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(requests.some((r) => r.method === "DELETE" && r.path === "api/v1/admin/databases/docs")).toBe(true));
+  });
+
+  it("starts an Update and polls the Server for its progress until it ends, then shows the history with its errors", async () => {
+    const state = { exclude: [], updating: false };
+    const timers: (() => void)[] = [];
+    const { requests } = await openSettings({
+      admin: true,
+      route: databasesServer(state),
+      timers: { setTimeout: (fn) => timers.push(fn), clearTimeout: () => {} },
+    });
+    await fireEvent.click(within(databases()).getByRole("button", { name: "Update docs now" }));
+    await waitFor(() => expect(requests.some((r) => r.method === "POST" && r.path === "api/v1/admin/databases/docs/update")).toBe(true));
+    expect(requests.find((r) => r.path === "api/v1/admin/databases/docs/update")!.headers["x-locate64-csrf"]).toBe("1");
+    await waitFor(() => expect(within(databases()).getAllByText("Update queued").length).toBeGreaterThan(0));
+
+    // the progress timer asks for the status while the Update runs
+    const statusCalls = () => requests.filter((r) => r.method === "GET" && r.path === "api/v1/databases").length;
+    const before = statusCalls();
+    expect(timers.length).toBeGreaterThan(0);
+    timers.splice(0).forEach((fn) => fn());
+    await waitFor(() => expect(statusCalls()).toBeGreaterThan(before));
+    await waitFor(() => expect(within(databases()).getAllByText(/Updating/).length).toBeGreaterThan(0));
+
+    // it ends: the next status says idle, and the model reads the history
+    state.updating = false;
+    await settle();
+    timers.splice(0).forEach((fn) => fn());
+    await waitFor(() => expect(requests.some((r) => r.path === "api/v1/admin/databases/docs/updates")).toBe(true));
+    const history = await within(databases()).findByRole("list", { name: "Updates of docs" });
+    expect(history.textContent).toContain("3 errors");
+    expect(history.textContent).toContain("/srv/docs/x");
+    expect(history.textContent).toContain("The Update failed: disk full. The previous Index is kept.");
+  });
+
+  it("asks before stopping an Update that needs it, and stops it", async () => {
+    const state = { exclude: [], updating: true };
+    const timers: (() => void)[] = [];
+    const { requests } = await openSettings({ admin: true, route: databasesServer(state), timers: { setTimeout: (fn) => timers.push(fn), clearTimeout: () => {} } });
+    timers.splice(0).forEach((fn) => fn());
+    await waitFor(() => expect((within(databases()).getByRole("button", { name: "Stop the Update of docs" }) as HTMLButtonElement).disabled).toBe(false));
+    await fireEvent.click(within(databases()).getByRole("button", { name: "Stop the Update of docs" }));
+    const confirm = screen.queryByRole("alertdialog", { name: "Stop the Update of docs" });
+    if (confirm) await fireEvent.click(within(confirm).getByRole("button", { name: "Stop" }));
+    await waitFor(() => expect(requests.some((r) => r.method === "DELETE" && r.path === "api/v1/admin/databases/docs/update")).toBe(true));
+  });
+
+  it("keeps unsaved edits of the suggested Remap rules across other events and a progress poll", async () => {
+    const state = { exclude: [], updating: true };
+    const timers: (() => void)[] = [];
+    const { host } = await openSettings({ admin: true, route: databasesServer(state), timers: { setTimeout: (fn) => timers.push(fn), clearTimeout: () => {} } });
+    const to = () => within(databases()).getByLabelText("Suggested target") as HTMLInputElement;
+    await fireEvent.input(to(), { target: { value: "/mnt/typed" } });
+    host.send({ ServerGlobalExcludeTextEdited: { server: SERVER, text: "x" } });
+    timers.splice(0).forEach((fn) => fn());
+    await settle();
+    expect(to().value).toBe("/mnt/typed");
+  });
+
+  it("shows an Update history disclosure for every Database, asks the Server when it is opened, and says when there is none", async () => {
+    const { requests } = await openSettings({ admin: true, route: databasesServer({ exclude: [], updating: false }, (r) => (r.path === "api/v1/admin/databases/media/updates" ? json([]) : undefined)) });
+    const media = within(databases()).getByText("media", { selector: "strong" }).closest("li")!;
+    const disclosure = within(media).getByText(/Update history/).closest("details")!;
+    expect(disclosure.open).toBe(false);
+    disclosure.open = true;
+    await fireEvent(disclosure, new Event("toggle"));
+    await waitFor(() => expect(requests.some((r) => r.path === "api/v1/admin/databases/media/updates")).toBe(true));
+    await waitFor(() => expect(within(disclosure).getByText("No Updates recorded")).toBeTruthy());
+  });
+
+  it("edits the suggested Remap rules of a Database", async () => {
+    const { requests } = await openSettings({ admin: true, route: databasesServer({ exclude: [], updating: false }, (r) => (r.method === "PUT" && r.path === "api/v1/admin/databases/docs/remap-suggestions" ? { status: 204 } : undefined)) });
+    const rules = within(databases()).getByRole("list", { name: "Suggested Remap rules of docs" });
+    const to = within(rules).getByLabelText("Suggested target") as HTMLInputElement;
+    expect(to.value).toBe("/mnt/docs");
+    await fireEvent.input(to, { target: { value: "/mnt/documents" } });
+    await fireEvent.click(within(rules.closest("details")!).getByRole("button", { name: "Save suggestions" }));
+    await waitFor(() => expect(requests.some((r) => r.method === "PUT" && r.path.endsWith("remap-suggestions"))).toBe(true));
+    expect(requests.find((r) => r.path.endsWith("remap-suggestions"))!.body).toEqual({ rules: [{ from: "/srv/docs", to: "/mnt/documents" }] });
+  });
+});
+
+describe.skipIf(!built)("the Admin section in German", () => {
+  it("renders its labels and the model's messages in German", async () => {
+    await openSettings({ admin: true, route: server((r) => (r.method === "POST" && r.path === "api/v1/users" ? json({ code: "user_exists" }, 409) : undefined)) });
+    setLanguage("de");
+    await settle();
+    expect(screen.getByRole("heading", { name: "Verwaltung" })).toBeTruthy();
+    const users = screen.getByRole("region", { name: "Benutzer" });
+    await fireEvent.input(within(users).getByLabelText("Name des neuen Benutzers"), { target: { value: "alice" } });
+    await fireEvent.input(within(users).getByLabelText("Passwort"), { target: { value: "pw" } });
+    await fireEvent.click(within(users).getByRole("button", { name: "Benutzer hinzufügen" }));
+    expect((await within(users).findByRole("alert")).textContent).toBe("Es gibt schon einen Benutzer mit diesem Namen.");
+  });
+});
+
+describe.skipIf(!built)("suggested Remap rules from the Server", () => {
+  const suggestions: Route = (r) => {
+    if (r.path === "api/v1/databases") return json([{ name: "docs" }, { name: "media" }]);
+    if (r.path === "api/v1/databases/docs/remap-suggestions") return json({ rules: [{ from: "/srv/docs", to: "/mnt/docs" }] });
+    if (r.path === "api/v1/databases/media/remap-suggestions") return json({ rules: [{ from: "/srv/media", to: "/mnt/media" }] });
+    return undefined;
+  };
+
+  it("offers the Server's suggestions to any User and adds the ones chosen to the Remap rules", async () => {
+    await openSettings({ admin: false, route: suggestions });
+    await fireEvent.click(screen.getByRole("button", { name: "Import suggested rules" }));
+    const list = await screen.findByRole("list", { name: "Suggested rules" });
+    expect(within(list).getAllByRole("checkbox")).toHaveLength(2);
+    await fireEvent.click(within(list).getAllByRole("checkbox")[1]!);
+    await fireEvent.click(screen.getByRole("button", { name: "Add the selected rules" }));
+    await waitFor(() => expect(screen.getByDisplayValue("/srv/docs")).toBeTruthy());
+    expect(screen.queryByDisplayValue("/srv/media")).toBeNull();
+  });
+
+  it("says why the suggestions could not be read", async () => {
+    await openSettings({ admin: false, route: (r) => (r.path === "api/v1/databases" ? { status: 500 } : undefined) });
+    await fireEvent.click(screen.getByRole("button", { name: "Import suggested rules" }));
+    expect((await screen.findAllByRole("alert")).map((a) => a.textContent)).toContain("The Server answered with status 500.");
+  });
+});

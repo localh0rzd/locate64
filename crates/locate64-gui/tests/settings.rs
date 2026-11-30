@@ -994,7 +994,7 @@ fn fetching_remap_suggestions_lists_every_database_in_order() {
 fn fetch_cmd() -> Cmd {
     Cmd::FetchRemapSuggestions {
         server: URL.into(),
-        storage: TokenStorage::Keychain,
+        storage: Some(TokenStorage::Keychain),
         pin: None,
     }
 }

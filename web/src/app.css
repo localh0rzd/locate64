@@ -148,6 +148,38 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 .remap-rules input { min-width: 14em; }
 .remap-add { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; }
 .tokens li { display: flex; gap: 12px; align-items: center; }
+.settings h3 { font-size: 15px; margin: 0; }
+.settings h4 { font-size: 14px; margin: 4px 0; }
+.settings label.check { flex-direction: row; align-items: center; gap: 6px; }
+.admin-server { display: flex; flex-direction: column; gap: 16px; width: 100%; }
+.admin-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; width: 100%; }
+.admin-list > li { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
+.admin-list > li.database { flex-direction: column; align-items: flex-start; border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
+.admin-list > li.editing { background: var(--select); }
+.database-head, .database-actions { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
+.update-details { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 0; }
+.update-details dt, .update-details dd { margin: 0; }
+.inline-form, .rule-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; }
+.database-form { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; border: 1px solid var(--line); border-radius: 6px; padding: 12px; width: 100%; }
+.database-form .root { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; border: 1px solid var(--line); border-radius: 6px; width: 100%; }
+.picker { border: 1px solid var(--line); border-radius: 6px; padding: 8px; width: 100%; display: flex; flex-direction: column; gap: 6px; }
+.picker-bar { display: flex; gap: 8px; }
+.preview-box, .preview-tree, .preview-tree ul { display: flex; flex-direction: column; gap: 4px; list-style: none; padding: 0; margin: 0; }
+.preview-tree ul .depth-1 { padding-left: 16px; }
+.preview-tree ul .depth-2 { padding-left: 32px; }
+.preview-tree ul .depth-3 { padding-left: 48px; }
+.preview-tree ul .depth-4 { padding-left: 64px; }
+.preview-tree ul .depth-5 { padding-left: 80px; }
+.preview-tree ul .depth-6 { padding-left: 96px; }
+.preview-tree ul .depth-7 { padding-left: 112px; }
+.preview-tree ul .depth-8 { padding-left: 128px; }
+/* The one-time sign-in link: a modal dialog over the settings page. */
+.modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.4); z-index: 40; display: flex; align-items: center; justify-content: center; padding: 12px; }
+.modal { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 16px; max-width: 520px; width: 100%; display: flex; flex-direction: column; gap: 10px; }
+.modal h3 { margin: 0; }
+.modal input { width: 100%; }
+.modal-buttons { display: flex; gap: 8px; justify-content: flex-end; }
 @media (max-width: 640px) {
   .settings button, .settings select, .settings input { min-height: 44px; }
+  .modal button, .modal input { min-height: 44px; }
 }

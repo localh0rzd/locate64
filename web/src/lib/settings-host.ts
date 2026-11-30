@@ -1,8 +1,11 @@
 import { apiUrl } from "./base";
+import type { AdminResponses } from "./admin-responses";
+import { callOf, fetchRemapSuggestions, runAdminAction } from "./admin-api";
 import { WRITE_HEADERS } from "./http";
 import { ModelRunner } from "./model-runner";
 import type { LocalState } from "./storage";
 import type {
+  AdminAction,
   ListedToken,
   Message,
   Language,
@@ -32,7 +35,17 @@ export interface SettingsHostDeps {
   onLanguage(language: Language): void;
   /** The Server answered 401: the session is over. */
   onSignedOut(): void;
+  /** Timers for the progress polling of a Server's running Updates (the browser's by default). */
+  setTimeout?: (fn: () => void, ms: number) => unknown;
+  clearTimeout?: (handle: unknown) => void;
+  /** Told what the Server answered to each Admin call, for the page's forms. */
+  responses?: AdminResponses;
+  /** Milliseconds since the epoch, for the model's event clock. */
+  clock?: () => number;
 }
+
+/** How often the Server is asked for the status of its running Updates. */
+const PROGRESS_POLL_MS = 1000;
 
 /**
  * Runs the settings model and does what it asks, as `Host` does for the
@@ -60,14 +73,54 @@ export class SettingsHost extends ModelRunner<SettingsCommand> {
 
   close(): void {
     this.closed = true;
+    if (this.pollTimer !== null) (this.deps.clearTimeout ?? ((h) => clearTimeout(h as number)))(this.pollTimer);
+    this.pollTimer = null;
   }
+
+  /** Servers whose Admin sections were asked for their Users and Databases (once each, as the desktop does). */
+  private opened = new Set<string>();
+  /** Servers whose status call is not answered yet. */
+  private statusInFlight = new Set<string>();
+  private pollTimer: unknown = null;
 
   protected refused(): void {
     this.deps.onNotice({ id: "ui-state-error", args: {} });
   }
 
   protected publish(): void {
-    this.deps.onView(this.view());
+    const view = this.view();
+    const servers = view.admin?.servers.map((s) => s.server) ?? [];
+    for (const server of [...this.opened]) if (!servers.includes(server)) this.opened.delete(server);
+    const fresh = servers.filter((server) => !this.opened.has(server));
+    for (const server of fresh) this.opened.add(server);
+    if (fresh.length > 0) {
+      // each event publishes the view that follows it
+      for (const server of fresh) {
+        this.send({ AdminUsersRequested: { server } });
+        this.send({ ServerDatabasesRequested: { server } });
+      }
+      return;
+    }
+    this.deps.onView(view);
+    this.schedulePoll(view);
+  }
+
+  /** While a Server's Database updates, the Server is asked for the status on a timer. */
+  private schedulePoll(view: SettingsViewState): void {
+    if (this.pollTimer !== null || this.closed) return;
+    if (this.runningServers(view).length === 0) return;
+    this.pollTimer = (this.deps.setTimeout ?? ((fn, ms) => setTimeout(fn, ms)))(() => {
+      this.pollTimer = null;
+      const now = (this.deps.clock ?? Date.now)();
+      const wire = { secs_since_epoch: Math.floor(now / 1000), nanos_since_epoch: (now % 1000) * 1_000_000 };
+      const due = this.runningServers(this.view()).filter((server) => !this.statusInFlight.has(server));
+      if (due.length === 0) return this.schedulePoll(this.view());
+      for (const server of due) this.send({ ServerUpdateProgressRequested: { server, now: wire } });
+    }, PROGRESS_POLL_MS);
+  }
+
+  private runningServers(view: SettingsViewState): string[] {
+    return (view.admin?.servers ?? []).filter((s) => s.databases.databases.some((d) => d.update.line !== null)).map((s) => s.server);
   }
 
   protected execute(command: SettingsCommand): void {
@@ -93,8 +146,27 @@ export class SettingsHost extends ModelRunner<SettingsCommand> {
     }
     if ("RevokeOwnToken" in command) return void this.revokeToken(command.RevokeOwnToken.id);
     if ("LanguageChanged" in command) return this.deps.onLanguage(command.LanguageChanged.language);
+    if ("FetchRemapSuggestions" in command) return void this.suggestions(command.FetchRemapSuggestions.server);
+    if ("AdminRequest" in command) return void this.admin(command.AdminRequest.server, command.AdminRequest.action);
     // ThemeChanged and ColorSchemeChanged: the page reads the scheme from the view.
-    // Native-only commands and the Admin sections (pass B) are not executed here.
+    // Native-only commands are not executed here.
+  }
+
+  private async suggestions(server: string): Promise<void> {
+    const result = await fetchRemapSuggestions({ fetch: this.deps.fetch, base: this.deps.base });
+    if ("Err" in result && result.Err === "NotSignedIn") return this.signedOut();
+    this.send({ RemapSuggestionsReported: { server, result } });
+  }
+
+  private async admin(server: string, action: AdminAction): Promise<void> {
+    const status = typeof action === "object" && "Databases" in action && action.Databases === "Status";
+    if (status) this.statusInFlight.add(server);
+    const result = await runAdminAction({ fetch: this.deps.fetch, base: this.deps.base }, action);
+    if (status) this.statusInFlight.delete(server);
+    if ("Err" in result && result.Err === "NotSignedIn") return this.signedOut();
+    const call = callOf(action);
+    this.deps.responses?.emit({ server, call, result });
+    this.send({ AdminResponded: { server, call, result } });
   }
 
   private signedOut(): void {

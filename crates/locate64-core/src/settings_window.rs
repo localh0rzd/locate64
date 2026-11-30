@@ -1401,8 +1401,9 @@ pub enum SettingsWindowCommand {
     FetchRemapSuggestions {
         /// The Server's base URL.
         server: String,
-        /// Where the Server's API token is kept.
-        storage: TokenStorage,
+        /// Where the Server's API token is kept; `None` on the web, where the
+        /// host uses the page's own cookie session and ignores `storage` and `pin`.
+        storage: Option<TokenStorage>,
         /// The Server's pin, as for `SignIn`.
         pin: Option<Fingerprint>,
     },
@@ -1809,6 +1810,9 @@ pub struct SettingsWindow {
     commands: Vec<SettingsWindowCommand>,
     /// The Servers of `applied`, parsed from its `[servers]` table alone.
     server_defs: Vec<ServerDef>,
+    /// Web: the Servers whose Remap rules the browser keeps (`Platform::remap_servers`). Their
+    /// suggested rules are fetched with the page's own session: no token storage, no pin.
+    web_remap_servers: Vec<String>,
     /// Malformed Remap rules in `applied`: Server, position, problem.
     remap_problems: Vec<(String, usize, RemapProblem)>,
     keychain: bool,
@@ -1988,6 +1992,11 @@ impl SettingsWindow {
             admin: AdminSection::new(&platform.admin_servers),
             announced: preferences::Effective::default(),
             server_defs: Vec::new(),
+            web_remap_servers: if platform.remap_in_web_storage {
+                platform.remap_servers.clone()
+            } else {
+                Vec::new()
+            },
             remap_problems: Vec::new(),
             applied,
             databases: Vec::new(),
@@ -2482,14 +2491,17 @@ impl SettingsWindow {
                 self.remap.set_test_path(&server, path)
             }
             SettingsWindowEvent::RemapImportRequested { server } => {
-                if let Some(def) = self.server(&server)
-                    && self.remap.import_requested(&server)
-                {
+                let (storage, pin) = match self.server(&server) {
+                    Some(def) => (Some(def.token_storage), def.tls_fingerprint),
+                    None if self.web_remap_servers.contains(&server) => (None, None),
+                    None => return,
+                };
+                if self.remap.import_requested(&server) {
                     self.commands
                         .push(SettingsWindowCommand::FetchRemapSuggestions {
                             server,
-                            storage: def.token_storage,
-                            pin: def.tls_fingerprint,
+                            storage,
+                            pin,
                         });
                 }
             }

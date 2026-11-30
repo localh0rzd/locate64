@@ -28,7 +28,7 @@ describe("messages", () => {
   it("formats an argument by what the catalog says, not by its name", () => {
     expect(text("en", "status-selection", { count: 1, size_text: "2.0 KiB" })).toBe("1 selected, 2.0 KiB");
     // a number is a plain number whatever it is called
-    expect(text("en", "update-compact-estimate", { percent: 40, entries: 1500 })).toBe("40% (1,500 entries)");
+    expect(text("en", "update-compact-estimate", { percent: 40, entries: 1500 })).toBe("40% (1,500 Entries)");
   });
 
   it("has German text for every English message, with the same placeholders", () => {
@@ -66,5 +66,17 @@ describe("highlight", () => {
       { text: "!", match: false },
     ]);
     expect(highlight("abc", [])).toEqual([{ text: "abc", match: false }]);
+  });
+});
+
+describe("the model's Update value messages", () => {
+  it("formats sizes and durations as the model's own texts do", async () => {
+    const { text } = await import("../src/lib/messages");
+    expect(text("en", "update-value-size", { bytes: 512 })).toBe("512 B");
+    expect(text("en", "update-value-size", { bytes: 1536 })).toBe("1.5 KiB");
+    expect(text("de", "update-value-size", { bytes: 1536 })).toBe("1,5 KiB");
+    expect(text("en", "update-value-duration", { seconds: 42 })).toBe("42 s");
+    expect(text("en", "update-value-duration", { seconds: 185 })).toBe("3 min 05 s");
+    expect(text("en", "update-value-approx-duration", { seconds: 3720 })).toBe("≈1 h 02 min");
   });
 });

@@ -14,6 +14,7 @@ use locate64_core::search_window::{
 };
 use locate64_core::settings_window::{
     Platform as SettingsPlatform, SettingsWindow, SettingsWindowCommand, SettingsWindowEvent,
+    TRANSFORM_CHOICES,
 };
 use locate64_core::{
     Hit, duration_ms_text, hit_flags_text, hit_type_text, size_text, thumbnail_bucket_for,
@@ -206,6 +207,24 @@ impl SearchWindowModel {
     pub fn claims_key(&self, event_json: &str) -> Result<bool, JsError> {
         self.0.claims_key(event_json).map_err(|e| JsError::new(&e))
     }
+}
+
+/// The Transforms a Database can have, as a JSON array of
+/// `{"preset": "None" | "AccentFolding" | "Custom", "id": <Transform ID or null>}`
+/// in the order the settings form offers them. A Custom Transform's ID is the
+/// User's own, so its `id` is null.
+pub fn transform_presets() -> Result<String, String> {
+    let presets: Vec<Value> = TRANSFORM_CHOICES
+        .iter()
+        .map(|p| serde_json::json!({"preset": p, "id": p.id()}))
+        .collect();
+    serde_json::to_string(&presets).map_err(|e| format!("presets: {e}"))
+}
+
+/// `transform_presets()` for JavaScript.
+#[wasm_bindgen(js_name = transformPresets)]
+pub fn transform_presets_js() -> Result<String, JsError> {
+    transform_presets().map_err(|e| JsError::new(&e))
 }
 
 /// The settings model as JavaScript sees it. Every argument and result is a

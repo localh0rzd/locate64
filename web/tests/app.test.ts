@@ -13,6 +13,7 @@ vi.mock("../src/lib/wasm", async () => {
     createModel: async (sources: unknown, platform: unknown) =>
       new wasm.SearchWindowModel(JSON.stringify(sources), JSON.stringify(platform)),
     createSettingsModel: async (platform: unknown) => new wasm.SettingsWindowModel(JSON.stringify(platform)),
+    loadTransformPresets: async () => JSON.parse(wasm.transformPresets()),
   };
 });
 

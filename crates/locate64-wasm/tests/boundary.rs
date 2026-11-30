@@ -524,3 +524,17 @@ fn a_fingerprint_is_its_colon_text_in_json() {
     assert_eq!(serde_json::to_value(&loose).unwrap(), json!(text));
     assert!(serde_json::from_value::<Fingerprint>(json!("not a fingerprint")).is_err());
 }
+
+#[test]
+fn the_transform_presets_come_from_core_with_their_ids() {
+    let presets: Value =
+        serde_json::from_str(&locate64_wasm::transform_presets().unwrap()).unwrap();
+    assert_eq!(
+        presets,
+        json!([
+            {"preset": "None", "id": null},
+            {"preset": "AccentFolding", "id": "und-t-und-latn-d0-ascii"},
+            {"preset": "Custom", "id": null},
+        ])
+    );
+}

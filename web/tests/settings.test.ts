@@ -157,7 +157,7 @@ describe.skipIf(!built)("the settings page renders the model's non-Admin web sec
     await open(storage);
     const limit = screen.getByLabelText("Entries to keep") as HTMLInputElement;
     await fireEvent.input(limit, { target: { value: "ten" } });
-    expect((await screen.findByRole("alert")).textContent).toBe("Enter a whole number of entries");
+    expect((await screen.findByRole("alert")).textContent).toBe("Enter a whole number of Entries");
     await fireEvent.input(limit, { target: { value: "25" } });
     await fireEvent.keyDown(limit, { key: "Enter" });
     await waitFor(() => expect(JSON.parse(storage.map.get("locate64:/locate64/:preferences")!)).toMatchObject({ history_limit: 25 }));

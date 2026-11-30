@@ -1,8 +1,10 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { setContext, tick } from "svelte";
+  import { ADMIN_RESPONSES, AdminResponses } from "../lib/admin-responses";
   import { formatDate } from "../lib/format";
+  import Admin from "./admin/Admin.svelte";
   import { m, page, t } from "../lib/i18n.svelte";
-  import type { Language, ModelEvent, SettingsViewState, Theme } from "../lib/types";
+  import type { Language, ModelEvent, SettingsViewState, Theme, TransformPresetChoice } from "../lib/types";
 
   let {
     view,
@@ -12,6 +14,8 @@
     focusSection = null,
     notice = null,
     ondismiss = () => {},
+    responses = new AdminResponses(),
+    transformPresets = [],
   }: {
     view: SettingsViewState;
     /** The Server whose Remap rules the page edits (the web app's own). */
@@ -22,7 +26,12 @@
     focusSection?: string | null;
     notice?: string | null;
     ondismiss?: () => void;
+    /** The host's Admin answers, for the Admin forms. */
+    responses?: AdminResponses;
+    /** The Transforms a Server Database can have (the model's own list). */
+    transformPresets?: TransformPresetChoice[];
   } = $props();
+  setContext(ADMIN_RESPONSES, { subscribe: (listener: Parameters<AdminResponses["subscribe"]>[0]) => responses.subscribe(listener) });
 
   const THEMES: Theme[] = ["System", "Light", "Dark"];
   const LANGUAGES: Language[] = ["en", "de"];
@@ -87,6 +96,28 @@
             <button type="submit">{t("ui-settings-remap-add")}</button>
           </form>
           {#if remap.error}<p class="query-error" role="alert">{m(remap.error)}</p>{/if}
+          <div class="remap-import" role="group" aria-label={t("ui-settings-remap-import")}>
+            <button type="button" disabled={!remap.import_enabled} onclick={() => send({ RemapImportRequested: { server } })}>{t("ui-settings-remap-import")}</button>
+            {#if remap.import_fetching}<span class="muted" role="status">{t("ui-loading")}</span>{/if}
+            {#if remap.import_error}<p class="query-error" role="alert">{m(remap.import_error)}</p>{/if}
+            {#if remap.import}
+              <ul class="admin-list" aria-label={t("ui-settings-remap-suggestions")}>
+                {#each remap.import as suggestion, index (index)}
+                  <li>
+                    <label class="check">
+                      <input type="checkbox" checked={suggestion.selected} disabled={suggestion.already_present} onchange={() => send({ RemapSuggestionToggled: { server, index } })} />
+                      <code>{suggestion.from}</code> → <code>{suggestion.to}</code>
+                    </label>
+                    {#if suggestion.already_present}<small class="muted">{t("ui-settings-remap-present")}</small>{/if}
+                  </li>
+                {:else}
+                  <li class="muted">{t("ui-settings-remap-no-suggestions")}</li>
+                {/each}
+              </ul>
+              <button type="button" onclick={() => send({ RemapImportConfirmed: { server } })}>{t("ui-settings-remap-import-selected")}</button>
+              <button type="button" onclick={() => send({ RemapImportCancelled: { server } })}>{t("ui-cancel")}</button>
+            {/if}
+          </div>
           <label class="remap-test">
             {t("ui-settings-remap-test")}
             <input value={remap.test_path} oninput={(e) => send({ RemapTestPathEdited: { server, path: e.currentTarget.value } })} />
@@ -166,6 +197,10 @@
         </ul>
         <button type="button" onclick={() => send("OwnTokensReloadRequested")}>{t("ui-settings-tokens-reload")}</button>
       </section>
+    {/if}
+
+    {#if has("Admin") && view.admin}
+      <Admin admin={view.admin} {send} {transformPresets} />
     {/if}
 
     {#if has("SavedSearches")}

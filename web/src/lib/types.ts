@@ -291,6 +291,12 @@ export interface RemapServerView {
   error: Message | null;
   test_path: string;
   test: { matched: number | null; result: string } | null;
+  /** Suggested rules are being fetched from the Server. */
+  import_fetching: boolean;
+  import_error: Message | null;
+  /** The suggestions awaiting the User's choice; `null` while the dialog is closed. */
+  import: { from: string; to: string; selected: boolean; already_present: boolean }[] | null;
+  import_enabled: boolean;
 }
 
 /** The part of the settings model's `ViewState` the non-Admin web sections read. */
@@ -300,6 +306,8 @@ export interface SettingsViewState {
   appearance: { theme: Theme; language: Language; language_from_os: boolean; color_scheme: "Light" | "Dark" };
   history: { limit: number; limit_text: string; limit_error: Message | null; clear_pending: boolean };
   own_tokens: { tokens: ListedToken[]; loading: boolean; error: Message | null; revoking: number[] } | null;
+  /** Server administration; `null` unless the User is an Admin. */
+  admin: AdminView | null;
 }
 
 /** The commands the web host executes for the non-Admin sections (`SettingsWindowCommand`). */
@@ -313,9 +321,11 @@ export type SettingsCommand =
   | { RevokeOwnToken: { id: number } }
   | { ThemeChanged: { theme: Theme } }
   | { ColorSchemeChanged: { scheme: "Light" | "Dark" } }
-  | { LanguageChanged: { language: Language } };
-// The model emits others too (native-only ones, the Admin sections' calls of
-// settings-window/17 pass B); the host leaves those alone.
+  | { LanguageChanged: { language: Language } }
+  | { FetchRemapSuggestions: { server: string } }
+  | { AdminRequest: { server: string; action: AdminAction } }
+  | { NotifyUpdate: unknown };
+// The model emits others too (native-only ones); the host leaves those alone.
 
 export interface SettingsModel {
   dispatch(eventJson: string): string;
@@ -329,4 +339,284 @@ export interface SettingsPlatformJson {
   remap_servers: string[];
   os_language: string | null;
   admin_servers: string[];
+}
+
+// ---- Server administration (the Admin section of the settings model) ----
+
+export type ManagedBy = "Seed" | "Env";
+export interface ManagedUser {
+  password: ManagedBy | null;
+  disabled: ManagedBy | null;
+  rules: ManagedBy | null;
+  exists: ManagedBy | null;
+}
+
+export type AccessEffect = "Allow" | "Deny";
+export type AccessPermission = "Metadata" | "Content";
+export interface RuleSpec {
+  database: string;
+  path: string | null;
+  effect: AccessEffect;
+  permission: AccessPermission;
+}
+
+export interface ServerRootSpec {
+  scan_path: string;
+  published_path: string;
+  exclude: string[];
+  global_exclude: boolean;
+}
+export interface ServerDatabaseSpec {
+  name: string;
+  transform: string | null;
+  one_filesystem: boolean;
+  schedule: string | null;
+  roots: ServerRootSpec[];
+}
+export interface ServerRemapSuggestion {
+  from: string;
+  to: string;
+}
+export interface ServerFieldProblem {
+  field: string;
+  problem: string;
+}
+
+export type CredentialAction =
+  | { ListTokens: { user: string } }
+  | { RevokeToken: { user: string; id: number } }
+  | { ListSessions: { user: string } }
+  | { EndSession: { user: string; id: number } }
+  | { CreateSignInLink: { user: string } };
+
+export type AccessAction =
+  | "ListDatabases"
+  | { ListRules: { user: string } }
+  | { AddRule: { user: string; rule: RuleSpec } }
+  | { ReplaceRule: { user: string; id: number; rule: RuleSpec } }
+  | { DeleteRule: { user: string; id: number } }
+  | { Preview: { user: string; database: string | null } }
+  | { BrowseDirectories: { database: string; query: string } };
+
+export type ServerDatabaseAction =
+  | "List"
+  | "GetExclude"
+  | "Status"
+  | { SetExclude: string[] }
+  | { Create: ServerDatabaseSpec }
+  | { Replace: ServerDatabaseSpec }
+  | { Delete: { name: string } }
+  | { TriggerUpdate: { name: string } }
+  | { StopUpdate: { name: string } }
+  | { History: { name: string } }
+  | { SetRemapSuggestions: { name: string; rules: ServerRemapSuggestion[] } };
+
+/** What the model asks of the Server (`AdminAction`); a password is the plain text. */
+export type AdminAction =
+  | "ListUsers"
+  | { CreateUser: { name: string; password: string } }
+  | { SetDisabled: { name: string; disabled: boolean } }
+  | { ResetPassword: { name: string; password: string } }
+  | { DeleteUser: { name: string } }
+  | { Access: AccessAction }
+  | { Databases: ServerDatabaseAction }
+  | { Credentials: CredentialAction };
+
+/** What an answer names it is for (`AdminCall`): the action without its passwords. */
+export type AdminCall =
+  | "ListUsers"
+  | { CreateUser: { name: string } }
+  | { SetDisabled: { name: string; disabled: boolean } }
+  | { ResetPassword: { name: string } }
+  | { DeleteUser: { name: string } }
+  | { Access: AccessAction }
+  | { Databases: ServerDatabaseAction }
+  | { Credentials: CredentialAction };
+
+/** A Transform a Database can have, as the model offers it (`transformPresets()`): the Transform ID of a preset, `null` for none and for a custom one. */
+export interface TransformPresetChoice {
+  preset: "None" | "AccentFolding" | "Custom";
+  id: string | null;
+}
+
+export type ServerUpdateState = "Idle" | "Queued" | "Running" | "Failed" | "NeverUpdated" | "Unreadable";
+
+export type AdminFailure =
+  | "Unreachable"
+  | "NotSignedIn"
+  | "NotAllowed"
+  | "UserExists"
+  | "DatabaseExists"
+  | "UpdateRunning"
+  | "ExcludeManaged"
+  | "DatabaseBusy"
+  | "AdminProtected"
+  | "NotFound"
+  | "Invalid"
+  | "ServerError";
+
+/** What a successful Admin call returned (`AdminOutcome`). */
+export type AdminOutcome =
+  | "Done"
+  | { Users: { name: string; is_admin: boolean; disabled: boolean; managed: ManagedUser }[] }
+  | { Tokens: { id: number; name: string; created: number }[] }
+  | { Sessions: { id: number; expires: number }[] }
+  | { SignInLink: { path: string; expires: number } }
+  | { Databases: string[] }
+  | { Rules: { id: number; rule: RuleSpec }[] }
+  | {
+      Preview: {
+        database: string;
+        access: "None" | "Full" | "Restricted";
+        allow: { path: string; permission: AccessPermission }[];
+        deny: string[];
+        entries: number | null;
+      }[];
+    }
+  | { Directories: { paths: string[]; truncated: boolean } }
+  | {
+      ServerDatabases: {
+        spec: ServerDatabaseSpec;
+        managed_by: ManagedBy | null;
+        schedule_managed_by: ManagedBy | null;
+        remap_suggestions: ServerRemapSuggestion[];
+      }[];
+    }
+  | { ServerExclusions: { patterns: string[]; managed_by: ManagedBy | null } }
+  | { ServerDatabaseStatuses: { name: string; state: ServerUpdateState; last_updated: number | null; entries: number }[] }
+  | { UpdateStarted: ServerUpdateState }
+  | {
+      ServerUpdateHistory: {
+        name: string;
+        records: {
+          started: number;
+          finished: number;
+          duration_ms: number;
+          trigger: "Manual" | "Schedule";
+          outcome:
+            | { Succeeded: { entries: number; error_count: number; errors: { path: string; message: string }[] } }
+            | { Failed: { why: string } };
+        }[];
+      };
+    }
+  | { Rejected: ServerFieldProblem[] };
+
+export interface AdminUserView {
+  name: string;
+  is_admin: boolean;
+  disabled: boolean;
+  managed: ManagedUser;
+  disabled_managed_reason: Message | null;
+  password_managed_reason: Message | null;
+  delete_managed_reason: Message | null;
+  can_reset_password: boolean;
+  can_disable: boolean;
+  can_delete: boolean;
+}
+
+export interface AccessRuleView {
+  id: number;
+  database: string;
+  path: string | null;
+  effect: AccessEffect;
+  permission: AccessPermission;
+  note: Message | null;
+}
+
+export interface PreviewNode {
+  path: string;
+  depth: number;
+  kind: { Allowed: AccessPermission } | "Denied";
+}
+
+export interface AccessView {
+  databases: string[];
+  user: string | null;
+  database: string | null;
+  rules: AccessRuleView[];
+  overlap: boolean;
+  preview: { database: string; access: "None" | "Full" | "Restricted"; entries: number | null; tree: PreviewNode[] }[] | null;
+  preview_loading: boolean;
+  picker: {
+    database: string;
+    path: string;
+    parent: string | null;
+    children: { name: string; path: string }[];
+    loading: boolean;
+    truncated: boolean;
+    error: Message | null;
+  } | null;
+  error: Message | null;
+  rules_managed_by: ManagedBy | null;
+  managed_reason: Message | null;
+}
+
+export interface CredentialsView {
+  user: string | null;
+  tokens: ListedToken[];
+  sessions: { id: number; expires: number }[];
+  loading: boolean;
+  error: Message | null;
+  sign_in_link: { user: string; url: string; expires: number } | null;
+}
+
+export interface ServerDatabaseView {
+  spec: ServerDatabaseSpec;
+  managed_by: ManagedBy | null;
+  managed_reason: Message | null;
+  read_only: boolean;
+  schedule_managed_by: ManagedBy | null;
+  schedule_managed_reason: Message | null;
+  schedule_read_only: boolean;
+  state: ServerUpdateState | null;
+  last_updated: number | null;
+  entries: number | null;
+  update: UpdateRowView;
+  update_details: { label: Message; value: Message }[];
+  history: {
+    started: number;
+    finished: number;
+    duration_ms: number;
+    trigger: "Manual" | "Schedule";
+    succeeded: boolean;
+    entries: number | null;
+    error_count: number;
+    errors: { path: string; message: string }[];
+    failure: string | null;
+  }[];
+  remap_suggestions: ServerRemapSuggestion[];
+}
+
+export interface ServerDatabasesView {
+  global_exclusions: {
+    block: { patterns: string[]; error: Message | null; add_text: string; hint: Message; update_all_enabled: boolean };
+    pattern_errors: (string | null)[];
+    managed_by: ManagedBy | null;
+    managed_reason: Message | null;
+    read_only: boolean;
+    loaded: boolean;
+    saving: boolean;
+  };
+  databases: ServerDatabaseView[];
+  loading: boolean;
+  error: Message | null;
+  field_errors: ServerFieldProblem[];
+  remap_errors: ServerFieldProblem[];
+  pending_delete: string | null;
+  saved: number;
+}
+
+export interface AdminServerView {
+  server: string;
+  users: AdminUserView[];
+  loading: boolean;
+  error: Message | null;
+  pending_delete: string | null;
+  access: AccessView;
+  databases: ServerDatabasesView;
+  credentials: CredentialsView;
+}
+
+export interface AdminView {
+  servers: AdminServerView[];
 }

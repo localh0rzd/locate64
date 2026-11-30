@@ -221,7 +221,7 @@ fn open_import(w: &mut SettingsWindow) {
         w.drain_commands(),
         vec![Cmd::FetchRemapSuggestions {
             server: SRV.into(),
-            storage: TokenStorage::Keychain,
+            storage: Some(TokenStorage::Keychain),
             pin: None
         }]
     );
@@ -483,4 +483,44 @@ fn a_late_rules_loaded_does_not_wipe_what_was_typed() {
         rules: vec![RemapRuleText::new("/a", "/b")],
     });
     assert_eq!(new_row(&w), ("/new".into(), "/mnt/new".into()));
+}
+
+#[test]
+fn the_web_model_imports_suggested_rules_for_its_own_server_only() {
+    let mut w = SettingsWindow::new(
+        "",
+        Platform {
+            web: true,
+            remap_in_web_storage: true,
+            remap_servers: vec![SRV.into()],
+            ..Platform::default()
+        },
+    )
+    .unwrap();
+    w.drain_commands();
+    w.send(Ev::RemapRulesLoaded {
+        server: SRV.into(),
+        rules: Vec::new(),
+    });
+    w.send(Ev::RemapImportRequested { server: SRV.into() });
+    assert_eq!(
+        w.drain_commands(),
+        vec![Cmd::FetchRemapSuggestions {
+            server: SRV.into(),
+            storage: None,
+            pin: None
+        }]
+    );
+    assert!(server(&w).import_fetching);
+    w.send(Ev::RemapSuggestionsReported {
+        server: SRV.into(),
+        result: Ok(suggestions()),
+    });
+    assert_eq!(server(&w).import.unwrap().len(), 3);
+
+    // a Server the page does not keep rules for gets no call
+    w.send(Ev::RemapImportRequested {
+        server: "http://other".into(),
+    });
+    assert!(w.drain_commands().is_empty());
 }

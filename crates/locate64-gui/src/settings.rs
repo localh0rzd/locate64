@@ -258,7 +258,11 @@ impl SettingsHost {
                 storage,
                 pin: _,
             } => {
-                let result = self.remap_suggestions(&server, storage);
+                let result = match storage {
+                    Some(storage) => self.remap_suggestions(&server, storage),
+                    // only the web leaves it out, and it never runs this host
+                    None => Err(RemapSuggestionsFailure::NotSignedIn),
+                };
                 vec![SettingsWindowEvent::RemapSuggestionsReported { server, result }]
             }
             SettingsWindowCommand::AdminRequest {
