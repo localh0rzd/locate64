@@ -22,6 +22,9 @@ RUN rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+# web/dist (the built web app, see web/README.md) is embedded in the binary when
+# present; without it the image serves the API only.
+COPY web ./web
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     case "$TARGETARCH" in \

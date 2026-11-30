@@ -3466,6 +3466,7 @@ dependencies = [
  "argon2",
  "axum",
  "base64",
+ "bytes",
  "flate2",
  "futures-core",
  "http-body-util",

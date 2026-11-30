@@ -27,4 +27,8 @@ The first web release is Server search only (see the MVP milestone in `.scratch/
 
 The web host formats dates with the browser's `Intl.DateTimeFormat`, not the Rust `format::date_time_text` the desktop GUI uses (chrono with OS locale).
 
+
+## Comments
+
+- 2026-11-30, from server/18: the Server embeds `web/dist` (see `web/README.md`). When the Svelte app lands: (1) the Dockerfile needs a web build stage producing `web/dist`, and `scripts/docker-smoke.sh` must check `GET /` and the CSP header; (2) the CSP has no `'unsafe-inline'` for `script-src` or `style-src`, so the build must avoid inline scripts and styles, and style attributes must be checked in a browser; (3) the app needs a client route for `/sign-in-link-invalid` (where a bad sign-in link lands).
 - 2026-11-30, from search-window/19: the web host must fill `Platform::time_zone` from `Intl.DateTimeFormat().resolvedOptions().timeZone`. The model then carries it on `StartServerSearch.time_zone`, and the host sends it as the request's `"time_zone"` field. Nothing reads the browser zone yet.

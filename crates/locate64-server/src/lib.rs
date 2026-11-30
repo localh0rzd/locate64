@@ -30,6 +30,8 @@ mod tls;
 mod trust;
 mod updates;
 mod video;
+mod web_app;
+pub use web_app::WebApp;
 
 pub use access::{Effect, Permission};
 pub use audit::{Actor, ActorKind, AuditRecord, AuditSink, Outcome};
@@ -75,6 +77,11 @@ pub struct ServerOptions {
     /// Every route, `/healthz` included, lives under this prefix (`/locate64`);
     /// empty serves at the root.
     pub base_path: BasePath,
+    /// The web app served under the base path; `None` serves the API only
+    /// (`/` then answers a plain-text hint). `ServerOptions::new` leaves it
+    /// unset, so tests run the same with or without a built bundle; the
+    /// options a deployment resolves use [`WebApp::embedded`].
+    pub web_app: Option<WebApp>,
     /// How long a shutdown lets requests and Updates finish before it drops
     /// the requests still open.
     pub shutdown_grace: std::time::Duration,
@@ -310,6 +317,7 @@ impl ServerOptions {
             oidc: None,
             tls: Tls::Off,
             base_path: BasePath::default(),
+            web_app: None,
             shutdown_grace: std::time::Duration::from_secs(10),
         }
     }
@@ -592,6 +600,10 @@ impl Server {
                 data_dir: options.data_dir.clone(),
                 secure_cookies: acceptor.is_some(),
                 base_path: base_path.clone(),
+                web_app: options
+                    .web_app
+                    .filter(WebApp::is_usable)
+                    .map(|w| w.with_base(base_path.as_str())),
                 events: options.events.clone(),
                 content: options.content.clone(),
                 header_auth: options.header_auth.clone(),
@@ -607,6 +619,12 @@ impl Server {
         } else {
             axum::Router::new()
                 .nest(base_path.as_str(), api::router(state.clone()))
+                .route(
+                    &format!("{}/", base_path.as_str()),
+                    axum::routing::get(api::web_root)
+                        .fallback(|| async { error::ApiError::not_found() })
+                        .with_state(state.clone()),
+                )
                 .fallback(|| async { error::ApiError::not_found() })
         };
         let listener = tokio::net::TcpListener::bind(options.bind)

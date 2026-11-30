@@ -2,3 +2,4 @@ target/
 .git/
 .scratch/
 docs/
+web/node_modules/

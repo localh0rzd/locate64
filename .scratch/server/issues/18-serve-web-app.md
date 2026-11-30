@@ -11,11 +11,15 @@
 
 **Blocked by:** None. External prerequisite: a first build of the web app (`search-window/17`) to embed; this ticket can start with a placeholder `index.html` and a test fixture bundle.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `GET {base}/` returns the app's `index.html`; an unknown non-API path returns it too; an unknown `/api/v1/...` path returns a JSON 404
-- [ ] With a base path, the app loads under it and nothing is served at the root
-- [ ] Hashed assets carry the immutable cache header, `index.html` carries `no-cache`, `.wasm` has `application/wasm`
+- [x] `GET {base}/` returns the app's `index.html`; an unknown non-API path returns it too; an unknown `/api/v1/...` path returns a JSON 404
+- [x] With a base path, the app loads under it and nothing is served at the root
+- [x] Hashed assets carry the immutable cache header, `index.html` carries `no-cache`, `.wasm` has `application/wasm`
 - [ ] The CSP and the other headers above are present on app responses and the app still loads and runs its wasm under them
-- [ ] A build without the web bundle starts and serves the API; `/` gives the plain-text hint
+- [x] A build without the web bundle starts and serves the API; `/` gives the plain-text hint
 - [ ] The Docker image serves the app (checked by the image's existing smoke test or a new one)
+
+## Comments
+
+- 2026-11-30: Docker web build stage and smoke test deferred, as the web app does not exist yet. The Dockerfile copies `web/` and embeds `web/dist` if present. Needed when the app lands (noted in search-window/17): a Node build stage producing `web/dist`, and `scripts/docker-smoke.sh` checking `GET /` and the CSP header.

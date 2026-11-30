@@ -186,6 +186,7 @@ pub struct Deployment {
     pub secure_cookies: bool,
     /// The normalised base path (empty or `/a/b`), which scopes the cookie.
     pub base_path: crate::BasePath,
+    pub web_app: Option<crate::WebApp>,
     pub events: crate::EventSettings,
     pub content: crate::ContentSettings,
     pub header_auth: crate::HeaderAuth,
@@ -408,6 +409,10 @@ impl AppState {
         self.updates.is_idle()
     }
 
+    pub(crate) fn has_web_app(&self) -> bool {
+        self.deployment.web_app.is_some()
+    }
+
     pub(crate) fn base_path(&self) -> &str {
         self.deployment.base_path.as_str()
     }
@@ -533,6 +538,37 @@ impl From<StoreError> for ApiError {
 
 pub(crate) type Shared = State<Arc<AppState>>;
 
+/// The web app's answer for `path`, or the JSON 404 when it has none.
+fn web_app_response(app: &AppState, path: &str, headers: &axum::http::HeaderMap) -> Response {
+    match &app.deployment.web_app {
+        Some(web) => web.respond(path, headers),
+        None if path == "/" => Some(crate::web_app::hint()),
+        None => None,
+    }
+    .unwrap_or_else(|| ApiError::not_found().into_response())
+}
+
+/// Anything no route matched: the web app for a GET of a path outside
+/// `/api`, else the JSON 404.
+async fn web_app_or_not_found(
+    State(app): Shared,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let path = uri.path();
+    let is_api = path == "/api" || path.starts_with("/api/");
+    if is_api || !matches!(method, axum::http::Method::GET | axum::http::Method::HEAD) {
+        return ApiError::not_found().into_response();
+    }
+    web_app_response(&app, path, &headers)
+}
+
+/// `{base path}/`, which a nested router does not see as its own `/`.
+pub(crate) async fn web_root(State(app): Shared, headers: axum::http::HeaderMap) -> Response {
+    web_app_response(&app, "/", &headers)
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
@@ -560,7 +596,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/users/{name}/effective-rules", get(effective_rules))
         .route("/api/v1/admin/metrics", get(metrics))
-        .fallback(|| async { ApiError::not_found() })
+        .fallback(web_app_or_not_found)
         .method_not_allowed_fallback(|| async { ApiError::method_not_allowed() })
         .merge(crate::databases_api::routes())
         .merge(crate::content::routes())
@@ -1676,6 +1712,7 @@ mod tests {
                 data_dir: dir.clone(),
                 secure_cookies: false,
                 base_path: crate::BasePath::default(),
+                web_app: None,
                 events: crate::EventSettings::default(),
                 content: crate::ContentSettings::default(),
                 header_auth: crate::HeaderAuth::default(),

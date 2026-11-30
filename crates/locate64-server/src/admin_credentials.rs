@@ -153,6 +153,11 @@ async fn redeem_link(
                     .detail("unknown, expired, spent or disabled-user link"),
             );
         }
+        // with a web app, a page of it says so; without, the JSON 401
+        if app.has_web_app() {
+            let page = format!("{}/sign-in-link-invalid", app.base_path());
+            return Ok(Redirect::to(&page).into_response());
+        }
         return Err(ApiError::unauthenticated());
     };
     let cookie = start_session(&app, &user, now)?;

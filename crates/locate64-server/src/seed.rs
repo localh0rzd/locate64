@@ -1016,6 +1016,7 @@ pub fn resolve(
         bind,
         tls,
         base_path,
+        web_app: crate::WebApp::embedded(),
         shutdown_grace,
         seed: crate::Seed {
             admin_password: admin_password.filter(|p| !p.is_empty()),
