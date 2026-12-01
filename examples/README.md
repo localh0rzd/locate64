@@ -1,6 +1,11 @@
 # Reverse proxy examples
 
-Compose files that put locate64 behind Traefik, Caddy or nginx. Each one is
+Compose files that put locate64 behind Traefik, Caddy or nginx, and a hardened
+systemd unit for bare metal (`systemd/locate64-server.service`). The settings,
+warnings and install steps are explained in
+[docs/deployment.md](../docs/deployment.md).
+
+The compose files put locate64 behind Traefik, Caddy or nginx. Each one is
 tested by `scripts/proxy-tests.sh` (see below), so they do what they say.
 
 | Proxy | Files | Header auth |

@@ -1,0 +1,383 @@
+# Deploying the Server
+
+How to run `locate64 serve` in Docker, behind a reverse proxy, and on bare
+metal under systemd. Terms follow [CONTEXT.md](../CONTEXT.md). Every setting is
+a `LOCATE64_*` environment variable, which wins over the same setting in the
+optional seed file (`locate64 serve --config FILE`, TOML; the key is the
+variable's name without the prefix, in lower case, e.g. `trusted_proxies`). An
+empty variable counts as unset.
+
+The compose files and snippets below are copied from [examples/](../examples/),
+which `scripts/proxy-tests.sh` runs in CI; the systemd unit is
+[examples/systemd/locate64-server.service](../examples/systemd/locate64-server.service),
+checked by `scripts/verify-systemd-unit.sh` in CI.
+
+- [Docker](#docker)
+- [Databases, Roots and Published paths](#databases-roots-and-published-paths)
+- [Base path](#base-path)
+- [Reverse proxy](#reverse-proxy)
+- [Trusted proxies and the trusted auth header](#trusted-proxies-and-the-trusted-auth-header)
+- [OIDC sign-in](#oidc-sign-in)
+- [The self-signed certificate](#the-self-signed-certificate)
+- [Bare metal with systemd](#bare-metal-with-systemd)
+
+## Docker
+
+The image runs `locate64 serve` with `LOCATE64_TLS=off` (plain HTTP, for a
+proxy that terminates TLS), `LOCATE64_BIND=0.0.0.0:8080`,
+`LOCATE64_DATA_DIR=/config` and `LOCATE64_TRUSTED_PROXIES=172.16.0.0/12`, and
+exposes port 8080. `/config` is a volume: the Server's SQLite state, the
+Indexes, the thumbnail cache and a self-signed certificate (if used) live
+there, so keep it on a named volume or a bind mount or they are lost with the
+container.
+
+```yaml
+services:
+  locate64:
+    image: ${LOCATE64_IMAGE:-locate64:latest}
+    stop_grace_period: 30s
+    environment:
+      LOCATE64_ADMIN_PASSWORD: ${LOCATE64_ADMIN_PASSWORD:?set LOCATE64_ADMIN_PASSWORD}
+    volumes:
+      - config:/config
+      # - /srv/photos:/data/photos:ro
+volumes:
+  config:
+```
+
+(Adapted from the `locate64` service in `examples/*/compose.yaml`, without the
+proxy settings.)
+
+- **Stop timeout of at least 30 seconds.** On `docker stop` the Server stops
+  accepting connections, lets in-progress requests and Updates finish for
+  `LOCATE64_SHUTDOWN_GRACE_SECONDS` (default 10) and exits. The stop timeout is
+  the ceiling after which Docker kills the container, and its own default is 10
+  seconds, which leaves no room for the grace. Use `docker stop -t 30`, or
+  `stop_grace_period: 30s` in compose (as the examples do), and keep the grace
+  below it. Indexes are replaced atomically, so even a kill leaves a consistent
+  Index, but the running Update is lost.
+- **Without a proxy, narrow the trusted proxies.** The image default
+  `LOCATE64_TRUSTED_PROXIES=172.16.0.0/12` covers every Docker bridge,
+  including the gateway that clients of a published port appear to come from.
+  The Server then believes their `X-Forwarded-For`, so a client can pick the
+  address that per-address rate limits and audit records see. Without a proxy
+  set the variable to a single space, which trusts nobody (an empty value
+  counts as unset and leaves the default), or to the proxy's own address (see
+  [below](#trusted-proxies-and-the-trusted-auth-header)).
+- **User.** By default the Server starts as root only to drop to the distroless
+  `nonroot` user (65532) before it opens anything; `/config` must then be
+  writable by 65532. With `PUID` and `PGID` both set it makes `/config` owned
+  by that user and group first, and runs as them. `docker run --user ...` skips
+  the drop. A `PUID` or `PGID` of 0 keeps root and prints a warning.
+- **Health.** The image's `HEALTHCHECK` runs `locate64 healthcheck`, which asks
+  `/healthz` using the same `LOCATE64_*` settings (scheme, address, base path).
+- **The first Admin.** Set `LOCATE64_ADMIN_PASSWORD` (it is applied on every
+  start, so a password changed through the API is reverted by the next restart;
+  remove the variable to let the stored one stand). Without it the Server
+  prints `Admin setup token (one-time): ...` to its log until a password is
+  set through `POST /api/v1/setup/admin-password`.
+- **Logs** (operational messages and one JSON audit line per event) go to
+  stderr: `docker logs`.
+
+## Databases, Roots and Published paths
+
+A Database names one or more Roots. Inside a container a Root's **Scan path**
+is where the Server reads it (`/data/...`); its **Published path** is what Users
+see and what Remap rules start from (`/srv/...`, the path Users know, e.g. the NAS path). Mount
+each Root read-only.
+
+```sh
+docker run -d --name locate64 -p 127.0.0.1:8080:8080 \
+  -v /srv/photos:/data/photos:ro -v locate64-config:/config \
+  -e LOCATE64_ADMIN_PASSWORD=change-me \
+  -e 'LOCATE64_TRUSTED_PROXIES= ' \
+  -e LOCATE64_DATABASES=photos \
+  -e 'LOCATE64_DATABASE_PHOTOS_ROOTS=/data/photos=/srv/photos' \
+  locate64:latest
+```
+
+(Adapted from `scripts/docker-smoke.sh`, which runs the same variables against
+a fixture Root. The single space after `=` in `LOCATE64_TRUSTED_PROXIES` trusts
+nobody; see above.)
+
+- `LOCATE64_DATABASES` lists the Database names (comma-separated) to define
+  from the environment; each gets `LOCATE64_DATABASE_<NAME>_ROOTS`, where
+  `<NAME>` is upper case with every character that is not a letter or digit
+  turned into `_`.
+- `_ROOTS` is a `;`-separated list of `scan[=published]`. Without `=published`
+  the Published path is the Scan path. Paths containing `=` or `;` cannot be
+  written this way; use the seed file.
+- Optional per Database: `_EXCLUDE` (comma-separated globs for every Root),
+  `_TRANSFORM`, `_ONE_FILESYSTEM`, and `_SCHEDULE` (`every <n>m|h|d` or a
+  five-field cron expression in UTC, e.g. `every 6h`) for automatic Updates.
+  `LOCATE64_EXCLUDE` is the Global exclusion list;
+  `LOCATE64_MAX_CONCURRENT_UPDATES` (default 2) limits Updates at once.
+- Databases defined this way are stored on start; Admins can also manage
+  Databases in the web app and the Admin API.
+
+## Base path
+
+To serve the Server under a prefix (`https://example.com/locate64/`), set
+`LOCATE64_BASE_PATH=/locate64` (letters, digits, `-`, `.`, `_`, `~` between
+slashes; `locate64/` and `/locate64/` mean the same). Every route, `/healthz`
+included, lives under the prefix, and the web app, its `<base href>`, cookies
+and the OIDC callback follow it. The Server does not answer without the prefix,
+so **the proxy must keep the prefix** when it forwards: do not use
+`strip_prefix` (Traefik), `handle_path` (Caddy) or a `proxy_pass` URI with a
+path (nginx). Apply the header rules below to the prefixed route as well.
+
+## Reverse proxy
+
+Terminate TLS at the proxy; the image serves plain HTTP by default. Working
+configurations for Traefik, Caddy and nginx are in
+[examples/](../examples/README.md), each a compose file you run with
+`docker compose -f examples/<proxy>/compose.yaml up -d` (`LOCATE64_IMAGE`,
+`LOCATE64_PROXY_PORT`, `LOCATE64_ADMIN_PASSWORD`).
+
+**Streaming.** Search results (`application/x-ndjson`) and event streams
+(`text/event-stream`) must reach the client as the Server writes them. The
+Server sends `X-Accel-Buffering: no` on both, and the examples switch buffering
+off explicitly:
+
+Caddy:
+
+```
+reverse_proxy locate64:8080 {
+	flush_interval -1
+}
+```
+
+nginx:
+
+```
+proxy_http_version 1.1;
+proxy_set_header Connection "";
+proxy_buffering off;
+proxy_request_buffering off;
+# An event stream can be quiet for a while (keepalive every 15 s).
+proxy_read_timeout 1h;
+```
+
+Traefik flushes streaming responses on its own. An event stream is silent for
+at most `LOCATE64_SSE_KEEPALIVE_SECONDS` (default 15) before a keepalive
+comment, so a proxy idle timeout above that is enough.
+
+Also pass the client address and scheme (nginx: `proxy_set_header
+X-Forwarded-For $remote_addr;` and `X-Forwarded-Proto $scheme`). The Server
+reads `X-Forwarded-For` only from a trusted proxy, for rate limits and audit
+records.
+
+## Trusted proxies and the trusted auth header
+
+A forward-auth proxy (Authelia, Authentik, oauth2-proxy, ...) can sign Users in
+for the Server: set `LOCATE64_TRUSTED_HEADER=Remote-User` (the header's name)
+and the Server takes the User's name from that header on requests that come
+from a **trusted proxy**. `LOCATE64_TRUSTED_PROXIES` is a comma-separated list
+of addresses and CIDR ranges (IPv4 or IPv6) of the peers allowed to send that
+header and `X-Forwarded-For`. With the header set and no trusted proxies the
+Server logs a warning and header authentication does nothing.
+
+```yaml
+    environment:
+      LOCATE64_TRUSTED_HEADER: Remote-User
+      # Only Traefik: narrower than the image default 172.16.0.0/12.
+      LOCATE64_TRUSTED_PROXIES: 172.28.10.2
+      # Uncomment to create a User on first sign-in instead of refusing them.
+      # LOCATE64_TRUSTED_HEADER_AUTO_CREATE: "true"
+```
+
+> **Warning: header authentication is only as safe as the proxy.**
+>
+> - **Set or clear the header on every route.** If the proxy lets a
+>   client-supplied `Remote-User` through on any route, the client is any User,
+>   including the Admin: the header value `admin` is the Admin, and names match
+>   case-sensitively. Traefik removes the incoming header and replaces it with
+>   the forward-auth answer; Caddy `header_up -Remote-User` and nginx
+>   `proxy_set_header Remote-User "";` delete it. When you add a route or a
+>   `location`, repeat the line there.
+> - **Trust only the proxy.** The image default `172.16.0.0/12` covers every
+>   Docker bridge, including the gateway that clients of a published port
+>   appear to come from, so with it a client can forge the header and
+>   `X-Forwarded-For`. Narrow `LOCATE64_TRUSTED_PROXIES` to the proxy's own
+>   address (the examples pin it with a fixed `ipv4_address` and subnet; if a
+>   subnet overlaps a network on your host, change the subnet, the address and
+>   the variable together). Set it with the variable, not the seed file: in
+>   Docker the image's default overrides a seed-file key.
+> - **Never publish the Server's port (8080)** while header auth is on; only
+>   the proxy's port.
+> - An empty `LOCATE64_TRUSTED_PROXIES` counts as unset, so the seed file
+>   decides (with no file key nobody is trusted). A whitespace-only variable or
+>   `trusted_proxies = ""` trusts nobody. An empty entry in a non-empty list is
+>   an error.
+
+`scripts/proxy-tests.sh` checks all of this: a forged `Remote-User` never
+reaches the Server through any of the three proxies (on `/api/v1/user`,
+`/api/v1/admin/metrics`, search and events), the header is accepted from the
+proxy, and the same header sent straight to the container port is refused.
+
+A header User who does not exist is refused unless
+`LOCATE64_TRUSTED_HEADER_AUTO_CREATE` is true, which creates them on first
+request. The Traefik example's `auth` service is a stub that names everyone
+`demo`, which therefore refuses everybody until you wire in a real identity
+provider (Caddy's and nginx's forward-auth blocks are commented out in
+`examples/caddy/Caddyfile` and `examples/nginx/locate64.conf` for the same
+reason).
+
+**CSRF header for clients behind forward-auth.** Requests authenticated by the
+trusted header are ambient credentials like a session cookie, so every unsafe
+request (POST, PATCH, DELETE) must carry the `x-locate64-csrf` header with any
+non-empty value, or the Server answers 403 `csrf_header_required`. The web app
+sends it itself. A script or other non-browser client behind forward-auth must
+add it, e.g. `curl -X POST -H 'x-locate64-csrf: 1' ...`. Requests with a bearer
+API token (`Authorization: Bearer ...`) are exempt.
+
+## OIDC sign-in
+
+OIDC sign-in is off until `LOCATE64_OIDC_ISSUER` (the provider's issuer URL;
+the Server reads its `/.well-known/openid-configuration`) is set, which then
+also needs `LOCATE64_OIDC_CLIENT_ID` and the Server's public address.
+Sign-in starts at `GET <base path>/api/v1/oidc/login`.
+
+| Variable | Meaning |
+|---|---|
+| `LOCATE64_OIDC_ISSUER` | The issuer URL; switches OIDC on. |
+| `LOCATE64_OIDC_CLIENT_ID` | The client id registered with the provider. |
+| `LOCATE64_OIDC_CLIENT_SECRET` | The client secret; leave unset for a public client. Never logged. |
+| `LOCATE64_OIDC_EXTERNAL_URL` | The Server's public URL, e.g. `https://files.example.com`. The base path and `/api/v1/oidc/callback` are appended. |
+| `LOCATE64_OIDC_REDIRECT_URL` | The whole redirect URL instead; wins over the external URL. |
+| `LOCATE64_OIDC_SCOPES` | Extra scopes, space or comma separated; `openid` is always requested. |
+| `LOCATE64_OIDC_USER_CLAIM` | The ID token claim that names the User: `sub` (default), `email` (accepted only when the provider marks it verified) or `preferred_username`. |
+| `LOCATE64_OIDC_AUTO_CREATE` | Create a User on first sign-in instead of refusing (default false). |
+| `LOCATE64_OIDC_CA_FILE` | PEM file of extra CA certificates, for a provider behind a private CA. |
+| `LOCATE64_OIDC_ALLOW_HTTP` | Allow an `http` issuer and endpoints (default false). |
+
+Register this redirect URL with the provider:
+`<external URL><base path>/api/v1/oidc/callback`, for example
+`https://files.example.com/locate64/api/v1/oidc/callback` (or exactly the
+`LOCATE64_OIDC_REDIRECT_URL` you set).
+
+Caveats:
+
+- Only **RS256**-signed ID tokens are accepted.
+- The issuer and every endpoint it announces must be `https`, unless on a
+  loopback host or `LOCATE64_OIDC_ALLOW_HTTP` is set.
+- The image has no system CA bundle (the Server trusts its bundled web roots).
+  A provider behind a private CA needs `LOCATE64_OIDC_CA_FILE` pointing at a PEM
+  file mounted into the container, e.g. `-v ./ca.pem:/etc/locate64/ca.pem:ro`
+  with `LOCATE64_OIDC_CA_FILE=/etc/locate64/ca.pem`.
+- **Claim choice.** `sub` is stable and cannot be chosen by the User. A verified
+  `email` is safe too. Use `preferred_username` only where Users cannot choose
+  or change it: whoever holds a name signs in as that User. Names match
+  case-sensitively and the Admin cannot sign in with OIDC.
+- Run with `--insecure-http` (or the image's `LOCATE64_TLS=off`) behind a
+  TLS-terminating proxy, the session cookie and the short-lived OIDC binding
+  cookie lack `Secure`, because the Server cannot see the HTTPS. The same holds
+  for the built-in sign-in.
+- The number of pending logins is capped globally: an attacker with many source
+  addresses can make `GET /api/v1/oidc/login` answer 429. Password sign-in is
+  unaffected.
+- Do not share the Server's cookie domain with untrusted subdomains. The OIDC
+  binding cookie cannot use the `__Host-` prefix (its path is the callback
+  route), so a sibling subdomain could set it.
+
+## The self-signed certificate
+
+Without `LOCATE64_TLS=off` (or `--insecure-http`) and without
+`LOCATE64_TLS_CERT` and `LOCATE64_TLS_KEY` (PEM files, set together), the
+Server serves HTTPS with a self-signed certificate for `localhost`,
+`127.0.0.1` and `::1`. It generates it on first run as `tls-cert.pem` and
+`tls-key.pem` (the key at mode 0600) in the data directory and reuses it on
+later starts. Delete both files to get a new certificate.
+
+**The fingerprint** is printed to the Server's log, on every start, as one
+line:
+
+```
+TLS certificate SHA-256 fingerprint: AB:CD:...
+```
+
+Under systemd read it with `journalctl -u locate64-server`; in Docker with
+`docker logs`. (The image runs with TLS off; this concerns bare metal or an
+image run without `LOCATE64_TLS=off`.) Browsers warn about the certificate;
+compare the fingerprint they show with the logged one before accepting it.
+
+**Pinning from the command line.** `locate64 remote login` pins a self-signed
+certificate by its SHA-256 fingerprint on first use and refuses it later if it
+changed:
+
+```sh
+locate64 remote login https://nas.example:8443               # asks you to confirm the fingerprint
+locate64 remote login https://nas.example:8443 --fingerprint AB:CD:...   # no question
+```
+
+Compare what it shows with the log line. The pin is the trust anchor:
+`remote login` and later commands ignore the certificate's name and chain, so a
+Server reached under another name than `localhost` still works with the
+generated certificate. Browsers do check the name, so for a browser on another
+name use your own certificate (`LOCATE64_TLS_CERT`/`LOCATE64_TLS_KEY`) or
+terminate TLS at a proxy.
+
+## Bare metal with systemd
+
+[examples/systemd/locate64-server.service](../examples/systemd/locate64-server.service)
+runs the Server hardened. This section is the one place that lists the install
+steps. Install the `locate64` binary at `/usr/local/bin/locate64`, then:
+
+```sh
+sudo install -m 644 examples/systemd/locate64-server.service /etc/systemd/system/
+sudo mkdir -p /etc/locate64 && sudo install -m 600 /dev/null /etc/locate64/server.env
+sudo systemctl edit --full locate64-server     # your Roots, see below
+sudo systemctl enable --now locate64-server
+journalctl -u locate64-server                  # certificate fingerprint, setup token
+```
+
+What the unit does:
+
+- `DynamicUser=yes`: a transient, unprivileged user, new each start; no account
+  to create. `StateDirectory=locate64` is the only writable place,
+  `/var/lib/locate64` (mode 0700), set as `LOCATE64_DATA_DIR`. It holds the
+  SQLite state, Indexes, thumbnail cache and the self-signed certificate.
+- `ProtectSystem=strict` makes the whole file system read-only for the Server,
+  `ProtectHome=yes` hides `/home`, `/root` and `/run/user`, and
+  `ReadOnlyPaths=` repeats read-only for each Root. Edit it to list your Roots'
+  Scan paths (`ReadOnlyPaths=/srv/photos /mnt/archive`). A listed path that does
+  not exist stops the unit from starting, on purpose; prefix it with `-` to
+  ignore it when missing. A Root under `/home`
+  needs `ProtectHome=read-only` instead. A dynamic user reads only what "other"
+  may read; for private files add `SupplementaryGroups=<group>`.
+- No capabilities, `NoNewPrivileges=`, private `/tmp` and `/dev`, no kernel,
+  clock or control-group access, only IP and Unix sockets, no namespaces. There
+  is no `SystemCallFilter=` or `MemoryDenyWriteExecute=`, because they were not
+  tried against the video thumbnailer (ffmpeg).
+- **Ports below 1024** (say `LOCATE64_BIND=0.0.0.0:443`) need the capability:
+  in the unit set `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` and
+  `AmbientCapabilities=CAP_NET_BIND_SERVICE` (the commented lines next to the
+  empty ones), or keep a high port and put a proxy in front.
+- **Your own TLS certificate.** The dynamic user cannot read your key files, so
+  let systemd copy them in with `LoadCredential=` (the commented lines in the
+  unit): `LoadCredential=tls-cert:/etc/ssl/locate64/cert.pem`,
+  `LoadCredential=tls-key:/etc/ssl/locate64/key.pem` and
+  `Environment=LOCATE64_TLS_CERT=%d/tls-cert LOCATE64_TLS_KEY=%d/tls-key`,
+  where `%d` is the unit's credentials directory
+  (`/run/credentials/locate64-server.service`). Environment variable
+  specifiers like `%d` are expanded in `Environment=` (not in
+  `EnvironmentFile=`), so keep these two there.
+- `TimeoutStopSec=30`, `Restart=on-failure` (with `StartLimitBurst=5` in 60
+  seconds): `systemctl stop` sends SIGTERM, the Server finishes requests and
+  Updates for `LOCATE64_SHUTDOWN_GRACE_SECONDS` (default 10) and exits, and
+  systemd kills it after 30 seconds. As with Docker's stop timeout, keep the
+  grace below that ceiling.
+- Settings go in `/etc/locate64/server.env` (`KEY=value` per line, no quotes
+  needed, mode 0600 because it may hold `LOCATE64_ADMIN_PASSWORD`). By default
+  the Server listens on `127.0.0.1:8080` with the self-signed certificate; set
+  `LOCATE64_BIND=0.0.0.0:8443` to listen elsewhere, or put a proxy in front
+  with `LOCATE64_TLS=off` as above. Define Databases with the variables from
+  [Databases, Roots and Published paths](#databases-roots-and-published-paths)
+  (the Scan path alone is enough when it is also the path Users know; add
+  `=published` otherwise).
+- Updates run inside the Server (per-Database `_SCHEDULE`, or from the web
+  app); `locate64 schedule` is for the user-level `locate64 update` timer and
+  is not needed here.
+
+CI checks the unit with `scripts/verify-systemd-unit.sh` (`systemd-analyze
+verify` on a copy whose `ExecStart=` points at a stub, failing on any warning).

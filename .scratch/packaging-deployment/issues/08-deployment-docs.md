@@ -4,10 +4,10 @@
 
 **Blocked by:** 07
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Each listed topic has a section; commands and snippets in it are copied from the tested examples
-- [ ] The systemd unit passes `systemd-analyze verify` in CI
+- [x] Each listed topic has a section; commands and snippets in it are copied from the tested examples
+- [x] The systemd unit passes `systemd-analyze verify` in CI
 
 ## Comments
 
@@ -17,3 +17,4 @@
 - TODO (from server/11): header-authenticated unsafe requests (POST, PATCH, DELETE) must carry the `x-locate64-csrf` header with any non-empty value, as cookie sessions do. Document this for non-browser clients behind forward-auth; bearer-token requests are exempt.
 - TODO (from server/12, OIDC): document the OIDC settings (`LOCATE64_OIDC_*`). The redirect URL to register with the provider is `<external URL><base path>/api/v1/oidc/callback` (or the full `LOCATE64_OIDC_REDIRECT_URL`). Only RS256-signed ID tokens are accepted. A provider behind a private CA needs `LOCATE64_OIDC_CA_FILE` (PEM, mounted into the container; the image has no system CA bundle). The issuer and every endpoint it announces must be https unless on a loopback host or `LOCATE64_OIDC_ALLOW_HTTP` is set. Claim choice: `sub` (default) or a verified `email` are safe; `preferred_username` only where users cannot choose it. With the Server run as `--insecure-http` behind a TLS-terminating proxy, the session cookie and the short-lived OIDC binding cookie lack `Secure` (the Server cannot see the HTTPS), as with the built-in sign-in.
 - TODO (from server/12, OIDC, more): the global cap on pending logins means an attacker with many source addresses can make `GET /api/v1/oidc/login` answer 429 (password sign-in is unaffected). Do not share the Server's cookie domain with untrusted subdomains: the OIDC binding cookie cannot use the `__Host-` prefix (its path is the callback route), so a sibling subdomain could set it.
+- Done (2026-12-01): `docs/deployment.md` (Docker, stop timeout, Databases/Roots/Published paths, base path, reverse proxy, trusted proxies and header auth, CSRF header, OIDC, self-signed certificate, systemd) and `examples/systemd/locate64-server.service`, checked by `scripts/verify-systemd-unit.sh` in the CI `systemd-unit` job. TLS files under `DynamicUser=` go through `LoadCredential=`. `SystemCallFilter`/`MemoryDenyWriteExecute` are left out until checked against ffmpeg; the base-path-through-a-proxy statement comes from the router code, not a test.
