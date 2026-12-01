@@ -1031,7 +1031,7 @@ fn a_server_update_finishing_notifies_a_failure_and_a_long_hand_started_run() {
         now: at(40),
     });
     assert_eq!(
-        w.drain_commands(),
+        notices(w.drain_commands()),
         [Cmd::NotifyUpdate {
             server: Some(SRV.into()),
             database: "notes".into(),
@@ -1046,7 +1046,13 @@ fn a_server_update_finishing_notifies_a_failure_and_a_long_hand_started_run() {
         outcome: locate64_core::UpdateOutcome::Succeeded,
         now: at(400),
     });
-    assert_eq!(w.drain_commands(), []);
+    assert_eq!(notices(w.drain_commands()), []);
+}
+
+fn notices(cmds: Vec<Cmd>) -> Vec<Cmd> {
+    cmds.into_iter()
+        .filter(|c| matches!(c, Cmd::NotifyUpdate { .. }))
+        .collect()
 }
 
 fn poll(w: &mut SettingsWindow, state: ServerUpdateState, now: u64) {
@@ -1108,7 +1114,7 @@ fn a_poll_that_sees_the_update_over_does_not_lose_the_notice() {
         outcome: locate64_core::UpdateOutcome::Succeeded,
         now: at(46),
     });
-    assert_eq!(w.drain_commands().len(), 1);
+    assert_eq!(notices(w.drain_commands()).len(), 1);
 }
 
 #[test]
@@ -1615,4 +1621,138 @@ fn editing_the_add_field_keeps_an_error_about_the_list_or_a_call() {
         text: "y".into(),
     });
     assert_eq!(exclusions_error_id(&w), failed);
+}
+
+fn finish_notes(w: &mut SettingsWindow, at_s: u64) {
+    w.send(Ev::ServerUpdateFinished {
+        server: SRV.into(),
+        database: "notes".into(),
+        outcome: locate64_core::UpdateOutcome::Succeeded,
+        now: at(at_s),
+    });
+}
+
+fn trigger_notes(w: &mut SettingsWindow) -> Action {
+    w.send(Ev::ServerUpdateTriggered {
+        server: SRV.into(),
+        database: "notes".into(),
+    });
+    let trigger = Action::TriggerUpdate {
+        name: "notes".into(),
+    };
+    assert_eq!(requests(&w.drain_commands()), vec![trigger.clone()]);
+    trigger
+}
+
+fn idle_status(w: &mut SettingsWindow) {
+    respond(
+        w,
+        Action::Status,
+        Ok(AdminOutcome::ServerDatabaseStatuses(vec![status(
+            "notes",
+            ServerUpdateState::Idle,
+        )])),
+    );
+}
+
+fn notes_history() -> Action {
+    Action::History {
+        name: "notes".into(),
+    }
+}
+
+#[test]
+fn an_update_that_ends_before_the_reply_does_not_leave_the_row_queued() {
+    let mut w = with_databases();
+    let trigger = trigger_notes(&mut w);
+    finish_notes(&mut w, 1);
+    assert_eq!(
+        requests(&w.drain_commands()),
+        vec![notes_history(), Action::Status]
+    );
+    respond(
+        &mut w,
+        trigger,
+        Ok(AdminOutcome::UpdateStarted(ServerUpdateState::Queued)),
+    );
+    assert_eq!(requests(&w.drain_commands()), vec![Action::Status]);
+    assert_eq!(db_view(&w, "notes").state, Some(ServerUpdateState::Idle));
+    assert!(db_view(&w, "notes").update.line.is_none());
+    // the status that follows settles the row without a second history call
+    idle_status(&mut w);
+    assert_eq!(requests(&w.drain_commands()), vec![]);
+    assert_eq!(db_view(&w, "notes").state, Some(ServerUpdateState::Idle));
+}
+
+#[test]
+fn an_update_that_ends_after_the_reply_asks_for_status_and_history() {
+    let mut w = with_databases();
+    let trigger = trigger_notes(&mut w);
+    respond(
+        &mut w,
+        trigger,
+        Ok(AdminOutcome::UpdateStarted(ServerUpdateState::Queued)),
+    );
+    assert_eq!(requests(&w.drain_commands()), vec![]);
+    finish_notes(&mut w, 1);
+    assert_eq!(
+        requests(&w.drain_commands()),
+        vec![notes_history(), Action::Status]
+    );
+    assert_eq!(db_view(&w, "notes").state, Some(ServerUpdateState::Idle));
+    idle_status(&mut w);
+    assert_eq!(requests(&w.drain_commands()), vec![]);
+    assert_eq!(db_view(&w, "notes").state, Some(ServerUpdateState::Idle));
+}
+
+#[test]
+fn a_poll_that_saw_the_end_first_leaves_the_finish_without_a_second_history_call() {
+    let mut w = with_databases();
+    trigger_notes(&mut w);
+    poll(&mut w, ServerUpdateState::Running, 1);
+    w.send(Ev::ServerUpdateProgressRequested {
+        server: SRV.into(),
+        now: at(2),
+    });
+    w.drain_commands();
+    idle_status(&mut w);
+    // the poll's reply asked for the history
+    assert_eq!(requests(&w.drain_commands()), vec![notes_history()]);
+    finish_notes(&mut w, 3);
+    assert_eq!(requests(&w.drain_commands()), vec![Action::Status]);
+}
+
+#[test]
+fn a_status_that_settled_the_row_before_the_reply_does_not_hide_the_running_update() {
+    let mut w = with_databases();
+    let trigger = trigger_notes(&mut w);
+    // race (a): a status read answered before the Server queued the Update
+    idle_status(&mut w);
+    w.drain_commands();
+    respond(
+        &mut w,
+        trigger,
+        Ok(AdminOutcome::UpdateStarted(ServerUpdateState::Queued)),
+    );
+    assert_eq!(requests(&w.drain_commands()), vec![Action::Status]);
+    respond(
+        &mut w,
+        Action::Status,
+        Ok(AdminOutcome::ServerDatabaseStatuses(vec![status(
+            "notes",
+            ServerUpdateState::Running,
+        )])),
+    );
+    assert_eq!(db_view(&w, "notes").state, Some(ServerUpdateState::Running));
+    assert!(db_view(&w, "notes").update.line.is_some());
+}
+
+#[test]
+fn a_scheduled_update_that_ends_with_the_row_idle_asks_for_status_and_history() {
+    let mut w = with_databases();
+    finish_notes(&mut w, 1);
+    assert_eq!(
+        requests(&w.drain_commands()),
+        vec![notes_history(), Action::Status]
+    );
 }

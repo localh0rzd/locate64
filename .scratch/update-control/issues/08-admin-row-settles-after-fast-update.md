@@ -6,10 +6,13 @@ Found while checking global-exclusions/07 in the web app. A small Database's Upd
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] After `ServerUpdateFinished`, the model asks the Server for the status and the Database's history
-- [ ] An `UpdateStarted` reply that arrives after the Update has ended does not leave the row showing Queued
-- [ ] Core tests cover both orders: the finish event before the reply and after it
+- [x] After `ServerUpdateFinished`, the model asks the Server for the status and the Database's history
+- [x] An `UpdateStarted` reply that arrives after the Update has ended does not leave the row showing Queued
+- [x] Core tests cover both orders: the finish event before the reply and after it
 
 ## Comments
+
+Core: `DatabasesState::finish_update` (server_databases.rs) settles the control, marks a stored Queued/Running status Idle and returns `(notify, calls)`: `History` for the Database, then `Status`. History is skipped only when the entry's `history_asked_for_end` marker is set, i.e. a Status reply already saw the Update end and asked for it; the marker is cleared by the finish, and whenever a new Update is seen (trigger, Status Queued/Running, a detail). An `UpdateStarted` reply that finds the control idle stores Idle instead of Queued and follows with `Status`. The second `Status` (finish before the reply) is deliberate: it heals a status read answered before the Server queued the Update. Web: `statusInFlight` in `settings-host.ts` is a per-server counter, so overlapping Status calls do not clear the flag early. Core tests cover finish before and after the reply, a poll seeing the end first (one History), a scheduled Update with the row idle, and the Status-before-reply race. Core, GUI and web tests pass.
+- Done (2026-12-01): checked by eye in the web app against a local Server. Two fast "Update now" runs each left the row "Idle, last updated …", and the history count went 1 → 2 without Reload.

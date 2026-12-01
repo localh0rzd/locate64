@@ -42,7 +42,8 @@
 //! `ServerGlobalExcludeTextEdited` and `ServerGlobalExcludeAdded`, a pattern's
 //! Remove `ServerGlobalExcludeRemoved`, "Add common development folders"
 //! `ServerGlobalExcludePresetAdded`, "Update all now"
-//! `ServerGlobalExcludeUpdateAllRequested`.
+//! `ServerGlobalExcludeUpdateAllRequested`. An ending Update
+//! (`ServerUpdateFinished`) asks for the status and the Database's history.
 
 use super::exclusions::{self, GlobalExclusionsView};
 use super::managed::ManagedBy;
@@ -444,6 +445,9 @@ struct DatabaseCache {
     history: Vec<ServerUpdateRecord>,
     /// Update progress and controls; only Admins administer, so Admin access.
     control: UpdateControl,
+    /// A status read saw the last Update end and asked for the history: the
+    /// finish event must not ask again. Cleared when a new Update is seen.
+    history_asked_for_end: bool,
 }
 
 impl Default for DatabaseCache {
@@ -453,6 +457,7 @@ impl Default for DatabaseCache {
             status: None,
             history: Vec::new(),
             control: UpdateControl::new(UpdateAccess::ServerAdmin),
+            history_asked_for_end: false,
         }
     }
 }
@@ -763,9 +768,11 @@ impl DatabasesState {
     }
 
     pub(super) fn trigger(&mut self, name: &str) -> Option<Action> {
-        if !self.databases.get_mut(name)?.control.request_start() {
+        let entry = self.databases.get_mut(name)?;
+        if !entry.control.request_start() {
             return None;
         }
+        entry.history_asked_for_end = false;
         self.error = None;
         Some(Action::TriggerUpdate {
             name: name.to_string(),
@@ -783,16 +790,39 @@ impl DatabasesState {
     pub(super) fn detail(&mut self, name: &str, report: ProgressReport) {
         self.clock = Some(report.now);
         if let Some(entry) = self.databases.get_mut(name) {
+            entry.history_asked_for_end = false;
             entry.control.progress(report);
         }
     }
 
     /// An Update ended (SSE `update_finished`, `update_failed`, `update_cancelled`).
-    /// True if the user is to be notified.
-    pub(super) fn finished(&mut self, name: &str, outcome: UpdateOutcome, now: SystemTime) -> bool {
-        self.databases
-            .get_mut(name)
-            .is_some_and(|e| e.control.finished(outcome, now))
+    /// Whether the user is to be notified, and the calls that follow: the
+    /// Database's history and the status.
+    pub(super) fn finish_update(
+        &mut self,
+        name: &str,
+        outcome: UpdateOutcome,
+        now: SystemTime,
+    ) -> (bool, Vec<Action>) {
+        let Some(entry) = self.databases.get_mut(name) else {
+            return (false, Vec::new());
+        };
+        let notify = entry.control.finished(outcome, now);
+        if let Some(status) = entry.status.as_mut().filter(|s| s.state.is_updating()) {
+            // settled here, so that the status read does not ask for the
+            // history a second time
+            status.state = ServerUpdateState::Idle;
+        }
+        let mut follow = Vec::new();
+        // a status read that saw the end first has asked for the history
+        if !std::mem::take(&mut entry.history_asked_for_end) {
+            follow.push(self.history(name));
+        }
+        // Also when the reply to "Update now" is still on its way: that reply
+        // asks for the status once more, which is intended, as the first
+        // read may have been answered before the Server queued the Update.
+        follow.push(Action::Status);
+        (notify, follow)
     }
 
     pub(super) fn history(&self, name: &str) -> Action {
@@ -850,6 +880,13 @@ impl DatabasesState {
                         follow.push(Action::History {
                             name: s.name.clone(),
                         });
+                        entry.history_asked_for_end = true;
+                    }
+                    if matches!(
+                        s.state,
+                        ServerUpdateState::Queued | ServerUpdateState::Running
+                    ) {
+                        entry.history_asked_for_end = false;
                     }
                     match s.state {
                         ServerUpdateState::Queued => entry.control.queued(),
@@ -863,6 +900,7 @@ impl DatabasesState {
                 follow
             }
             Ok(AdminOutcome::UpdateStarted(state)) => {
+                let mut follow = Vec::new();
                 if let Action::TriggerUpdate { name } = action {
                     let entry = self.databases.entry(name.clone()).or_default();
                     let mut status = entry.status.take().unwrap_or(ServerDatabaseStatus {
@@ -871,11 +909,16 @@ impl DatabasesState {
                         last_updated: None,
                         entries: 0,
                     });
-                    status.state = state;
+                    // the end was seen before this reply: the Update is over
+                    let over = !entry.control.is_active();
+                    status.state = if over { ServerUpdateState::Idle } else { state };
                     entry.status = Some(status);
+                    if over {
+                        follow.push(Action::Status);
+                    }
                 }
                 self.error = None;
-                Vec::new()
+                follow
             }
             Ok(AdminOutcome::ServerUpdateHistory { name, records }) => {
                 self.databases.entry(name).or_default().history = records;

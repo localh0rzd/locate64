@@ -82,8 +82,8 @@ export class SettingsHost extends ModelRunner<SettingsCommand> {
 
   /** Servers whose Admin sections were asked for their Users and Databases (once each, as the desktop does). */
   private opened = new Set<string>();
-  /** Servers whose status call is not answered yet. */
-  private statusInFlight = new Set<string>();
+  /** Status calls not answered yet, per server. */
+  private statusInFlight = new Map<string, number>();
   private pollTimer: unknown = null;
 
   protected refused(): void {
@@ -116,7 +116,7 @@ export class SettingsHost extends ModelRunner<SettingsCommand> {
       this.pollTimer = null;
       const now = (this.deps.clock ?? Date.now)();
       const wire = { secs_since_epoch: Math.floor(now / 1000), nanos_since_epoch: (now % 1000) * 1_000_000 };
-      const due = this.runningServers(this.view()).filter((server) => !this.statusInFlight.has(server));
+      const due = this.runningServers(this.view()).filter((server) => !this.statusInFlight.get(server));
       if (due.length === 0) return this.schedulePoll(this.view());
       for (const server of due) this.send({ ServerUpdateProgressRequested: { server, now: wire } });
     }, PROGRESS_POLL_MS);
@@ -168,9 +168,13 @@ export class SettingsHost extends ModelRunner<SettingsCommand> {
 
   private async admin(server: string, action: AdminAction): Promise<void> {
     const status = typeof action === "object" && "Databases" in action && action.Databases === "Status";
-    if (status) this.statusInFlight.add(server);
+    if (status) this.statusInFlight.set(server, (this.statusInFlight.get(server) ?? 0) + 1);
     const result = await runAdminAction({ fetch: this.deps.fetch, base: this.deps.base }, action);
-    if (status) this.statusInFlight.delete(server);
+    if (status) {
+      const left = (this.statusInFlight.get(server) ?? 1) - 1;
+      if (left > 0) this.statusInFlight.set(server, left);
+      else this.statusInFlight.delete(server);
+    }
     if ("Err" in result && result.Err === "NotSignedIn") return this.signedOut();
     const call = callOf(action);
     this.deps.responses?.emit({ server, call, result });

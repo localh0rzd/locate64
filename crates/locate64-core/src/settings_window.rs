@@ -979,7 +979,8 @@ pub enum SettingsWindowEvent {
         report: ProgressReport,
     },
     /// Databases: an Update ended (SSE `update_finished`, `update_failed`,
-    /// `update_cancelled`).
+    /// `update_cancelled`). Asks the Server for the status and the
+    /// Database's history.
     ServerUpdateFinished {
         /// The Server's base URL.
         server: String,
@@ -2398,10 +2399,12 @@ impl SettingsWindow {
                 outcome,
                 now,
             } => {
-                let notify = self
+                let (notify, follow) = self
                     .admin
                     .databases(&server)
-                    .is_some_and(|d| d.finished(&database, outcome, now));
+                    .map(|d| d.finish_update(&database, outcome, now))
+                    .unwrap_or_default();
+                self.database_calls(&server, follow);
                 if notify {
                     self.commands.push(SettingsWindowCommand::NotifyUpdate {
                         server: Some(server),
