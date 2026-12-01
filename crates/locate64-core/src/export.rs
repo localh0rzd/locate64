@@ -208,13 +208,20 @@ impl std::error::Error for ChunkStoreError {}
 /// (later tickets).
 pub trait ChunkStore {
     fn has(&self, hash: &ChunkHash) -> Result<bool, ChunkStoreError>;
-    /// The stored (compressed) bytes.
+    /// The stored (compressed) bytes, as stored: not verified (the sync
+    /// engine and assembly verify them against the Chunk list).
     fn get(&self, hash: &ChunkHash) -> Result<Option<Vec<u8>>, ChunkStoreError>;
     /// Stores compressed bytes under `hash`. Does not check them: the sync
     /// engine verifies before it puts, and assembly verifies again.
     fn put(&mut self, hash: ChunkHash, compressed: Vec<u8>) -> Result<(), ChunkStoreError>;
     fn delete(&mut self, hash: &ChunkHash) -> Result<(), ChunkStoreError>;
     fn list(&self) -> Result<Vec<ChunkHash>, ChunkStoreError>;
+    /// The Chunks untouched for at least `idle` (by modification time). A
+    /// store that several processes or tabs share must honour `idle`, as it
+    /// is what keeps garbage collection from removing a Chunk another sync
+    /// has just written; a store only one sync uses at a time may return
+    /// every Chunk.
+    fn list_idle(&self, idle: std::time::Duration) -> Result<Vec<ChunkHash>, ChunkStoreError>;
 }
 
 /// A Chunk store in memory, for tests and short-lived use.
@@ -250,6 +257,11 @@ impl ChunkStore for MemoryChunkStore {
 
     fn list(&self) -> Result<Vec<ChunkHash>, ChunkStoreError> {
         Ok(self.chunks.keys().copied().collect())
+    }
+
+    /// Memory has no clock and no other sharer: every Chunk.
+    fn list_idle(&self, _idle: std::time::Duration) -> Result<Vec<ChunkHash>, ChunkStoreError> {
+        self.list()
     }
 }
 
@@ -591,6 +603,15 @@ pub struct ChunkRef {
     pub compressed_len: u64,
 }
 
+impl ChunkRef {
+    /// The uncompressed bytes of a stored Chunk, if they have the listed
+    /// length and hash.
+    pub fn open(&self, stored: &[u8]) -> Option<Vec<u8>> {
+        let plain = decompress_chunk(stored, self.len).ok()?;
+        (plain.len() as u64 == self.len && ChunkHash::of(&plain) == self.hash).then_some(plain)
+    }
+}
+
 /// The ordered Chunks that make up one Export at one Index version: those of
 /// the main stream and, for a Database with a Transform, those of the
 /// Folded-name stream.
@@ -765,11 +786,9 @@ fn read_stream(refs: &[ChunkRef], store: &dyn ChunkStore) -> Result<Vec<u8>, Ass
             .get(&chunk.hash)
             .map_err(AssembleError::Store)?
             .ok_or(AssembleError::MissingChunk(chunk.hash))?;
-        let plain = decompress_chunk(&stored, chunk.len)
-            .map_err(|_| AssembleError::CorruptChunk(chunk.hash))?;
-        if plain.len() as u64 != chunk.len || ChunkHash::of(&plain) != chunk.hash {
-            return Err(AssembleError::CorruptChunk(chunk.hash));
-        }
+        let plain = chunk
+            .open(&stored)
+            .ok_or(AssembleError::CorruptChunk(chunk.hash))?;
         bytes.extend_from_slice(&plain);
     }
     Ok(bytes)

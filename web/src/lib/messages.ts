@@ -400,6 +400,14 @@ const en: Record<string, Entry> = {
   "settings-users-managed-env": "Set by an environment variable; changes here would be overwritten.",
   "settings-users-exists-managed-seed": "This User comes from the seed file and would be created again on restart.",
   "settings-users-exists-managed-env": "This User comes from an environment variable and would be created again on restart.",
+  "sync-error-source": "The Server's Chunk list could not be fetched.",
+  "sync-error-unsupported-format": "This Server's Export format (version {version}) needs a newer locate64.",
+  "sync-error-fetch": "Fetching from the Server failed. Chunks already fetched are kept.",
+  "sync-error-corrupt-chunk": "A Chunk fetched from the Server was damaged and stayed damaged after retries.",
+  "sync-error-store": "The local Chunk store could not be read or written.",
+  "sync-error-export": "The Synced index could not be assembled from its Chunks.",
+  "sync-error-access-withdrawn": "The Server no longer lets you sync this Database.",
+  "sync-error-version-gone": "The Index version is no longer on the Server. Sync again.",
 };
 
 const de: Record<string, Entry> = {
@@ -795,6 +803,14 @@ const de: Record<string, Entry> = {
   "settings-users-managed-env": "Von einer Umgebungsvariable gesetzt; Änderungen hier würden überschrieben.",
   "settings-users-exists-managed-seed": "Dieser Benutzer stammt aus der Seed-Datei und würde beim Neustart wieder angelegt.",
   "settings-users-exists-managed-env": "Dieser Benutzer stammt aus einer Umgebungsvariable und würde beim Neustart wieder angelegt.",
+  "sync-error-source": "Die Chunk-Liste des Servers konnte nicht abgerufen werden.",
+  "sync-error-unsupported-format": "Das Export-Format dieses Servers (Version {version}) braucht ein neueres locate64.",
+  "sync-error-fetch": "Das Abrufen vom Server ist fehlgeschlagen. Bereits abgerufene Chunks bleiben erhalten.",
+  "sync-error-corrupt-chunk": "Ein vom Server abgerufener Chunk war beschädigt und blieb es auch nach Wiederholungen.",
+  "sync-error-store": "Der lokale Chunk-Speicher konnte nicht gelesen oder geschrieben werden.",
+  "sync-error-export": "Der synchronisierte Index konnte nicht aus seinen Chunks zusammengesetzt werden.",
+  "sync-error-access-withdrawn": "Der Server lässt dich diese Datenbank nicht mehr synchronisieren.",
+  "sync-error-version-gone": "Die Index-Version ist nicht mehr auf dem Server. Synchronisiere erneut.",
 };
 
 export const catalogs: Record<Language, Record<string, Entry>> = { en, de };

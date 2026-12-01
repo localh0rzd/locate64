@@ -5,6 +5,9 @@
 //! the filesystem (Scanner, Update, mmap, platform directories) sits behind
 //! the `native` feature, which is on by default.
 
+#[cfg(feature = "native")]
+mod chunk_dir;
+mod chunk_sync;
 mod civil;
 mod config;
 #[cfg(feature = "content")]
@@ -43,6 +46,14 @@ mod update_progress;
 #[cfg(feature = "native")]
 mod update_runtime;
 
+#[cfg(feature = "native")]
+pub use chunk_dir::DirChunkStore;
+#[cfg(feature = "native")]
+pub use chunk_sync::sync;
+pub use chunk_sync::{
+    Accepted, ChunkFetcher, ChunkListSource, DEFAULT_GC_GRACE, FetchError, Finished, SyncError,
+    SyncEvent, SyncOptions, SyncPlan, SyncReport, SyncState, collect_garbage,
+};
 pub use civil::{CivilTime, civil_from_unix};
 pub use config::{
     Config, ConfigError, ConfigProblem, DatabaseDef, RemapProblem, RemapRuleText, RootDef,

@@ -10,3 +10,7 @@
 - [ ] Turning "search locally" off deletes its Chunks; sign-out deletes all of that User's data
 - [ ] A metered connection never starts a sync automatically; a manual start works after the warning
 - [ ] Storage refusal or eviction produces a Source-health warning
+
+## Comments
+
+- From ticket 04: `ChunkStore::list_idle(idle)` must honour `idle` for a store several tabs share (garbage collection keeps Chunks another tab just wrote); for OPFS use `File.lastModified`, or serialise syncs and collection with a Web Lock. OPFS handle and listing calls are async while `ChunkStore` is sync: open the needed handles ahead of the sync (the plan knows its hashes after `SyncPlan::new`), or return store steps to the Worker's loop instead of implementing the trait directly.

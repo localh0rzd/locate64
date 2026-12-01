@@ -3,11 +3,19 @@
 use crate::common;
 use common::*;
 use locate64_core::{
+    Accepted, ChunkFetcher, ChunkListSource, DEFAULT_GC_GRACE, FetchError, Finished, SyncError,
+    SyncEvent, SyncPlan, SyncReport, SyncState, collect_garbage,
+};
+use locate64_core::{
     AssembleError, ChunkHash, ChunkList, ChunkRef, ChunkStore, Chunker, ContentDefinedChunker,
     Databases, Direction, FoldedNames, Hit, Index, MemoryChunkStore, Order, Query, RuleSet,
     SearchContext, SearchOptions, SearchWarning, SortKey, SyncedIndex, SyncedSource,
     decompress_chunk, server_source_id,
 };
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 /// Cuts every `size` bytes: many small Chunks for the round-trip tests.
 struct FixedChunker(usize);
@@ -1131,4 +1139,931 @@ fn folded_chunks_of_a_small_change_are_mostly_reused() {
         .count();
     assert!(after.folded().unwrap().len() > 3);
     assert!((1..=3).contains(&fresh), "{fresh}");
+}
+
+// ---- the sync engine (`.scratch/export-sync/issues/04`) ----
+
+/// A Server stand-in: serves one Chunk list and its Chunks, counts every
+/// fetch and the requests live at once, and can corrupt a Chunk once (or
+/// always) or fail after some fetches.
+struct FakeServer {
+    list: Mutex<ChunkList>,
+    chunks: BTreeMap<ChunkHash, Vec<u8>>,
+    fetches: Mutex<Vec<ChunkHash>>,
+    corrupt_once: Mutex<BTreeSet<ChunkHash>>,
+    corrupt_always: Mutex<BTreeSet<ChunkHash>>,
+    fail_after: Mutex<Option<usize>>,
+    /// Makes concurrent fetches overlap observably: `(bound, total)`; every
+    /// fetch waits until `min(bound, fetches not yet done)` are live.
+    overlap: Mutex<Option<(usize, usize)>>,
+    done: AtomicUsize,
+    /// A fetch of this Chunk panics.
+    panic_on: Mutex<Option<ChunkHash>>,
+    live: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl FakeServer {
+    fn new(list: ChunkList, store: &MemoryChunkStore) -> FakeServer {
+        let mut server = FakeServer {
+            list: Mutex::new(list.clone()),
+            chunks: BTreeMap::new(),
+            fetches: Mutex::default(),
+            corrupt_once: Mutex::default(),
+            corrupt_always: Mutex::default(),
+            fail_after: Mutex::new(None),
+            overlap: Mutex::new(None),
+            done: AtomicUsize::new(0),
+            panic_on: Mutex::new(None),
+            live: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        };
+        server.publish(list, store);
+        server
+    }
+
+    /// Publishes a new Index version: its Chunks join the ones served.
+    fn publish(&mut self, list: ChunkList, store: &MemoryChunkStore) {
+        for h in store.list().unwrap() {
+            self.chunks.insert(h, store.get(&h).unwrap().unwrap());
+        }
+        *self.list.lock().unwrap() = list;
+    }
+
+    fn fetch_count(&self) -> usize {
+        self.fetches.lock().unwrap().len()
+    }
+
+    fn fetched(&self) -> Vec<ChunkHash> {
+        self.fetches.lock().unwrap().clone()
+    }
+
+    fn reset(&self) {
+        self.fetches.lock().unwrap().clear();
+    }
+
+    fn peak(&self) -> usize {
+        self.peak.load(Ordering::SeqCst)
+    }
+}
+
+impl ChunkListSource for FakeServer {
+    fn chunk_list(&self) -> Result<ChunkList, FetchError> {
+        Ok(self.list.lock().unwrap().clone())
+    }
+}
+
+impl ChunkFetcher for FakeServer {
+    fn fetch(&self, h: &ChunkHash) -> Result<Vec<u8>, FetchError> {
+        let now_live = self.live.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(now_live, Ordering::SeqCst);
+        if *self.panic_on.lock().unwrap() == Some(*h) {
+            panic!("the fetcher panics on {h}");
+        }
+        let overlap = *self.overlap.lock().unwrap();
+        if let Some((bound, total)) = overlap {
+            common::until("requests overlap up to the bound", || {
+                self.live.load(Ordering::SeqCst)
+                    >= bound.min(total - self.done.load(Ordering::SeqCst))
+            });
+        }
+        let result = {
+            let mut log = self.fetches.lock().unwrap();
+            if let Some(limit) = *self.fail_after.lock().unwrap()
+                && log.len() >= limit
+            {
+                Err(FetchError::Network("connection lost".into()))
+            } else {
+                log.push(*h);
+                let mut bytes = self.chunks[h].clone();
+                if self.corrupt_once.lock().unwrap().remove(h)
+                    || self.corrupt_always.lock().unwrap().contains(h)
+                {
+                    bytes = compressed(&bytes);
+                }
+                Ok(bytes)
+            }
+        };
+        self.live.fetch_sub(1, Ordering::SeqCst);
+        self.done.fetch_add(1, Ordering::SeqCst);
+        result
+    }
+}
+
+fn compressed(plain: &[u8]) -> Vec<u8> {
+    ruzstd::encoding::compress_to_vec(plain, ruzstd::encoding::CompressionLevel::Fastest)
+}
+
+fn cdc() -> ContentDefinedChunker {
+    ContentDefinedChunker::new(64, 256, 1024)
+}
+
+fn published(entries: Vec<locate64_core::Entry>) -> (ChunkList, MemoryChunkStore) {
+    let mut store = MemoryChunkStore::new();
+    let list = index_of(entries)
+        .export(&rules(&["/"], &[]))
+        .unwrap()
+        .chunk_into(&cdc(), &mut store)
+        .unwrap();
+    (list, store)
+}
+
+fn unique(list: &ChunkList) -> BTreeSet<ChunkHash> {
+    list.main().iter().map(|c| c.hash).collect()
+}
+
+/// A caller's sync loop, sequential: the engine does no I/O of its own, so a
+/// driver is just this (it also runs under wasm).
+fn run_with(
+    state: &SyncState,
+    server: &FakeServer,
+    store: &mut dyn ChunkStore,
+    folded: FoldedNames,
+    now: u64,
+    events: &mut Vec<SyncEvent>,
+) -> Result<SyncReport, SyncError> {
+    let list = server.chunk_list().map_err(SyncError::Source)?;
+    let mut plan = SyncPlan::new(list, &*store, folded)?;
+    events.push(plan.planned());
+    loop {
+        while !plan.missing().is_empty() {
+            for h in plan.missing() {
+                let bytes = server.fetch(&h).map_err(SyncError::Fetch)?;
+                events.push(match plan.accept(&h, bytes, store)? {
+                    Accepted::Stored { bytes } => SyncEvent::Fetched { bytes },
+                    Accepted::Rejected => SyncEvent::Rejected { hash: h },
+                    Accepted::AlreadyHad => unreachable!("only missing Chunks are fetched"),
+                });
+            }
+        }
+        match plan.finish(state, store, now)? {
+            Finished::Swapped(report) => {
+                events.push(SyncEvent::Swapped {
+                    index_version: report.index_version,
+                });
+                return Ok(report);
+            }
+            Finished::Repair { hashes, bytes } => events.push(SyncEvent::Repairing {
+                chunks: hashes.len(),
+                bytes,
+            }),
+            Finished::Incomplete(_) => unreachable!("everything missing was fetched"),
+        }
+    }
+}
+
+fn run(
+    state: &SyncState,
+    server: &FakeServer,
+    store: &mut dyn ChunkStore,
+    now: u64,
+) -> (Result<SyncReport, SyncError>, Vec<SyncEvent>) {
+    let mut events = Vec::new();
+    let result = run_with(state, server, store, FoldedNames::Include, now, &mut events);
+    (result, events)
+}
+
+fn bigger_tree() -> Vec<locate64_core::Entry> {
+    let mut t = tree();
+    for i in 0..600 {
+        t.push(file(&format!("/r/pub/more-{i:04}.dat"), i, 1));
+    }
+    t
+}
+
+#[test]
+fn a_second_sync_with_an_unchanged_list_fetches_nothing() {
+    let (list, served) = published(bigger_tree());
+    let server = FakeServer::new(list.clone(), &served);
+    let state = SyncState::new(source());
+    let mut store = MemoryChunkStore::new();
+    let (first, _) = run(&state, &server, &mut store, 100);
+    assert_eq!(first.unwrap().fetched_chunks, unique(&list).len());
+    server.reset();
+    let (second, _) = run(&state, &server, &mut store, 200);
+    let second = second.unwrap();
+    assert_eq!(server.fetch_count(), 0);
+    assert_eq!(second.fetched_chunks, 0);
+    assert_eq!(second.reused_chunks, unique(&list).len());
+    assert_eq!(state.last_synced(), Some(200));
+    assert_eq!(state.index_version(), Some(list.header().index_version));
+}
+
+#[test]
+fn after_a_small_change_only_the_new_chunks_are_fetched() {
+    let (before, served) = published(bigger_tree());
+    let mut server = FakeServer::new(before.clone(), &served);
+    let state = SyncState::new(source());
+    let mut store = MemoryChunkStore::new();
+    run(&state, &server, &mut store, 1).0.unwrap();
+    let mut changed = bigger_tree();
+    changed.push(file("/r/pub/zzz-new.dat", 1, 1));
+    let (after, served2) = published(changed);
+    server.publish(after.clone(), &served2);
+    server.reset();
+    run(&state, &server, &mut store, 2).0.unwrap();
+    let expected: BTreeSet<_> = unique(&after)
+        .difference(&unique(&before))
+        .copied()
+        .collect();
+    let got: BTreeSet<_> = server.fetched().into_iter().collect();
+    assert!(!expected.is_empty() && expected.len() < unique(&after).len() / 2);
+    assert_eq!(got, expected);
+    assert_eq!(server.fetch_count(), expected.len());
+}
+
+#[test]
+fn a_corrupted_chunk_is_rejected_and_fetched_again() {
+    let (list, served) = published(bigger_tree());
+    let server = FakeServer::new(list.clone(), &served);
+    let bad = list.main()[1].hash;
+    server.corrupt_once.lock().unwrap().insert(bad);
+    let state = SyncState::new(source());
+    let mut store = MemoryChunkStore::new();
+    let (result, events) = run(&state, &server, &mut store, 1);
+    result.unwrap();
+    assert_eq!(server.fetched().iter().filter(|h| **h == bad).count(), 2);
+    assert!(events.contains(&SyncEvent::Rejected { hash: bad }));
+    assert!(SyncedIndex::assemble(source(), &list, &store).is_ok());
+    assert!(state.current().is_some());
+}
+
+#[test]
+fn a_chunk_that_stays_corrupt_fails_the_sync_and_is_never_stored() {
+    let (list, served) = published(bigger_tree());
+    let server = FakeServer::new(list.clone(), &served);
+    let bad = list.main()[1].hash;
+    server.corrupt_always.lock().unwrap().insert(bad);
+    let state = SyncState::new(source());
+    let mut store = MemoryChunkStore::new();
+    let (result, _) = run(&state, &server, &mut store, 1);
+    assert!(matches!(result, Err(SyncError::CorruptChunk(h)) if h == bad));
+    assert!(!store.has(&bad).unwrap());
+    assert!(state.current().is_none());
+}
+
+#[test]
+fn an_interrupted_sync_resumes_without_fetching_stored_chunks_again() {
+    let (list, served) = published(bigger_tree());
+    let server = FakeServer::new(list.clone(), &served);
+    let total = unique(&list).len();
+    assert!(total > 6);
+    *server.fail_after.lock().unwrap() = Some(total / 2);
+    let state = SyncState::new(source());
+    let mut store = MemoryChunkStore::new();
+    let (first, _) = run(&state, &server, &mut store, 1);
+    assert!(matches!(
+        first,
+        Err(SyncError::Fetch(FetchError::Network(_)))
+    ));
+    assert_eq!(store.list().unwrap().len(), total / 2);
+    *server.fail_after.lock().unwrap() = None;
+    let before = server.fetched();
+    run(&state, &server, &mut store, 2).0.unwrap();
+    let after = server.fetched();
+    assert_eq!(after.len(), total);
+    assert!(after[before.len()..].iter().all(|h| !before.contains(h)));
+}
+
+#[test]
+fn a_failed_sync_keeps_the_previous_synced_index_and_readers_are_undisturbed_by_a_swap() {
+    let (before, served) = published(bigger_tree());
+    let mut server = FakeServer::new(before.clone(), &served);
+    let state = SyncState::new(source());
+    let mut store = MemoryChunkStore::new();
+    run(&state, &server, &mut store, 1).0.unwrap();
+    let held = state.current().unwrap();
+    let count = |s: &SyncedIndex| search(s.index(), "zzz-new", &SearchOptions::default()).len();
+    assert_eq!(count(&held), 0);
+
+    let mut changed = bigger_tree();
+    changed.push(file("/r/pub/zzz-new.dat", 1, 1));
+    let (after, served2) = published(changed);
+    server.publish(after, &served2);
+    *server.fail_after.lock().unwrap() = Some(0);
+    assert!(run(&state, &server, &mut store, 2).0.is_err());
+    assert!(std::sync::Arc::ptr_eq(&held, &state.current().unwrap()));
+    assert_eq!(state.last_synced(), Some(1));
+    assert_eq!(count(&state.current().unwrap()), 0);
+
+    *server.fail_after.lock().unwrap() = None;
+    run(&state, &server, &mut store, 3).0.unwrap();
+    assert_eq!(count(&held), 0);
+    assert_eq!(count(&state.current().unwrap()), 1);
+    assert_eq!(state.last_synced(), Some(3));
+}
+
+#[test]
+fn an_export_that_cannot_be_assembled_keeps_the_previous_index() {
+    let (before, served) = published(bigger_tree());
+    let mut server = FakeServer::new(before, &served);
+    let state = SyncState::new(source());
+    let mut store = MemoryChunkStore::new();
+    run(&state, &server, &mut store, 1).0.unwrap();
+    let held = state.current().unwrap();
+    // a list whose header claims more Entries than its Chunks hold
+    let (good, served2) = published(vec![dir("/r", 1), file("/r/a", 1, 1)]);
+    let mut header = good.header().clone();
+    header.entry_count += 5;
+    server.publish(ChunkList::new(header, good.main().to_vec()), &served2);
+    let (result, _) = run(&state, &server, &mut store, 2);
+    assert!(matches!(result, Err(SyncError::Assemble(_))));
+    assert!(std::sync::Arc::ptr_eq(&held, &state.current().unwrap()));
+}
+
+#[test]
+fn damaged_stored_chunks_are_all_found_at_once_and_progress_still_adds_up() {
+    let (list, served) = published(bigger_tree());
+    let server = FakeServer::new(list.clone(), &served);
+    let total = unique(&list).len();
+    let mut store = served.clone();
+    let hashes: Vec<_> = unique(&list).into_iter().collect();
+    // one missing (planned as needed), two damaged (found only at assembly)
+    store.delete(&hashes[0]).unwrap();
+    store.put(hashes[1], compressed(b"not it")).unwrap();
+    store.put(hashes[2], compressed(b"nor this")).unwrap();
+    let state = SyncState::new(source());
+    let (result, events) = run(&state, &server, &mut store, 1);
+    let report = result.unwrap();
+    assert_eq!(server.fetch_count(), 3);
+    let repairs: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, SyncEvent::Repairing { .. }))
+        .collect();
+    assert_eq!(repairs.len(), 1, "one round, not one per Chunk");
+    let by_hash: BTreeMap<_, _> = list
+        .main()
+        .iter()
+        .map(|c| (c.hash, c.compressed_len))
+        .collect();
+    let SyncEvent::Planned {
+        needed_chunks,
+        reused_chunks,
+        ..
+    } = events[0]
+    else {
+        panic!("first event is Planned")
+    };
+    assert_eq!((needed_chunks, reused_chunks), (1, total - 1));
+    assert_eq!(
+        repairs[0],
+        &SyncEvent::Repairing {
+            chunks: 2,
+            bytes: by_hash[&hashes[1]] + by_hash[&hashes[2]],
+        }
+    );
+    let fetched = events
+        .iter()
+        .filter(|e| matches!(e, SyncEvent::Fetched { .. }))
+        .count();
+    assert_eq!(fetched, needed_chunks + 2);
+    assert_eq!(report.fetched_chunks, 3);
+    assert_eq!(report.reused_chunks, total - 3);
+    assert_eq!(
+        report.fetched_bytes + report.reused_bytes,
+        by_hash.values().sum::<u64>()
+    );
+}
+
+#[test]
+fn garbage_collection_removes_what_no_live_list_names() {
+    let (before, served) = published(bigger_tree());
+    let mut server = FakeServer::new(before.clone(), &served);
+    let state = SyncState::new(source());
+    let mut store = MemoryChunkStore::new();
+    run(&state, &server, &mut store, 1).0.unwrap();
+    let (small, small_served) = published(vec![dir("/q", 1), file("/q/only-here.dat", 1, 1)]);
+    let other = SyncState::new(SyncedSource::new(SERVER, "other"));
+    run(
+        &other,
+        &FakeServer::new(small.clone(), &small_served),
+        &mut store,
+        1,
+    )
+    .0
+    .unwrap();
+
+    let (after, served2) = published(vec![dir("/r", 1), file("/r/a", 1, 1)]);
+    server.publish(after.clone(), &served2);
+    run(&state, &server, &mut store, 2).0.unwrap();
+    // nothing is collected by a sync itself
+    assert!(unique(&before).iter().all(|h| store.has(h).unwrap()));
+
+    let live: BTreeSet<_> = state
+        .live_hashes()
+        .into_iter()
+        .chain(other.live_hashes())
+        .collect();
+    let removed = collect_garbage(&mut store, live.iter().copied(), Duration::ZERO);
+    let keep: BTreeSet<_> = unique(&after).union(&unique(&small)).copied().collect();
+    let have: BTreeSet<_> = store.list().unwrap().into_iter().collect();
+    assert_eq!(have, keep);
+    assert_eq!(removed, unique(&before).difference(&keep).count());
+    assert!(removed > 0);
+    assert_eq!(collect_garbage(&mut store, live, Duration::ZERO), 0);
+}
+
+#[test]
+fn an_unknown_export_format_fails_with_a_fluent_coded_error_before_any_fetch() {
+    let (before, served) = published(bigger_tree());
+    let mut server = FakeServer::new(before, &served);
+    let state = SyncState::new(source());
+    let mut store = MemoryChunkStore::new();
+    run(&state, &server, &mut store, 1).0.unwrap();
+    let held = state.current().unwrap();
+    let (list, served2) = published(vec![dir("/r", 1)]);
+    let mut header = list.header().clone();
+    header.format_version = 2;
+    server.publish(ChunkList::new(header, list.main().to_vec()), &served2);
+    server.reset();
+    let (result, _) = run(&state, &server, &mut store, 2);
+    let err = result.unwrap_err();
+    assert!(matches!(err, SyncError::UnsupportedFormat { version: 2 }));
+    let message = err.message();
+    assert_eq!(message.id, "sync-error-unsupported-format");
+    assert_eq!(
+        message.args,
+        [("version", locate64_core::MessageArg::Number(2))]
+    );
+    assert_eq!(server.fetch_count(), 0);
+    assert!(std::sync::Arc::ptr_eq(&held, &state.current().unwrap()));
+}
+
+#[test]
+fn fetch_failures_are_told_apart_in_their_messages() {
+    let id = |e: SyncError| e.message().id;
+    assert_eq!(
+        id(SyncError::Fetch(FetchError::Network("x".into()))),
+        "sync-error-fetch"
+    );
+    assert_eq!(
+        id(SyncError::Source(FetchError::Network("x".into()))),
+        "sync-error-source"
+    );
+    assert_eq!(
+        id(SyncError::Source(FetchError::AccessWithdrawn)),
+        "sync-error-access-withdrawn"
+    );
+    assert_eq!(
+        id(SyncError::Fetch(FetchError::VersionGone)),
+        "sync-error-version-gone"
+    );
+}
+
+#[test]
+fn skipping_folded_names_fetches_only_the_main_stream() {
+    let r = rules(&["/"], &[]);
+    let mut store = MemoryChunkStore::new();
+    let list = transformed(accented_tree(), ASCII)
+        .export(&r)
+        .unwrap()
+        .chunk_into(&cdc(), &mut store)
+        .unwrap();
+    assert!(list.folded().is_some());
+    let server = FakeServer::new(list.clone(), &store);
+    let state = SyncState::new(source());
+    let mut mine = MemoryChunkStore::new();
+    run_with(
+        &state,
+        &server,
+        &mut mine,
+        FoldedNames::Skip,
+        1,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let fetched: BTreeSet<_> = server.fetched().into_iter().collect();
+    assert_eq!(fetched, unique(&list));
+    assert!(state.current().unwrap().folded_names_not_synced());
+}
+
+#[test]
+fn a_chunk_the_plan_no_longer_waits_for_is_not_taken_again_and_one_it_never_listed_is_refused() {
+    let (list, served) = published(bigger_tree());
+    let mut store = MemoryChunkStore::new();
+    let mut plan = SyncPlan::new(list.clone(), &store, FoldedNames::Include).unwrap();
+    let h = plan.missing()[0];
+    let bytes = served.get(&h).unwrap().unwrap();
+    assert!(matches!(
+        plan.accept(&h, bytes.clone(), &mut store),
+        Ok(Accepted::Stored { .. })
+    ));
+    let before = plan.report().clone();
+    // a second answer for it (even a corrupt one) changes nothing
+    assert_eq!(
+        plan.accept(&h, vec![1, 2, 3], &mut store).unwrap(),
+        Accepted::AlreadyHad
+    );
+    assert_eq!(
+        plan.accept(&h, bytes, &mut store).unwrap(),
+        Accepted::AlreadyHad
+    );
+    assert_eq!(plan.report(), &before);
+    let stranger = ChunkHash::of(b"not in the list");
+    assert!(matches!(
+        plan.accept(&stranger, vec![], &mut store),
+        Err(SyncError::NotInList(x)) if x == stranger
+    ));
+}
+
+#[test]
+fn a_finished_plan_refuses_further_use() {
+    let (list, served) = published(bigger_tree());
+    let server = FakeServer::new(list.clone(), &served);
+    let state = SyncState::new(source());
+    let mut store = MemoryChunkStore::new();
+    let mut plan = SyncPlan::new(list, &store, FoldedNames::Include).unwrap();
+    for h in plan.missing() {
+        plan.accept(&h, server.fetch(&h).unwrap(), &mut store)
+            .unwrap();
+    }
+    assert!(matches!(
+        plan.finish(&state, &mut store, 1),
+        Ok(Finished::Swapped(_))
+    ));
+    let h = *served.list().unwrap().first().unwrap();
+    let bytes = served.get(&h).unwrap().unwrap();
+    assert!(matches!(
+        plan.accept(&h, bytes, &mut store),
+        Err(SyncError::Finished)
+    ));
+    assert!(matches!(
+        plan.finish(&state, &mut store, 2),
+        Err(SyncError::Finished)
+    ));
+    assert_eq!(state.last_synced(), Some(1));
+}
+
+#[test]
+fn a_chunk_in_both_streams_is_planned_fetched_and_counted_once() {
+    let (list, served) = published(bigger_tree());
+    let mut header = list.header().clone();
+    header.transform_id = Some("t".into());
+    let twice = ChunkList::new(header, list.main().to_vec()).with_folded(list.main().to_vec());
+    let mut store = MemoryChunkStore::new();
+    let mut plan = SyncPlan::new(twice, &store, FoldedNames::Include).unwrap();
+    let SyncEvent::Planned {
+        needed_chunks,
+        needed_bytes,
+        ..
+    } = plan.planned()
+    else {
+        panic!()
+    };
+    assert_eq!(needed_chunks, unique(&list).len());
+    assert_eq!(needed_bytes, list.main_size() - duplicates_size(&list));
+    for h in plan.missing() {
+        plan.accept(&h, served.get(&h).unwrap().unwrap(), &mut store)
+            .unwrap();
+    }
+    assert_eq!(plan.report().fetched_chunks, unique(&list).len());
+    assert!(plan.missing().is_empty());
+}
+
+/// Bytes the list counts for Chunks it repeats.
+fn duplicates_size(list: &ChunkList) -> u64 {
+    let mut seen = BTreeSet::new();
+    list.main()
+        .iter()
+        .filter(|c| !seen.insert(c.hash))
+        .map(|c| c.compressed_len)
+        .sum()
+}
+
+/// A store whose reads of one Chunk always come back damaged.
+struct LyingStore(MemoryChunkStore, ChunkHash);
+
+impl ChunkStore for LyingStore {
+    fn has(&self, h: &ChunkHash) -> Result<bool, locate64_core::ChunkStoreError> {
+        self.0.has(h)
+    }
+    fn get(&self, h: &ChunkHash) -> Result<Option<Vec<u8>>, locate64_core::ChunkStoreError> {
+        if *h == self.1 {
+            return Ok(Some(compressed(b"damaged")));
+        }
+        self.0.get(h)
+    }
+    fn put(&mut self, h: ChunkHash, b: Vec<u8>) -> Result<(), locate64_core::ChunkStoreError> {
+        self.0.put(h, b)
+    }
+    fn delete(&mut self, h: &ChunkHash) -> Result<(), locate64_core::ChunkStoreError> {
+        self.0.delete(h)
+    }
+    fn list(&self) -> Result<Vec<ChunkHash>, locate64_core::ChunkStoreError> {
+        self.0.list()
+    }
+    fn list_idle(&self, i: Duration) -> Result<Vec<ChunkHash>, locate64_core::ChunkStoreError> {
+        self.0.list_idle(i)
+    }
+}
+
+#[test]
+fn a_store_that_keeps_returning_damaged_bytes_runs_out_of_repair_rounds() {
+    let (list, served) = published(bigger_tree());
+    let server = FakeServer::new(list.clone(), &served);
+    let mut store = LyingStore(MemoryChunkStore::new(), list.main()[0].hash);
+    let state = SyncState::new(source());
+    let mut plan = SyncPlan::new(list, &store, FoldedNames::Include).unwrap();
+    let mut repairs = 0;
+    let result = loop {
+        for h in plan.missing() {
+            plan.accept(&h, server.fetch(&h).unwrap(), &mut store)
+                .unwrap();
+        }
+        match plan.finish(&state, &mut store, 1) {
+            Ok(Finished::Repair { .. }) => repairs += 1,
+            other => break other,
+        }
+    };
+    assert_eq!(repairs, 2);
+    assert!(matches!(
+        result,
+        Err(SyncError::Assemble(AssembleError::CorruptChunk(_)))
+    ));
+    assert!(state.current().is_none());
+}
+
+#[test]
+fn chunks_of_the_folded_stream_are_collected_once_the_database_syncs_without_it() {
+    let r = rules(&["/"], &[]);
+    let mut served = MemoryChunkStore::new();
+    let list = transformed(accented_tree(), ASCII)
+        .export(&r)
+        .unwrap()
+        .chunk_into(&cdc(), &mut served)
+        .unwrap();
+    let folded: BTreeSet<_> = list.folded().unwrap().iter().map(|c| c.hash).collect();
+    let main = unique(&list);
+    let only_folded: BTreeSet<_> = folded.difference(&main).copied().collect();
+    assert!(!only_folded.is_empty());
+    let server = FakeServer::new(list, &served);
+    let state = SyncState::new(source());
+    let mut store = MemoryChunkStore::new();
+    run_with(
+        &state,
+        &server,
+        &mut store,
+        FoldedNames::Include,
+        1,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        collect_garbage(&mut store, state.live_hashes(), Duration::ZERO),
+        0
+    );
+    run_with(
+        &state,
+        &server,
+        &mut store,
+        FoldedNames::Skip,
+        2,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        collect_garbage(&mut store, state.live_hashes(), Duration::ZERO),
+        only_folded.len()
+    );
+    let have: BTreeSet<_> = store.list().unwrap().into_iter().collect();
+    assert_eq!(have, main);
+}
+
+#[cfg(feature = "native")]
+mod native {
+    use super::*;
+    use locate64_core::{DirChunkStore, SyncOptions, sync};
+
+    fn drive(
+        state: &SyncState,
+        server: &FakeServer,
+        store: &mut dyn ChunkStore,
+        bound: usize,
+        now: u64,
+    ) -> (Result<SyncReport, SyncError>, Vec<SyncEvent>) {
+        let mut events = Vec::new();
+        let result = sync(
+            state,
+            server,
+            server,
+            store,
+            SyncOptions::new().max_in_flight(bound),
+            now,
+            &mut |e| events.push(e),
+        );
+        (result, events)
+    }
+
+    #[test]
+    fn the_driver_runs_requests_concurrently_but_never_beyond_the_bound() {
+        let (list, served) = published(bigger_tree());
+        let total = unique(&list).len();
+        assert!(total > 8);
+        let server = FakeServer::new(list.clone(), &served);
+        *server.overlap.lock().unwrap() = Some((3, total));
+        let state = SyncState::new(source());
+        let mut store = MemoryChunkStore::new();
+        let (result, events) = drive(&state, &server, &mut store, 3, 1);
+        let report = result.unwrap();
+        assert_eq!(server.peak(), 3);
+        assert_eq!(report.fetched_chunks, total);
+        let bytes: u64 = events
+            .iter()
+            .filter_map(|e| match e {
+                SyncEvent::Fetched { bytes } => Some(*bytes),
+                _ => None,
+            })
+            .sum();
+        let SyncEvent::Planned {
+            needed_bytes,
+            needed_chunks,
+            ..
+        } = events[0]
+        else {
+            panic!()
+        };
+        assert_eq!((needed_chunks, needed_bytes), (total, bytes));
+        assert!(matches!(events.last(), Some(SyncEvent::Swapped { .. })));
+        assert!(state.current().is_some());
+    }
+
+    #[test]
+    fn a_bound_of_one_fetches_one_chunk_at_a_time() {
+        let (list, served) = published(bigger_tree());
+        let total = unique(&list).len();
+        let server = FakeServer::new(list, &served);
+        *server.overlap.lock().unwrap() = Some((1, total));
+        let state = SyncState::new(source());
+        drive(&state, &server, &mut MemoryChunkStore::new(), 1, 1)
+            .0
+            .unwrap();
+        assert_eq!(server.peak(), 1);
+    }
+
+    #[test]
+    fn a_failure_in_the_driver_keeps_what_arrived_and_the_previous_state() {
+        let (list, served) = published(bigger_tree());
+        let server = FakeServer::new(list.clone(), &served);
+        let total = unique(&list).len();
+        *server.fail_after.lock().unwrap() = Some(total / 2);
+        let state = SyncState::new(source());
+        let mut store = MemoryChunkStore::new();
+        let (first, _) = drive(&state, &server, &mut store, 4, 1);
+        assert!(matches!(first, Err(SyncError::Fetch(_))));
+        assert_eq!(store.list().unwrap().len(), total / 2);
+        assert!(state.current().is_none());
+        *server.fail_after.lock().unwrap() = None;
+        drive(&state, &server, &mut store, 4, 2).0.unwrap();
+        assert_eq!(server.fetch_count(), total);
+    }
+
+    #[test]
+    fn the_driver_refetches_a_corrupted_chunk() {
+        let (list, served) = published(bigger_tree());
+        let server = FakeServer::new(list.clone(), &served);
+        let bad = list.main()[1].hash;
+        server.corrupt_once.lock().unwrap().insert(bad);
+        let state = SyncState::new(source());
+        let (result, events) = drive(&state, &server, &mut MemoryChunkStore::new(), 4, 1);
+        result.unwrap();
+        assert!(events.contains(&SyncEvent::Rejected { hash: bad }));
+    }
+
+    #[test]
+    fn a_panicking_fetcher_fails_the_sync_instead_of_hanging_it() {
+        let (list, served) = published(bigger_tree());
+        let bad = list.main()[3].hash;
+        let server = std::sync::Arc::new(FakeServer::new(list, &served));
+        *server.panic_on.lock().unwrap() = Some(bad);
+        let state = std::sync::Arc::new(SyncState::new(source()));
+        let outcome = std::sync::Arc::new(Mutex::new(None));
+        let (s2, st2, o2) = (server.clone(), state.clone(), outcome.clone());
+        std::thread::spawn(move || {
+            let result = drive(&st2, &s2, &mut MemoryChunkStore::new(), 3, 1).0;
+            *o2.lock().unwrap() = Some(result);
+        });
+        common::until("the sync returns", || outcome.lock().unwrap().is_some());
+        let result = outcome.lock().unwrap().take().unwrap();
+        assert!(matches!(
+            result,
+            Err(SyncError::Fetch(FetchError::Network(why))) if why == "fetcher panicked"
+        ));
+        assert!(state.current().is_none());
+    }
+
+    fn bytes_for(plain: &[u8]) -> (ChunkHash, Vec<u8>) {
+        (ChunkHash::of(plain), compressed(plain))
+    }
+
+    #[test]
+    fn chunks_persist_across_opens_and_are_listed_and_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, stored) = bytes_for(b"hello chunk");
+        {
+            let mut s = DirChunkStore::open(dir.path()).unwrap();
+            assert!(!s.has(&h).unwrap());
+            s.put(h, stored.clone()).unwrap();
+        }
+        let mut s = DirChunkStore::open(dir.path()).unwrap();
+        assert!(s.has(&h).unwrap());
+        assert_eq!(s.get(&h).unwrap(), Some(stored));
+        assert_eq!(s.list().unwrap(), vec![h]);
+        s.delete(&h).unwrap();
+        assert!(!s.has(&h).unwrap());
+        assert_eq!(s.get(&h).unwrap(), None);
+        s.delete(&h).unwrap();
+    }
+
+    #[test]
+    fn a_put_leaves_no_partial_file_and_no_leftover_temporary() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, stored) = bytes_for(b"x");
+        let mut s = DirChunkStore::open(dir.path()).unwrap();
+        s.put(h, stored).unwrap();
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, vec![h.to_hex()]);
+    }
+
+    #[test]
+    fn open_removes_only_temporaries_idle_past_the_grace_and_list_keeps_canonical_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join(".abc.tmp.1.2");
+        std::fs::write(&tmp, b"partial").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), b"mine").unwrap();
+        let (h, stored) = bytes_for(b"canonical");
+        // an uppercase spelling of a hash is not the store's file
+        std::fs::write(dir.path().join(h.to_hex().to_uppercase()), &stored).unwrap();
+        let s = DirChunkStore::open(dir.path()).unwrap();
+        assert!(
+            tmp.exists(),
+            "a fresh temporary may be another process's write"
+        );
+        assert!(dir.path().join("notes.txt").exists());
+        assert!(s.list().unwrap().is_empty());
+        DirChunkStore::open_with_grace(dir.path(), Duration::ZERO).unwrap();
+        assert!(!tmp.exists());
+        assert!(dir.path().join("notes.txt").exists());
+    }
+
+    #[test]
+    fn a_damaged_file_is_found_at_assembly_and_refetched() {
+        let dir = tempfile::tempdir().unwrap();
+        let (list, served) = published(bigger_tree());
+        let server = FakeServer::new(list.clone(), &served);
+        let state = SyncState::new(source());
+        let mut store = DirChunkStore::open(dir.path()).unwrap();
+        drive(&state, &server, &mut store, 4, 1).0.unwrap();
+        let victim = list.main()[2].hash;
+        std::fs::write(dir.path().join(victim.to_hex()), b"damaged").unwrap();
+        server.reset();
+        let mut store = DirChunkStore::open(dir.path()).unwrap();
+        let fresh = SyncState::new(source());
+        drive(&fresh, &server, &mut store, 4, 2).0.unwrap();
+        assert_eq!(server.fetched(), vec![victim]);
+        assert!(fresh.current().is_some());
+    }
+
+    #[test]
+    fn two_states_alternately_syncing_into_one_directory_survive_the_owners_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = DirChunkStore::open(dir.path()).unwrap();
+        let (a1, a1s) = published(bigger_tree());
+        let mut a_server = FakeServer::new(a1.clone(), &a1s);
+        let (b1, b1s) = published(vec![common::dir("/q", 1), file("/q/b.dat", 1, 1)]);
+        let b_server = FakeServer::new(b1.clone(), &b1s);
+        let a = SyncState::new(source());
+        let b = SyncState::new(SyncedSource::new(SERVER, "b"));
+        drive(&a, &a_server, &mut store, 4, 1).0.unwrap();
+        drive(&b, &b_server, &mut store, 4, 1).0.unwrap();
+        let mut changed = bigger_tree();
+        changed.push(file("/r/pub/zzz-new.dat", 1, 1));
+        let (a2, a2s) = published(changed);
+        a_server.publish(a2.clone(), &a2s);
+        drive(&a, &a_server, &mut store, 4, 2).0.unwrap();
+        let live: Vec<_> = a.live_hashes().into_iter().chain(b.live_hashes()).collect();
+        let removed = collect_garbage(&mut store, live, Duration::ZERO);
+        assert!(removed > 0);
+        let keep: BTreeSet<_> = unique(&a2).union(&unique(&b1)).copied().collect();
+        let have: BTreeSet<_> = store.list().unwrap().into_iter().collect();
+        assert_eq!(have, keep);
+        // both still assemble from what is left
+        for (state, list) in [(&a, &a2), (&b, &b1)] {
+            assert!(SyncedIndex::assemble(state.source().clone(), list, &store).is_ok());
+        }
+    }
+
+    #[test]
+    fn collection_spares_chunks_younger_than_the_grace_period() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = DirChunkStore::open(dir.path()).unwrap();
+        let (h, stored) = bytes_for(b"just written by another sync");
+        store.put(h, stored).unwrap();
+        assert_eq!(collect_garbage(&mut store, [], DEFAULT_GC_GRACE), 0);
+        assert!(store.has(&h).unwrap());
+        assert_eq!(collect_garbage(&mut store, [], Duration::ZERO), 1);
+        assert!(!store.has(&h).unwrap());
+    }
 }

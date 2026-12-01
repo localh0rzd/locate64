@@ -4,11 +4,24 @@
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] A second sync with an unchanged Chunk list fetches nothing; after a small change it fetches only the new Chunks
-- [ ] A corrupted Chunk is rejected and refetched; a sync interrupted halfway resumes without refetching stored Chunks
-- [ ] A failure at any step leaves the previous Synced index searchable; readers holding it are undisturbed by a swap
-- [ ] Chunks no Synced index references are removed from the store after a successful sync
-- [ ] Concurrency never exceeds the configured bound; progress events add up
-- [ ] An unknown Export format version fails with a Fluent-coded error
+- [x] A second sync with an unchanged Chunk list fetches nothing; after a small change it fetches only the new Chunks
+- [x] A corrupted Chunk is rejected and refetched; a sync interrupted halfway resumes without refetching stored Chunks
+- [x] A failure at any step leaves the previous Synced index searchable; readers holding it are undisturbed by a swap
+- [x] Chunks no Synced index references are removed from the store after a successful sync
+- [x] Concurrency never exceeds the configured bound; progress events add up
+- [x] An unknown Export format version fails with a Fluent-coded error
+
+## Comments
+
+- Design (revised after review): the engine is sans-IO, in `crates/locate64-core/src/chunk_sync.rs`. The caller owns I/O and concurrency, so a wasm Worker can fetch with `Promise.all` and a native client with threads. `SyncPlan::new(list, store, folded)` checks the format (before any fetch) and counts what the store has; `plan.missing()` names the hashes to fetch; `plan.accept(hash, bytes, store)` verifies against the list and stores (`Accepted::Stored` or `Rejected`, `CorruptChunk` after 3 bad answers); `plan.finish(state, store, now)` assembles and swaps, returning `Swapped(report)`, `Incomplete(hashes)` or `Repair{hashes, bytes}`. On a failed assembly caused by stored Chunks, `finish` scans the whole store set once and names every bad Chunk in a single `Repair` (not one assembly per Chunk); at most 2 repair rounds. `now` is only an argument of `finish` (and of the driver).
+- Driver: `sync(state, source, fetcher, store, SyncOptions, now, progress)` (native only) fetches on up to `max_in_flight` threads (std::thread::scope, an mpsc job channel, accept on the calling thread, so the store needs no lock). After the first failure no new request starts; running ones finish and are stored. Tests drive the plan with their own sequential loop (also run under wasm32-wasip1) and test the driver's bound with a fake that counts live requests in an atomic: peak <= bound and peak > 1 (5 ms delay makes requests overlap), and bound 1 gives peak 1.
+- Events: `Planned`, `Fetched`, `Rejected`, `Repairing{chunks, bytes}` (chunks counted as reused move to needed; fetched = needed + repaired, reused is reduced; asserted in the repair test), `Swapped`.
+- GC is no longer part of `sync`: `collect_garbage(store, live_hashes, grace) -> removed` is for the store's owner (tickets 08/09), called with `SyncState::live_hashes()` of every state using the store (the Chunks it was synced with: a Database synced with `FoldedNames::Skip` does not keep its Folded Chunks alive). It only removes Chunks idle for `grace` (`DEFAULT_GC_GRACE` 1 h; `ChunkStore::list_idle`, by mtime; a store shared between processes or tabs must honour it; the trait has no default, the memory store returns all). Chosen over a lock file: it works for a wasm-free store, needs no lock lifetime or stale-lock handling, and a Chunk collected despite a running sync is found missing at `finish` and refetched by the repair step, so the worst case is a refetch, never a broken index. `DirChunkStore::open` likewise removes only temporary files idle for 1 h (`open_with_grace` is a `#[doc(hidden)]` test hook).
+- `FetchError` is an enum: `Network(String)`, `AccessWithdrawn`, `VersionGone`, each with its own message id for ticket 06 (`sync-error-access-withdrawn`, `-version-gone`; Network maps to `-source` or `-fetch`). Not done: "unchanged" from `ChunkListSource` (ticket 06 can add it with the 304 path).
+- Messages: `SyncError::message()` ids `sync-error-{source,unsupported-format,fetch,corrupt-chunk,store,export,access-withdrawn,version-gone}`, in en and de in `web/src/lib/messages.ts` and in English in the GUI `message_text` (test `every_sync_error_message_has_english_text`). `SyncError::Store` documents an I/O failure of the store itself.
+- `DirChunkStore`: write to a temp file, fsync, rename, fsync the directory (Unix). `get` returns bytes unverified (documented on `ChunkStore`): `accept` verifies on arrival and assembly verifies on read, so a damaged file is caught there and repaired, with no extra decompression and no size cap. `list` keeps only canonical lowercase hex names.
+- Not done: OPFS store (ticket 10), HTTP fetcher (06), persisting "last synced" and the Index version (08; `SyncState` is in memory).
+- Second review: a panicking fetcher is caught in the driver's worker (`catch_unwind`) and becomes `FetchError::Network("fetcher panicked")` (test runs `sync` on a thread and waits with `until`). `accept` returns `Accepted::AlreadyHad` for a wanted Chunk it no longer waits for, `SyncError::NotInList(hash)` for one the list does not name, and `SyncError::Finished` after the swap (the latter two are caller bugs and use the generic `sync-error-export` message, so no new ids). A repaired Chunk is only subtracted from "reused" if this plan did not fetch it itself. `ChunkRef::open` is the one decompress-and-verify check, used by assembly and the plan. Tests wait on observable overlap (the fake's fetches wait via `until` for `min(bound, remaining)` live requests, then `peak == bound`), no fixed sleeps.
+- Done (2026-12-01): two review rounds; redesigned as a sans-IO `SyncPlan` with a native threaded driver, owner-called `collect_garbage` with an idle grace, panic-safe driver workers. Core (incl. wasm32-wasip1 export tests), GUI and web tests pass, fmt clean.

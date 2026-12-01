@@ -488,3 +488,24 @@ fn out_of_range_times_still_show_something() {
     );
     assert_eq!(date_time_text(-1, en, &ny), "12/31/1969 06:59 PM");
 }
+
+#[test]
+fn every_sync_error_message_has_english_text() {
+    use locate64_core::{Message, MessageArg};
+    for id in [
+        "sync-error-source",
+        "sync-error-fetch",
+        "sync-error-corrupt-chunk",
+        "sync-error-store",
+        "sync-error-export",
+        "sync-error-access-withdrawn",
+        "sync-error-version-gone",
+    ] {
+        assert_ne!(message_text(&Message::plain(id)), id, "{id}");
+    }
+    let text = message_text(&Message {
+        id: "sync-error-unsupported-format",
+        args: vec![("version", MessageArg::Number(7))],
+    });
+    assert!(text.contains('7') && text.contains("newer"), "{text}");
+}

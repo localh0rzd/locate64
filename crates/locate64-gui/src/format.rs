@@ -697,6 +697,19 @@ pub fn message_text(message: &Message) -> String {
         "saved-search-unavailable" => "That Saved search no longer exists.".into(),
         "saved-search-save-failed" => "The Saved search could not be saved.".into(),
         "saved-search-skipped" => "Some Saved searches could not be used.".into(),
+        "sync-error-source" => "The Server's Chunk list could not be fetched.".into(),
+        "sync-error-unsupported-format" => format!(
+            "This Server's Export format (version {}) needs a newer locate64.",
+            arg_text(&message.args, "version")
+        ),
+        "sync-error-fetch" => "Fetching from the Server failed. Chunks already fetched are kept.".into(),
+        "sync-error-corrupt-chunk" => {
+            "A Chunk fetched from the Server was damaged and stayed damaged after retries.".into()
+        }
+        "sync-error-store" => "The local Chunk store could not be read or written.".into(),
+        "sync-error-export" => "The Synced index could not be assembled from its Chunks.".into(),
+        "sync-error-access-withdrawn" => "The Server no longer lets you sync this Database.".into(),
+        "sync-error-version-gone" => "The Index version is no longer on the Server. Sync again.".into(),
         "cheat-path" => "Path contains the text".into(),
         "cheat-ext" => "File extension".into(),
         "cheat-type" => "Entry type: file, dir or link".into(),
