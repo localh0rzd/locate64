@@ -48,6 +48,28 @@ volumes:
 (Adapted from the `locate64` service in `examples/*/compose.yaml`, without the
 proxy settings.)
 
+- **Video thumbnails: the `-ffmpeg` variant.** The plain image has no ffmpeg,
+  so video files get no thumbnail (the Server logs
+  `ffmpeg not found or not working ...` once at start-up). The `-ffmpeg` tag
+  (once published) is the same image plus ffmpeg at `/usr/local/bin/ffmpeg`
+  (277 MB against 46 MB for the plain image on amd64, as `docker image ls`
+  reports). It turns video thumbnails on, and start-up logs
+  `ffmpeg found: ...`; the Server behaves the same otherwise. Build it from the
+  Dockerfile with `--target ffmpeg`. Its base is `distroless/cc-debian12` (glibc,
+  still no shell) rather than `distroless/static`, because this ffmpeg links
+  glibc dynamically.
+  The ffmpeg is the LGPL build of the FFmpeg 8.1 branch
+  (commit `n8.1.3-27-g8dca1586f4`) from BtbN/FFmpeg-Builds
+  (<https://github.com/BtbN/FFmpeg-Builds>), taken from the release
+  `autobuild-2026-10-31-12-59` (a month-end autobuild, which BtbN keeps) and
+  verified by SHA-256 in the Dockerfile for amd64 and arm64. The checksum
+  guarantees integrity, not availability: if the asset is ever removed the build
+  fails and the Dockerfile needs a newer release and checksums. FFmpeg's source
+  is at <https://github.com/FFmpeg/FFmpeg> (tag `n8.1.3`, plus the commits up
+  to `8dca1586f4`). It is licensed under the LGPLv2.1 or later; the image
+  carries the licence text and the source reference in `/usr/share/doc/ffmpeg/`
+  (`LICENSE.txt`, `SOURCE`; the archive has no other licence files). The Server
+  only runs it as a separate process.
 - **Stop timeout of at least 30 seconds.** On `docker stop` the Server stops
   accepting connections, lets in-progress requests and Updates finish for
   `LOCATE64_SHUTDOWN_GRACE_SECONDS` (default 10) and exits. The stop timeout is

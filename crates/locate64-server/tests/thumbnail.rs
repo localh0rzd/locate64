@@ -574,13 +574,15 @@ async fn without_ffmpeg_a_video_has_no_thumbnail_and_start_up_logs_it_once() {
 }
 
 #[tokio::test]
-async fn a_present_ffmpeg_is_not_logged() {
-    if !ffmpeg_present() {
-        eprintln!("skipped: ffmpeg is not installed");
-        return;
-    }
-    let (_h, lines) = harness_logging(|c| c.ffmpeg_path = "ffmpeg".into()).await;
-    assert_eq!(ffmpeg_lines(&lines), 0);
+async fn a_present_ffmpeg_is_logged_with_its_path_once_at_start_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = fake_ffmpeg(dir.path(), "exit 1");
+    let (_h, lines) = harness_logging(|c| c.ffmpeg_path = fake.clone()).await;
+    let lines = lines.lock().unwrap();
+    let found: Vec<_> = lines.iter().filter(|l| l.contains("ffmpeg found")).collect();
+    assert_eq!(found.len(), 1, "{lines:?}");
+    assert!(found[0].contains(&fake), "{found:?}");
+    assert!(!lines.iter().any(|l| l.contains("not found")), "{lines:?}");
 }
 
 /// An executable "ffmpeg" in `dir` that runs `body` for anything but the

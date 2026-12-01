@@ -63,8 +63,14 @@ jobs:
         run: docker buildx build --platform linux/amd64 --load -t locate64:smoke .
       - name: Build arm64 (build only)
         run: docker buildx build --platform linux/arm64 .
+      - name: Build the -ffmpeg variant (amd64) and load it
+        run: docker buildx build --platform linux/amd64 --target ffmpeg --load -t locate64:smoke-ffmpeg .
+      - name: Build the -ffmpeg variant (arm64, build only)
+        run: docker buildx build --platform linux/arm64 --target ffmpeg .
       - name: Smoke test the image
         run: timeout 600 scripts/docker-smoke.sh locate64:smoke
+      - name: Smoke test the plain and -ffmpeg variants
+        run: timeout 600 scripts/docker-smoke-ffmpeg.sh locate64:smoke locate64:smoke-ffmpeg
       # Reverse proxy examples (examples/): streaming and trusted-header tests
       # through Traefik, Caddy and nginx, against the same image.
       - name: Test the proxy examples
