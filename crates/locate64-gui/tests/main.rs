@@ -32,6 +32,7 @@ mod sso_end_to_end;
 mod startup_config;
 mod storage;
 mod support;
+mod sync_http;
 mod update_host;
 mod view_settings;
 mod views;

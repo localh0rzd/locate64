@@ -36,7 +36,11 @@ impl FakeServer {
     fn thumbnail(&self, status: u16, body: Vec<u8>) -> &Self {
         self.bytes.lock().unwrap().push((
             "/api/v1/databases/media/thumbnail".into(),
-            BytesResponse { status, body },
+            BytesResponse {
+                status,
+                etag: None,
+                body,
+            },
         ));
         self
     }
@@ -926,31 +930,9 @@ mod end_to_end {
             )))
             .unwrap();
         let base = format!("http://{}", server.addr());
-        let http = reqwest::blocking::Client::new();
-        let session = http
-            .post(format!("{base}/api/v1/session"))
-            .json(&json!({"username": "reader", "password": "reader-pw"}))
-            .send()
-            .unwrap();
-        assert_eq!(session.status(), 200);
-        let cookie = session.headers()["set-cookie"]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_string();
-        let made: Value = http
-            .post(format!("{base}/api/v1/tokens"))
-            .header("cookie", cookie)
-            .header("x-locate64-csrf", "1")
-            .json(&json!({"name": "t"}))
-            .send()
-            .unwrap()
-            .json()
-            .unwrap();
+        let token = crate::support::sign_in_token(&base, "reader", "reader-pw");
         World {
-            token: made["token"].as_str().unwrap().to_string(),
+            token,
             _runtime: runtime,
             _server: server,
             _state: state,

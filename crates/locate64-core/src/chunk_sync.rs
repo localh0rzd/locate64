@@ -215,6 +215,13 @@ impl SyncState {
         self.lock().as_ref().map(|c| c.last_synced)
     }
 
+    /// Deletes the Synced index: the Server no longer lets this User have it.
+    /// Readers holding an `Arc` of it keep it until they drop it; the Chunks
+    /// it needed are no longer live, so [`collect_garbage`] removes them.
+    pub fn withdraw(&self) {
+        *self.lock() = None;
+    }
+
     /// The Index version of the current Synced index.
     pub fn index_version(&self) -> Option<u64> {
         self.lock().as_ref().map(|c| c.index.header().index_version)
@@ -592,11 +599,46 @@ fn fetch_bounded(
     failure.map_or(Ok(()), Err)
 }
 
+/// How often one [`sync`] asks for the Chunk list again because a Chunk of it
+/// was gone from the Server.
+#[cfg(feature = "native")]
+const LIST_RETRIES: usize = 2;
+
 /// Brings `state` up to the Server's current Chunk list, fetching with at
 /// most `max_in_flight` concurrent requests ([`SyncPlan`] is the same without
-/// threads). Garbage collection is separate ([`collect_garbage`]).
+/// threads). A Chunk the Server no longer has ([`FetchError::VersionGone`])
+/// makes it ask for the Chunk list again and continue, a few times at most;
+/// a 403 or 404 on the Chunk list itself (not on a Chunk) deletes the Synced index ([`SyncState::withdraw`]).
+/// Garbage collection is separate ([`collect_garbage`]).
 #[cfg(feature = "native")]
 pub fn sync(
+    state: &SyncState,
+    source: &dyn ChunkListSource,
+    fetcher: &dyn ChunkFetcher,
+    store: &mut dyn ChunkStore,
+    opts: SyncOptions,
+    now: u64,
+    progress: &mut dyn FnMut(SyncEvent),
+) -> Result<SyncReport, SyncError> {
+    let mut retries = 0;
+    loop {
+        let result = sync_list(state, source, fetcher, store, opts, now, progress);
+        match result {
+            Err(SyncError::Fetch(FetchError::VersionGone)) if retries < LIST_RETRIES => {
+                retries += 1;
+            }
+            Err(SyncError::Source(FetchError::AccessWithdrawn)) => {
+                state.withdraw();
+                return result;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// One attempt of [`sync`] against one Chunk list.
+#[cfg(feature = "native")]
+fn sync_list(
     state: &SyncState,
     source: &dyn ChunkListSource,
     fetcher: &dyn ChunkFetcher,

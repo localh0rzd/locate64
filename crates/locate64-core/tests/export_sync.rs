@@ -2121,3 +2121,350 @@ fn a_malformed_chunk_list_json_is_refused() {
     v["main"][0]["hash"] = "XYZ".into();
     assert_eq!(ChunkList::from_json(&v), None);
 }
+
+/// The HTTP mapping of a Chunk-list source and Chunk fetcher
+/// (`.scratch/export-sync/issues/06`), against a scripted transport.
+mod http {
+    use super::*;
+    use locate64_core::{HttpExport, HttpGet, HttpReply, chunk_path, export_path};
+
+    /// Answers by path from a script and records every request.
+    struct Script {
+        replies: Mutex<BTreeMap<String, Vec<HttpReply>>>,
+        seen: Mutex<Vec<(String, Option<String>)>>,
+    }
+
+    impl Script {
+        fn new() -> Script {
+            Script {
+                replies: Mutex::default(),
+                seen: Mutex::default(),
+            }
+        }
+        /// The next answer for `path` (the last one repeats).
+        fn then(&self, path: &str, status: u16, etag: Option<&str>, body: &[u8]) -> &Script {
+            self.replies
+                .lock()
+                .unwrap()
+                .entry(path.to_string())
+                .or_default()
+                .push(HttpReply {
+                    status,
+                    etag: etag.map(str::to_string),
+                    body: body.to_vec(),
+                });
+            self
+        }
+        fn seen(&self) -> Vec<(String, Option<String>)> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    impl HttpGet for Script {
+        fn get(&self, path: &str, if_none_match: Option<&str>) -> Result<HttpReply, String> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((path.to_string(), if_none_match.map(str::to_string)));
+            let mut replies = self.replies.lock().unwrap();
+            let queue = replies.get_mut(path).ok_or("connection refused")?;
+            Ok(if queue.len() > 1 {
+                queue.remove(0)
+            } else {
+                queue[0].clone()
+            })
+        }
+    }
+
+    fn list_json() -> (ChunkList, Vec<u8>) {
+        let (list, _) = published(tree());
+        let body = serde_json::to_vec(&list.to_json()).unwrap();
+        (list, body)
+    }
+
+    #[test]
+    fn paths_name_the_database_and_the_chunk() {
+        assert_eq!(export_path("main"), "/api/v1/databases/main/export");
+        let h = ChunkHash::of(b"x");
+        assert_eq!(chunk_path(&h), format!("/api/v1/chunks/{h}"));
+    }
+
+    #[test]
+    fn a_200_is_the_list_and_the_next_request_revalidates_with_its_etag() {
+        let (list, body) = list_json();
+        let script = Script::new();
+        script
+            .then(&export_path("main"), 200, Some("\"7-a\""), &body)
+            .then(&export_path("main"), 304, Some("\"7-a\""), b"");
+        let http = HttpExport::new(script, "main");
+        assert_eq!(http.chunk_list().unwrap(), list);
+        // the 304 answers with the list the client already holds
+        assert_eq!(http.chunk_list().unwrap(), list);
+        let seen = http.transport().seen();
+        assert_eq!(seen[0].1, None);
+        assert_eq!(seen[1].1.as_deref(), Some("\"7-a\""));
+    }
+
+    #[test]
+    fn refusals_failures_and_nonsense_on_the_list_are_told_apart() {
+        for (status, body, expected) in [
+            (403, &b""[..], FetchError::AccessWithdrawn),
+            (404, b"", FetchError::AccessWithdrawn),
+            (500, b"", FetchError::Network("HTTP 500".into())),
+            (401, b"", FetchError::Network("HTTP 401".into())),
+            (
+                200,
+                b"not json",
+                FetchError::Network("the Chunk list is malformed".into()),
+            ),
+            (
+                304,
+                b"",
+                FetchError::Network("304 without a Chunk list to revalidate".into()),
+            ),
+        ] {
+            let script = Script::new();
+            script.then(&export_path("main"), status, None, body);
+            let http = HttpExport::new(script, "main");
+            assert_eq!(http.chunk_list().unwrap_err(), expected, "{status}");
+        }
+        // a transport failure is a network failure
+        let http = HttpExport::new(Script::new(), "main");
+        assert_eq!(
+            http.chunk_list().unwrap_err(),
+            FetchError::Network("connection refused".into())
+        );
+    }
+
+    #[test]
+    fn a_chunk_is_its_bytes_and_a_404_or_403_is_the_version_gone() {
+        let h = ChunkHash::of(b"c");
+        let script = Script::new();
+        script
+            .then(&chunk_path(&h), 200, None, b"stored")
+            .then(&chunk_path(&ChunkHash::of(b"d")), 404, None, b"")
+            .then(&chunk_path(&ChunkHash::of(b"e")), 403, None, b"")
+            .then(&chunk_path(&ChunkHash::of(b"f")), 503, None, b"");
+        let http = HttpExport::new(script, "main");
+        assert_eq!(http.fetch(&h).unwrap(), b"stored");
+        assert_eq!(
+            http.fetch(&ChunkHash::of(b"d")),
+            Err(FetchError::VersionGone)
+        );
+        assert_eq!(
+            http.fetch(&ChunkHash::of(b"e")),
+            Err(FetchError::VersionGone)
+        );
+        assert_eq!(
+            http.fetch(&ChunkHash::of(b"f")),
+            Err(FetchError::Network("HTTP 503".into()))
+        );
+    }
+
+    #[test]
+    fn after_a_chunk_404_the_next_list_request_is_unconditional() {
+        let (_, body) = list_json();
+        let h = ChunkHash::of(b"gone");
+        let script = Script::new();
+        script
+            .then(&export_path("main"), 200, Some("\"7-a\""), &body)
+            .then(&chunk_path(&h), 404, None, b"");
+        let http = HttpExport::new(script, "main");
+        http.chunk_list().unwrap();
+        assert_eq!(http.fetch(&h), Err(FetchError::VersionGone));
+        http.chunk_list().unwrap();
+        let seen = http.transport().seen();
+        assert_eq!(seen.last().unwrap().1, None);
+    }
+}
+
+#[cfg(feature = "native")]
+mod native_http {
+    use super::*;
+    use locate64_core::{SyncOptions, sync};
+
+    /// A Server whose list moves on (or whose access ends) at a chosen fetch.
+    struct Moving {
+        old: FakeServer,
+        new: FakeServer,
+        /// Fetches of the old list answered `VersionGone`.
+        moved: AtomicUsize,
+        withdrawn: Mutex<bool>,
+        list_requests: AtomicUsize,
+    }
+
+    impl ChunkListSource for Moving {
+        fn chunk_list(&self) -> Result<ChunkList, FetchError> {
+            self.list_requests.fetch_add(1, Ordering::SeqCst);
+            if *self.withdrawn.lock().unwrap() {
+                return Err(FetchError::AccessWithdrawn);
+            }
+            if self.moved.load(Ordering::SeqCst) > 0 {
+                self.new.chunk_list()
+            } else {
+                self.old.chunk_list()
+            }
+        }
+    }
+
+    impl ChunkFetcher for Moving {
+        fn fetch(&self, h: &ChunkHash) -> Result<Vec<u8>, FetchError> {
+            if self.moved.load(Ordering::SeqCst) > 0 {
+                return self.new.fetch(h);
+            }
+            self.moved.fetch_add(1, Ordering::SeqCst);
+            Err(FetchError::VersionGone)
+        }
+    }
+
+    fn moving() -> (Moving, ChunkList) {
+        let (old, served_old) = published(tree());
+        let (new, served_new) = published(bigger_tree());
+        (
+            Moving {
+                old: FakeServer::new(old, &served_old),
+                new: FakeServer::new(new.clone(), &served_new),
+                moved: AtomicUsize::new(0),
+                withdrawn: Mutex::new(false),
+                list_requests: AtomicUsize::new(0),
+            },
+            new,
+        )
+    }
+
+    #[test]
+    fn a_chunk_that_is_gone_makes_the_sync_ask_for_the_list_again_and_continue() {
+        let (server, new) = moving();
+        let state = SyncState::new(source());
+        let mut store = MemoryChunkStore::new();
+        let report = sync(
+            &state,
+            &server,
+            &server,
+            &mut store,
+            SyncOptions::new(),
+            5,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(server.list_requests.load(Ordering::SeqCst), 2);
+        assert_eq!(report.index_version, new.header().index_version);
+        assert!(state.current().is_some());
+    }
+
+    #[test]
+    fn a_list_that_keeps_moving_ends_the_sync_instead_of_looping() {
+        struct Never(ChunkList);
+        impl ChunkListSource for Never {
+            fn chunk_list(&self) -> Result<ChunkList, FetchError> {
+                Ok(self.0.clone())
+            }
+        }
+        impl ChunkFetcher for Never {
+            fn fetch(&self, _: &ChunkHash) -> Result<Vec<u8>, FetchError> {
+                Err(FetchError::VersionGone)
+            }
+        }
+        let (list, _) = published(tree());
+        let server = Never(list);
+        let state = SyncState::new(source());
+        let result = sync(
+            &state,
+            &server,
+            &server,
+            &mut MemoryChunkStore::new(),
+            SyncOptions::new(),
+            5,
+            &mut |_| {},
+        );
+        assert!(matches!(
+            result,
+            Err(SyncError::Fetch(FetchError::VersionGone))
+        ));
+    }
+
+    #[test]
+    fn withdrawn_access_deletes_the_synced_index_but_a_network_failure_keeps_it() {
+        let (server, _) = moving();
+        server.moved.store(1, Ordering::SeqCst);
+        let state = SyncState::new(source());
+        let mut store = MemoryChunkStore::new();
+        let opts = SyncOptions::new();
+        sync(&state, &server, &server, &mut store, opts, 5, &mut |_| {}).unwrap();
+        assert!(state.current().is_some());
+        let unreachable = Down::Network;
+        let result = sync(
+            &state,
+            &unreachable,
+            &unreachable,
+            &mut store,
+            opts,
+            6,
+            &mut |_| {},
+        );
+        assert!(matches!(
+            result,
+            Err(SyncError::Source(FetchError::Network(_)))
+        ));
+        assert!(state.current().is_some());
+        assert_eq!(state.last_synced(), Some(5));
+        *server.withdrawn.lock().unwrap() = true;
+        let result = sync(&state, &server, &server, &mut store, opts, 7, &mut |_| {});
+        assert!(matches!(
+            result,
+            Err(SyncError::Source(FetchError::AccessWithdrawn))
+        ));
+        assert!(state.current().is_none());
+        assert_eq!(state.last_synced(), None);
+        assert!(state.live_hashes().is_empty());
+        // and the Chunks nothing needs any more can be collected
+        assert!(collect_garbage(&mut store, state.live_hashes(), Duration::ZERO) > 0);
+        assert!(store.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_refused_chunk_does_not_delete_the_synced_index() {
+        struct Refuses(ChunkList);
+        impl ChunkListSource for Refuses {
+            fn chunk_list(&self) -> Result<ChunkList, FetchError> {
+                Ok(self.0.clone())
+            }
+        }
+        impl ChunkFetcher for Refuses {
+            fn fetch(&self, _: &ChunkHash) -> Result<Vec<u8>, FetchError> {
+                Err(FetchError::AccessWithdrawn)
+            }
+        }
+        let (server, _) = moving();
+        server.moved.store(1, Ordering::SeqCst);
+        let state = SyncState::new(source());
+        let mut store = MemoryChunkStore::new();
+        let opts = SyncOptions::new();
+        sync(&state, &server, &server, &mut store, opts, 5, &mut |_| {}).unwrap();
+        let (list, _) = published(tree());
+        let refuses = Refuses(list);
+        let result = sync(&state, &refuses, &refuses, &mut store, opts, 6, &mut |_| {});
+        assert!(matches!(
+            result,
+            Err(SyncError::Fetch(FetchError::AccessWithdrawn))
+        ));
+        assert!(state.current().is_some());
+        assert_eq!(state.last_synced(), Some(5));
+    }
+
+    enum Down {
+        Network,
+    }
+    impl ChunkListSource for Down {
+        fn chunk_list(&self) -> Result<ChunkList, FetchError> {
+            match self {
+                Down::Network => Err(FetchError::Network("down".into())),
+            }
+        }
+    }
+    impl ChunkFetcher for Down {
+        fn fetch(&self, _: &ChunkHash) -> Result<Vec<u8>, FetchError> {
+            unreachable!()
+        }
+    }
+}

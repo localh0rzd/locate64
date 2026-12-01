@@ -39,6 +39,8 @@ pub struct Request {
     pub headers: Vec<(String, String)>,
     /// Gives up on the whole request after this long.
     pub timeout: Duration,
+    /// The most bytes `send_bytes` reads from the answer.
+    pub max_body: u64,
 }
 
 impl Request {
@@ -52,7 +54,14 @@ impl Request {
             cookie: None,
             headers: Vec::new(),
             timeout,
+            max_body: MAX_BYTES_BODY,
         }
+    }
+
+    /// Limits how many bytes `send_bytes` reads from the answer.
+    pub fn max_body(mut self, bytes: u64) -> Request {
+        self.max_body = bytes;
+        self
     }
 
     /// Authenticates with an API token.
@@ -137,6 +146,8 @@ pub struct Response {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BytesResponse {
     pub status: u16,
+    /// The `ETag` header, if the answer has one.
+    pub etag: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -348,24 +359,24 @@ impl Transport for HttpTransport {
             .send()
             .map_err(|e| e.to_string())?;
         let status = response.status().as_u16();
-        // a thumbnail is a few tens of KiB; refuse a body that is not
-        // rather than cut it short
-        if response
-            .content_length()
-            .is_some_and(|n| n > MAX_BYTES_BODY)
-        {
+        let etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        // a thumbnail is a few tens of KiB; refuse a body over the request's
+        // limit rather than cut it short
+        let limit = request.max_body;
+        if response.content_length().is_some_and(|n| n > limit) {
             return Err("the Server's answer is too large".to_string());
         }
         let mut body = Vec::new();
-        std::io::Read::read_to_end(
-            &mut std::io::Read::take(response, MAX_BYTES_BODY + 1),
-            &mut body,
-        )
-        .map_err(|e| e.to_string())?;
-        if body.len() as u64 > MAX_BYTES_BODY {
+        std::io::Read::read_to_end(&mut std::io::Read::take(response, limit + 1), &mut body)
+            .map_err(|e| e.to_string())?;
+        if body.len() as u64 > limit {
             return Err("the Server's answer is too large".to_string());
         }
-        Ok(BytesResponse { status, body })
+        Ok(BytesResponse { status, etag, body })
     }
 
     fn send_streaming(

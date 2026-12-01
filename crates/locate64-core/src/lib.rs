@@ -7,6 +7,7 @@
 
 #[cfg(feature = "native")]
 mod chunk_dir;
+mod chunk_http;
 mod chunk_sync;
 mod civil;
 mod config;
@@ -48,6 +49,10 @@ mod update_runtime;
 
 #[cfg(feature = "native")]
 pub use chunk_dir::DirChunkStore;
+pub use chunk_http::{
+    HttpExport, HttpGet, HttpReply, ListReply, chunk_path, export_path, read_chunk_reply,
+    read_list_reply,
+};
 #[cfg(feature = "native")]
 pub use chunk_sync::sync;
 pub use chunk_sync::{
