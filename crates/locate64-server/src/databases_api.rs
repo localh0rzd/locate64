@@ -61,6 +61,7 @@ pub fn routes() -> Router<Arc<AppState>> {
 async fn list_databases(State(app): Shared, user: AuthUser) -> Result<Json<Value>, ApiError> {
     tokio::task::spawn_blocking(move || {
         let (databases, visibility) = app.databases_selected(&user.username, None)?;
+        let summaries = crate::exports::cached_summaries(&app, &user.username)?;
         let mut out = Vec::new();
         for def in app.store.database_definitions()? {
             if !visibility.contains_key(&def.name) {
@@ -101,6 +102,9 @@ async fn list_databases(State(app): Shared, user: AuthUser) -> Result<Json<Value
                 "entries": index.map_or(0, |i| i.len()),
                 "transform": def.transform,
                 "update_state": state,
+                // only once this Rule set has asked for its Export
+                "export_size": summaries.get(&def.name).map(|s| s.0),
+                "has_folded_names": summaries.get(&def.name).map(|s| s.1),
             }));
         }
         Ok::<_, ApiError>(Json(Value::Array(out)))

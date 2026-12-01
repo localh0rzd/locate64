@@ -671,6 +671,70 @@ impl ChunkList {
         self.main_size() + self.folded_size()
     }
 
+    /// The list as the Server sends it (`GET /api/v1/databases/{db}/export`):
+    /// the header fields, each stream's Chunks as `{hash, len,
+    /// compressed_len}` (`folded` is `null` without a Transform) and the
+    /// sizes a client shows before it downloads.
+    pub fn to_json(&self) -> serde_json::Value {
+        let refs = |chunks: &[ChunkRef]| {
+            chunks
+                .iter()
+                .map(|c| {
+                    serde_json::json!({
+                        "hash": c.hash.to_hex(),
+                        "len": c.len,
+                        "compressed_len": c.compressed_len,
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        serde_json::json!({
+            "format_version": self.header.format_version,
+            "index_version": self.header.index_version,
+            "transform_id": self.header.transform_id,
+            "entry_count": self.header.entry_count,
+            "main": refs(&self.main),
+            "folded": self.folded.as_deref().map(refs),
+            "main_size": self.main_size(),
+            "folded_size": self.folded_size(),
+            "export_size": self.export_size(),
+        })
+    }
+
+    /// Reads [`ChunkList::to_json`]; `None` when a field is missing or
+    /// malformed. The sizes are recomputed, never trusted. The format version
+    /// is not checked here: [`ChunkList::check_supported`] does that.
+    pub fn from_json(value: &serde_json::Value) -> Option<ChunkList> {
+        fn refs(value: &serde_json::Value) -> Option<Vec<ChunkRef>> {
+            value
+                .as_array()?
+                .iter()
+                .map(|c| {
+                    Some(ChunkRef {
+                        hash: ChunkHash::from_hex(c.get("hash")?.as_str()?)?,
+                        len: c.get("len")?.as_u64()?,
+                        compressed_len: c.get("compressed_len")?.as_u64()?,
+                    })
+                })
+                .collect()
+        }
+        let transform_id = match value.get("transform_id")? {
+            serde_json::Value::Null => None,
+            t => Some(t.as_str()?.to_string()),
+        };
+        let header = ExportHeader {
+            format_version: u32::try_from(value.get("format_version")?.as_u64()?).ok()?,
+            index_version: value.get("index_version")?.as_u64()?,
+            transform_id,
+            entry_count: value.get("entry_count")?.as_u64()?,
+        };
+        let list = ChunkList::new(header, refs(value.get("main")?)?);
+        match value.get("folded") {
+            None | Some(serde_json::Value::Null) => Some(list),
+            Some(f) => Some(list.with_folded(refs(f)?)),
+        }
+    }
+
     /// Whether this build reads the Export format the list announces. A client
     /// checks this before it fetches any Chunk.
     pub fn check_supported(&self) -> Result<(), AssembleError> {

@@ -11,3 +11,7 @@
 - [ ] Narrowing a User's rules then syncing removes the hidden Entries and their Chunks from the client store
 - [ ] Withdrawing access deletes the Synced index on the next sync attempt
 - [ ] A stopped Server leaves the Synced index searchable with its "last synced"
+
+## Comments
+
+- A Chunk 404 during a sync means the Server's Chunk list moved on or the Rule set changed (the Server answers 404 for a Chunk the caller's current Rule set cannot see, and after a restart before the list is rebuilt). Treat it as `VersionGone`: re-request the Chunk list without `If-None-Match` and continue; only a 404 on the Chunk list itself (`/export`) is `AccessWithdrawn`.

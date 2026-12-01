@@ -11,6 +11,7 @@ mod databases_api;
 mod definitions;
 mod error;
 mod events;
+mod exports;
 mod jwt;
 mod oidc;
 mod outbound;
@@ -37,6 +38,7 @@ pub use access::{Effect, Permission};
 pub use audit::{Actor, ActorKind, AuditRecord, AuditSink, Outcome};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use events::EventSettings;
+pub use exports::ExportHook;
 pub use oidc::OidcSettings;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -219,6 +221,14 @@ pub struct SearchSettings {
     /// For tests only: like `before_paged_scan`, for a stream's evaluation.
     #[doc(hidden)]
     pub before_stream_scan: Option<SearchHook>,
+    /// For tests only: runs when a request for an Export reaches its cache,
+    /// before it waits for or starts a build, with the Database's name.
+    #[doc(hidden)]
+    pub export_requested: Option<ExportHook>,
+    /// For tests only: runs on the thread that builds an Export, just before
+    /// it does, with the Database's name.
+    #[doc(hidden)]
+    pub before_export_build: Option<ExportHook>,
 }
 
 impl Default for SearchSettings {
@@ -232,6 +242,8 @@ impl Default for SearchSettings {
             view_cache_views: 64,
             before_paged_scan: None,
             before_stream_scan: None,
+            export_requested: None,
+            before_export_build: None,
         }
     }
 }

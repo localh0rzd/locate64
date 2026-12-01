@@ -14,6 +14,7 @@ mod content;
 mod databases;
 mod deployment;
 mod events;
+mod exports;
 mod first_run;
 mod header_auth;
 mod oidc;

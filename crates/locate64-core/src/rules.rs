@@ -89,6 +89,25 @@ impl RuleSet {
         Ok(self)
     }
 
+    /// A stable name for these rules: 64 lowercase hex digits (BLAKE3) of
+    /// the sorted allow and deny paths. Equal Rule sets (whatever the order
+    /// their rules were added in) have the same identity and different ones
+    /// differ, so Users with identical rules can share one Export. Rule sets
+    /// that merely show the same Entries but are written differently (a
+    /// redundant allow under another, say) have different identities: a
+    /// missed share, never a leak.
+    pub fn identity(&self) -> String {
+        let mut text = String::new();
+        for (tag, rules) in [('A', &self.allow), ('D', &self.deny)] {
+            for rule in rules {
+                // a path may hold any character but is never empty, so a
+                // newline ends a rule unambiguously only with its length
+                text.push_str(&format!("{tag}{}:{}\n", rule.as_str().len(), rule.as_str()));
+            }
+        }
+        blake3::hash(text.as_bytes()).to_hex().to_string()
+    }
+
     /// Whether the Entry at `path` (NFC) is visible under these rules.
     pub fn permits(&self, path: &str) -> bool {
         self.allow.iter().any(|r| r.covers(path)) && !self.deny.iter().any(|r| r.covers(path))

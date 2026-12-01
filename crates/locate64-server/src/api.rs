@@ -61,6 +61,7 @@ pub struct AppState {
     shutdown: watch::Sender<bool>,
     pub(crate) deployment: Deployment,
     pub(crate) thumbnails: crate::thumbnails::Thumbnails,
+    pub(crate) exports: crate::exports::Exports,
     shutting_down: std::sync::atomic::AtomicBool,
     /// Cancellation tokens of the searches in flight, for a shutdown.
     search_tokens: Mutex<Vec<std::sync::Weak<std::sync::atomic::AtomicBool>>>,
@@ -335,6 +336,11 @@ impl AppState {
             event_streams: Arc::default(),
             shutdown: watch::channel(false).0,
             thumbnails,
+            exports: crate::exports::Exports::new(
+                &deployment.data_dir,
+                settings.export_requested.clone(),
+                settings.before_export_build.clone(),
+            ),
             deployment,
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             search_tokens: Mutex::new(Vec::new()),
@@ -447,7 +453,7 @@ impl AppState {
 
     /// The Databases to search, reopened only when an Index file was
     /// replaced (an Update swaps the file atomically).
-    fn databases(&self) -> Result<(Arc<Databases>, Vec<String>), StoreError> {
+    pub(crate) fn databases(&self) -> Result<(Arc<Databases>, Vec<String>), StoreError> {
         let names = self.store.database_names()?;
         let signature: Vec<_> = names
             .iter()
@@ -600,6 +606,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .method_not_allowed_fallback(|| async { ApiError::method_not_allowed() })
         .merge(crate::databases_api::routes())
         .merge(crate::content::routes())
+        .merge(crate::exports::routes())
         .merge(crate::saved_searches::routes())
         .merge(crate::admin_credentials::routes())
         .merge(crate::oidc::routes())

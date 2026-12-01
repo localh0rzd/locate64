@@ -15,7 +15,7 @@ const TEMP_GRACE: Duration = Duration::from_secs(3600);
 /// never partial. Several processes may share the directory: temporary files
 /// and Chunks are only removed once they have been idle for a grace period.
 /// `get` does not verify: sync and assembly do.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DirChunkStore {
     dir: PathBuf,
 }

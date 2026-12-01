@@ -2067,3 +2067,57 @@ mod native {
         assert!(!store.has(&h).unwrap());
     }
 }
+
+#[test]
+fn a_rule_sets_identity_ignores_rule_order_and_differs_when_the_rules_differ() {
+    let a = rules(&["/r/pub", "/r/x"], &["/r/pub/secret"]);
+    let b = rules(&["/r/x", "/r/pub", "/r/pub"], &["/r/pub/secret"]);
+    assert_eq!(a.identity(), b.identity());
+    assert_ne!(a.identity(), rules(&["/r/pub", "/r/x"], &[]).identity());
+    // an allow and a deny of one path are not the same rule set
+    assert_ne!(
+        rules(&["/r"], &[]).identity(),
+        rules(&[], &["/r"]).identity()
+    );
+    assert_eq!(a.identity().len(), 64);
+    assert!(
+        a.identity()
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    );
+}
+
+#[test]
+fn a_chunk_list_survives_its_json_form_with_and_without_folded_names() {
+    let transform = Some("und-t-und-latn-d0-ascii");
+    for with_transform in [false, true] {
+        let index = Index::load(bytes_of(
+            tree(),
+            with_transform.then_some(transform).flatten(),
+        ))
+        .unwrap();
+        let (list, _) = chunked(&index, &rules(&["/r"], &[]));
+        assert_eq!(list.folded().is_some(), with_transform);
+        let json = list.to_json();
+        assert_eq!(json["export_size"], list.export_size());
+        assert_eq!(json["main_size"], list.main_size());
+        assert_eq!(json["folded_size"], list.folded_size());
+        assert_eq!(json["format_version"], list.header().format_version);
+        assert_eq!(ChunkList::from_json(&json), Some(list));
+    }
+}
+
+#[test]
+fn a_malformed_chunk_list_json_is_refused() {
+    let index = Index::load(bytes_of(tree(), None)).unwrap();
+    let (list, _) = chunked(&index, &rules(&["/r"], &[]));
+    let good = list.to_json();
+    for field in ["format_version", "index_version", "entry_count", "main"] {
+        let mut v = good.clone();
+        v.as_object_mut().unwrap().remove(field);
+        assert_eq!(ChunkList::from_json(&v), None, "{field}");
+    }
+    let mut v = good.clone();
+    v["main"][0]["hash"] = "XYZ".into();
+    assert_eq!(ChunkList::from_json(&v), None);
+}

@@ -4,11 +4,26 @@
 
 **Blocked by:** 02; external prerequisite: `.scratch/server/issues/04` and `05`
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Same auth as search (cookie or token); unauthenticated requests get 401
-- [ ] Users with identical rules get the same Chunk list and share stored Chunks
-- [ ] A hash from another Rule set's Export returns 404 for this User
-- [ ] Concurrent first requests for one pair build the Export once
-- [ ] An Access-rule change yields a different Chunk list on the next request
-- [ ] The Databases list shows the caller's Export size
+- [x] Same auth as search (cookie or token); unauthenticated requests get 401
+- [x] Users with identical rules get the same Chunk list and share stored Chunks
+- [x] A hash from another Rule set's Export returns 404 for this User
+- [x] Concurrent first requests for one pair build the Export once
+- [x] An Access-rule change yields a different Chunk list on the next request
+- [x] The Databases list shows the caller's Export size
+
+## Comments
+
+- Code: `crates/locate64-server/src/exports.rs` (service, both handlers), small hooks in `api.rs`, `lib.rs`, `databases_api.rs`; core gained `RuleSet::identity()` (`rules.rs`) and `ChunkList::to_json` / `from_json` (`export.rs`). Tests: `crates/locate64-server/tests/exports.rs`, plus identity and JSON round-trip tests in core `tests/export_sync.rs`.
+- **Wire format of the Chunk list: JSON, from core.** `ChunkList` had no byte form. The Server's API is JSON throughout, so `ChunkList::to_json()` is the response body and `ChunkList::from_json()` is what ticket 06 (and the web Worker, via serde_json in wasm) parses; the Server and clients share one definition. Shape: `{format_version, index_version, transform_id|null, entry_count, main:[{hash,len,compressed_len}], folded:null|[..], main_size, folded_size, export_size}`. The sizes are for display; `from_json` recomputes them. The format version is not checked by `from_json` (`check_supported` does that, before any Chunk is read).
+- **Rule-set identity:** `RuleSet::identity()` = BLAKE3 hex of the sorted allow and deny paths (rules are already sorted and deduplicated, so order does not matter). `Visibility::Full` maps to the rule set "allow `/`", so a whole-Database grant and the Admin share one Export. ETag = `"{index_version}-{identity}"`; `If-None-Match` (strong, weak, lists, `*`) is answered 304 before anything is built.
+- **Single-flight:** `Exports.lists` maps (Database, identity) to a `BTreeMap<index version, Arc<tokio OnceCell<Built>>>`; `get_or_try_init` runs the build on `spawn_blocking`, so the async runtime is not blocked and concurrent requests wait on one build. A failed build is not cached. Two `#[doc(hidden)]` hooks on `SearchSettings` (`export_requested`, `before_export_build`, type `ExportHook`) let the test hold the build, wait until all requests have reached the cache, and count builds; no sleeps.
+- **Chunk storage:** one `DirChunkStore` at `<data_dir>/chunks`, opened lazily and wrapped in a per-operation lock (`SharedStore`), so a Chunk can be read while an Export is being built and `Export::chunk`'s `has` check shares Chunks across Exports.
+- **Chunk authorization:** a hash is served when it is in a built Chunk list of any Database for the Rule set the caller has now (resolved per request from the stored Access rules, so a rule change closes it at once); otherwise 404 with the standard body, indistinguishable from an unknown hash, and `If-None-Match` does not bypass it. A malformed hash (not exactly 64 lowercase hex digits; `from_hex` alone would accept `+f` and uppercase) is a 400 `invalid_request`: its validity is no secret.
+- **Errors:** an unknown, hidden (access withdrawn) or never-updated Database is a 404 `not_found` for `/export` (not the 400 `unknown_database` search uses), which the sync engine's `AccessWithdrawn` maps to.
+- **Databases list (revised after review):** each entry gains `export_size` and `has_folded_names`, reported only from the Export cache: `null` until the caller's Rule set has requested `/export` for the current Index version (the list is on the path of every page load, so it never builds, and nothing warms the cache in the background). `/export`'s own list already carries `export_size`. Consumers read named fields, so the nulls need no change; the UI does not show the size yet.
+- **Shape for ticket 07:** GC and the retained-version limit can drop entries of `Exports.lists[(db, identity)]` by version (the authorization check reads only what is there), and delete Chunks from `Exports.store` (a `ChunkStore` with `list`). "Version gone" needs the retained set to say a version existed and was dropped: add it there. Metrics: `Built.list.export_size()` per entry is the cache size; add counters to `Exports` (builds, Chunks served). Not done here: the cache cap, LRU, pruning, metrics, version-gone error. Chunk lists and Chunks are never removed in this ticket.
+- Open: Chunk lists are built from the Index loaded at the time of the request; an Update during a build only means the next request builds for the new version.
+- Review round 1: (S2) the build runs in a `tokio::spawn`ed task inside the cell, so it completes and is kept when every requester is gone (test aborts the first request while the build is held). (S3) the ETag is `"{version}-{blake3 keyed hash of identity()}"`; the key is `blake3::derive_key` of 32 random bytes in `<data_dir>/export-etag.key` (0600, made on first use; the Server had no secret to derive from, as sessions and tokens are random values stored hashed). `identity()` stays internal. (P5) a matching `If-None-Match` awaits the cached or single-flight build before the 304, so after a restart Chunk GETs of a resumed sync work; when the list is cached the check costs a map lookup. (S4) `DirChunkStore` is `Clone`, opened once (`OnceLock`), no lock. (S5) a Chunk revalidation reads no file. (P2) `identity()` documents that redundant rule spellings get different identities (a missed share, never a leak); a whole-Database User and the Admin share one build and ETag (tested). Cookie auth tested on both endpoints.
+- Done (2026-12-01): GET /export returns the caller's Chunk list with an ETag keyed by a per-Server secret, GET /chunks/<hash> serves only Chunks in a list built for the caller's Rule set, and one shared Export build per Database version and Rule set survives a cancelled requester. Server integration tests (433) and core export_sync tests, native and wasm32, pass.
