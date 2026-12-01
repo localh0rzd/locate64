@@ -53,6 +53,37 @@ impl DirChunkStore {
     fn path(&self, hash: &ChunkHash) -> PathBuf {
         self.dir.join(hash.to_hex())
     }
+
+    /// The size on disk of the Chunk stored under `hash`, if there is one.
+    pub fn stored_size(&self, hash: &ChunkHash) -> Option<u64> {
+        std::fs::metadata(self.path(hash))
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+    }
+
+    /// The bytes on disk of every stored Chunk (temporary files and other
+    /// names do not count). Reads the directory: not for a request's path.
+    pub fn stored_bytes(&self) -> Result<u64, ChunkStoreError> {
+        let mut total = 0u64;
+        for entry in std::fs::read_dir(&self.dir).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            if canonical_hash(&entry.file_name()).is_some()
+                && let Ok(m) = entry.metadata()
+                && m.is_file()
+            {
+                total += m.len();
+            }
+        }
+        Ok(total)
+    }
+}
+
+/// The hash a file is named after, if the name is the canonical spelling
+/// (another spelling would not be found by `has`).
+fn canonical_hash(name: &std::ffi::OsStr) -> Option<ChunkHash> {
+    name.to_str()
+        .and_then(|n| ChunkHash::from_hex(n).filter(|h| h.to_hex() == n))
 }
 
 impl ChunkStore for DirChunkStore {
@@ -108,12 +139,7 @@ impl ChunkStore for DirChunkStore {
         let mut out = Vec::new();
         for entry in std::fs::read_dir(&self.dir).map_err(io)? {
             let entry = entry.map_err(io)?;
-            let name = entry.file_name();
-            // only canonical names: another spelling would not be found by `has`
-            let hash = name
-                .to_str()
-                .and_then(|n| ChunkHash::from_hex(n).filter(|h| h.to_hex() == n));
-            if let Some(hash) = hash
+            if let Some(hash) = canonical_hash(&entry.file_name())
                 && idle_for(&entry.path(), idle)
             {
                 out.push(hash);

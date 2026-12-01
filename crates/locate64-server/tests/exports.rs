@@ -10,6 +10,7 @@ use locate64_server::{
     SeedUser, Server, ServerOptions,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -32,6 +33,8 @@ struct Harness {
     builds: Arc<AtomicUsize>,
     /// Requests that reached the Export cache.
     requests: Arc<AtomicUsize>,
+    /// What the Server logged.
+    log: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 fn tree() -> Vec<locate64_core::Entry> {
@@ -188,6 +191,7 @@ async fn harness_with(mut search: SearchSettings) -> Harness {
         whole,
         builds,
         requests,
+        log: Arc::default(),
     }
 }
 
@@ -212,6 +216,7 @@ impl Harness {
             fixtures_dir,
             builds,
             requests,
+            log,
             ..
         } = self;
         _server.shutdown().await;
@@ -230,6 +235,7 @@ impl Harness {
             fixtures_dir,
             builds,
             requests,
+            log,
         }
     }
 
@@ -679,6 +685,8 @@ async fn the_etag_does_not_carry_the_rule_sets_identity() {
     assert_eq!(r.headers()["etag"].to_str().unwrap(), etag);
 }
 
+/// The retained sets persist, so the Chunks of a list built before a restart
+/// are served at once, and a resumed sync's 304 for the list changes nothing.
 #[tokio::test]
 async fn after_a_restart_a_304_still_lets_a_resumed_sync_fetch_its_chunks() {
     let h = harness().await;
@@ -687,8 +695,8 @@ async fn after_a_restart_a_304_still_lets_a_resumed_sync_fetch_its_chunks() {
     let list = ChunkList::from_json(&r.json::<Value>().await.unwrap()).unwrap();
     let hash = hashes(&list)[0];
     let h = h.restart().await;
-    // this process has built nothing yet
-    assert_eq!(h.chunk(&hash, &h.kid).await.status(), 404);
+    // this process has built nothing yet; the retained set persisted
+    assert_eq!(h.chunk(&hash, &h.kid).await.status(), 200);
     let r = h
         .get(
             "/api/v1/databases/main/export",
@@ -739,4 +747,686 @@ async fn a_whole_database_user_and_the_admin_share_one_export() {
     assert_eq!(admin.headers()["etag"], whole.headers()["etag"]);
     assert_eq!(admin.text().await.unwrap(), whole.text().await.unwrap());
     assert_eq!(h.builds.load(Ordering::SeqCst), 1);
+}
+
+/// `main` and `other` are built by real Updates from files under
+/// `<fixtures>/scan/pub` and `<fixtures>/scan-other/pub`. `kid` and `mid`
+/// have different rules (so different Exports) over the same files; the
+/// Admin has all.
+fn scanned_users() -> [SeedUser; 5] {
+    let [kid, twin, whole] = users();
+    let on_other = SeedRule {
+        database: "other".into(),
+        ..rule("/r/pub", Effect::Allow)
+    };
+    [
+        kid,
+        twin,
+        whole,
+        user("mid", vec![rule("/r/pub", Effect::Allow)]),
+        // the same Rule set on both Databases
+        user("both", vec![rule("/r/pub", Effect::Allow), on_other]),
+    ]
+}
+
+fn scanned_seed(fixtures: &std::path::Path) -> Seed {
+    let database = |name: &str, dir: &str| {
+        let scan = fixtures.join(dir);
+        std::fs::create_dir_all(scan.join("pub")).unwrap();
+        for i in 0..300 {
+            std::fs::write(scan.join("pub").join(format!("file-{i:04}.dat")), b"").unwrap();
+        }
+        SeedDatabase {
+            name: name.into(),
+            roots: vec![SeedRoot {
+                scan_path: scan,
+                published_path: "/r".into(),
+                exclude: vec![],
+                global_exclude: true,
+            }],
+            ..SeedDatabase::default()
+        }
+    };
+    Seed {
+        databases: vec![database("main", "scan"), database("other", "scan-other")],
+        users: scanned_users().to_vec(),
+        ..Seed::default()
+    }
+}
+
+/// A Server on `state` and `fixtures` (the same ones again restarts it).
+async fn start_scanned(
+    state: &std::path::Path,
+    fixtures: &std::path::Path,
+    search: SearchSettings,
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+) -> locate64_server::RunningServer {
+    let mut options = ServerOptions::new(state.to_path_buf(), scanned_seed(fixtures));
+    options.search = search;
+    options.log = Some(Arc::new(move |line: &str| {
+        log.lock().unwrap().push(line.to_string())
+    }));
+    Server::start(options).await.unwrap()
+}
+
+struct Scanned {
+    h: Harness,
+    mid: String,
+    both: String,
+}
+
+async fn scanned_harness(search: SearchSettings) -> Scanned {
+    let fixtures = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server = start_scanned(state.path(), fixtures.path(), search, log.clone()).await;
+    let support::ApiTokens {
+        admin,
+        users: [kid, twin, whole, mid, both],
+    } = support::api_tokens_without_sign_in(state.path(), &scanned_users());
+    Scanned {
+        h: Harness {
+            base: format!("http://{}", server.addr()),
+            _server: server,
+            state_dir: state.path().to_path_buf(),
+            fixtures_dir: fixtures.path().to_path_buf(),
+            _state: state,
+            _fixtures: fixtures,
+            http: reqwest::Client::new(),
+            admin,
+            kid,
+            twin,
+            whole,
+            builds: Arc::default(),
+            requests: Arc::default(),
+            log,
+        },
+        mid,
+        both,
+    }
+}
+
+impl std::ops::Deref for Scanned {
+    type Target = Harness;
+    fn deref(&self) -> &Harness {
+        &self.h
+    }
+}
+
+impl Scanned {
+    /// Stops the Server and starts another on the same directories.
+    async fn restart(self, search: SearchSettings) -> Scanned {
+        let Scanned { h, mid, both } = self;
+        let Harness {
+            _server,
+            _state,
+            _fixtures,
+            http,
+            admin,
+            kid,
+            twin,
+            whole,
+            state_dir,
+            fixtures_dir,
+            builds,
+            requests,
+            ..
+        } = h;
+        _server.shutdown().await;
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server = start_scanned(&state_dir, &fixtures_dir, search, log.clone()).await;
+        Scanned {
+            h: Harness {
+                base: format!("http://{}", server.addr()),
+                _server: server,
+                _state,
+                _fixtures,
+                http,
+                admin,
+                kid,
+                twin,
+                whole,
+                state_dir,
+                fixtures_dir,
+                builds,
+                requests,
+                log,
+            },
+            mid,
+            both,
+        }
+    }
+}
+
+impl Harness {
+    /// Adds a file under `database`'s scanned folder, runs its Update and
+    /// waits until it is in the history (`finished` entries) and the
+    /// Server's Chunk collection after it is done.
+    async fn update_db(&self, database: &str, file: &str, finished: usize) {
+        let dir = if database == "main" {
+            "scan"
+        } else {
+            "scan-other"
+        };
+        std::fs::write(self.fixtures_dir.join(dir).join("pub").join(file), b"").unwrap();
+        let collected = format!("Export cache: Update of `{database}`");
+        let lines = || {
+            self.log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.starts_with(&collected))
+                .count()
+        };
+        let before = lines();
+        let r = self
+            .http
+            .post(format!(
+                "{}/api/v1/admin/databases/{database}/update",
+                self.base
+            ))
+            .bearer_auth(&self.admin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 202);
+        support::until("the Update and its collection are done", || async {
+            let history: Value = self
+                .get(
+                    &format!("/api/v1/admin/databases/{database}/updates"),
+                    &self.admin,
+                    &[],
+                )
+                .await
+                .json()
+                .await
+                .unwrap();
+            let done = history.as_array().unwrap();
+            assert!(done.iter().all(|u| u["state"] == "succeeded"), "{done:?}");
+            done.len() == finished && lines() == before + 1
+        })
+        .await;
+    }
+
+    async fn update_with_file(&self, name: &str, finished: usize) {
+        self.update_db("main", name, finished).await;
+    }
+
+    async fn metrics(&self) -> Value {
+        let r = self.get("/api/v1/admin/metrics", &self.admin, &[]).await;
+        assert_eq!(r.status(), 200);
+        r.json().await.unwrap()
+    }
+
+    fn stored(&self, hash: &ChunkHash) -> bool {
+        self.state_dir.join("chunks").join(hash.to_hex()).is_file()
+    }
+
+    /// The Chunk request, naming `list_tag` as the list it works from.
+    async fn chunk_from(
+        &self,
+        hash: &ChunkHash,
+        token: &str,
+        list_tag: Option<&str>,
+    ) -> reqwest::Response {
+        let headers: Vec<(&str, &str)> = list_tag
+            .map(|tag| ("locate64-chunk-list", tag))
+            .into_iter()
+            .collect();
+        self.get(&format!("/api/v1/chunks/{hash}"), token, &headers)
+            .await
+    }
+
+    /// The `ETag` of the Chunk list of `db` for `token`'s User.
+    async fn etag(&self, db: &str, token: &str) -> String {
+        let r = self
+            .get(&format!("/api/v1/databases/{db}/export"), token, &[])
+            .await;
+        r.headers()["etag"].to_str().unwrap().to_string()
+    }
+}
+
+fn keeping(versions: usize) -> SearchSettings {
+    SearchSettings {
+        export_retained_versions: versions,
+        export_gc_grace: std::time::Duration::ZERO,
+        ..SearchSettings::default()
+    }
+}
+
+#[tokio::test]
+async fn after_n_plus_one_updates_the_chunks_used_only_by_the_oldest_version_are_gone() {
+    let h = scanned_harness(keeping(2)).await;
+    let mut lists = Vec::new();
+    for (i, name) in ["a.dat", "b.dat", "c.dat"].into_iter().enumerate() {
+        h.update_with_file(name, i + 1).await;
+        // asking builds the version's Chunk list
+        lists.push(h.list("main", &h.kid).await);
+    }
+    // the Chunk list of the newest version is built after the third
+    // collection, so the second is what the collection kept
+    let kept: Vec<ChunkHash> = lists[1..].iter().flat_map(hashes).collect();
+    let only_oldest: Vec<ChunkHash> = hashes(&lists[0])
+        .into_iter()
+        .filter(|x| !kept.contains(x))
+        .collect();
+    assert!(
+        !only_oldest.is_empty(),
+        "the oldest version has Chunks of its own"
+    );
+    for hash in &only_oldest {
+        assert!(!h.stored(hash));
+        assert_eq!(h.chunk(hash, &h.kid).await.status(), 404);
+    }
+    // the retained versions still serve every Chunk
+    for hash in &kept {
+        assert!(h.stored(hash));
+        assert_eq!(h.chunk(hash, &h.kid).await.status(), 200);
+    }
+    // the live set at the collection that mattered was exactly the second
+    // list's: what the first list alone named went, nothing else
+    let first: BTreeSet<ChunkHash> = hashes(&lists[0]).into_iter().collect();
+    let second: BTreeSet<ChunkHash> = hashes(&lists[1]).into_iter().collect();
+    let m = h.metrics().await;
+    assert_eq!(
+        m["chunk_store"]["chunks_collected"].as_u64().unwrap() as usize,
+        first.difference(&second).count()
+    );
+}
+
+#[tokio::test]
+async fn a_chunk_younger_than_the_grace_period_survives_collection_and_an_older_one_goes() {
+    let h = scanned_harness(SearchSettings {
+        export_retained_versions: 1,
+        ..SearchSettings::default()
+    })
+    .await;
+    h.update_with_file("a.dat", 1).await;
+    let first = h.list("main", &h.kid).await;
+    h.update_with_file("b.dat", 2).await;
+    let second = h.list("main", &h.kid).await;
+    // the first version's Chunks are no longer retained but are too new to go
+    let only_first: Vec<ChunkHash> = hashes(&first)
+        .into_iter()
+        .filter(|x| !hashes(&second).contains(x))
+        .collect();
+    assert!(!only_first.is_empty());
+    assert!(only_first.iter().all(|x| h.stored(x)));
+    // age them past the grace period: the next collection takes them, and
+    // leaves the second version's, which are young
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+    for hash in &only_first {
+        std::fs::File::options()
+            .write(true)
+            .open(h.state_dir.join("chunks").join(hash.to_hex()))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    h.update_with_file("c.dat", 3).await;
+    assert!(only_first.iter().all(|x| !h.stored(x)));
+    assert!(hashes(&second).iter().all(|x| h.stored(x)));
+}
+
+#[tokio::test]
+async fn a_cap_evicts_the_least_recently_used_rule_set_and_a_later_request_rebuilds_it() {
+    // what the three Exports weigh, from a Server of their own
+    let probe = scanned_harness(keeping(3)).await;
+    probe.update_with_file("a.dat", 1).await;
+    for token in [&probe.kid, &probe.mid, &probe.admin] {
+        probe.list("main", token).await;
+    }
+    let bytes = probe.metrics().await["export_cache"]["bytes"]
+        .as_u64()
+        .unwrap();
+    let smallest = bytes / 3;
+    drop(probe);
+    // room for any two of them but not three
+    let h = scanned_harness(SearchSettings {
+        export_cache_bytes: bytes - smallest / 2,
+        ..keeping(3)
+    })
+    .await;
+    h.update_with_file("a.dat", 1).await;
+    h.list("main", &h.kid).await;
+    h.list("main", &h.mid).await;
+    h.list("main", &h.kid).await; // kid is the more recent of the two
+    h.list("main", &h.admin).await;
+    let m = h.metrics().await;
+    assert_eq!(m["export_cache"]["entries"], 2, "{m}");
+    assert_eq!(m["export_cache"]["evictions"], 1);
+    assert_eq!(m["export_cache"]["builds"], 3);
+    // kid was kept: no build; mid was the one evicted: a build
+    h.list("main", &h.kid).await;
+    assert_eq!(h.metrics().await["export_cache"]["builds"], 3);
+    h.list("main", &h.mid).await;
+    assert_eq!(h.metrics().await["export_cache"]["builds"], 4);
+}
+
+#[tokio::test]
+async fn a_rule_set_used_within_the_grace_period_is_not_evicted_however_small_the_cap() {
+    let h = scanned_harness(SearchSettings {
+        export_cache_bytes: 1,
+        ..SearchSettings::default()
+    })
+    .await;
+    h.update_with_file("a.dat", 1).await;
+    h.list("main", &h.kid).await;
+    h.list("main", &h.admin).await;
+    let m = h.metrics().await;
+    assert_eq!(m["export_cache"]["entries"], 2);
+    assert_eq!(m["export_cache"]["evictions"], 0);
+}
+
+#[tokio::test]
+async fn the_chunks_of_an_evicted_rule_set_are_removed_at_once_without_an_update() {
+    let h = scanned_harness(SearchSettings {
+        export_cache_bytes: 1,
+        ..keeping(3)
+    })
+    .await;
+    h.update_with_file("a.dat", 1).await;
+    let kid = h.list("main", &h.kid).await;
+    // the Admin's Export pushes the (older) kid's out; one Export alone
+    // stays even over the cap
+    let admin = h.list("main", &h.admin).await;
+    assert_eq!(h.metrics().await["export_cache"]["evictions"], 1);
+    let only_kid: Vec<ChunkHash> = hashes(&kid)
+        .into_iter()
+        .filter(|x| !hashes(&admin).contains(x))
+        .collect();
+    assert!(!only_kid.is_empty());
+    // not served any more, and off the disk with no Update in between: the
+    // cap bounds the disk
+    assert_eq!(h.chunk(&only_kid[0], &h.kid).await.status(), 404);
+    assert!(only_kid.iter().all(|x| !h.stored(x)));
+    let m = h.metrics().await;
+    assert_eq!(m["chunk_store"]["chunks_collected"], only_kid.len());
+    assert!(hashes(&admin).iter().all(|x| h.stored(x)));
+    assert_eq!(h.chunk(&hashes(&admin)[0], &h.admin).await.status(), 200);
+}
+
+#[tokio::test]
+async fn a_client_naming_a_removed_version_is_told_410_and_anyone_else_gets_the_404() {
+    let h = scanned_harness(keeping(2)).await;
+    h.update_with_file("a.dat", 1).await;
+    let first = h.list("main", &h.kid).await;
+    let old_tag = h.etag("main", &h.kid).await;
+    h.update_with_file("b.dat", 2).await;
+    h.update_with_file("c.dat", 3).await;
+    let hash = hashes(&first)[0];
+    let ask = |token: &str, tag: Option<&str>, hash: ChunkHash| {
+        let mut headers = Vec::new();
+        if let Some(tag) = tag {
+            headers.push(("locate64-chunk-list", tag.to_string()));
+        }
+        let path = format!("/api/v1/chunks/{hash}");
+        let token = token.to_string();
+        let h = &h;
+        async move {
+            let headers: Vec<(&str, &str)> =
+                headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            h.get(&path, &token, &headers).await
+        }
+    };
+    let r = ask(&h.kid, Some(&old_tag), hash).await;
+    assert_eq!(r.status(), 410);
+    assert_eq!(r.json::<Value>().await.unwrap()["code"], "version_gone");
+    // the same Rule set, another User
+    assert_eq!(ask(&h.twin, Some(&old_tag), hash).await.status(), 410);
+    // without naming a version, or naming one that is not the caller's
+    // Rule set's own: the uniform 404
+    assert_eq!(ask(&h.kid, None, hash).await.status(), 404);
+    assert_eq!(ask(&h.mid, Some(&old_tag), hash).await.status(), 404);
+    assert_eq!(ask(&h.kid, Some("\"garbage\""), hash).await.status(), 404);
+    assert_eq!(ask(&h.kid, Some("\"7-00\""), hash).await.status(), 404);
+    // a retained version's tag does not make an unknown Chunk a 410
+    let current = h.etag("main", &h.kid).await;
+    assert_ne!(current, old_tag);
+    let unknown = ChunkHash::of(b"nobody has this");
+    assert_eq!(ask(&h.kid, Some(&current), unknown).await.status(), 404);
+}
+
+#[tokio::test]
+async fn after_a_restart_another_databases_update_keeps_the_current_chunks_served_without_a_rebuild()
+ {
+    let h = scanned_harness(keeping(3)).await;
+    h.update_with_file("a.dat", 1).await;
+    let list = h.list("main", &h.kid).await;
+    let h = h.restart(keeping(3)).await;
+    // an Update of another Database collects Chunks of a process that has
+    // built nothing yet
+    h.update_db("other", "x.dat", 1).await;
+    for hash in hashes(&list) {
+        assert!(h.stored(&hash));
+        assert_eq!(h.chunk(&hash, &h.kid).await.status(), 200);
+    }
+    assert_eq!(h.metrics().await["export_cache"]["builds"], 0);
+    // and the list is built again when it is asked for, the same
+    assert_eq!(hashes(&h.list("main", &h.kid).await), hashes(&list));
+}
+
+#[tokio::test]
+async fn deleting_a_database_forgets_its_retained_exports() {
+    let h = scanned_harness(keeping(3)).await;
+    h.update_with_file("a.dat", 1).await;
+    let list = h.list("main", &h.kid).await;
+    let sets = || {
+        std::fs::read_dir(h.state_dir.join("chunk-lists"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name() != "versions.json")
+            .count()
+    };
+    assert_eq!(sets(), 1);
+    let r = h
+        .http
+        .delete(format!("{}/api/v1/admin/databases/main", h.base))
+        .bearer_auth(&h.admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204);
+    assert_eq!(sets(), 0);
+    assert_eq!(h.metrics().await["export_cache"]["entries"], 0);
+    assert_eq!(h.chunk(&hashes(&list)[0], &h.kid).await.status(), 404);
+}
+
+#[tokio::test]
+async fn metrics_count_chunks_served_and_report_the_chunk_store_size() {
+    let h = scanned_harness(SearchSettings::default()).await;
+    h.update_with_file("a.dat", 1).await;
+    let before = h.metrics().await;
+    assert_eq!(before["chunk_store"]["bytes"], 0);
+    let list = h.list("main", &h.kid).await;
+    download(&h, &list, &h.kid).await;
+    let m = h.metrics().await;
+    assert_eq!(m["chunk_store"]["chunks_served"], hashes(&list).len());
+    let stored: u64 = hashes(&list)
+        .iter()
+        .map(|x| {
+            std::fs::metadata(h.state_dir.join("chunks").join(x.to_hex()))
+                .unwrap()
+                .len()
+        })
+        .sum();
+    assert_eq!(m["chunk_store"]["bytes"], stored);
+    // the cap counts the stored bytes the Export references
+    assert_eq!(m["export_cache"]["bytes"], stored);
+    assert_eq!(m["export_cache"]["builds"], 1);
+    assert_eq!(m["export_cache"]["entries"], 1);
+}
+
+#[tokio::test]
+async fn a_version_retained_on_another_database_of_the_same_rule_set_is_no_410() {
+    let h = scanned_harness(keeping(2)).await;
+    h.update_with_file("a.dat", 1).await;
+    h.update_db("other", "x.dat", 1).await;
+    // one Rule set (`both`'s) on two Databases: the same tag in both ETags
+    let first = h.list("main", &h.both).await;
+    let old_main = h.etag("main", &h.both).await;
+    h.list("other", &h.both).await;
+    let on_other = h.etag("other", &h.both).await;
+    h.update_with_file("b.dat", 2).await;
+    h.update_with_file("c.dat", 3).await;
+    // `main`'s first version is gone: 410
+    let gone = h
+        .chunk_from(&hashes(&first)[0], &h.both, Some(&old_main))
+        .await;
+    assert_eq!(gone.status(), 410);
+    // `other`'s is retained (only `main` was updated since): a Chunk nobody
+    // has is the plain 404, though `main` does not retain that version
+    let unknown = ChunkHash::of(b"nobody has this");
+    let r = h.chunk_from(&unknown, &h.both, Some(&on_other)).await;
+    assert_eq!(r.status(), 404);
+    assert_eq!(r.json::<Value>().await.unwrap()["code"], "not_found");
+}
+
+/// A server on `state_dir` had `main` updated and listed for `kid`; stops.
+async fn restart_after_tampering(h: Scanned, tamper: impl FnOnce(&std::path::Path)) -> Scanned {
+    tamper(&h.state_dir.join("chunk-lists"));
+    h.restart(keeping(3)).await
+}
+
+fn set_files(h: &Harness) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(h.state_dir.join("chunk-lists"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| n != "versions.json"))
+        .collect()
+}
+
+#[tokio::test]
+async fn without_a_versions_file_the_order_is_rebuilt_from_the_sets_and_nothing_is_deleted() {
+    let h = scanned_harness(keeping(3)).await;
+    h.update_with_file("a.dat", 1).await;
+    let list = h.list("main", &h.kid).await;
+    let sets = set_files(&h);
+    assert_eq!(sets.len(), 1);
+    let h = restart_after_tampering(h, |dir| {
+        std::fs::remove_file(dir.join("versions.json")).unwrap();
+    })
+    .await;
+    assert!(
+        h.log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("rebuilt the order")),
+        "{:?}",
+        h.log.lock().unwrap()
+    );
+    // an Update of another Database collects: the retained list is intact
+    h.update_db("other", "x.dat", 1).await;
+    assert_eq!(set_files(&h), sets);
+    for hash in hashes(&list) {
+        assert!(h.stored(&hash));
+        assert_eq!(h.chunk(&hash, &h.kid).await.status(), 200);
+    }
+    assert_eq!(h.metrics().await["export_cache"]["builds"], 0);
+    // a damaged one is the same
+    let h = restart_after_tampering(h, |dir| {
+        std::fs::write(dir.join("versions.json"), b"{ not json").unwrap();
+    })
+    .await;
+    h.update_db("other", "y.dat", 2).await;
+    assert_eq!(set_files(&h), sets);
+    assert_eq!(h.chunk(&hashes(&list)[0], &h.kid).await.status(), 200);
+}
+
+#[tokio::test]
+async fn at_start_only_set_files_count_and_only_a_file_that_was_read_and_is_damaged_goes() {
+    let h = scanned_harness(keeping(3)).await;
+    h.update_with_file("a.dat", 1).await;
+    let list = h.list("main", &h.kid).await;
+    let real = set_files(&h);
+    assert_eq!(real.len(), 1);
+    let name = |c: char| format!("{}.json", c.to_string().repeat(64));
+    let dir = h.state_dir.join("chunk-lists");
+    let temp = dir.join(format!(
+        "{}.tmp.1.2",
+        real[0].file_name().unwrap().to_str().unwrap()
+    ));
+    let upper = dir.join(format!("{}.json", "A".repeat(64)));
+    let notes = dir.join("notes.json");
+    let versions_temp = dir.join("versions.json.tmp.3.4");
+    let damaged = dir.join(name('b'));
+    // a name that is a set file's but cannot be read (it is a directory)
+    let unreadable = dir.join(name('c'));
+    let h = restart_after_tampering(h, |_| {
+        for junk in [&temp, &upper, &notes, &versions_temp] {
+            std::fs::write(junk, b"{}").unwrap();
+        }
+        std::fs::write(&damaged, b"not json").unwrap();
+        std::fs::create_dir(&unreadable).unwrap();
+    })
+    .await;
+    for gone in [&temp, &upper, &notes, &versions_temp, &damaged] {
+        assert!(!gone.exists(), "{gone:?}");
+    }
+    assert!(unreadable.is_dir(), "a file that cannot be read stays");
+    assert!(
+        h.log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("cannot read the retained Chunk list")),
+    );
+    assert!(real[0].is_file());
+    assert_eq!(h.chunk(&hashes(&list)[0], &h.kid).await.status(), 200);
+}
+
+#[tokio::test]
+async fn an_update_still_saves_the_versions_when_the_chunk_store_cannot_be_opened() {
+    let h = scanned_harness(keeping(3)).await;
+    h.update_with_file("a.dat", 1).await;
+    let h = restart_after_tampering(h, |_| {}).await;
+    // the Chunk store's place is taken by a file
+    std::fs::remove_dir_all(h.state_dir.join("chunks")).unwrap();
+    std::fs::write(h.state_dir.join("chunks"), b"in the way").unwrap();
+    let h = h.restart(keeping(3)).await;
+    h.update_db("other", "x.dat", 1).await;
+    let versions: Value = serde_json::from_slice(
+        &std::fs::read(h.state_dir.join("chunk-lists").join("versions.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(versions["other"].as_array().unwrap().len(), 1, "{versions}");
+    assert!(
+        h.log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("cannot open the Chunk store")),
+    );
+}
+
+#[tokio::test]
+async fn a_lower_cap_after_a_restart_evicts_at_start_and_frees_the_disk() {
+    let h = scanned_harness(keeping(3)).await;
+    h.update_with_file("a.dat", 1).await;
+    let kid = h.list("main", &h.kid).await;
+    let admin = h.list("main", &h.admin).await;
+    assert_eq!(h.metrics().await["export_cache"]["entries"], 2);
+    let h = h
+        .restart(SearchSettings {
+            export_cache_bytes: 1,
+            ..keeping(3)
+        })
+        .await;
+    // one Export stays (use is not remembered over a restart, so either)
+    let m = h.metrics().await;
+    assert_eq!(m["export_cache"]["entries"], 1, "{m}");
+    assert_eq!(m["export_cache"]["evictions"], 1);
+    let only = |a: &ChunkList, b: &ChunkList| -> Vec<ChunkHash> {
+        hashes(a)
+            .into_iter()
+            .filter(|x| !hashes(b).contains(x))
+            .collect()
+    };
+    let (only_kid, only_admin) = (only(&kid, &admin), only(&admin, &kid));
+    assert!(!only_kid.is_empty() && !only_admin.is_empty());
+    let kept = |hashes: &[ChunkHash]| hashes.iter().all(|x| h.stored(x));
+    let gone = |hashes: &[ChunkHash]| hashes.iter().all(|x| !h.stored(x));
+    assert!((kept(&only_kid) && gone(&only_admin)) || (kept(&only_admin) && gone(&only_kid)));
 }

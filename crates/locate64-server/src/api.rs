@@ -32,8 +32,9 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use tokio::sync::watch;
 
-/// Evictions from the view cache are logged at most this often.
-const VIEW_CACHE_LOG_INTERVAL: u64 = 60;
+/// Evictions from the view cache and the Export cache are each logged at
+/// most this often (seconds).
+const CACHE_LOG_INTERVAL: u64 = 60;
 
 pub struct AppState {
     pub(crate) store: Store,
@@ -302,6 +303,7 @@ impl AppState {
     ) -> Arc<AppState> {
         let Sinks { log, audit } = sinks;
         let data_dir = deployment.data_dir.clone();
+        let export_log = log.clone();
         let thumbnails = crate::thumbnails::Thumbnails::new(
             &data_dir,
             &deployment.content,
@@ -318,7 +320,7 @@ impl AppState {
                 settings.view_cache_views,
                 log.clone(),
                 clock.clone(),
-                VIEW_CACHE_LOG_INTERVAL,
+                CACHE_LOG_INTERVAL,
             ),
             log,
             audit,
@@ -338,6 +340,12 @@ impl AppState {
             thumbnails,
             exports: crate::exports::Exports::new(
                 &deployment.data_dir,
+                settings.into(),
+                crate::exports::ExportEnv {
+                    log: export_log,
+                    clock: clock.clone(),
+                    log_interval: CACHE_LOG_INTERVAL,
+                },
                 settings.export_requested.clone(),
                 settings.before_export_build.clone(),
             ),
@@ -1207,11 +1215,20 @@ async fn delete_rule(
     }
 }
 
-/// Server counters for the Admin; today the Rule-set view cache's, which
-/// can grow with the number of distinct Rule sets (design.md §8).
-async fn metrics(State(app): Shared, _admin: AdminUser) -> Json<Value> {
+/// Server counters for the Admin: the Rule-set view cache's and the Export
+/// cache's, which grow with the number of distinct Rule sets (design.md §8).
+async fn metrics(State(app): Shared, _admin: AdminUser) -> Result<Json<Value>, ApiError> {
     let c = app.views.stats();
-    Json(json!({
+    let e = app.exports.stats();
+    Ok(Json(metrics_body(&app, c, e)))
+}
+
+fn metrics_body(
+    app: &AppState,
+    c: crate::access::CacheStats,
+    e: crate::exports::ExportStats,
+) -> Value {
+    json!({
         "view_cache": {
             "capacity": c.capacity,
             "entries": c.entries,
@@ -1220,10 +1237,22 @@ async fn metrics(State(app): Shared, _admin: AdminUser) -> Json<Value> {
             "hits": c.hits,
             "misses": c.misses,
         },
+        "export_cache": {
+            "capacity_bytes": e.capacity_bytes,
+            "entries": e.entries,
+            "bytes": e.bytes,
+            "builds": e.builds,
+            "evictions": e.evictions,
+        },
+        "chunk_store": {
+            "bytes": e.chunk_store_bytes,
+            "chunks_served": e.chunks_served,
+            "chunks_collected": e.chunks_collected,
+        },
         "thumbnail_cache": {
             "hits": app.thumbnails.hits(),
         }
-    }))
+    })
 }
 
 #[derive(Deserialize)]

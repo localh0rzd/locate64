@@ -53,7 +53,7 @@ pub(crate) fn remove_tmp_debris(path: &Path) {
 /// whole new one: to a temporary file unique to this writer, synced, then
 /// renamed into place. Concurrent writers cannot interleave. The temporary
 /// file is removed on failure.
-pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = with_suffix(path, &format!(".tmp.{}", tmp_id()));
     let result = (|| {
         let mut f = std::fs::File::create(&tmp)?;

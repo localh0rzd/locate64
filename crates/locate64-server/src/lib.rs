@@ -11,6 +11,7 @@ mod databases_api;
 mod definitions;
 mod error;
 mod events;
+mod export_retention;
 mod exports;
 mod jwt;
 mod oidc;
@@ -214,6 +215,20 @@ pub struct SearchSettings {
     /// many distinct Rule sets this bounds the memory (watch
     /// `GET /api/v1/admin/metrics`).
     pub view_cache_views: usize,
+    /// Stored Chunk bytes one Rule set's Exports (all its retained versions)
+    /// may reference, summed over Rule sets (at least 1, default 256 MiB).
+    /// Over it the least recently used Rule set's Exports are evicted whole;
+    /// never one building or used within the grace period, and one Export
+    /// larger than the cap stays. A later request builds it again. Evicted
+    /// Chunks are collected at once. Rule sets used within the grace period
+    /// are not evicted, so the Chunk store can pass the cap for that long.
+    pub export_cache_bytes: u64,
+    /// Index versions per Database whose Chunk lists are kept (at least 1,
+    /// default 3); after an Update the Chunks no kept list names are deleted.
+    pub export_retained_versions: usize,
+    /// How long a Chunk must be untouched before that deletion may remove it
+    /// (default one hour); a Chunk another build wrote moments ago is safe.
+    pub export_gc_grace: std::time::Duration,
     /// For tests only: runs on the thread of a paged evaluation just before
     /// it scans, with its cancellation token. `None` in production.
     #[doc(hidden)]
@@ -240,6 +255,9 @@ impl Default for SearchSettings {
             stream_threshold: std::time::Duration::from_secs(1),
             max_concurrent_searches_per_user: 4,
             view_cache_views: 64,
+            export_cache_bytes: 256 << 20,
+            export_retained_versions: 3,
+            export_gc_grace: locate64_core::DEFAULT_GC_GRACE,
             before_paged_scan: None,
             before_stream_scan: None,
             export_requested: None,
@@ -626,6 +644,7 @@ impl Server {
                 managed: api::Managed::of(&options.seed, options.admin_password_from_env),
             },
         );
+        state.exports.start().await;
         let app = if base_path.as_str().is_empty() {
             api::router(state.clone())
         } else {

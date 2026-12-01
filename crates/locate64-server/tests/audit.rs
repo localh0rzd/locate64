@@ -957,6 +957,47 @@ fn the_view_cache_size_comes_from_the_variables_and_the_seed_file() {
     assert_eq!(resolve(Some("view_cache_views = 5\n"), &VARS), 9);
 }
 
+#[test]
+fn the_export_cache_cap_retention_and_grace_come_from_the_variables_and_the_seed_file() {
+    fn resolve(
+        file: Option<&str>,
+        vars: &'static [(&'static str, &'static str)],
+    ) -> (u64, usize, u64) {
+        let env = move |k: &str| {
+            vars.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        };
+        let s = ServerOptions::resolve(file, &env).unwrap().search;
+        (
+            s.export_cache_bytes,
+            s.export_retained_versions,
+            s.export_gc_grace.as_secs(),
+        )
+    }
+    static BASE: [(&str, &str); 1] = [("LOCATE64_DATA_DIR", "/tmp/l64-x")];
+    assert_eq!(resolve(None, &BASE), (256 << 20, 3, 3600));
+    assert_eq!(
+        resolve(
+            Some(
+                "export_cache_bytes = 1000\nexport_retained_versions = 5\nexport_gc_grace_seconds = 0\n"
+            ),
+            &BASE
+        ),
+        (1000, 5, 0)
+    );
+    static VARS: [(&str, &str); 4] = [
+        ("LOCATE64_DATA_DIR", "/tmp/l64-x"),
+        ("LOCATE64_EXPORT_CACHE_BYTES", "2000"),
+        ("LOCATE64_EXPORT_RETAINED_VERSIONS", "2"),
+        ("LOCATE64_EXPORT_GC_GRACE_SECONDS", "60"),
+    ];
+    assert_eq!(
+        resolve(Some("export_cache_bytes = 1000\n"), &VARS),
+        (2000, 2, 60)
+    );
+}
+
 #[tokio::test]
 async fn a_header_naming_nobody_who_may_sign_in_is_audited_once_per_name() {
     let h = harness_with(Opts {

@@ -50,8 +50,8 @@ mod update_runtime;
 #[cfg(feature = "native")]
 pub use chunk_dir::DirChunkStore;
 pub use chunk_http::{
-    HttpExport, HttpGet, HttpReply, ListReply, chunk_path, export_path, read_chunk_reply,
-    read_list_reply,
+    Conditions, HttpExport, HttpGet, HttpReply, ListReply, chunk_path, export_path,
+    read_chunk_reply, read_list_reply,
 };
 #[cfg(feature = "native")]
 pub use chunk_sync::sync;
@@ -78,7 +78,7 @@ pub use export::{
 };
 pub use fingerprint::Fingerprint;
 #[cfg(feature = "native")]
-pub use fsutil::{WriteMode, replace_user_file};
+pub use fsutil::{WriteMode, atomic_write, replace_user_file};
 pub use hit::{Hit, RankClass};
 pub use hit_json::{HitJson, WireHit};
 pub use index::{

@@ -75,6 +75,12 @@ impl ApiError {
         ApiError::new(StatusCode::GONE, "result_expired")
     }
 
+    /// The Chunk list the client works from is no longer retained: it
+    /// should ask for the current one.
+    pub fn version_gone() -> ApiError {
+        ApiError::new(StatusCode::GONE, "version_gone")
+    }
+
     /// The User already has the allowed number of searches running.
     pub fn too_many_searches(limit: usize) -> ApiError {
         ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_searches")

@@ -572,6 +572,17 @@ const MAX_THUMBNAIL_NEGATIVE_TTL_SECONDS: u64 = 30 * 24 * 3600;
 ///   `LOCATE64_VIEW_CACHE_VIEWS` / `view_cache_views` (filtered views the
 ///   Rule-set view cache keeps, default 64, at least 1; its size, entries and
 ///   evictions are on `GET /api/v1/admin/metrics`),
+///   `LOCATE64_EXPORT_CACHE_BYTES` / `export_cache_bytes` (stored Chunk
+///   bytes a Rule set's Exports reference; over it the least recently used
+///   Rule set is evicted at once with its Chunks, unless it was used within
+///   the grace period, default 268435456, at least 1; also
+///   under `export_cache` in the metrics),
+///   `LOCATE64_EXPORT_RETAINED_VERSIONS` / `export_retained_versions` (Index
+///   versions per Database whose Chunk lists are kept, default 3, at least
+///   1; after an Update the Chunks no kept list uses are deleted, see
+///   `chunk_store` in the metrics) and `LOCATE64_EXPORT_GC_GRACE_SECONDS` /
+///   `export_gc_grace_seconds` (how long a Chunk must be untouched before it
+///   may be deleted, default 3600, 0 allowed),
 ///   `LOCATE64_SSE_KEEPALIVE_SECONDS` / `sse_keepalive_seconds` (a push-event
 ///   stream silent for this long gets a keepalive comment, default 15, at
 ///   least 1), `LOCATE64_SSE_MAX_STREAMS_PER_USER` /
@@ -736,6 +747,30 @@ pub fn resolve(
         env,
     )? {
         search.view_cache_views = usize::try_from(n).unwrap_or(usize::MAX);
+    }
+    if let Some(n) = take_count(
+        &mut table,
+        "export_cache_bytes",
+        "LOCATE64_EXPORT_CACHE_BYTES",
+        env,
+    )? {
+        search.export_cache_bytes = n;
+    }
+    if let Some(n) = take_count(
+        &mut table,
+        "export_retained_versions",
+        "LOCATE64_EXPORT_RETAINED_VERSIONS",
+        env,
+    )? {
+        search.export_retained_versions = usize::try_from(n).unwrap_or(usize::MAX);
+    }
+    if let Some(n) = take_count_or_zero(
+        &mut table,
+        "export_gc_grace_seconds",
+        "LOCATE64_EXPORT_GC_GRACE_SECONDS",
+        env,
+    )? {
+        search.export_gc_grace = std::time::Duration::from_secs(n);
     }
     let mut content = crate::ContentSettings::default();
     if let Some(n) = take_capped_count(

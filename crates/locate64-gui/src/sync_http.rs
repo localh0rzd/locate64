@@ -2,7 +2,7 @@
 //! What the answers mean is `locate64_core::HttpExport`'s business.
 
 use crate::server::{Method, Request, Transport};
-use locate64_core::{HttpGet, HttpReply};
+use locate64_core::{Conditions, HttpGet, HttpReply};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,7 +32,7 @@ impl TransportGet {
 }
 
 impl HttpGet for TransportGet {
-    fn get(&self, path: &str, if_none_match: Option<&str>) -> Result<HttpReply, String> {
+    fn get(&self, path: &str, conditions: Conditions<'_>) -> Result<HttpReply, String> {
         let limit = if path.starts_with("/api/v1/chunks/") {
             MAX_CHUNK_BODY
         } else {
@@ -42,8 +42,11 @@ impl HttpGet for TransportGet {
             Request::new(Method::Get, format!("{}{path}", self.base), REQUEST_TIMEOUT)
                 .bearer(&self.token)
                 .max_body(limit);
-        if let Some(etag) = if_none_match {
+        if let Some(etag) = conditions.if_none_match {
             request = request.header("If-None-Match", etag);
+        }
+        if let Some(etag) = conditions.chunk_list {
+            request = request.header("Locate64-Chunk-List", etag);
         }
         let reply = self.transport.send_bytes(&request)?;
         Ok(HttpReply {

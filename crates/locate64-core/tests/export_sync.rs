@@ -2126,13 +2126,16 @@ fn a_malformed_chunk_list_json_is_refused() {
 /// (`.scratch/export-sync/issues/06`), against a scripted transport.
 mod http {
     use super::*;
-    use locate64_core::{HttpExport, HttpGet, HttpReply, chunk_path, export_path};
+    use locate64_core::{Conditions, HttpExport, HttpGet, HttpReply, chunk_path, export_path};
 
     /// Answers by path from a script and records every request.
     struct Script {
         replies: Mutex<BTreeMap<String, Vec<HttpReply>>>,
-        seen: Mutex<Vec<(String, Option<String>)>>,
+        seen: Mutex<Vec<Seen>>,
     }
+
+    /// A request: its path, `If-None-Match` and `Locate64-Chunk-List`.
+    type Seen = (String, Option<String>, Option<String>);
 
     impl Script {
         fn new() -> Script {
@@ -2155,17 +2158,18 @@ mod http {
                 });
             self
         }
-        fn seen(&self) -> Vec<(String, Option<String>)> {
+        fn seen(&self) -> Vec<Seen> {
             self.seen.lock().unwrap().clone()
         }
     }
 
     impl HttpGet for Script {
-        fn get(&self, path: &str, if_none_match: Option<&str>) -> Result<HttpReply, String> {
-            self.seen
-                .lock()
-                .unwrap()
-                .push((path.to_string(), if_none_match.map(str::to_string)));
+        fn get(&self, path: &str, c: Conditions<'_>) -> Result<HttpReply, String> {
+            self.seen.lock().unwrap().push((
+                path.to_string(),
+                c.if_none_match.map(str::to_string),
+                c.chunk_list.map(str::to_string),
+            ));
             let mut replies = self.replies.lock().unwrap();
             let queue = replies.get_mut(path).ok_or("connection refused")?;
             Ok(if queue.len() > 1 {
@@ -2237,14 +2241,15 @@ mod http {
     }
 
     #[test]
-    fn a_chunk_is_its_bytes_and_a_404_or_403_is_the_version_gone() {
+    fn a_chunk_is_its_bytes_and_a_404_403_or_410_is_the_version_gone() {
         let h = ChunkHash::of(b"c");
         let script = Script::new();
         script
             .then(&chunk_path(&h), 200, None, b"stored")
             .then(&chunk_path(&ChunkHash::of(b"d")), 404, None, b"")
             .then(&chunk_path(&ChunkHash::of(b"e")), 403, None, b"")
-            .then(&chunk_path(&ChunkHash::of(b"f")), 503, None, b"");
+            .then(&chunk_path(&ChunkHash::of(b"f")), 503, None, b"")
+            .then(&chunk_path(&ChunkHash::of(b"g")), 410, None, b"");
         let http = HttpExport::new(script, "main");
         assert_eq!(http.fetch(&h).unwrap(), b"stored");
         assert_eq!(
@@ -2259,6 +2264,29 @@ mod http {
             http.fetch(&ChunkHash::of(b"f")),
             Err(FetchError::Network("HTTP 503".into()))
         );
+        assert_eq!(
+            http.fetch(&ChunkHash::of(b"g")),
+            Err(FetchError::VersionGone)
+        );
+    }
+
+    #[test]
+    fn a_chunk_request_names_the_held_list_by_the_chunk_list_header() {
+        let (_, body) = list_json();
+        let h = ChunkHash::of(b"c");
+        let script = Script::new();
+        script
+            .then(&export_path("main"), 200, Some("\"7-a\""), &body)
+            .then(&chunk_path(&h), 200, None, b"stored");
+        let http = HttpExport::new(script, "main");
+        http.fetch(&h).unwrap();
+        http.chunk_list().unwrap();
+        http.fetch(&h).unwrap();
+        let seen = http.transport().seen();
+        // no list held yet: no condition; then the held list's ETag
+        assert_eq!(seen[0].2, None);
+        assert_eq!(seen[2].2.as_deref(), Some("\"7-a\""));
+        assert_eq!(seen[2].1, None);
     }
 
     #[test]

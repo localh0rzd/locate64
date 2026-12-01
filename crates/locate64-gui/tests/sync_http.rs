@@ -4,14 +4,15 @@
 //! restarting the Server on the same port and directories.
 
 use locate64_core::{
-    ChunkStore, Direction, Entry, EntryKind, FetchError, HttpExport, HttpGet, HttpReply,
-    IndexBuilder, MemoryChunkStore, Order, Query, SearchContext, SearchOptions, SortKey, SyncError,
-    SyncOptions, SyncState, SyncedSource, collect_garbage, sync,
+    ChunkStore, Conditions, Direction, Entry, EntryKind, FetchError, HttpExport, HttpGet,
+    HttpReply, IndexBuilder, MemoryChunkStore, Order, Query, SearchContext, SearchOptions, SortKey,
+    SyncError, SyncOptions, SyncState, SyncedSource, collect_garbage, sync,
 };
 use locate64_gui::server::HttpTransport;
 use locate64_gui::sync_http::TransportGet;
 use locate64_server::{
-    Effect, Permission, Seed, SeedDatabase, SeedRoot, SeedRule, SeedUser, Server, ServerOptions,
+    Effect, Permission, SearchSettings, Seed, SeedDatabase, SeedRoot, SeedRule, SeedUser, Server,
+    ServerOptions,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -127,6 +128,10 @@ fn world() -> World {
 }
 
 fn world_with(scanned: bool) -> World {
+    world_keeping(scanned, SearchSettings::default())
+}
+
+fn world_keeping(scanned: bool, search: SearchSettings) -> World {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -135,12 +140,10 @@ fn world_with(scanned: bool) -> World {
     let state = tempfile::tempdir().unwrap();
     let fixtures = tempfile::tempdir().unwrap();
     let server = runtime.block_on(async {
-        Server::start(ServerOptions::new(
-            state.path().to_path_buf(),
-            seed(fixtures.path(), scanned),
-        ))
-        .await
-        .unwrap()
+        let mut options =
+            ServerOptions::new(state.path().to_path_buf(), seed(fixtures.path(), scanned));
+        options.search = search;
+        Server::start(options).await.unwrap()
     });
     let addr = server.addr();
     let base = format!("http://{addr}");
@@ -255,8 +258,8 @@ impl Counting {
 }
 
 impl HttpGet for Counting {
-    fn get(&self, path: &str, if_none_match: Option<&str>) -> Result<HttpReply, String> {
-        let reply = self.inner.get(path, if_none_match);
+    fn get(&self, path: &str, conditions: Conditions<'_>) -> Result<HttpReply, String> {
+        let reply = self.inner.get(path, conditions);
         if let Ok(r) = &reply {
             self.log.lock().unwrap().push((path.to_string(), r.status));
         }
@@ -487,4 +490,71 @@ fn after_a_real_update_the_list_is_new_and_a_resync_fetches_only_a_few_chunks() 
         local_hits(&state, "file-0004", Order::Ranked),
         w.server_hits("file-0004", Order::Ranked)
     );
+}
+
+/// A client that took its Chunk list before some Updates: the first list
+/// request answers with that stale list, the later ones ask the Server.
+struct Pinned<'a> {
+    stale: Mutex<Option<locate64_core::ChunkList>>,
+    live: &'a HttpExport<Counting>,
+}
+
+impl locate64_core::ChunkListSource for Pinned<'_> {
+    fn chunk_list(&self) -> Result<locate64_core::ChunkList, FetchError> {
+        match self.stale.lock().unwrap().take() {
+            Some(list) => Ok(list),
+            None => self.live.chunk_list(),
+        }
+    }
+}
+
+impl locate64_core::ChunkFetcher for Pinned<'_> {
+    fn fetch(&self, hash: &locate64_core::ChunkHash) -> Result<Vec<u8>, FetchError> {
+        self.live.fetch(hash)
+    }
+}
+
+#[test]
+fn a_client_pinned_to_a_removed_version_recovers_in_one_sync() {
+    use locate64_core::ChunkListSource;
+    let w = world_keeping(
+        true,
+        SearchSettings {
+            export_retained_versions: 2,
+            export_gc_grace: Duration::ZERO,
+            ..SearchSettings::default()
+        },
+    );
+    w.update(1);
+    let export = w.export();
+    let pinned = Pinned {
+        stale: Mutex::new(Some(export.chunk_list().unwrap())),
+        live: &export,
+    };
+    for (i, name) in ["file-new-a.dat", "file-new-b.dat"].into_iter().enumerate() {
+        std::fs::write(w.fixtures.path().join("scan/pub").join(name), b"").unwrap();
+        w.update(i + 2);
+    }
+    export.transport().clear();
+    let (state, mut store) = (state(), MemoryChunkStore::new());
+    let report = sync(
+        &state,
+        &pinned,
+        &pinned,
+        &mut store,
+        SyncOptions::new().max_in_flight(4),
+        10,
+        &mut |_| {},
+    )
+    .unwrap();
+    // the stale list's Chunks are gone: a Chunk was refused, and then the
+    // current list was asked for and fetched
+    let log = export.transport();
+    // a client that names its stale list is told so distinctly
+    assert!(log.requests("/api/v1/chunks/").contains(&410));
+    assert_eq!(log.requests("/api/v1/databases/"), [200]);
+    assert_ne!(report.index_version, 0);
+    let hits = w.server_hits("file-new-b", Order::Ranked);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(local_hits(&state, "file-new-b", Order::Ranked), hits);
 }

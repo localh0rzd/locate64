@@ -416,6 +416,7 @@ async fn delete_database(
         }
     }
     discard(&moved, &app.log);
+    app.exports.forget_database(&name).await;
     app.reconcile_schedules();
     app.audit_record(admin.record(&app, "database.delete", &name));
     Ok(StatusCode::NO_CONTENT)

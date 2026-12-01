@@ -456,6 +456,9 @@ async fn run_update(
     // the Database.
     match version {
         Some(version) => {
+            // drops the Chunk lists of old versions and their Chunks; the
+            // Update is not over for its caller before this is done
+            app.exports.after_update(&name, version).await;
             app.events.publish(
                 EventKind::UpdateFinished,
                 &name,

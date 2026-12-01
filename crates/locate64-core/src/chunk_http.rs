@@ -18,12 +18,25 @@ pub struct HttpReply {
     pub body: Vec<u8>,
 }
 
+/// The conditional headers of a GET.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Conditions<'a> {
+    /// Sent as `If-None-Match`: the `ETag` of the list the client holds.
+    pub if_none_match: Option<&'a str>,
+    /// Sent as `Locate64-Chunk-List`: the `ETag` of the Chunk list a Chunk is
+    /// fetched for, so that the Server can tell a client that its version is
+    /// gone. A custom header, not `If-Match`: that one is a precondition
+    /// (a browser's Fetch makes such a request uncacheable, and a Server may
+    /// not answer 200 to a false one), and a Chunk must stay cacheable.
+    pub chunk_list: Option<&'a str>,
+}
+
 /// An authenticated GET against a Server, relative to its base URL. Called
 /// from several threads at once.
 pub trait HttpGet: Sync {
-    /// `path` starts with `/api/v1`; `if_none_match` is sent as the
-    /// `If-None-Match` header. An `Err` is a failure to get any answer.
-    fn get(&self, path: &str, if_none_match: Option<&str>) -> Result<HttpReply, String>;
+    /// `path` starts with `/api/v1`; `conditions` are sent as headers. An
+    /// `Err` is a failure to get any answer.
+    fn get(&self, path: &str, conditions: Conditions<'_>) -> Result<HttpReply, String>;
 }
 
 /// Where the Chunk list of `database` is.
@@ -68,14 +81,15 @@ pub fn read_list_reply(reply: HttpReply) -> Result<ListReply, FetchError> {
     }
 }
 
-/// Maps the answer to a Chunk request: a 404 means the Chunk list the client
-/// works from is out of date (the Server answers 404 for a Chunk its caller's
-/// current Rule set cannot see). A 403 is treated the same: only the Chunk
-/// list request decides whether access ended.
+/// Maps the answer to a Chunk request: a 410 `version_gone` says the Chunk
+/// list the client works from is no longer kept. A 404 means the same or
+/// that the Rule set changed (the Server answers 404 for a Chunk its
+/// caller's current Rule set cannot see), and a 403 is treated alike: only
+/// the Chunk list request decides whether access ended.
 pub fn read_chunk_reply(reply: HttpReply) -> Result<Vec<u8>, FetchError> {
     match reply.status {
         200 => Ok(reply.body),
-        403 | 404 => Err(FetchError::VersionGone),
+        403 | 404 | 410 => Err(FetchError::VersionGone),
         status => Err(FetchError::Network(format!("HTTP {status}"))),
     }
 }
@@ -113,7 +127,10 @@ impl<T: HttpGet> ChunkListSource for HttpExport<T> {
             .transport
             .get(
                 &export_path(&self.database),
-                held.as_ref().map(|(etag, _)| etag.as_str()),
+                Conditions {
+                    if_none_match: held.as_ref().map(|(etag, _)| etag.as_str()),
+                    chunk_list: None,
+                },
             )
             .map_err(FetchError::Network)?;
         match read_list_reply(reply) {
@@ -141,9 +158,16 @@ impl<T: HttpGet> ChunkListSource for HttpExport<T> {
 
 impl<T: HttpGet> ChunkFetcher for HttpExport<T> {
     fn fetch(&self, hash: &ChunkHash) -> Result<Vec<u8>, FetchError> {
+        let held = self.held().as_ref().map(|(etag, _)| etag.clone());
         let reply = self
             .transport
-            .get(&chunk_path(hash), None)
+            .get(
+                &chunk_path(hash),
+                Conditions {
+                    if_none_match: None,
+                    chunk_list: held.as_deref(),
+                },
+            )
             .map_err(FetchError::Network)?;
         let result = read_chunk_reply(reply);
         if result == Err(FetchError::VersionGone) {
