@@ -4,7 +4,7 @@
 
 **Blocked by:** 04, 05
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] The block lists the Server's patterns and saves edits through `PUT /api/v1/admin/exclude`
 - [x] A 400 shows per-pattern problems inline
@@ -12,7 +12,7 @@
 - [x] "Update all now" triggers an Update of every Server Database
 - [x] The Root form's switch round-trips `global_exclude`
 - [x] Model tested in the `server_databases` test style
-- [ ] GUI and web checked by eye
+- [x] GUI and web checked by eye
 
 ## Comments
 
@@ -27,3 +27,9 @@
   - a Root's "Use global exclusions" switch round-trips;
   - an env-managed list shows read-only with its reason, and "Update all now" stays enabled.
   An add-field error now clears on edit in both blocks, while list and call errors stay (model flag `exclude_error_is_about_add`). Still open: the web half (waits for settings-window/17), so "GUI and web checked by eye" stays unticked.
+- Done (2026-12-01): web half checked by eye against a local Server in the browser:
+  - an invalid pattern ("foo[") shows its error inline, and the error clears when the field is emptied;
+  - the preset is idempotent; Remove works; the list survives a reload;
+  - a new Database applies the Global exclusions by default, and "Update all now" skips the excluded directory (the history says so);
+  - a Root's "Apply the Global exclusions" switch round-trips (`global_exclude: false` stored; Edit shows it unchecked).
+  Found along the way: after a very fast Update, the Admin row keeps "Update queued" and the history doesn't refresh until Reload. Filed as `.scratch/update-control/issues/08`.
