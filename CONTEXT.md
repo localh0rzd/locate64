@@ -136,8 +136,12 @@ _Avoid_: mirror, replica, cache
 An account on a Server; one User is the Admin with full rights.
 _Avoid_: account, login
 
+**Guest**:
+The built-in principal that serves requests without credentials on a Server with guest access on. It cannot sign in and sees only what its own Access rules grant.
+_Avoid_: anonymous user, public user, visitor (when the principal is meant)
+
 **Access rule**:
-A per-Database allow or deny rule for a subtree, granting a Permission to a User.
+A per-Database allow or deny rule for a subtree, granting a Permission to a User or the Guest.
 _Avoid_: ACL, filter, restriction
 
 **Rule set**:

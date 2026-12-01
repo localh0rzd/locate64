@@ -80,7 +80,9 @@ Optional in the MVP: content-access/07 (web Preview and thumbnails).
 
 Result: `docker run` a Server, open its URL, sign in, search and administer it from the browser.
 
-After the MVP: search-window/20 and settings-window/23 ("Search locally" on the web), once export-sync/01–10 are done.
+First after the MVP: guest access (`.scratch/guest-access/`, decided 2026-12-01). The order is 01 → 02, 03 → 04 → 05, 06 → 07.
+
+Then: search-window/20 and settings-window/23 ("Search locally" on the web), once export-sync/01–10 are done.
 
 ## After that
 
