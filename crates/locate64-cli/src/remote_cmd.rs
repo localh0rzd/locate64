@@ -31,11 +31,12 @@ pub fn run(cli: &Cli, args: &RemoteArgs) -> Result<u8, Failure> {
     match &args.action {
         RemoteAction::Login(login) => self::login(cli, login),
         RemoteAction::Search(search) => self::search(cli, search),
+        RemoteAction::Sync(sync) => crate::sync_cmd::run(cli, sync),
     }
 }
 
 /// Why a remote command stopped.
-enum Stop {
+pub(crate) enum Stop {
     Error(String),
     /// The user must sign in again; the text says how.
     SignIn(String),
@@ -55,7 +56,7 @@ impl From<Failure> for Stop {
 
 /// Reports `stop` the way the other commands do: an error (exit 2) or the
 /// sign-in message (exit 3).
-fn finish(result: Result<u8, Stop>) -> Result<u8, Failure> {
+pub(crate) fn finish(result: Result<u8, Stop>) -> Result<u8, Failure> {
     match result {
         Ok(code) => Ok(code),
         Err(Stop::Error(m)) => Err(Failure(m)),
@@ -73,7 +74,7 @@ fn runtime() -> Result<tokio::runtime::Runtime, Failure> {
 }
 
 /// The config file's text; empty when there is none yet.
-fn read_config_text(path: &Path) -> Result<String, Failure> {
+pub(crate) fn read_config_text(path: &Path) -> Result<String, Failure> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
@@ -84,7 +85,7 @@ fn read_config_text(path: &Path) -> Result<String, Failure> {
     }
 }
 
-fn config_dir(config_path: &Path) -> PathBuf {
+pub(crate) fn config_dir(config_path: &Path) -> PathBuf {
     match config_path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
@@ -99,7 +100,7 @@ fn config_hint(cli: &Cli) -> String {
         .unwrap_or_default()
 }
 
-fn login_hint(cli: &Cli, url: &str) -> String {
+pub(crate) fn login_hint(cli: &Cli, url: &str) -> String {
     format!(
         "locate64 remote login {}{}",
         shell_word(Path::new(url)),
@@ -108,7 +109,7 @@ fn login_hint(cli: &Cli, url: &str) -> String {
 }
 
 /// What a client error means for the user, for the Server at `url`.
-fn explain(cli: &Cli, url: &str, e: ClientError) -> String {
+pub(crate) fn explain(cli: &Cli, url: &str, e: ClientError) -> String {
     match e {
         ClientError::Failed(m) => m,
         ClientError::Untrusted {
@@ -181,6 +182,7 @@ fn try_login(cli: &Cli, args: &LoginArgs) -> Result<u8, Stop> {
             // `None` leaves a stored pin alone
             tls_fingerprint: new_pin.clone(),
             remap: Vec::new(),
+            synced: Vec::new(),
         },
         &token,
     );
@@ -324,6 +326,28 @@ fn store_login(
         ))
     })?;
     Ok(token_path)
+}
+
+/// Removes the mark `[servers."<url>".synced.<database>]` from the config,
+/// keeping the rest of the file as it is; whether there was one.
+pub(crate) fn remove_synced_mark(
+    config_path: &Path,
+    config_text: &str,
+    url: &str,
+    database: &str,
+) -> Result<bool, Failure> {
+    let updated = Config::without_synced(config_text, url, database)
+        .map_err(|e| Failure(format!("{}: {e}", config_path.display())))?;
+    if updated == config_text {
+        return Ok(false);
+    }
+    replace_user_file(config_path, updated.as_bytes(), WriteMode::KeepExisting).map_err(|e| {
+        Failure(format!(
+            "cannot write config {}: {e}",
+            config_path.display()
+        ))
+    })?;
+    Ok(true)
 }
 
 /// Revokes the token `old` (if any) and signs the session out, ignoring
@@ -588,7 +612,7 @@ async fn check_searchable(
 }
 
 /// The Server to search: the one asked for, else the only one signed in to.
-fn pick_server(
+pub(crate) fn pick_server(
     cli: &Cli,
     servers: &[ServerDef],
     requested: Option<&str>,
@@ -625,7 +649,7 @@ fn pick_server(
 }
 
 /// The stored API token of `server`.
-fn read_token(cli: &Cli, config_dir: &Path, server: &ServerDef) -> Result<String, Stop> {
+pub(crate) fn read_token(cli: &Cli, config_dir: &Path, server: &ServerDef) -> Result<String, Stop> {
     let again = |why: &str| {
         Stop::SignIn(format!(
             "{why} for {}; run `{}`",

@@ -10,6 +10,7 @@ mod schedule_cmd;
 mod search_cmd;
 mod serve_cmd;
 mod server_client;
+mod sync_cmd;
 mod update_cmd;
 
 use clap::Parser;

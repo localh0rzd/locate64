@@ -99,7 +99,7 @@ pub fn read_chunk_reply(reply: HttpReply) -> Result<Vec<u8>, FetchError> {
 pub struct HttpExport<T> {
     transport: T,
     database: String,
-    held: Mutex<Option<(String, Arc<ChunkList>)>>,
+    held: Mutex<Option<(Option<String>, Arc<ChunkList>)>>,
 }
 
 impl<T: HttpGet> HttpExport<T> {
@@ -111,24 +111,51 @@ impl<T: HttpGet> HttpExport<T> {
         }
     }
 
+    /// As [`HttpExport::new`], holding the Chunk list `list` with the `ETag`
+    /// it came with (kept from an earlier run): the first list request is
+    /// sent as `If-None-Match` and a 304 returns `list`. Without an `ETag`
+    /// nothing is revalidated.
+    pub fn with_held(
+        transport: T,
+        database: &str,
+        etag: Option<String>,
+        list: ChunkList,
+    ) -> HttpExport<T> {
+        HttpExport {
+            transport,
+            database: database.to_string(),
+            held: Mutex::new(Some((etag, Arc::new(list)))),
+        }
+    }
+
     pub fn transport(&self) -> &T {
         &self.transport
     }
 
-    fn held(&self) -> std::sync::MutexGuard<'_, Option<(String, Arc<ChunkList>)>> {
+    /// The Chunk list held and its `ETag` (`None` when the Server sent
+    /// none): after a successful sync, the list that was synced. `None`
+    /// before the first answer and after the Server withdrew access or moved
+    /// on.
+    pub fn held(&self) -> Option<(Option<String>, ChunkList)> {
+        self.held_guard()
+            .as_ref()
+            .map(|(etag, list)| (etag.clone(), ChunkList::clone(list)))
+    }
+
+    fn held_guard(&self) -> std::sync::MutexGuard<'_, Option<(Option<String>, Arc<ChunkList>)>> {
         self.held.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 impl<T: HttpGet> ChunkListSource for HttpExport<T> {
     fn chunk_list(&self) -> Result<ChunkList, FetchError> {
-        let held = self.held().clone();
+        let held = self.held_guard().clone();
         let reply = self
             .transport
             .get(
                 &export_path(&self.database),
                 Conditions {
-                    if_none_match: held.as_ref().map(|(etag, _)| etag.as_str()),
+                    if_none_match: held.as_ref().and_then(|(etag, _)| etag.as_deref()),
                     chunk_list: None,
                 },
             )
@@ -137,7 +164,7 @@ impl<T: HttpGet> ChunkListSource for HttpExport<T> {
             Ok(ListReply::Fresh { list, etag }) => {
                 let list = Arc::new(list);
                 let out = ChunkList::clone(&list);
-                *self.held() = etag.map(|etag| (etag, list));
+                *self.held_guard() = Some((etag, list));
                 Ok(out)
             }
             Ok(ListReply::NotModified) => {
@@ -148,7 +175,7 @@ impl<T: HttpGet> ChunkListSource for HttpExport<T> {
             }
             Err(e) => {
                 if e == FetchError::AccessWithdrawn {
-                    *self.held() = None;
+                    *self.held_guard() = None;
                 }
                 Err(e)
             }
@@ -158,7 +185,10 @@ impl<T: HttpGet> ChunkListSource for HttpExport<T> {
 
 impl<T: HttpGet> ChunkFetcher for HttpExport<T> {
     fn fetch(&self, hash: &ChunkHash) -> Result<Vec<u8>, FetchError> {
-        let held = self.held().as_ref().map(|(etag, _)| etag.clone());
+        let held = self
+            .held_guard()
+            .as_ref()
+            .and_then(|(etag, _)| etag.clone());
         let reply = self
             .transport
             .get(
@@ -172,7 +202,7 @@ impl<T: HttpGet> ChunkFetcher for HttpExport<T> {
         let result = read_chunk_reply(reply);
         if result == Err(FetchError::VersionGone) {
             // the list moved on: the next one must not be revalidated
-            *self.held() = None;
+            *self.held_guard() = None;
         }
         result
     }

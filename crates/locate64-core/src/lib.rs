@@ -48,6 +48,8 @@ mod update_progress;
 mod update_runtime;
 
 #[cfg(feature = "native")]
+mod synced_storage;
+#[cfg(feature = "native")]
 pub use chunk_dir::DirChunkStore;
 pub use chunk_http::{
     Conditions, HttpExport, HttpGet, HttpReply, ListReply, chunk_path, export_path,
@@ -62,10 +64,12 @@ pub use chunk_sync::{
 pub use civil::{CivilTime, civil_from_unix};
 pub use config::{
     Config, ConfigError, ConfigProblem, DatabaseDef, RemapProblem, RemapRuleText, RootDef,
-    ServerDef, TokenStorage, TransformPreset, valid_database_name,
+    ServerDef, SyncedDatabaseDef, TokenStorage, TransformPreset, valid_database_name,
 };
 #[cfg(feature = "native")]
-pub use config::{ConfigLoadError, default_config_path, default_thumbnail_cache_dir};
+pub use config::{
+    ConfigLoadError, default_config_path, default_sync_dir, default_thumbnail_cache_dir,
+};
 pub use databases::{CountResults, Databases, SearchResults, SearchWarning, StreamOutcome};
 pub use display::{
     THUMBNAIL_BUCKETS, duration_ms_text, duration_text, hit_flags_text, hit_type_text, size_text,
@@ -105,6 +109,10 @@ pub use scanner::{
 pub use search::{Direction, Order, SearchContext, SearchOptions, SortKey, name_extension};
 pub use search_window::server_source_id;
 pub use server_token::{normal_url, normalise_server_url, token_file_path};
+#[cfg(feature = "native")]
+pub use synced_storage::{
+    IndexFileError, OpenedIndex, SavedState, ServerStorage, StateError, StateFile, SyncedStorage,
+};
 #[cfg(feature = "native")]
 pub use update::{
     LockRetry, UpdateError, UpdateOptions, UpdateReport, default_data_dir, index_files, index_path,

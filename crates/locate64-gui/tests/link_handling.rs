@@ -301,6 +301,7 @@ fn the_native_context_reads_the_configs_servers_and_the_real_file() {
         token_storage: TokenStorage::File,
         tls_fingerprint: None,
         remap: vec![RemapRuleText::new("/srv", "/mnt")],
+        synced: Vec::new(),
     };
     let ctx = NativeContext::new(&[def]);
     // The link carries the normalised URL; the config's spelling still matches.

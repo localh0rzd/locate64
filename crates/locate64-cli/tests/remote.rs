@@ -21,9 +21,14 @@ struct World {
     data: TempDir,
     cfg: TempDir,
     state: TempDir,
+    /// The client's cache directory (`XDG_CACHE_HOME`): Chunk stores and
+    /// Synced-index state.
+    cache: TempDir,
     /// Never updated: a Database without an Index, on both sides.
     empty: TempDir,
     server: Option<RunningServer>,
+    /// Whether the Server also hosts `copy`, the same Index as `main`.
+    copy_db: bool,
     log: Arc<Mutex<Vec<String>>>,
 }
 
@@ -51,8 +56,10 @@ impl World {
             data: TempDir::new().unwrap(),
             cfg: TempDir::new().unwrap(),
             state: TempDir::new().unwrap(),
+            cache: TempDir::new().unwrap(),
             empty: TempDir::new().unwrap(),
             server: None,
+            copy_db: false,
             log: Arc::default(),
         };
         let r = w.tree.path();
@@ -99,17 +106,28 @@ impl World {
                 state,
                 Seed {
                     admin_password: Some("pw".into()),
-                    databases: vec![
-                        SeedDatabase {
-                            name: "main".into(),
-                            index_source: Some(locate64_core::index_path(self.data.path(), "main")),
-                            ..SeedDatabase::default()
-                        },
-                        SeedDatabase {
-                            name: "empty".into(),
-                            ..SeedDatabase::default()
-                        },
-                    ],
+                    databases: {
+                        let main = locate64_core::index_path(self.data.path(), "main");
+                        let mut dbs = vec![
+                            SeedDatabase {
+                                name: "main".into(),
+                                index_source: Some(main.clone()),
+                                ..SeedDatabase::default()
+                            },
+                            SeedDatabase {
+                                name: "empty".into(),
+                                ..SeedDatabase::default()
+                            },
+                        ];
+                        if self.copy_db {
+                            dbs.push(SeedDatabase {
+                                name: "copy".into(),
+                                index_source: Some(main),
+                                ..SeedDatabase::default()
+                            });
+                        }
+                        dbs
+                    },
                     ..Seed::default()
                 },
             )
@@ -154,6 +172,7 @@ impl World {
             .arg(self.data.path())
             .args(args)
             .env("LOCATE64_RUNTIME_DIR", self.data.path().join("run"))
+            .env("XDG_CACHE_HOME", self.cache.path())
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -882,4 +901,490 @@ fn a_remote_search_names_the_systems_time_zone() {
     let body = requests.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(body["time_zone"], "Asia/Tokyo", "{body}");
     assert_eq!(body["query"], "modified:2023-11-15");
+}
+
+// ---- `remote sync` and Synced indexes as Sources (export-sync/08) ----
+
+/// Counts in a `remote sync` line: `(fetched chunks, reused chunks)`.
+fn counts(line: &str) -> (usize, usize) {
+    let after = |key: &str| -> usize {
+        let rest = line
+            .split(key)
+            .nth(1)
+            .unwrap_or_else(|| panic!("`{key}` in {line}"));
+        rest.split_whitespace().next().unwrap().parse().unwrap()
+    };
+    (after("fetched "), after("reused "))
+}
+
+impl World {
+    /// Marks Database `db` of the Server at `url` for syncing in the config.
+    fn mark(&self, url: &str, db: &str, options: &str) {
+        let mut text = self.config_text();
+        text.push_str(&format!("\n[servers.\"{url}\".synced.{db}]\n{options}\n"));
+        std::fs::write(self.config_path(), text).unwrap();
+    }
+
+    fn count(&self, query: &str) -> String {
+        let out = self.run(&["search", "--count", "--", query], None);
+        stdout(&out).trim().to_string()
+    }
+
+    /// The files with extension `ext` under the cache directory.
+    fn cache_files(&self, ext: &str) -> Vec<PathBuf> {
+        fn walk(dir: &std::path::Path, ext: &str, out: &mut Vec<PathBuf>) {
+            for e in std::fs::read_dir(dir).into_iter().flatten() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    walk(&p, ext, out);
+                } else if p.extension().is_some_and(|x| x == ext) {
+                    out.push(p);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(self.cache.path(), ext, &mut out);
+        out
+    }
+
+    /// The Synced-index state files.
+    fn state_files(&self) -> Vec<PathBuf> {
+        self.cache_files("json")
+    }
+
+    /// The assembled Index files of the Synced indexes.
+    fn index_files(&self) -> Vec<PathBuf> {
+        self.cache_files("index")
+    }
+
+    fn chunk_files(&self) -> usize {
+        fn walk(dir: &std::path::Path) -> usize {
+            std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .map(|e| {
+                    let p = e.unwrap().path();
+                    if p.is_dir() {
+                        walk(&p)
+                    } else if p.extension().is_none() {
+                        1
+                    } else {
+                        0
+                    }
+                })
+                .sum()
+        }
+        walk(self.cache.path())
+    }
+}
+
+#[test]
+fn remote_sync_fetches_then_reuses_everything_and_search_uses_the_synced_index_with_the_server_stopped()
+ {
+    let mut w = World::start(Tls::Off, Duration::from_secs(3600));
+    let url = w.http_url();
+    assert_eq!(w.login(&url, &[]).status.code(), Some(0));
+    w.mark(&url, "main", "");
+
+    let first = w.run(&["remote", "sync"], None);
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let line = stdout(&first);
+    assert!(line.contains("main"), "{line}");
+    let (fetched, reused) = counts(&line);
+    assert!(fetched > 0 && reused == 0, "{line}");
+    assert!(line.contains("bytes"), "{line}");
+
+    // the second run fetches nothing and reuses all of it
+    let second = w.run(&["remote", "sync"], None);
+    assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
+    assert_eq!(
+        counts(&stdout(&second)),
+        (0, fetched),
+        "{}",
+        stdout(&second)
+    );
+
+    // local `main` (3 mkv files) plus the Synced index of the Server's `main`
+    assert_eq!(w.count("mkv"), "6");
+    assert_eq!(w.count("mkv source:local"), "3");
+    let id = format!("source:\"main@{url}\"");
+    assert_eq!(w.count(&format!("mkv {id}")), "3");
+
+    // the Server stopped: the Synced index is still searched, a sync fails
+    w.rt.block_on(w.server.take().unwrap().shutdown());
+    assert_eq!(w.count(&format!("mkv {id}")), "3");
+    let out = w.run(&["remote", "sync"], None);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("main"), "{}", stderr(&out));
+    assert_eq!(w.count(&format!("mkv {id}")), "3", "a failed sync keeps it");
+
+    // with no local Databases the Synced index alone is searched
+    let config = w.config_text();
+    let servers_only = config.split("[servers.").nth(1).unwrap();
+    std::fs::write(w.config_path(), format!("[servers.{servers_only}")).unwrap();
+    let out = w.run(&["search", "--", "mkv"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        root_stripped(&w, &stdout(&out)),
+        "/movie.mkv\n/sub/big.mkv\n/sub/clip.mkv\n"
+    );
+}
+
+#[test]
+fn a_named_database_is_synced_without_a_mark_and_a_wrong_name_fails() {
+    let w = World::start(Tls::Off, Duration::from_secs(3600));
+    let url = w.http_url();
+    assert_eq!(w.login(&url, &[]).status.code(), Some(0));
+
+    // nothing marked and nothing named
+    let out = w.run(&["remote", "sync"], None);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("synced"), "{}", stderr(&out));
+
+    let out = w.run(&["remote", "sync", "main", "nope"], None);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    // the good one was synced, the bad one reported
+    assert!(stdout(&out).contains("main"), "{}", stdout(&out));
+    assert!(stderr(&out).contains("nope"), "{}", stderr(&out));
+    assert_eq!(w.count("mkv"), "6");
+}
+
+#[test]
+fn the_folded_names_option_is_read_from_the_config_and_the_sync_works() {
+    let w = World::start(Tls::Off, Duration::from_secs(3600));
+    let url = w.http_url();
+    assert_eq!(w.login(&url, &[]).status.code(), Some(0));
+    w.mark(&url, "main", "folded_names = false");
+    let out = w.run(&["remote", "sync"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    // `main` has no Transform, so there is nothing to leave out, but the
+    // option is read and the sync works
+    assert!(counts(&stdout(&out)).0 > 0);
+}
+
+#[test]
+fn two_servers_and_two_users_never_share_state_and_forget_removes_the_index_and_its_chunks() {
+    let w = World::start(Tls::Off, Duration::from_secs(3600));
+    let url = w.http_url();
+    assert_eq!(w.login(&url, &[]).status.code(), Some(0));
+    w.mark(&url, "main", "");
+    assert_eq!(w.run(&["remote", "sync"], None).status.code(), Some(0));
+    assert_eq!(w.state_files().len(), 1);
+    let chunks = w.chunk_files();
+    assert!(chunks > 0);
+
+    // the same Server under another name (another identity) starts empty
+    let other = url.replace("127.0.0.1", "localhost");
+    assert_eq!(w.login(&other, &[]).status.code(), Some(0));
+    w.mark(&other, "main", "");
+    let out = w.run(&["remote", "sync", "--server", &other], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let (fetched, reused) = counts(&stdout(&out));
+    assert!(fetched > 0 && reused == 0, "{}", stdout(&out));
+    assert_eq!(w.state_files().len(), 2);
+    assert_eq!(w.chunk_files(), 2 * chunks);
+
+    // forgetting one Server's index leaves the other's
+    let out = w.run(
+        &["remote", "sync", "--server", &other, "--forget", "main"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("main"), "{}", stdout(&out));
+    assert_eq!(w.state_files().len(), 1);
+    assert_eq!(w.chunk_files(), chunks);
+    let id = format!("source:\"main@{other}\"");
+    assert_eq!(w.count(&format!("mkv {id}")), "0");
+    assert_eq!(w.count(&format!("mkv source:\"main@{url}\"")), "3");
+
+    // the mark of the forgotten one is gone from the config, the other stays
+    let config = w.config_text();
+    assert!(!config.contains(&format!("[servers.\"{other}\".synced.main]")));
+    assert!(config.contains(&format!("[servers.\"{url}\".synced.main]")));
+    // so a plain `remote sync` no longer fetches it again
+    let out = w.run(&["remote", "sync", "--server", &other], None);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert_eq!(w.state_files().len(), 1);
+
+    // forgetting again is not an error
+    let again = w.run(
+        &["remote", "sync", "--server", &other, "--forget", "main"],
+        None,
+    );
+    assert_eq!(again.status.code(), Some(0), "{}", stderr(&again));
+    let out = w.run(
+        &["remote", "sync", "--server", &url, "--forget", "main"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(w.state_files().is_empty());
+    assert_eq!(w.chunk_files(), 0);
+}
+
+#[test]
+fn two_databases_of_one_server_share_chunks_and_forgetting_one_keeps_the_shared_ones() {
+    let mut w = World::start(Tls::Off, Duration::from_secs(3600));
+    // restart the Server with `copy`, the same Index as `main`
+    w.rt.block_on(w.server.take().unwrap().shutdown());
+    w.copy_db = true;
+    w.start_server(
+        Tls::Off,
+        Duration::from_secs(3600),
+        w.state.path().to_path_buf(),
+        "127.0.0.1:0",
+    );
+    let url = w.http_url();
+    assert_eq!(w.login(&url, &[]).status.code(), Some(0));
+    let out = w.run(&["remote", "sync", "main"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let chunks = w.chunk_files();
+    assert!(chunks > 0);
+
+    // the second Database finds every Chunk in the shared store
+    let out = w.run(&["remote", "sync", "copy"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(counts(&stdout(&out)), (0, chunks), "{}", stdout(&out));
+    assert_eq!(w.chunk_files(), chunks);
+    assert_eq!(w.state_files().len(), 2);
+
+    // the shared Chunks stay until the last one using them is forgotten
+    let out = w.run(&["remote", "sync", "--forget", "copy"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(w.chunk_files(), chunks);
+    assert_eq!(w.count(&format!("mkv source:\"main@{url}\"")), "3");
+    let out = w.run(&["remote", "sync", "--forget", "main"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(w.chunk_files(), 0);
+
+    // a Database without an Index on the Server cannot be synced
+    let out = w.run(&["remote", "sync", "empty"], None);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("empty"), "{}", stderr(&out));
+}
+
+#[test]
+fn withdrawn_access_deletes_the_synced_index_and_its_chunks() {
+    let w = World::start(Tls::Off, Duration::from_secs(3600));
+    let url = w.http_url();
+    assert_eq!(w.login(&url, &[]).status.code(), Some(0));
+    w.mark(&url, "main", "");
+    assert_eq!(w.run(&["remote", "sync"], None).status.code(), Some(0));
+    assert_eq!(w.state_files().len(), 1);
+
+    // the Database is deleted on the Server: the Synced index goes
+    let token = std::fs::read_to_string(&w.token_files()[0]).unwrap();
+    w.rt.block_on(async {
+        let r = reqwest::Client::new()
+            .delete(format!("{url}/api/v1/admin/databases/main"))
+            .bearer_auth(token.trim())
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success(), "{}", r.status());
+    });
+    let out = w.run(&["remote", "sync"], None);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("withdrawn"), "{}", stderr(&out));
+    assert!(w.state_files().is_empty());
+    assert_eq!(w.chunk_files(), 0);
+    assert!(w.index_files().is_empty());
+    assert_eq!(w.count(&format!("mkv source:\"main@{url}\"")), "0");
+}
+
+#[test]
+fn an_unknown_token_asks_for_a_login_with_exit_code_3() {
+    let w = World::start(Tls::Off, Duration::from_secs(3600));
+    let url = w.http_url();
+    assert_eq!(w.login(&url, &[]).status.code(), Some(0));
+    std::fs::write(&w.token_files()[0], "l64_notatoken").unwrap();
+    let out = w.run(&["remote", "sync", "main"], None);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(stderr(&out).contains("remote login"), "{}", stderr(&out));
+}
+
+/// Forwards every connection to `target` and records each request's head.
+fn recording_proxy(target: std::net::SocketAddr) -> (String, Arc<Mutex<Vec<String>>>) {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let Ok(client) = client else { return };
+            let Ok(upstream) = std::net::TcpStream::connect(target) else {
+                continue;
+            };
+            let (mut from_client, mut to_client) =
+                (client.try_clone().unwrap(), client.try_clone().unwrap());
+            let (mut to_upstream, mut from_upstream) = (upstream.try_clone().unwrap(), upstream);
+            let log = log.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                let mut first = true;
+                while let Ok(n) = from_client.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if first {
+                        first = false;
+                        let head = String::from_utf8_lossy(&buf[..n]);
+                        log.lock()
+                            .unwrap()
+                            .push(head.split("\r\n\r\n").next().unwrap().to_ascii_lowercase());
+                    }
+                    if to_upstream.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            });
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut from_upstream, &mut to_client);
+                let _ = to_client.shutdown(std::net::Shutdown::Both);
+            });
+        }
+    });
+    (url, seen)
+}
+
+#[test]
+fn a_second_run_revalidates_the_list_with_the_stored_etag_and_fetches_no_chunk() {
+    let w = World::start(Tls::Off, Duration::from_secs(3600));
+    let (url, seen) = recording_proxy(w.addr());
+    assert_eq!(w.login(&url, &[]).status.code(), Some(0));
+    w.mark(&url, "main", "");
+    let requests = |kind: &str| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.starts_with(&format!("get /api/v1/{kind}")))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(w.run(&["remote", "sync"], None).status.code(), Some(0));
+    let lists = requests("databases/main/export");
+    assert_eq!(lists.len(), 1, "{lists:?}");
+    assert!(!lists[0].contains("if-none-match"), "{}", lists[0]);
+    let chunks = requests("chunks/").len();
+    assert!(chunks > 0);
+    // the Chunk requests name the list they belong to
+    assert!(
+        requests("chunks/")
+            .iter()
+            .all(|r| r.contains("locate64-chunk-list: ")),
+    );
+
+    // a new process revalidates by the ETag it stored and finds nothing new
+    assert_eq!(w.run(&["remote", "sync"], None).status.code(), Some(0));
+    let lists = requests("databases/main/export");
+    assert_eq!(lists.len(), 2, "{lists:?}");
+    assert!(lists[1].contains("if-none-match: "), "{}", lists[1]);
+    assert_eq!(requests("chunks/").len(), chunks);
+}
+
+/// The Chunk stores under the cache directory.
+fn chunk_stores(w: &World) -> Vec<PathBuf> {
+    std::fs::read_dir(w.cache.path().join("locate64/sync"))
+        .unwrap()
+        .map(|e| e.unwrap().path().join("chunks"))
+        .collect()
+}
+
+#[test]
+fn search_reads_the_assembled_index_file_and_needs_the_chunks_only_to_make_it_again() {
+    let w = World::start(Tls::Off, Duration::from_secs(3600));
+    let url = w.http_url();
+    assert_eq!(w.login(&url, &[]).status.code(), Some(0));
+    assert_eq!(
+        w.run(&["remote", "sync", "main"], None).status.code(),
+        Some(0)
+    );
+    assert_eq!(w.index_files().len(), 1);
+
+    // with the Chunks gone, search works from the file alone, without a warning
+    let chunks = chunk_stores(&w);
+    for dir in &chunks {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    let out = w.run(&["search", "--count", "--", "mkv"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "6");
+    assert!(!stderr(&out).contains("ynced"), "{}", stderr(&out));
+    assert!(chunks.iter().all(|c| !c.exists()), "search read no Chunk");
+
+    // a sync fetches the Chunks again (the list is current, the store is not)
+    // and keeps the Index file
+    let out = w.run(&["remote", "sync", "main"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(w.chunk_files() > 0);
+
+    // a missing file is made again once from the Chunks, with a note
+    std::fs::remove_file(&w.index_files()[0]).unwrap();
+    let out = w.run(&["search", "--count", "--", "mkv"], None);
+    assert_eq!(stdout(&out).trim(), "6");
+    assert!(stderr(&out).contains("assembled again"), "{}", stderr(&out));
+    let out = w.run(&["search", "--count", "--", "mkv"], None);
+    assert_eq!(stdout(&out).trim(), "6");
+    assert!(!stderr(&out).contains("assembled"), "{}", stderr(&out));
+
+    // neither file nor Chunks: a warning, the other Sources still answer
+    std::fs::remove_file(&w.index_files()[0]).unwrap();
+    for dir in chunk_stores(&w) {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    let out = w.run(&["search", "--count", "--", "mkv"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "3");
+    let err = stderr(&out);
+    assert!(err.contains("Synced index of `main`"), "{err}");
+    assert!(err.contains("remote sync main"), "{err}");
+    // and a sync repairs it from the stored state
+    let out = w.run(&["remote", "sync", "main"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(w.count("mkv"), "6");
+
+    // forgetting deletes the file too
+    let out = w.run(&["remote", "sync", "--forget", "main"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(w.index_files().is_empty());
+}
+
+#[test]
+fn a_synced_index_of_a_newer_build_is_left_alone_with_the_way_out_named() {
+    let w = World::start(Tls::Off, Duration::from_secs(3600));
+    let url = w.http_url();
+    assert_eq!(w.login(&url, &[]).status.code(), Some(0));
+    assert_eq!(
+        w.run(&["remote", "sync", "main"], None).status.code(),
+        Some(0)
+    );
+    let state = w.state_files().remove(0);
+    let index = w.index_files().remove(0);
+    let index_before = std::fs::read(&index).unwrap();
+    let newer = br#"{"format": 2, "from": "the future"}"#;
+    std::fs::write(&state, newer).unwrap();
+
+    let out = w.run(&["remote", "sync", "main"], None);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("main") && err.contains("newer locate64"),
+        "{err}"
+    );
+    assert!(err.contains("--forget main"), "{err}");
+    assert_eq!(std::fs::read(&state).unwrap(), newer);
+    assert_eq!(std::fs::read(&index).unwrap(), index_before);
+
+    // search skips it and does not send the user to `remote sync`
+    let out = w.run(&["search", "--count", "--", "mkv"], None);
+    assert_eq!(stdout(&out).trim(), "3");
+    let err = stderr(&out);
+    assert!(err.contains("newer locate64"), "{err}");
+    assert!(!err.contains("`locate64 remote sync main`"), "{err}");
+
+    // forgetting is the way out
+    let out = w.run(&["remote", "sync", "--forget", "main"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(w.state_files().is_empty());
 }

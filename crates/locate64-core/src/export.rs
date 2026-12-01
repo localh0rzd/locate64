@@ -831,6 +831,17 @@ pub enum FoldedNames {
     Skip,
 }
 
+impl From<bool> for FoldedNames {
+    /// `true` is [`FoldedNames::Include`].
+    fn from(include: bool) -> FoldedNames {
+        if include {
+            FoldedNames::Include
+        } else {
+            FoldedNames::Skip
+        }
+    }
+}
+
 /// The decompressed, verified bytes of the Chunks `refs`, in order.
 fn read_stream(refs: &[ChunkRef], store: &dyn ChunkStore) -> Result<Vec<u8>, AssembleError> {
     let mut total = 0usize;
@@ -884,6 +895,20 @@ impl SyncedIndex {
         store: &dyn ChunkStore,
         folded_names: FoldedNames,
     ) -> Result<SyncedIndex, AssembleError> {
+        let bytes = SyncedIndex::index_file_bytes(list, store, folded_names)?;
+        let index = Index::load(bytes).map_err(AssembleError::Load)?;
+        SyncedIndex::from_index(source, &list.header, index, folded_names)
+    }
+
+    /// The bytes of the Index file [`SyncedIndex::assemble_with`] loads, for a
+    /// client that keeps the assembled Index as a file and opens it with
+    /// [`Index::open`] (then [`SyncedIndex::from_index`]). The checks are those
+    /// of [`SyncedIndex::assemble_with`].
+    pub fn index_file_bytes(
+        list: &ChunkList,
+        store: &dyn ChunkStore,
+        folded_names: FoldedNames,
+    ) -> Result<Vec<u8>, AssembleError> {
         list.check_supported()?;
         let include_folded_names = folded_names == FoldedNames::Include;
         let has_transform = list.header.transform_id.is_some();
@@ -898,14 +923,37 @@ impl SyncedIndex {
             (Some(refs), true) => Some(read_stream(refs, store)?),
             _ => None,
         };
-        let index = read_export(&bytes, folded.as_deref(), &list.header)?
+        export_index_bytes(&bytes, folded.as_deref(), &list.header)
+    }
+
+    /// A Synced index of `source` from an `index` that was assembled (or
+    /// opened from a file written) with [`SyncedIndex::index_file_bytes`] for
+    /// a Chunk list with `header`. An Index of another version or size, or
+    /// with a Folded-name column that `folded_names` does not call for, is
+    /// refused.
+    pub fn from_index(
+        source: SyncedSource,
+        header: &ExportHeader,
+        index: Index,
+        folded_names: FoldedNames,
+    ) -> Result<SyncedIndex, AssembleError> {
+        if index.version() != header.index_version || index.len() as u64 != header.entry_count {
+            return Err(AssembleError::HeaderMismatch);
+        }
+        // the Folded-name column is there exactly when it was asked for
+        let has_folded = header.transform_id.is_some() && folded_names == FoldedNames::Include;
+        if index.has_folded_names() != has_folded {
+            return Err(AssembleError::HeaderMismatch);
+        }
+        let index = index
             .with_database(source.database())
             .with_source(source.id());
         Ok(SyncedIndex {
             source,
-            header: list.header.clone(),
+            header: header.clone(),
             index: Arc::new(index),
-            folded_names_not_synced: has_transform && !include_folded_names,
+            folded_names_not_synced: header.transform_id.is_some()
+                && folded_names == FoldedNames::Skip,
         })
     }
 
@@ -937,11 +985,22 @@ impl SyncedIndex {
 /// Reads an Export stream into an in-memory Index. The stream's header, and
 /// the Folded-name stream's if given, must equal the Chunk list's. Without a
 /// Folded-name stream the Index has no Folded-name column.
+#[cfg(test)]
 fn read_export(
     bytes: &[u8],
     folded: Option<&[u8]>,
     expected: &ExportHeader,
 ) -> Result<Index, AssembleError> {
+    Index::load(export_index_bytes(bytes, folded, expected)?).map_err(AssembleError::Load)
+}
+
+/// The bytes of the Index file an Export stream (and its Folded-name stream,
+/// if given) makes. See [`read_export`].
+fn export_index_bytes(
+    bytes: &[u8],
+    folded: Option<&[u8]>,
+    expected: &ExportHeader,
+) -> Result<Vec<u8>, AssembleError> {
     let mut r = Reader(bytes);
     let header = ExportHeader::read(&mut r, EXPORT_MAGIC)?;
     if header != *expected {
@@ -1035,8 +1094,7 @@ fn read_export(
     if !r.0.is_empty() || folded.is_some_and(|fr| !fr.0.is_empty()) {
         return Err(AssembleError::BadExport("trailing bytes"));
     }
-    let bytes = builder.build().map_err(AssembleError::Build)?;
-    Index::load(bytes).map_err(AssembleError::Load)
+    builder.build().map_err(AssembleError::Build)
 }
 
 #[cfg(test)]

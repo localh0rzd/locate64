@@ -78,6 +78,31 @@ pub enum RemoteAction {
         after_help = "A Query that starts with `-` goes after `--`, e.g. `locate64 remote search -- -tmp`."
     )]
     Search(RemoteSearchArgs),
+    /// Keep Synced indexes of a Server's Databases, searchable offline
+    ///
+    /// Fetches only the Chunks of the Index that are not in the local Chunk
+    /// store and prints, per Database, how many Chunks and bytes it fetched
+    /// and reused. Without names it syncs every Database marked in the
+    /// config under `[servers."<url>".synced.<database>]` (keys
+    /// `folded_names`, default true, and `automatic`, default false). `search`
+    /// includes the Synced indexes as Sources, also when the Server is
+    /// unreachable. Exits 0 when every Database synced, 2 when any failed and
+    /// 3 when you must sign in again.
+    Sync(SyncArgs),
+}
+
+#[derive(Args)]
+pub struct SyncArgs {
+    /// The Databases to sync or forget (default: all marked in the config)
+    #[arg(value_name = "DATABASE")]
+    pub databases: Vec<String>,
+    /// The Server's URL (default: the only Server signed in to)
+    #[arg(long, value_name = "URL")]
+    pub server: Option<String>,
+    /// Delete the Synced indexes of the named Databases, the Chunks nothing
+    /// else uses and their marks in the config, instead of syncing
+    #[arg(long, requires = "databases")]
+    pub forget: bool,
 }
 
 #[derive(Args)]

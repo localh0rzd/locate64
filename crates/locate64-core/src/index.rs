@@ -1155,6 +1155,12 @@ impl Index {
         })
     }
 
+    /// Whether the Index has a Folded-name column (it was built with a
+    /// Transform and its Folded names).
+    pub fn has_folded_names(&self) -> bool {
+        self.folded.is_some()
+    }
+
     /// The opaque Index version written by the Update that produced this Index.
     pub fn version(&self) -> u64 {
         self.version

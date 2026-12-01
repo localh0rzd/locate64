@@ -166,6 +166,8 @@ pub struct Request<'a> {
     /// A session cookie as `name=value`; sent with a CSRF header.
     pub cookie: Option<&'a str>,
     pub json: Option<serde_json::Value>,
+    /// More headers to send, as (name, value).
+    pub headers: Vec<(&'static str, String)>,
 }
 
 impl<'a> Request<'a> {
@@ -176,6 +178,7 @@ impl<'a> Request<'a> {
             bearer: None,
             cookie: None,
             json: None,
+            headers: Vec::new(),
         }
     }
 }
@@ -183,6 +186,8 @@ impl<'a> Request<'a> {
 /// A response whose head has arrived.
 pub struct Reply {
     pub status: u16,
+    /// The `ETag` header, if any.
+    pub etag: Option<String>,
     content_type: String,
     set_cookies: Vec<String>,
     body: Incoming,
@@ -382,6 +387,9 @@ impl Client {
                 .header(hyper::header::COOKIE, cookie)
                 .header("x-locate64-csrf", "1");
         }
+        for (name, value) in &request.headers {
+            builder = builder.header(*name, value);
+        }
         let body = match &request.json {
             Some(json) => {
                 builder = builder.header(hyper::header::CONTENT_TYPE, "application/json");
@@ -487,8 +495,14 @@ where
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_string();
+    let etag = response
+        .headers()
+        .get(hyper::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     Ok(Reply {
         status: response.status().as_u16(),
+        etag,
         content_type,
         set_cookies,
         body: response.into_body(),

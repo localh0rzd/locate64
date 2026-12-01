@@ -31,6 +31,7 @@ fn require_usable_index(
     env: &Env,
     args: &SearchArgs,
     warnings: &[SearchWarning],
+    synced: usize,
 ) -> Result<(), Failure> {
     let unusable = |name: &str| {
         warnings.iter().any(|w| match w {
@@ -39,11 +40,11 @@ fn require_usable_index(
             SearchWarning::SourceUnavailable { .. } => false,
         })
     };
-    if env.config.databases().is_empty() {
+    if env.config.databases().is_empty() && synced == 0 {
         return Err(Failure("the config defines no databases".into()));
     }
     let usable = if args.db.is_empty() {
-        env.config.databases().iter().any(|d| !unusable(d.name()))
+        synced > 0 || env.config.databases().iter().any(|d| !unusable(d.name()))
     } else {
         args.db.iter().any(|d| !unusable(d))
     };
@@ -102,7 +103,12 @@ pub fn composed_query(args: &SearchArgs) -> Result<(String, Query), Failure> {
 
 pub fn run(env: &Env, args: &SearchArgs) -> Result<u8, Failure> {
     let (composed, query) = composed_query(args)?;
-    let databases = Databases::open(&env.data_dir, &env.config);
+    let (synced, synced_warnings) = crate::sync_cmd::load_synced_indexes(&env.config);
+    synced_warnings.iter().for_each(|w| eprintln!("{w}"));
+    let databases = synced.iter().fold(
+        Databases::open(&env.data_dir, &env.config),
+        Databases::with_synced_index,
+    );
     let ctx = SearchContext::system_clock();
 
     if args.count {
@@ -110,7 +116,7 @@ pub fn run(env: &Env, args: &SearchArgs) -> Result<u8, Failure> {
             .count(&query, &ctx)
             .map_err(|e| query_error(&e, &composed))?;
         r.warnings.iter().for_each(|w| warn(w, &env.hint_flags));
-        require_usable_index(env, args, &r.warnings)?;
+        require_usable_index(env, args, &r.warnings, synced.len())?;
         emit(|o| writeln!(o, "{}", r.count))?;
         return Ok(u8::from(r.count == 0));
     }
@@ -131,7 +137,7 @@ pub fn run(env: &Env, args: &SearchArgs) -> Result<u8, Failure> {
         .search(&query, &ctx, &options)
         .map_err(|e| query_error(&e, &composed))?;
     r.warnings.iter().for_each(|w| warn(w, &env.hint_flags));
-    require_usable_index(env, args, &r.warnings)?;
+    require_usable_index(env, args, &r.warnings, synced.len())?;
     emit(|o| write_hits(o, &r.hits, args.format()))?;
     Ok(u8::from(r.hits.is_empty()))
 }

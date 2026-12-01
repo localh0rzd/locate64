@@ -3,8 +3,8 @@
 use crate::common;
 use common::*;
 use locate64_core::{
-    Accepted, ChunkFetcher, ChunkListSource, DEFAULT_GC_GRACE, FetchError, Finished, SyncError,
-    SyncEvent, SyncPlan, SyncReport, SyncState, collect_garbage,
+    Accepted, ChunkFetcher, ChunkListSource, FetchError, Finished, SyncError, SyncEvent, SyncPlan,
+    SyncReport, SyncState, collect_garbage,
 };
 use locate64_core::{
     AssembleError, ChunkHash, ChunkList, ChunkRef, ChunkStore, Chunker, ContentDefinedChunker,
@@ -1832,6 +1832,7 @@ fn chunks_of_the_folded_stream_are_collected_once_the_database_syncs_without_it(
 #[cfg(feature = "native")]
 mod native {
     use super::*;
+    use locate64_core::DEFAULT_GC_GRACE;
     use locate64_core::{DirChunkStore, SyncOptions, sync};
 
     fn drive(
@@ -2210,6 +2211,39 @@ mod http {
     }
 
     #[test]
+    fn a_list_held_from_an_earlier_run_is_revalidated_by_the_first_request() {
+        let (list, _) = list_json();
+        let script = Script::new();
+        script.then(&export_path("main"), 304, Some("\"7-a\""), b"");
+        let http = HttpExport::with_held(script, "main", Some("\"7-a\"".into()), list.clone());
+        assert_eq!(
+            http.held(),
+            Some((Some("\"7-a\"".to_string()), list.clone()))
+        );
+        assert_eq!(http.chunk_list().unwrap(), list);
+        assert_eq!(http.transport().seen()[0].1.as_deref(), Some("\"7-a\""));
+        // nothing is held before the first answer
+        assert_eq!(HttpExport::new(Script::new(), "main").held(), None);
+    }
+
+    #[test]
+    fn a_list_the_server_sent_without_an_etag_is_held_without_one_and_never_revalidated() {
+        let (list, body) = list_json();
+        let script = Script::new();
+        script.then(&export_path("main"), 200, None, &body).then(
+            &export_path("main"),
+            200,
+            None,
+            &body,
+        );
+        let http = HttpExport::new(script, "main");
+        assert_eq!(http.chunk_list().unwrap(), list);
+        assert_eq!(http.held(), Some((None, list.clone())));
+        assert_eq!(http.chunk_list().unwrap(), list);
+        assert!(http.transport().seen().iter().all(|s| s.1.is_none()));
+    }
+
+    #[test]
     fn refusals_failures_and_nonsense_on_the_list_are_told_apart() {
         for (status, body, expected) in [
             (403, &b""[..], FetchError::AccessWithdrawn),
@@ -2494,5 +2528,301 @@ mod native_http {
         fn fetch(&self, _: &ChunkHash) -> Result<Vec<u8>, FetchError> {
             unreachable!()
         }
+    }
+}
+
+// ---- native storage (`.scratch/export-sync/issues/08`) ----
+
+#[cfg(feature = "native")]
+mod storage {
+    use super::*;
+    use locate64_core::{DirChunkStore, SavedState, SyncedStorage};
+
+    /// Chunks `index` for everyone into `store`; the state a sync would save.
+    fn saved(index: &Index, store: &mut DirChunkStore, etag: &str) -> SavedState {
+        let export = index.export(&rules(&["/"], &[])).expect("export builds");
+        let list = export
+            .chunk_into(&FixedChunker::new(512), store)
+            .expect("chunks");
+        SavedState {
+            list,
+            etag: Some(etag.into()),
+            last_synced: 42,
+            folded_names: FoldedNames::Include,
+        }
+    }
+
+    fn bytes_for(plain: &[u8]) -> (ChunkHash, Vec<u8>) {
+        (ChunkHash::of(plain), compressed(plain))
+    }
+
+    #[test]
+    fn a_saved_state_loads_again_and_assembles_the_same_hits_from_the_chunk_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = SyncedStorage::new(dir.path()).server(SERVER, None);
+        let mut store = server.chunks().unwrap();
+        let index = index_of(tree());
+        let state = saved(&index, &mut store, "\"v1\"");
+        let file = server.state("alice", "main");
+        assert_eq!(file.load().unwrap(), None);
+        assert!(server.databases("alice").is_empty());
+        file.save(&state).unwrap();
+        server.state("alice", "media").save(&state).unwrap();
+        assert_eq!(server.databases("alice"), ["main", "media"]);
+        assert!(server.databases("bob").is_empty());
+        let loaded = file.load().unwrap().unwrap();
+        assert_eq!(loaded, state);
+        assert_eq!(loaded.index_version(), state.list.header().index_version);
+        let synced = loaded.assemble(source(), &store).unwrap();
+        let opts = SearchOptions::new();
+        assert_eq!(
+            rows(&search(synced.index(), "", &opts)),
+            rows(&search(&index, "", &opts))
+        );
+        file.delete().unwrap();
+        file.delete().unwrap();
+        assert_eq!(file.load().unwrap(), None);
+    }
+
+    #[test]
+    fn a_state_without_an_etag_saves_and_loads_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = SyncedStorage::new(dir.path()).server(SERVER, None);
+        let mut store = server.chunks().unwrap();
+        let mut state = saved(&index_of(tree()), &mut store, "unused");
+        state.etag = None;
+        let file = server.state("alice", "main");
+        file.save(&state).unwrap();
+        assert_eq!(file.load().unwrap().unwrap().etag, None);
+    }
+
+    #[test]
+    fn a_synced_index_opens_from_its_assembled_file_without_the_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = SyncedStorage::new(dir.path()).server(SERVER, None);
+        let mut store = server.chunks().unwrap();
+        let index = index_of(tree());
+        let state = saved(&index, &mut store, "\"e\"");
+        let file = server.state("alice", "main");
+        file.store_index(&state, &store).unwrap();
+        assert!(file.index_path().is_file());
+        // the Chunks are not needed once the file is there
+        for hash in store.list().unwrap() {
+            store.delete(&hash).unwrap();
+        }
+        let opened = file.open_index(&server, &state, source()).unwrap();
+        assert!(!opened.reassembled);
+        let opts = SearchOptions::new();
+        assert_eq!(
+            rows(&search(opened.index.index(), "", &opts)),
+            rows(&search(&index, "", &opts))
+        );
+        assert_eq!(opened.index.source(), &source());
+    }
+
+    #[test]
+    fn a_missing_or_damaged_index_file_is_assembled_again_once_from_the_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = SyncedStorage::new(dir.path()).server(SERVER, None);
+        let mut store = server.chunks().unwrap();
+        let index = index_of(tree());
+        let state = saved(&index, &mut store, "\"e\"");
+        let file = server.state("alice", "main");
+        let opts = SearchOptions::new();
+        let expected = rows(&search(&index, "", &opts));
+        for damage in [None, Some(&b"not an index"[..])] {
+            file.store_index(&state, &store).unwrap();
+            match damage {
+                None => std::fs::remove_file(file.index_path()).unwrap(),
+                Some(bytes) => std::fs::write(file.index_path(), bytes).unwrap(),
+            }
+            let again = file.open_index(&server, &state, source()).unwrap();
+            assert!(again.reassembled);
+            assert_eq!(rows(&search(again.index.index(), "", &opts)), expected);
+            // the file is whole again: nothing is assembled the next time
+            assert!(
+                !file
+                    .open_index(&server, &state, source())
+                    .unwrap()
+                    .reassembled
+            );
+        }
+        // no file and no Chunks: there is nothing to open
+        std::fs::remove_file(file.index_path()).unwrap();
+        for hash in store.list().unwrap() {
+            store.delete(&hash).unwrap();
+        }
+        assert!(file.open_index(&server, &state, source()).is_err());
+    }
+
+    #[test]
+    fn forgetting_a_state_removes_its_files_and_only_the_chunks_no_other_state_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = SyncedStorage::new(dir.path()).server(SERVER, None);
+        let mut store = server.chunks().unwrap();
+        let kept = saved(&index_of(tree()), &mut store, "\"a\"");
+        let forgotten = saved(&index_of(bigger_tree()), &mut store, "\"b\"");
+        let own: BTreeSet<_> = forgotten
+            .live_hashes()
+            .difference(&kept.live_hashes())
+            .copied()
+            .collect();
+        assert!(!own.is_empty());
+        assert!(forgotten.live_hashes().len() > own.len());
+        // a Chunk another process just fetched and has not recorded in a state yet
+        let (extra, stored) = bytes_for(b"fetched by a sync that is still running");
+        store.put(extra, stored).unwrap();
+        server.state("alice", "kept").save(&kept).unwrap();
+        let file = server.state("bob", "gone");
+        file.save(&forgotten).unwrap();
+        file.store_index(&forgotten, &store).unwrap();
+
+        assert_eq!(server.forget("bob", "gone").unwrap(), own.len());
+
+        assert!(!file.path().exists() && !file.index_path().exists());
+        let have: BTreeSet<_> = store.list().unwrap().into_iter().collect();
+        let mut expected = kept.live_hashes();
+        expected.insert(extra);
+        assert_eq!(have, expected);
+        // nothing to forget is not an error
+        assert_eq!(server.forget("bob", "gone").unwrap(), 0);
+    }
+
+    #[test]
+    fn a_state_of_a_newer_format_is_told_apart_and_stops_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = SyncedStorage::new(dir.path()).server(SERVER, None);
+        let mut store = server.chunks().unwrap();
+        let state = saved(&index_of(tree()), &mut store, "\"e\"");
+        let (extra, stored) = bytes_for(b"maybe needed by the state of a newer build");
+        store.put(extra, stored).unwrap();
+        server.state("alice", "main").save(&state).unwrap();
+        let newer = server.state("alice", "newer");
+        for text in [r#"{"format": 2, "chunks": []}"#, r#"{"format": 99}"#] {
+            std::fs::write(newer.path(), text).unwrap();
+            assert!(
+                matches!(newer.load(), Err(locate64_core::StateError::Unsupported)),
+                "{text}"
+            );
+            // it may need Chunks: nothing is collected, nothing is forgotten
+            assert_eq!(server.collect_garbage(Duration::ZERO), 0);
+            assert_eq!(server.forget("alice", "main").unwrap(), 0);
+            assert!(store.has(&extra).unwrap());
+            server.state("alice", "main").save(&state).unwrap();
+        }
+        // anything else that is not a state of this format is damaged: it needs nothing
+        let broken = r#"{"format": 1, "etag": null, "last_synced": 1, "folded_names": true, "chunk_list": {}}"#;
+        for text in [
+            "{not json",
+            "[]",
+            r#"{"other": 1}"#,
+            r#"{"format": 0}"#,
+            broken,
+        ] {
+            std::fs::write(newer.path(), text).unwrap();
+            assert!(
+                matches!(newer.load(), Err(locate64_core::StateError::Damaged)),
+                "{text}"
+            );
+        }
+        assert_eq!(server.collect_garbage(Duration::ZERO), 1);
+    }
+
+    #[test]
+    fn an_index_file_written_with_other_folded_names_is_assembled_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = SyncedStorage::new(dir.path()).server(SERVER, None);
+        let mut store = server.chunks().unwrap();
+        let index = transformed(accented_tree(), ASCII);
+        let mut state = saved(&index, &mut store, "\"e\"");
+        assert!(state.list.folded().is_some());
+        let file = server.state("alice", "main");
+        for (written, wanted) in [
+            (FoldedNames::Include, FoldedNames::Skip),
+            (FoldedNames::Skip, FoldedNames::Include),
+        ] {
+            state.folded_names = written;
+            file.store_index(&state, &store).unwrap();
+            assert!(
+                !file
+                    .open_index(&server, &state, source())
+                    .unwrap()
+                    .reassembled
+            );
+            // a crash left the file of the other choice behind
+            state.folded_names = wanted;
+            let opened = file.open_index(&server, &state, source()).unwrap();
+            assert!(opened.reassembled);
+            assert_eq!(
+                opened.index.folded_names_not_synced(),
+                wanted == FoldedNames::Skip
+            );
+        }
+    }
+
+    #[test]
+    fn servers_and_users_keep_apart_but_a_servers_databases_share_one_chunk_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = SyncedStorage::new(dir.path());
+        let pin = locate64_core::Fingerprint::parse(
+            "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF",
+        )
+        .unwrap();
+        let a = storage.server(SERVER, None);
+        let same = storage.server("https://NAS.example/", None);
+        let pinned = storage.server(SERVER, Some(&pin));
+        let other = storage.server("https://other.example", None);
+        // the URL's spelling does not matter; the certificate and the host do
+        assert_eq!(a.state("u", "d").path(), same.state("u", "d").path());
+        for apart in [&pinned, &other] {
+            assert_ne!(a.state("u", "d").path(), apart.state("u", "d").path());
+        }
+        assert_ne!(a.state("u", "d").path(), a.state("v", "d").path());
+        assert_ne!(a.state("u", "d").path(), a.state("u", "e").path());
+
+        let index = index_of(tree());
+        let mut one = a.chunks().unwrap();
+        let state = saved(&index, &mut one, "\"e\"");
+        let hash = state.list.main()[0].hash;
+        // another Database of the same Server finds the Chunk, another Server does not
+        assert!(a.chunks().unwrap().has(&hash).unwrap());
+        assert!(same.chunks().unwrap().has(&hash).unwrap());
+        assert!(!pinned.chunks().unwrap().has(&hash).unwrap());
+        assert!(!other.chunks().unwrap().has(&hash).unwrap());
+    }
+
+    #[test]
+    fn collection_keeps_every_chunk_any_state_of_the_server_still_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = SyncedStorage::new(dir.path()).server(SERVER, None);
+        let mut store = server.chunks().unwrap();
+        let state = saved(&index_of(tree()), &mut store, "\"e\"");
+        let all = state.live_hashes();
+        assert!(all.len() > 1);
+        // another User's state of another Database holds the Chunks too
+        server.state("bob", "other").save(&state).unwrap();
+        assert_eq!(server.collect_garbage(Duration::ZERO), 0);
+        assert_eq!(store.list().unwrap().len(), all.len());
+        // without any state they are all garbage
+        server.state("bob", "other").delete().unwrap();
+        assert_eq!(server.collect_garbage(Duration::ZERO), all.len());
+        assert!(store.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_damaged_state_file_needs_no_chunks_and_does_not_stop_collection_of_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = SyncedStorage::new(dir.path()).server(SERVER, None);
+        let mut store = server.chunks().unwrap();
+        let state = saved(&index_of(tree()), &mut store, "\"e\"");
+        let file = server.state("alice", "main");
+        file.save(&state).unwrap();
+        std::fs::write(server.state("alice", "junk").path(), b"{not json").unwrap();
+        assert!(matches!(
+            server.state("alice", "junk").load(),
+            Err(locate64_core::StateError::Damaged)
+        ));
+        assert_eq!(server.collect_garbage(Duration::ZERO), 0);
+        assert_eq!(store.list().unwrap().len(), state.live_hashes().len());
     }
 }

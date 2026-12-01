@@ -1,4 +1,6 @@
-use locate64_core::{Config, ConfigError, Fingerprint, ServerDef, TokenStorage, TransformPreset};
+use locate64_core::{
+    Config, ConfigError, Fingerprint, ServerDef, SyncedDatabaseDef, TokenStorage, TransformPreset,
+};
 
 const VALID: &str = r#"
 [databases.media]
@@ -345,6 +347,7 @@ fn with_server_adds_or_updates_an_entry_and_keeps_the_rest_of_the_text() {
         token_storage: TokenStorage::File,
         tls_fingerprint: Some(Fingerprint::parse("00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF").unwrap()),
         remap: Vec::new(),
+        synced: Vec::new(),
     };
     let after = Config::with_server(before, &def).unwrap();
     assert!(after.contains("# mine"), "{after}");
@@ -359,6 +362,7 @@ fn with_server_adds_or_updates_an_entry_and_keeps_the_rest_of_the_text() {
         &ServerDef {
             tls_fingerprint: None,
             remap: Vec::new(),
+            synced: Vec::new(),
             ..def.clone()
         },
     )
@@ -402,4 +406,99 @@ fn an_invalid_global_pattern_is_refused_naming_it_and_the_global_list() {
     ));
     let text = e.to_string();
     assert!(text.contains("a[b") && text.contains("global"), "{text}");
+}
+
+#[test]
+fn synced_databases_and_their_options_are_keys_under_each_server() {
+    let text = r#"
+[servers."http://h"]
+username = "a"
+
+[servers."http://h".synced.main]
+
+[servers."http://h".synced.media]
+folded_names = false
+automatic = true
+future_key = 1
+
+[servers."http://other"]
+username = "b"
+"#;
+    let c = Config::parse(text).unwrap();
+    // defaults: Folded names included, not automatic; database name order
+    assert_eq!(
+        c.servers()[0].synced,
+        vec![
+            SyncedDatabaseDef {
+                database: "main".into(),
+                folded_names: true,
+                automatic: false
+            },
+            SyncedDatabaseDef {
+                database: "media".into(),
+                folded_names: false,
+                automatic: true
+            },
+        ]
+    );
+    assert!(c.servers()[1].synced.is_empty());
+    // signing in again leaves the sync keys alone
+    let def = c.servers()[0].clone();
+    let after = Config::with_server(text, &def).unwrap();
+    assert_eq!(
+        Config::parse(&after).unwrap().servers()[0].synced,
+        def.synced
+    );
+}
+
+#[test]
+fn unmarking_a_synced_database_removes_only_its_table_and_keeps_the_rest_of_the_text() {
+    let text = r#"# my config
+[servers."http://h"]
+username = "a" # me
+
+[servers."http://h".synced.main]
+folded_names = false
+
+[servers."http://h".synced.media]
+automatic = true
+
+[servers."http://other"]
+username = "b"
+
+[servers."http://other".synced.main]
+"#;
+    let after = Config::without_synced(text, "http://h", "main").unwrap();
+    let c = Config::parse(&after).unwrap();
+    let names = |i: usize| -> Vec<String> {
+        c.servers()[i]
+            .synced
+            .iter()
+            .map(|d| d.database.clone())
+            .collect()
+    };
+    // `http://h` first in URL order
+    assert_eq!(names(0), ["media"]);
+    assert_eq!(names(1), ["main"]);
+    assert!(after.contains("# my config") && after.contains("# me"));
+    // nothing marked, nothing to do
+    assert_eq!(
+        Config::without_synced(&after, "http://h", "main").unwrap(),
+        after
+    );
+    assert_eq!(
+        Config::without_synced(&after, "http://nobody", "main").unwrap(),
+        after
+    );
+    assert!(Config::without_synced("= not toml", "http://h", "main").is_err());
+}
+
+#[test]
+fn a_synced_database_name_that_cannot_be_a_file_name_is_a_config_error() {
+    for bad in ["../x", "a/b", ".hidden"] {
+        let text = format!(
+            "[servers.\"http://h\"]\nusername = \"a\"\n[servers.\"http://h\".synced.\"{bad}\"]\n"
+        );
+        assert!(Config::parse(&text).is_err(), "{bad}");
+    }
 }

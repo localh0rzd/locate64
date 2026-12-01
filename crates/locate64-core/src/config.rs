@@ -283,6 +283,19 @@ struct RawServer {
     tls_fingerprint: Option<String>,
     #[serde(default)]
     remap: Vec<RawRemap>,
+    /// `[servers."<url>".synced.<database>]`: the Databases kept as Synced
+    /// indexes.
+    #[serde(default)]
+    synced: BTreeMap<String, RawSynced>,
+}
+
+/// Unknown keys are tolerated, as in [`RawServer`].
+#[derive(Deserialize)]
+struct RawSynced {
+    #[serde(default = "default_true")]
+    folded_names: bool,
+    #[serde(default)]
+    automatic: bool,
 }
 
 /// A missing key reads as empty, so that the rule is reported as malformed
@@ -335,6 +348,21 @@ pub struct ServerDef {
     /// The Server's Remap rules in the order they are tried (ADR-0006),
     /// trimmed. A malformed rule is a config error and is not in this list.
     pub remap: Vec<RemapRuleText>,
+    /// The Server's Databases marked for syncing, in Database name order
+    /// (`[servers."<url>".synced.<database>]`). [`Config::with_server`] does
+    /// not write them.
+    pub synced: Vec<SyncedDatabaseDef>,
+}
+
+/// A Server Database kept as a Synced index, with its options.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncedDatabaseDef {
+    /// The Database's name on the Server.
+    pub database: String,
+    /// `folded_names` (default true): also sync the Folded-name stream.
+    pub folded_names: bool,
+    /// `automatic` (default false): sync without being asked (the GUI).
+    pub automatic: bool,
 }
 
 #[derive(Deserialize)]
@@ -515,6 +543,12 @@ pub fn default_thumbnail_cache_dir() -> Option<std::path::PathBuf> {
     dirs::cache_dir().map(|d| d.join("locate64").join("thumbnails"))
 }
 
+/// Where Synced indexes live by default: `<cache dir>/locate64/sync`.
+#[cfg(feature = "native")]
+pub fn default_sync_dir() -> Option<std::path::PathBuf> {
+    dirs::cache_dir().map(|d| d.join("locate64").join("sync"))
+}
+
 impl Config {
     /// Reads and parses the config file at `path`.
     #[cfg(feature = "native")]
@@ -589,6 +623,30 @@ impl Config {
         Ok(doc.to_string())
     }
 
+    /// `toml_text` without the mark `[servers."<url>".synced.<database>]`;
+    /// the rest of the text is kept. The text is returned unchanged when
+    /// there is no such mark.
+    pub fn without_synced(
+        toml_text: &str,
+        url: &str,
+        database: &str,
+    ) -> Result<String, ConfigError> {
+        let mut doc: toml_edit::DocumentMut = toml_text
+            .parse()
+            .map_err(|e: toml_edit::TomlError| ConfigError::Syntax(e.to_string()))?;
+        if let Some(synced) = doc
+            .get_mut("servers")
+            .and_then(toml_edit::Item::as_table_like_mut)
+            .and_then(|t| t.get_mut(url))
+            .and_then(toml_edit::Item::as_table_like_mut)
+            .and_then(|t| t.get_mut("synced"))
+            .and_then(toml_edit::Item::as_table_like_mut)
+        {
+            synced.remove(database);
+        }
+        Ok(doc.to_string())
+    }
+
     /// The Servers, in URL order.
     pub fn servers(&self) -> &[ServerDef] {
         &self.servers
@@ -643,6 +701,22 @@ fn server_defs_lenient(
                     }),
                 }
             }
+            let synced = s
+                .synced
+                .into_iter()
+                .map(|(database, o)| {
+                    if !valid_database_name(&database) {
+                        return Err(ConfigError::Syntax(format!(
+                            "servers.\"{url}\".synced.\"{database}\": not a valid Database name"
+                        )));
+                    }
+                    Ok(SyncedDatabaseDef {
+                        database,
+                        folded_names: o.folded_names,
+                        automatic: o.automatic,
+                    })
+                })
+                .collect::<Result<Vec<_>, ConfigError>>()?;
             Ok(ServerDef {
                 url,
                 username: s.username,
@@ -650,6 +724,7 @@ fn server_defs_lenient(
                 token_storage: s.token_storage,
                 tls_fingerprint,
                 remap,
+                synced,
             })
         })
         .collect::<Result<Vec<_>, ConfigError>>()?;
