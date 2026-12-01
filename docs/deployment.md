@@ -19,6 +19,7 @@ checked by `scripts/verify-systemd-unit.sh` in CI.
 - [Trusted proxies and the trusted auth header](#trusted-proxies-and-the-trusted-auth-header)
 - [OIDC sign-in](#oidc-sign-in)
 - [The self-signed certificate](#the-self-signed-certificate)
+- [Releases](#releases)
 - [Bare metal with systemd](#bare-metal-with-systemd)
 
 ## Docker
@@ -338,6 +339,30 @@ Server reached under another name than `localhost` still works with the
 generated certificate. Browsers do check the name, so for a browser on another
 name use your own certificate (`LOCATE64_TLS_CERT`/`LOCATE64_TLS_KEY`) or
 terminate TLS at a proxy.
+
+## Releases
+
+Every `v*` tag publishes a GitHub Release (`.github/workflows/release.yml`)
+with `locate64` archives for Windows (x86-64, `.zip`, C runtime linked
+statically), macOS (x86-64, ARM64 and universal), Linux (static musl, x86-64
+and ARM64) and FreeBSD (x86-64), a `SHA256SUMS` file, and a build-provenance
+attestation bundle, `locate64-<tag>.intoto.jsonl`, covering every file. A tag
+with a `-` in it (`v1.2.0-rc1`) is marked as a pre-release. Pull requests
+touching packaging paths build every target as a dry run and never publish.
+`locate64 --version` prints the version, the first 12 characters of the commit
+and the target, for example
+`locate64 0.1.0 (commit 1a2b3c4d5e6f, x86_64-unknown-linux-musl)`.
+
+Verify a download (the file names carry the tag):
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS            # Linux
+shasum -a 256 -c --ignore-missing SHA256SUMS             # macOS
+gh attestation verify locate64-v0.1.0-x86_64-unknown-linux-musl.tar.gz --repo OWNER/locate64
+# offline, with the bundle from the release:
+gh attestation verify locate64-v0.1.0-x86_64-unknown-linux-musl.tar.gz \
+  --repo OWNER/locate64 --bundle locate64-v0.1.0.intoto.jsonl
+```
 
 ## Bare metal with systemd
 

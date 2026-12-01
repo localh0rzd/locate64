@@ -49,6 +49,7 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
+# Keep in sync with the same step in .github/workflows/release.yml (web job).
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     version="$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;q}' Cargo.lock)" \
  && cargo install --locked wasm-bindgen-cli --version "$version"

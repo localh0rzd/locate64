@@ -1,0 +1,233 @@
+name: release
+
+# On a v* tag: build the web app, build `locate64` for every target, publish a
+# GitHub Release with archives, SHA256SUMS and build-provenance attestations.
+# On a pull request touching packaging paths: the same builds as a dry run
+# that never publishes. See docs/deployment.md ("Releases").
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "Dockerfile"
+      - ".cargo/**"
+      - "crates/locate64-cli/**"
+      - "crates/locate64-core/**"
+      - "crates/locate64-server/**"
+      - "crates/locate64-wasm/**"
+      - "scripts/build-wasm.sh"
+      - "web/**"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    # On a tag, the tag must be the workspace version. Nothing builds before this passes.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag matches the crate version
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\(.*\)"$/\1/p}' Cargo.toml)"
+          tag="${GITHUB_REF_NAME}"
+          # v1.2.0-rc1 is a pre-release of 1.2.0
+          [ "v$version" = "${tag%%-*}" ] || { echo "tag $tag does not match version v$version" >&2; exit 1; }
+
+  web:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # Keep in sync with the same step in the Dockerfile (web stage).
+      - name: Install the wasm-bindgen CLI at the version in Cargo.lock
+        run: |
+          version="$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;q}' Cargo.lock)"
+          cargo install --locked wasm-bindgen-cli --version "$version"
+      - run: npm ci
+        working-directory: web
+      - run: npm run build
+        working-directory: web
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+
+  build:
+    needs: [check, web]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # `targets` are built and archived by this job; `run` are the ones
+          # this runner can execute for the --version smoke test, the rest
+          # are checked for the embedded version string.
+          - name: windows
+            os: windows-latest
+            archive: zip
+            targets: x86_64-pc-windows-msvc
+            run: x86_64-pc-windows-msvc
+            rustflags: -C target-feature=+crt-static
+          # One job builds both darwin targets once and lipo joins them.
+          - name: macos
+            os: macos-latest
+            archive: tar.gz
+            targets: x86_64-apple-darwin aarch64-apple-darwin universal-apple-darwin
+            run: aarch64-apple-darwin universal-apple-darwin
+          # Linux and FreeBSD are cross-compiled with zig as the linker and C
+          # compiler (the Dockerfile builds its musl binaries the same way).
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            archive: tar.gz
+            targets: x86_64-unknown-linux-musl
+            run: x86_64-unknown-linux-musl
+            zig: true
+          - name: linux-aarch64
+            os: ubuntu-24.04
+            archive: tar.gz
+            targets: aarch64-unknown-linux-musl
+            zig: true
+          - name: freebsd
+            os: ubuntu-24.04
+            archive: tar.gz
+            targets: x86_64-unknown-freebsd
+            zig: true
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Add the Rust targets
+        run: |
+          for t in ${{ matrix.targets }}; do
+            [ "$t" = universal-apple-darwin ] || rustup target add "$t"
+          done
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - name: Install zig and cargo-zigbuild
+        if: matrix.zig
+        run: |
+          pip3 install --user --break-system-packages ziglang==0.17.1
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          cargo install --locked cargo-zigbuild@0.24.1
+      - name: Build
+        run: |
+          export LOCATE64_COMMIT="${GITHUB_SHA}"   # build.rs keeps 12 characters
+          exe=locate64
+          [ "${{ matrix.archive }}" = zip ] && exe=locate64.exe
+          for target in ${{ matrix.targets }}; do
+            mkdir -p "dist/$target"
+            [ "$target" = universal-apple-darwin ] && continue
+            if [ "${{ matrix.zig }}" = true ]; then
+              cargo zigbuild --release --locked -p locate64-cli --target "$target"
+            else
+              cargo build --release --locked -p locate64-cli --target "$target"
+            fi
+            cp "target/$target/release/$exe" "dist/$target/$exe"
+          done
+          if [ -d dist/universal-apple-darwin ]; then
+            lipo -create -output "dist/universal-apple-darwin/$exe" \
+              dist/x86_64-apple-darwin/$exe dist/aarch64-apple-darwin/$exe
+          fi
+      - name: Check --version of every binary
+        run: |
+          exe=locate64
+          [ "${{ matrix.archive }}" = zip ] && exe=locate64.exe
+          short="${GITHUB_SHA::12}"
+          for target in ${{ matrix.targets }}; do
+            bin="dist/$target/$exe"
+            case " ${{ matrix.run }} " in
+              *" $target "*)
+                out="$("$bin" --version)"
+                echo "$out"
+                case "$target" in
+                  universal-apple-darwin) want="-apple-darwin)" ;;
+                  *) want=", $target)" ;;
+                esac
+                case "$out" in *"(commit $short,"*"$want") ;; *)
+                  echo "wrong --version for $target" >&2; exit 1 ;;
+                esac ;;
+              *)
+                # Cannot run here: look for the string compiled into the binary.
+                grep -a -F -q "(commit $short, $target)" "$bin" \
+                  || { echo "no version string for $target in $bin" >&2; exit 1; }
+                echo "$target: version string present (not run)" ;;
+            esac
+          done
+      - name: Archive
+        run: |
+          tag="${{ github.ref_type == 'tag' && github.ref_name || format('pr-{0}', github.run_id) }}"
+          mkdir -p out
+          for target in ${{ matrix.targets }}; do
+            name="locate64-$tag-$target"
+            if [ "${{ matrix.archive }}" = zip ]; then
+              (cd "dist/$target" && 7z a "$GITHUB_WORKSPACE/out/$name.zip" locate64.exe)
+            else
+              tar -C "dist/$target" -czf "out/$name.tar.gz" locate64
+            fi
+          done
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+
+  publish:
+    # Never on a pull request: only a pushed v* tag publishes.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          path: release
+          merge-multiple: true
+      - name: Checksums
+        working-directory: release
+        run: sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/attest-build-provenance@v3
+        id: attest
+        with:
+          subject-path: release/*
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          cp "$BUNDLE" "release/locate64-${GITHUB_REF_NAME}.intoto.jsonl"
+          flags=()
+          case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --title "$GITHUB_REF_NAME" --generate-notes --verify-tag "${flags[@]}"

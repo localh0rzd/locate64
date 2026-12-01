@@ -5,7 +5,7 @@ use locate64_core::Fingerprint;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "locate64", version, about = "Fast file-name search")]
+#[command(name = "locate64", version = env!("LOCATE64_LONG_VERSION"), about = "Fast file-name search")]
 pub struct Cli {
     /// Config file (default: <config dir>/locate64/config.toml); for `serve`,
     /// the optional seed file, with no default

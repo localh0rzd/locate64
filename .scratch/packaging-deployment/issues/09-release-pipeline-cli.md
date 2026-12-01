@@ -4,8 +4,12 @@
 
 **Blocked by:** None
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
-- [ ] Dry run builds every target on a pull request without publishing
-- [ ] Each binary's `--version` reports its target and commit
+- [x] Dry run builds every target on a pull request without publishing
+- [x] Each binary's `--version` reports its target and commit
 - [ ] Checksums file and attestations are attached on a test tag in a fork
+
+## Comments
+
+- Implemented (2026-12-01): `.github/workflows/release.yml` (check → web → build matrix → publish on `v*` tags; PR dry run on packaging/code paths), `crates/locate64-cli/build.rs` (`--version` = semver, 12-char commit, target). Windows uses static CRT; musl/FreeBSD cross-built with cargo-zigbuild; macOS x86_64/aarch64/universal from one job. Release carries archives, SHA256SUMS and `locate64-<tag>.intoto.jsonl`. The first two boxes are ticked by design but have never run on GitHub (only YAML-parsed; actionlint unavailable). Left for a human: push `v<workspace version>` in a fork, confirm 7 archives + SHA256SUMS + bundle on the Release, run `gh attestation verify <file> --repo <fork>/locate64`, and open a PR touching a packaging path to watch the dry run (FreeBSD via zigbuild is the likeliest to need fixing).

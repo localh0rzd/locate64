@@ -40,7 +40,9 @@ fn user(name: &str, permission: Permission) -> SeedUser {
 }
 
 fn png() -> Vec<u8> {
-    let img = image::RgbImage::from_fn(64, 48, |x, y| image::Rgb([(x * 4) as u8, (y * 5) as u8, 90]));
+    let img = image::RgbImage::from_fn(64, 48, |x, y| {
+        image::Rgb([(x * 4) as u8, (y * 5) as u8, 90])
+    });
     let mut out = std::io::Cursor::new(Vec::new());
     img.write_to(&mut out, image::ImageFormat::Png).unwrap();
     out.into_inner()
@@ -55,7 +57,10 @@ fn pdf() -> Vec<u8> {
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 200] /Contents 4 0 R \
          /Resources << /Font << /F1 5 0 R >> >> >>"
             .to_string(),
-        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        ),
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
     ];
     let mut out = b"%PDF-1.4\n".to_vec();
@@ -81,7 +86,9 @@ fn pdf() -> Vec<u8> {
 
 /// One second of 8 kHz mono 8-bit PCM.
 fn wav() -> Vec<u8> {
-    let samples: Vec<u8> = (0..8000).map(|i| if (i / 20) % 2 == 0 { 100 } else { 156 }).collect();
+    let samples: Vec<u8> = (0..8000)
+        .map(|i| if (i / 20) % 2 == 0 { 100 } else { 156 })
+        .collect();
     let mut out = b"RIFF".to_vec();
     out.extend((36 + samples.len() as u32).to_le_bytes());
     out.extend(b"WAVEfmt ");
@@ -99,8 +106,8 @@ fn wav() -> Vec<u8> {
 fn zip() -> Vec<u8> {
     use std::io::Write;
     let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    let opts = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Stored);
+    let opts =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     for name in ["readme.txt", "src/main.rs"] {
         w.start_file(name, opts).unwrap();
         w.write_all(name.as_bytes()).unwrap();
@@ -115,7 +122,9 @@ fn webm(path: &Path) -> Option<()> {
     let mut child = std::process::Command::new("ffmpeg")
         .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
         .arg("nullsrc=size=320x240:rate=25:duration=20,geq=random(1)*255:128:128")
-        .args(["-c:v", "libvpx", "-b:v", "8M", "-minrate", "8M", "-maxrate", "8M", "-y"])
+        .args([
+            "-c:v", "libvpx", "-b:v", "8M", "-minrate", "8M", "-maxrate", "8M", "-y",
+        ])
         .arg(path)
         .stdin(std::process::Stdio::null())
         .spawn()
@@ -148,7 +157,10 @@ async fn the_preview_pane_renders_each_kind_of_fixture_in_a_browser() {
     write(&scan.join("zzpaper.pdf"), &pdf());
     write(&scan.join("zztone.wav"), &wav());
     write(&scan.join("zzbundle.zip"), &zip());
-    write(&scan.join("zzbinary.dat"), b"\0\x01\x02\x03 binary \xff\xfe");
+    write(
+        &scan.join("zzbinary.dat"),
+        b"\0\x01\x02\x03 binary \xff\xfe",
+    );
     write(&scan.join("zzfolder/a.txt"), b"aaaaaaaaaa");
     write(&scan.join("zzfolder/sub/b.txt"), b"b");
     let clip = scan.join("zzclip.webm");
@@ -165,7 +177,11 @@ async fn the_preview_pane_renders_each_kind_of_fixture_in_a_browser() {
         eprintln!("no ffmpeg (or no libvpx): the video seeking check is skipped");
     }
 
-    let len = |name: &str| std::fs::metadata(scan.join(name)).map(|m| m.len()).unwrap_or(1);
+    let len = |name: &str| {
+        std::fs::metadata(scan.join(name))
+            .map(|m| m.len())
+            .unwrap_or(1)
+    };
     let clip_len = len("zzclip.webm");
     let mut tree = vec![
         common::dir("/pub", 1),
@@ -243,7 +259,10 @@ async fn the_preview_pane_renders_each_kind_of_fixture_in_a_browser() {
     let output = match output {
         Ok(o) => o,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            assert!(std::env::var_os("LOCATE64_REQUIRE_BROWSER").is_none(), "node not found");
+            assert!(
+                std::env::var_os("LOCATE64_REQUIRE_BROWSER").is_none(),
+                "node not found"
+            );
             eprintln!("node not found; skipping the browser smoke test");
             return;
         }

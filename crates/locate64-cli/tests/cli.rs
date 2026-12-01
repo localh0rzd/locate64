@@ -904,9 +904,13 @@ fn serve_starts_from_the_environment_alone_and_answers_healthz() {
             .spawn()
             .unwrap(),
     );
-    let mut lines = BufReader::new(child.stderr.take().unwrap());
-    let mut line = String::new();
-    lines.read_line(&mut line).unwrap();
+    // other start-up lines (such as "ffmpeg found") may come first
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let line = lines
+        .by_ref()
+        .map_while(Result::ok)
+        .find(|l| l.contains("listening on"))
+        .expect("the Server announced its address");
     let addr = line.trim().rsplit("http://").next().unwrap().to_string();
     let mut tcp = std::net::TcpStream::connect(&addr).unwrap();
     tcp.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
@@ -933,10 +937,12 @@ fn serve_defaults_to_its_own_subdirectory_of_the_data_dir() {
             .spawn()
             .unwrap(),
     );
-    let mut line = String::new();
-    BufReader::new(child.stderr.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let line = lines
+        .by_ref()
+        .map_while(Result::ok)
+        .find(|l| l.contains("listening on"))
+        .expect("the Server started listening");
     child.kill().unwrap();
     child.wait().unwrap();
     // `locate64 update` writes its Index files directly in <data dir>/locate64
@@ -1233,4 +1239,27 @@ fn update_prints_the_number_of_excluded_directories() {
         "{}",
         stdout(&up)
     );
+}
+
+#[test]
+fn version_prints_semver_commit_and_target() {
+    let out = Command::new(env!("CARGO_BIN_EXE_locate64"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    let line = text.trim_end();
+    // "locate64 0.1.0 (commit 1a2b3c4d5e6f, x86_64-unknown-linux-gnu)"
+    let rest = line.strip_prefix("locate64 ").expect(line);
+    let (semver, rest) = rest.split_once(" (commit ").expect(line);
+    assert_eq!(semver, env!("CARGO_PKG_VERSION"));
+    let (commit, rest) = rest.split_once(", ").expect(line);
+    assert!(
+        commit == "unknown"
+            || (commit.len() == 12 && commit.chars().all(|c| c.is_ascii_hexdigit())),
+        "{line}"
+    );
+    let target = rest.strip_suffix(')').expect(line);
+    assert!(target.starts_with(std::env::consts::ARCH), "{line}");
 }
