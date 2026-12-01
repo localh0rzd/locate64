@@ -4,11 +4,10 @@ use locate64_core::search_window::{
     Platform, SearchWindow, SearchWindowCommand as Cmd, SearchWindowEvent as Ev, SourceHealth,
     SourceKind,
 };
-use locate64_core::{Config, Direction, Order, SortKey, TokenStorage};
+use locate64_core::{Config, Direction, Order, SortKey, TokenStorage, server_source_id};
 use locate64_gui::secrets::SecretStore;
 use locate64_gui::server::{
     CancelSignal, Method, Request, Response, ServerSearcher, StreamReply, TokenStore, Transport,
-    server_source_id,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};

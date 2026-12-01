@@ -33,7 +33,7 @@ fn totals(index: &Index) -> Vec<(String, Option<u64>, Option<u64>)> {
 fn loading_the_same_export_twice_gives_identical_totals() {
     let idx = Index::load(bytes_of_version(tree(100), 1)).unwrap();
     let export = idx
-        .export_for(&RuleSet::new().allow("/r").unwrap())
+        .filtered_index_bytes(&RuleSet::new().allow("/r").unwrap())
         .unwrap();
     let first = Index::load(&export).unwrap();
     let second = Index::load(&export).unwrap();
@@ -55,8 +55,14 @@ fn serialized_index_and_export_carry_no_ancestor_totals() {
     assert_eq!(differing, 1, "serialized Index bytes differ");
     // The same holds for a Rule-set Export.
     let rules = RuleSet::new().allow("/r").unwrap();
-    let ea = Index::load(&a).unwrap().export_for(&rules).unwrap();
-    let eb = Index::load(&b).unwrap().export_for(&rules).unwrap();
+    let ea = Index::load(&a)
+        .unwrap()
+        .filtered_index_bytes(&rules)
+        .unwrap();
+    let eb = Index::load(&b)
+        .unwrap()
+        .filtered_index_bytes(&rules)
+        .unwrap();
     assert_eq!(ea.len(), eb.len());
     let differing = ea.iter().zip(&eb).filter(|(x, y)| x != y).count();
     assert_eq!(differing, 1, "Export bytes differ");

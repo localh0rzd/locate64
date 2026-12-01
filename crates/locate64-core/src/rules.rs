@@ -118,10 +118,11 @@ impl Index {
             .filter(move |e| rules.permits(&e.published_path))
     }
 
-    /// The serialized Export this Rule set may see: only visible Entries,
-    /// with the same Index version and Transform. Folder size is not stored;
-    /// it is derived when the Export is loaded, so it only sums what is in it.
-    pub fn export_for(&self, rules: &RuleSet) -> Result<Vec<u8>, BuildError> {
+    /// The Index file bytes (local Index format) holding only the Entries this
+    /// Rule set may see, with the same Index version and Transform. Folder
+    /// size is not stored; it is derived on load, so it only sums what is
+    /// there. Not the sync Export (see [`Index::export`]).
+    pub fn filtered_index_bytes(&self, rules: &RuleSet) -> Result<Vec<u8>, BuildError> {
         let mut builder = IndexBuilder::new().version(self.version());
         if let Some(id) = self.transform_id() {
             builder = builder.transform_id(id);
@@ -152,14 +153,20 @@ impl std::fmt::Display for FilterError {
 impl std::error::Error for FilterError {}
 
 impl Index {
-    /// The Index this Rule set sees: the same as loading [`Index::export_for`],
-    /// tagged with this Index's Database. Folder sizes and counts in it only
+    /// The Index this Rule set sees: the same as loading [`Index::filtered_index_bytes`],
+    /// tagged with this Index's Database and Source. Folder sizes and counts in it only
     /// sum visible Entries.
     pub fn filtered(&self, rules: &RuleSet) -> Result<Index, FilterError> {
-        let bytes = self.export_for(rules).map_err(FilterError::Build)?;
+        let bytes = self
+            .filtered_index_bytes(rules)
+            .map_err(FilterError::Build)?;
         let view = Index::load(bytes).map_err(FilterError::Load)?;
-        Ok(match self.database() {
+        let view = match self.database() {
             Some(name) => view.with_database(name),
+            None => view,
+        };
+        Ok(match self.source() {
+            Some(id) => view.with_source(id.clone()),
             None => view,
         })
     }

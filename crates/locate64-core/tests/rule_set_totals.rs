@@ -36,7 +36,7 @@ fn rules(allow: &[&str], deny: &[&str]) -> RuleSet {
 }
 
 fn view(index: &Index, rules: &RuleSet) -> Index {
-    Index::load(index.export_for(rules).expect("export builds")).expect("export loads")
+    Index::load(index.filtered_index_bytes(rules).expect("export builds")).expect("export loads")
 }
 
 fn dirs(index: &Index) -> Vec<Hit> {

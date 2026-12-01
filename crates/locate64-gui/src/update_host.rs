@@ -6,7 +6,7 @@
 
 use crate::clock::{Clock, SystemClock};
 use crate::format::message_text;
-use crate::server::{CancelSignal, Method, Request, StreamReply, Transport, endpoint, normal_url};
+use crate::server::{CancelSignal, Method, Request, StreamReply, Transport, endpoint};
 use locate64_core::search_window::{SearchWindowEvent, SourceId};
 use locate64_core::settings_window::{
     PathError, SettingsWindowEvent, UpdateFailure, UpdateResult as SettingsUpdateResult,
@@ -15,6 +15,7 @@ use locate64_core::{
     ProgressReport, UPDATE_CANCELLED_EXIT, UpdateOutcome, UpdatePhase, UpdateProgress, open_index,
     request_stop, running_updates,
 };
+use locate64_core::{normal_url, server_source_id};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
@@ -109,7 +110,7 @@ impl Announcement {
             } => updating
                 .iter()
                 .map(|database| SearchWindowEvent::UpdateFinished {
-                    source: crate::server::server_source_id(server, database),
+                    source: server_source_id(server, database),
                     outcome: UpdateOutcome::Cancelled,
                     now: *now,
                 })
@@ -744,7 +745,7 @@ impl Notifier for DesktopNotifier {
 pub fn search_event(news: &UpdateNews) -> Option<SearchWindowEvent> {
     let source = match &news.server {
         None => SourceId::new(news.database.as_str()),
-        Some(url) => crate::server::server_source_id(url, &news.database),
+        Some(url) => server_source_id(url, &news.database),
     };
     Some(match &news.kind {
         NewsKind::Queued => SearchWindowEvent::UpdateQueued { source },

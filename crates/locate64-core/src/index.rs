@@ -454,6 +454,9 @@ pub struct Index {
     /// The name of the Database this Index belongs to, reported on its Hits.
     /// Not part of the stored format: the caller that opens the Index knows it.
     database: Option<String>,
+    /// The Source this Index came from when it is not a local Database (a
+    /// Synced index); `None` for local ones, which `source:local` selects.
+    source: Option<crate::search_window::SourceId>,
 }
 
 /// The Folded-name column in both comparison forms: as stored, and (derived
@@ -994,6 +997,7 @@ impl Index {
             transform_id,
             folded,
             database: None,
+            source: None,
         };
         Ok(Loaded { index, totals })
     }
@@ -1002,6 +1006,18 @@ impl Index {
     pub fn with_database(mut self, name: impl Into<String>) -> Index {
         self.database = Some(name.into());
         self
+    }
+
+    /// Tags this Index as a remote Source (a Synced index), which `source:`
+    /// selects by id.
+    pub fn with_source(mut self, id: crate::search_window::SourceId) -> Index {
+        self.source = Some(id);
+        self
+    }
+
+    /// The Source id set by [`Index::with_source`]; `None` for a local Database.
+    pub fn source(&self) -> Option<&crate::search_window::SourceId> {
+        self.source.as_ref()
     }
 
     /// The Database name set by [`Index::with_database`].

@@ -78,6 +78,15 @@ impl SourceId {
     }
 }
 
+/// The id of a Server's Database as a Source: unique across Servers and
+/// local Databases. The URL is taken in its normal form.
+pub fn server_source_id(server_url: &str, database: &str) -> SourceId {
+    SourceId::new(format!(
+        "{database}@{}",
+        crate::server_token::normal_url(server_url)
+    ))
+}
+
 /// A place Hits come from: a local Database or a Database on a Server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Source {

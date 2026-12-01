@@ -8,7 +8,7 @@ use locate64_core::search_window::{
     SavedSearch, SavedSearchStore, SearchWindowEvent, Source, SourceId, saved_search_from_json,
     saved_search_to_json,
 };
-use locate64_core::{Config, Hit, Order, TokenStorage, WireHit, normalise_server_url};
+use locate64_core::{Config, Hit, Order, TokenStorage, WireHit, normal_url, server_source_id};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
@@ -957,17 +957,6 @@ impl StreamState {
 
 pub fn endpoint(base: &str, path: &str) -> String {
     format!("{}{path}", base.trim_end_matches('/'))
-}
-
-/// A Server's URL in its normal form, the form used in Source ids.
-pub fn normal_url(url: &str) -> String {
-    normalise_server_url(url).unwrap_or_else(|| url.trim_end_matches('/').to_string())
-}
-
-/// The id of a Server's Database as a Source: unique across Servers and
-/// local Databases.
-pub fn server_source_id(server_url: &str, database: &str) -> SourceId {
-    SourceId::new(format!("{database}@{}", normal_url(server_url)))
 }
 
 /// The body of `POST /api/v1/search`: `sort` is `ranked` or a column name, and

@@ -1288,6 +1288,8 @@ trait Subject {
     fn mtime(&self) -> i64;
     fn btime(&self) -> Option<i64>;
     fn database(&self) -> Option<&str>;
+    /// The id of the remote Source (a Synced index); `None` for a local Database.
+    fn source(&self) -> Option<&str>;
     fn name_text(&self, sensitive: bool) -> &str;
     fn path_text(&self, sensitive: bool) -> &str;
     fn path_chars(&self, sensitive: bool) -> &[char];
@@ -1321,6 +1323,9 @@ impl Subject for Candidate<'_> {
     }
     fn database(&self) -> Option<&str> {
         self.index.database()
+    }
+    fn source(&self) -> Option<&str> {
+        self.index.source().map(|s| s.as_str())
     }
     fn name_text(&self, sensitive: bool) -> &str {
         self.index_name(sensitive)
@@ -1382,6 +1387,10 @@ impl Subject for HitSubject<'_> {
     /// Only to satisfy the trait: `db:` is not narrowable.
     fn database(&self) -> Option<&str> {
         self.hit.database()
+    }
+    /// Only to satisfy the trait: `source:` is not narrowable.
+    fn source(&self) -> Option<&str> {
+        None
     }
     fn name_text(&self, sensitive: bool) -> &str {
         if sensitive {
@@ -1708,7 +1717,10 @@ fn expr_matches(e: &Expr, c: &impl Subject, dir_scope: bool) -> bool {
             ModifierValue::Case(Some(t)) => term_matches(t, c),
             ModifierValue::Case(None) | ModifierValue::FoldOff => true,
             ModifierValue::Db(name) => c.database() == Some(name.as_str()),
-            ModifierValue::Source(name) => name.eq_ignore_ascii_case("local"),
+            ModifierValue::Source(name) => match c.source() {
+                None => name.eq_ignore_ascii_case("local"),
+                Some(id) => name.eq_ignore_ascii_case(id),
+            },
             ModifierValue::Regex(r) => {
                 let text = if r.matches_path() {
                     c.path_text(true)

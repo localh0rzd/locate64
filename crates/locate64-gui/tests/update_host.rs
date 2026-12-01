@@ -3,10 +3,8 @@
 
 use locate64_core::search_window::{SearchWindowEvent as Ev, SourceId};
 use locate64_core::settings_window::{SettingsWindowEvent as SEv, UpdateFailure};
-use locate64_core::{UpdateOutcome, UpdatePhase, lock_path};
-use locate64_gui::server::{
-    CancelSignal, Method, Request, Response, StreamReply, Transport, server_source_id,
-};
+use locate64_core::{UpdateOutcome, UpdatePhase, lock_path, server_source_id};
+use locate64_gui::server::{CancelSignal, Method, Request, Response, StreamReply, Transport};
 use locate64_gui::update_host::{
     Announcement, BUSY_POLL, ChildExit, IDLE_POLL, NewsKind, Notices, Notifier, ProcessRunner,
     ServerLink, UpdateChild, UpdateHost, UpdateNews, search_event, server_news, server_update_call,

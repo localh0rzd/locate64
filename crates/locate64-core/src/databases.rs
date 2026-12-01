@@ -83,6 +83,12 @@ impl Databases {
         self
     }
 
+    /// Adds a Synced index as a Source of its own. Its Hits carry the plain
+    /// Database name (so `db:` selects it); only `source:` uses its id.
+    pub fn with_synced_index(self, synced: &crate::export::SyncedIndex) -> Databases {
+        self.with_shared_index(synced.shared_index())
+    }
+
     /// Adds an Index that is shared with others (a cached filtered view) and
     /// already carries its Database's name.
     pub fn with_shared_index(mut self, index: Arc<Index>) -> Databases {
@@ -166,6 +172,13 @@ impl Databases {
         })
     }
 
+    fn has_source(&self, id: &str) -> bool {
+        self.loaded.iter().any(|i| {
+            i.source()
+                .is_some_and(|s| s.as_str().eq_ignore_ascii_case(id))
+        })
+    }
+
     fn knows(&self, name: &str) -> bool {
         self.loaded.iter().any(|i| i.database() == Some(name))
             || self.unavailable.iter().any(|(n, _)| n == name)
@@ -199,7 +212,9 @@ impl Databases {
                         position: m.value_position(),
                     });
                 }
-                ModifierValue::Source(name) if !name.eq_ignore_ascii_case("local") => {
+                ModifierValue::Source(name)
+                    if !name.eq_ignore_ascii_case("local") && !self.has_source(name) =>
+                {
                     warnings.push(SearchWarning::SourceUnavailable {
                         source: name.clone(),
                         position: m.value_position(),

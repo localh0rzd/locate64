@@ -12,6 +12,7 @@ pub mod content;
 mod databases;
 mod display;
 mod exclude;
+mod export;
 pub use exclude::{ExclusionMatcher, ExclusionProblem, compile_exclusions};
 mod fingerprint;
 #[cfg(feature = "native")]
@@ -54,6 +55,11 @@ pub use display::{
     THUMBNAIL_BUCKETS, duration_ms_text, duration_text, hit_flags_text, hit_type_text, size_text,
     thumbnail_bucket_for,
 };
+pub use export::{
+    AssembleError, ChunkHash, ChunkList, ChunkRef, ChunkStore, ChunkStoreError, Chunker,
+    EXPORT_FORMAT_VERSION, Export, ExportHeader, FixedChunker, MemoryChunkStore, SyncedIndex,
+    SyncedSource, decompress_chunk,
+};
 pub use fingerprint::Fingerprint;
 #[cfg(feature = "native")]
 pub use fsutil::{WriteMode, replace_user_file};
@@ -81,7 +87,8 @@ pub use scanner::{
     ErrorReport, PathError, ScanError, ScanResult, root_precedence, roots_covering, scan,
 };
 pub use search::{Direction, Order, SearchContext, SearchOptions, SortKey, name_extension};
-pub use server_token::{normalise_server_url, token_file_path};
+pub use search_window::server_source_id;
+pub use server_token::{normal_url, normalise_server_url, token_file_path};
 #[cfg(feature = "native")]
 pub use update::{
     LockRetry, UpdateError, UpdateOptions, UpdateReport, default_data_dir, index_files, index_path,

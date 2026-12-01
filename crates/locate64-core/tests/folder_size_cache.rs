@@ -65,8 +65,11 @@ fn exports_of_an_opened_index_are_identical_to_those_of_a_loaded_one() {
     let opened = Index::open(&path).unwrap();
     let rules = RuleSet::new().allow("/r").unwrap();
     assert_eq!(
-        opened.export_for(&rules).unwrap(),
-        Index::load(&bytes).unwrap().export_for(&rules).unwrap()
+        opened.filtered_index_bytes(&rules).unwrap(),
+        Index::load(&bytes)
+            .unwrap()
+            .filtered_index_bytes(&rules)
+            .unwrap()
     );
 }
 

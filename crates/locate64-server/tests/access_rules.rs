@@ -869,7 +869,7 @@ async fn a_deny_covering_every_allow_hides_the_database_name() {
 /// `rules` shows them: path -> (folder size, entry count) for directories.
 fn local_totals(rules: &locate64_core::RuleSet, query: &str) -> Vec<(String, u64, u64)> {
     let index = common::index_of(main_tree());
-    let export = locate64_core::Index::load(index.export_for(rules).unwrap()).unwrap();
+    let export = locate64_core::Index::load(index.filtered_index_bytes(rules).unwrap()).unwrap();
     let mut out: Vec<_> = export
         .search(&locate64_core::Query::parse(query).unwrap())
         .iter()
