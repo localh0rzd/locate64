@@ -16,8 +16,11 @@ Contract with the Server:
   everything else is `no-cache`; a missing file under `assets/` is a 404.
 - Unknown paths outside `/api` serve `index.html` (client-side routes).
   `/sign-in-link-invalid` is where an expired or spent sign-in link lands.
-- The CSP allows same-origin scripts, styles, images, fonts and `connect-src`
-  plus `'wasm-unsafe-eval'`; no inline scripts or styles.
+- The CSP allows same-origin scripts, styles, images, media (the Preview pane's
+  `<audio>` and `<video>`), fonts and `connect-src` plus `'wasm-unsafe-eval'`;
+  no inline scripts or styles. Workers need no directive of their own: pdf.js's
+  worker is a same-origin file under `assets/`, and `worker-src` falls back to
+  `script-src 'self'`.
 
 While `web/dist` is missing, `build.rs` watches all of `web/` (node_modules
 included), so edits there rerun the build script (the crate is rebuilt only if
@@ -237,3 +240,58 @@ its first `update_detail` or the next status poll), whose Server
 administration Databases list draws the detailed fields. `NotifyUpdate` of
 either model becomes an in-page notice; `UpdateEnds` (shared by both hosts)
 makes it one notice per Update end.
+
+## Preview pane (content-access/07)
+
+`Preview.svelte` renders the descriptor of `GET api/v1/databases/{db}/preview`:
+text in a `<pre>` (text nodes only, never HTML), images in `<img>`, audio and
+video in native `<audio controls>` / `<video controls>` (`preload="metadata"`, so
+seeking is the browser's own range requests on the content URL), archive
+listings as a table (`at least N more` when `remaining_exact` is false), the
+folder summary line, and the reason for a `none` (also a 403
+`no_content_permission` or 404 `file_missing` from the endpoint). Download is a
+plain link to the content URL with `download=1`, offered for everything but
+folders and Entries with nothing to read.
+
+PDFs use `pdfjs-dist` (an npm dependency, bundled by Vite; no CDN).
+`PdfViewer.svelte` loads it lazily, draws one page at a time into a canvas (no
+text or annotation layer, so no pdf.js stylesheet) and starts the worker from
+`pdfjs-dist/build/pdf.worker.min.mjs?url`, a hashed same-origin file in
+`assets/`. Not bundled, so some PDFs render with fallback fonts or without JPEG
+2000 / JBIG2 images: the standard font, CMap and wasm decoder directories of
+pdfjs-dist.
+
+The browser smoke test (`tests/browser/smoke.mjs`, driven by
+`crates/locate64-server/tests/web_preview.rs`) starts an in-process Server with
+fixture files, signs in through the page in headless Chrome over the DevTools
+Protocol (`tests/browser/cdp.mjs`, no extra dependency), previews each kind,
+and fails on any CSP violation. It needs `web/dist`, `node`, Chrome or Chromium
+(`LOCATE64_CHROME`, else one on `PATH` or in a Playwright cache), Node 22+ and,
+for the video check, `ffmpeg` with libvpx; without them it passes without
+checking anything (the video check alone is left out without ffmpeg) unless
+`LOCATE64_REQUIRE_BROWSER` is set, which makes any missing piece a failure:
+
+```sh
+LOCATE64_REQUIRE_BROWSER=1 LOCATE64_REQUIRE_WEB_DIST=1 cargo test -p locate64-server --test integration web_preview
+```
+
+### Checking the Preview by hand
+
+```sh
+S=$(mktemp -d /tmp/locate64-XXXXXX)
+scripts/preview-fixtures.sh $S/fixtures
+mkdir -p $S/state && XDG_DATA_HOME=$S/data XDG_CONFIG_HOME=$S/config XDG_CACHE_HOME=$S/cache \
+  LOCATE64_DATA_DIR=$S/state LOCATE64_RUNTIME_DIR=$S/run LOCATE64_TLS=off \
+  LOCATE64_BIND=127.0.0.1:18765 LOCATE64_ADMIN_PASSWORD=preview-pw \
+  LOCATE64_DATABASES=main LOCATE64_DATABASE_MAIN_ROOTS=$S/fixtures=/pub \
+  timeout 1800 cargo run -p locate64-cli -- serve &
+# index the fixtures: sign in as the Admin (cookie jar); the unsafe POST needs the CSRF header
+curl -s -c $S/jar -H 'content-type: application/json' -d '{"username":"admin","password":"preview-pw"}' localhost:18765/api/v1/session
+curl -s -b $S/jar -H 'x-locate64-csrf: 1' -X POST localhost:18765/api/v1/admin/databases/main/update
+```
+
+Then open <http://127.0.0.1:18765/>, sign in as `admin` / `preview-pw` and
+search `markup`, `photo`, `paper`, `tone`, `clip`, `bundle`, `folder`, `binary`,
+`page`, `utf16` (the Admin has every Permission). For the "No content Permission" line, create
+a User with only `metadata` in the web app (Settings, Users), sign in as them
+and preview the same Hits.

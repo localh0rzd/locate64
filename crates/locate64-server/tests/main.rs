@@ -25,3 +25,4 @@ mod thumbnail;
 mod updates;
 mod walking_skeleton;
 mod web_app;
+mod web_preview;

@@ -3,7 +3,7 @@
   import { formatDate, formatDay, highlight } from "../lib/format";
   import { hitKey, sameHit } from "../lib/ids";
   import { m, page, t } from "../lib/i18n.svelte";
-  import { apiUrl } from "../lib/base";
+  import { apiUrl, databasePath } from "../lib/base";
   import type { Column, ModelEvent, Row, ViewState } from "../lib/types";
 
   let { view, send, base }: { view: ViewState; send: (e: ModelEvent) => void; base: string } = $props();
@@ -126,7 +126,7 @@
     return row.hit.type === "dir" ? "📁" : row.hit.type === "link" ? "🔗" : "📄";
   }
   function thumbUrl(row: Row): string {
-    const p = `api/v1/databases/${encodeURIComponent(row.source)}/thumbnail?path=${encodeURIComponent(row.hit.path)}&size=${view.thumbnail_bucket ?? 128}`;
+    const p = databasePath(row.source, "thumbnail", row.hit.path, `&size=${view.thumbnail_bucket ?? 128}`);
     return apiUrl(base, p);
   }
   function cell_text(row: Row, column: Column): string {

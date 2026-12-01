@@ -99,7 +99,7 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 .new-above { position: absolute; top: 36px; left: 50%; transform: translateX(-50%); z-index: 10; background: var(--accent); color: #fff; border-radius: 999px; }
 .preview { position: relative; border-left: 1px solid var(--line); padding: 12px; overflow: auto; background: var(--panel); flex: none; }
 .resize-handle { position: absolute; left: -3px; top: 0; bottom: 0; width: 6px; cursor: col-resize; }
-.preview-text { white-space: pre-wrap; word-break: break-word; font-size: 12px; }
+.preview-text { margin: 8px 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; }
 .preview-image { max-width: 100%; }
 .action-bar { display: flex; gap: 8px; padding: 6px 12px; border-top: 1px solid var(--line); background: var(--panel); }
 .status-bar { display: flex; gap: 16px; align-items: center; padding: 4px 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
@@ -185,3 +185,8 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
   .settings button, .settings select, .settings input { min-height: 44px; }
   .modal button, .modal input { min-height: 44px; }
 }
+.preview-media { width: 100%; max-height: 60vh; }
+.preview-archive { width: 100%; border-collapse: collapse; font-size: 12px; }
+.preview-archive th, .preview-archive td { text-align: left; padding: 2px 6px; border-bottom: 1px solid var(--line); word-break: break-all; }
+.pdf-bar { display: flex; gap: 8px; align-items: center; justify-content: center; margin-bottom: 6px; }
+.pdf-canvas { max-width: 100%; background: #fff; }

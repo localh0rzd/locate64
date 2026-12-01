@@ -172,6 +172,7 @@ async fn app_responses_carry_the_security_headers() {
             "script-src 'self' 'wasm-unsafe-eval'",
             "style-src 'self'",
             "img-src 'self'",
+            "media-src 'self'",
             "connect-src 'self'",
             "frame-ancestors 'none'",
         ] {
@@ -263,7 +264,7 @@ async fn a_post_to_the_base_root_is_a_json_404() {
 /// the test that asked then passes without checking anything. Set
 /// `LOCATE64_REQUIRE_WEB_DIST` (to anything) to fail instead, as CI should
 /// after building the app.
-fn built_bundle() -> Option<Vec<(String, Vec<u8>)>> {
+pub(crate) fn built_bundle() -> Option<Vec<(String, Vec<u8>)>> {
     fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();

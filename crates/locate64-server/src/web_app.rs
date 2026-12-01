@@ -19,7 +19,7 @@ include!(concat!(env!("OUT_DIR"), "/web_bundle.rs"));
 pub const BASE_PLACEHOLDER: &str = "%LOCATE64_BASE_HREF%";
 
 const CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; \
-style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; \
+style-src 'self'; img-src 'self'; media-src 'self'; font-src 'self'; connect-src 'self'; \
 manifest-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 #[derive(Clone)]

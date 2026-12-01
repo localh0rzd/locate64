@@ -29,3 +29,8 @@ export function routeOf(base: string, location: { pathname: string }): string {
     : location.pathname.replace(/^\/+/, "");
   return path.replace(/^\/+|\/+$/g, "");
 }
+
+/** Below the base: a Database's content endpoint (`kind` is `content`, `preview` or `thumbnail`) for a Published path. */
+export function databasePath(source: string, kind: "content" | "preview" | "thumbnail", publishedPath: string, extra = ""): string {
+  return `api/v1/databases/${encodeURIComponent(source)}/${kind}?path=${encodeURIComponent(publishedPath)}${extra}`;
+}

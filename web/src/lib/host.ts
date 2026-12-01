@@ -1,4 +1,4 @@
-import { apiUrl, serverKey } from "./base";
+import { apiUrl, databasePath, serverKey } from "./base";
 import { JSON_WRITE_HEADERS, WRITE_HEADERS } from "./http";
 import { savedKey } from "./ids";
 import { ModelRunner } from "./model-runner";
@@ -53,6 +53,12 @@ export interface PreviewDescriptor {
   text?: string;
   content_url?: string;
   reason?: string;
+  truncated?: boolean;
+  entries?: { name: string; size: number; mtime: number | null; is_dir: boolean }[];
+  remaining?: number;
+  remaining_exact?: boolean;
+  entry_count?: number;
+  folder_size?: number;
 }
 
 const EVENT_RETRY_FIRST_MS = 2_000;
@@ -182,14 +188,17 @@ export class Host extends ModelRunner<ModelCommand> {
 
   /** The Server's description of what to show for a Hit in the Preview pane. */
   async loadPreview(row: Row, signal: AbortSignal): Promise<PreviewDescriptor> {
-    const path = `api/v1/databases/${encodeURIComponent(row.source)}/preview?path=${encodeURIComponent(row.hit.path)}`;
+    const path = databasePath(row.source, "preview", row.hit.path);
     try {
       const response = await this.deps.fetch(apiUrl(this.deps.base, path), { credentials: "same-origin", signal });
       if (response.status === 401) {
         this.signedOut();
         return { kind: "none", reason: "401" };
       }
-      return response.ok ? ((await response.json()) as PreviewDescriptor) : { kind: "none", reason: String(response.status) };
+      if (response.ok) return (await response.json()) as PreviewDescriptor;
+      // an error body says why (`no_content_permission`, `file_missing`); a bare status is the fallback
+      const body = (await response.json().catch(() => null)) as { code?: string } | null;
+      return { kind: "none", reason: body?.code ?? String(response.status) };
     } catch {
       return { kind: "none", reason: "unreachable" };
     }
@@ -357,7 +366,7 @@ export class Host extends ModelRunner<ModelCommand> {
   }
 
   private download(t: ActionTarget): void {
-    const path = `api/v1/databases/${encodeURIComponent(t.source)}/content?path=${encodeURIComponent(t.published_path)}&download=1`;
+    const path = databasePath(t.source, "content", t.published_path, "&download=1");
     this.deps.download(apiUrl(this.deps.base, path), t.published_path.split("/").pop() || t.source);
   }
 

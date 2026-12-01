@@ -1,0 +1,101 @@
+import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
+import { afterEach, describe, expect, it } from "vitest";
+import Preview from "../src/components/Preview.svelte";
+import type { PreviewDescriptor } from "../src/lib/host";
+import type { Row, ViewState } from "../src/lib/types";
+
+afterEach(cleanup);
+
+const row = {
+  source: "main",
+  path: "/pub/a b.txt",
+  hit: { name: "a b.txt", path: "/pub/a b.txt", mtime: 1_700_000_000 },
+  display: { size: "10 B" },
+} as unknown as Row;
+
+function show(descriptor: PreviewDescriptor) {
+  const view = { preview_target: row, preview_width: 360, phone: false } as unknown as ViewState;
+  return render(Preview, {
+    view,
+    send: () => {},
+    load: async () => descriptor,
+    resolve: (url: string) => `http://server/base/${url}`,
+  });
+}
+
+describe("the Preview pane renders descriptors", () => {
+  it("shows text with markup as literal text in a pre", async () => {
+    const { container } = show({ kind: "text", text: "<b>bold</b><script>alert(1)</script>", truncated: false });
+    await waitFor(() => expect(container.querySelector("pre")).not.toBeNull());
+    const pre = container.querySelector("pre")!;
+    expect(pre.textContent).toBe("<b>bold</b><script>alert(1)</script>");
+    expect(pre.querySelector("b, script")).toBeNull();
+  });
+
+  it("says when a text preview is cut", async () => {
+    show({ kind: "text", text: "abc", truncated: true });
+    await waitFor(() => expect(screen.getByText("Showing the first part of the file")).toBeTruthy());
+  });
+
+  it("shows an image, audio and video through the content URL", async () => {
+    const image = show({ kind: "image", content_url: "api/v1/x/content?path=%2Fa" });
+    await waitFor(() => expect(image.container.querySelector("img.preview-image")).not.toBeNull());
+    expect(image.container.querySelector("img.preview-image")!.getAttribute("src")).toBe("http://server/base/api/v1/x/content?path=%2Fa");
+    cleanup();
+    const video = show({ kind: "video", content_url: "u" });
+    await waitFor(() => expect(video.container.querySelector("video")).not.toBeNull());
+    expect(video.container.querySelector("video")!.getAttribute("src")).toBe("http://server/base/u");
+    expect(video.container.querySelector("video")!.hasAttribute("controls")).toBe(true);
+    cleanup();
+    const audio = show({ kind: "audio", content_url: "u" });
+    await waitFor(() => expect(audio.container.querySelector("audio[controls]")).not.toBeNull());
+  });
+
+  it("lists an archive as a table with the count of what is left", async () => {
+    const { container } = show({
+      kind: "archive",
+      entries: [
+        { name: "a.txt", size: 5, mtime: 1_700_000_000, is_dir: false },
+        { name: "dir/", size: 0, mtime: null, is_dir: true },
+      ],
+      truncated: true,
+      remaining: 7,
+      remaining_exact: false,
+    });
+    await waitFor(() => expect(container.querySelector("table")).not.toBeNull());
+    const rows = [...container.querySelectorAll("tbody tr")].map((r) => r.textContent);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toContain("a.txt");
+    expect(rows[0]).toContain("5 B");
+    expect(screen.getByText("at least 7 more Entries")).toBeTruthy();
+  });
+
+  it("shows the folder summary line", async () => {
+    show({ kind: "folder", entry_count: 3, folder_size: 2048 });
+    await waitFor(() => expect(screen.getByText("Folder · 3 Entries · 2.0 KiB")).toBeTruthy());
+  });
+
+  it("says why there is no preview", async () => {
+    show({ kind: "none", reason: "archive_encrypted" });
+    await waitFor(() => expect(screen.getByText(/encrypted/)).toBeTruthy());
+    cleanup();
+    show({ kind: "none", reason: "no_content_permission" });
+    await waitFor(() => expect(screen.getByText(/No content Permission/)).toBeTruthy());
+    cleanup();
+    show({ kind: "none", reason: "not_found" });
+    await waitFor(() => expect(screen.getByText(/Index is out of date/)).toBeTruthy());
+  });
+
+  it("offers Download with download=1 for a file, not for a folder", async () => {
+    const { container } = show({ kind: "text", text: "x", truncated: false });
+    await waitFor(() => expect(container.querySelector("a[download]")).not.toBeNull());
+    expect(container.querySelector("a[download]")!.getAttribute("href")).toBe(
+      "http://server/base/api/v1/databases/main/content?path=%2Fpub%2Fa%20b.txt&download=1",
+    );
+    cleanup();
+    const folder = show({ kind: "folder", entry_count: 0, folder_size: 0 });
+    await waitFor(() => expect(screen.getByText(/^Folder/)).toBeTruthy());
+    expect(screen.getByText("A folder cannot be downloaded")).toBeTruthy();
+    expect(folder.container.querySelector("a[download]")).toBeNull();
+  });
+});
