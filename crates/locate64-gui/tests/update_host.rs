@@ -585,7 +585,21 @@ fn sse_events_reach_the_models_as_news() {
             admin: true
         }
     );
-    let got: Vec<UpdateNews> = all[1..]
+    // "Index updated" is the last thing the stream said, and no Update news
+    assert_eq!(
+        all.last(),
+        Some(&Announcement::IndexUpdated {
+            server: "http://s".into(),
+            database: "docs".into()
+        })
+    );
+    assert_eq!(
+        all.last().unwrap().search_events(),
+        [Ev::IndexUpdated {
+            source: locate64_core::server_source_id("http://s", "docs")
+        }]
+    );
+    let got: Vec<UpdateNews> = all[1..all.len() - 1]
         .iter()
         .map(|a| match a {
             Announcement::Update(n) => n.clone(),

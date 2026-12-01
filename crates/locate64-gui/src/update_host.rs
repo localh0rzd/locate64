@@ -83,6 +83,12 @@ pub enum Announcement {
         server: String,
         admin: bool,
     },
+    /// The Server finished an Update and a new Index version of `database` is
+    /// in force: its Hits are old, and a Synced index of it is to be synced.
+    IndexUpdated {
+        server: String,
+        database: String,
+    },
     /// The Server could not replay missed events: the Updates the host
     /// believed running are unknown now, and the status must be read again.
     Resync {
@@ -101,6 +107,11 @@ impl Announcement {
                 server: normal_url(server),
                 admin: *admin,
             }],
+            Announcement::IndexUpdated { server, database } => {
+                vec![SearchWindowEvent::IndexUpdated {
+                    source: server_source_id(server, database),
+                }]
+            }
             // The row goes idle; whether it ended well is unknown, and no
             // notification follows because the host announced no end.
             Announcement::Resync {
@@ -122,7 +133,7 @@ impl Announcement {
     pub fn settings_events(&self) -> Vec<SettingsWindowEvent> {
         match self {
             Announcement::Update(news) => settings_event(news).into_iter().collect(),
-            Announcement::Admin { .. } => Vec::new(),
+            Announcement::Admin { .. } | Announcement::IndexUpdated { .. } => Vec::new(),
             Announcement::Resync { server, now, .. } => {
                 vec![SettingsWindowEvent::ServerUpdateProgressRequested {
                     server: server.clone(),
@@ -892,6 +903,12 @@ pub fn server_news(server: &str, name: &str, data: &str, now: SystemTime) -> Opt
     })
 }
 
+/// The Database named by the data of an `index_updated` event.
+fn index_updated_database(data: &str) -> Option<String> {
+    let json: Value = serde_json::from_str(data).ok()?;
+    Some(json["database"].as_str()?.to_string())
+}
+
 /// Follows a Server's event stream, reconnecting after `pause` until
 /// `cancel` fires (with `Last-Event-ID`, so missed events are replayed), and
 /// hands everything the windows need to `sink`. Blocks.
@@ -943,6 +960,15 @@ pub fn watch_server_events(
                         server: link.url.clone(),
                         updating: settled,
                         now: clock(),
+                    });
+                }
+            } else if let Some(data) = line.strip_prefix("data:")
+                && event == "index_updated"
+            {
+                if let Some(database) = index_updated_database(data.trim()) {
+                    sink(Announcement::IndexUpdated {
+                        server: link.url.clone(),
+                        database,
                     });
                 }
             } else if let Some(data) = line.strip_prefix("data:")
@@ -1049,7 +1075,7 @@ impl UpdateService {
                             notices.silence(Some(server), database);
                         }
                     }
-                    Announcement::Admin { .. } => {}
+                    Announcement::Admin { .. } | Announcement::IndexUpdated { .. } => {}
                 }
             }
         }

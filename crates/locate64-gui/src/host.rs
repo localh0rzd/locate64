@@ -1,13 +1,20 @@
 use locate64_core::search_window::{LOCAL_HIT_LIMIT, SearchWindowEvent, Source, SourceId};
-use locate64_core::{Config, Databases, Order, Query, QueryZone, SearchContext, SearchOptions};
+use locate64_core::{
+    Config, Databases, Order, Query, QueryZone, SearchContext, SearchOptions, SyncedIndex,
+};
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 /// Searches the local Databases of a Config, one Source per Database.
 pub struct LocalSearcher {
     databases: Vec<(SourceId, Databases)>,
+    /// The Synced indexes of Server Sources, searched when the Server's own
+    /// search is not (the model falls back to them while it is unreachable).
+    synced: RwLock<HashMap<SourceId, Arc<Databases>>>,
     /// Newest search counter announced by the model; older searches are stale.
     latest: AtomicU64,
     /// The Query time zone of every search.
@@ -29,6 +36,7 @@ impl LocalSearcher {
             .collect();
         LocalSearcher {
             databases,
+            synced: RwLock::default(),
             latest: AtomicU64::new(0),
             zone: QueryZone::system(),
         }
@@ -41,6 +49,21 @@ impl LocalSearcher {
     pub fn in_zone(mut self, zone: QueryZone) -> LocalSearcher {
         self.zone = zone;
         self
+    }
+
+    /// Makes `index` the Synced index searched for the Server Source
+    /// `source`, or (`None`) forgets it. Searches already running keep the
+    /// one they started with, so a swap never interrupts them.
+    pub fn set_synced(&self, source: SourceId, index: Option<&SyncedIndex>) {
+        let mut synced = self.synced.write().unwrap_or_else(|e| e.into_inner());
+        match index {
+            Some(index) => {
+                synced.insert(source, Arc::new(Databases::new().with_synced_index(index)));
+            }
+            None => {
+                synced.remove(&source);
+            }
+        }
     }
 
     /// The model's Sources, in config order.
@@ -108,9 +131,17 @@ impl LocalSearcher {
     }
 
     fn search(&self, source: &SourceId, query: &Query, order: Order) -> Vec<locate64_core::Hit> {
-        let databases = self.databases.iter().find(|(id, _)| id == source);
-        databases
-            .and_then(|(_, dbs)| {
+        let synced = self
+            .synced
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(source)
+            .cloned();
+        let local = self.databases.iter().find(|(id, _)| id == source);
+        synced
+            .as_deref()
+            .or(local.map(|(_, dbs)| dbs))
+            .and_then(|dbs| {
                 dbs.search(
                     query,
                     &SearchContext::system_clock_in(self.zone.clone()),

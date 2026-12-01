@@ -39,6 +39,7 @@ pub mod single_instance;
 pub mod sso;
 pub mod startup_config;
 pub mod storage;
+pub mod sync_host;
 pub mod sync_http;
 pub mod thumbnails;
 pub mod update_host;

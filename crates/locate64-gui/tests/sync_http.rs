@@ -558,3 +558,449 @@ fn a_client_pinned_to_a_removed_version_recovers_in_one_sync() {
     assert_eq!(hits.len(), 1);
     assert_eq!(local_hits(&state, "file-new-b", Order::Ranked), hits);
 }
+
+// ---------------------------------------------------------------- the GUI host's
+// sync coordinator (.scratch/export-sync/issues/09)
+
+mod coordinator {
+    use super::*;
+    use locate64_core::search_window::SearchWindowEvent as Ev;
+    use locate64_core::{SyncedDatabaseDef, SyncedStorage, server_source_id};
+    use locate64_gui::server::{BytesResponse, Request, Transport};
+    use locate64_gui::sync_host::SyncService;
+    use locate64_gui::update_host::ServerLink;
+    use std::sync::Condvar;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Records the paths asked for, and holds Chunk requests while the gate
+    /// is closed.
+    #[derive(Default)]
+    struct Spy {
+        inner: HttpTransport,
+        paths: Mutex<Vec<String>>,
+        closed: Mutex<bool>,
+        opened: Condvar,
+        held: AtomicUsize,
+    }
+
+    impl Spy {
+        fn close_gate(&self) {
+            *self.closed.lock().unwrap() = true;
+        }
+
+        fn open_gate(&self) {
+            *self.closed.lock().unwrap() = false;
+            self.opened.notify_all();
+        }
+
+        /// Requests to the paths that start with `prefix` (after the host).
+        fn count(&self, prefix: &str) -> usize {
+            self.paths
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.starts_with(prefix))
+                .count()
+        }
+    }
+
+    impl Transport for Spy {
+        fn send(&self, request: &Request) -> Result<locate64_gui::server::Response, String> {
+            self.inner.send(request)
+        }
+
+        fn send_bytes(&self, request: &Request) -> Result<BytesResponse, String> {
+            let path = request.url.split_once("/api/").map_or("", |(_, p)| p);
+            self.paths.lock().unwrap().push(format!("/api/{path}"));
+            if path.starts_with("v1/chunks/") {
+                self.held.fetch_add(1, Ordering::SeqCst);
+                let mut closed = self.closed.lock().unwrap();
+                while *closed {
+                    let (guard, timeout) = self
+                        .opened
+                        .wait_timeout(closed, Duration::from_secs(10))
+                        .unwrap();
+                    closed = guard;
+                    assert!(!timeout.timed_out(), "the gate was never opened");
+                }
+            }
+            self.inner.send_bytes(request)
+        }
+    }
+
+    struct Fixture {
+        w: World,
+        spy: Arc<Spy>,
+        storage: locate64_core::ServerStorage,
+        events: Arc<Mutex<Vec<Ev>>>,
+        searcher: Arc<locate64_gui::LocalSearcher>,
+        _cache: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn new() -> Fixture {
+            let w = world();
+            let cache = tempfile::tempdir().unwrap();
+            let storage = SyncedStorage::new(cache.path()).server(&w.base(), None);
+            Fixture {
+                w,
+                spy: Arc::new(Spy::default()),
+                storage,
+                events: Arc::default(),
+                searcher: Arc::new(locate64_gui::LocalSearcher::open(
+                    std::path::Path::new("/nonexistent"),
+                    &locate64_core::Config::parse("").unwrap(),
+                )),
+                _cache: cache,
+            }
+        }
+
+        fn service(&self, automatic: bool, run_inline: bool) -> Arc<SyncService> {
+            let events = self.events.clone();
+            let service = SyncService::new(
+                ServerLink {
+                    url: self.w.base(),
+                    token: self.w.alice.clone(),
+                },
+                "alice",
+                self.storage.clone(),
+                vec![SyncedDatabaseDef {
+                    database: "main".into(),
+                    folded_names: true,
+                    automatic,
+                }],
+                self.spy.clone(),
+                Box::new(move |event| events.lock().unwrap().push(event)),
+            )
+            .with_clock(Arc::new(|| 1_000))
+            .with_searcher(self.searcher.clone());
+            if run_inline {
+                service.with_runner(Arc::new(|job| job()))
+            } else {
+                service
+            }
+        }
+
+        /// The paths the Source's fallback search finds for `query`.
+        fn fallback_hits(&self, query: &str) -> Vec<String> {
+            let events =
+                self.searcher
+                    .run(1, &id(self), &Query::parse(query).unwrap(), Order::Ranked);
+            events
+                .into_iter()
+                .find_map(|e| match e {
+                    Ev::LocalHitsReceived { hits, .. } => Some(
+                        hits.iter()
+                            .map(|h| h.published_path().to_string())
+                            .collect(),
+                    ),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        }
+
+        fn events(&self) -> Vec<Ev> {
+            self.events.lock().unwrap().clone()
+        }
+
+        fn finished(&self) -> usize {
+            self.events()
+                .iter()
+                .filter(|e| matches!(e, Ev::SyncFinished { .. } | Ev::SyncFailed { .. }))
+                .count()
+        }
+
+        /// The Index version of the stored Synced index a reader opens now.
+        fn stored_version(&self) -> Option<u64> {
+            let file = self.storage.state("alice", "main");
+            let state = file.load().unwrap()?;
+            let opened = file
+                .open_index(
+                    &self.storage,
+                    &state,
+                    SyncedSource::new(&self.w.base(), "main"),
+                )
+                .unwrap();
+            Some(opened.index.header().index_version)
+        }
+    }
+
+    fn id(f: &Fixture) -> locate64_core::search_window::SourceId {
+        server_source_id(&f.w.base(), "main")
+    }
+
+    #[test]
+    fn start_up_syncs_an_automatic_database_with_progress_then_last_synced() {
+        let f = Fixture::new();
+        f.service(true, true).start_up();
+        let source = id(&f);
+        let events = f.events();
+        assert_eq!(
+            events.first(),
+            Some(&Ev::SyncProgressChanged {
+                source: source.clone(),
+                percent: Some(0)
+            }),
+            "the row shows a sync at once"
+        );
+        let percents: Vec<u8> = events
+            .iter()
+            .filter_map(|e| match e {
+                Ev::SyncProgressChanged {
+                    percent: Some(p), ..
+                } => Some(*p),
+                _ => None,
+            })
+            .collect();
+        assert!(percents.windows(2).all(|w| w[0] < w[1]), "{percents:?}");
+        assert_eq!(percents.last(), Some(&100));
+        // the swap is reported, then the end
+        assert_eq!(
+            &events[events.len() - 2..],
+            [
+                Ev::LastSyncedChanged {
+                    source: source.clone(),
+                    age_secs: Some(0)
+                },
+                Ev::SyncFinished { source }
+            ]
+        );
+        assert_eq!(f.stored_version(), Some(1));
+        assert_eq!(
+            f.storage
+                .state("alice", "main")
+                .load()
+                .unwrap()
+                .unwrap()
+                .last_synced,
+            1_000
+        );
+    }
+
+    #[test]
+    fn index_updated_starts_a_sync_only_for_a_database_marked_automatic() {
+        let f = Fixture::new();
+        let service = f.service(false, true);
+        service.index_updated("main");
+        service.index_updated("elsewhere");
+        service.start_up();
+        assert!(f.events().is_empty());
+        assert_eq!(f.spy.count("/api/"), 0, "the Server was not asked");
+
+        let service = f.service(true, true);
+        service.index_updated("elsewhere");
+        assert_eq!(f.spy.count("/api/"), 0);
+        service.index_updated("main");
+        assert_eq!(f.finished(), 1);
+        assert_eq!(f.spy.count("/api/v1/databases/main/export"), 1);
+    }
+
+    #[test]
+    fn on_demand_syncs_a_database_that_is_not_automatic() {
+        let f = Fixture::new();
+        f.service(false, true).request("main");
+        assert_eq!(f.stored_version(), Some(1));
+        assert_eq!(f.finished(), 1);
+    }
+
+    #[test]
+    fn overlapping_triggers_make_one_running_sync_and_one_follow_up() {
+        let f = Fixture::new();
+        let service = f.service(true, false);
+        f.spy.close_gate();
+        service.index_updated("main");
+        crate::support::until("the first sync holds a Chunk request", || {
+            f.spy.held.load(Ordering::SeqCst) > 0
+        });
+        // while it runs, a burst of triggers
+        service.index_updated("main");
+        service.index_updated("main");
+        service.request("main");
+        f.spy.open_gate();
+        crate::support::until("two syncs ended", || f.finished() >= 2);
+        // and no third: a later trigger is the third and the last
+        service.request("main");
+        crate::support::until("the third sync ended", || f.finished() >= 3);
+        assert_eq!(f.spy.count("/api/v1/databases/main/export"), 3);
+    }
+
+    #[test]
+    fn searches_use_the_previous_synced_index_until_the_swap() {
+        let mut f = Fixture::new();
+        f.service(true, true).start_up();
+        assert_eq!(f.stored_version(), Some(1));
+        f.w.update_to(tree(&["/r/pub/file-new.dat"]), 2);
+        let before = f.finished();
+
+        let service = f.service(true, false);
+        f.spy.close_gate();
+        let held = f.spy.held.load(Ordering::SeqCst);
+        service.index_updated("main");
+        crate::support::until("the sync holds a Chunk request", || {
+            f.spy.held.load(Ordering::SeqCst) > held
+        });
+        assert_eq!(
+            f.stored_version(),
+            Some(1),
+            "mid-sync, searches see version 1"
+        );
+        assert_eq!(f.finished(), before);
+        f.spy.open_gate();
+        crate::support::until("the sync ended", || f.finished() > before);
+        assert_eq!(f.stored_version(), Some(2));
+    }
+
+    #[test]
+    fn a_failing_server_reports_failure_and_keeps_the_previous_synced_index() {
+        let mut f = Fixture::new();
+        f.service(true, true).start_up();
+        f.w.stop();
+        f.events.lock().unwrap().clear();
+        f.service(true, true).index_updated("main");
+        let source = id(&f);
+        let events = f.events();
+        assert_eq!(events.last(), Some(&Ev::SyncFailed { source }));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Ev::LastSyncedChanged { .. })),
+            "last synced is what it was: {events:?}"
+        );
+        assert_eq!(f.stored_version(), Some(1));
+        // the next trigger tries again
+        f.service(true, true).request("main");
+        assert_eq!(f.finished(), 2);
+    }
+
+    #[test]
+    fn withdrawn_access_deletes_the_synced_index_and_clears_last_synced() {
+        let f = Fixture::new();
+        f.service(true, true).start_up();
+        f.w.rule("/r", "deny");
+        f.events.lock().unwrap().clear();
+        f.service(true, true).request("main");
+        let source = id(&f);
+        let events = f.events();
+        assert!(events.contains(&Ev::LastSyncedChanged {
+            source: source.clone(),
+            age_secs: None
+        }));
+        assert_eq!(events.last(), Some(&Ev::SyncFailed { source }));
+        assert_eq!(f.stored_version(), None);
+    }
+
+    #[test]
+    fn stored_synced_indexes_report_their_age_at_start_up() {
+        let f = Fixture::new();
+        f.service(true, true).start_up();
+        let later = f.service(true, true).with_clock(Arc::new(|| 1_090));
+        assert_eq!(
+            later.restored_events(),
+            [Ev::LastSyncedChanged {
+                source: id(&f),
+                age_secs: Some(90)
+            }]
+        );
+        let empty = tempfile::tempdir().unwrap();
+        let none = SyncService::new(
+            ServerLink {
+                url: f.w.base(),
+                token: String::new(),
+            },
+            "alice",
+            SyncedStorage::new(empty.path()).server(&f.w.base(), None),
+            vec![],
+            f.spy.clone(),
+            Box::new(|_| {}),
+        );
+        assert!(none.restored_events().is_empty());
+    }
+
+    #[test]
+    fn a_failing_server_search_falls_back_to_the_synced_index_hits() {
+        let mut f = Fixture::new();
+        assert!(
+            f.fallback_hits("file-00042").is_empty(),
+            "nothing synced yet"
+        );
+        f.service(true, true).start_up();
+        let expected = f.w.server_hits("file-00042", Order::Ranked);
+        assert!(!expected.is_empty());
+        f.w.stop();
+        f.service(true, true).request("main");
+        assert_eq!(f.fallback_hits("file-00042"), expected);
+        // a restart finds the stored index again
+        let again = Fixture {
+            searcher: Arc::new(locate64_gui::LocalSearcher::open(
+                std::path::Path::new("/nonexistent"),
+                &locate64_core::Config::parse("").unwrap(),
+            )),
+            ..f
+        };
+        assert!(again.fallback_hits("file-00042").is_empty());
+        again.service(true, true).load_stored_indexes();
+        assert_eq!(again.fallback_hits("file-00042"), expected);
+    }
+
+    #[test]
+    fn the_fallback_search_uses_the_previous_index_until_the_swap() {
+        let mut f = Fixture::new();
+        f.service(true, true).start_up();
+        f.w.update_to(tree(&["/r/pub/file-new.dat"]), 2);
+        let before = f.finished();
+        let service = f.service(true, false);
+        f.spy.close_gate();
+        let held = f.spy.held.load(Ordering::SeqCst);
+        service.index_updated("main");
+        crate::support::until("the sync holds a Chunk request", || {
+            f.spy.held.load(Ordering::SeqCst) > held
+        });
+        assert!(f.fallback_hits("file-new").is_empty());
+        assert!(!f.fallback_hits("file-00042").is_empty());
+        f.spy.open_gate();
+        crate::support::until("the sync ended", || f.finished() > before);
+        assert_eq!(f.fallback_hits("file-new").len(), 1);
+    }
+
+    #[test]
+    fn withdrawn_access_also_removes_the_fallback_index() {
+        let f = Fixture::new();
+        f.service(true, true).start_up();
+        assert!(!f.fallback_hits("file-00042").is_empty());
+        f.w.rule("/r", "deny");
+        f.service(true, true).request("main");
+        assert!(f.fallback_hits("file-00042").is_empty());
+    }
+
+    #[test]
+    fn a_panic_in_a_sync_is_a_failure_and_the_next_trigger_syncs_again() {
+        let f = Fixture::new();
+        let events = f.events.clone();
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let trap = armed.clone();
+        let service = SyncService::new(
+            ServerLink {
+                url: f.w.base(),
+                token: f.w.alice.clone(),
+            },
+            "alice",
+            f.storage.clone(),
+            vec![SyncedDatabaseDef {
+                database: "main".into(),
+                folded_names: true,
+                automatic: true,
+            }],
+            f.spy.clone(),
+            Box::new(move |event| {
+                assert!(!trap.swap(false, Ordering::SeqCst), "the host panics once");
+                events.lock().unwrap().push(event);
+            }),
+        )
+        .with_runner(Arc::new(|job| job()));
+        service.start_up();
+        assert_eq!(f.events(), [Ev::SyncFailed { source: id(&f) }]);
+        assert!(!service.is_running("main"));
+        service.request("main");
+        assert_eq!(f.stored_version(), Some(1));
+    }
+}

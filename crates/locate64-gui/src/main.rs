@@ -519,8 +519,9 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
             }
             // Web-only commands (search-window/17 renders them in the browser);
             // the native GUI never receives them, as its Platform is not web.
-            // TODO(search-window/16): native sync/Export size host commands
-            // come with export-sync/09.
+            // Native syncs run by themselves (`SyncService`, export-sync/09);
+            // a sidebar ⋯ item for "sync now" would call `SyncService::request`
+            // (search-window/16).
             SearchWindowCommand::LookUpExportSize { .. }
             | SearchWindowCommand::SyncSource { .. }
             | SearchWindowCommand::CancelSync { .. }
@@ -623,12 +624,77 @@ enum Instance {
     Refused(String),
 }
 
+thread_local! {
+    /// Keeps the timer that refreshes the "last synced" ages alive.
+    static SYNC_TICK: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
+}
+
+/// The sync coordinators of the signed-in Servers that were reachable at
+/// start-up and have Databases marked for syncing: their stored Synced
+/// indexes show their age on the Sources' rows, and those marked "sync
+/// automatically" sync now (export-sync/09).
+fn start_sync_services(
+    config: &Config,
+    servers: &ServerSearcher,
+    searcher: &Arc<LocalSearcher>,
+) -> Arc<Vec<Arc<locate64_gui::sync_host::SyncService>>> {
+    use locate64_gui::sync_host::SyncService;
+    use locate64_gui::update_host::ServerLink;
+    let Some(root) = locate64_core::default_sync_dir() else {
+        return Arc::default();
+    };
+    let storage = locate64_core::SyncedStorage::new(root);
+    let mut services = Vec::new();
+    for (url, token) in servers.connections() {
+        let Some(def) = config
+            .servers()
+            .iter()
+            .find(|d| locate64_core::normal_url(&d.url) == locate64_core::normal_url(&url))
+            .filter(|d| !d.synced.is_empty())
+        else {
+            continue;
+        };
+        let service = SyncService::new(
+            ServerLink { url, token },
+            &def.username,
+            storage.server(&def.url, def.tls_fingerprint.as_ref()),
+            def.synced.clone(),
+            Arc::new(HttpTransport::new()),
+            Box::new(|event| {
+                let _ = slint::invoke_from_event_loop(move || dispatch(event));
+            }),
+        )
+        .with_searcher(searcher.clone());
+        service.load_stored_indexes();
+        for event in service.restored_events() {
+            let _ = slint::invoke_from_event_loop(move || dispatch(event));
+        }
+        service.start_up();
+        services.push(service);
+    }
+    // "last synced" ages grow while the window stays open
+    let ticking = services.clone();
+    let timer = slint::Timer::default();
+    timer.start(
+        slint::TimerMode::Repeated,
+        Duration::from_secs(60),
+        move || {
+            for service in &ticking {
+                service.restored_events().into_iter().for_each(dispatch);
+            }
+        },
+    );
+    SYNC_TICK.with(|t| *t.borrow_mut() = Some(timer));
+    Arc::new(services)
+}
+
 /// Starts the host that runs local Updates as `locate64 update` processes,
 /// watches them and the Servers' event streams, and feeds both windows.
 fn start_update_service(
     config_path: &std::path::Path,
     data_dir: &std::path::Path,
     servers: &ServerSearcher,
+    syncs: Arc<Vec<Arc<locate64_gui::sync_host::SyncService>>>,
 ) {
     use locate64_gui::update_host::{
         Announcement, DesktopNotifier, ExeRunner, ServerLink, UpdateHost, UpdateService, install,
@@ -652,7 +718,15 @@ fn start_update_service(
         .into_iter()
         .map(|(url, token)| ServerLink { url, token })
         .collect();
-    let sink = Box::new(|news: Vec<Announcement>| {
+    let sink = Box::new(move |news: Vec<Announcement>| {
+        // "Index updated" starts the sync of a Database marked to sync by itself
+        for n in &news {
+            if let Announcement::IndexUpdated { server, database } = n {
+                for sync in syncs.iter().filter(|s| s.serves(server)) {
+                    sync.index_updated(database);
+                }
+            }
+        }
         let _ = slint::invoke_from_event_loop(move || {
             for n in &news {
                 for event in n.search_events() {
@@ -877,7 +951,8 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                 },
             );
             install_icons(searcher.source_ids());
-            start_update_service(&config_path, &data_dir, &servers);
+            let syncs = start_sync_services(&config, &servers, &searcher);
+            start_update_service(&config_path, &data_dir, &servers, syncs);
             let history = HistoryFile::in_dir(&config_dir).with_limit(history_limit as usize);
             let stored_history = history.load();
             let storage = Storage::new(&config_dir, servers.clone())

@@ -1,0 +1,263 @@
+//! The GUI host's sync coordinator (export-sync/09): keeps the Synced indexes
+//! of the Server's Databases marked in the config up to date, at start-up,
+//! when the Server announces "Index updated", and on demand.
+//!
+//! What to sync and when is `locate64_core::SyncCoordinator`'s; what a sync
+//! does to the disk is `locate64_core::sync_stored`'s, the same as `locate64
+//! remote sync`, so the GUI and the CLI share the Synced indexes. This glue
+//! runs each sync on a thread of its own, turns the engine's events into
+//! search-window events for the Database's row (progress, "last synced") and
+//! never touches the previous Synced index before the new one is complete:
+//! `sync_stored` writes the new Index file atomically.
+
+use crate::LocalSearcher;
+use crate::server::Transport;
+use crate::sync_http::TransportGet;
+use crate::update_host::ServerLink;
+use locate64_core::search_window::SearchWindowEvent;
+use locate64_core::{
+    ServerStorage, StoredSync, StoredSyncError, SyncCoordinator, SyncProgress, SyncedDatabaseDef,
+    SyncedSource, server_source_id, sync_stored, unix_now,
+};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Mutex};
+
+/// Where the search windows' models hear about syncs.
+pub type EventSink = Box<dyn Fn(SearchWindowEvent) + Send + Sync>;
+
+/// Starts a job on a thread of its own.
+pub type Runner = Arc<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
+
+/// The Synced indexes of one Server's Databases.
+pub struct SyncService {
+    coordinator: Mutex<SyncCoordinator>,
+    link: ServerLink,
+    username: String,
+    storage: ServerStorage,
+    databases: Vec<SyncedDatabaseDef>,
+    transport: Arc<dyn Transport>,
+    sink: EventSink,
+    runner: Runner,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// Searches the Synced indexes while the Server cannot be searched.
+    searcher: Option<Arc<LocalSearcher>>,
+}
+
+impl SyncService {
+    /// `databases` are the Databases marked for syncing under the Server in
+    /// the config; `username` is the User signed in as.
+    pub fn new(
+        link: ServerLink,
+        username: &str,
+        storage: ServerStorage,
+        databases: Vec<SyncedDatabaseDef>,
+        transport: Arc<dyn Transport>,
+        sink: EventSink,
+    ) -> Arc<SyncService> {
+        Arc::new(SyncService {
+            coordinator: Mutex::new(SyncCoordinator::new(
+                databases.iter().map(|d| (d.database.clone(), d.automatic)),
+            )),
+            link,
+            username: username.to_string(),
+            storage,
+            databases,
+            transport,
+            sink,
+            runner: Arc::new(|job| {
+                std::thread::spawn(job);
+            }),
+            clock: Arc::new(unix_now),
+            searcher: None,
+        })
+    }
+
+    /// Keeps `searcher`'s Synced indexes of this Server's Databases current:
+    /// a new one replaces the previous at the swap, and not before.
+    pub fn with_searcher(self: Arc<Self>, searcher: Arc<LocalSearcher>) -> Arc<SyncService> {
+        self.rebuilt(|s| s.searcher = Some(searcher))
+    }
+
+    /// Runs syncs with `runner` instead of a thread each.
+    #[doc(hidden)]
+    pub fn with_runner(self: Arc<Self>, runner: Runner) -> Arc<SyncService> {
+        self.rebuilt(|s| s.runner = runner)
+    }
+
+    /// Counts "last synced" in Unix seconds from `clock`.
+    #[doc(hidden)]
+    pub fn with_clock(
+        self: Arc<Self>,
+        clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    ) -> Arc<SyncService> {
+        self.rebuilt(|s| s.clock = clock)
+    }
+
+    fn rebuilt(self: Arc<Self>, change: impl FnOnce(&mut SyncService)) -> Arc<SyncService> {
+        let mut service = Arc::try_unwrap(self)
+            .unwrap_or_else(|_| panic!("a service is configured before it is shared"));
+        change(&mut service);
+        Arc::new(service)
+    }
+
+    /// Whether a sync of `database` runs.
+    #[doc(hidden)]
+    pub fn is_running(&self, database: &str) -> bool {
+        self.coordinator.lock().unwrap().is_running(database)
+    }
+
+    /// Whether this serves the Server at `url` (any spelling).
+    pub fn serves(&self, url: &str) -> bool {
+        locate64_core::normal_url(&self.link.url) == locate64_core::normal_url(url)
+    }
+
+    /// Opens the stored Synced indexes for the searcher (once, at start-up).
+    /// One that cannot be opened is left out: the next sync makes it again.
+    pub fn load_stored_indexes(&self) {
+        for d in &self.databases {
+            self.attach(&d.database);
+        }
+    }
+
+    /// Makes the stored Synced index of `database` the one searched, or none
+    /// when there is none.
+    fn attach(&self, database: &str) {
+        let Some(searcher) = &self.searcher else {
+            return;
+        };
+        let file = self.storage.state(&self.username, database);
+        let opened = file.load().ok().flatten().and_then(|state| {
+            file.open_index(
+                &self.storage,
+                &state,
+                SyncedSource::new(&self.link.url, database),
+            )
+            .ok()
+        });
+        searcher.set_synced(
+            server_source_id(&self.link.url, database),
+            opened.as_ref().map(|o| &o.index),
+        );
+    }
+
+    /// The age of each stored Synced index, for the models to show before any
+    /// sync has run. Needs no network.
+    pub fn restored_events(&self) -> Vec<SearchWindowEvent> {
+        let now = (self.clock)();
+        self.databases
+            .iter()
+            .filter_map(|d| {
+                let state = self
+                    .storage
+                    .state(&self.username, &d.database)
+                    .load()
+                    .ok()??;
+                Some(SearchWindowEvent::LastSyncedChanged {
+                    source: server_source_id(&self.link.url, &d.database),
+                    age_secs: Some(now.saturating_sub(state.last_synced)),
+                })
+            })
+            .collect()
+    }
+
+    /// The GUI started and the Server is reachable.
+    pub fn start_up(self: &Arc<Self>) {
+        let started = self.coordinator.lock().unwrap().start_up();
+        for database in started {
+            self.spawn(database);
+        }
+    }
+
+    /// The Server announced "Index updated" for `database`.
+    pub fn index_updated(self: &Arc<Self>, database: &str) {
+        if self.coordinator.lock().unwrap().index_updated(database) {
+            self.spawn(database.to_string());
+        }
+    }
+
+    /// The user asked to sync `database` now.
+    pub fn request(self: &Arc<Self>, database: &str) {
+        if self.coordinator.lock().unwrap().requested(database) {
+            self.spawn(database.to_string());
+        }
+    }
+
+    fn spawn(self: &Arc<Self>, database: String) {
+        let me = self.clone();
+        (self.runner)(Box::new(move || me.run(&database)));
+    }
+
+    /// Syncs `database`, and once more for as long as triggers arrived
+    /// during the sync. Blocks.
+    fn run(&self, database: &str) {
+        loop {
+            // a panic ends the sync as a failure, not as one that never ends
+            let ok =
+                catch_unwind(AssertUnwindSafe(|| self.sync_once(database))).unwrap_or_else(|_| {
+                    (self.sink)(SearchWindowEvent::SyncFailed {
+                        source: server_source_id(&self.link.url, database),
+                    });
+                    false
+                });
+            let mut coordinator = self.coordinator.lock().unwrap();
+            if ok {
+                if !coordinator.finished(database) {
+                    return;
+                }
+            } else {
+                coordinator.failed(database);
+                return;
+            }
+        }
+    }
+
+    fn sync_once(&self, database: &str) -> bool {
+        let source = server_source_id(&self.link.url, database);
+        let say = |event| (self.sink)(event);
+        let progress_event = |percent| SearchWindowEvent::SyncProgressChanged {
+            source: source.clone(),
+            percent,
+        };
+        let last_synced = |age_secs| SearchWindowEvent::LastSyncedChanged {
+            source: source.clone(),
+            age_secs,
+        };
+        let def = self.databases.iter().find(|d| d.database == database);
+        say(progress_event(Some(0)));
+        let mut percent = SyncProgress::new();
+        // the row already shows 0 %
+        let mut shown = Some(0);
+        let job = StoredSync {
+            storage: &self.storage,
+            username: &self.username,
+            database,
+            source: SyncedSource::new(&self.link.url, database),
+            folded_names: def.is_none_or(|d| d.folded_names).into(),
+            now: (self.clock)(),
+        };
+        let transport = TransportGet::new(self.transport.clone(), &self.link.url, &self.link.token);
+        let result = sync_stored(transport, &job, &mut |event| {
+            if let Some(p) = percent.on(&event)
+                && shown.replace(p) != Some(p)
+            {
+                say(progress_event(Some(p)));
+            }
+        });
+        match result {
+            Ok(_) => {
+                self.attach(database);
+                say(last_synced(Some(0)));
+                say(SearchWindowEvent::SyncFinished { source });
+                true
+            }
+            Err(error) => {
+                if matches!(error, StoredSyncError::Withdrawn { .. }) {
+                    self.attach(database);
+                    say(last_synced(None));
+                }
+                say(SearchWindowEvent::SyncFailed { source });
+                false
+            }
+        }
+    }
+}

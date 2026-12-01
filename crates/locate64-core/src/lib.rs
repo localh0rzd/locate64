@@ -47,6 +47,7 @@ mod update_progress;
 #[cfg(feature = "native")]
 mod update_runtime;
 
+mod sync_coordinator;
 #[cfg(feature = "native")]
 mod synced_storage;
 #[cfg(feature = "native")]
@@ -109,9 +110,11 @@ pub use scanner::{
 pub use search::{Direction, Order, SearchContext, SearchOptions, SortKey, name_extension};
 pub use search_window::server_source_id;
 pub use server_token::{normal_url, normalise_server_url, token_file_path};
+pub use sync_coordinator::{SyncCoordinator, SyncProgress};
 #[cfg(feature = "native")]
 pub use synced_storage::{
-    IndexFileError, OpenedIndex, SavedState, ServerStorage, StateError, StateFile, SyncedStorage,
+    IndexFileError, OpenedIndex, SavedState, ServerStorage, StateError, StateFile, StoredSync,
+    StoredSyncError, SyncedStorage, sync_stored, unix_now,
 };
 #[cfg(feature = "native")]
 pub use update::{

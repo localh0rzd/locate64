@@ -2826,3 +2826,124 @@ mod storage {
         assert_eq!(store.list().unwrap().len(), state.live_hashes().len());
     }
 }
+
+/// When a client syncs a Server's Databases by itself, and never twice at once
+/// (`.scratch/export-sync/issues/09`).
+mod automatic_sync {
+    use locate64_core::{SyncCoordinator, SyncEvent, SyncProgress};
+
+    fn coordinator() -> SyncCoordinator {
+        SyncCoordinator::new([
+            ("docs".to_string(), true),
+            ("photos".to_string(), true),
+            ("manual".to_string(), false),
+        ])
+    }
+
+    #[test]
+    fn start_up_syncs_the_databases_marked_automatic_and_only_those() {
+        let mut c = coordinator();
+        assert_eq!(c.start_up(), ["docs", "photos"]);
+        assert!(c.is_running("docs") && c.is_running("photos"));
+        assert!(!c.is_running("manual"));
+    }
+
+    #[test]
+    fn index_updated_starts_one_sync_for_a_marked_database_and_none_for_others() {
+        let mut c = coordinator();
+        assert!(c.index_updated("docs"));
+        assert!(c.is_running("docs"));
+        assert!(!c.is_running("photos"), "only the announced Database");
+        assert!(!c.index_updated("elsewhere"), "not marked: no sync");
+        assert!(!c.is_running("elsewhere"));
+        // marked, but not "sync automatically": the user starts it
+        assert!(!c.index_updated("manual"));
+        assert!(!c.is_running("manual"));
+    }
+
+    #[test]
+    fn overlapping_triggers_coalesce_into_the_running_sync_and_one_follow_up() {
+        let mut c = coordinator();
+        assert!(c.index_updated("docs"));
+        for _ in 0..3 {
+            assert!(!c.index_updated("docs"), "one sync at a time");
+        }
+        assert!(!c.requested("docs"));
+        // the one follow-up starts when the sync ends
+        assert!(c.finished("docs"));
+        assert!(c.is_running("docs"));
+        assert!(!c.finished("docs"), "and no more than one");
+        assert!(!c.is_running("docs"));
+        // idle again: the next trigger starts at once
+        assert!(c.index_updated("docs"));
+    }
+
+    #[test]
+    fn a_start_up_sync_coalesces_with_an_index_updated_that_arrives_during_it() {
+        let mut c = coordinator();
+        assert_eq!(c.start_up(), ["docs", "photos"]);
+        assert!(!c.index_updated("docs"));
+        assert!(c.finished("docs"));
+        assert!(!c.finished("docs"));
+        assert!(!c.finished("photos"), "photos had no follow-up");
+    }
+
+    #[test]
+    fn on_demand_syncs_any_marked_database_and_nothing_else() {
+        let mut c = coordinator();
+        assert!(c.requested("manual"));
+        assert!(!c.requested("manual"), "already running");
+        assert!(!c.requested("elsewhere"));
+    }
+
+    #[test]
+    fn a_failed_sync_ends_without_a_follow_up() {
+        let mut c = coordinator();
+        assert!(c.index_updated("docs"));
+        assert!(!c.index_updated("docs"));
+        c.failed("docs");
+        assert!(!c.is_running("docs"));
+        assert!(c.index_updated("docs"), "a later trigger tries again");
+    }
+
+    fn planned(bytes: u64) -> SyncEvent {
+        SyncEvent::Planned {
+            needed_chunks: 4,
+            needed_bytes: bytes,
+            reused_chunks: 0,
+            reused_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn progress_is_the_share_of_the_needed_bytes_fetched() {
+        let mut p = SyncProgress::new();
+        assert_eq!(p.on(&planned(400)), Some(0));
+        assert_eq!(p.on(&SyncEvent::Fetched { bytes: 100 }), Some(25));
+        assert_eq!(p.on(&SyncEvent::Fetched { bytes: 100 }), Some(50));
+        assert_eq!(
+            p.on(&SyncEvent::Repairing {
+                chunks: 1,
+                bytes: 400
+            }),
+            Some(25),
+            "repairs add to what is needed"
+        );
+        assert_eq!(p.on(&SyncEvent::Fetched { bytes: 600 }), Some(100));
+        assert_eq!(
+            p.on(&SyncEvent::Fetched { bytes: 50 }),
+            None,
+            "100 is the cap, said once"
+        );
+    }
+
+    #[test]
+    fn nothing_to_fetch_is_complete_and_unchanged_percentages_are_not_repeated() {
+        let mut p = SyncProgress::new();
+        assert_eq!(p.on(&planned(0)), Some(100));
+        let mut p = SyncProgress::new();
+        p.on(&planned(1000));
+        assert_eq!(p.on(&SyncEvent::Fetched { bytes: 4 }), None, "still 0%");
+        assert_eq!(p.on(&SyncEvent::Swapped { index_version: 2 }), None);
+    }
+}

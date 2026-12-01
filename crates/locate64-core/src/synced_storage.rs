@@ -15,7 +15,11 @@
 //! reads the Chunks its own Chunk list names.
 
 use crate::chunk_dir::DirChunkStore;
-use crate::chunk_sync::collect_garbage;
+use crate::chunk_http::{HttpExport, HttpGet};
+use crate::chunk_sync::{
+    DEFAULT_GC_GRACE, FetchError, SyncError, SyncEvent, SyncOptions, SyncReport, SyncState,
+    collect_garbage, sync,
+};
 use crate::export::{
     AssembleError, ChunkHash, ChunkList, ChunkStore, ChunkStoreError, FoldedNames, SyncedIndex,
     SyncedSource,
@@ -410,4 +414,124 @@ fn read_state(v: &Value) -> Option<SavedState> {
         last_synced: v.get("last_synced")?.as_u64()?,
         folded_names: v.get("folded_names")?.as_bool()?.into(),
     })
+}
+
+/// One Database's sync into a [`ServerStorage`]: what [`sync_stored`] needs
+/// to know.
+pub struct StoredSync<'a> {
+    pub storage: &'a ServerStorage,
+    /// The User signed in to the Server.
+    pub username: &'a str,
+    pub database: &'a str,
+    pub source: SyncedSource,
+    pub folded_names: FoldedNames,
+    /// Unix seconds: the "last synced" of a sync that succeeds.
+    pub now: u64,
+}
+
+/// Why [`sync_stored`] did not bring the stored Synced index up to date.
+#[derive(Debug)]
+pub enum StoredSyncError {
+    /// The stored state was written by a newer build and is left alone.
+    NewerBuild,
+    /// The sync engine failed; the previous Synced index is kept.
+    Sync(SyncError),
+    /// The Server no longer lets the User have the Database: the stored
+    /// Synced index and the Chunks only it needed (`removed`) are deleted.
+    Withdrawn { removed: usize },
+    /// The Synced index could not be stored (or deleted).
+    Storage(String),
+}
+
+impl std::fmt::Display for StoredSyncError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoredSyncError::NewerBuild => {
+                f.write_str("its Synced index was written by a newer locate64")
+            }
+            StoredSyncError::Sync(e) => e.fmt(f),
+            StoredSyncError::Withdrawn { .. } => f.write_str("access withdrawn"),
+            StoredSyncError::Storage(e) => f.write_str(e),
+        }
+    }
+}
+
+impl std::error::Error for StoredSyncError {}
+
+/// Syncs the stored Synced index of one (User, Database) with the Server
+/// behind `transport`, as `locate64 remote sync` and the GUI do: revalidates
+/// the stored Chunk list, fetches the Chunks the Chunk store lacks, writes the
+/// assembled Index file and then the state (so the previous Synced index is
+/// what readers open until both are in), and collects the Chunks nothing needs
+/// any more. `progress` hears the engine's events.
+pub fn sync_stored<T: HttpGet>(
+    transport: T,
+    job: &StoredSync<'_>,
+    progress: &mut dyn FnMut(SyncEvent),
+) -> Result<SyncReport, StoredSyncError> {
+    let file = job.storage.state(job.username, job.database);
+    let mut store = job
+        .storage
+        .chunks()
+        .map_err(|e| StoredSyncError::Storage(e.to_string()))?;
+    // a state this build cannot read is as good as none, unless a newer build
+    // wrote it: that one stays as it is
+    let previous = match file.load() {
+        Err(StateError::Unsupported) => return Err(StoredSyncError::NewerBuild),
+        other => other.ok().flatten(),
+    };
+    let http = match previous {
+        Some(p) => HttpExport::with_held(transport, job.database, p.etag, p.list),
+        None => HttpExport::new(transport, job.database),
+    };
+    let state = SyncState::new(job.source.clone());
+    let result = sync(
+        &state,
+        &http,
+        &http,
+        &mut store,
+        SyncOptions::new().folded_names(job.folded_names),
+        job.now,
+        progress,
+    );
+    match result {
+        Ok(report) => {
+            let (etag, list) = http.held().ok_or_else(|| {
+                StoredSyncError::Storage("the Server's Chunk list was not kept".into())
+            })?;
+            let saved = SavedState {
+                list,
+                etag,
+                last_synced: job.now,
+                folded_names: job.folded_names,
+            };
+            let failed = |e: &dyn std::fmt::Display| {
+                StoredSyncError::Storage(format!("cannot store the Synced index: {e}"))
+            };
+            // the Index file first, so a state never lacks its file
+            file.store_index(&saved, &store).map_err(|e| failed(&e))?;
+            file.save(&saved).map_err(|e| failed(&e))?;
+            job.storage.collect_garbage(DEFAULT_GC_GRACE);
+            Ok(report)
+        }
+        Err(SyncError::Source(FetchError::AccessWithdrawn)) => {
+            // `sync` dropped the Synced index from memory; what is kept on
+            // disk goes too, with the Chunks only it needed
+            let removed = job
+                .storage
+                .forget(job.username, job.database)
+                .map_err(|e| {
+                    StoredSyncError::Storage(format!("cannot delete the Synced index: {e}"))
+                })?;
+            Err(StoredSyncError::Withdrawn { removed })
+        }
+        Err(e) => Err(StoredSyncError::Sync(e)),
+    }
+}
+
+/// The time now in Unix seconds (0 before 1970): the "last synced" of a sync.
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }

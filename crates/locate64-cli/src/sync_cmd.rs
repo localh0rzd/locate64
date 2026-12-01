@@ -10,14 +10,13 @@ use crate::server_client::{Client, Request, Trust};
 use crate::{Failure, resolve_config_path};
 use hyper::Method;
 use locate64_core::{
-    Conditions, Config, DEFAULT_GC_GRACE, FetchError, HttpExport, HttpGet, HttpReply, SavedState,
-    ServerDef, ServerStorage, StateError, SyncError, SyncOptions, SyncState, SyncedDatabaseDef,
-    SyncedIndex, SyncedSource, SyncedStorage, default_sync_dir, valid_database_name,
+    Conditions, Config, HttpGet, HttpReply, ServerDef, ServerStorage, StateError, StoredSync,
+    StoredSyncError, SyncedDatabaseDef, SyncedIndex, SyncedSource, SyncedStorage, default_sync_dir,
+    sync_stored, unix_now, valid_database_name,
 };
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Why a Synced index written by a newer build is left alone.
 const NEWER_BUILD: &str = "its Synced index was written by a newer locate64; use that version, \
@@ -126,12 +125,6 @@ fn try_run(cli: &Cli, args: &SyncArgs) -> Result<u8, Stop> {
     Ok(if failed { EXIT_FAILED } else { 0 })
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 /// Syncs one Database and keeps the new state; the report line, or why it
 /// failed. The previous Synced index stays unless the Server withdrew access.
 fn sync_one(
@@ -141,68 +134,29 @@ fn sync_one(
     job: &SyncedDatabaseDef,
 ) -> Result<String, String> {
     let name = &job.database;
-    let file = here.state(&server.username, name);
-    let mut store = here.chunks().map_err(|e| e.to_string())?;
-    // a state this build cannot read is as good as none, unless a newer build
-    // wrote it: that one stays as it is
-    let previous = match file.load() {
-        Err(StateError::Unsupported) => return Err(NEWER_BUILD.to_string().replace("{db}", name)),
-        other => other.ok().flatten(),
+    let stored = StoredSync {
+        storage: here,
+        username: &server.username,
+        database: name,
+        source: SyncedSource::new(&server.url, name),
+        folded_names: job.folded_names.into(),
+        now: unix_now(),
     };
-    let http = match previous {
-        Some(p) => HttpExport::with_held(transport, name, p.etag, p.list),
-        None => HttpExport::new(transport, name),
-    };
-    let folded = job.folded_names.into();
-    let state = SyncState::new(SyncedSource::new(&server.url, name));
-    let when = now();
-    let result = locate64_core::sync(
-        &state,
-        &http,
-        &http,
-        &mut store,
-        SyncOptions::new().folded_names(folded),
-        when,
-        &mut |_| {},
-    );
-    match result {
-        Ok(report) => {
-            let (etag, list) = http
-                .held()
-                .ok_or_else(|| "the Server's Chunk list was not kept".to_string())?;
-            let saved = SavedState {
-                list,
-                etag,
-                last_synced: when,
-                folded_names: folded,
-            };
-            // the Index file first, so a state never lacks its file
-            file.store_index(&saved, &store)
-                .map_err(|e| format!("cannot store the Synced index: {e}"))?;
-            file.save(&saved)
-                .map_err(|e| format!("cannot store the Synced index: {e}"))?;
-            here.collect_garbage(DEFAULT_GC_GRACE);
-            Ok(format!(
-                "{name}: synced Index version {}: fetched {} chunks ({} bytes), reused {} chunks ({} bytes)",
-                report.index_version,
-                report.fetched_chunks,
-                report.fetched_bytes,
-                report.reused_chunks,
-                report.reused_bytes
-            ))
-        }
-        Err(SyncError::Source(FetchError::AccessWithdrawn)) => {
-            // `sync` dropped the Synced index from memory; what is kept on
-            // disk goes too, with the Chunks only it needed
-            let removed = here
-                .forget(&server.username, name)
-                .map_err(|e| format!("cannot delete the Synced index: {e}"))?;
-            Err(format!(
-                "access withdrawn: the Server no longer lets {} have this Database; \
-                 deleted its Synced index ({removed} chunks removed)",
-                server.username
-            ))
-        }
+    match sync_stored(transport, &stored, &mut |_| {}) {
+        Ok(report) => Ok(format!(
+            "{name}: synced Index version {}: fetched {} chunks ({} bytes), reused {} chunks ({} bytes)",
+            report.index_version,
+            report.fetched_chunks,
+            report.fetched_bytes,
+            report.reused_chunks,
+            report.reused_bytes
+        )),
+        Err(StoredSyncError::NewerBuild) => Err(NEWER_BUILD.to_string().replace("{db}", name)),
+        Err(StoredSyncError::Withdrawn { removed }) => Err(format!(
+            "access withdrawn: the Server no longer lets {} have this Database; \
+             deleted its Synced index ({removed} chunks removed)",
+            server.username
+        )),
         Err(e) => Err(e.to_string()),
     }
 }
