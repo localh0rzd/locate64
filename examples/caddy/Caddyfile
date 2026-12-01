@@ -1,0 +1,29 @@
+# locate64 behind Caddy (plain HTTP on :80 here; give the site a host name,
+# e.g. `files.example.com {`, and Caddy gets a certificate for it).
+:80 {
+	reverse_proxy locate64:8080 {
+		# Send each chunk as soon as the Server writes it: NDJSON search
+		# results and event streams must not be buffered.
+		flush_interval -1
+
+		# Header auth: never let a client choose the User. This removes a
+		# client-supplied Remote-User on every request through this block.
+		header_up -Remote-User
+	}
+
+	# With a forward-auth service (Authelia, Authentik, ...) use this site body
+	# instead (not exercised by the tests). Clear the header first and in a
+	# `route`, so that the order is fixed: the header_up above would delete what
+	# copy_headers sets, and request_header would otherwise run after it.
+	#
+	# route {
+	# 	request_header -Remote-User
+	# 	forward_auth auth:9091 {
+	# 		uri /api/authz/forward-auth
+	# 		copy_headers Remote-User
+	# 	}
+	# 	reverse_proxy locate64:8080 {
+	# 		flush_interval -1
+	# 	}
+	# }
+}

@@ -58,3 +58,7 @@ jobs:
         run: docker buildx build --platform linux/arm64 .
       - name: Smoke test the image
         run: timeout 600 scripts/docker-smoke.sh locate64:smoke
+      # Reverse proxy examples (examples/): streaming and trusted-header tests
+      # through Traefik, Caddy and nginx, against the same image.
+      - name: Test the proxy examples
+        run: timeout 1500 scripts/proxy-tests.sh locate64:smoke

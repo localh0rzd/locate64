@@ -1,0 +1,47 @@
+# locate64 behind Caddy.
+#
+#   LOCATE64_ADMIN_PASSWORD=change-me docker compose up -d
+#
+# Header auth is on, and Caddy removes any client-supplied Remote-User (see
+# the Caddyfile), so only a forward-auth block you add can name a User. The
+# Server trusts Remote-User only from Caddy's own address, pinned below.
+# Do not publish port 8080 of the locate64 service.
+name: locate64-caddy
+
+services:
+  caddy:
+    image: caddy:2.10-alpine
+    ports:
+      - "${LOCATE64_PROXY_PORT:-8080}:80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    networks:
+      proxy:
+        ipv4_address: 172.28.11.2
+    restart: unless-stopped
+
+  locate64:
+    image: ${LOCATE64_IMAGE:-locate64:latest}
+    stop_grace_period: 30s
+    environment:
+      LOCATE64_ADMIN_PASSWORD: ${LOCATE64_ADMIN_PASSWORD:?set LOCATE64_ADMIN_PASSWORD}
+      LOCATE64_TRUSTED_HEADER: Remote-User
+      # Only Caddy: narrower than the image default 172.16.0.0/12.
+      LOCATE64_TRUSTED_PROXIES: 172.28.11.2
+    volumes:
+      - config:/config
+      # - /srv/photos:/data/photos:ro
+    networks:
+      - proxy
+    restart: unless-stopped
+
+volumes:
+  config:
+
+networks:
+  proxy:
+    ipam:
+      config:
+        - subnet: 172.28.11.0/24
+          # Other containers get addresses from here, so .2 stays the proxy's.
+          ip_range: 172.28.11.128/25

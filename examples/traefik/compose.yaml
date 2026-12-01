@@ -1,0 +1,78 @@
+# locate64 behind Traefik with a forward-auth middleware.
+#
+#   LOCATE64_ADMIN_PASSWORD=change-me docker compose up -d
+#
+# Header auth: Traefik asks the `auth` service about every request and, on
+# approval, replaces the request's Remote-User with the answer's. Traefik
+# removes a client-supplied Remote-User first, so the header the Server sees
+# is always the forward-auth service's (a request it refuses never reaches
+# the Server). Keep the middleware on every router that leads to locate64.
+#
+# The Server trusts Remote-User only from Traefik's own address, pinned below.
+# Do not publish port 8080 of the locate64 service.
+name: locate64-traefik
+
+services:
+  traefik:
+    image: traefik:v3.6
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=locate64-traefik_proxy
+      - --entrypoints.web.address=:80
+      # TLS is terminated here in a real setup: add a websecure entrypoint and
+      # a certificate resolver, and redirect web to it.
+    ports:
+      - "${LOCATE64_PROXY_PORT:-8080}:80"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      proxy:
+        ipv4_address: 172.28.10.2
+    restart: unless-stopped
+
+  # Stand-in forward-auth service; use Authelia, Authentik or similar.
+  auth:
+    image: nginx:1.28-alpine
+    volumes:
+      - ./auth-stub.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      - proxy
+
+  locate64:
+    image: ${LOCATE64_IMAGE:-locate64:latest}
+    stop_grace_period: 30s
+    environment:
+      LOCATE64_ADMIN_PASSWORD: ${LOCATE64_ADMIN_PASSWORD:?set LOCATE64_ADMIN_PASSWORD}
+      LOCATE64_TRUSTED_HEADER: Remote-User
+      # Only Traefik: narrower than the image default 172.16.0.0/12.
+      LOCATE64_TRUSTED_PROXIES: 172.28.10.2
+      # Uncomment to create a User on first sign-in instead of refusing them.
+      # LOCATE64_TRUSTED_HEADER_AUTO_CREATE: "true"
+    volumes:
+      - config:/config
+      # - /srv/photos:/data/photos:ro
+    networks:
+      - proxy
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: locate64-traefik_proxy
+      traefik.http.routers.locate64.entrypoints: web
+      traefik.http.routers.locate64.rule: PathPrefix(`/`)
+      traefik.http.routers.locate64.middlewares: locate64-auth
+      traefik.http.services.locate64.loadbalancer.server.port: "8080"
+      traefik.http.middlewares.locate64-auth.forwardauth.address: http://auth:80/
+      traefik.http.middlewares.locate64-auth.forwardauth.authResponseHeaders: Remote-User
+    restart: unless-stopped
+
+volumes:
+  config:
+
+networks:
+  proxy:
+    name: locate64-traefik_proxy
+    ipam:
+      config:
+        - subnet: 172.28.10.0/24
+          # Other containers get addresses from here, so .2 stays the proxy's.
+          ip_range: 172.28.10.128/25
