@@ -4,10 +4,11 @@
 //! independent of the local Index format: Entries in stable path order, each
 //! record holding its depth (the parent is the nearest preceding Entry one
 //! level up) and its name's own length, so inserting an Entry changes only its
-//! own record. Neither Folder size nor Folded names are stored; a reader
-//! derives both. The stream is cut into Chunks by a [`Chunker`], each Chunk addressed by the
+//! own record. Folder size is not stored; a reader derives it. A Database with
+//! a Transform also has a second stream of Folded names, one record per Entry
+//! in the same order, which a client may skip. Each stream is cut into Chunks by a [`Chunker`], each Chunk addressed by the
 //! BLAKE3 hash of its uncompressed bytes and stored zstd-compressed in a
-//! [`ChunkStore`]. A [`ChunkList`] names the Chunks of one Export, and
+//! [`ChunkStore`]. A [`ChunkList`] names the Chunks of both streams of one Export, and
 //! [`SyncedIndex::assemble`] rebuilds and loads it. Free of OS-specific code,
 //! so it also compiles to WASM.
 
@@ -299,14 +300,16 @@ fn check_format_version(version: u32) -> Result<(), AssembleError> {
 }
 
 const EXPORT_MAGIC: &[u8; 4] = b"L64X";
+/// Heads the Folded-name stream, which repeats the main stream's header.
+const FOLDED_MAGIC: &[u8; 4] = b"L64F";
 /// depth, kind, flags, name length (each at least one byte), size, mtime, btime.
 const MIN_RECORD: usize = 4 + 3 * 8;
 /// Stored in the btime field for Entries without a birth time.
 const NO_BTIME: i64 = i64::MIN;
 
 impl ExportHeader {
-    fn write(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(EXPORT_MAGIC);
+    fn write(&self, out: &mut Vec<u8>, magic: &[u8; 4]) {
+        out.extend_from_slice(magic);
         out.extend_from_slice(&self.format_version.to_le_bytes());
         out.extend_from_slice(&self.index_version.to_le_bytes());
         let id = self.transform_id.as_deref().unwrap_or("").as_bytes();
@@ -315,9 +318,9 @@ impl ExportHeader {
         out.extend_from_slice(&self.entry_count.to_le_bytes());
     }
 
-    fn read(r: &mut Reader) -> Result<ExportHeader, AssembleError> {
-        if r.take(4)? != EXPORT_MAGIC {
-            return Err(AssembleError::BadExport("not an Export"));
+    fn read(r: &mut Reader, magic: &[u8; 4]) -> Result<ExportHeader, AssembleError> {
+        if r.take(4)? != magic {
+            return Err(AssembleError::BadExport("not an Export stream"));
         }
         let format_version = r.u32()?;
         check_format_version(format_version)?;
@@ -415,6 +418,7 @@ pub struct Export {
     header: ExportHeader,
     header_len: usize,
     main: Vec<u8>,
+    folded: Option<Vec<u8>>,
 }
 
 impl Export {
@@ -428,68 +432,96 @@ impl Export {
         &self.main
     }
 
+    /// The Folded-name stream: the same header, then one record per Entry of
+    /// the main stream, in the same order. `None` for a Database without a
+    /// Transform.
+    pub fn folded(&self) -> Option<&[u8]> {
+        self.folded.as_deref()
+    }
+
     /// Bytes of the stream taken by its header; the Entry records follow.
     #[doc(hidden)]
     pub fn header_len(&self) -> usize {
         self.header_len
     }
 
-    /// Cuts the main stream with the default [`ContentDefinedChunker`]; see
+    /// Cuts both streams with the default [`ContentDefinedChunker`]; see
     /// [`Export::chunk_into`].
     pub fn chunk(&self, store: &mut dyn ChunkStore) -> Result<ChunkList, ChunkStoreError> {
         self.chunk_into(&ContentDefinedChunker::default(), store)
     }
 
-    /// Cuts the main stream with `chunker`, puts each Chunk (compressed) into
-    /// `store` unless it is already there, and returns the Chunk list.
+    /// Cuts the main stream, and the Folded-name stream if there is one, with
+    /// `chunker`, puts each Chunk (compressed) into `store` unless it is
+    /// already there, and returns the Chunk list.
     pub fn chunk_into(
         &self,
         chunker: &dyn Chunker,
         store: &mut dyn ChunkStore,
     ) -> Result<ChunkList, ChunkStoreError> {
-        let mut refs = Vec::new();
-        let mut start = 0;
-        for end in chunker.boundaries(&self.main) {
-            let bytes = &self.main[start..end];
-            start = end;
-            let hash = ChunkHash::of(bytes);
-            let compressed_len = match store.get(&hash)? {
-                Some(existing) => existing.len(),
-                None => {
-                    let c = compress(bytes);
-                    let len = c.len();
-                    store.put(hash, c)?;
-                    len
-                }
-            };
-            refs.push(ChunkRef {
-                hash,
-                len: bytes.len() as u64,
-                compressed_len: compressed_len as u64,
-            });
-        }
+        let main = chunk_stream(&self.main, chunker, store)?;
+        let folded = match &self.folded {
+            Some(bytes) => Some(chunk_stream(bytes, chunker, store)?),
+            None => None,
+        };
         Ok(ChunkList {
             header: self.header.clone(),
-            main: refs,
+            main,
+            folded,
         })
     }
 }
 
+fn chunk_stream(
+    bytes: &[u8],
+    chunker: &dyn Chunker,
+    store: &mut dyn ChunkStore,
+) -> Result<Vec<ChunkRef>, ChunkStoreError> {
+    let mut refs = Vec::new();
+    let mut start = 0;
+    for end in chunker.boundaries(bytes) {
+        let piece = &bytes[start..end];
+        start = end;
+        let hash = ChunkHash::of(piece);
+        let compressed_len = match store.get(&hash)? {
+            Some(existing) => existing.len(),
+            None => {
+                let c = compress(piece);
+                let len = c.len();
+                store.put(hash, c)?;
+                len
+            }
+        };
+        refs.push(ChunkRef {
+            hash,
+            len: piece.len() as u64,
+            compressed_len: compressed_len as u64,
+        });
+    }
+    Ok(refs)
+}
+
 impl Index {
     /// The Export this Rule set may see. Hidden Entries, and ancestors above
-    /// an allowed subtree, are not in it; Folder size and Folded names are not
-    /// either.
+    /// an allowed subtree, are not in it; Folder size is not either. The
+    /// Folded names of the Entries it holds are a second stream.
     ///
     /// Each record is: depth (LEB128), kind, flags, name length (LEB128), size,
     /// mtime and btime (8 bytes little-endian each), then the name. The name
     /// is the last path segment, or the whole path for a root. Nothing in a
     /// record depends on another Entry's position.
+    ///
+    /// The Folded-name stream (only with a Transform) has the same header with
+    /// the magic `L64F`, then per Entry, in the same order, a LEB128 number: 0
+    /// when the Folded name equals the name, else the Folded name's length plus
+    /// one, followed by its bytes.
     pub fn export(&self, rules: &RuleSet) -> Result<Export, BuildError> {
         let mut body = Vec::new();
         let mut count = 0u64;
         // paths of the ancestors of the next Entry, root first
         let mut open: Vec<String> = Vec::new();
-        for entry in self.visible_entries(rules) {
+        let mut folded_body = self.transform_id().map(|_| Vec::new());
+        for (position, entry) in self.visible_positions(rules) {
             let path = entry.published_path;
             while open.last().is_some_and(|top| !is_ancestor(top, &path)) {
                 open.pop();
@@ -506,6 +538,15 @@ impl Index {
             } else {
                 last_segment(&path)
             };
+            if let Some(folded) = &mut folded_body {
+                match self.folded_stored_if_differs(position) {
+                    None => write_varint(folded, 0),
+                    Some(text) => {
+                        write_varint(folded, text.len() as u32 + 1);
+                        folded.extend_from_slice(text.as_bytes());
+                    }
+                }
+            }
             write_varint(&mut body, open.len() as u32);
             body.push(kind_byte(entry.kind));
             body.push(flags_byte(entry.flags));
@@ -524,13 +565,20 @@ impl Index {
             entry_count: count,
         };
         let mut main = Vec::new();
-        header.write(&mut main);
+        header.write(&mut main, EXPORT_MAGIC);
         let header_len = main.len();
         main.extend_from_slice(&body);
+        let folded = folded_body.map(|body| {
+            let mut stream = Vec::new();
+            header.write(&mut stream, FOLDED_MAGIC);
+            stream.extend_from_slice(&body);
+            stream
+        });
         Ok(Export {
             header,
             header_len,
             main,
+            folded,
         })
     }
 }
@@ -543,16 +591,46 @@ pub struct ChunkRef {
     pub compressed_len: u64,
 }
 
-/// The ordered Chunks that make up one Export at one Index version.
+/// The ordered Chunks that make up one Export at one Index version: those of
+/// the main stream and, for a Database with a Transform, those of the
+/// Folded-name stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChunkList {
     header: ExportHeader,
     main: Vec<ChunkRef>,
+    folded: Option<Vec<ChunkRef>>,
 }
 
 impl ChunkList {
+    /// A list of the main stream alone.
     pub fn new(header: ExportHeader, main: Vec<ChunkRef>) -> ChunkList {
-        ChunkList { header, main }
+        ChunkList {
+            header,
+            main,
+            folded: None,
+        }
+    }
+
+    /// The same list with the Chunks of the Folded-name stream.
+    pub fn with_folded(mut self, folded: Vec<ChunkRef>) -> ChunkList {
+        self.folded = Some(folded);
+        self
+    }
+
+    /// The Chunks of the Folded-name stream, in order; `None` when the
+    /// Database has no Transform.
+    pub fn folded(&self) -> Option<&[ChunkRef]> {
+        self.folded.as_deref()
+    }
+
+    /// What the main stream alone costs to download (compressed lengths).
+    pub fn main_size(&self) -> u64 {
+        self.main.iter().map(|c| c.compressed_len).sum()
+    }
+
+    /// What the Folded-name stream costs to download; 0 without one.
+    pub fn folded_size(&self) -> u64 {
+        self.folded.iter().flatten().map(|c| c.compressed_len).sum()
     }
 
     pub fn header(&self) -> &ExportHeader {
@@ -565,11 +643,11 @@ impl ChunkList {
     }
 
     /// What downloading the whole Export costs: the sum of the Chunks'
-    /// compressed lengths (the bytes a client fetches), not the uncompressed
-    /// stream. The compressed length is of the stored zstd frame, which the
+    /// compressed lengths of both streams (the bytes a client fetches), not
+    /// the uncompressed streams. The compressed length is of the stored zstd frame, which the
     /// pure-Rust encoder produces identically on every platform.
     pub fn export_size(&self) -> u64 {
-        self.main.iter().map(|c| c.compressed_len).sum()
+        self.main_size() + self.folded_size()
     }
 
     /// Whether this build reads the Export format the list announces. A client
@@ -658,50 +736,101 @@ pub struct SyncedIndex {
     source: SyncedSource,
     header: ExportHeader,
     index: Arc<Index>,
+    folded_names_not_synced: bool,
+}
+
+/// Whether a Synced index takes the Folded-name stream of its Export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FoldedNames {
+    Include,
+    Skip,
+}
+
+/// The decompressed, verified bytes of the Chunks `refs`, in order.
+fn read_stream(refs: &[ChunkRef], store: &dyn ChunkStore) -> Result<Vec<u8>, AssembleError> {
+    let mut total = 0usize;
+    for chunk in refs {
+        total = usize::try_from(chunk.len)
+            .ok()
+            .and_then(|n| total.checked_add(n))
+            .ok_or(AssembleError::CorruptChunk(chunk.hash))?;
+    }
+    let mut bytes = Vec::new();
+    // the sum is only the list's claim: reserve it only if the allocator agrees
+    bytes
+        .try_reserve(total)
+        .map_err(|_| AssembleError::BadExport("too big"))?;
+    for chunk in refs {
+        let stored = store
+            .get(&chunk.hash)
+            .map_err(AssembleError::Store)?
+            .ok_or(AssembleError::MissingChunk(chunk.hash))?;
+        let plain = decompress_chunk(&stored, chunk.len)
+            .map_err(|_| AssembleError::CorruptChunk(chunk.hash))?;
+        if plain.len() as u64 != chunk.len || ChunkHash::of(&plain) != chunk.hash {
+            return Err(AssembleError::CorruptChunk(chunk.hash));
+        }
+        bytes.extend_from_slice(&plain);
+    }
+    Ok(bytes)
 }
 
 impl SyncedIndex {
-    /// Rebuilds the main stream from `store`, verifying every Chunk's length
-    /// and hash, reads it and loads it through the Index reader (which derives
-    /// Folder size, Entry counts and Folded names from what it received).
+    /// [`SyncedIndex::assemble_with`] with [`FoldedNames::Include`].
     pub fn assemble(
         source: SyncedSource,
         list: &ChunkList,
         store: &dyn ChunkStore,
     ) -> Result<SyncedIndex, AssembleError> {
+        SyncedIndex::assemble_with(source, list, store, FoldedNames::Include)
+    }
+
+    /// Rebuilds the streams from `store`, verifying every Chunk's length and
+    /// hash, reads them and loads them through the Index reader (which derives
+    /// Folder size and Entry counts from what it received).
+    ///
+    /// With [`FoldedNames::Skip`] the Folded-name stream is not read (its
+    /// Chunks need not be in `store`): the Index has no Folded-name column, so
+    /// Queries on it behave as `fold:off` and need no Transform, and
+    /// [`SyncedIndex::folded_names_not_synced`] is set. With
+    /// [`FoldedNames::Include`], a Database with a Transform must have the stream in the list, and the
+    /// stream must match the main stream (version, Transform ID, Entry count).
+    pub fn assemble_with(
+        source: SyncedSource,
+        list: &ChunkList,
+        store: &dyn ChunkStore,
+        folded_names: FoldedNames,
+    ) -> Result<SyncedIndex, AssembleError> {
         list.check_supported()?;
-        let mut total = 0usize;
-        for chunk in &list.main {
-            total = usize::try_from(chunk.len)
-                .ok()
-                .and_then(|n| total.checked_add(n))
-                .ok_or(AssembleError::CorruptChunk(chunk.hash))?;
+        let include_folded_names = folded_names == FoldedNames::Include;
+        let has_transform = list.header.transform_id.is_some();
+        if list.folded.is_some() && !has_transform {
+            return Err(AssembleError::BadExport("Folded names without a Transform"));
         }
-        let mut bytes = Vec::new();
-        // the sum is only the list's claim: reserve it only if the allocator agrees
-        bytes
-            .try_reserve(total)
-            .map_err(|_| AssembleError::BadExport("too big"))?;
-        for chunk in &list.main {
-            let stored = store
-                .get(&chunk.hash)
-                .map_err(AssembleError::Store)?
-                .ok_or(AssembleError::MissingChunk(chunk.hash))?;
-            let plain = decompress_chunk(&stored, chunk.len)
-                .map_err(|_| AssembleError::CorruptChunk(chunk.hash))?;
-            if plain.len() as u64 != chunk.len || ChunkHash::of(&plain) != chunk.hash {
-                return Err(AssembleError::CorruptChunk(chunk.hash));
-            }
-            bytes.extend_from_slice(&plain);
+        if include_folded_names && has_transform && list.folded.is_none() {
+            return Err(AssembleError::BadExport("Folded names missing"));
         }
-        let index = read_export(&bytes, &list.header)?
+        let bytes = read_stream(&list.main, store)?;
+        let folded = match (&list.folded, include_folded_names) {
+            (Some(refs), true) => Some(read_stream(refs, store)?),
+            _ => None,
+        };
+        let index = read_export(&bytes, folded.as_deref(), &list.header)?
             .with_database(source.database())
             .with_source(source.id());
         Ok(SyncedIndex {
             source,
             header: list.header.clone(),
             index: Arc::new(index),
+            folded_names_not_synced: has_transform && !include_folded_names,
         })
+    }
+
+    /// Whether the Database has a Transform but its Folded names were left
+    /// out, so Queries on this Synced index behave as `fold:off`. The search
+    /// window shows it as a hint on the Source.
+    pub fn folded_names_not_synced(&self) -> bool {
+        self.folded_names_not_synced
     }
 
     pub fn source(&self) -> &SyncedSource {
@@ -722,20 +851,41 @@ impl SyncedIndex {
     }
 }
 
-/// Reads an Export stream into an in-memory Index. The stream's header must
-/// equal the Chunk list's.
-fn read_export(bytes: &[u8], expected: &ExportHeader) -> Result<Index, AssembleError> {
+/// Reads an Export stream into an in-memory Index. The stream's header, and
+/// the Folded-name stream's if given, must equal the Chunk list's. Without a
+/// Folded-name stream the Index has no Folded-name column.
+fn read_export(
+    bytes: &[u8],
+    folded: Option<&[u8]>,
+    expected: &ExportHeader,
+) -> Result<Index, AssembleError> {
     let mut r = Reader(bytes);
-    let header = ExportHeader::read(&mut r)?;
+    let header = ExportHeader::read(&mut r, EXPORT_MAGIC)?;
     if header != *expected {
         return Err(AssembleError::HeaderMismatch);
     }
+    let mut folded = match folded {
+        Some(stream) => {
+            let mut fr = Reader(stream);
+            if ExportHeader::read(&mut fr, FOLDED_MAGIC)? != *expected {
+                return Err(AssembleError::HeaderMismatch);
+            }
+            // one byte per Entry at least
+            if header.entry_count > fr.0.len() as u64 {
+                return Err(AssembleError::BadExport("more Entries than Folded names"));
+            }
+            Some(fr)
+        }
+        None => None,
+    };
     // a count the bytes cannot hold is refused before anything is reserved
     if header.entry_count > (r.0.len() / MIN_RECORD) as u64 {
         return Err(AssembleError::BadExport("more Entries than bytes"));
     }
     let mut builder = IndexBuilder::new().version(header.index_version);
-    if let Some(id) = &header.transform_id {
+    if folded.is_some()
+        && let Some(id) = &header.transform_id
+    {
         builder = builder.transform_id(id.clone());
     }
     // path of the latest Entry at each depth
@@ -768,7 +918,18 @@ fn read_export(bytes: &[u8], expected: &ExportHeader) -> Result<Index, AssembleE
             Some(parent) if parent == "/" => format!("/{name}"),
             Some(parent) => format!("{parent}/{name}"),
         };
-        builder.add(Entry {
+        let folded_name = match &mut folded {
+            Some(fr) => match fr.varint()? {
+                0 => None,
+                n => Some(
+                    std::str::from_utf8(fr.take(n as usize - 1)?)
+                        .map_err(|_| AssembleError::BadExport("Folded name is not UTF-8"))?
+                        .to_string(),
+                ),
+            },
+            None => None,
+        };
+        let entry = Entry {
             published_path: path.clone(),
             kind,
             size,
@@ -780,10 +941,15 @@ fn read_export(bytes: &[u8], expected: &ExportHeader) -> Result<Index, AssembleE
                 readonly: flags & 4 != 0,
                 symlink: flags & 8 != 0,
             },
-        });
+        };
+        if folded.is_some() {
+            builder.add_with_folded(entry, folded_name);
+        } else {
+            builder.add(entry);
+        }
         open.push(path);
     }
-    if !r.0.is_empty() {
+    if !r.0.is_empty() || folded.is_some_and(|fr| !fr.0.is_empty()) {
         return Err(AssembleError::BadExport("trailing bytes"));
     }
     let bytes = builder.build().map_err(AssembleError::Build)?;
@@ -809,7 +975,7 @@ mod tests {
             entry_count: records.len() as u64,
         };
         let mut bytes = Vec::new();
-        header.write(&mut bytes);
+        header.write(&mut bytes, EXPORT_MAGIC);
         records.iter().for_each(|r| bytes.extend_from_slice(r));
         (bytes, header)
     }
@@ -820,15 +986,121 @@ mod tests {
             let (bytes, header) = stream(&[record(0, "/r"), record(1, bad)]);
             assert!(
                 matches!(
-                    read_export(&bytes, &header),
+                    read_export(&bytes, None, &header),
                     Err(AssembleError::BadExport(_))
                 ),
                 "{bad:?}"
             );
         }
         let (bytes, header) = stream(&[record(0, "/r"), record(1, "ok"), record(2, "..x")]);
-        let index = read_export(&bytes, &header).unwrap();
+        let index = read_export(&bytes, None, &header).unwrap();
         assert!(index.find("/r/ok/..x").is_some());
+    }
+
+    fn tiny_export() -> Export {
+        let mut b = IndexBuilder::new().transform_id("und-t-und-latn-d0-ascii");
+        for (path, kind) in [
+            ("/r", EntryKind::Dir),
+            ("/r/Caf\u{e9}", EntryKind::File),
+            ("/r/b", EntryKind::File),
+        ] {
+            b.add(Entry {
+                published_path: path.into(),
+                kind,
+                size: 1,
+                mtime: 1,
+                btime: None,
+                flags: EntryFlags::default(),
+            });
+        }
+        Index::load(b.build().unwrap())
+            .unwrap()
+            .export(&RuleSet::new().allow("/").unwrap())
+            .unwrap()
+    }
+
+    fn folded_stream_of(header: &ExportHeader, names: &[Option<&str>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        header.write(&mut out, FOLDED_MAGIC);
+        for n in names {
+            match n {
+                None => out.push(0),
+                Some(text) => {
+                    out.push(text.len() as u8 + 1);
+                    out.extend_from_slice(text.as_bytes());
+                }
+            }
+        }
+        out
+    }
+
+    fn with_transform(records: &[Vec<u8>]) -> (Vec<u8>, ExportHeader) {
+        let (_, mut header) = stream(records);
+        header.transform_id = Some("und-t-und-latn-d0-ascii".into());
+        let mut bytes = Vec::new();
+        header.write(&mut bytes, EXPORT_MAGIC);
+        records.iter().for_each(|r| bytes.extend_from_slice(r));
+        (bytes, header)
+    }
+
+    #[test]
+    fn received_folded_names_are_used_as_given_not_recomputed() {
+        let (main, header) = with_transform(&[record(0, "/r"), record(1, "plain.txt")]);
+        let folded = folded_stream_of(&header, &[None, Some("zzz")]);
+        let index = read_export(&main, Some(&folded), &header).unwrap();
+        let hits = index.search(&crate::Query::parse("zzz").unwrap());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].published_path(), "/r/plain.txt");
+        assert!(hits[0].matched_only_via_folded_name());
+    }
+
+    #[test]
+    fn supplied_folded_names_stay_with_their_entry_when_the_builder_drops_a_collision() {
+        // the NFC and NFD spellings of one path: the first added is kept
+        let (main, header) = with_transform(&[
+            record(0, "/r"),
+            record(1, "\u{e9}.txt"),
+            record(1, "e\u{301}.txt"),
+        ]);
+        let folded = folded_stream_of(&header, &[None, Some("aaa"), Some("bbb")]);
+        let index = read_export(&main, Some(&folded), &header).unwrap();
+        let found = |q: &str| index.search(&crate::Query::parse(q).unwrap()).len();
+        assert_eq!((found("aaa"), found("bbb")), (1, 0));
+    }
+
+    #[test]
+    fn a_malformed_folded_stream_is_refused() {
+        let export = tiny_export();
+        let (main, folded) = (export.main(), export.folded().unwrap().to_vec());
+        let header = export.header().clone();
+        assert!(read_export(main, Some(&folded), &header).is_ok());
+        let refused = |stream: &[u8]| {
+            assert!(
+                matches!(
+                    read_export(main, Some(stream), &header),
+                    Err(AssembleError::BadExport(_) | AssembleError::HeaderMismatch)
+                ),
+                "{stream:?}"
+            )
+        };
+        // cut off before the last Entry's record, and inside the last records
+        refused(&folded[..folded.len() - 1]);
+        refused(&folded[..folded.len() - 5]);
+        // trailing bytes
+        refused(&[folded.clone(), vec![0]].concat());
+        // a Folded name that is not UTF-8
+        refused(&[folded[..folded.len() - 1].to_vec(), vec![2, 0xff]].concat());
+        // the wrong magic
+        let mut bad = folded.clone();
+        bad[..4].copy_from_slice(EXPORT_MAGIC);
+        refused(&bad);
+        // a length far beyond the bytes
+        let hl = export.header_len();
+        refused(&[folded[..hl].to_vec(), vec![0xff, 0xff, 0xff, 0xff, 0x0f]].concat());
+        // an Entry count the stream cannot hold
+        let mut big = header.clone();
+        big.entry_count = 1 << 40;
+        assert!(read_export(main, Some(&folded), &big).is_err());
     }
 
     #[test]

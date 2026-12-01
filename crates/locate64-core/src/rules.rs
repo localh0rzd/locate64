@@ -113,9 +113,19 @@ impl RuleSet {
 impl Index {
     /// The Entries this Rule set may see, in stable path order.
     pub fn visible_entries<'a>(&'a self, rules: &'a RuleSet) -> impl Iterator<Item = Entry> + 'a {
-        self.entries()
-            .into_iter()
-            .filter(move |e| rules.permits(&e.published_path))
+        self.visible_positions(rules).map(|(_, e)| e)
+    }
+
+    /// The Entries this Rule set may see with their position in this Index, in
+    /// stable path order. The one place that decides what a Rule set sees, for
+    /// the filtered view and the Export alike.
+    pub(crate) fn visible_positions<'a>(
+        &'a self,
+        rules: &'a RuleSet,
+    ) -> impl Iterator<Item = (usize, Entry)> + 'a {
+        (0..self.len())
+            .map(|i| (i, self.entry(i)))
+            .filter(move |(_, e)| rules.permits(&e.published_path))
     }
 
     /// The Index file bytes (local Index format) holding only the Entries this

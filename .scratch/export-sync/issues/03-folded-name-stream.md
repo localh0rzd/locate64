@@ -4,8 +4,21 @@
 
 **Blocked by:** 01; external prerequisite: `.scratch/local-index-core/issues/07` (Transforms and Folded names)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] With the stream, accent-folded matches work on the Synced index exactly as on the filtered view
-- [ ] Without the stream, the same Query behaves as `fold:off` and the Source flag is set
-- [ ] A Database without a Transform has no Folded-name stream in its Chunk list
+- [x] With the stream, accent-folded matches work on the Synced index exactly as on the filtered view
+- [x] Without the stream, the same Query behaves as `fold:off` and the Source flag is set
+- [x] A Database without a Transform has no Folded-name stream in its Chunk list
+
+## Comments
+
+- Code: `crates/locate64-core/src/export.rs` (stream, list, assemble), `index.rs` (`IndexBuilder::add_with_folded`); tests in `tests/export_sync.rs` plus a unit test for malformed streams in `export.rs`.
+- **Stream:** `Export::folded()` is `Some` only when the Index has a Transform. Same header as the main stream with magic `L64F`, then one record per Entry in the same order: LEB128 `0` = Folded name equals the name, else `len + 1` and the bytes (a Root's is its whole transformed path, as stored). No positions, so churn is as bounded as the main stream (tested: one added Entry changes 1 to 3 folded Chunks). Only visible Entries are written, so a restricted Rule set leaks no hidden Folded name (tested).
+- **API:** `Export::chunk`/`chunk_into` cut both streams into one `ChunkList` (`ChunkList::folded()` is `None` without a Transform; `with_folded` builds one by hand; `main_size`, `folded_size`; `export_size` is the sum of both). `SyncedIndex::assemble(source, list, store)` still takes everything the list has; `assemble_with(.., include_folded_names: bool)` is the skipping variant (a `bool`, not a second list, because the list already names both streams and the caller only decides whether to fetch/read the second). `SyncedIndex::folded_names_not_synced()` is the flag for the search window: true only when the Database has a Transform and the stream was skipped (false for a Database without one).
+- **Without the stream:** the Index is built without a Transform ID, so it has no Folded-name column and `Index::transform_id()` is `None`; Queries behave as `fold:off` (tested: Hits equal the filtered view's `... fold:off` Hits, whole-Hit equality) and no Transform is needed at query time. Skipped Chunks need not be in the store. `SyncedIndex::header().transform_id` still names the Database's Transform.
+- **With the stream:** the received Folded names are loaded as given (new `IndexBuilder::add_with_folded`), not recomputed, so a Synced index matches the Server's Folded names even if this build's ICU data differ. The Transform must still exist in this build to fold Query terms (unchanged `UnknownTransform` refusal).
+- **Refused, not mis-applied:** stream header differing from the list's in format version, Index version, Transform ID or Entry count (`HeaderMismatch`); wrong magic (the main stream used as the Folded stream); a count the bytes cannot hold, truncated or trailing Folded records, non-UTF-8 names (`BadExport`); a list with a Folded stream but no Transform, or (when including) a Transform but no stream (`BadExport`). The format version check covers the list (`check_supported`, before any Chunk) and both stream headers. Decompression: Folded Chunks go through the same `decompress_chunk` (take bound, window cap) and checked length sum, so a lying length is `CorruptChunk`.
+- Deviation: `read_export` gained an `Option<&[u8]>` Folded stream parameter; `visible_entries` is not used by `Export` any more (it needs the Entry's position to find its Folded name).
+- Not done (later): the search window reading the flag, the sync engine choosing whether to fetch the second stream, per-Database "include Folded names" config.
+- Review fixes: `IndexBuilder::Pending` keeps its rare data (NFC-differing spelling, supplied Folded name) behind one `Option<Box<PendingExtra>>`, so it is one word per Entry (smaller than before; a const assertion pins `size_of::<Pending>()`). `add_with_folded` is `pub(crate)` with a `debug_assert!` for the Transform ID. `assemble_with` takes `FoldedNames::{Include, Skip}` (exported). `Index::visible_positions` in `rules.rs` is the single owner of "what a Rule set sees", used by `visible_entries` and `Index::export`. New unit tests prove received Folded names are used as given (`plain.txt` folded to `zzz` is found by `zzz` via `matched_only_via_folded_name`) and stay with their Entry when the builder drops an NFC collision; the malformed-stream test now replaces only the last record for the non-UTF-8 case.
+- Done (2026-12-01): reviewed; fixes applied (`Pending` back to one word in the common case, a test that received Folded names are used as given, `FoldedNames` enum, one owner for Rule-set visibility). Core, wasm32 export tests, GUI and web tests pass, fmt clean.

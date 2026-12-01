@@ -4,9 +4,9 @@ use crate::common;
 use common::*;
 use locate64_core::{
     AssembleError, ChunkHash, ChunkList, ChunkRef, ChunkStore, Chunker, ContentDefinedChunker,
-    Databases, Direction, Hit, Index, MemoryChunkStore, Order, Query, RuleSet, SearchContext,
-    SearchOptions, SearchWarning, SortKey, SyncedIndex, SyncedSource, decompress_chunk,
-    server_source_id,
+    Databases, Direction, FoldedNames, Hit, Index, MemoryChunkStore, Order, Query, RuleSet,
+    SearchContext, SearchOptions, SearchWarning, SortKey, SyncedIndex, SyncedSource,
+    decompress_chunk, server_source_id,
 };
 
 /// Cuts every `size` bytes: many small Chunks for the round-trip tests.
@@ -829,4 +829,306 @@ fn the_chunk_list_of_a_generated_export_is_the_same_on_every_platform() {
         PARITY_LIST_DIGEST,
         "{text}"
     );
+}
+
+// ---- Folded-name stream (`.scratch/export-sync/issues/03`) ----
+
+const ASCII: &str = "und-t-und-latn-d0-ascii";
+const HWIDTH: &str = "und-t-d0-hwidth";
+
+fn accented_tree() -> Vec<locate64_core::Entry> {
+    let mut entries = vec![
+        dir("/r", 1),
+        file("/r/Caf\u{e9}.txt", 5, 2),
+        dir("/r/\u{dc}ber", 1),
+        file("/r/\u{dc}ber/Stra\u{df}e.txt", 6, 3),
+        file("/r/plain.txt", 7, 4),
+        dir("/r/hidden", 1),
+        file("/r/hidden/R\u{e9}sum\u{e9}.doc", 8, 5),
+        dir("/d\u{e9}p\u{f4}t", 1),
+        file("/d\u{e9}p\u{f4}t/na\u{ef}ve.txt", 9, 6),
+    ];
+    for i in 0..300 {
+        entries.push(file(&format!("/r/\u{e9}t\u{e9}-{i:04}.dat"), i, i as i64));
+    }
+    entries
+}
+
+fn transformed(entries: Vec<locate64_core::Entry>, id: &str) -> Index {
+    Index::load(bytes_of(entries, Some(id))).unwrap()
+}
+
+#[test]
+fn with_the_stream_accent_folded_matches_equal_the_filtered_views() {
+    let full = transformed(accented_tree(), ASCII);
+    for r in [
+        rules(&["/"], &[]),
+        rules(&["/r"], &["/r/hidden"]),
+        rules(&["/d\u{e9}p\u{f4}t"], &[]),
+    ] {
+        let view = full.filtered(&r).unwrap().with_database("home");
+        let (list, store) = chunked(&full, &r);
+        assert!(list.folded().is_some_and(|f| !f.is_empty()));
+        let synced = SyncedIndex::assemble(source(), &list, &store).unwrap();
+        assert!(!synced.folded_names_not_synced());
+        assert_eq!(synced.index().transform_id(), Some(ASCII));
+        for q in [
+            "cafe",
+            "uber",
+            "strasse",
+            "resume",
+            "depot",
+            "naive",
+            "ete-00",
+            "cafe fold:off",
+            "caf\u{e9}",
+            "plain",
+            "type:dir",
+            "",
+        ] {
+            for opts in [
+                SearchOptions::default(),
+                SearchOptions::new().order(Order::By(SortKey::Size, Direction::Descending)),
+            ] {
+                let (got, want) = (search(synced.index(), q, &opts), search(&view, q, &opts));
+                assert_eq!(got, want, "query {q:?}");
+            }
+        }
+    }
+    let (list, store) = chunked(&full, &rules(&["/"], &[]));
+    let synced = SyncedIndex::assemble(source(), &list, &store).unwrap();
+    assert_eq!(
+        paths(&search(synced.index(), "cafe", &SearchOptions::default())),
+        ["/r/Caf\u{e9}.txt"]
+    );
+}
+
+#[test]
+fn without_the_stream_queries_behave_as_fold_off_and_the_source_says_so() {
+    let full = transformed(accented_tree(), ASCII);
+    let r = rules(&["/"], &[]);
+    let view = full.filtered(&r).unwrap().with_database("home");
+    let (list, store) = chunked(&full, &r);
+    let synced = SyncedIndex::assemble_with(source(), &list, &store, FoldedNames::Skip).unwrap();
+    assert!(synced.folded_names_not_synced());
+    assert_eq!(synced.index().transform_id(), None);
+    // the header still names the Transform of the Database
+    assert_eq!(synced.header().transform_id.as_deref(), Some(ASCII));
+    let opts = SearchOptions::default();
+    for q in ["cafe", "uber", "caf\u{e9}", "Caf\u{e9}", "plain", "ete", ""] {
+        let off = format!("{q} fold:off");
+        assert_eq!(
+            search(synced.index(), q, &opts),
+            search(&view, &off, &opts),
+            "query {q:?}"
+        );
+    }
+    assert!(search(synced.index(), "cafe", &opts).is_empty());
+    assert_eq!(
+        paths(&search(synced.index(), "caf\u{e9}", &opts)),
+        ["/r/Caf\u{e9}.txt"]
+    );
+    // fewer bytes to download
+    let folded_bytes: u64 = list
+        .folded()
+        .unwrap()
+        .iter()
+        .map(|c| c.compressed_len)
+        .sum();
+    assert!(folded_bytes > 0);
+    assert_eq!(list.export_size(), list.main_size() + folded_bytes);
+}
+
+#[test]
+fn skipping_the_stream_needs_no_chunk_of_it_in_the_store() {
+    let full = transformed(accented_tree(), ASCII);
+    let (list, mut store) = chunked(&full, &rules(&["/"], &[]));
+    let main_hashes: Vec<ChunkHash> = list.main().iter().map(|c| c.hash).collect();
+    for c in list.folded().unwrap() {
+        if !main_hashes.contains(&c.hash) {
+            store.delete(&c.hash).unwrap();
+        }
+    }
+    assert!(matches!(
+        SyncedIndex::assemble(source(), &list, &store),
+        Err(AssembleError::MissingChunk(_))
+    ));
+    assert!(SyncedIndex::assemble_with(source(), &list, &store, FoldedNames::Skip).is_ok());
+}
+
+#[test]
+fn a_database_without_a_transform_has_no_folded_name_stream() {
+    let full = index_of(accented_tree());
+    let (list, store) = chunked(&full, &rules(&["/"], &[]));
+    assert!(list.folded().is_none());
+    assert_eq!(list.header().transform_id, None);
+    let synced = SyncedIndex::assemble(source(), &list, &store).unwrap();
+    assert!(!synced.folded_names_not_synced());
+    let skipped = SyncedIndex::assemble_with(source(), &list, &store, FoldedNames::Skip).unwrap();
+    assert!(!skipped.folded_names_not_synced());
+}
+
+#[test]
+fn a_restricted_rule_set_leaks_no_hidden_folded_name_into_the_stream() {
+    let full = transformed(accented_tree(), ASCII);
+    let r = rules(&["/r"], &["/r/hidden"]);
+    let (list, store) = chunked(&full, &r);
+    let bytes: Vec<u8> = list
+        .folded()
+        .unwrap()
+        .iter()
+        .flat_map(|c| decompress_chunk(&store.get(&c.hash).unwrap().unwrap(), c.len).unwrap())
+        .collect();
+    assert!(occurs(&bytes, b"Cafe"));
+    for hidden in ["Resume", "naive", "depot"] {
+        assert!(!occurs(&bytes, hidden.as_bytes()), "{hidden}");
+    }
+}
+
+#[test]
+fn a_folded_stream_of_another_export_is_refused_not_applied() {
+    let r = rules(&["/"], &[]);
+    let full = transformed(accented_tree(), ASCII);
+    let (list, store) = chunked(&full, &r);
+    let swap = |other: &ChunkList| {
+        ChunkList::new(list.header().clone(), list.main().to_vec())
+            .with_folded(other.folded().unwrap().to_vec())
+    };
+    let mut store = store;
+
+    // wrong Entry count
+    let mut fewer = accented_tree();
+    fewer.truncate(fewer.len() - 10);
+    let (other, other_store) = chunked(&transformed(fewer, ASCII), &r);
+    copy_chunks(&other, &other_store, &mut store);
+    assert!(matches!(
+        SyncedIndex::assemble(source(), &swap(&other), &store),
+        Err(AssembleError::HeaderMismatch)
+    ));
+
+    // wrong Transform ID, same Entries
+    let (other, other_store) = chunked(&transformed(accented_tree(), HWIDTH), &r);
+    copy_chunks(&other, &other_store, &mut store);
+    assert!(matches!(
+        SyncedIndex::assemble(source(), &swap(&other), &store),
+        Err(AssembleError::HeaderMismatch)
+    ));
+
+    // wrong Index version
+    let versioned = {
+        let mut b = locate64_core::IndexBuilder::new()
+            .version(99)
+            .transform_id(ASCII);
+        accented_tree().into_iter().for_each(|e| b.add(e));
+        Index::load(b.build().unwrap()).unwrap()
+    };
+    let (other, other_store) = chunked(&versioned, &r);
+    copy_chunks(&other, &other_store, &mut store);
+    assert!(matches!(
+        SyncedIndex::assemble(source(), &swap(&other), &store),
+        Err(AssembleError::HeaderMismatch)
+    ));
+
+    // the main stream used as the folded stream
+    let as_folded = ChunkList::new(list.header().clone(), list.main().to_vec())
+        .with_folded(list.main().to_vec());
+    assert!(SyncedIndex::assemble(source(), &as_folded, &store).is_err());
+}
+
+fn copy_chunks(from: &ChunkList, from_store: &MemoryChunkStore, to: &mut MemoryChunkStore) {
+    for c in from.main().iter().chain(from.folded().unwrap_or(&[])) {
+        to.put(c.hash, from_store.get(&c.hash).unwrap().unwrap())
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_folded_stream_on_a_list_without_a_transform_is_refused() {
+    let r = rules(&["/"], &[]);
+    let with = transformed(accented_tree(), ASCII);
+    let (folded_list, mut store) = chunked(&with, &r);
+    let (plain_list, plain_store) = chunked(&index_of(accented_tree()), &r);
+    copy_chunks(&plain_list, &plain_store, &mut store);
+    let forged = ChunkList::new(plain_list.header().clone(), plain_list.main().to_vec())
+        .with_folded(folded_list.folded().unwrap().to_vec());
+    for include in [FoldedNames::Include, FoldedNames::Skip] {
+        assert!(matches!(
+            SyncedIndex::assemble_with(source(), &forged, &store, include),
+            Err(AssembleError::BadExport(_))
+        ));
+    }
+}
+
+#[test]
+fn a_list_with_a_transform_but_no_folded_stream_is_refused_unless_skipping() {
+    let r = rules(&["/"], &[]);
+    let full = transformed(accented_tree(), ASCII);
+    let (list, store) = chunked(&full, &r);
+    let bare = ChunkList::new(list.header().clone(), list.main().to_vec());
+    assert!(matches!(
+        SyncedIndex::assemble(source(), &bare, &store),
+        Err(AssembleError::BadExport(_))
+    ));
+    assert!(SyncedIndex::assemble_with(source(), &bare, &store, FoldedNames::Skip).is_ok());
+}
+
+#[test]
+fn a_folded_chunk_larger_than_its_listed_length_is_rejected_while_decompressing() {
+    let r = rules(&["/"], &[]);
+    let full = transformed(accented_tree(), ASCII);
+    let (list, store) = chunked(&full, &r);
+    let mut refs = list.folded().unwrap().to_vec();
+    refs[0].len -= 1;
+    let lying = ChunkList::new(list.header().clone(), list.main().to_vec()).with_folded(refs);
+    assert!(matches!(
+        SyncedIndex::assemble(source(), &lying, &store),
+        Err(AssembleError::CorruptChunk(_))
+    ));
+}
+
+#[test]
+fn an_unsupported_format_version_is_refused_before_any_folded_chunk_is_read() {
+    let r = rules(&["/"], &[]);
+    let full = transformed(accented_tree(), ASCII);
+    let (list, _) = chunked(&full, &r);
+    let mut header = list.header().clone();
+    header.format_version += 1;
+    let future =
+        ChunkList::new(header, list.main().to_vec()).with_folded(list.folded().unwrap().to_vec());
+    assert!(matches!(
+        SyncedIndex::assemble(source(), &future, &MemoryChunkStore::new()),
+        Err(AssembleError::UnsupportedFormat { .. })
+    ));
+    assert!(future.check_supported().is_err());
+}
+
+#[test]
+fn folded_chunks_of_a_small_change_are_mostly_reused() {
+    let r = rules(&["/"], &[]);
+    let cdc = ContentDefinedChunker::new(64, 256, 1024);
+    let list_of = |entries: Vec<locate64_core::Entry>| {
+        let mut store = MemoryChunkStore::new();
+        transformed(entries, ASCII)
+            .export(&r)
+            .unwrap()
+            .chunk_into(&cdc, &mut store)
+            .unwrap()
+    };
+    let mut base = accented_tree();
+    for i in 0..1500 {
+        base.push(file(&format!("/r/\u{e9}t\u{e9}-x{i:05}.dat"), i, 1));
+    }
+    let before = list_of(base.clone());
+    let mut more = base;
+    more.push(file("/r/\u{e9}t\u{e9}-new.dat", 1, 1));
+    let after = list_of(more);
+    let old: Vec<_> = before.folded().unwrap().iter().map(|c| c.hash).collect();
+    let fresh = after
+        .folded()
+        .unwrap()
+        .iter()
+        .filter(|c| !old.contains(&c.hash))
+        .count();
+    assert!(after.folded().unwrap().len() > 3);
+    assert!((1..=3).contains(&fresh), "{fresh}");
 }

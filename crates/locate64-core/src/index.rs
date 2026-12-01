@@ -84,22 +84,41 @@ pub struct IndexBuilder {
     transform_id: Option<String>,
     /// Entries with their Published path NFC-normalized.
     entries: Vec<Pending>,
+    /// Folded names come from [`IndexBuilder::add_with_folded`], not from
+    /// running the Transform.
+    folded_supplied: bool,
 }
 
-/// An added Entry. Its path is NFC; `raw` is the path as added (minus trailing
-/// slashes) and is kept only when that differs, which is rare.
+/// An added Entry. Its path is NFC; the rare data (the spelling it was added
+/// with, a supplied Folded name) sits behind one box, so the common case
+/// costs a single word per Entry (the assertion below allows the padding of
+/// 32-bit targets, and holds the old two-word layout as an upper bound).
 struct Pending {
     entry: Entry,
-    /// Boxed to keep the common `None` at two words per Entry.
+    extra: Option<Box<PendingExtra>>,
+}
+
+#[derive(Default)]
+struct PendingExtra {
+    /// The path as added (minus trailing slashes), kept only when it differs
+    /// from the NFC path.
     raw: Option<Box<str>>,
+    /// The Folded name as supplied by [`IndexBuilder::add_with_folded`], when
+    /// it differs from the name; `None` means the name itself.
+    folded: Option<Box<str>>,
 }
 
 impl Pending {
     /// The spelling the Entry was added with.
     fn spelling(&self) -> &str {
-        self.raw.as_deref().unwrap_or(&self.entry.published_path)
+        self.extra
+            .as_ref()
+            .and_then(|e| e.raw.as_deref())
+            .unwrap_or(&self.entry.published_path)
     }
 }
+
+const _: () = assert!(size_of::<Pending>() <= size_of::<Entry>() + 2 * size_of::<usize>());
 
 /// A serialized Index and what happened while building it.
 #[derive(Debug)]
@@ -222,9 +241,33 @@ impl IndexBuilder {
             Cow::Owned(n) => Some(n),
             Cow::Borrowed(_) => None,
         };
-        let raw =
-            normalized.map(|n| std::mem::replace(&mut entry.published_path, n).into_boxed_str());
-        self.entries.push(Pending { entry, raw });
+        let extra = normalized.map(|n| {
+            Box::new(PendingExtra {
+                raw: Some(std::mem::replace(&mut entry.published_path, n).into_boxed_str()),
+                folded: None,
+            })
+        });
+        self.entries.push(Pending { entry, extra });
+    }
+
+    /// Like [`IndexBuilder::add`], for an Index whose Folded names are given
+    /// instead of computed (a Synced index that received them): `folded` is the
+    /// Entry's Folded name as an earlier build stored it (the name's last
+    /// segment, or the whole path of a Root), or `None` where it equals the
+    /// name. If this is called at all, the Transform is not run and every Entry
+    /// added with plain `add` counts as unchanged. Needs [`IndexBuilder::transform_id`].
+    pub(crate) fn add_with_folded(&mut self, entry: Entry, folded: Option<String>) {
+        debug_assert!(
+            self.transform_id.is_some(),
+            "Folded names need a Transform ID"
+        );
+        self.folded_supplied = true;
+        self.add(entry);
+        if let Some(folded) = folded
+            && let Some(last) = self.entries.last_mut()
+        {
+            last.extra.get_or_insert_with(Default::default).folded = Some(folded.into_boxed_str());
+        }
     }
 
     /// Sorts into stable path order (depth-first, by name) and serializes.
@@ -361,6 +404,12 @@ impl IndexBuilder {
             };
             out.extend_from_slice(name.as_bytes());
         }
+        let supplied: Option<Vec<Option<Box<str>>>> = self.folded_supplied.then(|| {
+            entries
+                .iter_mut()
+                .map(|p| p.extra.as_mut().and_then(|e| e.folded.take()))
+                .collect()
+        });
         // The paths are no longer needed.
         drop(entries);
         drop(parents);
@@ -369,6 +418,25 @@ impl IndexBuilder {
             // with their own offsets: the Transform can change lengths. They are
             // written straight into `out`, after the names they are read from.
             let names_end = out.len();
+            if let Some(supplied) = supplied {
+                let mut folded_offsets = Vec::with_capacity(n + 1);
+                let mut blob = String::new();
+                for (i, folded) in supplied.iter().enumerate() {
+                    folded_offsets.push(blob.len() as u32);
+                    let name = &utf8(&out[names_start..names_end])
+                        [offsets[i] as usize..offsets[i + 1] as usize];
+                    blob.push_str(folded.as_deref().unwrap_or(name));
+                }
+                folded_offsets.push(blob.len() as u32);
+                for o in &folded_offsets {
+                    out.extend_from_slice(&o.to_le_bytes());
+                }
+                out.extend_from_slice(blob.as_bytes());
+                return Ok(BuiltIndex {
+                    bytes: out,
+                    dropped_collisions,
+                });
+            }
             let plan = NamePlan::new(
                 utf8(&out[names_start..names_end]),
                 &offsets,
@@ -1044,6 +1112,13 @@ impl Index {
         Some(last_segment(
             &f.names[f.offsets[i] as usize..f.offsets[i + 1] as usize],
         ))
+    }
+
+    /// The Folded name of Entry `i` as stored (the whole path of a Root), when it
+    /// differs from the name.
+    pub(crate) fn folded_stored_if_differs(&self, i: usize) -> Option<&str> {
+        let f = self.folded.as_ref()?;
+        f.differs[i].then(|| &f.names[f.offsets[i] as usize..f.offsets[i + 1] as usize])
     }
 
     /// Whether Entry `i` has a Folded name that differs from its name.
