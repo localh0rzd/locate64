@@ -57,8 +57,8 @@ pub use display::{
 };
 pub use export::{
     AssembleError, ChunkHash, ChunkList, ChunkRef, ChunkStore, ChunkStoreError, Chunker,
-    EXPORT_FORMAT_VERSION, Export, ExportHeader, FixedChunker, MemoryChunkStore, SyncedIndex,
-    SyncedSource, decompress_chunk,
+    ContentDefinedChunker, EXPORT_FORMAT_VERSION, Export, ExportHeader, MemoryChunkStore,
+    SyncedIndex, SyncedSource, decompress_chunk,
 };
 pub use fingerprint::Fingerprint;
 #[cfg(feature = "native")]

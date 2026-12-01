@@ -3,10 +3,30 @@
 use crate::common;
 use common::*;
 use locate64_core::{
-    AssembleError, ChunkList, ChunkRef, ChunkStore, Chunker, Databases, Direction, FixedChunker,
-    Hit, Index, MemoryChunkStore, Order, Query, RuleSet, SearchContext, SearchOptions,
-    SearchWarning, SortKey, SyncedIndex, SyncedSource, decompress_chunk, server_source_id,
+    AssembleError, ChunkHash, ChunkList, ChunkRef, ChunkStore, Chunker, ContentDefinedChunker,
+    Databases, Direction, Hit, Index, MemoryChunkStore, Order, Query, RuleSet, SearchContext,
+    SearchOptions, SearchWarning, SortKey, SyncedIndex, SyncedSource, decompress_chunk,
+    server_source_id,
 };
+
+/// Cuts every `size` bytes: many small Chunks for the round-trip tests.
+struct FixedChunker(usize);
+
+impl FixedChunker {
+    fn new(size: usize) -> FixedChunker {
+        FixedChunker(size)
+    }
+}
+
+impl Chunker for FixedChunker {
+    fn boundaries(&self, data: &[u8]) -> Vec<usize> {
+        let mut ends: Vec<usize> = (1..=data.len() / self.0).map(|i| i * self.0).collect();
+        if !data.len().is_multiple_of(self.0) {
+            ends.push(data.len());
+        }
+        ends
+    }
+}
 
 const CTX: SearchContext = SearchContext::utc(1_000_000);
 const SERVER: &str = "https://nas.example";
@@ -441,4 +461,372 @@ fn a_restricted_view_of_a_synced_index_keeps_its_source() {
         .unwrap();
     assert_eq!(res.hits.len(), 1);
     assert!(res.warnings.is_empty());
+}
+
+// ---- content-defined chunking (`.scratch/export-sync/issues/02`) ----
+
+/// Deterministic pseudo-random bytes (splitmix64), so a test needs no RNG crate.
+fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed;
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        out.extend_from_slice(&(z ^ (z >> 31)).to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+fn sizes(ends: &[usize]) -> Vec<usize> {
+    let mut start = 0;
+    ends.iter()
+        .map(|&e| {
+            let n = e - start;
+            start = e;
+            n
+        })
+        .collect()
+}
+
+#[test]
+fn chunk_sizes_stay_within_the_minimum_and_the_maximum() {
+    let cdc = ContentDefinedChunker::default();
+    let (min, max) = (cdc.min_size(), cdc.max_size());
+    assert!(
+        min < ContentDefinedChunker::DEFAULT_TARGET && ContentDefinedChunker::DEFAULT_TARGET < max
+    );
+    let data = noise(6 * 1024 * 1024, 1);
+    let ends = cdc.boundaries(&data);
+    assert_eq!(*ends.last().unwrap(), data.len());
+    assert!(ends.windows(2).all(|w| w[0] < w[1]));
+    let s = sizes(&ends);
+    let (last, body) = s.split_last().unwrap();
+    assert!(body.iter().all(|&n| (min..=max).contains(&n)), "{body:?}");
+    assert!(*last <= max);
+    // about 64 KiB on average (normalized chunking keeps it near the target)
+    let mean = data.len() / s.len();
+    assert!((40 * 1024..100 * 1024).contains(&mean), "mean {mean}");
+    // a run of one repeated byte has no cut point before the maximum, so the maximum cuts it
+    let flat = vec![7u8; 3 * max + 5];
+    let s = sizes(&cdc.boundaries(&flat));
+    assert_eq!(s, [max, max, max, 5]);
+}
+
+#[test]
+fn empty_and_short_input_make_no_or_one_chunk() {
+    let cdc = ContentDefinedChunker::default();
+    assert!(cdc.boundaries(&[]).is_empty());
+    assert_eq!(cdc.boundaries(&noise(10, 2)), [10]);
+}
+
+#[test]
+fn the_same_bytes_always_cut_at_the_same_places() {
+    let data = noise(1 << 20, 3);
+    let a = ContentDefinedChunker::default().boundaries(&data);
+    assert_eq!(a, ContentDefinedChunker::default().boundaries(&data));
+    assert!(a.len() > 5);
+}
+
+#[test]
+fn inserting_bytes_moves_the_cuts_only_near_the_insertion() {
+    let cdc = ContentDefinedChunker::new(256, 1024, 4096);
+    let data = noise(400_000, 4);
+    let mut edited = data[..200_000].to_vec();
+    edited.extend_from_slice(&noise(37, 5));
+    edited.extend_from_slice(&data[200_000..]);
+    let chunks = |d: &[u8]| -> Vec<Vec<u8>> {
+        let mut start = 0;
+        cdc.boundaries(d)
+            .into_iter()
+            .map(|e| {
+                let c = d[start..e].to_vec();
+                start = e;
+                c
+            })
+            .collect()
+    };
+    let (a, b) = (chunks(&data), chunks(&edited));
+    let new = b.iter().filter(|c| !a.contains(c)).count();
+    assert!(a.len() > 300, "{}", a.len());
+    // the chunk holding the insertion changes, and the next may re-sync late
+    assert!((1..=3).contains(&new), "{new} new chunks of {}", b.len());
+}
+
+/// A realistic Export: `dirs` folders of `per` Entries each, names and numbers
+/// from a fixed generator.
+fn big_tree(dirs: usize, per: usize) -> Vec<locate64_core::Entry> {
+    let random = noise(dirs * per * 16, 7);
+    let mut entries = vec![dir("/srv", 1)];
+    for d in 0..dirs {
+        entries.push(dir(&format!("/srv/project-{d:03}"), 100 + d as i64));
+        entries.push(dir(&format!("/srv/project-{d:03}/src"), 100 + d as i64));
+        for f in 0..per {
+            let n = &random[(d * per + f) * 16..][..16];
+            let size = u64::from_le_bytes(n[..8].try_into().unwrap()) % 5_000_000;
+            let mtime = 1_600_000_000
+                + i64::from(u32::from_le_bytes(n[8..12].try_into().unwrap()) % 100_000_000);
+            entries.push(file(
+                &format!(
+                    "/srv/project-{d:03}/src/module-{f:04}-{:04x}.rs",
+                    u16::from_le_bytes(n[12..14].try_into().unwrap())
+                ),
+                size,
+                mtime,
+            ));
+        }
+    }
+    entries
+}
+
+/// A chunker with ~1 KiB Chunks, so an Export of a few thousand Entries (about
+/// 300 KiB) spans well over a hundred of them, as a much bigger Export spans many
+/// 64 KiB ones.
+fn small_cdc() -> ContentDefinedChunker {
+    ContentDefinedChunker::new(256, 1024, 4096)
+}
+
+fn list_of(entries: Vec<locate64_core::Entry>, cdc: &ContentDefinedChunker) -> ChunkList {
+    let mut store = MemoryChunkStore::new();
+    index_of(entries)
+        .export(&rules(&["/"], &[]))
+        .unwrap()
+        .chunk_into(cdc, &mut store)
+        .unwrap()
+}
+
+/// The Chunks of `after` that `before` does not have: what a client that holds
+/// `before` has to download.
+fn new_chunks(before: &ChunkList, after: &ChunkList) -> usize {
+    after
+        .main()
+        .iter()
+        .filter(|c| !before.main().iter().any(|b| b.hash == c.hash))
+        .count()
+}
+
+#[test]
+fn one_added_file_one_touched_mtime_and_one_in_place_rename_each_change_a_few_chunks() {
+    let cdc = small_cdc();
+    let base = big_tree(40, 100);
+    assert_eq!(base.len(), 1 + 40 * 102);
+    let before = list_of(base.clone(), &cdc);
+    assert!(before.main().len() > 100, "{}", before.main().len());
+    assert_eq!(before, list_of(base.clone(), &cdc));
+
+    // Bound: an edit changes the bytes of one or two records (< 100 bytes), so
+    // the Chunk holding it is new, and the cut point after it may fall in a
+    // different place, which makes at most the next Chunk new: 3 is generous
+    // slack for the min-size skip. A fixed chunker would change most of the ~170 here.
+    const BOUND: usize = 3;
+
+    let mut added = base.clone();
+    added.push(file(
+        "/srv/project-020/src/module-0050-zzzz.rs",
+        123,
+        1_650_000_000,
+    ));
+    let added_list = list_of(added, &cdc);
+    assert_eq!(added_list.header().entry_count, 1 + 40 * 102 + 1);
+    assert!(new_chunks(&before, &added_list) <= BOUND);
+    assert!(new_chunks(&before, &added_list) >= 1);
+
+    let mut touched = base.clone();
+    let i = touched
+        .iter()
+        .position(|e| {
+            e.published_path
+                .starts_with("/srv/project-030/src/module-0040")
+        })
+        .unwrap();
+    touched[i].mtime += 1;
+    let touched_list = list_of(touched, &cdc);
+    assert!((1..=BOUND).contains(&new_chunks(&before, &touched_list)));
+
+    // a rename that keeps the folder's place in path order rewrites one record
+    let renamed: Vec<_> = base
+        .iter()
+        .cloned()
+        .map(|mut e| {
+            if e.published_path == "/srv/project-010/src" {
+                e.published_path = "/srv/project-010/srd".into();
+            } else if let Some(rest) = e.published_path.strip_prefix("/srv/project-010/src/") {
+                e.published_path = format!("/srv/project-010/srd/{rest}");
+            }
+            e
+        })
+        .collect();
+    let renamed_list = list_of(renamed, &cdc);
+    assert!((1..=BOUND).contains(&new_chunks(&before, &renamed_list)));
+}
+
+#[test]
+fn renaming_a_deep_folder_to_another_place_changes_only_chunks_near_its_two_ends() {
+    let cdc = small_cdc();
+    let mut base = big_tree(40, 100);
+    // a deep folder of 30 Entries (about 2 KiB of records)
+    base.push(dir("/srv/project-005/src/deep", 5));
+    base.push(dir("/srv/project-005/src/deep/er", 5));
+    for i in 0..28 {
+        base.push(file(
+            &format!("/srv/project-005/src/deep/er/leaf-{i:02}.txt"),
+            i,
+            9,
+        ));
+    }
+    let before = list_of(base.clone(), &cdc);
+    // renamed so that it sorts into another project: the subtree leaves one place and enters another
+    let moved: Vec<_> = base
+        .iter()
+        .cloned()
+        .map(|mut e| {
+            if let Some(rest) = e.published_path.strip_prefix("/srv/project-005/src/deep") {
+                e.published_path = format!("/srv/project-035/src/deep{rest}");
+            }
+            e
+        })
+        .collect();
+    let after = list_of(moved, &cdc);
+    // Bound: the removal site is 1 new Chunk (+1 re-sync); the arrival is the
+    // subtree's ~2 KiB, about 2 Chunks of 1 KiB plus the 2 around it; 8 covers
+    // both ends. A rewrite of the Export would be ~170.
+    let n = new_chunks(&before, &after);
+    assert!(
+        (2..=8).contains(&n),
+        "{n} new chunks of {}",
+        after.main().len()
+    );
+}
+
+#[test]
+fn the_export_size_is_the_sum_of_the_compressed_lengths_of_its_chunks() {
+    let mut store = MemoryChunkStore::new();
+    let list = index_of(big_tree(10, 100))
+        .export(&rules(&["/"], &[]))
+        .unwrap()
+        .chunk_into(&small_cdc(), &mut store)
+        .unwrap();
+    let listed: u64 = list.main().iter().map(|c| c.compressed_len).sum();
+    assert_eq!(list.export_size(), listed);
+    let stored: u64 = list
+        .main()
+        .iter()
+        .map(|c| store.get(&c.hash).unwrap().unwrap().len() as u64)
+        .sum();
+    assert_eq!(list.export_size(), stored);
+    let plain: u64 = list.main().iter().map(|c| c.len).sum();
+    assert!(list.export_size() < plain);
+}
+
+#[test]
+fn chunk_is_chunk_into_the_default_content_defined_chunker_and_its_list_assembles() {
+    let full = index_of(tree());
+    let mut store = MemoryChunkStore::new();
+    let list = full
+        .export(&rules(&["/"], &[]))
+        .unwrap()
+        .chunk(&mut store)
+        .unwrap();
+    assert!(!list.main().is_empty());
+    assert!(SyncedIndex::assemble(source(), &list, &store).is_ok());
+    let again = full
+        .export(&rules(&["/"], &[]))
+        .unwrap()
+        .chunk_into(
+            &ContentDefinedChunker::default(),
+            &mut MemoryChunkStore::new(),
+        )
+        .unwrap();
+    assert_eq!(list, again);
+}
+
+#[test]
+fn two_rule_sets_with_identical_rules_yield_the_same_default_chunk_list() {
+    let full = index_of(big_tree(10, 100));
+    let list = |r: &RuleSet| {
+        full.export(r)
+            .unwrap()
+            .chunk(&mut MemoryChunkStore::new())
+            .unwrap()
+    };
+    let (a, b) = (
+        rules(&["/srv"], &["/srv/project-003"]),
+        rules(&["/srv"], &["/srv/project-003"]),
+    );
+    assert_eq!(list(&a), list(&b));
+    assert_ne!(list(&a), list(&rules(&["/srv"], &[])));
+}
+
+#[test]
+fn an_insertion_at_the_default_settings_changes_one_to_three_chunks() {
+    let cdc = ContentDefinedChunker::default();
+    let data = noise(8 * 1024 * 1024, 8);
+    let mid = data.len() / 2;
+    let mut edited = data[..mid].to_vec();
+    edited.extend_from_slice(&noise(37, 9));
+    edited.extend_from_slice(&data[mid..]);
+    let hashes = |d: &[u8]| -> Vec<ChunkHash> {
+        let mut start = 0;
+        cdc.boundaries(d)
+            .into_iter()
+            .map(|e| {
+                let h = ChunkHash::of(&d[start..e]);
+                start = e;
+                h
+            })
+            .collect()
+    };
+    let (a, b) = (hashes(&data), hashes(&edited));
+    assert!(a.len() > 60, "{}", a.len());
+    let new = b.iter().filter(|h| !a.contains(h)).count();
+    assert!((1..=3).contains(&new), "{new} new chunks of {}", b.len());
+}
+
+// wasm32 parity. This file also runs under wasm32-wasip1 (`.github/workflows/ci.yml`),
+// so these pins are what the wasm build must reproduce: cut points, BLAKE3 hashes and
+// ruzstd compressed lengths. To regenerate after an Export-format or ruzstd change
+// (either changes the list, legitimately), run this test natively, read the
+// `left` value of the failing assertions and review why they moved.
+const PARITY_CHUNKS: usize = 8;
+const PARITY_LIST_DIGEST: &str = "c4d0254ac1e6e07669ccaed5c8ccc7cb1aa8f753fdff7480199ac7707a39a2f4";
+
+#[test]
+fn the_chunk_list_of_a_generated_export_is_the_same_on_every_platform() {
+    let mut state = 0x1234_5678_9ABC_DEF0u64;
+    let mut entries = vec![dir("/srv", 1)];
+    for d in 0..60 {
+        entries.push(dir(&format!("/srv/project-{d:03}"), 1));
+        for f in 0..200 {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let a = state;
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let b = state;
+            entries.push(file(
+                &format!(
+                    "/srv/project-{d:03}/file-{f:04}-{:05x}.dat",
+                    (a >> 20) & 0xfffff
+                ),
+                a >> 40,
+                1_600_000_000 + ((b >> 30) % 100_000_000) as i64,
+            ));
+        }
+    }
+    let list = index_of(entries)
+        .export(&rules(&["/"], &[]))
+        .unwrap()
+        .chunk(&mut MemoryChunkStore::new())
+        .unwrap();
+    let mut text = String::new();
+    for c in list.main() {
+        text.push_str(&format!("{} {} {}\n", c.hash, c.len, c.compressed_len));
+    }
+    text.push_str(&format!("export size {}\n", list.export_size()));
+    assert_eq!(list.main().len(), PARITY_CHUNKS, "{text}");
+    assert_eq!(
+        ChunkHash::of(text.as_bytes()).to_hex(),
+        PARITY_LIST_DIGEST,
+        "{text}"
+    );
 }

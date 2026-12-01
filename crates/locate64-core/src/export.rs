@@ -64,43 +64,127 @@ impl std::fmt::Display for ChunkHash {
     }
 }
 
-/// Decides where a byte stream is cut into Chunks. Replaceable: the
-/// content-defined chunker takes the place of [`FixedChunker`].
+/// Decides where a byte stream is cut into Chunks. The default is
+/// [`ContentDefinedChunker`].
 pub trait Chunker {
     /// The end offsets (exclusive, strictly increasing, the last equal to
     /// `data.len()`) of the Chunks of `data`. Empty for empty data.
     fn boundaries(&self, data: &[u8]) -> Vec<usize>;
 }
 
-/// Cuts every `size` bytes. A simple placeholder with no resistance to
-/// insertions; deterministic, which is all the round trip needs.
-#[derive(Clone, Copy, Debug)]
-pub struct FixedChunker {
-    size: usize,
+/// The 256 random-looking 64-bit values of the gear hash, one per byte value:
+/// splitmix64 from a fixed seed, evaluated at compile time. A constant, never
+/// a runtime RNG, so every platform (native and wasm32) cuts identically.
+const GEAR: [u64; 256] = {
+    let mut table = [0u64; 256];
+    let mut state = 0x6C6F_6361_7465_3634u64; // "locate64"
+    let mut i = 0;
+    while i < 256 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        table[i] = z ^ (z >> 31);
+        i += 1;
+    }
+    table
+};
+
+/// A gear-hash content-defined chunker in the style of FastCDC: a Chunk ends
+/// where a rolling hash of the last few bytes meets a mask, never before
+/// `min_size` and always by `max_size`. Cut points depend on the bytes around
+/// them, not on their offset, so an insertion changes the Chunk it lands in
+/// (and rarely the next one) and every other Chunk keeps its hash.
+///
+/// Normalized chunking: a stricter mask until the target size and a looser one
+/// after it keeps sizes close to the target. All arithmetic is on `u64`, so
+/// the result does not depend on the platform's pointer width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContentDefinedChunker {
+    min: u64,
+    target: u64,
+    max: u64,
+    mask_strict: u64,
+    mask_loose: u64,
 }
 
-impl FixedChunker {
-    /// The target Chunk size of the spec, about 64 KiB.
-    pub const DEFAULT_SIZE: usize = 64 * 1024;
+impl ContentDefinedChunker {
+    /// The target Chunk size of the spec, 64 KiB.
+    pub const DEFAULT_TARGET: usize = 64 * 1024;
+    /// The default minimum Chunk size (a quarter of the target).
+    pub const DEFAULT_MIN: usize = 16 * 1024;
+    /// The default maximum Chunk size (four times the target).
+    pub const DEFAULT_MAX: usize = 256 * 1024;
 
-    pub fn new(size: usize) -> FixedChunker {
-        FixedChunker { size: size.max(1) }
+    /// `target` is rounded up to a power of two (at least 4, at most 2^62); `min` is capped
+    /// at `target` and `max` raised to at least `target`.
+    pub fn new(min: usize, target: usize, max: usize) -> ContentDefinedChunker {
+        let target = (target as u64).clamp(4, 1 << 62).next_power_of_two();
+        let min = (min as u64).clamp(1, target);
+        let max = (max as u64).max(target);
+        let bits = target.trailing_zeros();
+        // the high bits of the hash see the longest window of bytes
+        let mask = |bits: u32| (u64::MAX >> (64 - bits)) << (64 - bits);
+        ContentDefinedChunker {
+            min,
+            target,
+            max,
+            mask_strict: mask((bits + 2).min(63)),
+            mask_loose: mask((bits - 2).max(1)),
+        }
+    }
+
+    pub fn min_size(&self) -> usize {
+        self.min as usize
+    }
+
+    pub fn target_size(&self) -> usize {
+        self.target as usize
+    }
+
+    pub fn max_size(&self) -> usize {
+        self.max as usize
+    }
+
+    /// The length of the Chunk that starts `data`.
+    fn cut(&self, data: &[u8]) -> usize {
+        let len = data.len() as u64;
+        if len <= self.min {
+            return data.len();
+        }
+        let limit = len.min(self.max);
+        let normal = limit.min(self.target);
+        let mut hash = 0u64;
+        let mut i = self.min;
+        while i < limit {
+            hash = (hash << 1).wrapping_add(GEAR[usize::from(data[i as usize])]);
+            i += 1;
+            let mask = if i <= normal {
+                self.mask_strict
+            } else {
+                self.mask_loose
+            };
+            if hash & mask == 0 {
+                return i as usize;
+            }
+        }
+        limit as usize
     }
 }
 
-impl Default for FixedChunker {
+impl Default for ContentDefinedChunker {
     fn default() -> Self {
-        FixedChunker::new(Self::DEFAULT_SIZE)
+        ContentDefinedChunker::new(Self::DEFAULT_MIN, Self::DEFAULT_TARGET, Self::DEFAULT_MAX)
     }
 }
 
-impl Chunker for FixedChunker {
+impl Chunker for ContentDefinedChunker {
     fn boundaries(&self, data: &[u8]) -> Vec<usize> {
-        let mut ends: Vec<usize> = (1..=data.len() / self.size)
-            .map(|i| i * self.size)
-            .collect();
-        if !data.len().is_multiple_of(self.size) {
-            ends.push(data.len());
+        let mut ends = Vec::new();
+        let mut start = 0;
+        while start < data.len() {
+            start += self.cut(&data[start..]);
+            ends.push(start);
         }
         ends
     }
@@ -350,6 +434,12 @@ impl Export {
         self.header_len
     }
 
+    /// Cuts the main stream with the default [`ContentDefinedChunker`]; see
+    /// [`Export::chunk_into`].
+    pub fn chunk(&self, store: &mut dyn ChunkStore) -> Result<ChunkList, ChunkStoreError> {
+        self.chunk_into(&ContentDefinedChunker::default(), store)
+    }
+
     /// Cuts the main stream with `chunker`, puts each Chunk (compressed) into
     /// `store` unless it is already there, and returns the Chunk list.
     pub fn chunk_into(
@@ -474,7 +564,10 @@ impl ChunkList {
         &self.main
     }
 
-    /// What downloading the whole Export costs: the sum of compressed lengths.
+    /// What downloading the whole Export costs: the sum of the Chunks'
+    /// compressed lengths (the bytes a client fetches), not the uncompressed
+    /// stream. The compressed length is of the stored zstd frame, which the
+    /// pure-Rust encoder produces identically on every platform.
     pub fn export_size(&self) -> u64 {
         self.main.iter().map(|c| c.compressed_len).sum()
     }
