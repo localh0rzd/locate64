@@ -723,6 +723,7 @@ fn the_last_update_lists_its_path_errors_with_the_shared_wording() {
                 outcome: ServerUpdateOutcome::Succeeded {
                     entries: 10,
                     error_count: 7,
+                    excluded_dirs: 312,
                     errors: (0..7)
                         .map(|i| ServerPathProblem {
                             path: format!("/p{i}"),
@@ -740,6 +741,11 @@ fn the_last_update_lists_its_path_errors_with_the_shared_wording() {
         .clone()
         .unwrap();
     assert!(u.last.contains("7 errors"), "{}", u.last);
+    assert!(
+        u.last.ends_with(", skipped 312 excluded directories"),
+        "{}",
+        u.last
+    );
     let shown: Vec<&str> = u.last_errors.lines().collect();
     assert_eq!(shown.len(), 6);
     assert_eq!(shown[0], "/p0: denied");
@@ -901,6 +907,7 @@ fn the_last_good_update_stays_beside_a_newer_failure() {
                     ServerUpdateOutcome::Succeeded {
                         entries: 10,
                         error_count: 0,
+                        excluded_dirs: 0,
                         errors: vec![],
                     },
                 ),

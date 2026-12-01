@@ -357,17 +357,23 @@ pub fn last_update_text(
     entries: Option<u64>,
     duration_ms: u64,
     errors: usize,
+    excluded_dirs: usize,
 ) -> String {
     let errors = match errors {
         0 => String::new(),
         1 => ", 1 error".to_string(),
         n => format!(", {n} errors"),
     };
+    let excluded = match excluded_dirs {
+        0 => String::new(),
+        1 => ", skipped 1 excluded directory".to_string(),
+        n => format!(", skipped {n} excluded directories"),
+    };
     let entries = entries
         .map(|n| format!(", {} entries", count_text(n)))
         .unwrap_or_default();
     format!(
-        "Last Update: {}{entries} in {}{errors}",
+        "Last Update: {}{entries} in {}{errors}{excluded}",
         modified_text(finished_at as i64),
         duration_ms_text(duration_ms)
     )

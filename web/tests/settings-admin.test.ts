@@ -326,7 +326,7 @@ function databasesServer(state: { exclude: string[]; updating: boolean }, extra:
     }
     if (r.path === "api/v1/admin/databases/docs/updates")
       return json([
-        { state: "succeeded", started: 1_700_000_000, finished: 1_700_000_060, duration_ms: 60000, trigger: "schedule", entries: 1234, error_count: 3, errors: [{ path: "/srv/docs/x", message: "denied" }] },
+        { state: "succeeded", started: 1_700_000_000, finished: 1_700_000_060, duration_ms: 60000, trigger: "schedule", entries: 1234, error_count: 3, excluded_dirs: 312, errors: [{ path: "/srv/docs/x", message: "denied" }] },
         { state: "failed", started: 1_699_000_000, finished: 1_699_000_010, duration_ms: 10000, trigger: "manual", failure: "disk full" },
       ]);
     if (r.path === "api/v1/users" && r.method === "GET") return json(USERS);
@@ -477,6 +477,7 @@ describe.skipIf(!built)("the Admin section: Server Databases", () => {
     await waitFor(() => expect(requests.some((r) => r.path === "api/v1/admin/databases/docs/updates")).toBe(true));
     const history = await within(databases()).findByRole("list", { name: "Updates of docs" });
     expect(history.textContent).toContain("3 errors");
+    expect(history.textContent).toContain("skipped 312 excluded directories");
     expect(history.textContent).toContain("/srv/docs/x");
     expect(history.textContent).toContain("The Update failed: disk full. The previous Index is kept.");
   });

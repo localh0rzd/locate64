@@ -116,7 +116,7 @@ pub enum UserChanged {
 }
 
 /// The latest schema version (`PRAGMA user_version`).
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 /// Brings the database up to [`SCHEMA_VERSION`] in one immediate
 /// transaction (so two starts cannot migrate at once); the version is read
@@ -283,6 +283,13 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
              PRAGMA user_version = 9;",
         )?;
     }
+    if version < 10 {
+        // Directories the Exclusions skipped, per Update.
+        tx.execute_batch(
+            "ALTER TABLE updates ADD COLUMN excluded_dirs INTEGER NOT NULL DEFAULT 0;
+             PRAGMA user_version = 10;",
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -332,6 +339,8 @@ pub enum UpdateOutcome {
         entries: u64,
         /// How many paths could not be read (the Update still succeeded).
         error_count: u64,
+        /// Directories the Exclusions skipped (their contents are not counted).
+        excluded_dirs: u64,
         /// The first of them: Scan path and message.
         errors: Vec<PathProblem>,
     },
@@ -340,6 +349,49 @@ pub enum UpdateOutcome {
     /// An Admin stopped it; the previous Index stayed in place. Stored as an
     /// unsuccessful Update without a failure message.
     Cancelled,
+}
+
+/// What the history keeps of an outcome, field by field.
+pub struct OutcomeFacts<'a> {
+    pub entries: Option<u64>,
+    pub error_count: u64,
+    /// `None` when the Update did not finish scanning.
+    pub excluded_dirs: Option<u64>,
+    pub errors: &'a [PathProblem],
+    pub failure: Option<&'a str>,
+}
+
+impl UpdateOutcome {
+    pub fn facts(&self) -> OutcomeFacts<'_> {
+        match self {
+            UpdateOutcome::Succeeded {
+                entries,
+                error_count,
+                excluded_dirs,
+                errors,
+            } => OutcomeFacts {
+                entries: Some(*entries),
+                error_count: *error_count,
+                excluded_dirs: Some(*excluded_dirs),
+                errors,
+                failure: None,
+            },
+            UpdateOutcome::Failed { why } => OutcomeFacts {
+                entries: None,
+                error_count: 0,
+                excluded_dirs: None,
+                errors: &[],
+                failure: Some(why),
+            },
+            UpdateOutcome::Cancelled => OutcomeFacts {
+                entries: None,
+                error_count: 0,
+                excluded_dirs: None,
+                errors: &[],
+                failure: None,
+            },
+        }
+    }
 }
 
 /// One finished Update, as kept in the history.
@@ -865,20 +917,12 @@ impl Store {
     pub fn record_update(&self, u: &UpdateRecord) -> Result<(), StoreError> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        let (entries, error_count, errors, failure) = match &u.outcome {
-            UpdateOutcome::Succeeded {
-                entries,
-                error_count,
-                errors,
-            } => (Some(*entries), *error_count, errors.as_slice(), None),
-            UpdateOutcome::Failed { why } => (None, 0, &[][..], Some(why.as_str())),
-            UpdateOutcome::Cancelled => (None, 0, &[][..], None),
-        };
-        let errors = serde_json::to_string(errors).map_err(|e| StoreError(e.to_string()))?;
+        let facts = u.outcome.facts();
+        let errors = serde_json::to_string(facts.errors).map_err(|e| StoreError(e.to_string()))?;
         let n = tx.execute(
             "INSERT INTO updates (database, started, finished, duration_ms, trigger, schedule,
-                                  succeeded, entries, error_count, errors, failure)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+                                  succeeded, entries, error_count, errors, failure, excluded_dirs)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
              WHERE EXISTS (SELECT 1 FROM databases WHERE name = ?1)",
             params![
                 u.database,
@@ -888,10 +932,11 @@ impl Store {
                 u.trigger.name(),
                 u.schedule,
                 u.succeeded(),
-                entries.map(to_sql),
-                to_sql(error_count),
+                facts.entries.map(to_sql),
+                to_sql(facts.error_count),
                 errors,
-                failure
+                facts.failure,
+                to_sql(facts.excluded_dirs.unwrap_or(0))
             ],
         )?;
         if n == 1 {
@@ -946,7 +991,7 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&format!(
             "SELECT database, started, finished, duration_ms, trigger, schedule, succeeded,
-                    entries, error_count, errors, failure
+                    entries, error_count, errors, failure, excluded_dirs
              FROM updates WHERE database = ?1 {condition} ORDER BY id DESC LIMIT ?2"
         ))?;
         let rows = stmt
@@ -957,6 +1002,7 @@ impl Store {
                     UpdateOutcome::Succeeded {
                         entries: from_sql(r.get::<_, Option<i64>>(7)?.unwrap_or(0)),
                         error_count: from_sql(r.get(8)?),
+                        excluded_dirs: from_sql(r.get(11)?),
                         errors: serde_json::from_str(&errors).unwrap_or_default(),
                     }
                 } else {
@@ -1507,6 +1553,53 @@ mod tests {
     }
 
     #[test]
+    fn migrating_from_version_9_gives_old_updates_an_excluded_count_of_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE databases (name TEXT PRIMARY KEY, transform TEXT,
+                     one_filesystem INTEGER NOT NULL DEFAULT 1,
+                     roots TEXT NOT NULL DEFAULT '[]', schedule TEXT,
+                     remap_suggestions TEXT NOT NULL DEFAULT '[]');
+                 CREATE TABLE updates (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     database TEXT NOT NULL,
+                     started INTEGER NOT NULL,
+                     finished INTEGER NOT NULL,
+                     duration_ms INTEGER NOT NULL,
+                     trigger TEXT NOT NULL,
+                     schedule TEXT,
+                     succeeded INTEGER NOT NULL,
+                     entries INTEGER,
+                     error_count INTEGER NOT NULL,
+                     errors TEXT NOT NULL,
+                     failure TEXT
+                 );
+                 CREATE TABLE server_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO databases (name) VALUES ('main');
+                 INSERT INTO updates (database, started, finished, duration_ms, trigger,
+                                      succeeded, entries, error_count, errors)
+                     VALUES ('main', 1, 2, 3, 'manual', 1, 7, 0, '[]');
+                 PRAGMA user_version = 9;",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let history = store.update_history("main", 10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert!(matches!(
+            history[0].outcome,
+            UpdateOutcome::Succeeded {
+                entries: 7,
+                excluded_dirs: 0,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn migrating_from_version_7_keeps_sessions_valid_and_gives_them_ids() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.sqlite3");
@@ -1518,6 +1611,20 @@ mod tests {
                  CREATE TABLE sessions (hash TEXT PRIMARY KEY,
                      username TEXT NOT NULL REFERENCES users(name) ON DELETE CASCADE ON UPDATE CASCADE,
                      expires INTEGER NOT NULL);
+                 CREATE TABLE updates (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     database TEXT NOT NULL,
+                     started INTEGER NOT NULL,
+                     finished INTEGER NOT NULL,
+                     duration_ms INTEGER NOT NULL,
+                     trigger TEXT NOT NULL,
+                     schedule TEXT,
+                     succeeded INTEGER NOT NULL,
+                     entries INTEGER,
+                     error_count INTEGER NOT NULL,
+                     errors TEXT NOT NULL,
+                     failure TEXT
+                 );
                  INSERT INTO users (name, password_hash, is_admin) VALUES ('kid', NULL, 0);
                  INSERT INTO sessions VALUES ('h1', 'kid', 1000), ('h2', 'kid', 2000);
                  PRAGMA user_version = 7;",

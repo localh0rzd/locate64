@@ -264,6 +264,7 @@ function databaseOutcome(a: ServerDatabaseAction, json: Json): AdminOutcome {
               Succeeded: {
                 entries: isNum(u.entries) ? u.entries : 0,
                 error_count: isNum(u.error_count) ? u.error_count : 0,
+                excluded_dirs: isNum(u.excluded_dirs) ? u.excluded_dirs : 0,
                 errors: list(u.errors).flatMap((e) => (isStr(e.path) && isStr(e.message) ? [{ path: e.path, message: e.message }] : [])),
               },
             };

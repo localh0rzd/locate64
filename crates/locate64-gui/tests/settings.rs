@@ -1909,7 +1909,7 @@ fn the_update_history_reads_results_and_errors() {
         200,
         json!([
             {"started": 300, "finished": 303, "duration_ms": 3000, "trigger": "manual",
-             "state": "succeeded", "entries": 10, "error_count": 2,
+             "state": "succeeded", "entries": 10, "error_count": 2, "excluded_dirs": 312,
              "errors": [{"path": "/scan/main/x", "message": "permission denied"}],
              "failure": null},
             {"started": 200, "finished": 201, "duration_ms": 900, "trigger": "schedule",
@@ -1935,6 +1935,7 @@ fn the_update_history_reads_results_and_errors() {
                     outcome: ServerUpdateOutcome::Succeeded {
                         entries: 10,
                         error_count: 2,
+                        excluded_dirs: 312,
                         errors: vec![ServerPathProblem {
                             path: "/scan/main/x".into(),
                             message: "permission denied".into()

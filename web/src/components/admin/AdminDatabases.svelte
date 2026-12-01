@@ -123,6 +123,9 @@
                   <small>{t(`ui-admin-db-trigger-${record.trigger}`)}</small>
                   {#if record.succeeded}
                     <span>{t("ui-admin-db-update-succeeded", { count: record.entries ?? 0, seconds: Math.round(record.duration_ms / 1000) })}</span>
+                    {#if record.excluded_dirs > 0}
+                      <span class="muted">{t("ui-admin-db-update-excluded", { count: record.excluded_dirs })}</span>
+                    {/if}
                     {#if record.error_count > 0}
                       <span class="warn">{t("ui-admin-db-update-errors", { count: record.error_count })}</span>
                       <ul>

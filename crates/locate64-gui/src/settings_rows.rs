@@ -132,6 +132,8 @@ pub struct LastUpdate {
     pub duration_ms: u64,
     /// All the paths it could not scan, listed or not.
     pub error_count: usize,
+    /// Directories its Exclusions skipped (0 when not known).
+    pub excluded_dirs: usize,
     /// The ones that are listed, as (path, message).
     pub errors: Vec<(String, String)>,
 }
@@ -164,7 +166,15 @@ pub fn build_update_block(
             .map(|f| (message_text(&f.label), message_text(&f.value)))
             .collect(),
         last: last
-            .map(|r| last_update_text(r.finished_at, r.entries, r.duration_ms, r.error_count))
+            .map(|r| {
+                last_update_text(
+                    r.finished_at,
+                    r.entries,
+                    r.duration_ms,
+                    r.error_count,
+                    r.excluded_dirs,
+                )
+            })
             .unwrap_or_default(),
         last_errors: errors.join("\n"),
         failure: failure.map(message_text).unwrap_or_default(),
@@ -177,6 +187,7 @@ fn update_block(update: &UpdateView) -> UpdateBlock {
         entries: Some(r.entries),
         duration_ms: r.duration_ms,
         error_count: r.error_count(),
+        excluded_dirs: 0,
         errors: r
             .errors
             .iter()

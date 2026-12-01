@@ -494,7 +494,7 @@ export type AdminOutcome =
           duration_ms: number;
           trigger: "Manual" | "Schedule";
           outcome:
-            | { Succeeded: { entries: number; error_count: number; errors: { path: string; message: string }[] } }
+            | { Succeeded: { entries: number; error_count: number; excluded_dirs: number; errors: { path: string; message: string }[] } }
             | { Failed: { why: string } };
         }[];
       };
@@ -581,6 +581,7 @@ export interface ServerDatabaseView {
     succeeded: boolean;
     entries: number | null;
     error_count: number;
+    excluded_dirs: number;
     errors: { path: string; message: string }[];
     failure: string | null;
   }[];

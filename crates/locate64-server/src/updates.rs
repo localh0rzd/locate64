@@ -421,10 +421,11 @@ async fn run_update(
         UpdateOutcome::Succeeded {
             entries,
             error_count,
+            excluded_dirs,
             ..
         } => {
             let text = format!(
-                "{entries} entries, {error_count} unreadable paths, {} ms",
+                "{entries} entries, {error_count} unreadable paths, {excluded_dirs} excluded directories, {} ms",
                 record.duration_ms
             );
             (app.log)(&format!("update of `{name}` finished: {text}"));
@@ -564,6 +565,7 @@ fn scan(app: &AppState, name: &str, cancel: &AtomicBool) -> Result<(UpdateOutcom
             UpdateOutcome::Succeeded {
                 entries: report.entries() as u64,
                 error_count: report.errors().count() as u64,
+                excluded_dirs: report.excluded_dirs() as u64,
                 errors: report
                     .errors()
                     .paths()

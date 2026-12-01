@@ -384,6 +384,7 @@ fn update_block(db: &ServerDatabaseView) -> UpdateBlock {
         entries: r.entries,
         duration_ms: r.duration_ms,
         error_count: r.error_count as usize,
+        excluded_dirs: r.excluded_dirs as usize,
         errors: r
             .errors
             .iter()

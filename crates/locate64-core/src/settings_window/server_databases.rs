@@ -233,6 +233,9 @@ pub enum ServerUpdateOutcome {
         entries: u64,
         /// Paths that could not be read (all of them, not only `errors`).
         error_count: u64,
+        /// Directories the Exclusions skipped (0 when the Server did not say).
+        #[cfg_attr(feature = "json", serde(default))]
+        excluded_dirs: u64,
         /// The first of them.
         errors: Vec<ServerPathProblem>,
     },
@@ -362,6 +365,8 @@ pub struct ServerUpdateRecordView {
     pub entries: Option<u64>,
     /// How many paths could not be read.
     pub error_count: u64,
+    /// Directories the Exclusions skipped (0 for a failed Update).
+    pub excluded_dirs: u64,
     /// The first of them.
     pub errors: Vec<ServerPathProblem>,
     /// Why a failed Update failed.
@@ -954,23 +959,35 @@ impl DatabasesState {
 }
 
 fn record_view(r: &ServerUpdateRecord) -> ServerUpdateRecordView {
-    let (succeeded, entries, error_count, errors, failure) = match &r.outcome {
-        ServerUpdateOutcome::Succeeded {
-            entries,
-            error_count,
-            errors,
-        } => (true, Some(*entries), *error_count, errors.clone(), None),
-        ServerUpdateOutcome::Failed { why } => (false, None, 0, Vec::new(), Some(why.clone())),
-    };
-    ServerUpdateRecordView {
+    let base = ServerUpdateRecordView {
         started: r.started,
         finished: r.finished,
         duration_ms: r.duration_ms,
         trigger: r.trigger,
-        succeeded,
-        entries,
-        error_count,
-        errors,
-        failure,
+        succeeded: false,
+        entries: None,
+        error_count: 0,
+        excluded_dirs: 0,
+        errors: Vec::new(),
+        failure: None,
+    };
+    match &r.outcome {
+        ServerUpdateOutcome::Succeeded {
+            entries,
+            error_count,
+            excluded_dirs,
+            errors,
+        } => ServerUpdateRecordView {
+            succeeded: true,
+            entries: Some(*entries),
+            error_count: *error_count,
+            excluded_dirs: *excluded_dirs,
+            errors: errors.clone(),
+            ..base
+        },
+        ServerUpdateOutcome::Failed { why } => ServerUpdateRecordView {
+            failure: Some(why.clone()),
+            ..base
+        },
     }
 }

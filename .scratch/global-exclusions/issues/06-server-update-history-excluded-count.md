@@ -4,8 +4,12 @@
 
 **Blocked by:** 03, 05
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] A finished Server Update records the excluded-directory count
-- [ ] The updates endpoint returns it
-- [ ] The Admin Update history in the Settings window model shows it
+- [x] A finished Server Update records the excluded-directory count
+- [x] The updates endpoint returns it
+- [x] The Admin Update history in the Settings window model shows it
+
+## Comments
+
+Done (2026-12-01): store schema v10 adds `updates.excluded_dirs` (old rows read 0, migration test from v9); a finished Server Update records `UpdateReport::excluded_dirs()`; `GET …/updates` returns `excluded_dirs` (null for failed/cancelled, like `entries`); the Settings window model carries it (serde default for the wasm bridge); the web Admin Update history and the Slint "last update" line show "skipped N excluded directories" when N > 0; the Server log line includes it.

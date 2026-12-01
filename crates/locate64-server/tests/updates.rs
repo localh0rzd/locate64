@@ -490,6 +490,8 @@ async fn a_missing_root_fails_the_update_and_the_previous_index_keeps_serving() 
     let history = h.history("main").await;
     assert_eq!(history.len(), 1);
     assert_eq!(history[0]["state"], "failed");
+    // not applicable: the scan did not finish
+    assert_eq!(history[0]["excluded_dirs"], Value::Null);
     assert_eq!(history[0]["started"], T0 + 7);
     assert_eq!(history[0]["entries"], Value::Null);
     assert!(!history[0]["failure"].as_str().unwrap().is_empty());
@@ -1336,4 +1338,27 @@ async fn a_server_update_skips_the_global_list_unless_the_root_opts_out() {
             "/r/new.bin"
         ]
     );
+}
+
+#[tokio::test]
+async fn the_update_history_records_how_many_directories_the_exclusions_skipped() {
+    let h = harness(Setup::one()).await;
+    let scan = scan_dir(h.fixtures.path(), "main");
+    std::fs::create_dir_all(scan.join("a/node_modules/deep")).unwrap();
+    std::fs::create_dir_all(scan.join("node_modules")).unwrap();
+    let (s, body) = h
+        .admin_send(
+            Method::PUT,
+            "/api/v1/admin/exclude",
+            json!({"patterns": ["node_modules/"]}),
+        )
+        .await;
+    assert_eq!(s, 200, "{body}");
+
+    assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
+    h.settled("main").await;
+
+    let history = h.history("main").await;
+    // two excluded directories; the one inside is not counted again
+    assert_eq!(history[0]["excluded_dirs"], 2);
 }

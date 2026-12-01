@@ -649,25 +649,23 @@ async fn update_history(
         .update_history(&name, limit)?
         .iter()
         .map(|u| {
-            let (state, entries, error_count, errors, failure) = match &u.outcome {
-                UpdateOutcome::Succeeded {
-                    entries,
-                    error_count,
-                    errors,
-                } => ("succeeded", Some(*entries), *error_count, errors.as_slice(), None),
-                UpdateOutcome::Failed { why } => ("failed", None, 0, &[][..], Some(why)),
-                UpdateOutcome::Cancelled => ("cancelled", None, 0, &[][..], None),
+            let state = match &u.outcome {
+                UpdateOutcome::Succeeded { .. } => "succeeded",
+                UpdateOutcome::Failed { .. } => "failed",
+                UpdateOutcome::Cancelled => "cancelled",
             };
+            let f = u.outcome.facts();
             json!({
                 "started": u.started,
                 "finished": u.finished,
                 "duration_ms": u.duration_ms,
                 "trigger": u.trigger.name(),
                 "state": state,
-                "entries": entries,
-                "error_count": error_count,
-                "errors": errors.iter().map(|e| json!({"path": e.path, "message": e.message})).collect::<Vec<_>>(),
-                "failure": failure,
+                "entries": f.entries,
+                "error_count": f.error_count,
+                "excluded_dirs": f.excluded_dirs,
+                "errors": f.errors.iter().map(|e| json!({"path": e.path, "message": e.message})).collect::<Vec<_>>(),
+                "failure": f.failure,
             })
         })
         .collect();

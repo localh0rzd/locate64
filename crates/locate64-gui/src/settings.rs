@@ -973,6 +973,7 @@ fn database_outcome(
                         "succeeded" => ServerUpdateOutcome::Succeeded {
                             entries: u["entries"].as_u64().unwrap_or(0),
                             error_count: u["error_count"].as_u64().unwrap_or(0),
+                            excluded_dirs: u["excluded_dirs"].as_u64().unwrap_or(0),
                             errors: u["errors"]
                                 .as_array()
                                 .into_iter()

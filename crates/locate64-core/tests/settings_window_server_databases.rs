@@ -484,6 +484,7 @@ fn the_update_history_renders_results_and_errors() {
                     ServerUpdateOutcome::Succeeded {
                         entries: 10,
                         error_count: 2,
+                        excluded_dirs: 312,
                         errors: vec![ServerPathProblem {
                             path: "/scan/notes/private".into(),
                             message: "permission denied".into(),
@@ -505,6 +506,7 @@ fn the_update_history_renders_results_and_errors() {
     assert!(h[0].succeeded);
     assert_eq!(h[0].entries, Some(10));
     assert_eq!(h[0].error_count, 2);
+    assert_eq!(h[0].excluded_dirs, 312);
     assert_eq!(h[0].errors[0].path, "/scan/notes/private");
     assert_eq!(h[0].errors[0].message, "permission denied");
     assert_eq!(h[0].trigger, ServerUpdateTrigger::Manual);
@@ -512,6 +514,7 @@ fn the_update_history_renders_results_and_errors() {
     assert!(!h[1].succeeded);
     assert_eq!(h[1].failure.as_deref(), Some("root /scan/notes is missing"));
     assert_eq!(h[1].entries, None);
+    assert_eq!(h[1].excluded_dirs, 0);
 }
 
 #[test]
