@@ -23,7 +23,6 @@ content = [
     "dep:bzip2",
     "dep:lzma-rust2",
     "dep:sevenz-rust2",
-    "ruzstd/hash",
     "dep:image",
     "dep:resvg",
 ]

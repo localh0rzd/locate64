@@ -534,10 +534,11 @@ fn scan(app: &AppState, name: &str, cancel: &AtomicBool) -> Result<(UpdateOutcom
     let last_phase = Mutex::new(UpdatePhase::Scanning);
     let hooked = AtomicBool::new(false);
     let sink = |p: &UpdateProgress| {
-        if let Some(hook) = &app.updates.during_scan {
-            if p.phase == UpdatePhase::Scanning && !hooked.swap(true, Ordering::SeqCst) {
-                hook(name);
-            }
+        if let Some(hook) = &app.updates.during_scan
+            && p.phase == UpdatePhase::Scanning
+            && !hooked.swap(true, Ordering::SeqCst)
+        {
+            hook(name);
         }
         let changed = std::mem::replace(&mut *last_phase.lock().unwrap(), p.phase) != p.phase;
         if changed {

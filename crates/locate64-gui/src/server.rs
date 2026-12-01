@@ -539,6 +539,16 @@ pub struct ServerSearcher {
     running: Mutex<HashMap<SourceId, Vec<(u64, CancelSignal)>>>,
 }
 
+/// One Server search as `ServerSearcher::run` registered it.
+#[derive(Clone, Copy)]
+struct RegisteredSearch<'a> {
+    generation: u64,
+    source: &'a SourceId,
+    query: &'a str,
+    order: Order,
+    time_zone: Option<&'a str>,
+}
+
 impl ServerSearcher {
     /// Connects to every signed-in Server in `config` whose token is found and
     /// lists the Databases its User can see; each becomes a Source. A Server
@@ -762,7 +772,14 @@ impl ServerSearcher {
         if self.is_cancelled(generation, source) {
             signal.cancel();
         }
-        self.run_registered(generation, source, query, order, time_zone, &signal, emit);
+        let search = RegisteredSearch {
+            generation,
+            source,
+            query,
+            order,
+            time_zone,
+        };
+        self.run_registered(&search, &signal, emit);
         if let Some(running) = self.running.lock().unwrap().get_mut(source) {
             running.retain(|(g, _)| *g != generation);
         }
@@ -770,14 +787,17 @@ impl ServerSearcher {
 
     fn run_registered(
         &self,
-        generation: u64,
-        source: &SourceId,
-        query: &str,
-        order: Order,
-        time_zone: Option<&str>,
+        search: &RegisteredSearch<'_>,
         signal: &CancelSignal,
         emit: &mut dyn FnMut(SearchWindowEvent),
     ) {
+        let RegisteredSearch {
+            generation,
+            source,
+            query,
+            order,
+            time_zone,
+        } = *search;
         let Some(s) = self.sources.iter().find(|s| &s.id == source) else {
             return;
         };

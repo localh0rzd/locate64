@@ -31,15 +31,14 @@ fn watch_head(dir: &Path) {
         return;
     };
     let head = dir.join(head);
-    if let Ok(text) = std::fs::read_to_string(&head) {
-        if let Some(r) = text.trim().strip_prefix("ref: ") {
-            if let Some(path) = git(dir, &["rev-parse", "--git-path", r]) {
-                let path = dir.join(path);
-                watch(path.clone());
-                if let Some(parent) = path.parent() {
-                    watch(parent.to_path_buf());
-                }
-            }
+    if let Ok(text) = std::fs::read_to_string(&head)
+        && let Some(r) = text.trim().strip_prefix("ref: ")
+        && let Some(path) = git(dir, &["rev-parse", "--git-path", r])
+    {
+        let path = dir.join(path);
+        watch(path.clone());
+        if let Some(parent) = path.parent() {
+            watch(parent.to_path_buf());
         }
     }
     watch(head);
