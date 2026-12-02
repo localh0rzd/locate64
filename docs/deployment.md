@@ -52,8 +52,8 @@ proxy settings.)
 - **Video thumbnails: the `-ffmpeg` variant.** The plain image has no ffmpeg,
   so video files get no thumbnail (the Server logs
   `ffmpeg not found or not working ...` once at start-up). The `-ffmpeg` tag
-  (once published) is the same image plus ffmpeg at `/usr/local/bin/ffmpeg`
-  (277 MB against 46 MB for the plain image on amd64, as `docker image ls`
+  (see [Container images](#container-images)) is the same image plus ffmpeg at
+  `/usr/local/bin/ffmpeg` (277 MB against 46 MB for the plain image on amd64, as `docker image ls`
   reports). It turns video thumbnails on, and start-up logs
   `ffmpeg found: ...`; the Server behaves the same otherwise. Build it from the
   Dockerfile with `--target ffmpeg`. Its base is `distroless/cc-debian12` (glibc,
@@ -363,6 +363,72 @@ gh attestation verify locate64-v0.1.0-x86_64-unknown-linux-musl.tar.gz --repo OW
 gh attestation verify locate64-v0.1.0-x86_64-unknown-linux-musl.tar.gz \
   --repo OWNER/locate64 --bundle locate64-v0.1.0.intoto.jsonl
 ```
+
+### Container images
+
+The same workflow pushes both image variants to GHCR (amd64 and arm64) after
+the GitHub Release is created, as `ghcr.io/OWNER/locate64` (lower case); the
+`-ffmpeg` variant has a `-ffmpeg` suffix on every tag. The tags come from
+`scripts/image-tags.sh` (tested by `scripts/test-image-tags.sh`, which CI runs):
+
+| Release tag   | Plain image                   | `-ffmpeg` variant                                         |
+| ------------- | ----------------------------- | --------------------------------------------------------- |
+| `v1.2.3`      | `1.2.3`, `1.2`, `1`, `latest` | `1.2.3-ffmpeg`, `1.2-ffmpeg`, `1-ffmpeg`, `latest-ffmpeg` |
+| `v1.2.3-rc.1` | `1.2.3-rc.1` only             | `1.2.3-rc.1-ffmpeg` only                                  |
+
+Floating tags never move backwards. A pre-release publishes only its full
+version. For a release, the workflow lists the repository's existing `v*`
+tags and leaves out `latest` unless this is the highest release, `MAJOR` if a
+newer release in that major exists, and `MAJOR.MINOR` if a newer patch of that
+line exists (so a `v1.1.5` after `v1.2.0` publishes only `1.1.5` and `1.1`).
+Versions 0.x have no `MAJOR` tag (`v0.1.0` gives `0.1.0`, `0.1`, `latest`),
+because a 0.x minor may break. Tags with build metadata (`+`) are rejected.
+
+Each image index is signed with cosign keyless signing (the workflow's GitHub
+OIDC identity, recorded in the Sigstore transparency log). Two SBOMs are
+attached: a cosign-signed SPDX JSON attestation (`cosign verify-attestation`),
+and BuildKit's SBOM and provenance, which `docker buildx imagetools inspect`
+shows.
+
+```sh
+image=ghcr.io/OWNER/locate64:1.2.3        # or :1.2.3-ffmpeg; OWNER in lower case
+# the tags and platforms
+docker buildx imagetools inspect "$image"
+# the signature: must name this repository's release workflow and a v* tag.
+# The identity keeps the repository's real case (Owner/locate64); (?i) ignores it.
+cosign verify "$image" \
+  --certificate-identity-regexp '(?i)^https://github.com/OWNER/locate64/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+# the signed SPDX SBOM
+cosign verify-attestation --type spdxjson "$image" \
+  --certificate-identity-regexp '(?i)^https://github.com/OWNER/locate64/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+# BuildKit's SBOM and provenance
+docker buildx imagetools inspect "$image" --format '{{ json .SBOM }}'
+docker buildx imagetools inspect "$image" --format '{{ json .Provenance }}'
+```
+
+The first push with `GITHUB_TOKEN` creates the package as private. After the
+first release the maintainer must set the package's visibility to Public
+(GitHub, Packages, `locate64`, Package settings; do the same for the
+`-ffmpeg` variant, which is the same package with other tags), or nobody else
+can pull it.
+
+Checking a release workflow change without a real release, in a fork:
+
+1. Push a pre-release tag of the current version, `v<version>-test.1` (the
+   part before the first `-` must equal the workspace version). Confirm that
+   exactly `<version>-test.1` and `<version>-test.1-ffmpeg` appear under the
+   fork's Packages.
+2. Push the plain `v<version>`. Confirm `<version>`, `<major>.<minor>`,
+   `latest` (and `<major>` unless 0.x) and their `-ffmpeg` twins appear, and
+   that the pre-release did not move any of them.
+3. `docker login ghcr.io` (a personal access token with `read:packages`; the
+   package is private until set Public), then run the commands above against
+   those tags with the fork's name.
+4. Delete the tags, the releases and the test package versions.
+
+`scripts/test-image-tags.sh` checks the tag rules without a fork.
 
 ## Bare metal with systemd
 
