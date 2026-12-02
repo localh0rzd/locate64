@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use support::CSRF;
 
+const BIG: usize = 8 * 1024 * 1024;
 const HEADER: &str = "Remote-User";
 
 struct Harness {
@@ -36,6 +37,11 @@ struct Opts {
     /// Gives `alice` and `guest` the password `<name>-pw` (hashing is slow).
     passwords: bool,
     max_streams: usize,
+    search: Option<locate64_server::SearchSettings>,
+    oidc: bool,
+    server_name: Option<&'static str>,
+    /// Adds `/r/big.bin`, 8 MiB, to the index and the scan directory.
+    big_file: bool,
 }
 
 impl Default for Opts {
@@ -45,6 +51,10 @@ impl Default for Opts {
             header: false,
             passwords: false,
             max_streams: 8,
+            search: None,
+            oidc: false,
+            server_name: None,
+            big_file: false,
         }
     }
 }
@@ -75,19 +85,17 @@ async fn harness(opts: Opts) -> Harness {
     std::fs::write(scan.join("pub/a.bin"), b"hello").unwrap();
     std::fs::write(scan.join("top.bin"), b"top").unwrap();
     let index = fixtures.path().join("main.l64");
-    std::fs::write(
-        &index,
-        common::bytes_of(
-            vec![
-                common::dir("/r", 1),
-                common::file("/r/top.bin", 3, 2),
-                common::dir("/r/pub", 1),
-                common::file("/r/pub/a.bin", 5, 2),
-            ],
-            None,
-        ),
-    )
-    .unwrap();
+    let mut entries = vec![
+        common::dir("/r", 1),
+        common::file("/r/top.bin", 3, 2),
+        common::dir("/r/pub", 1),
+        common::file("/r/pub/a.bin", 5, 2),
+    ];
+    if opts.big_file {
+        std::fs::write(scan.join("big.bin"), vec![7u8; BIG]).unwrap();
+        entries.push(common::file("/r/big.bin", BIG as u64, 2));
+    }
+    std::fs::write(&index, common::bytes_of(entries, None)).unwrap();
     let users = [
         user(
             "alice",
@@ -133,6 +141,18 @@ async fn harness(opts: Opts) -> Harness {
     // client address
     options.trusted_proxies =
         TrustedProxies::new(vec![TrustedProxy::parse("127.0.0.0/8").unwrap()]);
+    if let Some(search) = opts.search {
+        options.search = search;
+    }
+    if opts.oidc {
+        options.oidc = Some(locate64_server::OidcSettings {
+            issuer: "https://idp.example.test".into(),
+            client_id: "c".into(),
+            external_url: Some("https://files.example.test".into()),
+            ..Default::default()
+        });
+    }
+    options.server_name = opts.server_name.map(str::to_string);
     if opts.header {
         options.header_auth = HeaderAuth::new(Some(HEADER), false).unwrap();
     }
@@ -841,4 +861,449 @@ async fn an_open_guest_stream_follows_a_rule_set_change() {
     })
     .await;
     assert_eq!(found, Ok(true), "{seen}");
+}
+
+// ---- the Admin's switch and `server-info` ----
+
+impl Harness {
+    async fn put_switch(&self, token: &str, enabled: bool) -> reqwest::Response {
+        self.http
+            .put(self.url("/api/v1/admin/settings/guest-access"))
+            .bearer_auth(token)
+            .json(&json!({"enabled": enabled}))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn get_switch(&self) -> Value {
+        let r = self
+            .http
+            .get(self.url("/api/v1/admin/settings/guest-access"))
+            .bearer_auth(&self.admin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        r.json().await.unwrap()
+    }
+
+    async fn server_info(&self) -> Value {
+        let r = self
+            .http
+            .get(self.url("/api/v1/server-info"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        r.json().await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn the_admin_switches_guest_access_on_and_off_without_a_restart() {
+    let h = harness(Opts::default()).await;
+    assert_eq!(
+        h.get_switch().await,
+        json!({"enabled": false, "locked": false})
+    );
+    assert_eq!(h.search(None).await.status(), 401);
+    let r = h.put_switch(&h.admin, true).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"enabled": true, "locked": false})
+    );
+    assert_eq!(h.search(None).await.status(), 200);
+    assert_eq!(h.get_switch().await["enabled"], true);
+    assert_eq!(h.put_switch(&h.admin, false).await.status(), 200);
+    assert_eq!(h.search(None).await.status(), 401);
+}
+
+#[tokio::test]
+async fn other_users_and_anonymous_visitors_cannot_use_the_switch() {
+    let h = harness(Opts::default()).await;
+    assert_eq!(h.put_switch(&h.alice, true).await.status(), 403);
+    let r = h
+        .http
+        .get(h.url("/api/v1/admin/settings/guest-access"))
+        .bearer_auth(&h.alice)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let r = h
+        .http
+        .put(h.url("/api/v1/admin/settings/guest-access"))
+        .json(&json!({"enabled": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    assert_eq!(h.search(None).await.status(), 401);
+}
+
+#[tokio::test]
+async fn a_stated_guest_access_locks_the_switch() {
+    for stated in [true, false] {
+        let h = harness(Opts {
+            guest_access: Some(stated),
+            ..Opts::default()
+        })
+        .await;
+        assert_eq!(
+            h.get_switch().await,
+            json!({"enabled": stated, "locked": true})
+        );
+        let r = h.put_switch(&h.admin, !stated).await;
+        assert_eq!(r.status(), 409);
+        assert_eq!(r.json::<Value>().await.unwrap()["code"], "locked");
+        assert_eq!(h.get_switch().await["enabled"], stated);
+    }
+}
+
+#[tokio::test]
+async fn server_info_is_public_and_follows_the_switch_and_the_guests_rules() {
+    let h = harness(Opts {
+        server_name: Some("Files"),
+        ..Opts::default()
+    })
+    .await;
+    let info = h.server_info().await;
+    assert_eq!(info["name"], "Files");
+    assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(info["guest_access"], false);
+    assert_eq!(info["guest_has_access"], false);
+    assert_eq!(info["sign_in_methods"], json!(["password"]));
+
+    assert_eq!(h.put_switch(&h.admin, true).await.status(), 200);
+    let info = h.server_info().await;
+    assert_eq!(info["guest_access"], true);
+    // on, but the Guest sees nothing yet
+    assert_eq!(info["guest_has_access"], false);
+
+    h.allow_guest(Some("/r/pub"), "metadata").await;
+    assert_eq!(h.server_info().await["guest_has_access"], true);
+
+    assert_eq!(h.put_switch(&h.admin, false).await.status(), 200);
+    let info = h.server_info().await;
+    assert_eq!(info["guest_access"], false);
+    assert_eq!(info["guest_has_access"], false);
+}
+
+#[tokio::test]
+async fn server_info_name_defaults_to_the_requests_host() {
+    let h = harness(Opts::default()).await;
+    let info = h.server_info().await;
+    assert_eq!(info["name"], h.base.trim_start_matches("http://"));
+    let r = h
+        .http
+        .get(h.url("/api/v1/server-info"))
+        .header("host", "files.example.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["name"],
+        "files.example.test"
+    );
+}
+
+#[tokio::test]
+async fn server_info_lists_oidc_when_it_is_configured() {
+    let h = harness(Opts {
+        oidc: true,
+        ..Opts::default()
+    })
+    .await;
+    assert_eq!(
+        h.server_info().await["sign_in_methods"],
+        json!(["password", "oidc"])
+    );
+}
+
+/// Reads the rest of a body, giving up after ten seconds; a body cut short
+/// by the Server (an error) ends what was read.
+async fn rest_of(r: &mut reqwest::Response) -> Vec<u8> {
+    let mut out = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Ok(Some(chunk)) = r.chunk().await {
+            out.extend_from_slice(&chunk);
+        }
+    })
+    .await
+    .expect("the response stayed open");
+    out
+}
+
+impl Harness {
+    async fn get_with(&self, path: &str, token: Option<&str>) -> reqwest::Response {
+        let mut r = self.http.get(self.url(path));
+        if let Some(t) = token {
+            r = r.bearer_auth(t);
+        }
+        r.send().await.unwrap()
+    }
+
+    async fn switch_on(&self) {
+        assert_eq!(self.put_switch(&self.admin, true).await.status(), 200);
+    }
+
+    async fn switch_off(&self) {
+        assert_eq!(self.put_switch(&self.admin, false).await.status(), 200);
+    }
+
+    /// Starts a streaming search as a User (`Some(token)`) or the Guest.
+    async fn stream_search(&self, token: Option<&str>) -> reqwest::Response {
+        let mut r = self
+            .http
+            .post(self.url("/api/v1/search"))
+            .json(&json!({"query": "*", "stream": true}));
+        if let Some(t) = token {
+            r = r.bearer_auth(t);
+        }
+        r.send().await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn switching_off_ends_guest_streams_and_leaves_a_users_streams_alone() {
+    let h = harness(Opts::default()).await;
+    h.switch_on().await;
+    let mut guest = h.get_with("/api/v1/events", None).await;
+    let mut alice = h.get_with("/api/v1/events", Some(&h.alice)).await;
+    assert_eq!(
+        (guest.status().as_u16(), alice.status().as_u16()),
+        (200, 200)
+    );
+    h.switch_off().await;
+    assert!(rest_of(&mut guest).await.len() < 1024);
+    // alice's stream, open before the switch-off, still delivers an event
+    let r = h
+        .http
+        .post(h.url("/api/v1/admin/databases/main/update"))
+        .bearer_auth(&h.admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 202);
+    let seen = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut text = String::new();
+        while !text.contains("update_finished") {
+            let chunk = alice.chunk().await.unwrap().expect("alice's stream ended");
+            text.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    })
+    .await;
+    assert!(seen.is_ok(), "alice's stream went quiet");
+}
+
+#[tokio::test]
+async fn a_guest_event_stream_ends_even_when_guest_access_is_back_on_at_once() {
+    let h = harness(Opts::default()).await;
+    h.switch_on().await;
+    let mut guest = h.get_with("/api/v1/events", None).await;
+    assert_eq!(guest.status(), 200);
+    h.switch_off().await;
+    h.switch_on().await;
+    rest_of(&mut guest).await;
+}
+
+#[tokio::test]
+async fn switching_off_ends_a_guest_streaming_search_and_not_a_users() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let release = Arc::new(AtomicBool::new(false));
+    let hold = {
+        let release = release.clone();
+        locate64_server::SearchHook(Arc::new(move |cancel: &AtomicBool| {
+            for _ in 0..2000 {
+                if cancel.load(Ordering::Relaxed) || release.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }))
+    };
+    let h = harness(Opts {
+        search: Some(locate64_server::SearchSettings {
+            stream_threshold: std::time::Duration::ZERO,
+            before_stream_scan: Some(hold),
+            ..Default::default()
+        }),
+        ..Opts::default()
+    })
+    .await;
+    h.switch_on().await;
+    h.allow_guest(None, "metadata").await;
+    let mut guest = h.stream_search(None).await;
+    let mut alice = h.stream_search(Some(&h.alice)).await;
+    assert_eq!(
+        (guest.status().as_u16(), alice.status().as_u16()),
+        (200, 200)
+    );
+    guest.chunk().await.unwrap().unwrap(); // the headers of the streams
+    alice.chunk().await.unwrap().unwrap();
+
+    h.switch_off().await;
+    let rest = String::from_utf8_lossy(&rest_of(&mut guest).await).to_string();
+    assert!(!rest.contains("trailer"), "{rest}");
+    // alice's search, started before, runs on to its trailer
+    release.store(true, Ordering::Relaxed);
+    let rest = String::from_utf8_lossy(&rest_of(&mut alice).await).to_string();
+    assert!(rest.contains("trailer"), "{rest}");
+}
+
+#[tokio::test]
+async fn switching_off_during_a_search_answers_401_not_500_or_a_stream() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for (stream, then_on) in [(false, false), (true, false), (false, true), (true, true)] {
+        let entered = Arc::new(AtomicBool::new(false));
+        let hold = {
+            let entered = entered.clone();
+            locate64_server::SearchHook(Arc::new(move |cancel: &AtomicBool| {
+                entered.store(true, Ordering::SeqCst);
+                for _ in 0..2000 {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }))
+        };
+        let h = harness(Opts {
+            search: Some(locate64_server::SearchSettings {
+                // long enough that only the switch-off can end the paged phase
+                stream_threshold: std::time::Duration::from_secs(60),
+                before_paged_scan: Some(hold),
+                ..Default::default()
+            }),
+            ..Opts::default()
+        })
+        .await;
+        h.switch_on().await;
+        h.allow_guest(None, "metadata").await;
+        let pending = {
+            let (http, url) = (h.http.clone(), h.url("/api/v1/search"));
+            tokio::spawn(async move {
+                http.post(url)
+                    .json(&json!({"query": "*", "stream": stream}))
+                    .send()
+                    .await
+                    .unwrap()
+            })
+        };
+        support::until("the paged scan began", || async {
+            entered.load(Ordering::SeqCst)
+        })
+        .await;
+        h.switch_off().await;
+        if then_on {
+            // the cancelled search must not be mistaken for a slow one
+            h.switch_on().await;
+        }
+        let r = tokio::time::timeout(std::time::Duration::from_secs(10), pending)
+            .await
+            .expect("the search stayed open")
+            .unwrap();
+        assert_eq!(r.status(), 401, "stream: {stream}, then on: {then_on}");
+    }
+}
+
+#[tokio::test]
+async fn switching_off_ends_a_guest_download_and_not_a_users() {
+    let h = harness(Opts {
+        big_file: true,
+        ..Opts::default()
+    })
+    .await;
+    h.switch_on().await;
+    h.allow_guest(None, "content").await;
+    let path = "/api/v1/databases/main/content?path=/r/big.bin";
+    let mut guest = h.get_with(path, None).await;
+    let mut alice = h.get_with(path, Some(&h.alice)).await;
+    assert_eq!(
+        (guest.status().as_u16(), alice.status().as_u16()),
+        (200, 200)
+    );
+    let first_guest = guest.chunk().await.unwrap().unwrap().len();
+    let first_alice = alice.chunk().await.unwrap().unwrap().len();
+    h.switch_off().await;
+    assert!(first_guest + rest_of(&mut guest).await.len() < BIG);
+    assert_eq!(first_alice + rest_of(&mut alice).await.len(), BIG);
+}
+
+#[tokio::test]
+async fn turning_guest_access_off_is_audited_with_a_setting_target() {
+    let h = harness(Opts::default()).await;
+    h.switch_on().await;
+    h.audit.lock().unwrap().clear();
+    h.switch_off().await;
+    let records = h.audit.lock().unwrap().clone();
+    assert_eq!(records.len(), 1);
+    let line: Value = serde_json::from_str(&records[0].to_json_line()).unwrap();
+    assert_eq!(line["action"], "guest_access.change");
+    assert_eq!(line["target"], "guest_access");
+    assert_eq!(line["actor"], "admin");
+    assert_eq!(line["detail"], "off");
+    assert!(line.get("target_guest").is_none());
+}
+
+#[tokio::test]
+async fn the_environment_and_the_seed_file_state_guest_access_and_the_server_name() {
+    let state = tempfile::tempdir().unwrap();
+    let env = |k: &str| match k {
+        "LOCATE64_GUEST_ACCESS" => Some("on".to_string()),
+        "LOCATE64_SERVER_NAME" => Some("  Mirror ".to_string()),
+        _ => None,
+    };
+    let file = "guest_access = false\nserver_name = \"From file\"\n";
+    let none = |_: &str| None;
+    let o = ServerOptions::resolve(None, &none).unwrap();
+    assert_eq!((o.seed.guest_access, o.server_name), (None, None));
+    let o = ServerOptions::resolve(Some(file), &none).unwrap();
+    assert_eq!(o.seed.guest_access, Some(false));
+    assert_eq!(o.server_name.as_deref(), Some("From file"));
+    // the variable wins over the file
+    let mut o =
+        ServerOptions::resolve_with_data_dir(Some(file), &env, Some(state.path().into())).unwrap();
+    assert_eq!(o.seed.guest_access, Some(true));
+    assert_eq!(o.server_name.as_deref(), Some("Mirror"));
+    assert!(
+        ServerOptions::resolve(None, &|k: &str| (k == "LOCATE64_GUEST_ACCESS")
+            .then(|| "maybe".to_string()))
+        .is_err()
+    );
+
+    // and it locks the switch of a running Server
+    o.bind = "127.0.0.1:0".parse().unwrap();
+    o.web_app = None;
+    o.tls = locate64_server::Tls::Off;
+    o.log = Some(Arc::new(|_: &str| {}));
+    o.audit = Some(Arc::new(|_: &AuditRecord| {}));
+    let server = Server::start(o).await.unwrap();
+    let support::ApiTokens { admin, .. } = support::api_tokens_without_sign_in(state.path(), &[]);
+    let http = reqwest::Client::new();
+    let url = format!(
+        "http://{}/api/v1/admin/settings/guest-access",
+        server.addr()
+    );
+    let r = http
+        .put(&url)
+        .bearer_auth(&admin)
+        .json(&json!({"enabled": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    let r = http.get(&url).bearer_auth(&admin).send().await.unwrap();
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"enabled": true, "locked": true})
+    );
+    let r = http
+        .get(format!("http://{}/api/v1/server-info", server.addr()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.json::<Value>().await.unwrap()["name"], "Mirror");
 }

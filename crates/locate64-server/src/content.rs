@@ -10,6 +10,7 @@ use crate::api::{AppState, Shared};
 use crate::audit::{Kind, Outcome};
 use crate::auth::Viewer;
 use crate::error::ApiError;
+use crate::stream::GuestEnd;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query};
@@ -137,14 +138,21 @@ async fn content(
     request_headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let path = q.path.ok_or_else(ApiError::invalid_request)?;
+    // subscribed before the file is opened, so a switch-off cannot fall
+    // between the check and the body
+    let end = app.guest_end_of(&user);
     let (owner, db, published) = (user.owner().to_string(), database.clone(), path.clone());
     let opened = blocking(&app, move |app| open_for(app, &owner, &db, &published)).await;
     audit_result(&app, &user, "content.read", &database, &path, &opened);
     let opened = opened?;
+    if app.guest_gone(&user.principal) {
+        return Err(ApiError::unauthenticated());
+    }
     Ok(respond(
         opened,
         &request_headers,
         q.download.is_some_and(|d| d == "1"),
+        end,
     ))
 }
 
@@ -956,7 +964,7 @@ fn parse_range(value: &str, size: u64) -> RangeRequest {
     }
 }
 
-fn respond(opened: Opened, request: &HeaderMap, download: bool) -> Response {
+fn respond(opened: Opened, request: &HeaderMap, download: bool, end: GuestEnd) -> Response {
     let Opened {
         file,
         size,
@@ -1014,7 +1022,9 @@ fn respond(opened: Opened, request: &HeaderMap, download: bool) -> Response {
     response
         .status(status)
         .header(header::CONTENT_LENGTH, length)
-        .body(Body::from_stream(FileStream::start(file, start, length)))
+        .body(Body::from_stream(FileStream::start(
+            file, start, length, end,
+        )))
         .expect("valid response")
 }
 
@@ -1029,7 +1039,10 @@ struct FileStream {
 }
 
 impl FileStream {
-    fn start(file: File, start: u64, length: u64) -> FileStream {
+    /// With a Guest's `end`, the task stops reading at the switch-off, even
+    /// while the client is not reading; the body then ends short, after any
+    /// chunks already queued (at most `QUEUED_CHUNKS`).
+    fn start(file: File, start: u64, length: u64, mut end: GuestEnd) -> FileStream {
         let (tx, rx) = mpsc::channel(QUEUED_CHUNKS);
         tokio::spawn(async move {
             let mut file = tokio::fs::File::from_std(file);
@@ -1047,8 +1060,14 @@ impl FileStream {
                     return;
                 }
                 left -= buf.len() as u64;
-                if tx.send(Ok(Bytes::from(buf))).await.is_err() {
-                    return;
+                tokio::select! {
+                    biased;
+                    () = end.fired() => return,
+                    sent = tx.send(Ok(Bytes::from(buf))) => {
+                        if sent.is_err() {
+                            return;
+                        }
+                    }
                 }
             }
         });

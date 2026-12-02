@@ -532,6 +532,16 @@ fn write_database(conn: &Connection, db: &StoredDatabase) -> Result<usize, Store
     )?)
 }
 
+/// Stores a `server_settings` value, replacing an earlier one.
+fn set_setting(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO server_settings (key, value) VALUES (?2, ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![value, key],
+    )?;
+    Ok(())
+}
+
 fn user_exists_in(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
     Ok(conn
         .query_row(
@@ -717,12 +727,7 @@ impl Store {
             }
         }
         if let Some(on) = seed.guest_access {
-            conn.execute(
-                "INSERT INTO server_settings (key, value) VALUES (?2, ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![on.to_string(), GUEST_ACCESS_KEY],
-            )
-            .map_err(store_err)?;
+            set_setting(&conn, GUEST_ACCESS_KEY, &on.to_string()).map_err(store_err)?;
         }
         if let Some(list) = &seed.exclude {
             // a seed built in code is checked here; `resolve` checks its own earlier
@@ -731,12 +736,7 @@ impl Store {
                 problem: e.to_string(),
             })?;
             let text = serde_json::to_string(list).map_err(|e| StartError::Store(e.to_string()))?;
-            conn.execute(
-                "INSERT INTO server_settings (key, value) VALUES (?2, ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![text, GLOBAL_EXCLUDE_KEY],
-            )
-            .map_err(store_err)?;
+            set_setting(&conn, GLOBAL_EXCLUDE_KEY, &text).map_err(store_err)?;
         }
         for user in &seed.users {
             let entity = format!("user `{}`", user.name);
@@ -859,6 +859,16 @@ impl Store {
         Ok(text.as_deref() == Some("true"))
     }
 
+    /// Turns guest access on or off.
+    pub fn set_guest_access(&self, on: bool) -> Result<(), StoreError> {
+        set_setting(
+            &self.conn.lock().unwrap(),
+            GUEST_ACCESS_KEY,
+            &on.to_string(),
+        )?;
+        Ok(())
+    }
+
     /// The Server's Global exclusion list (empty when none was set).
     pub fn global_exclude(&self) -> Result<Vec<String>, StoreError> {
         let text: Option<String> = self
@@ -881,11 +891,7 @@ impl Store {
     /// Replaces the Server's Global exclusion list (not validated here).
     pub fn set_global_exclude(&self, patterns: &[String]) -> Result<(), StoreError> {
         let text = serde_json::to_string(patterns).map_err(|e| StoreError(e.to_string()))?;
-        self.conn.lock().unwrap().execute(
-            "INSERT INTO server_settings (key, value) VALUES (?2, ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![text, GLOBAL_EXCLUDE_KEY],
-        )?;
+        set_setting(&self.conn.lock().unwrap(), GLOBAL_EXCLUDE_KEY, &text)?;
         Ok(())
     }
 

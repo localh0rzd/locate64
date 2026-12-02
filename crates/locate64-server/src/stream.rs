@@ -23,7 +23,7 @@
 //!    or unsearchable.
 //!
 //! A stream that ends without a trailer was cut short (the Server stopped,
-//! the connection broke) and is not complete. Closing the connection cancels
+//! guest access was turned off under a Guest's stream, the connection broke) and is not complete. Closing the connection cancels
 //! the evaluation; nothing more is sent, so a trailer never says "cancelled".
 //! A request that cannot be evaluated
 //! at all (malformed Query, unknown Database) is answered with the JSON error
@@ -140,9 +140,123 @@ impl futures_core::Stream for LineStream {
     }
 }
 
+/// What ends a long-running response of the Guest when guest access is
+/// turned off (and perhaps on again): the signal fires on every switch-off
+/// after it was taken. A User's has none, and never fires.
+pub struct GuestEnd(Option<tokio::sync::watch::Receiver<u64>>);
+
+impl GuestEnd {
+    pub fn new(signal: Option<tokio::sync::watch::Receiver<u64>>) -> GuestEnd {
+        GuestEnd(signal)
+    }
+
+    /// Completes at the next switch-off; never, for a User.
+    pub async fn fired(&mut self) {
+        match &mut self.0 {
+            Some(signal) => {
+                // a closed signal (the Server is gone) ends the response too
+                let _ = signal.changed().await;
+            }
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Whether guest access was turned off since the signal was taken.
+    pub fn has_fired(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|s| s.has_changed().unwrap_or(true))
+    }
+}
+
+/// Queues `line` for the client like `blocking_send` (so a slow client
+/// holds the evaluation back), but gives up when the Guest's `end` fires
+/// meanwhile, so that a client that stopped reading cannot hold a thread
+/// and a search slot after guest access was turned off. False when the
+/// client is gone or the response must end. Call from a blocking thread.
+pub fn send_line(tx: &mpsc::Sender<Bytes>, end: &mut GuestEnd, line: Bytes) -> bool {
+    tokio::runtime::Handle::current().block_on(async {
+        tokio::select! {
+            biased;
+            () = end.fired() => false,
+            sent = tx.send(line) => sent.is_ok(),
+        }
+    })
+}
+
 /// `value` as one NDJSON line.
 pub fn line(value: &Value) -> Bytes {
     let mut text = value.to_string();
     text.push('\n');
     Bytes::from(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn bytes(text: &'static str) -> Bytes {
+        Bytes::from_static(text.as_bytes())
+    }
+
+    /// A channel of one place, already full, and a signal to end on.
+    fn full_channel() -> (
+        mpsc::Sender<Bytes>,
+        mpsc::Receiver<Bytes>,
+        tokio::sync::watch::Sender<u64>,
+        GuestEnd,
+    ) {
+        let (tx, rx) = mpsc::channel(1);
+        tx.try_send(bytes("queued")).unwrap();
+        let (off, signal) = tokio::sync::watch::channel(0);
+        (tx, rx, off, GuestEnd::new(Some(signal)))
+    }
+
+    async fn within<T>(what: &str, f: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(5), f)
+            .await
+            .unwrap_or_else(|_| panic!("timed out: {what}"))
+    }
+
+    #[tokio::test]
+    async fn a_send_held_up_by_an_unread_receiver_ends_when_the_guests_signal_fires() {
+        let (tx, _rx, off, mut end) = full_channel();
+        let sender = tokio::task::spawn_blocking(move || send_line(&tx, &mut end, bytes("more")));
+        // the sender is waiting for room; the receiver is not read
+        off.send_modify(|n| *n += 1);
+        assert!(!within("the held-up send gave up", sender).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_waiting_send_succeeds_once_the_receiver_drains_and_fails_once_it_is_dropped() {
+        let (tx, mut rx, _off, mut end) = full_channel();
+        let t = tx.clone();
+        let sender = tokio::task::spawn_blocking(move || send_line(&t, &mut end, bytes("more")));
+        assert_eq!(rx.recv().await.unwrap(), bytes("queued"));
+        assert!(within("the send went through", sender).await.unwrap());
+        assert_eq!(rx.recv().await.unwrap(), bytes("more"));
+
+        tx.try_send(bytes("queued")).unwrap();
+        let mut user = GuestEnd::new(None);
+        let sender = tokio::task::spawn_blocking(move || send_line(&tx, &mut user, bytes("lost")));
+        drop(rx);
+        assert!(
+            !within("the send saw the receiver go", sender)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_signal_taken_later_sees_only_later_switch_offs_and_a_user_has_none() {
+        let off = tokio::sync::watch::channel(0).0;
+        off.send_modify(|n| *n += 1);
+        let end = GuestEnd::new(Some(off.subscribe()));
+        // taken after the first switch-off, so it has not fired
+        assert!(!end.has_fired());
+        off.send_modify(|n| *n += 1);
+        assert!(end.has_fired());
+        assert!(!GuestEnd::new(None).has_fired());
+    }
 }

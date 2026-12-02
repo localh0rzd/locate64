@@ -76,6 +76,9 @@ pub struct ServerOptions {
     pub trusted_proxies: TrustedProxies,
     /// OIDC sign-in; off unless set.
     pub oidc: Option<OidcSettings>,
+    /// The Server's name in `GET /api/v1/server-info`; `None` answers with
+    /// the host the request came in on.
+    pub server_name: Option<String>,
     pub tls: Tls,
     /// Every route, `/healthz` included, lives under this prefix (`/locate64`);
     /// empty serves at the root.
@@ -345,6 +348,7 @@ impl ServerOptions {
             header_auth: HeaderAuth::default(),
             trusted_proxies: TrustedProxies::default(),
             oidc: None,
+            server_name: None,
             tls: Tls::Off,
             base_path: BasePath::default(),
             web_app: None,
@@ -642,6 +646,7 @@ impl Server {
                 header_auth: options.header_auth.clone(),
                 trusted_proxies: options.trusted_proxies.clone(),
                 oidc,
+                server_name: options.server_name.clone(),
                 ffmpeg,
                 svg_renderer,
                 managed: api::Managed::of(&options.seed, options.admin_password_from_env),

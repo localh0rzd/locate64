@@ -47,7 +47,7 @@
 use crate::api::{AppState, Shared};
 use crate::auth::Viewer;
 use crate::error::ApiError;
-use crate::stream::{CancelOnDrop, LineStream};
+use crate::stream::{CancelOnDrop, GuestEnd, LineStream};
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::Response;
@@ -309,8 +309,17 @@ pub(crate) async fn events(
 /// Queues `line` for the client; false when the client is gone or the
 /// Server is shutting down (a client that does not read cannot hold a
 /// shutdown up).
-async fn send(tx: &mpsc::Sender<Bytes>, shutdown: &mut watch::Receiver<bool>, line: Bytes) -> bool {
+/// A Guest's stream also ends at once when guest access is turned off
+/// (`end` fires; a User's never does).
+async fn send(
+    tx: &mpsc::Sender<Bytes>,
+    shutdown: &mut watch::Receiver<bool>,
+    end: &mut GuestEnd,
+    line: Bytes,
+) -> bool {
     tokio::select! {
+        biased;
+        () = end.fired() => false,
         sent = tx.send(line) => sent.is_ok(),
         _ = shutdown.wait_for(|stopping| *stopping) => false,
     }
@@ -330,6 +339,7 @@ async fn pump(
     let owner = user.owner().to_string();
     let mut changed = bus.latest.subscribe();
     let mut shutdown = app.shutdown_signal();
+    let mut guest_end = app.guest_end_of(&user);
     let mut cursor = match last_id {
         None => Some(bus.newest()),
         Some(id) => id,
@@ -411,12 +421,16 @@ async fn pump(
             last_sent = app.clock.now();
         }
         for line in out {
-            if !send(&tx, &mut shutdown, line).await {
+            if !send(&tx, &mut shutdown, &mut guest_end, line).await {
                 return;
             }
         }
         let deadline = last_sent.saturating_add(bus.keepalive_secs);
         let keepalive = tokio::select! {
+            biased;
+            // guest access was turned off, and perhaps on again: a Guest's
+            // stream ends whatever the switch says now; a User's has no signal
+            () = guest_end.fired() => return,
             _ = changed.changed() => false,
             () = app.clock.wait_until(deadline) => true,
             _ = shutdown.wait_for(|stopping| *stopping) => return,
@@ -424,7 +438,14 @@ async fn pump(
         };
         if keepalive {
             last_sent = app.clock.now();
-            if !send(&tx, &mut shutdown, Bytes::from_static(b": keepalive\n\n")).await {
+            if !send(
+                &tx,
+                &mut shutdown,
+                &mut guest_end,
+                Bytes::from_static(b": keepalive\n\n"),
+            )
+            .await
+            {
                 return;
             }
         }

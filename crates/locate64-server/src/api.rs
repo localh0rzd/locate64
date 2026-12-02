@@ -14,6 +14,7 @@ use crate::results::{ResultStore, StoredResult, VisibleSet};
 use crate::store::{
     ADMIN, Store, StoreError, UserChange, UserChanged, hash_secret, valid_user_name,
 };
+use crate::stream::GuestEnd;
 use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, Path, Request, State};
 use axum::http::{StatusCode, header, request::Parts};
 use axum::response::{IntoResponse, Response};
@@ -65,7 +66,51 @@ pub struct AppState {
     pub(crate) exports: crate::exports::Exports,
     shutting_down: std::sync::atomic::AtomicBool,
     /// Cancellation tokens of the searches in flight, for a shutdown.
-    search_tokens: Mutex<Vec<std::sync::Weak<std::sync::atomic::AtomicBool>>>,
+    search_tokens: SearchTokens,
+    /// Counts the times guest access was turned off, to end the Guest's open
+    /// streams, searches and downloads.
+    guest_off: watch::Sender<u64>,
+}
+
+/// The cancellation tokens of the searches in flight, kept to cancel them on
+/// a shutdown, or (the Guest's only) when guest access is turned off.
+#[derive(Default)]
+struct SearchTokens(Mutex<Vec<Registered>>);
+
+struct Registered {
+    token: std::sync::Weak<std::sync::atomic::AtomicBool>,
+    is_guest: bool,
+}
+
+impl SearchTokens {
+    fn register(&self, token: &Arc<std::sync::atomic::AtomicBool>, principal: &Principal) {
+        let mut tokens = self.0.lock().unwrap();
+        tokens.retain(|r| r.token.strong_count() > 0);
+        tokens.push(Registered {
+            token: Arc::downgrade(token),
+            is_guest: *principal == Principal::Guest,
+        });
+    }
+
+    fn cancel_all(&self) {
+        self.cancel_where(|_| true);
+    }
+
+    fn cancel_guests(&self) {
+        self.cancel_where(|r| r.is_guest);
+    }
+
+    fn cancel_where(&self, which: impl Fn(&Registered) -> bool) {
+        self.0.lock().unwrap().retain(|r| {
+            if !which(r) {
+                return true;
+            }
+            if let Some(token) = r.token.upgrade() {
+                token.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            false
+        });
+    }
 }
 
 /// Where the Server writes its operational log and its audit records.
@@ -119,6 +164,9 @@ pub struct Managed {
     users: std::collections::HashMap<String, ManagedUser>,
     /// What manages the Global exclusion list.
     exclude: Option<ManagedBy>,
+    /// The seed file or `LOCATE64_GUEST_ACCESS` states guest access, so the
+    /// Admin's switch is locked.
+    guest_access_locked: bool,
 }
 
 impl Managed {
@@ -128,6 +176,7 @@ impl Managed {
         let by = |env: bool| if env { ManagedBy::Env } else { ManagedBy::Seed };
         let mut m = Managed {
             exclude: seed.exclude.as_ref().map(|_| by(seed.exclude_from_env)),
+            guest_access_locked: seed.guest_access.is_some(),
             ..Managed::default()
         };
         for db in &seed.databases {
@@ -167,6 +216,12 @@ impl Managed {
         self.exclude
     }
 
+    /// Whether the seed or environment fixes guest access, which locks the
+    /// Admin's switch.
+    pub fn guest_access_locked(&self) -> bool {
+        self.guest_access_locked
+    }
+
     /// What manages the Database; nothing for one the seed does not define.
     pub fn database(&self, name: &str) -> DatabaseManaged {
         self.databases.get(name).copied().unwrap_or_default()
@@ -194,6 +249,8 @@ pub struct Deployment {
     pub header_auth: crate::HeaderAuth,
     pub trusted_proxies: crate::TrustedProxies,
     pub oidc: Option<crate::oidc::Oidc>,
+    /// The configured Server name; `None` means the request's host.
+    pub server_name: Option<String>,
     /// The ffmpeg found at start-up, if any.
     pub ffmpeg: Option<PathBuf>,
     /// The SVG renderer helper found at start-up, if any.
@@ -351,7 +408,8 @@ impl AppState {
             ),
             deployment,
             shutting_down: std::sync::atomic::AtomicBool::new(false),
-            search_tokens: Mutex::new(Vec::new()),
+            search_tokens: SearchTokens::default(),
+            guest_off: watch::channel(0).0,
         })
     }
 
@@ -361,25 +419,49 @@ impl AppState {
         self.shutting_down
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.shutdown.send_replace(true);
-        for token in self.search_tokens.lock().unwrap().drain(..) {
-            if let Some(token) = token.upgrade() {
-                token.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
+        self.search_tokens.cancel_all();
     }
 
-    /// A cancellation token for one search: set when it is dropped, and by a
-    /// shutdown (at once when the Server is already shutting down).
-    fn search_cancel(&self) -> crate::stream::CancelOnDrop {
+    /// A cancellation token for one search: set when it is dropped, by a
+    /// shutdown (at once when the Server is already shutting down) and, for
+    /// the Guest's, when guest access is turned off. A Guest that is already
+    /// gone (access off now, or turned off since `end` was taken, even if
+    /// back on) is refused with 401, so a search never starts after the
+    /// switch-off that should have ended it. Registered before the check, so
+    /// a switch-off in between cancels the token either way.
+    fn search_cancel(
+        &self,
+        principal: &Principal,
+        end: &GuestEnd,
+    ) -> Result<crate::stream::CancelOnDrop, ApiError> {
         let cancel = crate::stream::CancelOnDrop::new();
-        let mut tokens = self.search_tokens.lock().unwrap();
-        tokens.retain(|t| t.strong_count() > 0);
-        tokens.push(Arc::downgrade(&cancel.token()));
-        drop(tokens);
+        self.search_tokens.register(&cancel.token(), principal);
+        if self.guest_gone(principal) || end.has_fired() {
+            return Err(ApiError::unauthenticated());
+        }
         if self.is_shutting_down() {
             cancel.cancel();
         }
-        cancel
+        Ok(cancel)
+    }
+
+    /// Whether `principal` is the Guest and guest access is off (or cannot
+    /// be read).
+    pub(crate) fn guest_gone(&self, principal: &Principal) -> bool {
+        *principal == Principal::Guest && !self.store.guest_access().unwrap_or(false)
+    }
+
+    /// Ends what guest access let in: the Guest's searches in flight are
+    /// cancelled, and its open streams and downloads are woken to end.
+    pub(crate) fn close_guest_connections(&self) {
+        self.search_tokens.cancel_guests();
+        self.guest_off.send_modify(|n| *n += 1);
+    }
+
+    /// What ends `viewer`'s long-running response: for the Guest, guest
+    /// access being turned off after this call; a User's never fires.
+    pub(crate) fn guest_end_of(&self, viewer: &Viewer) -> GuestEnd {
+        GuestEnd::new((viewer.principal == Principal::Guest).then(|| self.guest_off.subscribe()))
     }
 
     /// Turns true when a shutdown begins.
@@ -621,6 +703,11 @@ pub fn router(state: Arc<AppState>) -> Router {
             put(replace_guest_rule).delete(delete_guest_rule),
         )
         .route("/api/v1/guest/effective-rules", get(guest_effective_rules))
+        .route(
+            "/api/v1/admin/settings/guest-access",
+            get(get_guest_access).put(put_guest_access),
+        )
+        .route("/api/v1/server-info", get(server_info))
         .route("/api/v1/admin/metrics", get(metrics))
         .fallback(web_app_or_not_found)
         .method_not_allowed_fallback(|| async { ApiError::method_not_allowed() })
@@ -1272,6 +1359,89 @@ async fn delete_rule(
     delete_rule_of(&app, &admin, &existing_user(&app, name)?, id)
 }
 
+fn guest_access_json(app: &AppState) -> Result<Value, ApiError> {
+    Ok(json!({
+        "enabled": app.store.guest_access()?,
+        "locked": app.deployment.managed.guest_access_locked(),
+    }))
+}
+
+async fn get_guest_access(State(app): Shared, _admin: AdminUser) -> Result<Json<Value>, ApiError> {
+    Ok(Json(guest_access_json(&app)?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestAccessBody {
+    enabled: bool,
+}
+
+/// Turns guest access on or off at once; refused (409 `locked`) while the
+/// seed file or an environment variable states it. Turning it off ends the
+/// Guest's open streams.
+async fn put_guest_access(
+    State(app): Shared,
+    admin: AdminUser,
+    ApiJson(body): ApiJson<GuestAccessBody>,
+) -> Result<Json<Value>, ApiError> {
+    if app.deployment.managed.guest_access_locked() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "locked"));
+    }
+    app.store.set_guest_access(body.enabled)?;
+    if !body.enabled {
+        app.close_guest_connections();
+    }
+    app.audit_record(
+        admin
+            .record(&app, "guest_access.change", "guest_access")
+            .detail(if body.enabled { "on" } else { "off" }),
+    );
+    Ok(Json(guest_access_json(&app)?))
+}
+
+/// `GET /api/v1/server-info`: what a client may learn before signing in.
+async fn server_info(
+    State(app): Shared,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let guest_access = app.store.guest_access()?;
+    let guest_has_access = guest_access
+        && tokio::task::spawn_blocking({
+            let app = app.clone();
+            move || -> Result<bool, ApiError> {
+                let names = app.store.database_names()?;
+                Ok(!app.visibility_of(crate::store::GUEST, &names)?.is_empty())
+            }
+        })
+        .await
+        .map_err(|_| ApiError::internal())??;
+    let name = app
+        .deployment
+        .server_name
+        .clone()
+        .or_else(|| {
+            headers
+                .get(header::HOST)
+                .and_then(|h| h.to_str().ok())
+                .map(str::to_string)
+        })
+        // HTTP/2 has no Host header, only the request's authority
+        .or_else(|| uri.authority().map(|a| a.as_str().to_string()))
+        .unwrap_or_default();
+    let mut methods = vec!["password"];
+    if app.oidc().is_some() {
+        methods.push("oidc");
+    }
+    Ok(Json(json!({
+        "name": name,
+        "version": env!("CARGO_PKG_VERSION"),
+        "guest_access": guest_access,
+        "guest_has_access": guest_has_access,
+        "sign_in_methods": methods,
+    })))
+}
+
 async fn list_guest_rules(State(app): Shared, _admin: AdminUser) -> Result<Json<Value>, ApiError> {
     rules_of_owner(&app, &Principal::Guest)
 }
@@ -1530,7 +1700,9 @@ async fn search(
 
     // When the request is dropped (the client went away), this stops the
     // paged evaluation; on the threshold it does so on purpose.
-    let paged_cancel = app.search_cancel();
+    // taken before the first check, so no switch-off falls between them
+    let end = app.guest_end_of(&user);
+    let paged_cancel = app.search_cancel(&user.principal, &end)?;
     if !req.stream || !app.stream_threshold.is_zero() {
         let mut paged = {
             let (app, prepared, slot) = (app.clone(), prepared.clone(), slot.clone());
@@ -1546,9 +1718,14 @@ async fn search(
         };
         if !req.stream {
             let page = paged.await.map_err(|_| ApiError::internal())??;
-            return page
-                .map(|p| Json(p).into_response())
-                .ok_or_else(ApiError::internal);
+            return match page {
+                Some(p) => Ok(Json(p).into_response()),
+                // cancelled by guest access being turned off
+                None if app.guest_gone(&user.principal) || end.has_fired() => {
+                    Err(ApiError::unauthenticated())
+                }
+                None => Err(ApiError::internal()),
+            };
         }
         let done = match tokio::time::timeout(app.stream_threshold, &mut paged).await {
             Ok(done) => done,
@@ -1565,11 +1742,15 @@ async fn search(
         // threshold, is the answer: its result is already kept.
         return match done.map_err(|_| ApiError::internal())?? {
             Some(page) => Ok(Json(page).into_response()),
-            None => Ok(stream_response(app, &req, prepared, slot)),
+            // cancelled by guest access being turned off, not by the threshold
+            None if app.guest_gone(&user.principal) || end.has_fired() => {
+                Err(ApiError::unauthenticated())
+            }
+            None => stream_response(app, &req, prepared, slot, &user.principal, end),
         };
     }
 
-    Ok(stream_response(app, &req, prepared, slot))
+    stream_response(app, &req, prepared, slot, &user.principal, end)
 }
 
 /// Starts the stream's evaluation and answers with its body.
@@ -1578,10 +1759,12 @@ fn stream_response(
     req: &SearchRequest,
     prepared: Arc<Prepared>,
     permit: Arc<crate::stream::SlotPermit>,
-) -> Response {
+    principal: &Principal,
+    mut end: GuestEnd,
+) -> Result<Response, ApiError> {
     use crate::stream::{LineStream, QUEUED_LINES};
     let (tx, rx) = tokio::sync::mpsc::channel(QUEUED_LINES);
-    let cancel = app.search_cancel();
+    let cancel = app.search_cancel(principal, &end)?;
     let token = cancel.token();
     let header_line = json!({
         "type": "header",
@@ -1596,9 +1779,17 @@ fn stream_response(
     let max_hits = app.max_hits;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        run_stream(&app, &prepared, max_hits, header_line, &tx, &token);
+        run_stream(
+            &app,
+            &prepared,
+            max_hits,
+            header_line,
+            &tx,
+            &token,
+            &mut end,
+        );
     });
-    (
+    Ok((
         [
             (header::CONTENT_TYPE, "application/x-ndjson"),
             (header::CACHE_CONTROL, "no-cache"),
@@ -1609,7 +1800,7 @@ fn stream_response(
             _cancel: cancel,
         }),
     )
-        .into_response()
+        .into_response())
 }
 
 /// Evaluates the search as a stream: the header, the Hits in batches, the
@@ -1621,9 +1812,10 @@ fn run_stream(
     header_line: Value,
     tx: &tokio::sync::mpsc::Sender<axum::body::Bytes>,
     cancel: &std::sync::atomic::AtomicBool,
+    end: &mut GuestEnd,
 ) {
-    use crate::stream::{BATCH_HITS, line};
-    if tx.blocking_send(line(&header_line)).is_err() {
+    use crate::stream::{BATCH_HITS, line, send_line};
+    if !send_line(tx, end, line(&header_line)) {
         return;
     }
     if let Some(hook) = &app.before_stream_scan {
@@ -1637,13 +1829,14 @@ fn run_stream(
         cancel,
         &mut |batch| {
             for part in batch.chunks(BATCH_HITS) {
+                // a cancelled search stops between parts, not after the batch
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return false;
+                }
                 let Ok(hits) = crate::results::hits_json(part) else {
                     return false;
                 };
-                if tx
-                    .blocking_send(line(&json!({"type": "hits", "hits": hits})))
-                    .is_err()
-                {
+                if !send_line(tx, end, line(&json!({"type": "hits", "hits": hits}))) {
                     return false;
                 }
             }
@@ -1655,13 +1848,17 @@ fn run_stream(
     if let Ok(outcome) = outcome
         && !outcome.cancelled
     {
-        let _ = tx.blocking_send(line(&json!({
-            "type": "trailer",
-            "total": outcome.total,
-            "capped": outcome.capped,
-            "complete": outcome.complete(),
-            "warnings": outcome.warnings.iter().map(warning_json).collect::<Vec<_>>(),
-        })));
+        let _ = send_line(
+            tx,
+            end,
+            line(&json!({
+                "type": "trailer",
+                "total": outcome.total,
+                "capped": outcome.capped,
+                "complete": outcome.complete(),
+                "warnings": outcome.warnings.iter().map(warning_json).collect::<Vec<_>>(),
+            })),
+        );
     }
 }
 
@@ -1820,6 +2017,65 @@ fn run_paged(
 mod tests {
     use super::*;
 
+    fn app_for_test(store: Store, dir: &std::path::Path) -> Arc<AppState> {
+        AppState::new(
+            store,
+            None,
+            Arc::new(crate::SystemClock),
+            Sinks {
+                log: Arc::new(|_: &str| {}),
+                audit: Arc::new(|_: &AuditRecord| {}),
+            },
+            &crate::SearchSettings::default(),
+            &crate::UpdateSettings::default(),
+            Deployment {
+                data_dir: dir.to_path_buf(),
+                secure_cookies: false,
+                base_path: crate::BasePath::default(),
+                web_app: None,
+                events: crate::EventSettings::default(),
+                content: crate::ContentSettings::default(),
+                header_auth: crate::HeaderAuth::default(),
+                oidc: None,
+                server_name: None,
+                ffmpeg: None,
+                svg_renderer: None,
+                trusted_proxies: crate::TrustedProxies::default(),
+                managed: Managed::default(),
+            },
+        )
+    }
+
+    /// A search that starts after guest access was turned off is cancelled
+    /// from the start, whatever the request's earlier check saw.
+    #[test]
+    fn a_guest_search_starting_after_the_switch_off_is_refused_and_one_in_flight_is_cancelled() {
+        let dir = std::env::temp_dir().join(format!("l64-api-test-{}", random_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("state.sqlite3")).unwrap();
+        store.insert_user_for_test("alice", false);
+        let app = app_for_test(store, &dir);
+        let alice = Principal::User("alice".into());
+        let ord = std::sync::atomic::Ordering::Relaxed;
+        let none = GuestEnd::new(None);
+        // refused outright, while a User's search is not
+        assert_eq!(
+            app.search_cancel(&Principal::Guest, &none)
+                .err()
+                .map(|e| e.code()),
+            Some("unauthenticated")
+        );
+        let user = app.search_cancel(&alice, &none).ok().unwrap();
+        assert!(!user.token().load(ord));
+        app.store.set_guest_access(true).unwrap();
+        let guest = app.search_cancel(&Principal::Guest, &none).ok().unwrap();
+        assert!(!guest.token().load(ord));
+        app.store.set_guest_access(false).unwrap();
+        app.close_guest_connections();
+        assert!(guest.token().load(ord));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Builds the non-Admin User directly in the store, so this stays a
     /// check of the Admin extractor alone.
     #[tokio::test]
@@ -1835,31 +2091,7 @@ mod tests {
         store
             .create_api_token("admin", "t", &hash_secret("admin-token"), 0)
             .unwrap();
-        let app = AppState::new(
-            store,
-            None,
-            Arc::new(crate::SystemClock),
-            Sinks {
-                log: Arc::new(|_: &str| {}),
-                audit: Arc::new(|_: &AuditRecord| {}),
-            },
-            &crate::SearchSettings::default(),
-            &crate::UpdateSettings::default(),
-            Deployment {
-                data_dir: dir.clone(),
-                secure_cookies: false,
-                base_path: crate::BasePath::default(),
-                web_app: None,
-                events: crate::EventSettings::default(),
-                content: crate::ContentSettings::default(),
-                header_auth: crate::HeaderAuth::default(),
-                oidc: None,
-                ffmpeg: None,
-                svg_renderer: None,
-                trusted_proxies: crate::TrustedProxies::default(),
-                managed: Managed::default(),
-            },
-        );
+        let app = app_for_test(store, &dir);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {

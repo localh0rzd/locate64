@@ -4,10 +4,10 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The Admin can switch guest access on and off with no restart; other Users get 403
-- [ ] With the env var set, GET reports `locked: true` and PUT answers 409 `locked`
-- [ ] Switching off closes an open guest SSE stream and an open guest streaming search
-- [ ] `server-info` works without credentials, and `guest_has_access` follows the switch and the Guest's rules
-- [ ] `sign_in_methods` lists password, and also OIDC when it is configured
+- [x] The Admin can switch guest access on and off with no restart; other Users get 403
+- [x] With the env var set, GET reports `locked: true` and PUT answers 409 `locked`
+- [x] Switching off closes an open guest SSE stream and an open guest streaming search
+- [x] `server-info` works without credentials, and `guest_has_access` follows the switch and the Guest's rules
+- [x] `sign_in_methods` lists password, and also OIDC when it is configured

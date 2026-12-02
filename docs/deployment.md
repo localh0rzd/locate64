@@ -135,6 +135,14 @@ nobody; see above.)
   five-field cron expression in UTC, e.g. `every 6h`) for automatic Updates.
   `LOCATE64_EXCLUDE` is the Global exclusion list;
   `LOCATE64_MAX_CONCURRENT_UPDATES` (default 2) limits Updates at once.
+- `LOCATE64_GUEST_ACCESS` (`on` or `off`, default off) sets guest access and
+  locks the Admin's switch (`PUT /api/v1/admin/settings/guest-access` then
+  answers 409 `locked`); without it the Admin turns it on and off in the Admin
+  API, with no restart. Turning it off at once ends everything the Guest has
+  open: event streams, searches in flight and file downloads, while signed-in
+  Users' keep running; later requests without credentials get 401.
+  `LOCATE64_SERVER_NAME` is the name `GET /api/v1/server-info` reports
+  (default: the host a request came in on).
 - Databases defined this way are stored on start; Admins can also manage
   Databases in the web app and the Admin API.
 
