@@ -466,15 +466,27 @@ async fn updates_are_audited_from_start_to_finish_and_failure() {
     assert_eq!(h.records("update.finish")[0].outcome, Outcome::Success);
 
     std::fs::remove_dir_all(&h.scan).unwrap();
-    let (s, _) = h
-        .send(
-            Method::POST,
-            "/api/v1/admin/databases/main/update",
-            Some(&admin),
-            None,
-        )
-        .await;
-    assert_eq!(s, 202);
+    // `update.finish` is written before the Database's reservation is let
+    // go, so the next Update may still be refused for a moment
+    support::until("the second Update was accepted", || async {
+        let (s, body) = h
+            .send(
+                Method::POST,
+                "/api/v1/admin/databases/main/update",
+                Some(&admin),
+                None,
+            )
+            .await;
+        match s {
+            202 => true,
+            409 => {
+                assert_eq!(body["code"], "update_already_running", "{body}");
+                false
+            }
+            _ => panic!("unexpected status {s}: {body}"),
+        }
+    })
+    .await;
     support::until("!h.records(\"update.fail\").is_empty()", || async {
         !h.records("update.fail").is_empty()
     })

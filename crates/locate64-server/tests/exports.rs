@@ -500,17 +500,41 @@ async fn chunks_are_private_immutable_and_cached_by_their_hash() {
     assert_eq!(r.status(), 404);
 }
 
+/// Holds export builds until opened. Opens on drop too, so a failed
+/// assertion cannot leave a build thread waiting and hang the runtime's
+/// shutdown.
+struct Gate(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+impl Gate {
+    fn held() -> (Gate, ExportHook) {
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let waiting = gate.clone();
+        let hook = ExportHook(Arc::new(move |_| {
+            let (open, changed) = &*waiting;
+            let mut open = open.lock().unwrap();
+            while !*open {
+                open = changed.wait(open).unwrap();
+            }
+        }));
+        (Gate(gate), hook)
+    }
+
+    fn open(&self) {
+        let (open, changed) = &*self.0;
+        *open.lock().unwrap() = true;
+        changed.notify_all();
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.open();
+    }
+}
+
 #[tokio::test]
 async fn concurrent_first_requests_for_one_pair_build_the_export_once() {
-    let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-    let gate = release.clone();
-    let held = ExportHook(Arc::new(move |_| {
-        let (open, changed) = &*gate;
-        let mut open = open.lock().unwrap();
-        while !*open {
-            open = changed.wait(open).unwrap();
-        }
-    }));
+    let (release, held) = Gate::held();
     let h = harness_with(SearchSettings {
         before_export_build: Some(held),
         ..SearchSettings::default()
@@ -533,12 +557,12 @@ async fn concurrent_first_requests_for_one_pair_build_the_export_once() {
         h.requests.load(Ordering::SeqCst) == waiting
     })
     .await;
+    support::until("the build started", || async {
+        h.builds.load(Ordering::SeqCst) == 1
+    })
+    .await;
     assert_eq!(h.builds.load(Ordering::SeqCst), 1);
-    {
-        let (open, changed) = &*release;
-        *open.lock().unwrap() = true;
-        changed.notify_all();
-    }
+    release.open();
     let mut responses = Vec::new();
     while let Some(r) = requests.join_next().await {
         responses.push(r.unwrap());
@@ -625,15 +649,7 @@ async fn the_databases_list_never_builds_an_export_and_shows_sizes_once_a_rule_s
 
 #[tokio::test]
 async fn a_build_finishes_and_is_kept_when_the_first_requester_goes_away() {
-    let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-    let gate = release.clone();
-    let held = ExportHook(Arc::new(move |_| {
-        let (open, changed) = &*gate;
-        let mut open = open.lock().unwrap();
-        while !*open {
-            open = changed.wait(open).unwrap();
-        }
-    }));
+    let (release, held) = Gate::held();
     let h = harness_with(SearchSettings {
         before_export_build: Some(held),
         ..SearchSettings::default()
@@ -653,11 +669,7 @@ async fn a_build_finishes_and_is_kept_when_the_first_requester_goes_away() {
     .await;
     first.abort();
     let _ = first.await;
-    {
-        let (open, changed) = &*release;
-        *open.lock().unwrap() = true;
-        changed.notify_all();
-    }
+    release.open();
     // the build was not lost with its requester: this one is served from it
     let list = h.list("main", &h.twin).await;
     assert_eq!(list.header().index_version, 77);
