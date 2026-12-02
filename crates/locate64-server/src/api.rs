@@ -9,6 +9,7 @@ use crate::auth::{
 };
 use crate::clock::Clock;
 use crate::error::ApiError;
+use crate::guest_limits::{ContentGrant, Limit};
 use crate::ratelimit::SignInLimiter;
 use crate::results::{ResultStore, StoredResult, VisibleSet};
 use crate::store::{
@@ -60,6 +61,9 @@ pub struct AppState {
     pub(crate) updates: crate::updates::Updates,
     pub(crate) events: crate::events::EventBus,
     pub(crate) event_streams: Arc<crate::stream::PerUserSlots>,
+    /// The Guest's per-address limits, and its open streaming searches. (Its
+    /// event streams use `event_streams`, like a User's: a tab holds one.)
+    guest_limits: Arc<crate::guest_limits::GuestLimits>,
     shutdown: watch::Sender<bool>,
     pub(crate) deployment: Deployment,
     pub(crate) thumbnails: crate::thumbnails::Thumbnails,
@@ -393,6 +397,12 @@ impl AppState {
             updates: crate::updates::Updates::new(updates),
             events: crate::events::EventBus::new(&deployment.events),
             event_streams: Arc::default(),
+            guest_limits: Arc::new(crate::guest_limits::GuestLimits::new(
+                clock.clone(),
+                settings.guest_searches_per_minute,
+                settings.guest_streams,
+                settings.guest_content_bytes_per_minute,
+            )),
             shutdown: watch::channel(false).0,
             thumbnails,
             exports: crate::exports::Exports::new(
@@ -443,6 +453,73 @@ impl AppState {
             cancel.cancel();
         }
         Ok(cancel)
+    }
+
+    /// Turns a Guest limit's refusal (`Err(seconds)`) into a 429
+    /// `rate_limited`, audited at most once a minute per address (all limits
+    /// share that).
+    fn guest_refused(&self, viewer: &Viewer, limit: Limit, seconds: u64) -> ApiError {
+        if self.should_audit(Kind::GuestRateLimited, &[viewer.pool_key()], 60) {
+            self.audit_record(
+                self.record_by(&viewer.requester(), "guest.rate_limited", limit.name())
+                    .outcome(Outcome::RateLimited),
+            );
+        }
+        ApiError::rate_limited(limit.name(), seconds)
+    }
+
+    /// Counts a new search of the Guest against its per-minute limit. A
+    /// signed-in User is never limited.
+    pub(crate) fn guest_count_search(&self, viewer: &Viewer) -> Result<(), ApiError> {
+        if viewer.principal != Principal::Guest {
+            return Ok(());
+        }
+        self.guest_limits
+            .count_search(viewer.client_ip)
+            .map_err(|s| self.guest_refused(viewer, Limit::Searches, s))
+    }
+
+    /// Refuses the Guest early when its content budget is spent, before any
+    /// work is done or audited. A User always passes.
+    pub(crate) fn guest_content_check(&self, viewer: &Viewer) -> Result<(), ApiError> {
+        if viewer.principal != Principal::Guest {
+            return Ok(());
+        }
+        self.guest_limits
+            .content_check(viewer.client_ip)
+            .map_err(|s| self.guest_refused(viewer, Limit::ContentBytes, s))
+    }
+
+    /// Admits a response of `want` bytes to the Guest (see
+    /// `GuestLimits::content_admit`); a User's costs nothing.
+    pub(crate) fn guest_content_admit(
+        &self,
+        viewer: &Viewer,
+        want: u64,
+    ) -> Result<ContentGrant, ApiError> {
+        if viewer.principal != Principal::Guest {
+            return Ok(ContentGrant::none());
+        }
+        self.guest_limits
+            .content_admit(viewer.client_ip, want)
+            .map_err(|s| self.guest_refused(viewer, Limit::ContentBytes, s))
+    }
+
+    /// A slot for one more open streaming search of the Guest at this
+    /// address, held besides its running-search slot. `None` for a User.
+    pub(crate) fn guest_stream_slot(
+        &self,
+        viewer: &Viewer,
+    ) -> Result<Option<Arc<crate::stream::SlotPermit>>, ApiError> {
+        if viewer.principal != Principal::Guest {
+            return Ok(None);
+        }
+        match self.guest_limits.stream_slot(viewer.client_ip) {
+            Some(slot) => Ok(Some(slot)),
+            // a stream ends when its client leaves, which nothing here
+            // predicts: ask for a pause that does not hammer the Server
+            None => Err(self.guest_refused(viewer, Limit::Streams, 5)),
+        }
     }
 
     /// Whether `principal` is the Guest and guest access is off (or cannot
@@ -1688,6 +1765,9 @@ async fn search(
         .searches
         .acquire(&user.pool_key(), app.max_searches_per_user)
         .ok_or_else(|| ApiError::too_many_searches(app.max_searches_per_user))?;
+    // a new search counts once, here; page fetches are another endpoint, and
+    // a search that turns into a stream is not counted again
+    app.guest_count_search(&user)?;
     let prepared = {
         let app = app.clone();
         let owner = user.owner().to_string();
@@ -1746,11 +1826,15 @@ async fn search(
             None if app.guest_gone(&user.principal) || end.has_fired() => {
                 Err(ApiError::unauthenticated())
             }
-            None => stream_response(app, &req, prepared, slot, &user.principal, end),
+            None => {
+                let guest = app.guest_stream_slot(&user)?;
+                stream_response(app, &req, prepared, (slot, guest), &user.principal, end)
+            }
         };
     }
 
-    stream_response(app, &req, prepared, slot, &user.principal, end)
+    let guest = app.guest_stream_slot(&user)?;
+    stream_response(app, &req, prepared, (slot, guest), &user.principal, end)
 }
 
 /// Starts the stream's evaluation and answers with its body.
@@ -1758,7 +1842,10 @@ fn stream_response(
     app: Arc<AppState>,
     req: &SearchRequest,
     prepared: Arc<Prepared>,
-    permit: Arc<crate::stream::SlotPermit>,
+    (running, guest): (
+        Arc<crate::stream::SlotPermit>,
+        Option<Arc<crate::stream::SlotPermit>>,
+    ),
     principal: &Principal,
     mut end: GuestEnd,
 ) -> Result<Response, ApiError> {
@@ -1777,8 +1864,11 @@ fn stream_response(
         "index_versions": prepared.index_versions,
     });
     let max_hits = app.max_hits;
+    // the Guest's stream slot is also held by the body, so a stream whose
+    // evaluation is done but whose lines are unread is still open
+    let held = guest.clone();
     tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+        let _permits = (running, guest);
         run_stream(
             &app,
             &prepared,
@@ -1798,6 +1888,7 @@ fn stream_response(
         axum::body::Body::from_stream(LineStream {
             rx,
             _cancel: cancel,
+            _held: held,
         }),
     )
         .into_response())

@@ -130,6 +130,8 @@ impl Drop for CancelOnDrop {
 pub struct LineStream {
     pub rx: mpsc::Receiver<Bytes>,
     pub _cancel: CancelOnDrop,
+    /// A slot that stays taken until the body is dropped.
+    pub _held: Option<Arc<SlotPermit>>,
 }
 
 impl futures_core::Stream for LineStream {

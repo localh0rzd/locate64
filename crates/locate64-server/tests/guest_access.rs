@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use support::CSRF;
 
 const BIG: usize = 8 * 1024 * 1024;
+const HUGE: u64 = 256 << 20;
 const HEADER: &str = "Remote-User";
 
 struct Harness {
@@ -42,6 +43,15 @@ struct Opts {
     server_name: Option<&'static str>,
     /// Adds `/r/big.bin`, 8 MiB, to the index and the scan directory.
     big_file: bool,
+    /// Whether the test client is a trusted proxy, so that `X-Forwarded-For`
+    /// sets the client address (the default).
+    trusted: bool,
+    /// Adds `/r/pic.png`, a 600x600 image, to the index and the scan directory.
+    image: bool,
+    /// Adds `/r/huge.bin`, a sparse 256 MiB file.
+    huge_file: bool,
+    /// Adds `/r/empty.bin`, a file with no bytes.
+    empty_file: bool,
 }
 
 impl Default for Opts {
@@ -55,6 +65,10 @@ impl Default for Opts {
             oidc: false,
             server_name: None,
             big_file: false,
+            trusted: true,
+            image: false,
+            huge_file: false,
+            empty_file: false,
         }
     }
 }
@@ -94,6 +108,29 @@ async fn harness(opts: Opts) -> Harness {
     if opts.big_file {
         std::fs::write(scan.join("big.bin"), vec![7u8; BIG]).unwrap();
         entries.push(common::file("/r/big.bin", BIG as u64, 2));
+    }
+    if opts.huge_file {
+        let f = std::fs::File::create(scan.join("huge.bin")).unwrap();
+        f.set_len(HUGE).unwrap();
+        entries.push(common::file("/r/huge.bin", HUGE, 2));
+    }
+    if opts.empty_file {
+        std::fs::write(scan.join("empty.bin"), b"").unwrap();
+        entries.push(common::file("/r/empty.bin", 0, 2));
+    }
+    if opts.image {
+        let img = image::RgbImage::from_fn(600, 600, |x, y| {
+            image::Rgb([
+                (x / 3 % 256) as u8,
+                (y / 3 % 256) as u8,
+                ((x + y) / 5 % 256) as u8,
+            ])
+        });
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let png = png.into_inner();
+        entries.push(common::file("/r/pic.png", png.len() as u64, 2));
+        std::fs::write(scan.join("pic.png"), png).unwrap();
     }
     std::fs::write(&index, common::bytes_of(entries, None)).unwrap();
     let users = [
@@ -139,8 +176,10 @@ async fn harness(opts: Opts) -> Harness {
     };
     // the test client is a trusted proxy, so `X-Forwarded-For` sets the
     // client address
-    options.trusted_proxies =
-        TrustedProxies::new(vec![TrustedProxy::parse("127.0.0.0/8").unwrap()]);
+    if opts.trusted {
+        options.trusted_proxies =
+            TrustedProxies::new(vec![TrustedProxy::parse("127.0.0.0/8").unwrap()]);
+    }
     if let Some(search) = opts.search {
         options.search = search;
     }
@@ -1306,4 +1345,778 @@ async fn the_environment_and_the_seed_file_state_guest_access_and_the_server_nam
         .await
         .unwrap();
     assert_eq!(r.json::<Value>().await.unwrap()["name"], "Mirror");
+}
+
+// ---- per-address rate limits (guest-access/03) ----
+
+/// Search settings with the Guest's three limits (0 is off); streaming
+/// searches only start after a second, so that searches here are paged.
+fn limits(searches: u64, streams: usize, bytes: u64) -> locate64_server::SearchSettings {
+    locate64_server::SearchSettings {
+        guest_searches_per_minute: searches,
+        guest_streams: streams,
+        guest_content_bytes_per_minute: bytes,
+        ..Default::default()
+    }
+}
+
+fn with_limits(searches: u64, streams: usize, bytes: u64) -> Opts {
+    Opts {
+        search: Some(limits(searches, streams, bytes)),
+        big_file: true,
+        ..on()
+    }
+}
+
+impl Harness {
+    /// A request as the Guest from `from` (an `X-Forwarded-For` address), or
+    /// as a User with `token`.
+    fn req(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        from: Option<&str>,
+        token: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let mut r = self.http.request(method, self.url(path));
+        if let Some(from) = from {
+            r = r.header("x-forwarded-for", from);
+        }
+        if let Some(t) = token {
+            r = r.bearer_auth(t);
+        }
+        r
+    }
+
+    async fn search_from(&self, from: &str, token: Option<&str>) -> reqwest::Response {
+        self.req(reqwest::Method::POST, "/api/v1/search", Some(from), token)
+            .json(&json!({"query": "*"}))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn get_from(&self, path: &str, from: &str, token: Option<&str>) -> reqwest::Response {
+        self.req(reqwest::Method::GET, path, Some(from), token)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    fn rate_limit_lines(&self) -> Vec<Value> {
+        self.audit
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| serde_json::from_str::<Value>(&r.to_json_line()).unwrap())
+            .filter(|l| l["action"] == "guest.rate_limited")
+            .collect()
+    }
+}
+
+/// The 429 a limit answers: its `rate_limited` code, the limit it names and
+/// a `Retry-After` in whole seconds of at least 1. Returns that wait.
+async fn assert_rate_limited(r: reqwest::Response, limit: &str) -> u64 {
+    assert_eq!(r.status(), 429);
+    let wait: u64 = r.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(wait >= 1, "Retry-After {wait}");
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["code"], "rate_limited", "{body}");
+    assert_eq!(body["args"]["limit"], limit, "{body}");
+    wait
+}
+
+const ADDR: &str = "198.51.100.1";
+
+#[tokio::test]
+async fn the_search_limit_trips_at_its_threshold_and_recovers_on_the_clock() {
+    let h = harness(with_limits(3, 0, 0)).await;
+    h.allow_guest(None, "metadata").await;
+    for _ in 0..3 {
+        assert_eq!(h.search_from(ADDR, None).await.status(), 200);
+    }
+    h.clock.advance(std::time::Duration::from_secs(20));
+    let wait = assert_rate_limited(h.search_from(ADDR, None).await, "searches").await;
+    assert_eq!(wait, 40, "the window ends a minute after its first search");
+    // a refused search stays refused until the window ends
+    h.clock.advance(std::time::Duration::from_secs(39));
+    assert_eq!(h.search_from(ADDR, None).await.status(), 429);
+    h.clock.advance(std::time::Duration::from_secs(1));
+    for _ in 0..3 {
+        assert_eq!(h.search_from(ADDR, None).await.status(), 200);
+    }
+    assert_eq!(h.search_from(ADDR, None).await.status(), 429);
+}
+
+#[tokio::test]
+async fn page_fetches_of_a_kept_result_do_not_count_as_searches() {
+    let h = harness(with_limits(1, 0, 0)).await;
+    h.allow_guest(None, "metadata").await;
+    let first: Value = h.search_from(ADDR, None).await.json().await.unwrap();
+    let id = first["result_id"].as_str().unwrap().to_string();
+    for _ in 0..5 {
+        let r = h
+            .get_from(&format!("/api/v1/search/{id}?offset=0"), ADDR, None)
+            .await;
+        assert_eq!(r.status(), 200);
+    }
+    assert_eq!(h.search_from(ADDR, None).await.status(), 429);
+}
+
+#[tokio::test]
+async fn closing_a_stream_frees_the_guests_slot_for_the_next_one() {
+    let h = holding_streams(0, 1, std::time::Duration::ZERO).await;
+    let mut first = h.open_stream(None).await;
+    assert_eq!(first.status(), 200);
+    first.chunk().await.unwrap().unwrap();
+    // the one stream slot of this address is taken
+    assert_rate_limited(h.open_stream(None).await, "streams").await;
+    // other addresses have their own
+    let other = h.open_stream_from("198.51.100.2", None).await;
+    assert_eq!(other.status(), 200);
+    // only the client closing the connection frees it: the search itself
+    // never ends
+    drop(first);
+    support::until("the closed stream's slot was freed", || async {
+        h.open_stream(None).await.status() == 200
+    })
+    .await;
+    drop(other);
+}
+
+#[tokio::test]
+async fn a_search_refused_a_stream_slot_after_its_paged_phase_is_turned_away() {
+    // the production path: paged for the threshold, then no slot to stream in
+    let h = holding_streams(0, 1, std::time::Duration::from_millis(1)).await;
+    let first = h.open_stream(None).await;
+    assert_eq!(first.status(), 200);
+    assert!(
+        first.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .contains("ndjson")
+    );
+    assert_rate_limited(h.open_stream(None).await, "streams").await;
+    drop(first);
+    support::until("the closed stream's slot was freed", || async {
+        h.open_stream(None).await.status() == 200
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_search_that_becomes_a_stream_counts_as_one_search() {
+    let h = harness(Opts {
+        search: Some(locate64_server::SearchSettings {
+            stream_threshold: std::time::Duration::ZERO,
+            ..limits(2, 0, 0)
+        }),
+        ..on()
+    })
+    .await;
+    h.allow_guest(None, "metadata").await;
+    for _ in 0..2 {
+        let r = h
+            .req(reqwest::Method::POST, "/api/v1/search", Some(ADDR), None)
+            .json(&json!({"query": "*", "stream": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(
+            r.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .contains("ndjson")
+        );
+        r.bytes().await.unwrap();
+    }
+    assert_rate_limited(h.search_from(ADDR, None).await, "searches").await;
+}
+
+#[tokio::test]
+async fn open_event_streams_do_not_use_up_streaming_search_slots() {
+    // two tabs hold an event stream each; the default of 2 streaming
+    // searches is untouched
+    let h = harness(Opts {
+        search: Some(locate64_server::SearchSettings {
+            stream_threshold: std::time::Duration::ZERO,
+            ..limits(0, 2, 0)
+        }),
+        ..on()
+    })
+    .await;
+    h.allow_guest(None, "metadata").await;
+    let tab1 = h.get_from("/api/v1/events", ADDR, None).await;
+    let tab2 = h.get_from("/api/v1/events", ADDR, None).await;
+    assert_eq!((tab1.status().as_u16(), tab2.status().as_u16()), (200, 200));
+    for _ in 0..3 {
+        let r = h
+            .req(reqwest::Method::POST, "/api/v1/search", Some(ADDR), None)
+            .json(&json!({"query": "*", "stream": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        r.bytes().await.unwrap();
+    }
+    drop((tab1, tab2));
+}
+
+const BIG_PATH: &str = "/api/v1/databases/main/content?path=/r/big.bin";
+const TOP_PATH: &str = "/api/v1/databases/main/content?path=/r/top.bin";
+const HUGE_PATH: &str = "/api/v1/databases/main/content?path=/r/huge.bin";
+
+impl Harness {
+    async fn range_from(&self, path: &str, range: &str) -> reqwest::Response {
+        self.req(reqwest::Method::GET, path, Some(ADDR), None)
+            .header("range", range)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn head_from(&self, path: &str) -> reqwest::Response {
+        self.req(reqwest::Method::HEAD, path, Some(ADDR), None)
+            .send()
+            .await
+            .unwrap()
+    }
+}
+
+/// Reads `n` bytes or more of a body, then returns how many it read.
+async fn read_at_least(r: &mut reqwest::Response, n: usize) -> usize {
+    let mut got = 0;
+    while got < n {
+        match r.chunk().await.unwrap() {
+            Some(c) => got += c.len(),
+            None => break,
+        }
+    }
+    got
+}
+
+#[tokio::test]
+async fn the_content_limit_covers_downloads_and_previews() {
+    // 10 MiB a minute: the first 8 MiB file fits; the second is let in on
+    // what is left (2 MiB) and overdraws; the third waits
+    let h = harness(with_limits(0, 0, 10 << 20)).await;
+    h.allow_guest(None, "content").await;
+    let r = h.get_from(BIG_PATH, ADDR, None).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.bytes().await.unwrap().len(), BIG);
+    h.clock.advance(std::time::Duration::from_secs(5));
+    let r = h.get_from(BIG_PATH, ADDR, None).await;
+    assert_eq!(r.status(), 200, "budget was left, so it is let in");
+    assert_eq!(r.bytes().await.unwrap().len(), BIG, "and never cut");
+    let wait = assert_rate_limited(h.get_from(BIG_PATH, ADDR, None).await, "content_bytes").await;
+    assert_eq!(wait, 55);
+    assert_rate_limited(h.get_from(TOP_PATH, ADDR, None).await, "content_bytes").await;
+    // another address has its own budget
+    let r = h.get_from(BIG_PATH, "198.51.100.9", None).await;
+    assert_eq!(r.status(), 200);
+    drop(r);
+    // recovered on the clock
+    h.clock.advance(std::time::Duration::from_secs(55));
+    let r = h.get_from(BIG_PATH, ADDR, None).await;
+    assert_eq!(r.status(), 200);
+    drop(r);
+}
+
+#[tokio::test]
+async fn previews_are_charged_by_their_size_and_refused_once_the_budget_is_spent() {
+    let h = harness(with_limits(0, 0, 10)).await;
+    h.allow_guest(None, "content").await;
+    let preview = "/api/v1/databases/main/preview?path=/r/pub/a.bin";
+    // the first preview is bigger than the whole budget but is let through
+    // (nothing was used), and spends it
+    assert_eq!(h.get_from(preview, ADDR, None).await.status(), 200);
+    assert_rate_limited(h.get_from(preview, ADDR, None).await, "content_bytes").await;
+    h.clock.advance(std::time::Duration::from_secs(60));
+    assert_eq!(h.get_from(preview, ADDR, None).await.status(), 200);
+}
+
+#[tokio::test]
+async fn previews_asked_at_once_cannot_slip_past_a_nearly_spent_budget() {
+    let h = harness(with_limits(0, 0, 10)).await;
+    h.allow_guest(None, "content").await;
+    let preview = "/api/v1/databases/main/preview?path=/r/pub/a.bin";
+    let get = || h.get_from(preview, ADDR, None);
+    let (a, b, c, d, e, f) = tokio::join!(get(), get(), get(), get(), get(), get());
+    let all = [a, b, c, d, e, f];
+    let ok = all.iter().filter(|r| r.status() == 200).count();
+    let refused = all.iter().filter(|r| r.status() == 429).count();
+    assert_eq!((ok, refused), (1, 5));
+}
+
+#[tokio::test]
+async fn a_file_bigger_than_the_whole_budget_downloads_once_per_window() {
+    let h = harness(with_limits(0, 0, 1 << 20)).await;
+    h.allow_guest(None, "content").await;
+    let r = h.get_from(BIG_PATH, ADDR, None).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.bytes().await.unwrap().len(), BIG);
+    // the budget is overdrawn: even a small file waits for the next window
+    assert_rate_limited(h.get_from(TOP_PATH, ADDR, None).await, "content_bytes").await;
+    h.clock.advance(std::time::Duration::from_secs(60));
+    assert_eq!(h.get_from(TOP_PATH, ADDR, None).await.status(), 200);
+}
+
+#[tokio::test]
+async fn downloads_started_together_share_one_budget() {
+    // 10 MiB: the first reserves 8, the second the 2 that are left, and a
+    // third finds it spent, however slowly the bodies are read
+    let h = harness(with_limits(0, 0, 10 << 20)).await;
+    h.allow_guest(None, "content").await;
+    let first = h.get_from(BIG_PATH, ADDR, None).await;
+    let second = h.get_from(BIG_PATH, ADDR, None).await;
+    assert_eq!(
+        (first.status().as_u16(), second.status().as_u16()),
+        (200, 200)
+    );
+    assert_rate_limited(h.get_from(BIG_PATH, ADDR, None).await, "content_bytes").await;
+    drop((first, second));
+}
+
+#[tokio::test]
+async fn range_requests_are_charged_for_the_bytes_they_get_and_head_for_none() {
+    let h = harness(with_limits(0, 0, 10 << 20)).await;
+    h.allow_guest(None, "content").await;
+    // HEAD sends no bytes and costs none, however often it is asked
+    for _ in 0..5 {
+        assert_eq!(h.head_from(BIG_PATH).await.status(), 200);
+    }
+    // small ranges cost their length: 20 of them are far under 10 MiB
+    for _ in 0..20 {
+        let r = h.range_from(BIG_PATH, "bytes=0-999").await;
+        assert_eq!(r.status(), 206);
+        assert_eq!(r.bytes().await.unwrap().len(), 1000);
+    }
+    // 20 KB used: the whole file still fits (8 MiB of 10)
+    let r = h.get_from(BIG_PATH, ADDR, None).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.bytes().await.unwrap().len(), BIG);
+    // under 2 MiB are left: a 4 MiB range is let in on them and overdraws
+    let r = h.range_from(BIG_PATH, "bytes=0-4194303").await;
+    assert_eq!(r.status(), 206);
+    assert_eq!(r.bytes().await.unwrap().len(), 4 << 20);
+    // now it is spent: ranges and HEAD alike are refused
+    assert_rate_limited(h.range_from(BIG_PATH, "bytes=0-9").await, "content_bytes").await;
+    assert_eq!(h.head_from(BIG_PATH).await.status(), 429);
+}
+
+#[tokio::test]
+async fn head_is_refused_once_the_budget_is_spent() {
+    let h = harness(with_limits(0, 0, 1000)).await;
+    h.allow_guest(None, "content").await;
+    let r = h.get_from(BIG_PATH, ADDR, None).await; // overdraws
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.bytes().await.unwrap().len(), BIG);
+    let r = h.head_from(BIG_PATH).await;
+    assert_eq!(r.status(), 429);
+    assert!(r.headers().contains_key("retry-after"));
+}
+
+#[tokio::test]
+async fn an_abandoned_range_gives_back_what_it_reserved_but_did_not_send() {
+    // 64 MiB are reserved for a range of the 256 MiB sparse file, a little
+    // is read, and the client goes away: the unsent rest is given back
+    let h = harness(Opts {
+        huge_file: true,
+        ..with_limits(0, 0, 64 << 20)
+    })
+    .await;
+    h.allow_guest(None, "content").await;
+    let mut r = h.range_from(HUGE_PATH, "bytes=0-").await;
+    assert_eq!(r.status(), 206);
+    assert!(read_at_least(&mut r, 1).await > 0);
+    drop(r);
+    support::until("the unsent reservation was given back", || async {
+        h.range_from(HUGE_PATH, "bytes=0-0").await.status() == 206
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn bytes_sent_after_the_window_turned_are_charged_to_the_new_window() {
+    // a 1 MiB budget; the 256 MiB file overdraws it as it is read
+    let h = harness(Opts {
+        huge_file: true,
+        ..with_limits(0, 0, 1 << 20)
+    })
+    .await;
+    h.allow_guest(None, "content").await;
+    let mut r = h.get_from(HUGE_PATH, ADDR, None).await;
+    assert_eq!(r.status(), 200);
+    assert!(read_at_least(&mut r, 1).await > 0);
+    h.clock.advance(std::time::Duration::from_secs(60));
+    // the rest is read in the next window and is charged to it
+    assert!(read_at_least(&mut r, 32 << 20).await >= 32 << 20);
+    assert_rate_limited(h.get_from(TOP_PATH, ADDR, None).await, "content_bytes").await;
+    drop(r);
+}
+
+#[tokio::test]
+async fn an_unsatisfiable_range_costs_nothing_and_an_empty_file_costs_nothing() {
+    let h = harness(Opts {
+        empty_file: true,
+        ..with_limits(0, 0, 1)
+    })
+    .await;
+    h.allow_guest(None, "content").await;
+    let empty = "/api/v1/databases/main/content?path=/r/empty.bin";
+    for _ in 0..3 {
+        assert_eq!(
+            h.range_from(BIG_PATH, "bytes=99999999-").await.status(),
+            416
+        );
+        let r = h.get_from(empty, ADDR, None).await;
+        assert_eq!(r.status(), 200);
+        assert!(r.bytes().await.unwrap().is_empty());
+    }
+    // spending the budget refuses both, as it refuses everything
+    let r = h.get_from(BIG_PATH, ADDR, None).await;
+    assert_eq!(r.bytes().await.unwrap().len(), BIG);
+    assert_rate_limited(
+        h.range_from(BIG_PATH, "bytes=99999999-").await,
+        "content_bytes",
+    )
+    .await;
+    assert_rate_limited(h.get_from(empty, ADDR, None).await, "content_bytes").await;
+}
+
+#[tokio::test]
+async fn a_refused_download_is_not_audited_as_a_read() {
+    let h = harness(with_limits(0, 0, 1)).await;
+    h.allow_guest(None, "content").await;
+    let reads = |h: &Harness| {
+        h.audit
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| serde_json::from_str::<Value>(&r.to_json_line()).unwrap())
+            .filter(|l| l["action"] == "content.read")
+            .count()
+    };
+    let before = reads(&h);
+    let r = h.get_from(BIG_PATH, ADDR, None).await;
+    assert_eq!(r.bytes().await.unwrap().len(), BIG);
+    assert_eq!(reads(&h), before + 1);
+    assert_rate_limited(h.get_from(BIG_PATH, ADDR, None).await, "content_bytes").await;
+    assert_eq!(reads(&h), before + 1, "a refused request read nothing");
+}
+
+#[tokio::test]
+async fn two_addresses_have_separate_budgets_and_an_ipv6_64_shares_one() {
+    let h = harness(with_limits(1, 0, 0)).await;
+    h.allow_guest(None, "metadata").await;
+    assert_eq!(h.search_from("198.51.100.1", None).await.status(), 200);
+    assert_eq!(h.search_from("198.51.100.1", None).await.status(), 429);
+    assert_eq!(h.search_from("198.51.100.2", None).await.status(), 200);
+    // one /64 is one address, however its hosts differ
+    assert_eq!(h.search_from("2001:db8:0:1::1", None).await.status(), 200);
+    assert_eq!(h.search_from("2001:db8:0:1::2", None).await.status(), 429);
+    assert_eq!(
+        h.search_from("2001:db8:0:1:ffff::9", None).await.status(),
+        429
+    );
+    // the next /64 is another
+    assert_eq!(h.search_from("2001:db8:0:2::1", None).await.status(), 200);
+}
+
+#[tokio::test]
+async fn x_forwarded_for_counts_only_from_a_trusted_proxy() {
+    // the client is not a trusted proxy: it cannot pick its address, so
+    // changing the header buys no new budget
+    let h = harness(Opts {
+        trusted: false,
+        ..with_limits(1, 0, 0)
+    })
+    .await;
+    h.allow_guest(None, "metadata").await;
+    assert_eq!(h.search_from("198.51.100.1", None).await.status(), 200);
+    assert_eq!(h.search_from("198.51.100.2", None).await.status(), 429);
+    assert_eq!(h.search_from("203.0.113.7", None).await.status(), 429);
+    // and the audit line names the connection's address, not the header's
+    let lines = h.rate_limit_lines();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["client_ip"], "127.0.0.1");
+}
+
+#[tokio::test]
+async fn a_signed_in_user_is_not_limited_by_the_guest_limits() {
+    let h = harness(with_limits(1, 1, 1)).await;
+    h.allow_guest(None, "content").await;
+    let big = "/api/v1/databases/main/content?path=/r/big.bin";
+    // the Guest is limited on every kind of limit, from this very address
+    assert_eq!(h.search_from(ADDR, None).await.status(), 200);
+    assert_eq!(h.search_from(ADDR, None).await.status(), 429);
+    let r = h.get_from(big, ADDR, None).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.bytes().await.unwrap().len(), BIG);
+    assert_eq!(h.get_from(big, ADDR, None).await.status(), 429);
+    // alice, from the same address, is not
+    for _ in 0..3 {
+        assert_eq!(h.search_from(ADDR, Some(&h.alice)).await.status(), 200);
+        let r = h.get_from(big, ADDR, Some(&h.alice)).await;
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.bytes().await.unwrap().len(), BIG);
+    }
+}
+
+#[tokio::test]
+async fn rate_limit_audit_lines_are_one_a_minute_per_address() {
+    let h = harness(with_limits(1, 0, 0)).await;
+    h.allow_guest(None, "metadata").await;
+    h.audit.lock().unwrap().clear();
+    assert_eq!(h.search_from(ADDR, None).await.status(), 200);
+    for _ in 0..5 {
+        assert_eq!(h.search_from(ADDR, None).await.status(), 429);
+    }
+    let lines = h.rate_limit_lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["guest"], true);
+    assert_eq!(lines[0]["user"], Value::Null);
+    assert_eq!(lines[0]["client_ip"], ADDR);
+    assert_eq!(lines[0]["outcome"], "rate_limited");
+    assert_eq!(lines[0]["detail"], Value::Null);
+    // another address has its own line
+    assert_eq!(h.search_from("198.51.100.2", None).await.status(), 200);
+    assert_eq!(h.search_from("198.51.100.2", None).await.status(), 429);
+    assert_eq!(h.rate_limit_lines().len(), 2);
+    // still quiet 59 s later, then written again
+    h.clock.advance(std::time::Duration::from_secs(59));
+    assert_eq!(h.search_from(ADDR, None).await.status(), 429);
+    assert_eq!(h.rate_limit_lines().len(), 2);
+    h.clock.advance(std::time::Duration::from_secs(1));
+    assert_eq!(h.search_from(ADDR, None).await.status(), 200);
+    assert_eq!(h.search_from(ADDR, None).await.status(), 429);
+    assert_eq!(h.rate_limit_lines().len(), 3);
+}
+
+#[tokio::test]
+async fn a_limit_of_zero_switches_that_limit_off() {
+    let h = harness(with_limits(0, 0, 0)).await;
+    h.allow_guest(None, "content").await;
+    let big = "/api/v1/databases/main/content?path=/r/big.bin";
+    for _ in 0..70 {
+        assert_eq!(h.search_from(ADDR, None).await.status(), 200);
+    }
+    for _ in 0..3 {
+        let r = h.get_from(big, ADDR, None).await;
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.bytes().await.unwrap().len(), BIG);
+    }
+    assert!(h.rate_limit_lines().is_empty());
+}
+
+#[tokio::test]
+async fn the_limits_have_defaults_and_are_read_and_checked_like_the_other_settings() {
+    let none = |_: &str| None;
+    let o = ServerOptions::resolve(None, &none).unwrap();
+    assert_eq!(
+        (
+            o.search.guest_searches_per_minute,
+            o.search.guest_streams,
+            o.search.guest_content_bytes_per_minute
+        ),
+        (60, 2, 256 << 20)
+    );
+    let env = |k: &str| match k {
+        "LOCATE64_GUEST_SEARCHES_PER_MINUTE" => Some("5".to_string()),
+        "LOCATE64_GUEST_STREAMS" => Some("0".to_string()),
+        _ => None,
+    };
+    let file =
+        "guest_searches_per_minute = 9\nguest_streams = 4\nguest_content_bytes_per_minute = 1000\n";
+    let o = ServerOptions::resolve(Some(file), &env).unwrap();
+    assert_eq!(
+        (
+            o.search.guest_searches_per_minute,
+            o.search.guest_streams,
+            o.search.guest_content_bytes_per_minute
+        ),
+        (5, 0, 1000),
+        "the variable wins over the file; 0 is allowed"
+    );
+    for (name, key) in [
+        (
+            "LOCATE64_GUEST_SEARCHES_PER_MINUTE",
+            "guest_searches_per_minute",
+        ),
+        ("LOCATE64_GUEST_STREAMS", "guest_streams"),
+        (
+            "LOCATE64_GUEST_CONTENT_BYTES_PER_MINUTE",
+            "guest_content_bytes_per_minute",
+        ),
+    ] {
+        for bad in ["-1", "many", "1.5"] {
+            let env = |k: &str| (k == name).then(|| bad.to_string());
+            assert!(
+                ServerOptions::resolve(None, &env).is_err(),
+                "{name}={bad:?}"
+            );
+        }
+        for bad in ["\"x\"", "-3", "true"] {
+            let file = format!("{key} = {bad}\n");
+            assert!(ServerOptions::resolve(Some(&file), &none).is_err(), "{key}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn thumbnails_are_charged_to_the_guests_content_budget() {
+    let h = harness(Opts {
+        image: true,
+        ..with_limits(0, 0, 1)
+    })
+    .await;
+    h.allow_guest(None, "content").await;
+    let thumb = "/api/v1/databases/main/thumbnail?path=/r/pic.png&size=128";
+    // the first is bigger than the whole budget but nothing was used: it is
+    // sent, and spends the budget
+    let r = h.get_from(thumb, ADDR, None).await;
+    assert_eq!(r.status(), 200);
+    assert!(!r.bytes().await.unwrap().is_empty());
+    assert_rate_limited(h.get_from(thumb, ADDR, None).await, "content_bytes").await;
+    // a User is not charged, nor refused, from the same address
+    assert_eq!(h.get_from(thumb, ADDR, Some(&h.alice)).await.status(), 200);
+    h.clock.advance(std::time::Duration::from_secs(60));
+    assert_eq!(h.get_from(thumb, ADDR, None).await.status(), 200);
+}
+
+/// A Harness whose streaming searches stay open until the client drops
+/// them (the hook ends only on cancel; it gives up after 30 s, longer than
+/// `support::until` waits). Searches run paged for `threshold` first, held
+/// the same way, and then become streams.
+async fn holding_streams(searches: u64, streams: usize, threshold: std::time::Duration) -> Harness {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let hold = || {
+        Some(locate64_server::SearchHook(Arc::new(
+            move |cancel: &AtomicBool| {
+                for _ in 0..6000 {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            },
+        )))
+    };
+    let h = harness(Opts {
+        search: Some(locate64_server::SearchSettings {
+            stream_threshold: threshold,
+            before_paged_scan: if threshold.is_zero() { None } else { hold() },
+            before_stream_scan: hold(),
+            ..limits(searches, streams, 0)
+        }),
+        ..on()
+    })
+    .await;
+    h.allow_guest(None, "metadata").await;
+    h
+}
+
+impl Harness {
+    async fn open_stream(&self, token: Option<&str>) -> reqwest::Response {
+        self.open_stream_from(ADDR, token).await
+    }
+
+    async fn open_stream_from(&self, from: &str, token: Option<&str>) -> reqwest::Response {
+        self.req(reqwest::Method::POST, "/api/v1/search", Some(from), token)
+            .json(&json!({"query": "*", "stream": true}))
+            .send()
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_signed_in_user_holds_streaming_searches_beyond_the_guests_limit() {
+    let h = holding_streams(0, 1, std::time::Duration::ZERO).await;
+    let guest = h.open_stream(None).await;
+    assert_eq!(guest.status(), 200);
+    assert_rate_limited(h.open_stream(None).await, "streams").await;
+    // alice, from the same address, has her own per-User cap (4 by default)
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let r = h.open_stream(Some(&h.alice)).await;
+        assert_eq!(r.status(), 200);
+        held.push(r);
+    }
+}
+
+#[tokio::test]
+async fn a_streams_limit_of_zero_is_no_limit() {
+    let h = holding_streams(0, 0, std::time::Duration::ZERO).await;
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let r = h.open_stream(None).await;
+        assert_eq!(r.status(), 200);
+        held.push(r);
+    }
+}
+
+#[tokio::test]
+async fn with_no_stream_limit_the_running_search_cap_still_bounds_the_guest() {
+    let h = holding_streams(0, 0, std::time::Duration::ZERO).await;
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let r = h.open_stream(None).await;
+        assert_eq!(r.status(), 200);
+        held.push(r);
+    }
+    let r = h.open_stream(None).await;
+    assert_eq!(r.status(), 429);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["code"], "too_many_searches", "{body}");
+}
+
+#[tokio::test]
+async fn an_ipv6_64_shares_one_stream_slot() {
+    let h = holding_streams(0, 1, std::time::Duration::ZERO).await;
+    let first = h.open_stream_from("2001:db8:0:1::1", None).await;
+    assert_eq!(first.status(), 200);
+    let r = h.open_stream_from("2001:db8:0:1::2", None).await;
+    assert_rate_limited(r, "streams").await;
+    let other = h.open_stream_from("2001:db8:0:2::1", None).await;
+    assert_eq!(other.status(), 200);
+}
+
+#[tokio::test]
+async fn a_search_refused_a_stream_slot_still_counted_as_a_search() {
+    let h = holding_streams(2, 1, std::time::Duration::ZERO).await;
+    let held = h.open_stream(None).await;
+    assert_eq!(held.status(), 200);
+    assert_rate_limited(h.open_stream(None).await, "streams").await;
+    assert_rate_limited(h.search_from(ADDR, None).await, "searches").await;
+}
+
+#[tokio::test]
+async fn head_on_a_preview_or_a_thumbnail_costs_nothing() {
+    let h = harness(Opts {
+        image: true,
+        ..with_limits(0, 0, 10)
+    })
+    .await;
+    h.allow_guest(None, "content").await;
+    let preview = "/api/v1/databases/main/preview?path=/r/pub/a.bin";
+    let thumb = "/api/v1/databases/main/thumbnail?path=/r/pic.png&size=128";
+    for _ in 0..3 {
+        for path in [preview, thumb] {
+            let r = h
+                .req(reqwest::Method::HEAD, path, Some(ADDR), None)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200, "{path}");
+        }
+    }
+    // nothing was spent: the first GET is let in and spends it
+    assert_eq!(h.get_from(preview, ADDR, None).await.status(), 200);
+    assert_rate_limited(h.get_from(preview, ADDR, None).await, "content_bytes").await;
 }

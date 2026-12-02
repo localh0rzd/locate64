@@ -15,7 +15,7 @@ pub enum Outcome {
     Success,
     /// Refused or failed (a wrong password, a failed Update, ...).
     Failure,
-    /// A sign-in attempt turned away by the rate limit.
+    /// A sign-in attempt or a Guest request turned away by a rate limit.
     RateLimited,
 }
 
@@ -257,6 +257,8 @@ impl Throttle {
 pub enum Kind {
     /// Sign-ins the rate limit turned away.
     BlockedSignIn,
+    /// Guest requests the per-address rate limits turned away.
+    GuestRateLimited,
     /// Refused requests to Admin routes.
     Forbidden,
     /// Wrong setup tokens.
@@ -273,6 +275,7 @@ pub enum Kind {
 #[derive(Default)]
 pub struct Throttles {
     blocked_sign_in: Throttle,
+    guest_rate_limited: Throttle,
     forbidden: Throttle,
     setup_failure: Throttle,
     header_sign_in: Throttle,
@@ -284,6 +287,7 @@ impl Throttles {
     pub fn should_record(&self, kind: Kind, keys: &[String], now: u64, quiet: u64) -> bool {
         match kind {
             Kind::BlockedSignIn => &self.blocked_sign_in,
+            Kind::GuestRateLimited => &self.guest_rate_limited,
             Kind::Forbidden => &self.forbidden,
             Kind::SetupFailure => &self.setup_failure,
             Kind::HeaderSignIn => &self.header_sign_in,

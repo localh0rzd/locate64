@@ -95,6 +95,15 @@ impl ApiError {
             .with_retry_after(1)
     }
 
+    /// A Guest limit is used up: `limit` names it (`searches`, `streams` or
+    /// `content_bytes`) and `retry_after` is whole seconds, at least 1.
+    pub fn rate_limited(limit: &str, retry_after: u64) -> ApiError {
+        let retry_after = retry_after.max(1);
+        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited")
+            .with_args(json!({"limit": limit, "retry_after": retry_after}))
+            .with_retry_after(retry_after)
+    }
+
     pub fn not_found() -> ApiError {
         ApiError::new(StatusCode::NOT_FOUND, "not_found")
     }

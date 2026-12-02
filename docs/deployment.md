@@ -143,6 +143,21 @@ nobody; see above.)
   Users' keep running; later requests without credentials get 401.
   `LOCATE64_SERVER_NAME` is the name `GET /api/v1/server-info` reports
   (default: the host a request came in on).
+  The Guest has per-address limits (an IPv6 /64 is one address; behind a
+  proxy the address is the one `X-Forwarded-For` names, from a trusted proxy
+  only): `LOCATE64_GUEST_SEARCHES_PER_MINUTE` (default 60),
+  `LOCATE64_GUEST_STREAMS` (streaming searches open at once, default 2;
+  event streams have `LOCATE64_SSE_MAX_STREAMS_PER_USER`) and
+  `LOCATE64_GUEST_CONTENT_BYTES_PER_MINUTE` (previews, thumbnails and
+  downloads, default 268435456). `0` turns a limit off. Over a limit the
+  answer is 429 `rate_limited` with `Retry-After`; signed-in Users are never
+  limited by these. A response is served while any content budget is left, so
+  one file may overdraw it; the budget is then charged for what is sent, in
+  the minute it is sent, and a download is never cut. Bytes reserved for a
+  download the client abandons are given back. While a file larger than
+  what is left of the budget is open, it has reserved all that is left, so
+  other previews, thumbnails and downloads from that address get 429 until it
+  ends or the window does.
 - Databases defined this way are stored on start; Admins can also manage
   Databases in the web app and the Admin API.
 

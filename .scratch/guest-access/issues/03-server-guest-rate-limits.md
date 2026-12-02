@@ -9,10 +9,10 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Each limit trips at its threshold, answers 429 with `Retry-After`, and recovers when the clock moves on
-- [ ] Two addresses have independent budgets; two addresses in one IPv6 /64 share one
-- [ ] A signed-in User is not limited
-- [ ] Rate-limit audit lines are throttled to one a minute per address
-- [ ] A value of `0` disables that limit
+- [x] Each limit trips at its threshold, answers 429 with `Retry-After`, and recovers when the clock moves on
+- [x] Two addresses have independent budgets; two addresses in one IPv6 /64 share one
+- [x] A signed-in User is not limited
+- [x] Rate-limit audit lines are throttled to one a minute per address
+- [x] A value of `0` disables that limit

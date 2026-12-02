@@ -295,6 +295,7 @@ pub(crate) async fn events(
     let mut response = Response::new(Body::from_stream(LineStream {
         rx,
         _cancel: CancelOnDrop::new(),
+        _held: None,
     }));
     let h = response.headers_mut();
     h.insert(

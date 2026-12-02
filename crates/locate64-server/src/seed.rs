@@ -574,6 +574,14 @@ const MAX_THUMBNAIL_NEGATIVE_TTL_SECONDS: u64 = 30 * 24 * 3600;
 ///   `LOCATE64_MAX_CONCURRENT_SEARCHES_PER_USER` /
 ///   `max_concurrent_searches_per_user` (searches one User may have running
 ///   at once, default 4),
+///   `LOCATE64_GUEST_SEARCHES_PER_MINUTE` / `guest_searches_per_minute` (new
+///   searches one address may start per minute as the Guest, default 60),
+///   `LOCATE64_GUEST_STREAMS` / `guest_streams` (streaming searches one
+///   address may hold open at once as the Guest, default 2) and
+///   `LOCATE64_GUEST_CONTENT_BYTES_PER_MINUTE` /
+///   `guest_content_bytes_per_minute` (bytes of previews, thumbnails and
+///   downloads sent to one address per minute as the Guest, default
+///   268435456); each 0 for no limit,
 ///   `LOCATE64_VIEW_CACHE_VIEWS` / `view_cache_views` (filtered views the
 ///   Rule-set view cache keeps, default 64, at least 1; its size, entries and
 ///   evictions are on `GET /api/v1/admin/metrics`),
@@ -744,6 +752,26 @@ pub fn resolve(
         env,
     )? {
         search.max_concurrent_searches_per_user = usize::try_from(n).unwrap_or(usize::MAX);
+    }
+    if let Some(n) = take_count_or_zero(
+        &mut table,
+        "guest_searches_per_minute",
+        "LOCATE64_GUEST_SEARCHES_PER_MINUTE",
+        env,
+    )? {
+        search.guest_searches_per_minute = n;
+    }
+    if let Some(n) = take_count_or_zero(&mut table, "guest_streams", "LOCATE64_GUEST_STREAMS", env)?
+    {
+        search.guest_streams = usize::try_from(n).unwrap_or(usize::MAX);
+    }
+    if let Some(n) = take_count_or_zero(
+        &mut table,
+        "guest_content_bytes_per_minute",
+        "LOCATE64_GUEST_CONTENT_BYTES_PER_MINUTE",
+        env,
+    )? {
+        search.guest_content_bytes_per_minute = n;
     }
     if let Some(n) = take_count(
         &mut table,

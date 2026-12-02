@@ -10,11 +10,12 @@ use crate::api::{AppState, Shared};
 use crate::audit::{Kind, Outcome};
 use crate::auth::Viewer;
 use crate::error::ApiError;
+use crate::guest_limits::ContentGrant;
 use crate::stream::GuestEnd;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::Response;
 use axum::routing::get;
 use locate64_core::EntryKind;
@@ -98,22 +99,6 @@ fn audit_refusal(
     }
 }
 
-/// Audits the result of resolving a request: a served one is a success, a
-/// permission refusal a failure.
-fn audit_result<T>(
-    app: &AppState,
-    user: &Viewer,
-    action: &'static str,
-    database: &str,
-    path: &str,
-    result: &Result<T, ApiError>,
-) {
-    match result {
-        Ok(_) => audit_read(app, user, action, database, path, Outcome::Success),
-        Err(e) => audit_refusal(app, user, action, database, path, e),
-    }
-}
-
 #[derive(Deserialize)]
 struct ContentQuery {
     path: Option<String>,
@@ -135,25 +120,46 @@ async fn content(
     user: Viewer,
     Path(database): Path<String>,
     Query(q): Query<ContentQuery>,
+    method: Method,
     request_headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let path = q.path.ok_or_else(ApiError::invalid_request)?;
+    // A Guest whose budget is spent is turned away before anything is done
+    // or audited as served.
+    app.guest_content_check(&user)?;
     // subscribed before the file is opened, so a switch-off cannot fall
     // between the check and the body
     let end = app.guest_end_of(&user);
     let (owner, db, published) = (user.owner().to_string(), database.clone(), path.clone());
     let opened = blocking(&app, move |app| open_for(app, &owner, &db, &published)).await;
-    audit_result(&app, &user, "content.read", &database, &path, &opened);
-    let opened = opened?;
+    let opened = match opened {
+        Ok(opened) => opened,
+        Err(e) => {
+            audit_refusal(&app, &user, "content.read", &database, &path, &e);
+            return Err(e);
+        }
+    };
     if app.guest_gone(&user.principal) {
         return Err(ApiError::unauthenticated());
     }
-    Ok(respond(
+    let response = respond(
         opened,
         &request_headers,
         q.download.is_some_and(|d| d == "1"),
+        method == Method::HEAD,
         end,
-    ))
+        &|bytes| app.guest_content_admit(&user, bytes),
+    )?;
+    // served (admitted), so audited as served
+    audit_read(
+        &app,
+        &user,
+        "content.read",
+        &database,
+        &path,
+        Outcome::Success,
+    );
+    Ok(response)
 }
 
 #[derive(Deserialize)]
@@ -186,7 +192,9 @@ async fn thumbnail(
     user: Viewer,
     Path(database): Path<String>,
     Query(q): Query<ThumbnailQuery>,
+    method: Method,
 ) -> Result<Response, ApiError> {
+    let head = method == Method::HEAD;
     use crate::thumbnails::{Limited, Lookup};
     use locate64_core::content::THUMBNAIL_BUCKETS;
     let path = q.path.ok_or_else(ApiError::invalid_request)?;
@@ -200,6 +208,7 @@ async fn thumbnail(
         *r.status_mut() = StatusCode::NO_CONTENT;
         r
     };
+    app.guest_content_check(&user)?;
     let (owner, db, published) = (user.owner().to_string(), database.clone(), path.clone());
     let prepared = blocking(&app, move |app| {
         prepare_thumbnail(app, &owner, &db, &published, bucket)
@@ -211,7 +220,7 @@ async fn thumbnail(
     let prepared = prepared?;
     let key = match prepared {
         Prepared::None => return Ok(none()),
-        Prepared::Cached(bytes, format) => return Ok(image_response(bytes, format)),
+        Prepared::Cached(bytes, format) => return image_response(&app, &user, bytes, format, head),
         Prepared::Generate { key } => key,
     };
     // one decode per key at a time: a concurrent request for the same
@@ -227,7 +236,7 @@ async fn thumbnail(
         .await?
     };
     match cached {
-        Lookup::Hit(bytes, format) => return Ok(image_response(bytes, format)),
+        Lookup::Hit(bytes, format) => return image_response(&app, &user, bytes, format, head),
         Lookup::Failed => return Ok(none()),
         Lookup::Miss => {}
     }
@@ -252,8 +261,17 @@ async fn thumbnail(
                 };
                 match made {
                     Some((bytes, format)) => {
-                        audited(Outcome::Success);
-                        image_response(bytes, format)
+                        // admitted first: a refusal is not audited as served
+                        match image_response(&app, &user, bytes, format, head) {
+                            Ok(response) => {
+                                audited(Outcome::Success);
+                                response
+                            }
+                            Err(e) => {
+                                audited(Outcome::RateLimited);
+                                return Err(e);
+                            }
+                        }
                     }
                     None => {
                         audited(Outcome::Failure);
@@ -286,13 +304,24 @@ async fn thumbnail(
     }
 }
 
-fn image_response(bytes: Vec<u8>, format: locate64_core::content::ThumbnailFormat) -> Response {
+/// A thumbnail response; for the Guest it is admitted by its size against
+/// the content budget, and all of it counts as sent.
+fn image_response(
+    app: &AppState,
+    user: &Viewer,
+    bytes: Vec<u8>,
+    format: locate64_core::content::ThumbnailFormat,
+    head: bool,
+) -> Result<Response, ApiError> {
+    // a HEAD sends no body, so it is charged nothing
+    let sent = if head { 0 } else { bytes.len() as u64 };
+    app.guest_content_admit(user, sent)?.sent(sent);
     let mut r = Response::new(Body::from(bytes));
     r.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static(format.content_type()),
     );
-    r
+    Ok(r)
 }
 
 /// What a generation job came to.
@@ -484,20 +513,49 @@ async fn preview(
     user: Viewer,
     Path(database): Path<String>,
     Query(q): Query<PreviewQuery>,
-) -> Result<axum::Json<serde_json::Value>, ApiError> {
+    method: Method,
+) -> Result<Response, ApiError> {
+    use axum::response::IntoResponse;
     let path = q.path.ok_or_else(ApiError::invalid_request)?;
+    app.guest_content_check(&user)?;
     let (owner, db, published) = (user.owner().to_string(), database.clone(), path.clone());
     let descriptor = blocking(&app, move |app| describe(app, &owner, &db, &published)).await;
-    audit_result(
+    let descriptor = match descriptor {
+        Ok(d) => d,
+        Err(e) => {
+            audit_refusal(&app, &user, "content.preview", &database, &path, &e);
+            return Err(e);
+        }
+    };
+    let response = if user.principal == crate::auth::Principal::Guest {
+        // the body is made once to know its size, which the Guest's budget
+        // admits before it goes out; a User's is not counted
+        let body = serde_json::to_vec(&descriptor).map_err(|_| ApiError::internal())?;
+        // a HEAD sends no body, so it is charged nothing
+        let sent = if method == Method::HEAD {
+            0
+        } else {
+            body.len() as u64
+        };
+        app.guest_content_admit(&user, sent)?.sent(sent);
+        let mut r = Response::new(Body::from(body));
+        r.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        r
+    } else {
+        axum::Json(descriptor).into_response()
+    };
+    audit_read(
         &app,
         &user,
         "content.preview",
         &database,
         &path,
-        &descriptor,
+        Outcome::Success,
     );
-    let descriptor = descriptor?;
-    Ok(axum::Json(descriptor))
+    Ok(response)
 }
 
 fn describe(
@@ -964,7 +1022,19 @@ fn parse_range(value: &str, size: u64) -> RangeRequest {
     }
 }
 
-fn respond(opened: Opened, request: &HeaderMap, download: bool, end: GuestEnd) -> Response {
+/// Builds the response. `admit` is asked, once the bytes to send are known,
+/// whether they may go out (see `GuestLimits::content_admit`: a response of
+/// no bytes, which a HEAD, a 416 and an empty file all are, asks with 0, so
+/// they are refused only when the budget is spent and charge nothing); its
+/// error is the answer, and its grant is told what the body hands out.
+fn respond(
+    opened: Opened,
+    request: &HeaderMap,
+    download: bool,
+    head: bool,
+    end: GuestEnd,
+    admit: &dyn Fn(u64) -> Result<ContentGrant, ApiError>,
+) -> Result<Response, ApiError> {
     let Opened {
         file,
         size,
@@ -1011,21 +1081,27 @@ fn respond(opened: Opened, request: &HeaderMap, download: bool, end: GuestEnd) -
             (StatusCode::PARTIAL_CONTENT, start, end - start + 1)
         }
         RangeRequest::Unsatisfiable => {
-            return response
+            let _no_bytes = admit(0)?;
+            return Ok(response
                 .status(StatusCode::RANGE_NOT_SATISFIABLE)
                 .header(header::CONTENT_RANGE, format!("bytes */{size}"))
                 .header(header::CONTENT_LENGTH, 0)
                 .body(Body::empty())
-                .expect("valid response");
+                .expect("valid response"));
         }
     };
-    response
+    // a HEAD sends no body, so it costs no bytes
+    let grant = admit(if head { 0 } else { length })?;
+    let body = if head {
+        Body::empty()
+    } else {
+        Body::from_stream(FileStream::start(file, start, length, end, grant))
+    };
+    Ok(response
         .status(status)
         .header(header::CONTENT_LENGTH, length)
-        .body(Body::from_stream(FileStream::start(
-            file, start, length, end,
-        )))
-        .expect("valid response")
+        .body(body)
+        .expect("valid response"))
 }
 
 /// Bytes queued for a client that is not reading yet.
@@ -1042,7 +1118,13 @@ impl FileStream {
     /// With a Guest's `end`, the task stops reading at the switch-off, even
     /// while the client is not reading; the body then ends short, after any
     /// chunks already queued (at most `QUEUED_CHUNKS`).
-    fn start(file: File, start: u64, length: u64, mut end: GuestEnd) -> FileStream {
+    fn start(
+        file: File,
+        start: u64,
+        length: u64,
+        mut end: GuestEnd,
+        mut grant: ContentGrant,
+    ) -> FileStream {
         let (tx, rx) = mpsc::channel(QUEUED_CHUNKS);
         tokio::spawn(async move {
             let mut file = tokio::fs::File::from_std(file);
@@ -1059,7 +1141,8 @@ impl FileStream {
                     let _ = tx.send(Err(e)).await;
                     return;
                 }
-                left -= buf.len() as u64;
+                let chunk = buf.len() as u64;
+                left -= chunk;
                 tokio::select! {
                     biased;
                     () = end.fired() => return,
@@ -1067,6 +1150,7 @@ impl FileStream {
                         if sent.is_err() {
                             return;
                         }
+                        grant.sent(chunk);
                     }
                 }
             }

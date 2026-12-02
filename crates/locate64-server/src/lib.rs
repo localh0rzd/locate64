@@ -13,6 +13,7 @@ mod error;
 mod events;
 mod export_retention;
 mod exports;
+mod guest_limits;
 mod jwt;
 mod oidc;
 mod outbound;
@@ -211,8 +212,22 @@ pub struct SearchSettings {
     pub stream_threshold: std::time::Duration,
     /// Searches one User may have running at once (at least 1, counting
     /// streams until they end); further ones are refused with 429
-    /// `too_many_searches`.
+    /// `too_many_searches`. The Guest has it per address, besides
+    /// `guest_streams`.
     pub max_concurrent_searches_per_user: usize,
+    /// New searches (not page fetches) one address may start per minute as the
+    /// Guest, 0 for no limit (default 60). Signed-in Users are not limited.
+    pub guest_searches_per_minute: u64,
+    /// Streaming searches one address may hold open at once as the Guest, 0
+    /// for no limit (default 2); such a stream also counts as a running
+    /// search of `max_concurrent_searches_per_user`. Event streams are not
+    /// counted: they have `EventSettings::max_streams_per_user`.
+    pub guest_streams: usize,
+    /// Bytes of previews, thumbnails and downloads one address may be sent
+    /// per minute as the Guest, 0 for no limit (default 256 MiB). A response
+    /// is served while any budget is left and refused once it is spent; one
+    /// bigger than what is left may overdraw it, and is never cut.
+    pub guest_content_bytes_per_minute: u64,
     /// Filtered views the Rule-set view cache keeps (at least 1); the least
     /// recently used go first. Each is a filtered copy of an Index, so with
     /// many distinct Rule sets this bounds the memory (watch
@@ -257,6 +272,9 @@ impl Default for SearchSettings {
             max_stored_hits: 2_000_000,
             stream_threshold: std::time::Duration::from_secs(1),
             max_concurrent_searches_per_user: 4,
+            guest_searches_per_minute: 60,
+            guest_streams: 2,
+            guest_content_bytes_per_minute: 256 << 20,
             view_cache_views: 64,
             export_cache_bytes: 256 << 20,
             export_retained_versions: 3,
