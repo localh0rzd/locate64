@@ -397,6 +397,9 @@ pub struct Seed {
     pub exclude: Option<Vec<String>>,
     /// `exclude` came from `LOCATE64_EXCLUDE` (reported as `managed_by: env`).
     pub exclude_from_env: bool,
+    /// Guest access: `None` leaves the stored switch alone; a stated value
+    /// is made the stored one on every start.
+    pub guest_access: Option<bool>,
 }
 
 /// A User to register.

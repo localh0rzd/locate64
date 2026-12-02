@@ -45,7 +45,7 @@
 //! for the keepalive interval, counted on the Server's clock. A User may hold
 //! `max_streams_per_user` streams; more get 429 `too_many_streams`.
 use crate::api::{AppState, Shared};
-use crate::auth::AuthUser;
+use crate::auth::Viewer;
 use crate::error::ApiError;
 use crate::stream::{CancelOnDrop, LineStream};
 use axum::body::{Body, Bytes};
@@ -279,12 +279,12 @@ impl EventBus {
 
 pub(crate) async fn events(
     axum::extract::State(app): Shared,
-    user: AuthUser,
+    user: Viewer,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let permit = app
         .event_streams
-        .acquire(&user.username, app.events.max_streams)
+        .acquire(&user.pool_key(), app.events.max_streams)
         .ok_or_else(|| ApiError::too_many_streams(app.events.max_streams))?;
     // a header that is there but not ours means the client must resync
     let last_id = headers
@@ -321,13 +321,13 @@ async fn send(tx: &mpsc::Sender<Bytes>, shutdown: &mut watch::Receiver<bool>, li
 /// be replayed.
 async fn pump(
     app: Arc<AppState>,
-    user: AuthUser,
+    user: Viewer,
     last_id: Option<Option<u64>>,
     tx: mpsc::Sender<Bytes>,
     _permit: Arc<crate::stream::SlotPermit>,
 ) {
     let bus = &app.events;
-    let username = user.username.clone();
+    let owner = user.owner().to_string();
     let mut changed = bus.latest.subscribe();
     let mut shutdown = app.shutdown_signal();
     let mut cursor = match last_id {
@@ -354,7 +354,7 @@ async fn pump(
         let mut entitled: HashSet<String> = HashSet::new();
         if !details.is_empty() {
             let names: Vec<String> = details.iter().map(|d| d.database.clone()).collect();
-            if let Ok(visible) = app.visibility_of(&username, &names) {
+            if let Ok(visible) = app.visibility_of(&owner, &names) {
                 entitled = visible
                     .into_iter()
                     .filter(|(_, v)| *v == crate::access::Visibility::Full)
@@ -385,7 +385,7 @@ async fn pump(
                     let shown = match &e.database {
                         None => true,
                         Some(db) => *visible.entry(db.clone()).or_insert_with(|| {
-                            app.visibility_of(&username, std::slice::from_ref(db))
+                            app.visibility_of(&owner, std::slice::from_ref(db))
                                 .is_ok_and(|v| v.contains_key(db))
                         }),
                     };

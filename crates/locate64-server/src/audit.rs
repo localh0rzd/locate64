@@ -45,6 +45,9 @@ pub enum Actor {
     TrustedHeader(String),
     /// A User created or signed in through OIDC.
     Oidc(String),
+    /// The Guest: a request without credentials on a guest-accessible
+    /// Server.
+    Guest,
 }
 
 /// The kind of an [`Actor`], as `actor_kind` in a record.
@@ -56,6 +59,7 @@ pub enum ActorKind {
     Anonymous,
     TrustedHeader,
     Oidc,
+    Guest,
 }
 
 impl ActorKind {
@@ -67,6 +71,7 @@ impl ActorKind {
             ActorKind::Anonymous => "anonymous",
             ActorKind::TrustedHeader => "trusted_header",
             ActorKind::Oidc => "oidc",
+            ActorKind::Guest => "guest",
         }
     }
 }
@@ -80,6 +85,7 @@ impl Actor {
             Actor::Anonymous => (ActorKind::Anonymous, String::new()),
             Actor::TrustedHeader(n) => (ActorKind::TrustedHeader, n),
             Actor::Oidc(n) => (ActorKind::Oidc, n),
+            Actor::Guest => (ActorKind::Guest, String::new()),
         }
     }
 }
@@ -104,6 +110,9 @@ pub struct AuditRecord {
     /// The client's address, when the action came from a request.
     pub client_ip: Option<String>,
     pub detail: Option<String>,
+    /// `target` is something of the Guest (its Access rules), not a User
+    /// of that name.
+    pub target_guest: bool,
 }
 
 impl AuditRecord {
@@ -124,6 +133,7 @@ impl AuditRecord {
             outcome,
             client_ip: None,
             detail: None,
+            target_guest: false,
         }
     }
 
@@ -138,6 +148,12 @@ impl AuditRecord {
             Some(ip) => self.client_ip(ip),
             None => self,
         }
+    }
+
+    /// Marks the target as the Guest's own.
+    pub fn guest_target(mut self) -> AuditRecord {
+        self.target_guest = true;
+        self
     }
 
     pub fn outcome(mut self, outcome: Outcome) -> AuditRecord {
@@ -158,11 +174,18 @@ impl AuditRecord {
         o.insert("time".into(), self.time.into());
         o.insert("actor_kind".into(), self.actor_kind.as_str().into());
         o.insert("actor".into(), self.actor.clone().into());
+        if self.actor_kind == ActorKind::Guest {
+            o.insert("user".into(), serde_json::Value::Null);
+            o.insert("guest".into(), true.into());
+        }
         o.insert("action".into(), self.action.into());
         o.insert("target".into(), self.target.clone().into());
         o.insert("outcome".into(), self.outcome.as_str().into());
         if let Some(ip) = &self.client_ip {
             o.insert("client_ip".into(), ip.clone().into());
+        }
+        if self.target_guest {
+            o.insert("target_guest".into(), true.into());
         }
         if let Some(d) = &self.detail {
             o.insert("detail".into(), d.clone().into());

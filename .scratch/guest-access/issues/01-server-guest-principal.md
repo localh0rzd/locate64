@@ -4,13 +4,13 @@
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Guest access off: an anonymous search is 401, as today
-- [ ] Guest access on with no Guest rules: an anonymous search has no Hits and the Databases list is empty
-- [ ] With a Guest subtree rule, an anonymous search sees exactly that subtree and no ancestors; `content` endpoints follow the Guest's Permission
-- [ ] An invalid cookie, token or unknown trusted-header User is 401 even with guest access on
-- [ ] Tokens, account Saved searches and admin endpoints answer 401 to the Guest
-- [ ] A User named `guest` keeps their own rules and sign-in, separate from the Guest
-- [ ] Guest rules API works for the Admin and answers 403 to other Users
-- [ ] Audit lines for Guest requests carry `"guest": true` and the address
+- [x] Guest access off: an anonymous search is 401, as today
+- [x] Guest access on with no Guest rules: an anonymous search has no Hits and the Databases list is empty
+- [x] With a Guest subtree rule, an anonymous search sees exactly that subtree and no ancestors; `content` endpoints follow the Guest's Permission
+- [x] An invalid cookie, token or unknown trusted-header User is 401 even with guest access on
+- [x] Tokens, account Saved searches and admin endpoints answer 401 to the Guest
+- [x] A User named `guest` keeps their own rules and sign-in, separate from the Guest
+- [x] Guest rules API works for the Admin and answers 403 to other Users
+- [x] Audit lines for Guest requests carry `"guest": true` and the address

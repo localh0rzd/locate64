@@ -12,6 +12,9 @@ pub struct Store {
     /// Verified against when a user does not exist, so that unknown and
     /// known users cost the same time.
     dummy_hash: String,
+    /// The migration removed a User that held the Guest's reserved id;
+    /// reported once by [`Store::seed`], which has a log.
+    replaced_guest_id_holder: bool,
 }
 
 /// A failure of the store itself (as opposed to "not found").
@@ -32,9 +35,19 @@ impl From<rusqlite::Error> for StoreError {
 
 pub const ADMIN: &str = "admin";
 
+/// The internal id of the Guest's reserved row in `users`. A User name may
+/// not contain a NUL, so no User can take it.
+pub const GUEST: &str = "\u{0}guest";
+
+/// The `server_settings` key of the guest access switch (`true` or `false`).
+const GUEST_ACCESS_KEY: &str = "guest_access";
+
 /// A User name: 1 to 200 characters, no surrounding spaces.
 pub fn valid_user_name(name: &str) -> bool {
-    !name.is_empty() && name.trim() == name && name.chars().count() <= crate::auth::MAX_NAME_CHARS
+    !name.is_empty()
+        && name.trim() == name
+        && name.chars().count() <= crate::auth::MAX_NAME_CHARS
+        && !name.contains('\0')
 }
 
 pub fn hash_password(password: &str) -> Result<String, String> {
@@ -116,12 +129,13 @@ pub enum UserChanged {
 }
 
 /// The latest schema version (`PRAGMA user_version`).
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 /// Brings the database up to [`SCHEMA_VERSION`] in one immediate
 /// transaction (so two starts cannot migrate at once); the version is read
 /// again inside it, and each step bumps it.
-fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
+fn migrate(conn: &mut Connection) -> Result<bool, StoreError> {
+    let mut replaced_guest_id_holder = false;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version > SCHEMA_VERSION {
@@ -290,8 +304,23 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
              PRAGMA user_version = 10;",
         )?;
     }
+    if version < 11 {
+        // The Guest: a reserved row that cannot sign in (disabled, no
+        // password), so that its Access rules are stored like a User's.
+        // A User an older version let take the id is removed first, with
+        // everything of theirs (sessions, tokens, Saved searches, sign-in
+        // links and rules go with the row), so the Guest starts bare.
+        replaced_guest_id_holder =
+            tx.execute("DELETE FROM users WHERE name = ?1", params![GUEST])? > 0;
+        tx.execute(
+            "INSERT INTO users (name, password_hash, is_admin, disabled)
+             VALUES (?1, NULL, 0, 1)",
+            params![GUEST],
+        )?;
+        tx.execute_batch("PRAGMA user_version = 11;")?;
+    }
     tx.commit()?;
-    Ok(())
+    Ok(replaced_guest_id_holder)
 }
 
 fn to_sql(v: u64) -> i64 {
@@ -505,9 +534,11 @@ fn write_database(conn: &Connection, db: &StoredDatabase) -> Result<usize, Store
 
 fn user_exists_in(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
     Ok(conn
-        .query_row("SELECT 1 FROM users WHERE name = ?1", params![name], |_| {
-            Ok(())
-        })
+        .query_row(
+            "SELECT 1 FROM users WHERE name = ?1 AND name <> ?2",
+            params![name, GUEST],
+            |_| Ok(()),
+        )
         .optional()?
         .is_some())
 }
@@ -588,11 +619,12 @@ impl Store {
         let mut conn = Connection::open(path)?;
         // per connection, and a no-op inside a transaction, so before migrating
         conn.pragma_update(None, "foreign_keys", true)?;
-        migrate(&mut conn)?;
+        let replaced_guest_id_holder = migrate(&mut conn)?;
         let dummy_hash = hash_password("dummy password for unknown users").map_err(StoreError)?;
         Ok(Store {
             conn: Mutex::new(conn),
             dummy_hash,
+            replaced_guest_id_holder,
         })
     }
 
@@ -613,6 +645,11 @@ impl Store {
     /// seeded password to let the stored one stand.
     pub fn seed(&self, seed: &Seed, log: &crate::LogSink) -> Result<(), StartError> {
         let store_err = |e: rusqlite::Error| StartError::Store(e.to_string());
+        if self.replaced_guest_id_holder {
+            log(
+                "warning: a User held the id reserved for the Guest; it was removed with its sessions, tokens, Saved searches and rules",
+            );
+        }
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT OR IGNORE INTO users (name, password_hash, is_admin) VALUES (?1, NULL, 1)",
@@ -678,6 +715,14 @@ impl Store {
                 )
                 .map_err(store_err)?;
             }
+        }
+        if let Some(on) = seed.guest_access {
+            conn.execute(
+                "INSERT INTO server_settings (key, value) VALUES (?2, ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![on.to_string(), GUEST_ACCESS_KEY],
+            )
+            .map_err(store_err)?;
         }
         if let Some(list) = &seed.exclude {
             // a seed built in code is checked here; `resolve` checks its own earlier
@@ -797,6 +842,21 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// Whether guest access is on (off until a seed or an Admin turns it on).
+    pub fn guest_access(&self) -> Result<bool, StoreError> {
+        let text: Option<String> = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM server_settings WHERE key = ?1",
+                params![GUEST_ACCESS_KEY],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(text.as_deref() == Some("true"))
     }
 
     /// The Server's Global exclusion list (empty when none was set).
@@ -1032,9 +1092,11 @@ impl Store {
 
     pub fn list_users(&self) -> Result<Vec<UserInfo>, StoreError> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT name, is_admin, disabled FROM users ORDER BY rowid")?;
+        let mut stmt = conn.prepare(
+            "SELECT name, is_admin, disabled FROM users WHERE name <> ?1 ORDER BY rowid",
+        )?;
         let users = stmt
-            .query_map([], |r| {
+            .query_map(params![GUEST], |r| {
                 Ok(UserInfo {
                     name: r.get(0)?,
                     is_admin: r.get(1)?,
@@ -1058,8 +1120,8 @@ impl Store {
         let mut conn = self.conn.lock().unwrap();
         let disabled_in = |c: &rusqlite::Connection| -> Result<Option<bool>, StoreError> {
             Ok(c.query_row(
-                "SELECT disabled FROM users WHERE name = ?1",
-                params![name],
+                "SELECT disabled FROM users WHERE name = ?1 AND name <> ?2",
+                params![name, GUEST],
                 |r| r.get(0),
             )
             .optional()?)
@@ -1135,11 +1197,10 @@ impl Store {
 
     /// Deletes a User with their sessions, tokens, rules and Saved searches.
     pub fn delete_user(&self, name: &str) -> Result<bool, StoreError> {
-        let n = self
-            .conn
-            .lock()
-            .unwrap()
-            .execute("DELETE FROM users WHERE name = ?1", params![name])?;
+        let n = self.conn.lock().unwrap().execute(
+            "DELETE FROM users WHERE name = ?1 AND name <> ?2",
+            params![name, GUEST],
+        )?;
         Ok(n == 1)
     }
 
@@ -1227,8 +1288,9 @@ impl Store {
             .lock()
             .unwrap()
             .query_row(
-                "SELECT name, CASE WHEN disabled = 0 THEN password_hash END FROM users WHERE name = ?1",
-                params![user],
+                "SELECT name, CASE WHEN disabled = 0 THEN password_hash END FROM users
+                 WHERE name = ?1 AND name <> ?2",
+                params![user, GUEST],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
@@ -1553,13 +1615,87 @@ mod tests {
     }
 
     #[test]
+    fn migrating_to_version_11_neutralises_an_old_user_that_has_the_guests_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        {
+            let store = Store::open(&path).unwrap();
+            // as a version-10 store that once let a User take the id
+            exec(&store, "DELETE FROM users WHERE name = char(0) || 'guest'");
+            exec(
+                &store,
+                "INSERT INTO users (name, password_hash, is_admin, disabled)
+                 VALUES (char(0) || 'guest', 'x', 1, 0)",
+            );
+            store
+                .create_session(GUEST, &hash_secret("s"), 10_000)
+                .unwrap();
+            store
+                .create_api_token(GUEST, "t", &hash_secret("t"), 0)
+                .unwrap();
+            store.create_saved_search(GUEST, "n", "q", "{}", 0).unwrap();
+            store
+                .create_sign_in_link(GUEST, &hash_secret("l"), 0, 10_000)
+                .unwrap();
+            store
+                .add_rule(
+                    GUEST,
+                    &Rule {
+                        database: "main".into(),
+                        path: None,
+                        effect: Effect::Allow,
+                        permission: Permission::Content,
+                    },
+                )
+                .unwrap();
+            exec(&store, "PRAGMA user_version = 10");
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.session_user(&hash_secret("s"), 0).unwrap(), None);
+        assert_eq!(store.api_token_user(&hash_secret("t")).unwrap(), None);
+        assert!(store.list_saved_searches(GUEST).unwrap().is_empty());
+        assert!(store.rules_of(GUEST).unwrap().is_empty());
+        assert_eq!(
+            store.redeem_sign_in_link(&hash_secret("l"), 0).unwrap(),
+            None
+        );
+        assert!(!store.is_admin(GUEST).unwrap());
+        let conn = store.conn.lock().unwrap();
+        let (hash, disabled): (Option<String>, bool) = conn
+            .query_row(
+                "SELECT password_hash, disabled FROM users WHERE name = ?1",
+                params![GUEST],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((hash, disabled), (None, true));
+    }
+
+    #[test]
+    fn the_guest_row_never_signs_in_even_if_it_were_enabled_with_a_password() {
+        let (_dir, store) = store_with_kid();
+        let hash = hash_password("pw").unwrap();
+        exec(
+            &store,
+            &format!(
+                "UPDATE users SET disabled = 0, password_hash = '{hash}' WHERE name = char(0) || 'guest'"
+            ),
+        );
+        assert_eq!(store.verify_password(GUEST, "pw").unwrap(), None);
+        assert!(store.external_user(GUEST, false).unwrap().is_none());
+        assert!(store.external_user(GUEST, true).unwrap().is_none());
+    }
+
+    #[test]
     fn migrating_from_version_9_gives_old_updates_an_excluded_count_of_zero() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.sqlite3");
         {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch(
-                "CREATE TABLE databases (name TEXT PRIMARY KEY, transform TEXT,
+                "CREATE TABLE users (name TEXT PRIMARY KEY, password_hash TEXT,
+                     is_admin INTEGER NOT NULL, disabled INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE databases (name TEXT PRIMARY KEY, transform TEXT,
                      one_filesystem INTEGER NOT NULL DEFAULT 1,
                      roots TEXT NOT NULL DEFAULT '[]', schedule TEXT,
                      remap_suggestions TEXT NOT NULL DEFAULT '[]');

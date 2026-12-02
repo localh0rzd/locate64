@@ -217,7 +217,7 @@ async fn the_current_user_endpoint_returns_the_signed_in_user() {
     assert_eq!(r.status(), 200);
     assert_eq!(
         r.json::<Value>().await.unwrap(),
-        json!({"username": "admin", "is_admin": true})
+        json!({"username": "admin", "is_admin": true, "guest": false})
     );
     let token = h.api_token("cli").await;
     let r = h

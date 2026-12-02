@@ -3,7 +3,7 @@
 use crate::api::AppState;
 use crate::audit::{Actor, AuditRecord, Kind, Outcome, Requester};
 use crate::error::ApiError;
-use crate::store::hash_secret;
+use crate::store::{GUEST, hash_secret};
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts};
 use rand::RngExt;
@@ -199,6 +199,15 @@ impl AuthUser {
     }
 }
 
+/// The client's address (behind a trusted proxy, the one it forwards);
+/// `None` without connection info.
+fn client_ip_of(parts: &Parts, app: &AppState) -> Option<IpAddr> {
+    parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| app.trusted_proxies().client_ip(c.0.ip(), &parts.headers))
+}
+
 fn is_safe(method: &Method) -> bool {
     matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
@@ -215,10 +224,7 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
 
     async fn from_request_parts(parts: &mut Parts, app: &Arc<AppState>) -> Result<Self, ApiError> {
         let credential = Credential::of(parts, app);
-        let client_ip = parts
-            .extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|c| app.trusted_proxies().client_ip(c.0.ip(), &parts.headers));
+        let client_ip = client_ip_of(parts, app);
         let username = match &credential {
             Credential::Bearer(token) => app.store.api_token_user(&hash_secret(token))?,
             Credential::Session(secret) => app
@@ -274,5 +280,109 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
                 client_ip,
             })
             .ok_or_else(ApiError::unauthenticated)
+    }
+}
+
+/// Whose Rule set, results and streams a request works with: a User, or the
+/// Guest. Kept as a type of its own so the two cannot be mixed up, and the
+/// Guest's reserved store id never reaches a message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Principal {
+    User(String),
+    Guest,
+}
+
+impl Principal {
+    /// The id the store keys the principal's rules and results by.
+    pub(crate) fn owner(&self) -> &str {
+        match self {
+            Principal::User(name) => name,
+            Principal::Guest => GUEST,
+        }
+    }
+
+    /// What an audit line of a change to this principal's own things (its
+    /// Access rules) names as its target; for the Guest, with
+    /// [`AuditRecord::guest_target`] set, since no User name is reserved.
+    pub(crate) fn audit_target(&self) -> &str {
+        match self {
+            Principal::User(name) => name,
+            Principal::Guest => "guest",
+        }
+    }
+
+    pub(crate) fn actor(&self) -> Actor {
+        match self {
+            Principal::User(name) => Actor::User(name.clone()),
+            Principal::Guest => Actor::Guest,
+        }
+    }
+}
+
+/// Who a request is for the endpoints a Guest may use (search, events, the
+/// Databases list, content): the signed-in User, or the Guest when guest
+/// access is on and the request carries no credentials at all. Bad
+/// credentials are a 401 and never fall back to the Guest.
+pub struct Viewer {
+    pub principal: Principal,
+    pub credential: Credential,
+    pub client_ip: Option<IpAddr>,
+}
+
+impl Viewer {
+    /// The id the store keys this Viewer's rules and results by.
+    pub(crate) fn owner(&self) -> &str {
+        self.principal.owner()
+    }
+
+    /// What per-User limits (running searches, open streams) count this
+    /// Viewer as: the User's name, or for the Guest the client's address,
+    /// keyed as sign-in limiting keys it, so one visitor cannot use up
+    /// every Guest's share.
+    pub(crate) fn pool_key(&self) -> String {
+        match (&self.principal, self.client_ip) {
+            (Principal::User(name), _) => format!("user:{name}"),
+            (Principal::Guest, Some(ip)) => format!("guest:{}", crate::ratelimit::key_of(ip)),
+            (Principal::Guest, None) => "guest:".to_string(),
+        }
+    }
+
+    /// Who this is and from where, for records.
+    pub(crate) fn requester(&self) -> Requester {
+        Requester {
+            actor: self.principal.actor(),
+            client_ip: self.client_ip,
+        }
+    }
+}
+
+impl From<AuthUser> for Viewer {
+    fn from(user: AuthUser) -> Viewer {
+        Viewer {
+            principal: Principal::User(user.username),
+            credential: user.credential,
+            client_ip: user.client_ip,
+        }
+    }
+}
+
+impl FromRequestParts<Arc<AppState>> for Viewer {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<AppState>) -> Result<Self, ApiError> {
+        if matches!(Credential::of(parts, app), Credential::None) {
+            if !app.store.guest_access()? {
+                return Err(ApiError::unauthenticated());
+            }
+            let client_ip = client_ip_of(parts, app);
+            return Ok(Viewer {
+                principal: Principal::Guest,
+                credential: Credential::None,
+                client_ip,
+            });
+        }
+        AuthUser::from_request_parts(parts, app)
+            .await
+            .map(Viewer::from)
     }
 }

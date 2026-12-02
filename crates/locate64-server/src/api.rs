@@ -4,8 +4,8 @@ use crate::access::{
 };
 use crate::audit::{Actor, AuditRecord, Kind, Outcome, Requester};
 use crate::auth::{
-    AuthUser, Credential, MAX_NAME_CHARS, SESSION_LIFETIME, checked_name, random_token,
-    session_cookie_header,
+    AuthUser, Credential, MAX_NAME_CHARS, Principal, SESSION_LIFETIME, Viewer, checked_name,
+    random_token, session_cookie_header,
 };
 use crate::clock::Clock;
 use crate::error::ApiError;
@@ -389,7 +389,10 @@ impl AppState {
 
     /// Whether the credential `user` signed in with still works: the User
     /// is enabled and the session or token has not ended.
-    pub(crate) fn still_signed_in(&self, user: &AuthUser) -> bool {
+    pub(crate) fn still_signed_in(&self, user: &Viewer) -> bool {
+        let Principal::User(username) = &user.principal else {
+            return self.store.guest_access().unwrap_or(false);
+        };
         let now = self.clock.now();
         let found = match &user.credential {
             Credential::Bearer(token) => self.store.api_token_user(&hash_secret(token)),
@@ -400,7 +403,7 @@ impl AppState {
                 .map(|u| u.map(|u| u.name)),
             Credential::Refused | Credential::None => return false,
         };
-        found.ok().flatten().as_deref() == Some(user.username.as_str())
+        found.ok().flatten().as_deref() == Some(username.as_str())
     }
 
     pub(crate) fn header_auth(&self) -> &crate::HeaderAuth {
@@ -609,6 +612,15 @@ pub fn router(state: Arc<AppState>) -> Router {
             put(replace_rule).delete(delete_rule),
         )
         .route("/api/v1/users/{name}/effective-rules", get(effective_rules))
+        .route(
+            "/api/v1/guest/rules",
+            get(list_guest_rules).post(add_guest_rule),
+        )
+        .route(
+            "/api/v1/guest/rules/{id}",
+            put(replace_guest_rule).delete(delete_guest_rule),
+        )
+        .route("/api/v1/guest/effective-rules", get(guest_effective_rules))
         .route("/api/v1/admin/metrics", get(metrics))
         .fallback(web_app_or_not_found)
         .method_not_allowed_fallback(|| async { ApiError::method_not_allowed() })
@@ -788,10 +800,13 @@ async fn sign_out(State(app): Shared, user: AuthUser) -> Result<Response, ApiErr
         .into_response())
 }
 
-async fn current_user(State(app): Shared, user: AuthUser) -> Result<Json<Value>, ApiError> {
-    let is_admin = app.store.is_admin(&user.username)?;
+async fn current_user(State(app): Shared, user: Viewer) -> Result<Json<Value>, ApiError> {
+    let Principal::User(username) = user.principal else {
+        return Ok(Json(json!({"guest": true})));
+    };
+    let is_admin = app.store.is_admin(&username)?;
     Ok(Json(
-        json!({"username": user.username, "is_admin": is_admin}),
+        json!({"username": username, "is_admin": is_admin, "guest": false}),
     ))
 }
 
@@ -1107,7 +1122,7 @@ fn rule_json(id: i64, r: &Rule) -> Value {
 }
 
 /// Checks a rule's body against the stored Databases and path rules.
-fn checked_rule(app: &AppState, user: &str, body: RuleBody) -> Result<Rule, ApiError> {
+fn checked_rule(app: &AppState, owner: &Principal, body: RuleBody) -> Result<Rule, ApiError> {
     let effect = Effect::parse(&body.effect).ok_or_else(ApiError::invalid_request)?;
     let permission = match body.permission.as_deref() {
         None => Permission::Metadata,
@@ -1119,10 +1134,7 @@ fn checked_rule(app: &AppState, user: &str, body: RuleBody) -> Result<Rule, ApiE
         .map(normalise_path)
         .transpose()
         .map_err(|_| ApiError::invalid_request())?;
-    if !app.store.user_exists(user)? {
-        return Err(ApiError::not_found());
-    }
-    if app.store.is_admin(user)? {
+    if app.store.is_admin(owner.owner())? {
         // the Admin sees everything whatever the rules say
         return Err(admin_protected());
     }
@@ -1137,22 +1149,93 @@ fn checked_rule(app: &AppState, user: &str, body: RuleBody) -> Result<Rule, ApiE
     })
 }
 
-/// Records an Access rule that was added, replaced or deleted for `user`.
+/// The User `name` as a rule owner; 404 when there is no such User (the
+/// Guest is none: it has routes of its own).
+fn existing_user(app: &AppState, name: String) -> Result<Principal, ApiError> {
+    if app.store.user_exists(&name)? {
+        Ok(Principal::User(name))
+    } else {
+        Err(ApiError::not_found())
+    }
+}
+
+/// Records an Access rule that was added, replaced or deleted for `owner`.
 fn audit_rule(
     app: &AppState,
     admin: &AdminUser,
     action: &'static str,
-    user: &str,
+    owner: &Principal,
     id: i64,
     rule: &Rule,
 ) {
-    app.audit_record(admin.record(app, action, user).detail(format!(
-        "rule {id}: database {} path {} effect {} permission {}",
-        rule.database,
-        rule.path.as_deref().unwrap_or("(whole Database)"),
-        rule.effect.as_str(),
-        rule.permission.as_str()
-    )));
+    let mut record = admin
+        .record(app, action, owner.audit_target())
+        .detail(format!(
+            "rule {id}: database {} path {} effect {} permission {}",
+            rule.database,
+            rule.path.as_deref().unwrap_or("(whole Database)"),
+            rule.effect.as_str(),
+            rule.permission.as_str()
+        ));
+    if *owner == Principal::Guest {
+        record = record.guest_target();
+    }
+    app.audit_record(record);
+}
+
+fn rules_of_owner(app: &AppState, owner: &Principal) -> Result<Json<Value>, ApiError> {
+    let rules: Vec<Value> = app
+        .store
+        .rules_of(owner.owner())?
+        .iter()
+        .map(|r| rule_json(r.id, &r.rule))
+        .collect();
+    Ok(Json(Value::Array(rules)))
+}
+
+fn add_rule_of(
+    app: &AppState,
+    admin: &AdminUser,
+    owner: &Principal,
+    body: RuleBody,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let rule = checked_rule(app, owner, body)?;
+    let id = app
+        .store
+        .add_rule(owner.owner(), &rule)?
+        .ok_or_else(ApiError::not_found)?;
+    audit_rule(app, admin, "rule.add", owner, id, &rule);
+    Ok((StatusCode::CREATED, Json(rule_json(id, &rule))))
+}
+
+fn replace_rule_of(
+    app: &AppState,
+    admin: &AdminUser,
+    owner: &Principal,
+    id: i64,
+    body: RuleBody,
+) -> Result<Json<Value>, ApiError> {
+    let rule = checked_rule(app, owner, body)?;
+    if app.store.replace_rule(owner.owner(), id, &rule)? {
+        audit_rule(app, admin, "rule.replace", owner, id, &rule);
+        Ok(Json(rule_json(id, &rule)))
+    } else {
+        Err(ApiError::not_found())
+    }
+}
+
+fn delete_rule_of(
+    app: &AppState,
+    admin: &AdminUser,
+    owner: &Principal,
+    id: i64,
+) -> Result<StatusCode, ApiError> {
+    if let Some(rule) = app.store.delete_rule(owner.owner(), id)? {
+        audit_rule(app, admin, "rule.delete", owner, id, &rule);
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::not_found())
+    }
 }
 
 async fn list_rules(
@@ -1160,16 +1243,7 @@ async fn list_rules(
     _admin: AdminUser,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    if !app.store.user_exists(&name)? {
-        return Err(ApiError::not_found());
-    }
-    let rules: Vec<Value> = app
-        .store
-        .rules_of(&name)?
-        .iter()
-        .map(|r| rule_json(r.id, &r.rule))
-        .collect();
-    Ok(Json(Value::Array(rules)))
+    rules_of_owner(&app, &existing_user(&app, name)?)
 }
 
 async fn add_rule(
@@ -1178,13 +1252,7 @@ async fn add_rule(
     Path(name): Path<String>,
     ApiJson(body): ApiJson<RuleBody>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let rule = checked_rule(&app, &name, body)?;
-    let id = app
-        .store
-        .add_rule(&name, &rule)?
-        .ok_or_else(ApiError::not_found)?;
-    audit_rule(&app, &admin, "rule.add", &name, id, &rule);
-    Ok((StatusCode::CREATED, Json(rule_json(id, &rule))))
+    add_rule_of(&app, &admin, &existing_user(&app, name)?, body)
 }
 
 async fn replace_rule(
@@ -1193,13 +1261,7 @@ async fn replace_rule(
     Path((name, id)): Path<(String, i64)>,
     ApiJson(body): ApiJson<RuleBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let rule = checked_rule(&app, &name, body)?;
-    if app.store.replace_rule(&name, id, &rule)? {
-        audit_rule(&app, &admin, "rule.replace", &name, id, &rule);
-        Ok(Json(rule_json(id, &rule)))
-    } else {
-        Err(ApiError::not_found())
-    }
+    replace_rule_of(&app, &admin, &existing_user(&app, name)?, id, body)
 }
 
 async fn delete_rule(
@@ -1207,12 +1269,46 @@ async fn delete_rule(
     admin: AdminUser,
     Path((name, id)): Path<(String, i64)>,
 ) -> Result<StatusCode, ApiError> {
-    if let Some(rule) = app.store.delete_rule(&name, id)? {
-        audit_rule(&app, &admin, "rule.delete", &name, id, &rule);
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(ApiError::not_found())
-    }
+    delete_rule_of(&app, &admin, &existing_user(&app, name)?, id)
+}
+
+async fn list_guest_rules(State(app): Shared, _admin: AdminUser) -> Result<Json<Value>, ApiError> {
+    rules_of_owner(&app, &Principal::Guest)
+}
+
+async fn add_guest_rule(
+    State(app): Shared,
+    admin: AdminUser,
+    ApiJson(body): ApiJson<RuleBody>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    add_rule_of(&app, &admin, &Principal::Guest, body)
+}
+
+async fn replace_guest_rule(
+    State(app): Shared,
+    admin: AdminUser,
+    Path(id): Path<i64>,
+    ApiJson(body): ApiJson<RuleBody>,
+) -> Result<Json<Value>, ApiError> {
+    replace_rule_of(&app, &admin, &Principal::Guest, id, body)
+}
+
+async fn delete_guest_rule(
+    State(app): Shared,
+    admin: AdminUser,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    delete_rule_of(&app, &admin, &Principal::Guest, id)
+}
+
+/// What the Guest can see of each Database, as `effective-rules` does for a
+/// User.
+async fn guest_effective_rules(
+    State(app): Shared,
+    _admin: AdminUser,
+    axum::extract::Query(q): axum::extract::Query<PreviewQuery>,
+) -> Result<Json<Value>, ApiError> {
+    effective_rules_of(app, Principal::Guest, q.database).await
 }
 
 /// Server counters for the Admin: the Rule-set view cache's and the Export
@@ -1269,16 +1365,21 @@ async fn effective_rules(
     Path(name): Path<String>,
     axum::extract::Query(q): axum::extract::Query<PreviewQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    tokio::task::spawn_blocking(move || preview(&app, &name, q.database.as_deref()))
+    effective_rules_of(app.clone(), existing_user(&app, name)?, q.database).await
+}
+
+async fn effective_rules_of(
+    app: Arc<AppState>,
+    owner: Principal,
+    database: Option<String>,
+) -> Result<Json<Value>, ApiError> {
+    tokio::task::spawn_blocking(move || preview(&app, owner.owner(), database.as_deref()))
         .await
         .map_err(|_| ApiError::internal())?
         .map(Json)
 }
 
 fn preview(app: &AppState, name: &str, only: Option<&str>) -> Result<Value, ApiError> {
-    if !app.store.user_exists(name)? {
-        return Err(ApiError::not_found());
-    }
     let names: Vec<String> = app
         .store
         .database_names()?
@@ -1410,18 +1511,18 @@ struct PageParams {
 /// [`crate::stream`]).
 async fn search(
     State(app): Shared,
-    user: AuthUser,
+    user: Viewer,
     ApiJson(req): ApiJson<SearchRequest>,
 ) -> Result<Response, ApiError> {
     let slot = app
         .searches
-        .acquire(&user.username, app.max_searches_per_user)
+        .acquire(&user.pool_key(), app.max_searches_per_user)
         .ok_or_else(|| ApiError::too_many_searches(app.max_searches_per_user))?;
     let prepared = {
         let app = app.clone();
-        let username = user.username.clone();
+        let owner = user.owner().to_string();
         let req = req.clone();
-        tokio::task::spawn_blocking(move || prepare(&app, &username, &req))
+        tokio::task::spawn_blocking(move || prepare(&app, &owner, &req))
             .await
             .map_err(|_| ApiError::internal())??
     };
@@ -1433,14 +1534,14 @@ async fn search(
     if !req.stream || !app.stream_threshold.is_zero() {
         let mut paged = {
             let (app, prepared, slot) = (app.clone(), prepared.clone(), slot.clone());
-            let username = user.username.clone();
+            let owner = user.owner().to_string();
             let token = paged_cancel.token();
             tokio::task::spawn_blocking(move || {
                 let _slot = slot;
                 if let Some(hook) = &app.before_paged_scan {
                     (hook.0)(&token);
                 }
-                run_paged(&app, &username, &prepared, &token)
+                run_paged(&app, &owner, &prepared, &token)
             })
         };
         if !req.stream {
@@ -1567,7 +1668,7 @@ fn run_stream(
 /// A later page of a result: `GET /api/v1/search/{id}?offset=N`.
 async fn search_page(
     State(app): Shared,
-    user: AuthUser,
+    user: Viewer,
     Path(id): Path<String>,
     axum::extract::Query(params): axum::extract::Query<PageParams>,
 ) -> Result<Json<Value>, ApiError> {
@@ -1575,11 +1676,11 @@ async fn search_page(
     tokio::task::spawn_blocking(move || {
         let result = app
             .results
-            .get(&id, &user.username, app.clock.now())
+            .get(&id, user.owner(), app.clock.now())
             .ok_or_else(ApiError::result_expired)?;
         // rule changes apply to the next request, also to a kept result
         let names: Vec<String> = result.visibility.keys().cloned().collect();
-        if app.visibility_of(&user.username, &names)? != result.visibility {
+        if app.visibility_of(user.owner(), &names)? != result.visibility {
             app.results.remove(&id);
             return Err(ApiError::result_expired());
         }

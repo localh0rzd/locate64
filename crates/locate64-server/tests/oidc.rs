@@ -443,7 +443,10 @@ async fn a_full_sign_in_yields_a_working_session() {
         .json()
         .await
         .unwrap();
-    assert_eq!(me, json!({"username": "alice", "is_admin": false}));
+    assert_eq!(
+        me,
+        json!({"username": "alice", "is_admin": false, "guest": false})
+    );
 
     // the CSRF rule applies to this session like any other
     let search = |csrf: bool| {
@@ -829,7 +832,10 @@ async fn an_unknown_user_is_refused_unless_auto_creation_is_on() {
         .json()
         .await
         .unwrap();
-    assert_eq!(me, json!({"username": "sub-newcomer", "is_admin": false}));
+    assert_eq!(
+        me,
+        json!({"username": "sub-newcomer", "is_admin": false, "guest": false})
+    );
     assert!(h.users().await.contains("sub-newcomer"));
 }
 

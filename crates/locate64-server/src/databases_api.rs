@@ -2,7 +2,7 @@
 //! Remap rule and Update endpoints.
 use crate::access::Visibility;
 use crate::api::{AdminUser, ApiJson, AppState, Shared};
-use crate::auth::AuthUser;
+use crate::auth::{AuthUser, Viewer};
 use crate::definitions::{
     DefinitionInput, FieldError, RemapInput, RootInput, check_definition, check_remap,
 };
@@ -58,10 +58,10 @@ pub fn routes() -> Router<Arc<AppState>> {
 
 /// The Databases `user` can see, with what the User's own view of each
 /// holds. A Database that is hidden from them is absent, name included.
-async fn list_databases(State(app): Shared, user: AuthUser) -> Result<Json<Value>, ApiError> {
+async fn list_databases(State(app): Shared, user: Viewer) -> Result<Json<Value>, ApiError> {
     tokio::task::spawn_blocking(move || {
-        let (databases, visibility) = app.databases_selected(&user.username, None)?;
-        let summaries = crate::exports::cached_summaries(&app, &user.username)?;
+        let (databases, visibility) = app.databases_selected(user.owner(), None)?;
+        let summaries = crate::exports::cached_summaries(&app, user.owner())?;
         let mut out = Vec::new();
         for def in app.store.database_definitions()? {
             if !visibility.contains_key(&def.name) {

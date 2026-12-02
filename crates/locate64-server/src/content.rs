@@ -8,7 +8,7 @@
 use crate::access::{Permission, effective_all};
 use crate::api::{AppState, Shared};
 use crate::audit::{Kind, Outcome};
-use crate::auth::AuthUser;
+use crate::auth::Viewer;
 use crate::error::ApiError;
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -64,14 +64,14 @@ async fn blocking<T: Send + 'static>(
 /// There is one record per request, whatever its Range or method.
 fn audit_read(
     app: &AppState,
-    user: &AuthUser,
+    user: &Viewer,
     action: &'static str,
     database: &str,
     path: &str,
     outcome: Outcome,
 ) {
     app.audit_record(
-        user.record(app, action, path)
+        app.record_by(&user.requester(), action, path)
             .outcome(outcome)
             .detail(format!("database={database}")),
     );
@@ -82,7 +82,7 @@ fn audit_read(
 /// anything not visible) are not audited.
 fn audit_refusal(
     app: &AppState,
-    user: &AuthUser,
+    user: &Viewer,
     action: &'static str,
     database: &str,
     path: &str,
@@ -91,7 +91,7 @@ fn audit_refusal(
     if !error.is_no_content_permission() {
         return;
     }
-    let key = format!("{action}:{}", user.username);
+    let key = format!("{action}:{}", user.pool_key());
     if app.should_audit(Kind::ContentRefused, &[key], 60) {
         audit_read(app, user, action, database, path, Outcome::Failure);
     }
@@ -101,7 +101,7 @@ fn audit_refusal(
 /// permission refusal a failure.
 fn audit_result<T>(
     app: &AppState,
-    user: &AuthUser,
+    user: &Viewer,
     action: &'static str,
     database: &str,
     path: &str,
@@ -131,14 +131,14 @@ struct Opened {
 
 async fn content(
     axum::extract::State(app): Shared,
-    user: AuthUser,
+    user: Viewer,
     Path(database): Path<String>,
     Query(q): Query<ContentQuery>,
     request_headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let path = q.path.ok_or_else(ApiError::invalid_request)?;
-    let (username, db, published) = (user.username.clone(), database.clone(), path.clone());
-    let opened = blocking(&app, move |app| open_for(app, &username, &db, &published)).await;
+    let (owner, db, published) = (user.owner().to_string(), database.clone(), path.clone());
+    let opened = blocking(&app, move |app| open_for(app, &owner, &db, &published)).await;
     audit_result(&app, &user, "content.read", &database, &path, &opened);
     let opened = opened?;
     Ok(respond(
@@ -175,7 +175,7 @@ enum Prepared {
 /// for a while. The errors are those of the preview endpoint.
 async fn thumbnail(
     axum::extract::State(app): Shared,
-    user: AuthUser,
+    user: Viewer,
     Path(database): Path<String>,
     Query(q): Query<ThumbnailQuery>,
 ) -> Result<Response, ApiError> {
@@ -192,9 +192,9 @@ async fn thumbnail(
         *r.status_mut() = StatusCode::NO_CONTENT;
         r
     };
-    let (username, db, published) = (user.username.clone(), database.clone(), path.clone());
+    let (owner, db, published) = (user.owner().to_string(), database.clone(), path.clone());
     let prepared = blocking(&app, move |app| {
-        prepare_thumbnail(app, &username, &db, &published, bucket)
+        prepare_thumbnail(app, &owner, &db, &published, bucket)
     })
     .await;
     if let Err(e) = &prepared {
@@ -229,10 +229,10 @@ async fn thumbnail(
         audit_read(&app, &user, "content.thumbnail", &database, &path, outcome);
     };
     let worker = app.clone();
-    let (username, db, published) = (user.username.clone(), database.clone(), path.clone());
+    let (owner, db, published) = (user.owner().to_string(), database.clone(), path.clone());
     let outcome = app
         .thumbnails
-        .run(move || generate_thumbnail(&worker, &username, &db, &published, bucket))
+        .run(move || generate_thumbnail(&worker, &owner, &db, &published, bucket))
         .await;
     match outcome {
         Ok(result) => Ok(match result {
@@ -311,13 +311,13 @@ enum Found {
 /// Resolves the Entry for the caller, opens it and consults the cache.
 fn find_thumbnail(
     app: &AppState,
-    username: &str,
+    owner: &str,
     database: &str,
     path: &str,
     bucket: u32,
 ) -> Result<Found, ApiError> {
     use crate::thumbnails::{Lookup, Thumbnails};
-    let Resolved { entry, .. } = resolve(app, username, database, path)?;
+    let Resolved { entry, .. } = resolve(app, owner, database, path)?;
     if entry.kind != EntryKind::File {
         return Ok(Found::None);
     }
@@ -364,12 +364,12 @@ fn thumbnailable(app: &AppState, kind: locate64_core::content::ContentKind, size
 /// permit.
 fn prepare_thumbnail(
     app: &AppState,
-    username: &str,
+    owner: &str,
     database: &str,
     path: &str,
     bucket: u32,
 ) -> Result<Prepared, ApiError> {
-    let (mut opened, key) = match find_thumbnail(app, username, database, path, bucket)? {
+    let (mut opened, key) = match find_thumbnail(app, owner, database, path, bucket)? {
         Found::None | Found::Remembered => return Ok(Prepared::None),
         Found::Cached(bytes, format) => return Ok(Prepared::Cached(bytes, format)),
         Found::Miss { opened, key } => (opened, key),
@@ -388,7 +388,7 @@ fn prepare_thumbnail(
 /// the request that held the key's turn before may have filled the cache).
 fn generate_thumbnail(
     app: &AppState,
-    username: &str,
+    owner: &str,
     database: &str,
     path: &str,
     bucket: u32,
@@ -402,7 +402,7 @@ fn generate_thumbnail(
         made,
         from_cache: true,
     };
-    let (mut opened, key) = match find_thumbnail(app, username, database, path, bucket)? {
+    let (mut opened, key) = match find_thumbnail(app, owner, database, path, bucket)? {
         Found::None => return Ok(new(None)),
         Found::Remembered => return Ok(cached(None)),
         Found::Cached(bytes, format) => return Ok(cached(Some((bytes, format)))),
@@ -473,13 +473,13 @@ struct PreviewQuery {
 /// disk), plain 404 for anything that is not a visible Entry.
 async fn preview(
     axum::extract::State(app): Shared,
-    user: AuthUser,
+    user: Viewer,
     Path(database): Path<String>,
     Query(q): Query<PreviewQuery>,
 ) -> Result<axum::Json<serde_json::Value>, ApiError> {
     let path = q.path.ok_or_else(ApiError::invalid_request)?;
-    let (username, db, published) = (user.username.clone(), database.clone(), path.clone());
-    let descriptor = blocking(&app, move |app| describe(app, &username, &db, &published)).await;
+    let (owner, db, published) = (user.owner().to_string(), database.clone(), path.clone());
+    let descriptor = blocking(&app, move |app| describe(app, &owner, &db, &published)).await;
     audit_result(
         &app,
         &user,
@@ -494,7 +494,7 @@ async fn preview(
 
 fn describe(
     app: &AppState,
-    username: &str,
+    owner: &str,
     database: &str,
     path: &str,
 ) -> Result<serde_json::Value, ApiError> {
@@ -504,7 +504,7 @@ fn describe(
     use serde_json::json;
     use std::io::Read;
 
-    let Resolved { entry, index } = resolve(app, username, database, path)?;
+    let Resolved { entry, index } = resolve(app, owner, database, path)?;
     match entry.kind {
         EntryKind::Link => return Ok(json!({"kind": "none", "reason": "symlink"})),
         EntryKind::Dir => {
@@ -610,15 +610,10 @@ struct Resolved {
 /// Resolves `path` for the caller: an Entry of the current Index version in
 /// their Rule-set filtered view, to which they hold the `content` Permission.
 /// Everything that serves bytes starts here.
-fn resolve(
-    app: &AppState,
-    username: &str,
-    database: &str,
-    path: &str,
-) -> Result<Resolved, ApiError> {
+fn resolve(app: &AppState, owner: &str, database: &str, path: &str) -> Result<Resolved, ApiError> {
     plain_path(path).ok_or_else(ApiError::not_found)?;
     let only = [database.to_string()];
-    let (databases, _) = app.databases_selected(username, Some(&only)).map_err(|e| {
+    let (databases, _) = app.databases_selected(owner, Some(&only)).map_err(|e| {
         // a hidden Database is indistinguishable from an unknown one
         if e.code() == "unknown_database" {
             ApiError::not_found()
@@ -633,7 +628,7 @@ fn resolve(
         .clone();
     let entry = index.find(path).ok_or_else(ApiError::not_found)?;
 
-    let effective = effective_all(&app.store, username, &only)?
+    let effective = effective_all(&app.store, owner, &only)?
         .remove(database)
         .ok_or_else(ApiError::not_found)?;
     if effective.permission_at(&entry.published_path) != Some(Permission::Content) {
@@ -644,13 +639,8 @@ fn resolve(
 
 /// Resolves and opens the file: Entry of the caller's view, `content`
 /// Permission, regular file inside its Root.
-fn open_for(
-    app: &AppState,
-    username: &str,
-    database: &str,
-    path: &str,
-) -> Result<Opened, ApiError> {
-    let Resolved { entry, .. } = resolve(app, username, database, path)?;
+fn open_for(app: &AppState, owner: &str, database: &str, path: &str) -> Result<Opened, ApiError> {
+    let Resolved { entry, .. } = resolve(app, owner, database, path)?;
     match entry.kind {
         EntryKind::File => {}
         EntryKind::Dir | EntryKind::Link => return Err(ApiError::not_downloadable(entry.kind)),

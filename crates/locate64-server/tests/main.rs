@@ -16,6 +16,7 @@ mod deployment;
 mod events;
 mod exports;
 mod first_run;
+mod guest_access;
 mod header_auth;
 mod oidc;
 mod paged_search;

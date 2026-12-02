@@ -558,6 +558,9 @@ const MAX_THUMBNAIL_NEGATIVE_TTL_SECONDS: u64 = 30 * 24 * 3600;
 ///   either sets is stored on every start and read-only in the Admin API;
 ///   when it is later removed, the last stored list stays and becomes
 ///   editable;
+/// - `LOCATE64_GUEST_ACCESS` / `guest_access` (whether a request without
+///   credentials is served as the Guest, default off; stated, it wins on
+///   every start);
 /// - `LOCATE64_MAX_HITS` / `max_hits` (Hits kept per search, default 1000000),
 ///   `LOCATE64_RESULT_TTL_SECONDS` / `result_ttl_seconds` (how long a search
 ///   result stays available for later pages, default 300),
@@ -906,6 +909,7 @@ pub fn resolve(
 
     let tls = take_tls(&mut table, env)?;
     let (header_auth, trusted_proxies) = take_header_auth(&mut table, env)?;
+    let guest_access = take_bool(&mut table, "guest_access", "LOCATE64_GUEST_ACCESS", env)?;
     let base_path = take_string(&mut table, "base_path", "LOCATE64_BASE_PATH", env)?
         .map(|p| crate::BasePath::parse(&p).map_err(|e| seed_error("base_path", e)))
         .transpose()?
@@ -1059,6 +1063,7 @@ pub fn resolve(
             users,
             exclude: exclude_set.then(|| config.exclude().to_vec()),
             exclude_from_env,
+            guest_access,
         },
         admin_password_from_env,
         log: None,
