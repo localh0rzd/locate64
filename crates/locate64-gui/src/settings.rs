@@ -10,8 +10,8 @@ use crate::server::{CancelSignal, Method, Request, TokenStore, Transport, endpoi
 use crate::sso::{SIGN_IN_TIMEOUT, SsoFlow};
 use locate64_core::TokenStorage;
 use locate64_core::settings_window::{
-    AccessAction, AccessEffect, AccessPermission, AdminAction, AdminFailure, AdminOutcome,
-    ConnectionFailure, ConnectionInfo, CredentialAction, DatabasePreview, ListedRule,
+    AccessAction, AccessEffect, AccessPermission, AccessPrincipal, AdminAction, AdminFailure,
+    AdminOutcome, ConnectionFailure, ConnectionInfo, CredentialAction, DatabasePreview, ListedRule,
     ListedSession, ListedToken, ListedUser, ManagedBy, ManagedUser, PreviewAccess, PreviewAllow,
     RemapRuleText, RemapSuggestionsFailure, RevokeFailure, RuleSpec, Secret, ServerDatabase,
     ServerDatabaseAction, ServerDatabaseSpec, ServerDatabaseStatus, ServerFieldProblem,
@@ -200,6 +200,28 @@ impl SettingsHost {
             } => {
                 let result = self.test_connection(&url, storage);
                 vec![SettingsWindowEvent::ConnectionTested { url, result }]
+            }
+            // TODO(guest-access/06): the GUI does not look up or reach guest
+            // Servers yet. The lookup answers as a Server that cannot be
+            // reached, so the model never offers the Guest, and `ConnectAsGuest`
+            // is never asked. `TestGuestConnection` can be (a hand-edited guest
+            // Server in the config); it also answers as unreachable.
+            SettingsWindowCommand::LookUpServerInfo { url, pin: _ } => {
+                vec![SettingsWindowEvent::ServerInfoReceived {
+                    url,
+                    result: Err(ConnectionFailure::Unreachable),
+                }]
+            }
+            SettingsWindowCommand::ConnectAsGuest { .. } => {
+                vec![SettingsWindowEvent::SignInFailed {
+                    reason: SignInFailure::ServerError,
+                }]
+            }
+            SettingsWindowCommand::TestGuestConnection { url, pin: _ } => {
+                vec![SettingsWindowEvent::GuestConnectionTested {
+                    url,
+                    result: Err(ConnectionFailure::Unreachable),
+                }]
             }
             SettingsWindowCommand::RevokeToken {
                 url,
@@ -586,6 +608,9 @@ impl SettingsHost {
             )
         };
         let request = match action {
+            // TODO(guest-access/06): the GUI has no Guest access switch or guest
+            // rules yet; the model asks for them only on the events it never sends.
+            AdminAction::GuestAccess(_) => return Err(AdminFailure::ServerError),
             AdminAction::ListUsers => self.request(Method::Get, url, "/api/v1/users"),
             AdminAction::CreateUser { name, password } => self
                 .request(Method::Post, url, "/api/v1/users")
@@ -598,20 +623,50 @@ impl SettingsHost {
                 .json(json!({"password": password.expose()})),
             AdminAction::DeleteUser { name } => self.request(Method::Delete, url, &user_path(name)),
             AdminAction::Access(access) => match access {
-                AccessAction::ListDatabases => self.request(Method::Get, url, "/api/v1/databases"),
-                AccessAction::ListRules { user } => {
-                    self.request(Method::Get, url, &rules_path(user))
+                AccessAction::ListRules {
+                    who: AccessPrincipal::Guest,
                 }
-                AccessAction::AddRule { user, rule } => self
+                | AccessAction::AddRule {
+                    who: AccessPrincipal::Guest,
+                    ..
+                }
+                | AccessAction::ReplaceRule {
+                    who: AccessPrincipal::Guest,
+                    ..
+                }
+                | AccessAction::DeleteRule {
+                    who: AccessPrincipal::Guest,
+                    ..
+                }
+                | AccessAction::Preview {
+                    who: AccessPrincipal::Guest,
+                    ..
+                } => return Err(AdminFailure::ServerError),
+                AccessAction::ListDatabases => self.request(Method::Get, url, "/api/v1/databases"),
+                AccessAction::ListRules {
+                    who: AccessPrincipal::User(user),
+                } => self.request(Method::Get, url, &rules_path(user)),
+                AccessAction::AddRule {
+                    who: AccessPrincipal::User(user),
+                    rule,
+                } => self
                     .request(Method::Post, url, &rules_path(user))
                     .json(rule_json(rule)),
-                AccessAction::ReplaceRule { user, id, rule } => self
+                AccessAction::ReplaceRule {
+                    who: AccessPrincipal::User(user),
+                    id,
+                    rule,
+                } => self
                     .request(Method::Put, url, &format!("{}/{id}", rules_path(user)))
                     .json(rule_json(rule)),
-                AccessAction::DeleteRule { user, id } => {
-                    self.request(Method::Delete, url, &format!("{}/{id}", rules_path(user)))
-                }
-                AccessAction::Preview { user, database } => {
+                AccessAction::DeleteRule {
+                    who: AccessPrincipal::User(user),
+                    id,
+                } => self.request(Method::Delete, url, &format!("{}/{id}", rules_path(user))),
+                AccessAction::Preview {
+                    who: AccessPrincipal::User(user),
+                    database,
+                } => {
                     let mut path = format!(
                         "/api/v1/users/{}/effective-rules",
                         locate64_core::percent_encode_component(user)

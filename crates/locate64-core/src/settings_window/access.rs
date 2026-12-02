@@ -26,7 +26,7 @@
 //! picker's `path`; the host puts it into the rule form.
 
 use super::managed::ManagedBy;
-use super::{AdminOutcome, problem};
+use super::{AccessPrincipal, AdminOutcome, problem};
 use crate::RulePath;
 use crate::message::{Message, MessageArg};
 
@@ -112,45 +112,49 @@ pub struct DatabasePreview {
     pub entries: Option<u64>,
 }
 
-/// A call to the Access rule endpoints.
+/// A call to the Access rule endpoints. `who` is the User, or the Guest
+/// (`/api/v1/guest/...` instead of `/api/v1/users/{user}/...`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum AccessAction {
     /// `GET /api/v1/databases`. Answered with `AdminOutcome::Databases`.
     ListDatabases,
-    /// `GET /api/v1/users/{user}/rules`. Answered with `AdminOutcome::Rules`.
+    /// `GET /api/v1/users/{user}/rules` or `GET /api/v1/guest/rules`.
+    /// Answered with `AdminOutcome::Rules`.
     ListRules {
-        /// The User.
-        user: String,
+        /// Whose rules.
+        who: AccessPrincipal,
     },
-    /// `POST /api/v1/users/{user}/rules`.
+    /// `POST /api/v1/users/{user}/rules` or `POST /api/v1/guest/rules`.
     AddRule {
-        /// The User.
-        user: String,
+        /// Whose rules.
+        who: AccessPrincipal,
         /// The rule.
         rule: RuleSpec,
     },
-    /// `PUT /api/v1/users/{user}/rules/{id}`.
+    /// `PUT /api/v1/users/{user}/rules/{id}` or `PUT /api/v1/guest/rules/{id}`.
     ReplaceRule {
-        /// The User.
-        user: String,
+        /// Whose rules.
+        who: AccessPrincipal,
         /// The rule's id.
         id: i64,
         /// The new rule.
         rule: RuleSpec,
     },
-    /// `DELETE /api/v1/users/{user}/rules/{id}`.
+    /// `DELETE /api/v1/users/{user}/rules/{id}` or
+    /// `DELETE /api/v1/guest/rules/{id}`.
     DeleteRule {
-        /// The User.
-        user: String,
+        /// Whose rules.
+        who: AccessPrincipal,
         /// The rule's id.
         id: i64,
     },
-    /// `GET /api/v1/users/{user}/effective-rules[?database=]`. Answered with
+    /// `GET /api/v1/users/{user}/effective-rules[?database=]` or
+    /// `GET /api/v1/guest/effective-rules[?database=]`. Answered with
     /// `AdminOutcome::Preview`.
     Preview {
-        /// The User.
-        user: String,
+        /// Whose rules.
+        who: AccessPrincipal,
         /// One Database, or all.
         database: Option<String>,
     },
@@ -258,6 +262,8 @@ pub struct AccessView {
     pub databases: Vec<String>,
     /// The User whose rules are edited.
     pub user: Option<String>,
+    /// The Guest's rules are edited (`user` is `None` then).
+    pub guest: bool,
     /// The Database the list is filtered to (all when `None`).
     pub database: Option<String>,
     /// The User's rules.
@@ -304,7 +310,8 @@ impl PreviewScope {
 #[derive(Default)]
 pub(super) struct AccessState {
     databases: Vec<String>,
-    user: Option<String>,
+    /// Whose rules are shown: a User (whatever their name) or the Guest.
+    selected: Option<AccessPrincipal>,
     database: Option<String>,
     rules: Vec<ListedRule>,
     preview: Option<Vec<DatabasePreview>>,
@@ -466,7 +473,8 @@ impl AccessState {
             .collect();
         AccessView {
             databases: self.databases.clone(),
-            user: self.user.clone(),
+            user: self.user().map(str::to_string),
+            guest: self.selected == Some(AccessPrincipal::Guest),
             database: self.database.clone(),
             rules,
             overlap,
@@ -510,7 +518,10 @@ impl AccessState {
     /// A User was chosen. `is_admin`: the Admin has no rules.
     /// The selected User, if any.
     pub(super) fn user(&self) -> Option<&str> {
-        self.user.as_deref()
+        match &self.selected {
+            Some(AccessPrincipal::User(name)) => Some(name),
+            _ => None,
+        }
     }
 
     /// What manages the selected User's rules, as the Users list says.
@@ -524,7 +535,7 @@ impl AccessState {
         is_admin: bool,
         rules_managed: Option<ManagedBy>,
     ) -> Vec<AccessAction> {
-        self.user = Some(user.to_string());
+        self.selected = Some(AccessPrincipal::User(user.to_string()));
         self.rules_managed = rules_managed;
         self.rules.clear();
         self.preview = None;
@@ -541,7 +552,28 @@ impl AccessState {
             calls.push(AccessAction::ListDatabases);
         }
         calls.push(AccessAction::ListRules {
-            user: user.to_string(),
+            who: AccessPrincipal::User(user.to_string()),
+        });
+        calls
+    }
+
+    /// The Guest was chosen: their rules are listed. The seed never manages
+    /// them.
+    pub(super) fn select_guest(&mut self) -> Vec<AccessAction> {
+        self.selected = Some(AccessPrincipal::Guest);
+        self.rules_managed = None;
+        self.rules.clear();
+        self.preview = None;
+        self.preview_for = None;
+        self.preview_loading = false;
+        self.picker = None;
+        self.error = None;
+        let mut calls = Vec::new();
+        if self.databases.is_empty() {
+            calls.push(AccessAction::ListDatabases);
+        }
+        calls.push(AccessAction::ListRules {
+            who: AccessPrincipal::Guest,
         });
         calls
     }
@@ -592,6 +624,16 @@ impl AccessState {
         }
     }
 
+    /// The rules may be changed for the selected one: not a User the seed
+    /// manages.
+    fn editable(&mut self) -> Option<AccessPrincipal> {
+        let who = self.selected.clone()?;
+        if who != AccessPrincipal::Guest && self.refuse_managed() {
+            return None;
+        }
+        Some(who)
+    }
+
     pub(super) fn add_rule(
         &mut self,
         database: &str,
@@ -599,12 +641,9 @@ impl AccessState {
         effect: AccessEffect,
         permission: AccessPermission,
     ) -> Option<AccessAction> {
-        let user = self.user.clone()?;
-        if self.refuse_managed() {
-            return None;
-        }
+        let who = self.editable()?;
         let rule = self.checked(database, path, effect, permission)?;
-        Some(AccessAction::AddRule { user, rule })
+        Some(AccessAction::AddRule { who, rule })
     }
 
     pub(super) fn replace_rule(
@@ -615,28 +654,22 @@ impl AccessState {
         effect: AccessEffect,
         permission: AccessPermission,
     ) -> Option<AccessAction> {
-        let user = self.user.clone()?;
-        if self.refuse_managed() {
-            return None;
-        }
+        let who = self.editable()?;
         let rule = self.checked(database, path, effect, permission)?;
-        Some(AccessAction::ReplaceRule { user, id, rule })
+        Some(AccessAction::ReplaceRule { who, id, rule })
     }
 
     pub(super) fn remove_rule(&mut self, id: i64) -> Option<AccessAction> {
-        let user = self.user.clone()?;
-        if self.refuse_managed() {
-            return None;
-        }
+        let who = self.editable()?;
         self.error = None;
-        Some(AccessAction::DeleteRule { user, id })
+        Some(AccessAction::DeleteRule { who, id })
     }
 
     pub(super) fn request_preview(&mut self, database: Option<String>) -> Option<AccessAction> {
-        let user = self.user.clone()?;
+        let who = self.selected.clone()?;
         self.preview_loading = true;
         self.preview_for = Some(PreviewScope::of(database.clone()));
-        Some(AccessAction::Preview { user, database })
+        Some(AccessAction::Preview { who, database })
     }
 
     pub(super) fn open_picker(&mut self, database: &str) -> AccessAction {
@@ -718,10 +751,10 @@ impl AccessState {
                     other => p.error = Some(problem(other)),
                 }
             }
-            (AccessAction::Preview { user, database }, result) => {
+            (AccessAction::Preview { who, database }, result) => {
                 // an answer for another User or Database than the one asked
                 // for last is dropped
-                if self.user.as_ref() != Some(user)
+                if self.selected.as_ref() != Some(who)
                     || self
                         .preview_for
                         .as_ref()
@@ -744,8 +777,8 @@ impl AccessState {
                 Ok(AdminOutcome::Databases(d)) => self.databases = d,
                 other => self.error = Some(problem(other)),
             },
-            (AccessAction::ListRules { user }, result) => {
-                if self.user.as_ref() != Some(user) {
+            (AccessAction::ListRules { who }, result) => {
+                if self.selected.as_ref() != Some(who) {
                     return next;
                 }
                 match result {
@@ -757,22 +790,22 @@ impl AccessState {
                 }
             }
             (
-                AccessAction::AddRule { user, .. }
-                | AccessAction::ReplaceRule { user, .. }
-                | AccessAction::DeleteRule { user, .. },
+                AccessAction::AddRule { who, .. }
+                | AccessAction::ReplaceRule { who, .. }
+                | AccessAction::DeleteRule { who, .. },
                 result,
             ) => match result {
-                // a change made for a User no longer selected has nothing to show
-                _ if self.user.as_ref() != Some(user) => {}
+                // a change made for one no longer selected has nothing to show
+                _ if self.selected.as_ref() != Some(who) => {}
                 Ok(AdminOutcome::Done) => {
                     self.error = None;
-                    next.push(AccessAction::ListRules { user: user.clone() });
+                    next.push(AccessAction::ListRules { who: who.clone() });
                     // a preview that is showing would be stale
                     if let Some(scope) = self.preview_for.as_ref()
                         && (self.preview.is_some() || self.preview_loading)
                     {
                         next.push(AccessAction::Preview {
-                            user: user.clone(),
+                            who: who.clone(),
                             database: scope.database(),
                         });
                         self.preview_loading = true;

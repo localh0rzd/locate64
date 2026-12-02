@@ -225,6 +225,10 @@ impl SearchWindow {
             let Some(server) = state.source.server.as_ref() else {
                 continue;
             };
+            if self.is_guest_server(Some(server)) {
+                // the Guest's history and Saved searches stay on the device
+                continue;
+            }
             if state.health != SourceHealth::Reachable {
                 continue;
             }

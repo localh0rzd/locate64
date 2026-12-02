@@ -3,13 +3,14 @@
 
 use locate64_core::TokenStorage;
 use locate64_core::settings_window::{
-    AccessAction, AccessEffect, AccessPermission, AdminAction, AdminFailure, AdminOutcome,
-    ConnectionFailure, ConnectionInfo, DatabasePreview, ListedRule, ListedUser, ManagedBy,
-    ManagedUser, PickTarget, Platform, PreviewAccess, PreviewAllow, RevokeFailure, RuleSpec,
-    Secret, ServerDatabase, ServerDatabaseAction, ServerDatabaseSpec, ServerDatabaseStatus,
-    ServerFieldProblem, ServerPathProblem, ServerRemapSuggestion, ServerRootSpec,
-    ServerUpdateOutcome, ServerUpdateRecord, ServerUpdateState, ServerUpdateTrigger,
-    SettingsWindow, SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, SignInFailure,
+    AccessAction, AccessEffect, AccessPermission, AccessPrincipal, AdminAction, AdminFailure,
+    AdminOutcome, ConnectionFailure, ConnectionInfo, DatabasePreview, ListedRule, ListedUser,
+    ManagedBy, ManagedUser, PickTarget, Platform, PreviewAccess, PreviewAllow, RevokeFailure,
+    RuleSpec, Secret, ServerDatabase, ServerDatabaseAction, ServerDatabaseSpec,
+    ServerDatabaseStatus, ServerFieldProblem, ServerPathProblem, ServerRemapSuggestion,
+    ServerRootSpec, ServerUpdateOutcome, ServerUpdateRecord, ServerUpdateState,
+    ServerUpdateTrigger, SettingsWindow, SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev,
+    SignInFailure,
 };
 use locate64_gui::desktop::{DesktopPlatform, PlatformError};
 use locate64_gui::secrets::{Keychain, SecretStore};
@@ -482,6 +483,7 @@ fn adding_then_signing_out_of_a_server_walks_through_the_model() {
             protocol_registration: false,
             web: false,
             local_search: false,
+            viewer: Default::default(),
         },
     )
     .unwrap();
@@ -1248,8 +1250,12 @@ fn access_lists_databases_and_rules() {
             {"id": 2, "database": "main", "path": null, "effect": "deny", "permission": "metadata"},
         ]),
     );
-    let Ok(AdminOutcome::Rules(rules)) = access(&f, AccessAction::ListRules { user: "ann".into() })
-    else {
+    let Ok(AdminOutcome::Rules(rules)) = access(
+        &f,
+        AccessAction::ListRules {
+            who: AccessPrincipal::User("ann".into()),
+        },
+    ) else {
         panic!("rules")
     };
     assert_eq!(
@@ -1287,7 +1293,7 @@ fn access_adds_replaces_and_deletes_rules() {
         json!({"id": 3}),
     );
     let add = AccessAction::AddRule {
-        user: "ann".into(),
+        who: AccessPrincipal::User("ann".into()),
         rule: rule_spec(Some("/r/x")),
     };
     assert_eq!(access(&f, add), Ok(AdminOutcome::Done));
@@ -1304,7 +1310,7 @@ fn access_adds_replaces_and_deletes_rules() {
         json!({"id": 3}),
     );
     let replace = AccessAction::ReplaceRule {
-        user: "ann".into(),
+        who: AccessPrincipal::User("ann".into()),
         id: 3,
         rule: rule_spec(None),
     };
@@ -1322,7 +1328,7 @@ fn access_adds_replaces_and_deletes_rules() {
         Value::Null,
     );
     let delete = AccessAction::DeleteRule {
-        user: "ann".into(),
+        who: AccessPrincipal::User("ann".into()),
         id: 3,
     };
     assert_eq!(access(&f, delete), Ok(AdminOutcome::Done));
@@ -1331,7 +1337,7 @@ fn access_adds_replaces_and_deletes_rules() {
 #[test]
 fn access_maps_failures_of_a_rule_change() {
     let add = AccessAction::AddRule {
-        user: "admin".into(),
+        who: AccessPrincipal::User("admin".into()),
         rule: rule_spec(None),
     };
     let f = signed_in_fixture();
@@ -1368,7 +1374,7 @@ fn access_previews_one_database_or_all() {
         ]),
     );
     let all = AccessAction::Preview {
-        user: "ann".into(),
+        who: AccessPrincipal::User("ann".into()),
         database: None,
     };
     assert_eq!(
@@ -1407,7 +1413,7 @@ fn access_previews_one_database_or_all() {
         json!([]),
     );
     let one = AccessAction::Preview {
-        user: "ann".into(),
+        who: AccessPrincipal::User("ann".into()),
         database: Some("a b".into()),
     };
     assert_eq!(access(&f, one), Ok(AdminOutcome::Preview(vec![])));
@@ -1592,8 +1598,12 @@ fn access_drops_a_rule_with_an_unknown_permission() {
             {"id": 2, "database": "main", "path": null, "effect": "allow", "permission": "metadata"},
         ]),
     );
-    let Ok(AdminOutcome::Rules(rules)) = access(&f, AccessAction::ListRules { user: "ann".into() })
-    else {
+    let Ok(AdminOutcome::Rules(rules)) = access(
+        &f,
+        AccessAction::ListRules {
+            who: AccessPrincipal::User("ann".into()),
+        },
+    ) else {
         panic!("rules")
     };
     assert_eq!(rules.len(), 1);

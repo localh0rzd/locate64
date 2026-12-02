@@ -310,6 +310,10 @@ fn every_databases_and_roots_message_has_english_text() {
         "settings-admin-error-exclude-managed",
         "settings-admin-error-database-busy",
         "settings-admin-error-admin-protected",
+        "settings-admin-error-guest-access-locked",
+        "settings-guest-access-locked",
+        "settings-servers-error-guest-access-off",
+        "settings-guest-access-no-rules",
         "settings-admin-error-not-found",
         "settings-admin-error-invalid",
         "settings-admin-error-server",
@@ -368,6 +372,13 @@ mod streaming_text {
         assert_eq!(
             message_text(&with_count("status-hit-count-incomplete", 42)),
             "42 Hits (incomplete)"
+        );
+        assert_eq!(
+            message_text(&Message {
+                id: "status-rate-limited",
+                args: vec![("seconds", MessageArg::Number(30))],
+            }),
+            "Too many searches, try again in 30 s"
         );
     }
 }

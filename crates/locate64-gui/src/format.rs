@@ -225,6 +225,7 @@ pub fn user_menu_entry(item: UserMenuItem) -> UserMenuEntry {
         UserMenuItem::ApiTokens => "API tokens",
         UserMenuItem::AccountSavedSearches => "Account Saved searches",
         UserMenuItem::SignOut => "Sign out",
+        UserMenuItem::SignIn => "Sign in",
     };
     UserMenuEntry { item, label }
 }
@@ -693,6 +694,10 @@ pub fn message_text(message: &Message) -> String {
         // TODO(fluent)
         "status-streaming" => format!("Searching\u{2026} {count} Hits so far"),
         "status-hit-count-incomplete" => format!("{count} Hits (incomplete)"),
+        "status-rate-limited" => format!(
+            "Too many searches, try again in {} s",
+            arg_number(&message.args, "seconds")
+        ),
         // TODO(fluent)
         "saved-search-unavailable" => "That Saved search no longer exists.".into(),
         "saved-search-save-failed" => "The Saved search could not be saved.".into(),
@@ -826,6 +831,9 @@ pub fn message_text(message: &Message) -> String {
         "settings-servers-error-sso-refused" => {
             "The SSO provider or the Server refused the sign-in.".into()
         }
+        "settings-servers-error-guest-access-off" => {
+            "This Server no longer lets you in without an account.".into()
+        }
         "settings-servers-error-server" => "The Server answered with an error.".into(),
         "settings-servers-error-revoke-failed" => {
             "Could not revoke the API token on the Server.".into()
@@ -906,6 +914,15 @@ pub fn message_text(message: &Message) -> String {
             "Another change of this Database is running; try again in a moment.".into()
         }
         "settings-admin-error-admin-protected" => "The Admin cannot be changed this way.".into(),
+        "settings-admin-error-guest-access-locked" => "Guest access is set by the seed file or \
+             an environment variable, so it cannot be changed here."
+            .into(),
+        "settings-guest-access-locked" => "Set by the seed file or an environment variable, so \
+             it cannot be changed here."
+            .into(),
+        "settings-guest-access-no-rules" => {
+            "Guest can see nothing yet. Add Access rules for the Guest below.".into()
+        }
         "settings-admin-error-not-found" => "The Server does not know that User.".into(),
         "settings-admin-error-invalid" => "The Server did not accept that.".into(),
         "settings-admin-error-server" => "The Server answered with an error.".into(),

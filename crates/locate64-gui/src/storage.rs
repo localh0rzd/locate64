@@ -261,7 +261,9 @@ pub enum UserMenuResult {
 /// page for them until the web UI exists (search-window/17).
 pub fn user_menu_action(item: UserMenuItem, server: Option<&str>) -> UserMenuResult {
     match (item, server) {
-        (UserMenuItem::SignOut | UserMenuItem::ApiTokens, _) => UserMenuResult::OpenSettings,
+        (UserMenuItem::SignOut | UserMenuItem::SignIn | UserMenuItem::ApiTokens, _) => {
+            UserMenuResult::OpenSettings
+        }
         (UserMenuItem::AccountSavedSearches, Some(server)) => {
             UserMenuResult::Job(StorageJob::LoadSavedSearches(SavedSearchStore::Account {
                 server: server.to_string(),

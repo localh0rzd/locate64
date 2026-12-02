@@ -183,6 +183,7 @@ fn try_login(cli: &Cli, args: &LoginArgs) -> Result<u8, Stop> {
             tls_fingerprint: new_pin.clone(),
             remap: Vec::new(),
             synced: Vec::new(),
+            guest: false,
         },
         &token,
     );

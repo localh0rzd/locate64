@@ -226,6 +226,7 @@ pub fn open(env: &Environment) {
         protocol_registration: cfg!(target_os = "linux"),
         web: false,
         local_search: false,
+        viewer: Default::default(),
         admin_servers: Vec::new(),
     };
     let model = match model::SettingsWindow::new(&text, platform) {

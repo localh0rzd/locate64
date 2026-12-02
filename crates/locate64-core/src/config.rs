@@ -276,7 +276,8 @@ struct RawServersOnly {
 /// config must not break an older one.
 #[derive(Deserialize)]
 struct RawServer {
-    username: String,
+    /// Absent only for a guest Server.
+    username: Option<String>,
     token_id: Option<i64>,
     #[serde(default)]
     token_storage: TokenStorage,
@@ -287,6 +288,9 @@ struct RawServer {
     /// indexes.
     #[serde(default)]
     synced: BTreeMap<String, RawSynced>,
+    /// The Server is used as the Guest: no username, no token.
+    #[serde(default)]
+    guest: bool,
 }
 
 /// Unknown keys are tolerated, as in [`RawServer`].
@@ -352,6 +356,10 @@ pub struct ServerDef {
     /// (`[servers."<url>".synced.<database>]`). [`Config::with_server`] does
     /// not write them.
     pub synced: Vec<SyncedDatabaseDef>,
+    /// The Server is used as the Guest (`guest = true`): it has no username
+    /// and no token, and Settings offers to sign in. A Server stored without
+    /// the key is not a guest Server.
+    pub guest: bool,
 }
 
 /// A Server Database kept as a Synced index, with its options.
@@ -616,6 +624,7 @@ impl Config {
             &server.username,
             server.token_id,
             server.token_storage,
+            server.guest,
         );
         if let Some(pin) = &server.tls_fingerprint {
             set_pin(&mut doc, &server.url, pin);
@@ -682,6 +691,19 @@ fn server_defs_lenient(
     let servers = raw
         .into_iter()
         .map(|(url, s)| {
+            // a token wins over a hand-edited `guest = true`; a guest Server
+            // has no User, whatever `username` says
+            let guest = s.guest && s.token_id.is_none();
+            let username = match s.username {
+                _ if guest => String::new(),
+                Some(name) => name,
+                None if s.guest => String::new(),
+                None => {
+                    return Err(ConfigError::Syntax(format!(
+                        "servers.\"{url}\": missing field `username`"
+                    )));
+                }
+            };
             let tls_fingerprint = s
                 .tls_fingerprint
                 .as_deref()
@@ -719,12 +741,13 @@ fn server_defs_lenient(
                 .collect::<Result<Vec<_>, ConfigError>>()?;
             Ok(ServerDef {
                 url,
-                username: s.username,
+                username,
                 token_id: s.token_id,
                 token_storage: s.token_storage,
                 tls_fingerprint,
                 remap,
                 synced,
+                guest,
             })
         })
         .collect::<Result<Vec<_>, ConfigError>>()?;
@@ -750,6 +773,7 @@ pub(crate) fn set_server(
     username: &str,
     token_id: Option<i64>,
     storage: TokenStorage,
+    guest: bool,
 ) {
     let root = doc.as_table_mut();
     if root.get("servers").is_none() {
@@ -772,6 +796,16 @@ pub(crate) fn set_server(
     else {
         return;
     };
+    if guest {
+        // a guest Server has no User and no token; `username` stays as an
+        // empty string because older clients require the key
+        entry.insert("username", toml_edit::value(""));
+        entry.remove("token_id");
+        entry.remove("token_storage");
+        entry.insert("guest", toml_edit::value(true));
+        return;
+    }
+    entry.remove("guest");
     entry.insert("username", toml_edit::value(username));
     match token_id {
         Some(id) => {

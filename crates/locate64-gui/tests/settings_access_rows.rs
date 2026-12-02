@@ -2,9 +2,9 @@
 //! the model events their controls stand for.
 
 use locate64_core::settings_window::{
-    AccessAction, AccessEffect, AccessPermission, AdminAction, AdminCall, AdminFailure,
-    AdminOutcome, DatabasePreview, ListedRule, ListedUser, ManagedBy, Platform, PreviewAccess,
-    PreviewAllow, RuleSpec, SettingsWindow, SettingsWindowEvent as Ev,
+    AccessAction, AccessEffect, AccessPermission, AccessPrincipal, AdminAction, AdminCall,
+    AdminFailure, AdminOutcome, DatabasePreview, ListedRule, ListedUser, ManagedBy, Platform,
+    PreviewAccess, PreviewAllow, RuleSpec, SettingsWindow, SettingsWindowEvent as Ev,
 };
 use locate64_gui::settings_access_rows::{
     AccessAct, AccessKind, AccessLine, AccessRef, AccessRow, AccessUi,
@@ -83,7 +83,9 @@ fn window(select: Option<&str>) -> SettingsWindow {
         );
         access_ok(
             &mut w,
-            AccessAction::ListRules { user: u.into() },
+            AccessAction::ListRules {
+                who: AccessPrincipal::User(u.into()),
+            },
             AdminOutcome::Rules(vec![
                 rule(1, "main", Some("/r"), AccessEffect::Allow),
                 rule(2, "main", Some("/r/x"), AccessEffect::Deny),
@@ -306,7 +308,7 @@ fn editing_a_rule_fills_the_form_and_saving_replaces_it() {
     ui.observe(&Ev::AdminResponded {
         server: SRV.into(),
         call: AdminCall::Access(AccessAction::ReplaceRule {
-            user: "ann".into(),
+            who: AccessPrincipal::User("ann".into()),
             id: 2,
             rule: RuleSpec {
                 database: "main".into(),
@@ -404,7 +406,7 @@ fn preview_asks_for_the_filtered_database_and_shows_an_indented_tree() {
     access_ok(
         &mut w,
         AccessAction::Preview {
-            user: "ann".into(),
+            who: AccessPrincipal::User("ann".into()),
             database: None,
         },
         AdminOutcome::Preview(vec![
@@ -622,7 +624,7 @@ fn an_answer_for_the_previous_user_leaves_the_new_users_form_alone() {
     ui.observe(&Ev::AdminResponded {
         server: SRV.into(),
         call: AdminCall::Access(AccessAction::AddRule {
-            user: "ann".into(),
+            who: AccessPrincipal::User("ann".into()),
             rule: RuleSpec {
                 database: "main".into(),
                 path: Some("/ann".into()),
@@ -647,7 +649,7 @@ fn a_refused_delete_keeps_the_rule_being_edited() {
     respond(
         &mut w,
         AdminCall::Access(AccessAction::DeleteRule {
-            user: "ann".into(),
+            who: AccessPrincipal::User("ann".into()),
             id: 2,
         }),
         Err(AdminFailure::Unreachable),

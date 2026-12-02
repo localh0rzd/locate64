@@ -101,7 +101,10 @@ fn confirming_pins_the_certificate_with_the_server_entry() {
         url: URL.into(),
         fingerprint: fp(9),
     });
-    w.send(Ev::TrustCertificateConfirmed);
+    w.send(Ev::TrustCertificateConfirmed {
+        url: URL.into(),
+        fingerprint: fp(9),
+    });
     // the sign-in is retried, trusting exactly that certificate
     assert_eq!(
         w.drain_commands(),
@@ -140,7 +143,10 @@ fn declining_pins_nothing_and_forgets_the_password() {
     assert!(w.view().pending_certificate.is_none());
     assert!(w.view().servers.is_empty());
     // a confirmation that arrives late has nothing to confirm
-    w.send(Ev::TrustCertificateConfirmed);
+    w.send(Ev::TrustCertificateConfirmed {
+        url: URL.into(),
+        fingerprint: fp(9),
+    });
     assert!(w.drain_commands().is_empty());
     // nothing of the declined sign-in is left: a report that cannot belong
     // to a sign-in is ignored, and a later sign-in uses its own password
@@ -148,7 +154,10 @@ fn declining_pins_nothing_and_forgets_the_password() {
         url: URL.into(),
         fingerprint: fp(8),
     });
-    w.send(Ev::TrustCertificateConfirmed);
+    w.send(Ev::TrustCertificateConfirmed {
+        url: URL.into(),
+        fingerprint: fp(8),
+    });
     assert!(w.view().pending_certificate.is_none());
     assert!(w.drain_commands().is_empty());
     w.send(Ev::SignInSubmitted {
@@ -161,7 +170,10 @@ fn declining_pins_nothing_and_forgets_the_password() {
         url: OTHER.into(),
         fingerprint: fp(7),
     });
-    w.send(Ev::TrustCertificateConfirmed);
+    w.send(Ev::TrustCertificateConfirmed {
+        url: OTHER.into(),
+        fingerprint: fp(7),
+    });
     let cmds = w.drain_commands();
     let [
         Cmd::SignIn {

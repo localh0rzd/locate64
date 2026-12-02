@@ -16,6 +16,7 @@ use crate::remap::{RemappedPrefix, remap_path};
 use crate::search::{Direction, Order, SortKey, compare_hits, hit_fold_key};
 use crate::server_token::normalise_server_url;
 use crate::update_control::{UpdateAccess, UpdateControl};
+pub use crate::viewer::Viewer;
 use crate::zone::QueryZone;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -96,6 +97,9 @@ pub struct Source {
     server: Option<String>,
     /// The Database's own name, as the sidebar shows it.
     display_name: String,
+    /// The viewer of this Server is the Guest (a native window can hold a
+    /// guest Server next to a User's). Always `false` for local Sources.
+    guest: bool,
 }
 
 impl Source {
@@ -128,6 +132,7 @@ impl Source {
             kind: SourceKind::Local,
             server: None,
             display_name: id.as_str().to_string(),
+            guest: false,
             id,
         }
     }
@@ -143,7 +148,16 @@ impl Source {
             kind: SourceKind::Server,
             server: Some(server.into()),
             display_name: display_name.into(),
+            guest: false,
         }
+    }
+
+    /// Marks the Source's Server as one the viewer uses as the Guest: its
+    /// menu is the Guest's and the window keeps no account storage or Admin
+    /// features for it.
+    pub fn as_guest(mut self) -> Source {
+        self.guest = true;
+        self
     }
 }
 
@@ -194,6 +208,10 @@ pub struct Platform {
     /// How many used Queries History keeps (the Settings History limit; 0
     /// keeps none). `None` is [`HISTORY_LIMIT`].
     pub history_limit: Option<u32>,
+    /// Who the window is shown to. The Guest has no account features: no
+    /// account Saved searches, API tokens or Update controls; its History and
+    /// Saved searches stay local, and its header offers Sign in.
+    pub viewer: Viewer,
 }
 
 /// Whether `modifiers` are the shortcut modifier: Ctrl, or Cmd on macOS, and
@@ -770,6 +788,23 @@ pub enum SearchWindowEvent {
         /// The Server Source.
         source: SourceId,
     },
+    /// A Server search was answered 429: the Server is reachable but the
+    /// searches came too often. A search can get two 429 codes, the Guest's
+    /// per-address `rate_limited` and `too_many_searches`, the limit on
+    /// concurrent searches (per User, or per address for the Guest;
+    /// `Retry-After` 1); hosts send this event for both, because the message
+    /// fits both. (`too_many_streams` only /events gives, and a sign-in limit
+    /// is not a search.) The Source keeps the Hits it held (a refresh) and
+    /// `ViewState::rate_limited` says when to try again; Enter searches the
+    /// limited Sources again.
+    ServerSearchRateLimited {
+        /// Search counter of the request that started the search (not an Index version).
+        generation: u64,
+        /// The Server Source.
+        source: SourceId,
+        /// The answer's `Retry-After`, in seconds.
+        retry_after_secs: u64,
+    },
     /// A Source's reachability was learned outside a search. The host probes
     /// unreachable Sources; going from `Unreachable` to `Reachable` re-runs the
     /// search for that Source.
@@ -778,6 +813,16 @@ pub enum SearchWindowEvent {
         source: SourceId,
         /// Its health.
         health: SourceHealth,
+    },
+    /// A Server search was answered 401: the session or token is no longer
+    /// valid (token and guest Servers alike). The Server did answer, so the
+    /// Source is reachable; `ViewState::sign_in_again` says to sign in again.
+    /// Same guards as `ServerSearchFailed`. The host wiring is ticket 06.
+    ServerSearchUnauthorized {
+        /// Search counter of the request that started the search (not an Index version).
+        generation: u64,
+        /// The Server Source.
+        source: SourceId,
     },
     /// A sheet was dismissed (its close button, a tap outside it). Closes that
     /// sheet if it is the open one, and does nothing otherwise, so a second
@@ -1405,6 +1450,15 @@ pub struct ViewState {
     pub history_requestable: bool,
     /// Source-health warnings for the status bar, mirrored by the sidebar rows.
     pub warning: Option<Message>,
+    /// Set while a checked Source's last search was refused with 429, either
+    /// code (`rate_limited`, the Guest's per-address limit, or `too_many_searches`,
+    /// the limit on concurrent searches per User or, for the Guest, per address;
+    /// `status-rate-limited`, arg `seconds`: the longest retry time); cleared
+    /// when the Source is searched again.
+    pub rate_limited: Option<Message>,
+    /// Set while a checked Source's last search was refused with 401
+    /// (`settings-admin-error-not-signed-in`); cleared when it is searched again.
+    pub sign_in_again: Option<Message>,
     /// Search time of the current search: the slowest Source's own search,
     /// excluding the typing debounce and Server pause. Once reported.
     pub elapsed_ms: Option<u64>,
@@ -1520,10 +1574,16 @@ struct SourceState {
     incomplete: bool,
     /// Which Query the held Hits answer, for narrowing.
     narrow: NarrowState,
+    /// The last Server search was refused with 429; seconds until it may retry.
+    rate_limited: Option<u64>,
+    /// The last Server search was refused with 401.
+    unauthorized: bool,
 }
 
 impl SourceState {
     fn clear_result(&mut self) {
+        self.rate_limited = None;
+        self.unauthorized = false;
         self.hits.clear();
         self.total = 0;
         self.capped = false;
@@ -1891,6 +1951,8 @@ impl SearchWindow {
                     streamed: false,
                     incomplete: false,
                     narrow: NarrowState::default(),
+                    rate_limited: None,
+                    unauthorized: false,
                 })
                 .collect(),
             query: String::new(),
@@ -2107,7 +2169,16 @@ impl SearchWindow {
                 store,
                 searches,
                 skipped,
-            } => self.saved_searches_loaded(store, searches, skipped),
+            } => {
+                // the Guest has no account
+                let guest_store = match &store {
+                    SavedSearchStore::Local => false,
+                    SavedSearchStore::Account { server } => self.is_guest_server(Some(server)),
+                };
+                if !guest_store {
+                    self.saved_searches_loaded(store, searches, skipped)
+                }
+            }
             SearchWindowEvent::SavedSearchChosen(key) => self.choose_saved_search(key),
             SearchWindowEvent::SaveSearchStored { key, id } => self.save_stored(key, id),
             SearchWindowEvent::SaveSearchFailed { key } => self.save_failed(key),
@@ -2278,6 +2349,7 @@ impl SearchWindow {
                 if !self.is_start_panel() {
                     self.start_local();
                     self.start_server();
+                    self.retry_refused();
                     if self.query_error.is_none() {
                         self.record_history();
                     }
@@ -2308,6 +2380,8 @@ impl SearchWindow {
                 state.narrow.forget();
                 if offset == 0 {
                     state.hits = hits;
+                    // the answer replaces what the earlier one lacked
+                    state.incomplete = false;
                 } else if offset == state.hits.len() as u64 {
                     state.hits.extend(hits);
                 } else {
@@ -2461,6 +2535,16 @@ impl SearchWindow {
                     }
                 }
             }
+            SearchWindowEvent::ServerSearchRateLimited {
+                generation,
+                source,
+                retry_after_secs,
+            } => self.server_search_refused(generation, &source, |state| {
+                state.rate_limited = Some(retry_after_secs);
+            }),
+            SearchWindowEvent::ServerSearchUnauthorized { generation, source } => {
+                self.server_search_refused(generation, &source, |state| state.unauthorized = true)
+            }
             SearchWindowEvent::SourceHealthChanged { source, health } => {
                 if let Some(pos) = self.position_of(&source) {
                     let was = std::mem::replace(&mut self.sources[pos].health, health);
@@ -2609,7 +2693,8 @@ impl SearchWindow {
                 }
             }
             SearchWindowEvent::ServerAdminChanged { server, admin } => {
-                let access = if admin {
+                // the Guest is never the Admin
+                let access = if admin && !self.is_guest_server(Some(&server)) {
                     UpdateAccess::ServerAdmin
                 } else {
                     UpdateAccess::ServerUser
@@ -3179,6 +3264,8 @@ impl SearchWindow {
             chip_notice: self.chip_notice.clone(),
             status,
             warning: self.warning(),
+            rate_limited: self.rate_limited(),
+            sign_in_again: self.sign_in_again(),
             sidebar: self.sidebar(),
             suggestions: self.suggestions(),
             history: self.history_open.then(|| self.history.clone()),
@@ -3661,6 +3748,14 @@ impl SearchWindow {
         if names.is_empty() {
             return Some(Message::plain("notice-no-source-selected"));
         }
+        // a refused Source has no answer to report on
+        let names: Vec<&SourceState> = names
+            .into_iter()
+            .filter(|s| s.rate_limited.is_none() && !s.unauthorized)
+            .collect();
+        if names.is_empty() {
+            return None;
+        }
         // Sources that failed to answer are left out; one served from its
         // Synced index did answer.
         let answered_names: Vec<String> = names
@@ -3707,7 +3802,7 @@ impl SearchWindow {
                     groups.push(SidebarGroup {
                         server: row.server.clone(),
                         rows: Vec::new(),
-                        user_menu: self.server_user_menu(),
+                        user_menu: self.server_user_menu(row.server.as_deref()),
                         unreachable: false,
                     });
                     groups.len() - 1
@@ -3766,6 +3861,74 @@ impl SearchWindow {
                 args,
             },
         })
+    }
+
+    /// The 429 message of the checked Sources, with the longest retry time.
+    fn rate_limited(&self) -> Option<Message> {
+        let seconds = self
+            .sources
+            .iter()
+            .filter(|s| s.checked)
+            .filter_map(|s| s.rate_limited)
+            .max()?;
+        Some(Message {
+            id: "status-rate-limited",
+            args: vec![("seconds", MessageArg::Number(seconds))],
+        })
+    }
+
+    /// The 401 message of the checked Sources.
+    fn sign_in_again(&self) -> Option<Message> {
+        self.sources
+            .iter()
+            .any(|s| s.checked && s.unauthorized)
+            .then(|| Message::plain("settings-admin-error-not-signed-in"))
+    }
+
+    /// Whether the viewer of this Server (`None`: the web's own Server) is the
+    /// Guest.
+    pub(crate) fn is_guest_server(&self, server: Option<&str>) -> bool {
+        self.platform.viewer.is_guest()
+            || self
+                .sources
+                .iter()
+                .any(|s| s.source.guest && s.source.server.as_deref() == server)
+    }
+
+    /// A Server search was refused although the Server answered (429 or 401):
+    /// the Source keeps its Hits, is reachable, and `mark` records why.
+    fn server_search_refused(
+        &mut self,
+        generation: u64,
+        source: &SourceId,
+        mark: impl FnOnce(&mut SourceState),
+    ) {
+        if self.awaits_server(generation, source)
+            && let Some(pos) = self.accept_result(generation, source)
+        {
+            self.finish_in_flight(pos, generation);
+            let state = &mut self.sources[pos];
+            state.refresh_pending = false;
+            state.narrow.forget();
+            state.incomplete = true;
+            mark(state);
+            // the Server answered
+            state.health = SourceHealth::Reachable;
+            self.hits_revision += 1;
+        }
+    }
+
+    /// Enter searches the checked Server Sources again that a 429 or a 401
+    /// refused.
+    fn retry_refused(&mut self) {
+        let again: Vec<_> = self
+            .active(SearchPath::Server)
+            .filter(|(_, s)| (s.rate_limited.is_some() || s.unauthorized) && !s.is_searching())
+            .map(|(pos, _)| pos)
+            .collect();
+        for pos in again {
+            self.run_server(pos);
+        }
     }
 
     /// Checked Sources of one kind, as (position, state).
@@ -3938,6 +4101,11 @@ impl SearchWindow {
         }
         self.sources[pos].in_flight_generation = Some(self.generation);
         self.sources[pos].streamed = false;
+        // a re-run starts clean: neither a 429 nor a 401 of the last one
+        // stays. What the held Hits lack (`incomplete`) stays until an answer
+        // replaces them: a re-run that fails leaves them as partial as before.
+        self.sources[pos].rate_limited = None;
+        self.sources[pos].unauthorized = false;
         self.commands.push(SearchWindowCommand::StartServerSearch {
             generation: self.generation,
             source: self.sources[pos].source.id.clone(),

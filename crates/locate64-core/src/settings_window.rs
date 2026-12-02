@@ -25,6 +25,7 @@ use crate::server_token::normalise_server_url;
 use crate::update_control::{
     ProgressReport, UpdateControl, UpdateField, UpdateOutcome, UpdateRowView,
 };
+pub use crate::viewer::Viewer;
 use crate::{
     Config, ConfigError, ConfigProblem, Fingerprint, RemapProblem, ServerDef, TokenStorage,
     TransformPreset,
@@ -35,8 +36,8 @@ pub use access::{
     PreviewView, RuleSpec,
 };
 pub use admin::{
-    AdminAction, AdminCall, AdminFailure, AdminOutcome, AdminServerView, AdminUserView, AdminView,
-    ListedUser,
+    AccessPrincipal, AdminAction, AdminCall, AdminFailure, AdminOutcome, AdminServerView,
+    AdminUserView, AdminView, GuestAccessAction, GuestAccessView, ListedUser,
 };
 use admin::{AdminSection, problem};
 pub use credentials::{
@@ -120,6 +121,10 @@ pub struct Platform {
     /// Web: the browser can search Databases locally (Synced indexes). While
     /// off the "Search locally" section is not offered; never offered natively.
     pub local_search: bool,
+    /// Web: who is looking at the page. A Guest sees only the personal
+    /// sections kept on the device: no API tokens, Saved searches or
+    /// Server administration.
+    pub viewer: Viewer,
 }
 
 /// A part of the settings page the host renders, in page order.
@@ -216,6 +221,9 @@ pub enum SignInFailure {
     /// SSO only: the provider or the Server refused the sign-in (unknown
     /// User, access denied, invalid token).
     SsoRefused,
+    /// "Continue as guest" only: the Server answered 401, guest access is
+    /// off (any more).
+    GuestAccessOff,
 }
 
 /// Why revoking an API token failed.
@@ -236,6 +244,16 @@ pub enum ConnectionFailure {
     Unreachable,
     /// The Server answered but rejected the stored token.
     Unauthorized,
+}
+
+/// What the Server's public `GET /api/v1/server-info` says that the Add
+/// Server form needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
+pub struct ServerInfo {
+    /// The Server lets a client with no account search as the Guest
+    /// (`guest_access`).
+    pub guest_access: bool,
 }
 
 /// What a successful connection test found out.
@@ -852,6 +870,27 @@ pub enum SettingsWindowEvent {
         /// The User.
         user: String,
     },
+    /// Admin: the Guest access switch is wanted (the section opened, or
+    /// refreshed). Emits `AdminRequest { GuestAccess(Get) }`.
+    AdminGuestAccessRequested {
+        /// The Server's base URL.
+        server: String,
+    },
+    /// Admin: the Guest access switch was flipped. Emits
+    /// `AdminRequest { GuestAccess(Set) }`, or nothing while it is locked.
+    AdminGuestAccessSet {
+        /// The Server's base URL.
+        server: String,
+        /// Whether guest access is to be on.
+        enabled: bool,
+    },
+    /// Access rules: the Guest was chosen for rule editing. Emits
+    /// `AdminRequest { Access(ListRules { who: Guest }) }` (and `ListDatabases` the
+    /// first time).
+    AccessGuestSelected {
+        /// The Server's base URL.
+        server: String,
+    },
     /// Access rules: the rule list is filtered to one Database (all when
     /// `None`). Nothing is sent.
     AccessDatabaseSelected {
@@ -1080,6 +1119,32 @@ pub enum SettingsWindowEvent {
         /// The password; only ever forwarded in [`SettingsWindowCommand::SignIn`].
         password: Secret,
     },
+    /// The add-Server form's URL was entered: the model asks the Server what
+    /// it offers (`LookUpServerInfo`).
+    ServerInfoRequested {
+        /// The Server's base URL, as typed.
+        url: String,
+    },
+    /// The host's answer to `LookUpServerInfo`. A failure only withdraws the
+    /// "Continue as guest" offer.
+    ServerInfoReceived {
+        /// The Server's base URL, as in the command.
+        url: String,
+        /// What the Server said.
+        result: Result<ServerInfo, ConnectionFailure>,
+    },
+    /// The user chose "Continue as guest" for the Server the form offers it
+    /// for. Ignored without the offer, and for a Server that has an API token.
+    GuestSignInSubmitted {
+        /// The Server's base URL, as typed.
+        url: String,
+    },
+    /// The host reached the Server as the Guest (`GET /api/v1/user` answered
+    /// `{"guest": true}`): the Server is stored with no token.
+    GuestSignInSucceeded {
+        /// The Server's base URL, as in the `ConnectAsGuest` command.
+        url: String,
+    },
     /// The user asked to sign in through the Server's OIDC provider
     /// ("Sign in with SSO"); needs only the URL.
     SsoSignInSubmitted {
@@ -1116,7 +1181,14 @@ pub enum SettingsWindowEvent {
     /// The user confirmed the fingerprint of the pending
     /// [`CertificatePrompt`]: the sign-in is retried trusting exactly that
     /// certificate, and it is pinned with the Server entry once it works.
-    TrustCertificateConfirmed,
+    /// Send the `url` and `fingerprint` the user was shown; a confirmation
+    /// for anything else than the open prompt is ignored.
+    TrustCertificateConfirmed {
+        /// The Server the prompt was about.
+        url: String,
+        /// The fingerprint the user saw and confirmed.
+        fingerprint: Fingerprint,
+    },
     /// The user turned the pending [`CertificatePrompt`] down.
     TrustCertificateDeclined,
     /// Instead of the answer to any command that carried a `pin`: the Server
@@ -1141,8 +1213,19 @@ pub enum SettingsWindowEvent {
         /// The Server's base URL.
         url: String,
     },
-    /// The host's connection test finished.
+    /// The host's connection test of a token Server finished (the answer to
+    /// `TestConnection`).
     ConnectionTested {
+        /// The Server's base URL.
+        url: String,
+        /// What it found.
+        result: Result<ConnectionInfo, ConnectionFailure>,
+    },
+    /// The host's test of a guest Server finished (the answer to
+    /// `TestGuestConnection`; a 401 is `ConnectionFailure::Unauthorized`).
+    /// Ignored for a Server that is not a guest Server (any more), so a late
+    /// answer cannot touch a Server signed in since.
+    GuestConnectionTested {
         /// The Server's base URL.
         url: String,
         /// What it found.
@@ -1278,6 +1361,42 @@ pub enum SettingsWindowCommand {
         /// The name for the new API token.
         token_name: String,
         /// The certificate to accept, as for `SignIn`.
+        pin: Option<Fingerprint>,
+    },
+    /// `GET /api/v1/server-info` (no credentials). Answer with
+    /// `ServerInfoReceived`. Certificates are reported as for `SignIn`
+    /// (`CertificateUntrusted` without a pin, `CertificateChanged` with one),
+    /// so a self-signed Server can be looked up: the user confirms its
+    /// fingerprint and the lookup is sent again with it as the pin.
+    LookUpServerInfo {
+        /// The Server's base URL, normalised.
+        url: String,
+        /// The Server's pin, as for `SignIn`.
+        pin: Option<Fingerprint>,
+    },
+    /// Check that the Server serves the Guest: `GET /api/v1/user` with no
+    /// credentials must answer `{"guest": true}`. Answer with
+    /// `GuestSignInSucceeded` or `SignInFailed` (a 401 is
+    /// `SignInFailure::GuestAccessOff`); certificates are reported as for
+    /// `SignIn`. Nothing is stored.
+    ConnectAsGuest {
+        /// The Server's base URL, normalised.
+        url: String,
+        /// The certificate to accept, as for `SignIn`.
+        pin: Option<Fingerprint>,
+    },
+    /// Test a guest Server: `GET /api/v1/user` with no credentials. Answer
+    /// with `GuestConnectionTested`; a 401 is `ConnectionFailure::Unauthorized`
+    /// and the `username` of the info is empty. Certificate problems: another
+    /// certificate than the `pin` is `CertificateChanged`; a certificate that
+    /// fails verification with no `pin` is answered `GuestConnectionTested`
+    /// with `Err(ConnectionFailure::Unreachable)`, never
+    /// `CertificateUntrusted` (that prompt belongs to sign-in and the Add
+    /// Server lookup).
+    TestGuestConnection {
+        /// The Server's base URL.
+        url: String,
+        /// The Server's pin, as for `SignIn`.
         pin: Option<Fingerprint>,
     },
     /// Stop the pending `SsoSignIn` of this Server: close its listener.
@@ -1491,6 +1610,8 @@ pub struct ServerView {
     pub username: String,
     /// Whether the Server has an API token.
     pub signed_in: bool,
+    /// The Server is used as the Guest, with no token.
+    pub guest: bool,
     /// The last connection test.
     pub connection: ConnectionStatus,
     /// Whether "Test connection" can be used now.
@@ -1633,6 +1754,9 @@ pub struct ViewState {
     pub server_sign_in_error: Option<Message>,
     /// What is wrong with the URL of the last submit.
     pub server_url_error: Option<Message>,
+    /// The add-Server form offers "Continue as guest" for this Server URL
+    /// (its `server-info` said `guest_access`).
+    pub guest_offer: Option<String>,
     /// A certificate awaits the user's confirmation before it is pinned.
     pub pending_certificate: Option<CertificatePrompt>,
     /// Shown on the add-Server form when there is no keychain, so tokens go
@@ -1824,6 +1948,14 @@ pub struct SettingsWindow {
     sign_in: Option<SignIn>,
     sign_in_error: Option<Message>,
     url_error: Option<Message>,
+    /// The URL a `server-info` lookup is under way for.
+    info_lookup: Option<String>,
+    /// The URL whose `server-info` allows the Guest.
+    guest_offer: Option<String>,
+    /// The certificate of a Server the lookup found untrusted, while the user
+    /// decides and after they confirmed it, until the URL changes or a
+    /// sign-in to it succeeds. Never replaces a stored pin.
+    info_trust: Option<InfoTrust>,
     /// Pinned Servers that presented another certificate, with both
     /// fingerprints, until the user trusts the new one.
     changed_certificates: Vec<(String, CertificateChange)>,
@@ -1832,7 +1964,7 @@ pub struct SettingsWindow {
     leaving: Option<Leaving>,
     /// The last sign-in whose token the host is storing: the URL and whether
     /// the Server was already known.
-    storing: Option<(String, bool)>,
+    storing: Option<Storing>,
     /// Config writes the host has not answered yet, oldest first.
     pending_writes: Vec<PendingWrite>,
     next_write_id: u64,
@@ -1857,6 +1989,7 @@ pub struct SettingsWindow {
     preferences: PreferencesSection,
     web: bool,
     local_search: bool,
+    viewer: Viewer,
     /// The web's stored preferences were answered, or the user chose one.
     preferences_answered: bool,
     chosen: preferences::Chosen,
@@ -1921,6 +2054,7 @@ struct SignIn {
 enum SignInKind {
     Password { username: String, password: Secret },
     Sso,
+    Guest,
 }
 
 enum SignInStage {
@@ -1938,6 +2072,23 @@ impl SignIn {
     fn in_flight(&self, url: &str) -> bool {
         self.url == url && matches!(self.stage, SignInStage::InFlight)
     }
+}
+
+/// The sign-in whose token the host is storing.
+struct Storing {
+    url: String,
+    /// The Server was in the config before.
+    existed: bool,
+    /// ... as a guest Server.
+    was_guest: bool,
+}
+
+/// A self-signed Server's certificate met by the Add Server lookup.
+struct InfoTrust {
+    url: String,
+    fingerprint: Fingerprint,
+    /// The user confirmed it: the lookup and the sign-in carry it as the pin.
+    confirmed: bool,
 }
 
 struct Leaving {
@@ -1987,10 +2138,15 @@ impl SettingsWindow {
             ),
             web: platform.web,
             local_search: platform.local_search,
+            viewer: platform.viewer,
             preferences_answered: false,
             chosen: preferences::Chosen::default(),
             own_tokens: OwnTokens::default(),
-            admin: AdminSection::new(&platform.admin_servers),
+            admin: AdminSection::new(if platform.viewer.is_guest() {
+                &[]
+            } else {
+                &platform.admin_servers
+            }),
             announced: preferences::Effective::default(),
             server_defs: Vec::new(),
             web_remap_servers: if platform.remap_in_web_storage {
@@ -2011,6 +2167,9 @@ impl SettingsWindow {
             sign_in: None,
             sign_in_error: None,
             url_error: None,
+            info_lookup: None,
+            guest_offer: None,
+            info_trust: None,
             changed_certificates: Vec::new(),
             pending_removal: None,
             leaving: None,
@@ -2023,7 +2182,9 @@ impl SettingsWindow {
         window.set_applied(window.applied.clone());
         if platform.web {
             window.commands.push(SettingsWindowCommand::LoadPreferences);
-            window.list_own_tokens();
+            if !platform.viewer.is_guest() {
+                window.list_own_tokens();
+            }
         }
         if platform.remap_in_web_storage {
             for server in platform.remap_servers {
@@ -2075,33 +2236,33 @@ impl SettingsWindow {
                 }
             }
             SettingsWindowEvent::OwnTokensListed(tokens) => {
-                if self.web {
+                if self.web && !self.viewer.is_guest() {
                     self.own_tokens.listed(tokens)
                 }
             }
             SettingsWindowEvent::OwnTokensListFailed => {
-                if self.web {
+                if self.web && !self.viewer.is_guest() {
                     self.own_tokens.list_failed()
                 }
             }
             SettingsWindowEvent::OwnTokensReloadRequested => {
-                if self.web {
+                if self.web && !self.viewer.is_guest() {
                     self.list_own_tokens();
                 }
             }
             SettingsWindowEvent::OwnTokenRevokeRequested { id } => {
-                if self.web && self.own_tokens.revoke_requested(id) {
+                if self.web && !self.viewer.is_guest() && self.own_tokens.revoke_requested(id) {
                     self.commands
                         .push(SettingsWindowCommand::RevokeOwnToken { id });
                 }
             }
             SettingsWindowEvent::OwnTokenRevoked { id } => {
-                if self.web {
+                if self.web && !self.viewer.is_guest() {
                     self.own_tokens.revoked(id)
                 }
             }
             SettingsWindowEvent::OwnTokenRevokeFailed { id } => {
-                if self.web {
+                if self.web && !self.viewer.is_guest() {
                     self.own_tokens.revoke_failed(id)
                 }
             }
@@ -2249,6 +2410,23 @@ impl SettingsWindow {
                 let rules_managed = self.admin.user_managed(&server, &user).rules;
                 let actions = match self.admin.access(&server) {
                     Some(a) => a.select_user(&user, is_admin, rules_managed),
+                    None => Vec::new(),
+                };
+                for a in actions {
+                    self.admin_call(&server, Some(AdminAction::Access(a)));
+                }
+            }
+            SettingsWindowEvent::AdminGuestAccessRequested { server } => {
+                let action = self.admin.guest_access_get(&server);
+                self.admin_call(&server, action);
+            }
+            SettingsWindowEvent::AdminGuestAccessSet { server, enabled } => {
+                let action = self.admin.guest_access_set(&server, enabled);
+                self.admin_call(&server, action);
+            }
+            SettingsWindowEvent::AccessGuestSelected { server } => {
+                let actions = match self.admin.access(&server) {
+                    Some(a) => a.select_guest(),
                     None => Vec::new(),
                 };
                 for a in actions {
@@ -2494,6 +2672,10 @@ impl SettingsWindow {
                 self.remap.set_test_path(&server, path)
             }
             SettingsWindowEvent::RemapImportRequested { server } => {
+                // suggestions are an account call
+                if self.viewer.is_guest() || self.guest_server(&server).is_some() {
+                    return;
+                }
                 let (storage, pin) = match self.server(&server) {
                     Some(def) => (Some(def.token_storage), def.tls_fingerprint),
                     None if self.web_remap_servers.contains(&server) => (None, None),
@@ -2831,6 +3013,29 @@ impl SettingsWindow {
                 username,
                 password,
             } => self.begin_sign_in(&url, SignInKind::Password { username, password }),
+            SettingsWindowEvent::ServerInfoRequested { url } => self.look_up_server_info(&url),
+            SettingsWindowEvent::ServerInfoReceived { url, result } => {
+                if self.info_lookup.as_deref() != Some(url.as_str()) {
+                    return;
+                }
+                self.info_lookup = None;
+                self.guest_offer = match result {
+                    Ok(info) if info.guest_access && self.signed_in_server(&url).is_none() => {
+                        Some(url)
+                    }
+                    _ => None,
+                };
+            }
+            SettingsWindowEvent::GuestSignInSubmitted { url } => {
+                // only for the Server the form offers it for, and never over
+                // an API token
+                let offered = normalise_server_url(&url)
+                    .is_some_and(|u| self.guest_offer.as_deref() == Some(u.as_str()));
+                if offered {
+                    self.begin_sign_in(&url, SignInKind::Guest);
+                }
+            }
+            SettingsWindowEvent::GuestSignInSucceeded { url } => self.guest_sign_in_succeeded(url),
             SettingsWindowEvent::SsoSignInSubmitted { url } => {
                 self.begin_sign_in(&url, SignInKind::Sso)
             }
@@ -2843,6 +3048,9 @@ impl SettingsWindow {
             } => self.sign_in_succeeded(url, &username, token_id, token),
             SettingsWindowEvent::SignInFailed { reason } => {
                 if self.sign_in.as_ref().is_some_and(|s| s.in_flight(&s.url)) {
+                    if reason == SignInFailure::GuestAccessOff {
+                        self.guest_offer = None;
+                    }
                     self.sign_in = None;
                     self.sign_in_error = Some(sign_in_failure_message(reason));
                 }
@@ -2850,8 +3058,14 @@ impl SettingsWindow {
             SettingsWindowEvent::CertificateUntrusted { url, fingerprint } => {
                 self.certificate_untrusted(url, fingerprint)
             }
-            SettingsWindowEvent::TrustCertificateConfirmed => self.trust_certificate(),
+            SettingsWindowEvent::TrustCertificateConfirmed { url, fingerprint } => {
+                self.trust_certificate(&url, &fingerprint)
+            }
             SettingsWindowEvent::TrustCertificateDeclined => {
+                if self.sign_in.is_none() && self.info_trust.as_ref().is_some_and(|t| !t.confirmed)
+                {
+                    self.info_trust = None;
+                }
                 if matches!(
                     self.sign_in.as_ref().map(|s| &s.stage),
                     Some(SignInStage::AwaitingTrust(_))
@@ -2868,6 +3082,18 @@ impl SettingsWindow {
                 self.trust_new_certificate(&url)
             }
             SettingsWindowEvent::TestConnectionRequested { url } => {
+                if let Some(server) = self.guest_server(&url) {
+                    if self.changed_certificate(&url).is_some() {
+                        return;
+                    }
+                    self.set_connection(&url, ConnectionStatus::Testing);
+                    self.commands
+                        .push(SettingsWindowCommand::TestGuestConnection {
+                            url,
+                            pin: server.tls_fingerprint,
+                        });
+                    return;
+                }
                 let Some(server) = self.signed_in_server(&url) else {
                     return;
                 };
@@ -2903,6 +3129,20 @@ impl SettingsWindow {
                 };
                 self.set_connection(&url, status);
             }
+            SettingsWindowEvent::GuestConnectionTested { url, result } => {
+                let testing = self
+                    .connections
+                    .iter()
+                    .any(|(u, c)| *u == url && *c == ConnectionStatus::Testing);
+                if self.guest_server(&url).is_none() || !testing {
+                    return;
+                }
+                let status = match result {
+                    Ok(info) => ConnectionStatus::Reachable(info),
+                    Err(failure) => ConnectionStatus::Failed(failure),
+                };
+                self.set_connection(&url, status);
+            }
             SettingsWindowEvent::RemoveServerRequested { url } => {
                 if !self.busy() && self.server(&url).is_some() {
                     self.pending_removal = Some(url);
@@ -2930,7 +3170,7 @@ impl SettingsWindow {
                 }
             }
             SettingsWindowEvent::SignOutRequested { url } => {
-                if !self.busy() && self.server(&url).is_some() {
+                if !self.busy() && self.signed_in_server(&url).is_some() {
                     self.start_leaving(url, LeaveKind::SignOut);
                 }
             }
@@ -3430,25 +3670,136 @@ impl SettingsWindow {
         if self.busy() {
             return;
         }
-        self.sign_in_error = None;
-        self.storing = None;
         let Some(url) = normalise_server_url(url) else {
+            self.sign_in_error = None;
+            self.storing = None;
+            self.info_trust = self.info_trust.take().filter(|t| t.confirmed);
             self.url_error = Some(Message::plain("settings-servers-error-invalid-url"));
             return;
         };
+        // a Server that has a token has no Guest to continue as; nothing else
+        // is touched (a secret store that may still fail keeps its rollback)
+        if matches!(kind, SignInKind::Guest) && self.signed_in_server(&url).is_some() {
+            return;
+        }
+        // a prompt nobody confirmed is not carried into another sign-in
+        self.info_trust = self.info_trust.take().filter(|t| t.confirmed);
+        self.sign_in_error = None;
+        self.storing = None;
         self.url_error = None;
         if self.changed_certificate(&url).is_some() {
             self.sign_in_error = Some(certificate_changed_message());
             return;
         }
-        let pin = self.server(&url).and_then(|s| s.tls_fingerprint);
+        self.guest_offer = self.guest_offer.take().filter(|o| *o == url);
+        let pin = self.pin_for(&url);
+        // a fingerprint confirmed in the lookup is written when this works
+        let confirmed = self
+            .info_trust
+            .as_ref()
+            .filter(|t| {
+                t.confirmed
+                    && t.url == url
+                    && self
+                        .server(&url)
+                        .is_none_or(|s| s.tls_fingerprint.is_none())
+            })
+            .map(|t| t.fingerprint.clone());
         self.start_sign_in(SignIn {
             url,
             kind,
             pin,
-            confirmed: None,
+            confirmed,
             stage: SignInStage::InFlight,
         });
+    }
+
+    /// The add-Server form's URL was entered: ask the Server what it offers.
+    fn look_up_server_info(&mut self, url: &str) {
+        let Some(url) = normalise_server_url(url) else {
+            self.info_lookup = None;
+            self.guest_offer = None;
+            self.info_trust = None;
+            return;
+        };
+        if self.guest_offer.as_ref().is_some_and(|o| *o != url) {
+            self.guest_offer = None;
+        }
+        if self.info_trust.as_ref().is_some_and(|t| t.url != url) {
+            self.info_trust = None;
+        }
+        // the prompt for this URL is open: another lookup could only swap
+        // the fingerprint under the user's eyes (and clicking Trust may blur
+        // the URL field and send this very request)
+        if self.info_trust.as_ref().is_some_and(|t| !t.confirmed) {
+            return;
+        }
+        if self.changed_certificate(&url).is_some() {
+            // the previous URL's answer must not stay
+            self.info_lookup = None;
+            self.guest_offer = None;
+            return;
+        }
+        let pin = self.pin_for(&url);
+        self.info_lookup = Some(url.clone());
+        self.commands
+            .push(SettingsWindowCommand::LookUpServerInfo { url, pin });
+    }
+
+    /// The certificate to accept for `url`: the stored pin, or the one the
+    /// user confirmed for the Add Server lookup.
+    fn pin_for(&self, url: &str) -> Option<Fingerprint> {
+        self.server(url)
+            .and_then(|s| s.tls_fingerprint)
+            .or_else(|| {
+                self.info_trust
+                    .as_ref()
+                    .filter(|t| t.confirmed && t.url == url)
+                    .map(|t| t.fingerprint.clone())
+            })
+    }
+
+    /// Whether the Server entry now holds a pin the in-flight sign-in to
+    /// `url` was not sent with: its answer is about another certificate.
+    fn pin_replaced_meanwhile(&self, url: &str) -> bool {
+        let stored = self.server(url).and_then(|s| s.tls_fingerprint);
+        stored.is_some() && stored != self.sign_in.as_ref().and_then(|s| s.pin.clone())
+    }
+
+    /// Ends the in-flight sign-in without writing anything.
+    fn drop_stale_sign_in(&mut self) {
+        self.sign_in = None;
+        self.info_trust = None;
+        self.sign_in_error = Some(certificate_changed_message());
+    }
+
+    /// The Server was reached as the Guest: keep it, with no token.
+    fn guest_sign_in_succeeded(&mut self, url: String) {
+        if !self
+            .sign_in
+            .as_ref()
+            .is_some_and(|s| s.in_flight(&url) && matches!(s.kind, SignInKind::Guest))
+        {
+            return;
+        }
+        // the file changed while the request was out: what it holds now is
+        // not overwritten
+        if self.signed_in_server(&url).is_some() {
+            self.sign_in = None;
+            return;
+        }
+        if self.pin_replaced_meanwhile(&url) {
+            return self.drop_stale_sign_in();
+        }
+        let confirmed_pin = self.sign_in.take().and_then(|s| s.confirmed);
+        self.guest_offer = None;
+        self.info_trust = None;
+        set_server(&mut self.applied, &url, "", None, TokenStorage::File, true);
+        if let Some(pin) = &confirmed_pin {
+            set_pin(&mut self.applied, &url, pin);
+        }
+        self.connections.retain(|(u, _)| *u != url);
+        self.write_applied();
     }
 
     fn sso_sign_in_cancelled(&mut self) {
@@ -3481,6 +3832,10 @@ impl SettingsWindow {
                 token_name: self.token_name.clone(),
                 pin: sign_in.pin.clone(),
             },
+            SignInKind::Guest => SettingsWindowCommand::ConnectAsGuest {
+                url: sign_in.url.clone(),
+                pin: sign_in.pin.clone(),
+            },
         });
         self.sign_in = Some(sign_in);
     }
@@ -3496,10 +3851,27 @@ impl SettingsWindow {
             && !known_pin
         {
             sign_in.stage = SignInStage::AwaitingTrust(fingerprint);
+            return;
+        }
+        // the Add Server lookup of a self-signed Server: the same prompt
+        if self.sign_in.is_none()
+            && self.info_lookup.as_deref() == Some(url.as_str())
+            && !known_pin
+            && self.pin_for(&url).is_none()
+        {
+            self.info_lookup = None;
+            self.info_trust = Some(InfoTrust {
+                url,
+                fingerprint,
+                confirmed: false,
+            });
         }
     }
 
-    fn trust_certificate(&mut self) {
+    fn trust_certificate(&mut self, url: &str, shown: &Fingerprint) {
+        if self.sign_in.is_none() {
+            return self.trust_lookup_certificate(url, shown);
+        }
         let Some(mut sign_in) = self.sign_in.take() else {
             return;
         };
@@ -3507,6 +3879,11 @@ impl SettingsWindow {
             self.sign_in = Some(sign_in);
             return;
         };
+        // only what the user was shown can be trusted
+        if sign_in.url != url || fingerprint != shown {
+            self.sign_in = Some(sign_in);
+            return;
+        }
         let fingerprint = fingerprint.clone();
         sign_in.pin = Some(fingerprint.clone());
         sign_in.confirmed = Some(fingerprint);
@@ -3514,7 +3891,50 @@ impl SettingsWindow {
         self.start_sign_in(sign_in);
     }
 
+    /// The user confirmed the certificate the lookup met: ask again with it
+    /// as the pin, and keep it for the sign-in.
+    fn trust_lookup_certificate(&mut self, url: &str, shown: &Fingerprint) {
+        let Some(trust) = self
+            .info_trust
+            .as_mut()
+            .filter(|t| !t.confirmed && t.url == url && t.fingerprint == *shown)
+        else {
+            return;
+        };
+        trust.confirmed = true;
+        let (url, pin) = (trust.url.clone(), trust.fingerprint.clone());
+        self.info_lookup = Some(url.clone());
+        self.commands.push(SettingsWindowCommand::LookUpServerInfo {
+            url,
+            pin: Some(pin),
+        });
+    }
+
     fn certificate_changed(&mut self, url: String, pinned: Fingerprint, presented: Fingerprint) {
+        // the certificate confirmed for the lookup changed again
+        if self
+            .info_trust
+            .as_ref()
+            .is_some_and(|t| t.confirmed && t.url == url && t.fingerprint == pinned)
+        {
+            self.info_trust = None;
+            self.info_lookup = None;
+            self.guest_offer = None;
+            self.sign_in_error = Some(certificate_changed_message());
+            // a sign-in that went out with that pin is over too
+            if self
+                .sign_in
+                .as_ref()
+                .is_some_and(|s| s.in_flight(&url) && s.confirmed.as_ref() == Some(&pinned))
+            {
+                self.sign_in = None;
+            }
+            // the entry may hold the very pin that was just confirmed: then
+            // the change is the stored pin's too
+            if self.server(&url).and_then(|s| s.tls_fingerprint).as_ref() != Some(&pinned) {
+                return;
+            }
+        }
         // a certificate the user confirmed a moment ago changed again
         if self
             .sign_in
@@ -3539,6 +3959,8 @@ impl SettingsWindow {
         }
         self.connections
             .retain(|(u, c)| *u != url || *c != ConnectionStatus::Testing);
+        // an Admin call that was out got this instead of its answer
+        self.admin.calls_lost(&url);
         if let Some(l) = &mut self.leaving
             && l.url == url
         {
@@ -3569,8 +3991,22 @@ impl SettingsWindow {
         if !self.sign_in.as_ref().is_some_and(|s| s.in_flight(&url)) {
             return;
         }
+        if self.pin_replaced_meanwhile(&url) {
+            // The Server issued a token, and the model has no command to
+            // discard it (RevokeToken authenticates with the stored token,
+            // which this one is not): it stays with the Server, in the
+            // user's token list. A host that fails a StoreSecret discards
+            // its token itself (the GUI's SettingsHost::discard_token).
+            return self.drop_stale_sign_in();
+        }
         let confirmed_pin = self.sign_in.take().and_then(|s| s.confirmed);
-        self.storing = Some((url.clone(), self.server(&url).is_some()));
+        self.info_trust = None;
+        self.guest_offer = None;
+        self.storing = Some(Storing {
+            url: url.clone(),
+            existed: self.server(&url).is_some(),
+            was_guest: self.guest_server(&url).is_some(),
+        });
         // the old token goes first: the host authenticates the revoke with
         // the secret that StoreSecret is about to replace
         if let Some(old) = self.server(&url)
@@ -3601,7 +4037,14 @@ impl SettingsWindow {
                 storage: old.token_storage,
             });
         }
-        set_server(&mut self.applied, &url, username, Some(token_id), storage);
+        set_server(
+            &mut self.applied,
+            &url,
+            username,
+            Some(token_id),
+            storage,
+            false,
+        );
         if let Some(pin) = &confirmed_pin {
             set_pin(&mut self.applied, &url, pin);
         }
@@ -3626,13 +4069,16 @@ impl SettingsWindow {
     }
 
     fn secret_store_failed(&mut self, url: &str) {
-        let Some((stored_url, existed)) = self.storing.take() else {
+        let Some(storing) = self.storing.take() else {
             return;
         };
-        if stored_url != url || self.server(url).is_none() {
+        if storing.url != url || self.server(url).is_none() {
             return;
         }
-        if existed {
+        if storing.was_guest {
+            // back to what it was: a guest Server, not a signed-out User's
+            set_server(&mut self.applied, url, "", None, TokenStorage::File, true);
+        } else if storing.existed {
             clear_token(&mut self.applied, url);
         } else {
             remove_server(&mut self.applied, url);
@@ -3750,13 +4196,15 @@ impl SettingsWindow {
             return;
         };
         let url = leaving.url;
-        let Some(storage) = self.server(&url).map(|s| s.token_storage) else {
+        let Some(server) = self.server(&url) else {
             return;
         };
-        self.commands.push(SettingsWindowCommand::DeleteSecret {
-            url: url.clone(),
-            storage,
-        });
+        if !server.guest {
+            self.commands.push(SettingsWindowCommand::DeleteSecret {
+                url: url.clone(),
+                storage: server.token_storage,
+            });
+        }
         match leaving.kind {
             LeaveKind::Remove {
                 delete_synced_indexes,
@@ -3789,6 +4237,11 @@ impl SettingsWindow {
         self.sign_in.is_some() || self.pending_removal.is_some() || self.leaving.is_some()
     }
 
+    /// The Server at `url` when it is used as the Guest.
+    fn guest_server(&self, url: &str) -> Option<ServerDef> {
+        self.server(url).filter(|s| s.guest)
+    }
+
     fn signed_in_server(&self, url: &str) -> Option<ServerDef> {
         self.server(url).filter(|s| s.token_id.is_some())
     }
@@ -3798,6 +4251,18 @@ impl SettingsWindow {
             Some((_, s)) => *s = status,
             None => self.connections.push((url.to_string(), status)),
         }
+    }
+
+    /// The Remap section's view; a Guest (or a guest Server) has no account to
+    /// fetch suggested rules with.
+    fn remap_view(&self) -> RemapView {
+        let mut view = self.remap.view(self.remap_servers(), &self.remap_problems);
+        for server in &mut view.servers {
+            if self.viewer.is_guest() || self.guest_server(&server.url).is_some() {
+                server.import_enabled = false;
+            }
+        }
+        view
     }
 
     /// Starts listing the User's own tokens.
@@ -3861,7 +4326,8 @@ impl SettingsWindow {
                 .into_iter()
                 .map(|s| ServerView {
                     signed_in: s.token_id.is_some(),
-                    test_enabled: s.token_id.is_some()
+                    guest: s.guest,
+                    test_enabled: (s.token_id.is_some() || s.guest)
                         && self.leaving.is_none()
                         && self.changed_certificate(&s.url).is_none(),
                     certificate_changed: self.changed_certificate(&s.url),
@@ -3885,13 +4351,29 @@ impl SettingsWindow {
                 .is_some_and(|s| s.is_in_flight() && matches!(s.kind, SignInKind::Sso)),
             server_sign_in_error: self.sign_in_error.clone(),
             server_url_error: self.url_error.clone(),
-            pending_certificate: self.sign_in.as_ref().and_then(|s| match &s.stage {
-                SignInStage::AwaitingTrust(fingerprint) => Some(CertificatePrompt {
-                    url: s.url.clone(),
-                    fingerprint: fingerprint.clone(),
+            guest_offer: self
+                .guest_offer
+                .clone()
+                .filter(|u| self.signed_in_server(u).is_none()),
+            pending_certificate: self
+                .sign_in
+                .as_ref()
+                .and_then(|s| match &s.stage {
+                    SignInStage::AwaitingTrust(fingerprint) => Some(CertificatePrompt {
+                        url: s.url.clone(),
+                        fingerprint: fingerprint.clone(),
+                    }),
+                    SignInStage::InFlight => None,
+                })
+                .or_else(|| {
+                    self.info_trust
+                        .as_ref()
+                        .filter(|t| !t.confirmed)
+                        .map(|t| CertificatePrompt {
+                            url: t.url.clone(),
+                            fingerprint: t.fingerprint.clone(),
+                        })
                 }),
-                SignInStage::InFlight => None,
-            }),
             token_storage_note: (!self.keychain)
                 .then_some(Message::plain("settings-servers-token-in-file")),
             pending_server_removal: self.pending_removal.clone(),
@@ -3908,9 +4390,9 @@ impl SettingsWindow {
             external_config_error: self.external_error.clone(),
             open_config_enabled: self.config_path.is_some(),
             schedule: self.schedule.view(),
-            remap: self.remap.view(self.remap_servers(), &self.remap_problems),
+            remap: self.remap_view(),
             protocol: self.protocol.view(),
-            own_tokens: self.web.then(|| self.own_tokens.view()),
+            own_tokens: (self.web && !self.viewer.is_guest()).then(|| self.own_tokens.view()),
             sections: self.sections(),
             appearance: self.preferences.appearance_view(&self.applied),
             history: self.preferences.history_view(&self.applied),
@@ -3933,12 +4415,14 @@ impl SettingsWindow {
         }
         sections.extend([S::Remap, S::Appearance, S::History]);
         if self.web {
-            sections.extend([S::ApiTokens, S::SavedSearches]);
+            if !self.viewer.is_guest() {
+                sections.extend([S::ApiTokens, S::SavedSearches]);
+            }
             if self.local_search {
                 sections.push(S::SearchLocally);
             }
         }
-        if self.admin.view().is_some() {
+        if !self.viewer.is_guest() && self.admin.view().is_some() {
             sections.push(S::Admin);
         }
         sections
@@ -4435,5 +4919,6 @@ fn sign_in_failure_message(reason: SignInFailure) -> Message {
         SignInFailure::TimedOut => Message::plain("settings-servers-error-sso-timed-out"),
         SignInFailure::SsoUnavailable => Message::plain("settings-servers-error-sso-unavailable"),
         SignInFailure::SsoRefused => Message::plain("settings-servers-error-sso-refused"),
+        SignInFailure::GuestAccessOff => Message::plain("settings-servers-error-guest-access-off"),
     }
 }

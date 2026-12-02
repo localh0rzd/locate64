@@ -44,7 +44,7 @@
     responses?.subscribe((r) => {
       const call = typeof r.call === "object" && "Access" in r.call ? r.call.Access : null;
       const rule = call !== null && typeof call === "object" ? ("AddRule" in call ? call.AddRule : "ReplaceRule" in call ? call.ReplaceRule : null) : null;
-      if ("Ok" in r.result && r.server === server && rule !== null && rule.user === access.user) clearForm();
+      if ("Ok" in r.result && r.server === server && rule !== null && typeof rule.who === "object" && rule.who.User === access.user) clearForm();
     }),
   );
 

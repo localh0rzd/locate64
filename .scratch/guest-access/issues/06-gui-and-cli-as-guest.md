@@ -10,3 +10,11 @@
 - [ ] `remote search` against a guest-accessible test Server returns the Guest's Hits
 - [ ] A 401 from a guest Server exits 3
 - [ ] The GUI adds a Server as the Guest, searches it, and can later sign in to it
+
+## Notes from ticket 04
+
+- GUI host: map a 401 to `ServerSearchUnauthorized` (TODO in `crates/locate64-gui/src/server.rs`) and both 429 codes (`rate_limited`, `too_many_searches`) to `ServerSearchRateLimited`.
+- Fill `Source::as_guest` from `ServerDef.guest`.
+- The host calls for the guest rules endpoints, `server-info` and the guest switch are stubs marked `TODO(guest-access/06)` in `crates/locate64-gui/src/settings.rs`.
+- No app sends `TrustCertificateConfirmed`, `CertificateUntrusted`, `CertificateChanged` or `ServerInfoRequested` yet, so the certificate prompt is unreachable. `TrustCertificateConfirmed` carries the URL and fingerprint the prompt displayed.
+- When a sign-in is dropped because another pin was stored meanwhile, the token it was issued stays valid on the Server: the model has no command to discard it. The GUI has `SettingsHost::discard_token`.

@@ -4,10 +4,10 @@
 //! responses.
 
 use locate64_core::settings_window::{
-    AccessAction, AccessEffect, AccessPermission, AccessView, AdminAction, AdminCall, AdminFailure,
-    AdminOutcome, DatabasePreview, ListedRule, MessageArg, Platform, PreviewAccess, PreviewAllow,
-    PreviewNodeKind, RuleSpec, SettingsWindow, SettingsWindowCommand as Cmd,
-    SettingsWindowEvent as Ev,
+    AccessAction, AccessEffect, AccessPermission, AccessPrincipal, AccessView, AdminAction,
+    AdminCall, AdminFailure, AdminOutcome, DatabasePreview, ListedRule, MessageArg, Platform,
+    PreviewAccess, PreviewAllow, PreviewNodeKind, RuleSpec, SettingsWindow,
+    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev,
 };
 
 const SRV: &str = "http://srv.test";
@@ -97,7 +97,9 @@ fn with_rules(rules: Vec<ListedRule>) -> SettingsWindow {
     );
     respond(
         &mut w,
-        AccessAction::ListRules { user: "ann".into() },
+        AccessAction::ListRules {
+            who: AccessPrincipal::User("ann".into()),
+        },
         Ok(AdminOutcome::Rules(rules)),
     );
     w.drain_commands();
@@ -114,7 +116,9 @@ fn selecting_a_user_lists_the_databases_and_the_users_rules() {
     let cmds = w.drain_commands();
     let wanted = access_requests(&cmds);
     assert!(wanted.contains(&AccessAction::ListDatabases));
-    assert!(wanted.contains(&AccessAction::ListRules { user: "ann".into() }));
+    assert!(wanted.contains(&AccessAction::ListRules {
+        who: AccessPrincipal::User("ann".into())
+    }));
     assert_eq!(access(&w).user.as_deref(), Some("ann"));
 }
 
@@ -178,7 +182,7 @@ fn adding_a_rule_calls_the_server_and_lists_the_rules_again() {
         permission: AccessPermission::Content,
     });
     let add = AccessAction::AddRule {
-        user: "ann".into(),
+        who: AccessPrincipal::User("ann".into()),
         rule: RuleSpec {
             database: "main".into(),
             path: Some("/r/pub".into()),
@@ -190,7 +194,9 @@ fn adding_a_rule_calls_the_server_and_lists_the_rules_again() {
     respond(&mut w, add, Ok(AdminOutcome::Done));
     assert_eq!(
         access_requests(&w.drain_commands()),
-        vec![AccessAction::ListRules { user: "ann".into() }]
+        vec![AccessAction::ListRules {
+            who: AccessPrincipal::User("ann".into())
+        }]
     );
 }
 
@@ -207,7 +213,7 @@ fn a_whole_database_rule_has_no_path() {
     assert_eq!(
         access_requests(&w.drain_commands()),
         vec![AccessAction::AddRule {
-            user: "ann".into(),
+            who: AccessPrincipal::User("ann".into()),
             rule: spec("other", None, AccessEffect::Allow),
         }]
     );
@@ -267,7 +273,7 @@ fn replacing_and_removing_a_rule_call_the_server_by_id() {
     assert_eq!(
         access_requests(&w.drain_commands()),
         vec![AccessAction::ReplaceRule {
-            user: "ann".into(),
+            who: AccessPrincipal::User("ann".into()),
             id: 7,
             rule: spec("main", Some("/r/team"), AccessEffect::Deny),
         }]
@@ -279,7 +285,7 @@ fn replacing_and_removing_a_rule_call_the_server_by_id() {
     assert_eq!(
         access_requests(&w.drain_commands()),
         vec![AccessAction::DeleteRule {
-            user: "ann".into(),
+            who: AccessPrincipal::User("ann".into()),
             id: 7
         }]
     );
@@ -289,7 +295,7 @@ fn replacing_and_removing_a_rule_call_the_server_by_id() {
 fn a_failed_change_shows_the_error_and_does_not_list_again() {
     let mut w = with_rules(vec![]);
     let add = AccessAction::AddRule {
-        user: "ann".into(),
+        who: AccessPrincipal::User("ann".into()),
         rule: spec("main", None, AccessEffect::Allow),
     };
     respond(&mut w, add, Err(AdminFailure::NotFound));
@@ -525,7 +531,7 @@ fn the_preview_asks_for_the_selected_user_and_database() {
     assert_eq!(
         access_requests(&w.drain_commands()),
         vec![AccessAction::Preview {
-            user: "ann".into(),
+            who: AccessPrincipal::User("ann".into()),
             database: Some("main".into())
         }]
     );
@@ -559,7 +565,7 @@ fn the_preview_renders_as_a_small_tree() {
     respond(
         &mut w,
         AccessAction::Preview {
-            user: "ann".into(),
+            who: AccessPrincipal::User("ann".into()),
             database: None,
         },
         Ok(AdminOutcome::Preview(vec![
@@ -611,7 +617,7 @@ fn a_change_refreshes_a_preview_that_is_showing() {
     respond(
         &mut w,
         AccessAction::Preview {
-            user: "ann".into(),
+            who: AccessPrincipal::User("ann".into()),
             database: Some("main".into()),
         },
         Ok(AdminOutcome::Preview(vec![preview_of(
@@ -620,14 +626,16 @@ fn a_change_refreshes_a_preview_that_is_showing() {
         )])),
     );
     let del = AccessAction::DeleteRule {
-        user: "ann".into(),
+        who: AccessPrincipal::User("ann".into()),
         id: 1,
     };
     respond(&mut w, del, Ok(AdminOutcome::Done));
     let wanted = access_requests(&w.drain_commands());
-    assert!(wanted.contains(&AccessAction::ListRules { user: "ann".into() }));
+    assert!(wanted.contains(&AccessAction::ListRules {
+        who: AccessPrincipal::User("ann".into())
+    }));
     assert!(wanted.contains(&AccessAction::Preview {
-        user: "ann".into(),
+        who: AccessPrincipal::User("ann".into()),
         database: Some("main".into())
     }));
 }
@@ -774,7 +782,7 @@ fn answers_for_a_previous_user_are_dropped() {
     respond(
         &mut w,
         AccessAction::Preview {
-            user: "ann".into(),
+            who: AccessPrincipal::User("ann".into()),
             database: None,
         },
         Ok(AdminOutcome::Preview(vec![preview_of(
@@ -787,7 +795,7 @@ fn answers_for_a_previous_user_are_dropped() {
     respond(
         &mut w,
         AccessAction::DeleteRule {
-            user: "ann".into(),
+            who: AccessPrincipal::User("ann".into()),
             id: 1,
         },
         Ok(AdminOutcome::Done),
@@ -796,7 +804,7 @@ fn answers_for_a_previous_user_are_dropped() {
     respond(
         &mut w,
         AccessAction::AddRule {
-            user: "ann".into(),
+            who: AccessPrincipal::User("ann".into()),
             rule: spec("main", None, AccessEffect::Allow),
         },
         Err(AdminFailure::Invalid),
@@ -819,7 +827,7 @@ fn a_preview_answer_for_another_database_is_dropped() {
     respond(
         &mut w,
         AccessAction::Preview {
-            user: "ann".into(),
+            who: AccessPrincipal::User("ann".into()),
             database: Some("main".into()),
         },
         Ok(AdminOutcome::Preview(vec![preview_of(
@@ -843,14 +851,14 @@ fn a_change_while_a_preview_is_loading_asks_for_it_again() {
     respond(
         &mut w,
         AccessAction::DeleteRule {
-            user: "ann".into(),
+            who: AccessPrincipal::User("ann".into()),
             id: 1,
         },
         Ok(AdminOutcome::Done),
     );
     assert!(
         access_requests(&w.drain_commands()).contains(&AccessAction::Preview {
-            user: "ann".into(),
+            who: AccessPrincipal::User("ann".into()),
             database: None
         })
     );
@@ -869,7 +877,7 @@ fn a_rule_is_sent_with_its_normalised_path() {
     assert_eq!(
         access_requests(&w.drain_commands()),
         vec![AccessAction::AddRule {
-            user: "ann".into(),
+            who: AccessPrincipal::User("ann".into()),
             rule: spec("main", Some("/r/pub"), AccessEffect::Allow),
         }]
     );

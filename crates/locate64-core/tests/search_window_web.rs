@@ -99,6 +99,7 @@ fn the_web_header_has_the_server_name_user_menu_and_language_picker() {
         w.view().header,
         Some(Header {
             server_name: Some("Home server".into()),
+            guest: false,
             user_menu: vec![
                 UserMenuItem::ApiTokens,
                 UserMenuItem::AccountSavedSearches,

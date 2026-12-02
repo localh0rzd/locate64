@@ -37,6 +37,7 @@ pub mod search_window;
 mod server_token;
 pub mod settings_window;
 mod text;
+mod viewer;
 mod zone;
 pub use text::nfc;
 mod transform;
@@ -131,4 +132,5 @@ pub use update_runtime::{
     RunningUpdate, UpdateTrigger, default_runtime_dir, progress_path, request_stop,
     running_updates, stop_path, update_published, wait_until_idle,
 };
+pub use viewer::Viewer;
 pub use zone::QueryZone;

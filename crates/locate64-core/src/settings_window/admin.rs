@@ -50,6 +50,35 @@ pub struct ListedUser {
     pub managed: ManagedUser,
 }
 
+/// A call to the Guest access switch. Besides the call itself the host reads
+/// `GET /api/v1/server-info` afterwards (after the PUT, for `Set`) and fills
+/// `AdminOutcome::GuestAccess::has_access` from it: whether the Guest can see
+/// any Database.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
+pub enum GuestAccessAction {
+    /// `GET /api/v1/admin/settings/guest-access`. Answered with
+    /// `AdminOutcome::GuestAccess`.
+    Get,
+    /// `PUT /api/v1/admin/settings/guest-access` with `{enabled}`. Answered
+    /// with `AdminOutcome::GuestAccess`; 409 `locked` is
+    /// `AdminFailure::GuestAccessLocked`.
+    Set {
+        /// Whether guest access is on afterwards.
+        enabled: bool,
+    },
+}
+
+/// Whose Access rules: the Guest's or a User's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
+pub enum AccessPrincipal {
+    /// The Guest (a client with no account); always first.
+    Guest,
+    /// A User, by name.
+    User(String),
+}
+
 /// One call to the Server's Admin endpoints.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "json", derive(serde::Serialize))]
@@ -88,6 +117,8 @@ pub enum AdminAction {
     Databases(ServerDatabaseAction),
     /// A tokens, sessions or sign-in link call.
     Credentials(CredentialAction),
+    /// A Guest access switch call.
+    GuestAccess(GuestAccessAction),
 }
 
 impl AdminAction {
@@ -107,6 +138,7 @@ impl AdminAction {
             AdminAction::Access(a) => AdminCall::Access(a.clone()),
             AdminAction::Databases(a) => AdminCall::Databases(a.clone()),
             AdminAction::Credentials(a) => AdminCall::Credentials(a.clone()),
+            AdminAction::GuestAccess(a) => AdminCall::GuestAccess(a.clone()),
         }
     }
 }
@@ -146,6 +178,8 @@ pub enum AdminCall {
     Databases(ServerDatabaseAction),
     /// `AdminAction::Credentials`.
     Credentials(CredentialAction),
+    /// `AdminAction::GuestAccess`.
+    GuestAccess(GuestAccessAction),
 }
 
 /// What a successful Admin call returned.
@@ -201,6 +235,16 @@ pub enum AdminOutcome {
         /// Its Updates.
         records: Vec<ServerUpdateRecord>,
     },
+    /// The Guest access switch, for `GuestAccessAction::Get` and `Set`.
+    GuestAccess {
+        /// Guest access is on.
+        enabled: bool,
+        /// The switch is fixed by an environment variable or the seed file.
+        locked: bool,
+        /// Whether the Guest can see anything yet (`server-info`'s
+        /// `guest_has_access`); `None` when the host does not know.
+        has_access: Option<bool>,
+    },
     /// The Server refused a Database definition with these field problems
     /// (400 `invalid_database` or `invalid_remap_suggestions`).
     Rejected(Vec<ServerFieldProblem>),
@@ -231,6 +275,9 @@ pub enum AdminFailure {
     DatabaseBusy,
     /// The Admin cannot be renamed, disabled or deleted (409 `admin_protected`).
     AdminProtected,
+    /// The Guest access switch is fixed by the Server's environment or seed
+    /// file (409 `locked`).
+    GuestAccessLocked,
     /// There is no such User (404 on a change).
     NotFound,
     /// The Server did not accept the name or password (400).
@@ -251,6 +298,7 @@ impl AdminFailure {
             AdminFailure::ExcludeManaged => "settings-admin-error-exclude-managed",
             AdminFailure::DatabaseBusy => "settings-admin-error-database-busy",
             AdminFailure::AdminProtected => "settings-admin-error-admin-protected",
+            AdminFailure::GuestAccessLocked => "settings-admin-error-guest-access-locked",
             AdminFailure::NotFound => "settings-admin-error-not-found",
             AdminFailure::Invalid => "settings-admin-error-invalid",
             AdminFailure::ServerError => "settings-admin-error-server",
@@ -301,12 +349,38 @@ pub struct AdminServerView {
     pub error: Option<Message>,
     /// The User whose deletion awaits the Admin's confirmation.
     pub pending_delete: Option<String>,
+    /// Who the Access rules can be edited for: the Guest first, then the
+    /// listed Users.
+    pub access_principals: Vec<AccessPrincipal>,
+    /// The Guest access switch.
+    pub guest_access: GuestAccessView,
     /// The Access rules part.
     pub access: AccessView,
     /// The Databases part.
     pub databases: ServerDatabasesView,
     /// The tokens, sessions and sign-in links part.
     pub credentials: CredentialsView,
+}
+
+/// The Admin's "Guest access" switch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
+pub struct GuestAccessView {
+    /// Guest access is on.
+    pub enabled: bool,
+    /// The switch cannot be changed here.
+    pub locked: bool,
+    /// Why (`settings-guest-access-locked`).
+    pub locked_reason: Option<Message>,
+    /// "The Guest can see nothing yet" (`settings-guest-access-no-rules`):
+    /// shown while access is on and the Guest has no access.
+    pub hint: Option<Message>,
+    /// The state has been read from the Server.
+    pub loaded: bool,
+    /// A call is under way.
+    pub loading: bool,
+    /// Why the last call failed (`settings-admin-error-*`).
+    pub error: Option<Message>,
 }
 
 /// The Server administration section; present only for an Admin.
@@ -326,6 +400,143 @@ struct ServerState {
     access: AccessState,
     databases: DatabasesState,
     credentials: CredentialsState,
+    guest_access: GuestAccessState,
+}
+
+#[derive(Default)]
+struct GuestAccessState {
+    enabled: bool,
+    locked: bool,
+    has_access: Option<bool>,
+    loaded: bool,
+    error: Option<Message>,
+    /// A Get is open. There is never more than one: the host echoes the call,
+    /// so two Gets could not be told apart.
+    get_open: bool,
+    /// The open Get was overtaken by a Set: its answer is stale.
+    get_stale: bool,
+    /// The Set that is open (at most one), by what it turns the switch to.
+    set_open: Option<bool>,
+    /// The state must be read again once no call is open: a Get was wanted
+    /// while one was, or a Set failed.
+    reread: bool,
+    /// The error of a failed Set (or of a click on the locked switch) stays
+    /// visible through the one Get that answers next.
+    keep_error: bool,
+}
+
+impl GuestAccessState {
+    fn forget_open_calls(&mut self) {
+        self.get_open = false;
+        self.get_stale = false;
+        self.set_open = None;
+        self.reread = false;
+    }
+
+    fn loading(&self) -> bool {
+        self.get_open || self.set_open.is_some()
+    }
+
+    /// Wants a Get: it goes out now, or after the open call's answer.
+    fn ask_get(&mut self) -> Option<AdminAction> {
+        if self.loading() {
+            self.reread = true;
+            return None;
+        }
+        self.get_open = true;
+        Some(AdminAction::GuestAccess(GuestAccessAction::Get))
+    }
+
+    /// Sends a Set unless one is open; an open Get is overtaken by it.
+    fn ask_set(&mut self, enabled: bool) -> Option<AdminAction> {
+        if self.set_open.is_some() {
+            return None;
+        }
+        self.get_stale = self.get_open;
+        self.set_open = Some(enabled);
+        self.error = None;
+        self.keep_error = false;
+        Some(AdminAction::GuestAccess(GuestAccessAction::Set { enabled }))
+    }
+
+    /// Takes the answer to `action`; the Get that is due afterwards, if any.
+    fn responded(
+        &mut self,
+        action: &GuestAccessAction,
+        result: Result<AdminOutcome, AdminFailure>,
+    ) -> Option<AdminAction> {
+        let stale = match action {
+            GuestAccessAction::Get => {
+                if !self.get_open {
+                    return None;
+                }
+                self.get_open = false;
+                std::mem::take(&mut self.get_stale)
+            }
+            GuestAccessAction::Set { enabled } => {
+                if self.set_open != Some(*enabled) {
+                    return None;
+                }
+                self.set_open = None;
+                false
+            }
+        };
+        let is_set = matches!(action, GuestAccessAction::Set { .. });
+        if !stale {
+            match result {
+                Ok(AdminOutcome::GuestAccess {
+                    enabled,
+                    locked,
+                    has_access,
+                }) => {
+                    self.enabled = enabled;
+                    self.locked = locked;
+                    self.has_access = has_access;
+                    self.loaded = true;
+                    if !self.keep_error {
+                        self.error = None;
+                    }
+                }
+                Err(failure) => {
+                    self.error = Some(failure.message());
+                    if is_set {
+                        if failure == AdminFailure::GuestAccessLocked {
+                            self.locked = true;
+                        }
+                        // what the Server has, since the Set did not change it
+                        self.reread = true;
+                        self.keep_error = true;
+                    }
+                }
+                Ok(_) => self.error = Some(AdminFailure::ServerError.message()),
+            }
+            if !is_set {
+                // the Get that followed the failed Set (or a click on the
+                // locked switch) has been answered: its error was kept
+                self.keep_error = false;
+            }
+        }
+        if self.reread && !self.loading() {
+            self.reread = false;
+            return self.ask_get();
+        }
+        None
+    }
+
+    fn view(&self) -> GuestAccessView {
+        GuestAccessView {
+            enabled: self.enabled,
+            locked: self.locked,
+            locked_reason: self
+                .locked
+                .then(|| Message::plain("settings-guest-access-locked")),
+            hint: (self.enabled && self.has_access == Some(false))
+                .then(|| Message::plain("settings-guest-access-no-rules")),
+            loaded: self.loaded,
+            loading: self.loading(),
+            error: self.error.clone(),
+        }
+    }
 }
 
 pub(super) struct AdminSection {
@@ -383,6 +594,14 @@ impl AdminSection {
                     loading: s.loading,
                     error: s.error.clone(),
                     pending_delete: s.pending_delete.clone(),
+                    access_principals: std::iter::once(AccessPrincipal::Guest)
+                        .chain(
+                            s.users
+                                .iter()
+                                .map(|u| AccessPrincipal::User(u.name.clone())),
+                        )
+                        .collect(),
+                    guest_access: s.guest_access.view(),
                     access: s.access.view(),
                     databases: s.databases.view(),
                     credentials: s.credentials.view(),
@@ -396,6 +615,33 @@ impl AdminSection {
         let state = self.servers.get_mut(server)?;
         state.loading = true;
         Some(AdminAction::ListUsers)
+    }
+
+    /// The calls to the Server at `server` that were open got no answer (a
+    /// changed certificate comes instead of it): they are forgotten, and
+    /// should an answer come anyway, it is ignored.
+    pub(super) fn calls_lost(&mut self, server: &str) {
+        if let Some(state) = self.servers.get_mut(server) {
+            state.guest_access.forget_open_calls();
+        }
+    }
+
+    /// Reads the Guest access switch.
+    pub(super) fn guest_access_get(&mut self, server: &str) -> Option<AdminAction> {
+        let g = &mut self.servers.get_mut(server)?.guest_access;
+        g.keep_error = false;
+        g.ask_get()
+    }
+
+    /// Flips the switch; refused while it is locked.
+    pub(super) fn guest_access_set(&mut self, server: &str, enabled: bool) -> Option<AdminAction> {
+        let g = &mut self.servers.get_mut(server)?.guest_access;
+        if g.locked {
+            g.error = Some(AdminFailure::GuestAccessLocked.message());
+            g.keep_error = true;
+            return None;
+        }
+        g.ask_set(enabled)
     }
 
     pub(super) fn create(
@@ -516,13 +762,38 @@ impl AdminSection {
                 .map(AdminAction::Credentials)
                 .collect();
         }
-        if let AdminCall::Access(action) = call {
+        if let AdminCall::GuestAccess(action) = call {
             return state
+                .guest_access
+                .responded(action, result)
+                .into_iter()
+                .collect();
+        }
+        if let AdminCall::Access(action) = call {
+            // a changed Guest rule may change whether the Guest sees anything
+            let guest_changed = matches!(
+                action,
+                AccessAction::AddRule {
+                    who: AccessPrincipal::Guest,
+                    ..
+                } | AccessAction::ReplaceRule {
+                    who: AccessPrincipal::Guest,
+                    ..
+                } | AccessAction::DeleteRule {
+                    who: AccessPrincipal::Guest,
+                    ..
+                }
+            ) && matches!(result, Ok(AdminOutcome::Done));
+            let mut next: Vec<AdminAction> = state
                 .access
                 .responded(action, result)
                 .into_iter()
                 .map(AdminAction::Access)
                 .collect();
+            if guest_changed {
+                next.extend(state.guest_access.ask_get());
+            }
+            return next;
         }
         if matches!(call, AdminCall::ListUsers) {
             state.loading = false;

@@ -348,6 +348,7 @@ fn with_server_adds_or_updates_an_entry_and_keeps_the_rest_of_the_text() {
         tls_fingerprint: Some(Fingerprint::parse("00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF").unwrap()),
         remap: Vec::new(),
         synced: Vec::new(),
+        guest: false,
     };
     let after = Config::with_server(before, &def).unwrap();
     assert!(after.contains("# mine"), "{after}");
@@ -501,4 +502,71 @@ fn a_synced_database_name_that_cannot_be_a_file_name_is_a_config_error() {
         );
         assert!(Config::parse(&text).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn a_server_without_a_guest_key_is_not_a_guest_server_and_is_written_as_before() {
+    let c = Config::parse("[servers.\"https://h\"]\nusername = \"a\"\ntoken_id = 4\n").unwrap();
+    assert!(!c.servers()[0].guest);
+    let def = c.servers()[0].clone();
+    let written = Config::with_server("", &def).unwrap();
+    assert!(!written.contains("guest"), "{written}");
+}
+
+#[test]
+fn a_guest_server_is_stored_with_guest_true_an_empty_username_and_no_token() {
+    let def = ServerDef {
+        url: "https://h".into(),
+        username: String::new(),
+        token_id: None,
+        token_storage: TokenStorage::Keychain,
+        tls_fingerprint: None,
+        remap: Vec::new(),
+        synced: Vec::new(),
+        guest: true,
+    };
+    let text = Config::with_server("", &def).unwrap();
+    assert!(text.contains("guest = true"), "{text}");
+    assert!(!text.contains("token"), "{text}");
+    // older clients require the key
+    assert!(text.contains("username = \"\""), "{text}");
+    let back = Config::parse(&text).unwrap();
+    assert_eq!(back.servers(), std::slice::from_ref(&def));
+}
+
+#[test]
+fn signing_in_to_a_guest_server_turns_it_into_a_signed_in_one() {
+    let guest = "[servers.\"https://h\"]\nguest = true\n";
+    let def = ServerDef {
+        url: "https://h".into(),
+        username: "ann".into(),
+        token_id: Some(9),
+        token_storage: TokenStorage::File,
+        tls_fingerprint: None,
+        remap: Vec::new(),
+        synced: Vec::new(),
+        guest: false,
+    };
+    let text = Config::with_server(guest, &def).unwrap();
+    assert!(!text.contains("guest"), "{text}");
+    assert_eq!(Config::parse(&text).unwrap().servers(), [def]);
+}
+
+#[test]
+fn a_token_wins_over_a_hand_edited_guest_flag() {
+    let c =
+        Config::parse("[servers.\"https://h\"]\nusername = \"ann\"\ntoken_id = 4\nguest = true\n")
+            .unwrap();
+    let s = &c.servers()[0];
+    assert!(!s.guest);
+    assert_eq!(s.username, "ann");
+    assert_eq!(s.token_id, Some(4));
+}
+
+#[test]
+fn a_guest_entry_without_a_token_ignores_its_username() {
+    let c = Config::parse("[servers.\"https://h\"]\nusername = \"ann\"\nguest = true\n").unwrap();
+    let s = &c.servers()[0];
+    assert!(s.guest);
+    assert_eq!(s.username, "");
 }

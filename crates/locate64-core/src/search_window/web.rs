@@ -50,15 +50,20 @@ pub enum UserMenuItem {
     AccountSavedSearches,
     /// End the session.
     SignOut,
+    /// Sign in as a User (the Guest's only item).
+    SignIn,
 }
 
 impl UserMenuItem {
-    /// Every item, in menu order.
+    /// Every item of a User's menu, in menu order.
     pub const ALL: [UserMenuItem; 3] = [
         UserMenuItem::ApiTokens,
         UserMenuItem::AccountSavedSearches,
         UserMenuItem::SignOut,
     ];
+
+    /// The items of the Guest's menu.
+    pub const GUEST: [UserMenuItem; 1] = [UserMenuItem::SignIn];
 }
 
 /// One entry of the language picker.
@@ -75,6 +80,8 @@ pub struct LanguageChoice {
 pub struct Header {
     /// The Server's name.
     pub server_name: Option<String>,
+    /// The viewer is the Guest: the header says "Guest" and offers Sign in.
+    pub guest: bool,
     /// The User menu, in order.
     pub user_menu: Vec<UserMenuItem>,
     /// The language picker.
@@ -135,7 +142,12 @@ impl SearchWindow {
     pub(super) fn header(&self) -> Option<Header> {
         self.platform.web.then(|| Header {
             server_name: self.platform.server_name.clone(),
-            user_menu: UserMenuItem::ALL.to_vec(),
+            guest: self.platform.viewer.is_guest(),
+            user_menu: if self.platform.viewer.is_guest() {
+                UserMenuItem::GUEST.to_vec()
+            } else {
+                UserMenuItem::ALL.to_vec()
+            },
             languages: Language::ALL
                 .into_iter()
                 .map(|language| LanguageChoice {
@@ -147,9 +159,11 @@ impl SearchWindow {
     }
 
     /// A Server's ⋯ User menu: native only, as the web header has it.
-    pub(super) fn server_user_menu(&self) -> Vec<UserMenuItem> {
+    pub(super) fn server_user_menu(&self, server: Option<&str>) -> Vec<UserMenuItem> {
         if self.platform.web {
             Vec::new()
+        } else if self.is_guest_server(server) {
+            UserMenuItem::GUEST.to_vec()
         } else {
             UserMenuItem::ALL.to_vec()
         }
@@ -192,6 +206,15 @@ impl SearchWindow {
                     self.commands
                         .push(SearchWindowCommand::SetLanguage { language });
                 }
+            }
+            E::UserMenuItemChosen { item, ref server }
+                if self.is_guest_server(if self.platform.web {
+                    None
+                } else {
+                    server.as_deref()
+                }) != (item == UserMenuItem::SignIn) =>
+            {
+                // the Guest has only Sign in, and a User has no use for it
             }
             E::UserMenuItemChosen { item, server } => {
                 // Web: the header's menu, for the one Server. Native: a

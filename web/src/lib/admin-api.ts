@@ -2,6 +2,7 @@ import { apiUrl } from "./base";
 import { JSON_WRITE_HEADERS, WRITE_HEADERS, errorCode } from "./http";
 import type {
   AccessAction,
+  AccessPrincipal,
   AdminCall,
   AccessPermission,
   AdminAction,
@@ -58,18 +59,19 @@ function specBody(spec: ServerDatabaseSpec) {
 
 function accessCall(a: AccessAction): Call {
   if (a === "ListDatabases") return { method: "GET", path: "api/v1/databases" };
-  const rules = (user: string) => `api/v1/users/${enc(user)}/rules`;
-  if ("ListRules" in a) return { method: "GET", path: rules(a.ListRules.user) };
-  if ("AddRule" in a) return { method: "POST", path: rules(a.AddRule.user), body: ruleBody(a.AddRule.rule) };
+  const base = (who: AccessPrincipal) => (who === "Guest" ? "api/v1/guest" : `api/v1/users/${enc(who.User)}`);
+  const rules = (who: AccessPrincipal) => `${base(who)}/rules`;
+  if ("ListRules" in a) return { method: "GET", path: rules(a.ListRules.who) };
+  if ("AddRule" in a) return { method: "POST", path: rules(a.AddRule.who), body: ruleBody(a.AddRule.rule) };
   if ("ReplaceRule" in a) {
     const r = a.ReplaceRule;
-    return { method: "PUT", path: `${rules(r.user)}/${r.id}`, body: ruleBody(r.rule) };
+    return { method: "PUT", path: `${rules(r.who)}/${r.id}`, body: ruleBody(r.rule) };
   }
-  if ("DeleteRule" in a) return { method: "DELETE", path: `${rules(a.DeleteRule.user)}/${a.DeleteRule.id}` };
+  if ("DeleteRule" in a) return { method: "DELETE", path: `${rules(a.DeleteRule.who)}/${a.DeleteRule.id}` };
   if ("Preview" in a) {
-    const { user, database } = a.Preview;
+    const { who, database } = a.Preview;
     const query = database === null ? "" : `?database=${enc(database)}`;
-    return { method: "GET", path: `api/v1/users/${enc(user)}/effective-rules${query}` };
+    return { method: "GET", path: `${base(who)}/effective-rules${query}` };
   }
   return {
     method: "POST",

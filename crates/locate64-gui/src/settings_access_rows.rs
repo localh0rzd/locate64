@@ -13,8 +13,8 @@ use crate::format::{
 };
 use crate::settings_admin_rows::server_of;
 use locate64_core::settings_window::{
-    AccessAction, AccessEffect, AccessPermission, AccessRuleView, AccessView, AdminCall,
-    PreviewNodeKind, SettingsWindowEvent as Ev, ViewState,
+    AccessAction, AccessEffect, AccessPermission, AccessPrincipal, AccessRuleView, AccessView,
+    AdminCall, PreviewNodeKind, SettingsWindowEvent as Ev, ViewState,
 };
 use std::collections::BTreeMap;
 
@@ -259,7 +259,14 @@ impl AccessUi {
             server,
             call:
                 AdminCall::Access(
-                    AccessAction::AddRule { user, .. } | AccessAction::ReplaceRule { user, .. },
+                    AccessAction::AddRule {
+                        who: AccessPrincipal::User(user),
+                        ..
+                    }
+                    | AccessAction::ReplaceRule {
+                        who: AccessPrincipal::User(user),
+                        ..
+                    },
                 ),
             result: Ok(_),
         } = event

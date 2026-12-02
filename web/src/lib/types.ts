@@ -389,13 +389,16 @@ export type CredentialAction =
   | { EndSession: { user: string; id: number } }
   | { CreateSignInLink: { user: string } };
 
+/** Whose rules: the Guest, or a User (whatever their name). */
+export type AccessPrincipal = "Guest" | { User: string };
+
 export type AccessAction =
   | "ListDatabases"
-  | { ListRules: { user: string } }
-  | { AddRule: { user: string; rule: RuleSpec } }
-  | { ReplaceRule: { user: string; id: number; rule: RuleSpec } }
-  | { DeleteRule: { user: string; id: number } }
-  | { Preview: { user: string; database: string | null } }
+  | { ListRules: { who: AccessPrincipal } }
+  | { AddRule: { who: AccessPrincipal; rule: RuleSpec } }
+  | { ReplaceRule: { who: AccessPrincipal; id: number; rule: RuleSpec } }
+  | { DeleteRule: { who: AccessPrincipal; id: number } }
+  | { Preview: { who: AccessPrincipal; database: string | null } }
   | { BrowseDirectories: { database: string; query: string } };
 
 export type ServerDatabaseAction =

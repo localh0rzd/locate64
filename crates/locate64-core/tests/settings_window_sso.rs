@@ -204,7 +204,10 @@ fn an_untrusted_certificate_is_pinned_after_confirmation_and_the_flow_repeated()
         fingerprint: fp(0xab),
     });
     assert!(w.view().pending_certificate.is_some());
-    w.send(Ev::TrustCertificateConfirmed);
+    w.send(Ev::TrustCertificateConfirmed {
+        url: URL.into(),
+        fingerprint: fp(0xab),
+    });
     assert_eq!(
         w.drain_commands(),
         vec![Cmd::SsoSignIn {

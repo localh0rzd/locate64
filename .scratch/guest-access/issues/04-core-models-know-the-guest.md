@@ -4,11 +4,11 @@
 
 **Blocked by:** 01, 02
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Guest search window: no account features, "Guest" and Sign in in the header, local history and Saved searches
-- [ ] A 429 becomes a status message with the retry time
-- [ ] The Admin's switch: on/off, locked with its reason, and the hint
-- [ ] The Guest is first in the Access-rules picker and edits go to the guest rules endpoints
-- [ ] Add Server offers "Continue as guest" only when `server-info.guest_access` is true; the stored Server has no token
-- [ ] A guest Server that gets a 401 shows "sign in again"
+- [x] Guest search window: no account features, "Guest" and Sign in in the header, local history and Saved searches
+- [x] A 429 becomes a status message with the retry time
+- [x] The Admin's switch: on/off, locked with its reason, and the hint
+- [x] The Guest is first in the Access-rules picker and edits go to the guest rules endpoints
+- [x] Add Server offers "Continue as guest" only when `server-info.guest_access` is true; the stored Server has no token
+- [x] A guest Server that gets a 401 shows "sign in again"
