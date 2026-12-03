@@ -11,7 +11,11 @@ Mention guest access in the README's Server quick start. See spec Further Notes.
 
 **Blocked by:** 02, 03
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The deployment doc section exists and matches the implemented settings and defaults
-- [ ] The README mentions guest access
+- [x] The deployment doc section exists and matches the implemented settings and defaults
+- [x] The README mentions guest access
+
+## Comments
+
+- 2026-12-03: written from the code and reviewed against it; 13 corrections applied, not reviewed a second time. Worth knowing: a stated `LOCATE64_GUEST_ACCESS` is stored, so removing the variable only unlocks the switch and leaves guest access as it was.

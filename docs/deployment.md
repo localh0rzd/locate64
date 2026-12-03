@@ -17,6 +17,7 @@ checked by `scripts/verify-systemd-unit.sh` in CI.
 - [Base path](#base-path)
 - [Reverse proxy](#reverse-proxy)
 - [Trusted proxies and the trusted auth header](#trusted-proxies-and-the-trusted-auth-header)
+- [Guest access](#guest-access)
 - [OIDC sign-in](#oidc-sign-in)
 - [The self-signed certificate](#the-self-signed-certificate)
 - [Releases](#releases)
@@ -135,29 +136,6 @@ nobody; see above.)
   five-field cron expression in UTC, e.g. `every 6h`) for automatic Updates.
   `LOCATE64_EXCLUDE` is the Global exclusion list;
   `LOCATE64_MAX_CONCURRENT_UPDATES` (default 2) limits Updates at once.
-- `LOCATE64_GUEST_ACCESS` (`on` or `off`, default off) sets guest access and
-  locks the Admin's switch (`PUT /api/v1/admin/settings/guest-access` then
-  answers 409 `locked`); without it the Admin turns it on and off in the Admin
-  API, with no restart. Turning it off at once ends everything the Guest has
-  open: event streams, searches in flight and file downloads, while signed-in
-  Users' keep running; later requests without credentials get 401.
-  `LOCATE64_SERVER_NAME` is the name `GET /api/v1/server-info` reports
-  (default: the host a request came in on).
-  The Guest has per-address limits (an IPv6 /64 is one address; behind a
-  proxy the address is the one `X-Forwarded-For` names, from a trusted proxy
-  only): `LOCATE64_GUEST_SEARCHES_PER_MINUTE` (default 60),
-  `LOCATE64_GUEST_STREAMS` (streaming searches open at once, default 2;
-  event streams have `LOCATE64_SSE_MAX_STREAMS_PER_USER`) and
-  `LOCATE64_GUEST_CONTENT_BYTES_PER_MINUTE` (previews, thumbnails and
-  downloads, default 268435456). `0` turns a limit off. Over a limit the
-  answer is 429 `rate_limited` with `Retry-After`; signed-in Users are never
-  limited by these. A response is served while any content budget is left, so
-  one file may overdraw it; the budget is then charged for what is sent, in
-  the minute it is sent, and a download is never cut. Bytes reserved for a
-  download the client abandons are given back. While a file larger than
-  what is left of the budget is open, it has reserved all that is left, so
-  other previews, thumbnails and downloads from that address get 429 until it
-  ends or the window does.
 - Databases defined this way are stored on start; Admins can also manage
   Databases in the web app and the Admin API.
 
@@ -261,6 +239,9 @@ reaches the Server through any of the three proxies (on `/api/v1/user`,
 `/api/v1/admin/metrics`, search and events), the header is accepted from the
 proxy, and the same header sent straight to the container port is refused.
 
+With [guest access](#guest-access) on, a request without the header is the
+Guest, not a 401.
+
 A header User who does not exist is refused unless
 `LOCATE64_TRUSTED_HEADER_AUTO_CREATE` is true, which creates them on first
 request. The Traefik example's `auth` service is a stub that names everyone
@@ -276,6 +257,85 @@ non-empty value, or the Server answers 403 `csrf_header_required`. The web app
 sends it itself. A script or other non-browser client behind forward-auth must
 add it, e.g. `curl -X POST -H 'x-locate64-csrf: 1' ...`. Requests with a bearer
 API token (`Authorization: Bearer ...`) are exempt.
+
+## Guest access
+
+Searching and browsing need a signed-in User by default (`/healthz`,
+`/api/v1/version` and `/api/v1/server-info` are public). With guest access
+**on**, a request with no credentials (no trusted header, session cookie or
+token) is served as the **Guest**: a built-in principal that cannot sign in
+and has Access rules like any User. A bad cookie or token is still 401 and
+never becomes the Guest. Signed-in Users are unaffected. The Guest can search,
+list Databases, and preview or download content (if its rules grant
+`content`); it cannot use tokens, account Saved searches, the settings and
+Admin API, or sync Databases for offline search.
+
+- **The switch.** Off by default. Set `LOCATE64_GUEST_ACCESS` (`on`/`off`,
+  also `true`/`false`, `yes`/`no`, `1`/`0`) or `guest_access` in the seed file
+  and it is stored on every start and **locks** the switch: the Admin's `PUT
+  /api/v1/admin/settings/guest-access` answers 409 `locked`, and the web
+  settings page says it is set by the seed file or an environment variable.
+  Removing the variable only unlocks the switch: the last stored value stays,
+  so guest access stays on until you set `off` or use the switch. Without
+  either setting, an Admin turns it on and off in the web app (Settings,
+  Administration, "Guest access") with no restart. Turning it off at once
+  ends everything the Guest has open (event streams, searches in flight,
+  downloads) while signed-in Users' keep running; later requests without
+  credentials get 401.
+- **The Guest sees nothing until you grant it Access rules.** Switching it on
+  by mistake exposes nothing, and the switch shows "Guest can see nothing yet"
+  while guest access is on and no rule lets the Guest see anything (a deny
+  rule does not clear it). In Settings, Administration, "Access rules", pick
+  "Guest" (first in the list) and add allow or deny rules for `metadata` or
+  `content` on a subtree or a whole Database, as for a User. Over the API
+  these are `/api/v1/guest/rules` and `/api/v1/guest/effective-rules` (Admin
+  only). While the Guest sees at least one Database, the web app opens
+  straight into the search window instead of the sign-in page, with a "Sign
+  in" button.
+- **`LOCATE64_SERVER_NAME`** is the name the public `GET /api/v1/server-info`
+  reports, which the web app shows in its header. It defaults to the host the
+  request came in on. The same response says whether guest access is on and
+  whether the Guest can see anything.
+- **Limits per address**, for the Guest only (an IPv6 /64 counts as one
+  address; behind a proxy the address is the one `X-Forwarded-For` names, and
+  only a trusted proxy's is believed):
+
+  | Variable | Default | Limits |
+  |---|---|---|
+  | `LOCATE64_GUEST_SEARCHES_PER_MINUTE` | 60 | new searches (not page fetches) |
+  | `LOCATE64_GUEST_STREAMS` | 2 | streaming searches open at once |
+  | `LOCATE64_GUEST_CONTENT_BYTES_PER_MINUTE` | 268435456 (256 MiB) | bytes of previews, thumbnails and downloads |
+
+  `0` turns a limit off. Over a limit the answer is 429 `rate_limited` with
+  `Retry-After`, and the audit log records it at most once a minute per
+  address. A response is served while any content budget is left, so one file
+  may overdraw it; the budget is then charged for what is sent, in the minute
+  it is sent, and this limit never cuts a running download. Bytes reserved
+  for a download the client abandons are given back. While a file larger than
+  what is left is open it has reserved all that is left, so other previews,
+  thumbnails and downloads from that address get 429 until it ends or the
+  window does. Two more limits count per address for the Guest even when
+  `LOCATE64_GUEST_STREAMS` is `0`: `LOCATE64_SSE_MAX_STREAMS_PER_USER` for
+  event streams (default 8) and `LOCATE64_MAX_CONCURRENT_SEARCHES_PER_USER`
+  (default 4; 429 `too_many_searches`).
+- **Audit.** Content reads, previews, newly made thumbnails and refusals are
+  recorded with `"user": null`, `"guest": true` and the client address;
+  searches, the Databases list and event streams are not.
+- **Clients.** The GUI offers "Continue as guest" when you add a Server that
+  allows it. `locate64 remote login URL --guest` records the Server without a
+  token, and `locate64 remote search --url URL` searches as the Guest when
+  that URL is not stored.
+
+> **Warning: behind a forward-auth proxy, unauthenticated requests become
+> Guest requests.** With `LOCATE64_TRUSTED_HEADER` set and guest access on, a
+> request with no session cookie or token and no usable header is the Guest:
+> the header is missing or empty, or the request came from a peer not in
+> `LOCATE64_TRUSTED_PROXIES`. So any path the proxy leaves open (a bypass
+> rule, a health check, a route without the auth middleware) reaches the
+> Server as the Guest and sees whatever the Guest's Access rules grant. Keep
+> the Guest's rules empty, or turn guest access off, unless every such path
+> is meant to be public. A header naming an unknown User is a 401, unless
+> `LOCATE64_TRUSTED_HEADER_AUTO_CREATE` is on, which creates them.
 
 ## OIDC sign-in
 

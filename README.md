@@ -106,6 +106,11 @@ Users, Access rules, Databases, API tokens and Updates from the settings page.
 Until images are published on GHCR, build `locate64:latest` yourself with
 `docker build -t locate64 .`.
 
+To let anyone search without an account, set `LOCATE64_GUEST_ACCESS=on` (or
+switch it on in the Administration settings) and give the Guest Access rules;
+until then the Guest sees nothing. See
+[Guest access](docs/deployment.md#guest-access).
+
 From the command line:
 
 ```sh
@@ -116,9 +121,9 @@ locate64 remote sync                 # keep Synced indexes for offline search
 
 [docs/deployment.md](docs/deployment.md) covers the details: every
 `LOCATE64_*` setting, the seed file, base paths, Traefik/Caddy/nginx examples
-(in [examples/](examples/)), trusted proxies and header auth, OIDC, the
-self-signed certificate, `PUID`/`PGID`, the `-ffmpeg` image variant for video
-thumbnails, and running on bare metal under systemd.
+(in [examples/](examples/)), trusted proxies and header auth, guest access,
+OIDC, the self-signed certificate, `PUID`/`PGID`, the `-ffmpeg` image variant
+for video thumbnails, and running on bare metal under systemd.
 
 ## Query language
 
