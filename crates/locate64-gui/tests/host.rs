@@ -77,6 +77,8 @@ fn settle(w: &mut SearchWindow, searcher: &LocalSearcher) {
             | Cmd::DiscardSyncedIndex { .. }
             | Cmd::SetLanguage { .. }
             | Cmd::UserMenuAction { .. } => None,
+            // Syncs run in the host service (sync_host.rs), not in this test host.
+            Cmd::SyncNow { .. } => None,
             // Updates run in the host service (update_host.rs), not in this test host.
             Cmd::StartUpdate { .. } | Cmd::StopUpdate { .. } | Cmd::NotifyUpdate { .. } => None,
         };

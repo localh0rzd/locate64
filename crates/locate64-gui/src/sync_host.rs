@@ -14,7 +14,7 @@ use crate::LocalSearcher;
 use crate::server::{ServerSearcher, Transport};
 use crate::sync_http::TransportGet;
 use crate::update_host::ServerLink;
-use locate64_core::search_window::SearchWindowEvent;
+use locate64_core::search_window::{SearchWindowEvent, SourceId};
 use locate64_core::{
     Config, ServerStorage, StoredSync, StoredSyncError, SyncCoordinator, SyncProgress,
     SyncedDatabaseDef, SyncedSource, SyncedStorage, normal_url, server_source_id, sync_stored,
@@ -183,6 +183,22 @@ impl SyncService {
         }
     }
 
+    /// The user chose "Sync now" on the row of `source`: syncs its Database
+    /// (a running sync runs once more). `false` when `source` is not one of
+    /// this Server's marked Databases.
+    pub fn request_source(self: &Arc<Self>, source: &SourceId) -> bool {
+        let Some(database) = self
+            .databases
+            .iter()
+            .find(|d| &server_source_id(&self.link.url, &d.database) == source)
+            .map(|d| d.database.clone())
+        else {
+            return false;
+        };
+        self.request(&database);
+        true
+    }
+
     fn spawn(self: &Arc<Self>, database: String) {
         let me = self.clone();
         (self.runner)(Box::new(move || me.run(&database)));
@@ -261,6 +277,25 @@ impl SyncService {
             }
         }
     }
+}
+
+/// "Sync now" on the row of `source`: the service of its Server syncs the
+/// Database, or lets the running sync run once more. `false` when none
+/// serves `source`.
+pub fn sync_now(services: &[Arc<SyncService>], source: &SourceId) -> bool {
+    services.iter().any(|s| s.request_source(source))
+}
+
+/// `sync_now`, and the `SyncFailed` event for the row when no service serves
+/// `source` (no Synced storage, or a Source that is not a marked Database),
+/// so the click is not silent.
+pub fn sync_now_or_failed(
+    services: &[Arc<SyncService>],
+    source: &SourceId,
+) -> Option<SearchWindowEvent> {
+    (!sync_now(services, source)).then(|| SearchWindowEvent::SyncFailed {
+        source: source.clone(),
+    })
 }
 
 /// What `start_sync_services` works from.

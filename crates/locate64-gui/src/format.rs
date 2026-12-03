@@ -195,9 +195,14 @@ pub struct SidebarLine {
     pub server: Option<String>,
     /// On a Server's header, its ⋯ User menu items; empty elsewhere.
     pub user_menu: Vec<UserMenuEntry>,
-    /// A Database row has a ⋯ menu with Update now / Stop (not for a Server's
-    /// Database seen by a User who is not its Admin).
-    pub has_update_menu: bool,
+    /// A Database row has a ⋯ menu: Update now / Stop (not for a Server's
+    /// Database seen by a User who is not its Admin) and Sync now (for a
+    /// Database marked for syncing).
+    pub has_row_menu: bool,
+    /// The menu has the Update items (Update now, Stop).
+    pub has_update_items: bool,
+    /// "Sync now" is offered.
+    pub can_sync_now: bool,
     /// "Update now" is offered.
     pub can_start: bool,
     /// "Stop" is offered.
@@ -236,9 +241,13 @@ pub fn source_line(row: &SourceRow) -> SidebarLine {
     if let Some(m) = &row.last_synced {
         detail.push(message_text(m));
     }
+    if let Some(m) = &row.sync_line {
+        detail.push(message_text(m));
+    }
     if let Some(m) = &row.update.line {
         detail.push(message_text(m));
     }
+    let has_update_items = row.update.can_start || row.update.can_stop;
     SidebarLine {
         is_header: false,
         text: row.display_name.clone(),
@@ -248,7 +257,9 @@ pub fn source_line(row: &SourceRow) -> SidebarLine {
         detail: detail.join(", "),
         server: None,
         user_menu: Vec::new(),
-        has_update_menu: row.update.can_start || row.update.can_stop,
+        has_row_menu: has_update_items || row.can_sync_now,
+        has_update_items,
+        can_sync_now: row.can_sync_now,
         can_start: row.update.can_start,
         can_stop: row.update.can_stop,
         stop_needs_confirmation: row.update.stop_needs_confirmation,
@@ -275,7 +286,9 @@ pub fn sidebar_lines(sidebar: &Sidebar) -> Vec<SidebarLine> {
                 .copied()
                 .map(user_menu_entry)
                 .collect(),
-            has_update_menu: false,
+            has_row_menu: false,
+            has_update_items: false,
+            can_sync_now: false,
             can_start: false,
             can_stop: false,
             stop_needs_confirmation: false,
@@ -780,6 +793,8 @@ pub fn message_text(message: &Message) -> String {
             update_notice(message, "was cancelled")
         }
         "sidebar-last-synced" => format!("synced {age} {unit} ago"),
+        "sidebar-sync-failed" => "sync failed".into(),
+        "sidebar-syncing" => format!("syncing {}%", arg_text(&message.args, "percent")),
         "status-selection" => format!(
             "{count} selected ({})",
             size_text(Some(arg_number(&message.args, "size")))

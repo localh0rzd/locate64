@@ -1934,3 +1934,145 @@ fn a_sidebar_group_is_unreachable_when_all_its_sources_are() {
         .collect();
     assert_eq!(down, [false, true, false]);
 }
+
+fn syncing_window() -> SearchWindow {
+    SearchWindow::new(
+        vec![
+            Source::local("home"),
+            Source::server("srv", "Work", "media").marked_for_sync(),
+            Source::server("other", "Work", "other"),
+        ],
+        Platform::default(),
+    )
+}
+
+#[test]
+fn only_a_database_marked_for_syncing_offers_sync_now() {
+    let w = syncing_window();
+    let offers = |id: &str| row_of(&w, &SourceId::new(id)).can_sync_now;
+    assert!(offers("srv"));
+    assert!(!offers("other"), "not marked");
+    assert!(!offers("home"), "a local Database has nothing to sync");
+}
+
+#[test]
+fn a_guest_servers_databases_are_never_syncable() {
+    let w = SearchWindow::new(
+        vec![
+            Source::server("srv", "Public", "media")
+                .marked_for_sync()
+                .as_guest(),
+        ],
+        Platform::default(),
+    );
+    assert!(!row_of(&w, &srv()).can_sync_now);
+}
+
+#[test]
+fn choosing_sync_now_asks_the_host_to_sync_that_database() {
+    let mut w = syncing_window();
+    w.send(Ev::SyncNowRequested { source: srv() });
+    assert_eq!(w.drain_commands(), [Cmd::SyncNow { source: srv() }]);
+    // pressing it again while the sync runs is the host's to coalesce
+    w.send(Ev::SyncNowRequested { source: srv() });
+    assert_eq!(w.drain_commands(), [Cmd::SyncNow { source: srv() }]);
+}
+
+#[test]
+fn sync_now_on_a_row_that_does_not_offer_it_does_nothing() {
+    let mut w = syncing_window();
+    for id in ["other", "home", "nope"] {
+        w.send(Ev::SyncNowRequested {
+            source: SourceId::new(id),
+        });
+    }
+    assert_eq!(w.drain_commands(), []);
+}
+
+#[test]
+fn the_row_shows_the_sync_progress_and_then_the_new_last_synced() {
+    let mut w = syncing_window();
+    w.send(Ev::SyncProgressChanged {
+        source: srv(),
+        percent: Some(40),
+    });
+    let line = row_of(&w, &srv()).sync_line.expect("a progress line");
+    assert_eq!(line.id, "sidebar-syncing");
+    assert_eq!(line.args, vec![("percent", MessageArg::Number(40))]);
+    w.send(Ev::LastSyncedChanged {
+        source: srv(),
+        age_secs: Some(0),
+    });
+    w.send(Ev::SyncFinished { source: srv() });
+    let row = row_of(&w, &srv());
+    assert_eq!(row.sync_line, None);
+    assert_eq!(row.last_synced.unwrap().id, "sidebar-last-synced");
+}
+
+#[test]
+fn a_failed_sync_says_so_on_the_row_until_the_next_sync_runs_or_ends() {
+    let mut w = syncing_window();
+    let progress = |percent| Ev::SyncProgressChanged {
+        source: srv(),
+        percent,
+    };
+    w.send(Ev::LastSyncedChanged {
+        source: srv(),
+        age_secs: Some(600),
+    });
+    w.send(progress(Some(0)));
+    w.send(Ev::SyncFailed { source: srv() });
+    let row = row_of(&w, &srv());
+    assert_eq!(row.sync_line.unwrap().id, "sidebar-sync-failed");
+    assert_eq!(row.last_synced.unwrap().id, "sidebar-last-synced");
+    assert_eq!(
+        row.health,
+        locate64_core::search_window::SourceHealth::Reachable
+    );
+    w.send(progress(Some(10)));
+    assert_eq!(row_of(&w, &srv()).sync_line.unwrap().id, "sidebar-syncing");
+    w.send(Ev::SyncFinished { source: srv() });
+    assert_eq!(row_of(&w, &srv()).sync_line, None);
+}
+
+#[test]
+fn the_web_never_emits_sync_now_whether_or_not_it_searches_locally() {
+    for local_search in [false, true] {
+        let mut w = SearchWindow::new(
+            vec![Source::server("srv", "Work", "media").marked_for_sync()],
+            Platform {
+                web: true,
+                local_search,
+                ..Platform::default()
+            },
+        );
+        assert!(!row_of(&w, &srv()).can_sync_now);
+        w.send(Ev::SyncNowRequested { source: srv() });
+        assert_eq!(w.drain_commands(), [], "local_search {local_search}");
+    }
+}
+
+#[test]
+fn the_web_row_has_no_sync_line_even_while_it_syncs_locally() {
+    let mut w = SearchWindow::new(
+        vec![Source::server("srv", "Work", "media")],
+        Platform {
+            web: true,
+            local_search: true,
+            ..Platform::default()
+        },
+    );
+    w.send(Ev::SearchLocallyRestored {
+        source: srv(),
+        age_secs: Some(5),
+    });
+    w.send(Ev::SyncProgressChanged {
+        source: srv(),
+        percent: Some(30),
+    });
+    let row = row_of(&w, &srv());
+    assert_eq!(row.sync_progress, Some(30));
+    assert_eq!(row.sync_line, None);
+    w.send(Ev::SyncFailed { source: srv() });
+    assert_eq!(row_of(&w, &srv()).sync_line, None);
+}

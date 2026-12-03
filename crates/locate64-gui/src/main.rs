@@ -30,8 +30,8 @@ use locate64_gui::storage::{
     Storage, StorageJob, StorageQueue, UserMenuResult, job_for, user_menu_action,
 };
 use locate64_gui::views::{
-    StopStep, confirmed_stop_event, preview_content, preview_width_px, thumbnail_size_px,
-    update_all_event, update_start_event, update_stop_step, user_menu_event,
+    StopStep, confirmed_stop_event, preview_content, preview_width_px, sync_now_event,
+    thumbnail_size_px, update_all_event, update_start_event, update_stop_step, user_menu_event,
 };
 use present::{Shown, area_of, at, cursor_byte, focus_of, hit_key, mode_of};
 use std::cell::RefCell;
@@ -508,6 +508,17 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
                     std::thread::spawn(move || service.stop_source(&source));
                 }
             }
+            SearchWindowCommand::SyncNow { source } => {
+                // The service starts the sync on a thread of its own, or
+                // lets the running one run once more. With no service for
+                // the Source the row says the sync failed.
+                let services = SYNC_SERVICES.with(|s| s.borrow().clone());
+                if let Some(event) = locate64_gui::sync_host::sync_now_or_failed(&services, &source)
+                {
+                    // after this render, not inside it
+                    let _ = slint::invoke_from_event_loop(move || dispatch(event));
+                }
+            }
             SearchWindowCommand::NotifyUpdate {
                 source,
                 server,
@@ -520,8 +531,7 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
             // Web-only commands (search-window/17 renders them in the browser);
             // the native GUI never receives them, as its Platform is not web.
             // Native syncs run by themselves (`SyncService`, export-sync/09);
-            // a sidebar ⋯ item for "sync now" would call `SyncService::request`
-            // (search-window/16).
+            // the sidebar ⋯ "Sync now" is `SyncNow`, handled above.
             SearchWindowCommand::LookUpExportSize { .. }
             | SearchWindowCommand::SyncSource { .. }
             | SearchWindowCommand::CancelSync { .. }
@@ -627,6 +637,9 @@ enum Instance {
 thread_local! {
     /// Keeps the timer that refreshes the "last synced" ages alive.
     static SYNC_TICK: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
+    /// The sync coordinators "Sync now" in the sidebar asks.
+    static SYNC_SERVICES: RefCell<Arc<Vec<Arc<locate64_gui::sync_host::SyncService>>>> =
+        RefCell::default();
 }
 
 /// The sync coordinators of the signed-in Servers that have Databases marked
@@ -668,7 +681,9 @@ fn start_sync_hosts(
         },
     );
     SYNC_TICK.with(|t| *t.borrow_mut() = Some(timer));
-    Arc::new(services)
+    let services = Arc::new(services);
+    SYNC_SERVICES.with(|s| *s.borrow_mut() = services.clone());
+    services
 }
 
 /// Starts the host that runs local Updates as `locate64 update` processes,
@@ -1210,6 +1225,10 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
             });
             ui.on_update_start_chosen(|line| {
                 let event = shown(|s| update_start_event(&s.sidebar, usize::try_from(line).ok()?));
+                event.into_iter().for_each(dispatch);
+            });
+            ui.on_sync_now_chosen(|line| {
+                let event = shown(|s| sync_now_event(&s.sidebar, usize::try_from(line).ok()?));
                 event.into_iter().for_each(dispatch);
             });
             ui.on_update_all_chosen(|| {

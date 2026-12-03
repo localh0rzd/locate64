@@ -45,8 +45,12 @@ export struct SidebarLineData {
     checked: bool,
     unreachable: bool,
     detail: string,
-    /// A Database row's ⋯ menu: Update now / Stop.
-    has-update-menu: bool,
+    /// A Database row's ⋯ menu: Update now / Stop, Sync now.
+    has-row-menu: bool,
+    /// The menu has Update now and Stop.
+    has-update-items: bool,
+    /// The menu has Sync now.
+    can-sync-now: bool,
     can-start: bool,
     can-stop: bool,
     /// The local header's ⋯ menu: Update all.
@@ -771,6 +775,7 @@ export component MainWindow inherits Window {
     /// "Update now", "Stop" on a Database row (the sidebar line), "Update all" on the local header.
     callback update-start-chosen(int);
     callback update-stop-chosen(int);
+    callback sync-now-chosen(int);
     callback update-all-chosen();
     callback chip-edit-ended();
     /// The list scrolled or resized: scrolled distance and visible height.
@@ -1202,7 +1207,7 @@ export component MainWindow inherits Window {
                                 background: src-ta.has-hover ? Pal.accent-weak : transparent;
                                 VerticalLayout {
                                     padding-left: 24px;
-                                    padding-right: line.has-update-menu ? 32px : 10px;
+                                    padding-right: line.has-row-menu ? 32px : 10px;
                                     padding-top: 3px;
                                     padding-bottom: 4px;
                                     HorizontalLayout {
@@ -1253,8 +1258,8 @@ export component MainWindow inherits Window {
                                         src-fs.focus();
                                     }
                                 }
-                                // The row's menu: Update now / Stop (above the row's own click).
-                                if line.has-update-menu : Rectangle {
+                                // The row's menu: Update now / Stop, Sync now (above the row's own click).
+                                if line.has-row-menu : Rectangle {
                                     x: parent.width - 30px;
                                     y: 2px;
                                     width: 24px;
@@ -1270,15 +1275,19 @@ export component MainWindow inherits Window {
                                         MenuPanel {}
                                         VerticalLayout {
                                             padding: 4px;
-                                            MenuItem {
+                                            if line.has-update-items : MenuItem {
                                                 label: "Update now";
                                                 enabled: line.can-start;
                                                 activated => { root.update-start-chosen(i); row-popup.close(); }
                                             }
-                                            MenuItem {
+                                            if line.has-update-items : MenuItem {
                                                 label: "Stop";
                                                 enabled: line.can-stop;
                                                 activated => { root.update-stop-chosen(i); row-popup.close(); }
+                                            }
+                                            if line.can-sync-now : MenuItem {
+                                                label: "Sync now";
+                                                activated => { root.sync-now-chosen(i); row-popup.close(); }
                                             }
                                         }
                                     }

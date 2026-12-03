@@ -359,9 +359,10 @@ fn texts(names: &[&str]) -> Vec<SharedString> {
 /// function's wiring (in-place models, the nested `menu_labels` kept) and must follow it; `tick` changes the
 /// text of the sidebar lines, as Update progress does.
 fn render(ui: &MainWindow, tick: u32) {
+    let lines = SIDEBAR_LINES.get()(tick);
     ui.set_sidebar(rows::sync_model_keeping(
         &ui.get_sidebar(),
-        sidebar_lines(tick),
+        lines,
         |old, new| new.menu_labels = rows::same_strings(&old.menu_labels, &new.menu_labels),
     ));
     ui.set_filter_menu(rows::sync_model(
@@ -390,6 +391,13 @@ fn render(ui: &MainWindow, tick: u32) {
     ));
 }
 
+thread_local! {
+    /// What `render` builds the sidebar from; a test that needs other rows sets its own (each
+    /// test has its own thread).
+    static SIDEBAR_LINES: std::cell::Cell<fn(u32) -> Vec<ui::SidebarLineData>> =
+        const { std::cell::Cell::new(sidebar_lines) };
+}
+
 fn sidebar_lines(tick: u32) -> Vec<ui::SidebarLineData> {
     use ui::SidebarLineData as L;
     vec![
@@ -410,10 +418,22 @@ fn sidebar_lines(tick: u32) -> Vec<ui::SidebarLineData> {
         },
         L {
             source: "db".into(),
-            has_update_menu: true,
+            has_row_menu: true,
+            has_update_items: true,
+            can_sync_now: true,
             can_start: true,
             can_stop: true,
             text: format!("Database {tick}").into(),
+            ..Default::default()
+        },
+        L {
+            source: "db2".into(),
+            has_row_menu: true,
+            has_update_items: true,
+            can_sync_now: true,
+            can_start: true,
+            can_stop: true,
+            text: format!("Second database {tick}").into(),
             ..Default::default()
         },
     ]
@@ -564,6 +584,92 @@ mod across_renders {
             &|| seen.borrow().len(),
             &|| seen.borrow_mut().clear(),
         );
+    }
+
+    #[test]
+    fn sync_now() {
+        let ui = main_window();
+        render(&ui, 0);
+        let seen = recorded();
+        let sink = seen.clone();
+        ui.on_sync_now_chosen(move |i| sink.borrow_mut().push(i.to_string()));
+        let started = recorded();
+        let sink = started.clone();
+        ui.on_update_start_chosen(move |i| sink.borrow_mut().push(i.to_string()));
+        // The lines are: server header, "This computer" header, db (2), db2 (3). The third item
+        // of the menu is 28px under Stop, which is 28px under Update now. Find the first row's
+        // button, then the second row's, which is under it.
+        let picks = [(-60.0, 80.0), (-60.0, 92.0), (-60.0, 102.0)];
+        let (first, _) = open_and_pick(&ui, 0..400, 40..300, (10, 10), &picks, || {
+            !seen.borrow().is_empty()
+        })
+        .expect("the first row's button is found");
+        assert_eq!(*seen.borrow(), ["2"]);
+        seen.borrow_mut().clear();
+        let (p1, p2) = open_and_pick(
+            &ui,
+            0..400,
+            first.1 as u32 + 12..300,
+            (10, 10),
+            &picks,
+            || seen.borrow().iter().any(|i| i == "3"),
+        )
+        .expect("the second row's button is found");
+        assert!(
+            started.borrow().is_empty(),
+            "the item is not Update now: {:?}",
+            started.borrow()
+        );
+        survives_renders(
+            &ui,
+            &|| click(&ui, p1.0, p1.1),
+            p2,
+            &|| {
+                // the item of the second row sends that row's index, and no other row's
+                let seen = seen.borrow();
+                assert!(seen.iter().all(|i| i == "3"), "{seen:?}");
+                seen.len()
+            },
+            &|| seen.borrow_mut().clear(),
+        );
+    }
+
+    #[test]
+    fn sync_now_alone_is_the_first_item_and_starts_no_update() {
+        use ui::SidebarLineData as L;
+        let ui = main_window();
+        SIDEBAR_LINES.set(|tick| {
+            vec![L {
+                source: "db".into(),
+                has_row_menu: true,
+                can_sync_now: true,
+                text: format!("Database {tick}").into(),
+                ..Default::default()
+            }]
+        });
+        render(&ui, 0);
+        let seen = recorded();
+        let sink = seen.clone();
+        ui.on_sync_now_chosen(move |i| sink.borrow_mut().push(i.to_string()));
+        let others = recorded();
+        let sink = others.clone();
+        ui.on_update_start_chosen(move |i| sink.borrow_mut().push(format!("start {i}")));
+        let sink = others.clone();
+        ui.on_update_stop_chosen(move |i| sink.borrow_mut().push(format!("stop {i}")));
+        let (p1, p2) = open_and_pick(&ui, 0..400, 0..300, (10, 10), &[(-60.0, 34.0)], || {
+            !seen.borrow().is_empty()
+        })
+        .expect("the button is found");
+        assert_eq!(*seen.borrow(), ["0"]);
+        assert!(others.borrow().is_empty(), "{:?}", others.borrow());
+        survives_renders(
+            &ui,
+            &|| click(&ui, p1.0, p1.1),
+            p2,
+            &|| seen.borrow().len(),
+            &|| seen.borrow_mut().clear(),
+        );
+        assert!(others.borrow().is_empty(), "{:?}", others.borrow());
     }
 
     #[test]

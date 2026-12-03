@@ -402,6 +402,14 @@ pub fn update_start_event(lines: &[SidebarLine], line: usize) -> Option<SearchWi
     })
 }
 
+/// The event for "Sync now" on sidebar line `line`, if it offers it.
+pub fn sync_now_event(lines: &[SidebarLine], line: usize) -> Option<SearchWindowEvent> {
+    let line = lines.get(line).filter(|l| l.can_sync_now)?;
+    Some(SearchWindowEvent::SyncNowRequested {
+        source: line.source.clone()?,
+    })
+}
+
 /// The event for "Update all" on the local header, if it offers it.
 pub fn update_all_event(lines: &[SidebarLine]) -> Option<SearchWindowEvent> {
     lines

@@ -832,6 +832,66 @@ mod coordinator {
     }
 
     #[test]
+    fn sync_now_from_the_row_syncs_once_and_a_running_sync_gets_one_follow_up() {
+        use locate64_gui::sync_host::sync_now;
+        let f = Fixture::new();
+        let services = vec![f.service(false, false)];
+        // a Source of another Server, or of another Database, syncs nothing
+        assert!(!sync_now(
+            &services,
+            &server_source_id("http://elsewhere.test", "main")
+        ));
+        assert!(!sync_now(
+            &services,
+            &server_source_id(&f.w.base(), "other")
+        ));
+        assert_eq!(f.spy.count("/api/v1/databases/main/export"), 0);
+
+        f.spy.close_gate();
+        assert!(sync_now(&services, &id(&f)));
+        crate::support::until("the sync holds a Chunk request", || {
+            f.spy.held.load(Ordering::SeqCst) > 0
+        });
+        // choosing it again, and again, while it runs
+        assert!(sync_now(&services, &id(&f)));
+        assert!(sync_now(&services, &id(&f)));
+        f.spy.open_gate();
+        crate::support::until("two syncs ended", || f.finished() >= 2);
+        // never a third from the burst; the next choice is a new sync
+        assert!(sync_now(&services, &id(&f)));
+        crate::support::until("the third sync ended", || f.finished() >= 3);
+        assert_eq!(f.spy.count("/api/v1/databases/main/export"), 3);
+        // and the row got its progress and its new last synced
+        assert!(
+            f.events()
+                .iter()
+                .any(|e| matches!(e, Ev::SyncProgressChanged { .. }))
+        );
+        assert!(f.events().contains(&Ev::LastSyncedChanged {
+            source: id(&f),
+            age_secs: Some(0)
+        }));
+    }
+
+    #[test]
+    fn sync_now_with_no_service_for_the_source_fails_visibly() {
+        use locate64_gui::sync_host::sync_now_or_failed;
+        let f = Fixture::new();
+        let other = server_source_id("http://elsewhere.test", "main");
+        assert_eq!(
+            sync_now_or_failed(&[], &id(&f)),
+            Some(Ev::SyncFailed { source: id(&f) })
+        );
+        let services = vec![f.service(false, true)];
+        assert_eq!(
+            sync_now_or_failed(&services, &other),
+            Some(Ev::SyncFailed { source: other })
+        );
+        assert_eq!(sync_now_or_failed(&services, &id(&f)), None);
+        assert_eq!(f.finished(), 1, "the real one synced");
+    }
+
+    #[test]
     fn searches_use_the_previous_synced_index_until_the_swap() {
         let mut f = Fixture::new();
         f.service(true, true).start_up();

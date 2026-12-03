@@ -93,6 +93,10 @@ export interface SourceRow {
   display_name: string;
   update: UpdateRowView;
   sync_progress: number | null;
+  /** Native only, always null on the web: "syncing N%" or "sync failed". */
+  sync_line: Message | null;
+  /** Native only: the row offers "Sync now". Always false on the web. */
+  can_sync_now: boolean;
   search_locally: unknown;
 }
 
@@ -231,6 +235,7 @@ export type ModelCommand =
   | { CheckPathsExist: unknown }
   | { LookUpExportSize: unknown }
   | { SyncSource: unknown }
+  | { SyncNow: unknown }
   | { CancelSync: unknown }
   | { DiscardSyncedIndex: unknown }
   | { RunLocalSearch: unknown };

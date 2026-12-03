@@ -493,6 +493,8 @@ struct ServerSource {
     id: SourceId,
     conn: usize,
     database: String,
+    /// Marked for syncing in the config, and the Server is not the Guest's.
+    synced: bool,
 }
 
 /// The preview and thumbnail endpoints of one Database on a Server
@@ -641,6 +643,7 @@ impl ServerSearcher {
                     id: server_source_id(&def.url, name),
                     conn,
                     database: name.to_string(),
+                    synced: synced.iter().any(|d| d.database == name),
                 });
             }
         }
@@ -681,6 +684,11 @@ impl ServerSearcher {
                 let conn = &self.conns[s.conn];
                 let source =
                     Source::server(s.id.as_str(), normal_url(&conn.url), s.database.as_str());
+                let source = if s.synced {
+                    source.marked_for_sync()
+                } else {
+                    source
+                };
                 if conn.is_guest() {
                     source.as_guest()
                 } else {

@@ -100,6 +100,9 @@ pub struct Source {
     /// The viewer of this Server is the Guest (a native window can hold a
     /// guest Server next to a User's). Always `false` for local Sources.
     guest: bool,
+    /// The Database is marked for syncing in the config (native): its row
+    /// offers "Sync now". Has no effect for a local Source or a guest Server's.
+    marked_for_sync: bool,
 }
 
 impl Source {
@@ -133,6 +136,7 @@ impl Source {
             server: None,
             display_name: id.as_str().to_string(),
             guest: false,
+            marked_for_sync: false,
             id,
         }
     }
@@ -149,7 +153,21 @@ impl Source {
             server: Some(server.into()),
             display_name: display_name.into(),
             guest: false,
+            marked_for_sync: false,
         }
+    }
+
+    /// Marks the Database as one the config syncs (export-sync/12): its row
+    /// offers "Sync now". Ignored for a guest Server's Database, which has no
+    /// account to sync with.
+    pub fn marked_for_sync(mut self) -> Source {
+        self.marked_for_sync = true;
+        self
+    }
+
+    /// Whether "Sync now" is offered for this Source.
+    fn can_sync_now(&self) -> bool {
+        self.kind == SourceKind::Server && self.marked_for_sync && !self.guest
     }
 
     /// Marks the Source's Server as one the viewer uses as the Guest: its
@@ -887,6 +905,13 @@ pub enum SearchWindowEvent {
         /// The Source.
         source: SourceId,
     },
+    /// "Sync now" on a Server Database row marked for syncing (native). The
+    /// host syncs it, or lets a running sync run once more. Not the web's
+    /// `SyncRequested`.
+    SyncNowRequested {
+        /// The Source.
+        source: SourceId,
+    },
     /// An Update of a Source's Database waits its turn.
     UpdateQueued {
         /// The Source.
@@ -1018,6 +1043,13 @@ pub enum SearchWindowCommand {
         source: SourceId,
         /// Whether the user asked for it.
         trigger: SyncTrigger,
+    },
+    /// Sync the Database now (native "Sync now"); the host starts a sync
+    /// unless one runs, which then runs once more. Progress arrives as
+    /// `SyncProgressChanged`, the end as `SyncFinished` or `SyncFailed`.
+    SyncNow {
+        /// The Database's Source.
+        source: SourceId,
     },
     /// Abandon the running sync of the Database. Emitted just before
     /// `DiscardSyncedIndex` when "search locally" is turned off during a sync;
@@ -1381,6 +1413,13 @@ pub struct SourceRow {
     pub update: UpdateRowView,
     /// Sync progress, 0 to 100, while its Synced index is syncing.
     pub sync_progress: Option<u8>,
+    /// Native only: the sync progress line (`sidebar-syncing`, arg
+    /// `percent`) while its Synced index syncs, or `sidebar-sync-failed`
+    /// after a sync failed, until the next one runs or ends. Always `None`
+    /// on the web.
+    pub sync_line: Option<Message>,
+    /// "Sync now" is offered: native, for a Database marked for syncing.
+    pub can_sync_now: bool,
     /// The "search locally" toggle: web only, for a Server's Databases.
     pub search_locally: Option<SearchLocally>,
 }
@@ -2653,6 +2692,14 @@ impl SearchWindow {
                         .push(SearchWindowCommand::StartUpdate { source });
                 }
             }
+            SearchWindowEvent::SyncNowRequested { source } => {
+                if !self.platform.web
+                    && let Some(pos) = self.position_of(&source)
+                    && self.sources[pos].source.can_sync_now()
+                {
+                    self.commands.push(SearchWindowCommand::SyncNow { source });
+                }
+            }
             SearchWindowEvent::UpdateAllRequested => {
                 for s in &mut self.sources {
                     if s.source.kind == SourceKind::Local && s.update.request_start() {
@@ -3801,6 +3848,19 @@ impl SearchWindow {
                 display_name: s.source.display_name.clone(),
                 update: s.update.row_view(),
                 sync_progress: s.sync_progress,
+                sync_line: if self.platform.web {
+                    None
+                } else if let Some(percent) = s.sync_progress {
+                    Some(Message {
+                        id: "sidebar-syncing",
+                        args: vec![("percent", MessageArg::Number(percent.into()))],
+                    })
+                } else if s.local_sync.view.sync_failed {
+                    Some(Message::plain("sidebar-sync-failed"))
+                } else {
+                    None
+                },
+                can_sync_now: !self.platform.web && s.source.can_sync_now(),
                 search_locally: self.search_locally_view(s),
             })
             .collect();

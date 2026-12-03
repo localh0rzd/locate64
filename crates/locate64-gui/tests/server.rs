@@ -201,6 +201,8 @@ fn settle(w: &mut SearchWindow, s: &ServerSearcher) {
             | Cmd::DiscardSyncedIndex { .. }
             | Cmd::SetLanguage { .. }
             | Cmd::UserMenuAction { .. } => {}
+            // Syncs run in the host service (sync_host.rs), not in this test host.
+            Cmd::SyncNow { .. } => {}
             // Updates run in the host service (update_host.rs), not in this test host.
             Cmd::StartUpdate { .. } | Cmd::StopUpdate { .. } | Cmd::NotifyUpdate { .. } => {}
         }
@@ -290,8 +292,8 @@ fn a_server_with_no_answer_keeps_its_synced_databases_as_unreachable_sources() {
     assert_eq!(
         s.sources(),
         [
-            Source::server(&expected[0], URL, "docs"),
-            Source::server(&expected[1], URL, "media")
+            Source::server(&expected[0], URL, "docs").marked_for_sync(),
+            Source::server(&expected[1], URL, "media").marked_for_sync()
         ]
     );
     assert_eq!(unreachable_ids(&s), expected);
@@ -364,6 +366,37 @@ fn a_reachable_server_is_not_unreachable_and_lists_its_own_databases() {
 }
 
 #[test]
+fn only_the_databases_marked_for_syncing_are_marked_sources() {
+    let fake = FakeServer::default();
+    fake.on(
+        Method::Get,
+        "/api/v1/databases",
+        databases(&["docs", "media"]),
+    );
+    let s = discover_text(&config_with_synced(URL, &["docs"]), &fake);
+    assert_eq!(
+        s.sources(),
+        [
+            Source::server(server_source_id(URL, "docs").as_str(), URL, "docs").marked_for_sync(),
+            Source::server(server_source_id(URL, "media").as_str(), URL, "media"),
+        ]
+    );
+}
+
+#[test]
+fn a_guest_servers_sources_are_never_marked_even_if_the_config_names_some() {
+    let fake = FakeServer::default();
+    fake.on(Method::Get, "/api/v1/databases", databases(&["media"]));
+    let text =
+        format!("[servers.'{URL}']\nusername = ''\nguest = true\n[servers.'{URL}'.synced.media]\n");
+    let s = discover_text(&text, &fake);
+    assert_eq!(
+        s.sources(),
+        [Source::server(server_source_id(URL, "media").as_str(), URL, "media").as_guest()]
+    );
+}
+
+#[test]
 fn reachable_and_unreachable_servers_keep_config_order() {
     let (up, down) = ("http://up.test", "http://down.test");
     let text = format!(
@@ -399,7 +432,15 @@ fn reachable_and_unreachable_servers_keep_config_order() {
     };
     let expected: Vec<Source> = urls
         .iter()
-        .map(|u| Source::server(server_source_id(u, name(u)).as_str(), *u, name(u)))
+        .map(|u| {
+            let source = Source::server(server_source_id(u, name(u)).as_str(), *u, name(u));
+            // the down Servers' Databases are the marked ones; the up Server lists others
+            if *u == up {
+                source
+            } else {
+                source.marked_for_sync()
+            }
+        })
         .collect();
     assert_eq!(s.sources(), expected);
     assert_eq!(unreachable_ids(&s).len(), 2);

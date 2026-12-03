@@ -313,7 +313,8 @@ mod update_controls {
     use locate64_core::search_window::{ProgressReport, UpdatePhase, UpdateProgress};
     use locate64_gui::format::sidebar_lines;
     use locate64_gui::views::{
-        StopStep, confirmed_stop_event, update_all_event, update_start_event, update_stop_step,
+        StopStep, confirmed_stop_event, sync_now_event, update_all_event, update_start_event,
+        update_stop_step,
     };
     use std::time::{Duration, UNIX_EPOCH};
 
@@ -376,14 +377,84 @@ mod update_controls {
         let mut w = mixed();
         let l = lines(&mut w);
         let media = &l[3];
-        assert!(!media.has_update_menu);
+        assert!(!media.has_row_menu && !media.has_update_items);
         assert_eq!(update_start_event(&l, 3), None);
         assert_eq!(update_stop_step(&l, 3), StopStep::Nothing);
         w.send(Ev::ServerAdminChanged {
             server: SERVER.into(),
             admin: true,
         });
-        assert!(lines(&mut w)[3].has_update_menu);
+        assert!(lines(&mut w)[3].has_row_menu);
+        assert!(lines(&mut w)[3].has_update_items);
+    }
+
+    fn syncing() -> SearchWindow {
+        let mut w = SearchWindow::new(
+            vec![
+                Source::server("media@srv", SERVER, "media").marked_for_sync(),
+                Source::server("docs@srv", SERVER, "docs"),
+            ],
+            Platform::default(),
+        );
+        w.send(Ev::QueryChanged(String::new()));
+        w
+    }
+
+    // Lines: server header, media (marked), docs.
+    #[test]
+    fn a_marked_row_has_a_menu_with_sync_now_and_no_update_items_for_a_non_admin() {
+        let mut w = syncing();
+        let l = lines(&mut w);
+        assert!(l[1].has_row_menu && l[1].can_sync_now);
+        assert!(!l[1].has_update_items, "not the Admin: no Update items");
+        assert!(!l[2].has_row_menu && !l[2].can_sync_now);
+        assert_eq!(
+            sync_now_event(&l, 1),
+            Some(Ev::SyncNowRequested {
+                source: SourceId::new("media@srv")
+            })
+        );
+        assert_eq!(sync_now_event(&l, 2), None);
+        assert_eq!(sync_now_event(&l, 0), None, "a header");
+        assert_eq!(sync_now_event(&l, 9), None);
+        w.send(Ev::ServerAdminChanged {
+            server: SERVER.into(),
+            admin: true,
+        });
+        assert!(lines(&mut w)[1].has_update_items);
+    }
+
+    #[test]
+    fn the_row_says_syncing_with_the_percent_and_then_the_last_synced() {
+        let mut w = syncing();
+        let media = SourceId::new("media@srv");
+        w.send(Ev::SyncProgressChanged {
+            source: media.clone(),
+            percent: Some(40),
+        });
+        assert_eq!(lines(&mut w)[1].detail, "syncing 40%");
+        w.send(Ev::LastSyncedChanged {
+            source: media.clone(),
+            age_secs: Some(0),
+        });
+        w.send(Ev::SyncFinished { source: media });
+        assert_eq!(lines(&mut w)[1].detail, "synced 0 minutes ago");
+    }
+
+    #[test]
+    fn a_failed_sync_shows_on_the_row_next_to_the_last_synced() {
+        let mut w = syncing();
+        let media = SourceId::new("media@srv");
+        w.send(Ev::LastSyncedChanged {
+            source: media.clone(),
+            age_secs: Some(7200),
+        });
+        w.send(Ev::SyncProgressChanged {
+            source: media.clone(),
+            percent: Some(0),
+        });
+        w.send(Ev::SyncFailed { source: media });
+        assert_eq!(lines(&mut w)[1].detail, "synced 2 hours ago, sync failed");
     }
 
     #[test]
