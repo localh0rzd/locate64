@@ -47,7 +47,7 @@ pub enum Command {
     ///
     /// The timer runs as your user, at low CPU and I/O priority, and writes
     /// its output to `update.log` in the data directory. Linux uses a systemd
-    /// user timer.
+    /// user timer, macOS a launchd agent and FreeBSD a crontab line.
     Schedule(ScheduleArgs),
     /// Sign in to a Server and search it from the command line
     ///
@@ -144,8 +144,18 @@ pub struct ScheduleArgs {
     /// Treat DIR as the user's home (for tests)
     #[arg(long, global = true, hide = true, value_name = "DIR")]
     pub home: Option<PathBuf>,
+    /// Use this backend instead of the platform's (for tests)
+    #[arg(long, global = true, hide = true, value_enum)]
+    pub backend: Option<ScheduleBackend>,
     #[command(subcommand)]
     pub action: ScheduleAction,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum ScheduleBackend {
+    Systemd,
+    Launchd,
+    Cron,
 }
 
 #[derive(Subcommand)]
