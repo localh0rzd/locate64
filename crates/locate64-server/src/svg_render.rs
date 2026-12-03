@@ -93,7 +93,7 @@ fn render(bucket: u32, max_source_bytes: u64, cpu_seconds: u64) -> i32 {
     i32::from(written.is_err())
 }
 
-/// Content is not served off unix, so there is nothing to render for.
+/// SVG rendering is not available off unix yet (windows-support/02).
 #[cfg(not(unix))]
 fn render(_bucket: u32, _max_source_bytes: u64, _cpu_seconds: u64) -> i32 {
     1

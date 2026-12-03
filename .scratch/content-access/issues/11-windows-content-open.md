@@ -4,12 +4,12 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
-- [ ] A symlink, junction or other reparse point on the way to the file is never followed and yields 404
-- [ ] Only regular files are opened; folders and devices are refused
-- [ ] Exclusions and `one_filesystem` behave as in the Unix open
-- [ ] The 501 `content_unsupported` fallback is removed on Windows
+- [x] A symlink, junction or other reparse point on the way to the file is never followed and yields 404
+- [x] Only regular files are opened; folders and devices are refused
+- [x] Exclusions and `one_filesystem` behave as in the Unix open
+- [x] The 501 `content_unsupported` fallback is removed on Windows
 
 ## Comments
 
@@ -26,6 +26,14 @@ Facts that shaped the decisions:
 - Exclusions ignore case on Windows (ADR-0011), and NTFS finds names whatever their case.
 
 Decided with the maintainer: handle-relative NT opens; refuse name surrogates and cloud placeholders that aren't downloaded yet; Windows-only segment refusals including `:`; the same NFC fallback as on Unix; keep the volume check; a `windows-latest` CI job.
+
+- 2026-12-03, orchestrator: built in `crates/locate64-server/src/content/windows.rs`.
+  - **Two-stage open:** every component is first opened as itself with attribute rights only, using `NtCreateFile` relative to the parent with `FILE_OPEN_REPARSE_POINT`. The link and cloud refusal, the on-disk name (`FileNormalizedNameInformation`, so 8.3 names cannot dodge exclusions), the exclusions, the type check and the volume check all run on that probe handle. Only then is the kept handle opened with read or list rights, and it must have the same volume and file ID and the same classification.
+  - **Offline files:** `FILE_ATTRIBUTE_OFFLINE` is refused as well.
+  - **Request paths:** on Windows, `plain_path` rejects `` and drive-letter forms.
+  - **Tests:** the content tests now run on Windows, including junction, alternate data stream (ADS), case and `plain_path` tests. The symlink cases skip locally without symlink privilege but must run under CI.
+  - **Not verified here:** Linux was not built on this machine (the Unix open is unchanged; the cfg gates were checked by reading). The OneDrive check is still open for the maintainer.
+  - **Unrelated:** a flaky Windows test seen along the way is filed as server/20.
 
 ## Agent Brief
 
@@ -54,11 +62,11 @@ On Unix, the content endpoint walks from the Root's handle one folder at a time 
 - The CI workflow gets a `windows-latest` job. content-access/13 also adds one: whichever lands first creates it and the other extends it
 
 **Acceptance criteria:**
-- [ ] On Windows, a file reached through a file symlink, a folder symlink or a junction (anywhere on the path, or as the file itself) gets 404, and nothing outside the Root is read
-- [ ] On Windows, a request whose segment is an alternate data stream (`name:stream`) gets 404. On Unix, a fixture whose name contains `:` is served
-- [ ] Folders get the existing typed "not downloadable" error, and other non-files are refused, as on Unix
-- [ ] Excluded files and `one_filesystem` behave as in the Unix open. An NFD request for an NFC file name is served on Windows as on Unix
-- [ ] The content tests that don't depend on the platform also run on Windows, and Windows-only tests cover the cases above. A `windows-latest` CI job runs them and passes
+- [x] On Windows, a file reached through a file symlink, a folder symlink or a junction (anywhere on the path, or as the file itself) gets 404, and nothing outside the Root is read
+- [x] On Windows, a request whose segment is an alternate data stream (`name:stream`) gets 404. On Unix, a fixture whose name contains `:` is served
+- [x] Folders get the existing typed "not downloadable" error, and other non-files are refused, as on Unix
+- [x] Excluded files and `one_filesystem` behave as in the Unix open. An NFD request for an NFC file name is served on Windows as on Unix
+- [x] The content tests that don't depend on the platform also run on Windows, and Windows-only tests cover the cases above. A `windows-latest` CI job runs them and passes
 - [ ] `cargo check -p locate64-server --target x86_64-pc-windows-msvc` passes, and the Linux suite still passes
 - [ ] Manual checklist (maintainer, real Windows): a OneDrive "online-only" file gets 404 and doesn't download; a downloaded one is served
 

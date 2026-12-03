@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! Raw content (`GET /api/v1/databases/{db}/content`) over real HTTP: real
 //! fixture files in a Root, seeded Users, an in-process Server.
 use crate::common;
@@ -29,6 +28,9 @@ struct Harness {
     reader: String,
     partial: String,
     audit: Arc<Mutex<Vec<AuditRecord>>>,
+    /// Whether the fixture could create file and folder symlinks (always on
+    /// Unix; on Windows only with Developer Mode or as an administrator).
+    symlinks: bool,
 }
 
 fn big() -> Vec<u8> {
@@ -85,12 +87,77 @@ fn tree() -> Vec<locate64_core::Entry> {
         file("/pub/café.txt", 3, 1),
         file("/pub/\u{1ec7}.txt", 3, 1),
         file("/pub/fifo", 0, 1),
+        // Windows fixtures: a junction and a folder symlink indexed as if
+        // they were a file or a folder with a file in it, an alternate data
+        // stream, and a name that only differs in case from an exclusion
+        file("/pub/junction-as-file", 1, 1),
+        dir("/pub/symdir", 1),
+        file("/pub/symdir/inner.txt", 5, 1),
+        dir("/pub/junction", 1),
+        file("/pub/junction/inner.txt", 5, 1),
+        file("/pub/hello.txt:stream", 6, 1),
+        file("/pub/deep/UPPER.KEY", 5, 1),
+        // indexed names that only the Windows path check refuses before the
+        // lookup: a backslash, and a drive letter
+        file("/pub/back\\slash.txt", 1, 1),
+        dir("/C:", 1),
+        file("/C:/x", 1, 1),
     ]
 }
 
 fn write(path: &Path, bytes: &[u8]) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, bytes).unwrap();
+}
+
+/// Creates the fixture's links and the FIFO. On Unix all of them are
+/// symlinks; on Windows `linkdir` and the junctions are junctions (which
+/// need no privilege) and the rest are symlinks, created only when the
+/// account may. Returns whether the symlinks were made.
+#[cfg(unix)]
+fn make_links(scan: &Path, outside: &Path) -> bool {
+    let fifo = std::ffi::CString::new(scan.join("fifo").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+    std::os::unix::fs::symlink(scan.join("hello.txt"), scan.join("link")).unwrap();
+    std::os::unix::fs::symlink(outside.join("passwd"), scan.join("escape.txt")).unwrap();
+    std::os::unix::fs::symlink(outside, scan.join("linkdir")).unwrap();
+    true
+}
+
+#[cfg(windows)]
+fn make_links(scan: &Path, outside: &Path) -> bool {
+    junction(&scan.join("linkdir"), outside);
+    junction(&scan.join("junction-as-file"), outside);
+    junction(&scan.join("junction"), outside);
+    let made = std::os::windows::fs::symlink_file(scan.join("hello.txt"), scan.join("link"))
+        .and_then(|()| {
+            std::os::windows::fs::symlink_file(outside.join("passwd"), scan.join("escape.txt"))
+        })
+        .and_then(|()| std::os::windows::fs::symlink_dir(outside, scan.join("symdir")));
+    match made {
+        Ok(()) => true,
+        Err(e) => {
+            // a CI job must not pass by skipping what it exists to check
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "symlinks must be creatable on CI: {e}"
+            );
+            eprintln!("skipping the symlink cases: cannot create symlinks here ({e})");
+            false
+        }
+    }
+}
+
+/// A junction at `link` to the folder `target`: needs no privilege.
+#[cfg(windows)]
+fn junction(link: &Path, target: &Path) {
+    let out = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "mklink /J: {out:?}");
 }
 
 async fn harness() -> Harness {
@@ -126,11 +193,9 @@ async fn harness_at(base_path: &str) -> Harness {
     write(&scan.join("cafe\u{301}.txt"), b"nfd");
     write(&scan.join("e\u{323}\u{302}.txt"), b"one");
     write(&scan.join("\u{ea}\u{323}.txt"), b"two");
-    let fifo = std::ffi::CString::new(scan.join("fifo").to_str().unwrap()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
-    std::os::unix::fs::symlink(scan.join("hello.txt"), scan.join("link")).unwrap();
-    std::os::unix::fs::symlink(outside.join("passwd"), scan.join("escape.txt")).unwrap();
-    std::os::unix::fs::symlink(&outside, scan.join("linkdir")).unwrap();
+    write(&scan.join("hello.txt:stream"), b"hidden");
+    write(&deep.join("UPPER.KEY"), b"upper");
+    let symlinks = make_links(&scan, &outside);
 
     let index = fixtures.path().join("main.l64");
     std::fs::write(&index, common::bytes_of(tree(), None)).unwrap();
@@ -186,6 +251,7 @@ async fn harness_at(base_path: &str) -> Harness {
         _state: state,
         _fixtures: fixtures,
         scan,
+        symlinks,
         http,
         base,
         admin,
@@ -340,6 +406,12 @@ async fn paths_that_are_not_visible_entries_of_the_current_index_get_404() {
 #[tokio::test]
 async fn symlink_entries_yield_no_content_and_escaping_symlinks_are_never_followed() {
     let h = harness().await;
+    // indexed beneath a directory that is on disk a link out of the Root
+    // (a symlink on Unix, a junction on Windows)
+    assert_eq!(h.fetch("/pub/linkdir/inner.txt").await.status(), 404);
+    if !h.symlinks {
+        return;
+    }
     // a symlink Entry: typed error, nothing served
     assert_eq!(
         code_of(h.fetch("/pub/link").await).await,
@@ -347,8 +419,68 @@ async fn symlink_entries_yield_no_content_and_escaping_symlinks_are_never_follow
     );
     // indexed as a file, but on disk a symlink out of the Root
     assert_eq!(h.fetch("/pub/escape.txt").await.status(), 404);
-    // indexed beneath a directory that is on disk a symlink out of the Root
-    assert_eq!(h.fetch("/pub/linkdir/inner.txt").await.status(), 404);
+}
+
+/// A junction or a folder symlink on the way to the file, or as the file
+/// itself, is never followed: 404, and nothing outside the Root is read.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_junctions_and_folder_symlinks_are_never_followed() {
+    let h = harness().await;
+    // `junction-as-file` is indexed as a file but is a junction on disk: it
+    // is opened as itself, and refused as a link (or, at the latest, as a
+    // folder)
+    for path in ["/pub/junction/inner.txt", "/pub/junction-as-file"] {
+        let r = h.fetch(path).await;
+        assert_eq!(r.status(), 404, "{path}");
+        let body = r.text().await.unwrap();
+        // refused by the open (not merely missing), nothing of the target read
+        assert!(body.contains("\"not_found\""), "{path}: {body}");
+        assert!(!body.contains("inner"), "{path}: {body}");
+    }
+    if h.symlinks {
+        let r = h.fetch("/pub/symdir/inner.txt").await;
+        assert_eq!(r.status(), 404);
+        assert!(r.text().await.unwrap().contains("\"not_found\""));
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_alternate_data_streams_get_404() {
+    let h = harness().await;
+    let r = h.fetch("/pub/hello.txt:stream").await;
+    assert_eq!(r.status(), 404);
+    let (status, code) = code_of(r).await;
+    assert_eq!((status, code.as_str()), (404, "not_found"));
+    // the data stream of a served file is not reachable either
+    assert_eq!(h.fetch("/pub/hello.txt::$DATA").await.status(), 404);
+    // indexed, so only the request path check refuses these: a drive letter
+    // would otherwise be looked up (and be a missing file), not be refused
+    let (status, code) = code_of(h.fetch("/C:/x").await).await;
+    assert_eq!((status, code.as_str()), (404, "not_found"));
+    // `\` is no separator in a Published path
+    let (status, code) = code_of(h.fetch(r"/pub/back\slash.txt").await).await;
+    assert_eq!((status, code.as_str()), (404, "not_found"));
+    // the file itself is still served
+    assert_eq!(h.fetch("/pub/hello.txt").await.status(), 200);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_exclusions_ignore_case() {
+    let h = harness().await;
+    // `*.key` excludes UPPER.KEY on disk, which is only indexed
+    assert_eq!(h.fetch("/pub/deep/UPPER.KEY").await.status(), 404);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_name_containing_a_colon_is_served_on_unix() {
+    let h = harness().await;
+    let r = h.fetch("/pub/hello.txt:stream").await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.text().await.unwrap(), "hidden");
 }
 
 #[tokio::test]
@@ -517,25 +649,9 @@ async fn types_a_browser_could_execute_are_always_attachments() {
 }
 
 #[tokio::test]
-async fn no_response_leaks_the_scan_path_and_read_only_roots_work() {
-    use std::os::unix::fs::PermissionsExt;
+async fn no_response_leaks_the_scan_path() {
     let h = harness().await;
-    // make the whole Root read-only
-    let readonly = std::fs::Permissions::from_mode(0o555);
-    let walk = |p: &Path| {
-        for entry in std::fs::read_dir(p).unwrap().flatten() {
-            let md = entry.metadata().unwrap();
-            if md.is_file() {
-                std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o444))
-                    .unwrap();
-            }
-        }
-    };
-    walk(&h.scan);
-    std::fs::set_permissions(&h.scan, readonly).unwrap();
-
     let scan = h.scan.to_str().unwrap().to_string();
-    let mut seen = Vec::new();
     for path in [
         "/pub/hello.txt",
         "/pub/gone.txt",
@@ -546,13 +662,24 @@ async fn no_response_leaks_the_scan_path_and_read_only_roots_work() {
     ] {
         let r = h.fetch(path).await;
         let mut text = format!("{:?}", r.headers());
-        let status = r.status().as_u16();
         text.push_str(&r.text().await.unwrap());
-        seen.push((path, status));
         assert!(!text.contains(&scan), "{path}: {text}");
         assert!(!text.contains("scan-root"), "{path}: {text}");
     }
-    assert_eq!(seen[0], ("/pub/hello.txt", 200));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_only_roots_work() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = harness().await;
+    for entry in std::fs::read_dir(&h.scan).unwrap().flatten() {
+        if entry.metadata().unwrap().is_file() {
+            std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+    }
+    std::fs::set_permissions(&h.scan, std::fs::Permissions::from_mode(0o555)).unwrap();
+    assert_eq!(h.fetch("/pub/hello.txt").await.status(), 200);
     // restore so the temp dir can be removed
     std::fs::set_permissions(&h.scan, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
@@ -598,6 +725,7 @@ async fn unicode_spellings_are_matched_by_nfc_and_ambiguity_is_refused() {
     assert_eq!(h.fetch("/pub/\u{1ec7}.txt").await.status(), expected);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_fifo_is_refused_without_blocking() {
     let h = harness().await;

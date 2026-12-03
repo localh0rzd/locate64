@@ -656,8 +656,15 @@ fn describe(
 }
 
 /// Whether `path` is a plain absolute Published path: segments only, none
-/// empty, `.` or `..`, no NUL, no trailing slash.
+/// empty, `.` or `..`, no NUL, no trailing slash. On Windows also no `\`
+/// and no drive-letter form (a `:` in the first segment, as in `/C:/x`):
+/// those are refused before anything is looked up or opened.
 fn plain_path(path: &str) -> Option<Vec<&str>> {
+    // `\` separates folders on Windows, and `C:` there names a drive
+    #[cfg(windows)]
+    if path.contains('\\') || path.split('/').nth(1).is_some_and(|s| s.contains(':')) {
+        return None;
+    }
     let rest = path.strip_prefix('/')?;
     let segments: Vec<&str> = rest.split('/').collect();
     let ok = segments
@@ -775,8 +782,9 @@ fn open_entry(
     })
 }
 
-// `open_beneath` (the only producer of `Refused`/`Io`) is unix only
-#[cfg_attr(not(unix), allow(dead_code))]
+// `open_beneath` (the only producer of `Refused`/`Io`) exists on unix and
+// windows only
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 enum OpenFailure {
     /// A component does not exist.
     Missing,
@@ -785,13 +793,13 @@ enum OpenFailure {
     Refused,
     Io,
     /// This platform has no safe way to open the file.
-    #[cfg_attr(unix, allow(dead_code))]
+    #[cfg_attr(any(unix, windows), allow(dead_code))]
     Unsupported,
 }
 
 /// Whether a directory on another filesystem than the Root's is out of the
 /// Root: the scan does not descend into one when `one_filesystem` is set.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 fn leaves_root_filesystem(one_filesystem: bool, root_device: u64, directory_device: u64) -> bool {
     one_filesystem && root_device != directory_device
 }
@@ -961,9 +969,17 @@ fn open_beneath(
     Ok(File::from(dir))
 }
 
-/// Not supported off Unix: there is no race-free way here to refuse
+/// On Windows every component is opened from the handle of the one before
+/// it, as itself, so links on the way are refused: see `content/windows.rs`.
+#[cfg(windows)]
+use windows::open_beneath;
+
+#[cfg(windows)]
+mod windows;
+
+/// Not supported elsewhere: there is no race-free way here to refuse
 /// symlinks on the way, and the content endpoint must not follow them.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn open_beneath(
     _root: &locate64_core::RootDef,
     _one_filesystem: bool,
