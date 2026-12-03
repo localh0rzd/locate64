@@ -706,6 +706,20 @@ export component MainWindow inherits Window {
     // Tracks the length: `actions` is updated in place, so its model never changes.
     property <int> action-count: root.actions.length;
     changed action-count => { if root.action-count == 0 { root.hint = ""; } }
+    // A Saved search row removed under the pointer never sees its hover end: the lists are updated
+    // in place, so only a shorter list tells.
+    property <int> saved-count: root.saved-lines.length;
+    property <int> saved-count-before: root.saved-lines.length;
+    changed saved-count => {
+        if root.saved-count < root.saved-count-before { root.hint = ""; }
+        root.saved-count-before = root.saved-count;
+    }
+    property <int> start-saved-count: root.start-saved.length;
+    property <int> start-saved-count-before: root.start-saved.length;
+    changed start-saved-count => {
+        if root.start-saved-count < root.start-saved-count-before { root.hint = ""; }
+        root.start-saved-count-before = root.start-saved-count;
+    }
     /// Name of the chip being edited; empty when none.
     in-out property <string> editing-chip;
     in-out property <length> ctx-x;
@@ -1277,6 +1291,9 @@ export component MainWindow inherits Window {
                             SectionHeader { x: 12px; y: 14px; text: "SAVED SEARCHES"; }
                         }
                         for saved[i] in root.saved-lines : Rectangle {
+                            // The list is updated in place: the tooltip can change under a resting pointer.
+                            property <string> tip: saved.tooltip;
+                            changed tip => { if saved-ta.has-hover { root.hint = self.tip; } }
                             background: saved-ta.has-hover ? Pal.accent-weak : transparent;
                             VerticalLayout {
                                 padding-left: 24px;
@@ -1456,6 +1473,8 @@ export component MainWindow inherits Window {
                                     SectionHeader { text: "SAVED SEARCHES"; height: 22px; }
                                     for saved[i] in root.start-saved : Rectangle {
                                         height: 22px;
+                                        property <string> tip: saved.tooltip;
+                                        changed tip => { if start-saved-ta.has-hover { root.hint = self.tip; } }
                                         Text {
                                             x: 0px;
                                             width: parent.width;
@@ -1464,7 +1483,7 @@ export component MainWindow inherits Window {
                                             vertical-alignment: center;
                                             overflow: elide;
                                         }
-                                        TouchArea {
+                                        start-saved-ta := TouchArea {
                                             clicked => { root.start-saved-chosen(i); }
                                             changed has-hover => { root.hint = self.has-hover ? saved.tooltip : ""; }
                                         }

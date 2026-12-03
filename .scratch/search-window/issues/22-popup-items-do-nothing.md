@@ -49,3 +49,7 @@ Not covered: the `name-input.text = ""` line itself (every `show()` builds a new
 Checked by hand in the running GUI (X11, light theme). On the final build: Local Update now and Update all (both with the Query focused first), column "+" → Created, "+ filter" → created, user menu → API tokens. On earlier builds of this ticket: Server Update now, ☆ "Save to This computer", context menu → Copy path. "Stop" was not clicked: it is enabled only while an Update runs, and the demo's were over too soon.
 
 Found, not part of this ticket: after a Local Update the Hits on screen are not refreshed. The Index file has the new files and a restart shows them, but the GUI sends `IndexUpdated` only for Server Databases.
+
+### Implementer, 2026-12-03 (second review follow-up)
+
+The earlier note that saved-lines were "left as they are" no longer holds. A Saved search's hint stuck when no Hit was selected: `saved_data` made a new model per render, so the hovered row was destroyed, its `has-hover` never turned false, and `action-count` does not fire at 0. `saved_data` now updates `saved-lines` and `start-saved` in place (`rows::sync_model`); both row kinds have `changed tip` (hint follows a changed Query under the pointer, guarded by `has-hover`); and a shorter list clears the hint (`saved-count`, `start-saved-count`), for a hovered row that was removed. Tests: `popups.rs`, `hints` (sidebar and Start panel; the leave-after-render test failed first).

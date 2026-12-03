@@ -380,9 +380,10 @@ fn render(ui: &MainWindow, tick: u32) {
     ui.set_headers(ModelRc::new(VecModel::from(
         vec![ui::HeaderData::default()],
     )));
-    ui.set_saved_lines(ModelRc::new(VecModel::from(vec![
-        ui::SavedLineData::default(),
-    ])));
+    ui.set_saved_lines(rows::sync_model(
+        &ui.get_saved_lines(),
+        vec![ui::SavedLineData::default()],
+    ));
     ui.set_context_actions(rows::sync_model(
         &ui.get_context_actions(),
         vec![action("Open"), action("Copy path")],
@@ -695,5 +696,106 @@ mod hints {
         items("new");
         slint::platform::update_timers_and_animations();
         assert_eq!(ui.get_hint(), "new");
+    }
+
+    fn line(text: &str, tooltip: &str) -> ui::SavedLineData {
+        ui::SavedLineData {
+            text: text.into(),
+            tooltip: tooltip.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Which list of Saved searches a test works on.
+    #[derive(Clone, Copy)]
+    enum List {
+        Sidebar,
+        Start,
+    }
+
+    /// What `present.rs` does on a render: the list is updated in place.
+    fn render_saved(ui: &MainWindow, list: List, rows_: Vec<ui::SavedLineData>) {
+        match list {
+            List::Sidebar => ui.set_saved_lines(rows::sync_model(&ui.get_saved_lines(), rows_)),
+            List::Start => {
+                ui.set_show_start(true);
+                ui.set_start_saved(rows::sync_model(&ui.get_start_saved(), rows_));
+            }
+        }
+        slint::platform::update_timers_and_animations();
+    }
+
+    fn hover_saved(ui: &MainWindow, want: &str) -> (f32, f32) {
+        scan(ui, 0..1200, 0..750, (6, 4), |ui, (x, y)| {
+            move_to(ui, x, y);
+            ui.get_hint() == want
+        })
+        .expect("the pointer finds the saved search")
+    }
+
+    fn away(ui: &MainWindow) {
+        move_to(ui, 1199.0, 749.0);
+    }
+
+    #[test]
+    fn leaving_a_saved_search_after_a_render_clears_its_hint_in_the_sidebar() {
+        leaving_a_saved_search_after_a_render_clears_its_hint(List::Sidebar);
+    }
+
+    #[test]
+    fn leaving_a_saved_search_after_a_render_clears_its_hint_in_the_start_panel() {
+        leaving_a_saved_search_after_a_render_clears_its_hint(List::Start);
+    }
+
+    fn leaving_a_saved_search_after_a_render_clears_its_hint(list: List) {
+        {
+            let ui = main_window();
+            render_saved(&ui, list, vec![line("a", "savedhint")]);
+            hover_saved(&ui, "savedhint");
+            render_saved(&ui, list, vec![line("a", "savedhint")]);
+            away(&ui);
+            assert_eq!(ui.get_hint(), "");
+        }
+    }
+
+    #[test]
+    fn a_saved_searchs_tooltip_that_changes_under_the_pointer_updates_the_hint_in_the_sidebar() {
+        a_saved_searchs_tooltip_that_changes_under_the_pointer_updates_the_hint(List::Sidebar);
+    }
+
+    #[test]
+    fn a_saved_searchs_tooltip_that_changes_under_the_pointer_updates_the_hint_in_the_start_panel()
+    {
+        a_saved_searchs_tooltip_that_changes_under_the_pointer_updates_the_hint(List::Start);
+    }
+
+    fn a_saved_searchs_tooltip_that_changes_under_the_pointer_updates_the_hint(list: List) {
+        {
+            let ui = main_window();
+            render_saved(&ui, list, vec![line("a", "old")]);
+            hover_saved(&ui, "old");
+            render_saved(&ui, list, vec![line("a", "new")]);
+            assert_eq!(ui.get_hint(), "new");
+        }
+    }
+
+    #[test]
+    fn removing_the_hovered_saved_search_clears_its_hint_in_the_sidebar() {
+        removing_the_hovered_saved_search_clears_its_hint(List::Sidebar);
+    }
+
+    #[test]
+    fn removing_the_hovered_saved_search_clears_its_hint_in_the_start_panel() {
+        removing_the_hovered_saved_search_clears_its_hint(List::Start);
+    }
+
+    fn removing_the_hovered_saved_search_clears_its_hint(list: List) {
+        {
+            let ui = main_window();
+            render_saved(&ui, list, vec![line("a", "savedhint")]);
+            hover_saved(&ui, "savedhint");
+            render_saved(&ui, list, Vec::new());
+            assert_eq!(ui.get_hint(), "");
+        }
     }
 }

@@ -349,7 +349,12 @@ fn action_data(
     locate64_gui::rows::sync_model(current, data)
 }
 
-fn saved_data(lines: Vec<SavedLine>) -> slint::ModelRc<SavedLineData> {
+/// The Saved searches list for `lines`, updated in place: a hovered row must outlive a render, or
+/// its hover never ends and its hint sticks.
+fn saved_data(
+    current: &slint::ModelRc<SavedLineData>,
+    lines: Vec<SavedLine>,
+) -> slint::ModelRc<SavedLineData> {
     let data: Vec<SavedLineData> = lines
         .into_iter()
         .map(|l| SavedLineData {
@@ -359,7 +364,7 @@ fn saved_data(lines: Vec<SavedLine>) -> slint::ModelRc<SavedLineData> {
             active: l.active,
         })
         .collect();
-    slint::ModelRc::new(slint::VecModel::from(data))
+    locate64_gui::rows::sync_model(current, data)
 }
 
 /// The window's Sources list for `lines`, updated in place: a popup in a row lives only as long as
@@ -494,10 +499,13 @@ pub fn render(
     EXTRA_COLUMNS.with(|c| c.set(view.columns.iter().filter(|c| !c.is_default()).count()));
     ui.set_sidebar_collapsed(view.sidebar.collapsed);
     ui.set_sidebar(sidebar_data(&ui.get_sidebar(), shown.sidebar.clone()));
-    ui.set_saved_lines(saved_data(saved_lines(
-        &view.sidebar.saved_searches,
-        view.active_saved_search.as_ref(),
-    )));
+    ui.set_saved_lines(saved_data(
+        &ui.get_saved_lines(),
+        saved_lines(
+            &view.sidebar.saved_searches,
+            view.active_saved_search.as_ref(),
+        ),
+    ));
     ui.set_saved_notice(
         view.saved_search_notice
             .as_ref()
@@ -514,7 +522,7 @@ pub fn render(
         Some(cells) => {
             ui.set_show_start(true);
             ui.set_start_history(strings(cells.history));
-            ui.set_start_saved(saved_data(cells.saved));
+            ui.set_start_saved(saved_data(&ui.get_start_saved(), cells.saved));
             ui.set_start_cheat(slint::ModelRc::new(slint::VecModel::from(
                 cells
                     .cheat
