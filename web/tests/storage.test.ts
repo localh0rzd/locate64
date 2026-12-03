@@ -114,4 +114,35 @@ describe("LocalState", () => {
     store.setItem("locate64:/:remap:https://h", JSON.stringify([{ from: "/a", to: "/b" }, 3, { from: "/x" }]));
     expect(state.remapRules("https://h")).toEqual([{ from: "/a", to: "/b" }]);
   });
+
+  it("keeps the Guest's History and local Saved searches apart from a signed-in User's, in both directions", () => {
+    const store = memory();
+    const user = new LocalState(store, "/");
+    user.saveHistory(["user query"]);
+    user.saveLocalSearch({ name: "mine", query: "a", view_settings: undefined, store: "Local", id: null } as unknown as SavedSearch);
+    user.savePreferences({ theme: "Dark", language: "de", history_limit: 7 });
+    user.saveRemapRules("https://h", [{ from: "/a", to: "/b" }]);
+
+    const guest = new LocalState(store, "/", "guest");
+    expect(guest.history()).toEqual([]);
+    expect(guest.localSavedSearches().searches).toEqual([]);
+    guest.saveHistory(["guest query"]);
+    guest.saveLocalSearch({ name: "public", query: "b", view_settings: undefined, store: "Local", id: null } as unknown as SavedSearch);
+    expect(guest.history()).toEqual(["guest query"]);
+    expect(guest.localSavedSearches().searches.map((s) => s.name)).toEqual(["public"]);
+
+    // the User's own keys are the ones they always had, and do not show the Guest's
+    expect(store.map.has("locate64:/:history")).toBe(true);
+    expect(user.history()).toEqual(["user query"]);
+    expect(user.localSavedSearches().searches.map((s) => s.name)).toEqual(["mine"]);
+
+    // theme, language and Remap rules are one set for both
+    expect(guest.preferences()).toEqual(user.preferences());
+    expect(guest.remapRules("https://h")).toEqual([{ from: "/a", to: "/b" }]);
+
+    // clearing the Guest's History leaves the User's
+    guest.clearHistory();
+    expect(guest.history()).toEqual([]);
+    expect(user.history()).toEqual(["user query"]);
+  });
 });

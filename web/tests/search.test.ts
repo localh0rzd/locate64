@@ -119,7 +119,24 @@ describe("runServerSearch", () => {
     const unauthorized = run((async () => json({ code: "unauthorized" }, 401)) as unknown as typeof fetch, { onUnauthorized: () => signedOut++ });
     await unauthorized.done;
     expect(signedOut).toBe(1);
-    expect(unauthorized.events).toEqual([]);
+    expect(unauthorized.events).toEqual([{ ServerSearchUnauthorized: { generation: 3, source: "media" } }]);
+  });
+
+  it("reports a 429 of either code with its Retry-After, rounded up and at least 1 s", async () => {
+    const answer = (code: string, retryAfter?: string) =>
+      (async () =>
+        new Response(JSON.stringify({ code }), { status: 429, headers: retryAfter ? { "retry-after": retryAfter } : {} })) as unknown as typeof fetch;
+    for (const [code, header, seconds] of [
+      ["rate_limited", "17", 17],
+      ["too_many_searches", "1", 1],
+      ["rate_limited", "2.2", 3],
+      ["rate_limited", undefined, 1],
+      ["rate_limited", "soon", 1],
+    ] as const) {
+      const { events, done } = run(answer(code, header));
+      await done;
+      expect(events).toEqual([{ ServerSearchRateLimited: { generation: 3, source: "media", retry_after_secs: seconds } }]);
+    }
   });
 
   it("reports an unreachable Server as a failed search", async () => {

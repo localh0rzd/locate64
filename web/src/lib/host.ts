@@ -1,5 +1,5 @@
 import { apiUrl, databasePath, serverKey } from "./base";
-import { JSON_WRITE_HEADERS, WRITE_HEADERS } from "./http";
+import { JSON_WRITE_HEADERS, WRITE_HEADERS, retryAfterSeconds } from "./http";
 import { savedKey } from "./ids";
 import { ModelRunner } from "./model-runner";
 import { keyEvent, type KeyLike } from "./keys";
@@ -37,8 +37,17 @@ export interface HostDeps {
   onLanguage(language: Language): void;
   /** The session is over: signed out, or the Server answered 401. */
   onSignedOut(): void;
+  /** The Guest chose Sign in: the page shows the sign-in form. */
+  onSignIn?(): void;
   /** The User menu asked for a page of the app: the settings page, at the section of the item. */
   onOpenSettings?(item: "ApiTokens" | "AccountSavedSearches"): void;
+  /**
+   * The session is not the one the window was opened for (another tab signed out, in, or as someone else): the page boots
+   * again, without the Query. Without it, `onSignedOut` runs.
+   */
+  onSessionChanged?(): void;
+  /** Calls `callback` whenever the page becomes visible again; the returned function stops it. */
+  watchVisible?(callback: () => void): () => void;
   /** The Server lost events it cannot replay: reload state from it. `query` is the Query to run again. */
   onResync?(query: string): void;
   /** A Server event arrived (before the search window's model sees it): the page passes it on to Settings. */
@@ -53,6 +62,8 @@ export interface PreviewDescriptor {
   text?: string;
   content_url?: string;
   reason?: string;
+  /** With the reason `rate_limited`: seconds until the Server takes the request again. */
+  retry_after?: number;
   truncated?: boolean;
   entries?: { name: string; size: number; mtime: number | null; is_dir: boolean }[];
   remaining?: number;
@@ -77,6 +88,11 @@ export class Host extends ModelRunner<ModelCommand> {
   private latest: ViewState | null = null;
   // TODO(search-window/21): the History highlight and Tab completion belong in the model; the GUI has a copy of this in `Keyboard::route`.
   private highlight: number | null = null;
+  private opened: { guest: boolean; username: string | null | undefined } = { guest: false, username: undefined };
+  private opens = 0;
+  // An explicit sign-out is under way: a session check answered as the Guest must not boot the Guest over the sign-in page.
+  private signingOut = false;
+  private stopWatching: (() => void) | null = null;
   private eventAttempts = 0;
   private eventsFailedShown = false;
 
@@ -161,14 +177,17 @@ export class Host extends ModelRunner<ModelCommand> {
   }
 
   /** Opens the window: Opened, History, local and account Saved searches, the event stream. */
-  start(options: { admin: boolean; query?: string }): void {
+  start(options: { admin: boolean; guest?: boolean; username?: string | null; query?: string }): void {
     const server = serverKey(this.deps.base);
     this.send("Opened");
     this.send({ HistoryLoaded: this.deps.state.history() });
     this.send({ SavedSearchesLoaded: { store: "Local", ...this.deps.state.localSavedSearches() } });
     this.send({ RemapRulesChanged: { server, rules: this.deps.state.remapRules(server) } });
     this.send({ ServerAdminChanged: { server, admin: options.admin } });
-    void this.loadAccountSearches(server);
+    // the Guest has no account: its Saved searches are the browser's
+    this.opened = { guest: options.guest === true, username: options.guest === true ? null : options.username };
+    if (!this.opened.guest) void this.loadAccountSearches(server);
+    this.stopWatching = this.deps.watchVisible?.(() => void this.checkSession()) ?? null;
     this.listen();
     if (options.query) {
       this.send({ QueryChanged: options.query });
@@ -184,6 +203,8 @@ export class Host extends ModelRunner<ModelCommand> {
     this.timers.clear();
     this.source?.close();
     this.source = null;
+    this.stopWatching?.();
+    this.stopWatching = null;
   }
 
   /** The Server's description of what to show for a Hit in the Preview pane. */
@@ -196,6 +217,7 @@ export class Host extends ModelRunner<ModelCommand> {
         return { kind: "none", reason: "401" };
       }
       if (response.ok) return (await response.json()) as PreviewDescriptor;
+      if (response.status === 429) return { kind: "none", reason: "rate_limited", retry_after: retryAfterSeconds(response) ?? 1 };
       // an error body says why (`no_content_permission`, `file_missing`); a bare status is the fallback
       const body = (await response.json().catch(() => null)) as { code?: string } | null;
       return { kind: "none", reason: body?.code ?? String(response.status) };
@@ -259,6 +281,8 @@ export class Host extends ModelRunner<ModelCommand> {
       });
     }
     source.addEventListener("open", () => {
+      // a stream that opens again after a break: the session may have changed meanwhile
+      if (++this.opens > 1) void this.checkSession();
       this.eventAttempts = 0;
       if (this.eventsFailedShown) {
         this.eventsFailedShown = false;
@@ -290,14 +314,38 @@ export class Host extends ModelRunner<ModelCommand> {
   }
 
   private async checkSessionThenListen(): Promise<void> {
-    if (this.closed) return;
+    if (await this.checkSession()) this.listen();
+  }
+
+  /**
+   * Asks who the Server sees now and compares it with who the window was opened for. Returns whether the window goes on:
+   * false when it was closed, the session ended (401) or is someone else's (a Server with guest access answers a missing
+   * cookie as the Guest). Unreachable or unreadable keeps the window: the stream fails again and backs off.
+   */
+  private async checkSession(): Promise<boolean> {
+    if (this.closed) return false;
+    if (this.signingOut) return true;
+    let who: { guest?: boolean; username?: string } | null;
     try {
       const response = await this.deps.fetch(apiUrl(this.deps.base, "api/v1/user"), { credentials: "same-origin" });
-      if (response.status === 401) return this.signedOut();
+      if (this.closed) return false;
+      if (response.status === 401) {
+        this.signedOut();
+        return false;
+      }
+      who = response.ok ? ((await response.json()) as { guest?: boolean; username?: string } | null) : null;
     } catch {
-      // unreachable: try the stream anyway, it fails again and backs off further
+      return !this.closed;
     }
-    this.listen();
+    if (this.closed) return false;
+    if (who === null || typeof who !== "object") return true;
+    const guest = who.guest === true;
+    const username = guest ? null : (who.username ?? null);
+    const same = guest === this.opened.guest && (this.opened.username === undefined || username === this.opened.username);
+    if (same || this.signingOut) return true; // the sign-out may have begun while the answer was under way
+    this.close();
+    (this.deps.onSessionChanged ?? this.deps.onSignedOut)();
+    return false;
   }
 
   private after(ms: number, event: ModelEvent): void {
@@ -356,6 +404,7 @@ export class Host extends ModelRunner<ModelCommand> {
     if ("UserMenuAction" in command) {
       const item = command.UserMenuAction.item;
       if (item === "SignOut") return void this.signOut();
+      if (item === "SignIn" && this.deps.onSignIn) return this.deps.onSignIn();
       if (item === "ApiTokens" || item === "AccountSavedSearches") {
         if (this.deps.onOpenSettings) return this.deps.onOpenSettings(item);
       }
@@ -384,6 +433,7 @@ export class Host extends ModelRunner<ModelCommand> {
       timeZone: body.time_zone ?? this.timeZoneFallback,
       signal: controller.signal,
       emit: (event) => this.send(event),
+      // a 401 ends the session for the Guest too (guest access turned off): the sign-in page
       onUnauthorized: () => this.signedOut(),
     }).finally(() => this.searches.delete(key));
   }
@@ -443,6 +493,7 @@ export class Host extends ModelRunner<ModelCommand> {
   }
 
   private async signOut(): Promise<void> {
+    this.signingOut = true; // the sign-out always ends in `signedOut()`, so the flag never needs to go back
     try {
       await this.deps.fetch(apiUrl(this.deps.base, "api/v1/session"), {
         method: "DELETE",

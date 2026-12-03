@@ -1,6 +1,7 @@
 <script lang="ts">
   import { t } from "../../lib/i18n.svelte";
   import type { AdminView, ModelEvent, TransformPresetChoice } from "../../lib/types";
+  import AdminGuestAccess from "./AdminGuestAccess.svelte";
   import AdminAccess from "./AdminAccess.svelte";
   import AdminDatabases from "./AdminDatabases.svelte";
   import AdminCredentials from "./AdminCredentials.svelte";
@@ -16,6 +17,7 @@
     <div class="admin-server">
       <AdminUsers view={server} {send} />
       <AdminCredentials view={server} {send} />
+      <AdminGuestAccess view={server} {send} />
       <AdminAccess view={server} {send} />
       <AdminDatabases view={server} {send} {transformPresets} />
       {#if server.credentials.sign_in_link}

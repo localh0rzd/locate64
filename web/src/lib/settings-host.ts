@@ -101,6 +101,7 @@ export class SettingsHost extends ModelRunner<SettingsCommand> {
       for (const server of fresh) {
         this.send({ AdminUsersRequested: { server } });
         this.send({ ServerDatabasesRequested: { server } });
+        this.send({ AdminGuestAccessRequested: { server } });
       }
       return;
     }

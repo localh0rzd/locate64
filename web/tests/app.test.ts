@@ -280,6 +280,7 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
           const idle = (name: string) => ({ name, update_state: "idle", last_updated: 1_700_000_000, entries: 1000 });
           return new Response(JSON.stringify([idle("media"), idle("docs")]), { status: 200 });
         }
+        if (call.path.endsWith("api/v1/admin/settings/guest-access")) return new Response(JSON.stringify({ enabled: false, locked: false }), { status: 200 });
         if (call.path.endsWith("api/v1/admin/exclude")) return new Response(JSON.stringify({ patterns: [], managed_by: null }), { status: 200 });
         if (call.path.endsWith("api/v1/admin/databases") && call.method === "GET") return new Response(JSON.stringify([DOCS, { ...DOCS, name: "media" }]), { status: 200 });
         if (call.path.includes("api/v1/admin/databases/")) return new Response(JSON.stringify({ state: "queued" }), { status: 202 });

@@ -32,9 +32,9 @@
   const downloadUrl = $derived(
     row ? resolve(databasePath(row.source, "content", row.hit.path, "&download=1")) : "",
   );
-  const reasonText = (reason: string | undefined) => {
+  const reasonText = (reason: string | undefined, seconds = 0) => {
     const id = `ui-preview-reason-${reason}`;
-    const known = t(id);
+    const known = t(id, { seconds });
     return known === id ? t("ui-preview-reason-other") : known;
   };
 
@@ -111,7 +111,7 @@
       <p class="preview-folder">{t("ui-preview-folder", { count: descriptor.entry_count ?? 0, size: descriptor.folder_size ?? 0 })}</p>
       <p class="muted">{t("ui-preview-folder-download")}</p>
     {:else}
-      <p class="muted">{reasonText(descriptor.reason)}</p>
+      <p class="muted">{reasonText(descriptor.reason, descriptor.retry_after)}</p>
     {/if}
     {#if downloadable}
       <p><a class="preview-download" href={downloadUrl} download={row.hit.name}>{t("ui-Download")}</a></p>

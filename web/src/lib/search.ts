@@ -1,5 +1,5 @@
 import { apiUrl } from "./base";
-import { JSON_WRITE_HEADERS, errorCode } from "./http";
+import { JSON_WRITE_HEADERS, errorCode, retryAfterSeconds } from "./http";
 import { readNdjson } from "./ndjson";
 import type { Hit, ModelEvent, Order } from "./types";
 
@@ -40,8 +40,10 @@ const SEARCH_HEADERS = { ...JSON_WRITE_HEADERS, accept: "application/json, appli
  * (`ServerPageReceived`, then `ServerSearchFinished`), or a stream
  * (`StreamStarted`, batches, `StreamTrailerReceived`; `StreamCutOff` if it
  * ends without a trailer). An aborted search reports nothing more. A Query
- * the Server cannot parse (400 `invalid_query`) has no Hits; a 401 ends the
- * session (`onUnauthorized`).
+ * the Server cannot parse (400 `invalid_query`) has no Hits; a 429 is
+ * `ServerSearchRateLimited` with the `Retry-After` seconds; a 401 is
+ * `ServerSearchUnauthorized` and ends the session (`onUnauthorized`), for the
+ * Guest as for a User.
  */
 export async function runServerSearch(s: ServerSearch): Promise<void> {
   const { generation, source, emit } = s;
@@ -77,7 +79,15 @@ export async function runServerSearch(s: ServerSearch): Promise<void> {
     let offset = 0;
     for (;;) {
       if (response.status === 401) {
-        if (!s.signal.aborted) s.onUnauthorized?.();
+        if (!s.signal.aborted) {
+          emit({ ServerSearchUnauthorized: { generation, source } });
+          s.onUnauthorized?.();
+        }
+        return;
+      }
+      // too many searches (`rate_limited`, `too_many_searches`): the model says when to try again
+      if (response.status === 429) {
+        if (!s.signal.aborted) emit({ ServerSearchRateLimited: { generation, source, retry_after_secs: retryAfterSeconds(response) ?? 1 } });
         return;
       }
       // Only a Query the Server cannot parse has no Hits; any other refusal is a failure.

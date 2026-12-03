@@ -426,6 +426,16 @@ describe("Host robustness", () => {
   });
 });
 
+describe("Host preview refusals", () => {
+  it("carries Retry-After of a 429 so the pane can say when to try again", async () => {
+    const t = setup(undefined, {
+      fetch: (async () => new Response(JSON.stringify({ code: "rate_limited" }), { status: 429, headers: { "retry-after": "6.2" } })) as unknown as typeof fetch,
+    });
+    const row = { source: "media", hit: { path: "/a.txt" } } as any;
+    expect(await t.host.loadPreview(row, new AbortController().signal)).toEqual({ kind: "none", reason: "rate_limited", retry_after: 7 });
+  });
+});
+
 describe("Host key routing", () => {
   const key = (k: string, extra: Partial<{ ctrlKey: boolean; shiftKey: boolean; altKey: boolean; metaKey: boolean }> = {}) => ({
     key: k,

@@ -12,6 +12,8 @@
   {:else if view.status}
     <span>{m(view.status)}</span>
   {/if}
+  {#if view.rate_limited}<span class="warning" role="alert">{m(view.rate_limited)}</span>{/if}
+  {#if view.sign_in_again}<span class="warning" role="alert">{m(view.sign_in_again)}</span>{/if}
   {#if view.elapsed_text}<span>{view.elapsed_text}</span>{/if}
   {#if view.selection_status}<span>{m(view.selection_status)}</span>{/if}
   {#if view.warning}<span class="warning">⚠ {m(view.warning)}</span>{/if}

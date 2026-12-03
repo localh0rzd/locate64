@@ -1,4 +1,4 @@
-import type { Language, RemapRuleText, SavedSearch, StoredPreferences, ViewSettings } from "./types";
+import type { Language, RemapRuleText, SavedSearch, StoredPreferences, ViewSettings, Viewer } from "./types";
 
 /** The subset of `Storage` the app uses. */
 export interface KeyValueStore {
@@ -23,12 +23,27 @@ export function isSavedSearch(value: unknown): value is SavedSearch {
   );
 }
 
-/** Browser-local state, namespaced by the base path so two Servers on one origin do not mix. */
+/**
+ * Browser-local state, namespaced by the base path so two Servers on one origin do not mix.
+ * The History and the local Saved searches belong to who is looking: the Guest's are kept
+ * under their own keys, a signed-in User's under the keys they always had. Theme, language,
+ * view settings and Remap rules are one set for both.
+ */
 export class LocalState {
   constructor(
     private store: KeyValueStore,
     private namespace: string,
+    private viewer: Viewer = "user",
   ) {}
+
+  /** The same storage, as seen by `viewer`. */
+  as(viewer: Viewer): LocalState {
+    return new LocalState(this.store, this.namespace, viewer);
+  }
+
+  private personal(name: string): string {
+    return this.viewer === "guest" ? `guest:${name}` : name;
+  }
 
   private key(name: string): string {
     return `locate64:${this.namespace}:${name}`;
@@ -62,18 +77,18 @@ export class LocalState {
   }
 
   history(): string[] {
-    const list = this.read<unknown>("history");
+    const list = this.read<unknown>(this.personal("history"));
     return Array.isArray(list) ? list.filter((q): q is string => typeof q === "string") : [];
   }
 
   /** The whole History, most recent first, as the model says (it owns the limit). */
   saveHistory(entries: string[]): void {
-    this.write("history", entries);
+    this.write(this.personal("history"), entries);
   }
 
   /** "Clear History" of Settings. */
   clearHistory(): void {
-    this.remove("history");
+    this.remove(this.personal("history"));
   }
 
   /** What Settings keeps in the browser: defaults where nothing (valid) is stored. The language is the one the page reads at boot. */
@@ -109,7 +124,7 @@ export class LocalState {
 
   /** The stored local Saved searches that are well formed, and how many entries were not. */
   localSavedSearches(): { searches: SavedSearch[]; skipped: number } {
-    const list = this.read<unknown>("saved-searches");
+    const list = this.read<unknown>(this.personal("saved-searches"));
     if (!Array.isArray(list)) return { searches: [], skipped: 0 };
     const searches = list.filter(isSavedSearch);
     return { searches, skipped: list.length - searches.length };
@@ -119,7 +134,7 @@ export class LocalState {
   saveLocalSearch(search: SavedSearch): void {
     const list = this.localSavedSearches().searches.filter((s) => s.name !== search.name);
     list.push({ ...search, store: "Local", id: null });
-    this.write("saved-searches", list);
+    this.write(this.personal("saved-searches"), list);
   }
 
   private remove(name: string): void {

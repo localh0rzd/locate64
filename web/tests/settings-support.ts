@@ -50,6 +50,8 @@ afterEach(async () => {
 
 export interface OpenOptions {
   admin: boolean;
+  /** Who looks at the page: a signed-in User (the default) or the Guest. */
+  viewer?: "user" | "guest";
   /** Answers the Server's API; a request nobody answers gets 404. */
   route?: Route;
   /** Timers for the progress polling; the default is the browser's. */
@@ -61,7 +63,7 @@ export async function openSettings(options: OpenOptions) {
   const wasm: any = await import("../src/lib/wasm/locate64_wasm.js");
   wasm.initSync({ module: readFileSync(wasmFile) });
   const model: SettingsModel = new wasm.SettingsWindowModel(
-    JSON.stringify(buildSettingsPlatform({ navigator: { language: "en-US" }, server: SERVER, admin: options.admin })),
+    JSON.stringify(buildSettingsPlatform({ navigator: { language: "en-US" }, server: SERVER, admin: options.admin, viewer: options.viewer })),
   );
   const requests: Request[] = [];
   const map = new Map<string, string>();

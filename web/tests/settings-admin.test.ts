@@ -31,6 +31,13 @@ function server(extra: Route = () => undefined, state = { users: [...USERS] }): 
   };
 }
 
+/** Picks whose rules to edit by the name the Admin reads in the list. */
+const pickWho = (access: HTMLElement, name: string) => {
+  const select = within(access).getByLabelText("User") as HTMLSelectElement;
+  const option = [...select.options].find((o) => o.textContent === name)!;
+  return fireEvent.change(select, { target: { value: option.value } });
+};
+
 const section = (name: string) => screen.getByRole("region", { name });
 
 describe.skipIf(!built)("the Admin section: Users", () => {
@@ -216,7 +223,7 @@ describe.skipIf(!built)("the Admin section: Access rules", () => {
   async function chooseAlice() {
     const opened = await openSettings({ admin: true, route: server(ACCESS) });
     const access = section("Access rules");
-    await fireEvent.change(within(access).getByLabelText("User"), { target: { value: "alice" } });
+    await pickWho(access, "alice");
     await waitFor(() => expect(within(access).getAllByRole("listitem").length).toBeGreaterThan(1));
     return { ...opened, access };
   }
@@ -566,5 +573,147 @@ describe.skipIf(!built)("suggested Remap rules from the Server", () => {
     await openSettings({ admin: false, route: (r) => (r.path === "api/v1/databases" ? { status: 500 } : undefined) });
     await fireEvent.click(screen.getByRole("button", { name: "Import suggested rules" }));
     expect((await screen.findAllByRole("alert")).map((a) => a.textContent)).toContain("The Server answered with status 500.");
+  });
+});
+
+const GUEST_RULE = { id: 9, database: "media", path: "/pub", effect: "allow", permission: "metadata" };
+
+/** A Server with guest access: `state` is what the switch and `server-info` say. */
+function guestServer(state: { enabled: boolean; locked: boolean; has_access: boolean }, rules = [GUEST_RULE]): Route {
+  return server((r) => {
+    if (r.path === "api/v1/admin/settings/guest-access" && r.method === "GET") return json({ enabled: state.enabled, locked: state.locked });
+    if (r.path === "api/v1/admin/settings/guest-access" && r.method === "PUT") {
+      if (state.locked) return json({ code: "locked" }, 409);
+      state.enabled = r.body.enabled;
+      return json({ enabled: state.enabled, locked: false });
+    }
+    if (r.path === "api/v1/server-info") return json({ name: "Mirror", guest_access: state.enabled, guest_has_access: state.enabled && state.has_access });
+    if (r.path === "api/v1/guest/rules" && r.method === "GET") return json(rules);
+    if (r.path === "api/v1/guest/rules" && r.method === "POST") return json({ id: 10, ...r.body }, 201);
+    if (r.path === "api/v1/guest/effective-rules") return json([]);
+    return undefined;
+  });
+}
+
+describe.skipIf(!built)("the Admin section: Guest access", () => {
+  const guestAccess = () => screen.getByRole("region", { name: "Guest access" });
+
+  it("shows the switch as the Server has it, and flips it with a PUT", async () => {
+    const state = { enabled: false, locked: false, has_access: true };
+    const { requests } = await openSettings({ admin: true, route: guestServer(state) });
+    const box = within(guestAccess()).getByRole("checkbox", { name: "Guest access" }) as HTMLInputElement;
+    expect(box.checked).toBe(false);
+    expect(box.disabled).toBe(false);
+    await fireEvent.click(box);
+    await waitFor(() => expect((within(guestAccess()).getByRole("checkbox", { name: "Guest access" }) as HTMLInputElement).checked).toBe(true));
+    const put = requests.find((r) => r.method === "PUT" && r.path === "api/v1/admin/settings/guest-access")!;
+    expect(put.body).toEqual({ enabled: true });
+    expect(put.headers["x-locate64-csrf"]).toBe("1");
+  });
+
+  it("says the Guest can see nothing yet while access is on and server-info says the Guest has none", async () => {
+    await openSettings({ admin: true, route: guestServer({ enabled: true, locked: false, has_access: false }) });
+    expect(guestAccess().textContent).toContain("Guest can see nothing yet");
+  });
+
+  it("shows no hint once the Guest can see something", async () => {
+    await openSettings({ admin: true, route: guestServer({ enabled: true, locked: false, has_access: true }) });
+    expect(guestAccess().textContent).not.toContain("Guest can see nothing yet");
+  });
+
+  it("locks the switch with the reason when the environment or seed file sets it", async () => {
+    const { requests } = await openSettings({ admin: true, route: guestServer({ enabled: true, locked: true, has_access: true }) });
+    const box = within(guestAccess()).getByRole("checkbox", { name: "Guest access" }) as HTMLInputElement;
+    expect(box.disabled).toBe(true);
+    expect(guestAccess().textContent).toContain("Set by the seed file or an environment variable");
+    expect(requests.some((r) => r.method === "PUT")).toBe(false);
+  });
+
+  it("lists the Guest first in the Access rules picker and edits its rules at the guest endpoints", async () => {
+    const { requests } = await openSettings({ admin: true, route: guestServer({ enabled: true, locked: false, has_access: true }) });
+    const access = section("Access rules");
+    const options = within(access).getByLabelText("User").querySelectorAll("option");
+    expect([...options].map((o) => o.textContent)).toEqual(["Choose a User…", "Guest", "root", "alice", "bob"]);
+    await pickWho(access, "Guest");
+    await waitFor(() => expect(requests.some((r) => r.path === "api/v1/guest/rules" && r.method === "GET")).toBe(true));
+    await waitFor(() => expect(within(access).getByRole("list", { name: "Rules" }).textContent).toContain("/pub"));
+    await fireEvent.input(within(access).getByLabelText("Subtree"), { target: { value: "/pub/more" } });
+    await fireEvent.click(within(access).getByRole("button", { name: "Add rule" }));
+    await waitFor(() => expect(requests.some((r) => r.path === "api/v1/guest/rules" && r.method === "POST")).toBe(true));
+    expect(requests.find((r) => r.path === "api/v1/guest/rules" && r.method === "POST")!.body).toMatchObject({ path: "/pub/more", effect: "allow" });
+    // what the Guest sees is asked of the guest endpoint
+    await fireEvent.click(within(access).getByRole("button", { name: "What does Guest see?" }));
+    await waitFor(() => expect(requests.some((r) => r.path.startsWith("api/v1/guest/effective-rules"))).toBe(true));
+  });
+
+  it("asks the Server again whether the Guest sees anything after the Guest's rules change", async () => {
+    const { requests } = await openSettings({ admin: true, route: guestServer({ enabled: true, locked: false, has_access: true }) });
+    const access = section("Access rules");
+    await pickWho(access, "Guest");
+    await waitFor(() => expect(within(access).getByRole("list", { name: "Rules" })).toBeTruthy());
+    const before = requests.filter((r) => r.path === "api/v1/server-info").length;
+    await fireEvent.input(within(access).getByLabelText("Subtree"), { target: { value: "/pub/x" } });
+    await fireEvent.click(within(access).getByRole("button", { name: "Add rule" }));
+    await waitFor(() => expect(requests.filter((r) => r.path === "api/v1/server-info").length).toBeGreaterThan(before));
+  });
+});
+
+describe.skipIf(!built)("the Access rules picker when the User list reloads", () => {
+  const picked = (access: HTMLElement) => {
+    const select = within(access).getByLabelText("User") as HTMLSelectElement;
+    return select.selectedOptions[0]?.textContent;
+  };
+  const addUser = async (name: string) => {
+    const users = section("Users");
+    await fireEvent.input(within(users).getByLabelText("New User name"), { target: { value: name } });
+    await fireEvent.input(within(users).getByLabelText("Password"), { target: { value: "pw" } });
+    await fireEvent.click(within(users).getByRole("button", { name: "Add User" }));
+    await waitFor(() => expect(within(users).getByText(name)).toBeTruthy());
+  };
+
+  it("keeps showing the User whose rules are edited when an earlier User is deleted", async () => {
+    const { requests } = await openSettings({ admin: true, route: server(undefined, { users: [...USERS] }) });
+    const access = section("Access rules");
+    await pickWho(access, "alice");
+    await pickWho(access, "bob");
+    await waitFor(() => expect(requests.some((r) => r.path === "api/v1/users/bob/rules")).toBe(true));
+    const alice = screen.getByText("alice", { selector: "strong" }).closest("li")!;
+    await fireEvent.click(within(alice).getByRole("button", { name: "Delete" }));
+    await fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(screen.queryByText("alice", { selector: "strong" })).toBeNull());
+    await settle();
+    expect(picked(access)).toBe("bob");
+  });
+
+  it("keeps showing the User whose rules are edited when a User is added before it", async () => {
+    const state = { users: [...USERS] };
+    // the Server lists Users by name: a new "aaron" comes first
+    const added: Route = (r) => {
+      if (r.path !== "api/v1/users" || r.method !== "POST") return undefined;
+      state.users.unshift({ name: r.body.name, is_admin: false, disabled: false, managed: {} });
+      return json({}, 201);
+    };
+    await openSettings({ admin: true, route: server(added, state) });
+    const access = section("Access rules");
+    await addUser("carol");
+    await pickWho(access, "carol");
+    await pickWho(access, "bob");
+    await addUser("aaron");
+    await settle();
+    expect(picked(access)).toBe("bob");
+  });
+});
+
+describe.skipIf(!built)("the settings page for the Guest", () => {
+  it("shows only the sections kept in the browser", async () => {
+    const { requests } = await openSettings({ admin: false, viewer: "guest", route: server() });
+    expect(screen.getByRole("heading", { name: "Remap rules" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Appearance" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "History" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "API tokens" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Saved searches" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Administration" })).toBeNull();
+    // and asks the Server for no tokens
+    expect(requests.some((r) => r.path === "api/v1/tokens")).toBe(false);
   });
 });

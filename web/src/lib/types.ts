@@ -114,8 +114,13 @@ export interface StartPanel {
   sources: SourceRow[];
 }
 
+/** Who the window is shown to (`Viewer`). */
+export type Viewer = "user" | "guest";
+
 export interface Header {
   server_name: string | null;
+  /** The viewer is the Guest: the header says "Guest". */
+  guest: boolean;
   user_menu: string[];
   languages: { language: Language; selected: boolean }[];
 }
@@ -143,6 +148,10 @@ export interface ViewState {
   history: string[] | null;
   history_requestable: boolean;
   warning: Message | null;
+  /** A checked Source's last search was refused with 429 (`status-rate-limited`). */
+  rate_limited: Message | null;
+  /** A checked Source's last search was refused with 401 (the Guest's, or a token's). */
+  sign_in_again: Message | null;
   elapsed_ms: number | null;
   /** `elapsed_ms` as native's status bar words it. */
   elapsed_text: string | null;
@@ -243,6 +252,7 @@ export interface PlatformJson {
   language: Language;
   time_zone: string | null;
   history_limit?: number;
+  viewer?: Viewer;
 }
 
 // ---- The settings model (`SettingsWindowModel`, crates/locate64-wasm) ----
@@ -339,6 +349,7 @@ export interface SettingsPlatformJson {
   remap_servers: string[];
   os_language: string | null;
   admin_servers: string[];
+  viewer?: Viewer;
 }
 
 // ---- Server administration (the Admin section of the settings model) ----
@@ -423,7 +434,11 @@ export type AdminAction =
   | { DeleteUser: { name: string } }
   | { Access: AccessAction }
   | { Databases: ServerDatabaseAction }
-  | { Credentials: CredentialAction };
+  | { Credentials: CredentialAction }
+  | { GuestAccess: GuestAccessAction };
+
+/** The Guest access switch's calls (`GuestAccessAction`). */
+export type GuestAccessAction = "Get" | { Set: { enabled: boolean } };
 
 /** What an answer names it is for (`AdminCall`): the action without its passwords. */
 export type AdminCall =
@@ -434,7 +449,8 @@ export type AdminCall =
   | { DeleteUser: { name: string } }
   | { Access: AccessAction }
   | { Databases: ServerDatabaseAction }
-  | { Credentials: CredentialAction };
+  | { Credentials: CredentialAction }
+  | { GuestAccess: GuestAccessAction };
 
 /** A Transform a Database can have, as the model offers it (`transformPresets()`): the Transform ID of a preset, `null` for none and for a custom one. */
 export interface TransformPresetChoice {
@@ -454,6 +470,7 @@ export type AdminFailure =
   | "ExcludeManaged"
   | "DatabaseBusy"
   | "AdminProtected"
+  | "GuestAccessLocked"
   | "NotFound"
   | "Invalid"
   | "ServerError";
@@ -461,6 +478,7 @@ export type AdminFailure =
 /** What a successful Admin call returned (`AdminOutcome`). */
 export type AdminOutcome =
   | "Done"
+  | { GuestAccess: { enabled: boolean; locked: boolean; has_access: boolean | null } }
   | { Users: { name: string; is_admin: boolean; disabled: boolean; managed: ManagedUser }[] }
   | { Tokens: { id: number; name: string; created: number }[] }
   | { Sessions: { id: number; expires: number }[] }
@@ -535,6 +553,8 @@ export interface PreviewNode {
 export interface AccessView {
   databases: string[];
   user: string | null;
+  /** The Guest's rules are edited (`user` is `null` then). */
+  guest: boolean;
   database: string | null;
   rules: AccessRuleView[];
   overlap: boolean;
@@ -610,12 +630,27 @@ export interface ServerDatabasesView {
   saved: number;
 }
 
+/** The Admin's "Guest access" switch. */
+export interface GuestAccessView {
+  enabled: boolean;
+  locked: boolean;
+  locked_reason: Message | null;
+  /** "The Guest can see nothing yet". */
+  hint: Message | null;
+  loaded: boolean;
+  loading: boolean;
+  error: Message | null;
+}
+
 export interface AdminServerView {
   server: string;
   users: AdminUserView[];
   loading: boolean;
   error: Message | null;
   pending_delete: string | null;
+  /** Who the Access rules can be edited for: the Guest first, then the Users. */
+  access_principals: AccessPrincipal[];
+  guest_access: GuestAccessView;
   access: AccessView;
   databases: ServerDatabasesView;
   credentials: CredentialsView;

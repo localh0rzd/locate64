@@ -1,5 +1,5 @@
 import { apiUrl } from "./base";
-import { JSON_WRITE_HEADERS, WRITE_HEADERS, errorCode } from "./http";
+import { JSON_WRITE_HEADERS, WRITE_HEADERS, errorCode, fetchServerInfo } from "./http";
 import type {
   AccessAction,
   AccessPrincipal,
@@ -118,6 +118,11 @@ export function callFor(action: AdminAction): Call {
   if ("DeleteUser" in action) return { method: "DELETE", path: user(action.DeleteUser.name) };
   if ("Access" in action) return accessCall(action.Access);
   if ("Databases" in action) return databaseCall(action.Databases);
+  if ("GuestAccess" in action) {
+    const a = action.GuestAccess;
+    const path = "api/v1/admin/settings/guest-access";
+    return a === "Get" ? { method: "GET", path } : { method: "PUT", path, body: { enabled: a.Set.enabled } };
+  }
   return credentialCall(action.Credentials);
 }
 
@@ -330,6 +335,11 @@ async function browsePages(api: AdminApi, first: Json): Promise<AdminOutcome> {
   return { Directories: { paths, truncated: true } };
 }
 
+/** Whether the Guest can see any Database (`server-info`), or `null` when the Server does not say. */
+async function guestHasAccess(api: AdminApi): Promise<boolean | null> {
+  return (await fetchServerInfo(api.fetch, api.base))?.guestHasAccess ?? null;
+}
+
 const CONFLICTS: Record<string, AdminFailure> = {
   user_exists: "UserExists",
   admin_protected: "AdminProtected",
@@ -337,6 +347,7 @@ const CONFLICTS: Record<string, AdminFailure> = {
   update_already_running: "UpdateRunning",
   database_busy: "DatabaseBusy",
   exclude_managed: "ExcludeManaged",
+  locked: "GuestAccessLocked",
 };
 
 /** Executes one Admin action against the Server this page is served by (cookie session, CSRF header on writes). */
@@ -393,6 +404,11 @@ export async function runAdminAction(api: AdminApi, action: AdminAction): Promis
     }
     if (typeof action === "object" && "Databases" in action) return { Ok: databaseOutcome(action.Databases, await json(response)) };
     if (typeof action === "object" && "Credentials" in action) return { Ok: credentialOutcome(action.Credentials, await json(response)) };
+    if (typeof action === "object" && "GuestAccess" in action) {
+      const body = obj(await json(response));
+      if (typeof body.enabled !== "boolean") return serverError();
+      return { Ok: { GuestAccess: { enabled: body.enabled, locked: body.locked === true, has_access: await guestHasAccess(api) } } };
+    }
     return { Ok: "Done" };
   } catch (e) {
     return { Err: typeof e === "string" && e in FAILURES ? (e as AdminFailure) : "Unreachable" };
@@ -403,6 +419,7 @@ const FAILURES: Record<AdminFailure, true> = {
   Unreachable: true,
   NotSignedIn: true,
   NotAllowed: true,
+  GuestAccessLocked: true,
   UserExists: true,
   DatabaseExists: true,
   UpdateRunning: true,

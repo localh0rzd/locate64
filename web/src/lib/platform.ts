@@ -1,4 +1,4 @@
-import type { Language, PlatformJson, SettingsPlatformJson } from "./types";
+import type { Language, PlatformJson, SettingsPlatformJson, Viewer } from "./types";
 
 export interface NavigatorLike {
   language?: string;
@@ -32,6 +32,8 @@ export interface PlatformInputs {
   chosenLanguage?: Language | null;
   /** The History limit of Settings (null: the model's default). */
   historyLimit?: number | null;
+  /** The Guest, or a signed-in User (the default). */
+  viewer?: Viewer;
 }
 
 /** The `Platform` the web host passes to the model. */
@@ -46,6 +48,7 @@ export function buildPlatform(inputs: PlatformInputs): PlatformJson {
     language: inputs.chosenLanguage ?? languageFromTag(inputs.navigator.language),
     time_zone: inputs.timeZone,
     ...(inputs.historyLimit == null ? {} : { history_limit: inputs.historyLimit }),
+    ...(inputs.viewer === "guest" ? { viewer: "guest" as const } : {}),
   };
 }
 
@@ -55,6 +58,7 @@ export interface SettingsPlatformInputs {
   server: string;
   /** The signed-in User is the Server's Admin (`GET /api/v1/user`). */
   admin: boolean;
+  viewer?: Viewer;
 }
 
 /** The settings model's `Platform` on the web. */
@@ -65,5 +69,6 @@ export function buildSettingsPlatform(inputs: SettingsPlatformInputs): SettingsP
     remap_servers: [inputs.server],
     os_language: inputs.navigator.language ?? null,
     admin_servers: inputs.admin ? [inputs.server] : [],
+    ...(inputs.viewer === "guest" ? { viewer: "guest" as const } : {}),
   };
 }

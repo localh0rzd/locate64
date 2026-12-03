@@ -19,7 +19,9 @@
   import SignIn from "./components/SignIn.svelte";
 
   const base = baseUrl();
+  // Theme, language, view settings and Remap rules are one set for every viewer; History and local Saved searches are the viewer's own (`own`).
   const local = new LocalState(localStorage, new URL(base).pathname);
+  let own = local;
   const doFetch: typeof fetch = (...args) => fetch(...args);
 
   let screen = $state<"loading" | "sign-in" | "error" | "link-invalid" | "ready">("loading");
@@ -51,12 +53,13 @@
   let stopColors: (() => void) | null = null;
   // Settings is sending the search window the language in use (see the two `onLanguage`s).
   let fromSettings = false;
-  // After a `resync` the Query is run again in the rebuilt window.
-  let resumeQuery = "";
+  // After a `resync` the Query is run again in the rebuilt window, but only for the principal that typed it.
+  let resume: { query: string; viewer: string; username: string | null } | null = null;
 
   async function boot() {
     const id = ++bootId;
     if (routeOf(base, location) === "sign-in-link-invalid") {
+      resume = null;
       dropWindow();
       screen = "link-invalid";
       return;
@@ -66,6 +69,8 @@
     if (id !== bootId) return;
     if (result.state !== "ready") {
       dropWindow(); // a resync can end here: the old window must not keep running behind the screen
+      // a failed load keeps the Query for the Retry; open() still checks the principal
+      if (result.state !== "error") resume = null;
       screen = result.state;
       return;
     }
@@ -87,7 +92,7 @@
     }
     if (!settings && onSettings) {
       // History may have been cleared on the settings page
-      host?.send({ HistoryLoaded: local.history() });
+      host?.send({ HistoryLoaded: own.history() });
     }
     settingsSection = section;
     onSettings = settings;
@@ -105,10 +110,14 @@
   }
 
   async function open(session: Session, id: number) {
+    // nothing of the window before (another principal's Hits, Saved searches, History) stays on screen
+    view = null;
+    settingsView = null;
     const platform = buildPlatform({
       navigator,
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone ?? null,
-      serverName: location.hostname,
+      serverName: session.serverName ?? location.hostname,
+      viewer: session.viewer,
       // The Server has no endpoint for the User's `content` Permission yet: ask
       // and let a 403 say no (Download, previews).
       contentPermission: true,
@@ -121,11 +130,13 @@
     if (id !== bootId) return;
     // The old window goes right before the new one takes its place.
     const settingsModel = await createSettingsModel(
-      buildSettingsPlatform({ navigator, server, admin: session.admin }),
+      buildSettingsPlatform({ navigator, server, admin: session.admin, viewer: session.viewer }),
     );
     const presets = await loadTransformPresets();
     if (id !== bootId) return;
     teardown();
+    // only now: until the old window is gone, a popstate must still read and write its principal's History
+    own = local.as(session.viewer);
     transformPresets = presets;
     notice = null;
     host = new Host(
@@ -133,7 +144,7 @@
       {
         fetch: doFetch,
         base,
-        state: local,
+        state: own,
         clipboard: { writeText: (text) => navigator.clipboard.writeText(text) },
         download(url, filename) {
           const a = document.createElement("a");
@@ -161,13 +172,29 @@
           goTo(true, item === "ApiTokens" ? "api-tokens" : "saved-searches");
         },
         onSignedOut: signedOut,
+        onSignIn: signInRequested,
+        onSessionChanged() {
+          resume = null; // another principal's Query is not run
+          void boot();
+        },
+        watchVisible(callback) {
+          const seen = () => {
+            if (document.visibilityState === "visible") callback();
+          };
+          document.addEventListener("visibilitychange", seen);
+          window.addEventListener("focus", seen);
+          return () => {
+            document.removeEventListener("visibilitychange", seen);
+            window.removeEventListener("focus", seen);
+          };
+        },
         updateEnds,
         onServerEvent(name, data, now) {
           const event = settingsEventFor(name, data, server, now);
           if (event) settingsHost?.send(event);
         },
         onResync(query) {
-          resumeQuery = query;
+          resume = { query, viewer: session.viewer, username: session.username };
           void boot();
         },
       },
@@ -176,7 +203,7 @@
     settingsHost = new SettingsHost(settingsModel, {
       fetch: doFetch,
       base,
-      state: local,
+      state: own,
       onView(next) {
         settingsView = next;
         // the colours in use: the theme resolved against the browser's preference, by the model
@@ -210,8 +237,9 @@
     colors?.addEventListener?.("change", colorsChanged);
     stopColors = () => colors?.removeEventListener?.("change", colorsChanged);
     screen = "ready";
-    host.start({ admin: session.admin, query: resumeQuery });
-    resumeQuery = "";
+    const same = resume?.viewer === session.viewer && resume.username === session.username;
+    host.start({ admin: session.admin, guest: session.viewer === "guest", username: session.username, query: same ? resume!.query : "" });
+    resume = null;
     const connection = (navigator as any).connection;
     const changed = () => host?.send({ MeteredConnectionChanged: isMetered(navigator) });
     connection?.addEventListener?.("change", changed);
@@ -223,8 +251,18 @@
     stopScreen = () => screenQuery?.removeEventListener?.("change", crossed);
   }
 
+  /** The Guest asked to sign in: the window goes, so nothing of it stays visible to the User who signs in. */
+  function signInRequested() {
+    bootId++;
+    resume = null;
+    dropWindow();
+    signInFailure = null;
+    screen = "sign-in";
+  }
+
   function signedOut() {
     bootId++; // a boot still waiting must not bring the window back
+    resume = null;
     teardown();
     view = null;
     host = null;
@@ -237,11 +275,12 @@
     void boot();
     const popped = () => {
       onSettings = routeOf(base, location) === "settings";
-      if (!onSettings) host?.send({ HistoryLoaded: local.history() });
+      if (!onSettings) host?.send({ HistoryLoaded: own.history() });
     };
     window.addEventListener("popstate", popped);
     return () => {
       window.removeEventListener("popstate", popped);
+      bootId++; // a boot still waiting must not open a window after the page is gone
       teardown();
     };
   });

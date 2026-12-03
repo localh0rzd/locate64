@@ -1,6 +1,7 @@
 import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, describe, expect, it } from "vitest";
 import Preview from "../src/components/Preview.svelte";
+import { setLanguage } from "../src/lib/i18n.svelte";
 import type { PreviewDescriptor } from "../src/lib/host";
 import type { Row, ViewState } from "../src/lib/types";
 
@@ -84,6 +85,19 @@ describe("the Preview pane renders descriptors", () => {
     cleanup();
     show({ kind: "none", reason: "not_found" });
     await waitFor(() => expect(screen.getByText(/Index is out of date/)).toBeTruthy());
+  });
+
+  it("says when to try again after too many requests, in the language in use", async () => {
+    show({ kind: "none", reason: "rate_limited", retry_after: 7 });
+    await waitFor(() => expect(screen.getByText("Too many requests, try again in 7 s")).toBeTruthy());
+    cleanup();
+    setLanguage("de");
+    try {
+      show({ kind: "none", reason: "rate_limited", retry_after: 7 });
+      await waitFor(() => expect(screen.getByText("Zu viele Anfragen, versuche es in 7 s erneut")).toBeTruthy());
+    } finally {
+      setLanguage("en");
+    }
   });
 
   it("offers Download with download=1 for a file, not for a folder", async () => {

@@ -22,6 +22,13 @@ describe("buildPlatform", () => {
     });
   });
 
+  it("tells the model the viewer is the Guest, and says nothing for a User", () => {
+    const inputs = { navigator: {}, timeZone: null, serverName: null, contentPermission: true };
+    expect(buildPlatform({ ...inputs, viewer: "guest" }).viewer).toBe("guest");
+    expect(buildPlatform({ ...inputs, viewer: "user" })).not.toHaveProperty("viewer");
+    expect(buildSettingsPlatform({ navigator: {}, server: "https://h", admin: false, viewer: "guest" }).viewer).toBe("guest");
+  });
+
   it("passes a phone screen on to the model", () => {
     const p = buildPlatform({ navigator: {}, timeZone: null, serverName: null, contentPermission: true, phone: true });
     expect(p.phone).toBe(true);

@@ -2,7 +2,7 @@
   import { getContext, onMount } from "svelte";
   import { ADMIN_RESPONSES, type AdminResponses } from "../../lib/admin-responses";
   import { m, t } from "../../lib/i18n.svelte";
-  import type { AccessEffect, AccessPermission, AdminServerView, ModelEvent } from "../../lib/types";
+  import type { AccessEffect, AccessPrincipal, AccessPermission, AdminServerView, ModelEvent } from "../../lib/types";
 
   let { view, send }: { view: AdminServerView; send: (e: ModelEvent) => void } = $props();
   const server = $derived(view.server);
@@ -18,7 +18,12 @@
   let ruleEffect = $state<AccessEffect>("Allow");
   let permission = $state<AccessPermission>("Metadata");
   let editing = $state<number | null>(null);
-  let formUser: string | null = null;
+  /** Whose rules the form belongs to: a User's name, or the Guest (a User may be called anything, so the Guest is its own kind). */
+  let formWho = "";
+  /** One string names a principal everywhere here: the picker's options, the form's owner and the selection. */
+  const keyOf = (who: AccessPrincipal) => (who === "Guest" ? "guest" : `user:${who.User}`);
+  const current = $derived(access.guest ? "guest" : access.user !== null ? `user:${access.user}` : "");
+  const editingWho = $derived(current !== "");
   const formDatabase = $derived(database ?? access.databases[0] ?? "");
 
   function clearForm() {
@@ -28,8 +33,8 @@
 
   // A form belongs to the User it was opened for; a rule that is gone is no longer edited.
   $effect(() => {
-    if (access.user !== formUser) {
-      formUser = access.user;
+    if (current !== formWho) {
+      formWho = current;
       database = null;
       ruleEffect = "Allow";
       permission = "Metadata";
@@ -44,9 +49,15 @@
     responses?.subscribe((r) => {
       const call = typeof r.call === "object" && "Access" in r.call ? r.call.Access : null;
       const rule = call !== null && typeof call === "object" ? ("AddRule" in call ? call.AddRule : "ReplaceRule" in call ? call.ReplaceRule : null) : null;
-      if ("Ok" in r.result && r.server === server && rule !== null && typeof rule.who === "object" && rule.who.User === access.user) clearForm();
+      if ("Ok" in r.result && r.server === server && rule !== null && current === keyOf(rule.who)) clearForm();
     }),
   );
+
+  function choose(value: string) {
+    const who = view.access_principals.find((p) => keyOf(p) === value);
+    if (who === undefined) return;
+    send(who === "Guest" ? { AccessGuestSelected: { server } } : { AccessUserSelected: { server, user: who.User } });
+  }
 
   function submit(e: SubmitEvent) {
     e.preventDefault();
@@ -84,14 +95,14 @@
   <h3 id={`access-title-${server}`}>{t("ui-admin-access")}</h3>
   <label>
     {t("ui-admin-access-user")}
-    <select onchange={(e) => e.currentTarget.value !== "" && send({ AccessUserSelected: { server, user: e.currentTarget.value } })}>
-      <option value="" selected={access.user === null}>{t("ui-admin-access-choose-user")}</option>
-      {#each view.users as user (user.name)}
-        <option value={user.name} selected={user.name === access.user}>{user.name}</option>
+    <select onchange={(e) => choose(e.currentTarget.value)}>
+      <option value="" selected={!editingWho}>{t("ui-admin-access-choose-user")}</option>
+      {#each view.access_principals as who (keyOf(who))}
+        <option value={keyOf(who)} selected={keyOf(who) === current}>{who === "Guest" ? t("ui-guest") : who.User}</option>
       {/each}
     </select>
   </label>
-  {#if access.user}
+  {#if editingWho}
     <label>
       {t("ui-admin-access-database-filter")}
       <select onchange={(e) => send({ AccessDatabaseSelected: { server, database: e.currentTarget.value === "" ? null : e.currentTarget.value } })}>
@@ -105,7 +116,7 @@
   {#if access.error}<p class="query-error" role="alert">{m(access.error)}</p>{/if}
   {#if access.managed_reason}<p class="muted">{m(access.managed_reason)}</p>{/if}
   {#if access.overlap}<p class="muted">{t("ui-admin-access-deny-wins")}</p>{/if}
-  {#if access.user}
+  {#if editingWho}
     <ul class="admin-list" aria-label={t("ui-admin-access-rules")}>
       {#each access.rules as rule (rule.id)}
         <li class:editing={editing === rule.id}>
@@ -170,7 +181,7 @@
     {/if}
 
     <div class="preview-box">
-      <button type="button" onclick={() => send({ AccessPreviewRequested: { server, database: access.database } })}>{t("ui-admin-preview", { name: access.user })}</button>
+      <button type="button" onclick={() => send({ AccessPreviewRequested: { server, database: access.database } })}>{t("ui-admin-preview", { name: access.guest ? t("ui-guest") : (access.user ?? "") })}</button>
       {#if access.preview_loading}<span class="muted" role="status">{t("ui-loading")}</span>{/if}
       {#if access.preview}
         <ul class="preview-tree" aria-label={t("ui-admin-preview-result")}>
