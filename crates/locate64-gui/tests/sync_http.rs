@@ -178,11 +178,18 @@ impl World {
         self.stop();
         let index = locate64_core::index_path(self.state.path(), "main");
         std::fs::write(index, index_bytes(entries, version)).unwrap();
+        self.start_again();
+    }
+
+    /// Starts the stopped Server again on the same port and directories.
+    fn start_again(&mut self) {
         let mut options = ServerOptions::new(
             self.state.path().to_path_buf(),
             seed(self.fixtures.path(), false),
         );
         options.bind = self.addr;
+        // a stream that stays open shows within a second that it is alive
+        options.events.keepalive = Duration::from_secs(1);
         self.server = Some(
             self.runtime
                 .block_on(Server::start(options))
@@ -1002,5 +1009,330 @@ mod coordinator {
         assert!(!service.is_running("main"));
         service.request("main");
         assert_eq!(f.stored_version(), Some(1));
+    }
+
+    // ---------------------------------------------------- a Server that is
+    // down when the GUI starts (export-sync/13)
+
+    use locate64_core::search_window::{
+        Message, MessageArg, Platform, SearchWindow, SearchWindowCommand as Cmd, SourceHealth,
+    };
+    use locate64_core::{Config, TokenStorage};
+    use locate64_gui::server::ServerSearcher;
+    use locate64_gui::sync_host::{SyncStart, start_sync_services};
+
+    struct AliceToken(String);
+    impl locate64_gui::server::TokenStore for AliceToken {
+        fn token(&self, _: &str, _: TokenStorage) -> Option<String> {
+            Some(self.0.clone())
+        }
+    }
+
+    fn config_text(servers: &[&str]) -> String {
+        servers
+            .iter()
+            .map(|url| {
+                format!(
+                    "[servers.'{url}']\nusername = 'alice'\ntoken_id = 1\n\
+                     token_storage = 'file'\n[servers.'{url}'.synced.main]\nautomatic = true\n"
+                )
+            })
+            .collect()
+    }
+
+    /// A fresh start of the GUI: discovery, then the sync services.
+    struct Start {
+        servers: ServerSearcher,
+        searcher: Arc<locate64_gui::LocalSearcher>,
+        events: Arc<Mutex<Vec<Ev>>>,
+        services: Vec<Arc<SyncService>>,
+    }
+
+    fn fresh_start(f: &Fixture, urls: &[&str], now: u64) -> Start {
+        let config = Config::parse(&config_text(urls)).unwrap();
+        let servers = ServerSearcher::discover(
+            &config,
+            &AliceToken(f.w.alice.clone()),
+            Box::new(HttpTransport::new()),
+        );
+        let searcher = Arc::new(locate64_gui::LocalSearcher::open(
+            std::path::Path::new("/nonexistent"),
+            &Config::parse("").unwrap(),
+        ));
+        let events: Arc<Mutex<Vec<Ev>>> = Arc::default();
+        let sink = events.clone();
+        let services = start_sync_services(SyncStart {
+            config: &config,
+            servers: &servers,
+            searcher: &searcher,
+            storage: &SyncedStorage::new(f._cache.path()),
+            transport: f.spy.clone(),
+            sink: Arc::new(move |event| sink.lock().unwrap().push(event)),
+            clock: Some(Arc::new(move || now)),
+            runner: Some(Arc::new(|job| job())),
+        });
+        Start {
+            servers,
+            searcher,
+            events,
+            services,
+        }
+    }
+
+    fn age(m: &Message) -> (u64, String) {
+        let arg = |name| m.args.iter().find(|(n, _)| *n == name).unwrap().1.clone();
+        match (arg("age"), arg("age_unit")) {
+            (MessageArg::Number(n), MessageArg::Text(u)) => (n, u),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    impl Start {
+        /// The search window of this start: the Sources, the unreachable ones
+        /// marked, the stored indexes' ages.
+        fn window(&self) -> SearchWindow {
+            let mut w = SearchWindow::new(self.servers.sources(), Platform::default());
+            for event in self
+                .servers
+                .unreachable_events()
+                .into_iter()
+                .chain(self.events.lock().unwrap().clone())
+            {
+                w.send(event);
+            }
+            w
+        }
+
+        /// Types `query` and plays the host until the window asks for nothing
+        /// more; whether any Server search was started.
+        fn search(&self, w: &mut SearchWindow, query: &str) -> bool {
+            w.send(Ev::QueryChanged(query.into()));
+            let mut asked = false;
+            let mut pending = w.drain_commands();
+            while let Some(cmd) = pending.pop() {
+                let mut events = Vec::new();
+                match cmd {
+                    Cmd::ScheduleDebounce { generation, .. } => {
+                        events.push(Ev::DebounceElapsed { generation })
+                    }
+                    Cmd::ScheduleServerPause { generation, .. } => {
+                        events.push(Ev::ServerPauseElapsed { generation })
+                    }
+                    Cmd::RunLocalSearch {
+                        generation,
+                        source,
+                        parsed,
+                        order,
+                        ..
+                    } => events.extend(self.searcher.run(generation, &source, &parsed, order)),
+                    Cmd::StartServerSearch {
+                        generation,
+                        source,
+                        query,
+                        order,
+                        time_zone,
+                    } => {
+                        asked = true;
+                        self.servers.run(
+                            generation,
+                            &source,
+                            &query,
+                            order,
+                            time_zone.as_deref(),
+                            &mut |e| events.push(e),
+                        );
+                    }
+                    _ => {}
+                }
+                for event in events {
+                    w.send(event);
+                }
+                pending.extend(w.drain_commands());
+            }
+            asked
+        }
+    }
+
+    fn hit_paths(w: &SearchWindow) -> Vec<String> {
+        w.view()
+            .rows
+            .iter()
+            .map(|r| r.hit.published_path().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_server_down_at_start_up_still_searches_its_synced_index_with_the_age_shown() {
+        let mut f = Fixture::new();
+        f.service(true, true).start_up();
+        let expected = f.w.server_hits("file-00042", Order::Ranked);
+        assert!(!expected.is_empty());
+        f.w.stop();
+        let base = f.w.base();
+        let before = f.spy.count("/api/");
+
+        // a fresh start: the Server does not answer
+        let start = fresh_start(&f, &[&base], 1_000 + 7_200);
+        assert_eq!(start.servers.sources().len(), 1, "main is a Source");
+        assert_eq!(f.spy.count("/api/"), before, "no sync was started");
+        assert!(!start.services[0].is_running("main"));
+
+        let mut w = start.window();
+        // before any search: the row and its group are unreachable, with the age
+        let view = w.view();
+        let row = &view.sidebar.rows[0];
+        assert_eq!(row.health, SourceHealth::Unreachable);
+        assert_eq!(age(row.last_synced.as_ref().unwrap()), (2, "hours".into()));
+        assert!(view.sidebar.groups[0].unreachable);
+
+        // a search is answered from the stored Synced index
+        assert!(!start.search(&mut w, "file-00042"), "the Server is down");
+        assert_eq!(hit_paths(&w), expected);
+        let warning = w.view().warning.expect("the warning that gives the age");
+        assert_eq!(warning.id, "warning-sources-unreachable-synced");
+        assert_eq!(age(&warning), (2, "hours".into()));
+    }
+
+    #[test]
+    fn a_server_that_answers_at_start_up_still_syncs_its_automatic_databases() {
+        let f = Fixture::new();
+        let base = f.w.base();
+        let start = fresh_start(&f, &[&base], 5_000);
+        assert!(!start.servers.is_unreachable(&base));
+        assert_eq!(f.stored_version(), Some(1), "synced at start-up");
+        assert_eq!(f.spy.count("/api/v1/databases/main/export"), 1);
+        assert_eq!(start.services.len(), 1);
+    }
+
+    #[test]
+    fn reachable_and_unreachable_servers_sync_only_the_reachable_one_at_start_up() {
+        let f = Fixture::new();
+        let base = f.w.base();
+        // nothing listens on port 1
+        let down = "http://127.0.0.1:1";
+        let start = fresh_start(&f, &[&base, down], 5_000);
+        assert_eq!(start.services.len(), 2);
+        assert!(!start.servers.is_unreachable(&base));
+        assert!(start.servers.is_unreachable(down));
+        // the reachable one synced; the unreachable one asked nothing but discovery
+        assert_eq!(f.spy.count("/api/v1/databases/main/export"), 1);
+        assert_eq!(start.servers.sources().len(), 2);
+        assert_eq!(start.servers.unreachable_events().len(), 1);
+        // the unreachable one syncs when asked, and fails
+        let service = start.services.iter().find(|s| s.serves(down)).unwrap();
+        service.request("main");
+        crate::support::until("the sync of the down Server failed", || {
+            start.events.lock().unwrap().contains(&Ev::SyncFailed {
+                source: server_source_id(down, "main"),
+            })
+        });
+    }
+
+    /// Fails the first `fails` requests with no answer, then passes them on.
+    struct Flaky {
+        inner: HttpTransport,
+        fails: usize,
+        asked: AtomicUsize,
+    }
+
+    impl Flaky {
+        fn fails_now(&self) -> bool {
+            self.asked.fetch_add(1, Ordering::SeqCst) < self.fails
+        }
+    }
+
+    impl Transport for Flaky {
+        fn send(&self, request: &Request) -> Result<locate64_gui::server::Response, String> {
+            if self.fails_now() {
+                return Err("connection refused".into());
+            }
+            self.inner.send(request)
+        }
+
+        fn send_streaming(
+            &self,
+            request: &Request,
+            cancel: &locate64_gui::server::CancelSignal,
+            on_line: &mut dyn FnMut(&str) -> bool,
+        ) -> Result<locate64_gui::server::StreamReply, String> {
+            if self.fails_now() {
+                return Err("connection refused".into());
+            }
+            self.inner.send_streaming(request, cancel, on_line)
+        }
+    }
+
+    #[test]
+    fn a_server_that_answers_again_makes_its_sources_reachable_and_searched_again() {
+        use locate64_gui::server::CancelSignal;
+        use locate64_gui::update_host::{Announcement, watch_server_events};
+        let mut f = Fixture::new();
+        f.service(true, true).start_up();
+        let expected = f.w.server_hits("file-00042", Order::Ranked);
+        f.w.stop();
+        let base = f.w.base();
+        let start = fresh_start(&f, &[&base], 2_000);
+        let mut w = start.window();
+        assert_eq!(w.view().sidebar.rows[0].health, SourceHealth::Unreachable);
+
+        // the Server comes back; the watcher's first attempt fails entirely,
+        // the second finds `/user` failing and `/events` streaming
+        f.w.start_again();
+        let transport = Flaky {
+            inner: HttpTransport::new(),
+            fails: 3,
+            asked: AtomicUsize::new(0),
+        };
+        let link = ServerLink {
+            url: base.clone(),
+            token: f.w.alice.clone(),
+        };
+        /// Stops the watcher when the test ends, also by a failed wait.
+        struct StopWatcher(CancelSignal);
+        impl Drop for StopWatcher {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+        let cancel = CancelSignal::default();
+        let news: Mutex<Vec<Announcement>> = Mutex::default();
+        std::thread::scope(|scope| {
+            let _stop = StopWatcher(cancel.clone());
+            scope.spawn(|| {
+                watch_server_events(
+                    &transport,
+                    &link,
+                    &cancel,
+                    &std::time::SystemTime::now,
+                    Duration::ZERO,
+                    &mut |n| news.lock().unwrap().push(n),
+                )
+            });
+            crate::support::until("the stream said the Server answers", || {
+                news.lock()
+                    .unwrap()
+                    .iter()
+                    .any(|n| matches!(n, Announcement::Answered { .. }))
+            });
+        });
+        let news = news.into_inner().unwrap();
+        assert!(
+            !news.iter().any(|n| matches!(n, Announcement::Admin { .. })),
+            "/user never answered: only the stream proves the Server is back"
+        );
+        for event in news
+            .iter()
+            .flat_map(|n| n.health_events(&start.servers.update_targets()))
+        {
+            w.send(event);
+        }
+        assert_eq!(w.view().sidebar.rows[0].health, SourceHealth::Reachable);
+
+        // the next search is answered by the Server
+        assert!(start.search(&mut w, "file-00042"), "the Server is asked");
+        assert_eq!(hit_paths(&w), expected);
+        let view = w.view();
+        assert_eq!(view.sidebar.rows[0].health, SourceHealth::Reachable);
+        assert!(view.warning.is_none());
     }
 }

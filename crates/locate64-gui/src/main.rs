@@ -629,49 +629,32 @@ thread_local! {
     static SYNC_TICK: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
 }
 
-/// The sync coordinators of the signed-in Servers that were reachable at
-/// start-up and have Databases marked for syncing: their stored Synced
+/// The sync coordinators of the signed-in Servers that have Databases marked
+/// for syncing (also one that is down at start-up): their stored Synced
 /// indexes show their age on the Sources' rows, and those marked "sync
-/// automatically" sync now (export-sync/09).
-fn start_sync_services(
+/// automatically" of a reachable Server sync now (export-sync/09, 13).
+fn start_sync_hosts(
     config: &Config,
     servers: &ServerSearcher,
     searcher: &Arc<LocalSearcher>,
 ) -> Arc<Vec<Arc<locate64_gui::sync_host::SyncService>>> {
-    use locate64_gui::sync_host::SyncService;
-    use locate64_gui::update_host::ServerLink;
+    use locate64_gui::sync_host::{SyncStart, start_sync_services};
     let Some(root) = locate64_core::default_sync_dir() else {
         return Arc::default();
     };
     let storage = locate64_core::SyncedStorage::new(root);
-    let mut services = Vec::new();
-    for (url, token) in servers.connections() {
-        let Some(def) = config
-            .servers()
-            .iter()
-            .find(|d| locate64_core::normal_url(&d.url) == locate64_core::normal_url(&url))
-            .filter(|d| !d.synced.is_empty())
-        else {
-            continue;
-        };
-        let service = SyncService::new(
-            ServerLink { url, token },
-            &def.username,
-            storage.server(&def.url, def.tls_fingerprint.as_ref()),
-            def.synced.clone(),
-            Arc::new(HttpTransport::new()),
-            Box::new(|event| {
-                let _ = slint::invoke_from_event_loop(move || dispatch(event));
-            }),
-        )
-        .with_searcher(searcher.clone());
-        service.load_stored_indexes();
-        for event in service.restored_events() {
+    let services = start_sync_services(SyncStart {
+        config,
+        servers,
+        searcher,
+        storage: &storage,
+        transport: Arc::new(HttpTransport::new()),
+        sink: Arc::new(|event| {
             let _ = slint::invoke_from_event_loop(move || dispatch(event));
-        }
-        service.start_up();
-        services.push(service);
-    }
+        }),
+        clock: None,
+        runner: None,
+    });
     // "last synced" ages grow while the window stays open
     let ticking = services.clone();
     let timer = slint::Timer::default();
@@ -718,6 +701,7 @@ fn start_update_service(
         .into_iter()
         .map(|(url, token)| ServerLink { url, token })
         .collect();
+    let targets = servers.update_targets();
     let sink = Box::new(move |news: Vec<Announcement>| {
         // "Index updated" starts the sync of a Database marked to sync by itself
         for n in &news {
@@ -727,9 +711,16 @@ fn start_update_service(
                 }
             }
         }
+        // a Server that answered: its Sources are reachable again
+        let health: Vec<_> = news.iter().map(|n| n.health_events(&targets)).collect();
         let _ = slint::invoke_from_event_loop(move || {
-            for n in &news {
-                for event in n.search_events() {
+            // what the window shows now, before any of this renders it again
+            let health: Vec<_> = health
+                .into_iter()
+                .map(|h| shown(|s| locate64_gui::views::needed_health_events(h, &s.sidebar)))
+                .collect();
+            for (n, health) in news.iter().zip(health) {
+                for event in n.search_events().into_iter().chain(health) {
                     dispatch(event);
                 }
                 for event in n.settings_events() {
@@ -936,7 +927,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
             let config_text = std::fs::read_to_string(&config_path).unwrap_or_default();
             let native = NativePlatform::default();
             let history_limit = history_limit_from_text(&config_text);
-            let window = SearchWindow::new(
+            let mut window = SearchWindow::new(
                 sources,
                 Platform {
                     macos: MACOS,
@@ -950,8 +941,12 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                     ..Platform::default()
                 },
             );
+            // A Server that did not answer: its Synced Databases show as unreachable
+            for event in servers.unreachable_events() {
+                window.send(event);
+            }
             install_icons(searcher.source_ids());
-            let syncs = start_sync_services(&config, &servers, &searcher);
+            let syncs = start_sync_hosts(&config, &servers, &searcher);
             start_update_service(&config_path, &data_dir, &servers, syncs);
             let history = HistoryFile::in_dir(&config_dir).with_limit(history_limit as usize);
             let stored_history = history.load();

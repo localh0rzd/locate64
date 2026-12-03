@@ -5,8 +5,8 @@
 //! network.
 
 use locate64_core::search_window::{
-    SavedSearch, SavedSearchStore, SearchWindowEvent, Source, SourceId, saved_search_from_json,
-    saved_search_to_json,
+    SavedSearch, SavedSearchStore, SearchWindowEvent, Source, SourceHealth, SourceId,
+    saved_search_from_json, saved_search_to_json,
 };
 use locate64_core::{Config, Hit, Order, TokenStorage, WireHit, normal_url, server_source_id};
 use serde_json::{Value, json};
@@ -463,6 +463,9 @@ pub trait TokenStore {
 struct Conn {
     url: String,
     token: String,
+    /// The Server did not answer (or failed with a 5xx) when it was
+    /// discovered: only its Synced Databases are known.
+    unreachable: bool,
 }
 
 struct ServerSource {
@@ -552,7 +555,10 @@ struct RegisteredSearch<'a> {
 impl ServerSearcher {
     /// Connects to every signed-in Server in `config` whose token is found and
     /// lists the Databases its User can see; each becomes a Source. A Server
-    /// that cannot be reached or listed contributes no Sources.
+    /// that does not answer (or answers 5xx) is kept as unreachable, with
+    /// the Databases marked for syncing as its Sources: their Synced indexes
+    /// can be searched. A Server that answers with a refusal (401, 403)
+    /// contributes nothing.
     pub fn discover(
         config: &Config,
         tokens: &dyn TokenStore,
@@ -573,25 +579,40 @@ impl ServerSearcher {
                 DISCOVERY_TIMEOUT,
             )
             .bearer(&token);
-            let Ok(Response {
-                status: 200, body, ..
-            }) = transport.send(&request)
-            else {
-                continue;
+            let listed = match transport.send(&request) {
+                // a 200 that is no list (a captive portal) is no answer
+                Ok(Response {
+                    status: 200, body, ..
+                }) if body.is_array() => Some(body),
+                Ok(Response { status, .. }) if status < 500 && status != 200 => continue,
+                // No answer, a 5xx or a broken body: the Server is down for now.
+                _ => None,
             };
+            let unreachable = listed.is_none();
+            if unreachable && def.synced.is_empty() {
+                continue;
+            }
             let conn = conns.len();
             conns.push(Conn {
                 url: def.url.clone(),
                 token,
+                unreachable,
             });
-            for db in body.as_array().into_iter().flatten() {
-                if let Some(name) = db["name"].as_str() {
-                    sources.push(ServerSource {
-                        id: server_source_id(&def.url, name),
-                        conn,
-                        database: name.to_string(),
-                    });
-                }
+            let names = match &listed {
+                None => def.synced.iter().map(|d| d.database.as_str()).collect(),
+                Some(body) => body
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|db| db["name"].as_str())
+                    .collect::<Vec<_>>(),
+            };
+            for name in names {
+                sources.push(ServerSource {
+                    id: server_source_id(&def.url, name),
+                    conn,
+                    database: name.to_string(),
+                });
             }
         }
         ServerSearcher {
@@ -601,6 +622,26 @@ impl ServerSearcher {
             cancelled: Mutex::new(HashMap::new()),
             running: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Whether the Server at `url` (any spelling) did not answer at discovery.
+    pub fn is_unreachable(&self, url: &str) -> bool {
+        let wanted = normal_url(url);
+        self.conns
+            .iter()
+            .any(|c| c.unreachable && normal_url(&c.url) == wanted)
+    }
+
+    /// Tells the model which Sources are unreachable, before any search.
+    pub fn unreachable_events(&self) -> Vec<SearchWindowEvent> {
+        self.sources
+            .iter()
+            .filter(|s| self.conns[s.conn].unreachable)
+            .map(|s| SearchWindowEvent::SourceHealthChanged {
+                source: s.id.clone(),
+                health: SourceHealth::Unreachable,
+            })
+            .collect()
     }
 
     /// The model's Server Sources, grouped by Server in config order.
@@ -651,7 +692,8 @@ impl ServerSearcher {
             .collect()
     }
 
-    /// The normal URLs of the signed-in Servers that were reachable at startup.
+    /// The normal URLs of the signed-in Servers kept at startup, unreachable
+    /// ones with Synced Databases included.
     pub fn server_urls(&self) -> Vec<String> {
         self.conns.iter().map(|c| normal_url(&c.url)).collect()
     }

@@ -7,7 +7,7 @@
 use crate::clock::{Clock, SystemClock};
 use crate::format::message_text;
 use crate::server::{CancelSignal, Method, Request, StreamReply, Transport, endpoint};
-use locate64_core::search_window::{SearchWindowEvent, SourceId};
+use locate64_core::search_window::{SearchWindowEvent, SourceHealth, SourceId};
 use locate64_core::settings_window::{
     PathError, SettingsWindowEvent, UpdateFailure, UpdateResult as SettingsUpdateResult,
 };
@@ -83,6 +83,12 @@ pub enum Announcement {
         server: String,
         admin: bool,
     },
+    /// The Server's event stream is alive: sent on its first line and again
+    /// on each keepalive comment, so a Server that failed a search while the
+    /// stream stayed open is reachable again at the next keepalive.
+    Answered {
+        server: String,
+    },
     /// The Server finished an Update and a new Index version of `database` is
     /// in force: its Hits are old, and a Synced index of it is to be synced.
     IndexUpdated {
@@ -107,6 +113,7 @@ impl Announcement {
                 server: normal_url(server),
                 admin: *admin,
             }],
+            Announcement::Answered { .. } => Vec::new(),
             Announcement::IndexUpdated { server, database } => {
                 vec![SearchWindowEvent::IndexUpdated {
                     source: server_source_id(server, database),
@@ -129,11 +136,41 @@ impl Announcement {
         }
     }
 
+    /// The Sources that are reachable because of it: the Server answered, as
+    /// `Admin` (its `/user` returned 200) and `Answered` (its event stream
+    /// delivered its first line or a keepalive) both prove, so each of its
+    /// Sources in `targets` (`ServerSearcher::update_targets`) is reachable
+    /// again, whether it was down at start-up or failed a search since.
+    pub fn health_events(
+        &self,
+        targets: &HashMap<SourceId, (String, String)>,
+    ) -> Vec<SearchWindowEvent> {
+        let (Announcement::Admin { server, .. } | Announcement::Answered { server }) = self else {
+            return Vec::new();
+        };
+        let server = normal_url(server);
+        let mut sources: Vec<&SourceId> = targets
+            .iter()
+            .filter(|(_, (url, _))| normal_url(url) == server)
+            .map(|(id, _)| id)
+            .collect();
+        sources.sort_by_key(|id| id.as_str());
+        sources
+            .into_iter()
+            .map(|source| SearchWindowEvent::SourceHealthChanged {
+                source: source.clone(),
+                health: SourceHealth::Reachable,
+            })
+            .collect()
+    }
+
     /// The Settings events for it.
     pub fn settings_events(&self) -> Vec<SettingsWindowEvent> {
         match self {
             Announcement::Update(news) => settings_event(news).into_iter().collect(),
-            Announcement::Admin { .. } | Announcement::IndexUpdated { .. } => Vec::new(),
+            Announcement::Admin { .. }
+            | Announcement::Answered { .. }
+            | Announcement::IndexUpdated { .. } => Vec::new(),
             Announcement::Resync { server, now, .. } => {
                 vec![SettingsWindowEvent::ServerUpdateProgressRequested {
                     server: server.clone(),
@@ -948,7 +985,14 @@ pub fn watch_server_events(
             request = request.header("Last-Event-ID", id);
         }
         let mut event = String::new();
+        let mut answered = false;
         let reply = transport.send_streaming(&request, cancel, &mut |line| {
+            // the first line, and each keepalive comment: the Server still answers
+            if !std::mem::replace(&mut answered, true) || line.starts_with(':') {
+                sink(Announcement::Answered {
+                    server: link.url.clone(),
+                });
+            }
             if let Some(id) = line.strip_prefix("id:") {
                 last_id = Some(id.trim().to_string());
             } else if let Some(name) = line.strip_prefix("event:") {
@@ -1075,7 +1119,9 @@ impl UpdateService {
                             notices.silence(Some(server), database);
                         }
                     }
-                    Announcement::Admin { .. } | Announcement::IndexUpdated { .. } => {}
+                    Announcement::Admin { .. }
+                    | Announcement::Answered { .. }
+                    | Announcement::IndexUpdated { .. } => {}
                 }
             }
         }

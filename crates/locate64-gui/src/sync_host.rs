@@ -11,13 +11,14 @@
 //! `sync_stored` writes the new Index file atomically.
 
 use crate::LocalSearcher;
-use crate::server::Transport;
+use crate::server::{ServerSearcher, Transport};
 use crate::sync_http::TransportGet;
 use crate::update_host::ServerLink;
 use locate64_core::search_window::SearchWindowEvent;
 use locate64_core::{
-    ServerStorage, StoredSync, StoredSyncError, SyncCoordinator, SyncProgress, SyncedDatabaseDef,
-    SyncedSource, server_source_id, sync_stored, unix_now,
+    Config, ServerStorage, StoredSync, StoredSyncError, SyncCoordinator, SyncProgress,
+    SyncedDatabaseDef, SyncedSource, SyncedStorage, normal_url, server_source_id, sync_stored,
+    unix_now,
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
@@ -260,4 +261,68 @@ impl SyncService {
             }
         }
     }
+}
+
+/// What `start_sync_services` works from.
+pub struct SyncStart<'a> {
+    pub config: &'a Config,
+    pub servers: &'a ServerSearcher,
+    /// Searches the Synced indexes while a Server is down.
+    pub searcher: &'a Arc<LocalSearcher>,
+    pub storage: &'a SyncedStorage,
+    pub transport: Arc<dyn Transport>,
+    /// Where the search windows' models hear about syncs.
+    pub sink: Arc<dyn Fn(SearchWindowEvent) + Send + Sync>,
+    /// Counts "last synced" from this instead of the system clock.
+    #[doc(hidden)]
+    pub clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    /// Runs syncs with this instead of a thread each.
+    #[doc(hidden)]
+    pub runner: Option<Runner>,
+}
+
+/// Makes the sync coordinator of every signed-in Server with Databases marked
+/// for syncing, including one that did not answer at start-up (its stored
+/// Synced indexes still serve searches): the stored indexes are loaded and
+/// their ages sent to the sink. The Databases marked "sync automatically" of
+/// a Server that answered sync now (export-sync/09, 13); an unreachable one
+/// syncs when it announces "Index updated" or on demand.
+pub fn start_sync_services(start: SyncStart<'_>) -> Vec<Arc<SyncService>> {
+    let mut services = Vec::new();
+    for (url, token) in start.servers.connections() {
+        let Some(def) = start
+            .config
+            .servers()
+            .iter()
+            .find(|d| normal_url(&d.url) == normal_url(&url))
+            .filter(|d| !d.synced.is_empty())
+        else {
+            continue;
+        };
+        let sink = start.sink.clone();
+        let mut service = SyncService::new(
+            ServerLink { url, token },
+            &def.username,
+            start.storage.server(&def.url, def.tls_fingerprint.as_ref()),
+            def.synced.clone(),
+            start.transport.clone(),
+            Box::new(move |event| sink(event)),
+        )
+        .with_searcher(start.searcher.clone());
+        if let Some(clock) = &start.clock {
+            service = service.with_clock(clock.clone());
+        }
+        if let Some(runner) = &start.runner {
+            service = service.with_runner(runner.clone());
+        }
+        service.load_stored_indexes();
+        for event in service.restored_events() {
+            (start.sink)(event);
+        }
+        if !start.servers.is_unreachable(&def.url) {
+            service.start_up();
+        }
+        services.push(service);
+    }
+    services
 }

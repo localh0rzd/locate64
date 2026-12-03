@@ -471,3 +471,71 @@ mod update_controls {
         );
     }
 }
+
+mod health_events {
+    use super::*;
+    use locate64_core::search_window::SourceHealth;
+    use locate64_gui::format::sidebar_lines;
+    use locate64_gui::views::needed_health_events;
+
+    fn health(id: &str, health: SourceHealth) -> Ev {
+        Ev::SourceHealthChanged {
+            source: SourceId::new(id),
+            health,
+        }
+    }
+
+    fn window() -> SearchWindow {
+        let mut w = SearchWindow::new(
+            vec![
+                Source::server("up", SERVER, "up"),
+                Source::server("down", SERVER, "down"),
+            ],
+            Platform::default(),
+        );
+        w.send(health("down", SourceHealth::Unreachable));
+        w
+    }
+
+    fn reachable(ids: &[&str]) -> Vec<Ev> {
+        ids.iter()
+            .map(|id| health(id, SourceHealth::Reachable))
+            .collect()
+    }
+
+    #[test]
+    fn only_a_source_shown_as_unreachable_needs_its_event() {
+        let lines = sidebar_lines(&window().view().sidebar);
+        assert_eq!(
+            needed_health_events(reachable(&["up", "down"]), &lines),
+            reachable(&["down"])
+        );
+    }
+
+    #[test]
+    fn a_collapsed_sidebar_still_lists_every_source() {
+        let mut w = window();
+        w.send(Ev::SidebarToggled);
+        assert!(w.view().sidebar.collapsed);
+        let lines = sidebar_lines(&w.view().sidebar);
+        assert_eq!(
+            needed_health_events(reachable(&["up", "down"]), &lines),
+            reachable(&["down"])
+        );
+    }
+
+    #[test]
+    fn a_reachable_source_that_goes_down_keeps_its_event() {
+        let lines = sidebar_lines(&window().view().sidebar);
+        let down = vec![health("up", SourceHealth::Unreachable)];
+        assert_eq!(needed_health_events(down.clone(), &lines), down);
+    }
+
+    #[test]
+    fn a_source_not_yet_shown_keeps_its_event() {
+        assert_eq!(
+            needed_health_events(reachable(&["up", "down"]), &[]),
+            reachable(&["up", "down"])
+        );
+    }
+}

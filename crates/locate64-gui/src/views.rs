@@ -8,8 +8,8 @@ use locate64_core::EntryKind;
 use locate64_core::content::{Pixels, decode_rgba, mime_for};
 use locate64_core::search_window::{
     HitKey, MAX_PREVIEW_WIDTH, MAX_THUMBNAIL_SIZE, MIN_PREVIEW_WIDTH, MIN_THUMBNAIL_SIZE, Row,
-    SavedSearch, SavedSearchKey, SavedSearchStore, SearchWindowEvent, SourceId, StartPanel,
-    ViewState,
+    SavedSearch, SavedSearchKey, SavedSearchStore, SearchWindowEvent, SourceHealth, SourceId,
+    StartPanel, ViewState,
 };
 use locate64_core::size_text;
 
@@ -362,6 +362,31 @@ pub fn confirmed_stop_if<E>(can_stop: bool, needs_confirmation: bool, stop: E) -
         StopStep::Confirm { .. }
     )
     .then_some(stop)
+}
+
+/// `events` without the "reachable" ones for Sources already shown as
+/// reachable: those change nothing, but sending them would render the window
+/// again. A Source not shown yet keeps its event.
+pub fn needed_health_events(
+    events: Vec<SearchWindowEvent>,
+    lines: &[SidebarLine],
+) -> Vec<SearchWindowEvent> {
+    events
+        .into_iter()
+        .filter(|event| {
+            let SearchWindowEvent::SourceHealthChanged {
+                source,
+                health: SourceHealth::Reachable,
+            } = event
+            else {
+                return true;
+            };
+            lines
+                .iter()
+                .find(|l| l.source.as_ref() == Some(source))
+                .is_none_or(|l| l.unreachable)
+        })
+        .collect()
 }
 
 /// The event for "Update now" on sidebar line `line`, if it offers it.

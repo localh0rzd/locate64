@@ -1,8 +1,8 @@
 //! Server search through the host glue, against a scripted fake Server.
 
 use locate64_core::search_window::{
-    Platform, SearchWindow, SearchWindowCommand as Cmd, SearchWindowEvent as Ev, SourceHealth,
-    SourceKind,
+    Platform, SearchWindow, SearchWindowCommand as Cmd, SearchWindowEvent as Ev, Source,
+    SourceHealth, SourceKind,
 };
 use locate64_core::{Config, Direction, Order, SortKey, TokenStorage, server_source_id};
 use locate64_gui::secrets::SecretStore;
@@ -236,6 +236,170 @@ fn discovery_makes_one_server_source_per_visible_database() {
 fn an_unreachable_server_adds_no_sources() {
     let fake = FakeServer::default();
     assert!(searcher(&fake).sources().is_empty());
+}
+
+/// The Server at `url` with these Databases marked for syncing.
+fn config_with_synced(url: &str, databases: &[&str]) -> String {
+    let mut text =
+        format!("[servers.'{url}']\nusername = 'ann'\ntoken_id = 7\ntoken_storage = 'file'\n");
+    for d in databases {
+        text.push_str(&format!("[servers.'{url}'.synced.{d}]\n"));
+    }
+    text
+}
+
+fn discover_text(text: &str, fake: &FakeServer) -> ServerSearcher {
+    ServerSearcher::discover(
+        &Config::parse(text).unwrap(),
+        &Tokens,
+        Box::new(fake.clone()),
+    )
+}
+
+fn status(code: u16) -> Result<Response, String> {
+    Ok(Response {
+        status: code,
+        body: Value::Null,
+        cookie: None,
+    })
+}
+
+fn unreachable_ids(s: &ServerSearcher) -> Vec<String> {
+    s.unreachable_events()
+        .into_iter()
+        .map(|e| match e {
+            Ev::SourceHealthChanged {
+                source,
+                health: SourceHealth::Unreachable,
+            } => source.as_str().to_string(),
+            other => panic!("not an unreachable event: {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_server_with_no_answer_keeps_its_synced_databases_as_unreachable_sources() {
+    let fake = FakeServer::default();
+    let s = discover_text(&config_with_synced(URL, &["docs", "media"]), &fake);
+    let expected = [
+        server_source_id(URL, "docs").as_str().to_string(),
+        server_source_id(URL, "media").as_str().to_string(),
+    ];
+    assert_eq!(
+        s.sources(),
+        [
+            Source::server(&expected[0], URL, "docs"),
+            Source::server(&expected[1], URL, "media")
+        ]
+    );
+    assert_eq!(unreachable_ids(&s), expected);
+    assert_eq!(s.server_urls(), [URL]);
+    assert_eq!(s.connections(), [(URL.to_string(), "tok123".to_string())]);
+    assert!(s.is_unreachable(URL));
+}
+
+#[test]
+fn a_5xx_counts_as_no_answer() {
+    let fake = FakeServer::default();
+    fake.reply(Method::Get, "/api/v1/databases", status(503));
+    let s = discover_text(&config_with_synced(URL, &["media"]), &fake);
+    assert_eq!(s.sources().len(), 1);
+    assert_eq!(unreachable_ids(&s).len(), 1);
+}
+
+#[test]
+fn a_refusal_adds_no_sources_and_no_connection() {
+    for code in [401, 403] {
+        let fake = FakeServer::default();
+        fake.reply(Method::Get, "/api/v1/databases", status(code));
+        let s = discover_text(&config_with_synced(URL, &["media"]), &fake);
+        assert!(s.sources().is_empty(), "{code}");
+        assert!(s.connections().is_empty(), "{code}");
+        assert!(s.unreachable_events().is_empty(), "{code}");
+    }
+}
+
+#[test]
+fn a_200_that_is_not_a_list_of_databases_counts_as_no_answer() {
+    // a captive portal or a broken body
+    for body in [
+        json!("<html>login</html>"),
+        json!({"error": "x"}),
+        Value::Null,
+    ] {
+        let fake = FakeServer::default();
+        fake.on(Method::Get, "/api/v1/databases", body);
+        let s = discover_text(&config_with_synced(URL, &["media"]), &fake);
+        assert_eq!(s.sources().len(), 1);
+        assert_eq!(unreachable_ids(&s).len(), 1);
+        assert!(s.is_unreachable(URL));
+    }
+    let fake = FakeServer::default();
+    fake.on(Method::Get, "/api/v1/databases", json!("<html>"));
+    assert!(
+        discover_text(&config_with_synced(URL, &[]), &fake)
+            .sources()
+            .is_empty()
+    );
+}
+
+#[test]
+fn an_unreachable_server_with_nothing_marked_adds_nothing() {
+    let fake = FakeServer::default();
+    let s = discover_text(&config_with_synced(URL, &[]), &fake);
+    assert!(s.sources().is_empty());
+    assert!(s.connections().is_empty());
+}
+
+#[test]
+fn a_reachable_server_is_not_unreachable_and_lists_its_own_databases() {
+    let fake = FakeServer::default();
+    fake.on(Method::Get, "/api/v1/databases", databases(&["media"]));
+    let s = discover_text(&config_with_synced(URL, &["docs"]), &fake);
+    assert_eq!(s.sources().len(), 1);
+    assert!(s.unreachable_events().is_empty());
+    assert!(!s.is_unreachable(URL));
+}
+
+#[test]
+fn reachable_and_unreachable_servers_keep_config_order() {
+    let (up, down) = ("http://up.test", "http://down.test");
+    let text = format!(
+        "{}{}{}",
+        config_with_synced(down, &["a"]),
+        config_with_synced(up, &["b"]),
+        config_with_synced("http://down2.test", &["c"]),
+    );
+    // the fake answers by path only; make the "down" Servers refuse by URL
+    struct ByHost;
+    impl Transport for ByHost {
+        fn send(&self, request: &Request) -> Result<Response, String> {
+            if request.url.starts_with("http://up.test") {
+                Ok(Response {
+                    status: 200,
+                    body: databases(&["listed"]),
+                    cookie: None,
+                })
+            } else {
+                Err("refused".into())
+            }
+        }
+    }
+    let s = ServerSearcher::discover(&Config::parse(&text).unwrap(), &Tokens, Box::new(ByHost));
+    // config order is the Servers' URL order, whichever answered
+    let mut urls = [down, up, "http://down2.test"];
+    urls.sort();
+    let name = |u: &str| match u {
+        "http://down.test" => "a",
+        "http://up.test" => "listed",
+        _ => "c",
+    };
+    let expected: Vec<Source> = urls
+        .iter()
+        .map(|u| Source::server(server_source_id(u, name(u)).as_str(), *u, name(u)))
+        .collect();
+    assert_eq!(s.sources(), expected);
+    assert_eq!(unreachable_ids(&s).len(), 2);
 }
 
 #[test]

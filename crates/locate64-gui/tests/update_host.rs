@@ -499,6 +499,8 @@ fn news_maps_to_search_and_settings_events() {
 struct FakeServer {
     requests: Mutex<Vec<(Method, String)>>,
     status: Mutex<u16>,
+    /// How many `/user` requests still fail with no answer.
+    user_fails: Mutex<usize>,
     /// Streams to play, one per connection; the signal is cancelled after the last.
     streams: Mutex<VecDeque<Vec<&'static str>>>,
     /// The headers of each stream request.
@@ -512,6 +514,11 @@ impl Transport for FakeServer {
             .lock()
             .unwrap()
             .push((request.method, request.url.clone()));
+        let mut fails = self.user_fails.lock().unwrap();
+        if request.url.ends_with("/api/v1/user") && *fails > 0 {
+            *fails -= 1;
+            return Err("connection refused".into());
+        }
         let status = *self.status.lock().unwrap();
         Ok(Response {
             status: if status == 0 { 200 } else { status },
@@ -585,6 +592,12 @@ fn sse_events_reach_the_models_as_news() {
             admin: true
         }
     );
+    assert_eq!(
+        all[1],
+        Announcement::Answered {
+            server: "http://s".into()
+        }
+    );
     // "Index updated" is the last thing the stream said, and no Update news
     assert_eq!(
         all.last(),
@@ -599,7 +612,7 @@ fn sse_events_reach_the_models_as_news() {
             source: locate64_core::server_source_id("http://s", "docs")
         }]
     );
-    let got: Vec<UpdateNews> = all[1..all.len() - 1]
+    let got: Vec<UpdateNews> = all[2..all.len() - 1]
         .iter()
         .map(|a| match a {
             Announcement::Update(n) => n.clone(),
@@ -673,18 +686,92 @@ fn a_lost_stream_is_reopened_with_the_last_event_id() {
         Duration::ZERO,
         &mut |n| all.push(n),
     );
-    let names: Vec<_> = all
+    let answered = Announcement::Answered {
+        server: "http://s".into(),
+    };
+    let names: Vec<String> = all
         .iter()
-        .filter_map(|a| match a {
-            Announcement::Update(n) => Some(n.database.as_str()),
-            _ => None,
+        .map(|a| match a {
+            Announcement::Update(n) => n.database.clone(),
+            Announcement::Answered { .. } => "answered".into(),
+            Announcement::Admin { .. } => "admin".into(),
+            other => panic!("{other:?}"),
         })
         .collect();
-    assert_eq!(names, ["a", "a", "b"]);
+    // each stream opens with its own Answered
+    assert_eq!(
+        names,
+        ["admin", "answered", "a", "a", "admin", "answered", "b"]
+    );
+    assert_eq!(all[1], answered);
+    assert_eq!(all[5], answered);
     let headers = server.stream_headers.lock().unwrap().clone();
     assert_eq!(headers.len(), 2);
     assert!(!headers[0].iter().any(|(n, _)| n == "Last-Event-ID"));
     assert!(headers[1].contains(&("Last-Event-ID".to_string(), "7-2".to_string())));
+}
+
+#[test]
+fn a_stream_that_opens_without_the_user_answering_still_proves_the_server_answered() {
+    let server = FakeServer::default();
+    *server.user_fails.lock().unwrap() = 1;
+    // a keepalive comment is the first line
+    server
+        .streams
+        .lock()
+        .unwrap()
+        .push_back(vec![": keepalive", ": keepalive"]);
+    let mut all = Vec::new();
+    watch_server_events(
+        &server,
+        &link(),
+        &server.cancel,
+        &|| t(1),
+        Duration::ZERO,
+        &mut |n| all.push(n),
+    );
+    let answered = Announcement::Answered {
+        server: "http://s".into(),
+    };
+    assert_eq!(all, [answered.clone(), answered], "no Admin");
+    let targets = std::collections::HashMap::from([(
+        server_source_id("http://s", "docs"),
+        ("http://s".to_string(), "docs".to_string()),
+    )]);
+    assert_eq!(
+        all[0].health_events(&targets),
+        [Ev::SourceHealthChanged {
+            source: server_source_id("http://s", "docs"),
+            health: locate64_core::search_window::SourceHealth::Reachable
+        }]
+    );
+}
+
+#[test]
+fn a_live_stream_says_answered_on_its_first_line_and_on_every_keepalive() {
+    let server = FakeServer::default();
+    server.streams.lock().unwrap().push_back(vec![
+        "id: 1-1",
+        "event: update_started",
+        r#"data: {"database":"a"}"#,
+        ": keepalive",
+        "id: 1-2",
+        ": keepalive",
+    ]);
+    let mut all = Vec::new();
+    watch_server_events(
+        &server,
+        &link(),
+        &server.cancel,
+        &|| t(1),
+        Duration::ZERO,
+        &mut |n| all.push(n),
+    );
+    let answered = all
+        .iter()
+        .filter(|a| matches!(a, Announcement::Answered { .. }))
+        .count();
+    assert_eq!(answered, 3, "the first line, then each keepalive: {all:?}");
 }
 
 #[test]
