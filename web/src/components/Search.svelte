@@ -57,7 +57,8 @@
   let blurView = false;
   function sendFromQuery(e: Parameters<Host["send"]>[0]) {
     if (e === "QueryBlurred") blurView = true;
-    host.send(e);
+    // the browser blurs a focused field as it removes the window, when the App has already dropped the Host
+    (host as typeof host | null)?.send(e);
   }
   function noteUserAction() {
     userAction = true;

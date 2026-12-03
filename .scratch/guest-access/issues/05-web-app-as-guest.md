@@ -36,3 +36,5 @@
 - **Preview 429 (P4).** The pane shows "Too many requests, try again in N s" (en/de, web messages like the other preview reasons). Thumbnails keep failing quietly on a 429.
 - **Sign in button (P5)**, **401 from `/databases` is the sign-in page (P6)**, `own` switches after the old window is torn down (P7), one `fetchServerInfo` and `retryAfterSeconds` in `http.ts` (S2).
 - Known limits: the sign-in page has no way back to the Guest except a reload. When a session is ended on the Server side, the browser keeps its HttpOnly cookie, so requests stay 401 and even a reload does not reach the Guest; that needs a Server change.
+
+2026-12-03, hand check in a browser against a running Server: the Guest's window, search, Preview, the Guest's Access rules, the locked switch, sign-in and sign-out work. Found and fixed: removing the window while the Query field had focus logged an uncaught TypeError (`QueryBlurred` sent to a Host that was already dropped). There is no test for it, because jsdom does not blur a focused field it removes; it was checked in the browser before and after.
