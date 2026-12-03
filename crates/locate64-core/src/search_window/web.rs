@@ -128,6 +128,34 @@ pub struct SearchLocally {
     /// The Synced index kept from the last session is being loaded: the row
     /// shows it loading and the toggle cannot be turned on meanwhile.
     pub restoring: bool,
+    /// The Database's Export size, as the host last said it (the
+    /// confirmation's lookup or the Settings list); kept when the toggle
+    /// goes off. Never written inside `LocalSync::view`: the view is filled
+    /// from `SourceState::export_size` when it is built.
+    pub export_size: Option<u64>,
+    /// Bytes the browser stores of the Database's Synced index, as the
+    /// Settings list last learned it.
+    pub stored_bytes: Option<u64>,
+}
+
+/// The browser's storage, for the Settings page's "Search locally" list.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct StorageEstimate {
+    /// Bytes the origin uses; `None` when the browser cannot say.
+    pub usage: Option<u64>,
+    /// Bytes the origin may use; `None` when the browser cannot say.
+    pub quota: Option<u64>,
+}
+
+/// What the host learned of one Database's storage.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DatabaseStorage {
+    /// The Database's Source.
+    pub source: SourceId,
+    /// The Export size in bytes, if the Server said.
+    pub export_size: Option<u64>,
+    /// Bytes stored in the browser, if known.
+    pub stored_bytes: Option<u64>,
 }
 
 /// What the window holds for one Source's "search locally".
@@ -178,17 +206,21 @@ impl SearchWindow {
     /// Whether a Source has a "search locally" toggle: web only, for a
     /// Server's Databases, when the host supports local search.
     pub(super) fn has_toggle(&self, state: &SourceState) -> bool {
-        self.platform.web
-            && self.platform.local_search
-            && state.source.kind == SourceKind::Server
-            // The Guest has no account, so no Export sync.
-            && !self.platform.viewer.is_guest()
+        self.offers_search_locally() && state.source.kind == SourceKind::Server
+    }
+
+    /// The window offers "search locally" at all: web, the host supports it,
+    /// and the viewer is not the Guest (no account, so no Export sync).
+    pub(super) fn offers_search_locally(&self) -> bool {
+        self.platform.web && self.platform.local_search && !self.platform.viewer.is_guest()
     }
 
     /// The toggle of a Source's row.
     pub(super) fn search_locally_view(&self, state: &SourceState) -> Option<SearchLocally> {
-        self.has_toggle(state)
-            .then(|| state.local_sync.view.clone())
+        self.has_toggle(state).then(|| SearchLocally {
+            export_size: state.export_size,
+            ..state.local_sync.view.clone()
+        })
     }
 
     /// The position of a Source that has a "search locally" toggle.
@@ -250,6 +282,31 @@ impl SearchWindow {
                     self.toggle_search_locally(pos, enabled);
                 }
             }
+            E::SearchLocallyListOpened => {
+                if self.offers_search_locally() {
+                    self.storage_list_open = true;
+                    self.estimate_storage();
+                }
+            }
+            E::SearchLocallyListClosed => self.storage_list_open = false,
+            E::StorageEstimated {
+                usage,
+                quota,
+                databases,
+            } => {
+                if self.storage_list_open {
+                    self.search_locally_storage = Some(StorageEstimate { usage, quota });
+                    for d in databases {
+                        if let Some(pos) = self.toggle_pos(&d.source) {
+                            // a size the Server could not say now does not erase one learned
+                            if d.export_size.is_some() {
+                                self.sources[pos].export_size = d.export_size;
+                            }
+                            self.sources[pos].local_sync.view.stored_bytes = d.stored_bytes;
+                        }
+                    }
+                }
+            }
             E::ExportSizeReceived {
                 source,
                 bytes,
@@ -261,6 +318,7 @@ impl SearchWindow {
                     c.export_size = Some(bytes);
                     c.stored_bytes = stored_bytes;
                     c.lookup_failed = false;
+                    self.sources[pos].export_size = Some(bytes);
                 }
             }
             E::ExportSizeFailed { source } => {
@@ -322,6 +380,7 @@ impl SearchWindow {
                     sync.view.restoring = false;
                     sync.view.confirmation = None;
                     sync.view.enabled = true;
+                    self.estimate_storage();
                     if was != self.sources[pos].searches_synced_index() {
                         self.search_path_changed(pos);
                     }
@@ -373,6 +432,7 @@ impl SearchWindow {
                     state.local_sync.switched_during_sync = false;
                     state.local_sync.view.syncing = false;
                     state.local_sync.view.sync_failed = true;
+                    self.estimate_storage();
                 }
             }
             _ => debug_assert!(false, "not a web event"),
@@ -441,7 +501,24 @@ impl SearchWindow {
             if was_local {
                 self.search_path_changed(pos);
             }
+            self.estimate_storage();
         }
+    }
+
+    /// While the Settings list is open, asks the host for the storage
+    /// figures again (they changed).
+    pub(super) fn estimate_storage(&mut self) {
+        if !self.storage_list_open {
+            return;
+        }
+        let sources: Vec<SourceId> = self
+            .sources
+            .iter()
+            .filter(|s| self.has_toggle(s))
+            .map(|s| s.source.id.clone())
+            .collect();
+        self.commands
+            .push(SearchWindowCommand::EstimateStorage { sources });
     }
 
     fn start_sync(&mut self, pos: usize, trigger: SyncTrigger) {
@@ -481,6 +558,7 @@ impl SearchWindow {
         let follow_up = std::mem::take(&mut sync.follow_up);
         let switched = std::mem::take(&mut sync.switched_during_sync);
         self.sources[pos].sync_progress = None;
+        self.estimate_storage();
         if was_unavailable && self.sources[pos].searches_synced_index() {
             // It was searched on the Server meanwhile: its Hits are searched locally again.
             self.search_path_changed(pos);

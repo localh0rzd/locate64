@@ -27,6 +27,10 @@ export interface LocalDeps {
   persist?: () => Promise<boolean>;
   /** The Export size of a Database in bytes, null when the Server cannot say. Unset: the confirmation is marked failed. */
   exportSize?: (database: string) => Promise<number | null>;
+  /** The Export sizes the Databases list gives, by name, from one request (the Settings list; never builds an Export). Unset: unknown. */
+  exportSizes?: () => Promise<Map<string, number>>;
+  /** `navigator.storage.estimate()`: what the origin uses and may use. Unset: the browser cannot say. */
+  estimate?: () => Promise<{ usage?: number; quota?: number }>;
   /** What the browser keeps of the toggles (`PersistSearchLocally`). Unset: nothing is kept. */
   enabled?: Pick<SearchLocallyStore, "load" | "apply" | "clear">;
   /** Hears the other tabs' deletions (the BroadcastChannel the Workers use); returns what stops listening. */
@@ -69,6 +73,9 @@ export class LocalSearch {
   private syncs = new Map<string, Active>();
   private searches = new Map<string, Active>();
   private persisted: Promise<boolean> | null = null;
+  /** Deletions of a Database's data that have not ended, and the number of the latest storage estimate asked for. */
+  private discards = new Set<Promise<void>>();
+  private estimateRun = 0;
   private closed = false;
   /** Sign-out began: whatever is still running or arrives is dropped. */
   private ended = false;
@@ -119,11 +126,12 @@ export class LocalSearch {
 
   private runnable(command: ModelCommand): (() => void) | null {
     if ("LookUpExportSize" in command) return () => void this.lookUp(command.LookUpExportSize.source);
+    if ("EstimateStorage" in command) return () => void this.estimateStorage(command.EstimateStorage.sources);
     if ("PersistSearchLocally" in command) return () => this.persist(command.PersistSearchLocally.sources);
     if ("SyncSource" in command) return () => void this.sync(command.SyncSource.source);
     if ("SyncNow" in command) return () => void this.sync(command.SyncNow.source);
     if ("CancelSync" in command) return () => this.cancelSync(command.CancelSync.source);
-    if ("DiscardSyncedIndex" in command) return () => void this.discard(command.DiscardSyncedIndex.source);
+    if ("DiscardSyncedIndex" in command) return () => this.track(this.discard(command.DiscardSyncedIndex.source));
     if ("RunLocalSearch" in command) return () => void this.search(command.RunLocalSearch);
     return null;
   }
@@ -138,6 +146,52 @@ export class LocalSearch {
     const stored = await this.within(this.storedBytes(source), this.deps.storedTimeoutMs ?? 3_000);
     if (this.ended || this.closed) return;
     this.deps.send({ ExportSizeReceived: { source, bytes, stored_bytes: stored !== null && stored > 0 ? stored : null } });
+  }
+
+  /**
+   * The Settings list's figures: the browser's estimate, each Database's Export size and, for those searched locally or
+   * syncing (the Worker already runs for them), the bytes stored. A figure that cannot be had is null.
+   */
+  private async estimateStorage(sources: string[], again = false): Promise<void> {
+    const run = ++this.estimateRun;
+    const stale = () => this.ended || this.closed || run !== this.estimateRun;
+    const number = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+    const wait = this.deps.storedTimeoutMs ?? 3_000;
+    // A deletion still running has not freed its bytes: the browser's estimate would be stale. Nothing is read before this
+    // ends (or times out), so an ask that was superseded meanwhile reads nothing.
+    const settled = await this.within(Promise.allSettled([...this.discards]), wait);
+    if (stale()) return;
+    const estimate = (async () => {
+      try {
+        return (await this.deps.estimate?.()) ?? {};
+      } catch {
+        return {};
+      }
+    })();
+    // One read of the list, bounded so that the quota does not wait on the network, in parallel with the stored bytes.
+    const sizes = this.within(this.deps.exportSizes?.() ?? Promise.resolve(new Map<string, number>()), wait);
+    const stored = Promise.all(
+      sources.map(async (source) => {
+        const searched = this.modelSet.includes(source) || this.syncs.has(source);
+        return searched ? number(await this.within(this.storedBytes(source), wait)) : null;
+      }),
+    );
+    const [browser, list, bytes] = await Promise.all([estimate, sizes, stored]);
+    if (stale()) return;
+    const known = list ?? new Map<string, number>();
+    this.deps.send({
+      StorageEstimated: {
+        usage: number(browser.usage),
+        quota: number(browser.quota),
+        databases: sources.map((source, i) => ({ source, export_size: number(known.get(source)), stored_bytes: bytes[i] ?? null })),
+      },
+    });
+    // The deletion was still running: the usage above may be stale, so once it has ended the figures are read once more.
+    if (settled === null && !again) {
+      void Promise.allSettled([...this.discards]).then(() => {
+        if (!stale()) return this.estimateStorage(sources, true);
+      });
+    }
   }
 
   /**
@@ -239,6 +293,11 @@ export class LocalSearch {
   cancelSync(source: string): void {
     this.syncs.get(source)?.controller.abort();
     this.syncs.delete(source);
+  }
+
+  private track(work: Promise<void>): void {
+    this.discards.add(work);
+    void work.finally(() => this.discards.delete(work)).catch(() => {});
   }
 
   /** "Search locally" was turned off: stop any sync and delete the Database's Chunks. */
@@ -402,7 +461,7 @@ export class LocalSearch {
       if ((await this.sameUser()) && !this.closed && !this.ended) {
         for (const id of unlisted) {
           this.keep([], [id]);
-          void this.deps.client.discard({ key: this.deps.key, database: id }).catch(() => this.deps.discardDirect(this.deps.key, id)).catch(() => {});
+          this.track(this.deps.client.discard({ key: this.deps.key, database: id }).catch(() => this.deps.discardDirect(this.deps.key, id)).then(() => {}, () => {}));
         }
       }
     }

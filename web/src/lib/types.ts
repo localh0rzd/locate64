@@ -92,6 +92,16 @@ export interface SearchLocallyView {
   sync_failed: boolean;
   /** The Synced index kept from the last session is loading: the toggle cannot be used meanwhile. */
   restoring: boolean;
+  /** The Database's Export size as the host last said it (the confirmation's lookup or the Settings list); kept when the toggle goes off, null until known. */
+  export_size?: number | null;
+  /** Bytes the browser stores of its Synced index, as the Settings list last learned it. */
+  stored_bytes?: number | null;
+}
+
+/** The browser's storage for the Settings list (null: it cannot say). */
+export interface StorageEstimateView {
+  usage: number | null;
+  quota: number | null;
 }
 
 export interface SourceRow {
@@ -199,6 +209,8 @@ export interface ViewState {
   can_save: boolean;
   start_panel: StartPanel | null;
   header: Header | null;
+  /** The browser's storage, once reported for the open Settings list. */
+  search_locally_storage?: StorageEstimateView | null;
   /** The phone layout is in force (`Platform.phone`). */
   phone: boolean;
   /** On a phone, the sheet that covers the results (at most one). */
@@ -249,6 +261,7 @@ export type ModelCommand =
   | { CheckPathsExist: unknown }
   // Sync and local search: carried out by `LocalSearch` (the model emits them only for a Platform with `local_search`).
   | { LookUpExportSize: { source: string } }
+  | { EstimateStorage: { sources: string[] } }
   | { PersistSearchLocally: { sources: string[] } }
   | { SyncSource: { source: string; trigger: "Manual" | "Automatic" } }
   | { SyncNow: { source: string } }
@@ -366,7 +379,7 @@ export interface SettingsModel {
 
 export interface SettingsPlatformJson {
   web: true;
-  local_search: false;
+  local_search: boolean;
   remap_servers: string[];
   os_language: string | null;
   admin_servers: string[];

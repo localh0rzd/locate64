@@ -66,13 +66,15 @@ export interface SettingsPlatformInputs {
   /** The signed-in User is the Server's Admin (`GET /api/v1/user`). */
   admin: boolean;
   viewer?: Viewer;
+  /** The same answer the search window's platform got (`canSearchLocally`, and not the Guest): the page then has the "Search locally" section. */
+  localSearch?: boolean;
 }
 
 /** The settings model's `Platform` on the web. */
 export function buildSettingsPlatform(inputs: SettingsPlatformInputs): SettingsPlatformJson {
   return {
     web: true,
-    local_search: false,
+    local_search: inputs.localSearch === true,
     remap_servers: [inputs.server],
     os_language: inputs.navigator.language ?? null,
     admin_servers: inputs.admin ? [inputs.server] : [],

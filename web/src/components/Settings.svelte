@@ -3,8 +3,9 @@
   import { ADMIN_RESPONSES, AdminResponses } from "../lib/admin-responses";
   import { formatDate } from "../lib/format";
   import Admin from "./admin/Admin.svelte";
+  import SearchLocallySettings from "./SearchLocallySettings.svelte";
   import { m, page, t } from "../lib/i18n.svelte";
-  import type { Language, ModelEvent, SettingsViewState, Theme, TransformPresetChoice } from "../lib/types";
+  import type { Language, ModelEvent, SettingsViewState, ViewState, Theme, TransformPresetChoice } from "../lib/types";
 
   let {
     view,
@@ -16,6 +17,7 @@
     ondismiss = () => {},
     responses = new AdminResponses(),
     transformPresets = [],
+    search = null,
   }: {
     view: SettingsViewState;
     /** The Server whose Remap rules the page edits (the web app's own). */
@@ -30,6 +32,8 @@
     responses?: AdminResponses;
     /** The Transforms a Server Database can have (the model's own list). */
     transformPresets?: TransformPresetChoice[];
+    /** The search window's model, for the "Search locally" section: its view and the way to send it events (the sidebar's own). */
+    search?: { view: ViewState; send: (e: ModelEvent) => void } | null;
   } = $props();
   setContext(ADMIN_RESPONSES, { subscribe: (listener: Parameters<AdminResponses["subscribe"]>[0]) => responses.subscribe(listener) });
 
@@ -176,6 +180,10 @@
           <button type="button" onclick={() => send("HistoryClearRequested")}>{t("ui-settings-history-clear")}</button>
         {/if}
       </section>
+    {/if}
+
+    {#if has("SearchLocally") && search}
+      <SearchLocallySettings view={search.view} send={search.send} />
     {/if}
 
     {#if has("ApiTokens") && view.own_tokens}

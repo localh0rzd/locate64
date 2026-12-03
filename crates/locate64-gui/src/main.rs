@@ -532,7 +532,8 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
             // the native GUI never receives them, as its Platform is not web.
             // Native syncs run by themselves (`SyncService`, export-sync/09);
             // the sidebar ⋯ "Sync now" is `SyncNow`, handled above.
-            SearchWindowCommand::LookUpExportSize { .. }
+            SearchWindowCommand::EstimateStorage { .. }
+            | SearchWindowCommand::LookUpExportSize { .. }
             | SearchWindowCommand::SyncSource { .. }
             | SearchWindowCommand::CancelSync { .. }
             | SearchWindowCommand::DiscardSyncedIndex { .. }

@@ -168,6 +168,131 @@ describe("LocalSearch: the confirmation's lookup", () => {
   });
 });
 
+describe("LocalSearch: the Settings list's storage figures", () => {
+  it("answers EstimateStorage with the browser's estimate, each Export size and the bytes stored of the searched ones", async () => {
+    const asked: string[] = [];
+    const { local, events } = setup(
+      { estimate: async () => ({ usage: 40, quota: 1000 }), exportSizes: async () => new Map([["home", 500]]) },
+      stubClient({ stored: async (r: { database: string }) => (asked.push(r.database), 40) }),
+      ["home"],
+    );
+    local.handle({ PersistSearchLocally: { sources: ["home"] } });
+    local.handle({ EstimateStorage: { sources: ["home", "work"] } });
+    await waitUntil(() => events.length > 0);
+    expect(events).toEqual([
+      {
+        StorageEstimated: {
+          usage: 40,
+          quota: 1000,
+          databases: [
+            { source: "home", export_size: 500, stored_bytes: 40 },
+            { source: "work", export_size: null, stored_bytes: null },
+          ],
+        },
+      },
+    ]);
+    // the Worker is asked only about the one that is searched locally
+    expect(asked).toEqual(["home"]);
+  });
+
+  it("reads the Databases list once for all sources, and never asks the Server to build an Export", async () => {
+    const urls: string[] = [];
+    const json = (b: unknown) => new Response(JSON.stringify(b));
+    const { fetchExportSizes } = await import("../src/lib/local/export-size");
+    const { local, events } = setup({
+      estimate: async () => ({ usage: 1, quota: 2 }),
+      exportSizes: () => fetchExportSizes(async (u) => (urls.push(String(u)), json([{ name: "a", export_size: 5 }, { name: "b", export_size: null }, { name: "c", export_size: 7 }])), BASE),
+    });
+    local.handle({ EstimateStorage: { sources: ["a", "b", "c"] } });
+    await waitUntil(() => events.length > 0);
+    expect(urls).toEqual(["https://nas.example/app/api/v1/databases"]);
+    expect((events[0] as any).StorageEstimated.databases.map((d: any) => d.export_size)).toEqual([5, null, 7]);
+  });
+
+  it("reports an estimate the browser cannot give as unknown", async () => {
+    const { local, events } = setup({ estimate: async () => { throw new Error("no"); } });
+    local.handle({ EstimateStorage: { sources: [] } });
+    await waitUntil(() => events.length > 0);
+    expect(events).toEqual([{ StorageEstimated: { usage: null, quota: null, databases: [] } }]);
+  });
+
+  it("without an estimate function the figures are unknown", async () => {
+    const { local, events } = setup();
+    local.handle({ EstimateStorage: { sources: [] } });
+    await waitUntil(() => events.length > 0);
+    expect(events).toEqual([{ StorageEstimated: { usage: null, quota: null, databases: [] } }]);
+  });
+
+  it("reads the estimate only after a running deletion has finished, so the usage is not stale", async () => {
+    const late = deferred<null>();
+    let used = 900;
+    const { local, events } = setup(
+      { estimate: async () => ({ usage: used, quota: 1000 }) },
+      stubClient({ discard: async () => { await late.promise; used = 10; return null; } }),
+    );
+    local.handle({ DiscardSyncedIndex: { source: "home" } });
+    local.handle({ EstimateStorage: { sources: ["home"] } });
+    await new Promise((r) => setTimeout(r, 20));
+    const estimated = () => events.filter((e) => "StorageEstimated" in (e as object));
+    expect(estimated()).toEqual([]);
+    late.resolve(null);
+    await waitUntil(() => estimated().length > 0);
+    expect((estimated()[0] as any).StorageEstimated.usage).toBe(10);
+  });
+
+  it("does not wait for a stuck deletion for ever, and reads again once it has ended", async () => {
+    const late = deferred<null>();
+    let used = 900;
+    const { local, events } = setup(
+      { estimate: async () => ({ usage: used, quota: 1000 }), storedTimeoutMs: 30 },
+      stubClient({ discard: async () => { await late.promise; used = 10; return null; } }),
+    );
+    local.handle({ DiscardSyncedIndex: { source: "home" } });
+    local.handle({ EstimateStorage: { sources: [] } });
+    const estimated = () => events.filter((e) => "StorageEstimated" in (e as object)).map((e) => (e as any).StorageEstimated.usage);
+    await waitUntil(() => estimated().length === 1);
+    expect(estimated()).toEqual([900]);
+    late.resolve(null);
+    await waitUntil(() => estimated().length === 2);
+    expect(estimated()).toEqual([900, 10]);
+  });
+
+  it("starts no read for an ask that was superseded while a deletion ran", async () => {
+    const late = deferred<null>();
+    let reads = 0;
+    const { local, events } = setup(
+      { estimate: async () => (reads++, { usage: 1, quota: 2 }) },
+      stubClient({ discard: async () => { await late.promise; return null; } }),
+    );
+    local.handle({ DiscardSyncedIndex: { source: "home" } });
+    local.handle({ EstimateStorage: { sources: [] } });
+    local.handle({ EstimateStorage: { sources: [] } });
+    late.resolve(null);
+    await waitUntil(() => events.some((e) => "StorageEstimated" in (e as object)));
+    expect(reads).toBe(1);
+  });
+
+  it("does not let the Server's Databases list hold the quota back", async () => {
+    const { local, events } = setup({ estimate: async () => ({ usage: 1, quota: 2 }), exportSizes: () => new Promise(() => {}), storedTimeoutMs: 30 });
+    local.handle({ EstimateStorage: { sources: ["home"] } });
+    await waitUntil(() => events.length > 0);
+    expect(events).toEqual([{ StorageEstimated: { usage: 1, quota: 2, databases: [{ source: "home", export_size: null, stored_bytes: null }] } }]);
+  });
+
+  it("answers only the latest of overlapping asks", async () => {
+    const first = deferred<{ usage: number; quota: number }>();
+    let calls = 0;
+    const { local, events } = setup({ estimate: () => (++calls === 1 ? first.promise : Promise.resolve({ usage: 2, quota: 3 })) });
+    local.handle({ EstimateStorage: { sources: [] } });
+    await new Promise((r) => setTimeout(r, 10));
+    local.handle({ EstimateStorage: { sources: [] } });
+    await waitUntil(() => events.length > 0);
+    first.resolve({ usage: 1, quota: 3 });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(events).toEqual([{ StorageEstimated: { usage: 2, quota: 3, databases: [] } }]);
+  });
+});
+
 describe("LocalSearch: what is kept for the next visit", () => {
   it("applies the changes the model says", () => {
     const { local, kept, store } = setup();

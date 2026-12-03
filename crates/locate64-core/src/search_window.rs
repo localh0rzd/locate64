@@ -34,7 +34,8 @@ pub use saved::{
     SavedSearchStore, StartPanel,
 };
 pub use web::{
-    Header, Language, LanguageChoice, SearchLocally, SyncConfirmation, SyncTrigger, UserMenuItem,
+    DatabaseStorage, Header, Language, LanguageChoice, SearchLocally, StorageEstimate,
+    SyncConfirmation, SyncTrigger, UserMenuItem,
 };
 pub use wire::{
     saved_search_from_json, saved_search_to_json, view_settings_from_json, view_settings_to_json,
@@ -622,6 +623,23 @@ pub enum SearchWindowEvent {
         /// The toggle's new state.
         enabled: bool,
     },
+    /// The Settings page's "Search locally" list was opened (web only):
+    /// asks the host for the browser's storage figures (`EstimateStorage`)
+    /// and again whenever they change while it is open.
+    SearchLocallyListOpened,
+    /// The list was closed (Settings left, or the section went away).
+    SearchLocallyListClosed,
+    /// Answer to `EstimateStorage`: what the browser says it uses and may
+    /// use (`None` when it cannot say), and each listed Database's Export
+    /// size and stored bytes. Ignored while the list is not open.
+    StorageEstimated {
+        /// Bytes the origin uses.
+        usage: Option<u64>,
+        /// Bytes the origin may use.
+        quota: Option<u64>,
+        /// The Databases the host could say something about.
+        databases: Vec<DatabaseStorage>,
+    },
     /// Answer to `LookUpExportSize`. Ignored unless that Source is awaiting
     /// confirmation.
     ExportSizeReceived {
@@ -1067,6 +1085,14 @@ pub enum SearchWindowCommand {
     /// `Platform::local_search`.
     PersistSearchLocally {
         /// The Databases, in the window's order.
+        sources: Vec<SourceId>,
+    },
+    /// Read the browser's storage estimate (usage and quota) and, for each
+    /// of these Databases, its Export size and the bytes the browser stores
+    /// of it; answer with `StorageEstimated`. Emitted while the Settings
+    /// page's "Search locally" list is open (web).
+    EstimateStorage {
+        /// The Databases with a toggle, in the window's order.
         sources: Vec<SourceId>,
     },
     /// Look up the Database's Export size for the User, from the Server's
@@ -1640,6 +1666,9 @@ pub struct ViewState {
     /// The web header; `None` on native, where its items live in each
     /// Server's ⋯ menu.
     pub header: Option<Header>,
+    /// The browser's storage, once the host reported it for the open
+    /// Settings list (web); `None` before.
+    pub search_locally_storage: Option<StorageEstimate>,
     /// The phone layout is in force (`Platform::phone`).
     pub phone: bool,
     /// On a phone, the sheet that covers the results, if one is open. At
@@ -1682,6 +1711,8 @@ struct SourceState {
     sync_progress: Option<u8>,
     /// The web "search locally" toggle and its sync.
     local_sync: web::LocalSync,
+    /// The Export size the host last said (web); outlives the toggle.
+    export_size: Option<u64>,
     /// "Index updated" arrived while a search of this Source was running.
     refresh_pending: bool,
     /// Its Server search is a stream that has not ended.
@@ -1833,6 +1864,9 @@ pub struct SearchWindow {
     commands: Vec<SearchWindowCommand>,
     /// The `PersistSearchLocally` set the host was last told.
     persisted_search_locally: Vec<SourceId>,
+    /// The Settings page's list is open: storage figures are kept current.
+    storage_list_open: bool,
+    search_locally_storage: Option<StorageEstimate>,
     local_started: bool,
     server_started: bool,
     /// The desktop sidebar is collapsed (a phone has `sheet` instead).
@@ -2075,6 +2109,7 @@ impl SearchWindow {
                     last_synced_age_secs: None,
                     sync_progress: None,
                     local_sync: web::LocalSync::default(),
+                    export_size: None,
                     refresh_pending: false,
                     streaming: false,
                     streamed: false,
@@ -2092,6 +2127,8 @@ impl SearchWindow {
             hits_generation: None,
             commands: Vec::new(),
             persisted_search_locally: Vec::new(),
+            storage_list_open: false,
+            search_locally_storage: None,
             local_started: false,
             server_started: false,
             sidebar_collapsed: false,
@@ -2416,6 +2453,9 @@ impl SearchWindow {
             event @ (SearchWindowEvent::LanguageChosen(_)
             | SearchWindowEvent::UserMenuItemChosen { .. }
             | SearchWindowEvent::SyncFinished { .. }
+            | SearchWindowEvent::SearchLocallyListOpened
+            | SearchWindowEvent::SearchLocallyListClosed
+            | SearchWindowEvent::StorageEstimated { .. }
             | SearchWindowEvent::MeteredConnectionChanged(_)
             | SearchWindowEvent::SearchLocallyToggled { .. }
             | SearchWindowEvent::ExportSizeReceived { .. }
@@ -2769,6 +2809,9 @@ impl SearchWindow {
                     let was = self.sources[pos].falls_back_to_synced();
                     let was_local = self.sources[pos].searches_synced_index();
                     self.sources[pos].last_synced_age_secs = age_secs;
+                    if age_secs.is_none() {
+                        self.estimate_storage();
+                    }
                     if was != self.sources[pos].falls_back_to_synced() {
                         // Its Hits come from the other side of the fallback.
                         self.sources[pos].narrow.forget();
@@ -3441,6 +3484,7 @@ impl SearchWindow {
             can_save: self.can_save(),
             start_panel: self.start_panel(),
             header: self.header(),
+            search_locally_storage: self.search_locally_storage.clone(),
             phone: self.platform.phone,
             sheet: self.sheet,
             view_modes: self.view_modes(),

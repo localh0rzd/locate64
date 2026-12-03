@@ -196,3 +196,7 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 .sync-failed { color: var(--warn); }
 .sync-confirm { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 4px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
 .metered-warning { color: var(--warn); flex-basis: 100%; }
+.settings .search-locally { flex-direction: row; }
+.locally-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; width: 100%; }
+.locally-list .source { gap: 8px; }
+.storage-warning { color: var(--warn); }

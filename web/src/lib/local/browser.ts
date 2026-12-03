@@ -2,7 +2,7 @@ import { serverKey } from "../base";
 import type { ModelEvent } from "../types";
 import { LocalClient, type WorkerLike } from "./client";
 import { SearchLocallyStore } from "./enabled";
-import { fetchCurrentUser, fetchExportSize } from "./export-size";
+import { fetchCurrentUser, fetchExportSize, fetchExportSizes } from "./export-size";
 import { LocalSearch } from "./controller";
 import { processLocks, webLocks } from "./locks";
 import type { DirH, StoreKey } from "./opfs";
@@ -94,7 +94,9 @@ export function localFor(base: string, username: string | null, timeZone: string
       },
       currentUser: () => fetchCurrentUser(fetcher, base),
       exportSize: (database) => fetchExportSize(fetcher, base, database),
+      exportSizes: () => fetchExportSizes(fetcher, base),
       enabled: new SearchLocallyStore(localStorage, key),
+      ...(navigator.storage?.estimate ? { estimate: () => navigator.storage.estimate() } : {}),
       ...(navigator.storage?.persist ? { persist: () => navigator.storage.persist() } : {}),
     });
 }

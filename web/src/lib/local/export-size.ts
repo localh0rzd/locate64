@@ -37,3 +37,20 @@ export async function fetchCurrentUser(fetcher: typeof fetch, base: string): Pro
   if (typeof who.username !== "string") throw new Error("user: no name");
   return who.username;
 }
+
+/**
+ * The Export sizes the Databases list gives, by Database name, from one request. A Database whose Export the Server has not
+ * built yet has none: the Settings list shows it as unknown and must not make the Server build it. Rejects when the list
+ * cannot be read.
+ */
+export async function fetchExportSizes(fetcher: typeof fetch, base: string): Promise<Map<string, number>> {
+  const response = await fetcher(apiUrl(base, "api/v1/databases"), { credentials: "same-origin", cache: "no-store" });
+  if (!response.ok) throw new Error(`databases: ${response.status}`);
+  const list = (await response.json()) as unknown;
+  const sizes = new Map<string, number>();
+  if (!Array.isArray(list)) return sizes;
+  for (const d of list as { name?: unknown; export_size?: unknown }[]) {
+    if (typeof d?.name === "string" && typeof d.export_size === "number" && Number.isFinite(d.export_size) && d.export_size >= 0) sizes.set(d.name, d.export_size);
+  }
+  return sizes;
+}

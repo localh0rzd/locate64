@@ -98,4 +98,10 @@ describe("buildSettingsPlatform", () => {
     });
     expect(buildSettingsPlatform({ navigator: {}, server: "https://h", admin: true })).toMatchObject({ os_language: null, admin_servers: ["https://h"] });
   });
+
+  it("turns local_search on with the search window's answer, so the page has the Search locally section", () => {
+    const inputs = { navigator: {}, server: "https://h", admin: false };
+    expect(buildSettingsPlatform({ ...inputs, localSearch: true }).local_search).toBe(true);
+    expect(buildSettingsPlatform({ ...inputs, localSearch: false }).local_search).toBe(false);
+  });
 });

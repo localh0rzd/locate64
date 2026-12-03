@@ -132,7 +132,7 @@
     if (id !== bootId) return;
     // The old window goes right before the new one takes its place.
     const settingsModel = await createSettingsModel(
-      buildSettingsPlatform({ navigator, server, admin: session.admin, viewer: session.viewer }),
+      buildSettingsPlatform({ navigator, server, admin: session.admin, viewer: session.viewer, localSearch: platform.local_search }),
     );
     const presets = await loadTransformPresets();
     if (id !== bootId) return;
@@ -320,6 +320,7 @@
     ondismiss={() => (notice = null)}
     responses={adminResponses}
     {transformPresets}
+    search={view && host ? { view, send: (e) => host?.send(e) } : null}
   />
 {:else if view && host}
   <Search {view} {host} {base} notice={notice?.text ?? null} ondismiss={() => (notice = null)} />

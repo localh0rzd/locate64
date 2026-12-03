@@ -122,11 +122,24 @@ try {
   await page.waitFor("the Hits after the reload", `${hitNames}.length > 0`);
   report("the restored index answers Queries locally", JSON.stringify(await page.eval(hitNames)) === JSON.stringify([...config.expect].sort()) && (await page.eval(serverSearches)) === restoredBefore);
 
-  // off: OPFS is emptied and the toggle is forgotten
-  await page.eval(`(${toggle}).click()`);
+  // Settings lists the same Databases from the same model: the toggle is on there, with the sizes and the browser's quota
+  const settingsToggle = `document.querySelector('#search-locally input[data-locally]')`;
+  await page.eval(`(() => { history.pushState({}, '', new URL('settings', document.baseURI)); dispatchEvent(new PopStateEvent('popstate')); })()`);
+  await page.waitFor("the Settings section", `!!(${settingsToggle})`);
+  report("Settings shows the toggle on, as the sidebar did", (await page.eval(`(${settingsToggle}).checked`)) === true);
+  await page.waitFor("the storage estimate", `!!document.querySelector('#search-locally .storage-estimate')`);
+  const estimate = await page.eval(`document.querySelector('#search-locally .storage-estimate').textContent`);
+  report("Settings shows the browser's usage and quota", /stores .* of the .* it allows/.test(estimate), estimate);
+  await page.waitFor("the Export size and stored bytes", `/Export size: \\d/.test(document.querySelector('#search-locally .locally-list').textContent) && /Stored here: [1-9]/.test(document.querySelector('#search-locally .locally-list').textContent)`);
+  report("Settings shows the Export size and the bytes stored", true, await page.eval(`document.querySelector('#search-locally .locally-list').textContent`));
+
+  // off from Settings: OPFS is emptied and the toggle is forgotten, and the search window agrees when the user returns
+  await page.eval(`(${settingsToggle}).click()`);
   await page.waitFor("OPFS emptied", `${files}.then((f) => f.length === 0)`, 30_000);
   report("turning it off empties OPFS", (await page.eval(files)).length === 0);
   report("turning it off forgets the toggle", !(await kept()).includes(config.database), await kept());
+  await page.eval(`history.back()`);
+  await page.waitFor("the search window again", `!!(${toggle})`);
   report("the toggle is off in the row", (await page.eval(`(${toggle}).checked`)) === false);
   await searchFor(page, config.query);
   await page.waitFor("the Server's Hits", `${hitNames}.length > 0`);

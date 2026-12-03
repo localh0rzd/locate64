@@ -1,9 +1,9 @@
 //! Web-only behaviour of the search window: the header, the per-Database
 //! "search locally" toggle, sync and metered connections (search-window/15).
 use locate64_core::search_window::{
-    Header, Language, LanguageChoice, Platform, SearchWindow, SearchWindowCommand as Cmd,
-    SearchWindowEvent as Ev, Source, SourceId, SourceRow, StorageProblem, SyncConfirmation,
-    SyncTrigger, UserMenuItem,
+    DatabaseStorage, Header, Language, LanguageChoice, Platform, SearchWindow,
+    SearchWindowCommand as Cmd, SearchWindowEvent as Ev, Source, SourceId, SourceRow,
+    StorageEstimate, StorageProblem, SyncConfirmation, SyncTrigger, UserMenuItem,
 };
 
 fn media() -> SourceId {
@@ -1622,4 +1622,202 @@ fn a_source_the_worker_could_not_search_returns_to_local_search_after_a_sync() {
             .iter()
             .any(|c| matches!(c, Cmd::RunLocalSearch { .. }))
     );
+}
+
+// ---- the Settings page's "Search locally" list (settings-window/23) ----
+
+fn estimates(commands: &[Cmd]) -> Vec<Vec<SourceId>> {
+    commands
+        .iter()
+        .filter_map(|c| match c {
+            Cmd::EstimateStorage { sources } => Some(sources.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn reported(usage: Option<u64>, quota: Option<u64>, databases: Vec<DatabaseStorage>) -> Ev {
+    Ev::StorageEstimated {
+        usage,
+        quota,
+        databases,
+    }
+}
+
+#[test]
+fn opening_the_list_asks_the_host_for_the_storage_of_every_database() {
+    let mut w = web(false);
+    assert_eq!(w.view().search_locally_storage, None);
+    w.send(Ev::SearchLocallyListOpened);
+    assert_eq!(estimates(&w.drain_commands()), vec![vec![media(), docs()]]);
+}
+
+#[test]
+fn the_storage_report_fills_the_estimate_and_each_rows_figures() {
+    let mut w = web(false);
+    w.send(Ev::SearchLocallyListOpened);
+    w.send(reported(
+        Some(40),
+        Some(1000),
+        vec![DatabaseStorage {
+            source: media(),
+            export_size: Some(500),
+            stored_bytes: Some(40),
+        }],
+    ));
+    assert_eq!(
+        w.view().search_locally_storage,
+        Some(StorageEstimate {
+            usage: Some(40),
+            quota: Some(1000)
+        })
+    );
+    let m = row(&w, &media()).search_locally.unwrap();
+    assert_eq!((m.export_size, m.stored_bytes), (Some(500), Some(40)));
+    let d = row(&w, &docs()).search_locally.unwrap();
+    assert_eq!((d.export_size, d.stored_bytes), (None, None));
+}
+
+#[test]
+fn an_estimate_the_browser_cannot_give_is_reported_as_unknown() {
+    let mut w = web(false);
+    w.send(Ev::SearchLocallyListOpened);
+    w.send(reported(None, None, vec![]));
+    assert_eq!(
+        w.view().search_locally_storage,
+        Some(StorageEstimate {
+            usage: None,
+            quota: None
+        })
+    );
+}
+
+#[test]
+fn the_guest_and_a_platform_without_local_search_are_not_asked() {
+    let mut off = SearchWindow::new(
+        vec![Source::server("media", "srv", "Media")],
+        Platform {
+            local_search: false,
+            ..web_platform(false)
+        },
+    );
+    off.send(Ev::SearchLocallyListOpened);
+    assert!(estimates(&off.drain_commands()).is_empty());
+    off.send(reported(Some(1), Some(2), vec![]));
+    assert_eq!(off.view().search_locally_storage, None);
+
+    let mut guest = SearchWindow::new(
+        vec![Source::server("media", "srv", "Media")],
+        Platform {
+            viewer: locate64_core::Viewer::Guest,
+            ..web_platform(false)
+        },
+    );
+    guest.send(Ev::SearchLocallyListOpened);
+    assert!(estimates(&guest.drain_commands()).is_empty());
+    guest.send(reported(Some(1), Some(2), vec![]));
+    assert_eq!(guest.view().search_locally_storage, None);
+}
+
+#[test]
+fn a_report_nobody_asked_for_is_ignored() {
+    let mut w = web(false);
+    w.send(reported(Some(1), Some(2), vec![]));
+    assert_eq!(w.view().search_locally_storage, None);
+    w.send(Ev::SearchLocallyListOpened);
+    w.send(Ev::SearchLocallyListClosed);
+    w.send(reported(Some(1), Some(2), vec![]));
+    assert_eq!(w.view().search_locally_storage, None);
+}
+
+#[test]
+fn the_figures_are_asked_again_while_the_list_is_open_when_a_sync_ends_or_a_toggle_goes_off() {
+    let mut w = web(false);
+    enable(&mut w, &media());
+    w.send(Ev::SearchLocallyListOpened);
+    w.drain_commands();
+    finish_sync(&mut w, &media());
+    assert_eq!(estimates(&w.drain_commands()).len(), 1);
+    w.send(Ev::SearchLocallyToggled {
+        source: media(),
+        enabled: false,
+    });
+    assert_eq!(estimates(&w.drain_commands()).len(), 1);
+    // closed: nothing is asked
+    w.send(Ev::SearchLocallyListClosed);
+    enable(&mut w, &media());
+    finish_sync(&mut w, &media());
+    assert!(estimates(&w.drain_commands()).is_empty());
+}
+
+#[test]
+fn turning_a_toggle_off_clears_its_stored_bytes_but_keeps_the_export_size() {
+    let mut w = web(false);
+    enable(&mut w, &media());
+    w.send(Ev::SearchLocallyListOpened);
+    w.send(reported(
+        Some(40),
+        Some(1000),
+        vec![DatabaseStorage {
+            source: media(),
+            export_size: Some(500),
+            stored_bytes: Some(40),
+        }],
+    ));
+    w.send(Ev::SearchLocallyToggled {
+        source: media(),
+        enabled: false,
+    });
+    let m = row(&w, &media()).search_locally.unwrap();
+    assert_eq!((m.export_size, m.stored_bytes), (Some(500), None));
+}
+
+#[test]
+fn the_figures_are_asked_again_when_a_sync_fails_a_restore_ends_or_the_index_is_gone() {
+    let mut w = web(false);
+    w.send(Ev::SearchLocallyListOpened);
+    enable(&mut w, &media());
+    w.drain_commands();
+    w.send(Ev::SyncFailed { source: media() });
+    assert_eq!(estimates(&w.drain_commands()).len(), 1);
+    w.send(Ev::LastSyncedChanged {
+        source: media(),
+        age_secs: None,
+    });
+    assert_eq!(estimates(&w.drain_commands()).len(), 1);
+    let mut r = web(false);
+    r.send(Ev::SearchLocallyListOpened);
+    r.drain_commands();
+    r.send(Ev::SearchLocallyRestored {
+        source: docs(),
+        age_secs: Some(5),
+    });
+    assert_eq!(estimates(&r.drain_commands()).len(), 1);
+}
+
+#[test]
+fn a_looked_up_export_size_shows_in_the_row_and_an_unknown_one_does_not_erase_it() {
+    let mut w = web(false);
+    w.send(Ev::SearchLocallyListOpened);
+    toggle_on(&mut w, &media());
+    w.send(Ev::ExportSizeReceived {
+        source: media(),
+        bytes: 700,
+        stored_bytes: None,
+    });
+    assert_eq!(
+        row(&w, &media()).search_locally.unwrap().export_size,
+        Some(700)
+    );
+    w.send(reported(
+        Some(1),
+        Some(2),
+        vec![DatabaseStorage {
+            source: media(),
+            export_size: None,
+            stored_bytes: Some(9),
+        }],
+    ));
+    let m = row(&w, &media()).search_locally.unwrap();
+    assert_eq!((m.export_size, m.stored_bytes), (Some(700), Some(9)));
 }
