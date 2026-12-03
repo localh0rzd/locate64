@@ -4,9 +4,9 @@
 
 **Blocked by:** 09
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
-- [ ] Windows: `IShellItemImageFactory::GetImage` backend; CI smoke test on `windows-latest` returns an image for a PNG fixture or reports "unavailable" without error
+- [x] Windows: `IShellItemImageFactory::GetImage` backend; CI smoke test on `windows-latest` returns an image for a PNG fixture or reports "unavailable" without error
 - [ ] ~~macOS: QuickLook `QLThumbnailGenerator` backend; CI smoke test on `macos-latest` returns an image for a PNG fixture or reports "unavailable" without error~~ — wontfix: macOS is out of scope (2026-12-03)
 - [ ] Manual checklist, Windows: photos, videos and PDFs on a local disk show Explorer-like thumbnails in the Thumbnails view
 - [ ] ~~Manual checklist, macOS: photos, videos and PDFs on a local disk show Finder-like thumbnails in the Thumbnails view~~ — wontfix: macOS is out of scope (2026-12-03)
@@ -14,3 +14,10 @@
 ## Comments
 
 - 2026-12-03, maintainer: macOS is out of scope: the QuickLook backend, the macos-latest CI job and the macOS manual checklist are wontfix. Only the Windows backend remains.
+- 2026-12-03, orchestrator: the Windows backend is built, in `crates/locate64-gui/src/thumbnails/windows_shell.rs`.
+  - **How it works:** `SHCreateItemFromParsingName` and `IShellItemImageFactory::GetImage` with `SIIGBF_THUMBNAILONLY`. The result is converted to straight RGBA and fitted with the core `thumbnail`.
+  - **Time limits:** each call runs on a helper thread and gives up after 15 s (`OS_THUMBNAIL_TIMEOUT`). Abandoned calls are capped at 4. A file that timed out is remembered for the session by path and mtime.
+  - **Path guard:** UNC paths are refused, as a check on top of the policy's local-filesystem probe.
+  - **Shared code:** the Win32 helpers it shares with the icon code moved to `src/win32.rs`.
+  - **Tests:** the smoke test runs, not ignored, in the Windows CI job. The cache test that 2026-12-03 deferred to this ticket runs again; its ignore was a 100 ns timestamp precision issue in the test.
+  - **Still open:** the Windows manual checklist, which needs a human. Note that the GUI currently uses the Executor only for the Preview pane, so check thumbnails there as well as in the Thumbnails view.

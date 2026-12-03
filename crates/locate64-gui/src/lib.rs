@@ -46,6 +46,8 @@ pub mod thumbnails;
 pub mod update_host;
 pub mod view_settings;
 pub mod views;
+#[cfg(windows)]
+mod win32;
 #[cfg(unix)]
 mod xdg;
 

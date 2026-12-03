@@ -33,6 +33,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 pub mod freedesktop;
+#[cfg(windows)]
+mod windows_shell;
+
+/// How long an OS thumbnailer may take before it counts as having none.
+pub(crate) const OS_THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Most network-class thumbnails generated at the same time.
 pub const NETWORK_CONCURRENCY: usize = 2;
@@ -195,10 +200,11 @@ pub trait Backends: Send + Sync {
 /// it is `Send + Sync` and keeps no state between calls.
 ///
 /// * Linux and other Unix: [`freedesktop::Freedesktop`].
-/// * Windows (`IShellItemImageFactory::GetImage`) and macOS (QuickLook
-///   `QLThumbnailGenerator`) are not implemented: no Windows or macOS target
-///   or QuickLook binding is available to type-check against, so both report
-///   "unavailable" and the Executor falls back to the built-in generator.
+/// * Windows: the shell's `IShellItemImageFactory::GetImage` with
+///   `SIIGBF_THUMBNAILONLY` ([`OsThumbnailer::WindowsShell`]).
+/// * macOS (QuickLook `QLThumbnailGenerator`) is not implemented (wontfix):
+///   it reports "unavailable" and the Executor falls back to the built-in
+///   generator.
 #[derive(Clone, Debug)]
 pub struct OsBackends {
     #[cfg(unix)]
@@ -220,6 +226,9 @@ impl OsBackends {
         if self.freedesktop.is_available() {
             return vec![OsThumbnailer::Freedesktop];
         }
+        #[cfg(windows)]
+        return vec![OsThumbnailer::WindowsShell];
+        #[cfg(not(windows))]
         Vec::new()
     }
 
@@ -229,6 +238,8 @@ impl OsBackends {
         match which {
             #[cfg(unix)]
             OsThumbnailer::Freedesktop => self.freedesktop.thumbnail(path, bucket),
+            #[cfg(windows)]
+            OsThumbnailer::WindowsShell => windows_shell::thumbnail(path, bucket),
             _ => {
                 let _ = (path, bucket);
                 None
@@ -621,6 +632,15 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_lists_the_shell_thumbnailer() {
+        assert_eq!(
+            OsBackends::from_env().available(),
+            vec![OsThumbnailer::WindowsShell]
+        );
+    }
+
     const MB: u64 = 1 << 20;
     const WAIT: Duration = Duration::from_secs(10);
 
@@ -653,7 +673,7 @@ pub(crate) mod tests {
     }
 
     fn at(secs: u64) -> Option<SystemTime> {
-        Some(UNIX_EPOCH + Duration::new(secs, 7))
+        Some(UNIX_EPOCH + Duration::new(secs, 100))
     }
 
     fn local(path: &str, size: u64) -> Request {
@@ -1032,7 +1052,6 @@ pub(crate) mod tests {
         assert_eq!(Fake::count(&none.built_in), 1);
     }
 
-    #[cfg_attr(windows, ignore = "content-access/13: Windows thumbnail backend")]
     #[test]
     fn cache_is_keyed_by_bucket_size_and_modification_time() {
         let dir = tempfile::tempdir().unwrap();
@@ -1046,7 +1065,7 @@ pub(crate) mod tests {
         ex.thumbnail(&newer, 128);
         // only the nanoseconds differ
         let mut nanos = r.clone();
-        nanos.modified = Some(UNIX_EPOCH + Duration::new(1, 8));
+        nanos.modified = Some(UNIX_EPOCH + Duration::new(1, 200));
         ex.thumbnail(&nanos, 128);
         let mut bigger = r.clone();
         bigger.size = Some(6);

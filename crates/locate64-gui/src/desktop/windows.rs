@@ -9,22 +9,16 @@
 use super::os_appearance;
 use super::{DesktopPlatform, PlatformError};
 use crate::icons::{IconImage, IconTarget, TypeKey};
+use crate::win32::{Bitmap, ComPtr, ComScope, bitmap_bgra, bitmap_pixels, shell_text, wide_path};
 use locate64_core::settings_window::ColorScheme;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION, ERROR_PATH_NOT_FOUND,
     GetLastError, GlobalFree, HANDLE,
 };
-use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
-    GetObjectW, HBITMAP, ReleaseDC,
-};
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
-use windows_sys::Win32::System::Com::{
-    COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
-};
+use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
@@ -99,27 +93,8 @@ impl DesktopPlatform for WindowsPlatform {
     }
 }
 
-/// Keeps COM initialised on this thread for the shell calls that need it.
-struct ComScope(bool);
-
-impl ComScope {
-    fn enter() -> ComScope {
-        // SAFETY: plain FFI; paired with `CoUninitialize` in `drop` when it succeeded.
-        let hr = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
-        // S_OK and S_FALSE both count a reference; a thread already in another
-        // apartment model (RPC_E_CHANGED_MODE, negative) keeps what it has.
-        ComScope(hr >= 0)
-    }
-}
-
-impl Drop for ComScope {
-    fn drop(&mut self) {
-        if self.0 {
-            // SAFETY: balances the successful `CoInitializeEx` of `enter`.
-            unsafe { CoUninitialize() };
-        }
-    }
-}
+/// Largest icon side read back from the shell's image lists.
+const MAX_ICON_SIDE: i32 = 1024;
 
 const SHIL_EXTRALARGE: i32 = 2;
 const SHIL_JUMBO: i32 = 4;
@@ -241,23 +216,16 @@ fn list_icon(which: i32, index: i32) -> Option<IconImage> {
     if hr < 0 || list.is_null() {
         return None;
     }
+    let list = ComPtr::new(list);
     // IImageList vtable: IUnknown (0..=2), then Add .. Remove (3..=9), GetIcon.
     type GetIcon = unsafe extern "system" fn(*mut std::ffi::c_void, i32, u32, *mut HICON) -> i32;
-    type Release = unsafe extern "system" fn(*mut std::ffi::c_void) -> u32;
-    // SAFETY: `list` is a live COM object whose first field is its vtable.
-    let (get_icon, release) = unsafe {
-        let vtable = *(list as *const *const usize);
-        (
-            std::mem::transmute::<usize, GetIcon>(*vtable.add(10)),
-            std::mem::transmute::<usize, Release>(*vtable.add(2)),
-        )
-    };
+    // SAFETY: slot 10 of IImageList is GetIcon.
+    let get_icon = unsafe { list.slot::<GetIcon>(10) };
     let mut icon: HICON = null_mut();
     const ILD_TRANSPARENT: u32 = 1;
     // SAFETY: `list` is live; `icon` receives an icon we destroy below.
-    let hr = unsafe { get_icon(list, index, ILD_TRANSPARENT, &mut icon) };
-    // SAFETY: balances the reference `SHGetImageList` gave us.
-    unsafe { release(list) };
+    let hr = unsafe { get_icon(list.as_ptr(), index, ILD_TRANSPARENT, &mut icon) };
+    drop(list);
     if hr < 0 || icon.is_null() {
         return None;
     }
@@ -265,54 +233,6 @@ fn list_icon(which: i32, index: i32) -> Option<IconImage> {
     // SAFETY: `icon` is ours (from `GetIcon`) and no longer used.
     unsafe { DestroyIcon(icon) };
     image
-}
-
-/// Owns a GDI bitmap handle.
-struct Bitmap(HBITMAP);
-
-impl Drop for Bitmap {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: the handle came from `GetIconInfo` and is deleted once.
-            unsafe { DeleteObject(self.0) };
-        }
-    }
-}
-
-/// Reads `bitmap` as top-down 32-bit BGRA, `width` x `height` pixels.
-fn bitmap_bgra(bitmap: HBITMAP, width: i32, height: i32) -> Option<Vec<u8>> {
-    // SAFETY: plain data.
-    let mut header: BITMAPINFO = unsafe { std::mem::zeroed() };
-    header.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: width,
-        biHeight: -height,
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB,
-        // SAFETY: BITMAPINFOHEADER is plain data.
-        ..unsafe { std::mem::zeroed() }
-    };
-    let mut pixels = vec![0u8; width as usize * height as usize * 4];
-    // SAFETY: the screen DC is released below; `pixels` holds width*height*4 bytes.
-    let rows = unsafe {
-        let dc = GetDC(null_mut());
-        if dc.is_null() {
-            return None;
-        }
-        let rows = GetDIBits(
-            dc,
-            bitmap,
-            0,
-            height as u32,
-            pixels.as_mut_ptr().cast(),
-            &mut header,
-            DIB_RGB_COLORS,
-        );
-        ReleaseDC(null_mut(), dc);
-        rows
-    };
-    (rows == height).then_some(pixels)
 }
 
 /// An icon as straight RGBA. Icons with a real alpha channel use it; older
@@ -325,29 +245,15 @@ fn icon_pixels(icon: HICON) -> Option<IconImage> {
         return None;
     }
     // Both bitmaps are ours to delete, on every path.
-    let color = Bitmap(info.hbmColor);
-    let mask = Bitmap(info.hbmMask);
-    if color.0.is_null() {
+    let color = Bitmap::new(info.hbmColor);
+    let mask = Bitmap::new(info.hbmMask);
+    if color.handle().is_null() {
         return None; // a monochrome cursor-style icon
     }
-    // SAFETY: plain data.
-    let mut bm: BITMAP = unsafe { std::mem::zeroed() };
-    // SAFETY: `bm` is the BITMAP the call fills.
-    let got = unsafe {
-        GetObjectW(
-            color.0,
-            std::mem::size_of::<BITMAP>() as i32,
-            (&mut bm as *mut BITMAP).cast(),
-        )
-    };
-    let (width, height) = (bm.bmWidth, bm.bmHeight);
-    if got == 0 || width <= 0 || height <= 0 || width > 1024 || height > 1024 {
-        return None;
-    }
-    let mut bgra = bitmap_bgra(color.0, width, height)?;
+    let (width, height, mut bgra) = bitmap_pixels(color.handle(), MAX_ICON_SIDE)?;
     if bgra.chunks(4).all(|p| p[3] == 0) {
-        let mask_bgra = (!mask.0.is_null())
-            .then(|| bitmap_bgra(mask.0, width, height))
+        let mask_bgra = (!mask.handle().is_null())
+            .then(|| bitmap_bgra(mask.handle(), width, height))
             .flatten();
         for (i, p) in bgra.chunks_mut(4).enumerate() {
             let opaque = mask_bgra.as_ref().is_none_or(|m| m[i * 4] == 0);
@@ -380,49 +286,6 @@ fn check_exists(path: &Path) -> Result<(), PlatformError> {
             std::io::ErrorKind::PermissionDenied => PlatformError::PermissionDenied,
             _ => PlatformError::Failed,
         })
-}
-
-/// The path as the shell wants it, UTF-16 without a terminator: backslash
-/// separators (it does not always accept `/`), and no `\\?\` prefix
-/// (`\\?\UNC\server` becomes `\\server`).
-fn shell_text(path: &Path) -> Vec<u16> {
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .map(|c| {
-            if c == u16::from(b'/') {
-                u16::from(b'\\')
-            } else {
-                c
-            }
-        })
-        .collect();
-    let starts = |prefix: &str| {
-        let p: Vec<u16> = prefix.encode_utf16().collect();
-        wide.len() >= p.len()
-            && String::from_utf16_lossy(&wide[..p.len()]).eq_ignore_ascii_case(prefix)
-    };
-    if starts("\\\\?\\UNC\\") {
-        let mut out: Vec<u16> = "\\\\".encode_utf16().collect();
-        out.extend_from_slice(&wide[8..]);
-        out
-    } else if starts("\\\\?\\")
-        && wide.len() >= 6
-        && char::from_u32(u32::from(wide[4])).is_some_and(|c| c.is_ascii_alphabetic())
-        && wide[5] == u16::from(b':')
-    {
-        // Only a drive path (`\\?\C:\`): `\\?\Volume{..}` and the like stay as they are.
-        wide[4..].to_vec()
-    } else {
-        wide
-    }
-}
-
-/// [`shell_text`], NUL-terminated.
-fn wide_path(path: &Path) -> Vec<u16> {
-    let mut wide = shell_text(path);
-    wide.push(0);
-    wide
 }
 
 fn win_error(code: u32) -> PlatformError {

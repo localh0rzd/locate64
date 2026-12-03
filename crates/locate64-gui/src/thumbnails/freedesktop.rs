@@ -22,7 +22,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// How long a `.thumbnailer` may run before its process group is killed.
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_TIMEOUT: Duration = super::OS_THUMBNAIL_TIMEOUT;
 
 /// A thumbnail bigger than this is not read (cache file or thumbnailer output).
 const MAX_PNG_BYTES: u64 = 16 << 20;
