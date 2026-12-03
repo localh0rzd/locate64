@@ -21,7 +21,6 @@ base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "unstable-locales"] }
 clap = { version = "4.6.8", features = ["derive"] }
 gethostname = "1.1.0"
-keyring-core = "1"
 # The built-in thumbnail generator (image and SVG decoders) is the core `content` one.
 locate64-core = { path = "../locate64-core", features = ["content"] }
 rand = "0.10.4"
@@ -65,6 +64,8 @@ rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] 
 zbus = "5.19.0"
 # "Copy as file": offers text/uri-list and gnome-copied-files on Wayland (already in the tree through arboard).
 wl-clipboard-rs = "0.9.5"
+# Only the Linux keychain backend uses it so far (Windows and macOS: settings-window/16).
+keyring-core = "1"
 zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
 
 [dev-dependencies]

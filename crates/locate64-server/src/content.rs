@@ -775,6 +775,8 @@ fn open_entry(
     })
 }
 
+// `open_beneath` (the only producer of `Refused`/`Io`) is unix only
+#[cfg_attr(not(unix), allow(dead_code))]
 enum OpenFailure {
     /// A component does not exist.
     Missing,
@@ -789,6 +791,7 @@ enum OpenFailure {
 
 /// Whether a directory on another filesystem than the Root's is out of the
 /// Root: the scan does not descend into one when `one_filesystem` is set.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn leaves_root_filesystem(one_filesystem: bool, root_device: u64, directory_device: u64) -> bool {
     one_filesystem && root_device != directory_device
 }

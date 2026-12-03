@@ -1032,6 +1032,7 @@ pub(crate) mod tests {
         assert_eq!(Fake::count(&none.built_in), 1);
     }
 
+    #[cfg_attr(windows, ignore = "content-access/13: Windows thumbnail backend")]
     #[test]
     fn cache_is_keyed_by_bucket_size_and_modification_time() {
         let dir = tempfile::tempdir().unwrap();

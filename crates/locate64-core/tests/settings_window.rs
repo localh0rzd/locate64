@@ -1,3 +1,4 @@
+use crate::common;
 use locate64_core::settings_window::{
     ConnectionFailure, ConnectionInfo, ConnectionStatus, DatabaseRowId, FieldId, MessageArg,
     Platform, RevokeFailure, Secret, SettingsWindow, SettingsWindowCommand as Cmd,
@@ -22,7 +23,7 @@ scan_path = "/home/me/docs"
 "#;
 
 fn window(doc: &str) -> SettingsWindow {
-    SettingsWindow::new(doc, Platform::default()).unwrap()
+    SettingsWindow::new(&common::portable_roots(doc), Platform::default()).unwrap()
 }
 
 /// The row id of the Database that is called `name` right now.
@@ -53,6 +54,10 @@ fn names(w: &SettingsWindow) -> Vec<String> {
     w.view().databases.iter().map(|d| d.name.clone()).collect()
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn applying_a_rename_keeps_comments_order_and_unknown_keys() {
     let mut w = window(DOC);
@@ -119,6 +124,10 @@ fn validation_reports_what_the_config_module_reports() {
     assert!(!view.apply_enabled);
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn renames_can_swap_names() {
     let mut w = window(DOC);
@@ -171,6 +180,10 @@ scan_path = "/c"
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn renaming_works_when_databases_is_an_inline_table() {
     let doc = "databases = { media = { roots = [{ scan_path = \"/m\" }] }, docs = { roots = [{ scan_path = \"/d\" }] } }\n";
@@ -201,7 +214,7 @@ fn platform(keychain: bool) -> Platform {
 }
 
 fn with_keychain(keychain: bool) -> SettingsWindow {
-    SettingsWindow::new(DOC, platform(keychain)).unwrap()
+    SettingsWindow::new(&common::portable_roots(DOC), platform(keychain)).unwrap()
 }
 
 fn sign_in_to(w: &mut SettingsWindow, url: &str, password: &str) {
@@ -318,6 +331,10 @@ fn the_token_name_includes_the_device_name_when_given() {
     assert_eq!(token_name, "locate64 (laptop)");
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn successful_sign_in_stores_the_token_in_the_keychain_and_writes_the_server_entry() {
     let mut w = with_keychain(true);
@@ -527,6 +544,10 @@ fn connection_test_shows_reachability_version_and_user() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn removing_a_server_asks_revokes_then_cleans_up_once_the_revoke_is_answered() {
     for keychain in [true, false] {
@@ -729,7 +750,7 @@ fn signing_in_to_a_signed_out_server_sends_no_revoke() {
 #[test]
 fn servers_can_be_added_to_an_inline_servers_table() {
     let doc = format!("servers = {{ \"http://old\" = {{ username = \"bob\" }} }}\n{DOC}");
-    let mut w = SettingsWindow::new(&doc, platform(true)).unwrap();
+    let mut w = SettingsWindow::new(&common::portable_roots(&doc), platform(true)).unwrap();
     sign_in(&mut w, "pw");
     w.drain_commands();
     signed_in(&mut w);
@@ -898,7 +919,7 @@ fn signing_in_again_with_another_storage_deletes_the_old_secret() {
     let doc = format!(
         "{DOC}\n[servers.\"{URL}\"]\nusername = \"alice\"\ntoken_id = 7\ntoken_storage = \"file\"\n"
     );
-    let mut w = SettingsWindow::new(&doc, platform(true)).unwrap();
+    let mut w = SettingsWindow::new(&common::portable_roots(&doc), platform(true)).unwrap();
     sign_in(&mut w, "pw");
     w.drain_commands();
     signed_in_with(&mut w, 8, "new");
@@ -962,7 +983,7 @@ fn servers_show_and_old_tokens_are_revoked_even_when_a_database_is_invalid() {
     let doc = format!(
         "{DOC}\n[databases.bad]\ntransform = \"bogus\"\n\n[servers.\"{URL}\"]\nusername = \"alice\"\ntoken_id = 7\n"
     );
-    let mut w = SettingsWindow::new(&doc, platform(true)).unwrap();
+    let mut w = SettingsWindow::new(&common::portable_roots(&doc), platform(true)).unwrap();
     assert_eq!(servers_of(&w), [(URL.to_string(), true)]);
     sign_in(&mut w, "pw");
     w.drain_commands();
@@ -1245,6 +1266,10 @@ fn close_answers_without_a_pending_close_are_ignored() {
     assert!(w.view().dirty);
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn a_reload_while_clean_updates_the_view_silently() {
     let mut w = window(DOC);
@@ -1293,6 +1318,10 @@ fn a_reload_of_what_was_just_written_is_not_an_external_change() {
     assert!(w.view().dirty);
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn a_reload_while_dirty_asks_and_reloading_discards_the_edits() {
     let mut w = window(DOC);
@@ -1335,6 +1364,10 @@ fn overwriting_keeps_the_edits_and_the_next_apply_writes_them() {
     assert!(text.contains("future_key = \"kept\""));
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn a_newer_external_change_replaces_the_pending_one() {
     let mut w = window(DOC);
@@ -1491,6 +1524,10 @@ fn closing_for_good_drops_a_pending_external_change_and_report() {
     assert_eq!(view.external_config_error, None);
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn a_reload_makes_a_failing_write_in_flight_stop_restoring_its_snapshot() {
     let mut w = window(DOC);

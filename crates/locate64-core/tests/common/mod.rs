@@ -142,3 +142,19 @@ pub fn until(what: &str, mut cond: impl FnMut() -> bool) {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
 }
+
+/// Makes the POSIX scan paths of a config fixture (`scan_path = "/data"`) absolute
+/// on Windows too, by putting a drive in front. Elsewhere the text is unchanged.
+/// Only the config text a test loads is changed: texts the test builds for
+/// itself, and what it asserts about paths, keep the POSIX form.
+pub fn portable_roots(doc: &str) -> String {
+    if !cfg!(windows) {
+        return doc.to_string();
+    }
+    ["\"", "'"]
+        .iter()
+        .flat_map(|q| {
+            ["scan_path = ", "scan_path="].map(move |k| (format!("{k}{q}/"), format!("{k}{q}C:/")))
+        })
+        .fold(doc.to_string(), |d, (from, to)| d.replace(&from, &to))
+}

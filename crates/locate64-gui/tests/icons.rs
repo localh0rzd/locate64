@@ -3,7 +3,9 @@
 
 use locate64_gui::desktop::{DesktopPlatform, PlatformError};
 use locate64_gui::icons::{IconImage, IconRequest, IconService, IconTarget, TypeKey};
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

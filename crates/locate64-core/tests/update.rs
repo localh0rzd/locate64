@@ -17,6 +17,13 @@ fn setup() -> Setup {
     }
 }
 
+/// A path as TOML text: forward slashes, so one kind of separator and no escapes.
+fn fwd(p: &Path) -> String {
+    p.display()
+        .to_string()
+        .replace(std::path::MAIN_SEPARATOR, "/")
+}
+
 fn toml_for(scan: &Path, published: Option<&str>, exclude: &[&str], one_fs: bool) -> String {
     let published = published
         .map(|p| format!("published_path = '{p}'\n"))
@@ -28,7 +35,7 @@ fn toml_for(scan: &Path, published: Option<&str>, exclude: &[&str], one_fs: bool
         .join(", ");
     format!(
         "[databases.test]\none_filesystem = {one_fs}\n[[databases.test.roots]]\nscan_path = '{}'\n{published}exclude = [{exclude}]\n",
-        scan.display()
+        fwd(scan)
     )
 }
 
@@ -400,7 +407,7 @@ fn toml_roots(roots: &[(&Path, &str, &[&str])]) -> String {
             .join(", ");
         out += &format!(
             "[[databases.test.roots]]\nscan_path = '{}'\npublished_path = '{published}'\nexclude = [{ex}]\n",
-            scan.display()
+            fwd(scan)
         );
     }
     out
@@ -563,7 +570,7 @@ fn entries_after_update(toml_head: &str, root_extra: &str, s: &Setup) -> Vec<Str
     fs::write(t.join("a/own.tmp"), b"x").unwrap();
     let toml = format!(
         "{toml_head}[databases.test]\n[[databases.test.roots]]\nscan_path = '{}'\n{root_extra}",
-        t.display()
+        fwd(t)
     );
     let report = run_update(s, &toml).unwrap();
     let index = Index::open(report.index_path()).unwrap();
@@ -612,8 +619,8 @@ fn the_global_list_applies_to_every_root_of_every_database() {
         "exclude = ['node_modules/']\n\
          [databases.test]\n[[databases.test.roots]]\nscan_path = '{}'\n\
          [databases.second]\n[[databases.second.roots]]\nscan_path = '{}'\n",
-        s.tree.path().display(),
-        other.path().display()
+        fwd(s.tree.path()),
+        fwd(other.path())
     );
     let config = Config::parse(&toml).unwrap();
     for (name, t) in [("test", s.tree.path()), ("second", other.path())] {
@@ -654,8 +661,8 @@ fn report_sums_excluded_directories_over_roots() {
     fs::create_dir_all(b.join("skipme2")).unwrap();
     let toml = format!(
         "[databases.test]\n[[databases.test.roots]]\nscan_path = '{}'\nexclude = ['skipme']\n[[databases.test.roots]]\nscan_path = '{}'\nexclude = ['skipme', 'skipme2']\n",
-        a.display(),
-        b.display()
+        fwd(&a),
+        fwd(&b)
     );
     assert_eq!(run_update(&s, &toml).unwrap().excluded_dirs(), 3);
 }

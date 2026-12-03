@@ -308,6 +308,10 @@ fn errors_of(body: &Value) -> Vec<String> {
         .collect()
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[tokio::test]
 async fn the_admin_creates_a_database_with_roots_and_sees_it_listed() {
     let h = harness().await;
@@ -365,6 +369,10 @@ async fn the_admin_creates_a_database_with_roots_and_sees_it_listed() {
     assert_eq!(s, 409);
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[tokio::test]
 async fn invalid_databases_are_rejected_with_field_level_errors() {
     let h = harness().await;
@@ -407,6 +415,10 @@ async fn invalid_databases_are_rejected_with_field_level_errors() {
     assert_eq!(names(&list), ["main", "other", "fresh"]);
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[tokio::test]
 async fn the_admin_edits_a_database_and_its_roots() {
     let h = harness().await;
@@ -508,6 +520,10 @@ async fn the_admin_edits_a_database_and_its_roots() {
     assert_eq!(s, 404);
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[tokio::test]
 async fn deleting_a_database_removes_it_its_index_and_the_rules_naming_it() {
     let h = harness().await;
@@ -547,6 +563,10 @@ async fn deleting_a_database_removes_it_its_index_and_the_rules_naming_it() {
     assert_eq!(h.search_total(&h.admin, "db:main").await, 0);
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[tokio::test]
 async fn a_stale_index_left_in_the_data_directory_does_not_come_back_with_a_new_database() {
     let h = harness().await;
@@ -583,6 +603,10 @@ async fn a_delete_that_cannot_move_the_index_aside_leaves_the_database_intact() 
     assert!(names(&h.list(&h.admin).await).contains(&"other"));
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[tokio::test]
 async fn schedules_with_non_ascii_text_are_field_errors_not_crashes() {
     let h = harness().await;
@@ -599,6 +623,10 @@ async fn schedules_with_non_ascii_text_are_field_errors_not_crashes() {
     }
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[tokio::test]
 async fn a_published_path_used_by_two_roots_is_reported_on_the_second() {
     let h = harness().await;
@@ -813,6 +841,10 @@ async fn suggested_remap_rules_survive_editing_the_definition() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[tokio::test]
 async fn schedule_intervals_are_capped_at_a_year() {
     let h = harness().await;
@@ -872,6 +904,10 @@ fn write_tombstones(dir: &Path, name: &str) -> [std::path::PathBuf; 2] {
     [a, b]
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[tokio::test]
 async fn leftover_delete_tombstones_are_swept_at_startup_and_on_create() {
     let state = tempfile::tempdir().unwrap();

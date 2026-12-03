@@ -100,8 +100,10 @@ mod tests {
     #[test]
     fn a_named_helper_takes_the_arguments_directly() {
         let log: crate::LogSink = std::sync::Arc::new(|_: &str| {});
-        let renderer = probe("/bin/sh", &log).unwrap();
-        assert_eq!((renderer.program, renderer.mode), ("/bin/sh".into(), None));
+        // any program that exists on every OS: the test binary itself
+        let exe = std::env::current_exe().unwrap();
+        let renderer = probe(exe.to_str().unwrap(), &log).unwrap();
+        assert_eq!((renderer.program, renderer.mode), (exe, None));
         assert_eq!(probe("/nonexistent/render", &log), None);
     }
 }

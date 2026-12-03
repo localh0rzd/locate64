@@ -3,7 +3,9 @@
 //! each runs with an empty environment, in its own process group, and is
 //! killed and reaped at the deadline.
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::Instant;
 
 /// Whether `path` is a regular file somebody may execute.
 fn is_executable(path: &std::path::Path) -> bool {

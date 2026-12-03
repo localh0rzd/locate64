@@ -140,8 +140,11 @@ fn update_named_database_only_touches_that_database() {
         stderr(&out)
     );
     // The hint repeats the paths the user gave.
+    // (the hint quotes a path that needs it: on Windows, every path)
+    let config = env.config_path().display().to_string();
     assert!(
-        stderr(&out).contains(&format!("--config {}", env.config_path().display())),
+        stderr(&out).contains(&format!("--config {config}"))
+            || stderr(&out).contains(&format!("--config '{config}'")),
         "{}",
         stderr(&out)
     );
@@ -236,6 +239,7 @@ fn update_refuses_while_locked_unless_wait_is_given() {
 
 /// Polls `cond` every few ms until it holds; fails the test after 10 s.
 /// Costs nothing when it passes: it only bounds a failure.
+#[cfg(unix)]
 fn until(what: &str, mut cond: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !cond() {
@@ -464,6 +468,10 @@ fn each_convenience_flag_gives_the_same_hits_as_the_equivalent_query_text() {
     }
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "file names with a quote or a backslash are not allowed on Windows"
+)]
 #[test]
 fn flag_values_with_spaces_quotes_and_backslashes_are_quoted_in_the_translated_query() {
     let env = Env::new();
@@ -504,6 +512,10 @@ fn several_db_flags_are_alternatives() {
     assert!(!stdout(&out).contains("third"));
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "a file name with a newline is not allowed on Windows"
+)]
 #[test]
 fn nul_output_survives_names_with_newlines() {
     let env = Env::new();
@@ -630,15 +642,15 @@ fn sort_reverse_limit_and_count() {
     let env = Env::new();
     populate(&env);
     env.write_config_and_update();
-    let out = env.run(&["search", "mkv", "--sort", "size", "--reverse", "-n", "1"]);
+    let out = env.run(&["search", ".mkv", "--sort", "size", "--reverse", "-n", "1"]);
     assert_eq!(lines(&env, &out), ["/movie.mkv"]);
-    let out = env.run(&["search", "mkv", "--sort", "size"]);
+    let out = env.run(&["search", ".mkv", "--sort", "size"]);
     assert_eq!(lines(&env, &out), ["/sub/clip.mkv", "/movie.mkv"]);
 
-    let out = env.run(&["search", "mkv", "--count"]);
+    let out = env.run(&["search", ".mkv", "--count"]);
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(stdout(&out), "2\n");
-    let out = env.run(&["search", "zzz", "--count"]);
+    let out = env.run(&["search", "zzz.nothing", "--count"]);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(stdout(&out), "0\n");
 }
@@ -922,6 +934,10 @@ fn serve_starts_from_the_environment_alone_and_answers_healthz() {
     assert!(reply.starts_with("HTTP/1.1 200"), "{line} / {reply}");
 }
 
+// unix only: elsewhere the data dir default is the platform one (`%APPDATA%` on
+// Windows), which `XDG_DATA_HOME` does not redirect, so a run would write into
+// the real user's directory.
+#[cfg(unix)]
 #[test]
 fn serve_defaults_to_its_own_subdirectory_of_the_data_dir() {
     use std::io::{BufRead, BufReader};
@@ -1175,6 +1191,9 @@ fn healthcheck_exits_1_for_unusable_settings_or_a_bad_url() {
 
 /// The Server re-runs its own executable as the SVG renderer, so the
 /// shipped binary carries that hidden mode (and does not list it).
+// unix only: the Server serves content (and renders SVG) only on unix
+// (content-access/11).
+#[cfg(unix)]
 #[test]
 fn the_binary_renders_an_svg_in_its_hidden_mode() {
     use std::io::Write;

@@ -237,6 +237,10 @@ async fn an_environment_admin_password_works_without_setup_and_beats_the_seed_fi
     assert_eq!(s.sign_in("from-file").await.status(), 401);
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[tokio::test]
 async fn the_seed_file_alone_can_set_everything() {
     let state = tempfile::tempdir().unwrap();
@@ -261,6 +265,10 @@ async fn the_seed_file_alone_can_set_everything() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[tokio::test]
 async fn environment_variables_replace_or_override_each_seed_setting() {
     let state = tempfile::tempdir().unwrap();
@@ -533,6 +541,10 @@ fn invalid_config_is_a_startup_error_naming_the_entity_and_the_problem() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[tokio::test]
 async fn applying_the_same_seed_twice_changes_nothing_and_edits_are_applied() {
     let state = tempfile::tempdir().unwrap();
@@ -661,6 +673,10 @@ fn entry(list: &Value, name: &str) -> Value {
         .clone()
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[tokio::test]
 async fn databases_report_whether_the_seed_file_or_an_environment_variable_manages_them() {
     let state = tempfile::tempdir().unwrap();
@@ -699,6 +715,10 @@ async fn databases_report_whether_the_seed_file_or_an_environment_variable_manag
     assert_eq!(entry(&dbs, "byhand")["managed_by"], Value::Null);
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[tokio::test]
 async fn a_schedule_is_managed_only_when_the_seed_states_it() {
     let state = tempfile::tempdir().unwrap();
@@ -941,6 +961,10 @@ fn an_invalid_environment_pattern_stops_the_server_naming_it() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[tokio::test]
 async fn a_seeded_root_can_opt_out_of_the_global_list() {
     let state = tempfile::tempdir().unwrap();

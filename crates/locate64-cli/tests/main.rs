@@ -3,4 +3,9 @@
 
 mod cli;
 mod remote;
+// Fakes `systemctl`/`crontab`/`schtasks` with shell scripts on PATH, so unix only;
+// `schedule_windows` runs the real Task Scheduler.
+#[cfg(unix)]
 mod schedule;
+#[cfg(windows)]
+mod schedule_windows;

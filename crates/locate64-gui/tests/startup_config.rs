@@ -11,9 +11,11 @@ fn with_file(text: &str) -> (tempfile::TempDir, std::path::PathBuf) {
 
 #[test]
 fn a_valid_file_loads() {
-    let (_dir, path) = with_file(
-        "[databases.docs]\nroots = [{ scan_path = \"/srv\", published_path = \"/srv\" }]\n",
-    );
+    // a drive makes the POSIX-style root absolute on Windows too
+    let drive = if cfg!(windows) { "C:" } else { "" };
+    let (_dir, path) = with_file(&format!(
+        "[databases.docs]\nroots = [{{ scan_path = \"{drive}/srv\", published_path = \"{drive}/srv\" }}]\n"
+    ));
     match startup_config(&path) {
         StartupConfig::Loaded(config) => assert_eq!(config.databases().len(), 1),
         other => panic!("{other:?}"),

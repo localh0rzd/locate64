@@ -997,6 +997,10 @@ mod end_to_end {
         )
     }
 
+    #[cfg_attr(
+        windows,
+        ignore = "content-access/11: Windows content open (file bodies unavailable)"
+    )]
     #[test]
     fn text_archive_image_and_binary_preview_the_same_from_the_server_and_from_disk() {
         let w = world();
@@ -1016,6 +1020,10 @@ mod end_to_end {
         }
     }
 
+    #[cfg_attr(
+        windows,
+        ignore = "content-access/11: Windows content open (file bodies unavailable)"
+    )]
     #[test]
     fn the_server_bodies_are_the_expected_ones_not_just_equal_failures() {
         let w = world();

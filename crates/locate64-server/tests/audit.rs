@@ -589,6 +589,10 @@ async fn an_empty_user_patch_leaves_no_record() {
     assert!(h.records("user.change").is_empty());
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[tokio::test]
 async fn database_and_root_changes_are_audited() {
     let h = harness(8).await;

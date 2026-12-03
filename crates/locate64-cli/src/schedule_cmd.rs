@@ -12,6 +12,9 @@ use locate64_core::settings_window::{
     parse_every as parse_every_core,
 };
 
+/// The `Last Result` of a task that never ran (0x41303).
+const SCHED_S_TASK_HAS_NOT_RUN: &str = "267011";
+
 pub fn parse_daily(text: &str) -> Result<ScheduleSetting, String> {
     parse_daily_core(text).map_err(|_| format!("`{text}` is not a time like 03:00"))
 }
@@ -982,14 +985,22 @@ impl Scheduler for TaskScheduler {
             let (_, rest) = text.split_once("locate64-schedule: ")?;
             Some(rest.split('<').next()?.to_string())
         });
+        // a task that never ran shows 30/11/1999 and SCHED_S_TASK_HAS_NOT_RUN
+        let never_ran = field("Last Result").as_deref() == Some(SCHED_S_TASK_HAS_NOT_RUN);
         let state = match (field("Status"), field("Last Result")) {
-            (Some(state), Some(code)) => Some(format!("{state} (last result {code})")),
+            (Some(state), Some(code)) if !never_ran => {
+                Some(format!("{state} (last result {code})"))
+            }
             (state, _) => state,
         };
         Ok(Some(TimerStatus {
             schedule,
             state,
-            last_run: field("Last Run Time"),
+            last_run: if never_ran {
+                None
+            } else {
+                field("Last Run Time")
+            },
             next_run: field("Next Run Time"),
         }))
     }

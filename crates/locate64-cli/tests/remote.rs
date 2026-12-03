@@ -21,8 +21,8 @@ struct World {
     data: TempDir,
     cfg: TempDir,
     state: TempDir,
-    /// The client's cache directory (`XDG_CACHE_HOME`): Chunk stores and
-    /// Synced-index state.
+    /// The client's cache directory (`XDG_CACHE_HOME`, and `locate64/sync` in it
+    /// as `LOCATE64_SYNC_DIR`): Chunk stores and Synced-index state.
     cache: TempDir,
     /// Never updated: a Database without an Index, on both sides.
     empty: TempDir,
@@ -211,6 +211,8 @@ impl World {
             .args(args)
             .env("LOCATE64_RUNTIME_DIR", self.data.path().join("run"))
             .env("XDG_CACHE_HOME", self.cache.path())
+            // the platform cache dir ignores XDG_CACHE_HOME on Windows
+            .env("LOCATE64_SYNC_DIR", self.cache.path().join("locate64/sync"))
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -415,18 +417,18 @@ fn a_streaming_response_is_sorted_by_the_client() {
 fn later_pages_are_fetched_for_a_big_result_and_a_limit_stops_early() {
     let w = World::start_with(Tls::Off, Duration::from_secs(3600), 1100);
     assert_eq!(w.login(&w.http_url(), &[]).status.code(), Some(0));
-    let all = w.run(&["remote", "search", "dat", "-0"], None);
+    let all = w.run(&["remote", "search", ".dat", "-0"], None);
     assert_eq!(all.status.code(), Some(0), "{}", stderr(&all));
     let text = stdout(&all);
     let paths: Vec<&str> = text.split_terminator('\0').collect();
     assert_eq!(paths.len(), 1100);
     assert!(paths[1099].ends_with("bulk/f01099.dat"), "{}", paths[1099]);
-    let local = w.run(&["search", "dat", "-0"], None);
+    let local = w.run(&["search", ".dat", "-0"], None);
     assert_eq!(stdout(&all), stdout(&local));
 
-    let some = w.run(&["remote", "search", "dat", "-n", "1005"], None);
+    let some = w.run(&["remote", "search", ".dat", "-n", "1005"], None);
     assert_eq!(stdout(&some).lines().count(), 1005);
-    let count = w.run(&["remote", "search", "dat", "--count"], None);
+    let count = w.run(&["remote", "search", ".dat", "--count"], None);
     assert_eq!(stdout(&count), "1100\n");
 }
 
@@ -1016,6 +1018,10 @@ impl World {
     }
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/01: a Server on Windows exports no entries for a Windows Root"
+)]
 #[test]
 fn remote_sync_fetches_then_reuses_everything_and_search_uses_the_synced_index_with_the_server_stopped()
  {
@@ -1068,6 +1074,10 @@ fn remote_sync_fetches_then_reuses_everything_and_search_uses_the_synced_index_w
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/01: a Server on Windows exports no entries for a Windows Root"
+)]
 #[test]
 fn a_named_database_is_synced_without_a_mark_and_a_wrong_name_fails() {
     let w = World::start(Tls::Off, Duration::from_secs(3600));
@@ -1100,6 +1110,10 @@ fn the_folded_names_option_is_read_from_the_config_and_the_sync_works() {
     assert!(counts(&stdout(&out)).0 > 0);
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/01: a Server on Windows exports no entries for a Windows Root"
+)]
 #[test]
 fn two_servers_and_two_users_never_share_state_and_forget_removes_the_index_and_its_chunks() {
     let w = World::start(Tls::Off, Duration::from_secs(3600));
@@ -1159,6 +1173,10 @@ fn two_servers_and_two_users_never_share_state_and_forget_removes_the_index_and_
     assert_eq!(w.chunk_files(), 0);
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/01: a Server on Windows exports no entries for a Windows Root"
+)]
 #[test]
 fn two_databases_of_one_server_share_chunks_and_forgetting_one_keeps_the_shared_ones() {
     let mut w = World::start(Tls::Off, Duration::from_secs(3600));
@@ -1200,6 +1218,10 @@ fn two_databases_of_one_server_share_chunks_and_forgetting_one_keeps_the_shared_
     assert!(stderr(&out).contains("empty"), "{}", stderr(&out));
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/01: a Server on Windows exports no entries for a Windows Root"
+)]
 #[test]
 fn withdrawn_access_deletes_the_synced_index_and_its_chunks() {
     let w = World::start(Tls::Off, Duration::from_secs(3600));
@@ -1329,6 +1351,10 @@ fn chunk_stores(w: &World) -> Vec<PathBuf> {
         .collect()
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/01: a Server on Windows exports no entries for a Windows Root"
+)]
 #[test]
 fn search_reads_the_assembled_index_file_and_needs_the_chunks_only_to_make_it_again() {
     let w = World::start(Tls::Off, Duration::from_secs(3600));
@@ -1388,6 +1414,10 @@ fn search_reads_the_assembled_index_file_and_needs_the_chunks_only_to_make_it_ag
     assert!(w.index_files().is_empty());
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/01: a Server on Windows exports no entries for a Windows Root"
+)]
 #[test]
 fn a_synced_index_of_a_newer_build_is_left_alone_with_the_way_out_named() {
     let w = World::start(Tls::Off, Duration::from_secs(3600));

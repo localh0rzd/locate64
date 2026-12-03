@@ -1,3 +1,4 @@
+use crate::common;
 use locate64_core::{
     Config, ConfigError, Fingerprint, ServerDef, SyncedDatabaseDef, TokenStorage, TransformPreset,
 };
@@ -22,12 +23,14 @@ scan_path = "/home/me/docs"
 "#;
 
 fn err(toml: &str) -> String {
-    Config::parse(toml).unwrap_err().to_string()
+    Config::parse(&common::portable_roots(toml))
+        .unwrap_err()
+        .to_string()
 }
 
 #[test]
 fn a_valid_config_gives_typed_database_definitions() {
-    let config = Config::parse(VALID).unwrap();
+    let config = Config::parse(&common::portable_roots(VALID)).unwrap();
     let names: Vec<&str> = config.databases().iter().map(|d| d.name()).collect();
     assert_eq!(names, ["docs", "media"]);
 
@@ -39,9 +42,13 @@ fn a_valid_config_gives_typed_database_definitions() {
     assert_eq!(media.roots()[0].exclude(), ["**/node_modules", "**/.git"]);
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn published_path_defaults_to_the_scan_path_and_one_filesystem_is_on_by_default() {
-    let config = Config::parse(VALID).unwrap();
+    let config = Config::parse(&common::portable_roots(VALID)).unwrap();
     let photos = &config.database("media").unwrap().roots()[1];
     assert_eq!(photos.published_path(), "/data/photos");
     let docs = config.database("docs").unwrap();
@@ -169,7 +176,7 @@ published_path = "/mnt/x/"
 
 #[test]
 fn accent_folding_has_the_icu_transform_id_and_none_has_no_id() {
-    let config = Config::parse(VALID).unwrap();
+    let config = Config::parse(&common::portable_roots(VALID)).unwrap();
     assert_eq!(
         config.database("media").unwrap().transform_id(),
         Some("und-t-und-latn-d0-ascii")
@@ -194,6 +201,10 @@ fn a_transform_id_that_is_not_compiled_in_is_a_config_error() {
     }
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn a_compiled_in_custom_transform_id_is_accepted() {
     let config = Config::parse(
@@ -253,6 +264,10 @@ fn problem_code(text: &str) -> locate64_core::ConfigProblem {
     }
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn problems_carry_a_code_for_the_field_they_belong_to() {
     use locate64_core::ConfigProblem as P;
@@ -298,6 +313,10 @@ fn follow_symlinks_is_an_unknown_key() {
     assert!(Config::parse(text).is_err());
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn overlapping_roots_of_one_database_are_rejected() {
     use locate64_core::ConfigProblem as P;
@@ -337,6 +356,10 @@ fn a_server_entry_can_pin_its_certificate() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn with_server_adds_or_updates_an_entry_and_keeps_the_rest_of_the_text() {
     let before = "# mine\n[databases.m]\n[[databases.m.roots]]\nscan_path = \"/x\"\n\n[servers.\"https://h\"]\nusername = \"old\"\nfuture_key = 1\n";
@@ -374,6 +397,10 @@ fn with_server_adds_or_updates_an_entry_and_keeps_the_rest_of_the_text() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn the_global_exclusion_list_is_read_and_roots_use_it_unless_they_opt_out() {
     let config = Config::parse(
@@ -392,7 +419,12 @@ fn the_global_exclusion_list_is_read_and_roots_use_it_unless_they_opt_out() {
 
 #[test]
 fn a_config_without_a_global_list_has_an_empty_one() {
-    assert!(Config::parse(VALID).unwrap().exclude().is_empty());
+    assert!(
+        Config::parse(&common::portable_roots(VALID))
+            .unwrap()
+            .exclude()
+            .is_empty()
+    );
 }
 
 #[test]

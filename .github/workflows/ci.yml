@@ -30,6 +30,19 @@ jobs:
       # The reader, parser, engine and Transform without the native feature.
       - run: cargo test -p locate64-core --no-default-features
 
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      # Includes the schedule round trip against the real Task Scheduler
+      # (schedule_windows): install, run, status and remove without admin rights.
+      - run: cargo test --workspace
+
   wasm:
     runs-on: ubuntu-latest
     steps:

@@ -63,6 +63,10 @@ fn published_path_lines_carry_the_default_marker_and_help() {
     assert!(lines[4].1.note.starts_with("The path shown to users"));
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn errors_show_on_the_line_they_belong_to() {
     let view = window().view();

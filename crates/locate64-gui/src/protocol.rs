@@ -7,6 +7,7 @@ use std::io;
 use std::path::Path;
 
 /// Removes the file; one that is not there is fine.
+#[cfg_attr(not(unix), allow(dead_code))] // its callers (desktop file, socket) are unix only
 pub(crate) fn remove_if_exists(path: &Path) -> io::Result<()> {
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),

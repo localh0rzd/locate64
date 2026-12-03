@@ -515,7 +515,8 @@ pub fn valid_database_name(name: &str) -> bool {
 #[derive(Debug)]
 pub struct ConfigLoadError {
     path: std::path::PathBuf,
-    cause: LoadCause,
+    // boxed: `ConfigError` is large and this is returned in a `Result`
+    cause: Box<LoadCause>,
 }
 
 #[cfg(feature = "native")]
@@ -528,7 +529,7 @@ enum LoadCause {
 #[cfg(feature = "native")]
 impl std::fmt::Display for ConfigLoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.cause {
+        match &*self.cause {
             LoadCause::Read(e) => write!(f, "cannot read config {}: {e}", self.path.display()),
             LoadCause::Parse(e) => write!(f, "{}: {e}", self.path.display()),
         }
@@ -551,9 +552,14 @@ pub fn default_thumbnail_cache_dir() -> Option<std::path::PathBuf> {
     dirs::cache_dir().map(|d| d.join("locate64").join("thumbnails"))
 }
 
-/// Where Synced indexes live by default: `<cache dir>/locate64/sync`.
+/// Where Synced indexes live by default: `<cache dir>/locate64/sync`, or the
+/// directory named by `LOCATE64_SYNC_DIR`. The variable is how tests keep
+/// the platform cache dir (which on Windows ignores `XDG_CACHE_HOME`) untouched.
 #[cfg(feature = "native")]
 pub fn default_sync_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("LOCATE64_SYNC_DIR").filter(|d| !d.is_empty()) {
+        return Some(dir.into());
+    }
     dirs::cache_dir().map(|d| d.join("locate64").join("sync"))
 }
 
@@ -563,7 +569,7 @@ impl Config {
     pub fn load(path: &std::path::Path) -> Result<Config, ConfigLoadError> {
         let fail = |cause| ConfigLoadError {
             path: path.to_path_buf(),
-            cause,
+            cause: Box::new(cause),
         };
         let text = std::fs::read_to_string(path).map_err(|e| fail(LoadCause::Read(e)))?;
         Config::parse(&text).map_err(|e| fail(LoadCause::Parse(e)))

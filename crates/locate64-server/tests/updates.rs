@@ -512,6 +512,7 @@ async fn a_missing_root_fails_the_update_and_the_previous_index_keeps_serving() 
     assert_eq!(h.history("main").await[0]["state"], "succeeded");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn unreadable_paths_are_counted_in_the_history_and_do_not_fail_the_update() {
     use std::os::unix::fs::PermissionsExt;
@@ -600,6 +601,10 @@ async fn a_clock_that_jumps_over_many_periods_fires_one_update() {
     assert_eq!(h.history("main").await.len(), 1);
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[tokio::test]
 async fn a_cron_schedule_fires_at_its_utc_time() {
     let h = harness(Setup::one()).await;
@@ -638,6 +643,10 @@ async fn a_cron_schedule_fires_at_its_utc_time() {
     .await;
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[tokio::test]
 async fn cron_day_of_week_and_month_fields_are_honoured() {
     let h = harness(Setup::one()).await;
@@ -668,6 +677,10 @@ async fn cron_day_of_week_and_month_fields_are_honoured() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[tokio::test]
 async fn changing_or_removing_a_schedule_takes_effect_without_a_restart() {
     let h = harness(Setup {
@@ -737,6 +750,10 @@ async fn a_due_schedule_skips_a_database_whose_update_is_still_running() {
     assert_eq!(gate.entered().len(), 1);
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[tokio::test]
 async fn invalid_schedules_are_field_errors() {
     let h = harness(Setup::one()).await;
@@ -818,6 +835,10 @@ fn env_of<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String>
     }
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn schedules_and_the_update_limit_are_seeded_from_the_file_or_variables() {
     let file = r#"
@@ -897,6 +918,10 @@ roots = [{ scan_path = "/data" }]
     assert!(ServerOptions::resolve(None, &env_of(&zero)).is_err());
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[tokio::test]
 async fn a_seeded_schedule_shows_in_the_definition_and_an_absent_one_leaves_the_stored_one() {
     let h = harness(Setup {
@@ -1269,6 +1294,10 @@ async fn an_update_stopped_during_the_scan_keeps_the_previous_index() {
     assert_eq!((s, &body["code"]), (409, &json!("not_running")));
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[tokio::test]
 async fn a_server_update_skips_the_global_list_unless_the_root_opts_out() {
     let h = harness(Setup {

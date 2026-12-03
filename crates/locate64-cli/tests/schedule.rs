@@ -898,13 +898,17 @@ impl Env {
              echo 'Folder: \\'; echo 'TaskName:                             \\locate64 update (tester)'; \
              echo 'Next Run Time:                        12/4/2026 3:00:00 AM'; \
              echo 'Status:                               Ready'; \
+             if [ -f '{never}' ]; then \
+             echo 'Last Run Time:                        30/11/1999 00:00:00'; \
+             echo 'Last Result:                          267011'; else \
              echo 'Last Run Time:                        12/3/2026 3:00:00 AM'; \
-             echo 'Last Result:                          0';;\n\
+             echo 'Last Result:                          0'; fi;;\n\
              esac\nexit 0\n",
             calls = self.calls_file().display(),
             copy = self.task_xml_copy().display(),
             marker = self.task_installed_marker().display(),
-            qerr = self.bin.path().join("query-error").display()
+            qerr = self.bin.path().join("query-error").display(),
+            never = self.bin.path().join("never-run").display()
         );
         write_script(&path, &script);
     }
@@ -1106,6 +1110,21 @@ fn windows_status_reports_not_installed_then_schedule_and_runs() {
     assert!(text.contains("timer: Ready (last result 0)"), "{text}");
     assert!(text.contains("last run: 12/3/2026 3:00:00 AM"), "{text}");
     assert!(text.contains("next run: 12/4/2026 3:00:00 AM"), "{text}");
+}
+
+/// The real `schtasks` reports a task that never ran as `Last Run Time`
+/// 30/11/1999 with `Last Result` 267011 (SCHED_S_TASK_HAS_NOT_RUN).
+#[test]
+fn windows_status_shows_a_task_that_never_ran_as_having_no_run() {
+    let env = Env::new();
+    env.windows(&["install", "--daily", "03:00"]);
+    fs::write(env.bin.path().join("never-run"), "").unwrap();
+    let out = env.windows(&["status"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("timer: Ready\n"), "{text}");
+    assert!(text.contains("last run: -\n"), "{text}");
+    assert!(text.contains("next run: 12/4/2026"), "{text}");
 }
 
 #[test]

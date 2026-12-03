@@ -4,10 +4,10 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Dry run renders the task XML for both schedule forms
-- [ ] Windows CI: install → status → remove round trip without admin rights
+- [x] Windows CI: install → status → remove round trip without admin rights
 
 ## Comments
 
@@ -15,3 +15,4 @@
 - 2026-12-03 (review fixes): The task is `locate64 update (<USERNAME>)` in the library's root folder, not `locate64\update`: deviation from the spec's "under the user's folder", because the library is machine-wide, creating a subfolder may need admin rights and `remove` would leave it behind. `USERNAME` unset (or holding `\ / : * ? " < > |`) is an error. `StartBoundary` is today's local date (jiff; hidden `schedule --today YYYY-MM-DD` pins it in tests) instead of 2000-01-01, which `StartWhenAvailable` could treat as a missed run right after install. Windows CI must check `Last Run Time` is `N/A` right after install (a start time earlier today may still count as missed; unverified). `status` treats only a `/Query` failure containing "cannot find" as not installed, anything else (access denied) is an error (English message only). Arguments with a `%NAME%` pair are rejected, since Task Scheduler expands them in `Exec` with no escape. Windows CI round trip still NOT done.
 - 2026-12-03 (last review round): `--today` is a clap-parsed `jiff::civil::Date`. The task name is `locate64 update (<USERDOMAIN>.<USERNAME>)` when `USERDOMAIN` is set and usable (no `\ / : * ? " < > |`), else `locate64 update (<USERNAME>)`. `spec.md` now describes the root-folder per-user task name instead of "under the user's folder".
 - 2026-12-03, maintainer: confirmed the per-user task name in the root folder (`locate64 update (<USERDOMAIN>.<USERNAME>)`) instead of a locate64 subfolder.
+- 2026-12-03, first run on real Windows 11 (non-admin user): `crates/locate64-cli/tests/schedule_windows.rs` drives the real `schtasks`: install (`--daily`, then `--every 6h` replacing it in place) -> status -> `/Run` -> status (`last result 0`) -> remove, with a self-contained `--config` and a task name of its own (`L64TEST`; leftovers from a killed run are swept first). `schtasks` accepts the XML without admin rights. A task that never ran does not show `Last Run Time: N/A` but `30/11/1999 00:00:00` with `Last Result: 267011` (`SCHED_S_TASK_HAS_NOT_RUN`); status now shows `timer: Ready` and `last run: -` then. Installing late in the day with `StartBoundary` = today did not trigger a catch-up run. Dates are shown in the OS locale's format as `schtasks` prints them. CI gained a `windows` job (`windows-latest`: clippy `-D warnings` and `cargo test --workspace`, which includes the round trip); it has not run on GitHub yet, and its runners are admin, so "without admin rights" rests on the local run. Making the suite run on Windows filed `windows-support/01` (a real bug: a Server on Windows hands out empty Exports, `allow("/")` never covers `C:/` paths), `windows-support/02` (tests still ignored on Windows) and `server/19` (history shows an Update finished before the lock is released). Tests now isolate the sync dir with `LOCATE64_SYNC_DIR`.

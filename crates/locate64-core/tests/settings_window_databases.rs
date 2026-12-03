@@ -1,5 +1,6 @@
 //! Databases and Roots section of the settings model.
 
+use crate::common::portable_roots;
 use locate64_core::Config;
 use locate64_core::settings_window::{
     DatabaseRowId, ExcludePreset, FieldId, PickTarget, Platform, RootRowId, SettingsWindow,
@@ -25,7 +26,7 @@ scan_path = "/home/me/docs"
 "#;
 
 fn window() -> SettingsWindow {
-    SettingsWindow::new(DOC, Platform::default()).unwrap()
+    SettingsWindow::new(&portable_roots(DOC), Platform::default()).unwrap()
 }
 
 fn db(w: &SettingsWindow, name: &str) -> DatabaseRowId {
@@ -67,6 +68,10 @@ fn apply(w: &mut SettingsWindow) -> String {
     written(w)
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn picking_a_folder_for_a_new_root_fills_both_paths() {
     let mut w = window();
@@ -121,6 +126,10 @@ fn picking_a_folder_for_an_existing_root_replaces_its_scan_path() {
     assert_eq!(view.databases[1].roots[0].published_path, "/home/me/papers");
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn editing_the_scan_path_updates_only_an_unedited_published_path() {
     let mut w = window();
@@ -148,6 +157,10 @@ fn editing_the_scan_path_updates_only_an_unedited_published_path() {
     assert_eq!(d.roots()[0].published_path(), "/pub/docs");
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn adding_a_database_with_a_root_writes_a_new_table() {
     let mut w = window();
@@ -180,6 +193,10 @@ fn a_new_database_gets_a_free_name() {
     assert_ne!(names[2], names[3]);
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn each_invalid_input_is_flagged_on_its_field() {
     let mut w = window();
@@ -233,6 +250,10 @@ fn each_invalid_input_is_flagged_on_its_field() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn a_duplicate_published_path_is_flagged_on_the_later_root() {
     let mut w = window();
@@ -252,6 +273,10 @@ fn a_duplicate_published_path_is_flagged_on_the_later_root() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn overlapping_roots_in_one_database_are_flagged() {
     let mut w = window();
@@ -503,6 +528,10 @@ fn removing_a_database_that_was_never_applied_just_drops_it() {
     assert!(!w.view().dirty);
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn a_removed_database_does_not_clash_with_a_new_one_of_the_same_name() {
     let mut w = window();
@@ -528,10 +557,14 @@ fn a_removed_database_does_not_clash_with_a_new_one_of_the_same_name() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn roots_given_as_an_inline_array_can_be_edited() {
     let doc = "[databases.d]\nroots = [{ scan_path = \"/a\" }]\n";
-    let mut w = SettingsWindow::new(doc, Platform::default()).unwrap();
+    let mut w = SettingsWindow::new(&portable_roots(doc), Platform::default()).unwrap();
     let r = root(&w, "d", 0);
     edit(&mut w, FieldId::ScanPath(r), "/b");
     let text = apply(&mut w);
@@ -544,11 +577,15 @@ fn roots_given_as_an_inline_array_can_be_edited() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn inline_roots_stay_inline_and_keep_comments_and_untouched_formatting() {
     // core Config rejects unknown keys inside Roots, so none can exist here
     let doc = "future = 1\n[databases.d]\nroots = [\n  { scan_path = \"/a\" }, # first\n  {scan_path=\"/c\"},\n]\n";
-    let mut w = SettingsWindow::new(doc, Platform::default()).unwrap();
+    let mut w = SettingsWindow::new(&portable_roots(doc), Platform::default()).unwrap();
     let r = root(&w, "d", 0);
     edit(&mut w, FieldId::ScanPath(r), "/b");
     let d = db(&w, "d");
@@ -619,6 +656,10 @@ fn the_published_path_has_a_help_text() {
     );
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn picking_the_same_folder_twice_flags_the_new_root_as_overlapping() {
     let mut w = window();
@@ -655,6 +696,10 @@ fn a_reload_that_brings_a_removed_database_back_cancels_its_index_deletion() {
     assert!(w.drain_commands().is_empty());
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn emptying_the_published_path_goes_back_to_following_the_scan_path() {
     let mut w = window();
@@ -694,6 +739,10 @@ fn written_at_once(w: &mut SettingsWindow, ev: Ev) -> String {
     }
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
+)]
 #[test]
 fn a_valid_global_pattern_is_written_to_the_top_level_list_at_once() {
     let mut w = window();
@@ -875,7 +924,7 @@ fn the_root_switch_writes_global_exclude_false_and_removes_it_again() {
 #[test]
 fn a_hand_written_invalid_global_list_is_shown_on_the_block_and_blocks_apply() {
     let doc = format!("exclude = [\"[\"]\n{DOC}");
-    let mut w = SettingsWindow::new(&doc, Platform::default()).unwrap();
+    let mut w = SettingsWindow::new(&portable_roots(&doc), Platform::default()).unwrap();
     let view = w.view();
     assert_eq!(
         view.global_exclusions.error.map(|m| m.id),
@@ -941,7 +990,7 @@ fn update_all_waits_for_the_config_write() {
 #[test]
 fn editing_the_global_list_keeps_the_comment_and_the_formatting_of_what_stays() {
     let doc = format!("# global exclusions demo\nexclude = ['node_modules/']\n\n{DOC}");
-    let mut w = SettingsWindow::new(&doc, Platform::default()).unwrap();
+    let mut w = SettingsWindow::new(&portable_roots(&doc), Platform::default()).unwrap();
     let text = written_at_once(
         &mut w,
         Ev::GlobalExcludeAdded {
