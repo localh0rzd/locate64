@@ -1,6 +1,6 @@
 //! `locate64 schedule install|remove|status`: registers an OS timer that runs
-//! `locate64 update`: a systemd user timer (Linux), a launchd agent (macOS) or a
-//! tagged crontab line (FreeBSD). Backends write per-user locations only.
+//! `locate64 update`: a systemd user timer (Linux), a launchd agent (macOS), a
+//! Task Scheduler task (Windows) or a tagged crontab line (FreeBSD). Backends write per-user locations only.
 use crate::cli::{Cli, ScheduleAction, ScheduleArgs, ScheduleBackend, ScheduleInstallArgs};
 use crate::{Failure, emit};
 use std::path::{Path, PathBuf};
@@ -67,7 +67,7 @@ trait Scheduler {
 }
 
 pub fn run(cli: &Cli, args: &ScheduleArgs) -> Result<u8, Failure> {
-    let scheduler = backend(args.backend, args.home.as_deref())?;
+    let scheduler = backend(cli, args.today, args.backend, args.home.as_deref())?;
     match &args.action {
         ScheduleAction::Install(install) => run_install(cli, scheduler.as_ref(), install)?,
         ScheduleAction::Remove => {
@@ -80,6 +80,8 @@ pub fn run(cli: &Cli, args: &ScheduleArgs) -> Result<u8, Failure> {
 }
 
 fn backend(
+    cli: &Cli,
+    today: Option<jiff::civil::Date>,
     choice: Option<ScheduleBackend>,
     home: Option<&Path>,
 ) -> Result<Box<dyn Scheduler>, Failure> {
@@ -87,6 +89,8 @@ fn backend(
         Some(ScheduleBackend::Systemd)
     } else if cfg!(target_os = "macos") {
         Some(ScheduleBackend::Launchd)
+    } else if cfg!(windows) {
+        Some(ScheduleBackend::Windows)
     } else if cfg!(target_os = "freebsd") {
         Some(ScheduleBackend::Cron)
     } else {
@@ -97,16 +101,21 @@ fn backend(
             "scheduling is not supported on this platform yet".into(),
         ));
     };
-    let home = match home {
-        Some(h) => h.to_path_buf(),
+    // only the file-based backends of Unix keep files under the home directory
+    let home = || match home {
+        Some(h) => Ok(h.to_path_buf()),
         None => std::env::var_os("HOME")
             .map(PathBuf::from)
-            .ok_or_else(|| Failure("cannot determine the home directory".into()))?,
+            .ok_or_else(|| Failure("cannot determine the home directory".into())),
     };
     Ok(match choice {
-        ScheduleBackend::Systemd => Box::new(Systemd::new(&home)),
-        ScheduleBackend::Launchd => Box::new(Launchd::new(&home)),
+        ScheduleBackend::Systemd => Box::new(Systemd::new(&home()?)),
+        ScheduleBackend::Launchd => Box::new(Launchd::new(&home()?)),
         ScheduleBackend::Cron => Box::new(Cron),
+        ScheduleBackend::Windows => Box::new(TaskScheduler::new(
+            crate::resolve_data_dir(cli)?.join("update-task.xml"),
+            today,
+        )?),
     })
 }
 
@@ -411,18 +420,22 @@ fn xml_escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// XML 1.0 has no representation for control characters other than tab.
+fn check_xml_text(command: &[String], what: &str) -> Result<(), Failure> {
+    match command
+        .iter()
+        .find(|a| a.chars().any(|c| c.is_control() && c != '\t'))
+    {
+        Some(arg) => Err(Failure(format!(
+            "argument contains a control character {what} cannot hold: {arg:?}"
+        ))),
+        None => Ok(()),
+    }
+}
+
 impl Scheduler for Launchd {
-    /// XML 1.0 has no representation for control characters other than tab.
     fn check(&self, command: &[String]) -> Result<(), Failure> {
-        match command
-            .iter()
-            .find(|a| a.chars().any(|c| c.is_control() && c != '\t'))
-        {
-            Some(arg) => Err(Failure(format!(
-                "argument contains a control character a plist cannot hold: {arg:?}"
-            ))),
-            None => Ok(()),
-        }
+        check_xml_text(command, "a plist")
     }
 
     fn render(&self, schedule: ScheduleSetting, command: &[String]) -> Vec<(PathBuf, String)> {
@@ -702,6 +715,282 @@ impl Scheduler for Cron {
             state: Some("in crontab".into()),
             last_run: None,
             next_run: None,
+        }))
+    }
+}
+
+// ---- Task Scheduler task (Windows) ----------------------------------------
+
+struct TaskScheduler {
+    /// Where the task definition is kept (in the data dir) for `schtasks /XML`.
+    xml: PathBuf,
+    /// The task's name in the Task Scheduler library.
+    name: String,
+    /// `YYYY-MM-DD`, the day the triggers start.
+    start_date: String,
+}
+
+impl TaskScheduler {
+    /// The task goes in the library's root folder, named after the user: the
+    /// library is machine-wide, and creating a folder of our own may need admin
+    /// rights (and `remove` would leave it behind).
+    fn new(xml: PathBuf, today: Option<jiff::civil::Date>) -> Result<TaskScheduler, Failure> {
+        // a `\` would make a folder, the others are not allowed in a task name
+        let usable = |v: &String| {
+            !v.is_empty() && !v.contains(|c: char| c.is_control() || "\\/:*?\"<>|".contains(c))
+        };
+        let user = std::env::var("USERNAME")
+            .ok()
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| {
+                Failure("cannot determine the user name (USERNAME is not set)".into())
+            })?;
+        if !usable(&user) {
+            return Err(Failure(format!(
+                "user name `{user}` cannot be part of a task name"
+            )));
+        }
+        // two accounts of the same name in different domains get different tasks;
+        // `DOMAIN\user` is not a valid name, so the parts are joined with a dot
+        let who = match std::env::var("USERDOMAIN").ok().filter(usable) {
+            Some(domain) => format!("{domain}.{user}"),
+            None => user,
+        };
+        let today = today.unwrap_or_else(|| jiff::ZonedDateTime::now().date());
+        Ok(TaskScheduler {
+            xml,
+            name: format!("locate64 update ({who})"),
+            start_date: today.to_string(),
+        })
+    }
+
+    /// `schtasks <args>`, found on `PATH`.
+    fn schtasks(args: &[&str]) -> Result<std::process::Output, Failure> {
+        Command::new("schtasks")
+            .args(args)
+            .output()
+            .map_err(|e| Failure(format!("cannot run schtasks: {e}")))
+    }
+
+    /// `schtasks /Query /TN <task> <extra>`: `None` when the task is not there
+    /// (a failure saying "cannot find"), any other failure (access denied, ...)
+    /// is an error. (The message is localized on a non-English Windows; there
+    /// it is reported as an error.)
+    fn query(&self, extra: &[&str]) -> Result<Option<std::process::Output>, Failure> {
+        let args: Vec<&str> = ["/Query", "/TN", &self.name]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .collect();
+        let out = Self::schtasks(&args)?;
+        if out.status.success() {
+            return Ok(Some(out));
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        if err.contains("cannot find") {
+            Ok(None)
+        } else {
+            Err(Failure(format!("schtasks /Query failed: {}", err.trim())))
+        }
+    }
+}
+
+/// One argument of a Windows command line (the rules `CommandLineToArgvW` undoes).
+fn windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                // backslashes before a quote are doubled, the quote is escaped
+                out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            c => {
+                out.push_str(&"\\".repeat(backslashes));
+                out.push(c);
+                backslashes = 0;
+            }
+        }
+    }
+    // backslashes before the closing quote are doubled
+    out.push_str(&"\\".repeat(backslashes * 2));
+    out.push('"');
+    out
+}
+
+/// The task definition as `schtasks` reads it: UTF-16 little endian with a byte order mark.
+fn utf16le_with_bom(text: &str) -> Vec<u8> {
+    let mut bytes = vec![0xFF, 0xFE];
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+/// The text of a file `utf16le_with_bom` wrote.
+fn utf16le_bom_to_string(bytes: &[u8]) -> Option<String> {
+    let units: Vec<u16> = bytes
+        .strip_prefix(&[0xFF, 0xFE])?
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
+/// Whether the text holds a `%NAME%` pair: Task Scheduler expands those in
+/// `Exec` and has no way to escape a percent sign.
+fn has_variable_reference(text: &str) -> bool {
+    let mut percents = text.match_indices('%').map(|(i, _)| i);
+    let mut prev = percents.next();
+    for next in percents {
+        if prev.is_some_and(|p| next > p + 1) {
+            return true;
+        }
+        prev = Some(next);
+    }
+    false
+}
+
+impl Scheduler for TaskScheduler {
+    fn check(&self, command: &[String]) -> Result<(), Failure> {
+        check_xml_text(command, "a task definition")?;
+        match command.iter().find(|a| has_variable_reference(a)) {
+            Some(arg) => Err(Failure(format!(
+                "argument contains a %NAME% pair, which Task Scheduler would expand: {arg:?}"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    fn render(&self, schedule: ScheduleSetting, command: &[String]) -> Vec<(PathBuf, String)> {
+        // One daily trigger per start time, also for `every N hours` (0, N, 2N, ...
+        // like the other backends): `StartWhenAvailable` makes up a start missed
+        // while the machine was off or asleep for each trigger, and a task that
+        // is still running ignores the extra starts (`IgnoreNew`). A single
+        // trigger with a `Repetition` would only catch up from its next interval.
+        let starts: Vec<(u32, u32)> = match schedule {
+            ScheduleSetting::Daily { hour, minute } => vec![(hour, minute)],
+            ScheduleSetting::EveryHours(n) => every_hours(n).map(|h| (h, 0)).collect(),
+        };
+        let start_date = &self.start_date;
+        let triggers: String = starts
+            .iter()
+            .map(|(hour, minute)| {
+                format!(
+                    "\t\t<CalendarTrigger>\n\
+                     \t\t\t<StartBoundary>{start_date}T{hour:02}:{minute:02}:00</StartBoundary>\n\
+                     \t\t\t<Enabled>true</Enabled>\n\
+                     \t\t\t<ScheduleByDay>\n\t\t\t\t<DaysInterval>1</DaysInterval>\n\t\t\t</ScheduleByDay>\n\
+                     \t\t</CalendarTrigger>\n"
+                )
+            })
+            .collect();
+        let program = xml_escape(&command[0]);
+        let arguments = xml_escape(
+            &command[1..]
+                .iter()
+                .map(|a| windows_arg(a))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        // Both battery settings are false so a laptop on battery still updates
+        // overnight, like the timers on the other platforms.
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
+             <Task version=\"1.4\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
+             \t<RegistrationInfo>\n\t\t<Description>locate64 Update; locate64-schedule: {schedule}</Description>\n\t</RegistrationInfo>\n\
+             \t<Triggers>\n{triggers}\t</Triggers>\n\
+             \t<Principals>\n\t\t<Principal id=\"Author\">\n\
+             \t\t\t<LogonType>InteractiveToken</LogonType>\n\
+             \t\t\t<RunLevel>LeastPrivilege</RunLevel>\n\
+             \t\t</Principal>\n\t</Principals>\n\
+             \t<Settings>\n\
+             \t\t<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n\
+             \t\t<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n\
+             \t\t<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n\
+             \t\t<StartWhenAvailable>true</StartWhenAvailable>\n\
+             \t\t<WakeToRun>false</WakeToRun>\n\
+             \t\t<Enabled>true</Enabled>\n\
+             \t\t<Priority>7</Priority>\n\
+             \t</Settings>\n\
+             \t<Actions Context=\"Author\">\n\
+             \t\t<Exec>\n\t\t\t<Command>{program}</Command>\n\t\t\t<Arguments>{arguments}</Arguments>\n\t\t</Exec>\n\
+             \t</Actions>\n\
+             </Task>\n"
+        );
+        vec![(self.xml.clone(), xml)]
+    }
+
+    fn install(&self, schedule: ScheduleSetting, command: &[String]) -> Result<(), Failure> {
+        let (path, xml) = self.render(schedule, command).remove(0);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&path, utf16le_with_bom(&xml))?;
+        // /F replaces an existing task of the same name
+        let xml_path = path.to_string_lossy();
+        let out = Self::schtasks(&["/Create", "/TN", &self.name, "/XML", &xml_path, "/F"])?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(Failure(format!(
+                "schtasks /Create failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )))
+        }
+    }
+
+    fn remove(&self) -> Result<(), Failure> {
+        let out = Self::schtasks(&["/Delete", "/TN", &self.name, "/F"])?;
+        // a failed delete is fine when the task is not there (any more)
+        if !out.status.success() && self.query(&[])?.is_some() {
+            return Err(Failure(format!(
+                "schtasks /Delete failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        match std::fs::remove_file(&self.xml) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    fn status(&self) -> Result<Option<TimerStatus>, Failure> {
+        // `/V /FO LIST` prints `Key:   value` lines (English keys; a localized
+        // Windows prints translated keys, then those fields stay `-`)
+        let Some(out) = self.query(&["/V", "/FO", "LIST"])? else {
+            return Ok(None);
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let field = |key: &str| {
+            stdout
+                .lines()
+                .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty() && v != "N/A")
+        };
+        // the schedule is in the definition `install` wrote (the task's own XML is UTF-16)
+        let schedule = std::fs::read(&self.xml).ok().and_then(|bytes| {
+            let text = utf16le_bom_to_string(&bytes)?;
+            let (_, rest) = text.split_once("locate64-schedule: ")?;
+            Some(rest.split('<').next()?.to_string())
+        });
+        let state = match (field("Status"), field("Last Result")) {
+            (Some(state), Some(code)) => Some(format!("{state} (last result {code})")),
+            (state, _) => state,
+        };
+        Ok(Some(TimerStatus {
+            schedule,
+            state,
+            last_run: field("Last Run Time"),
+            next_run: field("Next Run Time"),
         }))
     }
 }

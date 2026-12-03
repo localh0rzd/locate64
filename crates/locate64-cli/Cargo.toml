@@ -16,6 +16,7 @@ clap = { version = "4.6.8", features = ["derive"] }
 http-body-util = "0.1.5"
 hyper = { version = "1.12.0", features = ["client", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
+jiff = "1.0.3"
 locate64-core = { path = "../locate64-core" }
 locate64-server = { path = "../locate64-server" }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }

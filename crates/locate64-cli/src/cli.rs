@@ -147,6 +147,9 @@ pub struct ScheduleArgs {
     /// Use this backend instead of the platform's (for tests)
     #[arg(long, global = true, hide = true, value_enum)]
     pub backend: Option<ScheduleBackend>,
+    /// Use this date (YYYY-MM-DD) as today in a rendered task (for tests)
+    #[arg(long, global = true, hide = true, value_name = "DATE")]
+    pub today: Option<jiff::civil::Date>,
     #[command(subcommand)]
     pub action: ScheduleAction,
 }
@@ -156,6 +159,7 @@ pub enum ScheduleBackend {
     Systemd,
     Launchd,
     Cron,
+    Windows,
 }
 
 #[derive(Subcommand)]

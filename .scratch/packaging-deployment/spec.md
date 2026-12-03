@@ -78,7 +78,7 @@ locate64 runs, but only for someone who can build it from source. I want to inst
 
 - **Scheduler module** (in `locate64-cli`, per-OS backends behind one interface): `install(schedule, command) / remove() / status()`. Schedule is `daily HH:MM` or `every N hours`. Each backend writes only per-user locations:
   - Linux: `~/.config/systemd/user/locate64-update.{service,timer}`, `Persistent=true`, `Nice=19`, `IOSchedulingClass=idle`; enabled via `systemctl --user`.
-  - Windows: a Task Scheduler task under the user's folder via the Task Scheduler COM API (or `schtasks /Create /XML`), `StartWhenAvailable=true`, `WakeToRun=false`, `Priority=7`, `MultipleInstancesPolicy=IgnoreNew`.
+  - Windows: a per-user Task Scheduler task named `locate64 update (<DOMAIN>.<USERNAME>)` in the library's root folder (not a subfolder: the library is machine-wide, creating a subfolder may need admin rights, and `remove` would leave it behind) via the Task Scheduler COM API (or `schtasks /Create /XML`), `StartWhenAvailable=true`, `WakeToRun=false`, `Priority=7`, `MultipleInstancesPolicy=IgnoreNew`.
   - macOS: `~/Library/LaunchAgents/<reverse-dns>.locate64.update.plist` with `StartCalendarInterval` or `StartInterval`, `LowPriorityIO`, `Nice`; loaded with `launchctl bootstrap gui/<uid>`.
   - FreeBSD: a tagged line in the user's crontab, replaced or removed by its tag.
   The command run is the absolute path of the installed `locate64` with `update --log <data-dir>/update.log`; a running Update makes the scheduled run skip (existing lock, no `--wait`). `status` reads back the backend's own state plus the last result line from the log. `--dry-run` renders the backend's files without writing.
