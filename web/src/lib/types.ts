@@ -83,6 +83,17 @@ export interface UpdateRowView {
   stop_needs_confirmation: boolean;
 }
 
+export interface SearchLocallyView {
+  enabled: boolean;
+  /** Set while the user is asked to confirm the sync. */
+  confirmation: { export_size: number | null; stored_bytes: number | null; lookup_failed: boolean; metered: boolean } | null;
+  syncing: boolean;
+  sync_available: boolean;
+  sync_failed: boolean;
+  /** The Synced index kept from the last session is loading: the toggle cannot be used meanwhile. */
+  restoring: boolean;
+}
+
 export interface SourceRow {
   source: string;
   kind: "Local" | "Server";
@@ -97,7 +108,8 @@ export interface SourceRow {
   sync_line: Message | null;
   /** Native only: the row offers "Sync now". Always false on the web. */
   can_sync_now: boolean;
-  search_locally: unknown;
+  /** The web's "search locally" toggle of a Server Database; null when the Platform or the viewer has none (native, Guest, local Database). */
+  search_locally: SearchLocallyView | null;
   /** The browser's storage for this Database's Synced index has a problem (refused persistence, evicted, unavailable). */
   storage_warning?: Message | null;
 }
@@ -235,8 +247,9 @@ export type ModelCommand =
   | { CopyAsFile: unknown }
   | { DragOut: unknown }
   | { CheckPathsExist: unknown }
-  | { LookUpExportSize: unknown }
   // Sync and local search: carried out by `LocalSearch` (the model emits them only for a Platform with `local_search`).
+  | { LookUpExportSize: { source: string } }
+  | { PersistSearchLocally: { sources: string[] } }
   | { SyncSource: { source: string; trigger: "Manual" | "Automatic" } }
   | { SyncNow: { source: string } }
   | { CancelSync: { source: string } }
@@ -252,7 +265,7 @@ export interface Model {
 
 export interface PlatformJson {
   web: true;
-  local_search: false;
+  local_search: boolean;
   content_permission: boolean;
   metered_connection: boolean;
   phone: boolean;

@@ -191,3 +191,8 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 .preview-archive th, .preview-archive td { text-align: left; padding: 2px 6px; border-bottom: 1px solid var(--line); word-break: break-all; }
 .pdf-bar { display: flex; gap: 8px; align-items: center; justify-content: center; margin-bottom: 6px; }
 .pdf-canvas { max-width: 100%; background: #fff; }
+.search-locally { display: flex; align-items: center; gap: 4px; }
+.sync-progress { width: 80px; height: 8px; }
+.sync-failed { color: var(--warn); }
+.sync-confirm { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 4px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+.metered-warning { color: var(--warn); flex-basis: 100%; }

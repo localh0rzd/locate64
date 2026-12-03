@@ -70,6 +70,8 @@ export interface HostDeps {
 export interface LocalHost {
   /** Carries out a sync or local-search command; false when the command is not one. */
   handle(command: ModelCommand): boolean;
+  /** At start-up: loads the Synced indexes the browser was expected to keep (the model learns of each with `SearchLocallyRestored`). */
+  restoreKept(databases?: string[]): Promise<void>;
   /** Deletes everything the signed-in User stored in this browser. Rejects when it cannot in time. */
   wipe(): Promise<void>;
   close(): void;
@@ -218,6 +220,8 @@ export class Host extends ModelRunner<ModelCommand> {
       this.send({ QueryChanged: options.query });
       this.send("EnterPressed");
     }
+    // The Sources that were searched locally come back as the Synced indexes load; until then they are searched on the Server.
+    void this.local?.restoreKept(this.deps.databases).catch(() => {});
   }
 
   close(): void {
@@ -474,7 +478,7 @@ export class Host extends ModelRunner<ModelCommand> {
       }
       return this.deps.onNotice({ id: "user-menu-unavailable", args: {} });
     }
-    // Sync and local search go to the Worker; the toggles that make the model emit them are search-window/20. File
+    // Sync and local search go to the Worker. File
     // actions and path checks are native: the model does not emit them for this platform.
     this.local?.handle(command);
   }

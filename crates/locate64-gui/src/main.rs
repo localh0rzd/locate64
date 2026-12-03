@@ -536,6 +536,7 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
             | SearchWindowCommand::SyncSource { .. }
             | SearchWindowCommand::CancelSync { .. }
             | SearchWindowCommand::DiscardSyncedIndex { .. }
+            | SearchWindowCommand::PersistSearchLocally { .. }
             | SearchWindowCommand::SetLanguage { .. } => {}
             SearchWindowCommand::UserMenuAction { item, server } => {
                 match user_menu_action(item, server.as_deref()) {

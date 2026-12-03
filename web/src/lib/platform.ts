@@ -34,13 +34,20 @@ export interface PlatformInputs {
   historyLimit?: number | null;
   /** The Guest, or a signed-in User (the default). */
   viewer?: Viewer;
+  /** The browser can sync a Database into OPFS and search it in a Worker (`canSearchLocally`); the model then offers "Search locally". */
+  localSearch?: boolean;
+}
+
+/** What the page has to offer for local search: a Worker for the engine, WebAssembly to run it, and OPFS to keep the Chunks in. */
+export function canSearchLocally(env: { Worker?: unknown; WebAssembly?: unknown; storage?: { getDirectory?: unknown } }): boolean {
+  return !!env.Worker && !!env.WebAssembly && typeof env.storage?.getDirectory === "function";
 }
 
 /** The `Platform` the web host passes to the model. */
 export function buildPlatform(inputs: PlatformInputs): PlatformJson {
   return {
     web: true,
-    local_search: false,
+    local_search: inputs.localSearch === true,
     content_permission: inputs.contentPermission,
     metered_connection: isMetered(inputs.navigator),
     phone: inputs.phone ?? false,

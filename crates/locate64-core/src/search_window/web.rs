@@ -125,6 +125,9 @@ pub struct SearchLocally {
     pub sync_available: bool,
     /// The last sync failed.
     pub sync_failed: bool,
+    /// The Synced index kept from the last session is being loaded: the row
+    /// shows it loading and the toggle cannot be turned on meanwhile.
+    pub restoring: bool,
 }
 
 /// What the window holds for one Source's "search locally".
@@ -136,6 +139,9 @@ pub(super) struct LocalSync {
     /// The Source moved to its Synced index while this sync ran, which
     /// already searched it.
     switched_during_sync: bool,
+    /// The host's engine could not search the Synced index: the Server
+    /// answers until the next sync ends.
+    pub(super) unavailable: bool,
 }
 
 impl SearchWindow {
@@ -284,15 +290,46 @@ impl SearchWindow {
                     self.sources[pos].local_sync.view.confirmation = None;
                 }
             }
+            E::SearchLocallyRestoring { source } => {
+                if let Some(pos) = self.toggle_pos(&source) {
+                    let view = &mut self.sources[pos].local_sync.view;
+                    if !view.enabled {
+                        view.confirmation = None;
+                        view.restoring = true;
+                    }
+                }
+            }
+            E::SearchLocallyRestoreEnded { source } => {
+                if let Some(pos) = self.toggle_pos(&source) {
+                    self.sources[pos].local_sync.view.restoring = false;
+                }
+            }
+            E::LocalSearchUnavailable { source } => {
+                if let Some(pos) = self.toggle_pos(&source) {
+                    let was = self.sources[pos].searches_synced_index();
+                    self.sources[pos].local_sync.unavailable = true;
+                    if was {
+                        self.search_path_changed(pos);
+                    }
+                }
+            }
             E::SearchLocallyRestored { source, age_secs } => {
                 if let Some(pos) = self.toggle_pos(&source) {
                     let was = self.sources[pos].searches_synced_index();
                     self.sources[pos].last_synced_age_secs = age_secs;
-                    let view = &mut self.sources[pos].local_sync.view;
-                    view.confirmation = None;
-                    view.enabled = true;
+                    let sync = &mut self.sources[pos].local_sync;
+                    sync.unavailable = false;
+                    sync.view.restoring = false;
+                    sync.view.confirmation = None;
+                    sync.view.enabled = true;
                     if was != self.sources[pos].searches_synced_index() {
                         self.search_path_changed(pos);
+                    }
+                    // The index may be an old one: look for a newer version now, unless the
+                    // connection is metered (then the row only offers it). A version announced
+                    // during the restore was ignored, this covers it.
+                    if age_secs.is_some() && !self.sources[pos].local_sync.view.syncing {
+                        self.sync_or_flag(pos);
                     }
                 }
             }
@@ -342,6 +379,24 @@ impl SearchWindow {
         }
     }
 
+    /// Tells the host the set of Databases searched locally when it changed.
+    pub(super) fn persist_search_locally(&mut self) {
+        if !self.platform.web || !self.platform.local_search {
+            return;
+        }
+        let now: Vec<SourceId> = self
+            .sources
+            .iter()
+            .filter(|s| s.keeps_synced_index())
+            .map(|s| s.source.id.clone())
+            .collect();
+        if now != self.persisted_search_locally {
+            self.persisted_search_locally = now.clone();
+            self.commands
+                .push(SearchWindowCommand::PersistSearchLocally { sources: now });
+        }
+    }
+
     fn toggle_search_locally(&mut self, pos: usize, enabled: bool) {
         let metered = self.platform.metered_connection;
         let id = self.sources[pos].source.id.clone();
@@ -356,7 +411,7 @@ impl SearchWindow {
                 }
                 return;
             }
-            if sync.view.enabled {
+            if sync.view.enabled || sync.view.restoring {
                 return;
             }
             sync.view.confirmation = Some(SyncConfirmation {
@@ -422,10 +477,14 @@ impl SearchWindow {
         let sync = &mut self.sources[pos].local_sync;
         sync.view.syncing = false;
         sync.view.sync_failed = false;
+        let was_unavailable = std::mem::take(&mut sync.unavailable);
         let follow_up = std::mem::take(&mut sync.follow_up);
         let switched = std::mem::take(&mut sync.switched_during_sync);
         self.sources[pos].sync_progress = None;
-        if !switched && self.sources[pos].searches_synced_index() {
+        if was_unavailable && self.sources[pos].searches_synced_index() {
+            // It was searched on the Server meanwhile: its Hits are searched locally again.
+            self.search_path_changed(pos);
+        } else if !switched && self.sources[pos].searches_synced_index() {
             // Its Hits answer the Index version before the swap.
             self.refresh_source(pos);
         }

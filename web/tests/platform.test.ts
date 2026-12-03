@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { apiUrl, routeOf, serverKey } from "../src/lib/base";
-import { buildPlatform, buildSettingsPlatform, isMetered, languageFromTag } from "../src/lib/platform";
+import { buildPlatform, buildSettingsPlatform, canSearchLocally, isMetered, languageFromTag } from "../src/lib/platform";
 
 describe("buildPlatform", () => {
   it("is a web platform without local search, with the browser's inputs", () => {
@@ -32,6 +32,21 @@ describe("buildPlatform", () => {
   it("passes a phone screen on to the model", () => {
     const p = buildPlatform({ navigator: {}, timeZone: null, serverName: null, contentPermission: true, phone: true });
     expect(p.phone).toBe(true);
+  });
+
+  it("turns local search on only when the page says the browser can do it", () => {
+    const inputs = { navigator: {}, timeZone: null, serverName: null, contentPermission: true };
+    expect(buildPlatform({ ...inputs, localSearch: true }).local_search).toBe(true);
+    expect(buildPlatform({ ...inputs, localSearch: false }).local_search).toBe(false);
+  });
+
+  it("can search locally only with a Worker, OPFS and WebAssembly", () => {
+    const opfs = { getDirectory: async () => ({}) };
+    expect(canSearchLocally({ Worker: class {}, WebAssembly: {}, storage: opfs })).toBe(true);
+    expect(canSearchLocally({ WebAssembly: {}, storage: opfs })).toBe(false);
+    expect(canSearchLocally({ Worker: class {}, storage: opfs })).toBe(false);
+    expect(canSearchLocally({ Worker: class {}, WebAssembly: {}, storage: {} })).toBe(false);
+    expect(canSearchLocally({ Worker: class {}, WebAssembly: {} })).toBe(false);
   });
 
   it("falls back to English for languages without a catalog", () => {

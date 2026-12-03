@@ -363,7 +363,10 @@ fn turning_search_locally_off_discards_the_synced_index() {
     });
     assert_eq!(
         w.drain_commands(),
-        [Cmd::DiscardSyncedIndex { source: media() }]
+        [
+            Cmd::DiscardSyncedIndex { source: media() },
+            Cmd::PersistSearchLocally { sources: vec![] }
+        ]
     );
     let r = row(&w, &media());
     assert!(!r.search_locally.unwrap().enabled);
@@ -866,7 +869,10 @@ fn no_cancel_is_sent_when_no_sync_runs() {
     });
     assert_eq!(
         w.drain_commands(),
-        [Cmd::DiscardSyncedIndex { source: media() }]
+        [
+            Cmd::DiscardSyncedIndex { source: media() },
+            Cmd::PersistSearchLocally { sources: vec![] }
+        ]
     );
 }
 
@@ -1406,4 +1412,214 @@ fn a_guest_has_no_search_locally_toggle() {
     platform.viewer = locate64_core::search_window::Viewer::Guest;
     let w = SearchWindow::new(vec![Source::server("media", "srv", "Media")], platform);
     assert_eq!(row(&w, &media()).search_locally, None);
+}
+
+// --- what the browser keeps of "search locally" (search-window/20) ---------
+
+fn persisted(commands: &[Cmd]) -> Vec<Vec<SourceId>> {
+    commands
+        .iter()
+        .filter_map(|c| match c {
+            Cmd::PersistSearchLocally { sources } => Some(sources.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_synced_search_locally_database_is_persisted_for_the_next_visit() {
+    let mut w = web(false);
+    toggle_on(&mut w, &media());
+    w.send(Ev::ExportSizeReceived {
+        source: media(),
+        bytes: 1,
+        stored_bytes: None,
+    });
+    w.send(Ev::SearchLocallyConfirmed { source: media() });
+    // confirmed but not synced yet: an interrupted first sync leaves nothing to restore
+    assert_eq!(persisted(&w.drain_commands()), Vec::<Vec<SourceId>>::new());
+    finish_sync(&mut w, &media());
+    assert_eq!(persisted(&w.drain_commands()), vec![vec![media()]]);
+}
+
+#[test]
+fn the_persisted_set_is_only_sent_when_it_changes() {
+    let mut w = synced(false);
+    w.send(Ev::LastSyncedChanged {
+        source: media(),
+        age_secs: Some(60),
+    });
+    w.send(Ev::SyncRequested { source: media() });
+    finish_sync(&mut w, &media());
+    assert_eq!(persisted(&w.drain_commands()), Vec::<Vec<SourceId>>::new());
+}
+
+#[test]
+fn turning_search_locally_off_drops_the_database_from_the_persisted_set() {
+    let mut w = synced(false);
+    w.send(Ev::SearchLocallyToggled {
+        source: media(),
+        enabled: false,
+    });
+    assert_eq!(persisted(&w.drain_commands()), vec![Vec::<SourceId>::new()]);
+}
+
+#[test]
+fn a_restored_database_is_persisted_and_an_index_that_vanished_is_not() {
+    let mut w = web(false);
+    w.send(Ev::SearchLocallyRestored {
+        source: media(),
+        age_secs: Some(3600),
+    });
+    w.send(Ev::SearchLocallyRestored {
+        source: docs(),
+        age_secs: Some(60),
+    });
+    let sent = persisted(&w.drain_commands());
+    assert_eq!(sent.last(), Some(&vec![media(), docs()]));
+    // its index is gone (evicted): the next visit does not expect it
+    w.send(Ev::LastSyncedChanged {
+        source: docs(),
+        age_secs: None,
+    });
+    assert_eq!(persisted(&w.drain_commands()), vec![vec![media()]]);
+}
+
+#[test]
+fn without_local_search_nothing_is_persisted() {
+    let mut w = server_only();
+    w.send(Ev::SearchLocallyRestored {
+        source: media(),
+        age_secs: Some(1),
+    });
+    assert_eq!(persisted(&w.drain_commands()), Vec::<Vec<SourceId>>::new());
+}
+
+// --- catching up after a restore, and a Worker that cannot search (search-window/20 review) ---
+
+fn restore(w: &mut SearchWindow, source: &SourceId, age: u64) {
+    w.send(Ev::SearchLocallyRestoring {
+        source: source.clone(),
+    });
+    w.send(Ev::SearchLocallyRestored {
+        source: source.clone(),
+        age_secs: Some(age),
+    });
+}
+
+#[test]
+fn a_restored_index_checks_for_a_newer_version_at_once_on_an_unmetered_connection() {
+    let mut w = web(false);
+    restore(&mut w, &media(), 3600);
+    assert_eq!(
+        syncs(&w.drain_commands()),
+        vec![(media(), SyncTrigger::Automatic)]
+    );
+    assert!(row(&w, &media()).search_locally.unwrap().syncing);
+}
+
+#[test]
+fn a_restored_index_on_a_metered_connection_only_shows_the_hint() {
+    let mut w = web(true);
+    restore(&mut w, &media(), 3600);
+    assert!(syncs(&w.drain_commands()).is_empty());
+    let toggle = row(&w, &media()).search_locally.unwrap();
+    assert!(toggle.sync_available && !toggle.syncing);
+}
+
+#[test]
+fn an_index_version_announced_during_the_restore_is_synced_once_after_it() {
+    let mut w = web(false);
+    w.send(Ev::SearchLocallyRestoring { source: media() });
+    w.send(Ev::IndexUpdated { source: media() });
+    assert!(syncs(&w.drain_commands()).is_empty());
+    w.send(Ev::SearchLocallyRestored {
+        source: media(),
+        age_secs: Some(10),
+    });
+    assert_eq!(syncs(&w.drain_commands()).len(), 1);
+}
+
+#[test]
+fn a_restore_that_found_no_index_checks_nothing() {
+    let mut w = web(false);
+    w.send(Ev::SearchLocallyRestoring { source: media() });
+    w.send(Ev::SearchLocallyRestoreEnded { source: media() });
+    assert!(w.drain_commands().is_empty());
+    assert!(!row(&w, &media()).search_locally.unwrap().enabled);
+}
+
+#[test]
+fn the_kept_set_survives_a_failed_check_after_the_restore() {
+    let mut w = web(false);
+    restore(&mut w, &media(), 3600);
+    assert_eq!(persisted(&w.drain_commands()), vec![vec![media()]]);
+    w.send(Ev::SyncFailed { source: media() });
+    assert_eq!(persisted(&w.drain_commands()), Vec::<Vec<SourceId>>::new());
+    assert!(row(&w, &media()).search_locally.unwrap().sync_failed);
+}
+
+#[test]
+fn a_restoring_database_is_loading_and_cannot_be_toggled_on() {
+    let mut w = web(false);
+    w.send(Ev::SearchLocallyRestoring { source: media() });
+    assert!(row(&w, &media()).search_locally.unwrap().restoring);
+    toggle_on(&mut w, &media());
+    let toggle = row(&w, &media()).search_locally.unwrap();
+    assert_eq!(toggle.confirmation, None);
+    assert!(w.drain_commands().is_empty());
+    w.send(Ev::SearchLocallyRestoreEnded { source: media() });
+    assert!(!row(&w, &media()).search_locally.unwrap().restoring);
+    toggle_on(&mut w, &media());
+    assert!(
+        row(&w, &media())
+            .search_locally
+            .unwrap()
+            .confirmation
+            .is_some()
+    );
+}
+
+#[test]
+fn a_restored_database_is_no_longer_loading() {
+    let mut w = web(false);
+    restore(&mut w, &media(), 5);
+    assert!(!row(&w, &media()).search_locally.unwrap().restoring);
+}
+
+#[test]
+fn a_worker_that_cannot_search_sends_the_source_to_the_server_but_keeps_it_kept() {
+    let mut w = synced(false);
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::ServerPauseElapsed { generation: 1 });
+    w.drain_commands();
+    w.send(Ev::LocalSearchUnavailable { source: media() });
+    let cmds = w.drain_commands();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Cmd::StartServerSearch { source, .. } if source == &media())),
+        "{cmds:?}"
+    );
+    assert!(!cmds.iter().any(|c| matches!(c, Cmd::RunLocalSearch { .. })));
+    // the toggle and the kept set are untouched
+    assert_eq!(persisted(&cmds), Vec::<Vec<SourceId>>::new());
+    assert!(row(&w, &media()).search_locally.unwrap().enabled);
+}
+
+#[test]
+fn a_source_the_worker_could_not_search_returns_to_local_search_after_a_sync() {
+    let mut w = synced(false);
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::ServerPauseElapsed { generation: 1 });
+    w.send(Ev::LocalSearchUnavailable { source: media() });
+    w.drain_commands();
+    w.send(Ev::SyncRequested { source: media() });
+    finish_sync(&mut w, &media());
+    assert!(
+        w.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Cmd::RunLocalSearch { .. }))
+    );
 }

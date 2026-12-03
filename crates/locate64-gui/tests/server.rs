@@ -196,6 +196,7 @@ fn settle(w: &mut SearchWindow, s: &ServerSearcher) {
             | Cmd::PersistViewSettings { .. }
             // TODO(search-window/16): web-only commands, never sent to the native GUI.
             | Cmd::LookUpExportSize { .. }
+            | Cmd::PersistSearchLocally { .. }
             | Cmd::SyncSource { .. }
             | Cmd::CancelSync { .. }
             | Cmd::DiscardSyncedIndex { .. }

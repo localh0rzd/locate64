@@ -291,18 +291,14 @@ async fn run_script(script: std::path::PathBuf, config: String) {
     eprintln!("{log}");
 }
 
-#[tokio::test]
-async fn the_worker_syncs_a_database_into_opfs_and_searches_it_in_a_browser() {
-    let Some(files) = built_bundle() else { return };
-    let script =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/tests/browser/local-sync.mjs");
-    let worker = files
-        .iter()
-        .map(|(name, _)| name.trim_start_matches('/'))
-        .find(|name| name.starts_with("assets/worker-") && name.ends_with(".js"))
-        .expect("the bundle has a Worker asset")
-        .to_string();
-
+/// A Server with the Database "main" (four fixture names under /pub) and the Users "syncer" and "other",
+/// serving the built web app; the temp dirs live as long as the second value.
+async fn local_search_server(
+    files: Vec<(String, Vec<u8>)>,
+) -> (
+    locate64_server::RunningServer,
+    (tempfile::TempDir, tempfile::TempDir),
+) {
     let fixtures = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let mut tree = vec![common::dir("/pub", 1)];
@@ -333,6 +329,23 @@ async fn the_worker_syncs_a_database_into_opfs_and_searches_it_in_a_browser() {
     options.web_app = Some(WebApp::from_files(files));
     let server = Server::start(options).await.unwrap();
 
+    (server, (fixtures, state))
+}
+
+#[tokio::test]
+async fn the_worker_syncs_a_database_into_opfs_and_searches_it_in_a_browser() {
+    let Some(files) = built_bundle() else { return };
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/tests/browser/local-sync.mjs");
+    let worker = files
+        .iter()
+        .map(|(name, _)| name.trim_start_matches('/'))
+        .find(|name| name.starts_with("assets/worker-") && name.ends_with(".js"))
+        .expect("the bundle has a Worker asset")
+        .to_string();
+
+    let (server, _keep) = local_search_server(files).await;
+
     let config = json!({
         "base": format!("http://{}/", server.addr()),
         "user": "syncer",
@@ -342,6 +355,23 @@ async fn the_worker_syncs_a_database_into_opfs_and_searches_it_in_a_browser() {
         "query": "alpha",
         "expect": ["alpha.txt", "alpha-two.txt"],
         "other": "other",
+    });
+    run_script(script, config.to_string()).await;
+}
+
+#[tokio::test]
+async fn search_locally_through_the_window_syncs_restores_and_empties_opfs_in_a_browser() {
+    let Some(files) = built_bundle() else { return };
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/tests/browser/local-toggle.mjs");
+    let (server, _keep) = local_search_server(files).await;
+    let config = json!({
+        "base": format!("http://{}/", server.addr()),
+        "user": "syncer",
+        "password": "syncer-pw",
+        "database": "main",
+        "query": "alpha",
+        "expect": ["alpha.txt", "alpha-two.txt"],
     });
     run_script(script, config.to_string()).await;
 }

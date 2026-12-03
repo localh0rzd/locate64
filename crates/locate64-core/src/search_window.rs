@@ -662,6 +662,27 @@ pub enum SearchWindowEvent {
         /// whose toggle is off (it may report a discarded index).
         age_secs: Option<u64>,
     },
+    /// The host starts loading the Synced index kept from an earlier session
+    /// (web): the row shows it loading and offers no toggle until
+    /// `SearchLocallyRestored` or `SearchLocallyRestoreEnded`.
+    SearchLocallyRestoring {
+        /// The Source.
+        source: SourceId,
+    },
+    /// The restore of a Source ended without an index to search (none was
+    /// there, the browser removed it, a newer build wrote it, the Worker
+    /// failed): the toggle stays off.
+    SearchLocallyRestoreEnded {
+        /// The Source.
+        source: SourceId,
+    },
+    /// The host's local search of a Source failed because the engine is
+    /// unavailable (not because the index is gone): the Source is searched on
+    /// the Server until its next sync, and stays one the browser keeps.
+    LocalSearchUnavailable {
+        /// The Source.
+        source: SourceId,
+    },
     /// The user asked to sync a locally searched Database now (the "sync
     /// available" hint). Emits a manual `SyncSource`; ignored while syncing.
     SyncRequested {
@@ -1036,6 +1057,17 @@ pub enum SearchWindowCommand {
         server: Option<String>,
         /// How it ended.
         outcome: UpdateOutcome,
+    },
+    /// The Databases whose Synced index is searched locally, after that set
+    /// changed (web): a host that keeps it for the next visit writes exactly
+    /// this, and on its next start asks for those Synced indexes to be loaded
+    /// (`SearchLocallyRestored`), taking a missing one as removed by the
+    /// browser. Only a Database with a finished sync is in it, so an
+    /// interrupted first sync is not expected back. Never emitted unless
+    /// `Platform::local_search`.
+    PersistSearchLocally {
+        /// The Databases, in the window's order.
+        sources: Vec<SourceId>,
     },
     /// Look up the Database's Export size for the User, from the Server's
     /// Databases list (export-sync/05), and answer with `ExportSizeReceived`
@@ -1692,6 +1724,13 @@ impl SourceState {
     /// Whether a Synced index the user chose to search locally answers its
     /// Queries (web "search locally", once synced).
     fn searches_synced_index(&self) -> bool {
+        self.keeps_synced_index() && !self.local_sync.unavailable
+    }
+
+    /// Whether the browser keeps a Synced index of it for the next visit: the
+    /// toggle is on and an index was synced, whether or not the engine can
+    /// search it right now.
+    fn keeps_synced_index(&self) -> bool {
         self.local_sync.view.enabled && self.last_synced_age_secs.is_some()
     }
 
@@ -1792,6 +1831,8 @@ pub struct SearchWindow {
     /// Search counter the held Hits belong to.
     hits_generation: Option<u64>,
     commands: Vec<SearchWindowCommand>,
+    /// The `PersistSearchLocally` set the host was last told.
+    persisted_search_locally: Vec<SourceId>,
     local_started: bool,
     server_started: bool,
     /// The desktop sidebar is collapsed (a phone has `sheet` instead).
@@ -2050,6 +2091,7 @@ impl SearchWindow {
             generation: 0,
             hits_generation: None,
             commands: Vec::new(),
+            persisted_search_locally: Vec::new(),
             local_started: false,
             server_started: false,
             sidebar_collapsed: false,
@@ -2116,6 +2158,7 @@ impl SearchWindow {
         let revision = self.hits_revision;
         let adopted = self.hits_generation;
         self.handle(event);
+        self.persist_search_locally();
         if self.pending_load.is_some()
             && !answers_load
             && !self.change_is_not_an_edit
@@ -2380,6 +2423,9 @@ impl SearchWindow {
             | SearchWindowEvent::SearchLocallyConfirmed { .. }
             | SearchWindowEvent::SearchLocallyDeclined { .. }
             | SearchWindowEvent::SearchLocallyRestored { .. }
+            | SearchWindowEvent::SearchLocallyRestoring { .. }
+            | SearchWindowEvent::SearchLocallyRestoreEnded { .. }
+            | SearchWindowEvent::LocalSearchUnavailable { .. }
             | SearchWindowEvent::SyncRequested { .. }
             | SearchWindowEvent::SyncProgressChanged { .. }
             | SearchWindowEvent::SyncFailed { .. }) => self.handle_web(event),

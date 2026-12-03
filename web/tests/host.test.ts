@@ -213,7 +213,7 @@ describe("Host commands", () => {
     const order: string[] = [];
     const wipe = vi.fn(async () => void order.push("wiped"));
     const t = setup((e) => (e === "Opened" ? [{ UserMenuAction: { item: "SignOut", server: null } }] : []), {
-      local: () => ({ handle: () => false, wipe, close: () => {} }),
+      local: () => ({ handle: () => false, restoreKept: async () => {}, wipe, close: () => {} }),
       onSignedOut: vi.fn(() => void order.push("signed-out")),
     });
     t.host.send("Opened");
@@ -223,7 +223,7 @@ describe("Host commands", () => {
 
   it("signs out even when the local data cannot be deleted, and says so", async () => {
     const t = setup((e) => (e === "Opened" ? [{ UserMenuAction: { item: "SignOut", server: null } }] : []), {
-      local: () => ({ handle: () => false, wipe: () => Promise.reject(new Error("wipe-timeout")), close: () => {} }),
+      local: () => ({ handle: () => false, restoreKept: async () => {}, wipe: () => Promise.reject(new Error("wipe-timeout")), close: () => {} }),
     });
     t.host.send("Opened");
     await flush();
@@ -236,7 +236,7 @@ describe("Host commands", () => {
     const close = vi.fn();
     const t = setup(() => [], {
       fetch: (async () => new Response("", { status: 401 })) as unknown as typeof fetch,
-      local: () => ({ handle: () => false, wipe, close }),
+      local: () => ({ handle: () => false, restoreKept: async () => {}, wipe, close }),
     });
     t.host.start({ admin: false, username: "alice" });
     await flush();
@@ -251,7 +251,7 @@ describe("Host commands", () => {
     const t = setup((e) => (e === "Opened" ? [{ SyncSource: { source: "home", trigger: "Manual" } }] : []), {
       local: (send) => {
         answer = send as never;
-        return { handle: (c) => (handled.push(c), true), wipe: async () => {}, close: () => {} };
+        return { handle: (c) => (handled.push(c), true), restoreKept: async () => {}, wipe: async () => {}, close: () => {} };
       },
     });
     t.host.send("Opened");

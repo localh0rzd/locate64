@@ -9,7 +9,7 @@
   import { UpdateEnds } from "./lib/update-ends";
   import { AdminResponses } from "./lib/admin-responses";
   import { SettingsHost } from "./lib/settings-host";
-  import { PHONE_QUERY, buildPlatform, buildSettingsPlatform, isMetered } from "./lib/platform";
+  import { PHONE_QUERY, buildPlatform, buildSettingsPlatform, canSearchLocally, isMetered } from "./lib/platform";
   import { localFor } from "./lib/local/browser";
   import { LocalState } from "./lib/storage";
   import type { Message, SettingsViewState, TransformPresetChoice, ViewState } from "./lib/types";
@@ -124,6 +124,8 @@
       phone: window.matchMedia?.(PHONE_QUERY).matches ?? false,
       chosenLanguage: local.language(),
       historyLimit: local.preferences().history_limit,
+      // a Guest has no User id to key the stored data by: the model offers them none either way
+      localSearch: session.username !== null && canSearchLocally({ Worker: window.Worker, WebAssembly: window.WebAssembly, storage: navigator.storage }),
     });
     setLanguage(platform.language);
     const model = await createModel(session.sources, platform);
@@ -191,7 +193,7 @@
           };
         },
         updateEnds,
-        local: localFor(base, session.username, platform.time_zone),
+        local: localFor(base, session.username, platform.time_zone, doFetch),
         onServerEvent(name, data, now) {
           const event = settingsEventFor(name, data, server, now);
           if (event) settingsHost?.send(event);

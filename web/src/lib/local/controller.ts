@@ -1,6 +1,8 @@
 import type { LocalClient, ClientState } from "./client";
 import { LocalError } from "./client";
+import type { SearchLocallyStore } from "./enabled";
 import type { StoreKey } from "./opfs";
+import type { ChannelMessage } from "./service";
 import type { ModelCommand, ModelEvent, Order } from "../types";
 
 type Sent = (event: ModelEvent) => void;
@@ -23,6 +25,20 @@ export interface LocalDeps {
   timeZone: string | null;
   /** `navigator.storage.persist()`: whether the browser will keep the data. Unset: the browser cannot say. */
   persist?: () => Promise<boolean>;
+  /** The Export size of a Database in bytes, null when the Server cannot say. Unset: the confirmation is marked failed. */
+  exportSize?: (database: string) => Promise<number | null>;
+  /** What the browser keeps of the toggles (`PersistSearchLocally`). Unset: nothing is kept. */
+  enabled?: Pick<SearchLocallyStore, "load" | "apply" | "clear">;
+  /** Hears the other tabs' deletions (the BroadcastChannel the Workers use); returns what stops listening. */
+  onWipe?: (listener: (message: ChannelMessage) => void) => () => void;
+  /** Who the Server says is signed in now (null: the Guest); rejects when it cannot say. Unset: nothing is deleted on the list's word. */
+  currentUser?: () => Promise<string | null>;
+  /** How long a restore may take before the row stops showing "loading" (default 2 minutes; a late answer still applies). */
+  restoreTimeoutMs?: number;
+  /** How long the check of who is signed in may take before nothing is deleted (default 5 s). */
+  currentUserTimeoutMs?: number;
+  /** How long the confirmation waits for the stored bytes before it shows the size alone (default 3 s). */
+  storedTimeoutMs?: number;
   /** Whether to keep the folded-name Chunks a Database has (default: yes, as the native client does). */
   foldedNames?: (database: string) => boolean;
   /** How long sign-out, and a direct deletion from the page, wait for it before giving up. */
@@ -36,6 +52,9 @@ interface Active {
 }
 
 export const WIPE_TIMEOUT_MS = 5_000;
+/** A load takes 12 to 13 s at 10 million Entries, and may wait behind another tab sync. */
+export const RESTORE_TIMEOUT_MS = 120_000;
+const RESTORE_TIMED_OUT = "restore-timed-out";
 
 /**
  * Carries out the model's sync and local-search commands through the Worker
@@ -53,21 +72,98 @@ export class LocalSearch {
   private closed = false;
   /** Sign-out began: whatever is still running or arrives is dropped. */
   private ended = false;
+  /** The Databases the model says are searched locally, last time it said. */
+  private modelSet: string[] = [];
+  private stopListening: (() => void) | null = null;
+  private createdAt: number;
+  /** Databases whose restore is running. */
+  private restoring = new Set<string>();
+  /** Databases another tab's sign-out took while they were being restored: nothing about them is written back. */
+  private dropped = new Set<string>();
+  /** Databases the model turned on or off since the start: a late restore answer no longer applies to them. */
+  private touched = new Set<string>();
+  /** What stops each running time limit. */
+  private timers = new Set<() => void>();
 
-  constructor(private deps: LocalDeps) {}
+  constructor(private deps: LocalDeps) {
+    this.createdAt = deps.now();
+    this.stopListening =
+      deps.onWipe?.((m) => {
+        if (m.server === deps.key.server && m.user === deps.key.user && m.database === undefined) this.otherTabSignedOut(m.removedAt);
+      }) ?? null;
+  }
 
-  /** Executes a command if it is a sync or local-search one; false for any other. */
+  /**
+   * Another tab signed this User out: its deletion took the data and the kept toggles. This tab goes on (the same User may
+   * sign in again), but what it searched locally is gone, so the model moves it to the Server, and nothing is written back.
+   * A message about a deletion from before this controller existed (a late one) is not about its data.
+   */
+  private otherTabSignedOut(removedAt: number | undefined): void {
+    if (this.closed || this.ended) return;
+    if (removedAt !== undefined && removedAt < this.createdAt) return;
+    for (const id of this.restoring) this.dropped.add(id);
+    // One at a time: the model answers each event with what it keeps now, and that must not list the ones still to come as new.
+    for (const source of [...this.modelSet]) {
+      this.modelSet = this.modelSet.filter((id) => id !== source);
+      this.deps.send({ LastSyncedChanged: { source, age_secs: null } });
+    }
+  }
+
+  /** Executes a command if it is a sync or local-search one (nothing after sign-out began); false for any other. */
   handle(command: ModelCommand): boolean {
-    const ours =
-      "SyncSource" in command || "SyncNow" in command || "CancelSync" in command || "DiscardSyncedIndex" in command || "RunLocalSearch" in command;
-    if (ours && this.ended) return true;
-    if ("SyncSource" in command) void this.sync(command.SyncSource.source);
-    else if ("SyncNow" in command) void this.sync(command.SyncNow.source);
-    else if ("CancelSync" in command) this.cancelSync(command.CancelSync.source);
-    else if ("DiscardSyncedIndex" in command) void this.discard(command.DiscardSyncedIndex.source);
-    else if ("RunLocalSearch" in command) void this.search(command.RunLocalSearch);
-    else return false;
+    const run = this.runnable(command);
+    if (!run) return false;
+    if (!this.ended) run();
     return true;
+  }
+
+  private runnable(command: ModelCommand): (() => void) | null {
+    if ("LookUpExportSize" in command) return () => void this.lookUp(command.LookUpExportSize.source);
+    if ("PersistSearchLocally" in command) return () => this.persist(command.PersistSearchLocally.sources);
+    if ("SyncSource" in command) return () => void this.sync(command.SyncSource.source);
+    if ("SyncNow" in command) return () => void this.sync(command.SyncNow.source);
+    if ("CancelSync" in command) return () => this.cancelSync(command.CancelSync.source);
+    if ("DiscardSyncedIndex" in command) return () => void this.discard(command.DiscardSyncedIndex.source);
+    if ("RunLocalSearch" in command) return () => void this.search(command.RunLocalSearch);
+    return null;
+  }
+
+  /** The confirmation's question: how big the Export is, and how much of it this browser already holds. */
+  private async lookUp(source: string): Promise<void> {
+    const bytes = await this.deps.exportSize?.(source).catch(() => null);
+    if (this.ended || this.closed) return;
+    if (bytes === null || bytes === undefined) return void this.deps.send({ ExportSizeFailed: { source } });
+    // Only a size the Server gave starts the Worker (the stored bytes are read through it). A Worker busy with another
+    // Database must not hold the question back: without an answer in time the size is shown alone.
+    const stored = await this.within(this.storedBytes(source), this.deps.storedTimeoutMs ?? 3_000);
+    if (this.ended || this.closed) return;
+    this.deps.send({ ExportSizeReceived: { source, bytes, stored_bytes: stored !== null && stored > 0 ? stored : null } });
+  }
+
+  /**
+   * What the model says is searched locally, for the next visit: only the difference to what it said before is applied to
+   * the browser's entry (which another tab may have changed), and nothing is written once the page is gone or signed out.
+   */
+  private persist(sources: string[]): void {
+    const added = sources.filter((id) => !this.modelSet.includes(id));
+    const removed = this.modelSet.filter((id) => !sources.includes(id));
+    this.modelSet = sources;
+    for (const id of [...added, ...removed]) this.touched.add(id);
+    this.keep(added, removed);
+  }
+
+  private keep(added: string[], removed: string[]): void {
+    if (this.closed || this.ended) return;
+    this.deps.enabled?.apply(added, removed);
+  }
+
+  /** The work's result, or null when it takes longer than `ms`. */
+  private async within<T>(work: Promise<T>, ms: number): Promise<T | null> {
+    try {
+      return await this.limited(work, ms, "slow");
+    } catch {
+      return null;
+    }
   }
 
   private storage(source: string, problem: StorageProblem | null): void {
@@ -147,6 +243,7 @@ export class LocalSearch {
 
   /** "Search locally" was turned off: stop any sync and delete the Database's Chunks. */
   async discard(source: string): Promise<void> {
+    this.touched.add(source);
     this.cancelSync(source);
     this.searches.get(source)?.controller.abort();
     this.searches.delete(source);
@@ -161,6 +258,9 @@ export class LocalSearch {
         failed = true;
       }
     }
+    // Whatever the model's set says, this Database is no longer one the browser should expect.
+    this.modelSet = this.modelSet.filter((id) => id !== source);
+    this.keep([], [source]);
     if (!this.closed) this.storage(source, failed ? "Unavailable" : null);
   }
 
@@ -193,13 +293,18 @@ export class LocalSearch {
       if (e instanceof LocalError && (e.kind === "no-index" || e.kind === "index-removed")) {
         // The index is gone: the model must search this Source on the Server from now on. That comes first, so the empty answer
         // below belongs to a Query the model has already given up on instead of being shown as its result.
+        // One that was removed on purpose (here or in another tab) is not this tab's to remove from what is kept: another tab may
+        // have turned it on again since. One that vanished is.
+        if (e.kind === "index-removed") this.modelSet = this.modelSet.filter((id) => id !== source);
         this.deps.send({ LastSyncedChanged: { source, age_secs: null } });
         empty();
         // Deleted on purpose (a discard or a withdrawal, here or in another tab) is no storage problem; a vanished one is.
         if (e.kind === "no-index") this.storage(source, "Evicted");
         return;
       }
-      // The model waits for an answer: an empty one, with the reason as a Source-health warning.
+      // The engine cannot search (it crashed, or has no storage): the model searches this Source on the Server until the
+      // next sync, and the toggle stays kept. The empty answer belongs to a Query it has already given up on.
+      this.deps.send({ LocalSearchUnavailable: { source } });
       empty();
       this.unavailable(source, e);
     } finally {
@@ -214,27 +319,109 @@ export class LocalSearch {
    */
   async restore(databases: { id: string; expected: boolean }[]): Promise<void> {
     const kept: string[] = [];
-    await Promise.all(
-      databases.map(async ({ id, expected }) => {
-        try {
-          const outcome = await this.deps.client.restore({ key: this.deps.key, base: this.deps.base, database: id });
-          if (this.closed) return;
-          if (outcome.status === "restored") {
-            this.deps.send({ SearchLocallyRestored: { source: id, age_secs: this.ageOf(outcome.lastSynced) } });
-            this.storage(id, null);
-            kept.push(id);
-          } else if (outcome.status === "cancelled") {
-            // Another tab deleted the data while this one loaded it: not restored, and nothing the browser took away.
-            this.deps.send({ LastSyncedChanged: { source: id, age_secs: null } });
-          } else if (expected) {
-            this.storage(id, outcome.status === "newer-build" ? "Unavailable" : "Evicted");
-          }
-        } catch (e) {
-          if (expected && !this.closed) this.unavailable(id, e);
-        }
-      }),
-    );
+    for (const { id, expected } of databases) if (expected) this.deps.send({ SearchLocallyRestoring: { source: id } });
+    await Promise.all(databases.map(({ id, expected }) => this.restoreOne(id, expected, kept)));
     if (kept.length > 0) await this.keepData(() => kept);
+  }
+
+  private async restoreOne(id: string, expected: boolean, kept: string[]): Promise<void> {
+    this.restoring.add(id);
+    const answer = this.deps.client.restore({ key: this.deps.key, base: this.deps.base, database: id });
+    let late = false;
+    let result: Awaited<typeof answer> | undefined;
+    let failure: unknown;
+    try {
+      result = await this.limited(answer, this.deps.restoreTimeoutMs ?? RESTORE_TIMEOUT_MS, RESTORE_TIMED_OUT);
+    } catch (e) {
+      if (e instanceof Error && e.message === RESTORE_TIMED_OUT) late = true;
+      else failure = e;
+    }
+    this.restoring.delete(id);
+    if (late) {
+      // The Worker has not answered (it may wait behind another tab sync): the row stops loading and the id stays kept.
+      if (expected && !this.closed && !this.dropped.has(id)) this.deps.send({ SearchLocallyRestoreEnded: { source: id } });
+      void answer.then(
+        (outcome) => {
+          // A person who has turned the toggle on or off since has decided; what the Worker found no longer applies.
+          if (this.closed || this.ended || this.dropped.has(id) || this.touched.has(id)) return;
+          if (outcome.status !== "restored") return;
+          this.restored(id, outcome.lastSynced);
+          void this.keepData(() => [id]);
+        },
+        () => {},
+      );
+      return;
+    }
+    if (this.closed) return;
+    // Only a definite answer drops the Database from what is kept: its data is not there, or was deleted on purpose.
+    // A Worker that fails, or data of a newer build, may be fine on the next visit.
+    let forget = false;
+    let restored = false;
+    const dropped = this.dropped.has(id);
+    if (!dropped) {
+      if (failure !== undefined) {
+        if (expected) this.storage(id, "Unavailable");
+      } else if (result?.status === "restored") {
+        restored = true;
+        this.restored(id, result.lastSynced);
+        kept.push(id);
+      } else if (result?.status === "cancelled") {
+        // Another tab deleted the data while this one loaded it: not restored, and nothing the browser took away.
+        forget = true;
+        this.deps.send({ LastSyncedChanged: { source: id, age_secs: null } });
+      } else if (expected) {
+        forget = result?.status !== "newer-build";
+        this.storage(id, result?.status === "newer-build" ? "Unavailable" : "Evicted");
+      }
+    }
+    if (!restored) {
+      if (expected) this.deps.send({ SearchLocallyRestoreEnded: { source: id } });
+      if (forget && !dropped) this.keep([], [id]);
+    }
+  }
+
+  private restored(id: string, lastSynced: number): void {
+    this.deps.send({ SearchLocallyRestored: { source: id, age_secs: this.ageOf(lastSynced) } });
+    this.storage(id, null);
+  }
+
+  /**
+   * At start-up: loads the Synced indexes the browser was expected to keep (what it was told to keep last time), each
+   * expected to be there. With none kept it does nothing, so a page that never searched locally never starts the Worker.
+   */
+  async restoreKept(databases?: string[]): Promise<void> {
+    const kept = this.deps.enabled?.load() ?? [];
+    if (kept.length === 0 || this.ended || this.closed) return;
+    // `databases` is the list the Server gave for this User at start-up. One that is kept but no longer in it (deleted, or
+    // the User lost access) has its data deleted and is forgotten. Without the list nothing is judged.
+    const unlisted = databases ? kept.filter((id) => !databases.includes(id)) : [];
+    let left = kept;
+    if (unlisted.length > 0) {
+      // Not verified (another principal, no answer): those stay kept and are not restored, since the list says nothing of them.
+      left = kept.filter((id) => !unlisted.includes(id));
+      if ((await this.sameUser()) && !this.closed && !this.ended) {
+        for (const id of unlisted) {
+          this.keep([], [id]);
+          void this.deps.client.discard({ key: this.deps.key, database: id }).catch(() => this.deps.discardDirect(this.deps.key, id)).catch(() => {});
+        }
+      }
+    }
+    if (left.length > 0) await this.restore(left.map((id) => ({ id, expected: true })));
+  }
+
+  /**
+   * The start-up asks `/user`, then `/databases`, so the list sits between two answers about who is signed in; before
+   * anything is deleted on its word the Server is asked once more. Any failure, no answer in time, or another principal:
+   * delete nothing.
+   */
+  private async sameUser(): Promise<boolean> {
+    try {
+      const ask = this.deps.currentUser?.();
+      if (!ask) return false;
+      return (await this.limited(ask, this.deps.currentUserTimeoutMs ?? WIPE_TIMEOUT_MS, "user-timeout")) === this.deps.key.user;
+    } catch {
+      return false;
+    }
   }
 
   /** How many bytes of a Database the browser already stores (for the confirmation after re-enabling). */
@@ -253,6 +440,8 @@ export class LocalSearch {
    */
   async wipe(): Promise<void> {
     this.ended = true;
+    // The record of the toggles goes first and for certain: it must not outlive the User's session whatever happens to the files.
+    this.deps.enabled?.clear();
     for (const a of this.syncs.values()) a.controller.abort();
     for (const a of this.searches.values()) a.controller.abort();
     this.syncs.clear();
@@ -271,22 +460,31 @@ export class LocalSearch {
     await this.bounded(this.deps.wipeDirect(key));
   }
 
-  private async bounded<T>(work: Promise<T>): Promise<T> {
+  private bounded<T>(work: Promise<T>): Promise<T> {
+    return this.limited(work, this.deps.wipeTimeoutMs ?? WIPE_TIMEOUT_MS, "wipe-timeout");
+  }
+
+  private async limited<T>(work: Promise<T>, ms: number, reason: string): Promise<T> {
     const setT = this.deps.setTimeout ?? ((fn, ms) => setTimeout(fn, ms));
     const clearT = this.deps.clearTimeout ?? ((h) => clearTimeout(h as number));
     let timer: unknown;
     const limit = new Promise<never>((_, reject) => {
-      timer = setT(() => reject(new Error("wipe-timeout")), this.deps.wipeTimeoutMs ?? WIPE_TIMEOUT_MS);
+      timer = setT(() => reject(new Error(reason)), ms);
     });
+    const stop = () => clearT(timer);
+    this.timers.add(stop);
     try {
       return await Promise.race([work, limit]);
     } finally {
-      clearT(timer);
+      this.timers.delete(stop);
+      stop();
     }
   }
 
   close(): void {
     this.closed = true;
+    this.stopListening?.();
+    for (const stop of [...this.timers]) stop();
     for (const a of this.syncs.values()) a.controller.abort();
     for (const a of this.searches.values()) a.controller.abort();
   }

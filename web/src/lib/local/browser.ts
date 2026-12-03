@@ -1,6 +1,8 @@
 import { serverKey } from "../base";
 import type { ModelEvent } from "../types";
 import { LocalClient, type WorkerLike } from "./client";
+import { SearchLocallyStore } from "./enabled";
+import { fetchCurrentUser, fetchExportSize } from "./export-size";
 import { LocalSearch } from "./controller";
 import { processLocks, webLocks } from "./locks";
 import type { DirH, StoreKey } from "./opfs";
@@ -71,7 +73,7 @@ export async function discardDirect(key: StoreKey, database: string, storage: Pi
  * The local search of one signed-in User of this page, for `HostDeps.local`.
  * The Guest has no User id, so nothing is keyed for them: they get none.
  */
-export function localFor(base: string, username: string | null, timeZone: string | null) {
+export function localFor(base: string, username: string | null, timeZone: string | null, fetcher: typeof fetch = (...args) => fetch(...args)) {
   if (username === null) return undefined;
   const key: StoreKey = { server: serverKey(base), user: username };
   return (send: (event: ModelEvent) => void) =>
@@ -84,6 +86,15 @@ export function localFor(base: string, username: string | null, timeZone: string
       send,
       now: () => Date.now(),
       timeZone,
+      onWipe: (listener) => {
+        if (typeof BroadcastChannel !== "function") return () => {};
+        const channel = new BroadcastChannel(CHANNEL_NAME);
+        channel.onmessage = (e) => listener(e.data);
+        return () => channel.close();
+      },
+      currentUser: () => fetchCurrentUser(fetcher, base),
+      exportSize: (database) => fetchExportSize(fetcher, base, database),
+      enabled: new SearchLocallyStore(localStorage, key),
       ...(navigator.storage?.persist ? { persist: () => navigator.storage.persist() } : {}),
     });
 }

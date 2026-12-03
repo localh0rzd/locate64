@@ -427,7 +427,11 @@ describe("LocalSearch and what the Server or the browser says", () => {
       { id: "home", expected: true },
       { id: "work", expected: false },
     ]);
-    expect(events).toEqual([{ SourceStorageChanged: { source: "home", problem: "Unavailable" } }]);
+    expect(events).toEqual([
+      { SearchLocallyRestoring: { source: "home" } },
+      { SourceStorageChanged: { source: "home", problem: "Unavailable" } },
+      { SearchLocallyRestoreEnded: { source: "home" } },
+    ]);
   });
 
   it("a restore another tab's deletion cancelled warns of nothing and leaves the Source not restored", async () => {
