@@ -978,3 +978,123 @@ fn copy_as_file_and_drag_reach_the_platform_for_an_existing_file() {
         [Call::CopyFiles(vec![path.clone()]), Call::Drag(vec![path])]
     );
 }
+
+/// Reading the shell's registered handlers launches nothing, so these run for real.
+#[cfg(windows)]
+mod windows_open_with {
+    use locate64_gui::desktop::{DesktopPlatform, PlatformError, WindowsPlatform};
+    use std::path::{Path, PathBuf};
+
+    /// An existing file called `name` in a directory that lives as long as the result.
+    fn file(name: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, "hello").unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn a_text_file_has_named_handlers_with_the_default_first() {
+        let (_dir, txt) = file("note.txt");
+        let handlers = WindowsPlatform.handlers_of(&txt).unwrap();
+        assert!(!handlers.is_empty());
+        assert!(
+            handlers
+                .iter()
+                .all(|h| !h.name.is_empty() && !h.id.is_empty())
+        );
+        // Default first: no default handler comes after a non-default one.
+        let defaults = handlers.iter().take_while(|h| h.is_default).count();
+        assert!(handlers[defaults..].iter().all(|h| !h.is_default));
+        // Ids are unique, so a choice names one handler.
+        let mut ids: Vec<_> = handlers.iter().map(|h| h.id.clone()).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), handlers.len());
+    }
+
+    #[test]
+    fn a_selection_has_only_the_handlers_common_to_every_type() {
+        let (_dir, txt) = file("a.txt");
+        let (_dir2, log) = file("b.log");
+        let ids = |paths: &[PathBuf]| -> Vec<String> {
+            WindowsPlatform
+                .handlers_for(paths)
+                .unwrap()
+                .into_iter()
+                .map(|h| h.id)
+                .collect()
+        };
+        let of_txt = ids(std::slice::from_ref(&txt));
+        let of_log = ids(std::slice::from_ref(&log));
+        let expected: Vec<String> = of_txt
+            .iter()
+            .filter(|id| of_log.contains(id))
+            .cloned()
+            .collect();
+        assert_eq!(ids(&[txt, log]), expected);
+    }
+
+    #[test]
+    fn a_file_without_an_extension_has_no_handlers() {
+        let (_dir, bare) = file("README");
+        assert!(WindowsPlatform.handlers_of(&bare).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_missing_file_is_refused_before_anything_is_launched() {
+        let (_dir, txt) = file("note.txt");
+        let handler = WindowsPlatform
+            .handlers_of(&txt)
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("a text handler");
+        let gone = txt.with_file_name("gone.txt");
+        assert_eq!(
+            WindowsPlatform.handlers_of(&gone),
+            Err(PlatformError::NotFound)
+        );
+        assert_eq!(
+            WindowsPlatform.open_with(&handler, std::slice::from_ref(&gone)),
+            Err(PlatformError::NotFound)
+        );
+        assert_eq!(
+            WindowsPlatform.system_open_with_dialog(Path::new(&gone)),
+            Err(PlatformError::NotFound)
+        );
+    }
+
+    #[test]
+    fn the_system_dialog_is_available() {
+        assert!(WindowsPlatform.has_system_open_with_dialog());
+    }
+
+    /// By hand: launches the default handler of `.txt` with two files, then
+    /// with a `.txt` and a `.log` together (one launch per type).
+    #[test]
+    #[ignore = "launches an application: run by hand with --ignored"]
+    fn open_with_launches_the_handler_with_the_files() {
+        let (dir, first) = file("locate64-note.txt");
+        let second = dir.path().join("locate64-second.txt");
+        let log = dir.path().join("locate64-note.log");
+        std::fs::write(&second, "hello").unwrap();
+        std::fs::write(&log, "hello").unwrap();
+        let handlers = WindowsPlatform.handlers_of(&first).unwrap();
+        let handler = &handlers[0];
+        assert_eq!(
+            WindowsPlatform.open_with(handler, &[first.clone(), second]),
+            Ok(())
+        );
+        assert_eq!(WindowsPlatform.open_with(handler, &[first, log]), Ok(()));
+    }
+
+    /// By hand: shows the system Open with dialog.
+    #[test]
+    #[ignore = "shows a dialog: run by hand with --ignored"]
+    fn the_system_dialog_opens() {
+        let (_dir, file) = file("locate64-note.txt");
+        // Returns at once; the dialog stays up until closed by hand.
+        assert_eq!(WindowsPlatform.system_open_with_dialog(&file), Ok(()));
+    }
+}

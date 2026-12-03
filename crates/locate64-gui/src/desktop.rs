@@ -19,6 +19,8 @@ pub use linux::LinuxPlatform;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+mod windows_handlers;
+#[cfg(windows)]
 pub use windows::WindowsPlatform;
 
 /// The platform of the running OS. Linux and Windows are implemented; macOS
@@ -74,6 +76,9 @@ pub struct Handler {
     /// The name to show.
     pub name: String,
     /// The icon: a theme icon name or an image path, where the OS gives one.
+    /// Windows: `path,index` of an `.exe`/`.dll`/`.ico`; packaged apps whose
+    /// icon is an indirect resource string that does not resolve to a file
+    /// have none.
     pub icon: Option<String>,
     /// The OS's default application for the file(s).
     pub is_default: bool,
@@ -178,13 +183,11 @@ pub trait DesktopPlatform {
     }
     /// The applications the OS registers for one file, the default marked.
     /// A platform without an implementation knows none.
-    // TODO(desktop-integration/11): Windows (`SHAssocEnumHandlers`) and
-    // macOS (`LSCopyApplicationURLsForURL`).
+    // Windows: `SHAssocEnumHandlers`. macOS: not planned (desktop-integration/11).
     fn handlers_of(&self, _path: &Path) -> Result<Vec<Handler>, PlatformError> {
         Ok(Vec::new())
     }
     /// Opens every path with `handler` (one of `handlers_of` for them).
-    // TODO(desktop-integration/11): Windows.
     fn open_with(&self, _handler: &Handler, _paths: &[PathBuf]) -> Result<(), PlatformError> {
         Err(PlatformError::Failed)
     }
@@ -194,7 +197,6 @@ pub trait DesktopPlatform {
     }
     /// The OS's own "choose an application" picker for `path`; the OS opens
     /// the file with the choice.
-    // TODO(desktop-integration/11): Windows.
     fn system_open_with_dialog(&self, _path: &Path) -> Result<(), PlatformError> {
         Err(PlatformError::Failed)
     }

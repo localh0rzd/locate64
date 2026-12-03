@@ -7,7 +7,8 @@
 //! ignores `dark`.
 
 use super::os_appearance;
-use super::{DesktopPlatform, PlatformError};
+use super::windows_handlers;
+use super::{DesktopPlatform, Handler, PlatformError};
 use crate::icons::{IconImage, IconTarget, TypeKey};
 use crate::win32::{Bitmap, ComPtr, ComScope, bitmap_bgra, bitmap_pixels, shell_text, wide_path};
 use locate64_core::settings_window::ColorScheme;
@@ -82,6 +83,25 @@ impl DesktopPlatform for WindowsPlatform {
         }
         let _com = ComScope::enter();
         shell_execute(&url.encode_utf16().chain([0]).collect::<Vec<u16>>())
+    }
+
+    fn handlers_of(&self, path: &Path) -> Result<Vec<Handler>, PlatformError> {
+        let _com = ComScope::enter();
+        windows_handlers::handlers_of(path)
+    }
+
+    fn open_with(&self, handler: &Handler, paths: &[PathBuf]) -> Result<(), PlatformError> {
+        let _com = ComScope::enter();
+        windows_handlers::open_with(handler, paths)
+    }
+
+    fn has_system_open_with_dialog(&self) -> bool {
+        true
+    }
+
+    fn system_open_with_dialog(&self, path: &Path) -> Result<(), PlatformError> {
+        let _com = ComScope::enter();
+        windows_handlers::system_open_with_dialog(path)
     }
 
     fn watch_theme(&self, on_change: Box<dyn Fn(ColorScheme) + Send>) {
@@ -270,7 +290,7 @@ fn icon_pixels(icon: HICON) -> Option<IconImage> {
     })
 }
 
-fn first_error(
+pub(super) fn first_error(
     results: impl IntoIterator<Item = Result<(), PlatformError>>,
 ) -> Result<(), PlatformError> {
     // Collecting first is load-bearing: every path must be tried, not only up to the first error.
@@ -278,7 +298,7 @@ fn first_error(
     all.into_iter().find(|r| r.is_err()).unwrap_or(Ok(()))
 }
 
-fn check_exists(path: &Path) -> Result<(), PlatformError> {
+pub(super) fn check_exists(path: &Path) -> Result<(), PlatformError> {
     std::fs::symlink_metadata(path)
         .map(|_| ())
         .map_err(|e| match e.kind() {
@@ -288,7 +308,7 @@ fn check_exists(path: &Path) -> Result<(), PlatformError> {
         })
 }
 
-fn win_error(code: u32) -> PlatformError {
+pub(super) fn win_error(code: u32) -> PlatformError {
     match code {
         ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => PlatformError::NotFound,
         ERROR_ACCESS_DENIED => PlatformError::PermissionDenied,
@@ -364,10 +384,10 @@ fn group_by_parent<'a>(paths: &[&'a Path]) -> Vec<(Option<&'a Path>, Vec<&'a Pat
 }
 
 /// An item ID list the shell allocated, freed on drop.
-struct Pidl(*mut ITEMIDLIST);
+pub(super) struct Pidl(*mut ITEMIDLIST);
 
 impl Pidl {
-    fn parse(path: &Path) -> Result<Pidl, PlatformError> {
+    pub(super) fn parse(path: &Path) -> Result<Pidl, PlatformError> {
         let wide = wide_path(path);
         let mut pidl = null_mut();
         // SAFETY: `wide` is NUL-terminated; `pidl` receives a shell allocation.
@@ -377,6 +397,10 @@ impl Pidl {
         } else {
             Err(PlatformError::Failed)
         }
+    }
+
+    pub(super) fn as_ptr(&self) -> *mut ITEMIDLIST {
+        self.0
     }
 }
 
