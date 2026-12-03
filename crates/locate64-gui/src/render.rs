@@ -150,35 +150,46 @@ const WIDTH_SOURCE: f32 = 160.0;
 const WIDTH_EXTRA: f32 = 100.0;
 const MIN_NAME: f32 = 80.0;
 const MIN_PATH: f32 = 50.0;
+const MIN_SOURCE: f32 = 60.0;
+const NAME_COMFORT: f32 = 200.0;
+const PATH_COMFORT: f32 = 100.0;
+/// Name and Path room (with Source at full width) below which Source starts
+/// to shrink, so that Name and Path keep their comfortable widths.
+const SOURCE_SHRINK_BELOW: f32 = NAME_COMFORT + PATH_COMFORT;
 
 /// The column widths for `available` pixels. The columns never sum past it:
-/// when the fixed columns and the minimum Name and Path do not fit, every
-/// column shrinks in proportion.
+/// Source shrinks first (to `MIN_SOURCE`) so Name keeps its room; when the
+/// fixed columns and the minimum Name and Path still do not fit, every
+/// column shrinks in proportion. Widths change continuously with `available`.
 pub fn column_widths(available: f32, show_source: bool, extras: usize) -> ColumnWidths {
     let available = available.max(0.0);
-    let fixed = WIDTH_SIZE
-        + WIDTH_MODIFIED
-        + if show_source { WIDTH_SOURCE } else { 0.0 }
-        + WIDTH_EXTRA * extras as f32;
-    let flex = available - fixed;
+    let fixed = WIDTH_SIZE + WIDTH_MODIFIED + WIDTH_EXTRA * extras as f32;
+    let source = if show_source {
+        let room_at_full = available - fixed - WIDTH_SOURCE;
+        let shrink = (SOURCE_SHRINK_BELOW - room_at_full).clamp(0.0, WIDTH_SOURCE - MIN_SOURCE);
+        WIDTH_SOURCE - shrink
+    } else {
+        0.0
+    };
+    let flex = available - fixed - source;
     if flex >= MIN_NAME + MIN_PATH {
-        let name = (flex * 0.42).max(MIN_NAME);
+        let name = (flex * 0.42).max(NAME_COMFORT.min(flex - MIN_PATH));
         return ColumnWidths {
             name,
             path: flex - name,
             size: WIDTH_SIZE,
             modified: WIDTH_MODIFIED,
-            source: WIDTH_SOURCE,
+            source,
             extra: WIDTH_EXTRA,
         };
     }
-    let k = available / (fixed + MIN_NAME + MIN_PATH);
+    let k = available / (fixed + source + MIN_NAME + MIN_PATH);
     ColumnWidths {
         name: MIN_NAME * k,
         path: MIN_PATH * k,
         size: WIDTH_SIZE * k,
         modified: WIDTH_MODIFIED * k,
-        source: WIDTH_SOURCE * k,
+        source: source * k,
         extra: WIDTH_EXTRA * k,
     }
 }
@@ -347,11 +358,30 @@ pub struct StatusLine {
     /// The Streaming progress text while a stream runs (the Cancel button
     /// shows with it); empty otherwise.
     pub streaming: String,
+    /// `hits`, `marker` and `elapsed` joined with " · ", only the parts that
+    /// exist; the marker is left out while `streaming` shows.
+    pub summary: String,
 }
 
 /// The status bar for `view`.
 pub fn status_line(view: &ViewState) -> StatusLine {
+    let mut line = status_parts(view);
+    let marker = if line.streaming.is_empty() {
+        line.marker.as_str()
+    } else {
+        ""
+    };
+    line.summary = [line.hits.as_str(), marker, line.elapsed.as_str()]
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ");
+    line
+}
+
+fn status_parts(view: &ViewState) -> StatusLine {
     StatusLine {
+        summary: String::new(),
         hits: match (&view.status, view.mode) {
             (Some(status), _) => message_text(status),
             // TODO(fluent)

@@ -379,6 +379,15 @@ component PushButton inherits Rectangle {
     }
 }
 
+/// A row's file icon, centred vertically in its layout cell.
+component RowIcon inherits Rectangle {
+    in property <image> icon;
+    in property <bool> has-icon;
+    in property <bool> folder;
+    width: 16px;
+    FileIcon { y: (parent.height - self.height) / 2; icon: root.icon; has-icon: root.has-icon; folder: root.folder; }
+}
+
 component Header inherits Rectangle {
     in property <HeaderData> data;
     in property <bool> right;
@@ -593,9 +602,7 @@ export component MainWindow inherits Window {
     in property <string> chip-notice;
     in property <[ActionData]> actions;
     in property <[ActionData]> context-actions;
-    in property <string> status-hits;
-    in property <string> status-marker;
-    in property <string> status-elapsed;
+    in property <string> status-summary;
     in property <string> status-selection;
     in property <string> query-error;
     in property <string> status-streaming;
@@ -664,6 +671,33 @@ export component MainWindow inherits Window {
     }
     /// Tooltip text of whatever the pointer is over.
     in-out property <string> hint;
+    /// The hint of the Hit row or tile the pointer is over. It only describes
+    /// that row, so it clears when the rows change, scroll or the pointer leaves.
+    in-out property <string> row-hint;
+    property <string> shown-hint: root.hint != "" ? root.hint : root.row-hint;
+    changed rows => { root.row-hint = ""; }
+    changed tile-rows => { root.row-hint = ""; }
+    changed show-message => { root.row-hint = ""; }
+    /// Who `row-hint` describes (source id and Published path), and the scroll
+    /// offset it was set at.
+    property <string> row-hint-owner;
+    property <length> row-hint-y;
+    function set-row-hint(owner: string, text: string) {
+        root.hint = "";
+        root.row-hint-owner = owner;
+        root.row-hint-y = root.list-content-y;
+        root.row-hint = text;
+    }
+    // Leaving clears the hint only when it is still this row's: the queued
+    // handler of the row left runs after the row entered has set its own.
+    function leave-row(owner: string) {
+        if root.row-hint-owner == owner { root.row-hint = ""; }
+    }
+    // A scroll puts other rows under the pointer; a hint set since is current.
+    changed list-content-y => { if root.row-hint-y != root.list-content-y { root.row-hint = ""; } }
+    // A stale toolbar/sidebar hint can outlive the element that set it.
+    changed show-start => { root.hint = ""; }
+    changed actions => { if root.actions.length == 0 { root.hint = ""; } }
     /// Name of the chip being edited; empty when none.
     in-out property <string> editing-chip;
     in-out property <length> ctx-x;
@@ -742,7 +776,7 @@ export component MainWindow inherits Window {
     property <length> drag-width;
     property <length> live-preview-width: root.dragging ? root.drag-width : root.preview-width;
     property <bool> ctx-open: ctx.is-open;
-    changed ctx-open => { if !self.ctx-open { root.context-dismissed(); } }
+    changed ctx-open => { if !self.ctx-open { root.hint = ""; root.context-dismissed(); } }
     public function focus-area(area: FocusArea) {
         if area == FocusArea.query { input.focus(); } else if area == FocusArea.results { fs.focus(); } else { side-fs.focus(); }
     }
@@ -974,32 +1008,6 @@ export component MainWindow inherits Window {
                 side: 32px;
                 clicked => { root.open-settings(); }
             }
-        }
-
-        // Autocomplete: Tab takes the first, a click takes any.
-        if root.suggestions.length > 0 : HorizontalLayout {
-            padding-left: 10px;
-            padding-right: 10px;
-            padding-bottom: 4px;
-            spacing: 6px;
-            for text[i] in root.suggestions : Rectangle {
-                height: root.row-height;
-                border-width: 1px;
-                border-color: Pal.border;
-                border-radius: 4px;
-                background: i == 0 ? Pal.accent-weak : Pal.panel;
-                Text { x: 8px; text: text; font-size: 13px; vertical-alignment: center; }
-                min-width: 80px;
-                TouchArea {
-                    // Pressing, not clicking: focus must not leave the field first.
-                    pointer-event(e) => {
-                        if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
-                            root.suggestion-chosen(i);
-                        }
-                    }
-                }
-            }
-            Rectangle { horizontal-stretch: 1; }
         }
 
         // Chip row.
@@ -1373,10 +1381,6 @@ export component MainWindow inherits Window {
                     vertical-stretch: 1;
                     // Keys are the model's: see the root scope.
                     changed has-focus => { if self.has-focus { root.focus-moved(FocusArea.results); } }
-                    Rectangle {
-                        border-width: fs.has-focus ? 2px : 0px;
-                        border-color: Pal.accent;
-                    }
                     if root.show-message : VerticalLayout {
                         alignment: center;
                         spacing: 12px;
@@ -1496,10 +1500,11 @@ export component MainWindow inherits Window {
                                 border-width: tile.focused ? 1px : 0px;
                                 border-color: Pal.accent;
                                 tile-ta := TouchArea {
+                                    changed has-hover => { if !self.has-hover { root.leave-row(tile.source-id + "|" + tile.published-path); } }
                                     pointer-event(e) => {
                                         if e.kind == PointerEventKind.move {
                                             let x = self.absolute-position.x + self.mouse-x;
-                                            root.hint = tile.folded-name != "" && x >= tile-folded.absolute-position.x && x < tile-folded.absolute-position.x + tile-folded.width && self.absolute-position.y + self.mouse-y >= tile-folded.absolute-position.y ? tile.folded-name : "";
+                                            root.set-row-hint(tile.source-id + "|" + tile.published-path, tile.folded-name != "" && x >= tile-folded.absolute-position.x && x < tile-folded.absolute-position.x + tile-folded.width && self.absolute-position.y + self.mouse-y >= tile-folded.absolute-position.y ? tile.folded-name : "");
                                         } else if e.kind == PointerEventKind.down {
                                             fs.focus();
                                             if e.button == PointerEventButton.right {
@@ -1564,13 +1569,13 @@ export component MainWindow inherits Window {
                                         let x = self.absolute-position.x + self.mouse-x;
                                         // Only the cells of the layout in use take pointer input.
                                         if row.folded-name != "" && ((root.view-mode == ViewKind.details && x >= folded-cell.absolute-position.x && x < folded-cell.absolute-position.x + folded-cell.width) || (root.view-mode == ViewKind.list && x >= list-folded-cell.absolute-position.x && x < list-folded-cell.absolute-position.x + list-folded-cell.width)) {
-                                            root.hint = row.folded-name;
+                                            root.set-row-hint(row.source-id + "|" + row.published-path, row.folded-name);
                                         } else if root.view-mode == ViewKind.details && row.size-tooltip != "" && x >= size-cell.absolute-position.x && x < size-cell.absolute-position.x + size-cell.width {
-                                            root.hint = row.size-tooltip;
+                                            root.set-row-hint(row.source-id + "|" + row.published-path, row.size-tooltip);
                                         } else if root.view-mode == ViewKind.list || (x >= path-cell.absolute-position.x && x < path-cell.absolute-position.x + path-cell.width) {
-                                            root.hint = row.path-tooltip;
+                                            root.set-row-hint(row.source-id + "|" + row.published-path, row.path-tooltip);
                                         } else {
-                                            root.hint = "";
+                                            root.set-row-hint(row.source-id + "|" + row.published-path, "");
                                         }
                                     } else if e.kind == PointerEventKind.down {
                                         fs.focus();
@@ -1581,7 +1586,7 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                 }
-                                changed has-hover => { if !self.has-hover { root.hint = ""; } }
+                                changed has-hover => { if !self.has-hover { root.leave-row(row.source-id + "|" + row.published-path); } }
                             }
                             // List view: a compact line, the name then its path.
                             HorizontalLayout {
@@ -1589,7 +1594,7 @@ export component MainWindow inherits Window {
                                 padding-left: 10px;
                                 padding-right: 10px;
                                 spacing: 8px;
-                                FileIcon { icon: row.icon; has-icon: row.has-icon; folder: row.folder; }
+                                RowIcon { icon: row.icon; has-icon: row.has-icon; folder: row.folder; }
                                 Segments { segments: row.name-segments; bg: row-bg; horizontal-stretch: 0; }
                                 list-folded-cell := Rectangle {
                                     width: row.folded-name != "" ? 22px : 0px;
@@ -1607,7 +1612,7 @@ export component MainWindow inherits Window {
                                         padding-left: 8px;
                                         padding-right: 8px;
                                         spacing: 6px;
-                                        FileIcon { icon: row.icon; has-icon: row.has-icon; folder: row.folder; }
+                                        RowIcon { icon: row.icon; has-icon: row.has-icon; folder: row.folder; }
                                         Segments { segments: row.name-segments; bg: row-bg; horizontal-stretch: 1; min-width: 0px; }
                                         folded-cell := Rectangle {
                                             width: row.folded-name != "" ? 22px : 0px;
@@ -1656,6 +1661,12 @@ export component MainWindow inherits Window {
                         background: Pal.accent;
                         Text { text: root.new-above-text; font-size: 12px; color: white; vertical-alignment: center; horizontal-alignment: center; }
                         TouchArea { clicked => { root.new-above-clicked(); } }
+                    }
+                    // The focus ring, drawn over the rows; it takes no mouse input.
+                    Rectangle {
+                        z: 20;
+                        border-width: fs.has-focus ? 2px : 0px;
+                        border-color: Pal.accent;
                     }
                 }
             }
@@ -1802,8 +1813,8 @@ export component MainWindow inherits Window {
                 padding-right: 10px;
                 padding-top: 1px;
                 spacing: 16px;
-                Text {
-                    text: root.status-hits + (root.status-marker != "" ? " \u{00b7} " + root.status-marker : "") + (root.status-elapsed != "" ? " \u{00b7} " + root.status-elapsed : "");
+                if root.status-summary != "" : Text {
+                    text: root.status-summary;
                     font-size: 12px;
                     color: Pal.muted;
                     vertical-alignment: center;
@@ -1811,15 +1822,19 @@ export component MainWindow inherits Window {
                 if root.streaming : Text { text: root.status-streaming; font-size: 12px; color: Pal.muted; vertical-alignment: center; }
                 if root.streaming : Rectangle {
                     width: 56px;
-                    height: 20px;
-                    border-width: 1px;
-                    border-color: Pal.border;
-                    border-radius: 5px;
-                    background: Pal.panel;
-                    // TODO(fluent)
-                    Text { text: "Cancel"; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
-                    TouchArea { clicked => { root.stream-cancelled(); } }
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        height: 20px;
+                        border-width: 1px;
+                        border-color: Pal.border;
+                        border-radius: 5px;
+                        background: Pal.panel;
+                        // TODO(fluent)
+                        Text { text: "Cancel"; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { root.stream-cancelled(); } }
+                    }
                 }
+                Rectangle { horizontal-stretch: 1; }
                 if root.warning != "" : Text {
                     text: "\u{26a0} " + root.warning;
                     font-size: 12px;
@@ -1827,14 +1842,13 @@ export component MainWindow inherits Window {
                     overflow: elide;
                     vertical-alignment: center;
                     horizontal-alignment: right;
-                    horizontal-stretch: 1;
                 }
             }
         }
     }
 
     // What the pointer is over (tooltip text), above the bars rather than in the status strip.
-    if root.hint != "" : Rectangle {
+    if root.shown-hint != "" : Rectangle {
         x: 10px;
         y: root.height - 27px - (root.actions.length > 0 ? 44px : 0px) - self.height - 6px;
         width: Math.min(hint-text.preferred-width + 16px, root.width - 20px);
@@ -1847,11 +1861,48 @@ export component MainWindow inherits Window {
         hint-text := Text {
             x: 8px;
             width: parent.width - 16px;
-            text: root.hint;
+            text: root.shown-hint;
             font-size: 12px;
             color: Pal.muted;
             overflow: elide;
             vertical-alignment: center;
+        }
+    }
+
+    // Autocomplete: a floating menu under the Query field (it moves nothing and
+    // takes no focus). Tab takes the first, a click takes any.
+    if root.suggestions.length > 0 && input.has-focus : Rectangle {
+        x: query-box.absolute-position.x;
+        y: query-box.absolute-position.y + query-box.height + 2px;
+        width: query-box.width;
+        height: root.suggestions.length * root.row-height + 8px;
+        z: 20;
+        background: Pal.panel;
+        border-width: 1px;
+        border-color: Pal.border;
+        border-radius: 8px;
+        drop-shadow-color: #00000066;
+        drop-shadow-blur: 12px;
+        drop-shadow-offset-y: 4px;
+        // Takes presses on the padding and the wheel, so neither falls through.
+        TouchArea { scroll-event(e) => { accept } }
+        VerticalLayout {
+            padding: 4px;
+            for text[i] in root.suggestions : Rectangle {
+                height: root.row-height;
+                border-radius: 4px;
+                background: i == 0 ? Pal.accent-weak : transparent;
+                Text { x: 8px; width: parent.width - 16px; text: text; font-size: 13px; vertical-alignment: center; overflow: elide; }
+                TouchArea {
+                    scroll-event(e) => { accept }
+                    // Pressing, not clicking: focus must not leave the field first.
+                    pointer-event(e) => {
+                        if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                            root.suggestion-chosen(i);
+                        }
+                    }
+                }
+            }
         }
     }
 

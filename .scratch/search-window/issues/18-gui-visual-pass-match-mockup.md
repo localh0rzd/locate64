@@ -4,7 +4,7 @@
 
 **Blocked by:** 16 (passes 1-5, done enough to render every element)
 
-**Status:** ready-for-human
+**Status:** done
 
 ## Gaps seen on 2026-11-26 (GUI vs mockup scenario B, 1200x750, dark)
 
@@ -30,7 +30,7 @@
 - [x] Details header and row cells share column widths; nothing overflows the window at 1200x750, and at 640x480 the toolbar stays inside the window (the Query field shrinks; text elides rather than clipping mid-glyph).
 - [x] Icons (sidebar toggle, search, History clock, Preview pane, ⚙, file-type fallback glyphs) are inline SVG or bundled images, not text labels.
 - [x] No new behaviour in Slint: the same model events are forwarded as before; existing tests in `crates/locate64-gui/tests/` and core still pass. Lib-side helpers that compute presentation (for example column widths) are tested headless like `render.rs`.
-- [~] Checked by eye (A, B, E, G, list view, 640x480 in both themes where noted; C, D, F, H, I not separately captured, see comment): for each mockup scenario that applies to Native (A Start panel, B Ranked results, C Filter chips, D Folded match + Preview, E selection/Action bar, F Streaming, G Thumbnails, H Folder sizes, I capped + unreachable), a screenshot of the running GUI in light and dark is compared with the mockup's, and the remaining differences are listed in a comment below. Data differences (no Server, other file names) don't count.
+- [x] Checked by eye (A to E, G, list view and 640x480 in the 2026-11-26 passes, F, H and I on 2026-12-03; what was seen in which theme is in the comments): for each mockup scenario that applies to Native (A Start panel, B Ranked results, C Filter chips, D Folded match + Preview, E selection/Action bar, F Streaming, G Thumbnails, H Folder sizes, I capped + unreachable), a screenshot of the running GUI in light and dark is compared with the mockup's, and the remaining differences are listed in a comment below. Data differences (no Server, other file names) don't count.
 
 ## How to see both
 
@@ -144,3 +144,36 @@ Remaining differences:
 - The Preview pane shows name, a details line and path, not the mockup's Size / Modified / Source / Local path table. Its text block sits below the name, not above it.
 - Scenarios F (streaming), H (folder sizes) and I (capped and unreachable) were still not reproduced. The demo has no Server and no huge result.
 - The results area draws a 2 px accent focus ring while it has focus. The mockup has none, but story 74 requires a visible focus ring, so it stays.
+
+### Implementer, F/H/I pass
+
+By-eye check left to the user (no GUI launched, no xdotool).
+
+1. Status bar: `render::status_line` has a new `summary` (hits, marker, elapsed joined by " · ", only non-empty parts; marker left out while the streaming text shows). Slint shows the summary (only when non-empty, so no stray spacing), the streaming text, a vertically centred Cancel, a stretching spacer, then the warning at the right.
+2. `column_widths`: Source shrinks first. Below Name+Path room of `NAME_COMFORT + PATH_COMFORT` (300) Source goes from 160 towards 60, holding Name 200 and Path 100; once Source is at 60, Path then Name give way to their minimums. At 592 px with Source: Name 200, Path 100, Source 64. Continuous, never past the room, wide windows unchanged. Name also has a floor of 200 in the mid range for layouts without Source or with extras.
+3. Row file icons (Details and List) use a `RowIcon` component, centred vertically.
+4. Hover hint: row and tile hints are a separate `row-hint` with an owner (source id and Published path). Leaving clears it only if that row or tile still owns it; a scroll clears it only if it was set at another scroll offset; rows, tile rows and show-message changes clear it (Details, List and Thumbnails alike). Row and tile moves also reset `hint`, and a stale `hint` is cleared when `show-start` changes, the context menu closes or the Action bar empties.
+5. Suggestions are a floating menu under the Query box (panel, border, radius 8, shadow), no layout space, shown only while the Query input has focus; a backing TouchArea and the items take presses and scroll on the menu.
+6. The 2 px focus ring is drawn last in the results area (z 20), without mouse input.
+
+Tests in tests/render.rs: summary joins, no marker while streaming, capped summary has hit text and marker, Source-shrinks-first (200/100/64 at 592), minimum Source, wide keeps 160, continuity. `cargo test -p locate64-gui`, clippy -D warnings and fmt --check pass.
+
+### By-eye pass for F, H and I, 2026-12-03
+
+Checked with mouse and keyboard on Xwayland, against two local Servers (one behind a throttling proxy, one stopped on purpose).
+
+Seen in light and dark, with the first version of the changes: status bar, Name width, row icons, hover hint, floating suggestions, focus ring, the unreachable warning and "No Hits".
+
+Seen in light only, after the review fixes: "Searching…" no longer indented, the 592 px widths, the hint following from row to row and clearing on scroll and leave, pressing a suggestion, suggestions closing when Down moves focus to the results, the Saved-search hint going away after the click, and the focus ring in Thumbnails. These fixes did not touch colours. They were not looked at again in dark.
+
+The review fixes had no second review by a subagent. The orchestrator read the resulting Slint diff.
+
+Remaining differences:
+- The unreachable warning says "synced N minutes ago", not the mockup's "Unreachable · Synced index from 2 h ago".
+- The status bar says "Searching…", not "Streaming…", and has no Esc key hint, spinner or selection text.
+
+Found, not fixed here:
+- **Some popup items do nothing.** Seen failing: ☆ "Save to This computer", "+" Created, "+ filter" created, context menu "Copy path". Seen working: View menu → List, the Action bar's Copy path, Ctrl+S. The failing items sit in a `for` loop and close the popup before they forward the event. Likely cause, not proven: closing destroys the item, so the rest of its handler is skipped. The user menu, Update all and Update start/stop handlers have the same order and were not tried. The ☆ popup dates from search-window/16. The 2026-11-26 notes cover how these popups look, not that they work.
+- **A Server that is down when the GUI starts** is left out of the sidebar, and its Synced index is not searched (`start_sync_services` in `crates/locate64-gui/src/main.rs`).
+
+Full workspace tests (2898 passed), clippy with `-D warnings` and `cargo fmt --check` pass on the committed code.

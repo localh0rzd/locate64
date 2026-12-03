@@ -313,6 +313,51 @@ mod window {
     }
 
     #[test]
+    fn status_summary_joins_only_the_parts_that_exist() {
+        let w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+        assert_eq!(status_line(&w.view()).summary, "Ready");
+        let done = server_window(vec![wire("/a/x.bin", 1, &[], None)], "bin");
+        let s = status_line(&done.view());
+        // No search time yet in this fixture: no trailing separator either.
+        assert_eq!(s.elapsed, "");
+        assert_eq!(s.summary, "1 Hits");
+        // Pending: no hit count, only the marker; never a leading separator.
+        let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+        w.send(Ev::QueryChanged("a".into()));
+        assert_eq!(status_line(&w.view()).summary, "\u{2026}");
+    }
+
+    #[test]
+    fn a_capped_summary_keeps_the_hit_text_and_the_marker() {
+        let mut w = SearchWindow::new(
+            vec![Source::server("media@srv", SERVER, "media")],
+            Platform::default(),
+        );
+        w.send(Ev::QueryChanged("bin".into()));
+        w.drain_commands();
+        w.send(Ev::DebounceElapsed { generation: 1 });
+        w.send(Ev::ServerPauseElapsed { generation: 1 });
+        w.send(Ev::ServerPageReceived {
+            generation: 1,
+            source: SourceId::new("media@srv"),
+            offset: 0,
+            hits: vec![wire("/srv/media/x.bin", 1, &[], None).into()],
+            total: 20_000,
+            capped: true,
+        });
+        w.send(Ev::ServerSearchFinished {
+            generation: 1,
+            source: SourceId::new("media@srv"),
+        });
+        let s = status_line(&view_of(&w));
+        assert!(
+            !s.hits.is_empty() && s.summary.starts_with(&s.hits),
+            "{s:?}"
+        );
+        assert!(s.summary.contains('\u{2026}'), "{s:?}");
+    }
+
+    #[test]
     fn status_line_says_ready_on_the_start_panel() {
         let w = SearchWindow::new(vec![Source::local("home")], Platform::default());
         assert_eq!(status_line(&w.view()).hits, "Ready");
@@ -530,6 +575,10 @@ mod streaming {
             status_line(&w.view()).streaming,
             "Searching\u{2026} 0 Hits so far"
         );
+        // The marker stays out of the summary while the streaming text shows.
+        let summary = status_line(&w.view()).summary;
+        assert!(!summary.contains('\u{2026}'), "{summary:?}");
+        assert!(!summary.starts_with('\u{b7}'), "{summary:?}");
     }
 }
 
@@ -597,6 +646,54 @@ mod column_widths {
                         total(&w, source, extras) <= a + 0.01,
                         "{a} {source} {extras}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn with_the_preview_open_the_source_column_shrinks_before_name_does() {
+        let w = column_widths(592.0, true, 0);
+        assert!((w.name - 200.0).abs() < 0.01, "{w:?}");
+        assert!((w.path - 100.0).abs() < 0.01, "{w:?}");
+        assert!((w.source - 64.0).abs() < 0.01, "{w:?}");
+        assert!(total(&w, true, 0) <= 592.0 + 0.01);
+    }
+
+    #[test]
+    fn source_never_shrinks_below_its_minimum_and_extras_still_fit() {
+        let w = column_widths(520.0, true, 1);
+        assert!(
+            w.source >= 59.99 && w.name >= 80.0 && w.path >= 50.0,
+            "{w:?}"
+        );
+        assert!(total(&w, true, 1) <= 520.0 + 0.01);
+        let w = column_widths(592.0, false, 0);
+        assert!(w.name >= 190.0 && w.path >= 50.0, "{w:?}");
+    }
+
+    #[test]
+    fn a_wide_window_keeps_the_full_source_width() {
+        let w = column_widths(1100.0, true, 0);
+        assert_eq!(w.source, 160.0);
+    }
+
+    #[test]
+    fn widths_change_continuously_with_the_room() {
+        for source in [false, true] {
+            for extras in 0..3 {
+                let mut prev = column_widths(0.0, source, extras);
+                for step in 1..2000 {
+                    let w = column_widths(step as f32 * 0.5, source, extras);
+                    for (a, b) in [
+                        (prev.name, w.name),
+                        (prev.path, w.path),
+                        (prev.source, w.source),
+                        (prev.size, w.size),
+                    ] {
+                        assert!((a - b).abs() < 1.5, "jump at {step}: {prev:?} {w:?}");
+                    }
+                    prev = w;
                 }
             }
         }

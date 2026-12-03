@@ -591,9 +591,7 @@ pub fn render(
     ui.set_actions(action_data(action_cells(&view.actions)));
     ui.set_context_actions(action_data(action_cells(&view.context_menu)));
     let status = status_line(&view);
-    ui.set_status_hits(status.hits.into());
-    ui.set_status_marker(status.marker.into());
-    ui.set_status_elapsed(status.elapsed.into());
+    ui.set_status_summary(status.summary.into());
     ui.set_status_selection(status.selection.into());
     ui.set_query_error(status.error.into());
     ui.set_status_streaming(status.streaming.into());
