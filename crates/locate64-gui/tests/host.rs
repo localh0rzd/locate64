@@ -285,3 +285,32 @@ fn a_local_search_counts_calendar_dates_in_the_zone_it_was_given() {
     );
     assert_eq!(found(locate64_core::QueryZone::UTC), 0);
 }
+
+#[test]
+fn a_reopened_database_searches_the_index_a_finished_update_wrote() {
+    let s = setup(true);
+    let searcher = LocalSearcher::open(s.data.path(), &s.config);
+    let mut w = window(&searcher);
+    std::fs::write(s._tree.path().join("report-new.txt"), "x").unwrap();
+    update(s.config.database("home").unwrap(), s.data.path()).unwrap();
+    searcher.reopen(&SourceId::new("home"));
+    w.send(Ev::QueryChanged("report".into()));
+    settle(&mut w, &searcher);
+    assert_eq!(w.view().rows.len(), 2);
+}
+
+#[test]
+fn a_reopen_that_cannot_read_the_index_keeps_the_old_one() {
+    let s = setup(true);
+    let searcher = LocalSearcher::open(s.data.path(), &s.config);
+    let mut w = window(&searcher);
+    std::fs::write(
+        locate64_core::index_path(s.data.path(), "home"),
+        b"not an index",
+    )
+    .unwrap();
+    searcher.reopen(&SourceId::new("home"));
+    w.send(Ev::QueryChanged("report".into()));
+    settle(&mut w, &searcher);
+    assert_eq!(w.view().rows.len(), 1);
+}

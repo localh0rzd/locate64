@@ -4,14 +4,16 @@ use locate64_core::{
 };
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 /// Searches the local Databases of a Config, one Source per Database.
 pub struct LocalSearcher {
-    databases: Vec<(SourceId, Databases)>,
+    data_dir: PathBuf,
+    /// Each Database's open Index; swapped by [`LocalSearcher::reopen`].
+    databases: Vec<(SourceId, RwLock<Arc<Databases>>)>,
     /// The Synced indexes of Server Sources, searched when the Server's own
     /// search is not (the model falls back to them while it is unreachable).
     synced: RwLock<HashMap<SourceId, Arc<Databases>>>,
@@ -30,11 +32,12 @@ impl LocalSearcher {
             .map(|d| {
                 (
                     SourceId::new(d.name()),
-                    Databases::open_named(data_dir, [d.name()]),
+                    RwLock::new(Arc::new(Databases::open_named(data_dir, [d.name()]))),
                 )
             })
             .collect();
         LocalSearcher {
+            data_dir: data_dir.to_path_buf(),
             databases,
             synced: RwLock::default(),
             latest: AtomicU64::new(0),
@@ -62,6 +65,24 @@ impl LocalSearcher {
             }
             None => {
                 synced.remove(&source);
+            }
+        }
+    }
+
+    /// Opens the stored Index of `source` again, after an Update replaced it.
+    /// Searches already running keep the one they started with.
+    pub fn reopen(&self, source: &SourceId) {
+        if let Some((id, slot)) = self.databases.iter().find(|(id, _)| id == source) {
+            // An Index that cannot be read keeps the working one.
+            match locate64_core::open_index(&self.data_dir, id.as_str()) {
+                Ok(index) => {
+                    let fresh = Arc::new(Databases::new().with_index(id.as_str(), index));
+                    *slot.write().unwrap_or_else(|e| e.into_inner()) = fresh;
+                }
+                Err(e) => eprintln!(
+                    "locate64-gui: cannot reopen the Index of {}: {e}",
+                    id.as_str()
+                ),
             }
         }
     }
@@ -137,10 +158,14 @@ impl LocalSearcher {
             .unwrap_or_else(|e| e.into_inner())
             .get(source)
             .cloned();
-        let local = self.databases.iter().find(|(id, _)| id == source);
+        let local = self
+            .databases
+            .iter()
+            .find(|(id, _)| id == source)
+            .map(|(_, dbs)| dbs.read().unwrap_or_else(|e| e.into_inner()).clone());
         synced
             .as_deref()
-            .or(local.map(|(_, dbs)| dbs))
+            .or(local.as_deref())
             .and_then(|dbs| {
                 dbs.search(
                     query,

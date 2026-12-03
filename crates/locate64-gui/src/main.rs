@@ -677,6 +677,7 @@ fn start_update_service(
     config_path: &std::path::Path,
     data_dir: &std::path::Path,
     servers: &ServerSearcher,
+    searcher: Arc<LocalSearcher>,
     syncs: Arc<Vec<Arc<locate64_gui::sync_host::SyncService>>>,
 ) {
     use locate64_gui::update_host::{
@@ -709,6 +710,12 @@ fn start_update_service(
                 for sync in syncs.iter().filter(|s| s.serves(server)) {
                     sync.index_updated(database);
                 }
+            }
+        }
+        // the searcher opens a replaced local Index before the model searches it
+        for n in &news {
+            if let Some(database) = n.replaced_local_index() {
+                searcher.reopen(&SourceId::new(database));
             }
         }
         // a Server that answered: its Sources are reachable again
@@ -947,7 +954,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
             }
             install_icons(searcher.source_ids());
             let syncs = start_sync_hosts(&config, &servers, &searcher);
-            start_update_service(&config_path, &data_dir, &servers, syncs);
+            start_update_service(&config_path, &data_dir, &servers, searcher.clone(), syncs);
             let history = HistoryFile::in_dir(&config_dir).with_limit(history_limit as usize);
             let stored_history = history.load();
             let storage = Storage::new(&config_dir, servers.clone())

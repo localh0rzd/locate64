@@ -105,6 +105,23 @@ pub enum Announcement {
 }
 
 impl Announcement {
+    /// The local Database whose stored Index a succeeded Update just
+    /// replaced: a searcher holding the old one must open it again.
+    pub fn replaced_local_index(&self) -> Option<&str> {
+        match self {
+            Announcement::Update(UpdateNews {
+                server: None,
+                database,
+                kind:
+                    NewsKind::Finished {
+                        outcome: UpdateOutcome::Succeeded,
+                        ..
+                    },
+            }) => Some(database),
+            _ => None,
+        }
+    }
+
     /// The search-window events for it.
     pub fn search_events(&self) -> Vec<SearchWindowEvent> {
         match self {
@@ -585,7 +602,8 @@ impl UpdateHost {
         }
         // Ended without a child of ours to tell how: a stop we asked for
         // means cancelled; otherwise it counts as done only if the Index is
-        // newer than the Update's start, else its outcome is unknown.
+        // newer than the Update's start (even after a stop that came too
+        // late), else its outcome is unknown.
         let ours = self.active.as_ref().map(|a| a.database.clone());
         let gone: Vec<String> = self
             .seen
@@ -597,14 +615,7 @@ impl UpdateHost {
             let Some(seen) = self.seen.remove(&database) else {
                 continue;
             };
-            let kind = if seen.stop_requested {
-                NewsKind::Finished {
-                    outcome: UpdateOutcome::Cancelled,
-                    problem: None,
-                    result: None,
-                    now,
-                }
-            } else if self.index_newer_than(&database, seen.started) {
+            let kind = if self.index_newer_than(&database, seen.started) {
                 NewsKind::Finished {
                     outcome: UpdateOutcome::Succeeded,
                     problem: None,
@@ -614,6 +625,13 @@ impl UpdateHost {
                         now,
                         PathErrors::default(),
                     )),
+                    now,
+                }
+            } else if seen.stop_requested {
+                NewsKind::Finished {
+                    outcome: UpdateOutcome::Cancelled,
+                    problem: None,
+                    result: None,
                     now,
                 }
             } else {

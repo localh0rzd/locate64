@@ -562,6 +562,31 @@ fn a_local_answer_of_an_index_version_since_replaced_is_not_narrowed() {
 }
 
 #[test]
+fn hits_held_when_a_local_update_succeeds_are_not_narrowed() {
+    let index = fixture();
+    let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+    w.send(Ev::QueryChanged("r-".into()));
+    w.send(Ev::EnterPressed);
+    w.drain_commands();
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: home(),
+        hits: search(&index, "r-"),
+        capped: false,
+    });
+    w.drain_commands();
+    w.send(Ev::UpdateFinished {
+        source: home(),
+        outcome: locate64_core::search_window::UpdateOutcome::Succeeded,
+        now: std::time::UNIX_EPOCH,
+    });
+    w.drain_commands();
+    w.send(Ev::QueryChanged("r- type:dir size:>50".into()));
+    w.send(Ev::EnterPressed);
+    assert!(runs_local_search(&w.drain_commands()));
+}
+
+#[test]
 fn a_server_answer_of_an_index_version_since_replaced_is_not_narrowed() {
     let index = fixture();
     let mut w = server_window();

@@ -1129,3 +1129,35 @@ mod watcher_wake {
         assert!(t0.elapsed() < Duration::from_secs(1));
     }
 }
+
+#[test]
+fn only_a_succeeded_local_update_replaces_a_local_index() {
+    let of = |server, outcome| Announcement::Update(end_of(server, "home", outcome));
+    assert_eq!(
+        of(None, UpdateOutcome::Succeeded).replaced_local_index(),
+        Some("home")
+    );
+    assert_eq!(of(None, UpdateOutcome::Failed).replaced_local_index(), None);
+    assert_eq!(
+        of(None, UpdateOutcome::Cancelled).replaced_local_index(),
+        None
+    );
+    assert_eq!(
+        of(Some("https://s"), UpdateOutcome::Succeeded).replaced_local_index(),
+        None
+    );
+}
+
+#[test]
+fn an_external_update_stopped_too_late_is_done_if_it_left_a_newer_index() {
+    let mut f = fixture();
+    let ext = external_update(f.runtime.path(), f.data.path(), "home");
+    f.host.poll();
+    f.host.stop("home");
+    std::fs::write(locate64_core::index_path(f.data.path(), "home"), b"x").unwrap();
+    ext.end();
+    assert_eq!(
+        finished(&f.host.poll()),
+        [("home".into(), UpdateOutcome::Succeeded)]
+    );
+}

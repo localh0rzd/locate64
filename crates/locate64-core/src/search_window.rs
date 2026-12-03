@@ -904,7 +904,9 @@ pub enum SearchWindowEvent {
         /// The phase.
         phase: UpdatePhase,
     },
-    /// An Update ended.
+    /// An Update ended. For a succeeded local Update the host sends this
+    /// only once the new Index is open for searching: the model searches that
+    /// Source again at once.
     UpdateFinished {
         /// The Source.
         source: SourceId,
@@ -2681,15 +2683,21 @@ impl SearchWindow {
                 outcome,
                 now,
             } => {
-                if let Some(pos) = self.position_of(&source)
-                    && self.sources[pos].update.finished(outcome, now)
-                {
+                if let Some(pos) = self.position_of(&source) {
                     let server = self.sources[pos].source.server.clone();
-                    self.commands.push(SearchWindowCommand::NotifyUpdate {
-                        source,
-                        server,
-                        outcome,
-                    });
+                    // A Server's new Index version arrives as `IndexUpdated`;
+                    // a local Update has no other word that it replaced the Index.
+                    if server.is_none() && outcome == UpdateOutcome::Succeeded {
+                        self.sources[pos].narrow.forget();
+                        self.refresh_source(pos);
+                    }
+                    if self.sources[pos].update.finished(outcome, now) {
+                        self.commands.push(SearchWindowCommand::NotifyUpdate {
+                            source,
+                            server,
+                            outcome,
+                        });
+                    }
                 }
             }
             SearchWindowEvent::ServerAdminChanged { server, admin } => {

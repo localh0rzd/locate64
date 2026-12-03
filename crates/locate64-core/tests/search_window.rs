@@ -897,6 +897,109 @@ fn index_updated_refreshes_only_that_database() {
 }
 
 #[test]
+fn a_succeeded_local_update_refreshes_that_database_and_no_other() {
+    let (mut w, g, _) = answered();
+    w.send(Ev::UpdateFinished {
+        source: home(),
+        outcome: UpdateOutcome::Succeeded,
+        now: at(9),
+    });
+    assert_eq!(
+        searching_commands(&mut w),
+        [Cmd::RunLocalSearch {
+            order: locate64_core::Order::Ranked,
+            generation: g,
+            source: home(),
+            query: "report".into(),
+            parsed: Query::parse("report").unwrap()
+        }]
+    );
+    let before = w.view().rows.iter().filter(|r| r.source == srv()).count();
+    assert!(before > 0);
+    w.send(Ev::LocalHitsReceived {
+        generation: g,
+        capped: false,
+        source: home(),
+        hits: vec![],
+    });
+    let rows = w.view().rows;
+    assert_eq!(rows.iter().filter(|r| r.source == home()).count(), 0);
+    assert_eq!(rows.iter().filter(|r| r.source == srv()).count(), before);
+}
+
+#[test]
+fn a_local_update_ending_during_a_local_search_searches_again_after_the_answer() {
+    let mut w = mixed();
+    let g = typed_and_started(&mut w, "report");
+    w.send(Ev::UpdateFinished {
+        source: home(),
+        outcome: UpdateOutcome::Succeeded,
+        now: at(9),
+    });
+    assert!(searching_commands(&mut w).is_empty());
+    w.send(Ev::LocalHitsReceived {
+        generation: g,
+        capped: false,
+        source: home(),
+        hits: vec![],
+    });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::RunLocalSearch {
+            order: locate64_core::Order::Ranked,
+            generation: g,
+            source: home(),
+            query: "report".into(),
+            parsed: Query::parse("report").unwrap()
+        }]
+    );
+}
+
+#[test]
+fn a_failed_or_cancelled_local_update_does_not_search_again() {
+    let (mut w, _, _) = answered();
+    for outcome in [UpdateOutcome::Failed, UpdateOutcome::Cancelled] {
+        w.send(Ev::UpdateFinished {
+            source: home(),
+            outcome,
+            now: at(9),
+        });
+        assert!(!w.drain_commands().iter().any(|c| matches!(
+            c,
+            Cmd::RunLocalSearch { .. } | Cmd::StartServerSearch { .. }
+        )));
+    }
+}
+
+#[test]
+fn a_succeeded_local_update_of_an_unchecked_source_stays_without_hits() {
+    let (mut w, _, _) = answered();
+    w.send(Ev::SourceToggled {
+        source: home(),
+        checked: false,
+    });
+    w.drain_commands();
+    w.send(Ev::UpdateFinished {
+        source: home(),
+        outcome: UpdateOutcome::Succeeded,
+        now: at(9),
+    });
+    assert!(searching_commands(&mut w).is_empty());
+}
+
+#[test]
+fn a_succeeded_server_update_alone_does_not_search_the_server_twice() {
+    // the Server's IndexUpdated is the one refresh per Index version
+    let (mut w, _, _) = answered();
+    w.send(Ev::UpdateFinished {
+        source: srv(),
+        outcome: UpdateOutcome::Succeeded,
+        now: at(9),
+    });
+    assert!(searching_commands(&mut w).is_empty());
+}
+
+#[test]
 fn index_updated_of_an_unchecked_source_or_without_a_query_does_nothing() {
     let (mut w, _, _) = answered();
     w.send(Ev::SourceToggled {
