@@ -14,7 +14,9 @@ use locate64_core::search_window::{
     ViewMode, ViewState,
 };
 use locate64_gui::desktop::NativePlatform;
-use locate64_gui::format::{SidebarLine, empty_state_text, message_text, sidebar_lines};
+use locate64_gui::format::{
+    SidebarLine, empty_state_text, message_text, notice_text, sidebar_lines,
+};
 use locate64_gui::icons::{IconImage, IconRequest, IconService, ROW_ICON_SIZE, icon_size_for};
 use locate64_gui::input::{KeyContext, history_height};
 use locate64_gui::render::{
@@ -565,13 +567,7 @@ pub fn render(
     let thumb = view.thumbnail_size.unwrap_or(DEFAULT_THUMBNAIL_SIZE);
     ui.set_thumb_size(thumb as f32);
     ui.set_tile_row_height(tile_row_height(thumb));
-    ui.set_warning(
-        view.warning
-            .as_ref()
-            .map(message_text)
-            .unwrap_or_default()
-            .into(),
-    );
+    ui.set_warning(notice_text(&view).into());
     let headers: Vec<HeaderData> = header_cells(&view.columns, view.sort)
         .into_iter()
         .map(|h| HeaderData {

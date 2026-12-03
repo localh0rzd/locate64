@@ -97,8 +97,8 @@ pub struct PreviewContentCell {
 }
 
 // TODO(fluent)
-fn notice_text(notice: Notice) -> &'static str {
-    match notice {
+fn notice_text(notice: Notice) -> String {
+    let plain: &str = match notice {
         Notice::Binary => "Binary file; no preview",
         Notice::NoContentPermission => "No `content` Permission on this Database",
         Notice::FileMissing => "This file no longer exists on disk; the Index is out of date",
@@ -108,7 +108,12 @@ fn notice_text(notice: Notice) -> &'static str {
         Notice::ArchiveLimit => "This archive is too large to list",
         Notice::ImageUnreadable => "This image cannot be shown",
         Notice::Unavailable => "The preview is not available",
-    }
+        Notice::RateLimited { seconds } => {
+            return format!("Too many requests, try again in {seconds} s");
+        }
+        Notice::SignInAgain => "You are not signed in to this Server: sign in again.",
+    };
+    plain.to_string()
 }
 
 // TODO(fluent)
@@ -140,7 +145,7 @@ pub fn preview_content(name: &str, body: &Body, can_open: bool) -> PreviewConten
         }
         Body::Image(bytes) => match decode_rgba(bytes) {
             Some(pixels) => cell.image = Some(pixels),
-            None => cell.text = notice_text(Notice::ImageUnreadable).to_string(),
+            None => cell.text = notice_text(Notice::ImageUnreadable),
         },
         Body::Archive {
             entries,
@@ -173,7 +178,7 @@ pub fn preview_content(name: &str, body: &Body, can_open: bool) -> PreviewConten
             cell.meta.push(media_label(*kind).to_string());
             cell.meta.extend(mime_for(name, &[]).map(str::to_string));
         }
-        Body::Notice(notice) => cell.text = notice_text(*notice).to_string(),
+        Body::Notice(notice) => cell.text = notice_text(*notice),
         Body::None => {}
     }
     cell

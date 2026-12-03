@@ -1125,8 +1125,14 @@ pub enum SettingsWindowEvent {
         /// The Server's base URL, as typed.
         url: String,
     },
-    /// The host's answer to `LookUpServerInfo`. A failure only withdraws the
-    /// "Continue as guest" offer.
+    /// The add-Server form's URL text was edited (every change, not only a
+    /// finished entry): an offer made for another URL is withdrawn at once.
+    ServerUrlEdited {
+        /// The URL field's whole text.
+        text: String,
+    },
+    /// The host's answer to `LookUpServerInfo`. A failure makes no
+    /// "Continue as guest" offer, and the URL can be asked about again.
     ServerInfoReceived {
         /// The Server's base URL, as in the command.
         url: String,
@@ -3014,15 +3020,25 @@ impl SettingsWindow {
                 password,
             } => self.begin_sign_in(&url, SignInKind::Password { username, password }),
             SettingsWindowEvent::ServerInfoRequested { url } => self.look_up_server_info(&url),
+            SettingsWindowEvent::ServerUrlEdited { text } => {
+                let url = normalise_server_url(&text);
+                if self.guest_offer != url {
+                    self.guest_offer = None;
+                }
+                // an answer for a URL the field no longer holds is stale
+                if self.info_lookup != url {
+                    self.info_lookup = None;
+                }
+            }
             SettingsWindowEvent::ServerInfoReceived { url, result } => {
                 if self.info_lookup.as_deref() != Some(url.as_str()) {
                     return;
                 }
                 self.info_lookup = None;
                 self.guest_offer = match result {
-                    Ok(info) if info.guest_access && self.signed_in_server(&url).is_none() => {
-                        Some(url)
-                    }
+                    // a Server stored with a token or as the Guest already has
+                    // nothing to continue as
+                    Ok(info) if info.guest_access && !self.has_account_or_guest(&url) => Some(url),
                     _ => None,
                 };
             }
@@ -3679,7 +3695,7 @@ impl SettingsWindow {
         };
         // a Server that has a token has no Guest to continue as; nothing else
         // is touched (a secret store that may still fail keeps its rollback)
-        if matches!(kind, SignInKind::Guest) && self.signed_in_server(&url).is_some() {
+        if matches!(kind, SignInKind::Guest) && self.has_account_or_guest(&url) {
             return;
         }
         // a prompt nobody confirmed is not carried into another sign-in
@@ -3722,6 +3738,11 @@ impl SettingsWindow {
             self.info_trust = None;
             return;
         };
+        // the same URL again (Return, then the field losing focus): the answer
+        // is awaited or already shown
+        if self.info_lookup.as_ref() == Some(&url) || self.guest_offer.as_ref() == Some(&url) {
+            return;
+        }
         if self.guest_offer.as_ref().is_some_and(|o| *o != url) {
             self.guest_offer = None;
         }
@@ -4242,6 +4263,12 @@ impl SettingsWindow {
         self.server(url).filter(|s| s.guest)
     }
 
+    /// The Server is stored with an API token or as the Guest.
+    fn has_account_or_guest(&self, url: &str) -> bool {
+        self.server(url)
+            .is_some_and(|s| s.token_id.is_some() || s.guest)
+    }
+
     fn signed_in_server(&self, url: &str) -> Option<ServerDef> {
         self.server(url).filter(|s| s.token_id.is_some())
     }
@@ -4354,7 +4381,7 @@ impl SettingsWindow {
             guest_offer: self
                 .guest_offer
                 .clone()
-                .filter(|u| self.signed_in_server(u).is_none()),
+                .filter(|u| !self.has_account_or_guest(u)),
             pending_certificate: self
                 .sign_in
                 .as_ref()

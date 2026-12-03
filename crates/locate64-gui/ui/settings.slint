@@ -276,6 +276,8 @@ export struct ServerRowData {
     test-enabled: bool,
     sign-out-enabled: bool,
     remove-enabled: bool,
+    // a guest Server (no token): offers "Sign in" instead of "Sign out"
+    guest: bool,
 }
 
 // The one-time sign-in link an Admin made for a User: a small window owned
@@ -335,6 +337,8 @@ export component SettingsWindow inherits Window {
     in property <bool> sign-in-enabled;
     in property <string> remove-prompt;
     in property <string> sign-in-label;
+    // the Server URL the form offers "Continue as guest" for; empty: no offer
+    in property <string> guest-offer;
     in property <bool> close-pending;
     in property <bool> external-change-pending;
     in property <string> external-error;
@@ -384,6 +388,9 @@ export component SettingsWindow inherits Window {
     callback apply();
     callback cancel();
     callback sign-in(string, string, string);
+    callback lookup-server(string);
+    callback url-edited(string);
+    callback continue-as-guest(string);
     callback test-connection(string);
     callback sign-out(string);
     callback remove-server(string);
@@ -575,10 +582,19 @@ export component SettingsWindow inherits Window {
                         enabled: server.test-enabled;
                         clicked => { root.test-connection(server.url); }
                     }
-                    Button {
+                    if !server.guest : Button {
                         text: "Sign out";
                         enabled: server.sign-out-enabled;
                         clicked => { root.sign-out(server.url); }
+                    }
+                    // the form below takes the URL; signing in replaces the guest entry
+                    if server.guest : Button {
+                        text: "Sign in";
+                        clicked => {
+                            url-field.text = server.url;
+                            root.url-edited(server.url);
+                            user-field.focus();
+                        }
                     }
                     Button {
                         text: "Remove";
@@ -612,7 +628,14 @@ export component SettingsWindow inherits Window {
             Text { text: "Add a Server"; font-weight: 700; }
             // Return in URL / User name moves focus to the next field (it does not
             // submit); Return in Password signs in, like the button, unless disabled.
-            url-field := LineEdit { placeholder-text: "http://server.example"; accepted => { user-field.focus(); } }
+            url-field := LineEdit {
+                placeholder-text: "http://server.example";
+                accepted => { user-field.focus(); }
+                // the model decides what an edit means and whether a lookup is due
+                edited(text) => { root.url-edited(text); }
+                // leaving the field (also Return, which moves on) asks the Server what it offers
+                changed has-focus => { if !self.has-focus { root.lookup-server(self.text); } }
+            }
             if root.url-error != "" : Text { text: root.url-error; color: Pal.error; }
             user-field := LineEdit { placeholder-text: "User name"; accepted => { password-field.focus(); } }
             password-field := LineEdit {
@@ -624,6 +647,10 @@ export component SettingsWindow inherits Window {
                         password-field.text = "";
                     }
                 }
+            }
+            if root.guest-offer != "" : Button {
+                text: "Continue as guest";
+                clicked => { root.continue-as-guest(url-field.text); }
             }
             if root.token-note != "" : Text { text: root.token-note; font-size: 11px; wrap: word-wrap; }
             if root.sign-in-error != "" : Text { text: root.sign-in-error; color: Pal.error; wrap: word-wrap; }

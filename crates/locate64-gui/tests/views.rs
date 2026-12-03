@@ -539,3 +539,38 @@ mod health_events {
         );
     }
 }
+
+fn limited_or_refused(event: impl FnOnce(u64, SourceId) -> Ev) -> ViewState {
+    let mut w = SearchWindow::new(
+        vec![Source::server("media@srv", SERVER, "media").as_guest()],
+        Platform::default(),
+    );
+    w.send(Ev::QueryChanged("a".into()));
+    w.drain_commands();
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::ServerPauseElapsed { generation: 1 });
+    w.send(event(1, SourceId::new("media@srv")));
+    w.view()
+}
+
+#[test]
+fn a_429_and_a_401_reach_the_status_text_of_the_search_window() {
+    use locate64_gui::format::notice_text;
+    let limited = limited_or_refused(|generation, source| Ev::ServerSearchRateLimited {
+        generation,
+        source,
+        retry_after_secs: 17,
+    });
+    assert_eq!(
+        notice_text(&limited),
+        "Too many searches, try again in 17 s"
+    );
+    let refused = limited_or_refused(|generation, source| Ev::ServerSearchUnauthorized {
+        generation,
+        source,
+    });
+    assert_eq!(
+        notice_text(&refused),
+        "You are not signed in to this Server: sign in again."
+    );
+}

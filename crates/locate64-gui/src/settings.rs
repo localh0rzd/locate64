@@ -11,13 +11,14 @@ use crate::sso::{SIGN_IN_TIMEOUT, SsoFlow};
 use locate64_core::TokenStorage;
 use locate64_core::settings_window::{
     AccessAction, AccessEffect, AccessPermission, AccessPrincipal, AdminAction, AdminFailure,
-    AdminOutcome, ConnectionFailure, ConnectionInfo, CredentialAction, DatabasePreview, ListedRule,
-    ListedSession, ListedToken, ListedUser, ManagedBy, ManagedUser, PreviewAccess, PreviewAllow,
-    RemapRuleText, RemapSuggestionsFailure, RevokeFailure, RuleSpec, Secret, ServerDatabase,
-    ServerDatabaseAction, ServerDatabaseSpec, ServerDatabaseStatus, ServerFieldProblem,
-    ServerGlobalExclusions, ServerPathProblem, ServerRemapSuggestion, ServerRootSpec,
-    ServerUpdateOutcome, ServerUpdateRecord, ServerUpdateState, ServerUpdateTrigger,
-    SettingsWindowCommand, SettingsWindowEvent, SignInFailure,
+    AdminOutcome, ConnectionFailure, ConnectionInfo, CredentialAction, DatabasePreview,
+    GuestAccessAction, ListedRule, ListedSession, ListedToken, ListedUser, ManagedBy, ManagedUser,
+    PreviewAccess, PreviewAllow, RemapRuleText, RemapSuggestionsFailure, RevokeFailure, RuleSpec,
+    Secret, ServerDatabase, ServerDatabaseAction, ServerDatabaseSpec, ServerDatabaseStatus,
+    ServerFieldProblem, ServerGlobalExclusions, ServerInfo, ServerPathProblem,
+    ServerRemapSuggestion, ServerRootSpec, ServerUpdateOutcome, ServerUpdateRecord,
+    ServerUpdateState, ServerUpdateTrigger, SettingsWindowCommand, SettingsWindowEvent,
+    SignInFailure,
 };
 use locate64_core::{WriteMode as Mode, replace_user_file};
 use serde_json::{Value, json};
@@ -201,27 +202,16 @@ impl SettingsHost {
                 let result = self.test_connection(&url, storage);
                 vec![SettingsWindowEvent::ConnectionTested { url, result }]
             }
-            // TODO(guest-access/06): the GUI does not look up or reach guest
-            // Servers yet. The lookup answers as a Server that cannot be
-            // reached, so the model never offers the Guest, and `ConnectAsGuest`
-            // is never asked. `TestGuestConnection` can be (a hand-edited guest
-            // Server in the config); it also answers as unreachable.
             SettingsWindowCommand::LookUpServerInfo { url, pin: _ } => {
-                vec![SettingsWindowEvent::ServerInfoReceived {
-                    url,
-                    result: Err(ConnectionFailure::Unreachable),
-                }]
+                let result = self.server_info(&url);
+                vec![SettingsWindowEvent::ServerInfoReceived { url, result }]
             }
-            SettingsWindowCommand::ConnectAsGuest { .. } => {
-                vec![SettingsWindowEvent::SignInFailed {
-                    reason: SignInFailure::ServerError,
-                }]
+            SettingsWindowCommand::ConnectAsGuest { url, pin: _ } => {
+                vec![self.connect_as_guest(url)]
             }
             SettingsWindowCommand::TestGuestConnection { url, pin: _ } => {
-                vec![SettingsWindowEvent::GuestConnectionTested {
-                    url,
-                    result: Err(ConnectionFailure::Unreachable),
-                }]
+                let result = self.test_guest_connection(&url);
+                vec![SettingsWindowEvent::GuestConnectionTested { url, result }]
             }
             SettingsWindowCommand::RevokeToken {
                 url,
@@ -508,6 +498,61 @@ impl SettingsHost {
         }
     }
 
+    /// `GET /api/v1/server-info`, with no credentials. A Server without it
+    /// (older, or down) just does not offer the Guest.
+    fn server_info(&self, url: &str) -> Result<ServerInfo, ConnectionFailure> {
+        let reply = self
+            .transport
+            .send(&self.request(Method::Get, url, "/api/v1/server-info"))
+            .map_err(|_| ConnectionFailure::Unreachable)?;
+        match (reply.status, reply.body["guest_access"].as_bool()) {
+            (200, Some(guest_access)) => Ok(ServerInfo { guest_access }),
+            _ => Err(ConnectionFailure::Unreachable),
+        }
+    }
+
+    /// Whether the Server serves the Guest: `GET /api/v1/user` with no
+    /// credentials answers `{"guest": true}`. Nothing is stored.
+    fn connect_as_guest(&self, url: String) -> SettingsWindowEvent {
+        let failed = |reason| SettingsWindowEvent::SignInFailed { reason };
+        match self
+            .transport
+            .send(&self.request(Method::Get, &url, "/api/v1/user"))
+        {
+            Err(_) => failed(SignInFailure::Unreachable),
+            Ok(r) if r.status == 401 => failed(SignInFailure::GuestAccessOff),
+            Ok(r) if r.status == 200 && r.body["guest"].as_bool() == Some(true) => {
+                SettingsWindowEvent::GuestSignInSucceeded { url }
+            }
+            Ok(_) => failed(SignInFailure::ServerError),
+        }
+    }
+
+    /// Tests a guest Server. Never sends a token, not even a stale one that
+    /// is still stored for the URL.
+    fn test_guest_connection(&self, url: &str) -> Result<ConnectionInfo, ConnectionFailure> {
+        let version = self
+            .transport
+            .send(&self.request(Method::Get, url, "/api/v1/version"))
+            .map_err(|_| ConnectionFailure::Unreachable)?;
+        let version = (version.status == 200)
+            .then(|| version.body["version"].as_str().map(str::to_string))
+            .flatten();
+        let user = self
+            .transport
+            .send(&self.request(Method::Get, url, "/api/v1/user"))
+            .map_err(|_| ConnectionFailure::Unreachable)?;
+        match user.status {
+            200 if user.body["guest"].as_bool() == Some(true) => Ok(ConnectionInfo {
+                version,
+                username: String::new(),
+                is_admin: false,
+            }),
+            401 => Err(ConnectionFailure::Unauthorized),
+            _ => Err(ConnectionFailure::Unreachable),
+        }
+    }
+
     fn test_connection(
         &self,
         url: &str,
@@ -608,9 +653,12 @@ impl SettingsHost {
             )
         };
         let request = match action {
-            // TODO(guest-access/06): the GUI has no Guest access switch or guest
-            // rules yet; the model asks for them only on the events it never sends.
-            AdminAction::GuestAccess(_) => return Err(AdminFailure::ServerError),
+            AdminAction::GuestAccess(GuestAccessAction::Get) => {
+                self.request(Method::Get, url, "/api/v1/admin/settings/guest-access")
+            }
+            AdminAction::GuestAccess(GuestAccessAction::Set { enabled }) => self
+                .request(Method::Put, url, "/api/v1/admin/settings/guest-access")
+                .json(json!({"enabled": enabled})),
             AdminAction::ListUsers => self.request(Method::Get, url, "/api/v1/users"),
             AdminAction::CreateUser { name, password } => self
                 .request(Method::Post, url, "/api/v1/users")
@@ -625,23 +673,37 @@ impl SettingsHost {
             AdminAction::Access(access) => match access {
                 AccessAction::ListRules {
                     who: AccessPrincipal::Guest,
-                }
-                | AccessAction::AddRule {
+                } => self.request(Method::Get, url, "/api/v1/guest/rules"),
+                AccessAction::AddRule {
                     who: AccessPrincipal::Guest,
-                    ..
-                }
-                | AccessAction::ReplaceRule {
+                    rule,
+                } => self
+                    .request(Method::Post, url, "/api/v1/guest/rules")
+                    .json(rule_json(rule)),
+                AccessAction::ReplaceRule {
                     who: AccessPrincipal::Guest,
-                    ..
-                }
-                | AccessAction::DeleteRule {
+                    id,
+                    rule,
+                } => self
+                    .request(Method::Put, url, &format!("/api/v1/guest/rules/{id}"))
+                    .json(rule_json(rule)),
+                AccessAction::DeleteRule {
                     who: AccessPrincipal::Guest,
-                    ..
-                }
-                | AccessAction::Preview {
+                    id,
+                } => self.request(Method::Delete, url, &format!("/api/v1/guest/rules/{id}")),
+                AccessAction::Preview {
                     who: AccessPrincipal::Guest,
-                    ..
-                } => return Err(AdminFailure::ServerError),
+                    database,
+                } => {
+                    let mut path = "/api/v1/guest/effective-rules".to_string();
+                    if let Some(database) = database {
+                        path = format!(
+                            "{path}?database={}",
+                            locate64_core::percent_encode_component(database)
+                        );
+                    }
+                    self.request(Method::Get, url, &path)
+                }
                 AccessAction::ListDatabases => self.request(Method::Get, url, "/api/v1/databases"),
                 AccessAction::ListRules {
                     who: AccessPrincipal::User(user),
@@ -746,6 +808,7 @@ impl SettingsHost {
                     Some("update_already_running") => AdminFailure::UpdateRunning,
                     Some("database_busy") => AdminFailure::DatabaseBusy,
                     Some("exclude_managed") => AdminFailure::ExcludeManaged,
+                    Some("locked") => AdminFailure::GuestAccessLocked,
                     _ => AdminFailure::ServerError,
                 });
             }
@@ -758,6 +821,9 @@ impl SettingsHost {
                 }
                 other => access_outcome(other, &response.body),
             };
+        }
+        if let AdminAction::GuestAccess(_) = action {
+            return self.guest_access_outcome(url, &response.body);
         }
         if let AdminAction::Databases(db) = action {
             return database_outcome(db, &response.body);
@@ -788,6 +854,23 @@ impl SettingsHost {
             })
             .collect();
         Ok(AdminOutcome::Users(users))
+    }
+
+    /// The Guest access switch as the Server says it, and (from the public
+    /// `server-info`, read afterwards) whether the Guest sees any Database.
+    fn guest_access_outcome(&self, url: &str, body: &Value) -> Result<AdminOutcome, AdminFailure> {
+        let enabled = body["enabled"].as_bool().ok_or(AdminFailure::ServerError)?;
+        let has_access = self
+            .transport
+            .send(&self.request(Method::Get, url, "/api/v1/server-info"))
+            .ok()
+            .filter(|r| r.status == 200)
+            .and_then(|r| r.body["guest_has_access"].as_bool());
+        Ok(AdminOutcome::GuestAccess {
+            enabled,
+            locked: body["locked"].as_bool().unwrap_or(false),
+            has_access,
+        })
     }
 
     /// The request of a Databases call.

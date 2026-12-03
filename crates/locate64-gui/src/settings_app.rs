@@ -503,6 +503,9 @@ fn wire(ui: &SettingsWindow) {
             password: Secret::new(password.as_str()),
         }))
     });
+    ui.on_lookup_server(|url| dispatch(Some(Ev::ServerInfoRequested { url: url.into() })));
+    ui.on_url_edited(|text| dispatch(Some(Ev::ServerUrlEdited { text: text.into() })));
+    ui.on_continue_as_guest(|url| dispatch(Some(Ev::GuestSignInSubmitted { url: url.into() })));
     ui.on_test_connection(|url| dispatch(Some(Ev::TestConnectionRequested { url: url.into() })));
     ui.on_sign_out(|url| dispatch(Some(Ev::SignOutRequested { url: url.into() })));
     ui.on_remove_server(|url| dispatch(Some(Ev::RemoveServerRequested { url: url.into() })));
@@ -716,7 +719,13 @@ fn dispatch(event: Option<Ev>) {
                 // test must not hold up the worker; it may read what an earlier
                 // command (StoreSecret after a sign-in) stores, so it starts from
                 // the worker, after those ran.
-                command @ SettingsWindowCommand::TestConnection { .. } => {
+                // The same for the guest calls: a lookup of the typed URL, a guest
+                // test and "Continue as guest" read nothing an earlier command
+                // writes, and an unreachable Server must not stall the others.
+                command @ (SettingsWindowCommand::TestConnection { .. }
+                | SettingsWindowCommand::LookUpServerInfo { .. }
+                | SettingsWindowCommand::TestGuestConnection { .. }
+                | SettingsWindowCommand::ConnectAsGuest { .. }) => {
                     let _ = worker().send(Job::Spawn {
                         generation: open.generation,
                         host: open.host.clone(),
@@ -859,11 +868,12 @@ fn render(open: &mut Open, view: &model::ViewState) {
             .iter()
             .map(|s| ServerRowData {
                 url: s.url.clone().into(),
-                title: server_title(&s.url, &s.username, s.signed_in).into(),
+                title: server_title(&s.url, &s.username, s.signed_in, s.guest).into(),
                 status: connection_text(&s.connection).into(),
                 test_enabled: s.test_enabled,
                 sign_out_enabled: s.sign_out_enabled,
                 remove_enabled: s.remove_enabled,
+                guest: s.guest,
             })
             .collect(),
     );
@@ -880,6 +890,7 @@ fn render(open: &mut Open, view: &model::ViewState) {
     ui.set_sign_in_enabled(view.sign_in_enabled);
     ui.set_sign_in_label(sign_in_button_text(view.server_sign_in_pending).into());
     ui.set_sign_in_error(text(&view.server_sign_in_error));
+    ui.set_guest_offer(view.guest_offer.clone().unwrap_or_default().into());
     ui.set_url_error(text(&view.server_url_error));
     ui.set_token_note(text(&view.token_storage_note));
     ui.set_pending_removal(

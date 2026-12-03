@@ -884,7 +884,8 @@ pub fn settings_event(news: &UpdateNews) -> Option<SettingsWindowEvent> {
 
 // ------------------------------------------------------------- the Server
 
-/// A signed-in Server the host can control and watch.
+/// A Server the host can control and watch: one signed in to, or a Guest
+/// Server (empty token).
 #[derive(Clone)]
 pub struct ServerLink {
     pub url: String,

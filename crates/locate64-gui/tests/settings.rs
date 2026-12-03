@@ -4,13 +4,13 @@
 use locate64_core::TokenStorage;
 use locate64_core::settings_window::{
     AccessAction, AccessEffect, AccessPermission, AccessPrincipal, AdminAction, AdminFailure,
-    AdminOutcome, ConnectionFailure, ConnectionInfo, DatabasePreview, ListedRule, ListedUser,
-    ManagedBy, ManagedUser, PickTarget, Platform, PreviewAccess, PreviewAllow, RevokeFailure,
-    RuleSpec, Secret, ServerDatabase, ServerDatabaseAction, ServerDatabaseSpec,
-    ServerDatabaseStatus, ServerFieldProblem, ServerPathProblem, ServerRemapSuggestion,
-    ServerRootSpec, ServerUpdateOutcome, ServerUpdateRecord, ServerUpdateState,
-    ServerUpdateTrigger, SettingsWindow, SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev,
-    SignInFailure,
+    AdminOutcome, ConnectionFailure, ConnectionInfo, DatabasePreview, GuestAccessAction,
+    ListedRule, ListedUser, ManagedBy, ManagedUser, PickTarget, Platform, PreviewAccess,
+    PreviewAllow, RevokeFailure, RuleSpec, Secret, ServerDatabase, ServerDatabaseAction,
+    ServerDatabaseSpec, ServerDatabaseStatus, ServerFieldProblem, ServerInfo, ServerPathProblem,
+    ServerRemapSuggestion, ServerRootSpec, ServerUpdateOutcome, ServerUpdateRecord,
+    ServerUpdateState, ServerUpdateTrigger, SettingsWindow, SettingsWindowCommand as Cmd,
+    SettingsWindowEvent as Ev, SignInFailure,
 };
 use locate64_gui::desktop::{DesktopPlatform, PlatformError};
 use locate64_gui::secrets::{Keychain, SecretStore};
@@ -46,6 +46,7 @@ impl FakeServer {
                 status,
                 body,
                 cookie: None,
+                retry_after: None,
             }),
         ));
         self
@@ -58,6 +59,7 @@ impl FakeServer {
                 status: 200,
                 body: json!({"username": "ann"}),
                 cookie: Some(cookie.into()),
+                retry_after: None,
             }),
         ));
         self
@@ -891,6 +893,7 @@ fn a_token_minted_after_a_cancel_is_revoked_and_not_reported() {
                 status: 200,
                 body: json!({"username": "alice", "token_id": 9, "token": "l64_late"}),
                 cookie: None,
+                retry_after: None,
             })
         })
     }));
@@ -1517,6 +1520,7 @@ fn access_browsing_stops_at_a_page_bound_and_says_so() {
                          "hits": [{"path": format!("/d{offset}"), "type": "dir"}],
                          "total": 100000, "capped": false}),
             cookie: None,
+            retry_after: None,
         }))
     }));
     let browse = AccessAction::BrowseDirectories {
@@ -2145,5 +2149,312 @@ fn admin_credential_calls_escape_the_user_name() {
             })
         ),
         Ok(AdminOutcome::Tokens(vec![]))
+    );
+}
+
+fn one(events: Vec<Ev>) -> Ev {
+    match <[Ev; 1]>::try_from(events) {
+        Ok([event]) => event,
+        Err(other) => panic!("expected one answer, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_server_lookup_reads_guest_access_and_sends_no_credentials() {
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Get,
+        "/api/v1/server-info",
+        200,
+        json!({"name": "h", "version": "1", "guest_access": true, "guest_has_access": false,
+               "sign_in_methods": ["password"]}),
+    );
+    let look = || Cmd::LookUpServerInfo {
+        url: URL.into(),
+        pin: None,
+    };
+    assert_eq!(
+        one(f.host.execute(look())),
+        Ev::ServerInfoReceived {
+            url: URL.into(),
+            result: Ok(ServerInfo { guest_access: true }),
+        }
+    );
+    assert!(f.server.seen().iter().all(|r| r.token.is_empty()));
+    // an older Server, or one that is down, withdraws the offer
+    let g = fixture();
+    assert_eq!(
+        one(g.host.execute(look())),
+        Ev::ServerInfoReceived {
+            url: URL.into(),
+            result: Err(ConnectionFailure::Unreachable),
+        }
+    );
+    g.server
+        .reply(Method::Get, "/api/v1/server-info", 404, Value::Null);
+    assert_eq!(
+        one(g.host.execute(look())),
+        Ev::ServerInfoReceived {
+            url: URL.into(),
+            result: Err(ConnectionFailure::Unreachable),
+        }
+    );
+}
+
+fn connect_as_guest(f: &Fixture) -> Ev {
+    one(f.host.execute(Cmd::ConnectAsGuest {
+        url: URL.into(),
+        pin: None,
+    }))
+}
+
+#[test]
+fn connecting_as_the_guest_needs_no_token_and_stores_nothing() {
+    let f = fixture();
+    f.server
+        .reply(Method::Get, "/api/v1/user", 200, json!({"guest": true}));
+    assert_eq!(
+        connect_as_guest(&f),
+        Ev::GuestSignInSucceeded { url: URL.into() }
+    );
+    let seen = f.server.seen();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].token.is_empty() && seen[0].cookie.is_none());
+    assert_eq!(f.keychain.get(URL).unwrap(), None);
+}
+
+#[test]
+fn connecting_as_the_guest_tells_the_failures_apart() {
+    let failed = |reason| Ev::SignInFailed { reason };
+    let f = fixture();
+    assert_eq!(connect_as_guest(&f), failed(SignInFailure::Unreachable));
+    f.server
+        .reply(Method::Get, "/api/v1/user", 401, Value::Null);
+    assert_eq!(connect_as_guest(&f), failed(SignInFailure::GuestAccessOff));
+    let g = fixture();
+    g.server.reply(
+        Method::Get,
+        "/api/v1/user",
+        200,
+        json!({"username": "ann", "is_admin": false}),
+    );
+    assert_eq!(connect_as_guest(&g), failed(SignInFailure::ServerError));
+    let h = fixture();
+    h.server
+        .reply(Method::Get, "/api/v1/user", 500, Value::Null);
+    assert_eq!(connect_as_guest(&h), failed(SignInFailure::ServerError));
+}
+
+fn guest_tested(f: &Fixture) -> Result<ConnectionInfo, ConnectionFailure> {
+    match one(f.host.execute(Cmd::TestGuestConnection {
+        url: URL.into(),
+        pin: None,
+    })) {
+        Ev::GuestConnectionTested { url, result } => {
+            assert_eq!(url, URL);
+            result
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn a_guest_connection_test_reports_the_version_and_no_user() {
+    let f = fixture();
+    f.keychain.set(URL, "l64_stale").unwrap();
+    f.server.reply(
+        Method::Get,
+        "/api/v1/version",
+        200,
+        json!({"version": "1.2"}),
+    );
+    f.server
+        .reply(Method::Get, "/api/v1/user", 200, json!({"guest": true}));
+    assert_eq!(
+        guest_tested(&f),
+        Ok(ConnectionInfo {
+            version: Some("1.2".into()),
+            username: String::new(),
+            is_admin: false,
+        })
+    );
+    // a stale token in the keychain is never sent
+    assert!(f.server.seen().iter().all(|r| r.token.is_empty()));
+    let g = fixture();
+    g.server.reply(
+        Method::Get,
+        "/api/v1/version",
+        200,
+        json!({"version": "1.2"}),
+    );
+    g.server
+        .reply(Method::Get, "/api/v1/user", 401, Value::Null);
+    assert_eq!(guest_tested(&g), Err(ConnectionFailure::Unauthorized));
+    let h = fixture();
+    assert_eq!(guest_tested(&h), Err(ConnectionFailure::Unreachable));
+}
+
+#[test]
+fn guest_rules_use_the_guest_endpoints() {
+    let f = signed_in_fixture();
+    let guest = |action| access(&f, action);
+    f.server.reply(
+        Method::Get,
+        "/api/v1/guest/rules",
+        200,
+        json!([{"id": 4, "database": "main", "path": "/p", "effect": "allow", "permission": "metadata"}]),
+    );
+    assert_eq!(
+        guest(AccessAction::ListRules {
+            who: AccessPrincipal::Guest
+        }),
+        Ok(AdminOutcome::Rules(vec![ListedRule {
+            id: 4,
+            rule: RuleSpec {
+                database: "main".into(),
+                path: Some("/p".into()),
+                effect: AccessEffect::Allow,
+                permission: AccessPermission::Metadata,
+            }
+        }]))
+    );
+    f.server
+        .reply(Method::Post, "/api/v1/guest/rules", 201, json!({"id": 5}));
+    assert_eq!(
+        guest(AccessAction::AddRule {
+            who: AccessPrincipal::Guest,
+            rule: rule_spec(Some("/r/x")),
+        }),
+        Ok(AdminOutcome::Done)
+    );
+    f.server
+        .reply(Method::Put, "/api/v1/guest/rules/5", 200, json!({"id": 5}));
+    assert_eq!(
+        guest(AccessAction::ReplaceRule {
+            who: AccessPrincipal::Guest,
+            id: 5,
+            rule: rule_spec(None),
+        }),
+        Ok(AdminOutcome::Done)
+    );
+    f.server
+        .reply(Method::Delete, "/api/v1/guest/rules/5", 204, Value::Null);
+    assert_eq!(
+        guest(AccessAction::DeleteRule {
+            who: AccessPrincipal::Guest,
+            id: 5
+        }),
+        Ok(AdminOutcome::Done)
+    );
+    f.server.reply(
+        Method::Get,
+        "/api/v1/guest/effective-rules?database=a%20b",
+        200,
+        json!([{"database": "a b", "access": "full", "allow": [], "deny": [], "entries": 2}]),
+    );
+    assert_eq!(
+        guest(AccessAction::Preview {
+            who: AccessPrincipal::Guest,
+            database: Some("a b".into()),
+        }),
+        Ok(AdminOutcome::Preview(vec![DatabasePreview {
+            database: "a b".into(),
+            access: PreviewAccess::Full,
+            allow: vec![],
+            deny: vec![],
+            entries: Some(2),
+        }]))
+    );
+    // every one of these is the Admin's call
+    assert!(f.server.seen().iter().all(|r| r.token == "l64_tok"));
+}
+
+#[test]
+fn the_guest_access_switch_is_read_and_set_with_has_access() {
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Get,
+        "/api/v1/admin/settings/guest-access",
+        200,
+        json!({"enabled": true, "locked": false}),
+    );
+    f.server.reply(
+        Method::Get,
+        "/api/v1/server-info",
+        200,
+        json!({"guest_access": true, "guest_has_access": true}),
+    );
+    assert_eq!(
+        admin(&f, AdminAction::GuestAccess(GuestAccessAction::Get)),
+        Ok(AdminOutcome::GuestAccess {
+            enabled: true,
+            locked: false,
+            has_access: Some(true),
+        })
+    );
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Put,
+        "/api/v1/admin/settings/guest-access",
+        200,
+        json!({"enabled": false, "locked": false}),
+    );
+    f.server.reply(
+        Method::Get,
+        "/api/v1/server-info",
+        200,
+        json!({"guest_access": false, "guest_has_access": false}),
+    );
+    assert_eq!(
+        admin(
+            &f,
+            AdminAction::GuestAccess(GuestAccessAction::Set { enabled: false })
+        ),
+        Ok(AdminOutcome::GuestAccess {
+            enabled: false,
+            locked: false,
+            has_access: Some(false),
+        })
+    );
+    let put = f
+        .server
+        .seen()
+        .into_iter()
+        .find(|r| r.method == Method::Put)
+        .unwrap();
+    assert_eq!(put.body, Some(json!({"enabled": false})));
+}
+
+#[test]
+fn a_locked_guest_access_switch_and_an_unknown_has_access() {
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Put,
+        "/api/v1/admin/settings/guest-access",
+        409,
+        json!({"code": "locked"}),
+    );
+    assert_eq!(
+        admin(
+            &f,
+            AdminAction::GuestAccess(GuestAccessAction::Set { enabled: true })
+        ),
+        Err(AdminFailure::GuestAccessLocked)
+    );
+    // the switch is read, but server-info is not: has_access is not known
+    let g = signed_in_fixture();
+    g.server.reply(
+        Method::Get,
+        "/api/v1/admin/settings/guest-access",
+        200,
+        json!({"enabled": true, "locked": true}),
+    );
+    assert_eq!(
+        admin(&g, AdminAction::GuestAccess(GuestAccessAction::Get)),
+        Ok(AdminOutcome::GuestAccess {
+            enabled: true,
+            locked: true,
+            has_access: None,
+        })
     );
 }

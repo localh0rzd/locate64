@@ -98,6 +98,12 @@ pub enum Notice {
     ImageUnreadable,
     /// The file or the Server could not be read.
     Unavailable,
+    /// The Server limits the requests (429): try again in `seconds`.
+    RateLimited {
+        seconds: u64,
+    },
+    /// The Server does not take the token (or the Guest) any more (401).
+    SignInAgain,
 }
 
 /// The content of the Preview pane.
@@ -251,6 +257,12 @@ fn server_body(server: &ServerContent<'_>, path: &str) -> Body {
         (200, _) => {}
         (403, Some("no_content_permission")) => return Body::Notice(Notice::NoContentPermission),
         (404, Some("file_missing")) => return Body::Notice(Notice::FileMissing),
+        (401, _) => return Body::Notice(Notice::SignInAgain),
+        (429, _) => {
+            return Body::Notice(Notice::RateLimited {
+                seconds: response.retry_after.unwrap_or(1).max(1),
+            });
+        }
         _ => return Body::Notice(Notice::Unavailable),
     }
     let media = |kind| Body::Media {

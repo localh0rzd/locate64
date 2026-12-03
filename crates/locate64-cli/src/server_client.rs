@@ -188,6 +188,8 @@ pub struct Reply {
     pub status: u16,
     /// The `ETag` header, if any.
     pub etag: Option<String>,
+    /// The `Retry-After` header in seconds, if it has one.
+    pub retry_after: Option<u64>,
     content_type: String,
     set_cookies: Vec<String>,
     body: Incoming,
@@ -500,9 +502,15 @@ where
         .get(hyper::header::ETAG)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let retry_after = response
+        .headers()
+        .get(hyper::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse().ok());
     Ok(Reply {
         status: response.status().as_u16(),
         etag,
+        retry_after,
         content_type,
         set_cookies,
         body: response.into_body(),

@@ -575,13 +575,46 @@ fn continue_as_guest_is_offered_only_when_the_server_allows_it() {
     assert_eq!(w.view().guest_offer, None);
     offered(&mut w, true);
     assert_eq!(w.view().guest_offer.as_deref(), Some(URL));
-    // a failed lookup withdraws the offer
+}
+
+#[test]
+fn a_failed_lookup_makes_no_offer_and_can_be_asked_again() {
+    let mut w = native();
     w.send(Ev::ServerInfoRequested { url: URL.into() });
     w.send(Ev::ServerInfoReceived {
         url: URL.into(),
         result: Err(ConnectionFailure::Unreachable),
     });
     assert_eq!(w.view().guest_offer, None);
+    w.drain_commands();
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    assert!(matches!(
+        w.drain_commands().as_slice(),
+        [Cmd::LookUpServerInfo { url, .. }] if url == URL
+    ));
+}
+
+#[test]
+fn a_late_answer_for_a_url_the_field_no_longer_holds_makes_no_offer() {
+    let mut w = native();
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    w.send(Ev::ServerUrlEdited {
+        text: "https://other.test".into(),
+    });
+    w.send(Ev::ServerInfoReceived {
+        url: URL.into(),
+        result: Ok(ServerInfo { guest_access: true }),
+    });
+    assert_eq!(w.view().guest_offer, None);
+    // the same text again (what a guest row's "Sign in" sends) keeps the lookup
+    let mut w = native();
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    w.send(Ev::ServerUrlEdited { text: URL.into() });
+    w.send(Ev::ServerInfoReceived {
+        url: URL.into(),
+        result: Ok(ServerInfo { guest_access: true }),
+    });
+    assert_eq!(w.view().guest_offer.as_deref(), Some(URL));
 }
 
 #[test]
@@ -1711,4 +1744,69 @@ fn a_guest_sign_in_for_a_signed_in_server_keeps_the_error_of_the_failed_one() {
     w.send(Ev::GuestSignInSubmitted { url: URL.into() });
     assert!(w.drain_commands().is_empty());
     assert!(w.view().server_sign_in_error.is_some());
+}
+
+#[test]
+fn editing_the_url_withdraws_the_offer_at_once() {
+    let mut w = native();
+    offered(&mut w, true);
+    // the same text, or the same URL spelt differently: the offer stays
+    w.send(Ev::ServerUrlEdited {
+        text: " https://files.test/ ".into(),
+    });
+    assert_eq!(w.view().guest_offer.as_deref(), Some(URL));
+    w.send(Ev::ServerUrlEdited {
+        text: "https://files.tes".into(),
+    });
+    assert_eq!(w.view().guest_offer, None);
+    // and "Continue as guest" for the typed text no longer works
+    w.send(Ev::GuestSignInSubmitted {
+        url: "https://files.tes".into(),
+    });
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn the_same_url_is_not_looked_up_twice() {
+    let mut w = native();
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    assert_eq!(w.drain_commands().len(), 1, "Return, then the blur");
+    w.send(Ev::ServerInfoReceived {
+        url: URL.into(),
+        result: Ok(ServerInfo { guest_access: true }),
+    });
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    assert!(w.drain_commands().is_empty(), "the offer is shown already");
+    // another URL is asked
+    w.send(Ev::ServerInfoRequested {
+        url: "https://other.test".into(),
+    });
+    assert_eq!(w.drain_commands().len(), 1);
+}
+
+#[test]
+fn a_server_stored_as_the_guest_is_not_offered_again() {
+    let mut w = native();
+    offered(&mut w, true);
+    w.send(Ev::GuestSignInSubmitted { url: URL.into() });
+    w.send(Ev::GuestSignInSucceeded { url: URL.into() });
+    let id = w
+        .drain_commands()
+        .iter()
+        .find_map(|c| match c {
+            Cmd::WriteConfig { id, .. } => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    w.send(Ev::ConfigWritten { id });
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    w.send(Ev::ServerInfoReceived {
+        url: URL.into(),
+        result: Ok(ServerInfo { guest_access: true }),
+    });
+    assert_eq!(w.view().guest_offer, None);
+    w.drain_commands();
+    w.send(Ev::GuestSignInSubmitted { url: URL.into() });
+    assert!(w.drain_commands().is_empty());
 }

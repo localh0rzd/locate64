@@ -111,12 +111,17 @@ pub struct LoginArgs {
     #[arg(value_name = "URL")]
     pub url: String,
     /// The username (default: ask)
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", conflicts_with = "guest")]
     pub username: Option<String>,
     /// Read the password from the first line of standard input instead of
     /// asking for it, for scripts (it is never taken from an argument)
-    #[arg(long, requires = "username")]
+    #[arg(long, requires = "username", conflicts_with = "guest")]
     pub password_stdin: bool,
+    /// Use the Server as the Guest, without an account: records it with no
+    /// token, if it has guest access on. `remote search` then searches what
+    /// the Guest may see
+    #[arg(long)]
+    pub guest: bool,
     /// Pin the Server's self-signed certificate if its SHA-256 fingerprint is
     /// this one, instead of asking
     #[arg(long = "fingerprint", alias = "accept-fingerprint", value_name = "HEX", value_parser = Fingerprint::parse)]
@@ -125,8 +130,10 @@ pub struct LoginArgs {
 
 #[derive(Args)]
 pub struct RemoteSearchArgs {
-    /// The Server's URL (default: the only Server signed in to)
-    #[arg(long, value_name = "URL")]
+    /// The Server's URL. Default: the only stored Server; with several, the
+    /// only one signed in to as a User. A Server that is not stored is
+    /// searched as the Guest
+    #[arg(long, visible_alias = "url", value_name = "URL")]
     pub server: Option<String>,
     #[command(flatten)]
     pub search: SearchArgs,

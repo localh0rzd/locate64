@@ -991,10 +991,18 @@ pub fn connection_text(status: &ConnectionStatus) -> String {
     match status {
         ConnectionStatus::Untested => String::new(),
         ConnectionStatus::Testing => "Testing\u{2026}".into(),
-        ConnectionStatus::Reachable(info) => match &info.version {
-            Some(v) => format!("Connected as {} (Server {v})", info.username),
-            None => format!("Connected as {}", info.username),
-        },
+        ConnectionStatus::Reachable(info) => {
+            // a guest Server has no user name
+            let who = if info.username.is_empty() {
+                "the Guest"
+            } else {
+                &info.username
+            };
+            match &info.version {
+                Some(v) => format!("Connected as {who} (Server {v})"),
+                None => format!("Connected as {who}"),
+            }
+        }
         ConnectionStatus::Failed(ConnectionFailure::Unreachable) => "Server unreachable".into(),
         ConnectionStatus::Failed(ConnectionFailure::Unauthorized) => {
             "Sign-in expired: sign in again".into()
@@ -1002,8 +1010,22 @@ pub fn connection_text(status: &ConnectionStatus) -> String {
     }
 }
 
+/// The status area's notice: the unreachable-Sources warning, the 429 wait and
+/// the 401 "sign in again", whichever the model reports, side by side.
+pub fn notice_text(view: &locate64_core::search_window::ViewState) -> String {
+    [&view.warning, &view.rate_limited, &view.sign_in_again]
+        .into_iter()
+        .flatten()
+        .map(message_text)
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ")
+}
+
 /// The title of a Server row in Settings.
-pub fn server_title(url: &str, username: &str, signed_in: bool) -> String {
+pub fn server_title(url: &str, username: &str, signed_in: bool, guest: bool) -> String {
+    if guest {
+        return format!("{url} (Guest)");
+    }
     let signed_out = if signed_in { "" } else { " - signed out" };
     format!("{url} ({username}){signed_out}")
 }

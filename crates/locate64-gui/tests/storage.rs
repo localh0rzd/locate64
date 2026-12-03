@@ -29,6 +29,7 @@ impl Transport for Fake {
                 status,
                 body,
                 cookie: None,
+                retry_after: None,
             })
         };
         let path = request.url.strip_prefix(URL).unwrap_or(&request.url);
@@ -368,6 +369,7 @@ impl Transport for Panicking {
                 status: 200,
                 body: json!([{"name": "media"}]),
                 cookie: None,
+                retry_after: None,
             });
         }
         panic!("transport blew up");
@@ -410,6 +412,7 @@ fn a_local_job_does_not_wait_behind_a_stuck_server_call() {
                     status: 200,
                     body: json!([]),
                     cookie: None,
+                    retry_after: None,
                 });
             }
             if let Some(rx) = self.0.lock().unwrap().take() {

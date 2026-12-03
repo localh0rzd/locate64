@@ -1049,7 +1049,10 @@ mod coordinator {
     }
 
     fn fresh_start(f: &Fixture, urls: &[&str], now: u64) -> Start {
-        let config = Config::parse(&config_text(urls)).unwrap();
+        start_with(f, Config::parse(&config_text(urls)).unwrap(), now)
+    }
+
+    fn start_with(f: &Fixture, config: Config, now: u64) -> Start {
         let servers = ServerSearcher::discover(
             &config,
             &AliceToken(f.w.alice.clone()),
@@ -1191,6 +1194,22 @@ mod coordinator {
         let warning = w.view().warning.expect("the warning that gives the age");
         assert_eq!(warning.id, "warning-sources-unreachable-synced");
         assert_eq!(age(&warning), (2, "hours".into()));
+    }
+
+    #[test]
+    fn a_guest_server_ignores_synced_databases_left_in_the_config() {
+        let f = Fixture::new();
+        let base = f.w.base();
+        // a hand-edited config: the Guest has no account, so no Synced indexes
+        let config = Config::parse(&format!(
+            "[servers.'{base}']\nusername = ''\nguest = true\n\
+             [servers.'{base}'.synced.main]\nautomatic = true\n"
+        ))
+        .unwrap();
+        let start = start_with(&f, config, 5_000);
+        assert!(start.services.is_empty(), "no Export sync for the Guest");
+        assert_eq!(f.spy.count("/api/v1/databases/main/export"), 0);
+        assert_eq!(f.spy.count("/api/v1/chunks/"), 0);
     }
 
     #[test]

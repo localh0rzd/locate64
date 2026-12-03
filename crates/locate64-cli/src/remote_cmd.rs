@@ -100,16 +100,19 @@ fn config_hint(cli: &Cli) -> String {
         .unwrap_or_default()
 }
 
-pub(crate) fn login_hint(cli: &Cli, url: &str) -> String {
+/// The command that signs in to `url`; for a Guest Server, the one that adds
+/// it again as the Guest.
+pub(crate) fn login_hint(cli: &Cli, url: &str, guest: bool) -> String {
     format!(
-        "locate64 remote login {}{}",
+        "locate64 remote login {}{}{}",
         shell_word(Path::new(url)),
+        if guest { " --guest" } else { "" },
         config_hint(cli)
     )
 }
 
 /// What a client error means for the user, for the Server at `url`.
-pub(crate) fn explain(cli: &Cli, url: &str, e: ClientError) -> String {
+pub(crate) fn explain(cli: &Cli, url: &str, guest: bool, e: ClientError) -> String {
     match e {
         ClientError::Failed(m) => m,
         ClientError::Untrusted {
@@ -118,13 +121,13 @@ pub(crate) fn explain(cli: &Cli, url: &str, e: ClientError) -> String {
         } => format!(
             "the certificate of {url} is not trusted ({reason}; SHA-256 fingerprint {fingerprint}); \
              run `{}` to check and pin it",
-            login_hint(cli, url)
+            login_hint(cli, url, guest)
         ),
         ClientError::Changed { pinned, presented } => format!(
             "the certificate of {url} has changed and was refused\n  pinned:    {pinned}\n  presented: {presented}\n\
              If you expect the change, remove `tls_fingerprint` from [servers.\"{url}\"] in the config \
              and run `{}` again; if not, someone may be intercepting the connection",
-            login_hint(cli, url)
+            login_hint(cli, url, guest)
         ),
     }
 }
@@ -148,10 +151,13 @@ fn try_login(cli: &Cli, args: &LoginArgs) -> Result<u8, Stop> {
         .map_err(|e| Failure(format!("{}: {e}", config_path.display())))?
         .into_iter()
         .find(|s| s.url == url);
+    if args.guest {
+        return login_as_guest(cli, args, &url, &config_path, &text, known.as_ref());
+    }
     let rt = runtime()?;
 
     let (trust, new_pin) = rt.block_on(resolve_trust(cli, &url, known.as_ref(), args))?;
-    let client = Client::new(&url, trust).map_err(|e| explain(cli, &url, e))?;
+    let client = Client::new(&url, trust).map_err(|e| explain(cli, &url, false, e))?;
     let previous_token = known.as_ref().and_then(|s| s.token_id);
 
     let username = match &args.username {
@@ -167,7 +173,7 @@ fn try_login(cli: &Cli, args: &LoginArgs) -> Result<u8, Stop> {
     let (token_id, token, session) = rt
         .block_on(sign_in_and_create_token(&client, &username, &password))
         .map_err(|e| match e {
-            SignInError::Client(e) => explain(cli, &url, e),
+            SignInError::Client(e) => explain(cli, &url, false, e),
             SignInError::Refused(m) => m,
         })?;
 
@@ -214,6 +220,135 @@ fn try_login(cli: &Cli, args: &LoginArgs) -> Result<u8, Stop> {
     Ok(0)
 }
 
+/// `login --guest`: checks that the Server has guest access on and records it
+/// with no token. A Server this client is signed in to is left alone: the
+/// stored token is not given up for the Guest without being asked.
+fn login_as_guest(
+    cli: &Cli,
+    args: &LoginArgs,
+    url: &str,
+    config_path: &Path,
+    text: &str,
+    known: Option<&ServerDef>,
+) -> Result<u8, Stop> {
+    if let Some(known) = known.filter(|s| s.token_id.is_some()) {
+        return Err(Stop::Error(format!(
+            "this client is signed in to {url} as {}; to use the Guest instead, remove \
+             [servers.\"{url}\"] from {} first",
+            known.username,
+            config_path.display()
+        )));
+    }
+    let rt = runtime()?;
+    let (trust, new_pin) = rt.block_on(resolve_trust(cli, url, known, args))?;
+    let client = Client::new(url, trust).map_err(|e| explain(cli, url, true, e))?;
+    let info = rt
+        .block_on(server_info(&client, url))
+        .map_err(|e| match e {
+            InfoError::Client(e) => explain(cli, url, true, e),
+            InfoError::Other(m) => m,
+        })?;
+    match info {
+        Some(ServerInfo {
+            guest_access: true,
+            guest_has_access,
+        }) => {
+            let updated = Config::with_server(text, &guest_server_def(url, new_pin.clone()))
+                .map_err(|e| Failure(format!("{}: {e}", config_path.display())))?;
+            write_config(config_path, &updated)?;
+            println!("Added {url} as the Guest; no token is stored");
+            if !guest_has_access {
+                eprintln!(
+                    "note: the Guest can see nothing on {url} yet; an Admin gives it Access rules"
+                );
+            }
+            if new_pin.is_some() {
+                println!(
+                    "The Server's certificate is pinned in {}",
+                    config_path.display()
+                );
+            }
+            Ok(0)
+        }
+        Some(_) => Err(Stop::Error(format!(
+            "guest access is off on {url}; sign in with `{}`",
+            login_hint(cli, url, false)
+        ))),
+        None => Err(Stop::Error(format!(
+            "{url} does not offer guest access (it has no server-info)"
+        ))),
+    }
+}
+
+/// What `GET /api/v1/server-info` says about guest access.
+struct ServerInfo {
+    guest_access: bool,
+    guest_has_access: bool,
+}
+
+enum InfoError {
+    Client(ClientError),
+    /// The Server answered, but not with its info.
+    Other(String),
+}
+
+impl From<ClientError> for InfoError {
+    fn from(e: ClientError) -> Self {
+        InfoError::Client(e)
+    }
+}
+
+/// `GET /api/v1/server-info`, or `None` for a Server without that endpoint
+/// (a 404); any other status is reported as it is.
+async fn server_info(client: &Client, url: &str) -> Result<Option<ServerInfo>, InfoError> {
+    let reply = client
+        .send(Request::new(Method::GET, "/api/v1/server-info"))
+        .await?;
+    match reply.status {
+        200 => {}
+        404 => return Ok(None),
+        429 => {
+            return Err(InfoError::Other(rate_limited_text(url, reply.retry_after)));
+        }
+        status => {
+            return Err(InfoError::Other(api_error(
+                status,
+                &reply.error_body().await?,
+            )));
+        }
+    }
+    let body = reply.json().await?;
+    Ok(Some(ServerInfo {
+        guest_access: body["guest_access"].as_bool().unwrap_or(false),
+        guest_has_access: body["guest_has_access"].as_bool().unwrap_or(false),
+    }))
+}
+
+/// A Server added as the Guest: no User, no token. A `None` pin leaves a
+/// stored one alone.
+fn guest_server_def(url: &str, tls_fingerprint: Option<Fingerprint>) -> ServerDef {
+    ServerDef {
+        url: url.to_string(),
+        username: String::new(),
+        token_id: None,
+        token_storage: TokenStorage::File,
+        tls_fingerprint,
+        remap: Vec::new(),
+        synced: Vec::new(),
+        guest: true,
+    }
+}
+
+/// Replaces the config file with `text`.
+fn write_config(config_path: &Path, text: &str) -> Result<(), Failure> {
+    replace_user_file(config_path, text.as_bytes(), WriteMode::KeepExisting).map_err(|e| {
+        Failure(format!(
+            "cannot write config {}: {e}",
+            config_path.display()
+        ))
+    })
+}
+
 /// Whom to trust for the Server at `url`, and the fingerprint of a
 /// certificate that got pinned just now (`None` when nothing new is pinned).
 /// Done before any credentials are asked for.
@@ -227,7 +362,7 @@ async fn resolve_trust(
         let trust = Trust::Pinned(pin);
         probe(url, trust.clone())
             .await
-            .map_err(|e| explain(cli, url, e))?;
+            .map_err(|e| explain(cli, url, args.guest, e))?;
         return Ok((trust, None));
     }
     let (fingerprint, reason) = match probe(url, Trust::System).await {
@@ -236,7 +371,7 @@ async fn resolve_trust(
             fingerprint,
             reason,
         }) => (fingerprint, reason),
-        Err(e) => return Err(Stop::Error(explain(cli, url, e))),
+        Err(e) => return Err(Stop::Error(explain(cli, url, args.guest, e))),
     };
     eprintln!("The certificate of {url} is not trusted by the system: {reason}.");
     eprintln!("SHA-256 fingerprint: {fingerprint}");
@@ -267,7 +402,7 @@ async fn resolve_trust(
     let trust = Trust::Pinned(fingerprint.clone());
     probe(url, trust.clone())
         .await
-        .map_err(|e| explain(cli, url, e))?;
+        .map_err(|e| explain(cli, url, args.guest, e))?;
     Ok((trust, Some(fingerprint)))
 }
 
@@ -320,12 +455,7 @@ fn store_login(
     })?;
     let updated = Config::with_server(config_text, def)
         .map_err(|e| Failure(format!("{}: {e}", config_path.display())))?;
-    replace_user_file(config_path, updated.as_bytes(), WriteMode::KeepExisting).map_err(|e| {
-        Failure(format!(
-            "cannot write config {}: {e}",
-            config_path.display()
-        ))
-    })?;
+    write_config(config_path, &updated)?;
     Ok(token_path)
 }
 
@@ -342,12 +472,7 @@ pub(crate) fn remove_synced_mark(
     if updated == config_text {
         return Ok(false);
     }
-    replace_user_file(config_path, updated.as_bytes(), WriteMode::KeepExisting).map_err(|e| {
-        Failure(format!(
-            "cannot write config {}: {e}",
-            config_path.display()
-        ))
-    })?;
+    write_config(config_path, &updated)?;
     Ok(true)
 }
 
@@ -515,28 +640,26 @@ fn try_search(cli: &Cli, args: &RemoteSearchArgs, query: &str) -> Result<u8, Sto
     let text = read_config_text(&config_path)?;
     let servers = Config::parse_servers(&text)
         .map_err(|e| Failure(format!("{}: {e}", config_path.display())))?;
-    let server = pick_server(cli, &servers, args.server.as_deref())?;
+    let server = pick_server(cli, &servers, args.server.as_deref(), Pick::Search)?;
     let token = read_token(cli, &config_dir(&config_path), &server)?;
     let trust = match server.tls_fingerprint.clone() {
         Some(pin) => Trust::Pinned(pin),
         None => Trust::System,
     };
-    let client = Client::new(&server.url, trust).map_err(|e| explain(cli, &server.url, e))?;
+    let client =
+        Client::new(&server.url, trust).map_err(|e| explain(cli, &server.url, server.guest, e))?;
     let rt = runtime()?;
+    let sign_in = || Stop::SignIn(unauthorized_text(cli, &server));
     let found = rt
         .block_on(fetch(&client, &token, query, &args.search))
         .map_err(|e| match e {
-            FetchError::Client(e) => Stop::Error(explain(cli, &server.url, e)),
+            FetchError::Client(e) => Stop::Error(explain(cli, &server.url, server.guest, e)),
             FetchError::Error(m) => Stop::Error(m),
             FetchError::Query { problem, position } => {
                 Stop::Error(query_error_at(&problem, position, query).0)
             }
-            FetchError::SignIn => Stop::SignIn(format!(
-                "the Server {} does not accept the stored token (it was revoked or has expired); \
-                 run `{}`",
-                server.url,
-                login_hint(cli, &server.url)
-            )),
+            FetchError::SignIn => sign_in(),
+            FetchError::RateLimited(wait) => Stop::Error(rate_limited_text(&server.url, wait)),
         })?;
     found.warnings.iter().for_each(|w| eprintln!("{w}"));
     // Nothing found, or Databases that could not be searched: is there
@@ -550,12 +673,9 @@ fn try_search(cli: &Cli, args: &RemoteSearchArgs, query: &str) -> Result<u8, Sto
             &found.unusable,
         ))
         .map_err(|e| match e {
-            FetchError::Client(e) => Stop::Error(explain(cli, &server.url, e)),
-            FetchError::SignIn => Stop::SignIn(format!(
-                "the Server {} no longer accepts the stored token; run `{}`",
-                server.url,
-                login_hint(cli, &server.url)
-            )),
+            FetchError::Client(e) => Stop::Error(explain(cli, &server.url, server.guest, e)),
+            FetchError::SignIn => sign_in(),
+            FetchError::RateLimited(wait) => Stop::Error(rate_limited_text(&server.url, wait)),
             FetchError::Error(m) => Stop::Error(m),
             FetchError::Query { problem, .. } => Stop::Error(problem),
         })?;
@@ -569,6 +689,32 @@ fn try_search(cli: &Cli, args: &RemoteSearchArgs, query: &str) -> Result<u8, Sto
     Ok(u8::from(found.hits.is_empty()))
 }
 
+/// What a 401 means for the user of `server`.
+pub(crate) fn unauthorized_text(cli: &Cli, server: &ServerDef) -> String {
+    if server.token_id.is_some() {
+        format!(
+            "the Server {} does not accept the stored token (it was revoked or has expired); \
+             run `{}`",
+            server.url,
+            login_hint(cli, &server.url, false)
+        )
+    } else {
+        format!(
+            "the Server {} does not serve the Guest (guest access is off); sign in with `{}`",
+            server.url,
+            login_hint(cli, &server.url, false)
+        )
+    }
+}
+
+/// What a 429 means: the Guest searched too often.
+fn rate_limited_text(url: &str, wait: Option<u64>) -> String {
+    match wait {
+        Some(secs) => format!("too many searches on {url}; try again in {secs} s"),
+        None => format!("too many searches on {url}; try again in a moment"),
+    }
+}
+
 /// Fails unless some searched Database has a usable Index: the ones named by
 /// `--db`, else every Database the User can see, minus the `unusable` ones.
 async fn check_searchable(
@@ -579,11 +725,12 @@ async fn check_searchable(
 ) -> Result<(), FetchError> {
     let searched: Vec<String> = if named.is_empty() {
         let mut request = Request::new(Method::GET, "/api/v1/databases");
-        request.bearer = Some(token);
+        request.bearer = bearer(token);
         let reply = client.send(request).await?;
         match reply.status {
             200 => {}
             401 => return Err(FetchError::SignIn),
+            429 => return Err(FetchError::RateLimited(reply.retry_after)),
             status => {
                 return Err(FetchError::Error(api_error(
                     status,
@@ -612,41 +759,73 @@ async fn check_searchable(
     }
 }
 
-/// The Server to search: the one asked for, else the only one signed in to.
+/// What the Server is picked for.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Pick {
+    /// A search: a Server not stored is searched as the Guest (nothing is
+    /// stored), and a stored Guest Server counts.
+    Search,
+    /// A sync: needs a User, so a Guest Server is no choice.
+    Sync,
+}
+
+/// The Server to use: the one asked for, else the default one.
+///
+/// The default for a search is the only stored Server; with several, the only
+/// one signed in to as a User. The default for a sync is the only one signed
+/// in to as a User. A Guest Server asked for by name is returned as it is.
 pub(crate) fn pick_server(
     cli: &Cli,
     servers: &[ServerDef],
     requested: Option<&str>,
+    pick: Pick,
 ) -> Result<ServerDef, Stop> {
     if let Some(requested) = requested {
         let url = normalise_server_url(requested)
             .ok_or_else(|| Failure(format!("`{requested}` is not a Server URL")))?;
-        return servers
-            .iter()
-            .find(|s| s.url == url)
-            .cloned()
-            .ok_or_else(|| {
-                Stop::SignIn(format!(
-                    "not signed in to {url}; run `{}`",
-                    login_hint(cli, &url)
-                ))
-            });
+        if let Some(found) = servers.iter().find(|s| s.url == url) {
+            return Ok(found.clone());
+        }
+        if pick == Pick::Search {
+            return Ok(guest_server_def(&url, None));
+        }
+        return Err(Stop::SignIn(format!(
+            "not signed in to {url}; run `{}`",
+            login_hint(cli, &url, false)
+        )));
     }
-    let signed_in: Vec<&ServerDef> = servers.iter().filter(|s| s.token_id.is_some()).collect();
-    match signed_in.as_slice() {
+    let signed_in = |s: &&ServerDef| s.token_id.is_some();
+    let candidates: Vec<&ServerDef> = match pick {
+        Pick::Search if servers.len() > 1 => servers.iter().filter(signed_in).collect(),
+        Pick::Search => servers.iter().collect(),
+        Pick::Sync => servers.iter().filter(signed_in).collect(),
+    };
+    match candidates.as_slice() {
         [one] => Ok((*one).clone()),
+        // the one stored Server is a Guest: sync says what it needs
+        [] if pick == Pick::Sync && servers.len() == 1 => Ok(servers[0].clone()),
+        [] if pick == Pick::Search && servers.iter().any(|s| s.guest) => Err(Stop::Error(format!(
+            "several Servers are stored and none is signed in to as a User; \
+             choose one with --server: {}",
+            server_urls(servers)
+        ))),
         [] => Err(Stop::SignIn(format!(
             "not signed in to any Server; run `locate64 remote login <url>{}`",
             config_hint(cli)
         ))),
         many => Err(Stop::Error(format!(
-            "signed in to several Servers; choose one with --server: {}",
-            many.iter()
-                .map(|s| s.url.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+            "several Servers are signed in to; choose one with --server: {}",
+            server_urls(&many.iter().map(|s| (*s).clone()).collect::<Vec<_>>())
         ))),
     }
+}
+
+fn server_urls(servers: &[ServerDef]) -> String {
+    servers
+        .iter()
+        .map(|s| s.url.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The stored API token of `server`.
@@ -655,9 +834,13 @@ pub(crate) fn read_token(cli: &Cli, config_dir: &Path, server: &ServerDef) -> Re
         Stop::SignIn(format!(
             "{why} for {}; run `{}`",
             server.url,
-            login_hint(cli, &server.url)
+            login_hint(cli, &server.url, false)
         ))
     };
+    if server.guest {
+        // the Guest has no token: nothing is sent
+        return Ok(String::new());
+    }
     if server.token_id.is_none() {
         return Err(again("not signed in"));
     }
@@ -675,8 +858,15 @@ pub(crate) fn read_token(cli: &Cli, config_dir: &Path, server: &ServerDef) -> Re
     Ok(token.to_string())
 }
 
+/// The bearer token to send: none for the Guest.
+pub(crate) fn bearer(token: &str) -> Option<&str> {
+    (!token.is_empty()).then_some(token)
+}
+
 enum FetchError {
     Client(ClientError),
+    /// The Server answered 429; the wait in seconds from `Retry-After`.
+    RateLimited(Option<u64>),
     Error(String),
     /// The Server found the Query malformed.
     Query {
@@ -771,7 +961,7 @@ async fn fetch(
         Some(s) => Order::By(sort_key(s), direction),
     };
     let mut request = Request::new(Method::POST, "/api/v1/search");
-    request.bearer = Some(token);
+    request.bearer = bearer(token);
     let mut body = json!({
         "query": query,
         "sort": match order {
@@ -790,6 +980,7 @@ async fn fetch(
     match reply.status {
         200 => {}
         401 => return Err(FetchError::SignIn),
+        429 => return Err(FetchError::RateLimited(reply.retry_after)),
         status => {
             let body = reply.error_body().await?;
             return Err(match (body["code"].as_str(), body["position"].as_u64()) {
@@ -834,11 +1025,12 @@ async fn pages(
             Method::GET,
             format!("/api/v1/search/{id}?offset={}", hits.len()),
         );
-        request.bearer = Some(token);
+        request.bearer = bearer(token);
         let reply = client.send(request).await?;
         match reply.status {
             200 => {}
             401 => return Err(FetchError::SignIn),
+            429 => return Err(FetchError::RateLimited(reply.retry_after)),
             410 => {
                 return Err(FetchError::Error(
                     "the Server dropped the result before all pages were read; run the search again"

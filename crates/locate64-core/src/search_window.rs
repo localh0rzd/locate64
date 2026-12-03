@@ -817,7 +817,7 @@ pub enum SearchWindowEvent {
     /// A Server search was answered 401: the session or token is no longer
     /// valid (token and guest Servers alike). The Server did answer, so the
     /// Source is reachable; `ViewState::sign_in_again` says to sign in again.
-    /// Same guards as `ServerSearchFailed`. The host wiring is ticket 06.
+    /// Same guards as `ServerSearchFailed`.
     ServerSearchUnauthorized {
         /// Search counter of the request that started the search (not an Index version).
         generation: u64,

@@ -3,8 +3,8 @@
 //! the loading of those Synced indexes as Sources of `search`.
 use crate::cli::{Cli, SyncArgs};
 use crate::remote_cmd::{
-    Stop, config_dir, explain, finish, login_hint, pick_server, read_config_text, read_token,
-    remove_synced_mark,
+    Pick, Stop, bearer, config_dir, explain, finish, login_hint, pick_server, read_config_text,
+    read_token, remove_synced_mark, unauthorized_text,
 };
 use crate::server_client::{Client, Request, Trust};
 use crate::{Failure, resolve_config_path};
@@ -47,7 +47,15 @@ fn try_run(cli: &Cli, args: &SyncArgs) -> Result<u8, Stop> {
     let text = read_config_text(&config_path)?;
     let servers = Config::parse_servers(&text)
         .map_err(|e| Failure(format!("{}: {e}", config_path.display())))?;
-    let server = pick_server(cli, &servers, args.server.as_deref())?;
+    let server = pick_server(cli, &servers, args.server.as_deref(), Pick::Sync)?;
+    if server.guest {
+        // Exports are for Users: no request is made for this
+        return Err(Stop::SignIn(format!(
+            "syncing needs a User, and {} is added as the Guest; sign in with `{}`",
+            server.url,
+            login_hint(cli, &server.url, false)
+        )));
+    }
     let storage = storage()?;
     let here = server_storage(&storage, &server);
     if args.forget {
@@ -86,7 +94,8 @@ fn try_run(cli: &Cli, args: &SyncArgs) -> Result<u8, Stop> {
         Some(pin) => Trust::Pinned(pin),
         None => Trust::System,
     };
-    let client = Client::new(&server.url, trust).map_err(|e| explain(cli, &server.url, e))?;
+    let client =
+        Client::new(&server.url, trust).map_err(|e| explain(cli, &server.url, server.guest, e))?;
     // several threads fetch Chunks at once, each blocking on the runtime
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -115,12 +124,7 @@ fn try_run(cli: &Cli, args: &SyncArgs) -> Result<u8, Stop> {
         }
     }
     if signed_out.load(Ordering::Relaxed) {
-        return Err(Stop::SignIn(format!(
-            "the Server {} does not accept the stored token (it was revoked or has expired); \
-             run `{}`",
-            server.url,
-            login_hint(cli, &server.url)
-        )));
+        return Err(Stop::SignIn(unauthorized_text(cli, &server)));
     }
     Ok(if failed { EXIT_FAILED } else { 0 })
 }
@@ -213,7 +217,7 @@ struct Transport {
 impl HttpGet for Transport {
     fn get(&self, path: &str, conditions: Conditions<'_>) -> Result<HttpReply, String> {
         let mut request = Request::new(Method::GET, path);
-        request.bearer = Some(&self.token);
+        request.bearer = bearer(&self.token);
         if let Some(etag) = conditions.if_none_match {
             request.headers.push(("if-none-match", etag.to_string()));
         }

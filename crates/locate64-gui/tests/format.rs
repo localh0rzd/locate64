@@ -238,13 +238,30 @@ fn a_connection_status_reads_as_a_line() {
 
 #[test]
 fn settings_composed_texts() {
+    use locate64_core::settings_window::{ConnectionInfo, ConnectionStatus};
     use locate64_gui::format::{remove_prompt, server_title, sign_in_button_text};
-    assert_eq!(server_title("http://h", "ann", true), "http://h (ann)");
     assert_eq!(
-        server_title("http://h", "ann", false),
+        server_title("http://h", "ann", true, false),
+        "http://h (ann)"
+    );
+    assert_eq!(
+        server_title("http://h", "", false, true),
+        "http://h (Guest)"
+    );
+    assert_eq!(
+        server_title("http://h", "ann", false, false),
         "http://h (ann) - signed out"
     );
     assert_eq!(remove_prompt("http://h"), "Remove http://h?");
+    let guest = ConnectionStatus::Reachable(ConnectionInfo {
+        version: Some("1.2".into()),
+        username: String::new(),
+        is_admin: false,
+    });
+    assert_eq!(
+        locate64_gui::format::connection_text(&guest),
+        "Connected as the Guest (Server 1.2)"
+    );
     assert_eq!(sign_in_button_text(false), "Sign in");
     assert_eq!(sign_in_button_text(true), "Signing in\u{2026}");
 }

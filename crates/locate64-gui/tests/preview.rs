@@ -29,8 +29,16 @@ impl FakeServer {
                 status,
                 body,
                 cookie: None,
+                retry_after: None,
             },
         ));
+        self
+    }
+    fn preview_answer(&self, response: Response) -> &Self {
+        self.json
+            .lock()
+            .unwrap()
+            .push(("/api/v1/databases/media/preview".into(), response));
         self
     }
     fn thumbnail(&self, status: u16, body: Vec<u8>) -> &Self {
@@ -422,6 +430,42 @@ mod server_hits {
             fake.preview(200, json!({"kind": "none", "reason": reason}));
             assert_eq!(server_body(&t, &fake), Body::Notice(notice), "{reason}");
         }
+    }
+
+    #[test]
+    fn a_429_says_when_to_try_again_and_a_401_says_to_sign_in() {
+        let dir = fixtures();
+        let t = server_hit(dir.path(), "notes.txt");
+        let limited = FakeServer::default();
+        limited.preview_answer(Response {
+            status: 429,
+            body: json!({"code": "rate_limited"}),
+            cookie: None,
+            retry_after: Some(12),
+        });
+        assert_eq!(
+            server_body(&t, &limited),
+            Body::Notice(Notice::RateLimited { seconds: 12 })
+        );
+        // a 429 with no Retry-After still waits a second
+        let bare = FakeServer::default();
+        bare.preview(429, json!({"code": "too_many_searches"}));
+        assert_eq!(
+            server_body(&t, &bare),
+            Body::Notice(Notice::RateLimited { seconds: 1 })
+        );
+        let refused = FakeServer::default();
+        refused.preview(401, json!({"code": "unauthorized"}));
+        assert_eq!(server_body(&t, &refused), Body::Notice(Notice::SignInAgain));
+        let pane = |body| locate64_gui::views::preview_content("notes.txt", &body, false).text;
+        assert_eq!(
+            pane(Body::Notice(Notice::RateLimited { seconds: 12 })),
+            "Too many requests, try again in 12 s"
+        );
+        assert_eq!(
+            pane(Body::Notice(Notice::SignInAgain)),
+            "You are not signed in to this Server: sign in again."
+        );
     }
 
     #[test]

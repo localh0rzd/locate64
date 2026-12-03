@@ -50,6 +50,7 @@ impl FakeServer {
                 status: 200,
                 body,
                 cookie: None,
+                retry_after: None,
             }),
         )
     }
@@ -261,6 +262,7 @@ fn status(code: u16) -> Result<Response, String> {
         status: code,
         body: Value::Null,
         cookie: None,
+        retry_after: None,
     })
 }
 
@@ -379,6 +381,7 @@ fn reachable_and_unreachable_servers_keep_config_order() {
                     status: 200,
                     body: databases(&["listed"]),
                     cookie: None,
+                    retry_after: None,
                 })
             } else {
                 Err("refused".into())
@@ -491,6 +494,7 @@ fn a_query_the_server_rejects_finishes_with_no_hits() {
             status: 400,
             body: json!({"error": "invalid_query"}),
             cookie: None,
+            retry_after: None,
         }),
     );
     let s = searcher(&fake);
@@ -581,23 +585,187 @@ fn a_malformed_hit_is_skipped_but_the_next_page_offset_still_counts_it() {
 }
 
 #[test]
-fn a_rejected_token_currently_reads_as_an_unreachable_server() {
-    // TODO in server.rs: auth errors are not distinguished from unreachable yet.
+fn a_401_is_told_apart_from_an_unreachable_server() {
     let fake = FakeServer::default();
     fake.on(Method::Get, "/api/v1/databases", databases(&["media"]));
-    fake.reply(
-        Method::Post,
-        "/api/v1/search",
-        Ok(Response {
-            status: 401,
-            body: Value::Null,
-            cookie: None,
-        }),
-    );
+    fake.reply(Method::Post, "/api/v1/search", status(401));
     assert!(matches!(
         run_events(&fake, 1).as_slice(),
-        [Ev::ServerSearchFailed { .. }]
+        [Ev::ServerSearchUnauthorized { generation: 1, .. }]
     ));
+    // a later page too
+    let fake = FakeServer::default();
+    fake.on(Method::Get, "/api/v1/databases", databases(&["media"]));
+    fake.on(
+        Method::Post,
+        "/api/v1/search",
+        page("r1", 0, vec![hit("/a", 1)], 2),
+    );
+    fake.reply(Method::Get, "/api/v1/search/r1?offset=1", status(401));
+    let events = run_events(&fake, 1);
+    assert!(
+        matches!(events.last(), Some(Ev::ServerSearchUnauthorized { .. })),
+        "{events:?}"
+    );
+}
+
+fn rate_limited(retry_after: Option<u64>) -> Result<Response, String> {
+    Ok(Response {
+        status: 429,
+        body: json!({"code": "rate_limited"}),
+        cookie: None,
+        retry_after,
+    })
+}
+
+#[test]
+fn a_429_carries_the_retry_after_for_both_codes() {
+    for (code, wait, expected) in [
+        ("rate_limited", Some(17), 17),
+        ("too_many_searches", Some(1), 1),
+        ("rate_limited", None, 1),
+    ] {
+        let fake = FakeServer::default();
+        fake.on(Method::Get, "/api/v1/databases", databases(&["media"]));
+        fake.reply(
+            Method::Post,
+            "/api/v1/search",
+            Ok(Response {
+                status: 429,
+                body: json!({"code": code}),
+                cookie: None,
+                retry_after: wait,
+            }),
+        );
+        let events = run_events(&fake, 3);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Ev::ServerSearchRateLimited {
+                    generation: 3,
+                    retry_after_secs,
+                    ..
+                }] if *retry_after_secs == expected
+            ),
+            "{code}: {events:?}"
+        );
+    }
+    // a later page
+    let fake = FakeServer::default();
+    fake.on(Method::Get, "/api/v1/databases", databases(&["media"]));
+    fake.on(
+        Method::Post,
+        "/api/v1/search",
+        page("r1", 0, vec![hit("/a", 1)], 2),
+    );
+    fake.reply(
+        Method::Get,
+        "/api/v1/search/r1?offset=1",
+        rate_limited(Some(5)),
+    );
+    let events = run_events(&fake, 1);
+    assert!(
+        matches!(
+            events.last(),
+            Some(Ev::ServerSearchRateLimited {
+                retry_after_secs: 5,
+                ..
+            })
+        ),
+        "{events:?}"
+    );
+}
+
+/// A Server stored for the Guest, and a token store that would hand out a
+/// token for that very URL (a stale one from an earlier sign-in).
+fn guest_config() -> Config {
+    Config::parse(&format!("[servers.'{URL}']\nusername = ''\nguest = true\n")).unwrap()
+}
+
+#[test]
+fn a_guest_server_is_searched_with_no_token_and_its_sources_are_the_guests() {
+    let fake = FakeServer::default();
+    fake.on(Method::Get, "/api/v1/databases", databases(&["media"]));
+    fake.on(
+        Method::Post,
+        "/api/v1/search",
+        page("r1", 0, vec![hit("/a", 1), hit("/b", 2)], 3),
+    );
+    fake.on(
+        Method::Get,
+        "/api/v1/search/r1?offset=2",
+        page("r1", 2, vec![hit("/c", 3)], 3),
+    );
+    let s = ServerSearcher::discover(&guest_config(), &Tokens, Box::new(fake.clone()));
+    assert_eq!(
+        s.sources(),
+        [Source::server(server_source_id(URL, "media").as_str(), URL, "media").as_guest()]
+    );
+    let mut events = Vec::new();
+    s.run(
+        1,
+        &server_source_id(URL, "media"),
+        "q",
+        Order::Ranked,
+        None,
+        &mut |e| events.push(e),
+    );
+    assert!(
+        matches!(events.last(), Some(Ev::ServerSearchFinished { .. })),
+        "{events:?}"
+    );
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    for request in seen {
+        assert_eq!(request.token, "", "{request:?}");
+    }
+}
+
+#[test]
+fn a_guest_server_never_looks_up_a_token_and_asks_for_no_account_saved_searches() {
+    struct NoTokens;
+    impl TokenStore for NoTokens {
+        fn token(&self, url: &str, _: TokenStorage) -> Option<String> {
+            panic!("a guest Server has no token, but one was asked for {url}")
+        }
+    }
+    let fake = FakeServer::default();
+    fake.on(Method::Get, "/api/v1/databases", databases(&["media"]));
+    let s = ServerSearcher::discover(&guest_config(), &NoTokens, Box::new(fake.clone()));
+    // the Guest's Server is watched for Updates (the event stream takes the
+    // Guest) with no token to send
+    assert_eq!(s.connections(), [(URL.to_string(), String::new())]);
+    assert_eq!(s.sources().len(), 1);
+    // the Guest has no account: no account Saved searches are loaded or stored
+    assert!(s.server_urls().is_empty());
+    assert!(s.saved_searches(URL).is_err());
+    let account = locate64_core::search_window::SavedSearch {
+        name: "docs".into(),
+        store: locate64_core::search_window::SavedSearchStore::Account { server: URL.into() },
+        query: "q".into(),
+        settings: locate64_core::search_window::ViewSettings::default(),
+        id: None,
+    };
+    assert!(s.save_search(&account).is_err());
+    // the preview and thumbnail endpoints send no bearer token either
+    let source = server_source_id(URL, "media");
+    let content = s.content(&source).unwrap();
+    let _ = content.preview("/a");
+    let _ = content.thumbnail("/a", 64);
+    assert!(
+        fake.seen().iter().all(|r| r.token.is_empty()),
+        "{:?}",
+        fake.seen()
+    );
+}
+
+#[test]
+fn a_guest_server_that_refuses_the_guest_adds_no_sources() {
+    let fake = FakeServer::default();
+    fake.reply(Method::Get, "/api/v1/databases", status(401));
+    let s = ServerSearcher::discover(&guest_config(), &Tokens, Box::new(fake));
+    assert!(s.sources().is_empty());
+    assert!(s.connections().is_empty());
 }
 
 #[test]
@@ -1080,6 +1248,7 @@ mod saved_searches {
                 status: 201,
                 body: json!({"id": 9, "name": "docs"}),
                 cookie: None,
+                retry_after: None,
             }),
         );
         let id = searcher(&fake).save_search(&account("docs", None)).unwrap();
@@ -1127,6 +1296,7 @@ mod saved_searches {
                 status: 400,
                 body: json!(null),
                 cookie: None,
+                retry_after: None,
             }),
         );
         let s = searcher(&fake);
@@ -1140,4 +1310,14 @@ mod saved_searches {
         };
         assert!(s.save_search(&elsewhere).is_err());
     }
+}
+
+#[test]
+fn a_down_guest_server_keeps_no_synced_databases_even_if_the_config_names_some() {
+    let config = Config::parse(&format!(
+        "[servers.'{URL}']\nusername = ''\nguest = true\n[servers.'{URL}'.synced.media]\n"
+    ))
+    .unwrap();
+    let s = ServerSearcher::discover(&config, &Tokens, Box::new(FakeServer::default()));
+    assert!(s.sources().is_empty() && s.server_urls().is_empty());
 }

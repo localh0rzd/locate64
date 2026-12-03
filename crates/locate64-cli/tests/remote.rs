@@ -29,6 +29,12 @@ struct World {
     server: Option<RunningServer>,
     /// Whether the Server also hosts `copy`, the same Index as `main`.
     copy_db: bool,
+    /// The Server's guest access (`Seed::guest_access`).
+    guest_access: Option<bool>,
+    /// `https` when the Server has a certificate.
+    scheme: &'static str,
+    /// The Server's limit on the Guest's searches per minute.
+    guest_searches_per_minute: u64,
     log: Arc<Mutex<Vec<String>>>,
 }
 
@@ -50,6 +56,29 @@ impl World {
 
     /// Like `start`, with `bulk` more files `bulk/f<i>.dat`.
     fn start_with(tls: Tls, threshold: Duration, bulk: usize) -> World {
+        World::start_full(tls, threshold, bulk, None, 60)
+    }
+
+    /// A plain-HTTP Server with guest access `guest_access` (`None`: the
+    /// stored default, off, which an Admin may switch) and a limit of
+    /// `per_minute` searches for the Guest.
+    fn start_guest(guest_access: Option<bool>, per_minute: u64) -> World {
+        World::start_full(
+            Tls::Off,
+            Duration::from_secs(3600),
+            0,
+            guest_access,
+            per_minute,
+        )
+    }
+
+    fn start_full(
+        tls: Tls,
+        threshold: Duration,
+        bulk: usize,
+        guest_access: Option<bool>,
+        guest_searches_per_minute: u64,
+    ) -> World {
         let mut w = World {
             rt: tokio::runtime::Runtime::new().unwrap(),
             tree: TempDir::new().unwrap(),
@@ -60,6 +89,13 @@ impl World {
             empty: TempDir::new().unwrap(),
             server: None,
             copy_db: false,
+            guest_access,
+            scheme: if matches!(tls, Tls::Off) {
+                "http"
+            } else {
+                "https"
+            },
+            guest_searches_per_minute,
             log: Arc::default(),
         };
         let r = w.tree.path();
@@ -100,6 +136,7 @@ impl World {
             })),
             search: SearchSettings {
                 stream_threshold: threshold,
+                guest_searches_per_minute: self.guest_searches_per_minute,
                 ..SearchSettings::default()
             },
             ..ServerOptions::new(
@@ -128,6 +165,7 @@ impl World {
                         }
                         dbs
                     },
+                    guest_access: self.guest_access,
                     ..Seed::default()
                 },
             )
@@ -1387,4 +1425,412 @@ fn a_synced_index_of_a_newer_build_is_left_alone_with_the_way_out_named() {
     let out = w.run(&["remote", "sync", "--forget", "main"], None);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert!(w.state_files().is_empty());
+}
+
+// ---- guest access ----
+
+impl World {
+    /// An admin request with a session cookie: `method path body`; the status.
+    fn admin(&self, method: reqwest::Method, path: &str, body: serde_json::Value) -> u16 {
+        let url = format!("{}://{}", self.scheme, self.addr());
+        self.rt.block_on(async {
+            let http = reqwest::Client::builder()
+                .danger_accept_invalid_certs(true)
+                .build()
+                .unwrap();
+            let r = http
+                .post(format!("{url}/api/v1/session"))
+                .json(&serde_json::json!({"username": "admin", "password": "pw"}))
+                .send()
+                .await
+                .unwrap();
+            let cookie = r.headers()["set-cookie"]
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_string();
+            http.request(method, format!("{url}{path}"))
+                .header("cookie", cookie)
+                .header("x-locate64-csrf", "1")
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        })
+    }
+
+    /// The Guest may read the whole Database `main` (names and metadata).
+    fn allow_guest_main(&self) {
+        let status = self.admin(
+            reqwest::Method::POST,
+            "/api/v1/guest/rules",
+            serde_json::json!({"database": "main", "path": null, "effect": "allow", "permission": "metadata"}),
+        );
+        assert_eq!(status, 201);
+    }
+
+    fn set_guest_access(&self, enabled: bool) {
+        let status = self.admin(
+            reqwest::Method::PUT,
+            "/api/v1/admin/settings/guest-access",
+            serde_json::json!({"enabled": enabled}),
+        );
+        assert_eq!(status, 200);
+    }
+}
+
+#[test]
+fn login_as_guest_is_refused_when_guest_access_is_off_and_stores_nothing() {
+    let w = World::start_guest(None, 60);
+    let out = w.run(&["remote", "login", &w.http_url(), "--guest"], None);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("guest access is off"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!w.config_text().contains("[servers"), "{}", w.config_text());
+}
+
+#[test]
+fn login_as_guest_stores_a_token_less_server_and_remote_search_returns_the_guests_hits() {
+    let w = World::start_guest(Some(true), 60);
+    w.allow_guest_main();
+    let url = w.http_url();
+    // no password is read, and nothing asks for one
+    let out = w.run(&["remote", "login", &url, "--guest"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let config = w.config_text();
+    assert!(config.contains(&format!("[servers.\"{url}\"]")), "{config}");
+    assert!(config.contains("guest = true"), "{config}");
+    assert!(!config.contains("token_id"), "{config}");
+    assert!(w.token_files().is_empty());
+
+    let search = w.run(&["remote", "search", "mkv"], None);
+    assert_eq!(search.status.code(), Some(0), "{}", stderr(&search));
+    assert_eq!(
+        root_stripped(&w, &stdout(&search)),
+        "/movie.mkv\n/sub/big.mkv\n/sub/clip.mkv\n"
+    );
+}
+
+#[test]
+fn guest_conflicts_with_the_credential_options() {
+    let w = World::start_guest(Some(true), 60);
+    for extra in [
+        &["--username", "x"][..],
+        &["--username", "x", "--password-stdin"][..],
+    ] {
+        let mut args = vec!["remote", "login", "http://127.0.0.1:1", "--guest"];
+        args.extend_from_slice(extra);
+        let out = w.run(&args, None);
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+        assert!(
+            stderr(&out).contains("cannot be used with"),
+            "{}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
+fn remote_search_with_a_url_and_no_stored_server_searches_as_the_guest() {
+    let w = World::start_guest(None, 60);
+    w.set_guest_access(true);
+    w.allow_guest_main();
+    let url = w.http_url();
+    for flag in ["--url", "--server"] {
+        let out = w.run(&["remote", "search", flag, &url, "mkv"], None);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        assert_eq!(
+            root_stripped(&w, &stdout(&out)),
+            "/movie.mkv\n/sub/big.mkv\n/sub/clip.mkv\n"
+        );
+    }
+    // the search stored nothing
+    assert!(!w.config_text().contains("[servers"));
+    // a Server that does not take guests: sign in
+    w.set_guest_access(false);
+    let out = w.run(&["remote", "search", "--url", &url, "mkv"], None);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains(&format!("locate64 remote login {url}")),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn a_guest_server_that_turns_guest_access_off_exits_3() {
+    let w = World::start_guest(None, 60);
+    w.set_guest_access(true);
+    w.allow_guest_main();
+    let url = w.http_url();
+    assert_eq!(
+        w.run(&["remote", "login", &url, "--guest"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    w.set_guest_access(false);
+    let out = w.run(&["remote", "search", "mkv"], None);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("guest access"), "{err}");
+    assert!(
+        err.contains(&format!("locate64 remote login {url}")),
+        "{err}"
+    );
+    assert_eq!(stdout(&out), "");
+}
+
+#[test]
+fn a_guest_search_over_the_limit_says_how_long_to_wait() {
+    let w = World::start_guest(Some(true), 1);
+    w.allow_guest_main();
+    let url = w.http_url();
+    assert_eq!(
+        w.run(&["remote", "search", "--url", &url, "mkv"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    let out = w.run(&["remote", "search", "--url", &url, "mkv"], None);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("too many searches"), "{err}");
+    assert!(err.contains("try again in "), "{err}");
+}
+
+#[test]
+fn a_stored_signed_in_server_is_not_overwritten_by_login_guest_and_a_later_login_replaces_the_guest()
+ {
+    let w = World::start_guest(Some(true), 60);
+    w.allow_guest_main();
+    let url = w.http_url();
+    assert_eq!(w.login(&url, &[]).status.code(), Some(0));
+    let before = w.config_text();
+    let out = w.run(&["remote", "login", &url, "--guest"], None);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("signed in"), "{}", stderr(&out));
+    assert_eq!(w.config_text(), before);
+    assert_eq!(w.token_files().len(), 1);
+
+    // the other way: a guest entry becomes a signed-in one
+    let w = World::start_guest(Some(true), 60);
+    let url = w.http_url();
+    assert_eq!(
+        w.run(&["remote", "login", &url, "--guest"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(w.login(&url, &[]).status.code(), Some(0));
+    let config = w.config_text();
+    assert!(!config.contains("guest"), "{config}");
+    assert!(config.contains("token_id = "), "{config}");
+    assert_eq!(w.token_files().len(), 1);
+}
+
+/// Stores `entries` (each a `[servers."URL"]` body) in the World's config.
+fn write_servers(w: &World, entries: &[(&str, &str)]) {
+    let text: String = entries
+        .iter()
+        .map(|(url, body)| format!("[servers.\"{url}\"]\n{body}\n\n"))
+        .collect();
+    std::fs::write(w.config_path(), text).unwrap();
+}
+
+const GUEST_BODY: &str = "username = \"\"\nguest = true";
+const USER_BODY: &str = "username = \"admin\"\ntoken_id = 7";
+
+#[test]
+fn remote_sync_of_a_guest_server_says_sync_needs_a_user_without_asking_the_server() {
+    let w = World::start_guest(Some(true), 60);
+    // nothing listens here: any request would be a different error
+    let url = "http://127.0.0.1:1";
+    write_servers(&w, &[(url, GUEST_BODY)]);
+    for args in [
+        &["remote", "sync", "main"][..],
+        &["remote", "sync", "main", "--server", url][..],
+    ] {
+        let out = w.run(args, None);
+        assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+        let err = stderr(&out);
+        assert!(err.contains("needs a User"), "{err}");
+        assert!(
+            err.contains(&format!("locate64 remote login {url}")),
+            "{err}"
+        );
+        assert!(!err.contains("guest access is off"), "{err}");
+    }
+}
+
+#[test]
+fn the_default_server_of_remote_sync_is_the_only_signed_in_one() {
+    let w = World::start_guest(Some(true), 60);
+    let (guest, user) = ("http://127.0.0.1:1", "http://127.0.0.1:2");
+    write_servers(&w, &[(guest, GUEST_BODY), (user, USER_BODY)]);
+    let out = w.run(&["remote", "sync", "main"], None);
+    // the signed-in one is picked; its token file is missing
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains(user), "{err}");
+    assert!(!err.contains(guest), "{err}");
+}
+
+#[test]
+fn the_default_server_of_remote_search_is_the_only_stored_one_else_the_only_signed_in_one() {
+    let w = World::start_guest(Some(true), 60);
+    let (a, b) = ("http://127.0.0.1:1", "http://127.0.0.1:2");
+    // two guests: ambiguous, and both are named
+    write_servers(&w, &[(a, GUEST_BODY), (b, GUEST_BODY)]);
+    let out = w.run(&["remote", "search", "mkv"], None);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("several Servers") && err.contains(a) && err.contains(b),
+        "{err}"
+    );
+    assert!(err.contains("--server"), "{err}");
+    // a guest and a signed-in Server: the signed-in one
+    write_servers(&w, &[(a, GUEST_BODY), (b, USER_BODY)]);
+    let out = w.run(&["remote", "search", "mkv"], None);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains(b) && !err.contains(a), "{err}");
+    // several signed-out Servers, none a Guest: sign in
+    let c = "http://127.0.0.1:3";
+    write_servers(&w, &[(b, "username = \"x\""), (c, "username = \"y\"")]);
+    let out = w.run(&["remote", "search", "mkv"], None);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("not signed in to any Server"),
+        "{}",
+        stderr(&out)
+    );
+    // none stored
+    std::fs::write(w.config_path(), "").unwrap();
+    let out = w.run(&["remote", "search", "mkv"], None);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("not signed in to any Server"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn the_certificate_hint_for_a_guest_server_names_login_guest() {
+    let w = World::start_full(
+        Tls::SelfSigned,
+        Duration::from_secs(3600),
+        0,
+        Some(true),
+        60,
+    );
+    let url = format!("https://127.0.0.1:{}", w.addr().port());
+    write_servers(&w, &[(&url, GUEST_BODY)]);
+    let out = w.run(&["remote", "search", "mkv"], None);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains(&format!("locate64 remote login {url} --guest")),
+        "{err}"
+    );
+}
+
+/// A Server that is healthy but answers everything else with `reply`.
+fn server_info_answers(reply: &'static str) -> std::net::SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut buf = [0u8; 4096];
+            let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]);
+            let out = if head.starts_with("GET /healthz") {
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string()
+            } else {
+                reply.to_string()
+            };
+            let _ = stream.write_all(out.as_bytes());
+        }
+    });
+    addr
+}
+
+#[test]
+fn only_a_404_means_the_server_has_no_server_info() {
+    let w = World::start_guest(Some(true), 60);
+    let cases = [
+        (
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "no server-info",
+        ),
+        (
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "try again in 7 s",
+        ),
+        (
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "500",
+        ),
+    ];
+    for (reply, expected) in cases {
+        let addr = server_info_answers(reply);
+        let url = format!("http://{addr}");
+        let out = w.run(&["remote", "login", &url, "--guest"], None);
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+        let err = stderr(&out);
+        assert!(err.contains(expected), "{expected}: {err}");
+        if expected != "no server-info" {
+            assert!(!err.contains("no server-info"), "{err}");
+        }
+    }
+}
+
+#[test]
+fn login_as_guest_pins_a_self_signed_certificate_only_after_the_fingerprint_is_confirmed() {
+    let w = World::start_full(
+        Tls::SelfSigned,
+        Duration::from_secs(3600),
+        0,
+        Some(true),
+        60,
+    );
+    w.allow_guest_main();
+    let url = format!("https://127.0.0.1:{}", w.addr().port());
+    // a script has nobody to ask: nothing is pinned or stored
+    let out = w.run(&["remote", "login", &url, "--guest"], None);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("--fingerprint"), "{}", stderr(&out));
+    assert!(!w.config_text().contains("[servers"));
+
+    let fingerprint = w.fingerprint();
+    let out = w.run(
+        &[
+            "remote",
+            "login",
+            &url,
+            "--guest",
+            "--fingerprint",
+            &fingerprint,
+        ],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let config = w.config_text();
+    assert!(config.contains("guest = true"), "{config}");
+    assert!(
+        config.contains(&format!("tls_fingerprint = \"{fingerprint}\"")),
+        "{config}"
+    );
+    let search = w.run(&["remote", "search", "mkv"], None);
+    assert_eq!(search.status.code(), Some(0), "{}", stderr(&search));
 }

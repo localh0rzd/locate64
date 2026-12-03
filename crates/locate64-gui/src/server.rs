@@ -139,6 +139,8 @@ pub struct Response {
     pub body: Value,
     /// The `name=value` part of a `Set-Cookie` the Server sent.
     pub cookie: Option<String>,
+    /// The `Retry-After` of the answer, in whole seconds, if it has one.
+    pub retry_after: Option<u64>,
 }
 
 /// A Server's answer to a request for bytes (a thumbnail): the status code
@@ -307,18 +309,22 @@ fn request_headers(request: &Request) -> Result<reqwest::header::HeaderMap, Stri
     Ok(headers)
 }
 
-/// The status code and session cookie of a response head.
+/// The status code, session cookie and `Retry-After` seconds of a response head.
 fn response_meta(
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
-) -> (u16, Option<String>) {
+) -> (u16, Option<String>, Option<u64>) {
     let cookie = session_cookie(
         headers
             .get_all(reqwest::header::SET_COOKIE)
             .iter()
             .filter_map(|v| v.to_str().ok()),
     );
-    (status.as_u16(), cookie)
+    let retry_after = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse().ok());
+    (status.as_u16(), cookie, retry_after)
 }
 
 fn is_line_stream(headers: &reqwest::header::HeaderMap) -> bool {
@@ -341,12 +347,13 @@ impl Transport for HttpTransport {
             builder = builder.json(body);
         }
         let response = builder.send().map_err(|e| e.to_string())?;
-        let (status, cookie) = response_meta(response.status(), response.headers());
+        let (status, cookie, retry_after) = response_meta(response.status(), response.headers());
         let body = response.json().unwrap_or(Value::Null);
         Ok(Response {
             status,
             body,
             cookie,
+            retry_after,
         })
     }
 
@@ -419,7 +426,8 @@ impl HttpTransport {
                 .map_err(|e| e.to_string())?,
         };
         if !is_line_stream(response.headers()) {
-            let (status, cookie) = response_meta(response.status(), response.headers());
+            let (status, cookie, retry_after) =
+                response_meta(response.status(), response.headers());
             let body = tokio::select! {
                 () = cancel.cancelled() => return Ok(StreamReply::Cancelled),
                 body = tokio::time::timeout(request.timeout, response.json::<Value>()) => {
@@ -430,6 +438,7 @@ impl HttpTransport {
                 status,
                 body,
                 cookie,
+                retry_after,
             }));
         }
         let mut pending: Vec<u8> = Vec::new();
@@ -462,10 +471,22 @@ pub trait TokenStore {
 
 struct Conn {
     url: String,
-    token: String,
+    /// The API token; `None` for a guest Server (no token, no account).
+    token: Option<String>,
     /// The Server did not answer (or failed with a 5xx) when it was
     /// discovered: only its Synced Databases are known.
     unreachable: bool,
+}
+
+impl Conn {
+    fn is_guest(&self) -> bool {
+        self.token.is_none()
+    }
+
+    /// The token to send; empty (no `Authorization` header) for the Guest.
+    fn bearer(&self) -> &str {
+        self.token.as_deref().unwrap_or("")
+    }
 }
 
 struct ServerSource {
@@ -567,10 +588,16 @@ impl ServerSearcher {
         let mut conns = Vec::new();
         let mut sources = Vec::new();
         for def in config.servers() {
-            let Some(token) = def
+            // A guest Server has no token, and none is looked up: one left
+            // over from an earlier sign-in is not the Guest's.
+            let token = if def.guest {
+                None
+            } else if let Some(token) = def
                 .token_id
                 .and_then(|_| tokens.token(&def.url, def.token_storage))
-            else {
+            {
+                Some(token)
+            } else {
                 continue;
             };
             let request = Request::new(
@@ -578,7 +605,7 @@ impl ServerSearcher {
                 endpoint(&def.url, "/api/v1/databases"),
                 DISCOVERY_TIMEOUT,
             )
-            .bearer(&token);
+            .bearer(token.as_deref().unwrap_or(""));
             let listed = match transport.send(&request) {
                 // a 200 that is no list (a captive portal) is no answer
                 Ok(Response {
@@ -589,7 +616,9 @@ impl ServerSearcher {
                 _ => None,
             };
             let unreachable = listed.is_none();
-            if unreachable && def.synced.is_empty() {
+            // a guest Server has no account, so no Synced indexes either
+            let synced: &[_] = if def.guest { &[] } else { &def.synced };
+            if unreachable && synced.is_empty() {
                 continue;
             }
             let conn = conns.len();
@@ -599,7 +628,7 @@ impl ServerSearcher {
                 unreachable,
             });
             let names = match &listed {
-                None => def.synced.iter().map(|d| d.database.as_str()).collect(),
+                None => synced.iter().map(|d| d.database.as_str()).collect(),
                 Some(body) => body
                     .as_array()
                     .into_iter()
@@ -649,11 +678,14 @@ impl ServerSearcher {
         self.sources
             .iter()
             .map(|s| {
-                Source::server(
-                    s.id.as_str(),
-                    normal_url(&self.conns[s.conn].url),
-                    s.database.as_str(),
-                )
+                let conn = &self.conns[s.conn];
+                let source =
+                    Source::server(s.id.as_str(), normal_url(&conn.url), s.database.as_str());
+                if conn.is_guest() {
+                    source.as_guest()
+                } else {
+                    source
+                }
             })
             .collect()
     }
@@ -666,16 +698,18 @@ impl ServerSearcher {
         Some(ServerContent::new(
             self.transport.as_ref(),
             &conn.url,
-            &conn.token,
+            conn.bearer(),
             &s.database,
         ))
     }
 
-    /// The signed-in Servers with their tokens, for the Update watchers.
+    /// Every kept Server with the token to send (empty for a guest Server: no
+    /// `Authorization` header), for the Update watchers. The event stream
+    /// takes the Guest too; Export sync leaves guest Servers out itself.
     pub fn connections(&self) -> Vec<(String, String)> {
         self.conns
             .iter()
-            .map(|c| (c.url.clone(), c.token.clone()))
+            .map(|c| (c.url.clone(), c.bearer().to_string()))
             .collect()
     }
 
@@ -693,16 +727,23 @@ impl ServerSearcher {
     }
 
     /// The normal URLs of the signed-in Servers kept at startup, unreachable
-    /// ones with Synced Databases included.
+    /// ones with Synced Databases included. A guest Server has no account and
+    /// is not among them.
     pub fn server_urls(&self) -> Vec<String> {
-        self.conns.iter().map(|c| normal_url(&c.url)).collect()
+        self.conns
+            .iter()
+            .filter(|c| !c.is_guest())
+            .map(|c| normal_url(&c.url))
+            .collect()
     }
 
+    /// The signed-in Server at `server`; a guest Server has no account and is
+    /// not one.
     fn conn_for(&self, server: &str) -> Result<&Conn, String> {
         let wanted = normal_url(server);
         self.conns
             .iter()
-            .find(|c| normal_url(&c.url) == wanted)
+            .find(|c| !c.is_guest() && normal_url(&c.url) == wanted)
             .ok_or_else(|| format!("not signed in to {server}"))
     }
 
@@ -715,7 +756,7 @@ impl ServerSearcher {
             endpoint(&conn.url, "/api/v1/saved-searches"),
             SAVED_SEARCH_TIMEOUT,
         )
-        .bearer(&conn.token);
+        .bearer(conn.bearer());
         let response = self.transport.send(&request)?;
         if response.status != 200 {
             return Err(format!("the Server answered {}", response.status));
@@ -751,7 +792,7 @@ impl ServerSearcher {
             Some(id) => (Method::Put, format!("/api/v1/saved-searches/{id}")),
         };
         let request = Request::new(method, endpoint(&conn.url, &path), SAVED_SEARCH_TIMEOUT)
-            .bearer(&conn.token)
+            .bearer(conn.bearer())
             .json(saved_search_to_json(search));
         let response = self.transport.send(&request)?;
         if !matches!(response.status, 200 | 201) {
@@ -879,7 +920,7 @@ impl ServerSearcher {
             endpoint(&conn.url, "/api/v1/search"),
             SEARCH_TIMEOUT,
         )
-        .bearer(&conn.token)
+        .bearer(conn.bearer())
         .header("Accept", SEARCH_ACCEPT)
         .json(search_body(query, &s.database, order, time_zone));
         let mut next_offset = 0u64;
@@ -927,7 +968,28 @@ impl ServerSearcher {
                     finish(emit);
                     return;
                 }
-                // TODO: a 401 (revoked token) is not told apart from an unreachable Server yet.
+                // The Server answered: its token (or guest access) is no longer
+                // valid, which is not an unreachable Server.
+                Ok(Response { status: 401, .. }) => {
+                    emit(SearchWindowEvent::ServerSearchUnauthorized {
+                        generation,
+                        source: source.clone(),
+                    });
+                    return;
+                }
+                // `rate_limited` and `too_many_searches` alike
+                Ok(Response {
+                    status: 429,
+                    retry_after,
+                    ..
+                }) => {
+                    emit(SearchWindowEvent::ServerSearchRateLimited {
+                        generation,
+                        source: source.clone(),
+                        retry_after_secs: retry_after.unwrap_or(1).max(1),
+                    });
+                    return;
+                }
                 _ => return fail(emit),
             };
             let hits: Vec<Hit> = body["hits"]
@@ -955,7 +1017,7 @@ impl ServerSearcher {
                 ),
                 SEARCH_TIMEOUT,
             )
-            .bearer(&conn.token);
+            .bearer(conn.bearer());
         }
     }
 }

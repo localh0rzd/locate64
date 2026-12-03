@@ -524,6 +524,7 @@ impl Transport for FakeServer {
             status: if status == 0 { 200 } else { status },
             body: serde_json::json!({"username": "a", "is_admin": true}),
             cookie: None,
+            retry_after: None,
         })
     }
 

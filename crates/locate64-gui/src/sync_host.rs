@@ -295,7 +295,8 @@ pub fn start_sync_services(start: SyncStart<'_>) -> Vec<Arc<SyncService>> {
             .servers()
             .iter()
             .find(|d| normal_url(&d.url) == normal_url(&url))
-            .filter(|d| !d.synced.is_empty())
+            // the Guest has no account, so no Export sync even for a hand-edited entry
+            .filter(|d| !d.guest && !d.synced.is_empty())
         else {
             continue;
         };
