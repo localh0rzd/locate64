@@ -16,8 +16,8 @@
 //!   icon is the fallback and the failure is not retried.
 //!
 //! The OS side is [`DesktopPlatform::icon_for`]: freedesktop icon theme +
-//! shared-mime-info on Linux ([`freedesktop`]). Windows (`SHGetFileInfo`) and
-//! macOS (`NSWorkspace`) are not implemented: the default `icon_for` reports
+//! shared-mime-info on Linux ([`freedesktop`]), the shell image lists on Windows
+//! (not theme-aware). macOS is not implemented: the default `icon_for` reports
 //! "unavailable" there and every row keeps the bundled icon.
 
 use crate::desktop::DesktopPlatform;

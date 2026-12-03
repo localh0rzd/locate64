@@ -1,9 +1,14 @@
 //! Windows: `ShellExecuteExW` (open), `SHOpenFolderAndSelectItems` (reveal)
 //! and the clipboard's `CF_UNICODETEXT` (copy). Theme and locale come from
 //! the command line tools, as on the platforms without a native source yet.
+//! File-type icons come from the shell's system image lists
+//! (`SHGetFileInfoW` + `SHGetImageList`). Those icons are not theme-aware (the
+//! shell has one icon per type, whatever the colour scheme), so `icon_for`
+//! ignores `dark`.
 
 use super::os_appearance;
 use super::{DesktopPlatform, PlatformError};
+use crate::icons::{IconImage, IconTarget, TypeKey};
 use locate64_core::settings_window::ColorScheme;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -12,6 +17,11 @@ use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION, ERROR_PATH_NOT_FOUND,
     GetLastError, GlobalFree, HANDLE,
 };
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
+    GetObjectW, HBITMAP, ReleaseDC,
+};
+use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
@@ -22,16 +32,28 @@ use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock,
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::{
-    ILFindLastID, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+    ILFindLastID, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHFILEINFOW,
+    SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHGetImageList,
     SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteExW,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, GetIconInfo, HICON, ICONINFO, SW_SHOWNORMAL,
+};
 
 /// The Windows desktop.
 #[derive(Default)]
 pub struct WindowsPlatform;
 
 impl DesktopPlatform for WindowsPlatform {
+    fn per_file_icon_extensions() -> &'static [&'static str] {
+        &["exe", "ico", "lnk"]
+    }
+
+    fn icon_for(&self, target: IconTarget<'_>, size: u32, _dark: bool) -> Option<IconImage> {
+        let _com = ComScope::enter();
+        shell_icon(target, size)
+    }
+
     fn open(&self, paths: &[PathBuf]) -> Result<(), PlatformError> {
         let _com = ComScope::enter();
         first_error(paths.iter().map(|p| shell_open(p)))
@@ -97,6 +119,249 @@ impl Drop for ComScope {
             unsafe { CoUninitialize() };
         }
     }
+}
+
+const SHIL_EXTRALARGE: i32 = 2;
+const SHIL_JUMBO: i32 = 4;
+/// The longest extension looked up (the shell's own limit is far lower).
+const MAX_EXTENSION: usize = 200;
+
+/// `SHIL_*` list sizes: small 16, large 32, extra large 48, jumbo 256.
+fn image_list_for(size: u32) -> i32 {
+    match size {
+        0..=16 => 1,
+        17..=32 => 0,
+        33..=48 => SHIL_EXTRALARGE,
+        _ => SHIL_JUMBO,
+    }
+}
+
+/// Whether every visible pixel of `image` lies within the top-left
+/// `limit` x `limit` corner (also true for a blank image).
+fn fits_in_origin_box(image: &IconImage, limit: u32) -> bool {
+    image
+        .rgba
+        .chunks(4)
+        .enumerate()
+        .filter(|(_, p)| p[3] > 0)
+        .all(|(i, _)| {
+            let (x, y) = (i as u32 % image.width, i as u32 / image.width);
+            x < limit && y < limit
+        })
+}
+
+/// `IID_IImageList`.
+const IID_IIMAGELIST: windows_sys::core::GUID = windows_sys::core::GUID {
+    data1: 0x46EB5926,
+    data2: 0x582E,
+    data3: 0x4017,
+    data4: [0x9F, 0xDF, 0xE8, 0x99, 0x8D, 0xAA, 0x09, 0x50],
+};
+
+/// The shell sets up its system image lists on the first `SHGetFileInfoW`
+/// call, and that call fails when two threads race into it. One type-only
+/// call (nothing on disk) settles it before any lookup, so steady-state
+/// lookups, a slow real-path one included, never wait for each other.
+fn warm_up_shell() {
+    static WARM: std::sync::Once = std::sync::Once::new();
+    WARM.call_once(|| {
+        let name: Vec<u16> = "x.txt".encode_utf16().chain([0]).collect();
+        // SAFETY: SHFILEINFOW is plain data.
+        let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
+        // SAFETY: `name` is NUL-terminated; `info` is a valid out structure of the size passed.
+        unsafe {
+            SHGetFileInfoW(
+                name.as_ptr(),
+                FILE_ATTRIBUTE_NORMAL,
+                &mut info,
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES,
+            )
+        };
+    });
+}
+
+/// The shell icon of a type (no disk access: the name is only a dummy) or of
+/// an existing file, from the shell's image list nearest to `size`.
+fn shell_icon(target: IconTarget<'_>, size: u32) -> Option<IconImage> {
+    let (name, attributes, flags) = match target {
+        IconTarget::File(path) => (wide_path(path), 0, SHGFI_SYSICONINDEX),
+        IconTarget::Type(key) => {
+            let (dummy, attributes) = match key {
+                TypeKey::Folder => ("x".to_owned(), FILE_ATTRIBUTE_DIRECTORY),
+                TypeKey::Plain => ("x".to_owned(), FILE_ATTRIBUTE_NORMAL),
+                TypeKey::Extension(ext) => {
+                    if ext.is_empty()
+                        || ext.len() > MAX_EXTENSION
+                        || ext.contains(['\\', '/', '\0'])
+                    {
+                        return None;
+                    }
+                    (format!("x.{ext}"), FILE_ATTRIBUTE_NORMAL)
+                }
+            };
+            let name: Vec<u16> = dummy.encode_utf16().chain([0]).collect();
+            (
+                name,
+                attributes,
+                SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES,
+            )
+        }
+    };
+    // SAFETY: SHFILEINFOW is plain data.
+    let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
+    warm_up_shell();
+    // SAFETY: `name` is NUL-terminated; `info` is a valid out structure of the size passed.
+    let found = unsafe {
+        SHGetFileInfoW(
+            name.as_ptr(),
+            attributes,
+            &mut info,
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            flags,
+        )
+    };
+    if found == 0 {
+        return None;
+    }
+    let wanted = image_list_for(size);
+    let image = list_icon(wanted, info.iIcon)?;
+    if wanted == SHIL_JUMBO && fits_in_origin_box(&image, 48) {
+        // No 256 px image: the shell drew the small one in the corner.
+        return list_icon(SHIL_EXTRALARGE, info.iIcon);
+    }
+    Some(image)
+}
+
+/// Icon `index` of the shell image list `which` (`SHIL_*`).
+fn list_icon(which: i32, index: i32) -> Option<IconImage> {
+    let mut list: *mut std::ffi::c_void = null_mut();
+    // SAFETY: on success `list` receives an owned IImageList reference.
+    let hr = unsafe { SHGetImageList(which, &IID_IIMAGELIST, &mut list) };
+    if hr < 0 || list.is_null() {
+        return None;
+    }
+    // IImageList vtable: IUnknown (0..=2), then Add .. Remove (3..=9), GetIcon.
+    type GetIcon = unsafe extern "system" fn(*mut std::ffi::c_void, i32, u32, *mut HICON) -> i32;
+    type Release = unsafe extern "system" fn(*mut std::ffi::c_void) -> u32;
+    // SAFETY: `list` is a live COM object whose first field is its vtable.
+    let (get_icon, release) = unsafe {
+        let vtable = *(list as *const *const usize);
+        (
+            std::mem::transmute::<usize, GetIcon>(*vtable.add(10)),
+            std::mem::transmute::<usize, Release>(*vtable.add(2)),
+        )
+    };
+    let mut icon: HICON = null_mut();
+    const ILD_TRANSPARENT: u32 = 1;
+    // SAFETY: `list` is live; `icon` receives an icon we destroy below.
+    let hr = unsafe { get_icon(list, index, ILD_TRANSPARENT, &mut icon) };
+    // SAFETY: balances the reference `SHGetImageList` gave us.
+    unsafe { release(list) };
+    if hr < 0 || icon.is_null() {
+        return None;
+    }
+    let image = icon_pixels(icon);
+    // SAFETY: `icon` is ours (from `GetIcon`) and no longer used.
+    unsafe { DestroyIcon(icon) };
+    image
+}
+
+/// Owns a GDI bitmap handle.
+struct Bitmap(HBITMAP);
+
+impl Drop for Bitmap {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: the handle came from `GetIconInfo` and is deleted once.
+            unsafe { DeleteObject(self.0) };
+        }
+    }
+}
+
+/// Reads `bitmap` as top-down 32-bit BGRA, `width` x `height` pixels.
+fn bitmap_bgra(bitmap: HBITMAP, width: i32, height: i32) -> Option<Vec<u8>> {
+    // SAFETY: plain data.
+    let mut header: BITMAPINFO = unsafe { std::mem::zeroed() };
+    header.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: width,
+        biHeight: -height,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        // SAFETY: BITMAPINFOHEADER is plain data.
+        ..unsafe { std::mem::zeroed() }
+    };
+    let mut pixels = vec![0u8; width as usize * height as usize * 4];
+    // SAFETY: the screen DC is released below; `pixels` holds width*height*4 bytes.
+    let rows = unsafe {
+        let dc = GetDC(null_mut());
+        if dc.is_null() {
+            return None;
+        }
+        let rows = GetDIBits(
+            dc,
+            bitmap,
+            0,
+            height as u32,
+            pixels.as_mut_ptr().cast(),
+            &mut header,
+            DIB_RGB_COLORS,
+        );
+        ReleaseDC(null_mut(), dc);
+        rows
+    };
+    (rows == height).then_some(pixels)
+}
+
+/// An icon as straight RGBA. Icons with a real alpha channel use it; older
+/// ones (no alpha anywhere) are opaque where their AND mask is black.
+fn icon_pixels(icon: HICON) -> Option<IconImage> {
+    // SAFETY: plain data.
+    let mut info: ICONINFO = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid out structure.
+    if unsafe { GetIconInfo(icon, &mut info) } == 0 {
+        return None;
+    }
+    // Both bitmaps are ours to delete, on every path.
+    let color = Bitmap(info.hbmColor);
+    let mask = Bitmap(info.hbmMask);
+    if color.0.is_null() {
+        return None; // a monochrome cursor-style icon
+    }
+    // SAFETY: plain data.
+    let mut bm: BITMAP = unsafe { std::mem::zeroed() };
+    // SAFETY: `bm` is the BITMAP the call fills.
+    let got = unsafe {
+        GetObjectW(
+            color.0,
+            std::mem::size_of::<BITMAP>() as i32,
+            (&mut bm as *mut BITMAP).cast(),
+        )
+    };
+    let (width, height) = (bm.bmWidth, bm.bmHeight);
+    if got == 0 || width <= 0 || height <= 0 || width > 1024 || height > 1024 {
+        return None;
+    }
+    let mut bgra = bitmap_bgra(color.0, width, height)?;
+    if bgra.chunks(4).all(|p| p[3] == 0) {
+        let mask_bgra = (!mask.0.is_null())
+            .then(|| bitmap_bgra(mask.0, width, height))
+            .flatten();
+        for (i, p) in bgra.chunks_mut(4).enumerate() {
+            let opaque = mask_bgra.as_ref().is_none_or(|m| m[i * 4] == 0);
+            p[3] = if opaque { 255 } else { 0 };
+        }
+    }
+    for p in bgra.chunks_mut(4) {
+        p.swap(0, 2);
+    }
+    Some(IconImage {
+        width: width as u32,
+        height: height as u32,
+        rgba: bgra,
+    })
 }
 
 fn first_error(
@@ -431,6 +696,28 @@ mod tests {
             WindowsPlatform.open_url("file:///C:/Windows/notepad.exe"),
             Err(PlatformError::Failed)
         );
+    }
+
+    fn synthetic(side: u32, visible: &[(u32, u32)]) -> IconImage {
+        let mut rgba = vec![0; (side * side * 4) as usize];
+        for (x, y) in visible {
+            rgba[((y * side + x) * 4 + 3) as usize] = 255;
+        }
+        IconImage {
+            width: side,
+            height: side,
+            rgba,
+        }
+    }
+
+    #[test]
+    fn a_small_icon_in_the_corner_of_a_jumbo_canvas_is_detected() {
+        assert!(fits_in_origin_box(&synthetic(256, &[(0, 0), (47, 47)]), 48));
+        assert!(fits_in_origin_box(&synthetic(256, &[]), 48));
+        assert!(!fits_in_origin_box(&synthetic(256, &[(0, 0), (48, 3)]), 48));
+        assert!(!fits_in_origin_box(&synthetic(256, &[(3, 200)]), 48));
+        // Centred, not in the corner: a real jumbo icon.
+        assert!(!fits_in_origin_box(&synthetic(256, &[(100, 100)]), 48));
     }
 
     #[test]

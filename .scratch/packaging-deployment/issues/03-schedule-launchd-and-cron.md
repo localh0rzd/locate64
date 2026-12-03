@@ -7,8 +7,7 @@
 **Status:** done
 
 - [x] Dry run renders the plist and the cron line for both schedule forms
-- [ ] ~~macOS CI: install → status → remove round trip
-~~ — wontfix: macOS is out of scope (2026-12-03)
+- [ ] ~~macOS CI: install → status → remove round trip~~ — wontfix: macOS is out of scope (2026-12-03)
 - [x] Cron backend replaces and removes only its tagged line, leaving other entries intact
 
 ## Comments

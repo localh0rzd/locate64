@@ -4,11 +4,11 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Fake-platform test: one lookup per type key despite many rows; remote Hits never trigger per-file lookups
-- [ ] CI smoke test per OS: icons returned for `.txt`, `.png`, a folder
-- [ ] Failure falls back to the bundled icon
+- [x] Fake-platform test: one lookup per type key despite many rows; remote Hits never trigger per-file lookups
+- [x] CI smoke test per OS: icons returned for `.txt`, `.png`, a folder
+- [x] Failure falls back to the bundled icon
 
 ## Comments
 
@@ -28,3 +28,11 @@ Remaining:
 - The Windows/macOS `per_file_icon_extensions` lists (`exe ico lnk ...`, `app`) come with their `icon_for`.
 
 - 2026-12-03, maintainer: macOS is out of scope: the NSWorkspace icon backend and its smoke test are wontfix. Only the Windows (SHGetFileInfo) backend remains.
+- 2026-12-03, orchestrator: the Windows backend is done (`WindowsPlatform::icon_for` in `desktop/windows.rs`):
+  - **Lookup:** type icons come from `SHGetFileInfoW` with `SHGFI_USEFILEATTRIBUTES` and a dummy `x.<ext>`, so there is no disk access. Per-file icons (`exe ico lnk`) use the real path.
+  - **Sizes:** `SHGetImageList` gives 16, 32, 48 and 256 px. A jumbo icon that is only a small image in the corner of the 256 canvas is fetched again at 48 px.
+  - **Format and theme:** the HICON is converted to RGBA. Windows shell icons are not theme-aware, so `dark` is ignored.
+  - **Threads:** the shell is warmed up once per process, which avoids a race on the first concurrent `SHGetFileInfoW`. Type and per-file lookups never wait on each other.
+  - **Tests:** the Windows smoke tests (`.txt`, `.png`, folder, plain file, an existing file) run in the Windows CI job.
+
+  The SVG theme, HiDPI and handler-icon remainders in the comment above are still open as follow-ups and do not block this ticket.

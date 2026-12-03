@@ -200,7 +200,7 @@ pub trait DesktopPlatform {
     }
     /// The extensions (lower case, no dot) whose icon depends on the file
     /// itself on this OS, so that only those files get a per-file lookup.
-    /// Windows: `exe`, `ico`, `lnk`, ...; macOS: `app`.
+    /// Windows: `exe`, `ico`, `lnk`; Linux: `desktop`.
     fn per_file_icon_extensions() -> &'static [&'static str]
     where
         Self: Sized,
@@ -211,8 +211,8 @@ pub trait DesktopPlatform {
     /// or light colours (desktop-integration/06); `None` where the OS has
     /// none or this platform cannot tell. May block (files): call from a
     /// worker thread, as [`crate::icons::IconService`] does.
-    // TODO(desktop-integration/06): Windows (`SHGetFileInfo`) and macOS
-    // (`NSWorkspace.icon(forContentType:/forFile:)`).
+    // Linux: freedesktop icon theme; Windows: shell image lists (not
+    // theme-aware, `dark` is ignored). macOS: not planned.
     fn icon_for(
         &self,
         _target: crate::icons::IconTarget<'_>,

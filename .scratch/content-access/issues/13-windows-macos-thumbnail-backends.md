@@ -7,11 +7,9 @@
 **Status:** ready-for-agent
 
 - [ ] Windows: `IShellItemImageFactory::GetImage` backend; CI smoke test on `windows-latest` returns an image for a PNG fixture or reports "unavailable" without error
-- [ ] ~~macOS: QuickLook `QLThumbnailGenerator` backend; CI smoke test on `macos-latest` returns an image for a PNG fixture or reports "unavailable" without error
-~~ — wontfix: macOS is out of scope (2026-12-03)
+- [ ] ~~macOS: QuickLook `QLThumbnailGenerator` backend; CI smoke test on `macos-latest` returns an image for a PNG fixture or reports "unavailable" without error~~ — wontfix: macOS is out of scope (2026-12-03)
 - [ ] Manual checklist, Windows: photos, videos and PDFs on a local disk show Explorer-like thumbnails in the Thumbnails view
-- [ ] ~~Manual checklist, macOS: photos, videos and PDFs on a local disk show Finder-like thumbnails in the Thumbnails view
-~~ — wontfix: macOS is out of scope (2026-12-03)
+- [ ] ~~Manual checklist, macOS: photos, videos and PDFs on a local disk show Finder-like thumbnails in the Thumbnails view~~ — wontfix: macOS is out of scope (2026-12-03)
 
 ## Comments
 

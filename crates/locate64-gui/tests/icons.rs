@@ -311,6 +311,84 @@ fn freedesktop_returns_icons_for_txt_png_and_a_folder() {
     }
 }
 
+/// Nothing on disk is touched: type icons come from the registry's file
+/// associations, not from a file.
+#[cfg(windows)]
+#[test]
+fn windows_shell_returns_icons_for_txt_png_and_a_folder() {
+    use locate64_gui::desktop::WindowsPlatform;
+    let platform = WindowsPlatform;
+    for key in [
+        TypeKey::Extension("txt".into()),
+        TypeKey::Extension("png".into()),
+        TypeKey::Folder,
+        TypeKey::Plain,
+    ] {
+        for size in [16, 32, 48, 256] {
+            let icon = platform
+                .icon_for(IconTarget::Type(&key), size, false)
+                .unwrap_or_else(|| panic!("no icon for {key:?} at {size}"));
+            assert!(icon.width > 0 && icon.height > 0);
+            assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
+            assert!(icon.rgba.chunks(4).any(|p| p[3] > 0), "{key:?} is blank");
+            // The nearest shell size; a type without a 256 px image gives its
+            // 48 px one, not a small icon in the corner of a big canvas.
+            let expected = if size == 256 {
+                48..=256
+            } else {
+                size / 2..=size * 2
+            };
+            assert!(expected.contains(&icon.width), "{key:?} {size}");
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_folder_and_plain_file_icons_differ() {
+    use locate64_gui::desktop::WindowsPlatform;
+    let get = |key: &TypeKey| {
+        WindowsPlatform
+            .icon_for(IconTarget::Type(key), 32, false)
+            .unwrap()
+    };
+    assert_ne!(get(&TypeKey::Folder).rgba, get(&TypeKey::Plain).rgba);
+    let long = TypeKey::Extension("a".repeat(201));
+    assert!(
+        WindowsPlatform
+            .icon_for(IconTarget::Type(&long), 32, false)
+            .is_none()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_per_file_icons_are_for_exe_ico_and_lnk_only() {
+    use locate64_gui::desktop::WindowsPlatform;
+    assert_eq!(
+        WindowsPlatform::per_file_icon_extensions(),
+        &["exe", "ico", "lnk"]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_shell_returns_the_icon_of_an_existing_file() {
+    use locate64_gui::desktop::WindowsPlatform;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.txt");
+    std::fs::write(&file, "x").unwrap();
+    let icon = WindowsPlatform
+        .icon_for(IconTarget::File(&file), 16, false)
+        .expect("icon of a file");
+    assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
+    assert!(
+        WindowsPlatform
+            .icon_for(IconTarget::File(&dir.path().join("nope.exe")), 16, false)
+            .is_none()
+    );
+}
+
 #[cfg(target_os = "linux")]
 fn icons_parent(data: &Path) -> PathBuf {
     data.join("icons/Parent")
