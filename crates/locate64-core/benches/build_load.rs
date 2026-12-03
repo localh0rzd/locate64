@@ -15,26 +15,12 @@ mod synthetic;
 use locate64_core::{Entry, Index, IndexBuilder};
 use std::time::Instant;
 
-fn rss_kb(field: &str) -> Option<u64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let line = status.lines().find(|l| l.starts_with(field))?;
-    line.split_whitespace().nth(1)?.parse().ok()
-}
-
-/// Resets the high-water mark to the current resident set.
-fn reset_peak() {
-    let _ = std::fs::write("/proc/self/clear_refs", "5");
-}
+use synthetic::mem::{reset_peak, rss_kb};
 
 /// Runs `f`, returning its result, seconds taken and the MB of resident set it added at peak.
 fn step<T>(f: impl FnOnce() -> T) -> (T, f64, f64) {
-    reset_peak();
-    let before = rss_kb("VmRSS:").unwrap_or(0);
-    let started = Instant::now();
-    let out = f();
-    let secs = started.elapsed().as_secs_f64();
-    let peak = rss_kb("VmHWM:").unwrap_or(0);
-    (out, secs, peak.saturating_sub(before) as f64 / 1024.0)
+    let (out, secs, mb, _) = synthetic::mem::step(f);
+    (out, secs, mb)
 }
 
 fn main() {

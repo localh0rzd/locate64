@@ -94,6 +94,12 @@ test = false
 required-features = ["native"]
 
 [[bench]]
+name = "export_sync"
+harness = false
+test = false
+required-features = ["native"]
+
+[[bench]]
 name = "folder_size"
 harness = false
 test = false

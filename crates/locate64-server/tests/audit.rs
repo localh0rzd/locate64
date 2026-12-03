@@ -988,7 +988,7 @@ fn the_export_cache_cap_retention_and_grace_come_from_the_variables_and_the_seed
         )
     }
     static BASE: [(&str, &str); 1] = [("LOCATE64_DATA_DIR", "/tmp/l64-x")];
-    assert_eq!(resolve(None, &BASE), (256 << 20, 3, 3600));
+    assert_eq!(resolve(None, &BASE), (2 << 30, 3, 3600));
     assert_eq!(
         resolve(
             Some(

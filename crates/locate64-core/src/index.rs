@@ -421,10 +421,10 @@ impl IndexBuilder {
             if let Some(supplied) = supplied {
                 let mut folded_offsets = Vec::with_capacity(n + 1);
                 let mut blob = String::new();
+                let all_names = utf8(&out[names_start..names_end]);
                 for (i, folded) in supplied.iter().enumerate() {
                     folded_offsets.push(blob.len() as u32);
-                    let name = &utf8(&out[names_start..names_end])
-                        [offsets[i] as usize..offsets[i + 1] as usize];
+                    let name = &all_names[offsets[i] as usize..offsets[i + 1] as usize];
                     blob.push_str(folded.as_deref().unwrap_or(name));
                 }
                 folded_offsets.push(blob.len() as u32);

@@ -7,6 +7,7 @@ cargo bench -p locate64-core --bench search       # LOCATE64_BENCH_ENTRIES (defa
 cargo bench -p locate64-core --bench update       # LOCATE64_BENCH_FILES   (default 200_000)
 cargo bench -p locate64-core --bench build_load   # LOCATE64_BENCH_ENTRIES (default 1_000_000), LOCATE64_BENCH_TRANSFORM=1
 cargo bench -p locate64-core --bench folder_size  # LOCATE64_BENCH_ENTRIES (default 10_000_000); the wasm run is below
+cargo bench -p locate64-core --bench export_sync  # LOCATE64_BENCH_ENTRIES (default 1_000_000), _STEP=delta, _TRANSFORM=1; see "Export and sync" below
 ```
 
 Add `-- --quick` for a fast, rougher pass (used for the numbers below).
@@ -349,3 +350,97 @@ LOCATE64_WASM_PREOPEN=/tmp cargo run --release -p locate64-core --example wasm_b
 ```
 
 The pass is built and exercised for wasm32 by every `Index::load` in the existing wasm32-wasip1 test suite.
+
+## Export and sync at 10M Entries (ticket export-sync/11)
+
+Three scenarios over the same synthetic tree as the other benches (10,000,000 Entries, about 47 bytes of Export record per Entry): (a) the Server's cost of an Export, `Index::export` and `Export::chunk`; (b) a client's sync after a 1% change; (c) assembling and loading a Synced index from an in-memory Chunk store (`SyncedIndex::assemble`), natively, in wasm under Node and in a real headless Chromium. They also set the default Export cache cap (below) and the browser memory budget (below).
+
+How to run (every command keeps its data in `/tmp`; the 10M run needs about 4-6 GB of RAM, see the peaks below):
+
+```
+# (a) Export build + chunking, natively. LOCATE64_BENCH_TRANSFORM=1 adds the Folded-name stream.
+#     LOCATE64_BENCH_INDEX keeps the Index in a file (the first run writes it and stops, later runs
+#     open it through a memory map, so the resident set at the start is the Index like the Server's).
+#     LOCATE64_BENCH_PACK writes the Chunk list and Chunks to one file for (c).
+LOCATE64_BENCH_ENTRIES=10000000 LOCATE64_BENCH_INDEX=/tmp/x/ten-million.l64 \
+    LOCATE64_BENCH_PACK=/tmp/x/ten-million.pack cargo bench -p locate64-core --bench export_sync   # twice
+# (b) sync after a 1% change (three kinds, see below), against an in-memory Server
+LOCATE64_BENCH_STEP=delta LOCATE64_BENCH_ENTRIES=10000000 cargo bench -p locate64-core --bench export_sync
+# (c) native, in a fresh process from the pack
+cargo run --release -p locate64-core --example sync_bench -- /tmp/x/ten-million.pack
+# (c) wasm32-wasip1 under Node (Node 22+; the runner prints Node's peak RSS and the wasm linear memory)
+LOCATE64_WASM_PREOPEN=/tmp/x LOCATE64_WASM_REPORT_RSS=1 cargo run --release -p locate64-core \
+    --example sync_bench --target wasm32-wasip1 --no-default-features -- /ten-million.pack
+# (c) the browser: the app's wasm build (wasm32-unknown-unknown) in a Web Worker of headless Chrome/Chromium
+sh scripts/build-wasm.sh && node web/tests/browser/sync-bench.mjs /tmp/x/ten-million.pack
+```
+
+With no `--bench` flag (`cargo test --all-targets`) the bench runs a 2,000-Entry smoke size; none of this runs in the normal test suite (`test = false`, and the example and script are only run by hand).
+
+- Date: 2026-12-03; Intel Core Ultra 5 235U, 14 threads, 30 GB RAM; `--release`. The machine was **not idle** (load average 4.6-5.5 from a browser and an editor): +-20% noise on times.
+- Peak memory: natively the resident-set high-water mark from `/proc/self/status` (`VmHWM`, reset before each step; "+N MB" is what a step adds over the resident set at its start, which understates a step that reuses memory the step before freed, so use the "peak RSS" lines). Under wasm, the wasm **linear memory** size at the end (it only grows, so it is the peak; freed memory stays in it) and, under Node, the Node process' `maxRSS`. In Chromium: the linear memory, and the renderer process' `VmHWM` read from `/proc` after the run (the renderer that held the 3-4 GB; the other processes are the browser itself and idle renderers of about 100 MB).
+- **Node is not a browser.** The Node numbers (V8 under WASI, `wasm32-wasip1`) are kept for comparison with the other wasm benchmarks. The browser numbers come from Chrome/Chromium 159 (headless, a throwaway profile, driven through the DevTools protocol by `web/tests/browser/sync-bench.mjs`), running the same `locate64-wasm` module the web app ships, in a dedicated Worker like the app's. Other browsers (Firefox, Safari, mobile) were **not measured**.
+- Run at 1M first (24 MB stored, 293 MiB of wasm memory) and extrapolated linearly before running 10M.
+
+### (a) Export build + chunking, natively, 10M Entries
+
+Fresh process, the Index opened from a file through a memory map (like the Server); the Rule set is the Admin's (everything). Two runs agree within 10%; one shown.
+
+| Step | Time | Notes |
+|---|---|---|
+| `Index::export` | 1.6-1.8 s | 472.3 MB main stream (47.2 B/Entry); +900 MB resident (the body and its copy with the header) |
+| cutting the main stream (gear hash) | 0.2 s | 6,317 Chunks, 73 KiB on average (target 64 KiB, min 16, max 256) |
+| BLAKE3 of the Chunks | 0.15 s | pure Rust, no SIMD |
+| zstd of the Chunks (`ruzstd`, Fastest) | 5.1 s | the cost of a build: 85% |
+| `Export::chunk` (all of the three above plus `put`) | 5.8-6.2 s | **241.0 MB stored**, 51% of the plain size |
+| Export + chunking | **about 8 s** | peak RSS **1,690 MB**, of which the Index is 790 MB |
+
+With a Transform (accent folding; `LOCATE64_BENCH_TRANSFORM=1`): the Folded-name stream is 23.6 MB, the Export 6,618 Chunks and **248.7 MB stored**; export 2.4 s, chunking 6.4 s, peak RSS 2,180 MB (the Index itself 1,236 MB resident).
+
+At 1M Entries: Export 0.25 s, chunking 0.6 s, 626 Chunks, 24.0 MB stored (24 bytes per Entry).
+
+### (b) Sync after a 1% change, 10M Entries
+
+An in-memory Server and client; the client has version 1 and syncs to version 2 through `sync()` (8 requests in flight, the real verify + store + assemble + load). "Fetched" is Chunks, stored bytes and plain bytes against the totals of version 2. Time is the whole `sync()`: no network is involved, so it is the client's CPU time, nearly all of it assembling and loading the 10M-Entry Index (the first sync from nothing takes 8.2 s).
+
+| 1% change (100,000 Entries) | Chunks fetched | Stored bytes fetched | Plain bytes fetched | Time |
+|---|---|---|---|---|
+| `touch-runs`: mtime of 100 runs of 1,000 neighbouring Entries (a rescanned folder) | 251 of 6,317 (4.0%) | 9.8 of 241.0 MB (4.1%) | 19.2 of 472.3 MB | 6.3 s |
+| `replace-runs`: in 100 runs, 49,600 files replaced by new names (and 49,600 removed) | 322 of 6,319 (5.1%) | 12.4 of 240.8 MB (5.1%) | 24.4 of 472.1 MB | 6.6 s |
+| `touch-scattered`: the mtime of every 100th Entry | **6,318 of 6,318 (100%)** | **241.0 of 241.0 MB** | 472.3 MB | 8.2 s |
+
+- The changed records themselves are 100,000 x 47 B = 4.7 MB plain. A clustered change costs about 4x that in plain bytes (each run touches one or two 73 KiB Chunks), 2x when compressed.
+- **A change spread evenly over the path order defeats delta sync.** A Chunk holds about 1,500 records, so a touched Entry in every hundredth makes every Chunk new: the 1% costs a full download. Real Updates change files in clusters (a few folders), as the first two rows; but an Update that touches one Entry in every hundred (a script that rewrites a file in every directory, a timestamp that moves everywhere) is a full re-download. Nothing in the engine can help: the Chunks are cut by content, and every one of them changed.
+- Version 2 is 6,317-6,319 Chunks in all three cases, so an unchanged Chunk is found by hash alone: the plan (`SyncPlan::new` + `missing`) takes under 10 ms.
+- At 1M and 3M Entries the same rows give 18% / 8% (`touch-runs`), 22% / 11% (`replace-runs`) and 99.8% / 100% (`touch-scattered`) of the Chunks: the share of the Export a clustered change touches falls as the Export grows, because 100 runs of 1% of Entries touch about the same number of Chunks each.
+
+### (c) Assembly + load of a 10M-Entry Synced index from an in-memory Chunk store
+
+`SyncedIndex::assemble` over a `MemoryChunkStore` holding the Chunks (the pack read Chunk by Chunk, no second copy of the file), including decompressing and hash-verifying every Chunk. Plain Index and with a Transform (the Folded-name stream included).
+
+| Where | Plain Index: time | memory | With a Transform: time | memory |
+|---|---|---|---|---|
+| native, fresh process | 5.3 s | peak RSS 3,022 MB | 6.4 s | peak RSS 3,256 MB |
+| wasm32-wasip1 under **Node** v26.13.0 | 9.0 s | wasm memory **3,657 MiB**; Node peak RSS 3,307 MB | 13.4 s | wasm memory **3,995 MiB**; Node peak RSS 3,965 MB |
+| **Chrome/Chromium 159, headless**, Web Worker, the app's wasm build, Chunks in a JS `Map` | 11.0 s | wasm memory **3,698 MiB**; renderer peak RSS **3,369 MiB** | 12.9 s | wasm memory **3,951 MiB**; renderer peak RSS **3,954 MiB** |
+
+- **10M Entries fits the 4 GiB (4,096 MiB) wasm limit, but only just**: 90% of it for a plain Index, **96.5% with a Transform**. The cost is about 390 bytes per Entry (plain) and 415 (Transform) of wasm memory at the peak, so the limit is reached at about **11M Entries (plain) or 10.3M (with a Transform)**. That is an extrapolation: nothing above 10M was run.
+- The memory is the peak during assembly: the 241-249 MB of stored Chunks, the decompressed 472 MB main stream, one pending record per Entry in the builder that turns the stream into an Index (the largest part), the Index file bytes (532-764 MB) and the loaded Index. Freed memory is not returned to the wasm linear memory, so the peak is also what the tab keeps for as long as it lives. The kept Index is much smaller (about 0.9-1.4 GB natively).
+- The Chunk store in the Chromium run is a JS `Map` over one fetched `ArrayBuffer` (231-238 MiB), the engine's synchronous `Backend`; the real OPFS store reads each Chunk from disk instead and keeps no copy of the Chunks in memory, so the real browser peak is at most this one plus the OPFS handles' buffers.
+- The wasm run was single-threaded and without SIMD (`simd128` was not enabled); times are 1.7-2x the native ones.
+- Not measured: Firefox and Safari, mobile browsers (which fail well before 4 GiB), a wasm build with `simd128`, a 10M run through the real OPFS store.
+
+### Finding: assembling a Synced index with Folded names was quadratic
+
+The first run of (c) with a Transform did not finish: 200,000 Entries took **90.7 s** to assemble, against 0.14 s without a Transform. `IndexBuilder::build` revalidated the whole name blob as UTF-8 (`utf8(&out[..])`) once per Entry when Folded names were supplied. The call is hoisted out of the loop in this ticket (`index.rs`, two lines; 200,000 Entries now take 0.14 s, 10M 6.4 s, as above). No test pins it (a timing test would be flaky): the 10M Transform run above is the check.
+
+### Default Export cache cap: 2 GiB (was 256 MiB)
+
+`export_cache_bytes` counts the stored Chunk bytes of the retained Exports summed over Rule sets and over each Rule set's retained versions (default 3), a Chunk two versions share counting twice (`exports.rs`). One Rule set's Export of a 10M-Entry Database is 241-249 MB stored, so counted over three versions about **0.75 GB**; of a 1M-Entry Database 24 MB, **72 MB**. The old 256 MiB cap was below one 10M Database's retained Exports: every build of another Rule set would have evicted all the others and each request would have rebuilt (8 s of CPU and 1.7 GB of memory for a 10M Export). The default is now **2 GiB**: it keeps the Exports of about 2-3 Rule sets of a 10M-Entry Database (a restricted Rule set's Export is smaller, as it holds a subset), or about 28 Rule sets of a 1M-Entry one, and it bounds the disk at a figure a NAS has (the thumbnail cache's default is 1 GB). The real disk use is lower than the counted figure: versions share their unchanged Chunks (95% of them after a clustered 1% change). A deployment with many restricted Rule sets over big Databases raises it with `LOCATE64_EXPORT_CACHE_BYTES`; the metrics show the counted bytes and the evictions (`export_cache`). One Export larger than the cap still stays. A build of a 10M-Entry Export holds about 1 GB more than the Index while it runs (see (a)); builds of different Rule sets run concurrently.
+
+### Not done
+
+- No per-step wasm timings of the parts of the assembly (stream read, builder, load): the numbers are the whole `assemble`.
+- Scenario (b), the 1% delta sync, was measured natively only, not in wasm: its time is dominated by assembly, which (c) measures in wasm.
+- The 1% change of (b) is synthetic. The three kinds bracket what a real Update does, and the clustered ones sit near what it would look like for edited folders, but no real nightly Update of a real file tree was measured.
+- Server HTTP, OPFS and network time are not in these numbers: the Server and the store are in memory.

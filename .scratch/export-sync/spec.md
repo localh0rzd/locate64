@@ -160,5 +160,5 @@ Clients (`locate64 remote sync`, the GUI, and the web app's Web Worker) run one 
 ## Further Notes
 
 - The BLAKE3 + zstd + gear-hash choices are decisions made here to close an open point in design.md ("addressed by hash"). The only externally visible constraints are: deterministic across platforms, identical in native and WASM, and hash over uncompressed bytes.
-- design.md §8 lists Export-cache growth as an open risk; the LRU cap and metrics here are the mitigation. The default cap should be set after the first benchmark with realistic Rule-set counts.
-- The WASM memory budget for assembling a 10M-Entry Synced index in the browser is unverified; benchmark early alongside the existing WASM scan benchmark (`.scratch/local-index-core/issues/12`).
+- design.md §8 lists Export-cache growth as an open risk; the LRU cap and metrics here are the mitigation. The default cap is 2 GiB, set from the 10M-Entry benchmark (ticket 11; `docs/benchmarks.md`, "Export and sync").
+- Browser memory budget (measured, ticket 11): assembling a 10M-Entry Synced index takes about 390 B/Entry of wasm linear memory (415 with a Transform): 3.7 GiB plain and 3.95 GiB with a Transform of the 4 GiB limit, in headless Chromium 159 (renderer peak RSS 3.4-3.95 GiB). The limit is reached at about 11M Entries (10.3M with a Transform), extrapolated, not run. Other browsers and mobile were not measured; Node under WASI is not a browser.

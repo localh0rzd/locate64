@@ -234,7 +234,8 @@ pub struct SearchSettings {
     /// `GET /api/v1/admin/metrics`).
     pub view_cache_views: usize,
     /// Stored Chunk bytes one Rule set's Exports (all its retained versions)
-    /// may reference, summed over Rule sets (at least 1, default 256 MiB).
+    /// may reference, summed over Rule sets (at least 1, default 2 GiB: see `docs/benchmarks.md`,
+    /// "Export and sync").
     /// Over it the least recently used Rule set's Exports are evicted whole;
     /// never one building or used within the grace period, and one Export
     /// larger than the cap stays. A later request builds it again. Evicted
@@ -276,7 +277,7 @@ impl Default for SearchSettings {
             guest_streams: 2,
             guest_content_bytes_per_minute: 256 << 20,
             view_cache_views: 64,
-            export_cache_bytes: 256 << 20,
+            export_cache_bytes: 2 << 30,
             export_retained_versions: 3,
             export_gc_grace: locate64_core::DEFAULT_GC_GRACE,
             before_paged_scan: None,

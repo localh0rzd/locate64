@@ -337,6 +337,15 @@ Admin API, or sync Databases for offline search.
 > is meant to be public. A header naming an unknown User is a 401, unless
 > `LOCATE64_TRUSTED_HEADER_AUTO_CREATE` is on, which creates them.
 
+## Synced indexes and the Export cache
+
+The Exports that Synced indexes download are cached on disk, per Rule set
+and version, up to `LOCATE64_EXPORT_CACHE_BYTES` (seed key
+`export_cache_bytes`, default 2147483648 = 2 GiB of stored Chunk bytes). The
+least recently used Rule sets are evicted first. A 10M-Entry Database costs
+about 0.75 GB per Rule set over three retained versions (72 MB at 1M); raise
+it with many restricted Rule sets.
+
 ## OIDC sign-in
 
 OIDC sign-in is off until `LOCATE64_OIDC_ISSUER` (the provider's issuer URL;

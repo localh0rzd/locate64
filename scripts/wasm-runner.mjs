@@ -20,3 +20,11 @@ const wasi = new WASI({
 const module = await WebAssembly.compile(readFileSync(wasmPath));
 const instance = await WebAssembly.instantiate(module, wasi.getImportObject());
 process.exitCode = wasi.start(instance);
+// LOCATE64_WASM_REPORT_RSS=1: the Node process' own peak resident set and the guest's linear memory
+// (what the wasm benchmarks record as "peak memory"; Node is not a browser).
+if (process.env.LOCATE64_WASM_REPORT_RSS) {
+  const memory = instance.exports.memory;
+  console.log(
+    `node peak RSS ${(process.resourceUsage().maxRSS / 1024).toFixed(0)} MB; wasm linear memory ${memory ? (memory.buffer.byteLength / 1048576).toFixed(0) : "?"} MiB`,
+  );
+}

@@ -588,7 +588,7 @@ const MAX_THUMBNAIL_NEGATIVE_TTL_SECONDS: u64 = 30 * 24 * 3600;
 ///   `LOCATE64_EXPORT_CACHE_BYTES` / `export_cache_bytes` (stored Chunk
 ///   bytes a Rule set's Exports reference; over it the least recently used
 ///   Rule set is evicted at once with its Chunks, unless it was used within
-///   the grace period, default 268435456, at least 1; also
+///   the grace period, default 2147483648 (2 GiB), at least 1; also
 ///   under `export_cache` in the metrics),
 ///   `LOCATE64_EXPORT_RETAINED_VERSIONS` / `export_retained_versions` (Index
 ///   versions per Database whose Chunk lists are kept, default 3, at least
