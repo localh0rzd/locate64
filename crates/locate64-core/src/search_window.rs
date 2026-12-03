@@ -177,7 +177,7 @@ pub struct Platform {
     /// `CancelSync` or `DiscardSyncedIndex`, and ignores
     /// `SearchLocallyToggled` and `SyncRequested`. Native hosts leave it off.
     pub local_search: bool,
-    /// The signed-in User has the `content` Permission (web: enables Download).
+    /// The viewer (User or Guest) has the `content` Permission (web: enables Download).
     pub content_permission: bool,
     /// The connection is metered (`saveData` or a slow effective type): sync
     /// is never started automatically (web).
@@ -674,6 +674,10 @@ pub enum SearchWindowEvent {
     /// unmetered does not start the syncs that were flagged `sync_available`:
     /// the user starts them, or the next "Index updated" does.
     MeteredConnectionChanged(bool),
+    /// The viewer's (User or Guest) `content` Permission changed while the window is
+    /// open (web: the Access rules were edited). Download follows it, in the
+    /// Action bar and the open context menu alike.
+    ContentPermissionChanged(bool),
     /// The Query text was edited.
     QueryChanged(String),
     /// A debounce timer requested earlier has elapsed.
@@ -2277,6 +2281,9 @@ impl SearchWindow {
                         *e = Existence::Answered(PathState::Unreachable);
                     }
                 }
+            }
+            SearchWindowEvent::ContentPermissionChanged(held) => {
+                self.platform.content_permission = held;
             }
             SearchWindowEvent::RemapRulesChanged { server, rules } => {
                 self.remap_rules.insert(server_key(&server), rules);

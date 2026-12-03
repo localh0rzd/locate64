@@ -356,6 +356,37 @@ fn the_selection_line_carries_its_total_size_worded() {
 }
 
 #[test]
+fn a_content_permission_change_travels_as_json_and_moves_download() {
+    let mut m =
+        Model::new(SOURCES, r#"{"web": true, "content_permission": false}"#).expect("model");
+    show_hits(
+        &mut m,
+        json!([{
+            "database": "media", "path": "/a/x.bin", "type": "file", "flags": {}, "size": 3,
+            "folder_size": null, "entry_count": null, "mtime": 1, "btime": null,
+            "name_match_ranges": [], "path_match_ranges": [], "rank_class": "substring"
+        }]),
+        1,
+    );
+    dispatch(
+        &mut m,
+        json!({"HitClicked": {"hit": {"source": "media", "published_path": "/a/x.bin"}, "modifier": "Plain"}}),
+    );
+    let download = |m: &Model| {
+        view(m)["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["action"] == "Download")
+            .unwrap()["enabled"]
+            .clone()
+    };
+    assert_eq!(download(&m), false);
+    dispatch(&mut m, json!({"ContentPermissionChanged": true}));
+    assert_eq!(download(&m), true);
+}
+
+#[test]
 fn the_phone_layout_is_a_platform_input_and_shows_as_sheets() {
     let mut m = Model::new(SOURCES, r#"{"web": true, "phone": true}"#).expect("model");
     let v = view(&m);

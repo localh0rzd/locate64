@@ -24,7 +24,7 @@ export interface PlatformInputs {
   navigator: NavigatorLike;
   timeZone: string | null;
   serverName: string | null;
-  /** The signed-in User's `content` Permission. */
+  /** The viewer's (User or Guest) `content` Permission. */
   contentPermission: boolean;
   /** The screen is a phone's (`PHONE_QUERY` matched): the model then lays the window out in sheets. */
   phone?: boolean;

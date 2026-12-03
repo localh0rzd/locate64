@@ -472,6 +472,47 @@ fn download_is_disabled_with_a_reason_without_the_content_permission() {
 }
 
 #[test]
+fn a_content_permission_change_enables_or_disables_download_for_the_selection_and_the_open_menu() {
+    let mut w = window_with(
+        Platform {
+            web: true,
+            content_permission: false,
+            ..Platform::default()
+        },
+        vec![],
+    );
+    click(&mut w, "m@a", "/data/a.txt", ClickModifier::Plain);
+    w.send(Ev::ContextMenuRequested {
+        hit: key("m@a", "/data/a.txt"),
+    });
+    assert!(!item(&w, Action::Download).enabled);
+    w.send(Ev::ContentPermissionChanged(true));
+    let v = w.view();
+    assert!(v.context_menu_open);
+    assert!(item(&w, Action::Download).enabled);
+    assert_eq!(v.context_menu, v.actions);
+    assert!(
+        v.context_menu
+            .iter()
+            .any(|i| i.action == Action::Download && i.enabled)
+    );
+    assert_eq!(w.view().selection.count, 1);
+    w.send(Ev::ContentPermissionChanged(false));
+    let download = item(&w, Action::Download);
+    assert!(!download.enabled);
+    assert_eq!(
+        download.disabled_reason.unwrap().id,
+        "action-disabled-no-content-permission"
+    );
+    assert!(
+        w.view()
+            .context_menu
+            .iter()
+            .any(|i| i.action == Action::Download && !i.enabled)
+    );
+}
+
+#[test]
 fn download_and_link_emit_commands_with_permission() {
     let mut w = window_with(
         Platform {

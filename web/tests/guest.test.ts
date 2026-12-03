@@ -3,13 +3,14 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+const platforms = vi.hoisted(() => [] as any[]);
 const wasmFile = join(process.cwd(), "src/lib/wasm/locate64_wasm_bg.wasm");
 
 vi.mock("../src/lib/wasm", async () => {
   const wasm: any = await import("../src/lib/wasm/locate64_wasm.js");
   wasm.initSync({ module: readFileSync(wasmFile) });
   return {
-    createModel: async (sources: unknown, platform: unknown) => new wasm.SearchWindowModel(JSON.stringify(sources), JSON.stringify(platform)),
+    createModel: async (sources: unknown, platform: unknown) => (platforms.push(platform), new wasm.SearchWindowModel(JSON.stringify(sources), JSON.stringify(platform))),
     createSettingsModel: async (platform: unknown) => new wasm.SettingsWindowModel(JSON.stringify(platform)),
     loadTransformPresets: async () => JSON.parse(wasm.transformPresets()),
   };
@@ -94,6 +95,20 @@ describe.skipIf(!existsSync(wasmFile))("Guest on the web", () => {
     expect(calls.some((c) => c.path.endsWith("api/v1/saved-searches"))).toBe(false);
   });
 
+  it("passes the model the content Permission the Databases list reports, for the Guest too", async () => {
+    platforms.length = 0;
+    serverOf({ route: (c) => (c.path.endsWith("api/v1/databases") ? reply([{ name: "media", content: false }]) : undefined) });
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    await screen.findByText("Guest");
+    expect(platforms.at(-1).content_permission).toBe(false);
+    cleanup();
+    serverOf({ route: (c) => (c.path.endsWith("api/v1/databases") ? reply([{ name: "media", content: true }]) : undefined) });
+    render(App);
+    await screen.findByText("Guest");
+    expect(platforms.at(-1).content_permission).toBe(true);
+  });
+
   it("lands on the sign-in page when the Guest can see nothing, or guest access is off", async () => {
     serverOf({ info: { guest_has_access: false } });
     const { default: App } = await import("../src/App.svelte");
@@ -138,6 +153,22 @@ describe.skipIf(!existsSync(wasmFile))("Guest on the web", () => {
     await fireEvent.input(screen.getByLabelText("Password"), { target: { value: "pw" } });
     await fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
   };
+
+  it("gives the User's window the User's content Permission after signing in from the Guest's, which had none", async () => {
+    platforms.length = 0;
+    let signedIn = () => false;
+    const server = serverOf({
+      route: (c) => (c.path.endsWith("api/v1/databases") ? reply([{ name: "media", content: signedIn() }]) : undefined),
+    });
+    signedIn = () => server.state.signedIn;
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    await screen.findByText("Guest");
+    expect(platforms.at(-1).content_permission).toBe(false);
+    await signInFromGuest();
+    await waitFor(() => expect(platforms.at(-1).content_permission).toBe(true));
+    expect(platforms).toHaveLength(2);
+  });
 
   it("switches from the Guest header to the User's own view with one boot, not a reload loop", async () => {
     const { calls } = serverOf();

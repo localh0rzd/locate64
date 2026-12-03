@@ -373,6 +373,25 @@ async fn content_endpoints_follow_the_guests_permission() {
 }
 
 #[tokio::test]
+async fn the_guests_database_list_says_content_only_once_the_guest_holds_it() {
+    let h = harness(on()).await;
+    let content = || async {
+        let r = h.http.get(h.url("/api/v1/databases")).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let list: serde_json::Value = r.json().await.unwrap();
+        list.as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["content"].clone())
+            .collect::<Vec<_>>()
+    };
+    h.allow_guest(Some("/r/pub"), "metadata").await;
+    assert_eq!(content().await, [serde_json::json!(false)]);
+    h.allow_guest(Some("/r/pub"), "content").await;
+    assert_eq!(content().await, [serde_json::json!(true)]);
+}
+
+#[tokio::test]
 async fn bad_credentials_never_fall_back_to_the_guest() {
     let h = harness(on()).await;
     h.allow_guest(None, "metadata").await;

@@ -375,6 +375,127 @@ describe("Host robustness", () => {
     expect(streams).toHaveLength(1);
   });
 
+  describe("the content Permission follows the Access rules while the window is open", () => {
+    const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+    /** A Server whose Databases list is `databases()`; `who` answers the principal check. */
+    const server = (databases: () => Response | Promise<Response>, who: () => Response = () => json({ username: "a" })) => {
+      const reads: string[] = [];
+      const fetcher = (async (url: string) => {
+        if (url.endsWith("api/v1/user")) return who();
+        if (url.endsWith("api/v1/databases")) {
+          reads.push(url);
+          return databases();
+        }
+        return new Response("[]", { status: 200 });
+      }) as unknown as typeof fetch;
+      return { fetcher, reads };
+    };
+    const visibleAgain = (databases: () => Response | Promise<Response>, contentPermission = false, extra: Partial<HostDeps> = {}) => {
+      let again = () => {};
+      const s = server(databases);
+      const t = setup(undefined, {
+        fetch: s.fetcher,
+        contentPermission,
+        databases: ["m", "d"],
+        watchVisible: (cb: () => void) => ((again = cb), () => {}),
+        ...extra,
+      });
+      t.host.start({ admin: false, username: "a" });
+      return { t, reads: s.reads, check: () => again(), again: async () => (again(), await flush(), await flush()) };
+    };
+    const changes = (t: ReturnType<typeof setup>) => t.model.events.filter((e) => e.ContentPermissionChanged !== undefined);
+
+    it("tells the model a grant, when the same principal comes back and the list now says content", async () => {
+      const { t, again } = visibleAgain(() => json([{ name: "m", content: false }, { name: "d", content: true }]));
+      await again();
+      expect(changes(t)).toEqual([{ ContentPermissionChanged: true }]);
+    });
+
+    it("ignores a grant on a Database the window does not have as a Source", async () => {
+      const { t, reads, again } = visibleAgain(() => json([{ name: "m", content: false }, { name: "elsewhere", content: true }]));
+      await again();
+      expect(reads).toHaveLength(1);
+      expect(changes(t)).toEqual([]);
+    });
+
+    it("tells the model a revocation, and nothing when the flag is unchanged", async () => {
+      const { t, again } = visibleAgain(() => json([{ name: "m", content: false }]), true);
+      await again();
+      await again();
+      expect(changes(t)).toEqual([{ ContentPermissionChanged: false }]);
+    });
+
+    it("keeps the value when the list cannot be read, or is not a list", async () => {
+      const granting = [{ name: "m", content: true }];
+      for (const failing of [() => json(granting, 500), () => json(granting, 401), () => Promise.reject(new TypeError("network"))]) {
+        const { t, reads, again } = visibleAgain(failing);
+        await again();
+        expect(reads).toHaveLength(1);
+        expect(changes(t)).toEqual([]);
+      }
+    });
+
+    it("changes nothing when the window was closed before the answer arrived", async () => {
+      let release = () => {};
+      const { t, reads, again } = visibleAgain(() => new Promise<Response>((r) => (release = () => r(json([{ name: "m", content: true }])))));
+      await again();
+      expect(reads).toHaveLength(1); // the read is pending
+      t.host.close();
+      release();
+      await flush();
+      expect(changes(t)).toEqual([]);
+    });
+
+    it("shares one read between overlapping checks, then reads once more, and the last answer wins", async () => {
+      const waiting: ((r: Response) => void)[] = [];
+      const { t, reads, check } = visibleAgain(() => new Promise<Response>((r) => waiting.push(r)));
+      check();
+      await flush();
+      await flush();
+      check();
+      check();
+      await flush();
+      await flush();
+      expect(reads).toHaveLength(1);
+      waiting[0]!(json([{ name: "m", content: true }])); // the stale answer
+      await flush();
+      await flush();
+      expect(reads).toHaveLength(2); // exactly one follow-up for the two checks
+      waiting[1]!(json([{ name: "m", content: false }]));
+      await flush();
+      await flush();
+      expect(reads).toHaveLength(2);
+      expect(changes(t).at(-1)).toEqual({ ContentPermissionChanged: false });
+    });
+
+    it("is driven by a reopened event stream too, and a changed principal reads no list", async () => {
+      const streams: Map<string, (e: { data: string }) => void>[] = [];
+      const eventSource = () => {
+        const listeners = new Map<string, (e: { data: string }) => void>();
+        streams.push(listeners);
+        return { readyState: 1, addEventListener: (n: string, l: (e: { data: string }) => void) => void listeners.set(n, l), close: () => {} };
+      };
+      const same = visibleAgain(() => json([{ name: "m", content: true }]), false, { eventSource });
+      streams[0]!.get("open")!({ data: "" });
+      streams[0]!.get("open")!({ data: "" }); // the second open is a reopen
+      await flush();
+      await flush();
+      expect(same.reads).toHaveLength(1);
+      expect(changes(same.t)).toEqual([{ ContentPermissionChanged: true }]);
+
+      const other = server(() => json([{ name: "m", content: true }]), () => json({ username: "someone-else" }));
+      const t = setup(undefined, { fetch: other.fetcher, contentPermission: false, databases: ["m"], eventSource, onSessionChanged: vi.fn() });
+      t.host.start({ admin: false, username: "a" });
+      const own = streams.at(-1)!;
+      own.get("open")!({ data: "" });
+      own.get("open")!({ data: "" });
+      await flush();
+      await flush();
+      expect(other.reads).toHaveLength(0);
+      expect(t.deps.onSessionChanged).toHaveBeenCalled();
+    });
+  });
+
   it("signs out cleanly even when the sign-out request fails", async () => {
     const unhandled = vi.fn();
     process.on("unhandledRejection", unhandled);

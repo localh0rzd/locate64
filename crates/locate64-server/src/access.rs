@@ -108,6 +108,15 @@ pub fn subtree_covers(root: &str, path: &str) -> bool {
 }
 
 impl Effective {
+    /// Whether the `content` Permission holds on anything in this Database:
+    /// some allow grants it and no deny at or above that path covers it.
+    /// Says nothing about where, so it leaks no path.
+    pub fn has_content(&self) -> bool {
+        self.allow.iter().any(|(path, permission)| {
+            *permission == Permission::Content && !self.deny.iter().any(|d| subtree_covers(d, path))
+        })
+    }
+
     /// The highest Permission an allow rule grants at `path` (a normalised
     /// Published path), `None` when none does or a deny covers it.
     pub fn permission_at(&self, path: &str) -> Option<Permission> {
@@ -561,5 +570,96 @@ mod tests {
         assert_eq!(e.allow, [("/r".to_string(), Content)]);
         assert_eq!(e.deny, ["/r/x"]);
         assert!(matches!(e.visibility, Visibility::Restricted(_)));
+    }
+
+    #[test]
+    fn content_is_held_only_where_an_allow_survives_the_denies() {
+        use Effect::*;
+        use Permission::*;
+        let has = |rules: &[Rule]| effective(rules).unwrap().has_content();
+        assert!(!has(&[]));
+        assert!(has(&[rule(None, Allow, Content)]));
+        assert!(!has(&[rule(None, Allow, Metadata)]));
+        assert!(has(&[rule(Some("/r"), Allow, Content)]));
+        // a deny at or above the allow overrides it
+        assert!(!has(&[
+            rule(None, Allow, Content),
+            rule(None, Deny, Metadata)
+        ]));
+        assert!(!has(&[
+            rule(Some("/r/x"), Allow, Content),
+            rule(Some("/r"), Deny, Content)
+        ]));
+        // a deny below it leaves the rest of the subtree
+        assert!(has(&[
+            rule(None, Allow, Content),
+            rule(Some("/r/x"), Deny, Content)
+        ]));
+        // content on a covered path does not count when only metadata survives
+        assert!(!has(&[
+            rule(Some("/r"), Allow, Metadata),
+            rule(Some("/r/x"), Allow, Content),
+            rule(Some("/r/x"), Deny, Metadata),
+        ]));
+        // content on one path, metadata on another
+        assert!(has(&[
+            rule(Some("/a"), Allow, Metadata),
+            rule(Some("/b"), Allow, Content),
+        ]));
+        // a "/" path is the whole Database, spelt out
+        assert!(has(&[rule(Some("/"), Allow, Content)]));
+        assert!(!has(&[
+            rule(Some("/"), Allow, Content),
+            rule(Some("/"), Deny, Metadata)
+        ]));
+        // a deny on /r does not cover the sibling-prefix /rx
+        assert!(has(&[
+            rule(Some("/rx"), Allow, Content),
+            rule(Some("/r"), Deny, Metadata)
+        ]));
+        // one covered content allow and one that survives
+        assert!(has(&[
+            rule(Some("/a"), Allow, Content),
+            rule(Some("/a"), Deny, Metadata),
+            rule(Some("/b"), Allow, Content),
+        ]));
+    }
+
+    #[test]
+    fn has_content_agrees_with_permission_at_on_the_allowed_paths() {
+        use Effect::*;
+        use Permission::*;
+        let sets: Vec<Vec<Rule>> = vec![
+            vec![],
+            vec![rule(None, Allow, Content)],
+            vec![
+                rule(Some("/r"), Allow, Content),
+                rule(Some("/r"), Deny, Metadata),
+            ],
+            vec![
+                rule(Some("/rx"), Allow, Content),
+                rule(Some("/r"), Deny, Metadata),
+            ],
+            vec![
+                rule(Some("/a"), Allow, Content),
+                rule(Some("/a/b"), Deny, Metadata),
+            ],
+            vec![
+                rule(Some("/a"), Allow, Metadata),
+                rule(Some("/a/b"), Allow, Content),
+            ],
+            vec![
+                rule(Some("/a/b"), Allow, Content),
+                rule(Some("/a"), Deny, Content),
+            ],
+        ];
+        for rules in sets {
+            let e = effective(&rules).unwrap();
+            let expected = e
+                .allow
+                .iter()
+                .any(|(p, _)| e.permission_at(p) == Some(Content));
+            assert_eq!(e.has_content(), expected, "{rules:?}");
+        }
     }
 }

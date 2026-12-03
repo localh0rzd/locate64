@@ -4,12 +4,12 @@
 
 **Blocked by:** 01–15 (renders what they provide; can start on 01 and grow alongside)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] The model is exposed through `locate64-wasm` with the same events and view state as native
 - [x] Every view-state element listed in the spec has a desktop rendering, including the web header
 - [x] Phone layout uses two-line rows, sheets and a bottom Action bar; no Details table on phones
-- [ ] Metered-connection and `content` Permission inputs come from the browser and Server
+- [x] Metered-connection and `content` Permission inputs come from the browser and Server
 - [x] No sorting, chip or enablement logic in Svelte code
 - [x] With `Platform.local_search` off, no `search_locally` toggle, sync progress or confirmation appears, and every Hit comes from the Server
 
@@ -41,3 +41,4 @@ The web host formats dates with the browser's `Intl.DateTimeFormat`, not the Rus
 - 2026-11-30: passes A–C are committed. The only box still open is the `content` Permission and Server name input, which waits on a Server endpoint that doesn't exist yet. The phone layout has not been tried on a real device or browser.
 - 2026-12-02, from guest-access/02: the Server-name input now has an endpoint: `GET /api/v1/server-info` (public) returns `name` (`LOCATE64_SERVER_NAME`, default the request's host), `version`, `guest_access`, `guest_has_access` and `sign_in_methods`. The web host can read `name` there instead of using `location.hostname`. The `content` Permission half stays open.
 - 2026-12-03 (guest-access/05): the Server name half of checkbox 4 is done: the web host fills `Platform.server_name` from `server-info.name` (falling back to `location.hostname` only when `server-info` is unreadable). The `content` Permission half is still open, so the box stays unticked.
+- 2026-12-03 (content Permission half of checkbox 4; reviewed twice, the last fixes not a third time; not tried in a real browser): `GET /api/v1/databases` now carries a boolean `content` per listed Database (`access::Effective::has_content`: an allow of `content` that no deny at or above its path covers; Admin true; the Guest by their own rules). The web `loadSession` turns the list into `Session.contentPermission` (any listed Database with `content`; a list without the field counts as true so the 403 decides) and `App.svelte` passes it as `Platform.content_permission`, no longer always `true`. The model has `ContentPermissionChanged(bool)` (like `MeteredConnectionChanged`; Download follows it in the Action bar and an open context menu). A sign-in or sign-out reboots the window and re-reads the list. A rule change while open publishes no event, so when `checkSession` finds the same principal (page visible again, stream reopened) the host re-reads the list, computes the flag with the boot function and sends the event when it differs; a failed read or an answer after close changes nothing. Remainder: a grant is seen at the next focus or stream reopen, not at once, and newly visible Databases still need a boot, and an open Preview does not follow a grant until another Hit is focused. The host counts only Databases that are Sources of the window and shares one read between overlapping checks. The input is one flag per window: a selection mixing a Database with `content` and one without can still get the Server's 403 on Download.

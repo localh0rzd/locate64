@@ -118,9 +118,8 @@
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone ?? null,
       serverName: session.serverName ?? location.hostname,
       viewer: session.viewer,
-      // The Server has no endpoint for the User's `content` Permission yet: ask
-      // and let a 403 say no (Download, previews).
-      contentPermission: true,
+      // from the Databases list the session was built on; a 403 stays the final "no"
+      contentPermission: session.contentPermission,
       phone: window.matchMedia?.(PHONE_QUERY).matches ?? false,
       chosenLanguage: local.language(),
       historyLimit: local.preferences().history_limit,
@@ -145,6 +144,8 @@
         fetch: doFetch,
         base,
         state: own,
+        contentPermission: platform.content_permission,
+        databases: session.sources.map((s) => s.id),
         clipboard: { writeText: (text) => navigator.clipboard.writeText(text) },
         download(url, filename) {
           const a = document.createElement("a");

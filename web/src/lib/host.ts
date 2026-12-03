@@ -1,3 +1,4 @@
+import { contentPermissionOf } from "./bootstrap";
 import { apiUrl, databasePath, serverKey } from "./base";
 import { JSON_WRITE_HEADERS, WRITE_HEADERS, retryAfterSeconds } from "./http";
 import { savedKey } from "./ids";
@@ -22,6 +23,10 @@ export interface HostDeps {
   base: string;
   state: LocalState;
   clipboard: { writeText(text: string): Promise<void> };
+  /** The `content_permission` the model was built with (default: held); changes are sent to it when the Databases list says so. */
+  contentPermission?: boolean;
+  /** The Databases the window has as Sources; a grant elsewhere in the list does not count. Unset: every listed Database. */
+  databases?: string[];
   /** Starts a browser download of `url`. */
   download(url: string, filename: string): void;
   setTimeout(handler: () => void, ms: number): unknown;
@@ -88,6 +93,9 @@ export class Host extends ModelRunner<ModelCommand> {
   private latest: ViewState | null = null;
   // TODO(search-window/21): the History highlight and Tab completion belong in the model; the GUI has a copy of this in `Keyboard::route`.
   private highlight: number | null = null;
+  private contentPermission: boolean;
+  private refreshing = false;
+  private refreshAgain = false;
   private opened: { guest: boolean; username: string | null | undefined } = { guest: false, username: undefined };
   private opens = 0;
   // An explicit sign-out is under way: a session check answered as the Guest must not boot the Guest over the sign-in page.
@@ -102,6 +110,7 @@ export class Host extends ModelRunner<ModelCommand> {
     private timeZoneFallback: string | null = null,
   ) {
     super(model);
+    this.contentPermission = deps.contentPermission ?? true;
   }
 
   /** The current view, with the host's own History highlight. */
@@ -320,7 +329,7 @@ export class Host extends ModelRunner<ModelCommand> {
   /**
    * Asks who the Server sees now and compares it with who the window was opened for. Returns whether the window goes on:
    * false when it was closed, the session ended (401) or is someone else's (a Server with guest access answers a missing
-   * cookie as the Guest). Unreachable or unreadable keeps the window: the stream fails again and backs off.
+   * cookie as the Guest). For the same principal it also re-reads the Databases list for the `content` Permission. Unreachable or unreadable keeps the window: the stream fails again and backs off.
    */
   private async checkSession(): Promise<boolean> {
     if (this.closed) return false;
@@ -342,10 +351,48 @@ export class Host extends ModelRunner<ModelCommand> {
     const guest = who.guest === true;
     const username = guest ? null : (who.username ?? null);
     const same = guest === this.opened.guest && (this.opened.username === undefined || username === this.opened.username);
+    if (same && !this.signingOut) void this.refreshContentPermission();
     if (same || this.signingOut) return true; // the sign-out may have begun while the answer was under way
     this.close();
     (this.deps.onSessionChanged ?? this.deps.onSignedOut)();
     return false;
+  }
+
+  /**
+   * Re-reads the Databases list and tells the model when the `content` Permission differs, over the window's own Sources.
+   * Overlapping checks share one read; a check that arrives during it brings exactly one more read after it, so the last
+   * answer is the latest. A failed read or a late answer changes nothing.
+   */
+  private async refreshContentPermission(): Promise<void> {
+    if (this.refreshing) {
+      this.refreshAgain = true;
+      return;
+    }
+    this.refreshing = true;
+    try {
+      do {
+        this.refreshAgain = false;
+        await this.readContentPermission();
+      } while (this.refreshAgain && !this.closed);
+    } finally {
+      this.refreshing = false;
+    }
+  }
+
+  private async readContentPermission(): Promise<void> {
+    try {
+      const response = await this.deps.fetch(apiUrl(this.deps.base, "api/v1/databases"), { credentials: "same-origin" });
+      if (!response.ok) return;
+      const list = (await response.json()) as { name?: string; content?: boolean }[];
+      if (this.closed || !Array.isArray(list)) return;
+      const own = this.deps.databases;
+      const held = contentPermissionOf(own ? list.filter((d) => own.includes(d.name ?? "")) : list);
+      if (held === this.contentPermission) return;
+      this.contentPermission = held;
+      this.send({ ContentPermissionChanged: held });
+    } catch {
+      // keeps the value it has
+    }
   }
 
   private after(ms: number, event: ModelEvent): void {

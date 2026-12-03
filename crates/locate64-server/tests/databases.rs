@@ -89,15 +89,31 @@ async fn harness() -> Harness {
                 ..SeedDatabase::default()
             },
         ],
-        users: vec![SeedUser {
-            name: "kid".into(),
-            password: Some("kidpw".into()),
-            disabled: None,
-            rules: Some(vec![
-                rule("main", Some("/r/pub"), Effect::Allow),
-                rule("main", Some("/r/pub/secret"), Effect::Deny),
-            ]),
-        }],
+        users: vec![
+            SeedUser {
+                name: "reader".into(),
+                password: Some("readerpw".into()),
+                disabled: None,
+                rules: Some(vec![
+                    rule("main", Some("/r/pub"), Effect::Allow),
+                    SeedRule {
+                        permission: Permission::Content,
+                        ..rule("main", Some("/r/pub"), Effect::Allow)
+                    },
+                    // seen, but never with content
+                    rule("other", None, Effect::Allow),
+                ]),
+            },
+            SeedUser {
+                name: "kid".into(),
+                password: Some("kidpw".into()),
+                disabled: None,
+                rules: Some(vec![
+                    rule("main", Some("/r/pub"), Effect::Allow),
+                    rule("main", Some("/r/pub/secret"), Effect::Deny),
+                ]),
+            },
+        ],
         ..Seed::default()
     };
     let server = Server::start(ServerOptions::new(state.path().to_path_buf(), seed))
@@ -197,6 +213,26 @@ async fn a_user_lists_only_the_databases_they_can_see_with_their_own_entry_count
     // /r are not counted (search over the same view is the oracle)
     assert_eq!(main["entries"], 2);
     assert_eq!(h.search_total(&h.kid, "*").await, 2);
+}
+
+#[tokio::test]
+async fn each_listed_database_says_whether_the_caller_holds_content_on_anything_in_it() {
+    let h = harness().await;
+    // only metadata rules: no content anywhere, and no hint of the hidden paths
+    let kid = h.list(&h.kid).await;
+    assert_eq!(find(&kid, "main")["content"], false);
+    // a flag only: nothing in the body names a denied or hidden path
+    let (_, body) = h.raw(Method::GET, "/api/v1/databases", &h.kid, None).await;
+    assert!(!body.contains("secret"), "{body}");
+    assert!(!body.contains("/r/pub"), "{body}");
+    // content on one Database's subtree, metadata only on the other
+    let reader = support::api_token_for(&h.http, &h.base, "reader", "readerpw", "t").await;
+    let list = h.list(&reader).await;
+    assert_eq!(find(&list, "main")["content"], true);
+    assert_eq!(find(&list, "other")["content"], false);
+    // the Admin holds content everywhere
+    let admin = h.list(&h.admin).await;
+    assert!(admin.iter().all(|d| d["content"] == true));
 }
 
 #[tokio::test]

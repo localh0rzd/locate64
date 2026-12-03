@@ -110,7 +110,20 @@ const view = JSON.parse(model.view());
   `language` as `"en"`/`"de"`, the catalog code, `can_copy_files`, `can_drag_out`, `time_zone`).
   The web host passes `web: true`, leaves `local_search` off (search-window/20
   turns it on) and sets `time_zone` from
-  `Intl.DateTimeFormat().resolvedOptions().timeZone`.
+  `Intl.DateTimeFormat().resolvedOptions().timeZone`, and `content_permission`
+  from the Databases list it boots on: `GET api/v1/databases` carries a boolean
+  `content` per listed Database (the caller holds the `content` Permission on
+  something in it, after the deny rules; the Admin everywhere, the Guest by
+  the Guest's own rules). The input is true when any listed Database says so
+  (or the list has no `content` field), false otherwise. It is one flag per
+  window, so a selection mixing Databases can still get the Server's 403.
+  A sign-in or sign-out reboots the window and reads the list again. While the
+  window is open, an Admin's rule change publishes no event, so the host
+  re-reads the list when it checks the session (the page becomes visible
+  again, or the event stream reopens), and sends
+  `ContentPermissionChanged(bool)` when the flag differs; a failed read or a
+  late answer changes nothing. A grant is therefore seen at the next focus or
+  stream reopen, not at once; newly visible Databases still need a boot, and an open Preview does not follow a grant until another Hit is focused. Only Databases that are Sources of the window count, overlapping checks share one read, and a check during a read brings exactly one more.
 - `model.dispatch(eventJson) -> commandsJson`: sends one
   `SearchWindowEvent` and returns the `SearchWindowCommand`s it caused, a JSON
   array the host executes (and answers with further events).

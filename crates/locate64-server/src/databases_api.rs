@@ -62,8 +62,11 @@ async fn list_databases(State(app): Shared, user: Viewer) -> Result<Json<Value>,
     tokio::task::spawn_blocking(move || {
         let (databases, visibility) = app.databases_selected(user.owner(), None)?;
         let summaries = crate::exports::cached_summaries(&app, user.owner())?;
+        let defs = app.store.database_definitions()?;
+        let names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
+        let effective = crate::access::effective_all(&app.store, user.owner(), &names)?;
         let mut out = Vec::new();
-        for def in app.store.database_definitions()? {
+        for def in defs {
             if !visibility.contains_key(&def.name) {
                 continue;
             }
@@ -105,6 +108,8 @@ async fn list_databases(State(app): Shared, user: Viewer) -> Result<Json<Value>,
                 // only once this Rule set has asked for its Export
                 "export_size": summaries.get(&def.name).map(|s| s.0),
                 "has_folded_names": summaries.get(&def.name).map(|s| s.1),
+                // only whether, never where: a flag per listed Database
+                "content": effective.get(&def.name).is_some_and(|e| e.has_content()),
             }));
         }
         Ok::<_, ApiError>(Json(Value::Array(out)))
