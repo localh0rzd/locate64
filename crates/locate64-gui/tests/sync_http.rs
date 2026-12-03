@@ -873,6 +873,116 @@ mod coordinator {
         }));
     }
 
+    fn main_def(automatic: bool) -> SyncedDatabaseDef {
+        SyncedDatabaseDef {
+            database: "main".into(),
+            folded_names: true,
+            automatic,
+        }
+    }
+
+    /// What the settings window does on "Delete it": the service lets go,
+    /// then the files go.
+    fn delete_the_synced_index(f: &Fixture, service: &SyncService) {
+        service.forget_synced_index("main");
+        f.storage.forget("alice", "main").unwrap();
+    }
+
+    #[test]
+    fn a_deleted_synced_index_is_not_synced_again_by_any_trigger() {
+        let mut f = Fixture::new();
+        let service = f.service(true, true);
+        service.start_up();
+        assert_eq!(f.stored_version(), Some(1));
+        assert!(!f.fallback_hits("file").is_empty());
+        f.events.lock().unwrap().clear();
+
+        delete_the_synced_index(&f, &service);
+        assert_eq!(
+            f.events(),
+            [Ev::LastSyncedChanged {
+                source: id(&f),
+                age_secs: None
+            }]
+        );
+        assert_eq!(f.fallback_hits("file"), Vec::<String>::new());
+
+        f.w.update_to(tree(&["/r/pub/file-new.dat"]), 2);
+        let asked = f.spy.count("/api/v1/databases/main/export");
+        service.index_updated("main");
+        service.start_up();
+        assert_eq!(f.spy.count("/api/v1/databases/main/export"), asked);
+        assert_eq!(f.stored_version(), None);
+        assert_eq!(f.fallback_hits("file"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_sync_running_during_the_deletion_does_not_bring_the_index_back() {
+        let f = Fixture::new();
+        let service = f.service(true, false);
+        f.spy.close_gate();
+        service.index_updated("main");
+        crate::support::until("the sync holds a Chunk request", || {
+            f.spy.held.load(Ordering::SeqCst) > 0
+        });
+        delete_the_synced_index(&f, &service);
+        f.spy.open_gate();
+        crate::support::until("the sync ended", || f.finished() >= 1);
+        crate::support::until("the sync is over", || !service.is_running("main"));
+        assert_eq!(f.stored_version(), None, "the files are gone again");
+        assert_eq!(f.fallback_hits("file"), Vec::<String>::new());
+        assert_eq!(
+            f.events().last(),
+            Some(&Ev::LastSyncedChanged {
+                source: id(&f),
+                age_secs: None
+            })
+        );
+    }
+
+    #[test]
+    fn a_sync_queued_before_the_deletion_does_not_run_after_it() {
+        let f = Fixture::new();
+        type Job = Box<dyn FnOnce() + Send>;
+        let queued: Arc<Mutex<Vec<Job>>> = Arc::default();
+        let jobs = queued.clone();
+        let service = f
+            .service(true, false)
+            .with_runner(Arc::new(move |job| jobs.lock().unwrap().push(job)));
+        service.index_updated("main");
+        assert_eq!(queued.lock().unwrap().len(), 1);
+        delete_the_synced_index(&f, &service);
+        let job = queued.lock().unwrap().pop().unwrap();
+        job();
+        assert_eq!(f.spy.count("/api/v1/databases/main/export"), 0);
+        assert_eq!(f.stored_version(), None);
+        assert!(!service.is_running("main"));
+    }
+
+    #[test]
+    fn keeping_the_index_again_in_the_same_run_lifts_the_block() {
+        let f = Fixture::new();
+        let service = f.service(true, true);
+        service.start_up();
+        delete_the_synced_index(&f, &service);
+        service.unblock_marked(&[main_def(true)]);
+        service.index_updated("main");
+        assert_eq!(f.stored_version(), Some(1));
+    }
+
+    #[test]
+    fn sync_now_on_a_deleted_synced_index_fails_visibly() {
+        use locate64_gui::sync_host::sync_now_or_failed;
+        let f = Fixture::new();
+        let service = f.service(false, true);
+        delete_the_synced_index(&f, &service);
+        assert_eq!(
+            sync_now_or_failed(&[service], &id(&f)),
+            Some(Ev::SyncFailed { source: id(&f) })
+        );
+        assert_eq!(f.spy.count("/api/v1/databases/main/export"), 0);
+    }
+
     #[test]
     fn sync_now_with_no_service_for_the_source_fails_visibly() {
         use locate64_gui::sync_host::sync_now_or_failed;

@@ -512,7 +512,7 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
                 // The service starts the sync on a thread of its own, or
                 // lets the running one run once more. With no service for
                 // the Source the row says the sync failed.
-                let services = SYNC_SERVICES.with(|s| s.borrow().clone());
+                let services = locate64_gui::sync_host::services();
                 if let Some(event) = locate64_gui::sync_host::sync_now_or_failed(&services, &source)
                 {
                     // after this render, not inside it
@@ -637,9 +637,6 @@ enum Instance {
 thread_local! {
     /// Keeps the timer that refreshes the "last synced" ages alive.
     static SYNC_TICK: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
-    /// The sync coordinators "Sync now" in the sidebar asks.
-    static SYNC_SERVICES: RefCell<Arc<Vec<Arc<locate64_gui::sync_host::SyncService>>>> =
-        RefCell::default();
 }
 
 /// The sync coordinators of the signed-in Servers that have Databases marked
@@ -682,7 +679,7 @@ fn start_sync_hosts(
     );
     SYNC_TICK.with(|t| *t.borrow_mut() = Some(timer));
     let services = Arc::new(services);
-    SYNC_SERVICES.with(|s| *s.borrow_mut() = services.clone());
+    locate64_gui::sync_host::install(services.clone());
     services
 }
 

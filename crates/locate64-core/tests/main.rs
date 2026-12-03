@@ -55,6 +55,7 @@ mod settings_window_remap_draft;
 mod settings_window_schedule;
 mod settings_window_server_databases;
 mod settings_window_sso;
+mod settings_window_sync;
 mod settings_window_transforms;
 mod settings_window_web;
 mod size_filter;

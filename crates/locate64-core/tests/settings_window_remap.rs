@@ -4,7 +4,7 @@
 
 use locate64_core::search_window::PathState;
 use locate64_core::settings_window::{
-    Platform, RemapRuleText, RemapServerView, RemapSuggestionsFailure, SettingsWindow,
+    Platform, RemapRuleText, RemapServerView, ServerListFailure, SettingsWindow,
     SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev,
 };
 use locate64_core::{Config, ConfigError, TokenStorage};
@@ -274,7 +274,7 @@ fn cancelling_an_import_changes_nothing_and_a_failed_fetch_says_why() {
     w.send(Ev::RemapImportRequested { server: SRV.into() });
     w.send(Ev::RemapSuggestionsReported {
         server: SRV.into(),
-        result: Err(RemapSuggestionsFailure::Status(503)),
+        result: Err(ServerListFailure::Status(503)),
     });
     let v = server(&w);
     assert!(!v.import_fetching && v.import.is_none());

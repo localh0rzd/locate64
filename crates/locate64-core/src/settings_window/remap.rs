@@ -25,16 +25,31 @@ use crate::{RemapProblem, RemapRuleText};
 use std::collections::{BTreeMap, BTreeSet};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
 
-/// Why suggested Remap rules could not be fetched.
+/// Why a Server's list (the suggested Remap rules, the Databases) could not be fetched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
-pub enum RemapSuggestionsFailure {
+pub enum ServerListFailure {
     /// There is no API token for the Server.
     NotSignedIn,
     /// The Server could not be reached.
     Unreachable,
     /// The Server answered with this HTTP status.
     Status(u16),
+}
+
+impl ServerListFailure {
+    /// What to tell the user; the same for the Remap rules and the sync
+    /// options, which both ask the Server with the signed-in token.
+    pub(super) fn message(self) -> Message {
+        match self {
+            Self::NotSignedIn => Message::plain("settings-remap-error-suggestions-not-signed-in"),
+            Self::Unreachable => Message::plain("settings-remap-error-suggestions-unreachable"),
+            Self::Status(status) => Message {
+                id: "settings-remap-error-suggestions-status",
+                args: vec![("status", MessageArg::Number(u64::from(status)))],
+            },
+        }
+    }
 }
 
 /// One Remap rule of the list.
@@ -341,7 +356,7 @@ impl RemapSection {
     pub(super) fn suggestions_reported(
         &mut self,
         server: &str,
-        result: Result<Vec<RemapRuleText>, RemapSuggestionsFailure>,
+        result: Result<Vec<RemapRuleText>, ServerListFailure>,
         present: &[RemapRuleText],
     ) {
         let Some(ui) = self.servers.get_mut(server) else {
@@ -351,16 +366,7 @@ impl RemapSection {
             return;
         }
         ui.import = match result {
-            Err(RemapSuggestionsFailure::NotSignedIn) => Import::Failed(Message::plain(
-                "settings-remap-error-suggestions-not-signed-in",
-            )),
-            Err(RemapSuggestionsFailure::Unreachable) => Import::Failed(Message::plain(
-                "settings-remap-error-suggestions-unreachable",
-            )),
-            Err(RemapSuggestionsFailure::Status(status)) => Import::Failed(Message {
-                id: "settings-remap-error-suggestions-status",
-                args: vec![("status", MessageArg::Number(u64::from(status)))],
-            }),
+            Err(failure) => Import::Failed(failure.message()),
             Ok(rules) => {
                 let mut offered: Vec<(RemapRuleText, bool)> = Vec::new();
                 for rule in rules.iter().filter_map(|r| check_rule(r).ok()) {

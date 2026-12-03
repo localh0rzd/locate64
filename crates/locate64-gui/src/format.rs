@@ -853,6 +853,18 @@ pub fn message_text(message: &Message) -> String {
         "settings-servers-error-revoke-failed" => {
             "Could not revoke the API token on the Server.".into()
         }
+        "settings-remap-error-suggestions-not-signed-in" => {
+            "You are not signed in to this Server: sign in again.".into()
+        }
+        "settings-remap-error-suggestions-unreachable" => "The Server could not be reached.".into(),
+        "settings-remap-error-suggestions-status" => format!(
+            "The Server answered with status {}.",
+            arg_text(&message.args, "status")
+        ),
+        "settings-servers-sync-delete-failed" => format!(
+            "The Synced index of \"{}\" could not be deleted.",
+            arg_text(&message.args, "database")
+        ),
         "settings-servers-token-in-file" => {
             "No OS keychain: the API token is kept in a private file.".into()
         }

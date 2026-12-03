@@ -16,9 +16,10 @@ mod protocol;
 mod remap;
 mod schedule;
 mod server_databases;
+mod sync_options;
 
 pub use crate::RemapRuleText;
-use crate::config::{set_pin, set_server};
+use crate::config::{remove_synced, set_pin, set_server};
 pub use crate::message::{Message, MessageArg};
 use crate::search_window::{Language, PathState};
 use crate::server_token::normalise_server_url;
@@ -58,8 +59,8 @@ use protocol::ProtocolSection;
 pub use protocol::ProtocolView;
 use remap::{RemapChange, RemapSection, problem_message, write_rules};
 pub use remap::{
-    RemapDraftView, RemapRuleView, RemapServerView, RemapSuggestionView, RemapSuggestionsFailure,
-    RemapTestView, RemapView,
+    RemapDraftView, RemapRuleView, RemapServerView, RemapSuggestionView, RemapTestView, RemapView,
+    ServerListFailure,
 };
 use schedule::ScheduleSection;
 pub use schedule::{
@@ -76,6 +77,10 @@ pub use server_databases::{
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::SystemTime;
+use sync_options::SyncSection;
+pub use sync_options::{
+    SyncDatabaseInfo, SyncDatabaseView, SyncIndexDeletion, SyncOption, SyncServerView,
+};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 
 /// The API token name used when the host gives no device name.
@@ -662,7 +667,7 @@ pub enum SettingsWindowEvent {
         /// The Server's base URL.
         server: String,
         /// The suggestions, or why there are none.
-        result: Result<Vec<RemapRuleText>, RemapSuggestionsFailure>,
+        result: Result<Vec<RemapRuleText>, ServerListFailure>,
     },
     /// A suggestion's check box was toggled (not those already in the list).
     RemapSuggestionToggled {
@@ -1118,6 +1123,60 @@ pub enum SettingsWindowEvent {
         username: String,
         /// The password; only ever forwarded in [`SettingsWindowCommand::SignIn`].
         password: Secret,
+    },
+    /// Servers: the sync options of a signed-in Server are wanted again
+    /// (Refresh; the page's first listing is asked on `Opened`, after a
+    /// sign-in and after a reload that brings a signed-in Server). Emits `FetchSyncDatabases`. Ignored for a Server
+    /// without an API token (a guest Server has no User) and for unknown ones.
+    SyncOptionsRequested {
+        /// The Server's base URL.
+        server: String,
+    },
+    /// The host's answer to `FetchSyncDatabases`.
+    SyncDatabasesReported {
+        /// The Server's base URL, as in the command.
+        server: String,
+        /// The `request` of the command this answers; an answer to an older
+        /// request (or to one whose listing was dropped) is ignored.
+        request: u64,
+        /// The Databases the User sees, or why they could not be listed.
+        result: Result<Vec<SyncDatabaseInfo>, ServerListFailure>,
+    },
+    /// A sync toggle was switched. Writes the config at once. The two options
+    /// only apply to a kept Synced index. Turning "keep" off offers to delete
+    /// the Synced index (`SyncIndexDeletion`).
+    SyncOptionToggled {
+        /// The Server's base URL.
+        server: String,
+        /// The Database's name.
+        database: String,
+        /// Which toggle.
+        option: SyncOption,
+        /// Its new state.
+        on: bool,
+    },
+    /// The user confirmed deleting a Synced index offered for deletion.
+    /// Emits `DeleteSyncedIndex`, unless the Database is marked again by now.
+    SyncIndexDeletionConfirmed {
+        /// The Server's base URL, as in the offer.
+        server: String,
+        /// The Database's name, as in the offer.
+        database: String,
+    },
+    /// The host's answer to `DeleteSyncedIndex` when the deletion failed (it
+    /// sends nothing when it worked). The Server's section says so.
+    SyncIndexDeletionFailed {
+        /// The Server's base URL, as in the command.
+        server: String,
+        /// The Database's name, as in the command.
+        database: String,
+    },
+    /// The user kept the Synced index that was offered for deletion.
+    SyncIndexDeletionDeclined {
+        /// The Server's base URL, as in the offer.
+        server: String,
+        /// The Database's name, as in the offer.
+        database: String,
     },
     /// The add-Server form's URL was entered: the model asks the Server what
     /// it offers (`LookUpServerInfo`).
@@ -1599,6 +1658,33 @@ pub enum SettingsWindowCommand {
         /// The config file.
         path: PathBuf,
     },
+    /// List the Databases the User sees on the Server (`GET
+    /// /api/v1/databases`: `name`, `transform`, `export_size`,
+    /// `has_folded_names`; the last two are null until the Export was built).
+    /// Answer with `SyncDatabasesReported`.
+    FetchSyncDatabases {
+        /// The Server's base URL.
+        server: String,
+        /// Echoed in the answer, so a late one is told from the current.
+        request: u64,
+        /// Where the Server's API token is kept.
+        storage: TokenStorage,
+        /// The Server's pin, as for `SignIn`.
+        pin: Option<Fingerprint>,
+    },
+    /// Delete the Synced index of one Database of this Server (the state, the
+    /// Index file, and the Chunks only it uses), as `locate64 remote sync
+    /// --forget` does.
+    DeleteSyncedIndex {
+        /// The Server's base URL.
+        url: String,
+        /// The User the Server was signed in as (a Synced index is per User).
+        username: String,
+        /// The Server's pin, which names its storage.
+        pin: Option<Fingerprint>,
+        /// The Database's name.
+        database: String,
+    },
     /// Delete every Synced index of this Server.
     DeleteSyncedIndexes {
         /// The Server's base URL.
@@ -1791,6 +1877,10 @@ pub struct ViewState {
     pub schedule: ScheduleView,
     /// The Remap rules section.
     pub remap: RemapView,
+    /// Per-Database sync options of each signed-in Server, in URL order.
+    pub sync: Vec<SyncServerView>,
+    /// The Synced indexes whose deletion awaits the user's choice, oldest first.
+    pub pending_sync_index_deletions: Vec<SyncIndexDeletion>,
     /// The `locate64://` handler registration; `None` where the host cannot.
     pub protocol: Option<ProtocolView>,
     /// Theme and language.
@@ -1991,6 +2081,7 @@ pub struct SettingsWindow {
     external_error: Option<Message>,
     schedule: ScheduleSection,
     remap: RemapSection,
+    sync: SyncSection,
     protocol: ProtocolSection,
     preferences: PreferencesSection,
     web: bool,
@@ -2137,6 +2228,7 @@ impl SettingsWindow {
             external_error: None,
             schedule: ScheduleSection::new(platform.schedule_backend),
             remap: RemapSection::new(platform.remap_in_web_storage),
+            sync: SyncSection::default(),
             protocol: ProtocolSection::default(),
             preferences: PreferencesSection::new(
                 !platform.native_thumbnails,
@@ -2339,6 +2431,7 @@ impl SettingsWindow {
                 for url in urls {
                     if self.changed_certificate(&url).is_none() {
                         self.probe_admin(&url);
+                        self.ask_sync_databases(&url);
                     }
                 }
             }
@@ -3019,6 +3112,43 @@ impl SettingsWindow {
                 username,
                 password,
             } => self.begin_sign_in(&url, SignInKind::Password { username, password }),
+            SettingsWindowEvent::SyncOptionsRequested { server } => {
+                self.ask_sync_databases(&server)
+            }
+            SettingsWindowEvent::SyncDatabasesReported {
+                server,
+                request,
+                result,
+            } => self.sync.reported(&server, request, result),
+            SettingsWindowEvent::SyncOptionToggled {
+                server,
+                database,
+                option,
+                on,
+            } => self.sync_option_toggled(&server, &database, option, on),
+            SettingsWindowEvent::SyncIndexDeletionConfirmed { server, database } => {
+                // the mark may have come back (the user kept it again, or the
+                // file was edited): then the Synced index is wanted
+                if let Some(d) = self.sync.take_deletion(&server, &database) {
+                    if self.is_marked_for(&d.url, &d.username, &d.database) {
+                        self.sync.deletion_failed(&server, &database);
+                        return;
+                    }
+                    self.commands
+                        .push(SettingsWindowCommand::DeleteSyncedIndex {
+                            url: d.url,
+                            username: d.username,
+                            pin: d.pin,
+                            database: d.database,
+                        });
+                }
+            }
+            SettingsWindowEvent::SyncIndexDeletionFailed { server, database } => {
+                self.sync.deletion_failed(&server, &database)
+            }
+            SettingsWindowEvent::SyncIndexDeletionDeclined { server, database } => {
+                self.sync.take_deletion(&server, &database);
+            }
             SettingsWindowEvent::ServerInfoRequested { url } => self.look_up_server_info(&url),
             SettingsWindowEvent::ServerUrlEdited { text } => {
                 let url = normalise_server_url(&text);
@@ -3671,6 +3801,16 @@ impl SettingsWindow {
         self.pending_removal_row = None;
         self.databases = self.drafts_for(&doc, &old);
         self.set_applied(doc);
+        // a Server the file brings (or a User it changes) has not been asked
+        let unasked: Vec<String> = self
+            .server_defs
+            .iter()
+            .filter(|s| s.token_id.is_some() && !self.sync.has_listing(&s.url))
+            .map(|s| s.url.clone())
+            .collect();
+        for url in unasked {
+            self.ask_sync_databases(&url);
+        }
         // the file's content wins over writes still in flight, so a failure
         // of one must not restore an older snapshot; a write error stays
         // (it may be a Server change that still wants its retry)
@@ -3982,6 +4122,7 @@ impl SettingsWindow {
             .retain(|(u, c)| *u != url || *c != ConnectionStatus::Testing);
         // an Admin call that was out got this instead of its answer
         self.admin.calls_lost(&url);
+        self.sync.lost(&url);
         if let Some(l) = &mut self.leaving
             && l.url == url
         {
@@ -3996,6 +4137,7 @@ impl SettingsWindow {
         self.changed_certificates.retain(|(u, _)| u != url);
         set_pin(&mut self.applied, url, &change.presented);
         self.write_applied();
+        self.ask_sync_databases(url);
     }
 
     /// The unresolved certificate change of the Server at `url`; one against
@@ -4074,6 +4216,7 @@ impl SettingsWindow {
         // who the new token belongs to: is the Admin section shown? Asked
         // after the token is stored and the entry written.
         self.probe_admin(&url);
+        self.ask_sync_databases(&url);
     }
 
     /// Asks the Server who the signed-in token belongs to (`GET
@@ -4119,6 +4262,7 @@ impl SettingsWindow {
     fn set_applied(&mut self, doc: DocumentMut) {
         self.applied = doc;
         (self.server_defs, self.remap_problems) = parse_servers(&self.applied);
+        self.sync.retain(&self.server_defs);
     }
 
     /// Takes a failed Apply back: the rows' applied state, Root indices and
@@ -4280,6 +4424,70 @@ impl SettingsWindow {
         }
     }
 
+    /// Writes a sync toggle to the config at once (not on Apply, like the
+    /// Remap rules). Only a Server with an API token has them, and only a
+    /// Database the Server listed or the config marks.
+    fn sync_option_toggled(&mut self, url: &str, database: &str, option: SyncOption, on: bool) {
+        let Some(server) = self.signed_in_server(url) else {
+            return;
+        };
+        if !self.sync.knows(&server, database) {
+            return;
+        }
+        let marked = server.synced.iter().find(|s| s.database == database);
+        match (option, marked) {
+            (SyncOption::Keep, None) if on => {
+                sync_options::write_mark(&mut self.applied, url, database);
+                self.sync.withdraw_offer(url, database);
+            }
+            (SyncOption::Keep, Some(_)) if !on => {
+                remove_synced(&mut self.applied, url, database);
+                self.sync.offer_deletion(&server, database);
+            }
+            (SyncOption::FoldedNames, Some(m)) if m.folded_names != on => {
+                sync_options::write_option(&mut self.applied, url, database, option, on)
+            }
+            (SyncOption::Automatic, Some(m)) if m.automatic != on => {
+                sync_options::write_option(&mut self.applied, url, database, option, on)
+            }
+            _ => return,
+        }
+        self.write_applied();
+    }
+
+    /// Whether the config marks `database` of the Server for `username`: the
+    /// applied one, or one that changed on disk and waits for the user's
+    /// answer (the Synced index is wanted by whoever reads that file).
+    fn is_marked_for(&self, url: &str, username: &str, database: &str) -> bool {
+        sync_options::is_marked(&self.server_defs, url, username, database)
+            || self.pending_external_doc.as_ref().is_some_and(|doc| {
+                sync_options::is_marked(&parse_servers(doc).0, url, username, database)
+            })
+    }
+
+    /// Asks the Server for its Databases, unless it is not signed in to (a
+    /// guest Server has no User, so nothing of its own to sync) or its
+    /// certificate changed.
+    fn ask_sync_databases(&mut self, url: &str) {
+        if self.changed_certificate(url).is_some() {
+            return;
+        }
+        if let Some(def) = self.signed_in_server(url) {
+            let request = self.sync.requested(&def);
+            self.commands
+                .push(SettingsWindowCommand::FetchSyncDatabases {
+                    server: url.to_string(),
+                    request,
+                    storage: def.token_storage,
+                    pin: def.tls_fingerprint,
+                });
+        }
+    }
+
+    fn sync_view(&self) -> Vec<SyncServerView> {
+        self.sync.view(&self.server_defs)
+    }
+
     /// The Remap section's view; a Guest (or a guest Server) has no account to
     /// fetch suggested rules with.
     fn remap_view(&self) -> RemapView {
@@ -4418,6 +4626,8 @@ impl SettingsWindow {
             open_config_enabled: self.config_path.is_some(),
             schedule: self.schedule.view(),
             remap: self.remap_view(),
+            sync: self.sync_view(),
+            pending_sync_index_deletions: self.sync.pending_deletions(),
             protocol: self.protocol.view(),
             own_tokens: (self.web && !self.viewer.is_guest()).then(|| self.own_tokens.view()),
             sections: self.sections(),

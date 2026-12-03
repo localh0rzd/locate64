@@ -8,18 +8,19 @@ use crate::exists::ExistenceChecker;
 use crate::secrets::SecretStore;
 use crate::server::{CancelSignal, Method, Request, TokenStore, Transport, endpoint};
 use crate::sso::{SIGN_IN_TIMEOUT, SsoFlow};
-use locate64_core::TokenStorage;
+use crate::sync_host::SyncService;
 use locate64_core::settings_window::{
     AccessAction, AccessEffect, AccessPermission, AccessPrincipal, AdminAction, AdminFailure,
     AdminOutcome, ConnectionFailure, ConnectionInfo, CredentialAction, DatabasePreview,
     GuestAccessAction, ListedRule, ListedSession, ListedToken, ListedUser, ManagedBy, ManagedUser,
-    PreviewAccess, PreviewAllow, RemapRuleText, RemapSuggestionsFailure, RevokeFailure, RuleSpec,
-    Secret, ServerDatabase, ServerDatabaseAction, ServerDatabaseSpec, ServerDatabaseStatus,
-    ServerFieldProblem, ServerGlobalExclusions, ServerInfo, ServerPathProblem,
+    PreviewAccess, PreviewAllow, RemapRuleText, RevokeFailure, RuleSpec, Secret, ServerDatabase,
+    ServerDatabaseAction, ServerDatabaseSpec, ServerDatabaseStatus, ServerFieldProblem,
+    ServerGlobalExclusions, ServerInfo, ServerListFailure, ServerPathProblem,
     ServerRemapSuggestion, ServerRootSpec, ServerUpdateOutcome, ServerUpdateRecord,
     ServerUpdateState, ServerUpdateTrigger, SettingsWindowCommand, SettingsWindowEvent,
-    SignInFailure,
+    SignInFailure, SyncDatabaseInfo,
 };
+use locate64_core::{Fingerprint, TokenStorage, valid_database_name};
 use locate64_core::{WriteMode as Mode, replace_user_file};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -60,6 +61,11 @@ pub struct SettingsHost {
     config_path: PathBuf,
     /// Where Index files live; without it `DeleteIndex` does nothing.
     data_dir: Option<PathBuf>,
+    /// Where the Synced indexes are kept; the platform's cache directory when `None`.
+    sync_dir: Option<PathBuf>,
+    /// The sync coordinators running now: they let go of a Synced index before
+    /// it is deleted, and do not make it again.
+    sync_services: Option<Arc<dyn Fn() -> Vec<Arc<SyncService>> + Send + Sync>>,
     /// The token and id of the last sign-in, until it is stored.
     minted: Mutex<Option<Minted>>,
     folder_dialog: Option<Arc<dyn FolderDialog>>,
@@ -92,6 +98,8 @@ impl SettingsHost {
             secrets,
             config_path,
             data_dir: None,
+            sync_dir: None,
+            sync_services: None,
             minted: Mutex::new(None),
             folder_dialog: None,
             platform: None,
@@ -135,12 +143,33 @@ impl SettingsHost {
         self
     }
 
+    /// Tells the host where the Synced indexes are, for `DeleteSyncedIndex`
+    /// (by default `locate64_core::default_sync_dir`).
+    #[doc(hidden)]
+    pub fn with_sync_dir(mut self, sync_dir: PathBuf) -> SettingsHost {
+        self.sync_dir = Some(sync_dir);
+        self
+    }
+
+    /// Tells the host which sync coordinators run (`SyncService`s of the
+    /// search window), for `DeleteSyncedIndex`.
+    pub fn with_sync_services(
+        mut self,
+        services: Arc<dyn Fn() -> Vec<Arc<SyncService>> + Send + Sync>,
+    ) -> SettingsHost {
+        self.sync_services = Some(services);
+        self
+    }
+
     /// Runs one command (blocking) and returns the events to feed back.
     pub fn execute(&self, command: SettingsWindowCommand) -> Vec<SettingsWindowEvent> {
         match command {
             SettingsWindowCommand::WriteConfig { id, text } => {
                 match replace_user_file(&self.config_path, text.as_bytes(), Mode::KeepExisting) {
-                    Ok(()) => vec![SettingsWindowEvent::ConfigWritten { id }],
+                    Ok(()) => {
+                        self.unblock_marked_synced_indexes(&text);
+                        vec![SettingsWindowEvent::ConfigWritten { id }]
+                    }
                     Err(e) => {
                         eprintln!("locate64-gui: writing the config failed: {e}");
                         vec![SettingsWindowEvent::ConfigWriteFailed { id }]
@@ -273,7 +302,7 @@ impl SettingsHost {
                 let result = match storage {
                     Some(storage) => self.remap_suggestions(&server, storage),
                     // only the web leaves it out, and it never runs this host
-                    None => Err(RemapSuggestionsFailure::NotSignedIn),
+                    None => Err(ServerListFailure::NotSignedIn),
                 };
                 vec![SettingsWindowEvent::RemapSuggestionsReported { server, result }]
             }
@@ -324,7 +353,40 @@ impl SettingsHost {
                 })
                 .into_iter()
                 .collect(),
-            // TODO(export-sync): Synced indexes do not exist yet, so there is nothing to delete.
+            SettingsWindowCommand::FetchSyncDatabases {
+                server,
+                request,
+                storage,
+                pin: _,
+            } => {
+                let result = self.sync_databases(&server, storage);
+                vec![SettingsWindowEvent::SyncDatabasesReported {
+                    server,
+                    request,
+                    result,
+                }]
+            }
+            SettingsWindowCommand::DeleteSyncedIndex {
+                url,
+                username,
+                pin,
+                database,
+            } => match self.delete_synced_index(&url, &username, pin.as_ref(), &database) {
+                Ok(()) => Vec::new(),
+                Err(e) => {
+                    eprintln!(
+                        "locate64-gui: deleting the Synced index of {database} on {url} failed: {e}"
+                    );
+                    vec![SettingsWindowEvent::SyncIndexDeletionFailed {
+                        server: url,
+                        database,
+                    }]
+                }
+            },
+            // TODO(settings-window/16): delete every Synced index of the Server. Synced
+            // indexes exist (export-sync); the command carries only the URL, so it needs the
+            // User and the pin too (the model has them), and each matching `SyncService` must
+            // let go first, as `delete_synced_index` does.
             SettingsWindowCommand::DeleteSyncedIndexes { .. } => Vec::new(),
             // Local Updates run as `locate64 update` processes (update_host.rs); their
             // progress and end come back through the service's news, not as answers here.
@@ -591,34 +653,45 @@ impl SettingsHost {
         }
     }
 
+    /// One GET of the Server with the User's token: its JSON body.
+    fn get_json(&self, url: &str, token: &str, path: &str) -> Result<Value, ServerListFailure> {
+        let request = self.request(Method::Get, url, path).bearer(token);
+        match self.transport.send(&request) {
+            Ok(r) if r.status == 200 => Ok(r.body),
+            Ok(r) if r.status == 401 => Err(ServerListFailure::NotSignedIn),
+            Ok(r) => Err(ServerListFailure::Status(r.status)),
+            Err(_) => Err(ServerListFailure::Unreachable),
+        }
+    }
+
+    /// `GET /api/v1/databases`: what the Server lists. An answer that is no
+    /// list is no answer (it must not pass as "no Databases").
+    fn list_databases(&self, url: &str, token: &str) -> Result<Vec<Value>, ServerListFailure> {
+        match self.get_json(url, token, "/api/v1/databases")? {
+            Value::Array(databases) => Ok(databases),
+            _ => Err(ServerListFailure::Unreachable),
+        }
+    }
+
     /// The suggested Remap rules of every Database of the Server, in Database
     /// order (the model keeps the first rule of a prefix).
     fn remap_suggestions(
         &self,
         url: &str,
         storage: TokenStorage,
-    ) -> Result<Vec<RemapRuleText>, RemapSuggestionsFailure> {
+    ) -> Result<Vec<RemapRuleText>, ServerListFailure> {
         let token = self
             .secrets
             .token(url, storage)
-            .ok_or(RemapSuggestionsFailure::NotSignedIn)?;
-        let get = |path: &str| {
-            let request = self.request(Method::Get, url, path).bearer(&token);
-            match self.transport.send(&request) {
-                Ok(r) if r.status == 200 => Ok(r.body),
-                Ok(r) => Err(RemapSuggestionsFailure::Status(r.status)),
-                Err(_) => Err(RemapSuggestionsFailure::Unreachable),
-            }
-        };
-        let databases = get("/api/v1/databases")?;
+            .ok_or(ServerListFailure::NotSignedIn)?;
+        let databases = self.list_databases(url, &token)?;
         let mut rules: Vec<RemapRuleText> = Vec::new();
-        for name in databases
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|d| d["name"].as_str())
-        {
-            let body = get(&format!("/api/v1/databases/{name}/remap-suggestions"))?;
+        for name in databases.iter().filter_map(|d| d["name"].as_str()) {
+            let body = self.get_json(
+                url,
+                &token,
+                &format!("/api/v1/databases/{name}/remap-suggestions"),
+            )?;
             rules.extend(
                 remap_rules(&body["rules"])
                     .into_iter()
@@ -626,6 +699,117 @@ impl SettingsHost {
             );
         }
         Ok(rules)
+    }
+
+    /// The Databases the User sees on the Server, with the Export size and
+    /// whether it has Folded names where the Server knows them.
+    fn sync_databases(
+        &self,
+        url: &str,
+        storage: TokenStorage,
+    ) -> Result<Vec<SyncDatabaseInfo>, ServerListFailure> {
+        let token = self
+            .secrets
+            .token(url, storage)
+            .ok_or(ServerListFailure::NotSignedIn)?;
+        let databases = self.list_databases(url, &token)?;
+        Ok(databases
+            .iter()
+            .filter_map(|d| {
+                Some(SyncDatabaseInfo {
+                    name: d["name"].as_str()?.to_string(),
+                    export_size: d["export_size"].as_u64(),
+                    has_folded_names: d["has_folded_names"].as_bool(),
+                    has_transform: d["transform"].is_string(),
+                })
+            })
+            .collect())
+    }
+
+    /// Deletes one User's Synced index of a Database of the Server, and the
+    /// Chunks only it used (as `locate64 remote sync --forget` does). The
+    /// running sync coordinator of that Server and User lets go of it first
+    /// (the searcher's copy, a Windows mapping), and does not make it again.
+    fn delete_synced_index(
+        &self,
+        url: &str,
+        username: &str,
+        pin: Option<&Fingerprint>,
+        database: &str,
+    ) -> Result<(), String> {
+        // the name becomes a path
+        if !valid_database_name(database) {
+            return Err(format!("{database:?} is not a Database name"));
+        }
+        // the model checked when the user answered; the file may have changed
+        // since (and the model may not have loaded it yet)
+        if self.file_marks(url, username, database) {
+            return Err(format!("the config marks {database:?} for syncing again"));
+        }
+        let Some(root) = self
+            .sync_dir
+            .clone()
+            .or_else(locate64_core::default_sync_dir)
+        else {
+            return Err("there is no directory for Synced indexes".into());
+        };
+        for service in self.sync_services.iter().flat_map(|f| f()) {
+            if service.serves(url) && service.is_user(username) {
+                service.forget_synced_index(database);
+            }
+        }
+        locate64_core::SyncedStorage::new(root)
+            .server(url, pin)
+            .forget(username, database)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// The Servers of the config `text`; a bad part elsewhere (a Remap rule)
+    /// does not hide them, and a text that is no config has none.
+    fn servers_of(text: &str) -> Vec<locate64_core::ServerDef> {
+        locate64_core::Config::parse_servers_lenient(text)
+            .map(|(servers, _)| servers)
+            .unwrap_or_default()
+    }
+
+    /// Whether the config file marks `database` of the Server for `username`
+    /// (any spelling of the URL). A file that is missing or unreadable marks
+    /// nothing.
+    fn file_marks(&self, url: &str, username: &str, database: &str) -> bool {
+        let Ok(text) = std::fs::read_to_string(&self.config_path) else {
+            return false;
+        };
+        let url = locate64_core::normal_url(url);
+        Self::servers_of(&text).iter().any(|s| {
+            locate64_core::normal_url(&s.url) == url
+                && s.username == username
+                && s.synced.iter().any(|m| m.database == database)
+        })
+    }
+
+    /// The config was written: a Synced index marked again is synced again.
+    fn unblock_marked_synced_indexes(&self, text: &str) {
+        let Some(services) = &self.sync_services else {
+            return;
+        };
+        let servers = Self::servers_of(text);
+        for service in services() {
+            for server in servers.iter().filter(|s| service.serves(&s.url)) {
+                if service.is_user(&server.username) {
+                    service.unblock_marked(&server.synced);
+                }
+            }
+        }
+    }
+
+    /// The config file changed behind the window's back (a hand edit, the
+    /// CLI): a Synced index it marks again is synced again. Reads the file as
+    /// it is now, since an older text may mark what was deleted after it.
+    pub fn config_changed(&self) {
+        if let Ok(text) = std::fs::read_to_string(&self.config_path) {
+            self.unblock_marked_synced_indexes(&text);
+        }
     }
 
     /// One call to the Server's Admin endpoints (Users and Access rules).

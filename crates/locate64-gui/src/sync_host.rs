@@ -20,6 +20,7 @@ use locate64_core::{
     SyncedDatabaseDef, SyncedSource, SyncedStorage, normal_url, server_source_id, sync_stored,
     unix_now,
 };
+use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
@@ -42,6 +43,10 @@ pub struct SyncService {
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     /// Searches the Synced indexes while the Server cannot be searched.
     searcher: Option<Arc<LocalSearcher>>,
+    /// Databases whose Synced index was deleted by the user: nothing syncs
+    /// them (and nothing of theirs is searched) until the config marks them
+    /// again.
+    blocked: Mutex<BTreeSet<String>>,
 }
 
 impl SyncService {
@@ -70,6 +75,7 @@ impl SyncService {
             }),
             clock: Arc::new(unix_now),
             searcher: None,
+            blocked: Mutex::default(),
         })
     }
 
@@ -107,6 +113,43 @@ impl SyncService {
         self.coordinator.lock().unwrap().is_running(database)
     }
 
+    /// The user deleted the Synced index of `database` (settings-window/09):
+    /// the searcher lets go of it (before its files go: a mapped file cannot
+    /// be deleted on Windows), the row forgets its age, and nothing syncs the
+    /// Database again until the config marks it again. A sync that runs now
+    /// ends by deleting what it made.
+    pub fn forget_synced_index(&self, database: &str) {
+        self.blocked.lock().unwrap().insert(database.to_string());
+        self.detach(database);
+        (self.sink)(SearchWindowEvent::LastSyncedChanged {
+            source: server_source_id(&self.link.url, database),
+            age_secs: None,
+        });
+    }
+
+    /// The config marks these Databases (again): none of them stays blocked.
+    pub fn unblock_marked(&self, marked: &[SyncedDatabaseDef]) {
+        self.blocked
+            .lock()
+            .unwrap()
+            .retain(|d| !marked.iter().any(|m| m.database == *d));
+    }
+
+    fn is_blocked(&self, database: &str) -> bool {
+        self.blocked.lock().unwrap().contains(database)
+    }
+
+    fn detach(&self, database: &str) {
+        if let Some(searcher) = &self.searcher {
+            searcher.set_synced(server_source_id(&self.link.url, database), None);
+        }
+    }
+
+    /// Whether this serves `username`'s Synced indexes.
+    pub fn is_user(&self, username: &str) -> bool {
+        self.username == username
+    }
+
     /// Whether this serves the Server at `url` (any spelling).
     pub fn serves(&self, url: &str) -> bool {
         locate64_core::normal_url(&self.link.url) == locate64_core::normal_url(url)
@@ -126,6 +169,9 @@ impl SyncService {
         let Some(searcher) = &self.searcher else {
             return;
         };
+        if self.is_blocked(database) {
+            return self.detach(database);
+        }
         let file = self.storage.state(&self.username, database);
         let opened = file.load().ok().flatten().and_then(|state| {
             file.open_index(
@@ -165,38 +211,49 @@ impl SyncService {
     pub fn start_up(self: &Arc<Self>) {
         let started = self.coordinator.lock().unwrap().start_up();
         for database in started {
-            self.spawn(database);
+            self.begin(database);
         }
     }
 
     /// The Server announced "Index updated" for `database`.
     pub fn index_updated(self: &Arc<Self>, database: &str) {
         if self.coordinator.lock().unwrap().index_updated(database) {
-            self.spawn(database.to_string());
+            self.begin(database.to_string());
         }
     }
 
     /// The user asked to sync `database` now.
     pub fn request(self: &Arc<Self>, database: &str) {
         if self.coordinator.lock().unwrap().requested(database) {
-            self.spawn(database.to_string());
+            self.begin(database.to_string());
         }
     }
 
     /// The user chose "Sync now" on the row of `source`: syncs its Database
     /// (a running sync runs once more). `false` when `source` is not one of
-    /// this Server's marked Databases.
+    /// this Server's marked Databases, or one whose Synced index was deleted.
     pub fn request_source(self: &Arc<Self>, source: &SourceId) -> bool {
         let Some(database) = self
             .databases
             .iter()
             .find(|d| &server_source_id(&self.link.url, &d.database) == source)
             .map(|d| d.database.clone())
+            .filter(|d| !self.is_blocked(d))
         else {
             return false;
         };
         self.request(&database);
         true
+    }
+
+    /// Starts the sync the coordinator allowed, unless the Synced index was
+    /// deleted meanwhile.
+    fn begin(self: &Arc<Self>, database: String) {
+        if self.is_blocked(&database) {
+            self.coordinator.lock().unwrap().failed(&database);
+        } else {
+            self.spawn(database);
+        }
     }
 
     fn spawn(self: &Arc<Self>, database: String) {
@@ -208,6 +265,11 @@ impl SyncService {
     /// during the sync. Blocks.
     fn run(&self, database: &str) {
         loop {
+            // deleted while this waited to run (or to run once more)
+            if self.is_blocked(database) {
+                self.end_blocked(database);
+                return;
+            }
             // a panic ends the sync as a failure, not as one that never ends
             let ok =
                 catch_unwind(AssertUnwindSafe(|| self.sync_once(database))).unwrap_or_else(|_| {
@@ -216,6 +278,11 @@ impl SyncService {
                     });
                     false
                 });
+            if self.is_blocked(database) {
+                // deleted while it ran: what it made goes again, and stays gone
+                self.end_blocked(database);
+                return;
+            }
             let mut coordinator = self.coordinator.lock().unwrap();
             if ok {
                 if !coordinator.finished(database) {
@@ -226,6 +293,20 @@ impl SyncService {
                 return;
             }
         }
+    }
+
+    /// The Synced index of `database` was deleted: nothing of it stays, and
+    /// the run ends as a failure of the coordinator's.
+    fn end_blocked(&self, database: &str) {
+        if let Err(e) = self.storage.forget(&self.username, database) {
+            eprintln!("locate64-gui: deleting the Synced index of {database} failed: {e}");
+        }
+        self.detach(database);
+        (self.sink)(SearchWindowEvent::LastSyncedChanged {
+            source: server_source_id(&self.link.url, database),
+            age_secs: None,
+        });
+        self.coordinator.lock().unwrap().failed(database);
     }
 
     fn sync_once(&self, database: &str) -> bool {
@@ -277,6 +358,19 @@ impl SyncService {
             }
         }
     }
+}
+
+static SERVICES: std::sync::OnceLock<Arc<Vec<Arc<SyncService>>>> = std::sync::OnceLock::new();
+
+/// Makes `services` the ones the settings window's host tells about deleted
+/// Synced indexes.
+pub fn install(services: Arc<Vec<Arc<SyncService>>>) {
+    let _ = SERVICES.set(services);
+}
+
+/// The installed services (none before `install`).
+pub fn services() -> Arc<Vec<Arc<SyncService>>> {
+    SERVICES.get().cloned().unwrap_or_default()
 }
 
 /// "Sync now" on the row of `source`: the service of its Server syncs the

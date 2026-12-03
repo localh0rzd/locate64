@@ -40,6 +40,25 @@ export enum CredKind { server, user, error, heading, note, token, session }
 // What a button of such a line asks for.
 export enum CredAct { open, remove, sign-in-link }
 
+// Which controls a line of a Server's sync options has (see
+// settings_sync_rows.rs).
+export enum SyncKind { server, database, error, loading }
+
+// What a toggle or button of such a line asks for.
+export enum SyncAct { keep, folded, automatic, refresh }
+
+export struct SyncLineData {
+    kind: SyncKind,
+    text: string,
+    size: string,
+    error: string,
+    keep: bool,
+    show-folded: bool,
+    folded: bool,
+    automatic: bool,
+    options-enabled: bool,
+}
+
 export struct CredLineData {
     kind: CredKind,
     text: string,
@@ -325,6 +344,9 @@ export component SettingsWindow inherits Window {
     in property <[UserLineData]> user-lines;
     in property <[AccessLineData]> access-lines;
     in property <[CredLineData]> cred-lines;
+    in property <[SyncLineData]> sync-lines;
+    // asks whether to delete a Synced index after "keep" was turned off; empty: no offer
+    in property <string> sync-deletion-prompt;
     in property <string> form-errors;
     in property <bool> apply-enabled;
     in property <[ServerRowData]> servers;
@@ -377,6 +399,9 @@ export component SettingsWindow inherits Window {
     callback user-edited(int, string);
     callback user-toggled(int, bool);
     callback cred-press(int, CredAct);
+    callback sync-press(int, SyncAct, bool);
+    callback sync-deletion-confirmed();
+    callback sync-deletion-declined();
     callback access-press(int, AccessAct);
     callback access-edited(int, string);
     callback access-selected(int, int);
@@ -603,6 +628,57 @@ export component SettingsWindow inherits Window {
                     }
                 }
                 if server.status != "" : Text { text: server.status; font-size: 11px; }
+            }
+
+            if root.sync-lines.length > 0 : Text { text: "Synced indexes"; font-weight: 700; }
+            for line[i] in root.sync-lines : VerticalLayout {
+                spacing: 2px;
+                if line.kind == SyncKind.server : HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: line.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                    Button { text: "Refresh"; clicked => { root.sync-press(i, SyncAct.refresh, true); } }
+                }
+                if line.kind == SyncKind.loading : Text { text: "Loading\u{2026}"; font-size: 11px; color: Pal.muted; }
+                if line.kind == SyncKind.error : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
+                if line.kind == SyncKind.database : VerticalLayout {
+                    spacing: 2px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: line.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                        Text { text: line.size; font-size: 11.5px; color: Pal.muted; vertical-alignment: center; }
+                    }
+                    // the three check boxes on a line of their own, so a row fits 640 px
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        SyncedCheck {
+                            text: "Keep a Synced index";
+                            value: line.keep;
+                            toggled => { root.sync-press(i, SyncAct.keep, self.checked); }
+                        }
+                        if line.show-folded : SyncedCheck {
+                            text: "Include Folded names";
+                            value: line.folded;
+                            enabled: line.options-enabled;
+                            toggled => { root.sync-press(i, SyncAct.folded, self.checked); }
+                        }
+                        SyncedCheck {
+                            text: "Sync automatically";
+                            value: line.automatic;
+                            enabled: line.options-enabled;
+                            toggled => { root.sync-press(i, SyncAct.automatic, self.checked); }
+                        }
+                    }
+                }
+            }
+            if root.sync-deletion-prompt != "" : VerticalLayout {
+                spacing: 4px;
+                Text { text: root.sync-deletion-prompt; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Button { text: "Delete it"; clicked => { root.sync-deletion-confirmed(); } }
+                    Button { text: "Keep it"; clicked => { root.sync-deletion-declined(); } }
+                }
             }
 
             if root.pending-removal != "" : VerticalLayout {

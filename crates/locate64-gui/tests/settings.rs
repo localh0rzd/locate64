@@ -1006,7 +1006,7 @@ fn fetch_cmd() -> Cmd {
 
 #[test]
 fn fetching_remap_suggestions_reports_why_it_failed() {
-    use locate64_core::settings_window::RemapSuggestionsFailure as Failure;
+    use locate64_core::settings_window::ServerListFailure as Failure;
     let f = fixture();
     let failed = |f: &Fixture| match f.host.execute(fetch_cmd()).as_slice() {
         [Ev::RemapSuggestionsReported { result: Err(e), .. }] => *e,
@@ -1018,6 +1018,24 @@ fn fetching_remap_suggestions_reports_why_it_failed() {
     f.server
         .reply(Method::Get, "/api/v1/databases", 500, Value::Null);
     assert_eq!(failed(&f), Failure::Status(500));
+}
+
+#[test]
+fn suggested_remap_rules_fail_when_the_databases_are_no_list_or_the_token_is_refused() {
+    use locate64_core::settings_window::ServerListFailure as Failure;
+    for (status, body, expected) in [
+        (200, json!({"oops": 1}), Failure::Unreachable),
+        (401, Value::Null, Failure::NotSignedIn),
+    ] {
+        let f = fixture();
+        f.keychain.set(URL, "tok").unwrap();
+        f.server
+            .reply(Method::Get, "/api/v1/databases", status, body);
+        match f.host.execute(fetch_cmd()).as_slice() {
+            [Ev::RemapSuggestionsReported { result: Err(e), .. }] => assert_eq!(*e, expected),
+            other => panic!("{other:?}"),
+        }
+    }
 }
 
 fn admin(f: &Fixture, action: AdminAction) -> Result<AdminOutcome, AdminFailure> {
@@ -2457,4 +2475,374 @@ fn a_locked_guest_access_switch_and_an_unknown_has_access() {
             has_access: None,
         })
     );
+}
+
+fn sync_fetch_cmd() -> Cmd {
+    Cmd::FetchSyncDatabases {
+        server: URL.into(),
+        request: 4,
+        storage: TokenStorage::Keychain,
+        pin: None,
+    }
+}
+
+#[test]
+fn fetching_the_sync_databases_reports_name_size_and_folded_names() {
+    use locate64_core::settings_window::SyncDatabaseInfo;
+    let f = fixture();
+    f.keychain.set(URL, "tok").unwrap();
+    f.server.reply(
+        Method::Get,
+        "/api/v1/databases",
+        200,
+        json!([
+            {"name": "docs", "transform": "accent-folding", "export_size": 1536, "has_folded_names": true},
+            {"name": "media", "transform": null, "export_size": null, "has_folded_names": null},
+            {"name": "built", "transform": null, "export_size": 9, "has_folded_names": false},
+        ]),
+    );
+    let events = f.host.execute(sync_fetch_cmd());
+    assert_eq!(
+        events,
+        vec![Ev::SyncDatabasesReported {
+            server: URL.into(),
+            request: 4,
+            result: Ok(vec![
+                SyncDatabaseInfo {
+                    name: "docs".into(),
+                    export_size: Some(1536),
+                    has_folded_names: Some(true),
+                    has_transform: true,
+                },
+                SyncDatabaseInfo {
+                    name: "media".into(),
+                    export_size: None,
+                    has_folded_names: None,
+                    has_transform: false,
+                },
+                SyncDatabaseInfo {
+                    name: "built".into(),
+                    export_size: Some(9),
+                    has_folded_names: Some(false),
+                    has_transform: false,
+                },
+            ]),
+        }]
+    );
+    let seen = f.server.seen();
+    assert_eq!(seen[0].token, "tok");
+}
+
+#[test]
+fn fetching_the_sync_databases_reports_why_it_failed() {
+    use locate64_core::settings_window::ServerListFailure as Failure;
+    let f = fixture();
+    let failed = |f: &Fixture| match f.host.execute(sync_fetch_cmd()).as_slice() {
+        [Ev::SyncDatabasesReported { result: Err(e), .. }] => *e,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(failed(&f), Failure::NotSignedIn);
+    f.keychain.set(URL, "tok").unwrap();
+    assert_eq!(failed(&f), Failure::Unreachable);
+    f.server
+        .reply(Method::Get, "/api/v1/databases", 500, Value::Null);
+    assert_eq!(failed(&f), Failure::Status(500));
+    // each answer is scripted in a Server of its own: the first one counts
+    for (status, body, expected) in [
+        (401, Value::Null, Failure::NotSignedIn),
+        // an answer that is no list is no list of zero Databases
+        (200, json!({"oops": 1}), Failure::Unreachable),
+    ] {
+        let f = fixture();
+        f.keychain.set(URL, "tok").unwrap();
+        f.server
+            .reply(Method::Get, "/api/v1/databases", status, body);
+        assert_eq!(failed(&f), expected);
+    }
+}
+
+#[test]
+fn deleting_a_synced_index_removes_that_users_index_of_that_database_only() {
+    use locate64_core::SyncedStorage;
+    let f = fixture();
+    let root = f.dir.path().join("sync");
+    let host = f.host.with_sync_dir(root.clone());
+    let server = SyncedStorage::new(root).server(URL, None);
+    let put = |user: &str, database: &str| {
+        let path = server.state(user, database).path().to_path_buf();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"x").unwrap();
+        path
+    };
+    let (docs, media, others) = (put("ann", "docs"), put("ann", "media"), put("bob", "docs"));
+    let events = host.execute(Cmd::DeleteSyncedIndex {
+        url: URL.into(),
+        username: "ann".into(),
+        pin: None,
+        database: "docs".into(),
+    });
+    assert!(events.is_empty());
+    assert!(!docs.exists());
+    assert!(media.exists());
+    assert!(others.exists());
+    // one that was never synced is not an error
+    host.execute(Cmd::DeleteSyncedIndex {
+        url: URL.into(),
+        username: "ann".into(),
+        pin: None,
+        database: "never".into(),
+    });
+}
+
+fn delete_cmd(database: &str) -> Cmd {
+    Cmd::DeleteSyncedIndex {
+        url: URL.into(),
+        username: "ann".into(),
+        pin: None,
+        database: database.into(),
+    }
+}
+
+#[test]
+fn a_database_name_that_is_a_path_deletes_nothing_and_says_so() {
+    let f = fixture();
+    let root = f.dir.path().join("sync");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(f.dir.path().join("keep.txt"), b"x").unwrap();
+    let host = f.host.with_sync_dir(root);
+    for name in ["../x", "a/b", ""] {
+        assert_eq!(
+            host.execute(delete_cmd(name)),
+            vec![Ev::SyncIndexDeletionFailed {
+                server: URL.into(),
+                database: name.into()
+            }],
+            "{name:?}"
+        );
+    }
+    assert!(f.dir.path().join("keep.txt").exists());
+}
+
+#[test]
+fn a_deletion_that_fails_is_reported() {
+    use locate64_core::SyncedStorage;
+    let f = fixture();
+    let root = f.dir.path().join("sync");
+    let server = SyncedStorage::new(root.clone()).server(URL, None);
+    // a directory where the state file should be cannot be removed as a file
+    let state = server.state("ann", "docs").path().to_path_buf();
+    std::fs::create_dir_all(state.join("inside")).unwrap();
+    let host = f.host.with_sync_dir(root);
+    assert_eq!(
+        host.execute(delete_cmd("docs")),
+        vec![Ev::SyncIndexDeletionFailed {
+            server: URL.into(),
+            database: "docs".into()
+        }]
+    );
+}
+
+#[test]
+fn deleting_a_synced_index_makes_the_running_coordinator_let_go_of_it_first() {
+    use locate64_core::SyncedDatabaseDef;
+    use locate64_core::SyncedStorage;
+    use locate64_core::search_window::SearchWindowEvent;
+    use locate64_gui::sync_host::SyncService;
+    use locate64_gui::update_host::ServerLink;
+    let f = fixture();
+    let root = f.dir.path().join("sync");
+    let heard: Arc<Mutex<Vec<SearchWindowEvent>>> = Arc::default();
+    let sink = heard.clone();
+    let marked = SyncedDatabaseDef {
+        database: "docs".into(),
+        folded_names: true,
+        automatic: false,
+    };
+    let service = SyncService::new(
+        ServerLink {
+            url: URL.into(),
+            token: "tok".into(),
+        },
+        "ann",
+        SyncedStorage::new(root.clone()).server(URL, None),
+        vec![marked.clone()],
+        Arc::new(f.server.clone()),
+        Box::new(move |e| sink.lock().unwrap().push(e)),
+    )
+    .with_runner(Arc::new(|_job| {}));
+    let services = vec![service.clone()];
+    let host = f
+        .host
+        .with_sync_dir(root)
+        .with_sync_services(Arc::new(move || services.clone()));
+    let source = locate64_core::server_source_id(URL, "docs");
+    assert!(service.request_source(&source));
+
+    host.execute(delete_cmd("docs"));
+    assert_eq!(
+        heard.lock().unwrap().last(),
+        Some(&SearchWindowEvent::LastSyncedChanged {
+            source: source.clone(),
+            age_secs: None
+        })
+    );
+    assert!(!service.request_source(&source), "blocked");
+    // another User's coordinator of the same Server is not touched
+    let other = Cmd::DeleteSyncedIndex {
+        url: URL.into(),
+        username: "bob".into(),
+        pin: None,
+        database: "docs".into(),
+    };
+    let before = heard.lock().unwrap().len();
+    host.execute(other);
+    assert_eq!(heard.lock().unwrap().len(), before);
+
+    // the config marks it again: it syncs again
+    let text = format!(
+        "[servers.\"{URL}\"]\nusername = \"ann\"\ntoken_id = 1\ntoken_storage = \"file\"\n\n[servers.\"{URL}\".synced.docs]\n"
+    );
+    host.execute(Cmd::WriteConfig { id: 1, text });
+    assert!(service.request_source(&source));
+}
+
+/// A coordinator of ann's Synced indexes that records nothing; its runner
+/// does not run.
+fn ann_service(
+    f: &Fixture,
+    root: &std::path::Path,
+) -> (
+    Arc<locate64_gui::sync_host::SyncService>,
+    locate64_core::search_window::SourceId,
+) {
+    use locate64_core::{SyncedDatabaseDef, SyncedStorage};
+    use locate64_gui::sync_host::SyncService;
+    use locate64_gui::update_host::ServerLink;
+    let service = SyncService::new(
+        ServerLink {
+            url: URL.into(),
+            token: "tok".into(),
+        },
+        "ann",
+        SyncedStorage::new(root.to_path_buf()).server(URL, None),
+        vec![SyncedDatabaseDef {
+            database: "docs".into(),
+            folded_names: true,
+            automatic: false,
+        }],
+        Arc::new(f.server.clone()),
+        Box::new(|_| {}),
+    )
+    .with_runner(Arc::new(|_job| {}));
+    (service, locate64_core::server_source_id(URL, "docs"))
+}
+
+fn marking_config(url: &str) -> String {
+    format!(
+        "[servers.\"{url}\"]\nusername = \"ann\"\ntoken_id = 1\ntoken_storage = \"file\"\n\n[servers.\"{url}\".synced.docs]\n"
+    )
+}
+
+#[test]
+fn a_file_that_marks_the_database_stops_its_deletion() {
+    use locate64_core::SyncedStorage;
+    // the file as typed, and as another spelling of the Server's URL
+    for url in [URL.to_string(), format!("{}/", URL.to_uppercase())] {
+        let f = fixture();
+        let root = f.dir.path().join("sync");
+        let state = SyncedStorage::new(root.clone())
+            .server(URL, None)
+            .state("ann", "docs")
+            .path()
+            .to_path_buf();
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        std::fs::write(&state, b"x").unwrap();
+        let (service, source) = ann_service(&f, &root);
+        std::fs::write(f.dir.path().join("config.toml"), marking_config(&url)).unwrap();
+        let services = vec![service.clone()];
+        let host = f
+            .host
+            .with_sync_dir(root)
+            .with_sync_services(Arc::new(move || services.clone()));
+        assert_eq!(
+            host.execute(delete_cmd("docs")),
+            vec![Ev::SyncIndexDeletionFailed {
+                server: URL.into(),
+                database: "docs".into()
+            }],
+            "{url}"
+        );
+        assert!(state.exists(), "{url}");
+        assert!(service.request_source(&source), "not blocked: {url}");
+    }
+}
+
+#[test]
+fn a_file_that_does_not_mark_it_or_cannot_be_read_does_not_stop_the_deletion() {
+    use locate64_core::SyncedStorage;
+    let other_user = marking_config(URL).replace("ann", "bob");
+    let unmarked = marking_config(URL).replace(".synced.docs", ".synced.media");
+    for text in [
+        Some(other_user),
+        Some(unmarked),
+        Some("[[".to_string()),
+        None,
+    ] {
+        let f = fixture();
+        let root = f.dir.path().join("sync");
+        let state = SyncedStorage::new(root.clone())
+            .server(URL, None)
+            .state("ann", "docs")
+            .path()
+            .to_path_buf();
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        std::fs::write(&state, b"x").unwrap();
+        if let Some(text) = &text {
+            std::fs::write(f.dir.path().join("config.toml"), text).unwrap();
+        }
+        let host = f.host.with_sync_dir(root);
+        assert!(host.execute(delete_cmd("docs")).is_empty(), "{text:?}");
+        assert!(!state.exists(), "{text:?}");
+    }
+}
+
+#[test]
+fn a_bad_remap_rule_elsewhere_in_the_config_does_not_keep_a_block_up() {
+    let f = fixture();
+    let root = f.dir.path().join("sync");
+    let (service, source) = ann_service(&f, &root);
+    let services = vec![service.clone()];
+    let host = f
+        .host
+        .with_sync_dir(root)
+        .with_sync_services(Arc::new(move || services.clone()));
+    host.execute(delete_cmd("docs"));
+    assert!(!service.request_source(&source), "blocked");
+    let text = format!(
+        "{}\n[[servers.\"{URL}\".remap]]\nfrom = \"\"\nto = \"/x\"\n",
+        marking_config(URL)
+    );
+    host.execute(Cmd::WriteConfig { id: 1, text });
+    assert!(service.request_source(&source), "unblocked");
+}
+
+#[test]
+fn a_mark_that_returns_by_a_change_of_the_file_unblocks_the_database() {
+    let f = fixture();
+    let root = f.dir.path().join("sync");
+    let config = f.dir.path().join("config.toml");
+    let (service, source) = ann_service(&f, &root);
+    let services = vec![service.clone()];
+    let host = f
+        .host
+        .with_sync_dir(root)
+        .with_sync_services(Arc::new(move || services.clone()));
+    host.execute(delete_cmd("docs"));
+    assert!(!service.request_source(&source), "blocked");
+    // a hand edit or the CLI: nobody told this host to write it
+    host.config_changed();
+    assert!(!service.request_source(&source), "the file has no mark yet");
+    std::fs::write(&config, marking_config(URL)).unwrap();
+    host.config_changed();
+    assert!(service.request_source(&source), "unblocked");
 }

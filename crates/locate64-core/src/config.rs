@@ -643,16 +643,7 @@ impl Config {
         let mut doc: toml_edit::DocumentMut = toml_text
             .parse()
             .map_err(|e: toml_edit::TomlError| ConfigError::Syntax(e.to_string()))?;
-        if let Some(synced) = doc
-            .get_mut("servers")
-            .and_then(toml_edit::Item::as_table_like_mut)
-            .and_then(|t| t.get_mut(url))
-            .and_then(toml_edit::Item::as_table_like_mut)
-            .and_then(|t| t.get_mut("synced"))
-            .and_then(toml_edit::Item::as_table_like_mut)
-        {
-            synced.remove(database);
-        }
+        remove_synced(&mut doc, url, database);
         Ok(doc.to_string())
     }
 
@@ -752,6 +743,21 @@ fn server_defs_lenient(
         })
         .collect::<Result<Vec<_>, ConfigError>>()?;
     Ok((servers, problems))
+}
+
+/// Removes the mark `[servers."<url>".synced.<database>]`, if there is one;
+/// the rest of the document is kept (an emptied `synced` table stays).
+pub(crate) fn remove_synced(doc: &mut toml_edit::DocumentMut, url: &str, database: &str) {
+    if let Some(synced) = doc
+        .get_mut("servers")
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|t| t.get_mut(url))
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|t| t.get_mut("synced"))
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        synced.remove(database);
+    }
 }
 
 /// Records the pinned certificate of the Server at `url`, if it has an entry.

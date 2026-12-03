@@ -5,7 +5,8 @@ use crate::{
     AccessAct as UiAccessAct, AccessKind as UiAccessKind, AccessLineData, AdminAct,
     AdminKind as UiAdminKind, AdminLineData, CredAct as UiCredAct, CredKind as UiCredKind,
     CredLineData, LineKind as UiKind, Preset, ServerRowData, SettingsLine, SettingsWindow,
-    SignInLinkDialog, UpdateFieldData, UserAct as UiUserAct, UserKind as UiUserKind, UserLineData,
+    SignInLinkDialog, SyncAct as UiSyncAct, SyncKind as UiSyncKind, SyncLineData, UpdateFieldData,
+    UserAct as UiUserAct, UserKind as UiUserKind, UserLineData,
 };
 use locate64_core::settings_window::{
     self as model, ExcludePreset, Platform, Secret, SettingsWindowCommand,
@@ -28,6 +29,10 @@ use locate64_gui::settings_credentials_rows::{
 };
 use locate64_gui::settings_rows::{
     Line, LineKind, RowRef, UpdateBlock, confirmed_stop, lines, stop_step,
+};
+use locate64_gui::settings_sync_rows::{
+    DeletionPrompt, SyncAct, SyncKind, SyncLine, SyncRef, deletion_prompt, event as sync_event,
+    lines as sync_lines_of,
 };
 use locate64_gui::settings_users_rows::{UserAct, UserKind, UserLine, UserRef, UsersUi};
 use locate64_gui::views::StopStep;
@@ -77,6 +82,11 @@ struct Open {
     /// What its buttons act on while it is shown.
     link_shown: Option<CredRef>,
     cred_lines: Rc<VecModel<CredLineData>>,
+    sync_lines: Rc<VecModel<SyncLineData>>,
+    /// What each line of the Servers' sync options stands for.
+    sync_shown: Vec<(SyncRef, SyncLine)>,
+    /// The deletion offer the prompt shows.
+    sync_prompt: Option<DeletionPrompt>,
     /// What each line of the Users part stands for.
     users_shown: Vec<(UserRef, UserLine)>,
     /// The Users part's add form and open password reset.
@@ -110,6 +120,8 @@ enum Job {
         host: Arc<SettingsHost>,
         command: SettingsWindowCommand,
     },
+    /// The config file changed behind the window's back.
+    ConfigChanged { host: Arc<SettingsHost> },
     /// A token minted for a window that is gone: revoke it.
     Discard {
         host: Arc<SettingsHost>,
@@ -141,6 +153,7 @@ fn worker() -> &'static Sender<Job> {
                     } => {
                         std::thread::spawn(move || run(generation, &host, command));
                     }
+                    Job::ConfigChanged { host } => host.config_changed(),
                     Job::Discard {
                         host,
                         url,
@@ -240,6 +253,12 @@ pub fn open(env: &Environment) {
             env.config_path.clone(),
         )
         .with_data_dir(env.data_dir.clone())
+        .with_sync_services(Arc::new(|| {
+            locate64_gui::sync_host::services()
+                .iter()
+                .cloned()
+                .collect()
+        }))
         .with_folder_dialog(Arc::new(NativeFolderDialog))
         .with_platform(Arc::new(NativePlatform::default())),
     );
@@ -257,6 +276,8 @@ pub fn open(env: &Environment) {
     ui.set_user_lines(user_lines.clone().into());
     let cred_lines = Rc::new(VecModel::default());
     ui.set_cred_lines(cred_lines.clone().into());
+    let sync_lines = Rc::new(VecModel::default());
+    ui.set_sync_lines(sync_lines.clone().into());
     let access_lines = Rc::new(VecModel::default());
     ui.set_access_lines(access_lines.clone().into());
     wire(&ui);
@@ -278,6 +299,8 @@ pub fn open(env: &Environment) {
     let generation = NEXT.fetch_add(1, Ordering::SeqCst);
     CURRENT.store(generation, Ordering::SeqCst);
     let _ = ui.show();
+    // a mark may have come back by hand while the window was closed
+    let _ = worker().send(Job::ConfigChanged { host: host.clone() });
     let progress_timer = slint::Timer::default();
     progress_timer.start(
         slint::TimerMode::Repeated,
@@ -304,6 +327,9 @@ pub fn open(env: &Environment) {
             link_dialog,
             link_shown: None,
             cred_lines,
+            sync_lines,
+            sync_shown: Vec::new(),
+            sync_prompt: None,
             users_shown: Vec::new(),
             users: UsersUi::default(),
             _progress_timer: progress_timer,
@@ -347,6 +373,14 @@ fn watch_config(generation: u64, path: PathBuf, text: String) {
             move |text| {
                 let _ = slint::invoke_from_event_loop(move || {
                     if CURRENT.load(Ordering::SeqCst) == generation {
+                        // a mark that came back by hand lifts the block
+                        OPEN.with(|o| {
+                            if let Some(open) = o.borrow().as_ref() {
+                                let _ = worker().send(Job::ConfigChanged {
+                                    host: open.host.clone(),
+                                });
+                            }
+                        });
                         dispatch(Some(Ev::ConfigReloaded { text }));
                     }
                 });
@@ -465,6 +499,24 @@ fn wire(ui: &SettingsWindow) {
     });
     ui.on_user_edited(|i, text| user_act(i, UserAct::Edited(text.into())));
     ui.on_user_toggled(|i, disabled| user_act(i, UserAct::SetDisabled(disabled)));
+    ui.on_sync_press(|i, act, on| {
+        let event = OPEN.with(|o| {
+            let o = o.borrow();
+            let target = &o.as_ref()?.sync_shown.get(usize::try_from(i).ok()?)?.0;
+            sync_event(
+                target,
+                match act {
+                    UiSyncAct::Keep => SyncAct::Keep(on),
+                    UiSyncAct::Folded => SyncAct::Folded(on),
+                    UiSyncAct::Automatic => SyncAct::Automatic(on),
+                    UiSyncAct::Refresh => SyncAct::Refresh,
+                },
+            )
+        });
+        dispatch(event);
+    });
+    ui.on_sync_deletion_confirmed(|| sync_answer(true));
+    ui.on_sync_deletion_declined(|| sync_answer(false));
     ui.on_cred_press(|i, act| match act {
         UiCredAct::Open => cred_act(i, CredAct::Open),
         UiCredAct::Remove => cred_act(i, CredAct::Remove),
@@ -725,7 +777,9 @@ fn dispatch(event: Option<Ev>) {
                 command @ (SettingsWindowCommand::TestConnection { .. }
                 | SettingsWindowCommand::LookUpServerInfo { .. }
                 | SettingsWindowCommand::TestGuestConnection { .. }
-                | SettingsWindowCommand::ConnectAsGuest { .. }) => {
+                | SettingsWindowCommand::ConnectAsGuest { .. }
+                // the same for listing a Server's Databases
+                | SettingsWindowCommand::FetchSyncDatabases { .. }) => {
                     let _ = worker().send(Job::Spawn {
                         generation: open.generation,
                         host: open.host.clone(),
@@ -824,6 +878,20 @@ fn render(open: &mut Open, view: &model::ViewState) {
         users_shown.iter().map(|(_, l)| user_line_data(l)).collect(),
     );
     open.users_shown = users_shown;
+    let sync_shown = sync_lines_of(view);
+    sync_rows(
+        &open.sync_lines,
+        sync_shown.iter().map(|(_, l)| sync_line_data(l)).collect(),
+    );
+    open.sync_shown = sync_shown;
+    open.sync_prompt = deletion_prompt(view);
+    ui.set_sync_deletion_prompt(
+        open.sync_prompt
+            .as_ref()
+            .map(|p| p.text.clone())
+            .unwrap_or_default()
+            .into(),
+    );
     let cred_shown = open.cred.lines(view);
     sync_rows(
         &open.cred_lines,
@@ -999,6 +1067,31 @@ fn access_line_data(l: &AccessLine) -> AccessLineData {
         depth: l.depth as i32,
         database: l.database.clone().into(),
         status: l.status.clone().into(),
+    }
+}
+
+/// The user answered the deletion offer the prompt shows.
+fn sync_answer(delete: bool) {
+    let event = OPEN.with(|o| Some(o.borrow().as_ref()?.sync_prompt.as_ref()?.answer(delete)));
+    dispatch(event);
+}
+
+fn sync_line_data(l: &SyncLine) -> SyncLineData {
+    SyncLineData {
+        kind: match l.kind {
+            SyncKind::Server => UiSyncKind::Server,
+            SyncKind::Database => UiSyncKind::Database,
+            SyncKind::Error => UiSyncKind::Error,
+            SyncKind::Loading => UiSyncKind::Loading,
+        },
+        text: l.text.clone().into(),
+        size: l.size.clone().into(),
+        error: l.error.clone().into(),
+        keep: l.keep,
+        show_folded: l.show_folded,
+        folded: l.folded,
+        automatic: l.automatic,
+        options_enabled: l.options_enabled,
     }
 }
 

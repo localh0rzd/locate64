@@ -492,8 +492,11 @@ fn opening_the_window_probes_each_signed_in_native_server() {
     let mut w = native();
     w.drain_commands();
     w.send(Ev::Opened);
+    let mut commands = w.drain_commands();
+    // its Databases are asked for too (the sync options)
+    commands.retain(|c| !matches!(c, Cmd::FetchSyncDatabases { .. }));
     assert_eq!(
-        w.drain_commands(),
+        commands,
         vec![Cmd::TestConnection {
             url: SRV.into(),
             storage: TokenStorage::File,

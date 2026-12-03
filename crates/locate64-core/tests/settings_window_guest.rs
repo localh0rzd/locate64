@@ -1741,6 +1741,8 @@ fn a_guest_sign_in_for_a_signed_in_server_keeps_the_error_of_the_failed_one() {
     w.send(Ev::ConfigReloaded {
         text: format!("[servers.\"{URL}\"]\nusername = \"ann\"\ntoken_id = 3\n"),
     });
+    // the Server the file brings is asked for its Databases
+    w.drain_commands();
     w.send(Ev::GuestSignInSubmitted { url: URL.into() });
     assert!(w.drain_commands().is_empty());
     assert!(w.view().server_sign_in_error.is_some());

@@ -280,7 +280,9 @@ fn only_the_sign_in_command_carries_the_password() {
         [
             Cmd::StoreSecret { .. },
             Cmd::WriteConfig { .. },
-            Cmd::TestConnection { .. }
+            Cmd::TestConnection { .. },
+            // and its Databases for the sync options
+            Cmd::FetchSyncDatabases { .. }
         ]
     ));
     assert!(!config_text(&cmds).contains("hunter2"));
@@ -323,7 +325,7 @@ fn successful_sign_in_stores_the_token_in_the_keychain_and_writes_the_server_ent
     w.drain_commands();
     signed_in(&mut w);
     let cmds = w.drain_commands();
-    assert_eq!(cmds.len(), 3);
+    assert_eq!(cmds.len(), 4);
     assert_eq!(
         cmds[0],
         Cmd::StoreSecret {
