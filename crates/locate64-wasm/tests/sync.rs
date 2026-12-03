@@ -1,84 +1,11 @@
 //! The sync engine of the browser build, tested natively over a memory Chunk
 //! store: the same functions the `#[wasm_bindgen]` wrappers call.
-use locate64_core::{
-    ChunkHash, ChunkStore, Entry, EntryKind, IndexBuilder, MemoryChunkStore, RuleSet,
-};
+use locate64_core::{ChunkHash, ChunkStore, IndexBuilder, MemoryChunkStore};
 use locate64_wasm::sync::{Engine, collect_garbage_hex, live_hashes_of_state};
 use serde_json::{Value, json};
 
-fn file(path: &str, size: u64) -> Entry {
-    Entry {
-        published_path: path.into(),
-        kind: EntryKind::File,
-        size,
-        mtime: 5,
-        btime: None,
-        flags: Default::default(),
-    }
-}
-
-fn dir(path: &str) -> Entry {
-    Entry {
-        kind: EntryKind::Dir,
-        size: 0,
-        ..file(path, 0)
-    }
-}
-
-/// A "Server": its Chunks and the Chunk list (JSON) of a fixture Database.
-struct Server {
-    chunks: MemoryChunkStore,
-    list: Value,
-}
-
-fn server(version: u64, names: &[&str]) -> Server {
-    let mut builder = IndexBuilder::new().version(version);
-    builder.add(dir("/r"));
-    for (i, name) in names.iter().enumerate() {
-        builder.add(file(&format!("/r/{name}"), i as u64 + 1));
-    }
-    let bytes = builder.build().unwrap();
-    let index = locate64_core::Index::load(bytes).unwrap();
-    let export = index.export(&RuleSet::new().allow("/r").unwrap()).unwrap();
-    let mut chunks = MemoryChunkStore::new();
-    let list = export.chunk(&mut chunks).unwrap();
-    Server {
-        chunks,
-        list: list.to_json(),
-    }
-}
-
-fn parse(s: String) -> Value {
-    serde_json::from_str(&s).unwrap()
-}
-
-/// Runs a whole sync of `server` into `store`; returns the finish answer.
-fn sync(engine: &mut Engine, slot: &str, server: &Server, store: Box<dyn ChunkStore>) -> Value {
-    let mut session = engine
-        .begin(
-            slot,
-            "https://nas.example",
-            "home",
-            &server.list.to_string(),
-            Some("\"e1\"".into()),
-            false,
-            store,
-        )
-        .expect("begin");
-    let mut last = None;
-    for hex in session.missing() {
-        let hash = ChunkHash::from_hex(&hex).unwrap();
-        let bytes = server.chunks.get(&hash).unwrap().unwrap();
-        let got = parse(session.accept(&hex, &bytes).expect("accept"));
-        assert_eq!(got["result"], "stored");
-        last = got["percent"].as_u64().or(last);
-    }
-    assert!(
-        last.is_none_or(|p| p == 100),
-        "the last Chunk completes the progress"
-    );
-    parse(session.finish(1_000).expect("finish"))
-}
+mod common;
+use common::{dir, file, nested_server, parse, server, server_of, sync};
 
 #[test]
 fn a_sync_plans_fetches_swaps_and_the_index_is_searchable() {
@@ -544,4 +471,99 @@ fn the_worker_takes_its_limits_from_the_core_and_the_engine() {
     assert_eq!(locate64_wasm::sync::GC_GRACE_SECS, 3600);
     assert_eq!(locate64_wasm::sync::REPAIR_ROUNDS, 2);
     assert_eq!(locate64_wasm::sync::STATE_FORMAT, 1);
+}
+
+/// `(path, folder_size, entry_count)` of every Hit of `type:dir`, by path.
+fn dir_totals(engine: &Engine, slot: &str) -> Vec<(String, Value, Value)> {
+    let found = parse(
+        engine
+            .search(slot, "type:dir", "\"ranked\"", 0, None, 10)
+            .unwrap(),
+    );
+    let mut rows: Vec<_> = found["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| {
+            (
+                h["path"].as_str().unwrap().to_string(),
+                h["folder_size"].clone(),
+                h["entry_count"].clone(),
+            )
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows
+}
+
+fn expected_totals() -> Vec<(String, Value, Value)> {
+    vec![
+        ("/r".into(), json!(31), json!(5)),
+        ("/r/empty".into(), json!(0), json!(0)),
+        ("/r/sub".into(), json!(30), json!(2)),
+    ]
+}
+
+#[test]
+fn a_synced_index_gives_directory_hits_their_folder_size_and_entry_count() {
+    let server = nested_server();
+    let mut engine = Engine::new();
+    sync(&mut engine, "k", &server, Box::new(MemoryChunkStore::new()));
+    assert_eq!(dir_totals(&engine, "k"), expected_totals());
+
+    // A file Hit has neither.
+    let found = parse(
+        engine
+            .search("k", "a.dat", "\"ranked\"", 0, None, 5)
+            .unwrap(),
+    );
+    assert_eq!(found["hits"][0]["folder_size"], Value::Null);
+    assert_eq!(found["hits"][0]["entry_count"], Value::Null);
+}
+
+#[test]
+fn a_restored_index_has_folder_sizes_without_the_network() {
+    let server = nested_server();
+    let mut engine = Engine::new();
+    let store = std::rc::Rc::new(std::cell::RefCell::new(MemoryChunkStore::new()));
+    let done = sync(&mut engine, "k", &server, Box::new(Shared(store.clone())));
+    let state = done["state"].as_str().unwrap().to_string();
+
+    // A new tab with the Server unreachable: only the stored Chunks exist.
+    drop(server);
+    let mut fresh = Engine::new();
+    let restored = parse(
+        fresh
+            .restore(
+                "k",
+                "https://nas.example",
+                "home",
+                &state,
+                &mut Shared(store),
+            )
+            .unwrap(),
+    );
+    assert_eq!(restored["status"], "restored");
+    assert_eq!(dir_totals(&fresh, "k"), expected_totals());
+}
+
+#[test]
+fn a_second_sync_recomputes_folder_sizes_for_the_new_index() {
+    let server = nested_server();
+    let mut engine = Engine::new();
+    sync(&mut engine, "k", &server, Box::new(MemoryChunkStore::new()));
+
+    let mut builder = IndexBuilder::new().version(2);
+    builder.add(dir("/r"));
+    builder.add(dir("/r/sub"));
+    builder.add(file("/r/sub/a.dat", 100));
+    let second = server_of(builder);
+    sync(&mut engine, "k", &second, Box::new(MemoryChunkStore::new()));
+    assert_eq!(
+        dir_totals(&engine, "k"),
+        vec![
+            ("/r".into(), json!(100), json!(2)),
+            ("/r/sub".into(), json!(100), json!(1)),
+        ]
+    );
 }

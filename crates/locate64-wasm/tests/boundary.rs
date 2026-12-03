@@ -1,7 +1,11 @@
 //! The JSON boundary of the search-window model, tested natively: the same
 //! functions the `#[wasm_bindgen]` wrappers call.
+use locate64_core::MemoryChunkStore;
 use locate64_wasm::Model;
+use locate64_wasm::sync::Engine;
 use serde_json::{Value, json};
+
+mod common;
 
 const SOURCES: &str = r#"[
     {"id": "media", "server": "srv", "display_name": "Media"},
@@ -568,4 +572,53 @@ fn the_transform_presets_come_from_core_with_their_ids() {
             {"preset": "Custom", "id": null},
         ])
     );
+}
+
+#[test]
+fn local_hits_of_a_synced_index_reach_the_rows_with_folder_size_and_entry_count() {
+    let mut engine = Engine::new();
+    common::sync(
+        &mut engine,
+        "k",
+        &common::nested_server(),
+        Box::new(MemoryChunkStore::new()),
+    );
+    let mut m = Model::new(SOURCES, r#"{"web": true, "local_search": true}"#).unwrap();
+    dispatch(
+        &mut m,
+        json!({"SourceToggled": {"source": "docs", "checked": false}}),
+    );
+    dispatch(
+        &mut m,
+        json!({"SearchLocallyRestored": {"source": "media", "age_secs": 5}}),
+    );
+    dispatch(&mut m, json!({"QueryChanged": "sub"}));
+    let commands = dispatch(&mut m, json!("EnterPressed"));
+    let run = commands
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|c| c.get("RunLocalSearch"))
+        .expect("RunLocalSearch")
+        .clone();
+    let found = common::parse(
+        engine
+            .search("k", "sub", &run["order"].to_string(), 0, None, 10)
+            .unwrap(),
+    );
+    dispatch(
+        &mut m,
+        json!({"LocalHitsReceived": {
+            "generation": run["generation"], "source": "media",
+            "hits": found["hits"], "capped": found["capped"]
+        }}),
+    );
+    let v = view(&m);
+    let rows = v["rows"].as_array().unwrap();
+    let sub = rows
+        .iter()
+        .find(|r| r["hit"]["path"] == "/r/sub")
+        .expect("the directory row");
+    assert_eq!(sub["hit"]["folder_size"], 30);
+    assert_eq!(sub["hit"]["entry_count"], 2);
 }
