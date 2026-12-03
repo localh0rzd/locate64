@@ -8,3 +8,7 @@
 
 - [ ] CI smoke test per OS: clipboard round trip of two paths
 - [ ] Manual checklist per OS: open file, open folder Hit, reveal selects the file
+
+## Comments
+
+- 2026-12-03, maintainer: macOS is out of scope: the NSWorkspace/NSPasteboard implementations and the macOS smoke test and checklist are wontfix. "Per OS" below means Windows only.

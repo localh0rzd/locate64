@@ -26,3 +26,5 @@ Remaining:
 - Arriving icons reset the row/tile models (cheap now that images are cached); a per-row `row_changed` would be finer-grained.
 - `locate64_core::name_extension` is now public (the extension rule of `Hit::ext`), reused for the icon type key.
 - The Windows/macOS `per_file_icon_extensions` lists (`exe ico lnk ...`, `app`) come with their `icon_for`.
+
+- 2026-12-03, maintainer: macOS is out of scope: the NSWorkspace icon backend and its smoke test are wontfix. Only the Windows (SHGetFileInfo) backend remains.

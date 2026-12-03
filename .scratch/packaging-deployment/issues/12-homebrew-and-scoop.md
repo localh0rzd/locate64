@@ -6,5 +6,10 @@
 
 **Status:** ready-for-agent
 
-- [ ] `brew install` and `brew install --cask` work from the tap on macOS CI for a test release
+- [ ] ~~`brew install` and `brew install --cask` work from the tap on macOS CI for a test release
+~~ — wontfix: macOS is out of scope (2026-12-03)
 - [ ] `scoop install` works from the bucket on Windows CI for a test release
+
+## Comments
+
+- 2026-12-03, maintainer: macOS is out of scope: the Homebrew tap (formula and cask) is wontfix. Only the Scoop bucket remains.
