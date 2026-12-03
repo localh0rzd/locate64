@@ -27,7 +27,7 @@ const HIT = {
   rank_class: "prefix",
 };
 
-async function open(contentPermission = true, phone = false) {
+async function open(contentPermission = true, phone = false, hits: object[] = [HIT]) {
   const wasm: any = await import("../src/lib/wasm/locate64_wasm.js");
   wasm.initSync({ module: readFileSync(wasmFile) });
   const platform = buildPlatform({ navigator: { language: "en-US" }, timeZone: "Europe/Berlin", serverName: "Home", contentPermission, phone });
@@ -45,7 +45,7 @@ async function open(contentPermission = true, phone = false) {
       requests.push({ url, body: init?.body ? JSON.parse(init.body as string) : undefined });
       if (url.includes("/preview")) return new Response(JSON.stringify({ kind: "text", text: "hello preview" }), { status: 200 });
       if (url.endsWith("api/v1/search")) {
-        return new Response(JSON.stringify({ result_id: null, offset: 0, hits: [HIT], total: 1, capped: false }), { status: 200 });
+        return new Response(JSON.stringify({ result_id: null, offset: 0, hits, total: hits.length, capped: false }), { status: 200 });
       }
       return new Response("[]", { status: 200 });
     }) as unknown as typeof fetch,
@@ -143,6 +143,27 @@ describe.skipIf(!built)("the search window renders the model's view", () => {
     const download = screen.getByRole("button", { name: "Download" }) as HTMLButtonElement;
     expect(download.disabled).toBe(true);
     expect(download.title).toContain("content");
+  });
+
+  it("hints \"indexed size\" on a Size cell by its Folder size, not by its kind, and labels it for a screen reader", async () => {
+    const dir = { ...HIT, path: "/pics/Beach", name: "Beach", type: "dir", size: null, folder_size: 3 * 1024 * 1024, entry_count: 4 };
+    const file = { ...HIT, path: "/pics/Beach/Beach.jpg", size: 1024 * 1024 };
+    const bare = { ...HIT, path: "/pics/Bare", name: "Bare", type: "dir", size: null, folder_size: null, entry_count: null };
+    const { runTimers } = await open(true, false, [dir, bare, file]);
+    await fireEvent.input(screen.getByLabelText("Search files…"), { target: { value: "beach" } });
+    await runTimers();
+    await waitFor(() => screen.getByText("3.0 MiB"));
+    const cell = (name: string) =>
+      [...document.querySelectorAll<HTMLElement>(".scroller .row")]
+        .find((r) => r.querySelector(".name")?.textContent === name)!
+        .querySelector<HTMLElement>(".cell:has(> .sr-only)")!;
+    expect([dir, bare, file].map((h) => cell(h.name).textContent)).toEqual(["Size: 3.0 MiB indexed size", "Size: ", "Size: 1.0 MiB"]);
+    expect([dir, bare, file].map((h) => cell(h.name).getAttribute("title"))).toEqual(["indexed size", null, null]);
+    // a folder and the file in it count at their own sizes
+    const rowOf = (name: string) => cell(name).closest<HTMLElement>("[role=option]")!;
+    await fireEvent.click(rowOf("Beach"));
+    await fireEvent.click(rowOf("Beach.jpg"), { ctrlKey: true });
+    await waitFor(() => expect(screen.getByText("2 selected, 4.0 MiB")).toBeTruthy());
   });
 
   it("writes a chip value into the Query through the model", async () => {
@@ -312,6 +333,16 @@ describe.skipIf(!built)("the phone layout renders the model's sheets and two-lin
     expect(row.querySelector(".name")?.textContent).toBe("Beach.jpg");
     const date = new Intl.DateTimeFormat("en", { dateStyle: "medium" }).format(new Date(1_700_000_000 * 1000));
     expect(row.querySelector(".second-line")?.textContent).toBe(`/pics/Beach.jpg · 2.0 KiB · ${date}`);
+  });
+
+  it("shows a folder's Folder size in the second line", async () => {
+    const dir = { ...HIT, path: "/pics/Beach", name: "Beach", type: "dir", size: null, folder_size: 3 * 1024 * 1024, entry_count: 4 };
+    const opened = await open(true, true, [dir]);
+    await fireEvent.input(screen.getByLabelText("Search files…"), { target: { value: "beach" } });
+    await opened.runTimers();
+    await waitFor(() => document.querySelector(".row.two-line .second-line")!);
+    const date = new Intl.DateTimeFormat("en", { dateStyle: "medium" }).format(new Date(1_700_000_000 * 1000));
+    expect(document.querySelector(".row.two-line .second-line")?.textContent).toBe(`/pics/Beach · 3.0 MiB · ${date}`);
   });
 
   it("opens Sources and Preview as sheets, one at a time, and Esc closes the open one", async () => {

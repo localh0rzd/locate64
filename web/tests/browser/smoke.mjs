@@ -144,6 +144,20 @@ const checks = {
     await waitContent(page, "the reason", `${preview}.textContent.includes(${q(c.reason)})`);
     report(`${c.name}: says why there is no preview`, true);
   },
+  // A folder's second line on a 375 px wide phone: "path · Folder size · date".
+  async phoneRow(page, c) {
+    await page.send("Emulation.setDeviceMetricsOverride", { width: 375, height: 700, deviceScaleFactor: 1, mobile: true });
+    await page.goto(config.base);
+    await page.waitFor("the Query field", `!!document.querySelector('input[aria-label="Search files…"]')`);
+    await page.eval(`document.querySelector('input[aria-label="Search files…"]').focus()`);
+    await page.type(c.name);
+    // the Thumbnails check before this one left that view mode saved
+    await page.eval(`[...document.querySelectorAll('.segmented button')].find((b) => b.textContent === 'List').click()`);
+    await page.waitFor("the two-line row", `[...document.querySelectorAll('.row.two-line')].some((r) => r.querySelector('.name')?.textContent === ${q(c.name)})`);
+    const line = await page.eval(`[...document.querySelectorAll('.row.two-line')].find((r) => r.querySelector('.name')?.textContent === ${q(c.name)}).querySelector('.second-line').textContent`);
+    report(`${c.name}: phone second line carries the Folder size`, line.includes(c.size), line);
+    await page.send("Emulation.clearDeviceMetricsOverride");
+  },
   async thumbnails(page, c) {
     await page.goto(config.base);
     await page.waitFor("the Query field", `!!document.querySelector('input[aria-label="Search files…"]')`);
@@ -167,7 +181,7 @@ try {
     await signIn(page, session);
     for (const c of session.checks) {
       try {
-        if (c.kind !== "thumbnails") await previewOf(page, c.name);
+        if (c.kind !== "thumbnails" && c.kind !== "phoneRow") await previewOf(page, c.name);
         await checks[c.kind](page, c);
       } catch (e) {
         report(`${c.name} (${c.kind})`, false, String(e.message ?? e).split("\n")[0]);

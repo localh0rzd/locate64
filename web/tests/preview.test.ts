@@ -5,7 +5,10 @@ import { setLanguage } from "../src/lib/i18n.svelte";
 import type { PreviewDescriptor } from "../src/lib/host";
 import type { Row, ViewState } from "../src/lib/types";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  setLanguage("en");
+});
 
 const row = {
   source: "main",
@@ -74,6 +77,30 @@ describe("the Preview pane renders descriptors", () => {
   it("shows the folder summary line", async () => {
     show({ kind: "folder", entry_count: 3, folder_size: 2048 });
     await waitFor(() => expect(screen.getByText("Folder · 3 Entries · 2.0 KiB")).toBeTruthy());
+  });
+
+  it("shows a Hit's own Folder size without asking the Server, which may be unreachable", async () => {
+    const dir = { ...row, hit: { name: "docs", path: "/docs", type: "dir", mtime: 1_700_000_000, folder_size: 2048, entry_count: 1 } } as unknown as Row;
+    let asked = 0;
+    render(Preview, { view: { preview_target: dir, preview_width: 360, phone: false } as unknown as ViewState, send: () => {}, load: async () => (asked++, { kind: "none" }), resolve: (u: string) => u });
+    expect(screen.getByText("Folder · 1 Entry · 2.0 KiB")).toBeTruthy();
+    expect(asked).toBe(0);
+  });
+
+  it("leaves \"Loading…\" when a folder is replaced by a file at the same path", async () => {
+    const dir = { ...row, hit: { name: "x", path: "/x", type: "dir", mtime: 1, folder_size: 2048, entry_count: 1 } } as unknown as Row;
+    const file = { ...row, hit: { name: "x", path: "/x", type: "file", mtime: 1, folder_size: null, entry_count: null }, display: { size: "5 B" } } as unknown as Row;
+    const props = (target: Row) => ({ view: { preview_target: target, preview_width: 360, phone: false } as unknown as ViewState, send: () => {}, load: async () => ({ kind: "text" as const, text: "contents" }), resolve: (u: string) => u });
+    const { rerender } = render(Preview, props(dir));
+    expect(screen.getByText("Folder · 1 Entry · 2.0 KiB")).toBeTruthy();
+    await rerender(props(file));
+    await waitFor(() => expect(screen.getByText("contents")).toBeTruthy());
+  });
+
+  it("shows the folder summary in German", async () => {
+    setLanguage("de");
+    show({ kind: "folder", entry_count: 3, folder_size: 2048 });
+    await waitFor(() => expect(screen.getByText(/^Ordner · 3 Einträge · 2[.,]0 KiB$/)).toBeTruthy());
   });
 
   it("says why there is no preview", async () => {

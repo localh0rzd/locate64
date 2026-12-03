@@ -131,8 +131,6 @@
   }
   function cell_text(row: Row, column: Column): string {
     switch (column) {
-      case "size":
-        return row.display.size;
       case "modified":
         return formatDate(page.language, row.hit.mtime);
       case "created":
@@ -260,6 +258,11 @@
                     <span class="cell name-cell">{@render nameCell(row)}</span>
                   {:else if column === "path"}
                     <span class="cell path-cell" title={row.remapped ? t("ui-published-path", { path: row.hit.path }) : row.path}>{@render marked(row.path, row.path_ranges)}</span>
+                  {:else if column === "size"}
+                    <!-- the hint follows the Folder size the Hit carries, not its kind -->
+                    <span class="cell" title={row.hit.folder_size !== null ? t("ui-indexed-size") : undefined}
+                      ><span class="sr-only">{t("ui-col-size")}:{" "}</span>{row.display.size}{#if row.hit.folder_size !== null}<span class="sr-only">{" "}{t("ui-indexed-size")}</span>{/if}</span
+                    >
                   {:else}
                     <span class="cell">{cell_text(row, column)}</span>
                   {/if}

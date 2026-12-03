@@ -232,6 +232,7 @@ async fn the_preview_pane_renders_each_kind_of_fixture_in_a_browser() {
         json!({"name": "zzfolder", "kind": "folder", "prefix": "Folder · 3 Entries · "}),
         json!({"name": "zzbinary.dat", "kind": "none", "reason": "binary file"}),
         json!({"name": "zzphoto.png", "kind": "thumbnails"}),
+        json!({"name": "zzfolder", "kind": "phoneRow", "size": " · 11 B · "}),
     ];
     if has_video {
         reader.push(json!({"name": "zzclip.webm", "kind": "video", "size": clip_len}));

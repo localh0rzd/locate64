@@ -20,14 +20,19 @@
   } = $props();
 
   const row: Row | null = $derived(view.preview_target);
+  // A Hit that carries a Folder size says its own summary: no fetch (the Server may be unreachable, and the Hit already has the figures of the viewer's own view).
+  const folderHit = $derived(row !== null && row.hit.type === "dir" && row.hit.folder_size !== null && row.hit.entry_count !== null);
   let descriptor = $state<PreviewDescriptor | null>(null);
   let width = $state<number | null>(null);
+  const shown: PreviewDescriptor | null = $derived(
+    folderHit && row ? { kind: "folder", entry_count: row.hit.entry_count ?? 0, folder_size: row.hit.folder_size ?? 0 } : descriptor,
+  );
 
   // Everything but a folder (and an Entry with no bytes to offer) can be downloaded.
   const downloadable = $derived(
-    descriptor !== null &&
-      descriptor.kind !== "folder" &&
-      (descriptor.kind !== "none" || descriptor.reason === "binary" || (descriptor.reason ?? "").startsWith("archive_")),
+    shown !== null &&
+      shown.kind !== "folder" &&
+      (shown.kind !== "none" || shown.reason === "binary" || (shown.reason ?? "").startsWith("archive_")),
   );
   const downloadUrl = $derived(
     row ? resolve(databasePath(row.source, "content", row.hit.path, "&download=1")) : "",
@@ -43,7 +48,7 @@
   const targetKey = $derived(row ? `${row.source}\u0000${row.hit.path}` : null);
   $effect(() => {
     descriptor = null;
-    const target = targetKey === null ? null : untrack(() => view.preview_target);
+    const target = targetKey === null || folderHit ? null : untrack(() => view.preview_target);
     if (!target) return;
     const controller = new AbortController();
     load(target, controller.signal).then((d) => !controller.signal.aborted && (descriptor = d));
@@ -75,27 +80,27 @@
     <p class="preview-meta">
       {#if row.display.size}{row.display.size} · {/if}{formatDate(page.language, row.hit.mtime)}
     </p>
-    {#if descriptor === null}
+    {#if shown === null}
       <p class="muted">{t("ui-preview-loading")}</p>
-    {:else if descriptor.kind === "text"}
-      <pre class="preview-text">{descriptor.text}</pre>
-      {#if descriptor.truncated}<p class="muted">{t("ui-preview-truncated")}</p>{/if}
-    {:else if descriptor.kind === "image" && descriptor.content_url}
-      <img class="preview-image" src={resolve(descriptor.content_url)} alt={row.hit.name} />
-    {:else if descriptor.kind === "pdf" && descriptor.content_url}
-      <PdfViewer url={resolve(descriptor.content_url)} />
-    {:else if descriptor.kind === "audio" && descriptor.content_url}
-      <audio class="preview-media" controls preload="metadata" src={resolve(descriptor.content_url)}></audio>
-    {:else if descriptor.kind === "video" && descriptor.content_url}
+    {:else if shown.kind === "text"}
+      <pre class="preview-text">{shown.text}</pre>
+      {#if shown.truncated}<p class="muted">{t("ui-preview-truncated")}</p>{/if}
+    {:else if shown.kind === "image" && shown.content_url}
+      <img class="preview-image" src={resolve(shown.content_url)} alt={row.hit.name} />
+    {:else if shown.kind === "pdf" && shown.content_url}
+      <PdfViewer url={resolve(shown.content_url)} />
+    {:else if shown.kind === "audio" && shown.content_url}
+      <audio class="preview-media" controls preload="metadata" src={resolve(shown.content_url)}></audio>
+    {:else if shown.kind === "video" && shown.content_url}
       <!-- svelte-ignore a11y_media_has_caption -->
-      <video class="preview-media" controls preload="metadata" src={resolve(descriptor.content_url)}></video>
-    {:else if descriptor.kind === "archive"}
+      <video class="preview-media" controls preload="metadata" src={resolve(shown.content_url)}></video>
+    {:else if shown.kind === "archive"}
       <table class="preview-archive">
         <thead>
           <tr><th>{t("ui-preview-archive-name")}</th><th>{t("ui-preview-archive-size")}</th><th>{t("ui-preview-archive-date")}</th></tr>
         </thead>
         <tbody>
-          {#each descriptor.entries ?? [] as entry}
+          {#each shown.entries ?? [] as entry}
             <tr>
               <td>{entry.name}</td>
               <td>{entry.is_dir ? "" : t("ui-bytes", { size: entry.size })}</td>
@@ -104,14 +109,14 @@
           {/each}
         </tbody>
       </table>
-      {#if descriptor.truncated}
-        <p class="muted">{t(descriptor.remaining_exact === false ? "ui-preview-archive-more-atleast" : "ui-preview-archive-more", { count: descriptor.remaining ?? 0 })}</p>
+      {#if shown.truncated}
+        <p class="muted">{t(shown.remaining_exact === false ? "ui-preview-archive-more-atleast" : "ui-preview-archive-more", { count: shown.remaining ?? 0 })}</p>
       {/if}
-    {:else if descriptor.kind === "folder"}
-      <p class="preview-folder">{t("ui-preview-folder", { count: descriptor.entry_count ?? 0, size: descriptor.folder_size ?? 0 })}</p>
+    {:else if shown.kind === "folder"}
+      <p class="preview-folder">{t("ui-preview-folder", { count: shown.entry_count ?? 0, size: shown.folder_size ?? 0 })}</p>
       <p class="muted">{t("ui-preview-folder-download")}</p>
     {:else}
-      <p class="muted">{reasonText(descriptor.reason, descriptor.retry_after)}</p>
+      <p class="muted">{reasonText(shown.reason, shown.retry_after)}</p>
     {/if}
     {#if downloadable}
       <p><a class="preview-download" href={downloadUrl} download={row.hit.name}>{t("ui-Download")}</a></p>
