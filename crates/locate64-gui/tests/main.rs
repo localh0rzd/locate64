@@ -12,6 +12,7 @@ mod host;
 mod icons;
 mod input;
 mod link_handling;
+mod popups;
 mod preview;
 mod protocol_cli;
 mod protocol_registration;

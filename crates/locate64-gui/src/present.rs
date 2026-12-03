@@ -334,7 +334,10 @@ pub fn cursor_byte(ui: &MainWindow) -> usize {
     usize::try_from(ui.get_query_cursor_byte()).unwrap_or(0)
 }
 
-fn action_data(items: Vec<render::ActionCell>) -> slint::ModelRc<ActionData> {
+fn action_data(
+    current: &slint::ModelRc<ActionData>,
+    items: Vec<render::ActionCell>,
+) -> slint::ModelRc<ActionData> {
     let data: Vec<ActionData> = items
         .into_iter()
         .map(|a| ActionData {
@@ -343,7 +346,7 @@ fn action_data(items: Vec<render::ActionCell>) -> slint::ModelRc<ActionData> {
             tooltip: a.tooltip.into(),
         })
         .collect();
-    slint::ModelRc::new(slint::VecModel::from(data))
+    locate64_gui::rows::sync_model(current, data)
 }
 
 fn saved_data(lines: Vec<SavedLine>) -> slint::ModelRc<SavedLineData> {
@@ -359,7 +362,13 @@ fn saved_data(lines: Vec<SavedLine>) -> slint::ModelRc<SavedLineData> {
     slint::ModelRc::new(slint::VecModel::from(data))
 }
 
-fn sidebar_data(lines: Vec<SidebarLine>) -> slint::ModelRc<SidebarLineData> {
+/// The window's Sources list for `lines`, updated in place: a popup in a row lives only as long as
+/// the row, so the model must not be replaced by an equal one on every render. A popup acts by
+/// its line's index, which stays right because a window's Sources are fixed for its life.
+fn sidebar_data(
+    current: &slint::ModelRc<SidebarLineData>,
+    lines: Vec<SidebarLine>,
+) -> slint::ModelRc<SidebarLineData> {
     let data: Vec<SidebarLineData> = lines
         .into_iter()
         .map(|l| SidebarLineData {
@@ -383,7 +392,9 @@ fn sidebar_data(lines: Vec<SidebarLine>) -> slint::ModelRc<SidebarLineData> {
             can_update_all: l.can_update_all,
         })
         .collect();
-    slint::ModelRc::new(slint::VecModel::from(data))
+    locate64_gui::rows::sync_model_keeping(current, data, |old, new| {
+        new.menu_labels = locate64_gui::rows::same_strings(&old.menu_labels, &new.menu_labels);
+    })
 }
 
 /// Shows the grid of the Thumbnails view for the window's current width.
@@ -407,6 +418,14 @@ fn strings<S: Into<slint::SharedString>>(
 ) -> slint::ModelRc<slint::SharedString> {
     let data: Vec<slint::SharedString> = items.into_iter().map(Into::into).collect();
     slint::ModelRc::new(slint::VecModel::from(data))
+}
+
+/// `strings`, but in the window's current model when it has one: see `sidebar_data`.
+fn synced_strings<S: Into<slint::SharedString>>(
+    current: &slint::ModelRc<slint::SharedString>,
+    items: impl IntoIterator<Item = S>,
+) -> slint::ModelRc<slint::SharedString> {
+    locate64_gui::rows::sync_model(current, items.into_iter().map(Into::into).collect())
 }
 
 /// Shows the content of the Preview pane's Hit: `None` clears it (the Hit
@@ -474,7 +493,7 @@ pub fn render(
     ui.set_show_source_column(view.show_source_column);
     EXTRA_COLUMNS.with(|c| c.set(view.columns.iter().filter(|c| !c.is_default()).count()));
     ui.set_sidebar_collapsed(view.sidebar.collapsed);
-    ui.set_sidebar(sidebar_data(shown.sidebar.clone()));
+    ui.set_sidebar(sidebar_data(&ui.get_sidebar(), shown.sidebar.clone()));
     ui.set_saved_lines(saved_data(saved_lines(
         &view.sidebar.saved_searches,
         view.active_saved_search.as_ref(),
@@ -487,7 +506,10 @@ pub fn render(
             .into(),
     );
     ui.set_can_save(view.can_save);
-    ui.set_save_targets(strings(save_target_labels(&view.save_targets)));
+    ui.set_save_targets(synced_strings(
+        &ui.get_save_targets(),
+        save_target_labels(&view.save_targets),
+    ));
     match view.start_panel.as_ref().map(start_cells) {
         Some(cells) => {
             ui.set_show_start(true);
@@ -503,7 +525,7 @@ pub fn render(
                     })
                     .collect::<Vec<_>>(),
             )));
-            ui.set_start_sources(sidebar_data(cells.sources));
+            ui.set_start_sources(sidebar_data(&ui.get_start_sources(), cells.sources));
         }
         None => ui.set_show_start(false),
     }
@@ -558,7 +580,8 @@ pub fn render(
     ui.set_headers(slint::ModelRc::new(slint::VecModel::from(headers)));
     ui.set_ranked(!has_sort_reset(view.sort));
     ui.set_can_history(view.history_requestable);
-    ui.set_addable_columns(strings(
+    ui.set_addable_columns(synced_strings(
+        &ui.get_addable_columns(),
         shown.addable.iter().copied().map(render::column_label),
     ));
     let chips: Vec<ChipData> = shown
@@ -580,7 +603,10 @@ pub fn render(
     if reset_chip_editing {
         ui.set_editing_chip("".into());
     }
-    ui.set_filter_menu(strings(view.filter_menu.iter().map(|c| c.as_str())));
+    ui.set_filter_menu(synced_strings(
+        &ui.get_filter_menu(),
+        view.filter_menu.iter().map(|c| c.as_str()),
+    ));
     ui.set_chip_notice(
         view.chip_notice
             .as_ref()
@@ -588,8 +614,11 @@ pub fn render(
             .unwrap_or_default()
             .into(),
     );
-    ui.set_actions(action_data(action_cells(&view.actions)));
-    ui.set_context_actions(action_data(action_cells(&view.context_menu)));
+    ui.set_actions(action_data(&ui.get_actions(), action_cells(&view.actions)));
+    ui.set_context_actions(action_data(
+        &ui.get_context_actions(),
+        action_cells(&view.context_menu),
+    ));
     let status = status_line(&view);
     ui.set_status_summary(status.summary.into());
     ui.set_status_selection(status.selection.into());

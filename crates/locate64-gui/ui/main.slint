@@ -373,6 +373,8 @@ component PushButton inherits Rectangle {
             vertical-alignment: center;
         }
     }
+    // The tooltip can change under a resting pointer: the list is updated in place.
+    changed tooltip => { if ta.has-hover { root.hint(root.tooltip); } }
     ta := TouchArea {
         clicked => { if root.enabled { root.clicked(); } }
         changed has-hover => { root.hint(self.has-hover ? root.tooltip : ""); }
@@ -420,6 +422,8 @@ component Header inherits Rectangle {
     }
 }
 
+// A MenuItem made by a `for` inside a PopupWindow: forward its event first and close the popup
+// last. Closing drops the popup, and the rest of the handler is skipped (search-window/22).
 component MenuItem inherits Rectangle {
     in property <string> label;
     in property <bool> enabled: true;
@@ -451,6 +455,8 @@ component MenuItem inherits Rectangle {
         color: root.enabled ? Pal.text : Pal.muted;
         opacity: root.enabled ? 1 : 0.55;
     }
+    // The tooltip can change under a resting pointer: the list is updated in place.
+    changed tooltip => { if ta.has-hover { root.hint(root.tooltip); } }
     ta := TouchArea {
         clicked => { if root.enabled { root.activated(); } }
         changed has-hover => { root.hint(self.has-hover ? root.tooltip : ""); }
@@ -697,7 +703,9 @@ export component MainWindow inherits Window {
     changed list-content-y => { if root.row-hint-y != root.list-content-y { root.row-hint = ""; } }
     // A stale toolbar/sidebar hint can outlive the element that set it.
     changed show-start => { root.hint = ""; }
-    changed actions => { if root.actions.length == 0 { root.hint = ""; } }
+    // Tracks the length: `actions` is updated in place, so its model never changes.
+    property <int> action-count: root.actions.length;
+    changed action-count => { if root.action-count == 0 { root.hint = ""; } }
     /// Name of the chip being edited; empty when none.
     in-out property <string> editing-chip;
     in-out property <length> ctx-x;
@@ -953,9 +961,9 @@ export component MainWindow inherits Window {
                                 for target[j] in root.save-targets : MenuItem {
                                     label: "Save to " + target;
                                     activated => {
-                                        save-popup.close();
                                         root.save-requested(name-input.text, j);
                                         name-input.text = "";
+                                        save-popup.close();
                                     }
                                 }
                             }
@@ -1051,7 +1059,7 @@ export component MainWindow inherits Window {
                             padding: 4px;
                             for name in root.filter-menu : MenuItem {
                                 label: name;
-                                activated => { filter-popup.close(); root.filter-added(name); }
+                                activated => { root.filter-added(name); filter-popup.close(); }
                             }
                         }
                     }
@@ -1145,7 +1153,7 @@ export component MainWindow inherits Window {
                                             padding: 4px;
                                             for item[j] in line.menu-labels : MenuItem {
                                                 label: item;
-                                                activated => { user-popup.close(); root.user-menu-chosen(i, j); }
+                                                activated => { root.user-menu-chosen(i, j); user-popup.close(); }
                                             }
                                         }
                                     }
@@ -1170,7 +1178,7 @@ export component MainWindow inherits Window {
                                             MenuItem {
                                                 label: "Update all";
                                                 enabled: line.can-update-all;
-                                                activated => { all-popup.close(); root.update-all-chosen(); }
+                                                activated => { root.update-all-chosen(); all-popup.close(); }
                                             }
                                         }
                                     }
@@ -1251,12 +1259,12 @@ export component MainWindow inherits Window {
                                             MenuItem {
                                                 label: "Update now";
                                                 enabled: line.can-start;
-                                                activated => { row-popup.close(); root.update-start-chosen(i); }
+                                                activated => { root.update-start-chosen(i); row-popup.close(); }
                                             }
                                             MenuItem {
                                                 label: "Stop";
                                                 enabled: line.can-stop;
-                                                activated => { row-popup.close(); root.update-stop-chosen(i); }
+                                                activated => { root.update-stop-chosen(i); row-popup.close(); }
                                             }
                                         }
                                     }
@@ -1369,7 +1377,7 @@ export component MainWindow inherits Window {
                                 padding: 4px;
                                 for name[i] in root.addable-columns : MenuItem {
                                     label: name;
-                                    activated => { column-popup.close(); root.column-added(i); }
+                                    activated => { root.column-added(i); column-popup.close(); }
                                 }
                             }
                         }
@@ -1949,7 +1957,7 @@ export component MainWindow inherits Window {
                 enabled: a.enabled;
                 tooltip: a.tooltip;
                 hint(t) => { root.hint = t; }
-                activated => { ctx.close(); root.context-action-invoked(i); }
+                activated => { root.context-action-invoked(i); ctx.close(); }
             }
         }
     }
