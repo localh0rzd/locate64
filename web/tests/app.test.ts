@@ -504,3 +504,14 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     });
   });
 });
+
+describe("the sign-in screen after signing out", () => {
+  it("tells what went wrong while signing out, such as local data that could not be deleted", async () => {
+    const SignIn = (await import("../src/components/SignIn.svelte")).default;
+    render(SignIn, { onsubmit: () => {}, failure: null, notice: "Local data could not be deleted" });
+    expect((await screen.findByRole("status")).textContent).toContain("could not be deleted");
+    cleanup();
+    render(SignIn, { onsubmit: () => {}, failure: null });
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+});

@@ -836,6 +836,15 @@ pub enum SearchWindowEvent {
         /// Its health.
         health: SourceHealth,
     },
+    /// The browser's storage for a Source's Synced index has a problem, or
+    /// has none any more (`None`). Web only; shown as a Source-health
+    /// warning. It never changes what is searched.
+    SourceStorageChanged {
+        /// The Source.
+        source: SourceId,
+        /// The problem, if any.
+        problem: Option<StorageProblem>,
+    },
     /// A Server search was answered 401: the session or token is no longer
     /// valid (token and guest Servers alike). The Server did answer, so the
     /// Source is reachable; `ViewState::sign_in_again` says to sign in again.
@@ -1376,6 +1385,35 @@ pub enum SourceHealth {
     Unreachable,
 }
 
+/// Why a Source's Synced index may not survive in the browser's storage
+/// (web only). The host reports it; the window turns it into a Source-health
+/// warning.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub enum StorageProblem {
+    /// The browser refused `navigator.storage.persist()`: the Chunks can be
+    /// evicted under storage pressure.
+    Refused,
+    /// The Chunks or the state of a Synced index that was stored are gone
+    /// (the browser evicted them, or the user cleared site data).
+    Evicted,
+    /// The browser has no usable storage for it (no OPFS: plain http, a
+    /// private window), so nothing can be synced.
+    Unavailable,
+}
+
+impl StorageProblem {
+    /// The status-bar message id for this problem.
+    fn message_id(self) -> &'static str {
+        match self {
+            StorageProblem::Refused => "warning-storage-refused",
+            StorageProblem::Evicted => "warning-storage-evicted",
+            StorageProblem::Unavailable => "warning-storage-unavailable",
+        }
+    }
+}
+
 /// The Hit that stays fixed on screen while a stream inserts Hits.
 struct Anchor {
     hit: Hit,
@@ -1413,6 +1451,9 @@ pub struct SourceRow {
     pub update: UpdateRowView,
     /// Sync progress, 0 to 100, while its Synced index is syncing.
     pub sync_progress: Option<u8>,
+    /// Web only: the storage warning of its Synced index (the browser refused
+    /// persistent storage, evicted the Chunks, or has no storage).
+    pub storage_warning: Option<Message>,
     /// Native only: the sync progress line (`sidebar-syncing`, arg
     /// `percent`) while its Synced index syncs, or `sidebar-sync-failed`
     /// after a sync failed, until the next one runs or ends. Always `None`
@@ -1603,6 +1644,7 @@ struct SourceState {
     /// A local search was started for the current Query and has not answered.
     local_in_flight: bool,
     health: SourceHealth,
+    storage_problem: Option<StorageProblem>,
     last_synced_age_secs: Option<u64>,
     update: UpdateControl,
     sync_progress: Option<u8>,
@@ -1988,6 +2030,7 @@ impl SearchWindow {
                     in_flight_generation: None,
                     local_in_flight: false,
                     health: SourceHealth::Reachable,
+                    storage_problem: None,
                     last_synced_age_secs: None,
                     sync_progress: None,
                     local_sync: web::LocalSync::default(),
@@ -2605,6 +2648,11 @@ impl SearchWindow {
                     if was == SourceHealth::Unreachable && health == SourceHealth::Reachable {
                         self.refresh_source(pos);
                     }
+                }
+            }
+            SearchWindowEvent::SourceStorageChanged { source, problem } => {
+                if let Some(pos) = self.toggle_pos(&source) {
+                    self.sources[pos].storage_problem = problem;
                 }
             }
             SearchWindowEvent::SidebarToggled if self.platform.phone => {
@@ -3848,6 +3896,7 @@ impl SearchWindow {
                 display_name: s.source.display_name.clone(),
                 update: s.update.row_view(),
                 sync_progress: s.sync_progress,
+                storage_warning: self.storage_warning_of(s),
                 sync_line: if self.platform.web {
                     None
                 } else if let Some(percent) = s.sync_progress {
@@ -3911,8 +3960,51 @@ impl SearchWindow {
         self.typed.trim().is_empty() && !self.history.is_empty()
     }
 
-    /// The warning for the checked Sources that are unreachable, if any.
+    /// The storage warning of one Source, if its toggle shows.
+    fn storage_warning_of(&self, state: &SourceState) -> Option<Message> {
+        if !self.has_toggle(state) {
+            return None;
+        }
+        state.storage_problem.map(|p| Message {
+            id: p.message_id(),
+            args: vec![("count", MessageArg::Number(1))],
+        })
+    }
+
+    /// The storage warning for the status bar: the most serious problem of
+    /// the checked Sources (eviction, then no storage, then a refusal), with
+    /// how many Sources have it.
+    fn storage_warning(&self) -> Option<Message> {
+        let worst = [
+            StorageProblem::Evicted,
+            StorageProblem::Unavailable,
+            StorageProblem::Refused,
+        ]
+        .into_iter()
+        .find(|p| {
+            self.sources
+                .iter()
+                .any(|s| s.checked && self.has_toggle(s) && s.storage_problem == Some(*p))
+        })?;
+        let count = self
+            .sources
+            .iter()
+            .filter(|s| s.checked && self.has_toggle(s) && s.storage_problem == Some(worst))
+            .count();
+        Some(Message {
+            id: worst.message_id(),
+            args: vec![("count", MessageArg::Number(count as u64))],
+        })
+    }
+
+    /// The warning for the checked Sources that are unreachable, if any;
+    /// else the storage warning.
     fn warning(&self) -> Option<Message> {
+        self.unreachable_warning()
+            .or_else(|| self.storage_warning())
+    }
+
+    fn unreachable_warning(&self) -> Option<Message> {
         let down: Vec<&SourceState> = self
             .sources
             .iter()

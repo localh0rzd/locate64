@@ -59,6 +59,20 @@ export interface HostDeps {
   onServerEvent?(name: string, data: unknown, now: number): void;
   /** Shared with Settings: an Update end that both models ask a notice for is told once. */
   updateEnds?: UpdateEnds;
+  /**
+   * Local search and sync (the Worker with the OPFS Chunk store). Built with the way to send the model an event; absent
+   * for the Guest, who has nothing to sync. Signing out deletes what it stored for the User.
+   */
+  local?: (send: (event: ModelEvent) => void) => LocalHost;
+}
+
+/** What the Host asks of the local search controller (`LocalSearch`). */
+export interface LocalHost {
+  /** Carries out a sync or local-search command; false when the command is not one. */
+  handle(command: ModelCommand): boolean;
+  /** Deletes everything the signed-in User stored in this browser. Rejects when it cannot in time. */
+  wipe(): Promise<void>;
+  close(): void;
 }
 
 /** What the preview endpoint answers (`GET /api/v1/databases/{db}/preview`), or a stand-in when it cannot. */
@@ -103,6 +117,7 @@ export class Host extends ModelRunner<ModelCommand> {
   private stopWatching: (() => void) | null = null;
   private eventAttempts = 0;
   private eventsFailedShown = false;
+  private local: LocalHost | null;
 
   constructor(
     protected model: Model,
@@ -111,6 +126,7 @@ export class Host extends ModelRunner<ModelCommand> {
   ) {
     super(model);
     this.contentPermission = deps.contentPermission ?? true;
+    this.local = deps.local?.((event) => this.send(event)) ?? null;
   }
 
   /** The current view, with the host's own History highlight. */
@@ -206,6 +222,7 @@ export class Host extends ModelRunner<ModelCommand> {
 
   close(): void {
     this.closed = true;
+    this.local?.close();
     for (const c of this.searches.values()) c.abort();
     this.searches.clear();
     for (const t of this.timers) this.deps.clearTimeout(t);
@@ -457,8 +474,9 @@ export class Host extends ModelRunner<ModelCommand> {
       }
       return this.deps.onNotice({ id: "user-menu-unavailable", args: {} });
     }
-    // File actions, path checks, local search and sync are native or
-    // search-window/20; the model does not emit them for this platform.
+    // Sync and local search go to the Worker; the toggles that make the model emit them are search-window/20. File
+    // actions and path checks are native: the model does not emit them for this platform.
+    this.local?.handle(command);
   }
 
   private download(t: ActionTarget): void {
@@ -549,6 +567,14 @@ export class Host extends ModelRunner<ModelCommand> {
       });
     } catch {
       // the session may still be open on the Server; this page is done with it
+    }
+    // What this User stored in this browser goes with the session. Bounded: a stuck deletion must not keep them signed in.
+    // Only an explicit sign-out deletes: a session that expired keeps its data, which stays under the User's own key.
+    const local = this.local;
+    try {
+      await local?.wipe();
+    } catch {
+      this.deps.onNotice({ id: "local-data-not-deleted", args: {} });
     } finally {
       this.signedOut();
     }

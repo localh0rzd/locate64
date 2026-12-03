@@ -183,6 +183,14 @@ impl Serialize for Order {
     }
 }
 
+impl<'de> Deserialize<'de> for Order {
+    /// What [`Order`]'s `Serialize` writes: `"ranked"` or `{key, direction}`;
+    /// anything else is Ranked.
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Order, D::Error> {
+        Ok(sort_from_json(&Value::deserialize(d)?))
+    }
+}
+
 impl Serialize for ViewSettings {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         view_settings_to_json(self).serialize(s)

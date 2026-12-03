@@ -1,13 +1,23 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
 
-  let { onsubmit, failure }: { onsubmit: (username: string, password: string) => void; failure: { retryAfter: number | null } | null } = $props();
+  let {
+    onsubmit,
+    failure,
+    notice = null,
+  }: {
+    onsubmit: (username: string, password: string) => void;
+    failure: { retryAfter: number | null } | null;
+    /** Something the page has to say after signing out (for example that the local data could not be deleted). */
+    notice?: string | null;
+  } = $props();
   let username = $state("");
   let password = $state("");
 </script>
 
 <main class="card">
   <h1>locate64</h1>
+  {#if notice}<p class="notice" role="status">{notice}</p>{/if}
   <form
     onsubmit={(e) => {
       e.preventDefault();

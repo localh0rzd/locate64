@@ -2,12 +2,16 @@
 //! "search locally" toggle, sync and metered connections (search-window/15).
 use locate64_core::search_window::{
     Header, Language, LanguageChoice, Platform, SearchWindow, SearchWindowCommand as Cmd,
-    SearchWindowEvent as Ev, Source, SourceId, SourceRow, SyncConfirmation, SyncTrigger,
-    UserMenuItem,
+    SearchWindowEvent as Ev, Source, SourceId, SourceRow, StorageProblem, SyncConfirmation,
+    SyncTrigger, UserMenuItem,
 };
 
 fn media() -> SourceId {
     SourceId::new("media")
+}
+
+fn docs() -> SourceId {
+    SourceId::new("docs")
 }
 
 fn web_platform(metered: bool) -> Platform {
@@ -1331,4 +1335,75 @@ fn without_local_search_sync_reports_are_ignored_and_never_fall_back_to_a_synced
             .any(|c| matches!(c, Cmd::RunLocalSearch { .. } | Cmd::SyncSource { .. })),
         "{commands:?}"
     );
+}
+
+// ---- storage problems (export-sync/10) ----
+
+#[test]
+fn a_refused_persist_is_a_source_health_warning() {
+    let mut w = synced(false);
+    assert_eq!(w.view().warning, None);
+    w.send(Ev::SourceStorageChanged {
+        source: media(),
+        problem: Some(StorageProblem::Refused),
+    });
+    let warning = w.view().warning.expect("warning");
+    assert_eq!(warning.id, "warning-storage-refused");
+    assert_eq!(
+        row(&w, &media()).storage_warning.map(|m| m.id),
+        Some("warning-storage-refused")
+    );
+    // Cleared once the problem is gone (a sync stored the Chunks again).
+    w.send(Ev::SourceStorageChanged {
+        source: media(),
+        problem: None,
+    });
+    assert_eq!(w.view().warning, None);
+    assert_eq!(row(&w, &media()).storage_warning, None);
+}
+
+#[test]
+fn eviction_is_a_warning_and_wins_over_a_refusal() {
+    let mut w = synced(false);
+    w.send(Ev::SourceStorageChanged {
+        source: media(),
+        problem: Some(StorageProblem::Refused),
+    });
+    w.send(Ev::SourceStorageChanged {
+        source: docs(),
+        problem: Some(StorageProblem::Evicted),
+    });
+    let warning = w.view().warning.expect("warning");
+    assert_eq!(warning.id, "warning-storage-evicted");
+}
+
+#[test]
+fn unavailable_storage_is_a_warning() {
+    let mut w = synced(false);
+    w.send(Ev::SourceStorageChanged {
+        source: media(),
+        problem: Some(StorageProblem::Unavailable),
+    });
+    assert_eq!(
+        w.view().warning.expect("warning").id,
+        "warning-storage-unavailable"
+    );
+}
+
+#[test]
+fn storage_warnings_ignore_unknown_sources_and_unchecked_ones() {
+    let mut w = synced(false);
+    w.send(Ev::SourceStorageChanged {
+        source: SourceId::new("nope"),
+        problem: Some(StorageProblem::Refused),
+    });
+    assert_eq!(w.view().warning, None);
+}
+
+#[test]
+fn a_guest_has_no_search_locally_toggle() {
+    let mut platform = web_platform(false);
+    platform.viewer = locate64_core::search_window::Viewer::Guest;
+    let w = SearchWindow::new(vec![Source::server("media", "srv", "Media")], platform);
+    assert_eq!(row(&w, &media()).search_locally, None);
 }

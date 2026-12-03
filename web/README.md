@@ -79,6 +79,37 @@ Server fills in). `vite.config.ts` builds with `base: "./"`, no modulepreload
 polyfill and no inlined assets, so `dist/index.html` has no inline script or
 style. Dynamic sizes use `style:` directives (CSSOM), never `style=` markup.
 
+## Synced indexes in the browser (export-sync/10)
+
+`src/lib/local/` syncs a Server Database into the browser's origin-private
+file system (OPFS) and searches it there.
+
+- **Worker** (`worker.ts`): a dedicated Worker holds the wasm `SyncEngine`, the
+  Chunk store over OPFS sync access handles, and the Synced indexes. It starts
+  by probing that the browser hands out sync access handles (`probe.ts`), then
+  loads the wasm; otherwise it tells the page it is `unavailable`. The page
+  talks to it only through `client.ts` (`LocalClient`, typed requests,
+  `protocol.ts`); `controller.ts` (`LocalSearch`) turns the model's sync and
+  local-search commands into calls and the answers into model events.
+- **Layout**: `locate64-sync/<h(server)>/<h(user)>/<h(database)>/chunks/<hash>`
+  for Chunks and `.../state.<seq>` for the saved state (Chunk list, ETag, last
+  synced), where `h` is a hash of the name. Chunks are written and verified
+  first, then the state, then unreferenced Chunks are collected; a tab killed
+  anywhere leaves the previous state with its Chunks or the new one with all of
+  its.
+- **Tabs**: Web Locks (shared per User, exclusive per Database, exclusive for a
+  wipe) keep tabs from touching the same files; a BroadcastChannel
+  (`locate64-sync`) tells other tabs of a wipe or a discard. Sign-out deletes
+  the User's data (bounded: a stuck Worker is ended and the page deletes the
+  files itself). Nothing is read from or put into the HTTP cache.
+- **Tests**: `tests/local-*.test.ts` run the real wasm over a fake OPFS
+  (`tests/local-support.ts`; needs `npm run wasm`). `tests/browser/local-sync.mjs`
+  is a smoke test in a real headless Chrome against a running Server that
+  serves the built app: it starts the built Worker, syncs, restores in a new
+  Worker, discards and signs out. `crates/locate64-server/tests/web_preview.rs`
+  starts it (needs `web/dist` and Chrome; `LOCATE64_REQUIRE_BROWSER=1` and
+  `LOCATE64_REQUIRE_WEB_DIST=1` turn a skip into a failure).
+
 ## The model in the browser (`locate64-wasm`)
 
 All search-window behaviour is the Rust model in `locate64-core`; the browser

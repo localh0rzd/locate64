@@ -14,6 +14,8 @@ export default defineConfig({
       transformIndexHtml: (html) => html.replace("%LOCATE64_BASE_HREF%", "/"),
     },
   ],
+  // The Worker of local search is an ES module (it imports the wasm glue).
+  worker: { format: "es" },
   build: {
     // The CSP forbids inline scripts, styles and data: URLs.
     assetsInlineLimit: 0,

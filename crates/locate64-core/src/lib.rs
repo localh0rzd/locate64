@@ -60,8 +60,8 @@ pub use chunk_http::{
 #[cfg(feature = "native")]
 pub use chunk_sync::sync;
 pub use chunk_sync::{
-    Accepted, ChunkFetcher, ChunkListSource, DEFAULT_GC_GRACE, FetchError, Finished, SyncError,
-    SyncEvent, SyncOptions, SyncPlan, SyncReport, SyncState, collect_garbage,
+    Accepted, ChunkFetcher, ChunkListSource, DEFAULT_GC_GRACE, FetchError, Finished, REPAIR_ROUNDS,
+    SyncError, SyncEvent, SyncOptions, SyncPlan, SyncReport, SyncState, collect_garbage,
 };
 pub use civil::{CivilTime, civil_from_unix};
 pub use config::{

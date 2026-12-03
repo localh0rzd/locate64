@@ -695,6 +695,18 @@ pub fn message_text(message: &Message) -> String {
                 "{count} {sources} unreachable \u{2014} showing Synced index from {age} {unit} ago"
             )
         }
+        "warning-storage-refused" => format!(
+            "{count} {} the browser may delete the stored index",
+            if count == "1" { "Database:" } else { "Databases:" }
+        ),
+        "warning-storage-evicted" => format!(
+            "{count} {} the browser deleted the stored index",
+            if count == "1" { "Database:" } else { "Databases:" }
+        ),
+        "warning-storage-unavailable" => format!(
+            "{count} {} this browser cannot store an index",
+            if count == "1" { "Database:" } else { "Databases:" }
+        ),
         "notice-no-databases" => "No Databases configured".into(),
         "notice-no-source-selected" => "No Source selected".into(),
         "notice-no-hits" => format!("No Hits in {}", arg_text(&message.args, "sources")),

@@ -246,8 +246,14 @@ async fn the_preview_pane_renders_each_kind_of_fixture_in_a_browser() {
         ],
     });
 
-    // the script ends itself after 150 s, so this blocking call cannot hang
-    let (script, config) = (script.clone(), config.to_string());
+    run_script(script, config.to_string()).await;
+}
+
+/// Runs a browser script under node and fails the test with its log unless it
+/// passed; exit code 77 (no Chrome) and a missing node skip unless
+/// `LOCATE64_REQUIRE_BROWSER` is set. The scripts end themselves after 150 s,
+/// so the blocking call cannot hang.
+async fn run_script(script: std::path::PathBuf, config: String) {
     let output = tokio::task::spawn_blocking(move || {
         std::process::Command::new("node")
             .arg(script)
@@ -283,4 +289,59 @@ async fn the_preview_pane_renders_each_kind_of_fixture_in_a_browser() {
     }
     assert!(output.status.success(), "browser smoke test failed:\n{log}");
     eprintln!("{log}");
+}
+
+#[tokio::test]
+async fn the_worker_syncs_a_database_into_opfs_and_searches_it_in_a_browser() {
+    let Some(files) = built_bundle() else { return };
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/tests/browser/local-sync.mjs");
+    let worker = files
+        .iter()
+        .map(|(name, _)| name.trim_start_matches('/'))
+        .find(|name| name.starts_with("assets/worker-") && name.ends_with(".js"))
+        .expect("the bundle has a Worker asset")
+        .to_string();
+
+    let fixtures = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let mut tree = vec![common::dir("/pub", 1)];
+    for name in ["alpha.txt", "alpha-two.txt", "beta.txt", "gamma.txt"] {
+        tree.push(common::file(&format!("/pub/{name}"), 10, 1));
+    }
+    let index = fixtures.path().join("main.l64");
+    std::fs::write(&index, common::bytes_of(tree, None)).unwrap();
+    let seed = Seed {
+        databases: vec![SeedDatabase {
+            name: "main".into(),
+            index_source: Some(index),
+            roots: vec![SeedRoot {
+                scan_path: fixtures.path().to_path_buf(),
+                published_path: "/pub".into(),
+                exclude: vec![],
+                global_exclude: true,
+            }],
+            ..SeedDatabase::default()
+        }],
+        users: vec![
+            user("syncer", Permission::Metadata),
+            user("other", Permission::Metadata),
+        ],
+        ..Seed::default()
+    };
+    let mut options = ServerOptions::new(state.path().to_path_buf(), seed);
+    options.web_app = Some(WebApp::from_files(files));
+    let server = Server::start(options).await.unwrap();
+
+    let config = json!({
+        "base": format!("http://{}/", server.addr()),
+        "user": "syncer",
+        "password": "syncer-pw",
+        "database": "main",
+        "worker": worker,
+        "query": "alpha",
+        "expect": ["alpha.txt", "alpha-two.txt"],
+        "other": "other",
+    });
+    run_script(script, config.to_string()).await;
 }

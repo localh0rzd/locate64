@@ -98,6 +98,8 @@ export interface SourceRow {
   /** Native only: the row offers "Sync now". Always false on the web. */
   can_sync_now: boolean;
   search_locally: unknown;
+  /** The browser's storage for this Database's Synced index has a problem (refused persistence, evicted, unavailable). */
+  storage_warning?: Message | null;
 }
 
 export interface ChipView {
@@ -234,11 +236,12 @@ export type ModelCommand =
   | { DragOut: unknown }
   | { CheckPathsExist: unknown }
   | { LookUpExportSize: unknown }
-  | { SyncSource: unknown }
-  | { SyncNow: unknown }
-  | { CancelSync: unknown }
-  | { DiscardSyncedIndex: unknown }
-  | { RunLocalSearch: unknown };
+  // Sync and local search: carried out by `LocalSearch` (the model emits them only for a Platform with `local_search`).
+  | { SyncSource: { source: string; trigger: "Manual" | "Automatic" } }
+  | { SyncNow: { source: string } }
+  | { CancelSync: { source: string } }
+  | { DiscardSyncedIndex: { source: string } }
+  | { RunLocalSearch: { generation: number; source: string; query: string; order: Order } };
 
 export interface Model {
   dispatch(eventJson: string): string;

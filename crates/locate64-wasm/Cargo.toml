@@ -19,3 +19,7 @@ wasm-bindgen = "0.2.130"
 [[test]]
 name = "boundary"
 path = "tests/boundary.rs"
+
+[[test]]
+name = "sync"
+path = "tests/sync.rs"

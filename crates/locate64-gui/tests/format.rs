@@ -537,3 +537,20 @@ fn every_sync_error_message_has_english_text() {
     });
     assert!(text.contains('7') && text.contains("newer"), "{text}");
 }
+
+#[test]
+fn every_storage_warning_message_has_english_text() {
+    use locate64_core::{Message, MessageArg};
+    for id in [
+        "warning-storage-refused",
+        "warning-storage-evicted",
+        "warning-storage-unavailable",
+    ] {
+        let text = message_text(&Message {
+            id,
+            args: vec![("count", MessageArg::Number(2))],
+        });
+        assert_ne!(text, id, "{id}");
+        assert!(text.starts_with("2 Databases"), "{text}");
+    }
+}

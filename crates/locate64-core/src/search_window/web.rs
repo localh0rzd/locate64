@@ -171,8 +171,12 @@ impl SearchWindow {
 
     /// Whether a Source has a "search locally" toggle: web only, for a
     /// Server's Databases, when the host supports local search.
-    fn has_toggle(&self, state: &SourceState) -> bool {
-        self.platform.web && self.platform.local_search && state.source.kind == SourceKind::Server
+    pub(super) fn has_toggle(&self, state: &SourceState) -> bool {
+        self.platform.web
+            && self.platform.local_search
+            && state.source.kind == SourceKind::Server
+            // The Guest has no account, so no Export sync.
+            && !self.platform.viewer.is_guest()
     }
 
     /// The toggle of a Source's row.
@@ -182,7 +186,7 @@ impl SearchWindow {
     }
 
     /// The position of a Source that has a "search locally" toggle.
-    fn toggle_pos(&self, source: &SourceId) -> Option<usize> {
+    pub(super) fn toggle_pos(&self, source: &SourceId) -> Option<usize> {
         let pos = self.position_of(source)?;
         self.has_toggle(&self.sources[pos]).then_some(pos)
     }

@@ -20,7 +20,7 @@ use std::time::Duration;
 /// How often a Chunk that fails verification is fetched before the sync gives up.
 const FETCH_ATTEMPTS: usize = 3;
 /// How many times one sync repairs stored Chunks that went bad before it gives up.
-const REPAIR_ROUNDS: usize = 2;
+pub const REPAIR_ROUNDS: usize = 2;
 /// How long a Chunk must have been untouched before [`collect_garbage`] may
 /// remove it (see there).
 pub const DEFAULT_GC_GRACE: Duration = Duration::from_secs(3600);

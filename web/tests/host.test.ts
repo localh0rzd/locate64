@@ -209,6 +209,57 @@ describe("Host commands", () => {
     expect(t.deps.onSignedOut).toHaveBeenCalled();
   });
 
+  it("deletes what the User stored locally on an explicit sign-out, before the page signs out", async () => {
+    const order: string[] = [];
+    const wipe = vi.fn(async () => void order.push("wiped"));
+    const t = setup((e) => (e === "Opened" ? [{ UserMenuAction: { item: "SignOut", server: null } }] : []), {
+      local: () => ({ handle: () => false, wipe, close: () => {} }),
+      onSignedOut: vi.fn(() => void order.push("signed-out")),
+    });
+    t.host.send("Opened");
+    await flush();
+    expect(order).toEqual(["wiped", "signed-out"]);
+  });
+
+  it("signs out even when the local data cannot be deleted, and says so", async () => {
+    const t = setup((e) => (e === "Opened" ? [{ UserMenuAction: { item: "SignOut", server: null } }] : []), {
+      local: () => ({ handle: () => false, wipe: () => Promise.reject(new Error("wipe-timeout")), close: () => {} }),
+    });
+    t.host.send("Opened");
+    await flush();
+    expect(t.deps.onNotice).toHaveBeenCalledWith({ id: "local-data-not-deleted", args: {} });
+    expect(t.deps.onSignedOut).toHaveBeenCalled();
+  });
+
+  it("keeps the local data when the session simply ends (a 401), and closes the controller", async () => {
+    const wipe = vi.fn(async () => {});
+    const close = vi.fn();
+    const t = setup(() => [], {
+      fetch: (async () => new Response("", { status: 401 })) as unknown as typeof fetch,
+      local: () => ({ handle: () => false, wipe, close }),
+    });
+    t.host.start({ admin: false, username: "alice" });
+    await flush();
+    expect(t.deps.onSignedOut).toHaveBeenCalled();
+    expect(wipe).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalled();
+  });
+
+  it("hands the sync and local-search commands to the local controller, with a way to answer the model", () => {
+    const handled: unknown[] = [];
+    let answer!: (e: unknown) => void;
+    const t = setup((e) => (e === "Opened" ? [{ SyncSource: { source: "home", trigger: "Manual" } }] : []), {
+      local: (send) => {
+        answer = send as never;
+        return { handle: (c) => (handled.push(c), true), wipe: async () => {}, close: () => {} };
+      },
+    });
+    t.host.send("Opened");
+    expect(handled).toEqual([{ SyncSource: { source: "home", trigger: "Manual" } }]);
+    answer({ SyncFinished: { source: "home" } });
+    expect(t.model.events.at(-1)).toEqual({ SyncFinished: { source: "home" } });
+  });
+
   it("opens the settings page for the User menu's API tokens and Saved searches items, and says so when it cannot", () => {
     const onOpenSettings = vi.fn();
     const t = setup(

@@ -44,11 +44,13 @@ describe("buildPlatform", () => {
     expect(p.language).toBe("de");
   });
 
-  it("treats Data Saver and 2G-class connections as metered, and a missing API as not", () => {
+  it("treats Data Saver and 2G and 3G connections as metered, and a missing API as not", () => {
     expect(isMetered({ connection: { saveData: true } })).toBe(true);
     expect(isMetered({ connection: { effectiveType: "2g" } })).toBe(true);
     expect(isMetered({ connection: { effectiveType: "slow-2g" } })).toBe(true);
-    expect(isMetered({ connection: { effectiveType: "3g" } })).toBe(false);
+    expect(isMetered({ connection: { effectiveType: "3g" } })).toBe(true);
+    expect(isMetered({ connection: { effectiveType: "4g" } })).toBe(false);
+    expect(isMetered({ connection: { saveData: false, effectiveType: "4g" } })).toBe(false);
     expect(isMetered({})).toBe(false);
   });
 });

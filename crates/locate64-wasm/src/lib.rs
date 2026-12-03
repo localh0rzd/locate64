@@ -9,6 +9,9 @@
 //! The logic is [`Model`], plain Rust that tests call natively;
 //! [`SearchWindowModel`] is the `wasm-bindgen` wrapper around it.
 
+pub mod sync;
+mod sync_js;
+
 use locate64_core::search_window::{
     Platform, SearchWindow, SearchWindowCommand, SearchWindowEvent, Source,
 };

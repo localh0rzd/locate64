@@ -10,6 +10,7 @@
   import { AdminResponses } from "./lib/admin-responses";
   import { SettingsHost } from "./lib/settings-host";
   import { PHONE_QUERY, buildPlatform, buildSettingsPlatform, isMetered } from "./lib/platform";
+  import { localFor } from "./lib/local/browser";
   import { LocalState } from "./lib/storage";
   import type { Message, SettingsViewState, TransformPresetChoice, ViewState } from "./lib/types";
   import { createModel, createSettingsModel, loadTransformPresets } from "./lib/wasm";
@@ -190,6 +191,7 @@
           };
         },
         updateEnds,
+        local: localFor(base, session.username, platform.time_zone),
         onServerEvent(name, data, now) {
           const event = settingsEventFor(name, data, server, now);
           if (event) settingsHost?.send(event);
@@ -302,7 +304,7 @@
     <button type="button" onclick={boot}>{t("ui-retry")}</button>
   </main>
 {:else if screen === "sign-in"}
-  <SignIn onsubmit={submit} failure={signInFailure} />
+  <SignIn onsubmit={submit} failure={signInFailure} notice={notice?.text ?? null} />
 {:else if screen === "link-invalid"}
   <LinkInvalid />
 {:else if onSettings && settingsView && settingsHost}

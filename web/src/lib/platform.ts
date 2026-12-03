@@ -10,10 +10,10 @@ export function languageFromTag(tag: string | undefined): Language {
   return tag?.toLowerCase().split("-")[0] === "de" ? "de" : "en";
 }
 
-/** Data Saver on, or a 2G-class connection: the model never starts a sync by itself then. */
+/** Data Saver on, or a 2G or 3G connection: the model never starts a sync by itself then. */
 export function isMetered(nav: NavigatorLike): boolean {
   const c = nav.connection;
-  return !!c && (c.saveData === true || c.effectiveType === "slow-2g" || c.effectiveType === "2g");
+  return !!c && (c.saveData === true || c.effectiveType === "slow-2g" || c.effectiveType === "2g" || c.effectiveType === "3g");
 }
 
 /** Screens up to this width (CSS pixels) get the phone layout. */
