@@ -87,6 +87,14 @@ pub mod command_line {
     use super::*;
     use std::process::Command;
 
+    /// Follows the OS theme by polling the command line tool every 2 s.
+    // TODO(desktop-integration/10): polling is a stopgap. Windows:
+    // RegNotifyChangeKeyValue on the Personalize key (or WM_SETTINGCHANGE);
+    // macOS: observe AppleInterfaceThemeChangedNotification.
+    pub fn watch_theme(on_change: Box<dyn Fn(ColorScheme) + Send>) {
+        poll_theme(Duration::from_secs(2), || true, theme, on_change);
+    }
+
     fn stdout(program: &str, args: &[&str]) -> Option<String> {
         let mut command = Command::new(program);
         command.args(args);

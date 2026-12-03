@@ -41,3 +41,4 @@ Neither has the `Skill` tool, so they can't pull in other skills mid-run.
 
 - `scripts/cargo-dirs.sh` and `scripts/stale-guard.sh` need Linux (`/proc`, `setsid`, a RAM-backed `/tmp`). On Windows the orchestrator gives both cargo variables the one on-disk directory `C:/Users/<user>/.cache/locate64-tickets/target-win`, and subagents wrap commands in `timeout` instead of the stale guard.
 - Tests ignored on Windows cite the ticket that owns the gap (`#[cfg_attr(windows, ignore = "<feature>/<NN> ...")]`); test-only portability gaps cite `windows-support/02`.
+- The Windows machine is the user's live desktop. Subagents do not open files, folders, URLs or apps there (Notepad, Explorer, the browser) unless the orchestrator asks for that run; such tests stay `#[ignore]`d. The GUI may be started for a by-hand check, but it is closed afterwards.

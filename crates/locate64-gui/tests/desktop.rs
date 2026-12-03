@@ -309,6 +309,109 @@ fn linux_clipboard_round_trip_where_a_display_is_available() {
     drop(platform);
 }
 
+/// The clipboard's `CF_UNICODETEXT` read with the raw API: `Ok(None)` when
+/// there is no text on it, `Err` when the clipboard cannot be opened at all.
+#[cfg(windows)]
+fn read_clipboard_text() -> Result<Option<String>, String> {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, OpenClipboard,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+    // SAFETY: the handle comes from the clipboard while it is open, and the
+    // text is copied out before it is unlocked and the clipboard closed.
+    unsafe {
+        // Another program may hold the clipboard for a moment; mirrors `set_clipboard_text`.
+        let mut opened = false;
+        for _ in 0..50 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if !opened {
+            return Err("the clipboard cannot be opened".into());
+        }
+        let handle = GetClipboardData(CF_UNICODETEXT as u32);
+        let text = if handle.is_null() {
+            None
+        } else {
+            let ptr = GlobalLock(handle) as *const u16;
+            if ptr.is_null() {
+                None
+            } else {
+                let mut len = 0;
+                while *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                GlobalUnlock(handle);
+                Some(text)
+            }
+        };
+        CloseClipboard();
+        Ok(text)
+    }
+}
+
+/// Smoke test: a real clipboard round trip. It runs on the user's desktop
+/// when run by hand, so it puts back the text that was on the clipboard
+/// (other formats, such as images or files, are not restored). Where the
+/// clipboard cannot be opened at all (no interactive session) it skips.
+#[cfg(windows)]
+#[test]
+fn windows_clipboard_round_trip_of_two_paths() {
+    use locate64_gui::desktop::WindowsPlatform;
+    let saved = match read_clipboard_text() {
+        Ok(saved) => saved,
+        Err(why) => return eprintln!("skipped: {why}"),
+    };
+    let platform = WindowsPlatform;
+    let copied = platform.copy_paths("C:\\locate64-smoke\\one.txt\nC:\\locate64-smoke\\two.txt");
+    // One line per path, Windows line breaks.
+    let read = read_clipboard_text();
+    if let Some(text) = saved {
+        platform.copy_paths(&text).unwrap();
+    }
+    copied.unwrap();
+    assert_eq!(
+        read.unwrap().as_deref(),
+        Some("C:\\locate64-smoke\\one.txt\r\nC:\\locate64-smoke\\two.txt")
+    );
+}
+
+/// By hand: opens the default browser.
+#[cfg(windows)]
+#[test]
+#[ignore = "opens the browser: run by hand with --ignored"]
+fn windows_open_url_launches_the_browser() {
+    use locate64_gui::desktop::WindowsPlatform;
+    assert_eq!(WindowsPlatform.open_url("https://example.com/"), Ok(()));
+}
+
+/// By hand: opens a Notepad (or other editor) window and Explorer windows.
+#[cfg(windows)]
+#[test]
+#[ignore = "opens real windows: run by hand with --ignored"]
+fn windows_open_and_reveal_launch_without_error() {
+    use locate64_gui::desktop::WindowsPlatform;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("locate64-note.txt");
+    let other = dir.path().join("locate64-other.txt");
+    std::fs::write(&file, "hello").unwrap();
+    std::fs::write(&other, "hello").unwrap();
+    let platform = WindowsPlatform;
+    assert_eq!(platform.open(std::slice::from_ref(&file)), Ok(()));
+    assert_eq!(platform.open(&[dir.path().to_path_buf()]), Ok(()));
+    assert_eq!(platform.reveal(&[file, other]), Ok(()));
+    assert_eq!(
+        platform.open(&[dir.path().join("gone.txt")]),
+        Err(PlatformError::NotFound)
+    );
+    std::thread::sleep(std::time::Duration::from_secs(5));
+}
+
 #[test]
 fn copy_path_of_a_remapped_and_an_unmapped_hit_gives_one_path_per_line() {
     use locate64_core::search_window::{

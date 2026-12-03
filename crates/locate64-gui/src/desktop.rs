@@ -16,18 +16,24 @@ mod linux_handlers;
 pub mod os_appearance;
 #[cfg(target_os = "linux")]
 pub use linux::LinuxPlatform;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::WindowsPlatform;
 
-/// The platform of the running OS. Only Linux is implemented so far
-/// (desktop-integration/02 adds Windows and macOS).
+/// The platform of the running OS. Linux and Windows are implemented; macOS
+/// is not planned (desktop-integration/02).
 #[cfg(target_os = "linux")]
 pub type NativePlatform = LinuxPlatform;
+#[cfg(windows)]
+pub type NativePlatform = WindowsPlatform;
 /// The platform of the running OS: every call fails until it is implemented.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub type NativePlatform = Unsupported;
 
 /// The platform on OSes without file, clipboard or URL commands yet: those
-/// calls fail. Its theme and locale do work (command line tools, see
-/// `os_appearance::command_line`).
+/// calls fail. On macOS its theme and locale come from the command line
+/// tools; elsewhere the locale comes from the environment.
 #[derive(Default)]
 pub struct Unsupported;
 
@@ -41,24 +47,16 @@ impl DesktopPlatform for Unsupported {
     fn copy_paths(&self, _: &str) -> Result<(), PlatformError> {
         Err(PlatformError::Failed)
     }
-    // Windows and macOS: theme and locale through the OS's command line tools.
-    #[cfg(any(windows, target_os = "macos"))]
+    // macOS: theme and locale through the OS's command line tools.
+    #[cfg(target_os = "macos")]
     fn watch_theme(&self, on_change: Box<dyn Fn(ColorScheme) + Send>) {
-        // TODO: polling is a stopgap. Windows: RegNotifyChangeKeyValue on the
-        // Personalize key (or WM_SETTINGCHANGE); macOS: observe
-        // AppleInterfaceThemeChangedNotification.
-        os_appearance::poll_theme(
-            std::time::Duration::from_secs(2),
-            || true,
-            os_appearance::command_line::theme,
-            on_change,
-        );
+        os_appearance::command_line::watch_theme(on_change);
     }
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     fn locale(&self) -> Option<String> {
         os_appearance::command_line::locale()
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     fn locale(&self) -> Option<String> {
         os_appearance::locale_from_env()
     }
@@ -180,12 +178,13 @@ pub trait DesktopPlatform {
     }
     /// The applications the OS registers for one file, the default marked.
     /// A platform without an implementation knows none.
-    // TODO(desktop-integration/02): Windows (`SHAssocEnumHandlers`) and
+    // TODO(desktop-integration/11): Windows (`SHAssocEnumHandlers`) and
     // macOS (`LSCopyApplicationURLsForURL`).
     fn handlers_of(&self, _path: &Path) -> Result<Vec<Handler>, PlatformError> {
         Ok(Vec::new())
     }
     /// Opens every path with `handler` (one of `handlers_of` for them).
+    // TODO(desktop-integration/11): Windows.
     fn open_with(&self, _handler: &Handler, _paths: &[PathBuf]) -> Result<(), PlatformError> {
         Err(PlatformError::Failed)
     }
@@ -195,6 +194,7 @@ pub trait DesktopPlatform {
     }
     /// The OS's own "choose an application" picker for `path`; the OS opens
     /// the file with the choice.
+    // TODO(desktop-integration/11): Windows.
     fn system_open_with_dialog(&self, _path: &Path) -> Result<(), PlatformError> {
         Err(PlatformError::Failed)
     }
@@ -224,7 +224,7 @@ pub trait DesktopPlatform {
     /// Opens an `http(s)` URL in the system's default browser; returns once
     /// the browser has been launched. A platform without an implementation
     /// fails.
-    // TODO(desktop-integration/02): Windows and macOS.
+    // Windows: see `WindowsPlatform`. macOS: not planned (desktop-integration/02).
     fn open_url(&self, _url: &str) -> Result<(), PlatformError> {
         Err(PlatformError::Failed)
     }
