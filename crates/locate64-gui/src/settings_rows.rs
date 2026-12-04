@@ -2,14 +2,16 @@
 //! keeps text fields alive across edits (see `rows::sync_rows`); each line
 //! remembers what it stands for, so a control on it becomes a model event.
 
-use crate::format::{last_update_text, message_text, more_errors_text};
+use crate::format::{
+    last_update_text, message_text, more_errors_text, transform_choice_labels, transform_index,
+};
 use crate::views::{StopStep, confirmed_stop_if, stop_decision};
-use locate64_core::UpdateField;
 use locate64_core::search_window::UpdateRowView;
 use locate64_core::settings_window::{
     DatabaseRowId, ExcludePreset, FieldId, Message, RootRowId, SettingsWindowEvent as Ev,
     UpdateView, ViewState,
 };
+use locate64_core::{TransformPreset, UpdateField};
 
 /// What a line shows. The numbers are the `kind` the Slint list switches on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +38,8 @@ pub enum LineKind {
     RootGlobal = 9,
     /// A Database's Update now / Stop and its Update progress.
     UpdateTools = 10,
+    /// A Database's Transform choice, its custom ID and the notice.
+    Transform = 11,
 }
 
 /// What a line stands for in the model.
@@ -52,6 +56,7 @@ pub enum RowRef {
     GlobalTools,
     RootGlobal(RootRowId),
     UpdateTools(DatabaseRowId),
+    Transform(DatabaseRowId),
 }
 
 /// The text of one line.
@@ -74,6 +79,14 @@ pub struct Line {
     pub update_all_enabled: bool,
     /// On an Update line: the Database's Update controls and progress.
     pub update: Option<UpdateBlock>,
+    /// On a Transform line: the index of the chosen preset in `presets`.
+    pub choice: usize,
+    /// On a Transform line: the Transforms the model offers, in order.
+    pub presets: Vec<TransformPreset>,
+    /// On a Transform line: their labels.
+    pub choices: Vec<String>,
+    /// On a Transform line: the custom ID field (in `text`) is shown.
+    pub custom_id_shown: bool,
 }
 
 /// What the Update line of a Database shows.
@@ -213,6 +226,10 @@ fn line(kind: LineKind) -> Line {
         global_exclude: false,
         update_all_enabled: false,
         update: None,
+        choice: 0,
+        presets: Vec::new(),
+        choices: Vec::new(),
+        custom_id_shown: false,
     }
 }
 
@@ -296,6 +313,19 @@ pub fn lines(view: &ViewState) -> Vec<(RowRef, Line)> {
             out.push((RowRef::RootTools(root.id), line(LineKind::RootTools)));
         }
         out.push((
+            RowRef::Transform(db.id),
+            Line {
+                text: db.transform_custom_id.clone(),
+                error: text(&db.transform_error),
+                note: text(&db.transform_notice),
+                choice: transform_index(&db.transform_choices, db.transform),
+                presets: db.transform_choices.clone(),
+                choices: transform_choice_labels(&db.transform_choices),
+                custom_id_shown: db.transform == TransformPreset::Custom,
+                ..line(LineKind::Transform)
+            },
+        ));
+        out.push((
             RowRef::DatabaseTools(db.id),
             Line {
                 note: text(&db.one_filesystem_warning),
@@ -323,6 +353,7 @@ impl RowRef {
             RowRef::ScanPath(r) => FieldId::ScanPath(r),
             RowRef::PublishedPath(r) => FieldId::PublishedPath(r),
             RowRef::Exclude(r, i) => FieldId::Exclude(r, i),
+            RowRef::Transform(d) => FieldId::TransformId(d),
             RowRef::GlobalTools => return Some(Ev::GlobalExcludeTextEdited { text: value }),
             _ => return None,
         };
@@ -432,6 +463,18 @@ impl RowRef {
                 Some(Ev::AddRootByPickingRequested { database })
             }
             RowRef::DatabaseTools(database) => Some(Ev::AddRoot { database }),
+            _ => None,
+        }
+    }
+
+    /// The `index`th Transform choice was picked on a Transform `line`: one of the
+    /// presets the model offered there.
+    pub fn transform_chosen(self, line: &Line, index: usize) -> Option<Ev> {
+        match self {
+            RowRef::Transform(database) => Some(Ev::TransformChosen {
+                database,
+                choice: *line.presets.get(index)?,
+            }),
             _ => None,
         }
     }

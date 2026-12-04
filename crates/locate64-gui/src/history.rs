@@ -45,6 +45,14 @@ impl HistoryFile {
         queries
     }
 
+    /// Deletes every stored Query. No file is no History: not an error.
+    pub fn clear(&self) -> std::io::Result<()> {
+        match std::fs::remove_file(&self.path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     /// Adds `query` as the most recent entry: an equal entry is removed and
     /// only the last `limit` are kept. A Query that spans lines
     /// cannot be stored and is skipped. The file is replaced atomically.
@@ -61,4 +69,15 @@ impl HistoryFile {
         text.push('\n');
         write_atomic(&self.path, text.as_bytes())
     }
+}
+
+/// Clears the History file, then runs `forget` (the open search window drops its own copy).
+/// If the file cannot be cleared `forget` does not run, so the window keeps what is still
+/// stored, and the reason is returned.
+// TODO(fluent)
+pub fn clear_history(file: &HistoryFile, forget: impl FnOnce()) -> Result<(), String> {
+    file.clear()
+        .map_err(|e| format!("The History could not be cleared: {e}"))?;
+    forget();
+    Ok(())
 }

@@ -63,3 +63,9 @@ pub fn same_strings(
         new.clone()
     }
 }
+
+/// A list model of `items` for a `[string]` property.
+pub fn strings<S: Into<SharedString>>(items: impl IntoIterator<Item = S>) -> ModelRc<SharedString> {
+    let data: Vec<SharedString> = items.into_iter().map(Into::into).collect();
+    ModelRc::new(VecModel::from(data))
+}

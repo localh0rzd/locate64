@@ -4,9 +4,9 @@
 use crate::{
     AccessAct as UiAccessAct, AccessKind as UiAccessKind, AccessLineData, AdminAct,
     AdminKind as UiAdminKind, AdminLineData, CredAct as UiCredAct, CredKind as UiCredKind,
-    CredLineData, LineKind as UiKind, Preset, ServerRowData, SettingsLine, SettingsWindow,
-    SignInLinkDialog, SyncAct as UiSyncAct, SyncKind as UiSyncKind, SyncLineData, UpdateFieldData,
-    UserAct as UiUserAct, UserKind as UiUserKind, UserLineData,
+    CredLineData, LineKind as UiKind, MountLimitData, Preset, ServerRowData, SettingsLine,
+    SettingsWindow, SignInLinkDialog, SyncAct as UiSyncAct, SyncKind as UiSyncKind, SyncLineData,
+    UpdateFieldData, UserAct as UiUserAct, UserKind as UiUserKind, UserLineData,
 };
 use locate64_core::settings_window::{
     self as model, ExcludePreset, Platform, Secret, SettingsWindowCommand,
@@ -18,7 +18,8 @@ use locate64_gui::format::{
     STOP_CONFIRM_TEXT, STOP_KEEP_TEXT, connection_text, database_removal_prompt, message_text,
     remove_prompt, server_title, sign_in_button_text, stop_prompt,
 };
-use locate64_gui::rows::sync_rows;
+use locate64_gui::history::{HistoryFile, clear_history};
+use locate64_gui::rows::{strings, sync_rows};
 use locate64_gui::secrets::SecretStore;
 use locate64_gui::server::HttpTransport;
 use locate64_gui::settings::{NativeFolderDialog, SettingsHost, device_name, read_config_text};
@@ -26,6 +27,10 @@ use locate64_gui::settings_access_rows::{AccessAct, AccessKind, AccessLine, Acce
 use locate64_gui::settings_admin_rows::{Act, AdminKind, AdminLine, AdminRef, AdminUi};
 use locate64_gui::settings_credentials_rows::{
     CredAct, CredKind, CredLine, CredRef, CredentialsUi,
+};
+use locate64_gui::settings_prefs_rows::{
+    block as prefs_block, clear_confirmed_event, language_chosen, language_labels,
+    sso_cancel_event, sso_start_event, sso_waiting_text, theme_chosen, theme_labels,
 };
 use locate64_gui::settings_rows::{
     Line, LineKind, RowRef, UpdateBlock, confirmed_stop, lines, stop_step,
@@ -55,12 +60,20 @@ pub struct Environment {
     pub config_path: PathBuf,
     /// Where the Index files are, for deleting a removed Database's.
     pub data_dir: PathBuf,
+    /// The directory of the config file, where the History file is (as in `main.rs`).
+    pub config_dir: PathBuf,
     pub secrets: Arc<SecretStore>,
     /// Tells the user why Settings did not open.
-    pub notify: Box<dyn Fn(String)>,
+    pub notify: Rc<dyn Fn(String)>,
+    /// The History file was cleared: the search window drops its copy of History.
+    pub history_cleared: Rc<dyn Fn()>,
 }
 
 struct Open {
+    /// The History file, for Clear History.
+    history: HistoryFile,
+    history_cleared: Rc<dyn Fn()>,
+    notify: Rc<dyn Fn(String)>,
     generation: u64,
     model: model::SettingsWindow,
     host: Arc<SettingsHost>,
@@ -277,6 +290,9 @@ pub fn open(env: &Environment) {
         Ok(ui) => ui,
         Err(e) => return refuse(e.to_string()),
     };
+    // the fixed choosers of Appearance, set once
+    ui.set_theme_choices(strings(theme_labels()));
+    ui.set_language_choices(strings(language_labels()));
     let lines = Rc::new(VecModel::default());
     let servers = Rc::new(VecModel::default());
     ui.set_lines(lines.clone().into());
@@ -320,6 +336,9 @@ pub fn open(env: &Environment) {
     );
     OPEN.with(|o| {
         *o.borrow_mut() = Some(Open {
+            history: HistoryFile::in_dir(&env.config_dir),
+            history_cleared: env.history_cleared.clone(),
+            notify: env.notify.clone(),
             generation,
             model,
             host,
@@ -464,6 +483,36 @@ fn wire(ui: &SettingsWindow) {
     ui.on_root_global(|i, value| line_event(i, |r| r.root_global(value)));
     ui.on_add_root(|i, by_picking| line_event(i, |r| r.add_root(by_picking)));
     ui.on_one_filesystem(|i, value| line_event(i, |r| r.one_filesystem(value)));
+    ui.on_theme_chosen(|i| dispatch(usize::try_from(i).ok().and_then(theme_chosen)));
+    ui.on_language_chosen(|i| dispatch(usize::try_from(i).ok().and_then(language_chosen)));
+    ui.on_history_limit_edited(|t| dispatch(Some(Ev::HistoryLimitEdited(t.into()))));
+    ui.on_history_limit_committed(|| dispatch(Some(Ev::HistoryLimitCommitted)));
+    ui.on_history_clear(|| dispatch(Some(Ev::HistoryClearRequested)));
+    ui.on_history_clear_answered(|yes| dispatch(Some(clear_confirmed_event(yes))));
+    ui.on_slow_link_toggled(|on| dispatch(Some(Ev::ThumbnailSlowLinkToggled(on))));
+    ui.on_network_limit_edited(|t| dispatch(Some(Ev::ThumbnailNetworkLimitEdited(t.into()))));
+    ui.on_network_limit_committed(|| dispatch(Some(Ev::ThumbnailNetworkLimitCommitted)));
+    ui.on_mount_set(|mount, limit| {
+        dispatch(Some(Ev::ThumbnailMountLimitSet {
+            mount: mount.into(),
+            limit: limit.into(),
+        }))
+    });
+    ui.on_mount_removed(|mount| {
+        dispatch(Some(Ev::ThumbnailMountLimitRemoved {
+            mount: mount.into(),
+        }))
+    });
+    ui.on_sso_start(|url| dispatch(Some(sso_start_event(url.into()))));
+    ui.on_sso_cancel(|| dispatch(Some(sso_cancel_event())));
+    ui.on_transform_chosen(|i, choice| {
+        let event = OPEN.with(|o| {
+            let o = o.borrow();
+            let (row, line) = o.as_ref()?.shown.get(usize::try_from(i).ok()?)?;
+            row.transform_chosen(line, usize::try_from(choice).ok()?)
+        });
+        dispatch(event);
+    });
     ui.on_remove_database(|i| line_event(i, RowRef::remove_database));
     ui.on_add_database(|| dispatch(Some(Ev::AddDatabase)));
     ui.on_database_removal_confirmed(|delete_index| {
@@ -782,6 +831,13 @@ fn dispatch(event: Option<Ev>) {
                 SettingsWindowCommand::ThemeChanged { theme } => {
                     crate::appearance_app::theme_changed(theme)
                 }
+                // A small file removal, done here so the search window is told only if it worked.
+                SettingsWindowCommand::ClearHistory => {
+                    if let Err(message) = clear_history(&open.history, || (open.history_cleared)()) {
+                        eprintln!("locate64-gui: {message}");
+                        (open.notify)(message);
+                    }
+                }
                 // The dialog stays up as long as the user likes, and the browser
                 // sign-in waits for minutes (its cancel must get past it): neither
                 // may hold up the worker's other commands.
@@ -851,6 +907,7 @@ fn render(open: &mut Open, view: &model::ViewState) {
                         LineKind::GlobalTools => UiKind::GlobalTools,
                         LineKind::RootGlobal => UiKind::RootGlobal,
                         LineKind::UpdateTools => UiKind::UpdateTools,
+                        LineKind::Transform => UiKind::Transform,
                     },
                     text: l.text.clone().into(),
                     error: l.error.clone().into(),
@@ -859,6 +916,9 @@ fn render(open: &mut Open, view: &model::ViewState) {
                     one_filesystem: l.one_filesystem,
                     global_exclude: l.global_exclude,
                     update_all_enabled: l.update_all_enabled,
+                    choice: l.choice as i32,
+                    choices: strings(l.choices.iter().map(String::as_str)),
+                    custom_id_shown: l.custom_id_shown,
                     can_start: update.can_start,
                     can_stop: update.can_stop,
                     update_line: update.line,
@@ -945,6 +1005,7 @@ fn render(open: &mut Open, view: &model::ViewState) {
         }
     }
     render_schedule(ui, &mut open.schedule_prefilled, view);
+    render_prefs(ui, view);
     let access_shown = open.access.lines(view);
     sync_rows(
         &open.access_lines,
@@ -1073,12 +1134,7 @@ fn access_line_data(l: &AccessLine) -> AccessLineData {
         text: l.text.clone().into(),
         note: l.note.clone().into(),
         error: l.error.clone().into(),
-        choices: slint::ModelRc::new(slint::VecModel::from(
-            l.choices
-                .iter()
-                .map(|c| c.clone().into())
-                .collect::<Vec<slint::SharedString>>(),
-        )),
+        choices: strings(l.choices.iter().map(String::as_str)),
         choice: l.choice as i32,
         enabled: l.enabled,
         loading: l.loading,
@@ -1200,12 +1256,7 @@ fn admin_line_data(l: &AdminLine) -> AdminLineData {
         asking: l.asking,
         prompt: l.prompt.clone().into(),
         choice: l.choice as i32,
-        choices: slint::ModelRc::new(slint::VecModel::from(
-            l.choices
-                .iter()
-                .map(|c| c.clone().into())
-                .collect::<Vec<slint::SharedString>>(),
-        )),
+        choices: strings(l.choices.iter().map(String::as_str)),
         custom_id_shown: l.custom_id_shown,
         can_start: update.can_start,
         can_stop: update.can_stop,
@@ -1257,4 +1308,30 @@ fn render_schedule(
         }
         *prefilled = Some(status.clone());
     }
+}
+
+/// The Appearance, History and Thumbnails parts and the SSO line.
+fn render_prefs(ui: &SettingsWindow, view: &model::ViewState) {
+    let b = prefs_block(view);
+    ui.set_theme_choice(b.theme_choice as i32);
+    ui.set_language_choice(b.language_choice as i32);
+    ui.set_history_limit(b.history_limit.into());
+    ui.set_history_error(b.history_error.into());
+    ui.set_clear_prompt(b.clear_prompt.into());
+    ui.set_thumbnails_shown(b.thumbnails.is_some());
+    let t = b.thumbnails.unwrap_or_default();
+    ui.set_slow_link(t.slow_link);
+    ui.set_network_limit(t.network_limit.into());
+    ui.set_network_error(t.network_error.into());
+    ui.set_mount_error(t.error.into());
+    ui.set_mounts(slint::ModelRc::new(VecModel::from(
+        t.mounts
+            .into_iter()
+            .map(|(mount, limit)| MountLimitData {
+                mount: mount.into(),
+                limit: limit.into(),
+            })
+            .collect::<Vec<_>>(),
+    )));
+    ui.set_sso_waiting_text(sso_waiting_text(view).into());
 }

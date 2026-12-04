@@ -342,12 +342,16 @@ impl SettingsHost {
                 Vec::new()
             }
             // The windows' colours follow in settings_app.rs.
-            // TODO(settings-window/16): re-localise the open windows, and clear the saved
-            // search History (stored by the search-window host).
             SettingsWindowCommand::ThemeChanged { .. }
-            | SettingsWindowCommand::ColorSchemeChanged { .. }
-            | SettingsWindowCommand::LanguageChanged { .. }
-            | SettingsWindowCommand::ClearHistory => Vec::new(),
+            | SettingsWindowCommand::ColorSchemeChanged { .. } => Vec::new(),
+            // The model has already written `[appearance] language` (a
+            // `WriteConfig` of the same batch); the search window reads it when it
+            // starts. TODO(fluent): re-localise the open windows once the catalogs
+            // exist; until then every text is English.
+            SettingsWindowCommand::LanguageChanged { .. } => Vec::new(),
+            // Run by the window (settings_app.rs) on the UI thread: the search window must be
+            // told only once the History file is cleared, and a failure is shown there.
+            SettingsWindowCommand::ClearHistory => Vec::new(),
             // The window closes itself (settings_app.rs); the host has nothing to do.
             SettingsWindowCommand::CloseWindow => Vec::new(),
             SettingsWindowCommand::CheckProtocolRegistration

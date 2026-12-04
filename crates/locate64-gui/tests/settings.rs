@@ -3184,3 +3184,31 @@ fn the_mode_chooser_index_maps_both_ways() {
     assert_eq!(ScheduleMode::Daily.index(), 0);
     assert_eq!(ScheduleMode::EveryHours.index(), 1);
 }
+
+#[test]
+fn a_chosen_language_is_in_the_config_the_host_wrote_and_changing_it_needs_nothing_more() {
+    let f = fixture();
+    let mut w = SettingsWindow::new("", Platform::default()).unwrap();
+    w.send(Ev::LanguageChosen(Some(
+        locate64_core::search_window::Language::De,
+    )));
+    let mut changed = false;
+    for cmd in w.drain_commands() {
+        changed |= matches!(
+            cmd,
+            Cmd::LanguageChanged {
+                language: locate64_core::search_window::Language::De
+            }
+        );
+        assert!(
+            f.host
+                .execute(cmd)
+                .iter()
+                .all(|e| matches!(e, Ev::ConfigWritten { .. })),
+            "only the config write is answered"
+        );
+    }
+    assert!(changed);
+    let text = std::fs::read_to_string(f.dir.path().join("config.toml")).unwrap();
+    assert!(text.contains("language = \"de\""), "{text}");
+}

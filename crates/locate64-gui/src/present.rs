@@ -23,6 +23,7 @@ use locate64_gui::render::{
     self, ChipCell, HighlightRun, QueryFieldUpdate, action_cells, addable_columns, chip_cells,
     has_sort_reset, header_cells, new_above_text, row_view, status_line,
 };
+use locate64_gui::rows::strings;
 use locate64_gui::views::{
     PreviewContentCell, PreviewKind, SavedLine, preview_cell, save_target_labels, saved_keys,
     saved_lines, start_cells, tile_cell, tile_columns, tile_row_height,
@@ -420,13 +421,6 @@ pub fn set_tiles(ui: &MainWindow, rows: &Rc<Vec<Row>>, focused: Option<HitKey>, 
     });
     TILES_MODEL.with(|m| *m.borrow_mut() = Some(model.clone()));
     ui.set_tile_rows(slint::ModelRc::from(model));
-}
-
-fn strings<S: Into<slint::SharedString>>(
-    items: impl IntoIterator<Item = S>,
-) -> slint::ModelRc<slint::SharedString> {
-    let data: Vec<slint::SharedString> = items.into_iter().map(Into::into).collect();
-    slint::ModelRc::new(slint::VecModel::from(data))
 }
 
 /// `strings`, but in the window's current model when it has one: see `sidebar_data`.

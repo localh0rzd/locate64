@@ -101,3 +101,44 @@ fn the_configured_limit_decides_how_many_queries_are_kept() {
     }
     assert_eq!(h.load(), ["q4", "q3", "q2"]);
 }
+
+#[test]
+fn clearing_removes_every_query_and_a_missing_file_is_fine() {
+    let (dir, h) = file();
+    h.clear().unwrap();
+    h.append("a").unwrap();
+    h.clear().unwrap();
+    assert_eq!(h.load(), Vec::<String>::new());
+    assert!(!dir.path().join("history").exists());
+    h.append("b").unwrap();
+    assert_eq!(h.load(), ["b"]);
+}
+
+#[test]
+fn clearing_history_tells_the_search_window_only_after_the_file_is_cleared() {
+    use locate64_gui::history::clear_history;
+    let (_dir, h) = file();
+    h.append("a").unwrap();
+    let mut forgot = false;
+    assert_eq!(clear_history(&h, || forgot = true), Ok(()));
+    assert!(forgot);
+    assert_eq!(h.load(), Vec::<String>::new());
+    // nothing to clear is fine
+    assert_eq!(clear_history(&h, || {}), Ok(()));
+}
+
+#[test]
+fn a_failed_clear_reports_why_and_leaves_the_search_window_alone() {
+    use locate64_gui::history::clear_history;
+    let dir = tempfile::tempdir().unwrap();
+    // a directory where the file should be: it cannot be removed as a file
+    std::fs::create_dir(dir.path().join("history")).unwrap();
+    let h = HistoryFile::in_dir(dir.path());
+    let mut forgot = false;
+    let err = clear_history(&h, || forgot = true).unwrap_err();
+    assert!(!forgot);
+    assert!(
+        err.starts_with("The History could not be cleared: "),
+        "{err}"
+    );
+}

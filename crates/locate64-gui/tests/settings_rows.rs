@@ -42,6 +42,7 @@ fn a_database_is_flattened_into_lines_in_display_order() {
             LineKind::PublishedPath,
             LineKind::RootGlobal,
             LineKind::RootTools,
+            LineKind::Transform,
             LineKind::DatabaseTools,
             LineKind::UpdateTools,
         ]
@@ -141,20 +142,20 @@ fn controls_turn_into_model_events() {
             preset: ExcludePreset::Caches
         })
     );
-    assert_eq!(at(12).add_root(false), Some(Ev::AddRoot { database: db }));
+    assert_eq!(at(13).add_root(false), Some(Ev::AddRoot { database: db }));
     assert_eq!(
-        at(12).add_root(true),
+        at(13).add_root(true),
         Some(Ev::AddRootByPickingRequested { database: db })
     );
     assert_eq!(
-        at(12).one_filesystem(true),
+        at(13).one_filesystem(true),
         Some(Ev::OneFilesystemSet {
             database: db,
             value: true
         })
     );
     assert_eq!(
-        at(12).remove_database(),
+        at(13).remove_database(),
         Some(Ev::RemoveDatabaseRequested { database: db })
     );
 }
@@ -164,7 +165,7 @@ fn a_control_on_the_wrong_line_sends_nothing() {
     let view = window().view();
     let lines = lines(&view);
     assert_eq!(lines[2].0.browse(), None);
-    assert_eq!(lines[12].0.edited("x".into()), None);
+    assert_eq!(lines[13].0.edited("x".into()), None);
     assert_eq!(lines[2].0.preset_added(ExcludePreset::Git), None);
 }
 
@@ -447,4 +448,89 @@ mod update_block {
         assert_eq!(u.last_errors.lines().count(), 6);
         assert!(u.last_errors.ends_with("\u{2026} and 4995 more"));
     }
+}
+
+#[test]
+fn the_transform_line_offers_the_choices_and_sends_the_chosen_preset() {
+    use locate64_core::TransformPreset;
+    let mut w = window();
+    let db = w.view().databases[0].id;
+    let shown = lines(&w.view());
+    let (row, line) = shown
+        .iter()
+        .find(|(_, l)| l.kind == LineKind::Transform)
+        .unwrap();
+    assert_eq!(line.choices, ["None", "Accent folding", "Custom ID"]);
+    assert_eq!(line.choice, 0);
+    assert!(!line.custom_id_shown);
+    assert_eq!(line.note, "");
+    assert_eq!(
+        row.transform_chosen(line, 1),
+        Some(Ev::TransformChosen {
+            database: db,
+            choice: TransformPreset::AccentFolding
+        })
+    );
+    assert_eq!(row.transform_chosen(line, 3), None);
+
+    w.send(Ev::TransformChosen {
+        database: db,
+        choice: TransformPreset::AccentFolding,
+    });
+    let shown = lines(&w.view());
+    let (_, line) = shown
+        .iter()
+        .find(|(_, l)| l.kind == LineKind::Transform)
+        .unwrap();
+    assert_eq!(line.choice, 1);
+    assert_eq!(line.note, "A change of Transform needs a full Update.");
+}
+
+#[test]
+fn a_custom_transform_id_is_edited_on_the_transform_line() {
+    use locate64_core::TransformPreset;
+    let mut w = window();
+    let db = w.view().databases[0].id;
+    w.send(Ev::TransformChosen {
+        database: db,
+        choice: TransformPreset::Custom,
+    });
+    let shown = lines(&w.view());
+    let (row, line) = shown
+        .iter()
+        .find(|(_, l)| l.kind == LineKind::Transform)
+        .unwrap();
+    assert_eq!(line.choice, 2);
+    assert!(line.custom_id_shown);
+    assert_eq!(
+        row.edited("no-such-id".into()),
+        Some(Ev::FieldEdited {
+            field: FieldId::TransformId(db),
+            value: "no-such-id".into()
+        })
+    );
+}
+
+#[test]
+fn the_transform_choices_are_the_ones_the_model_offers() {
+    use locate64_core::TransformPreset;
+    let mut view = window().view();
+    // a build that offers other Transforms than this one
+    view.databases[0].transform_choices = vec![TransformPreset::Custom, TransformPreset::None];
+    let db = view.databases[0].id;
+    let shown = lines(&view);
+    let (row, line) = shown
+        .iter()
+        .find(|(_, l)| l.kind == LineKind::Transform)
+        .unwrap();
+    assert_eq!(line.choices, ["Custom ID", "None"]);
+    assert_eq!(line.choice, 1);
+    assert_eq!(
+        row.transform_chosen(line, 0),
+        Some(Ev::TransformChosen {
+            database: db,
+            choice: TransformPreset::Custom
+        })
+    );
+    assert_eq!(row.transform_chosen(line, 2), None);
 }

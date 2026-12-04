@@ -424,10 +424,17 @@ fn a_server_databases_state_line_names_state_age_and_size() {
 
 #[test]
 fn the_transform_choices_and_the_delete_question_have_english_text() {
-    use locate64_gui::format::{server_database_delete_prompt, transform_choice_labels};
+    use locate64_core::settings_window::TRANSFORM_CHOICES;
+    use locate64_gui::format::{
+        server_database_delete_prompt, transform_choice_labels, transform_index,
+    };
     assert_eq!(
-        transform_choice_labels(),
+        transform_choice_labels(&TRANSFORM_CHOICES),
         ["None", "Accent folding", "Custom ID"]
+    );
+    assert_eq!(
+        transform_index(&TRANSFORM_CHOICES, locate64_core::TransformPreset::Custom),
+        2
     );
     assert!(server_database_delete_prompt("docs").contains("docs"));
     assert_ne!(

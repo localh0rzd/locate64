@@ -2,7 +2,7 @@ import { Pal } from "pal.slint";
 import { LineEdit, CheckBox, ComboBox, Button, ScrollView, Palette } from "std-widgets.slint";
 
 // Which controls a line of the Databases section has (see settings_rows.rs).
-export enum LineKind { database-name, scan-path, published-path, exclude, root-tools, database-tools, global-header, global-pattern, global-tools, root-global, update-tools }
+export enum LineKind { database-name, scan-path, published-path, exclude, root-tools, database-tools, global-header, global-pattern, global-tools, root-global, update-tools, transform }
 
 export enum Preset { node-modules, git, caches }
 
@@ -136,6 +136,10 @@ export struct SettingsLine {
     text: string,
     error: string,
     note: string,
+    // The Transform line: the chooser and whether the custom ID field (text) shows.
+    choice: int,
+    choices: [string],
+    custom-id-shown: bool,
     published-is-default: bool,
     one-filesystem: bool,
     global-exclude: bool,
@@ -288,6 +292,11 @@ component GlobalToolsView inherits VerticalLayout {
     }
 }
 
+export struct MountLimitData {
+    mount: string,
+    limit: string,
+}
+
 export struct ServerRowData {
     url: string,
     title: string,
@@ -378,6 +387,22 @@ export component SettingsWindow inherits Window {
     in property <bool> schedule-remove-enabled;
     in property <int> schedule-mode-value;
     in property <string> schedule-text-value;
+    // Appearance, History and Thumbnails (see settings_prefs_rows.rs)
+    in property <[string]> theme-choices;
+    in property <int> theme-choice;
+    in property <[string]> language-choices;
+    in property <int> language-choice;
+    in property <string> history-limit;
+    in property <string> history-error;
+    in property <string> clear-prompt;
+    in property <bool> thumbnails-shown;
+    in property <bool> slow-link;
+    in property <string> network-limit;
+    in property <string> network-error;
+    in property <string> mount-error;
+    in property <[MountLimitData]> mounts;
+    // the add-Server form's "Sign in with SSO": the line next to it, empty unless it waits
+    in property <string> sso-waiting-text;
 
     callback line-edited(int, string);
     callback browse(int);
@@ -396,6 +421,20 @@ export component SettingsWindow inherits Window {
     callback root-global(int, bool);
     callback add-root(int, bool);
     callback one-filesystem(int, bool);
+    callback transform-chosen(int, int);
+    callback theme-chosen(int);
+    callback language-chosen(int);
+    callback history-limit-edited(string);
+    callback history-limit-committed();
+    callback history-clear();
+    callback history-clear-answered(bool);
+    callback slow-link-toggled(bool);
+    callback network-limit-edited(string);
+    callback network-limit-committed();
+    callback mount-set(string, string);
+    callback mount-removed(string);
+    callback sso-start(string);
+    callback sso-cancel();
     callback remove-database(int);
     callback add-database();
     callback database-removal-confirmed(bool);
@@ -563,6 +602,24 @@ export component SettingsWindow inherits Window {
                     Button { text: "node_modules"; clicked => { root.add-preset(i, Preset.node-modules); } }
                     Button { text: ".git"; clicked => { root.add-preset(i, Preset.git); } }
                     Button { text: "caches"; clicked => { root.add-preset(i, Preset.caches); } }
+                }
+                if line.kind == LineKind.transform : VerticalLayout {
+                    spacing: 2px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: "Transform"; vertical-alignment: center; min-width: 80px; }
+                        SyncedCombo {
+                            model: line.choices;
+                            value: line.choice;
+                            selected(_) => { root.transform-chosen(i, self.current-index); }
+                        }
+                        if line.custom-id-shown : SyncedEdit {
+                            placeholder-text: "Transform ID";
+                            value: line.text;
+                            edited(t) => { root.line-edited(i, t); }
+                        }
+                    }
+                    if line.note != "" : Text { text: line.note; font-size: 11px; color: Pal.warn; wrap: word-wrap; }
                 }
                 if line.kind == LineKind.database-tools : VerticalLayout {
                     spacing: 4px;
@@ -783,6 +840,16 @@ export component SettingsWindow inherits Window {
                     root.sign-in(url-field.text, user-field.text, password-field.text);
                     password-field.text = "";
                 }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                Button {
+                    text: "Sign in with SSO";
+                    enabled: root.sign-in-enabled;
+                    clicked => { root.sso-start(url-field.text); }
+                }
+                if root.sso-waiting-text != "" : Text { text: root.sso-waiting-text; vertical-alignment: center; font-size: 11px; color: Pal.muted; }
+                if root.sso-waiting-text != "" : Button { text: "Cancel"; clicked => { root.sso-cancel(); } }
             }
 
             if root.admin-lines.length > 0 : Text { text: "Server administration"; font-weight: 700; }
@@ -1143,6 +1210,92 @@ export component SettingsWindow inherits Window {
                     Text { text: line.text; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
                     Text { text: line.status; font-size: 11px; color: line.denied ? Pal.error : Pal.muted; vertical-alignment: center; width: 190px; }
                 }
+            }
+
+            // TODO(fluent): the labels of the Appearance, History and Thumbnails parts
+            Text { text: "Appearance"; font-weight: 700; }
+            LabelledCombo {
+                label: "Theme";
+                choices: root.theme-choices;
+                value: root.theme-choice;
+                selected(c) => { root.theme-chosen(c); }
+            }
+            LabelledCombo {
+                label: "Language";
+                choices: root.language-choices;
+                value: root.language-choice;
+                selected(c) => { root.language-chosen(c); }
+            }
+
+            Text { text: "History"; font-weight: 700; }
+            HorizontalLayout {
+                spacing: 6px;
+                Text { text: "Keep at most"; vertical-alignment: center; }
+                history-limit-field := SyncedEdit {
+                    value: root.history-limit;
+                    horizontal-stretch: 0;
+                    max-width: 100px;
+                    min-width: 80px;
+                    edited(t) => { root.history-limit-edited(t); }
+                    accepted => { root.history-limit-committed(); }
+                    changed has-focus => { if !self.has-focus { root.history-limit-committed(); } }
+                }
+                Text { text: "Queries"; vertical-alignment: center; }
+                Button { text: "Clear History"; clicked => { root.history-clear(); } }
+            }
+            if root.history-error != "" : Text { text: root.history-error; color: Pal.error; wrap: word-wrap; }
+            if root.clear-prompt != "" : VerticalLayout {
+                spacing: 4px;
+                Text { text: root.clear-prompt; wrap: word-wrap; font-weight: 700; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Button { text: "Clear History"; clicked => { root.history-clear-answered(true); } }
+                    Button { text: "Keep"; clicked => { root.history-clear-answered(false); } }
+                }
+            }
+
+            if root.thumbnails-shown : Text { text: "Thumbnails"; font-weight: 700; }
+            if root.thumbnails-shown : VerticalLayout {
+                spacing: 4px;
+                SyncedCheck {
+                    text: "Do not make thumbnails of files on network shares";
+                    value: root.slow-link;
+                    toggled => { root.slow-link-toggled(self.checked); }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: "Size limit for network mounts (MB)"; vertical-alignment: center; }
+                    SyncedEdit {
+                        value: root.network-limit;
+                        horizontal-stretch: 0;
+                        max-width: 100px;
+                        min-width: 80px;
+                        edited(t) => { root.network-limit-edited(t); }
+                        accepted => { root.network-limit-committed(); }
+                        changed has-focus => { if !self.has-focus { root.network-limit-committed(); } }
+                    }
+                }
+                if root.network-error != "" : Text { text: root.network-error; color: Pal.error; wrap: word-wrap; }
+                for m in root.mounts : HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: m.mount; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                    Text { text: m.limit; vertical-alignment: center; }
+                    Button { text: "Remove"; clicked => { root.mount-removed(m.mount); } }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    mount-field := LineEdit { placeholder-text: "mount path, e.g. /mnt/nas"; }
+                    mount-limit-field := LineEdit { placeholder-text: "MB"; horizontal-stretch: 0; max-width: 80px; }
+                    Button {
+                        text: "Set limit";
+                        clicked => {
+                            root.mount-set(mount-field.text, mount-limit-field.text);
+                            // the window has already re-rendered: no error means the limit was taken
+                            if (root.mount-error == "") { mount-field.text = ""; mount-limit-field.text = ""; }
+                        }
+                    }
+                }
+                if root.mount-error != "" : Text { text: root.mount-error; color: Pal.error; wrap: word-wrap; }
             }
         }
     }

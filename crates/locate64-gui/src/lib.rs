@@ -35,6 +35,7 @@ pub mod settings;
 pub mod settings_access_rows;
 pub mod settings_admin_rows;
 pub mod settings_credentials_rows;
+pub mod settings_prefs_rows;
 pub mod settings_rows;
 pub mod settings_schedule;
 pub mod settings_sync_rows;

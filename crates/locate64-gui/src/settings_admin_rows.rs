@@ -5,7 +5,7 @@
 
 use crate::format::{
     database_form_title, message_text, server_database_delete_prompt, server_database_detail,
-    stop_prompt, transform_choice_labels,
+    stop_prompt, transform_choice_labels, transform_index,
 };
 use crate::settings_rows::{LastUpdate, UpdateBlock, build_update_block};
 use crate::views::{StopStep, confirmed_stop_if, stop_decision};
@@ -856,12 +856,9 @@ fn form_lines(
         AdminLine {
             text: draft.transform_custom.clone(),
             error: problem_text(errors, "transform"),
-            choices: transform_choice_labels(),
+            choices: transform_choice_labels(&TRANSFORM_CHOICES),
             custom_id_shown: draft.transform == TransformPreset::Custom,
-            choice: TRANSFORM_CHOICES
-                .iter()
-                .position(|c| *c == draft.transform)
-                .unwrap_or(0),
+            choice: transform_index(&TRANSFORM_CHOICES, draft.transform),
             enabled: free,
             ..line(AdminKind::FormTransform)
         },

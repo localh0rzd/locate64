@@ -6,7 +6,7 @@ use locate64_core::search_window::{
 };
 use locate64_core::settings_window::{
     AccessEffect, AccessPermission, ConnectionFailure, ConnectionStatus, PreviewAccess,
-    PreviewNodeKind, ServerUpdateState, TRANSFORM_CHOICES,
+    PreviewNodeKind, ServerUpdateState,
 };
 use locate64_core::{TransformPreset, duration_ms_text, duration_text, size_text};
 
@@ -428,10 +428,10 @@ pub fn server_database_detail(
     parts.join(", ")
 }
 
-/// The labels of the Transform choices, in the order of `TRANSFORM_CHOICES`.
+/// The labels of the Transform `choices`, in their order.
 // TODO(fluent)
-pub fn transform_choice_labels() -> Vec<String> {
-    TRANSFORM_CHOICES
+pub fn transform_choice_labels(choices: &[TransformPreset]) -> Vec<String> {
+    choices
         .iter()
         .map(|c| {
             match c {
@@ -442,6 +442,11 @@ pub fn transform_choice_labels() -> Vec<String> {
             .to_string()
         })
         .collect()
+}
+
+/// The index of `preset` among the Transform `choices` (0, "None", when it is not offered).
+pub fn transform_index(choices: &[TransformPreset], preset: TransformPreset) -> usize {
+    choices.iter().position(|c| *c == preset).unwrap_or(0)
 }
 
 /// The question of deleting a Database from a Server.
@@ -947,6 +952,12 @@ pub fn message_text(message: &Message) -> String {
             "The timer could not be changed: {}",
             arg_text(&message.args, "problem")
         ),
+        "settings-databases-transform-needs-update" => {
+            "A change of Transform needs a full Update.".into()
+        }
+        "settings-history-error-limit" => "Enter a number from 0 to 1000.".into(),
+        "settings-thumbnails-error-limit" => "Enter a size from 1 to 10000 MB.".into(),
+        "settings-thumbnails-error-mount" => "Enter the path of the mount.".into(),
         "settings-databases-error-name" => "Give the Database a name.".into(),
         "settings-databases-error-remap" => {
             "A suggested Remap rule needs both a prefix and a target.".into()

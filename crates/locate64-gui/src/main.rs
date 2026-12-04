@@ -896,12 +896,15 @@ fn install_settings(ui: &MainWindow, paths: &Paths, secrets: Arc<SecretStore>) {
     let env = Rc::new(settings_app::Environment {
         config_path: paths.config_path.clone(),
         data_dir: paths.data_dir.clone(),
+        config_dir: paths.config_dir.clone(),
         secrets,
-        notify: Box::new(move |message| {
+        notify: Rc::new(move |message| {
             if let Some(ui) = notify_ui.upgrade() {
                 ui.set_notice(message.into());
             }
         }),
+        // the History file is cleared: the search window forgets its copy of History too
+        history_cleared: Rc::new(|| dispatch(SearchWindowEvent::HistoryLoaded(Vec::new()))),
     });
     SETTINGS.with(|s| *s.borrow_mut() = Some(env));
     ui.on_open_settings(open_settings);
