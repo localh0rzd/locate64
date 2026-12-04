@@ -781,12 +781,20 @@ fn scanned_users() -> [SeedUser; 5] {
     ]
 }
 
+/// Writes an empty file unless one is there: rewriting it would change its
+/// times on some platforms, and the Exports hold the files' times.
+fn touch_new(path: &std::path::Path) {
+    if !path.exists() {
+        std::fs::write(path, b"").unwrap();
+    }
+}
+
 fn scanned_seed(fixtures: &std::path::Path) -> Seed {
     let database = |name: &str, dir: &str| {
         let scan = fixtures.join(dir);
         std::fs::create_dir_all(scan.join("pub")).unwrap();
         for i in 0..300 {
-            std::fs::write(scan.join("pub").join(format!("file-{i:04}.dat")), b"").unwrap();
+            touch_new(&scan.join("pub").join(format!("file-{i:04}.dat")));
         }
         SeedDatabase {
             name: name.into(),
@@ -828,7 +836,12 @@ struct Scanned {
 }
 
 async fn scanned_harness(search: SearchSettings) -> Scanned {
-    let fixtures = tempfile::tempdir().unwrap();
+    scanned_harness_in(tempfile::tempdir().unwrap(), search).await
+}
+
+/// Like [`scanned_harness`], over `fixtures` (which may already hold the
+/// files of an earlier Server, see [`Scanned::into_fixtures`]).
+async fn scanned_harness_in(fixtures: tempfile::TempDir, search: SearchSettings) -> Scanned {
     let state = tempfile::tempdir().unwrap();
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let server = start_scanned(state.path(), fixtures.path(), search, log.clone()).await;
@@ -866,6 +879,17 @@ impl std::ops::Deref for Scanned {
 }
 
 impl Scanned {
+    /// Stops the Server and keeps the scanned files, with their times, for
+    /// another Server: the Exports are built from the files' times too, so
+    /// two Servers over fresh files do not weigh the same.
+    async fn into_fixtures(self) -> tempfile::TempDir {
+        let Harness {
+            _server, _fixtures, ..
+        } = self.h;
+        _server.shutdown().await;
+        _fixtures
+    }
+
     /// Stops the Server and starts another on the same directories.
     async fn restart(self, search: SearchSettings) -> Scanned {
         let Scanned { h, mid, both } = self;
@@ -911,16 +935,18 @@ impl Scanned {
 }
 
 impl Harness {
-    /// Adds a file under `database`'s scanned folder, runs its Update and
-    /// waits until it is in the history (`finished` entries) and the
-    /// Server's Chunk collection after it is done.
+    /// Adds a file under `database`'s scanned folder (one already there is
+    /// kept, with its times), runs its Update and waits until it is in the
+    /// history (`finished` entries) and the Server's Chunk collection after
+    /// it is done.
     async fn update_db(&self, database: &str, file: &str, finished: usize) {
         let dir = if database == "main" {
             "scan"
         } else {
             "scan-other"
         };
-        std::fs::write(self.fixtures_dir.join(dir).join("pub").join(file), b"").unwrap();
+        let path = self.fixtures_dir.join(dir).join("pub").join(file);
+        touch_new(&path);
         let collected = format!("Export cache: Update of `{database}`");
         let lines = || {
             self.log
@@ -1092,12 +1118,15 @@ async fn a_cap_evicts_the_least_recently_used_rule_set_and_a_later_request_rebui
         .as_u64()
         .unwrap();
     let smallest = bytes / 3;
-    drop(probe);
-    // room for any two of them but not three
-    let h = scanned_harness(SearchSettings {
-        export_cache_bytes: bytes - smallest / 2,
-        ..keeping(3)
-    })
+    // room for any two of them but not three, over the very same files: the
+    // Exports hold the files' times, so those of other files weigh differently
+    let h = scanned_harness_in(
+        probe.into_fixtures().await,
+        SearchSettings {
+            export_cache_bytes: bytes - smallest / 2,
+            ..keeping(3)
+        },
+    )
     .await;
     h.update_with_file("a.dat", 1).await;
     h.list("main", &h.kid).await;
