@@ -1391,3 +1391,55 @@ async fn the_update_history_records_how_many_directories_the_exclusions_skipped(
     // two excluded directories; the one inside is not counted again
     assert_eq!(history[0]["excluded_dirs"], 2);
 }
+
+/// An Update whose history entry is written and which is held there, before
+/// it lets go of the Database.
+async fn held_after_record() -> (Harness, Gate) {
+    let gate = Gate::closed();
+    let h = harness(Setup {
+        settings: UpdateSettings {
+            after_record: Some(gate.hook()),
+            ..fast_settings()
+        },
+        ..Setup::one()
+    })
+    .await;
+    assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
+    support::until("gate.entered().len() == 1", || async {
+        gate.entered().len() == 1
+    })
+    .await;
+    assert_eq!(h.history("main").await.len(), 1);
+    (h, gate)
+}
+
+#[tokio::test]
+async fn a_trigger_sent_once_the_history_shows_an_update_waits_for_the_release_and_is_accepted() {
+    let (h, gate) = held_after_record().await;
+    let mut pending = Box::pin(h.trigger(&h.admin, "main"));
+    // still waiting for the Database while the Update holds it
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), pending.as_mut())
+            .await
+            .is_err()
+    );
+    gate.allow(1);
+    let (s, body) = pending.await;
+    assert_eq!(s, 202, "{body}");
+    gate.allow(1);
+    support::until("the second Update is in the history", || async {
+        h.history("main").await.len() == 2
+    })
+    .await;
+    h.settled("main").await;
+}
+
+#[tokio::test]
+async fn a_stop_after_the_history_shows_an_update_is_not_running() {
+    let (h, gate) = held_after_record().await;
+    let (s, body) = h.stop(&h.admin, "main").await;
+    assert_eq!((s, &body["code"]), (409, &json!("not_running")));
+    gate.allow(1);
+    h.settled("main").await;
+    assert_eq!(h.history("main").await[0]["state"], "succeeded");
+}

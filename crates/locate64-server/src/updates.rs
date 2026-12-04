@@ -16,6 +16,12 @@ use std::time::{Duration, Instant};
 /// always complete.
 const MAX_RECORDED_ERRORS: usize = 50;
 
+/// How long a manual trigger waits for the previous Update of the Database
+/// to write its record and let go, before it is refused with a 409 as if the
+/// Update were still running. The wait is only the history write, so this
+/// only bounds a stuck store.
+const FINISHING_WAIT: Duration = Duration::from_secs(5);
+
 /// What a Database is busy with. A Database has at most one at a time, so
 /// an Update, a delete and a create of the same name exclude each other.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -24,15 +30,29 @@ pub enum Phase {
     Queued,
     /// An Update scanning.
     Running,
+    /// The Update is over (its Index is swapped in and old Chunks are
+    /// dropped); its history entry is written, then its events are
+    /// published, then the Database is free. A manual trigger waits for that
+    /// instead of being refused; the scheduler skips the Database and a
+    /// delete is refused as `update_in_progress`. It reports as `running`
+    /// until the Database is free: a client that reacts to an event finds
+    /// the history entry, and one that sees `running` just polls again.
+    Finishing,
     /// An Admin is creating or deleting the Database.
     Busy,
 }
 
 impl Phase {
+    /// Whether an Update of the Database is queued, running or finishing
+    /// (not an Admin's create or delete).
+    pub fn is_update_in_progress(self) -> bool {
+        matches!(self, Phase::Queued | Phase::Running | Phase::Finishing)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Phase::Queued => "queued",
-            Phase::Running => "running",
+            Phase::Running | Phase::Finishing => "running",
             Phase::Busy => "busy",
         }
     }
@@ -78,10 +98,22 @@ type Stops = Arc<Mutex<HashMap<String, Arc<StopFlag>>>>;
 pub struct Reservation {
     active: Active,
     stops: Stops,
+    released: Arc<tokio::sync::Notify>,
     name: String,
 }
 
 impl Reservation {
+    /// Marks the Update as over: only its record, its events and the release
+    /// are left (see [`Phase::Finishing`]). A stop request
+    /// from now on is `not_running`.
+    pub fn finishing(&self) {
+        self.stops.lock().unwrap().remove(&self.name);
+        self.active
+            .lock()
+            .unwrap()
+            .insert(self.name.clone(), Phase::Finishing);
+    }
+
     pub fn running(&self) {
         self.active
             .lock()
@@ -94,6 +126,7 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         self.stops.lock().unwrap().remove(&self.name);
         self.active.lock().unwrap().remove(&self.name);
+        self.released.notify_waiters();
     }
 }
 
@@ -112,8 +145,8 @@ impl From<crate::store::StoreError> for StopError {
 
 pub enum TriggerError {
     UnknownDatabase,
-    /// The Database already has an Update queued or running.
-    AlreadyRunning,
+    /// The Database is busy in the given phase.
+    Reserved(Phase),
     Store(crate::store::StoreError),
 }
 
@@ -133,10 +166,13 @@ struct Planned {
 pub struct Updates {
     active: Active,
     stops: Stops,
+    /// Woken whenever a Database is released.
+    released: Arc<tokio::sync::Notify>,
     slots: Arc<tokio::sync::Semaphore>,
     planned: Mutex<HashMap<String, Planned>>,
     before_scan: Option<UpdateHook>,
     after_write: Option<UpdateHook>,
+    after_record: Option<UpdateHook>,
     during_scan: Option<UpdateHook>,
     after_scheduler_tick: Option<TickHook>,
 }
@@ -146,6 +182,7 @@ impl Updates {
         Updates {
             active: Arc::new(Mutex::new(HashMap::new())),
             stops: Arc::new(Mutex::new(HashMap::new())),
+            released: Arc::new(tokio::sync::Notify::new()),
             slots: Arc::new(tokio::sync::Semaphore::new(
                 settings
                     .max_concurrent
@@ -154,6 +191,7 @@ impl Updates {
             planned: Mutex::new(HashMap::new()),
             before_scan: settings.before_scan.clone(),
             after_write: settings.after_write.clone(),
+            after_record: settings.after_record.clone(),
             during_scan: settings.during_scan.clone(),
             after_scheduler_tick: settings.after_scheduler_tick.clone(),
         }
@@ -171,14 +209,21 @@ impl Updates {
 
     /// Reserves the Database for `phase`; `None` when it is busy already.
     pub fn try_reserve(&self, name: &str, phase: Phase) -> Option<Reservation> {
+        self.reserve(name, phase).ok()
+    }
+
+    /// Like [`Updates::try_reserve`], but a busy Database reports the phase
+    /// that blocked the reservation, read under the same lock.
+    pub(crate) fn reserve(&self, name: &str, phase: Phase) -> Result<Reservation, Phase> {
         let mut active = self.active.lock().unwrap();
-        if active.contains_key(name) {
-            return None;
+        if let Some(blocking) = active.get(name) {
+            return Err(*blocking);
         }
         active.insert(name.to_string(), phase);
-        Some(Reservation {
+        Ok(Reservation {
             active: self.active.clone(),
             stops: self.stops.clone(),
+            released: self.released.clone(),
             name: name.to_string(),
         })
     }
@@ -274,8 +319,8 @@ impl AppState {
         }
         let reservation = self
             .updates
-            .try_reserve(name, Phase::Queued)
-            .ok_or(TriggerError::AlreadyRunning)?;
+            .reserve(name, Phase::Queued)
+            .map_err(TriggerError::Reserved)?;
         let stop = Arc::new(StopFlag::default());
         self.updates
             .stops
@@ -288,6 +333,33 @@ impl AppState {
             async move { run_update(app, name, trigger, requester, reservation, stop).await },
         );
         Ok(Phase::Queued)
+    }
+
+    /// Like [`AppState::trigger_update`], but a Database whose previous
+    /// Update is only being recorded is waited for, so a client that has seen
+    /// the history entry can trigger again at once.
+    pub async fn trigger_update_when_free(
+        self: &Arc<Self>,
+        name: &str,
+        trigger: Trigger,
+        requester: Requester,
+    ) -> Result<Phase, TriggerError> {
+        let deadline = tokio::time::Instant::now() + FINISHING_WAIT;
+        loop {
+            let released = self.updates.released.clone();
+            let mut wait = std::pin::pin!(released.notified());
+            // registered before the check, so a release in between is seen
+            wait.as_mut().enable();
+            match self.trigger_update(name, trigger, requester.clone()) {
+                Err(TriggerError::Reserved(Phase::Finishing)) => {
+                    // past the deadline the trigger is refused as before
+                    if tokio::time::timeout_at(deadline, wait).await.is_err() {
+                        return Err(TriggerError::Reserved(Phase::Finishing));
+                    }
+                }
+                other => return other,
+            }
+        }
     }
 
     /// Asks the Database's queued or running Update to stop. A queued one
@@ -335,7 +407,7 @@ impl AppState {
                 },
             ) {
                 Ok(_) => {}
-                Err(TriggerError::AlreadyRunning) => (self.log)(&format!(
+                Err(TriggerError::Reserved(_)) => (self.log)(&format!(
                     "scheduled update of `{name}` skipped: one is already in progress"
                 )),
                 Err(TriggerError::UnknownDatabase) => {}
@@ -447,6 +519,16 @@ async fn run_update(
             app.audit_record(app.record_by(&requester, "update.cancel", &name));
         }
     }
+    if let Some(version) = version {
+        // drops the Chunk lists of old versions and their Chunks; the
+        // Update is not over for its caller before this is done
+        app.exports.after_update(&name, version).await;
+    }
+    // From here only the record, the events and the release are left. The
+    // record comes before the events, so a client that reacts to an event
+    // finds the history entry, and the Database reads as `running` until it
+    // is free again.
+    reservation.finishing();
     if let Err(e) = app.store.record_update(&record) {
         (app.log)(&format!("cannot record the update of `{name}`: {}", e.0));
     }
@@ -456,9 +538,6 @@ async fn run_update(
     // the Database.
     match version {
         Some(version) => {
-            // drops the Chunk lists of old versions and their Chunks; the
-            // Update is not over for its caller before this is done
-            app.exports.after_update(&name, version).await;
             app.events.publish(
                 EventKind::UpdateFinished,
                 &name,
@@ -477,6 +556,10 @@ async fn run_update(
             };
             app.events.publish(kind, &name, serde_json::json!({}));
         }
+    }
+    if let Some(hook) = app.updates.after_record.clone() {
+        let name = name.clone();
+        let _ = tokio::task::spawn_blocking(move || hook(&name)).await;
     }
     drop(reservation);
 }

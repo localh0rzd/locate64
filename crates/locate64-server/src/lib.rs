@@ -171,6 +171,10 @@ pub struct UpdateSettings {
     /// written) and before the outcome is recorded. `None` in production.
     #[doc(hidden)]
     pub after_write: Option<UpdateHook>,
+    /// For tests only: runs once the Update's history entry is written, while
+    /// the Database is still reserved. `None` in production.
+    #[doc(hidden)]
+    pub after_record: Option<UpdateHook>,
     /// For tests only: runs on the first progress snapshot of the scan, on
     /// the scanning thread, so that a test can stop an Update mid-scan.
     /// `None` in production.
@@ -190,6 +194,7 @@ impl Default for UpdateSettings {
             scheduler_tick: std::time::Duration::from_secs(1),
             before_scan: None,
             after_write: None,
+            after_record: None,
             during_scan: None,
             after_scheduler_tick: None,
         }

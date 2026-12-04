@@ -77,9 +77,9 @@ async fn list_databases(State(app): Shared, user: Viewer) -> Result<Json<Value>,
             let file_exists = std::fs::metadata(&file).is_ok();
             let last_ok = app.store.last_successful_update(&def.name)?;
             let state = match app.updates.phase(&def.name) {
-                Some(phase @ (Phase::Queued | Phase::Running)) => phase.name(),
+                Some(phase) if phase.is_update_in_progress() => phase.name(),
                 // an Admin change in progress is not an Update state
-                Some(Phase::Busy) | None => match app.store.last_update(&def.name)? {
+                _ => match app.store.last_update(&def.name)? {
                     Some(u) if matches!(u.outcome, UpdateOutcome::Failed { .. }) => "failed",
                     _ => match (index, file_exists) {
                         (Some(_), _) => "idle",
@@ -388,12 +388,13 @@ async fn delete_database(
     }
     // An Update would write the Index file of a Database that is gone; the
     // reservation also keeps one from starting while the delete runs.
-    let _busy = app.updates.try_reserve(&name, Phase::Busy).ok_or_else(|| {
-        match app.updates.phase(&name) {
-            Some(Phase::Busy) => database_busy(&name),
+    let _busy = app
+        .updates
+        .reserve(&name, Phase::Busy)
+        .map_err(|blocking| match blocking {
+            Phase::Busy => database_busy(&name),
             _ => update_in_progress(&name),
-        }
-    })?;
+        })?;
     // Move the Index files aside first: if that fails nothing has changed,
     // and once the row is gone the Index cannot come back under that name.
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -595,19 +596,21 @@ async fn remap_suggestions(
 
 /// Starts an Update of a Database now. It runs in the background (202); one
 /// already queued or running for the Database is reported (409), not queued
-/// twice.
+/// twice. One that has just finished and is only writing its history entry is
+/// waited for, so the trigger is accepted (202) as soon as the entry shows.
 async fn trigger_update(
     State(app): Shared,
     admin: AdminUser,
     Path(name): Path<String>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    match app.trigger_update(&name, Trigger::Manual, admin.requester()) {
+    match app
+        .trigger_update_when_free(&name, Trigger::Manual, admin.requester())
+        .await
+    {
         Ok(phase) => Ok((StatusCode::ACCEPTED, Json(json!({"state": phase.name()})))),
         Err(TriggerError::UnknownDatabase) => Err(ApiError::not_found()),
-        Err(TriggerError::AlreadyRunning) => Err(match app.updates.phase(&name) {
-            Some(Phase::Busy) => database_busy(&name),
-            _ => update_in_progress(&name),
-        }),
+        Err(TriggerError::Reserved(Phase::Busy)) => Err(database_busy(&name)),
+        Err(TriggerError::Reserved(_)) => Err(update_in_progress(&name)),
         Err(TriggerError::Store(e)) => Err(e.into()),
     }
 }

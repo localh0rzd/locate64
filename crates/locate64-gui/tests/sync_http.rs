@@ -454,23 +454,7 @@ impl World {
                 .unwrap();
             let done = history.as_array().unwrap();
             assert!(done.iter().all(|u| u["state"] == "succeeded"), "{done:?}");
-            if done.len() != finished {
-                return false;
-            }
-            // the history entry is written before the Update lets go of the
-            // Database: a trigger sent right away would be refused with a 409
-            let listed: Value = http
-                .get(format!("{}/api/v1/databases", self.base()))
-                .bearer_auth(&self.admin)
-                .send()
-                .unwrap()
-                .json()
-                .unwrap();
-            listed
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|d| d["name"] == "main" && d["update_state"] == "idle")
+            done.len() == finished
         });
     }
 }
