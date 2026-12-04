@@ -10,6 +10,7 @@ mod schedule_cmd;
 mod search_cmd;
 mod serve_cmd;
 mod server_client;
+mod service_cmd;
 mod sync_cmd;
 mod update_cmd;
 
@@ -108,6 +109,7 @@ fn main() -> ExitCode {
         Command::Serve(args) => serve_cmd::run(&cli, args),
         Command::Healthcheck(args) => healthcheck_cmd::run(&cli, args),
         Command::Schedule(args) => schedule_cmd::run(&cli, args),
+        Command::Service(args) => service_cmd::run(&cli, args),
         Command::Remote(args) => remote_cmd::run(&cli, args),
         Command::Update(args) => update_cmd::run(&cli, args),
         Command::Search(args) => load_env(&cli).and_then(|env| search_cmd::run(&env, args)),

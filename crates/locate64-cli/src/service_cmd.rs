@@ -1,0 +1,798 @@
+//! `locate64 service install|remove|status`: registers the Server as a system
+//! Service, shaped like `locate64 schedule`: a backend renders, writes,
+//! removes and reads back its own definition. Today the only backend is a
+//! systemd system unit (Linux); other platforms report that `service` is not
+//! supported.
+use crate::cli::{Cli, ServiceAction, ServiceArgs, ServiceBackend, ServiceInstallArgs};
+use crate::schedule_cmd::exec_word;
+use crate::{Failure, emit};
+use locate64_server::DEFAULT_BIND;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+/// What `install` was asked to set up, resolved by `run_install` and shared by
+/// every backend.
+struct InstallPlan {
+    /// The absolute path of the running binary.
+    exe: String,
+    /// The seed file as the Service sees it (not prefixed by `--root`).
+    seed: PathBuf,
+    /// The data directory as the Service sees it.
+    data_dir: PathBuf,
+    /// The starter seed file's text; `None` when a seed file exists and is kept.
+    starter_seed: Option<String>,
+}
+
+/// One thing `install` creates, as `--dry-run` shows it.
+struct Rendered {
+    /// The line printed above it (a file's path, or what a registration is).
+    header: String,
+    /// The on-disk file; `None` for a registration that is not a file.
+    path: Option<PathBuf>,
+    text: String,
+    /// Written readable by its owner only.
+    private: bool,
+}
+
+/// Where a removed Service left its state.
+struct Kept {
+    seed: PathBuf,
+    data_dir: PathBuf,
+}
+
+/// What a backend reports about an installed Service.
+struct ServiceStatus {
+    /// `None` when the service manager could not be asked.
+    running: Option<bool>,
+    enabled: Option<bool>,
+    /// The binary, seed file and data directory come from the Service's own
+    /// definition, not from the service manager.
+    binary: Option<String>,
+    seed: PathBuf,
+    data_dir: PathBuf,
+}
+
+/// One backend (systemd now, the Windows SCM later).
+///
+/// Contract, as for `Scheduler`: `install` writes exactly the files `render`
+/// returns for the same plan (so `--dry-run` shows what `install` creates), then
+/// registers and starts the Service (a Service that was already installed is
+/// restarted); `remove` deletes exactly the Service definition, keeps the seed
+/// file and the data directory, and returns `None` when nothing is installed.
+/// Paths a backend writes or reads are on disk (after `--root`); the paths it
+/// puts inside the definition are the Service's own.
+trait ServiceManager {
+    /// The seed file when `--config` is not given.
+    fn default_seed_path(&self) -> PathBuf;
+    /// The data directory when `--data-dir` is not given.
+    fn default_data_dir(&self) -> PathBuf;
+    /// Rejects a data directory this backend cannot give the Service.
+    fn check_data_dir(&self, _data_dir: &Path) -> Result<(), Failure> {
+        Ok(())
+    }
+    /// Where a path of the Service lives on this machine.
+    fn on_disk(&self, service_path: &Path) -> PathBuf;
+    /// Whether this process may install and remove the Service.
+    fn is_elevated(&self) -> bool;
+    /// What to tell a user who is not elevated; `action` is `install` or `remove`.
+    fn elevation_hint(&self, action: &str) -> String;
+    /// The command that restarts the Service, for the starter seed's comment.
+    fn restart_hint(&self) -> String;
+    /// What `install` would create: the definition, then the starter seed file
+    /// when the plan has one.
+    fn render(&self, plan: &InstallPlan) -> Vec<Rendered>;
+    fn install(&self, plan: &InstallPlan) -> Result<(), Failure>;
+    fn remove(&self) -> Result<Option<Kept>, Failure>;
+    /// `None` when not installed.
+    fn status(&self) -> Result<Option<ServiceStatus>, Failure>;
+}
+
+pub fn run(cli: &Cli, args: &ServiceArgs) -> Result<u8, Failure> {
+    let manager = backend(args)?;
+    match &args.action {
+        ServiceAction::Install(install) => run_install(cli, args, manager.as_ref(), install)?,
+        ServiceAction::Remove => run_remove(args, manager.as_ref())?,
+        ServiceAction::Status => run_status(manager.as_ref())?,
+    }
+    Ok(0)
+}
+
+fn backend(args: &ServiceArgs) -> Result<Box<dyn ServiceManager>, Failure> {
+    let choice = args.backend.or(if cfg!(target_os = "linux") {
+        Some(ServiceBackend::Systemd)
+    } else {
+        None
+    });
+    match choice {
+        Some(ServiceBackend::Systemd) => {
+            Ok(Box::new(Systemd::new(args.root.as_deref(), &args.name)))
+        }
+        None => Err(Failure(
+            "`service` is not supported on this platform yet".into(),
+        )),
+    }
+}
+
+/// The text of a starter seed file.
+fn starter_seed(bind: &str, restart: &str) -> String {
+    format!(
+        "# locate64 Server settings, read by the Service. Edit, then restart it\n\
+         # (`{restart}`). Every setting is described in\n\
+         # docs/deployment.md; add Databases as [databases.<name>] tables, or in\n\
+         # the web settings once the Admin has signed in.\n\
+         bind = \"{bind}\"\n"
+    )
+}
+
+/// `bind` as a socket address, so a typo fails here and not at boot.
+fn check_bind(bind: &str) -> Result<(), Failure> {
+    bind.parse::<std::net::SocketAddr>()
+        .map(|_| ())
+        .map_err(|_| {
+            Failure(format!(
+                "--bind `{bind}` is not a socket address like {DEFAULT_BIND}"
+            ))
+        })
+}
+
+/// A path that goes into a Service definition: UTF-8 and without line breaks.
+fn definition_text(p: &Path, what: &str) -> Result<String, Failure> {
+    let text = p
+        .to_str()
+        .ok_or_else(|| Failure(format!("{what} is not valid UTF-8: {}", p.display())))?;
+    if text.contains(['\n', '\r', '\0']) {
+        return Err(Failure(format!(
+            "{what} contains a control character: {}",
+            p.display()
+        )));
+    }
+    Ok(text.to_string())
+}
+
+fn require_elevation(
+    args: &ServiceArgs,
+    manager: &dyn ServiceManager,
+    action: &str,
+) -> Result<(), Failure> {
+    if args.elevated.unwrap_or_else(|| manager.is_elevated()) {
+        Ok(())
+    } else {
+        Err(Failure(manager.elevation_hint(action)))
+    }
+}
+
+fn run_install(
+    cli: &Cli,
+    args: &ServiceArgs,
+    manager: &dyn ServiceManager,
+    install: &ServiceInstallArgs,
+) -> Result<(), Failure> {
+    let absolute = |p: &Path| std::path::absolute(p).map_err(Failure::from);
+    let seed = match &cli.config {
+        Some(p) => absolute(p)?,
+        None => manager.default_seed_path(),
+    };
+    let data_dir = match &cli.data_dir {
+        Some(p) => absolute(p)?,
+        None => manager.default_data_dir(),
+    };
+    manager.check_data_dir(&data_dir)?;
+    let seed_exists = manager.on_disk(&seed).exists();
+    if let Some(bind) = &install.bind {
+        if seed_exists {
+            return Err(Failure(format!(
+                "--bind is refused: the seed file {} already exists and is left as it is; \
+                 change the `bind` setting in it instead",
+                manager.on_disk(&seed).display()
+            )));
+        }
+        check_bind(bind)?;
+    }
+    let exe = std::env::current_exe()?;
+    let plan = InstallPlan {
+        exe: definition_text(&exe, "the path of this binary")?,
+        seed: PathBuf::from(definition_text(&seed, "the seed file path")?),
+        data_dir: PathBuf::from(definition_text(&data_dir, "the data directory path")?),
+        starter_seed: (!seed_exists).then(|| {
+            starter_seed(
+                install.bind.as_deref().unwrap_or(DEFAULT_BIND),
+                &manager.restart_hint(),
+            )
+        }),
+    };
+    if install.dry_run {
+        return emit(|o| {
+            for item in manager.render(&plan) {
+                writeln!(o, "# {}", item.header)?;
+                writeln!(o, "{}", item.text)?;
+            }
+            Ok(())
+        });
+    }
+    require_elevation(args, manager, "install")?;
+    manager.install(&plan)?;
+    emit(|o| {
+        writeln!(o, "service installed")?;
+        writeln!(o, "seed file: {}", manager.on_disk(&plan.seed).display())?;
+        writeln!(
+            o,
+            "data directory: {}",
+            manager.on_disk(&plan.data_dir).display()
+        )
+    })
+}
+
+fn run_remove(args: &ServiceArgs, manager: &dyn ServiceManager) -> Result<(), Failure> {
+    require_elevation(args, manager, "remove")?;
+    let Some(kept) = manager.remove()? else {
+        return emit(|o| writeln!(o, "service not installed, nothing to remove"));
+    };
+    emit(|o| {
+        writeln!(o, "service removed")?;
+        writeln!(o, "kept the seed file: {}", kept.seed.display())?;
+        writeln!(o, "kept the data directory: {}", kept.data_dir.display())
+    })
+}
+
+/// The URL of the Server a seed file describes, as a browser opens it.
+fn url_from_seed(seed_text: &str, data_dir: &Path) -> Option<String> {
+    // the Service's definition sets no environment, so only the seed file counts
+    let options = locate64_server::ServerOptions::resolve_with_data_dir(
+        Some(seed_text),
+        &|_| None,
+        Some(data_dir.to_path_buf()),
+    )
+    .ok()?;
+    Some(crate::serve_cmd::server_url(&options))
+}
+
+fn run_status(manager: &dyn ServiceManager) -> Result<(), Failure> {
+    let Some(status) = manager.status()? else {
+        return emit(|o| writeln!(o, "not installed"));
+    };
+    let seed_path = manager.on_disk(&status.seed);
+    let url = match std::fs::read_to_string(&seed_path) {
+        Ok(text) => url_from_seed(&text, &manager.on_disk(&status.data_dir))
+            .unwrap_or_else(|| "unknown (the seed file has no usable `bind`)".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            "unknown (the seed file is readable only by root)".into()
+        }
+        Err(e) => format!("unknown (cannot read the seed file: {e})"),
+    };
+    let yes_no = |v: Option<bool>| match v {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
+    emit(|o| {
+        writeln!(o, "installed")?;
+        writeln!(o, "running: {}", yes_no(status.running))?;
+        writeln!(o, "enabled at boot: {}", yes_no(status.enabled))?;
+        writeln!(o, "url: {url}")?;
+        writeln!(o, "binary: {}", status.binary.as_deref().unwrap_or("-"))?;
+        writeln!(o, "seed file: {}", seed_path.display())?;
+        writeln!(
+            o,
+            "data directory: {}",
+            manager.on_disk(&status.data_dir).display()
+        )
+    })
+}
+
+// ---- systemd system unit --------------------------------------------------
+
+const SYSTEM_UNIT_DIR: &str = "/etc/systemd/system";
+const DEFAULT_SEED: &str = "/etc/locate64/seed.toml";
+const DEFAULT_DATA_DIR: &str = "/var/lib/locate64";
+/// systemd keeps `StateDirectory=` below this directory.
+const STATE_ROOT: &str = "/var/lib";
+/// The name the seed file has inside the unit's credentials directory (`%d`).
+const SEED_CREDENTIAL: &str = "seed.toml";
+
+struct Systemd {
+    root: Option<PathBuf>,
+    name: String,
+}
+
+/// `path` below `root` (a path of the Service, always absolute, becomes
+/// relative to the root).
+fn below(root: Option<&Path>, path: &Path) -> PathBuf {
+    let Some(root) = root else {
+        return path.to_path_buf();
+    };
+    let mut out = root.to_path_buf();
+    out.extend(
+        path.components()
+            .filter(|c| !matches!(c, Component::RootDir | Component::Prefix(_))),
+    );
+    out
+}
+
+/// `data_dir` relative to `/var/lib`, the value of `StateDirectory=`; `None`
+/// when it is not below `/var/lib` (or is `/var/lib` itself, or uses `..`), or a
+/// name has a character systemd would read specially (only `A-Za-z0-9._-` pass).
+fn state_directory(data_dir: &Path) -> Option<String> {
+    let rest = data_dir.strip_prefix(STATE_ROOT).ok()?;
+    if rest.as_os_str().is_empty()
+        || rest
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return None;
+    }
+    let names: Vec<&str> = rest.iter().map(|c| c.to_str()).collect::<Option<_>>()?;
+    let plain = |n: &str| {
+        n.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    };
+    if !names.iter().all(|n| plain(n)) {
+        return None;
+    }
+    Some(names.join("/"))
+}
+
+impl Systemd {
+    fn new(root: Option<&Path>, name: &str) -> Systemd {
+        Systemd {
+            root: root.map(Path::to_path_buf),
+            name: name.to_string(),
+        }
+    }
+
+    fn unit_name(&self) -> String {
+        format!("{}.service", self.name)
+    }
+
+    fn unit_path(&self) -> PathBuf {
+        below(self.root.as_deref(), Path::new(SYSTEM_UNIT_DIR)).join(self.unit_name())
+    }
+
+    /// The unit file's text, `None` when not installed.
+    fn read_unit(&self) -> Result<Option<String>, Failure> {
+        match std::fs::read_to_string(self.unit_path()) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// `systemctl <args>`, found on `PATH`.
+    fn systemctl(&self, args: &[&str]) -> Result<std::process::Output, Failure> {
+        Command::new("systemctl")
+            .args(args)
+            .output()
+            .map_err(|e| Failure(format!("cannot run systemctl: {e}")))
+    }
+
+    fn systemctl_checked(&self, args: &[&str]) -> Result<(), Failure> {
+        let out = self.systemctl(args)?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(Failure(format!(
+                "systemctl {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )))
+        }
+    }
+}
+
+/// The unit file: the hardening of `examples/systemd/locate64-server.service`,
+/// except that:
+/// - `ExecStart=` is this binary with the seed file and data directory;
+/// - the seed file, which only root can read, reaches the dynamic user as a
+///   credential (`LoadCredential=`, read as `%d/seed.toml`);
+/// - the settings come from the seed file alone (no `EnvironmentFile=`, no
+///   `Environment=LOCATE64_DATA_DIR=`);
+/// - `StateDirectory=` is the data directory's place below `/var/lib`;
+/// - `ProtectHome=read-only` lets a Root under `/home` be read.
+fn render_unit(plan: &InstallPlan) -> String {
+    let exe = exec_word(&plan.exe);
+    let data_dir = exec_word(&plan.data_dir.to_string_lossy());
+    // `%d` must stay as it is, so it does not go through `exec_word`
+    let exec = format!("{exe} serve --config %d/{SEED_CREDENTIAL} --data-dir {data_dir}");
+    let credential = plan.seed.to_string_lossy().replace('%', "%%");
+    let state = state_directory(&plan.data_dir).unwrap_or_else(|| "locate64".into());
+    let state_path = plan.data_dir.display();
+    format!(
+        "\
+# locate64 Server, installed by `locate64 service install`: run it again to
+# rewrite this file. The Server's settings are in the seed file named below.
+#
+# The Server runs as a transient user (DynamicUser=), sees the whole file system
+# read-only (ProtectSystem=strict) and may write only to its state directory
+# {state_path} (StateDirectory=), which holds its SQLite state, the Indexes,
+# the thumbnail cache and the self-signed certificate.
+[Unit]
+Description=locate64 Server
+After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart={exec}
+
+# The seed file is readable only by root: systemd copies it into the unit's
+# credentials directory (%d), where the dynamic user reads it.
+LoadCredential={SEED_CREDENTIAL}:{credential}
+
+# Your own TLS certificate: the dynamic user cannot read files of yours, but
+# systemd can copy them in. Uncomment, and %d is the unit's credentials
+# directory (/run/credentials/locate64-server.service):
+#LoadCredential=tls-cert:/etc/ssl/locate64/cert.pem
+#LoadCredential=tls-key:/etc/ssl/locate64/key.pem
+#Environment=LOCATE64_TLS_CERT=%d/tls-cert LOCATE64_TLS_KEY=%d/tls-key
+
+# Stop: on SIGTERM the Server lets requests and Updates finish for
+# LOCATE64_SHUTDOWN_GRACE_SECONDS (default 10) and exits. systemd kills it after
+# TimeoutStopSec=, so keep the grace below this ceiling.
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+
+# A new user for every start; state lives in StateDirectory=.
+DynamicUser=yes
+StateDirectory={state}
+StateDirectoryMode=0700
+UMask=0077
+
+# The file system is read-only for the Server; home directories are visible so
+# a Root under /home works when its file permissions allow. A dynamic user can
+# read only what \"other\" may read.
+ProtectSystem=strict
+ProtectHome=read-only
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# No capabilities. To listen on a port below 1024 instead of using a proxy,
+# replace both lines with CAP_NET_BIND_SERVICE:
+CapabilityBoundingSet=
+AmbientCapabilities=
+#CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+#AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
+"
+    )
+}
+
+/// The words of an `ExecStart=` value, undoing `exec_word`.
+fn split_exec_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                started = true;
+                while let Some(q) = chars.next() {
+                    match q {
+                        '"' => break,
+                        '\\' => word.extend(chars.next()),
+                        q => word.push(q),
+                    }
+                }
+            }
+            c if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            c => {
+                started = true;
+                word.push(c);
+            }
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    words
+        .into_iter()
+        .map(|w| w.replace("%%", "%").replace("$$", "$"))
+        .collect()
+}
+
+/// What a unit file written by `render_unit` says about the Service.
+#[derive(Debug, PartialEq)]
+struct UnitFacts {
+    binary: Option<String>,
+    seed: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+}
+
+fn parse_unit(unit: &str) -> UnitFacts {
+    let words = unit
+        .lines()
+        .find_map(|l| l.strip_prefix("ExecStart="))
+        .map(split_exec_words)
+        .unwrap_or_default();
+    let data_dir = words
+        .iter()
+        .position(|w| w == "--data-dir")
+        .and_then(|i| words.get(i + 1))
+        .map(PathBuf::from);
+    // `--config` names the credential; the seed file is the credential's source
+    let credential_prefix = format!("LoadCredential={SEED_CREDENTIAL}:");
+    let seed = unit
+        .lines()
+        .find_map(|l| l.strip_prefix(credential_prefix.as_str()))
+        .map(|p| PathBuf::from(p.replace("%%", "%")));
+    UnitFacts {
+        binary: words.first().cloned(),
+        seed,
+        data_dir,
+    }
+}
+
+/// The properties `status` and `remove` read from `systemctl show`.
+#[derive(Debug, PartialEq, Default)]
+struct Shown {
+    running: Option<bool>,
+    enabled: Option<bool>,
+    /// `loaded`, or `not-found` when systemd has no such unit.
+    load_state: Option<String>,
+}
+
+fn parse_show(text: &str) -> Shown {
+    let mut shown = Shown::default();
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("ActiveState=") {
+            shown.running = Some(v.trim() == "active");
+        } else if let Some(v) = line.strip_prefix("UnitFileState=") {
+            shown.enabled = Some(matches!(v.trim(), "enabled" | "enabled-runtime"));
+        } else if let Some(v) = line.strip_prefix("LoadState=") {
+            shown.load_state = Some(v.trim().to_string());
+        }
+    }
+    shown
+}
+
+/// Writes a file only the owner may read.
+fn write_private(path: &Path, text: &str) -> Result<(), Failure> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(text.as_bytes())?;
+    Ok(())
+}
+
+impl ServiceManager for Systemd {
+    fn default_seed_path(&self) -> PathBuf {
+        PathBuf::from(DEFAULT_SEED)
+    }
+
+    fn default_data_dir(&self) -> PathBuf {
+        PathBuf::from(DEFAULT_DATA_DIR)
+    }
+
+    fn check_data_dir(&self, data_dir: &Path) -> Result<(), Failure> {
+        match state_directory(data_dir) {
+            Some(_) => Ok(()),
+            None => Err(Failure(format!(
+                "the systemd Service keeps its data under {STATE_ROOT} (systemd owns that \
+                 directory for the Service's dynamic user), so --data-dir {} is refused; \
+                 use a directory below {STATE_ROOT} whose names have only letters, digits, `.`, `_` and `-`, e.g. {DEFAULT_DATA_DIR}",
+                data_dir.display()
+            ))),
+        }
+    }
+
+    fn on_disk(&self, service_path: &Path) -> PathBuf {
+        below(self.root.as_deref(), service_path)
+    }
+
+    #[cfg(unix)]
+    fn is_elevated(&self) -> bool {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    #[cfg(not(unix))]
+    fn is_elevated(&self) -> bool {
+        false
+    }
+
+    fn elevation_hint(&self, action: &str) -> String {
+        format!("the Service can only be changed by root: run `sudo locate64 service {action}`")
+    }
+
+    fn restart_hint(&self) -> String {
+        format!("systemctl restart {}", self.unit_name())
+    }
+
+    fn render(&self, plan: &InstallPlan) -> Vec<Rendered> {
+        let file = |path: PathBuf, text: String, private: bool| Rendered {
+            header: path.display().to_string(),
+            path: Some(path),
+            text,
+            private,
+        };
+        let mut items = vec![file(self.unit_path(), render_unit(plan), false)];
+        if let Some(seed) = &plan.starter_seed {
+            items.push(file(self.on_disk(&plan.seed), seed.clone(), true));
+        }
+        items
+    }
+
+    fn install(&self, plan: &InstallPlan) -> Result<(), Failure> {
+        let installed = self.unit_path().exists();
+        let unit_name = self.unit_name();
+        for item in self.render(plan) {
+            let Some(path) = item.path else { continue };
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            if item.private {
+                write_private(&path, &item.text)?;
+            } else {
+                std::fs::write(&path, item.text)?;
+            }
+        }
+        self.systemctl_checked(&["daemon-reload"])?;
+        self.systemctl_checked(&["enable", "--now", &unit_name])?;
+        if installed {
+            // `enable --now` leaves a running Service as it is
+            self.systemctl_checked(&["restart", &unit_name])?;
+        }
+        Ok(())
+    }
+
+    fn remove(&self) -> Result<Option<Kept>, Failure> {
+        let Some(unit) = self.read_unit()? else {
+            return Ok(None);
+        };
+        let facts = parse_unit(&unit);
+        let unit_name = self.unit_name();
+        let out = self.systemctl(&["disable", "--now", &unit_name])?;
+        if !out.status.success() {
+            // fine when systemd does not know the unit (never loaded); anything
+            // else may leave the Service running without its unit file
+            let not_loaded = self
+                .systemctl(&["show", &unit_name, "--property=LoadState"])
+                .map(|o| parse_show(&String::from_utf8_lossy(&o.stdout)))
+                .is_ok_and(|s| s.load_state.as_deref() == Some("not-found"));
+            if !not_loaded {
+                return Err(Failure(format!(
+                    "systemctl disable --now {unit_name} failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+        }
+        match std::fs::remove_file(self.unit_path()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        self.systemctl_checked(&["daemon-reload"])?;
+        Ok(Some(Kept {
+            seed: self.on_disk(&facts.seed.unwrap_or_else(|| self.default_seed_path())),
+            data_dir: self.on_disk(&facts.data_dir.unwrap_or_else(|| self.default_data_dir())),
+        }))
+    }
+
+    fn status(&self) -> Result<Option<ServiceStatus>, Failure> {
+        let Some(unit) = self.read_unit()? else {
+            return Ok(None);
+        };
+        let facts = parse_unit(&unit);
+        // without a usable systemctl the live fields stay unknown
+        let shown = self
+            .systemctl(&[
+                "show",
+                &self.unit_name(),
+                "--property=ActiveState,UnitFileState",
+            ])
+            .map(|o| parse_show(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default();
+        Ok(Some(ServiceStatus {
+            running: shown.running,
+            enabled: shown.enabled,
+            binary: facts.binary,
+            seed: facts.seed.unwrap_or_else(|| self.default_seed_path()),
+            data_dir: facts.data_dir.unwrap_or_else(|| self.default_data_dir()),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exec_start_quotes_a_path_with_a_space_and_the_unit_is_read_back() {
+        let plan = InstallPlan {
+            exe: "/opt/my apps/locate64".into(),
+            seed: "/etc/locate64/seed.toml".into(),
+            data_dir: "/var/lib/locate64".into(),
+            starter_seed: None,
+        };
+        assert_eq!(
+            parse_unit(&render_unit(&plan)),
+            UnitFacts {
+                binary: Some("/opt/my apps/locate64".into()),
+                seed: Some("/etc/locate64/seed.toml".into()),
+                data_dir: Some("/var/lib/locate64".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn exec_words_undo_quoting_and_percent_and_dollar_escapes() {
+        assert_eq!(
+            split_exec_words(r#"/a/b serve "x y" "q\"r" 100%% $$HOME %d/seed.toml"#),
+            [
+                "/a/b",
+                "serve",
+                "x y",
+                "q\"r",
+                "100%",
+                "$HOME",
+                "%d/seed.toml"
+            ]
+        );
+    }
+
+    #[test]
+    fn show_output_tells_running_enabled_and_loaded() {
+        assert_eq!(
+            parse_show("ActiveState=active\nUnitFileState=enabled\n"),
+            Shown {
+                running: Some(true),
+                enabled: Some(true),
+                load_state: None
+            }
+        );
+        assert_eq!(
+            parse_show("ActiveState=inactive\nUnitFileState=disabled\nLoadState=not-found\n"),
+            Shown {
+                running: Some(false),
+                enabled: Some(false),
+                load_state: Some("not-found".into())
+            }
+        );
+        assert_eq!(parse_show(""), Shown::default());
+    }
+
+    #[test]
+    fn a_bind_that_is_not_a_socket_address_is_refused() {
+        assert!(check_bind("localhost").is_err());
+        assert!(check_bind("127.0.0.1:26464").is_ok());
+    }
+
+    #[test]
+    fn state_directory_is_the_data_dir_below_var_lib() {
+        let state = |p: &str| state_directory(Path::new(p));
+        assert_eq!(state("/var/lib/locate64").as_deref(), Some("locate64"));
+        assert_eq!(state("/var/lib/a/b").as_deref(), Some("a/b"));
+        assert_eq!(state("/var/lib"), None);
+        assert_eq!(state("/srv/locate64"), None);
+        assert_eq!(state("/var/lib/../etc"), None);
+        // systemd splits on whitespace, expands `%` and reads `:` as a symlink pair
+        assert_eq!(state("/var/lib/a b"), None);
+        assert_eq!(state("/var/lib/a%b"), None);
+        assert_eq!(state("/var/lib/a:b"), None);
+        assert_eq!(state("/var/lib/a-b_c.d/e").as_deref(), Some("a-b_c.d/e"));
+    }
+}

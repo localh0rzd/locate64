@@ -49,6 +49,12 @@ pub enum Command {
     /// its output to `update.log` in the data directory. Linux uses a systemd
     /// user timer, macOS a launchd agent and FreeBSD a crontab line.
     Schedule(ScheduleArgs),
+    /// Install, remove or show the Server as a system Service
+    ///
+    /// Linux only for now: a hardened systemd system unit, run as root.
+    /// `--config` names the seed file (default /etc/locate64/seed.toml) and
+    /// `--data-dir` the data directory (default /var/lib/locate64).
+    Service(ServiceArgs),
     /// Sign in to a Server and search it from the command line
     ///
     /// Exit codes of `remote search` are those of `search` (0 Hits, 1 none,
@@ -186,6 +192,49 @@ pub struct ScheduleInstallArgs {
     pub dry_run: bool,
 }
 
+#[derive(Args)]
+pub struct ServiceArgs {
+    /// Treat DIR as the file system root of every path written or read (for tests)
+    #[arg(long, global = true, hide = true, value_name = "DIR")]
+    pub root: Option<PathBuf>,
+    /// The unit name, without `.service` (for tests)
+    #[arg(long, global = true, hide = true, default_value = "locate64-server")]
+    pub name: String,
+    /// Use this backend instead of the platform's (for tests)
+    #[arg(long, global = true, hide = true, value_enum)]
+    pub backend: Option<ServiceBackend>,
+    /// Answer "is this process root" with this value (for tests)
+    #[arg(long, global = true, hide = true, value_name = "BOOL")]
+    pub elevated: Option<bool>,
+    #[command(subcommand)]
+    pub action: ServiceAction,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum ServiceBackend {
+    Systemd,
+}
+
+#[derive(Subcommand)]
+pub enum ServiceAction {
+    /// Create or replace the Service, start it and enable it at boot
+    Install(ServiceInstallArgs),
+    /// Stop and delete the Service; keeps the data directory and the seed file
+    Remove,
+    /// Show whether the Service is installed, running and enabled at boot
+    Status,
+}
+
+#[derive(Args)]
+pub struct ServiceInstallArgs {
+    /// The `bind` of the starter seed file (default 127.0.0.1:26464); refused
+    /// when the seed file already exists
+    #[arg(long, value_name = "ADDR")]
+    pub bind: Option<String>,
+    /// Print what would be created without writing anything
+    #[arg(long)]
+    pub dry_run: bool,
+}
 #[derive(Args)]
 pub struct HealthcheckArgs {
     /// Full URL of `/healthz` (default: derived from the Server's settings)

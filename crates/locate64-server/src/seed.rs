@@ -2,6 +2,9 @@
 use crate::{Seed, StartError};
 use std::path::Path;
 
+/// The `bind` a Server listens on when no setting names one (ADR-0014).
+pub const DEFAULT_BIND: &str = "127.0.0.1:26464";
+
 fn invalid(entity: String, problem: &str) -> StartError {
     StartError::Seed {
         entity,
@@ -976,7 +979,7 @@ pub fn resolve(
     } else {
         "seed file `bind`"
     };
-    let bind = bind.as_deref().unwrap_or("127.0.0.1:26464");
+    let bind = bind.as_deref().unwrap_or(DEFAULT_BIND);
     let bind = bind.parse().map_err(|_| {
         seed_error(
             bind_source,

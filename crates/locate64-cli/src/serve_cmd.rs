@@ -29,6 +29,24 @@ pub fn scheme(tls: &Tls) -> &'static str {
     if *tls == Tls::Off { "http" } else { "https" }
 }
 
+/// Where a browser or `healthcheck` reaches the Server these options describe:
+/// scheme, its own address (a wildcard `bind` becomes loopback), port and base
+/// path, without a trailing slash.
+pub fn server_url(options: &ServerOptions) -> String {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    let ip = match options.bind.ip() {
+        ip if ip.is_unspecified() && ip.is_ipv6() => IpAddr::from(Ipv6Addr::LOCALHOST),
+        ip if ip.is_unspecified() => IpAddr::from(Ipv4Addr::LOCALHOST),
+        ip => ip,
+    };
+    format!(
+        "{}://{}{}",
+        scheme(&options.tls),
+        SocketAddr::new(ip, options.bind.port()),
+        options.base_path.as_str()
+    )
+}
+
 pub fn run(cli: &Cli, args: &ServeArgs) -> Result<u8, Failure> {
     let mut options = server_options(cli)?;
     if args.insecure_http {

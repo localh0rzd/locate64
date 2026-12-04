@@ -3,12 +3,12 @@
 //! 1 = not.
 use crate::Failure;
 use crate::cli::{Cli, HealthcheckArgs};
-use crate::serve_cmd::{scheme, server_options};
+use crate::serve_cmd::{server_options, server_url};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,18 +35,7 @@ pub fn run(cli: &Cli, args: &HealthcheckArgs) -> Result<u8, Failure> {
 /// `/healthz` of the Server these settings describe: its scheme from the TLS
 /// setting, its own address from `bind` and its base path.
 fn default_url(cli: &Cli) -> Result<String, Failure> {
-    let options = server_options(cli)?;
-    let ip = match options.bind.ip() {
-        ip if ip.is_unspecified() && ip.is_ipv6() => IpAddr::from(std::net::Ipv6Addr::LOCALHOST),
-        ip if ip.is_unspecified() => IpAddr::from(std::net::Ipv4Addr::LOCALHOST),
-        ip => ip,
-    };
-    Ok(format!(
-        "{}://{}{}/healthz",
-        scheme(&options.tls),
-        SocketAddr::new(ip, options.bind.port()),
-        options.base_path.as_str()
-    ))
+    Ok(format!("{}/healthz", server_url(&server_options(cli)?)))
 }
 
 /// A parsed `http://` or `https://` URL.

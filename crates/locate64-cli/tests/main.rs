@@ -9,3 +9,5 @@ mod remote;
 mod schedule;
 #[cfg(windows)]
 mod schedule_windows;
+// `service` with a fake `systemctl` is unix only; the "not supported" case runs everywhere else.
+mod service;

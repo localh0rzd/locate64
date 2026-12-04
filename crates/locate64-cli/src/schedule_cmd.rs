@@ -257,7 +257,7 @@ impl Systemd {
 }
 
 /// A word of an `ExecStart=` line.
-fn exec_word(arg: &str) -> String {
+pub(crate) fn exec_word(arg: &str) -> String {
     let arg = arg.replace('%', "%%").replace('$', "$$");
     if !arg.is_empty()
         && !arg

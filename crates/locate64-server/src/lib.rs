@@ -42,6 +42,7 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use events::EventSettings;
 pub use exports::ExportHook;
 pub use oidc::OidcSettings;
+pub use seed::DEFAULT_BIND;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;

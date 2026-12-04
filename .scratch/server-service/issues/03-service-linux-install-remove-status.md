@@ -4,14 +4,25 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
 - [ ] CLI tests through the binary with `--root`, `--name` and a fake `systemctl` first on `PATH`, following the schedule tests
-- [ ] `--dry-run` writes nothing and prints the unit and the starter seed file
+- [x] `--dry-run` writes nothing and prints the unit and the starter seed file
 - [ ] Install writes the unit and a 0600 seed file and calls `daemon-reload` then `enable --now`
 - [ ] A second install rewrites the unit, keeps the seed file and restarts the Service
-- [ ] `--bind` with an existing seed file fails with a message naming the seed's `bind`
-- [ ] Non-root install is refused with a clear message
+- [x] `--bind` with an existing seed file fails with a message naming the seed's `bind`
+- [x] Non-root install is refused with a clear message
 - [ ] Remove keeps the data and seed file, prints their paths, and a second remove is a no-op exiting 0
 - [ ] Status prints the fields from `systemctl show`
-- [ ] The rendered unit is the documented example's hardening with only the listed differences
+- [x] The rendered unit is the documented example's hardening with only the listed differences
+
+## Comments
+
+Implemented on a Windows VM with no Linux. Verified here by binary tests with `--backend systemd --root` (no `systemctl` involved): `--dry-run`, the rendered unit against `examples/systemd/locate64-server.service`, the `--bind` refusal, the non-root refusal (install and remove), status and remove with nothing installed, status read from a hand-written unit file, and the data-directory refusal. Not run here, so unticked: the cases using the fake `systemctl` (`tests/service.rs::with_fake_systemctl`, unix only) and the `cfg(unix)` code (`geteuid`, the 0600 seed): CLI tests with the fake, install, second install, remove keeping the data (the "second remove is a no-op" part is verified here), and status fields from `systemctl show`. These need Linux CI.
+
+Deliberate departures from the spec and the example unit:
+- **Seed as a credential.** The seed file is root:root 0600, which a `DynamicUser=` Service without capabilities cannot read. The unit has `LoadCredential=seed.toml:<seed path>` and `ExecStart=<exe> serve --config %d/seed.toml --data-dir <data>` (the spec says `--config <seed>`). `status` and `remove` read the seed path from the `LoadCredential=seed.toml:` line. Relative paths in a seed file (`tls_cert`, `tls_key`, `index_source`) are used as written, relative to the working directory and not to the seed's directory, so `%d` changes nothing for them.
+- **Data directory below `/var/lib`.** `ProtectSystem=strict` makes everything but `StateDirectory=` read-only. `--data-dir` under `/var/lib/` renders `StateDirectory=<path relative to /var/lib>` (systemd creates and chowns it); any other `--data-dir` is refused with a message that the systemd Service keeps its data under `/var/lib`.
+- **Dropped lines.** `EnvironmentFile=`, `ReadOnlyPaths=` and `Environment=LOCATE64_DATA_DIR=` (the Service sets no environment; `--data-dir` is in `ExecStart`). `ProtectHome=read-only` replaces `ProtectHome=yes`.
+- **Status source.** The binary, seed file and data directory in `status` come from the unit file, not from `systemctl show`; only running and enabled come from `systemctl show`. Without root the seed file cannot be read, so `status` prints `url: unknown (the seed file is readable only by root)`.
+- `remove` needs root too, and fails when `systemctl disable --now` fails unless systemd reports `LoadState=not-found`.
