@@ -2,7 +2,8 @@ name: release
 
 # On a v* tag: build the web app, build `locate64` for every target, build the GUI
 # packages (Windows installer, Linux tarball and AppImage), publish a
-# GitHub Release with archives, SHA256SUMS and build-provenance attestations.
+# GitHub Release with archives, SHA256SUMS and build-provenance attestations, then
+# updates the Scoop bucket (when SCOOP_BUCKET_REPO and SCOOP_BUCKET_TOKEN are set).
 # On a v* tag the two image variants are also pushed to GHCR, signed with cosign
 # (keyless) and carrying an SBOM and a provenance attestation.
 # On a pull request touching packaging paths: the same builds as a dry run
@@ -27,9 +28,11 @@ on:
       - "crates/locate64-wasm/**"
       - "scripts/build-wasm.sh"
       - "scripts/build-windows-installer.sh"
+      - "scripts/make-scoop-manifests.ps1"
       - "scripts/package-linux-gui.sh"
       - "scripts/sign-windows.sh"
       - "scripts/smoke-appimage.sh"
+      - "scripts/test-scoop-manifests.ps1"
       - "scripts/test-windows-installer.ps1"
       - "packaging/**"
       - "web/**"
@@ -258,6 +261,10 @@ jobs:
       - name: Silent install and uninstall
         shell: pwsh
         run: scripts\test-windows-installer.ps1 -Installer (Get-ChildItem out\*-setup.exe).FullName -InstallDir "$env:RUNNER_TEMP\locate64"
+      - name: The portable zip (for Scoop): both programs side by side
+        run: |
+          tag="${{ github.ref_type == 'tag' && github.ref_name || format('pr-{0}', github.run_id) }}"
+          (cd dist && 7z a "$GITHUB_WORKSPACE/out/locate64-gui-$tag-x86_64-windows.zip" locate64-gui.exe locate64.exe)
       - uses: actions/upload-artifact@v4
         with:
           name: archive-gui-windows
@@ -339,10 +346,79 @@ jobs:
             grep -q "/$f\$" "$RUNNER_TEMP/list" || { echo "missing $f" >&2; exit 1; }
           done
 
+  scoop:
+    # The Scoop manifests, generated from checksums of the built files and installed
+    # with a real Scoop from a local bucket (the files come from a local web server,
+    # so this also runs on pull requests).
+    needs: [build, gui-windows]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Manifest generator test
+        shell: pwsh
+        run: scripts\test-scoop-manifests.ps1
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*windows*
+          path: release
+          merge-multiple: true
+      - name: Generate the manifests into a local bucket
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_type == 'tag' && github.ref_name || format('pr-{0}', github.run_id) }}"
+          Get-ChildItem release -File -Filter *.zip | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          } | Set-Content -Encoding ascii release\SHA256SUMS
+          $bucket = Join-Path $env:RUNNER_TEMP 'bucket'
+          scripts\make-scoop-manifests.ps1 -Tag $tag -Checksums release\SHA256SUMS -Repo "${{ github.repository }}" `
+            -OutDir "$bucket\bucket" -BaseUrl http://127.0.0.1:8080
+          git -C $bucket init -q
+          git -C $bucket add -A
+          git -C $bucket -c user.name=ci -c user.email=ci@localhost commit -q -m test
+      - name: Serve the zips
+        shell: pwsh
+        run: |
+          Start-Process python -ArgumentList '-m', 'http.server', '8080', '--bind', '127.0.0.1', '--directory', 'release' -WindowStyle Hidden
+          for ($i = 0; $i -lt 20; $i++) {
+            try { Invoke-WebRequest http://127.0.0.1:8080/SHA256SUMS -UseBasicParsing | Out-Null; return } catch { Start-Sleep 1 }
+          }
+          throw "the local web server never answered"
+      - name: Install Scoop
+        shell: pwsh
+        run: |
+          Invoke-Expression "& {$(Invoke-RestMethod https://get.scoop.sh)} -RunAsAdmin"
+          "$env:USERPROFILE\scoop\shims" | Out-File -Append -Encoding ascii $env:GITHUB_PATH
+      - name: scoop install from the bucket
+        shell: pwsh
+        run: |
+          scoop bucket add test "$env:RUNNER_TEMP\bucket"
+          scoop install test/locate64
+          if ($LASTEXITCODE) { throw "scoop install locate64 failed" }
+          $out = & "$env:USERPROFILE\scoop\shims\locate64.exe" --version
+          Write-Host $out
+          $short = $env:GITHUB_SHA.Substring(0, 12)
+          if (-not $out.StartsWith("locate64 ") -or -not $out.Contains("(commit $short,") -or -not $out.EndsWith(", x86_64-pc-windows-msvc)")) { throw "unexpected --version: $out" }
+          scoop install test/locate64-gui
+          if ($LASTEXITCODE) { throw "scoop install locate64-gui failed" }
+          # Both apps installed: the locate64 shim still belongs to the CLI app.
+          $shim = Get-Content -Raw "$env:USERPROFILE\scoop\shims\locate64.shim"
+          if ($shim -notlike '*\apps\locate64\*') { throw "the locate64 shim does not point into apps\locate64: $shim" }
+          $app = "$env:USERPROFILE\scoop\apps\locate64-gui\current"
+          foreach ($f in 'locate64-gui.exe', 'locate64.exe') {
+            if (-not (Test-Path "$app\$f")) { throw "$f is missing from the GUI app" }
+          }
+          $lnk = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Scoop Apps\locate64.lnk'
+          if (-not (Test-Path $lnk)) { throw "no Start-menu shortcut at $lnk" }
+          scoop uninstall locate64-gui
+          scoop uninstall locate64
+          foreach ($left in "$env:USERPROFILE\scoop\apps\locate64", "$env:USERPROFILE\scoop\apps\locate64-gui", $lnk) {
+            if (Test-Path $left) { throw "$left is still there after uninstall" }
+          }
+
   publish:
     # Never on a pull request: only a pushed v* tag publishes.
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [build, gui-windows, gui-linux, gui-linux-smoke]
+    needs: [build, gui-windows, gui-linux, gui-linux-smoke, scoop]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -454,3 +530,59 @@ jobs:
         run: |
           cosign attest --yes --type spdxjson \
             --predicate "$RUNNER_TEMP/sbom.spdx.json" "$IMAGE@$DIGEST"
+
+  scoop-bucket:
+    # Pushes the manifests to the bucket repository (a separate repository, so
+    # the token is a secret: a personal access token with write access to it).
+    # Set the variable SCOOP_BUCKET_REPO (OWNER/NAME) and the secret
+    # SCOOP_BUCKET_TOKEN; without them this job warns and does nothing. A
+    # pre-release never replaces what `scoop update` offers.
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-')
+    needs: publish
+    runs-on: ubuntu-latest
+    env:
+      BUCKET_REPO: ${{ vars.SCOOP_BUCKET_REPO }}
+      BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check the configuration
+        id: cfg
+        run: |
+          if [ -z "$BUCKET_REPO" ] || [ -z "$BUCKET_TOKEN" ]; then
+            echo "::warning::Scoop bucket not updated: set the variable SCOOP_BUCKET_REPO and the secret SCOOP_BUCKET_TOKEN"
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.cfg.outputs.configured == 'true'
+      - name: Generate the manifests from the release checksums
+        if: steps.cfg.outputs.configured == 'true'
+        shell: pwsh
+        run: |
+          gh release download "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" --pattern SHA256SUMS --dir "$env:RUNNER_TEMP"
+          scripts/make-scoop-manifests.ps1 -Tag $env:GITHUB_REF_NAME -Checksums "$env:RUNNER_TEMP/SHA256SUMS" `
+            -Repo $env:GITHUB_REPOSITORY -OutDir "$env:RUNNER_TEMP/manifests"
+      - name: Push to the bucket
+        if: steps.cfg.outputs.configured == 'true'
+        run: |
+          # The token goes in a header for this command only, not into .git/config.
+          auth="$(printf 'x-access-token:%s' "$BUCKET_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          git -c "http.extraheader=Authorization: basic $auth" clone --depth 1 "https://github.com/${BUCKET_REPO}.git" "$RUNNER_TEMP/bucket"
+          cd "$RUNNER_TEMP/bucket"
+          # Never move the bucket back to an older version (a re-run of an old tag).
+          new="${GITHUB_REF_NAME#v}"
+          old=""
+          [ -f bucket/locate64.json ] && old="$(sed -n 's/^ *"version": *"\(.*\)",\{0,1\}$/\1/p' bucket/locate64.json | head -n 1)"
+          if [ -n "$old" ] && [ "$old" != "$new" ] && [ "$(printf '%s\n%s\n' "$old" "$new" | sort -V | tail -n 1)" = "$old" ]; then
+            echo "::notice::Scoop bucket has $old, newer than $new: not updated"
+            exit 0
+          fi
+          mkdir -p bucket
+          cp "$RUNNER_TEMP"/manifests/*.json bucket/
+          git add -A
+          if git diff --cached --quiet; then echo "bucket already up to date"; exit 0; fi
+          git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com \
+            commit -m "locate64 ${GITHUB_REF_NAME}"
+          git -c "http.extraheader=Authorization: basic $auth" push

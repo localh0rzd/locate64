@@ -2,5 +2,6 @@
 
 ## Unreleased
 
+- Scoop: releases update a Scoop bucket with `locate64` (CLI) and `locate64-gui` (desktop app) manifests; the release also carries `locate64-gui-<tag>-x86_64-windows.zip`. The Homebrew tap is not planned (no macOS package).
 - The Server's default `bind` moved from `127.0.0.1:8080` to `127.0.0.1:26464` (ADR-0014). A `bind` in the seed file or `LOCATE64_BIND` keeps its port; an install that relied on the default is now on port 26464. The Docker image, the examples and the docs use 26464 too.
 - GUI packages: a per-user Windows installer, a Linux tarball and an AppImage (each with the `locate64` CLI beside the GUI). On Windows, `locate64-gui --register-protocol` / `--unregister-protocol` now write and remove `HKCU\Software\Classes\locate64`. On Linux the GUI offers the `locate64://` registration and a nightly Update schedule on its first run.

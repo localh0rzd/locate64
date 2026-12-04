@@ -470,6 +470,7 @@ Each release also carries the desktop app, with the `locate64` CLI beside
 | File | What it is |
 |---|---|
 | `locate64-gui-<tag>-x86_64-setup.exe` | Windows x86-64 installer (Inno Setup), per user, no admin rights. |
+| `locate64-gui-<tag>-x86_64-windows.zip` | Windows x86-64 portable: both programs side by side (what [Scoop](#scoop-windows) installs). |
 | `locate64-gui-<tag>-x86_64-linux.tar.gz` | Linux x86-64: `bin/`, a `.desktop` file and an icon under `share/`. |
 | `locate64-gui-<tag>-x86_64.AppImage` | Linux x86-64 AppImage (`chmod +x` and run). |
 
@@ -486,6 +487,42 @@ register `locate64://` links and a nightly Update schedule, and does only what y
 tick. From an AppImage the links name the AppImage file; the schedule is not
 offered there (the CLI inside an AppImage is gone when the timer fires), so use the
 tarball or `locate64 schedule install`.
+
+### Scoop (Windows)
+
+Every release also updates a [Scoop](https://scoop.sh) bucket, so a per-user install
+is a command (replace `OWNER/scoop-locate64` with the bucket repository):
+
+```powershell
+scoop bucket add locate64 https://github.com/OWNER/scoop-locate64
+scoop install locate64        # the CLI: locate64.exe on your PATH
+scoop install locate64-gui    # the desktop app, with locate64.exe beside it; Start-menu entry
+scoop update locate64 locate64-gui
+```
+
+The manifests download the release's `locate64-<tag>-x86_64-pc-windows-msvc.zip`
+and `locate64-gui-<tag>-x86_64-windows.zip` and check them against the checksums
+in `SHA256SUMS`; `scripts/make-scoop-manifests.ps1` writes them (tested by
+`scripts/test-scoop-manifests.ps1`) and each manifest carries `checkver` and
+`autoupdate`, so the bucket's own tooling can follow new releases too. Only
+`locate64-gui.exe` is put on `PATH` by the GUI app, so the two apps never both
+provide `locate64`; install both and the GUI runs its Updates with the copy
+beside it. Unlike the installer, Scoop does not register `locate64://` links or
+the nightly Update: run `locate64-gui --register-protocol` and
+`locate64 schedule install --daily 03:00` yourself, and undo them with
+`locate64-gui --unregister-protocol` and `locate64 schedule remove` before
+`scoop uninstall`. Scoop installs under `%USERPROFILE%\scoop`, a per-user
+location, so `locate64 service install` refuses that binary (see
+[Windows](#windows)): for a Service, put `locate64.exe` in
+`C:\Program Files\locate64` instead. Pre-releases (`v1.2.0-rc1`) are not
+pushed to the bucket.
+
+The workflow pushes to the bucket after the GitHub Release exists. The bucket is its
+own repository with the manifests in `bucket/`; set the repository variable
+`SCOOP_BUCKET_REPO` (`OWNER/NAME`) and the secret `SCOOP_BUCKET_TOKEN` (a token with
+write access to it). Without them the job warns and does nothing. On every run,
+including pull requests, a Windows job installs real Scoop, installs both apps
+from a local bucket served with the built files, and checks `locate64 --version`.
 
 The Windows programs are signed when the repository has the `SIGN_PFX_BASE64` and
 `SIGN_PFX_PASSWORD` secrets; without them the build warns and ships unsigned
