@@ -233,6 +233,13 @@ pub struct ServiceInstallArgs {
     /// when the seed file already exists
     #[arg(long, value_name = "ADDR")]
     pub bind: Option<String>,
+    /// Linux: a supplementary group for the Service (`SupplementaryGroups=`),
+    /// so it can read private trees that group can read
+    #[arg(long, value_name = "NAME")]
+    pub group: Option<String>,
+    /// Check this path for the Service's access instead of this binary's (for tests)
+    #[arg(long, hide = true, value_name = "PATH")]
+    pub check_binary: Option<PathBuf>,
     /// Print what would be created without writing anything
     #[arg(long)]
     pub dry_run: bool,

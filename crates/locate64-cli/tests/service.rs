@@ -69,6 +69,12 @@ impl Env {
             .args(args);
         if args.contains(&"install") {
             command.args(["--wait-seconds", wait_seconds]);
+            // the readability check looks at a binary every user can run, not
+            // at wherever cargo put this one, unless the test names its own
+            #[cfg(unix)]
+            if !args.contains(&"--check-binary") {
+                command.arg("--check-binary").arg(self.open_binary());
+            }
         }
         #[cfg(unix)]
         command.env("PATH", self.path_with_fake());
@@ -184,6 +190,40 @@ fn the_rendered_unit_is_the_documented_examples_with_only_the_listed_differences
     let out = env.run(&["install", "--dry-run"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(settings(&stdout(&out)), expected);
+}
+
+#[test]
+fn group_adds_supplementary_groups_to_the_unit() {
+    let env = Env::new();
+    let out = env.run(&["install", "--dry-run", "--group", "media"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.lines().any(|l| l == "SupplementaryGroups=media"),
+        "{text}"
+    );
+    let plain = env.run(&["install", "--dry-run"]);
+    assert!(!stdout(&plain).contains("SupplementaryGroups="));
+}
+
+#[test]
+fn check_binary_without_root_is_refused() {
+    let out = Command::new(env!("CARGO_BIN_EXE_locate64"))
+        .args(["service", "--name", NAME, "--backend", "systemd"])
+        .args(["--elevated", "true", "install", "--dry-run"])
+        .args(["--check-binary", "/tmp/x"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert!(stderr(&out).contains("--root"), "{}", stderr(&out));
+}
+
+#[test]
+fn a_group_name_that_is_not_a_plain_name_is_refused() {
+    let env = Env::new();
+    let out = env.run(&["install", "--dry-run", "--group", "a b\nExecStart=x"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert!(stderr(&out).contains("--group"), "{}", stderr(&out));
 }
 
 #[test]
@@ -323,6 +363,33 @@ impl Env {
         fs::set_permissions(&journalctl, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    /// A file every user may run, in a directory every user may enter.
+    fn open_binary(&self) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = self.bin.path();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.join("open-locate64");
+        fs::write(&path, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// A runnable file in a directory with the given mode, the directory in
+    /// our own group.
+    fn binary_in_dir_with_mode(&self, mode: u32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        // the directory of private/ is a tempfile 0700 one; open it up so only
+        // private/ decides
+        fs::set_permissions(self.bin.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = self.bin.path().join("private");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("locate64");
+        fs::write(&path, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
     /// `PATH` with the fake `systemctl` first.
     fn path_with_fake(&self) -> std::ffi::OsString {
         self.fake_systemctl();
@@ -437,6 +504,93 @@ mod with_fake_systemctl {
             Some(format!("restart {NAME}.service").as_str()),
             "{calls:?}"
         );
+    }
+
+    fn own_group() -> String {
+        let out = std::process::Command::new("id")
+            .arg("-gn")
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn a_binary_in_a_directory_others_cannot_enter_is_refused_naming_the_path() {
+        let env = Env::new();
+        let binary = env.binary_in_dir_with_mode(0o750);
+        let out = env.run(&["install", "--check-binary", binary.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+        let err = stderr(&out);
+        assert!(err.contains(&binary.display().to_string()), "{err}");
+        let blocking = binary.parent().unwrap().display().to_string();
+        assert!(err.contains(&format!("{blocking} (mode 0750)")), "{err}");
+        assert!(err.contains("/usr/local/bin"), "{err}");
+        assert!(!env.unit().exists());
+        assert!(env.calls().is_empty());
+    }
+
+    #[test]
+    fn the_same_binary_is_accepted_when_group_grants_access() {
+        let env = Env::new();
+        let binary = env.binary_in_dir_with_mode(0o750);
+        let group = own_group();
+        let out = env.run(&[
+            "install",
+            "--check-binary",
+            binary.to_str().unwrap(),
+            "--group",
+            &group,
+        ]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let unit = fs::read_to_string(env.unit()).unwrap();
+        assert!(
+            unit.contains(&format!("\nSupplementaryGroups={group}\n")),
+            "{unit}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_group_is_refused() {
+        let env = Env::new();
+        let out = env.run(&["install", "--group", "no-such-group-locate64"]);
+        assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+        assert!(
+            stderr(&out).contains("no-such-group-locate64"),
+            "{}",
+            stderr(&out)
+        );
+        assert!(!env.unit().exists());
+    }
+
+    #[test]
+    fn a_reinstall_with_a_changed_flag_prints_the_changed_unit_lines() {
+        let env = Env::new();
+        let first = env.run(&["install"]);
+        assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+        assert!(
+            !stdout(&first).contains("changed"),
+            "a fresh install has nothing to compare: {}",
+            stdout(&first)
+        );
+        let out = env.run(&["--data-dir", "/var/lib/locate64/other", "install"]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let text = stdout(&out);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines.contains(&"-StateDirectory=locate64"), "{text}");
+        assert!(lines.contains(&"+StateDirectory=locate64/other"), "{text}");
+        assert!(
+            !lines.iter().any(|l| l.contains("DynamicUser")),
+            "unchanged lines are not listed: {text}"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_reinstall_says_nothing_changed() {
+        let env = Env::new();
+        assert_eq!(env.run(&["install"]).status.code(), Some(0));
+        let out = env.run(&["install"]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        assert!(stdout(&out).contains("unit unchanged"), "{}", stdout(&out));
     }
 
     #[test]

@@ -23,6 +23,8 @@ pub(crate) struct InstallPlan {
     pub(crate) data_dir: PathBuf,
     /// The starter seed file's text; `None` when a seed file exists and is kept.
     pub(crate) starter_seed: Option<String>,
+    /// `--group`: a supplementary group for the Service (Linux only).
+    pub(crate) group: Option<String>,
 }
 
 /// One thing `install` creates, as `--dry-run` shows it.
@@ -88,6 +90,25 @@ pub(crate) trait ServiceManager {
     /// Extra comment lines for the starter seed file (each ends with a newline).
     fn seed_notes(&self) -> &'static str {
         ""
+    }
+    /// Whether `--group` means something to this backend.
+    fn supports_group(&self) -> bool {
+        false
+    }
+    /// Refuses a binary the Service's account cannot run, or a `group` that
+    /// does not exist. `binary` is the path to examine.
+    fn check_binary(&self, _binary: &Path, _group: Option<&str>) -> Result<(), Failure> {
+        Ok(())
+    }
+    /// The text of the installed definition, `None` when not installed (or when
+    /// the backend does not report changes).
+    fn installed_definition(&self) -> Result<Option<String>, Failure> {
+        Ok(None)
+    }
+    /// The text of the definition `install` writes for `plan` (the same text
+    /// `render` returns for it), `None` when the backend does not report changes.
+    fn definition_text(&self, _plan: &InstallPlan) -> Option<String> {
+        None
     }
     /// What `install` would create: the definition, then the starter seed file
     /// when the plan has one.
@@ -221,6 +242,12 @@ fn run_install(
         }
         check_bind(bind)?;
     }
+    check_group_name(manager, install.group.as_deref())?;
+    if install.check_binary.is_some() && args.root.is_none() {
+        return Err(Failure(
+            "--check-binary is only for tests and needs --root".into(),
+        ));
+    }
     let exe = std::env::current_exe()?;
     let plan = InstallPlan {
         exe: definition_text(&exe, "the path of this binary")?,
@@ -233,6 +260,7 @@ fn run_install(
                 manager.seed_notes(),
             )
         }),
+        group: install.group.clone(),
     };
     if install.dry_run {
         return emit(|o| {
@@ -244,10 +272,19 @@ fn run_install(
         });
     }
     require_elevation(args, manager, "install")?;
+    manager.check_binary(
+        install.check_binary.as_deref().unwrap_or(&exe),
+        install.group.as_deref(),
+    )?;
+    let before = manager.installed_definition()?;
     let started = std::time::SystemTime::now();
     manager.install(&plan)?;
+    let after = manager.definition_text(&plan);
     emit(|o| {
         writeln!(o, "service installed")?;
+        if let (Some(before), Some(after)) = (&before, &after) {
+            report_changes(o, before, after)?;
+        }
         writeln!(o, "seed file: {}", manager.on_disk(&plan.seed).display())?;
         writeln!(
             o,
@@ -265,6 +302,56 @@ fn run_install(
         ),
         _ => Ok(()),
     }
+}
+
+/// `--group` must be a plain group name and only for a backend that has groups.
+fn check_group_name(manager: &dyn ServiceManager, group: Option<&str>) -> Result<(), Failure> {
+    let Some(group) = group else { return Ok(()) };
+    if !manager.supports_group() {
+        return Err(Failure(
+            "--group is only for the systemd Service (Linux)".into(),
+        ));
+    }
+    let plain = !group.is_empty()
+        && group
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    if !plain {
+        return Err(Failure(format!(
+            "--group `{group}` is not a group name (letters, digits, `.`, `_` and `-` only)"
+        )));
+    }
+    Ok(())
+}
+
+/// Prints what a reinstall changed in the definition: the lines that are gone
+/// (`-`) and the lines that are new (`+`), or that nothing changed.
+fn report_changes(o: &mut dyn std::io::Write, before: &str, after: &str) -> std::io::Result<()> {
+    let changes = changed_lines(before, after);
+    if changes.is_empty() {
+        return writeln!(o, "unit unchanged");
+    }
+    writeln!(o, "unit changed:")?;
+    for line in changes {
+        writeln!(o, "{line}")?;
+    }
+    Ok(())
+}
+
+/// `-line` for each line of `before` that `after` lacks, then `+line` for each
+/// line of `after` that `before` lacks. It compares sets of lines: a moved or
+/// duplicated line is not reported.
+fn changed_lines(before: &str, after: &str) -> Vec<String> {
+    let missing_in = |from: &str, other: &str, sign: char| -> Vec<String> {
+        let other: std::collections::HashSet<&str> = other.lines().collect();
+        from.lines()
+            .filter(|l| !other.contains(l))
+            .map(|l| format!("{sign}{l}"))
+            .collect()
+    };
+    let mut out = missing_in(before, after, '-');
+    out.extend(missing_in(after, before, '+'));
+    out
 }
 
 /// After `install` started the Service: wait for its `/healthz`, then print its
@@ -493,6 +580,7 @@ impl Systemd {
 ///   `Environment=LOCATE64_DATA_DIR=`);
 /// - `StateDirectory=` is the data directory's place below `/var/lib`;
 /// - `ProtectHome=read-only` lets a Root under `/home` be read.
+/// - `SupplementaryGroups=` is added when `--group` is given.
 fn render_unit(plan: &InstallPlan) -> String {
     let exe = exec_word(&plan.exe);
     let data_dir = exec_word(&plan.data_dir.to_string_lossy());
@@ -501,6 +589,16 @@ fn render_unit(plan: &InstallPlan) -> String {
     let credential = plan.seed.to_string_lossy().replace('%', "%%");
     let state = state_directory(&plan.data_dir).unwrap_or_else(|| "locate64".into());
     let state_path = plan.data_dir.display();
+    let group = plan
+        .group
+        .as_ref()
+        .map(|g| {
+            format!(
+                "SupplementaryGroups={g}
+"
+            )
+        })
+        .unwrap_or_default();
     format!(
         "\
 # locate64 Server, installed by `locate64 service install`: run it again to
@@ -543,10 +641,10 @@ DynamicUser=yes
 StateDirectory={state}
 StateDirectoryMode=0700
 UMask=0077
-
+{group}
 # The file system is read-only for the Server; home directories are visible so
 # a Root under /home works when its file permissions allow. A dynamic user can
-# read only what \"other\" may read.
+# read only what \"other\" may read (and what the --group group may, when given).
 ProtectSystem=strict
 ProtectHome=read-only
 
@@ -770,6 +868,22 @@ impl ServiceManager for Systemd {
         "root"
     }
 
+    fn supports_group(&self) -> bool {
+        true
+    }
+
+    fn check_binary(&self, binary: &Path, group: Option<&str>) -> Result<(), Failure> {
+        crate::service_binary_access::check(binary, group)
+    }
+
+    fn installed_definition(&self) -> Result<Option<String>, Failure> {
+        self.read_unit()
+    }
+
+    fn definition_text(&self, plan: &InstallPlan) -> Option<String> {
+        Some(render_unit(plan))
+    }
+
     fn render(&self, plan: &InstallPlan) -> Vec<Rendered> {
         let file = |path: PathBuf, text: String, private: bool| Rendered {
             header: path.display().to_string(),
@@ -875,12 +989,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn changed_lines_lists_removed_then_added_lines_and_nothing_when_equal() {
+        let before = "a=1\nkeep\nb=2\n";
+        let after = "a=1\nkeep\nb=3\nc=4\n";
+        assert_eq!(changed_lines(before, after), ["-b=2", "+b=3", "+c=4"]);
+        assert!(changed_lines(before, before).is_empty());
+    }
+    #[test]
     fn exec_start_quotes_a_path_with_a_space_and_the_unit_is_read_back() {
         let plan = InstallPlan {
             exe: "/opt/my apps/locate64".into(),
             seed: "/etc/locate64/seed.toml".into(),
             data_dir: "/var/lib/locate64".into(),
             starter_seed: None,
+            group: None,
         };
         assert_eq!(
             parse_unit(&render_unit(&plan)),

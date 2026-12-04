@@ -2011,6 +2011,7 @@ mod tests {
             seed: r"C:\s\seed.toml".into(),
             data_dir: r"C:\d".into(),
             starter_seed: None,
+            group: None,
         };
         let mut def = ServiceDefinition::new("x", &plan, Duration::from_secs(10));
         assert_eq!(def.start_type, SERVICE_AUTO_START);
@@ -2033,6 +2034,7 @@ mod tests {
             seed: r"C:\ProgramData\locate64\seed.toml".into(),
             data_dir: r"C:\ProgramData\locate64".into(),
             starter_seed: None,
+            group: None,
         };
         let def = ServiceDefinition::new("locate64-server", &plan, Duration::from_secs(10));
         assert_eq!(def.account, r"NT SERVICE\locate64-server");

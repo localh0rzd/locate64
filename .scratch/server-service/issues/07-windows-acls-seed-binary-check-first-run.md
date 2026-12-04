@@ -13,3 +13,7 @@
 - [ ] A binary only the installing user can read is refused (test)
 - [x] (done in 06) `--bind` with an existing seed file fails (test)
 - [ ] An existing seed file is left byte-for-byte unchanged by a reinstall (test)
+
+## Comments
+
+- From 05: the SCM backend still has the trait defaults `installed_definition() = None`, `definition_text() = None` (so a Windows reinstall reports no changes) and `check_binary = Ok(())` (no readability check). 07 must implement them (the binary check for `NT SERVICE\locate64-server` or Users, and the reinstall report). `--group` is refused on SCM already (`supports_group() = false`).
