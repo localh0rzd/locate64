@@ -692,8 +692,10 @@ async fn update_detail_is_not_replayed_after_a_reconnect() {
         started.id.as_ref().unwrap().rsplit_once('-').unwrap().0
     );
 
-    // the Update is held after writing, so its details have all been sent;
-    // it publishes no more once released
+    // once the Update is held after writing, its details have all been sent;
+    // it publishes no more once released. Seeing a detail on the live stream
+    // does not mean it got there: under load it may still be scanning.
+    hold.wait_entered(1).await;
     let mut again = h.subscribe(&h.admin, Some(&id)).await;
     // the rest of the Update follows the replay on the same stream
     hold.open();
