@@ -4,10 +4,10 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-human
+**Status:** done
 
 - [x] CI smoke test per OS: clipboard round trip of two paths
-- [ ] Manual checklist per OS: open file, open folder Hit, reveal selects the file
+- [x] Manual checklist per OS: open file, open folder Hit, reveal selects the file
 
 ## Comments
 
@@ -25,3 +25,10 @@
   - Optionally, run `cargo test -p locate64-gui --test integration -- --ignored windows_`, which opens real windows.
 
   Tick the checklist box when done, and set the status to done.
+
+- 2026-12-04, orchestrator: by hand on the Windows 11 VM (debug build, a scratch Database with a `media` folder of a PNG, MP4, PDF and JPG). Done.
+  - **Open file:** Open on the PNG opened it in Photos, the default handler.
+  - **Open folder Hit:** Return on the `media` folder Hit opened Explorer in that folder.
+  - **Reveal:** Open folder on the PNG opened Explorer in `media` with `splashscreen.scale-400.png` selected (read through `Shell.Application.Windows()`).
+  - **`cargo test -p locate64-gui --test integration windows_ -- --ignored --test-threads=1`:** 4 passed.
+  - macOS is out of scope (2026-12-03), so the Windows run closes the per-OS box.

@@ -4,10 +4,10 @@
 
 **Blocked by:** 02
 
-**Status:** ready-for-human
+**Status:** done
 
 - [x] Prototype outcome recorded under `## Comments` (works / workaround / not feasible)
-- [ ] Manual checklist: shell extensions (e.g. 7-Zip) appear and work; Shift+right-click shows the menu directly
+- [x] Manual checklist: shell extensions (e.g. 7-Zip) appear and work; Shift+right-click shows the menu directly
 - [x] The app's own menu items are unchanged on all OSes
 
 ## Comments
@@ -30,3 +30,9 @@
   - (c) Opened the Explorer menu from our popup, held Shift, clicked **Delete** on a scratch file: Windows asked "Are you sure you want to permanently delete this file?", so the Shift flag goes through at invoke time. Answered No; both scratch files remained.
   - (b2) Round 3, after the waiting logic: typed a query, then Shift+right-clicked an unselected row before its existence had been checked: the Explorer menu opened with its top-left corner at the pointer (not at the old popup position), with no popup of ours. A pending request survives the focus change Slint sends after the click and background events; a click, a query change, a source/chip/saved-search change or a key drops it (core tests).
   - Not checked: the several-folders disabled item by hand (covered by a core test); Menu key / Shift+F10; 7-Zip (not installed).
+
+- 2026-12-04, orchestrator: the rest of the manual checklist, on the Windows 11 VM (debug build, scratch Database). 7-Zip is still not installed; Git for Windows' and Visual Studio's Explorer entries stood in for it. Done.
+  - **(1) Shell extensions:** Shift+right-click on the `media` folder Hit showed the Explorer menu with "Open with Visual Studio", "Open Git GUI here" and "Open Git Bash here", each with its icon, plus Scan with Microsoft Defender. Choosing "Open Git Bash here" started `git-bash.exe --cd=<...>\tree\media`.
+  - **(2) Shift+right-click:** the Explorer menu opened at once, with no popup of ours, and showed the extended verbs ("Open in new process", "Open PowerShell window here").
+  - **(3) Several folders:** with `media` (in `tree`) and `confused_fox.pdf` (in `media`) selected, "Explorer menu" is disabled. Its tooltip could not be read, because the automation's hover events did not reach the window; the reason text is covered by the core test.
+  - **(4) Shift+F10:** our menu opened under the focused row, and "Explorer menu" opened the Explorer menu beside the item. It showed the normal verbs ("Open in Terminal" rather than the extended PowerShell entry) and the same Git and Visual Studio entries.

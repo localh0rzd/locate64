@@ -21,3 +21,11 @@
   - **Shared code:** the Win32 helpers it shares with the icon code moved to `src/win32.rs`.
   - **Tests:** the smoke test runs, not ignored, in the Windows CI job. The cache test that 2026-12-03 deferred to this ticket runs again; its ignore was a 100 ns timestamp precision issue in the test.
   - **Still open:** the Windows manual checklist, which needs a human. Note that the GUI currently uses the Executor only for the Preview pane, so check thumbnails there as well as in the Thumbnails view.
+
+- 2026-12-04, orchestrator: the Windows manual check, on the Windows 11 VM (debug build, local `media` folder with a PNG, JPG, MP4 and PDF).
+  - **Preview pane: Explorer-like.**
+    - The PNG and JPG show their pictures.
+    - The MP4 shows its (white) first frame.
+    - The PDF shows a generic page, exactly as Explorer does on this VM, which has no PDF thumbnail handler.
+  - **Thumbnails view: no thumbnails, only the OS file-type icons.** No code requests thumbnails for tiles: `present.rs` `set_tiles` builds `TilesModel` with only `icon_size`, and main.slint's tile comment says thumbnails are content-access/08. The Executor is used only by the Preview pane (`preview.rs` `media_executor`).
+  - **Box:** stays unticked. Filed content-access/14 for the missing wiring.

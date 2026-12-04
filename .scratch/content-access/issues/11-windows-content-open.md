@@ -75,3 +75,7 @@ On Unix, the content endpoint walks from the Root's handle one folder at a time 
 - Windows thumbnail and preview backends (content-access/13)
 - Translating Mac private-use characters back to `:`
 - Content access on non-Unix, non-Windows targets
+
+- 2026-12-04, orchestrator: the remaining boxes, on the Windows 11 VM.
+  - **`cargo check -p locate64-server --target x86_64-pc-windows-msvc`:** passes, and the full Windows suites of all crates pass. The Linux suite could not be run here, so that box stays unticked until a Linux run (CI or a Linux machine).
+  - **OneDrive:** it is not installed on this VM (no OneDriveSetup.exe), and it needs a signed-in account, so the online-only check stays with the maintainer. `cloud_placeholders_are_refused_until_downloaded` (unit test in `content/windows.rs`) covers the attribute rule.
