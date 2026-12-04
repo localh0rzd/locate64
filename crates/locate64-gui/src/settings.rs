@@ -349,6 +349,8 @@ impl SettingsHost {
             // starts. TODO(fluent): re-localise the open windows once the catalogs
             // exist; until then every text is English.
             SettingsWindowCommand::LanguageChanged { .. } => Vec::new(),
+            // Run by the window (settings_app.rs): the search window takes the new limit.
+            SettingsWindowCommand::HistoryLimitChanged { .. } => Vec::new(),
             // Run by the window (settings_app.rs) on the UI thread: the search window must be
             // told only once the History file is cleared, and a failure is shown there.
             SettingsWindowCommand::ClearHistory => Vec::new(),

@@ -1604,6 +1604,12 @@ pub enum SettingsWindowCommand {
         /// The call.
         action: AdminAction,
     },
+    /// The config file now holds a different `[history] limit` (written natively):
+    /// the host applies it to the open search window and the History file.
+    HistoryLimitChanged {
+        /// The new limit.
+        limit: u32,
+    },
     /// The theme in effect changed (chosen, or the config was reloaded).
     ThemeChanged {
         /// The new theme.
@@ -2094,6 +2100,8 @@ pub struct SettingsWindow {
     admin: AdminSection,
     /// Theme and language the host was last told (or started with).
     announced: preferences::Effective,
+    /// The `[history] limit` the host was last told (or started with).
+    announced_history_limit: u32,
 }
 
 #[derive(Default)]
@@ -2122,6 +2130,8 @@ struct PendingWrite {
     before_apply: Option<Snapshot>,
     /// Index files to delete once the write worked.
     delete_indexes: Vec<String>,
+    /// The `[history] limit` of `text`.
+    history_limit: u32,
 }
 
 struct Snapshot {
@@ -2246,6 +2256,7 @@ impl SettingsWindow {
                 &platform.admin_servers
             }),
             announced: preferences::Effective::default(),
+            announced_history_limit: HISTORY_LIMIT_DEFAULT,
             server_defs: Vec::new(),
             web_remap_servers: if platform.remap_in_web_storage {
                 platform.remap_servers.clone()
@@ -2296,6 +2307,7 @@ impl SettingsWindow {
         window.commands.extend(check);
         window.request_remap_checks();
         window.announced = window.preferences.effective(&window.applied);
+        window.announced_history_limit = history_limit_from_text(&window.applied.to_string());
         Ok(window)
     }
 
@@ -3340,6 +3352,14 @@ impl SettingsWindow {
                 };
                 // the answers come in order: older ones are as good as answered
                 let done: Vec<PendingWrite> = self.pending_writes.drain(..=i).collect();
+                // the limit is announced only now that the file has it
+                if let Some(limit) = done.last().map(|w| w.history_limit)
+                    && limit != self.announced_history_limit
+                {
+                    self.announced_history_limit = limit;
+                    self.commands
+                        .push(SettingsWindowCommand::HistoryLimitChanged { limit });
+                }
                 // a reload may have brought the Database back meanwhile
                 let present: Vec<String> = read_databases(&self.applied)
                     .into_iter()
@@ -4304,6 +4324,7 @@ impl SettingsWindow {
             text: text.clone(),
             before_apply,
             delete_indexes,
+            history_limit: history_limit_from_text(&text),
         });
         self.commands
             .push(SettingsWindowCommand::WriteConfig { id, text });

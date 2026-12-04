@@ -1,17 +1,14 @@
 //! The History file: the Queries the user used, one per line, newest last,
 //! next to the config file. The model keeps its own copy; the host loads this
-//! at startup and appends what the model asks for.
+//! at startup and rewrites it with the model's list (`StoreHistory`).
 
 use crate::fsio::write_atomic;
-use locate64_core::search_window::HISTORY_LIMIT;
 use std::path::{Path, PathBuf};
 
 /// The History file.
 #[derive(Clone, Debug)]
 pub struct HistoryFile {
     path: PathBuf,
-    /// How many Queries are kept (the configured History limit).
-    limit: usize,
 }
 
 impl HistoryFile {
@@ -19,18 +16,11 @@ impl HistoryFile {
     pub fn in_dir(config_dir: &Path) -> HistoryFile {
         HistoryFile {
             path: config_dir.join("history"),
-            limit: HISTORY_LIMIT,
         }
     }
 
-    /// The same file, keeping `limit` Queries instead of the default.
-    pub fn with_limit(mut self, limit: usize) -> HistoryFile {
-        self.limit = limit;
-        self
-    }
-
     /// The stored Queries, most recent first. A missing or unreadable file is
-    /// empty History.
+    /// empty History. The model applies the History limit to what it is given.
     pub fn load(&self) -> Vec<String> {
         let Ok(text) = std::fs::read_to_string(&self.path) else {
             return Vec::new();
@@ -41,7 +31,6 @@ impl HistoryFile {
             .map(str::to_string)
             .collect();
         queries.reverse();
-        queries.truncate(self.limit);
         queries
     }
 
@@ -53,20 +42,15 @@ impl HistoryFile {
         }
     }
 
-    /// Adds `query` as the most recent entry: an equal entry is removed and
-    /// only the last `limit` are kept. A Query that spans lines
+    /// Replaces the file with `entries` (most recent first), exactly as given: the
+    /// model's list already honours the History limit. A Query that spans lines
     /// cannot be stored and is skipped. The file is replaced atomically.
-    pub fn append(&self, query: &str) -> std::io::Result<()> {
-        if query.contains(['\n', '\r']) {
-            return Ok(());
+    pub fn store(&self, entries: &[String]) -> std::io::Result<()> {
+        let mut text = String::new();
+        for entry in entries.iter().rev().filter(|q| !q.contains(['\n', '\r'])) {
+            text.push_str(entry);
+            text.push('\n');
         }
-        let mut queries = self.load();
-        queries.reverse();
-        queries.retain(|q| q != query);
-        queries.push(query.to_string());
-        let start = queries.len().saturating_sub(self.limit);
-        let mut text = queries[start..].join("\n");
-        text.push('\n');
         write_atomic(&self.path, text.as_bytes())
     }
 }

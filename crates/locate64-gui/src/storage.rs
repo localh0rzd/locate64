@@ -24,8 +24,8 @@ pub enum StorageJob {
     SaveSearch(SavedSearch),
     /// Answered with `SavedSearchesLoaded`, or nothing when a Server fails.
     LoadSavedSearches(SavedSearchStore),
-    /// Adds a used Query to the History file.
-    AppendHistory(String),
+    /// Replaces the History file with the model's list, most recent first.
+    StoreHistory(Vec<String>),
 }
 
 /// Which queue a job waits in: files never wait behind a Server's answer.
@@ -66,7 +66,7 @@ impl StorageJob {
             }
             StorageJob::PersistViewSettings(..)
             | StorageJob::LoadSavedSearches(_)
-            | StorageJob::AppendHistory(_) => Vec::new(),
+            | StorageJob::StoreHistory(_) => Vec::new(),
         }
     }
 }
@@ -144,8 +144,8 @@ pub fn job_for(command: &SearchWindowCommand) -> Option<StorageJob> {
             StorageJob::PersistViewSettings(database.clone(), settings.clone()),
         ),
         SearchWindowCommand::SaveSearch { search } => Some(StorageJob::SaveSearch(search.clone())),
-        SearchWindowCommand::AppendHistory { query } => {
-            Some(StorageJob::AppendHistory(query.clone()))
+        SearchWindowCommand::StoreHistory { entries } => {
+            Some(StorageJob::StoreHistory(entries.clone()))
         }
         _ => None,
     }
@@ -168,12 +168,6 @@ impl Storage {
             servers,
             history: HistoryFile::in_dir(config_dir),
         }
-    }
-
-    /// Keep `limit` Queries in the History file (the configured limit).
-    pub fn with_history_limit(mut self, limit: usize) -> Storage {
-        self.history = self.history.with_limit(limit);
-        self
     }
 
     /// The loads to run at startup: the local Saved searches, then each
@@ -220,8 +214,8 @@ impl Storage {
                     }
                 }
             }
-            StorageJob::AppendHistory(query) => {
-                if let Err(e) = self.history.append(&query) {
+            StorageJob::StoreHistory(entries) => {
+                if let Err(e) = self.history.store(&entries) {
                     eprintln!("locate64-gui: cannot write the History file: {e}");
                 }
                 Vec::new()

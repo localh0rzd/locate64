@@ -281,11 +281,11 @@ fn the_user_menu_sends_sign_out_and_tokens_to_settings_and_reloads_account_searc
 }
 
 #[test]
-fn history_appends_are_storage_jobs_written_next_to_the_config() {
+fn history_stores_are_storage_jobs_written_next_to_the_config() {
     let dir = tempfile::tempdir().unwrap();
     let s = storage(dir.path(), true);
-    let job = job_for(&Cmd::AppendHistory {
-        query: "ext:rs".into(),
+    let job = job_for(&Cmd::StoreHistory {
+        entries: vec!["ext:rs".into()],
     })
     .unwrap();
     assert_eq!(s.execute(job), Vec::<Ev>::new());
@@ -327,7 +327,7 @@ fn jobs_the_model_waits_on_have_a_failure_fallback() {
         }]
     );
     assert!(
-        StorageJob::AppendHistory("x".into())
+        StorageJob::StoreHistory(vec!["x".into()])
             .fallback_events()
             .is_empty()
     );
@@ -344,7 +344,10 @@ fn files_and_server_calls_use_different_lanes() {
         StorageJob::LoadViewSettings(SourceId::new("h")).lane(),
         Lane::Local
     );
-    assert_eq!(StorageJob::AppendHistory("x".into()).lane(), Lane::Local);
+    assert_eq!(
+        StorageJob::StoreHistory(vec!["x".into()]).lane(),
+        Lane::Local
+    );
     assert_eq!(
         StorageJob::SaveSearch(account_search()).lane(),
         Lane::Remote
@@ -493,4 +496,66 @@ fn a_panicking_deliver_does_not_end_the_worker() {
         rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
     }
     assert_eq!(*count.lock().unwrap(), 2);
+}
+
+fn history_window(limit: u32, stored: &[&str]) -> SearchWindow {
+    let mut w = SearchWindow::new(
+        vec![Source::local("home")],
+        Platform {
+            history_limit: Some(limit),
+            ..Platform::default()
+        },
+    );
+    w.send(Ev::HistoryLoaded(
+        stored.iter().map(|s| s.to_string()).collect(),
+    ));
+    w.drain_commands();
+    w
+}
+
+fn use_query(w: &mut SearchWindow, query: &str) {
+    w.send(Ev::QueryChanged(query.into()));
+    w.send(Ev::CursorMoved(query.chars().count()));
+    w.send(Ev::EnterPressed);
+}
+
+#[test]
+fn a_lowered_history_limit_cuts_the_history_file_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = storage(dir.path(), true);
+    let history = locate64_gui::history::HistoryFile::in_dir(dir.path());
+    history
+        .store(&["c".into(), "b".into(), "a".into()])
+        .unwrap();
+    let mut w = history_window(10, &["c", "b", "a"]);
+    w.send(Ev::HistoryLimitChanged(1));
+    settle(&mut w, &s);
+    assert_eq!(history.load(), ["c"]);
+}
+
+#[test]
+fn a_raised_history_limit_keeps_more_entries_in_the_file_than_the_startup_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = storage(dir.path(), true);
+    let history = locate64_gui::history::HistoryFile::in_dir(dir.path());
+    let mut w = history_window(2, &[]);
+    w.send(Ev::HistoryLimitChanged(4));
+    for q in ["a", "b", "c", "d"] {
+        use_query(&mut w, q);
+        settle(&mut w, &s);
+    }
+    assert_eq!(history.load(), ["d", "c", "b", "a"]);
+}
+
+#[test]
+fn a_query_with_a_line_break_is_not_written_as_several_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = storage(dir.path(), true);
+    let history = locate64_gui::history::HistoryFile::in_dir(dir.path());
+    let mut w = history_window(10, &[]);
+    use_query(&mut w, "one\ntwo");
+    settle(&mut w, &s);
+    use_query(&mut w, "three");
+    settle(&mut w, &s);
+    assert_eq!(history.load(), ["three"]);
 }

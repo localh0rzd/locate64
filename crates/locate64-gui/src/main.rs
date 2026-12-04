@@ -622,11 +622,16 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
                     dispatch(SearchWindowEvent::HistoryPauseElapsed { generation });
                 });
             }
-            // The History file takes lines (`AppendHistory`); the whole list is for the web.
-            SearchWindowCommand::StoreHistory { .. } => {}
+            // The whole History list is stored (`StoreHistory`), also after a lowered limit;
+            // `AppendHistory` is ignored here, as on the web: only `StoreHistory` writes.
+            SearchWindowCommand::AppendHistory { .. } => {}
+            command @ SearchWindowCommand::StoreHistory { .. } => {
+                if let Some(job) = job_for(&command) {
+                    submit(&storage, job);
+                }
+            }
             // Every SaveSearch is answered with SaveSearchStored or SaveSearchFailed.
             command @ (SearchWindowCommand::SaveSearch { .. }
-            | SearchWindowCommand::AppendHistory { .. }
             | SearchWindowCommand::LoadViewSettings { .. }
             | SearchWindowCommand::PersistViewSettings { .. }) => {
                 if let Some(job) = job_for(&command) {
@@ -905,6 +910,10 @@ fn install_settings(ui: &MainWindow, paths: &Paths, secrets: Arc<SecretStore>) {
         }),
         // the History file is cleared: the search window forgets its copy of History too
         history_cleared: Rc::new(|| dispatch(SearchWindowEvent::HistoryLoaded(Vec::new()))),
+        // a config write set the History limit: the search window takes it at once
+        history_limit_changed: Rc::new(|limit| {
+            dispatch(SearchWindowEvent::HistoryLimitChanged(limit))
+        }),
     });
     SETTINGS.with(|s| *s.borrow_mut() = Some(env));
     ui.on_open_settings(open_settings);
@@ -1050,10 +1059,9 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
             install_icons(searcher.source_ids());
             let syncs = start_sync_hosts(&config, &servers, &searcher);
             start_update_service(&config_path, &data_dir, &servers, searcher.clone(), syncs);
-            let history = HistoryFile::in_dir(&config_dir).with_limit(history_limit as usize);
+            let history = HistoryFile::in_dir(&config_dir);
             let stored_history = history.load();
-            let storage = Storage::new(&config_dir, servers.clone())
-                .with_history_limit(history_limit as usize);
+            let storage = Storage::new(&config_dir, servers.clone());
             let startup_jobs = storage.startup_jobs();
             let storage_tx = spawn_storage(storage);
             let media = Arc::new(media_executor(

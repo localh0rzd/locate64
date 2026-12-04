@@ -1248,15 +1248,15 @@ pub enum SearchWindowCommand {
     /// Add `query` to the saved History as its most recent entry: remove an
     /// equal entry, keep at most the History limit. Emitted only for Queries
     /// that were used, never for every typed prefix. Always followed by
-    /// `StoreHistory`, for a host that keeps the list whole.
+    /// `StoreHistory`, which the hosts (web and native) store instead: they ignore this.
     AppendHistory {
         /// The Query text.
         query: String,
     },
     /// The whole saved History, most recent first, after the model changed it
-    /// (a used Query, or a lower History limit): a host that keeps the list
-    /// as one value (the web) writes exactly this. Natives that append lines
-    /// use `AppendHistory` and ignore it.
+    /// (a used Query, or a lower History limit): every host (web and native) writes
+    /// exactly this and ignores `AppendHistory`. A Query that spans lines cannot be
+    /// kept by a line-based file and is skipped there.
     StoreHistory {
         /// The entries to keep.
         entries: Vec<String>,

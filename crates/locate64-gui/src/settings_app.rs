@@ -67,12 +67,15 @@ pub struct Environment {
     pub notify: Rc<dyn Fn(String)>,
     /// The History file was cleared: the search window drops its copy of History.
     pub history_cleared: Rc<dyn Fn()>,
+    /// A config write set a History limit: the search window takes it (and cuts its list).
+    pub history_limit_changed: Rc<dyn Fn(u32)>,
 }
 
 struct Open {
     /// The History file, for Clear History.
     history: HistoryFile,
     history_cleared: Rc<dyn Fn()>,
+    history_limit_changed: Rc<dyn Fn(u32)>,
     notify: Rc<dyn Fn(String)>,
     generation: u64,
     model: model::SettingsWindow,
@@ -338,6 +341,7 @@ pub fn open(env: &Environment) {
         *o.borrow_mut() = Some(Open {
             history: HistoryFile::in_dir(&env.config_dir),
             history_cleared: env.history_cleared.clone(),
+            history_limit_changed: env.history_limit_changed.clone(),
             notify: env.notify.clone(),
             generation,
             model,
@@ -829,6 +833,11 @@ fn dispatch(event: Option<Ev>) {
         for command in open.model.drain_commands() {
             match command {
                 SettingsWindowCommand::CloseWindow => close = true,
+                // the config file holds the new limit: the search window cuts its list and
+                // the History file (it answers with `StoreHistory`)
+                SettingsWindowCommand::HistoryLimitChanged { limit } => {
+                    (open.history_limit_changed)(limit)
+                }
                 SettingsWindowCommand::ThemeChanged { theme } => {
                     crate::appearance_app::theme_changed(theme)
                 }

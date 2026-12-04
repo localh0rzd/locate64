@@ -621,3 +621,55 @@ fn the_history_limit_of_config_text_is_the_default_unless_valid() {
         HISTORY_LIMIT_DEFAULT
     );
 }
+
+fn write_id(cmds: &[Cmd]) -> u64 {
+    cmds.iter()
+        .find_map(|c| match c {
+            Cmd::WriteConfig { id, .. } => Some(*id),
+            _ => None,
+        })
+        .expect("a WriteConfig command")
+}
+
+#[test]
+fn a_changed_history_limit_is_announced_once_the_config_is_written() {
+    let mut w = window("");
+    w.send(Ev::HistoryLimitEdited("5".into()));
+    w.send(Ev::HistoryLimitCommitted);
+    let cmds = w.drain_commands();
+    assert!(!cmds.contains(&Cmd::HistoryLimitChanged { limit: 5 }));
+    w.send(Ev::ConfigWritten {
+        id: write_id(&cmds),
+    });
+    assert!(
+        w.drain_commands()
+            .contains(&Cmd::HistoryLimitChanged { limit: 5 })
+    );
+}
+
+#[test]
+fn a_failed_config_write_does_not_announce_the_history_limit() {
+    let mut w = window("");
+    w.send(Ev::HistoryLimitEdited("5".into()));
+    w.send(Ev::HistoryLimitCommitted);
+    let id = write_id(&w.drain_commands());
+    w.send(Ev::ConfigWriteFailed { id });
+    assert!(
+        !w.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Cmd::HistoryLimitChanged { .. }))
+    );
+}
+
+#[test]
+fn a_write_that_leaves_the_history_limit_alone_announces_nothing() {
+    let mut w = window("");
+    w.send(Ev::ThemeChosen(Theme::Dark));
+    let id = write_id(&w.drain_commands());
+    w.send(Ev::ConfigWritten { id });
+    assert!(
+        !w.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Cmd::HistoryLimitChanged { .. }))
+    );
+}

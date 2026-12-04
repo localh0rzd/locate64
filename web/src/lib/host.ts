@@ -445,7 +445,7 @@ export class Host extends ModelRunner<ModelCommand> {
     if ("PersistViewSettings" in command) {
       return this.deps.state.saveViewSettings(command.PersistViewSettings.database, command.PersistViewSettings.settings);
     }
-    // History is kept whole: what StoreHistory says (AppendHistory is the lines natives append).
+    // History is kept whole: what StoreHistory says (the native host does the same; AppendHistory is ignored by both).
     if ("StoreHistory" in command) return this.deps.state.saveHistory(command.StoreHistory.entries);
     if ("SaveSearch" in command) return void this.saveSearch(command.SaveSearch.search);
     if ("CopyToClipboard" in command) return void this.deps.clipboard.writeText(command.CopyToClipboard.text).catch(() => {});
