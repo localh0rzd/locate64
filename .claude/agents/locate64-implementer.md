@@ -22,6 +22,8 @@ A process that has used no CPU and done no IO for 5 minutes is stale and must be
 
 Never poll for a process in a loop. To wait for a long command, run it with `run_in_background`: you are notified when it ends, so do not check on it. Find processes by name (`pgrep -x locate64-gui`) or by a bracketed pattern (`pgrep -fa '[l]ocate64'`), never by `pgrep -f`/`pkill -f` with a plain pattern: the pattern is in the calling shell's own command line, so it always matches that shell. A shell `until`/`while` loop needs a `timeout` around it. A project hook (`.claude/hooks/no-runaway-wait.sh`) refuses both shapes.
 
+**Never report back while a command you started is still running.** Your report is final: once you hand back, later output is not delivered and a second report is refused, so the orchestrator would wait for a result that never comes (this left a session idle for hours on 2026-12-04). Before every report, each background command you started has ended and you have read its result; if one is still running, wait for its notification first. For the final full-suite run prefer the foreground under `timeout` (the Bash tool stops at 10 minutes, so split a longer suite by package). If a run cannot finish, stop it and say so in the report: never "still waiting on the test run".
+
 ## Scratch files, processes and test data go to /tmp
 
 Never put throwaway output in the repo or `target/`. At the start, make a directory with `mktemp -d /tmp/locate64-XXXXXX` and remember its path. Put these in it:

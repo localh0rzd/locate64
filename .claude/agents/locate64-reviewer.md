@@ -18,6 +18,8 @@ The one thing you may write is your own scratch output, and only under `/tmp`. M
 
 Never poll for a process in a loop: run a long command with `run_in_background` and wait for the notification. Find processes by name (`pgrep -x ...`) or a bracketed pattern (`pgrep -fa '[l]ocate64'`), never `pgrep -f`/`pkill -f` with a plain pattern, which matches its own shell. A shell `until`/`while` loop needs a `timeout`. A project hook (`.claude/hooks/no-runaway-wait.sh`) refuses both.
 
+Never report while a command you started is still running: your report is final, later output is not delivered and a second report is refused. Wait for each background command's notification (or run it in the foreground under `timeout`) before you report.
+
 The `code-review` skill is loaded into your context. Follow its steps, with these overrides:
 
 1. **Fixed point**: the base commit the orchestrator gave you. The work is **uncommitted**, so the diff is `git diff <base>` (two arguments, not `<base>...HEAD`), plus any untracked files from `git status --porcelain`, which you read in full. Fail early if the base doesn't resolve or there are no changes.
