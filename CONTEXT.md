@@ -114,6 +114,10 @@ _Avoid_: bookmark, favorite
 A `locate64 serve` instance that hosts Databases for Users over HTTP.
 _Avoid_: daemon, host
 
+**Service**:
+A Server registered with the operating system's service manager (systemd or the Windows Service Control Manager), so that it starts at boot and stops with the system.
+_Avoid_: daemon, background server, system server
+
 **Chunk**:
 A content-addressed piece of a serialized Index (or of its Folded names).
 _Avoid_: block, segment, shard
