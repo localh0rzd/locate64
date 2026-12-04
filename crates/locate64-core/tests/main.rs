@@ -11,6 +11,7 @@ mod config;
 mod display_texts;
 mod export_sync;
 mod fingerprint;
+mod first_run;
 mod folder_size;
 mod folder_size_cache;
 mod folder_size_derived;

@@ -351,17 +351,19 @@ impl SettingsHost {
             // The window closes itself (settings_app.rs); the host has nothing to do.
             SettingsWindowCommand::CloseWindow => Vec::new(),
             SettingsWindowCommand::CheckProtocolRegistration
-            | SettingsWindowCommand::SetProtocolRegistration { .. } => std::env::current_exe()
-                .ok()
-                .and_then(|exe| {
-                    crate::protocol::answer_settings_command(
-                        &crate::desktop::NativePlatform::default(),
-                        &exe,
-                        &command,
-                    )
-                })
-                .into_iter()
-                .collect(),
+            | SettingsWindowCommand::SetProtocolRegistration { .. } => {
+                crate::protocol::this_program()
+                    .ok()
+                    .and_then(|exe| {
+                        crate::protocol::answer_settings_command(
+                            &crate::desktop::NativePlatform::default(),
+                            &exe,
+                            &command,
+                        )
+                    })
+                    .into_iter()
+                    .collect()
+            }
             SettingsWindowCommand::FetchSyncDatabases {
                 server,
                 request,

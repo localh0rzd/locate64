@@ -86,6 +86,25 @@ impl DesktopPlatform for WindowsPlatform {
         shell_execute(&url.encode_utf16().chain([0]).collect::<Vec<u16>>())
     }
 
+    fn register_protocol(&self, exe: &Path) -> Result<(), PlatformError> {
+        crate::protocol::windows_registry::register(crate::protocol::windows_registry::CLASSES, exe)
+            .map_err(|_| PlatformError::Failed)
+    }
+
+    fn unregister_protocol(&self) -> Result<(), PlatformError> {
+        crate::protocol::windows_registry::unregister(crate::protocol::windows_registry::CLASSES)
+            .map_err(|_| PlatformError::Failed)
+    }
+
+    fn protocol_registered(&self) -> bool {
+        std::env::current_exe().is_ok_and(|exe| {
+            crate::protocol::windows_registry::is_registered(
+                crate::protocol::windows_registry::CLASSES,
+                &exe,
+            )
+        })
+    }
+
     fn handlers_of(&self, path: &Path) -> Result<Vec<Handler>, PlatformError> {
         let _com = ComScope::enter();
         windows_handlers::handlers_of(path)

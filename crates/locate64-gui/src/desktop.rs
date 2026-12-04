@@ -281,8 +281,8 @@ pub trait DesktopPlatform {
     }
     /// Registers `exe` as the per-user handler of `locate64://` links (no
     /// admin rights); it is started with the link as its argument.
-    // TODO(desktop-integration/09): Windows (registry
-    // `HKCU\Software\Classes\locate64`) and macOS (`CFBundleURLTypes`).
+    // Windows: see `WindowsPlatform` (registry `HKCU\Software\Classes\locate64`).
+    // TODO(desktop-integration/09): macOS (`CFBundleURLTypes`).
     fn register_protocol(&self, _exe: &Path) -> Result<(), PlatformError> {
         Err(PlatformError::Failed)
     }

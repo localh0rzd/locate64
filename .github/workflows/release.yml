@@ -1,6 +1,7 @@
 name: release
 
-# On a v* tag: build the web app, build `locate64` for every target, publish a
+# On a v* tag: build the web app, build `locate64` for every target, build the GUI
+# packages (Windows installer, Linux tarball and AppImage), publish a
 # GitHub Release with archives, SHA256SUMS and build-provenance attestations.
 # On a v* tag the two image variants are also pushed to GHCR, signed with cosign
 # (keyless) and carrying an SBOM and a provenance attestation.
@@ -21,9 +22,16 @@ on:
       - ".cargo/**"
       - "crates/locate64-cli/**"
       - "crates/locate64-core/**"
+      - "crates/locate64-gui/**"
       - "crates/locate64-server/**"
       - "crates/locate64-wasm/**"
       - "scripts/build-wasm.sh"
+      - "scripts/build-windows-installer.sh"
+      - "scripts/package-linux-gui.sh"
+      - "scripts/sign-windows.sh"
+      - "scripts/smoke-appimage.sh"
+      - "scripts/test-windows-installer.ps1"
+      - "packaging/**"
       - "web/**"
 
 permissions:
@@ -204,10 +212,137 @@ jobs:
           path: out/*
           if-no-files-found: error
 
+  gui-windows:
+    # The per-user Windows installer (Inno Setup), then a silent install and
+    # uninstall on this runner. Signed only when a certificate is configured
+    # (SIGN_PFX_BASE64 / SIGN_PFX_PASSWORD); otherwise a warning says so.
+    needs: [check, build]
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+      SIGN_PFX_BASE64: ${{ secrets.SIGN_PFX_BASE64 }}
+      SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: gui-windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: archive-windows
+          path: cli
+      - name: Build the GUI; take the CLI from the build job
+        run: |
+          cargo build --release --locked -p locate64-gui --target x86_64-pc-windows-msvc
+          mkdir -p dist
+          cp target/x86_64-pc-windows-msvc/release/locate64-gui.exe dist/
+          # The released CLI (web bundle and commit embedded), not a rebuild.
+          7z e -y -odist cli/locate64-*-x86_64-pc-windows-msvc.zip locate64.exe
+      - name: Sign the GUI
+        run: scripts/sign-windows.sh dist/locate64-gui.exe
+      - name: Inno Setup
+        run: |
+          if ! command -v iscc >/dev/null && [ ! -f "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ]; then
+            choco install innosetup -y --no-progress
+          fi
+      - name: Build the installer
+        run: |
+          tag="${{ github.ref_type == 'tag' && github.ref_name || format('pr-{0}', github.run_id) }}"
+          scripts/build-windows-installer.sh dist "$tag" out
+      - name: Sign the installer
+        run: scripts/sign-windows.sh out/*-setup.exe
+      - name: Silent install and uninstall
+        shell: pwsh
+        run: scripts\test-windows-installer.ps1 -Installer (Get-ChildItem out\*-setup.exe).FullName -InstallDir "$env:RUNNER_TEMP\locate64"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-gui-windows
+          path: out/*
+          if-no-files-found: error
+
+  gui-linux:
+    # The tarball and the AppImage. Built on the oldest runner image so the
+    # binaries run on older glibc (the GUI loads X11, Wayland and fontconfig at
+    # run time, so it is not a musl build).
+    needs: [check, build]
+    runs-on: ubuntu-22.04
+    env:
+      # Pinned; the checksum is of the 1.9.0 release asset (computed from a local download).
+      APPIMAGETOOL_URL: https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-x86_64.AppImage
+      APPIMAGETOOL_SHA256: 46fdd785094c7f6e545b61afcfb0f3d98d8eab243f644b4b17698c01d06083d1
+      # The type2 runtime is only published as a rolling "continuous" asset, so no
+      # upstream checksum exists: this hash was computed from a local download
+      # (2026-12-04). If upstream replaces it, this check fails and must be re-pinned.
+      APPIMAGE_RUNTIME_URL: https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64
+      APPIMAGE_RUNTIME_SHA256: 617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: gui-linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: archive-linux-x86_64
+          path: cli
+      - name: Build the GUI; take the CLI from the build job
+        run: |
+          cargo build --release --locked -p locate64-gui
+          mkdir -p dist
+          cp target/release/locate64-gui dist/
+          # The released (static musl) CLI with the web bundle and commit embedded, not a rebuild.
+          tar -xzf cli/locate64-*-x86_64-unknown-linux-musl.tar.gz -C dist locate64
+      - name: Install appimagetool and the AppImage runtime
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/appimagetool" "$APPIMAGETOOL_URL"
+          echo "$APPIMAGETOOL_SHA256  $RUNNER_TEMP/appimagetool" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/appimagetool"
+          curl -fsSL -o "$RUNNER_TEMP/runtime-x86_64" "$APPIMAGE_RUNTIME_URL"
+          echo "$APPIMAGE_RUNTIME_SHA256  $RUNNER_TEMP/runtime-x86_64" | sha256sum -c -
+      - name: Package
+        env:
+          APPIMAGETOOL: ${{ runner.temp }}/appimagetool
+          APPIMAGE_RUNTIME: ${{ runner.temp }}/runtime-x86_64
+        run: |
+          tag="${{ github.ref_type == 'tag' && github.ref_name || format('pr-{0}', github.run_id) }}"
+          scripts/package-linux-gui.sh dist "$tag" out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-gui-linux
+          path: out/*
+          if-no-files-found: error
+
+  gui-linux-smoke:
+    # A plain runner image with only a virtual display added. The AppImage bundles
+    # no libraries: it relies on the runner's X11, fontconfig and xkbcommon libraries.
+    needs: gui-linux
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: archive-gui-linux
+          path: out
+      - run: sudo apt-get update && sudo apt-get install -y xvfb
+      - name: Start the AppImage
+        run: |
+          chmod +x out/*.AppImage
+          scripts/smoke-appimage.sh out/*.AppImage
+      - name: The tarball carries both binaries and the desktop file
+        run: |
+          tar -tzf out/*-linux.tar.gz | tee /dev/stderr > "$RUNNER_TEMP/list"
+          for f in bin/locate64-gui bin/locate64 share/applications/locate64-gui.desktop; do
+            grep -q "/$f\$" "$RUNNER_TEMP/list" || { echo "missing $f" >&2; exit 1; }
+          done
+
   publish:
     # Never on a pull request: only a pushed v* tag publishes.
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: build
+    needs: [build, gui-windows, gui-linux, gui-linux-smoke]
     runs-on: ubuntu-latest
     permissions:
       contents: write

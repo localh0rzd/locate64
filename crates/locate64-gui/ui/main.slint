@@ -545,6 +545,41 @@ export component ConfirmWindow inherits Window {
     }
 }
 
+/// Linux first run (no installer): asks, per item, what to set up. Nothing is
+/// set up until "Set up" is pressed.
+export component FirstRunWindow inherits Window {
+    title: "Welcome to locate64";
+    background: Pal.bg;
+    in property <bool> dark;
+    init => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    changed dark => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    in property <string> intro;
+    in property <bool> offer-protocol;
+    in property <string> protocol-text;
+    in property <bool> offer-schedule;
+    in property <string> schedule-text;
+    in property <string> confirm-text;
+    in property <string> cancel-text;
+    in-out property <bool> protocol-checked: true;
+    in-out property <bool> schedule-checked: true;
+    callback confirmed(bool, bool);
+    callback cancelled();
+    preferred-width: 420px;
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        Text { text: root.intro; wrap: word-wrap; }
+        if root.offer-protocol : CheckBox { text: root.protocol-text; checked <=> root.protocol-checked; }
+        if root.offer-schedule : CheckBox { text: root.schedule-text; checked <=> root.schedule-checked; }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            Button { text: root.cancel-text; clicked => { root.cancelled(); } }
+            Button { text: root.confirm-text; primary: true; clicked => { root.confirmed(root.offer-protocol && root.protocol-checked, root.offer-schedule && root.schedule-checked); } }
+        }
+    }
+}
+
 export struct HandlerLine {
     label: string,
     /// A theme icon name or image path. Not drawn yet.

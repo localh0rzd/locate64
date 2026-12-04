@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=locate64
+GenericName=File search
+Comment=Search the file names of your Indexes
+Exec=locate64-gui
+Icon=locate64
+Terminal=false
+Categories=Utility;FileTools;
+Keywords=search;find;locate;files;
+StartupWMClass=locate64-gui

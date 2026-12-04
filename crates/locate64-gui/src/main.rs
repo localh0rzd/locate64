@@ -48,6 +48,7 @@ const MACOS: bool = cfg!(target_os = "macos");
 slint::include_modules!();
 
 mod appearance_app;
+mod first_run_app;
 mod link_app;
 mod present;
 mod settings_app;
@@ -662,7 +663,7 @@ struct Args {
 fn change_protocol_registration(register: bool) -> std::process::ExitCode {
     let platform = NativePlatform::default();
     let result = if register {
-        std::env::current_exe()
+        locate64_gui::protocol::this_program()
             .map_err(|_| PlatformError::Failed)
             .and_then(|exe| platform.register_protocol(&exe))
     } else {
@@ -988,6 +989,17 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                 config_dir,
                 config_path,
             } = paths;
+            // Linux has no installer: offer the link registration and a schedule once.
+            if link.is_empty() {
+                first_run_app::start(
+                    first_run_app::Profile {
+                        config_dir: config_dir.clone(),
+                        config_path: config_path.clone(),
+                        data_dir: data_dir.clone(),
+                    },
+                    &ui,
+                );
+            }
             // The system zone by name: the model sends it with Server searches
             // and narrows in it. Local searches use the zone the model reads
             // from that name (UTC when the system zone has none), so every

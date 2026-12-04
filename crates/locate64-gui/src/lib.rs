@@ -11,6 +11,7 @@ mod desktop_entry;
 pub mod exists;
 #[cfg(unix)]
 mod file_uri;
+pub mod first_run;
 pub mod format;
 pub mod fsio;
 pub mod history;

@@ -1,7 +1,7 @@
 //! Registering the `locate64://` scheme with the OS, per user (no admin
 //! rights): Linux writes a `.desktop` file and the default-handler entry;
-//! Windows (registry `HKCU\Software\Classes\locate64`) and macOS
-//! (`CFBundleURLTypes`, delivered by `kAEGetURL`) are not written yet.
+//! Windows writes the registry key `HKCU\Software\Classes\locate64`; macOS
+//! (`CFBundleURLTypes`, delivered by `kAEGetURL`) is not written.
 
 use std::io;
 use std::path::Path;
@@ -282,6 +282,161 @@ pub mod freedesktop {
     }
 }
 
+/// Windows: the per-user class key `HKCU\<base>\locate64`, with `base`
+/// [`CLASSES`] in the real program (a test uses a key of its own).
+#[cfg(windows)]
+pub mod windows_registry {
+    use super::RegistrationError;
+    use std::path::Path;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW, RegSetValueExW,
+    };
+
+    /// The class key's parent in the real registry.
+    pub const CLASSES: &str = r"Software\Classes";
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    fn check(code: u32) -> Result<(), RegistrationError> {
+        if code == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(RegistrationError::Io(std::io::Error::from_raw_os_error(
+                code as i32,
+            )))
+        }
+    }
+
+    /// The command line that runs `exe` with the link.
+    fn command_line(exe: &Path) -> Result<String, RegistrationError> {
+        let s = exe.to_str().ok_or(RegistrationError::UnusableProgramPath)?;
+        if s.chars().any(|c| c.is_control() || c == '"') {
+            return Err(RegistrationError::UnusableProgramPath);
+        }
+        Ok(format!("\"{s}\" \"%1\""))
+    }
+
+    /// Sets `name` (`None`: the default value) of the key `path` under HKCU,
+    /// creating the key.
+    fn set(path: &str, name: Option<&str>, value: &str) -> Result<(), RegistrationError> {
+        let mut key: HKEY = null_mut();
+        // SAFETY: valid NUL-terminated wide strings; the key is closed below.
+        unsafe {
+            check(RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                wide(path).as_ptr(),
+                0,
+                null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                null(),
+                &mut key,
+                null_mut(),
+            ))?;
+            let name = name.map(wide);
+            let data = wide(value);
+            let code = RegSetValueExW(
+                key,
+                name.as_ref().map_or(null(), |n| n.as_ptr()),
+                0,
+                REG_SZ,
+                data.as_ptr().cast(),
+                (data.len() * 2) as u32,
+            );
+            RegCloseKey(key);
+            check(code)
+        }
+    }
+    /// The value `name` (`None`: the default value) of the key `path` under
+    /// HKCU, if it is a string and there is one.
+    #[doc(hidden)]
+    pub fn read_value(path: &str, name: Option<&str>) -> Option<String> {
+        let p = wide(path);
+        let name = name.map(wide);
+        let name_ptr = name.as_ref().map_or(null(), |n| n.as_ptr());
+        let mut size = 0u32;
+        // SAFETY: a size query, then a read into a buffer of that size.
+        unsafe {
+            if RegGetValueW(
+                HKEY_CURRENT_USER,
+                p.as_ptr(),
+                name_ptr,
+                RRF_RT_REG_SZ,
+                null_mut(),
+                null_mut(),
+                &mut size,
+            ) != ERROR_SUCCESS
+            {
+                return None;
+            }
+            let mut buf = vec![0u16; size as usize / 2 + 1];
+            let mut size = (buf.len() * 2) as u32;
+            if RegGetValueW(
+                HKEY_CURRENT_USER,
+                p.as_ptr(),
+                name_ptr,
+                RRF_RT_REG_SZ,
+                null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            ) != ERROR_SUCCESS
+            {
+                return None;
+            }
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Some(String::from_utf16_lossy(&buf[..end]))
+        }
+    }
+
+    /// Makes `exe` (called with the link as its argument) the handler of
+    /// `locate64://` links, replacing an earlier registration.
+    pub fn register(base: &str, exe: &Path) -> Result<(), RegistrationError> {
+        let command = command_line(exe)?;
+        let class = format!(r"{base}\locate64");
+        set(&class, None, "URL:locate64 Protocol")?;
+        set(&class, Some("URL Protocol"), "")?;
+        set(&format!(r"{class}\shell\open\command"), None, &command)
+    }
+
+    /// Removes the class key. Succeeds when nothing is registered.
+    pub fn unregister(base: &str) -> Result<(), RegistrationError> {
+        // SAFETY: a valid NUL-terminated wide string.
+        let code = unsafe {
+            RegDeleteTreeW(
+                HKEY_CURRENT_USER,
+                wide(&format!(r"{base}\locate64")).as_ptr(),
+            )
+        };
+        // ERROR_FILE_NOT_FOUND: nothing was registered.
+        if code == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            check(code)
+        }
+    }
+
+    /// Whether the class key's command runs `exe`.
+    pub fn is_registered(base: &str, exe: &Path) -> bool {
+        let Ok(want) = command_line(exe) else {
+            return false;
+        };
+        read_value(&format!(r"{base}\locate64\shell\open\command"), None)
+            .is_some_and(|got| got.eq_ignore_ascii_case(&want))
+    }
+
+    /// Removes a test's whole sandbox key `HKCU\<base>`.
+    #[doc(hidden)]
+    pub fn remove_sandbox(base: &str) {
+        // SAFETY: a valid NUL-terminated wide string.
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(base).as_ptr()) };
+    }
+}
+
 /// The Settings model's answer to a protocol command, run on `platform` with
 /// `exe` as the program to register; `None` for any other command.
 pub fn answer_settings_command<P: crate::desktop::DesktopPlatform + ?Sized>(
@@ -300,4 +455,35 @@ pub fn answer_settings_command<P: crate::desktop::DesktopPlatform + ?Sized>(
         registered: platform.protocol_registered(),
         failed,
     })
+}
+
+/// The program to register as the handler: the AppImage file when running
+/// from one (`appimage` is `$APPIMAGE`; the running binary then sits in a
+/// mount that disappears with the process), otherwise `current`.
+pub fn registered_program(
+    appimage: Option<std::ffi::OsString>,
+    current: std::path::PathBuf,
+) -> std::path::PathBuf {
+    appimage_file(appimage).unwrap_or(current)
+}
+
+/// The AppImage file `$APPIMAGE` names: the one rule (absolute, which also
+/// means non-empty) for every reader of it.
+fn appimage_file(appimage: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    appimage
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+/// [`registered_program`] for this process.
+pub fn this_program() -> std::io::Result<std::path::PathBuf> {
+    Ok(registered_program(
+        std::env::var_os("APPIMAGE"),
+        std::env::current_exe()?,
+    ))
+}
+
+/// Whether this process runs from an AppImage.
+pub fn in_appimage() -> bool {
+    appimage_file(std::env::var_os("APPIMAGE")).is_some()
 }

@@ -1,0 +1,5 @@
+#!/bin/sh
+# AppImage entry point: runs the GUI. The locate64 CLI sits beside it, where
+# the GUI looks for it (it runs Updates with it).
+HERE="$(dirname "$(readlink -f "$0")")"
+exec "$HERE/usr/bin/locate64-gui" "$@"

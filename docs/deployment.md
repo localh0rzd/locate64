@@ -462,6 +462,35 @@ gh attestation verify locate64-v0.1.0-x86_64-unknown-linux-musl.tar.gz \
   --repo OWNER/locate64 --bundle locate64-v0.1.0.intoto.jsonl
 ```
 
+### GUI packages
+
+Each release also carries the desktop app, with the `locate64` CLI beside
+`locate64-gui` (the GUI runs every local Update with it):
+
+| File | What it is |
+|---|---|
+| `locate64-gui-<tag>-x86_64-setup.exe` | Windows x86-64 installer (Inno Setup), per user, no admin rights. |
+| `locate64-gui-<tag>-x86_64-linux.tar.gz` | Linux x86-64: `bin/`, a `.desktop` file and an icon under `share/`. |
+| `locate64-gui-<tag>-x86_64.AppImage` | Linux x86-64 AppImage (`chmod +x` and run). |
+
+The Windows installer puts the programs under `%LOCALAPPDATA%\Programs\locate64`,
+adds a Start-menu entry and registers `locate64://` links
+(`locate64-gui --register-protocol`). The wizard offers the nightly Update at
+03:00 (`locate64 schedule install --daily 03:00`); silent: `/TASKS=schedule`.
+The uninstaller asks whether to remove the link registration and the schedule as
+well (`locate64-gui --unregister-protocol`, `locate64 schedule remove`); a silent
+uninstall does so only with `/CLEANUP`.
+
+On Linux there is no installer, so the GUI asks once on its first run whether to
+register `locate64://` links and a nightly Update schedule, and does only what you
+tick. From an AppImage the links name the AppImage file; the schedule is not
+offered there (the CLI inside an AppImage is gone when the timer fires), so use the
+tarball or `locate64 schedule install`.
+
+The Windows programs are signed when the repository has the `SIGN_PFX_BASE64` and
+`SIGN_PFX_PASSWORD` secrets; without them the build warns and ships unsigned
+(Windows SmartScreen will say so). There is no macOS package.
+
 ### Container images
 
 The same workflow pushes both image variants to GHCR (amd64 and arm64) after

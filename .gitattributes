@@ -1,0 +1,4 @@
+# Scripts run under bash on Linux and Windows runners, and AppImage files on Linux: never CRLF.
+*.sh text eol=lf
+packaging/linux/AppRun text eol=lf
+*.desktop text eol=lf

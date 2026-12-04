@@ -19,6 +19,7 @@ mod exclude;
 mod export;
 pub use exclude::{ExclusionMatcher, ExclusionProblem, compile_exclusions};
 mod fingerprint;
+pub mod first_run;
 #[cfg(feature = "native")]
 mod fsutil;
 mod hit;

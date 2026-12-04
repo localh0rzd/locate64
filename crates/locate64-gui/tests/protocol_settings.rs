@@ -119,3 +119,28 @@ fn other_commands_are_not_answered() {
         None
     );
 }
+
+#[test]
+fn inside_an_appimage_the_file_is_registered_not_its_temporary_mount() {
+    use locate64_gui::protocol::registered_program;
+    let abs = if cfg!(windows) {
+        r"C:\apps\locate64.AppImage"
+    } else {
+        "/apps/locate64.AppImage"
+    };
+    let mount = PathBuf::from(if cfg!(windows) {
+        r"C:\tmp\.mount_x\usr\bin\locate64-gui"
+    } else {
+        "/tmp/.mount_x/usr/bin/locate64-gui"
+    });
+    assert_eq!(
+        registered_program(Some(abs.into()), mount.clone()),
+        PathBuf::from(abs)
+    );
+    assert_eq!(registered_program(None, mount.clone()), mount);
+    assert_eq!(registered_program(Some("".into()), mount.clone()), mount);
+    assert_eq!(
+        registered_program(Some("relative.AppImage".into()), mount.clone()),
+        mount
+    );
+}
