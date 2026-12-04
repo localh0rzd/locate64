@@ -632,7 +632,7 @@ LoadCredential={SEED_CREDENTIAL}:{credential}
 #Environment=LOCATE64_TLS_CERT=%d/tls-cert LOCATE64_TLS_KEY=%d/tls-key
 
 # Stop: on SIGTERM the Server lets requests and Updates finish for
-# LOCATE64_SHUTDOWN_GRACE_SECONDS (default 10) and exits. systemd kills it after
+# shutdown_grace_seconds (default 10) and exits. systemd kills it after
 # TimeoutStopSec=, so keep the grace below this ceiling.
 TimeoutStopSec=30
 Restart=on-failure

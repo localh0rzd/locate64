@@ -1,7 +1,7 @@
 # Deploying the Server
 
 How to run `locate64 serve` in Docker, behind a reverse proxy, and on bare
-metal under systemd. Terms follow [CONTEXT.md](../CONTEXT.md). Every setting is
+metal as a Service on Linux and Windows. Terms follow [CONTEXT.md](../CONTEXT.md). Every setting is
 a `LOCATE64_*` environment variable, which wins over the same setting in the
 optional seed file (`locate64 serve --config FILE`, TOML; the key is the
 variable's name without the prefix, in lower case, e.g. `trusted_proxies`). An
@@ -10,7 +10,8 @@ empty variable counts as unset.
 The compose files and snippets below are copied from [examples/](../examples/),
 which `scripts/proxy-tests.sh` runs in CI; the systemd unit is
 [examples/systemd/locate64-server.service](../examples/systemd/locate64-server.service),
-checked by `scripts/verify-systemd-unit.sh` in CI.
+checked by `scripts/verify-systemd-unit.sh` in CI. A Service reads only its seed
+file, see [Run as a Service](#run-as-a-service).
 
 - [Docker](#docker)
 - [Databases, Roots and Published paths](#databases-roots-and-published-paths)
@@ -21,7 +22,7 @@ checked by `scripts/verify-systemd-unit.sh` in CI.
 - [OIDC sign-in](#oidc-sign-in)
 - [The self-signed certificate](#the-self-signed-certificate)
 - [Releases](#releases)
-- [Bare metal with systemd](#bare-metal-with-systemd)
+- [Run as a Service](#run-as-a-service) (Linux and Windows, and the hand-written systemd unit)
 
 ## Docker
 
@@ -413,7 +414,8 @@ line:
 TLS certificate SHA-256 fingerprint: AB:CD:...
 ```
 
-Under systemd read it with `journalctl -u locate64-server`; in Docker with
+As a Service on Linux read it with `journalctl -u locate64-server`, on Windows in
+`serve.log`; in Docker with
 `docker logs`. (The image runs with TLS off; this concerns bare metal or an
 image run without `LOCATE64_TLS=off`.) Browsers warn about the certificate;
 compare the fingerprint they show with the logged one before accepting it.
@@ -526,40 +528,262 @@ Checking a release workflow change without a real release, in a fork:
 
 `scripts/test-image-tags.sh` checks the tag rules without a fork.
 
-## Bare metal with systemd
+## Run as a Service
 
+`locate64 service install` registers the Server as a Service that starts at
+boot and stops cleanly with the machine: a hardened systemd system unit on
+Linux, a Windows service on Windows. The same three commands work on both:
+
+```sh
+sudo locate64 service install      # Windows: locate64 service install, from an elevated prompt
+locate64 service status
+sudo locate64 service remove
+```
+
+Install and remove need root or Administrator rights and say so when they are
+not run that way. Run the command from the binary you want the Service to run:
+the Service's command line holds that binary's absolute path. It must be in a
+machine-wide location (`/usr/local/bin`, `C:\Program Files\locate64`); install
+refuses a binary the Service's account cannot read and execute, such as one under
+your home directory or in a per-user Scoop folder, and names the path.
+
+The flags of `install`:
+
+- `--bind ADDR` sets `bind` in the starter seed file. The default is
+  `127.0.0.1:26464`: **only this machine can reach the Service** until you set
+  another address (`--bind 0.0.0.0:26464` for your LAN, or edit `bind` in the
+  seed file later). `--bind` is refused when the seed file already exists:
+  change `bind` in the file.
+- `--config FILE` and `--data-dir DIR` move the seed file and the data
+  directory (defaults below).
+- `--group NAME` (Linux only) gives the Service a supplementary group, see
+  [Roots](#linux-systemd) (the Roots bullet).
+- `--dry-run` prints what install would create (the unit or the service
+  definition with the access rights, then the starter seed file) and changes
+  nothing. It needs no elevation.
+
+The Service reads **only its seed file** (TOML, one key per setting: the
+variable's name without `LOCATE64_`, in lower case, so `bind`, `tls`,
+`trusted_proxies`, `admin_password`; Databases as `[databases.<name>]` tables).
+It sets no environment variables, so there is exactly one place to edit.
+Install creates a starter seed file with `bind` and no Databases when there is
+none, and leaves an existing one untouched, so reinstalling never loses your
+settings. Restart the Service after editing the seed file. Add Databases to the
+seed file or, once the Admin has signed in, in the web settings:
+
+```toml
+bind = "127.0.0.1:26464"
+
+[databases.photos]
+schedule = "every 6h"
+
+[[databases.photos.roots]]
+scan_path = "/srv/photos"           # Windows: 'D:\Photos' (single quotes)
+```
+
+|                       | Linux                           | Windows                                      |
+| --------------------- | ------------------------------- | -------------------------------------------- |
+| Service name          | `locate64-server`               | `locate64-server`                            |
+| Seed file             | `/etc/locate64/seed.toml` (0600)| `%ProgramData%\locate64\seed.toml`           |
+| Data directory        | `/var/lib/locate64` (0700)      | `%ProgramData%\locate64\`                    |
+| Account               | a dynamic user (`DynamicUser=`) | `NT SERVICE\locate64-server`                 |
+| Log                   | the journal                     | `serve.log` in the data directory, and the Event Log |
+| Restart after a failure | `Restart=on-failure`   | the SCM restarts it after 5 s, 5 s and 30 s  |
+
+The data directory holds the SQLite state (users, OIDC secrets), the Indexes,
+the thumbnail cache and the self-signed certificate with its private key, so it
+and the seed file are readable only by the Service's account (on Windows also
+SYSTEM and Administrators; install removes the read access Users inherit from
+`%ProgramData%`).
+
+`install` starts the Service (it is enabled at boot), waits up to 30 seconds
+for its `/healthz`, then prints the URL and the one-time **Admin setup token**:
+
+```
+service installed
+seed file: /etc/locate64/seed.toml
+data directory: /var/lib/locate64
+url: https://127.0.0.1:26464
+setup token: ...
+open the URL and use the one-time setup token to choose the Admin password
+```
+
+If the Admin already has a password it says `the Admin is already set up; no
+setup token is needed`; if the token is not in the log it prints the command
+that shows the log. If the Service does not answer in time, install fails and
+shows the last lines of the log.
+
+**Reading the setup token again.** The Server logs it on every start until the
+Admin has a password; restarting the Service prints a new token, and the newest
+line is the valid one. On Linux run `journalctl -u locate64-server`; on Windows
+read `%ProgramData%\locate64\serve.log` (in the data directory) as
+Administrator. The self-signed certificate's fingerprint is logged on every
+start too: compare it with what the browser shows before accepting the
+certificate (see [The self-signed certificate](#the-self-signed-certificate)).
+
+### Linux (systemd)
+
+```sh
+sudo locate64 service install --group photos
+```
+
+writes `/etc/systemd/system/locate64-server.service`, runs `systemctl
+daemon-reload` and `systemctl enable --now locate64-server`. It needs systemd
+248 or newer. The unit is
 [examples/systemd/locate64-server.service](../examples/systemd/locate64-server.service)
-runs the Server hardened. This section is the one place that lists the install
-steps. Install the `locate64` binary at `/usr/local/bin/locate64`, then:
+with your binary path: see [the hand-written unit](#the-hand-written-unit).
+
+- **Logs:** `journalctl -u locate64-server` (certificate fingerprint, setup
+  token, errors).
+- **Settings:** edit `/etc/locate64/seed.toml`, then `sudo systemctl restart
+  locate64-server`. The seed file is root-only, so the unit hands it to the
+  dynamic user as a credential (`LoadCredential=`, read as `%d/seed.toml`);
+  that is why the seed file is not in the unit's `ExecStart=` as a plain path.
+- **Data directory:** `--data-dir` must be a directory below `/var/lib/` (it
+  becomes `StateDirectory=`, mode 0700), with names of letters, digits, `.`,
+  `_` and `-`; install refuses other values.
+- **Roots the Service can read (Linux).** The Service is a dynamic user that reads only
+  what "other" may read, and it may add Roots later in the web settings, so the
+  file system is read-only for it but not hidden. `ProtectHome=read-only` makes
+  `/home` visible, so a Root under `/home` works when its permissions allow
+  (and the directories above it allow "other" to enter them). For a private tree
+  give the Service a group that can read it: `--group <name>` writes
+  `SupplementaryGroups=<name>`; install refuses a group that does not exist. A
+  Root the Service cannot read shows up as an Update error naming the path.
+- `status` works without root, but then the URL is `unknown` (the seed file is
+  readable only by root):
+
+```
+installed
+running: yes
+enabled at boot: yes
+url: https://127.0.0.1:26464
+binary: /usr/local/bin/locate64
+seed file: /etc/locate64/seed.toml
+data directory: /var/lib/locate64
+```
+
+### Windows
+
+From an elevated prompt (Run as administrator):
+
+```bat
+locate64 service install
+```
+
+registers the service `locate64-server` ("locate64 Server") with the Service
+Control Manager, start type automatic, running as the virtual account
+`NT SERVICE\locate64-server` (no password; the account follows from the service
+name), and starts it. The SCM restarts it after a failure (after 5 s, 5 s and
+30 s; the count resets after 24 hours) and gives it the shutdown grace plus 20
+seconds to stop on a system shutdown. `shutdown_grace_seconds` is read at
+install time for that, so a change to it reaches the system's timeout only
+after you run `install` again. Stopping from `services.msc`, `sc stop` or
+`net stop locate64-server` finishes requests and Updates within the grace, as
+SIGTERM does on Linux.
+
+- **Logs:** a Service has no console, so the Server's messages (certificate
+  fingerprint, setup token, errors) go to `serve.log` in the data directory,
+  `%ProgramData%\locate64\serve.log` by default; only the Service's account,
+  SYSTEM and Administrators can read it. Start and fatal-error messages are in
+  the Windows Event Log too: Event Viewer, Windows Logs, Application, source
+  `locate64-server`. When the Service fails to start, `services.msc` shows the
+  error and Event Viewer explains it.
+- **Settings:** edit `%ProgramData%\locate64\seed.toml` (open it as
+  Administrator), then `net stop locate64-server && net start locate64-server`.
+- **Access rights.** Install checks that an existing data directory and seed
+  file belong to Administrators, SYSTEM or the installing user (and refuses otherwise), then sets
+  their owner and rights: the Service's account gets modify on the data
+  directory and read on the seed file, SYSTEM and Administrators full control,
+  and nobody else anything. Junctions and symbolic links in those paths are
+  refused. `locate64 service install --dry-run` lists these rules.
+- **Roots.** The Service account has no rights to your folders. Grant it read
+  access to each Root, for example (`(OI)(CI)` makes the rule apply to
+  everything inside; use `RX` for read and execute):
+
+  ```bat
+  icacls "D:\Photos" /grant "NT SERVICE\locate64-server:(OI)(CI)RX"
+  ```
+
+  A Root the Service cannot read shows up as an Update error naming the path.
+- **The binary** must be readable by Users or by the Service's account, which
+  rules out most per-user installs: put it in `C:\Program Files\locate64` and
+  run `service install` from there.
+- `status` works without elevation, but then the URL is `unknown (the seed file is readable only by Administrators)`:
+
+```
+installed
+running: yes
+enabled at boot: yes
+url: https://127.0.0.1:26464
+binary: C:\Program Files\locate64\locate64.exe
+seed file: C:\ProgramData\locate64\seed.toml
+data directory: C:\ProgramData\locate64
+```
+
+### Upgrading, changing a flag, removing
+
+**Upgrade by reinstalling:** put the new binary in place (on Windows run `net stop locate64-server` first: the running Service locks `locate64.exe`; install starts it again. On Linux replace the file with `install` or `mv`, not `cp`, which fails with "Text file busy" on a running binary) and run `locate64
+service install` again (with the same flags you want to keep: `--group`,
+`--config`, `--data-dir`; `--bind` is for the first install, an existing seed
+file keeps its own `bind`). Install rewrites the unit or service definition from
+the flags, restarts the Service and reports what changed in it:
+
+```
+service installed
+Service definition changed:
+-ExecStart=/home/me/locate64 serve ...
++ExecStart=/usr/local/bin/locate64 serve ...
+```
+
+or `Service definition unchanged`. On Windows the changed lines are the registration lines (`image path: ...`, `start: ...` and so on) instead of unit lines. The seed file and the data directory are
+kept.
+
+**Remove:** `locate64 service remove` stops and deletes the Service (on Windows
+also its Event Log source). It keeps the seed file and the data directory and
+prints both paths (`kept the seed file: ...`, `kept the data directory: ...`):
+delete them by hand if you want them gone. When nothing is installed it prints
+`service not installed, nothing to remove` and exits 0, so scripts can call it.
+
+### The hand-written unit
+
+On Linux the unit can be installed by hand instead. It is the unit `service
+install` renders, so use it when you want to keep it in your own configuration
+management. The seed file is the same `seed.toml`, passed as a credential:
 
 ```sh
 sudo install -m 644 examples/systemd/locate64-server.service /etc/systemd/system/
-sudo mkdir -p /etc/locate64 && sudo install -m 600 /dev/null /etc/locate64/server.env
-sudo systemctl edit --full locate64-server     # your Roots, see below
-sudo systemctl enable --now locate64-server
+sudo install -d -m 755 /etc/locate64 && sudo install -m 600 /dev/null /etc/locate64/seed.toml
+sudoedit /etc/locate64/seed.toml               # bind = "...", your Databases
+sudo systemctl daemon-reload && sudo systemctl enable --now locate64-server
 journalctl -u locate64-server                  # certificate fingerprint, setup token
 ```
+
+Install the `locate64` binary at `/usr/local/bin/locate64` first (or change
+`ExecStart=`). The example differs from what `service install` renders only in
+its comments, in the binary path (`install` writes the path of the binary you
+ran it from) and in `#SupplementaryGroups=photos`, which is commented out here
+and is what `--group photos` writes. `scripts/verify-systemd-unit.sh` runs
+`systemd-analyze verify` in CI on the example and on the rendered unit
+(with and without `--group`), and the cargo test `the_rendered_unit_is_the_documented_examples_with_only_the_listed_differences` checks that their settings are the same.
 
 What the unit does:
 
 - `DynamicUser=yes`: a transient, unprivileged user, new each start; no account
   to create. `StateDirectory=locate64` is the only writable place,
-  `/var/lib/locate64` (mode 0700), set as `LOCATE64_DATA_DIR`. It holds the
-  SQLite state, Indexes, thumbnail cache and the self-signed certificate.
-- `ProtectSystem=strict` makes the whole file system read-only for the Server,
-  `ProtectHome=yes` hides `/home`, `/root` and `/run/user`, and
-  `ReadOnlyPaths=` repeats read-only for each Root. Edit it to list your Roots'
-  Scan paths (`ReadOnlyPaths=/srv/photos /mnt/archive`). A listed path that does
-  not exist stops the unit from starting, on purpose; prefix it with `-` to
-  ignore it when missing. A Root under `/home`
-  needs `ProtectHome=read-only` instead. A dynamic user reads only what "other"
-  may read; for private files add `SupplementaryGroups=<group>`.
+  `/var/lib/locate64` (mode 0700), passed as `--data-dir`. It holds the SQLite
+  state, Indexes, thumbnail cache and the self-signed certificate.
+- `ProtectSystem=strict` makes the whole file system read-only for the Server
+  and `ProtectHome=read-only` keeps `/home` readable, so every Root that "other"
+  can read works, including one added later in the web settings. A dynamic user
+  reads only what "other" may read; for private files uncomment
+  `SupplementaryGroups=<group>`.
 - No capabilities, `NoNewPrivileges=`, private `/tmp` and `/dev`, no kernel,
   clock or control-group access, only IP and Unix sockets, no namespaces. There
   is no `SystemCallFilter=` or `MemoryDenyWriteExecute=`, because they were not
   tried against the video thumbnailer (ffmpeg).
-- **Ports below 1024** (say `LOCATE64_BIND=0.0.0.0:443`) need the capability:
-  in the unit set `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` and
+- **Ports below 1024** (say `bind = "0.0.0.0:443"`) need the capability: in the
+  unit set `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` and
   `AmbientCapabilities=CAP_NET_BIND_SERVICE` (the commented lines next to the
   empty ones), or keep a high port and put a proxy in front.
 - **Your own TLS certificate.** The dynamic user cannot read your key files, so
@@ -568,25 +792,20 @@ What the unit does:
   `LoadCredential=tls-key:/etc/ssl/locate64/key.pem` and
   `Environment=LOCATE64_TLS_CERT=%d/tls-cert LOCATE64_TLS_KEY=%d/tls-key`,
   where `%d` is the unit's credentials directory
-  (`/run/credentials/locate64-server.service`). Environment variable
-  specifiers like `%d` are expanded in `Environment=` (not in
-  `EnvironmentFile=`), so keep these two there.
+  (`/run/credentials/locate64-server.service`). This is the one place where an
+  environment variable is used: systemd does not expand `%d` in the seed file,
+  so the `Environment=` line does it (the seed keys `tls_cert` and `tls_key` with
+  the literal `/run/credentials/locate64-server.service/tls-cert` paths work too). Alternatively put the certificate behind a
+  proxy and set `tls = "off"` in the seed file.
 - `TimeoutStopSec=30`, `Restart=on-failure` (with `StartLimitBurst=5` in 60
   seconds): `systemctl stop` sends SIGTERM, the Server finishes requests and
-  Updates for `LOCATE64_SHUTDOWN_GRACE_SECONDS` (default 10) and exits, and
-  systemd kills it after 30 seconds. As with Docker's stop timeout, keep the
-  grace below that ceiling.
-- Settings go in `/etc/locate64/server.env` (`KEY=value` per line, no quotes
-  needed, mode 0600 because it may hold `LOCATE64_ADMIN_PASSWORD`). By default
-  the Server listens on `127.0.0.1:26464` with the self-signed certificate; set
-  `LOCATE64_BIND=0.0.0.0:8443` to listen elsewhere, or put a proxy in front
-  with `LOCATE64_TLS=off` as above. Define Databases with the variables from
-  [Databases, Roots and Published paths](#databases-roots-and-published-paths)
-  (the Scan path alone is enough when it is also the path Users know; add
-  `=published` otherwise).
-- Updates run inside the Server (per-Database `_SCHEDULE`, or from the web
-  app); `locate64 schedule` is for the user-level `locate64 update` timer and
-  is not needed here.
-
-CI checks the unit with `scripts/verify-systemd-unit.sh` (`systemd-analyze
-verify` on a copy whose `ExecStart=` points at a stub, failing on any warning).
+  Updates for `shutdown_grace_seconds` (default 10) and exits, and systemd
+  kills it after 30 seconds. As with Docker's stop timeout, keep the grace below
+  that ceiling.
+- By default the Server listens on `127.0.0.1:26464` with the self-signed
+  certificate; set `bind` in the seed file to listen elsewhere. Define Databases
+  as above (the Scan path alone is the Published path too; add
+  `published_path` otherwise).
+- Updates run inside the Server (per-Database `schedule`, or from the web app);
+  `locate64 schedule` is for the user-level `locate64 update` timer and is not
+  needed here.

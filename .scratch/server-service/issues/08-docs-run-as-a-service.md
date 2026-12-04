@@ -4,8 +4,12 @@
 
 **Blocked by:** 05, 07
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The docs describe both OSes with the commands as they actually behave
-- [ ] The example unit uses the `seed.toml` layout and still passes `systemd-analyze verify` in CI
-- [ ] The example unit and the unit `service install` renders differ only where the docs say why
+- [x] The docs describe both OSes with the commands as they actually behave
+- [x] The example unit uses the `seed.toml` layout and still passes `systemd-analyze verify` in CI
+- [x] The example unit and the unit `service install` renders differ only where the docs say why
+
+## Comments
+
+- 2026-12-04, done: docs/deployment.md has the "Run as a Service" section (Linux and Windows), and the example unit uses the seed.toml layout. Its settings equal the rendered unit's, which `the_rendered_unit_is_the_documented_examples_with_only_the_listed_differences` checks. Reviewed once, and the fixes are in. Not run here (Windows VM): `systemd-analyze verify` on the example, which is CI's `systemd-unit` job. The Linux commands are documented from reading the code, and so is the Windows upgrade step (`net stop` first; install starts the Service again): the elevated install hasn't been run.

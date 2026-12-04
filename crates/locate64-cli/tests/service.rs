@@ -161,35 +161,26 @@ fn the_rendered_unit_is_the_documented_examples_with_only_the_listed_differences
             .join("../../examples/systemd/locate64-server.service"),
     )
     .unwrap();
-    let mut expected: Vec<String> = settings(&example)
-        .into_iter()
-        // the settings come from the seed file alone
-        .filter(|l| {
-            !l.starts_with("EnvironmentFile=")
-                && !l.starts_with("ReadOnlyPaths=")
-                && !l.starts_with("Environment=LOCATE64_DATA_DIR=")
-        })
-        .map(|l| {
-            if l == "ProtectHome=yes" {
-                "ProtectHome=read-only".into()
-            } else {
-                l
-            }
-        })
-        .collect();
-    // the root-only seed file reaches the dynamic user as a credential
-    let at = expected
-        .iter()
-        .position(|l| l == "TimeoutStopSec=30")
-        .unwrap();
-    expected.insert(
-        at,
-        "LoadCredential=seed.toml:/etc/locate64/seed.toml".into(),
-    );
     let env = Env::new();
     let out = env.run(&["install", "--dry-run"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    assert_eq!(settings(&stdout(&out)), expected);
+    let rendered = stdout(&out);
+    // the documented differences are the comments, the binary path and the
+    // commented `SupplementaryGroups=` line (`--group`); every setting is the same
+    assert_eq!(settings(&rendered), settings(&example));
+    // ExecStart= differs in the binary path only
+    let exec_args = |text: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix("ExecStart="))
+            .and_then(|l| l.split_once(" serve "))
+            .map(|(_, args)| args.to_string())
+            .unwrap_or_default()
+    };
+    assert_eq!(
+        exec_args(&example),
+        "--config %d/seed.toml --data-dir /var/lib/locate64"
+    );
+    assert_eq!(exec_args(&rendered), exec_args(&example));
 }
 
 #[test]

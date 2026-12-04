@@ -51,9 +51,11 @@ pub enum Command {
     Schedule(ScheduleArgs),
     /// Install, remove or show the Server as a system Service
     ///
-    /// Linux only for now: a hardened systemd system unit, run as root.
-    /// `--config` names the seed file (default /etc/locate64/seed.toml) and
-    /// `--data-dir` the data directory (default /var/lib/locate64).
+    /// Linux: a hardened systemd system unit; Windows: a Windows service run as
+    /// `NT SERVICE\locate64-server`. Installing and removing need root or Administrator rights.
+    /// `--config` names the seed file (default /etc/locate64/seed.toml, or
+    /// %ProgramData%\locate64\seed.toml on Windows) and `--data-dir` the data
+    /// directory (default /var/lib/locate64, or %ProgramData%\locate64).
     Service(ServiceArgs),
     /// Sign in to a Server and search it from the command line
     ///

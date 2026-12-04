@@ -1,13 +1,14 @@
-# locate64 Server on bare metal, hardened. Install and configure it as
-# docs/deployment.md ("Bare metal with systemd") says.
+# locate64 Server on bare metal, hardened: the hand-written alternative to
+# `sudo locate64 service install`. Install it as docs/deployment.md ("Run as a
+# Service") says. It is the unit `service install` renders for the default
+# paths, except for these comments, the binary path (the binary you ran the
+# command from; here /usr/local/bin/locate64) and the commented
+# SupplementaryGroups= line (what `--group` writes).
 #
 # The Server runs as a transient user (DynamicUser=), sees the whole file system
 # read-only (ProtectSystem=strict) and may write only to its state directory
 # /var/lib/locate64 (StateDirectory=), which holds its SQLite state, the Indexes,
-# the thumbnail cache and the self-signed certificate. It listens on
-# 127.0.0.1:26464 with a self-signed certificate until /etc/locate64/server.env
-# says otherwise (LOCATE64_BIND, LOCATE64_TLS=off, or your own certificate: use
-# the LoadCredential= lines below, a dynamic user cannot read your key files).
+# the thumbnail cache and the self-signed certificate.
 [Unit]
 Description=locate64 Server
 After=network.target
@@ -16,13 +17,11 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/locate64 serve
+ExecStart=/usr/local/bin/locate64 serve --config %d/seed.toml --data-dir /var/lib/locate64
 
-# Settings: LOCATE64_ADMIN_PASSWORD, LOCATE64_BIND, the Databases, ... as in
-# docs/deployment.md. Keep the file at mode 0600 (it may hold secrets). The
-# leading "-" makes it optional.
-Environment=LOCATE64_DATA_DIR=/var/lib/locate64
-EnvironmentFile=-/etc/locate64/server.env
+# The seed file is readable only by root: systemd copies it into the unit's
+# credentials directory (%d), where the dynamic user reads it.
+LoadCredential=seed.toml:/etc/locate64/seed.toml
 
 # Your own TLS certificate: the dynamic user cannot read files of yours, but
 # systemd can copy them in. Uncomment, and %d is the unit's credentials
@@ -32,7 +31,7 @@ EnvironmentFile=-/etc/locate64/server.env
 #Environment=LOCATE64_TLS_CERT=%d/tls-cert LOCATE64_TLS_KEY=%d/tls-key
 
 # Stop: on SIGTERM the Server lets requests and Updates finish for
-# LOCATE64_SHUTDOWN_GRACE_SECONDS (default 10) and exits. systemd kills it after
+# shutdown_grace_seconds (default 10) and exits. systemd kills it after
 # TimeoutStopSec=, so keep the grace below this ceiling.
 TimeoutStopSec=30
 Restart=on-failure
@@ -43,16 +42,13 @@ DynamicUser=yes
 StateDirectory=locate64
 StateDirectoryMode=0700
 UMask=0077
+#SupplementaryGroups=photos
 
-# Roots: the file system is read-only for the Server, and ReadOnlyPaths= says so
-# for each Root. List every Root's scan path here. A path that does not exist
-# stops the unit from starting (deliberately: a typo fails loudly; prefix a path
-# with "-" to ignore it when missing). A dynamic user can read only what "other" may read; to reach more,
-# give it a group with SupplementaryGroups=<group>. Under /home, /root or
-# /run/user also set ProtectHome=read-only.
+# The file system is read-only for the Server; home directories are visible so
+# a Root under /home works when its file permissions allow. A dynamic user can
+# read only what "other" may read (and what the --group group may, when given).
 ProtectSystem=strict
-ProtectHome=yes
-ReadOnlyPaths=/srv
+ProtectHome=read-only
 
 NoNewPrivileges=yes
 PrivateTmp=yes
