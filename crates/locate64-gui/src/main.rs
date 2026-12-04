@@ -1,3 +1,8 @@
+// Windows subsystem: the Start-menu entry and `locate64://` links open no console
+// window. A terminal launch gets its output back from `console::attach_parent`.
+// Unconditional (debug builds too) so the tests see what ships.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use clap::Parser;
 use locate64_core::Config;
 use locate64_core::search_window::{
@@ -944,6 +949,8 @@ fn show_unloaded(
 }
 
 fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
+    #[cfg(windows)]
+    locate64_gui::console::attach_parent();
     let args = Args::parse();
     if args.register_protocol || args.unregister_protocol {
         return Ok(change_protocol_registration(args.register_protocol));
@@ -987,11 +994,13 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                 StartupConfig::Missing => Config::parse("").expect("an empty config is valid"),
                 StartupConfig::Invalid(message) => {
                     show_unloaded(&ui, &paths, secrets, message, true);
+                    leave_terminal();
                     ui.run()?;
                     return Ok(std::process::ExitCode::SUCCESS);
                 }
                 StartupConfig::Unparseable(message) => {
                     show_unloaded(&ui, &paths, secrets, message, false);
+                    leave_terminal();
                     ui.run()?;
                     return Ok(std::process::ExitCode::SUCCESS);
                 }
@@ -1404,6 +1413,14 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
             ui.set_message(message.into());
         }
     }
+    leave_terminal();
     ui.run()?;
     Ok(std::process::ExitCode::SUCCESS)
+}
+
+/// The command-line paths are past: let go of the terminal (Windows) so Ctrl+C
+/// or closing it does not take the window with it.
+fn leave_terminal() {
+    #[cfg(windows)]
+    locate64_gui::console::detach();
 }

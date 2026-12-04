@@ -2,6 +2,7 @@
 //! credential per Server URL, named `locate64:<url>`.
 
 use crate::secrets::Keychain;
+use crate::win32::wide;
 use std::ptr;
 use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, FILETIME, GetLastError};
 use windows_sys::Win32::Security::Credentials::{
@@ -11,10 +12,6 @@ use windows_sys::Win32::Security::Credentials::{
 
 /// The current user's Credential Manager vault.
 pub struct WindowsKeychain;
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
-}
 
 fn target(url: &str) -> Vec<u16> {
     wide(&format!("locate64:{url}"))

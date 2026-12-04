@@ -41,3 +41,4 @@ mod sync_http;
 mod update_host;
 mod view_settings;
 mod views;
+mod windows_subsystem;

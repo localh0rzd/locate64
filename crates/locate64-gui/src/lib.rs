@@ -5,6 +5,8 @@
 pub mod appearance;
 pub mod clock;
 pub mod config_watch;
+#[cfg(windows)]
+pub mod console;
 pub mod desktop;
 #[cfg(unix)]
 mod desktop_entry;

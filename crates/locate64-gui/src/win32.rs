@@ -198,3 +198,8 @@ pub(crate) fn wide_path(path: &Path) -> Vec<u16> {
     wide.push(0);
     wide
 }
+
+/// `text` as NUL-terminated UTF-16, for the `...W` calls.
+pub(crate) fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}

@@ -287,6 +287,7 @@ pub mod freedesktop {
 #[cfg(windows)]
 pub mod windows_registry {
     use super::RegistrationError;
+    use crate::win32::wide;
     use std::path::Path;
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
@@ -297,10 +298,6 @@ pub mod windows_registry {
 
     /// The class key's parent in the real registry.
     pub const CLASSES: &str = r"Software\Classes";
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain([0]).collect()
-    }
 
     fn check(code: u32) -> Result<(), RegistrationError> {
         if code == ERROR_SUCCESS {
