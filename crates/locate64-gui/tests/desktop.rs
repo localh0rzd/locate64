@@ -994,23 +994,100 @@ mod windows_open_with {
     }
 
     #[test]
-    fn a_text_file_has_named_handlers_with_the_default_first() {
+    fn a_text_file_has_named_handlers_with_unique_ids() {
         let (_dir, txt) = file("note.txt");
+        // Possibly empty on a bare runner.
         let handlers = WindowsPlatform.handlers_of(&txt).unwrap();
-        assert!(!handlers.is_empty());
         assert!(
             handlers
                 .iter()
                 .all(|h| !h.name.is_empty() && !h.id.is_empty())
         );
-        // Default first: no default handler comes after a non-default one.
-        let defaults = handlers.iter().take_while(|h| h.is_default).count();
-        assert!(handlers[defaults..].iter().all(|h| !h.is_default));
         // Ids are unique, so a choice names one handler.
         let mut ids: Vec<_> = handlers.iter().map(|h| h.id.clone()).collect();
         ids.sort();
         ids.dedup();
         assert_eq!(ids.len(), handlers.len());
+    }
+
+    /// What the shell says about the default app for `.ext`: `what` is an `ASSOCSTR_*`.
+    fn shell_answer(ext: &str, what: i32) -> Option<String> {
+        use windows_sys::Win32::UI::Shell::{ASSOCF_NOTRUNCATE, AssocQueryStringW};
+        let key: Vec<u16> = format!(".{ext}").encode_utf16().chain([0]).collect();
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        // SAFETY: `key` is NUL-terminated; `buf` holds `len` units.
+        let hr = unsafe {
+            AssocQueryStringW(
+                ASSOCF_NOTRUNCATE,
+                what,
+                key.as_ptr(),
+                std::ptr::null(),
+                buf.as_mut_ptr(),
+                &mut len,
+            )
+        };
+        let end = buf.iter().position(|&c| c == 0)?;
+        (hr >= 0 && end > 0).then(|| String::from_utf16_lossy(&buf[..end]))
+    }
+
+    #[test]
+    fn the_default_handler_is_the_app_the_shell_names() {
+        use windows_sys::Win32::UI::Shell::{
+            ASSOCSTR_APPID, ASSOCSTR_EXECUTABLE, ASSOCSTR_FRIENDLYAPPNAME,
+        };
+        for ext in ["txt", "png"] {
+            let exe = shell_answer(ext, ASSOCSTR_EXECUTABLE);
+            let app_id = shell_answer(ext, ASSOCSTR_APPID);
+            let friendly = shell_answer(ext, ASSOCSTR_FRIENDLYAPPNAME);
+            if exe.is_none() && app_id.is_none() && friendly.is_none() {
+                continue; // a bare runner has no default for this type
+            }
+            let (_dir, path) = file(&format!("f.{ext}"));
+            let handlers = WindowsPlatform.handlers_of(&path).unwrap();
+            let defaults: Vec<_> = handlers.iter().filter(|h| h.is_default).collect();
+            // The shell's default may be no recommended handler (none marked), never several.
+            assert!(defaults.len() <= 1, "{ext}: {handlers:?}");
+            let Some(default) = defaults.first() else {
+                continue;
+            };
+            assert!(handlers[0].is_default, "{ext}: default first");
+            let file_name = |p: &str| p.rsplit('\\').next().unwrap_or(p).to_lowercase();
+            let named = friendly
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(&default.name))
+                || exe
+                    .as_deref()
+                    .is_some_and(|e| file_name(e) == file_name(&default.id))
+                || app_id
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(&default.id));
+            assert!(
+                named,
+                "{ext}: {default:?} vs {exe:?} {app_id:?} {friendly:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_type_with_a_shell_default_among_its_handlers_has_exactly_one_default() {
+        use windows_sys::Win32::UI::Shell::ASSOCSTR_FRIENDLYAPPNAME;
+        for ext in ["txt", "png"] {
+            // A bare runner (Server) may have no default for a type: skip it.
+            let Some(friendly) = shell_answer(ext, ASSOCSTR_FRIENDLYAPPNAME) else {
+                continue;
+            };
+            let (_dir, path) = file(&format!("f.{ext}"));
+            let handlers = WindowsPlatform.handlers_of(&path).unwrap();
+            if !handlers
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case(&friendly))
+            {
+                continue; // the default is not a recommended handler
+            }
+            let defaults = handlers.iter().filter(|h| h.is_default).count();
+            assert_eq!(defaults, 1, "{ext}: {handlers:?}");
+        }
     }
 
     #[test]

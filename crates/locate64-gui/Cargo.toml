@@ -46,8 +46,8 @@ md-5 = "0.11"
 tempfile = "3.27.0"
 
 [target.'cfg(windows)'.dependencies]
-# GetDriveType (network drives); ShellExecuteExW, SHOpenFolderAndSelectItems, the clipboard and the shell icons (desktop/windows.rs).
-windows-sys = { version = "0.61.2", features = ["Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_WindowsProgramming", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+# GetDriveType (network drives); ShellExecuteExW, SHOpenFolderAndSelectItems, the clipboard and the shell icons (desktop/windows.rs); Open with: SHAssocEnumHandlers, SHCreateDataObject, SHOpenWithDialog, SHLoadIndirectString (desktop/windows_handlers.rs).
+windows-sys = { version = "0.61.2", features = ["Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_WindowsProgramming", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 slint-build = "=1.19.0"
@@ -85,3 +85,7 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "macros", "s
 [[test]]
 name = "integration"
 path = "tests/main.rs"
+
+[target.'cfg(windows)'.dev-dependencies]
+# STGMEDIUM and ReleaseStgMedium, which the Open with data object test uses to read the files back.
+windows-sys = { version = "0.61.2", features = ["Win32_System_Com_StructuredStorage"] }

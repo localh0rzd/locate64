@@ -100,7 +100,6 @@ impl DesktopPlatform for WindowsPlatform {
     }
 
     fn system_open_with_dialog(&self, path: &Path) -> Result<(), PlatformError> {
-        let _com = ComScope::enter();
         windows_handlers::system_open_with_dialog(path)
     }
 

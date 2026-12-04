@@ -13,8 +13,9 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::ERROR_CANCELLED;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::UI::Shell::{
-    ASSOC_FILTER_RECOMMENDED, ASSOCF_NOTRUNCATE, ASSOCSTR_EXECUTABLE, AssocQueryStringW, OAIF_EXEC,
-    OPENASINFO, SHAssocEnumHandlers, SHCreateDataObject, SHLoadIndirectString, SHOpenWithDialog,
+    ASSOC_FILTER_RECOMMENDED, ASSOCF_NOTRUNCATE, ASSOCSTR_APPID, ASSOCSTR_EXECUTABLE,
+    ASSOCSTR_FRIENDLYAPPNAME, AssocQueryStringW, OAIF_EXEC, OPENASINFO, SHAssocEnumHandlers,
+    SHCreateDataObject, SHLoadIndirectString, SHOpenWithDialog,
 };
 use windows_sys::core::GUID;
 
@@ -75,15 +76,43 @@ fn take_string(raw: *mut u16) -> Option<String> {
     Some(text)
 }
 
-/// The executable the shell opens `ext` (with its dot, NUL-terminated) with.
-fn default_executable(ext: &[u16]) -> Option<String> {
+/// What the shell says opens a file type; each answer identifies the app in
+/// its own terms.
+#[derive(Debug, PartialEq)]
+enum ShellDefault {
+    /// The app's executable path (what a handler id is for classic apps).
+    Executable(String),
+    /// The app id (what a handler id is for some packaged apps).
+    AppId(String),
+    /// The app's display name (a handler's `GetUIName`).
+    FriendlyName(String),
+}
+
+/// The shell's answers for `ext` (with its dot, NUL-terminated), most
+/// precise first; empty when the shell has no default.
+fn shell_defaults(ext: &[u16]) -> Vec<ShellDefault> {
+    let mut answers = Vec::new();
+    for (what, make) in [
+        (
+            ASSOCSTR_EXECUTABLE,
+            ShellDefault::Executable as fn(String) -> _,
+        ),
+        (ASSOCSTR_APPID, ShellDefault::AppId),
+        (ASSOCSTR_FRIENDLYAPPNAME, ShellDefault::FriendlyName),
+    ] {
+        answers.extend(query_association(ext, what).map(make));
+    }
+    answers
+}
+
+fn query_association(ext: &[u16], what: i32) -> Option<String> {
     let mut buf = vec![0u16; 1024];
     let mut len = buf.len() as u32;
     // SAFETY: `ext` is NUL-terminated; `buf` holds `len` units.
     let hr = unsafe {
         AssocQueryStringW(
             ASSOCF_NOTRUNCATE,
-            ASSOCSTR_EXECUTABLE,
+            what,
             ext.as_ptr(),
             null(),
             buf.as_mut_ptr(),
@@ -94,30 +123,48 @@ fn default_executable(ext: &[u16]) -> Option<String> {
         return None;
     }
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(String::from_utf16_lossy(&buf[..end]))
+    Some(String::from_utf16_lossy(&buf[..end])).filter(|s| !s.is_empty())
+}
+
+/// The file name part of an executable path or name.
+fn file_name(text: &str) -> &str {
+    text.rsplit(['\\', '/']).next().unwrap_or(text)
 }
 
 /// The file name part, lower case, of an executable path or name.
 fn file_name_key(text: &str) -> String {
-    text.rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(text)
-        .to_lowercase()
+    file_name(text).to_lowercase()
 }
 
-/// The ids of `ids` that are the default executable: those equal to it as a
-/// path (case-insensitively), else, only if there are none, those with its
-/// file name.
-fn default_flags(ids: &[&str], executable: Option<&str>) -> Vec<bool> {
-    let Some(exe) = executable else {
-        return vec![false; ids.len()];
+/// Which one of `handlers` (id, display name) is the default: the first the
+/// shell's answers identify, taken in order. An executable matches an id by
+/// full path (case-insensitively), else by file name; an app id matches an
+/// id; a friendly name matches a display name, case-insensitively. At most
+/// one is marked, and none when no answer matches (no default, or one that
+/// is not among the recommended handlers).
+fn default_flags(handlers: &[(&str, &str)], answers: &[ShellDefault]) -> Vec<bool> {
+    let mut flags = vec![false; handlers.len()];
+    let find = |answer: &ShellDefault| match answer {
+        ShellDefault::Executable(exe) => handlers
+            .iter()
+            .position(|(id, _)| id.eq_ignore_ascii_case(exe))
+            .or_else(|| {
+                let name = file_name_key(exe);
+                handlers
+                    .iter()
+                    .position(|(id, _)| file_name_key(id) == name)
+            }),
+        ShellDefault::AppId(app) => handlers
+            .iter()
+            .position(|(id, _)| id.eq_ignore_ascii_case(app)),
+        ShellDefault::FriendlyName(name) => handlers
+            .iter()
+            .position(|(_, ui)| ui.to_lowercase() == name.to_lowercase()),
     };
-    let full: Vec<bool> = ids.iter().map(|i| i.eq_ignore_ascii_case(exe)).collect();
-    if full.contains(&true) {
-        return full;
+    if let Some(i) = answers.iter().find_map(find) {
+        flags[i] = true;
     }
-    let name = file_name_key(exe);
-    ids.iter().map(|i| file_name_key(i) == name).collect()
+    flags
 }
 
 /// The registered handlers for `ext` with their ids (`GetName`), without
@@ -154,26 +201,29 @@ fn raw_handlers(ext: &[u16]) -> Vec<(ComPtr, String)> {
 
 /// The recommended handlers for `ext`, the default first.
 fn enumerate(ext: &[u16]) -> Vec<Handler> {
-    let raw = raw_handlers(ext);
-    let executable = default_executable(ext);
-    let ids: Vec<&str> = raw.iter().map(|(_, id)| id.as_str()).collect();
-    let defaults = default_flags(&ids, executable.as_deref());
-    let mut found: Vec<Handler> = raw
+    let mut found: Vec<Handler> = raw_handlers(ext)
         .into_iter()
-        .zip(defaults)
-        .map(|((object, id), is_default)| {
+        .map(|(object, id)| {
             let name = call_string(&object, GET_UI_NAME)
                 .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| file_name_key(&id));
+                .unwrap_or_else(|| file_name(&id).to_owned());
             let icon = icon_location(&object);
             Handler {
                 id,
                 name,
                 icon,
-                is_default,
+                is_default: false,
             }
         })
         .collect();
+    let pairs: Vec<(&str, &str)> = found
+        .iter()
+        .map(|h| (h.id.as_str(), h.name.as_str()))
+        .collect();
+    let flags = default_flags(&pairs, &shell_defaults(ext));
+    for (handler, is_default) in found.iter_mut().zip(flags) {
+        handler.is_default = is_default;
+    }
     // Stable: the shell's order is kept among the rest.
     found.sort_by_key(|h| !h.is_default);
     found
@@ -239,13 +289,29 @@ fn icon_location(object: &ComPtr) -> Option<String> {
 /// a path without an extension); a missing file is an error.
 pub(super) fn handlers_of(path: &Path) -> Result<Vec<Handler>, PlatformError> {
     check_exists(path)?;
+    Ok(match file_type_of(path) {
+        Some(file_type) => enumerate(&file_type.shell_key),
+        None => Vec::new(),
+    })
+}
+
+/// The type of a file.
+struct FileType {
+    /// The lower case extension, to group files by.
+    group: String,
+    /// `.ext` for the shell, NUL-terminated.
+    shell_key: Vec<u16>,
+}
+
+/// The type of `path`; `None` for a folder and for a path whose type cannot
+/// be looked up.
+fn file_type_of(path: &Path) -> Option<FileType> {
     if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
-        return Ok(Vec::new());
+        return None;
     }
-    let Some(ext) = extension_key(path) else {
-        return Ok(Vec::new());
-    };
-    Ok(enumerate(&ext))
+    let shell_key = extension_key(path)?;
+    let group = path.extension()?.to_str()?.to_lowercase();
+    Some(FileType { group, shell_key })
 }
 
 /// An `HRESULT` from `Invoke` as a platform error; a dismissed handler
@@ -268,23 +334,21 @@ fn invoke_result(hr: i32) -> Result<(), PlatformError> {
 
 /// Opens every path with `handler`, one of [`handlers_of`] for them. The
 /// paths are grouped by extension and the handler of that id is invoked for
-/// each group.
+/// each group. For a mixed selection every group is invoked and the first
+/// error is reported, so earlier groups may already have launched when it is.
 pub(super) fn open_with(handler: &Handler, paths: &[PathBuf]) -> Result<(), PlatformError> {
     first_error(paths.iter().map(|p| check_exists(p)))?;
-    let mut groups: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    let mut groups: BTreeMap<String, (Vec<u16>, Vec<PathBuf>)> = BTreeMap::new();
     for path in paths {
-        if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) || extension_key(path).is_none() {
-            return Err(PlatformError::NoHandler);
-        }
-        let key = path
-            .extension()
-            .map(|e| e.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        groups.entry(key).or_default().push(path.clone());
+        let file_type = file_type_of(path).ok_or(PlatformError::NoHandler)?;
+        groups
+            .entry(file_type.group)
+            .or_insert_with(|| (file_type.shell_key, Vec::new()))
+            .1
+            .push(path.clone());
     }
-    first_error(groups.values().map(|group| {
-        let ext = extension_key(&group[0]).ok_or(PlatformError::NoHandler)?;
-        let object = find_handler(&ext, &handler.id).ok_or(PlatformError::NoHandler)?;
+    first_error(groups.values().map(|(ext, group)| {
+        let object = find_handler(ext, &handler.id).ok_or(PlatformError::NoHandler)?;
         let data = data_object_for(group)?;
         // SAFETY: slot 8 of IAssocHandler is Invoke(IDataObject *).
         let hr = unsafe { object.slot::<Invoke>(INVOKE)(object.as_ptr(), data.as_ptr()) };
@@ -369,15 +433,53 @@ mod tests {
 
     #[test]
     fn the_default_is_found_by_full_path_before_file_name() {
-        let ids = ["C:\\a\\app.exe", "C:\\b\\app.exe"];
+        let handlers = [("C:\\a\\app.exe", "A"), ("C:\\b\\app.exe", "B")];
+        let exe = |p: &str| vec![ShellDefault::Executable(p.into())];
         assert_eq!(
-            default_flags(&ids, Some("c:\\B\\APP.exe")),
+            default_flags(&handlers, &exe("c:\\B\\APP.exe")),
             vec![false, true]
         );
-        // No full-path match: every handler with that file name.
-        assert_eq!(default_flags(&ids, Some("app.exe")), vec![true, true]);
-        assert_eq!(default_flags(&ids, Some("other.exe")), vec![false, false]);
-        assert_eq!(default_flags(&ids, None), vec![false, false]);
+        // No full-path match: the first handler with that file name only.
+        assert_eq!(default_flags(&handlers, &exe("app.exe")), vec![true, false]);
+        assert_eq!(
+            default_flags(&handlers, &exe("other.exe")),
+            vec![false, false]
+        );
+        // The shell has no default: none is marked.
+        assert_eq!(default_flags(&handlers, &[]), vec![false, false]);
+        assert_eq!(default_flags(&[], &exe("app.exe")), Vec::<bool>::new());
+    }
+
+    #[test]
+    fn a_packaged_default_is_found_by_app_id_or_friendly_name() {
+        let handlers = [("C:\\a\\app.exe", "App"), ("Photos", "Microsoft Photos")];
+        assert_eq!(
+            default_flags(&handlers, &[ShellDefault::AppId("photos".into())]),
+            vec![false, true]
+        );
+        assert_eq!(
+            default_flags(
+                &handlers,
+                &[ShellDefault::FriendlyName("microsoft PHOTOS".into())]
+            ),
+            vec![false, true]
+        );
+        // Answers are tried in order; one that matches nothing falls through.
+        assert_eq!(
+            default_flags(
+                &handlers,
+                &[
+                    ShellDefault::Executable("C:\\p\\photos.exe".into()),
+                    ShellDefault::FriendlyName("App".into())
+                ]
+            ),
+            vec![true, false]
+        );
+        // A friendly name is not compared with an id.
+        assert_eq!(
+            default_flags(&handlers, &[ShellDefault::FriendlyName("Photos".into())]),
+            vec![false, false]
+        );
     }
 
     #[test]

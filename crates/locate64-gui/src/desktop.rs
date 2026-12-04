@@ -183,7 +183,7 @@ pub trait DesktopPlatform {
     }
     /// The applications the OS registers for one file, the default marked.
     /// A platform without an implementation knows none.
-    // Windows: `SHAssocEnumHandlers`. macOS: not planned (desktop-integration/11).
+    // Windows: `SHAssocEnumHandlers`. macOS: not planned.
     fn handlers_of(&self, _path: &Path) -> Result<Vec<Handler>, PlatformError> {
         Ok(Vec::new())
     }
