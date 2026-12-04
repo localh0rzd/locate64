@@ -8,7 +8,8 @@
 
 use super::os_appearance;
 use super::windows_handlers;
-use super::{DesktopPlatform, Handler, PlatformError};
+use super::windows_shell_menu;
+use super::{DesktopPlatform, Handler, PlatformError, ShellMenuRequest};
 use crate::icons::{IconImage, IconTarget, TypeKey};
 use crate::win32::{Bitmap, ComPtr, ComScope, bitmap_bgra, bitmap_pixels, shell_text, wide_path};
 use locate64_core::settings_window::ColorScheme;
@@ -101,6 +102,15 @@ impl DesktopPlatform for WindowsPlatform {
 
     fn system_open_with_dialog(&self, path: &Path) -> Result<(), PlatformError> {
         windows_handlers::system_open_with_dialog(path)
+    }
+
+    fn has_shell_context_menu(&self) -> bool {
+        true
+    }
+
+    fn shell_context_menu(&self, request: &ShellMenuRequest<'_>) -> Result<(), PlatformError> {
+        let _com = ComScope::enter();
+        windows_shell_menu::show(request)
     }
 
     fn watch_theme(&self, on_change: Box<dyn Fn(ColorScheme) + Send>) {
@@ -367,7 +377,7 @@ fn shell_execute_verb(file: &[u16], verb: *const u16) -> Result<(), PlatformErro
 /// The paths grouped by parent folder (compared case-insensitively, as the
 /// file system does), in order of first appearance; a path without a parent
 /// (a drive or share root) is in the group of `None`.
-fn group_by_parent<'a>(paths: &[&'a Path]) -> Vec<(Option<&'a Path>, Vec<&'a Path>)> {
+pub(super) fn group_by_parent<'a>(paths: &[&'a Path]) -> Vec<(Option<&'a Path>, Vec<&'a Path>)> {
     let key = |p: &Path| String::from_utf16_lossy(&shell_text(p)).to_lowercase();
     // Each group keeps its parent's key, computed once.
     let mut groups: Vec<(Option<String>, Option<&Path>, Vec<&Path>)> = Vec::new();

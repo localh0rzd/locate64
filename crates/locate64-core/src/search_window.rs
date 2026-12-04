@@ -211,6 +211,9 @@ pub struct Platform {
     /// The host can start an OS drag of files (native): without it dragging
     /// out does nothing.
     pub can_drag_out: bool,
+    /// The host can show the OS's own file menu (Windows: Explorer) for the
+    /// selection (native): without it the context menu has no such item.
+    pub can_shell_menu: bool,
     /// A phone-sized web layout: no Details table, Sources and Preview are
     /// sheets of which one shows at a time (`ViewState::sheet`), and the Query
     /// is never focused by the window itself (that raises the soft keyboard).
@@ -408,6 +411,8 @@ pub enum Action {
     OpenWith,
     /// Put the files on the clipboard as files (native).
     CopyAsFile,
+    /// The OS's own file menu for the files (native, context menu only).
+    ExplorerMenu,
     /// Download from the Server (web).
     Download,
     /// Copy a `locate64://` link (web).
@@ -573,6 +578,13 @@ pub enum SearchWindowEvent {
     /// A context menu was requested on a Hit (right-click, Shift+F10 or the
     /// Menu key). A Hit outside the selection becomes the only selected Hit.
     ContextMenuRequested {
+        /// The Hit.
+        hit: HitKey,
+    },
+    /// Shift+right-click on a Hit: the OS's own file menu at once, where the
+    /// host has one and it can be shown for the selection; otherwise as
+    /// `ContextMenuRequested`.
+    ExplorerMenuRequested {
         /// The Hit.
         hit: HitKey,
     },
@@ -1188,6 +1200,15 @@ pub enum SearchWindowCommand {
     DragOut {
         /// The selected Hits.
         targets: Vec<ActionTarget>,
+    },
+    /// Show the OS's own file menu for the files, run on the UI thread. The
+    /// host places it where the menu was asked for. `extended`: asked with
+    /// Shift (the OS's extended entries).
+    ShellMenu {
+        /// The selected Hits (all in one folder).
+        targets: Vec<ActionTarget>,
+        /// Shift+right-click.
+        extended: bool,
     },
     /// Show the Open with ▸ handlers for the files.
     OpenWith {
@@ -1924,6 +1945,10 @@ pub struct SearchWindow {
     selection_touched: bool,
     /// The Hit the arrow keys move from.
     focused_hit: Option<HitKey>,
+    /// A Shift+right-click waits for the existence check of its selection:
+    /// the OS menu starts only once every path is known to exist (a dead
+    /// share would block the host's UI thread). Any other event drops it.
+    pending_shell_menu: bool,
     context_menu_open: bool,
     /// The Database whose view settings are remembered: the only checked Source.
     settings_scope: Option<SourceId>,
@@ -2160,6 +2185,7 @@ impl SearchWindow {
             selection_touched: false,
             focused_hit: None,
             context_menu_open: false,
+            pending_shell_menu: false,
             settings_scope: None,
             pending_load: None,
             saved_searches: Vec::new(),
@@ -2184,6 +2210,25 @@ impl SearchWindow {
             event,
             E::HitClicked { .. } | E::SelectAll | E::ContextMenuRequested { .. }
         );
+        // Only the user's own input and a changed selection or result set drop a
+        // waiting Shift+right-click; focus changes and background progress do not.
+        if matches!(
+            event,
+            E::HitClicked { .. }
+                | E::SelectAll
+                | E::ContextMenuRequested { .. }
+                | E::ContextMenuDismissed
+                | E::ActionInvoked(_)
+                | E::KeyPressed { .. }
+                | E::QueryChanged(_)
+                | E::SourceToggled { .. }
+                | E::FilterChipAdded(_)
+                | E::SavedSearchChosen(_)
+                | E::PreviewOpenRequested
+                | E::DragOutStarted
+        ) {
+            self.pending_shell_menu = false;
+        }
         self.selection_touched = false;
         self.change_is_not_an_edit = false;
         self.saved_search_notice = None;
@@ -2410,6 +2455,17 @@ impl SearchWindow {
                 self.focused_hit = Some(hit);
                 self.context_menu_open = true;
             }
+            SearchWindowEvent::ExplorerMenuRequested { hit } => {
+                if row_index(&self.ordered_rows(), &hit).is_none() {
+                    return;
+                }
+                if !self.selection.contains(&hit) {
+                    self.click(hit.clone(), ClickModifier::Plain);
+                }
+                self.focused_hit = Some(hit);
+                self.context_menu_open = true;
+                self.show_shell_menu_or_ours();
+            }
             SearchWindowEvent::ActionInvoked(action) => {
                 self.context_menu_open = false;
                 self.invoke(action);
@@ -2442,6 +2498,9 @@ impl SearchWindow {
                     if *e == Existence::Requested(batch) {
                         *e = Existence::Answered(PathState::Unreachable);
                     }
+                }
+                if std::mem::take(&mut self.pending_shell_menu) {
+                    self.show_shell_menu_or_ours();
                 }
             }
             SearchWindowEvent::ContentPermissionChanged(held) => {
@@ -3277,15 +3336,36 @@ impl SearchWindow {
                 Action::CopyAsFile,
             ]
         };
+        let shell_menu =
+            (!self.platform.web && self.platform.can_shell_menu).then_some(Action::ExplorerMenu);
         kinds
             .iter()
-            .map(|&action| {
+            .copied()
+            .chain(shell_menu)
+            .map(|action| {
                 let disabled_reason = match action {
                     Action::CopyAsFile if !self.platform.can_copy_files => {
                         disabled("action-disabled-unsupported", vec![])
                     }
                     Action::Open | Action::OpenFolder | Action::OpenWith | Action::CopyAsFile => {
                         file_reason()
+                    }
+                    Action::ExplorerMenu => {
+                        // Core's same-folder test (by path text) is stricter than the
+                        // platform's, which is the real guard (it refuses a subset).
+                        let folder = |t: &ActionTarget| {
+                            let end = t.path.rfind(['/', '\\']).unwrap_or(0);
+                            t.path[..end].to_lowercase()
+                        };
+                        let first = folder(&targets[0].0);
+                        targets
+                            .iter()
+                            .any(|(t, _)| folder(t) != first)
+                            .then(|| Message {
+                                id: "action-disabled-several-folders",
+                                args: vec![],
+                            })
+                            .or_else(file_reason)
                     }
                     Action::Download if !self.platform.content_permission => {
                         disabled("action-disabled-no-content-permission", vec![])
@@ -3299,6 +3379,38 @@ impl SearchWindow {
                 }
             })
             .collect()
+    }
+
+    /// Shift+right-click on the selection: the OS menu now when every path is
+    /// known to exist; later (`pending_shell_menu`) while they are being
+    /// checked; otherwise our own menu, which says why it cannot.
+    fn show_shell_menu_or_ours(&mut self) {
+        let rows = self.ordered_rows();
+        let item = self
+            .action_items(&rows)
+            .into_iter()
+            .find(|i| i.action == Action::ExplorerMenu);
+        let Some(item) = item else {
+            self.context_menu_open = true;
+            return;
+        };
+        let checking = item
+            .disabled_reason
+            .as_ref()
+            .is_some_and(|r| r.id == "action-checking-path");
+        if item.enabled {
+            self.context_menu_open = false;
+            let targets = self.selected_targets(&rows).map(|(t, _)| t).collect();
+            self.commands.push(SearchWindowCommand::ShellMenu {
+                targets,
+                extended: true,
+            });
+        } else if checking {
+            self.context_menu_open = false;
+            self.pending_shell_menu = true;
+        } else {
+            self.context_menu_open = true;
+        }
     }
 
     /// Whether `action` is in the Action bar and enabled.
@@ -3337,6 +3449,10 @@ impl SearchWindow {
             Action::OpenFolder => SearchWindowCommand::OpenFolder { targets },
             Action::OpenWith => SearchWindowCommand::OpenWith { targets },
             Action::CopyAsFile => SearchWindowCommand::CopyAsFile { targets },
+            Action::ExplorerMenu => SearchWindowCommand::ShellMenu {
+                targets,
+                extended: false,
+            },
             Action::Download => SearchWindowCommand::Download { targets },
             Action::CopyLink => SearchWindowCommand::CopyLink { targets },
             Action::CopyPath => SearchWindowCommand::CopyToClipboard {
@@ -3432,7 +3548,10 @@ impl SearchWindow {
             }),
             selection,
             context_menu: actions.clone(),
-            actions,
+            actions: actions
+                .into_iter()
+                .filter(|i| i.action != Action::ExplorerMenu)
+                .collect(),
             query: self.typed.clone(),
             mode: if start {
                 Mode::StartPanel

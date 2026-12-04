@@ -728,6 +728,10 @@ export component MainWindow inherits Window {
     in-out property <string> editing-chip;
     in-out property <length> ctx-x;
     in-out property <length> ctx-y;
+    // The context popup's layout, read by the host to place the OS menu beside an item.
+    out property <length> ctx-width: 200px;
+    out property <length> ctx-padding: 4px;
+    out property <length> ctx-item-height: 28px;
     callback query-edited(string);
     callback query-cursor-moved(int);
     callback source-toggled(string, bool);
@@ -809,7 +813,7 @@ export component MainWindow inherits Window {
     }
     public function show-context() { ctx.show(); }
     public function close-context() { ctx.close(); }
-    callback row-context(string, string, length, length);
+    callback row-context(string, string, length, length, bool);
 
     init => { input.focus(); Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
 
@@ -1544,7 +1548,7 @@ export component MainWindow inherits Window {
                                         } else if e.kind == PointerEventKind.down {
                                             fs.focus();
                                             if e.button == PointerEventButton.right {
-                                                root.row-context(tile.source-id, tile.published-path, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                                root.row-context(tile.source-id, tile.published-path, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y, e.modifiers.shift);
                                             } else if e.button == PointerEventButton.left {
                                                 root.row-clicked(tile.source-id, tile.published-path, e.modifiers.control, e.modifiers.shift);
                                             }
@@ -1616,7 +1620,7 @@ export component MainWindow inherits Window {
                                     } else if e.kind == PointerEventKind.down {
                                         fs.focus();
                                         if e.button == PointerEventButton.right {
-                                            root.row-context(row.source-id, row.published-path, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                            root.row-context(row.source-id, row.published-path, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y, e.modifiers.shift);
                                         } else if e.button == PointerEventButton.left {
                                             root.row-clicked(row.source-id, row.published-path, e.modifiers.control, e.modifiers.shift);
                                         }
@@ -1976,11 +1980,12 @@ export component MainWindow inherits Window {
     ctx := PopupWindow {
         x: root.ctx-x;
         y: root.ctx-y;
-        width: 200px;
+        width: root.ctx-width;
         MenuPanel {}
         VerticalLayout {
-            padding: 4px;
+            padding: root.ctx-padding;
             for a[i] in root.context-actions : MenuItem {
+                height: root.ctx-item-height;
                 label: a.label;
                 enabled: a.enabled;
                 tooltip: a.tooltip;

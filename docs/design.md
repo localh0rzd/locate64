@@ -240,7 +240,7 @@ Agreed in design session, 2026-11-19. The GUI and the web app share one layout; 
 ### GUI (Slint)
 
 - **Actions:** open, open containing folder, copy path(s), drag out to other apps.
-- **Context menu:** the app's own menu on every OS, including **Open with ▸** (the OS's registered handlers: `SHAssocEnumHandlers`, gio/`mimeapps.list`, `LSCopyApplicationURLsForURL`). On Windows, the full Explorer `IContextMenu` is also available as a submenu or on Shift+right-click. Linux service menus and macOS Services come after v1.
+- **Context menu:** the app's own menu on every OS, including **Open with ▸** (the OS's registered handlers: `SHAssocEnumHandlers`, gio/`mimeapps.list`, `LSCopyApplicationURLsForURL`). On Windows, the full Explorer `IContextMenu` is also available: an "Explorer menu" item of the app's menu opens the native menu beside it (an item, not a nested cascade), and Shift+right-click shows it directly; it is disabled when the selection spans several folders. Linux service menus and macOS Services come after v1.
 - **Remote Hits** are remapped. File actions are enabled only if the remapped path exists locally.
 - **Icons:** the OS's file-type icons (`SHGetFileInfo`, `NSWorkspace`, freedesktop icon theme + MIME), with the bundled set as fallback.
 - **Thumbnails:**

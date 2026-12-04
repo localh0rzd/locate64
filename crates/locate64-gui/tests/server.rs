@@ -186,6 +186,7 @@ fn settle(w: &mut SearchWindow, s: &ServerSearcher) {
             | Cmd::CopyToClipboard { .. }
             | Cmd::CopyAsFile { .. }
             | Cmd::DragOut { .. }
+            | Cmd::ShellMenu { .. }
             | Cmd::Download { .. }
             | Cmd::CopyLink { .. }
             | Cmd::AppendHistory { .. }

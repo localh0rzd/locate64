@@ -258,6 +258,7 @@ export type ModelCommand =
   | { OpenWith: unknown }
   | { CopyAsFile: unknown }
   | { DragOut: unknown }
+  | { ShellMenu: unknown }
   | { CheckPathsExist: unknown }
   // Sync and local search: carried out by `LocalSearch` (the model emits them only for a Platform with `local_search`).
   | { LookUpExportSize: { source: string } }

@@ -31,7 +31,7 @@ serde_json = "1.0.154"
 sha2 = "0.11.1"
 tokio = { version = "1.54.1", features = ["rt", "time", "sync", "macros"] }
 # Pinned: the software renderer on winit needs no GPU or system GL libraries.
-slint = { version = "=1.19.0", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software"] }
+slint = { version = "=1.19.0", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "raw-window-handle-06"] }
 
 [target.'cfg(any(unix, windows))'.dependencies]
 # Unix: decodes the PNG icons of an icon theme. Windows: encodes the shell's thumbnail bitmap (thumbnails/windows_shell.rs). Already in the tree through `image`.
@@ -46,8 +46,10 @@ md-5 = "0.11"
 tempfile = "3.27.0"
 
 [target.'cfg(windows)'.dependencies]
+# The main window's HWND: it owns the Explorer context menu (desktop/windows_shell_menu.rs). The version Slint uses.
+raw-window-handle = "0.6"
 # GetDriveType (network drives); ShellExecuteExW, SHOpenFolderAndSelectItems, the clipboard and the shell icons (desktop/windows.rs); Open with: SHAssocEnumHandlers, SHCreateDataObject, SHOpenWithDialog, SHLoadIndirectString (desktop/windows_handlers.rs).
-windows-sys = { version = "0.61.2", features = ["Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_WindowsProgramming", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_WindowsProgramming", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 slint-build = "=1.19.0"

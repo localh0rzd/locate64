@@ -3,8 +3,8 @@ use locate64_core::settings_window::{
     ColorScheme, Platform as SettingsPlatform, SettingsWindow, SettingsWindowCommand,
 };
 use locate64_gui::desktop::{
-    ActionHost, DesktopPlatform, Handler, HostEvent, OPEN_CONFIRM_THRESHOLD, PlatformError,
-    forward_os_theme,
+    ActionHost, ClientPoint, DesktopPlatform, Handler, HostEvent, OPEN_CONFIRM_THRESHOLD,
+    PlatformError, ShellMenuRequest, forward_os_theme, show_shell_menu,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -22,6 +22,7 @@ enum Call {
     Dialog(PathBuf),
     CopyFiles(Vec<PathBuf>),
     Drag(Vec<PathBuf>),
+    ShellMenu(Vec<PathBuf>, isize, ClientPoint, bool),
 }
 
 #[derive(Clone, Default)]
@@ -32,6 +33,7 @@ struct Fake {
     watcher: Rc<RefCell<Option<ThemeCallback>>>,
     handlers: Rc<RefCell<HashMap<PathBuf, Vec<Handler>>>>,
     can_drag: Rc<RefCell<bool>>,
+    shell_menu: Rc<RefCell<bool>>,
 }
 
 impl Fake {
@@ -62,6 +64,17 @@ impl DesktopPlatform for Fake {
     }
     fn start_drag(&self, paths: &[PathBuf]) -> Result<(), PlatformError> {
         self.record(Call::Drag(paths.to_vec()))
+    }
+    fn has_shell_context_menu(&self) -> bool {
+        *self.shell_menu.borrow()
+    }
+    fn shell_context_menu(&self, request: &ShellMenuRequest<'_>) -> Result<(), PlatformError> {
+        self.record(Call::ShellMenu(
+            request.paths.to_vec(),
+            request.window,
+            request.at,
+            request.extended,
+        ))
     }
     fn handlers_of(&self, path: &Path) -> Result<Vec<Handler>, PlatformError> {
         Ok(self
@@ -852,6 +865,52 @@ fn drag_out_on_a_platform_that_cannot_drag_does_nothing_and_says_nothing() {
     });
     assert!(events.is_empty());
     assert!(fake.calls.borrow().is_empty());
+}
+
+fn menu_request(paths: &[PathBuf], extended: bool) -> ShellMenuRequest<'_> {
+    ShellMenuRequest {
+        paths,
+        window: 42,
+        at: ClientPoint { x: 10, y: 20 },
+        extended,
+    }
+}
+
+#[test]
+fn the_shell_menu_opens_on_the_platform_with_the_paths_and_where_it_was_asked() {
+    let fake = Fake::default();
+    *fake.shell_menu.borrow_mut() = true;
+    let paths = vec![PathBuf::from("/mnt/a.txt"), PathBuf::from("/mnt/b.txt")];
+    assert!(show_shell_menu(&fake, &menu_request(&paths, true)).is_empty());
+    assert_eq!(
+        *fake.calls.borrow(),
+        vec![Call::ShellMenu(
+            paths,
+            42,
+            ClientPoint { x: 10, y: 20 },
+            true
+        )]
+    );
+}
+
+#[test]
+fn a_platform_without_a_shell_menu_does_nothing_and_says_nothing() {
+    let fake = Fake::default();
+    let paths = vec![PathBuf::from("/mnt/a.txt")];
+    assert!(show_shell_menu(&fake, &menu_request(&paths, false)).is_empty());
+    assert!(fake.calls.borrow().is_empty());
+}
+
+#[test]
+fn a_failing_shell_menu_comes_back_as_an_error_event() {
+    let fake = Fake::default();
+    *fake.shell_menu.borrow_mut() = true;
+    *fake.fail_with.borrow_mut() = Some(PlatformError::NotFound);
+    let paths = vec![PathBuf::from("/mnt/a.txt")];
+    assert_eq!(
+        show_shell_menu(&fake, &menu_request(&paths, false)),
+        vec![HostEvent::Error(PlatformError::NotFound.message())]
+    );
 }
 
 /// A window with the one Hit "report.txt" from a real local Database (`home`)

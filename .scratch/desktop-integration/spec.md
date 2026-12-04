@@ -14,7 +14,7 @@ The search window knows what I want to do with a Hit — open it, show it in its
 
 - **Open**, **Open folder** (reveal the file selected in Explorer / Finder / the freedesktop file manager), **Copy path(s)**, and **existence checks** for remapped paths.
 - **Open with ▸**: the OS's registered handlers for a file (`SHAssocEnumHandlers`, gio / `mimeapps.list`, `LSCopyApplicationURLsForURL`), launched with the file.
-- **Windows Explorer context menu** (`IContextMenu`) as a submenu, and on Shift+right-click.
+- **Windows Explorer context menu** (`IContextMenu`): an "Explorer menu" item of the app's context menu that opens the native Explorer menu beside it (not a nested cascade: Slint's popups cannot host the shell's owner-drawn submenus), and the same menu directly on Shift+right-click. Limit: the shell builds the menu for files of one folder, so with Hits from several folders selected the item is disabled with a reason (never a menu for a subset).
 - **OS file-type icons** (`SHGetFileInfo`, `NSWorkspace`, freedesktop icon theme + MIME), with the bundled set as fallback.
 - **Drag out** of selected Hits to other apps as a file list.
 - **`locate64://` protocol handler**: the GUI registers it, resolves the link's Published path through the user's Remap rules, and reveals (or, after confirmation, opens) the file. A second launch forwards the link to the running instance.

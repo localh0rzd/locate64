@@ -21,6 +21,8 @@ mod windows;
 #[cfg(windows)]
 mod windows_handlers;
 #[cfg(windows)]
+mod windows_shell_menu;
+#[cfg(windows)]
 pub use windows::WindowsPlatform;
 
 /// The platform of the running OS. Linux and Windows are implemented; macOS
@@ -139,6 +141,42 @@ impl PlatformError {
     }
 }
 
+/// A point in a window's client area, in physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientPoint {
+    /// From the left edge.
+    pub x: i32,
+    /// From the top edge.
+    pub y: i32,
+}
+
+/// Where and for what the OS's own file menu is shown (Windows: the Explorer
+/// context menu).
+pub struct ShellMenuRequest<'a> {
+    /// The files; the menu is for those in the first one's folder.
+    pub paths: &'a [PathBuf],
+    /// The main window's native handle (an `HWND` on Windows), 0 for none:
+    /// the menu belongs to it, and what the menu starts is parented to it.
+    pub window: isize,
+    /// The menu's corner, in physical pixels from the window's client area.
+    pub at: ClientPoint,
+    /// Shift was held: also the extended verbs ("Copy as path", ...).
+    pub extended: bool,
+}
+
+/// Shows the OS's file menu for `request.paths`; nothing happens where the
+/// platform has none. It runs the menu to its end (a modal loop), so the GUI
+/// calls it on the UI thread.
+pub fn show_shell_menu<P: DesktopPlatform + ?Sized>(
+    platform: &P,
+    request: &ShellMenuRequest<'_>,
+) -> Vec<HostEvent> {
+    if !platform.has_shell_context_menu() {
+        return Vec::new();
+    }
+    error_events(platform.shell_context_menu(request), PlatformError::message)
+}
+
 /// What the OS does for the search window. Paths are local, already remapped.
 pub trait DesktopPlatform {
     /// Opens each path with its default application (a folder in the file
@@ -171,6 +209,17 @@ pub trait DesktopPlatform {
     // TODO(desktop-integration/07): Windows (`DoDragDrop` with `CF_HDROP`
     // from the window's raw handle) and macOS (`NSDraggingSession`).
     fn start_drag(&self, _paths: &[PathBuf]) -> Result<(), PlatformError> {
+        Err(PlatformError::Failed)
+    }
+    /// Whether [`DesktopPlatform::shell_context_menu`] works here.
+    fn has_shell_context_menu(&self) -> bool {
+        false
+    }
+    /// Shows the OS's own context menu for the files and runs the chosen
+    /// command; returns when the menu is gone. Only called when
+    /// [`DesktopPlatform::has_shell_context_menu`], on the UI thread.
+    // Windows: `IContextMenu` from `SHCreateDefaultContextMenu`. macOS: not planned.
+    fn shell_context_menu(&self, _request: &ShellMenuRequest<'_>) -> Result<(), PlatformError> {
         Err(PlatformError::Failed)
     }
     /// The applications that handle every one of `paths` (see
@@ -536,4 +585,21 @@ fn error_events(
         Ok(()) => Vec::new(),
         Err(e) => vec![HostEvent::Error(message(e))],
     }
+}
+
+/// The native handle of `window` as [`ShellMenuRequest::window`] takes it
+/// (Windows: the `HWND`); 0 where the window has none or the OS has no shell
+/// menu.
+pub fn native_window_handle(window: &slint::Window) -> isize {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = window.window_handle().window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            return win32.hwnd.get();
+        }
+    }
+    let _ = window;
+    0
 }

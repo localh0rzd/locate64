@@ -7,7 +7,8 @@ use locate64_core::search_window::{Source, SourceId};
 use locate64_core::settings_window::{history_limit_from_text, language_from_text};
 use locate64_gui::LocalSearcher;
 use locate64_gui::desktop::{
-    DesktopPlatform, HostEvent, NativePlatform, PlatformError, native_locale,
+    ClientPoint, DesktopPlatform, HostEvent, NativePlatform, PlatformError, ShellMenuRequest,
+    native_locale, native_window_handle, show_shell_menu,
 };
 use locate64_gui::exists::{Checks, ExistenceChecker};
 use locate64_gui::format::message_text;
@@ -74,6 +75,10 @@ struct App {
     /// Where a right-click asked for the context menu; keyboard requests open
     /// it at the focused row instead.
     context_anchor: Option<(f32, f32)>,
+    /// Where a Shift+right-click was: the OS menu it asks for may start later
+    /// (after the existence check), when `context_anchor` is long cleared.
+    /// Replaced by the next right-click, dropped once the menu is shown.
+    shell_anchor: Option<(f32, f32)>,
     /// The Hit whose content the Preview pane shows (or is loading).
     preview_shown: Option<(HitKey, locate64_gui::preview::Target)>,
     /// Loads the Preview pane's content, one Hit at a time, newest first.
@@ -267,6 +272,57 @@ fn nth<T: Clone>(list: &[T], i: i32) -> Option<T> {
 /// The main window, while the app exists.
 fn current_ui() -> Option<MainWindow> {
     APP.with(|app| app.borrow().as_ref().and_then(|a| a.ui.upgrade()))
+}
+
+/// Shows the OS's file menu for `paths` at `at`, in the window's logical
+/// coordinates. It runs a modal loop, so it starts after the current event
+/// (the popup of ours that asked for it has closed by then).
+fn request_shell_menu(paths: Vec<PathBuf>, at: (f32, f32), extended: bool) {
+    slint::Timer::single_shot(Duration::ZERO, move || {
+        let Some(ui) = current_ui() else { return };
+        let scale = ui.window().scale_factor();
+        let request = ShellMenuRequest {
+            paths: &paths,
+            window: native_window_handle(ui.window()),
+            at: ClientPoint {
+                x: (at.0 * scale).round() as i32,
+                y: (at.1 * scale).round() as i32,
+            },
+            extended,
+        };
+        let events = show_shell_menu(&NativePlatform::default(), &request);
+        let error = events.into_iter().find_map(|event| match event {
+            HostEvent::Error(message) => Some(message_text(&message)),
+            _ => None,
+        });
+        ui.set_notice(error.unwrap_or_default().into());
+    });
+}
+
+/// Where the OS file menu opens: at the right-click, else beside the
+/// "Explorer menu" item of our popup (the layout is the window's `ctx-*` properties).
+fn shell_menu_position(ui: &MainWindow, extended: bool) -> (f32, f32) {
+    let anchor = APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let app = app.as_mut()?;
+        if extended {
+            app.shell_anchor.take()
+        } else {
+            app.context_anchor
+        }
+    });
+    anchor.unwrap_or_else(|| {
+        let item = shown(|s| {
+            s.context_actions
+                .iter()
+                .position(|a| *a == locate64_core::search_window::Action::ExplorerMenu)
+        })
+        .unwrap_or(0);
+        (
+            ui.get_ctx_x() + ui.get_ctx_width(),
+            ui.get_ctx_y() + ui.get_ctx_padding() + ui.get_ctx_item_height() * item as f32,
+        )
+    })
 }
 
 /// Reads what the last render showed.
@@ -494,6 +550,15 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
                     if let (HostEvent::Error(message), Some(ui)) = (event, current_ui()) {
                         ui.set_notice(message_text(&message).into());
                     }
+                }
+            }
+            SearchWindowCommand::ShellMenu { targets, extended } => {
+                // The OS menu is a modal loop on the UI thread; the platform
+                // runs it with the position the model's request came from.
+                if let Some(ui) = current_ui() {
+                    let paths: Vec<PathBuf> =
+                        targets.iter().map(|t| PathBuf::from(&t.path)).collect();
+                    request_shell_menu(paths, shell_menu_position(&ui, extended), extended);
                 }
             }
             SearchWindowCommand::Download { .. } | SearchWindowCommand::CopyLink { .. } => {}
@@ -956,6 +1021,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                     // runs once, here at startup.
                     can_copy_files: native.can_copy_files(),
                     can_drag_out: native.can_drag_out(),
+                    can_shell_menu: native.has_shell_context_menu(),
                     language: language_from_text(&config_text, native_locale().as_deref()),
                     time_zone,
                     history_limit: Some(history_limit),
@@ -999,6 +1065,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                     scroll: ScrollSync::default(),
                     context_menu: ContextMenuSync::default(),
                     context_anchor: None,
+                    shell_anchor: None,
                     preview_shown: None,
                     preview,
                 })
@@ -1088,14 +1155,19 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                     modifier: click_modifier(command, shift),
                 });
             });
-            ui.on_row_context(|source, path, x, y| {
+            ui.on_row_context(|source, path, x, y, shift| {
                 APP.with(|app| {
                     if let Some(app) = app.borrow_mut().as_mut() {
                         app.context_anchor = Some((x, y));
+                        app.shell_anchor = shift.then_some((x, y));
                     }
                 });
-                dispatch(SearchWindowEvent::ContextMenuRequested {
-                    hit: hit_key(&source, &path),
+                let hit = hit_key(&source, &path);
+                // Shift+right-click: the OS file menu at once, where there is one.
+                dispatch(if shift {
+                    SearchWindowEvent::ExplorerMenuRequested { hit }
+                } else {
+                    SearchWindowEvent::ContextMenuRequested { hit }
                 });
                 // Used or not, it belongs to this click only.
                 APP.with(|app| {

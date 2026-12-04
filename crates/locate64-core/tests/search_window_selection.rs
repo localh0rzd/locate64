@@ -1158,3 +1158,243 @@ fn rows_say_whether_a_server_hit_was_remapped_even_by_an_identity_rule() {
             .all(|(s, _, remapped)| s != "home" || !remapped)
     );
 }
+
+fn shell_platform() -> Platform {
+    Platform {
+        can_shell_menu: true,
+        ..native_platform()
+    }
+}
+
+fn context_item(
+    w: &SearchWindow,
+    action: Action,
+) -> Option<locate64_core::search_window::ActionItem> {
+    w.view()
+        .context_menu
+        .into_iter()
+        .find(|i| i.action == action)
+}
+
+fn checked_window(platform: Platform, paths: &[&str]) -> SearchWindow {
+    let mut w = window_with(platform, vec![]);
+    for (i, p) in paths.iter().enumerate() {
+        let modifier = if i == 0 {
+            ClickModifier::Plain
+        } else {
+            ClickModifier::Toggle
+        };
+        click(&mut w, "home", p, modifier);
+    }
+    w.send(Ev::PathsChecked {
+        results: paths
+            .iter()
+            .map(|p| (p.to_string(), PathState::Exists))
+            .collect(),
+    });
+    w.drain_commands();
+    w
+}
+
+#[test]
+fn the_explorer_menu_is_a_context_menu_item_only_where_the_host_has_one() {
+    let w = checked_window(native_platform(), &["/data/a.txt"]);
+    assert!(context_item(&w, Action::ExplorerMenu).is_none());
+    let w = checked_window(shell_platform(), &["/data/a.txt"]);
+    assert!(context_item(&w, Action::ExplorerMenu).unwrap().enabled);
+    // Never on the Action bar.
+    assert!(
+        w.view()
+            .actions
+            .iter()
+            .all(|i| i.action != Action::ExplorerMenu)
+    );
+}
+
+#[test]
+fn choosing_the_explorer_menu_asks_the_host_to_show_it_for_the_selected_paths() {
+    let mut w = checked_window(shell_platform(), &["/data/a.txt", "/data/b.txt"]);
+    w.send(Ev::ContextMenuRequested {
+        hit: key("home", "/data/a.txt"),
+    });
+    w.send(Ev::ActionInvoked(Action::ExplorerMenu));
+    let [Cmd::ShellMenu { targets, extended }] = &w.drain_commands()[..] else {
+        panic!("one ShellMenu command");
+    };
+    let paths: Vec<_> = targets.iter().map(|t| t.path.as_str()).collect();
+    assert_eq!(paths, ["/data/a.txt", "/data/b.txt"]);
+    assert!(!extended);
+    assert!(!w.view().context_menu_open);
+}
+
+/// A local Hit in /data and a Server Hit remapped to /mnt/nas, both selected and present.
+fn spanning_window() -> SearchWindow {
+    let mut w = window_with(shell_platform(), vec![RemapRule::new("/data", "/mnt/nas")]);
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    click(&mut w, "m@a", "/data/a.txt", ClickModifier::Toggle);
+    w.send(Ev::PathsChecked {
+        results: vec![
+            ("/data/a.txt".into(), PathState::Exists),
+            ("/mnt/nas/a.txt".into(), PathState::Exists),
+        ],
+    });
+    w.drain_commands();
+    w
+}
+
+#[test]
+fn the_explorer_menu_is_disabled_when_the_selection_spans_folders() {
+    let w = spanning_window();
+    let i = context_item(&w, Action::ExplorerMenu).unwrap();
+    assert!(!i.enabled);
+    assert_eq!(
+        i.disabled_reason.unwrap().id,
+        "action-disabled-several-folders"
+    );
+}
+
+#[test]
+fn a_disabled_explorer_menu_is_not_shown_by_the_shift_request() {
+    let mut w = spanning_window();
+    w.send(Ev::ExplorerMenuRequested {
+        hit: key("home", "/data/a.txt"),
+    });
+    // Falls back to our own menu.
+    assert!(w.drain_commands().is_empty());
+    assert!(w.view().context_menu_open);
+}
+
+fn shell_menus(commands: &[Cmd]) -> Vec<(&Vec<ActionTarget>, bool)> {
+    commands
+        .iter()
+        .filter_map(|c| match c {
+            Cmd::ShellMenu { targets, extended } => Some((targets, *extended)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Shift+right-click on b.txt while a.txt is selected: b.txt is now being checked.
+fn pending_shift_request() -> SearchWindow {
+    let mut w = checked_window(shell_platform(), &["/data/a.txt"]);
+    w.send(Ev::ExplorerMenuRequested {
+        hit: key("home", "/data/b.txt"),
+    });
+    w
+}
+
+#[test]
+fn shift_right_click_on_a_hit_still_being_checked_waits_for_the_check() {
+    let mut w = pending_shift_request();
+    // Checking can block on a dead share: no OS menu, and none of ours either, yet.
+    assert!(shell_menus(&w.drain_commands()).is_empty());
+    assert!(!w.view().context_menu_open);
+}
+
+#[test]
+fn the_pending_shift_request_shows_the_os_menu_once_every_path_exists() {
+    let mut w = pending_shift_request();
+    w.drain_commands();
+    w.send(Ev::PathsChecked {
+        results: vec![("/data/b.txt".into(), PathState::Exists)],
+    });
+    let commands = w.drain_commands();
+    let [(targets, extended)] = shell_menus(&commands)[..] else {
+        panic!("one ShellMenu command in {commands:?}");
+    };
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].path, "/data/b.txt");
+    assert!(extended);
+    assert!(!w.view().context_menu_open);
+}
+
+#[test]
+fn the_pending_shift_request_falls_back_to_our_menu_when_a_path_is_missing() {
+    let mut w = pending_shift_request();
+    w.drain_commands();
+    w.send(Ev::PathsChecked {
+        results: vec![("/data/b.txt".into(), PathState::Missing)],
+    });
+    assert!(shell_menus(&w.drain_commands()).is_empty());
+    assert!(w.view().context_menu_open);
+}
+
+fn exists_b() -> Ev {
+    Ev::PathsChecked {
+        results: vec![("/data/b.txt".into(), PathState::Exists)],
+    }
+}
+
+#[test]
+fn focus_and_background_events_keep_the_pending_shift_request() {
+    let mut w = pending_shift_request();
+    w.drain_commands();
+    w.send(Ev::FocusChanged(
+        locate64_core::search_window::Focus::Results,
+    ));
+    w.send(Ev::SourceHealthChanged {
+        source: SourceId::new("home"),
+        health: locate64_core::search_window::SourceHealth::Reachable,
+    });
+    w.send(exists_b());
+    assert_eq!(shell_menus(&w.drain_commands()).len(), 1);
+}
+
+#[test]
+fn an_unrelated_paths_checked_keeps_the_pending_shift_request() {
+    let mut w = pending_shift_request();
+    w.drain_commands();
+    w.send(Ev::PathsChecked {
+        results: vec![("/data/elsewhere.txt".into(), PathState::Exists)],
+    });
+    assert!(shell_menus(&w.drain_commands()).is_empty());
+    w.send(exists_b());
+    assert_eq!(shell_menus(&w.drain_commands()).len(), 1);
+}
+
+#[test]
+fn a_click_drops_the_pending_shift_request() {
+    let mut w = pending_shift_request();
+    w.drain_commands();
+    click(&mut w, "home", "/data/c.txt", ClickModifier::Plain);
+    w.send(exists_b());
+    w.send(Ev::PathsChecked {
+        results: vec![("/data/c.txt".into(), PathState::Exists)],
+    });
+    assert!(shell_menus(&w.drain_commands()).is_empty());
+    assert!(!w.view().context_menu_open);
+}
+
+#[test]
+fn a_query_change_drops_the_pending_shift_request() {
+    let mut w = pending_shift_request();
+    w.drain_commands();
+    w.send(Ev::QueryChanged("b".into()));
+    w.send(exists_b());
+    assert!(shell_menus(&w.drain_commands()).is_empty());
+}
+
+#[test]
+fn shift_right_click_on_a_checked_selected_hit_shows_the_os_menu_at_once() {
+    let mut w = checked_window(shell_platform(), &["/data/a.txt"]);
+    w.send(Ev::ExplorerMenuRequested {
+        hit: key("home", "/data/a.txt"),
+    });
+    let commands = w.drain_commands();
+    let [(targets, extended)] = shell_menus(&commands)[..] else {
+        panic!("one ShellMenu command in {commands:?}");
+    };
+    assert_eq!(targets[0].path, "/data/a.txt");
+    assert!(extended);
+    assert!(!w.view().context_menu_open);
+}
+
+#[test]
+fn the_explorer_menu_request_does_nothing_without_a_host_menu() {
+    let mut w = checked_window(native_platform(), &["/data/a.txt"]);
+    w.send(Ev::ExplorerMenuRequested {
+        hit: key("home", "/data/a.txt"),
+    });
+    assert!(w.drain_commands().is_empty());
+    assert!(w.view().context_menu_open);
+}
