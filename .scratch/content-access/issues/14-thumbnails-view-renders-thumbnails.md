@@ -6,7 +6,7 @@ Requests go only for visible tiles. They are cancelled or deprioritised when a t
 
 **Blocked by:** none (content-access/08, /09, /13 are in place)
 
-**Status:** needs-triage
+**Status:** ready-for-agent
 
 - [ ] Visible tiles request thumbnails through the content-access/08 policy; tiles scrolled out of view do not keep requests alive
 - [ ] A tile shows its OS icon until its thumbnail arrives, and keeps the icon when the policy refuses or the backend reports "unavailable"
@@ -16,3 +16,4 @@ Requests go only for visible tiles. They are cancelled or deprioritised when a t
 ## Comments
 
 - 2026-12-04, orchestrator: found during content-access/13's manual check. The Preview pane shows Explorer-like thumbnails; the Thumbnails view shows icons only. main.slint near line 1559 says "thumbnails are content-access/08", but 08 built the policy and Executor and not the tile wiring.
+- 2026-12-04, maintainer: approved for implementation (ready-for-agent).
