@@ -197,13 +197,13 @@ pub struct ServiceArgs {
     /// Treat DIR as the file system root of every path written or read (for tests)
     #[arg(long, global = true, hide = true, value_name = "DIR")]
     pub root: Option<PathBuf>,
-    /// The unit name, without `.service` (for tests)
+    /// The unit name (without `.service`) or the Windows service name (for tests)
     #[arg(long, global = true, hide = true, default_value = "locate64-server")]
     pub name: String,
     /// Use this backend instead of the platform's (for tests)
     #[arg(long, global = true, hide = true, value_enum)]
     pub backend: Option<ServiceBackend>,
-    /// Answer "is this process root" with this value (for tests)
+    /// Answer "is this process root (Linux) or an Administrator (Windows)" with this value (for tests)
     #[arg(long, global = true, hide = true, value_name = "BOOL")]
     pub elevated: Option<bool>,
     #[command(subcommand)]
@@ -213,6 +213,8 @@ pub struct ServiceArgs {
 #[derive(Clone, Copy, ValueEnum)]
 pub enum ServiceBackend {
     Systemd,
+    #[cfg(windows)]
+    Scm,
 }
 
 #[derive(Subcommand)]
@@ -248,6 +250,10 @@ pub struct ServeArgs {
     /// `LOCATE64_TLS=off`)
     #[arg(long)]
     pub insecure_http: bool,
+    /// Run under the Windows Service Control Manager (what `service install`
+    /// registers)
+    #[arg(long, hide = true)]
+    pub windows_service: bool,
 }
 
 #[derive(Args)]

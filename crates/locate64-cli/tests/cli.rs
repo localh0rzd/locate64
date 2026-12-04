@@ -239,8 +239,7 @@ fn update_refuses_while_locked_unless_wait_is_given() {
 
 /// Polls `cond` every few ms until it holds; fails the test after 10 s.
 /// Costs nothing when it passes: it only bounds a failure.
-#[cfg(unix)]
-fn until(what: &str, mut cond: impl FnMut() -> bool) {
+pub(crate) fn until(what: &str, mut cond: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !cond() {
         assert!(std::time::Instant::now() < deadline, "timed out: {what}");

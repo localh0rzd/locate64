@@ -11,6 +11,8 @@ mod search_cmd;
 mod serve_cmd;
 mod server_client;
 mod service_cmd;
+#[cfg(windows)]
+mod service_windows;
 mod sync_cmd;
 mod update_cmd;
 

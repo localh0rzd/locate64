@@ -1,7 +1,7 @@
 //! `locate64 service install|remove|status`: registers the Server as a system
 //! Service, shaped like `locate64 schedule`: a backend renders, writes,
-//! removes and reads back its own definition. Today the only backend is a
-//! systemd system unit (Linux); other platforms report that `service` is not
+//! removes and reads back its own definition. Backends: a systemd system unit (Linux) and the
+//! Windows Service Control Manager; other platforms report that `service` is not
 //! supported.
 use crate::cli::{Cli, ServiceAction, ServiceArgs, ServiceBackend, ServiceInstallArgs};
 use crate::schedule_cmd::exec_word;
@@ -12,47 +12,50 @@ use std::process::Command;
 
 /// What `install` was asked to set up, resolved by `run_install` and shared by
 /// every backend.
-struct InstallPlan {
+pub(crate) struct InstallPlan {
     /// The absolute path of the running binary.
-    exe: String,
+    pub(crate) exe: String,
     /// The seed file as the Service sees it (not prefixed by `--root`).
-    seed: PathBuf,
+    pub(crate) seed: PathBuf,
     /// The data directory as the Service sees it.
-    data_dir: PathBuf,
+    pub(crate) data_dir: PathBuf,
     /// The starter seed file's text; `None` when a seed file exists and is kept.
-    starter_seed: Option<String>,
+    pub(crate) starter_seed: Option<String>,
 }
 
 /// One thing `install` creates, as `--dry-run` shows it.
-struct Rendered {
+pub(crate) struct Rendered {
     /// The line printed above it (a file's path, or what a registration is).
-    header: String,
+    pub(crate) header: String,
     /// The on-disk file; `None` for a registration that is not a file.
-    path: Option<PathBuf>,
-    text: String,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) text: String,
     /// Written readable by its owner only.
-    private: bool,
+    pub(crate) private: bool,
 }
 
 /// Where a removed Service left its state.
-struct Kept {
-    seed: PathBuf,
-    data_dir: PathBuf,
+pub(crate) struct Kept {
+    pub(crate) seed: PathBuf,
+    pub(crate) data_dir: PathBuf,
 }
 
 /// What a backend reports about an installed Service.
-struct ServiceStatus {
+pub(crate) struct ServiceStatus {
     /// `None` when the service manager could not be asked.
-    running: Option<bool>,
-    enabled: Option<bool>,
+    pub(crate) running: Option<bool>,
+    /// Set while the Service is starting or stopping (`running` is then false and
+    /// `status` prints this instead of "no").
+    pub(crate) transition: Option<&'static str>,
+    pub(crate) enabled: Option<bool>,
     /// The binary, seed file and data directory come from the Service's own
     /// definition, not from the service manager.
-    binary: Option<String>,
-    seed: PathBuf,
-    data_dir: PathBuf,
+    pub(crate) binary: Option<String>,
+    pub(crate) seed: PathBuf,
+    pub(crate) data_dir: PathBuf,
 }
 
-/// One backend (systemd now, the Windows SCM later).
+/// One backend: systemd (Linux) or the Windows Service Control Manager.
 ///
 /// Contract, as for `Scheduler`: `install` writes exactly the files `render`
 /// returns for the same plan (so `--dry-run` shows what `install` creates), then
@@ -61,7 +64,7 @@ struct ServiceStatus {
 /// file and the data directory, and returns `None` when nothing is installed.
 /// Paths a backend writes or reads are on disk (after `--root`); the paths it
 /// puts inside the definition are the Service's own.
-trait ServiceManager {
+pub(crate) trait ServiceManager {
     /// The seed file when `--config` is not given.
     fn default_seed_path(&self) -> PathBuf;
     /// The data directory when `--data-dir` is not given.
@@ -78,6 +81,12 @@ trait ServiceManager {
     fn elevation_hint(&self, action: &str) -> String;
     /// The command that restarts the Service, for the starter seed's comment.
     fn restart_hint(&self) -> String;
+    /// Who can read the seed file, for the message when `status` is denied.
+    fn seed_reader(&self) -> &'static str;
+    /// Extra comment lines for the starter seed file (each ends with a newline).
+    fn seed_notes(&self) -> &'static str {
+        ""
+    }
     /// What `install` would create: the definition, then the starter seed file
     /// when the plan has one.
     fn render(&self, plan: &InstallPlan) -> Vec<Rendered>;
@@ -97,16 +106,32 @@ pub fn run(cli: &Cli, args: &ServiceArgs) -> Result<u8, Failure> {
     Ok(0)
 }
 
+#[cfg(target_os = "linux")]
+fn platform_backend() -> Option<ServiceBackend> {
+    Some(ServiceBackend::Systemd)
+}
+
+#[cfg(windows)]
+fn platform_backend() -> Option<ServiceBackend> {
+    Some(ServiceBackend::Scm)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn platform_backend() -> Option<ServiceBackend> {
+    None
+}
+
 fn backend(args: &ServiceArgs) -> Result<Box<dyn ServiceManager>, Failure> {
-    let choice = args.backend.or(if cfg!(target_os = "linux") {
-        Some(ServiceBackend::Systemd)
-    } else {
-        None
-    });
+    let choice = args.backend.or_else(platform_backend);
     match choice {
         Some(ServiceBackend::Systemd) => {
             Ok(Box::new(Systemd::new(args.root.as_deref(), &args.name)))
         }
+        #[cfg(windows)]
+        Some(ServiceBackend::Scm) => Ok(Box::new(crate::service_windows::Scm::new(
+            args.root.as_deref(),
+            &args.name,
+        ))),
         None => Err(Failure(
             "`service` is not supported on this platform yet".into(),
         )),
@@ -114,12 +139,13 @@ fn backend(args: &ServiceArgs) -> Result<Box<dyn ServiceManager>, Failure> {
 }
 
 /// The text of a starter seed file.
-fn starter_seed(bind: &str, restart: &str) -> String {
+fn starter_seed(bind: &str, restart: &str, notes: &str) -> String {
     format!(
         "# locate64 Server settings, read by the Service. Edit, then restart it\n\
          # (`{restart}`). Every setting is described in\n\
          # docs/deployment.md; add Databases as [databases.<name>] tables, or in\n\
          # the web settings once the Admin has signed in.\n\
+         {notes}\
          bind = \"{bind}\"\n"
     )
 }
@@ -197,6 +223,7 @@ fn run_install(
             starter_seed(
                 install.bind.as_deref().unwrap_or(DEFAULT_BIND),
                 &manager.restart_hint(),
+                manager.seed_notes(),
             )
         }),
     };
@@ -255,7 +282,10 @@ fn run_status(manager: &dyn ServiceManager) -> Result<(), Failure> {
         Ok(text) => url_from_seed(&text, &manager.on_disk(&status.data_dir))
             .unwrap_or_else(|| "unknown (the seed file has no usable `bind`)".into()),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            "unknown (the seed file is readable only by root)".into()
+            format!(
+                "unknown (the seed file is readable only by {})",
+                manager.seed_reader()
+            )
         }
         Err(e) => format!("unknown (cannot read the seed file: {e})"),
     };
@@ -266,7 +296,11 @@ fn run_status(manager: &dyn ServiceManager) -> Result<(), Failure> {
     };
     emit(|o| {
         writeln!(o, "installed")?;
-        writeln!(o, "running: {}", yes_no(status.running))?;
+        writeln!(
+            o,
+            "running: {}",
+            status.transition.unwrap_or_else(|| yes_no(status.running))
+        )?;
         writeln!(o, "enabled at boot: {}", yes_no(status.enabled))?;
         writeln!(o, "url: {url}")?;
         writeln!(o, "binary: {}", status.binary.as_deref().unwrap_or("-"))?;
@@ -296,7 +330,7 @@ struct Systemd {
 
 /// `path` below `root` (a path of the Service, always absolute, becomes
 /// relative to the root).
-fn below(root: Option<&Path>, path: &Path) -> PathBuf {
+pub(crate) fn below(root: Option<&Path>, path: &Path) -> PathBuf {
     let Some(root) = root else {
         return path.to_path_buf();
     };
@@ -623,6 +657,10 @@ impl ServiceManager for Systemd {
         format!("systemctl restart {}", self.unit_name())
     }
 
+    fn seed_reader(&self) -> &'static str {
+        "root"
+    }
+
     fn render(&self, plan: &InstallPlan) -> Vec<Rendered> {
         let file = |path: PathBuf, text: String, private: bool| Rendered {
             header: path.display().to_string(),
@@ -708,6 +746,7 @@ impl ServiceManager for Systemd {
             .unwrap_or_default();
         Ok(Some(ServiceStatus {
             running: shown.running,
+            transition: None,
             enabled: shown.enabled,
             binary: facts.binary,
             seed: facts.seed.unwrap_or_else(|| self.default_seed_path()),

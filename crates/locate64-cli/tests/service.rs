@@ -1,7 +1,8 @@
 //! `locate64 service` through the binary, with `--root`, `--name` and
-//! `--backend systemd`. Cases that never call `systemctl` run on every
+//! `--backend`. Systemd cases that never call `systemctl` run on every
 //! platform; the ones that do use a fake `systemctl` shell script first on
-//! `PATH` (so no real systemd is touched) and are unix only.
+//! `PATH` (so no real systemd is touched) and are unix only. The Windows
+//! Service Control Manager cases are in the `scm` module (Windows only).
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -93,7 +94,7 @@ fn files_under(dir: &std::path::Path) -> Vec<PathBuf> {
     out
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 #[test]
 fn without_a_backend_service_is_not_supported_here() {
     let out = Command::new(env!("CARGO_BIN_EXE_locate64"))
@@ -484,5 +485,534 @@ mod with_fake_systemctl {
             text.contains(&format!("data directory: {}", env.data_dir().display())),
             "{text}"
         );
+    }
+}
+
+/// The Windows SCM backend. Everything here but the opt-in real-SCM test runs
+/// without Administrator rights: `--dry-run`, the refusals, and `status` and
+/// `remove` of a service that is not there only need to connect to the SCM.
+#[cfg(windows)]
+mod scm {
+    use super::{stderr, stdout};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+    use tempfile::TempDir;
+
+    const NAME: &str = "l64test-unit";
+
+    fn locate64(args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_locate64"))
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn service(extra: &[&str], action: &[&str]) -> Output {
+        let mut args = vec!["service", "--name", NAME, "--backend", "scm"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(action);
+        locate64(&args)
+    }
+
+    #[test]
+    fn dry_run_prints_the_service_parameters_and_registers_nothing() {
+        let dir = TempDir::new().unwrap();
+        let seed = dir.path().join("seed.toml");
+        let data = dir.path().join("data");
+        let out = locate64(&[
+            "--config",
+            seed.to_str().unwrap(),
+            "--data-dir",
+            data.to_str().unwrap(),
+            "service",
+            "--name",
+            NAME,
+            "--backend",
+            "scm",
+            "install",
+            "--dry-run",
+        ]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let text = stdout(&out);
+        assert!(text.contains(&format!("name: {NAME}\n")), "{text}");
+        assert!(
+            text.contains(&format!("account: NT SERVICE\\{NAME}")),
+            "{text}"
+        );
+        assert!(text.contains("start: automatic"), "{text}");
+        assert!(text.contains("on failure: restart"), "{text}");
+        assert!(
+            text.contains(&format!(
+                "serve --windows-service --config {} --data-dir {}",
+                seed.display(),
+                data.display()
+            )),
+            "{text}"
+        );
+        assert!(!data.exists(), "dry-run creates nothing");
+        assert!(!seed.exists());
+        assert!(stdout(&service(&[], &["status"])).contains("not installed"));
+    }
+
+    #[test]
+    fn install_and_remove_without_administrator_rights_are_refused() {
+        for action in ["install", "remove"] {
+            let out = service(&["--elevated", "false"], &[action]);
+            assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+            let err = stderr(&out);
+            assert!(err.contains("Administrator"), "{err}");
+            assert!(err.contains("elevated prompt"), "{err}");
+        }
+    }
+
+    #[test]
+    fn status_and_remove_of_a_service_that_is_not_installed_say_so() {
+        let out = service(&[], &["status"]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        assert!(stdout(&out).contains("not installed"), "{}", stdout(&out));
+        // `--elevated true` skips the rights check; the SCM is only asked to connect
+        let out = service(&["--elevated", "true"], &["remove"]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        assert!(
+            stdout(&out).contains("nothing to remove"),
+            "{}",
+            stdout(&out)
+        );
+    }
+
+    fn install_args<'a>(seed: &'a Path, data: &'a Path, more: &[&'a str]) -> Output {
+        let mut args = vec![
+            "--config",
+            seed.to_str().unwrap(),
+            "--data-dir",
+            data.to_str().unwrap(),
+            "service",
+            "--name",
+            NAME,
+            "--backend",
+            "scm",
+            "--elevated",
+            "true",
+            "install",
+        ];
+        args.extend_from_slice(more);
+        locate64(&args)
+    }
+
+    #[test]
+    fn dry_run_shows_the_access_rights_and_the_starter_seed() {
+        let dir = TempDir::new().unwrap();
+        let seed = dir.path().join("conf").join("seed.toml");
+        let data = dir.path().join("data");
+        let out = install_args(&seed, &data, &["--dry-run", "--bind", "0.0.0.0:9000"]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let text = stdout(&out);
+        assert!(
+            text.contains(&format!("# access rights of {}\n", data.display())),
+            "{text}"
+        );
+        // the seed's directory does not exist yet, so install makes and protects it too
+        assert!(
+            text.contains(&format!(
+                "# access rights of {}\n",
+                seed.parent().unwrap().display()
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("# access rights of {}\n", seed.display())),
+            "{text}"
+        );
+        assert!(text.contains("owner: Administrators"), "{text}");
+        assert!(
+            text.contains("inherited access from the parent folder: removed"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(r"NT SERVICE\{NAME}: modify")),
+            "{text}"
+        );
+        assert!(text.contains("SYSTEM: full control"), "{text}");
+        assert!(text.contains(&format!("# {}\n", seed.display())), "{text}");
+        assert!(text.contains("bind = \"0.0.0.0:9000\""), "{text}");
+        assert!(
+            text.contains("system shutdown: the Service gets 30 s"),
+            "{text}"
+        );
+        assert!(!data.exists() && !seed.exists());
+    }
+
+    #[test]
+    fn the_starter_seed_binds_to_the_default_address() {
+        let dir = TempDir::new().unwrap();
+        let out = install_args(
+            &dir.path().join("seed.toml"),
+            &dir.path().join("data"),
+            &["--dry-run"],
+        );
+        let text = stdout(&out);
+        assert!(
+            text.contains(&format!("bind = \"{}\"", locate64_server::DEFAULT_BIND)),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn bind_with_an_existing_seed_file_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let seed = dir.path().join("seed.toml");
+        std::fs::write(&seed, "bind = \"127.0.0.1:9999\"\n").unwrap();
+        let out = install_args(&seed, &dir.path().join("data"), &["--bind", "0.0.0.0:1"]);
+        assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains("`bind`") && err.contains(&seed.display().to_string()),
+            "{err}"
+        );
+    }
+
+    /// A directory junction, made the way an unprivileged user can.
+    fn junction(link: &Path, target: &Path) {
+        let made = Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", stdout(&made));
+    }
+
+    #[test]
+    fn a_data_directory_that_is_a_junction_is_refused_before_anything_is_registered() {
+        let dir = TempDir::new().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let data = dir.path().join("data");
+        junction(&data, &elsewhere);
+        let out = install_args(&dir.path().join("seed.toml"), &data, &[]);
+        assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+        let err = stderr(&out);
+        assert!(err.contains(&data.display().to_string()), "{err}");
+        assert!(err.contains("junction"), "{err}");
+        assert!(stdout(&service(&[], &["status"])).contains("not installed"));
+    }
+
+    #[test]
+    fn a_seed_file_with_a_second_hard_link_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let seed = dir.path().join("seed.toml");
+        std::fs::write(&seed, "bind = \"127.0.0.1:9999\"\n").unwrap();
+        std::fs::hard_link(&seed, dir.path().join("alias.toml")).unwrap();
+        let out = install_args(&seed, &dir.path().join("data"), &[]);
+        assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+        let err = stderr(&out);
+        assert!(err.contains(&seed.display().to_string()), "{err}");
+        assert!(err.contains("hard links"), "{err}");
+        assert!(stdout(&service(&[], &["status"])).contains("not installed"));
+    }
+
+    #[test]
+    fn serve_windows_service_from_a_console_explains_itself() {
+        let out = locate64(&["serve", "--windows-service"]);
+        assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+        let err = stderr(&out);
+        assert!(err.contains("Service Control Manager"), "{err}");
+    }
+
+    // ---- the real SCM (Administrator rights; `LOCATE64_TEST_WINDOWS_SERVICE=1`) ----
+
+    /// Prefix of the service names this test creates.
+    const REAL_PREFIX: &str = "l64test-scm-";
+
+    fn sc(args: &[&str]) -> Output {
+        Command::new("sc.exe").args(args).output().unwrap()
+    }
+
+    fn delete_event_source(name: &str) {
+        let _ = Command::new("reg.exe")
+            .args([
+                "delete",
+                &format!(r"HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\{name}"),
+                "/f",
+            ])
+            .output();
+    }
+
+    /// Stops and deletes a service and its Event Log source; harmless when absent.
+    fn wipe(name: &str) {
+        let _ = sc(&["stop", name]);
+        let _ = sc(&["delete", name]);
+        delete_event_source(name);
+    }
+
+    /// Deletes the services a killed earlier run of this test left behind.
+    fn sweep_leftovers() {
+        let listed = sc(&["query", "type=", "service", "state=", "all"]);
+        for line in String::from_utf8_lossy(&listed.stdout).lines() {
+            if let Some(name) = line.trim().strip_prefix("SERVICE_NAME:")
+                && name.trim().starts_with(REAL_PREFIX)
+            {
+                wipe(name.trim());
+            }
+        }
+    }
+
+    /// Wipes the service however the test ends.
+    struct Wipe(String);
+
+    impl Drop for Wipe {
+        fn drop(&mut self) {
+            wipe(&self.0);
+        }
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn healthz_answers(addr: &str) -> bool {
+        use std::io::{Read, Write};
+        let Ok(mut tcp) = std::net::TcpStream::connect(addr) else {
+            return false;
+        };
+        let _ = tcp.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        let mut reply = String::new();
+        let _ = tcp.read_to_string(&mut reply);
+        reply.starts_with("HTTP/1.1 200")
+    }
+
+    fn state_of(name: &str) -> String {
+        stdout(&sc(&["query", name]))
+    }
+
+    /// Runs only with `LOCATE64_TEST_WINDOWS_SERVICE=1` in an elevated shell. The
+    /// test binary must not be under a user profile (a `target` directory in
+    /// `C:\Users\<you>` is): the virtual account `NT SERVICE\<name>` cannot read the
+    /// binary there and the Service would not start. The Windows CI runner's
+    /// workspace is outside any profile.
+    #[test]
+    fn install_run_stop_and_remove_against_the_real_service_control_manager() {
+        if std::env::var_os("LOCATE64_TEST_WINDOWS_SERVICE").is_none_or(|v| v != "1") {
+            eprintln!("skipped: set LOCATE64_TEST_WINDOWS_SERVICE=1 and run elevated");
+            return;
+        }
+        sweep_leftovers();
+        let name = format!("{REAL_PREFIX}{}", std::process::id());
+        let _wipe = Wipe(name.clone());
+        let dir = TempDir::new().unwrap();
+        let port = free_port();
+        let addr = format!("127.0.0.1:{port}");
+        let seed: PathBuf = dir.path().join("seed.toml");
+        std::fs::write(&seed, format!("bind = \"{addr}\"\ntls = \"off\"\n")).unwrap();
+        let data = dir.path().join("data");
+        // a file that is already there when install protects the directory
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("old.txt"), "old").unwrap();
+        let run = |action: &[&str]| {
+            let mut args = vec![
+                "--config",
+                seed.to_str().unwrap(),
+                "--data-dir",
+                data.to_str().unwrap(),
+                "service",
+                "--name",
+                &name,
+            ];
+            args.extend_from_slice(action);
+            locate64(&args)
+        };
+
+        let out = run(&["install"]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        crate::cli::until("/healthz answers", || healthz_answers(&addr));
+
+        let status = stdout(&run(&["status"]));
+        assert!(status.contains("running: yes"), "{status}");
+        assert!(status.contains("enabled at boot: yes"), "{status}");
+        assert!(
+            status.contains(&format!("url: https://{addr}"))
+                || status.contains(&format!("url: http://{addr}")),
+            "{status}"
+        );
+        assert!(
+            status.contains(&format!("seed file: {}", seed.display())),
+            "{status}"
+        );
+        assert!(
+            status.contains(&format!("data directory: {}", data.display())),
+            "{status}"
+        );
+
+        // the account and the restart actions are what the ticket asks for
+        let config = stdout(&sc(&["qc", &name]));
+        assert!(config.contains(&format!(r"NT SERVICE\{name}")), "{config}");
+        assert!(config.contains("AUTO_START"), "{config}");
+        let failure = stdout(&sc(&["qfailure", &name]));
+        assert!(failure.contains("RESTART"), "{failure}");
+
+        // the access rights install set: the service account, SYSTEM and Administrators only
+        assert_only_service_system_and_administrators(&data, &name, "(M)");
+        assert_only_service_system_and_administrators(&seed, &name, "(R)");
+        // what was already in the data directory inherits the same three accounts
+        let old = Command::new("icacls.exe")
+            .arg(data.join("old.txt"))
+            .output()
+            .unwrap();
+        let old = stdout(&old);
+        let entries: Vec<&str> = old.lines().filter(|l| l.contains(":(")).collect();
+        assert_eq!(entries.len(), 3, "{old}");
+        assert!(entries.iter().all(|l| l.contains("(I)")), "{old}");
+        assert!(
+            !old.contains(r"BUILTIN\Users") && !old.contains("Everyone"),
+            "{old}"
+        );
+
+        // stop through the SCM: the Server shuts down gracefully
+        let stopped = sc(&["stop", &name]);
+        assert!(stopped.status.success(), "{}", stdout(&stopped));
+        crate::cli::until("the service is stopped", || {
+            state_of(&name).contains("STOPPED")
+        });
+        let log = std::fs::read_to_string(Path::new(&data).join("serve.log")).unwrap();
+        assert!(log.contains("locate64 server shutting down"), "{log}");
+        assert!(!healthz_answers(&addr));
+
+        let out = run(&["remove"]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let text = stdout(&out);
+        assert!(text.contains(&seed.display().to_string()), "{text}");
+        assert!(text.contains(&data.display().to_string()), "{text}");
+        assert_eq!(sc(&["query", &name]).status.code(), Some(1060));
+        assert!(
+            data.join("serve.log").exists(),
+            "the data directory remains"
+        );
+        assert!(seed.exists());
+        assert!(stdout(&run(&["status"])).contains("not installed"));
+
+        // a start failure (a `bind` that is no address): `StartService` succeeds
+        // once the dispatcher connects, so install exits 0, and the explanation
+        // is in the Event Log
+        std::fs::write(&seed, "bind = \"not an address\"\n").unwrap();
+        let out = run(&["install"]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        crate::cli::until("the start failure is in the Event Log", || {
+            let events = Command::new("wevtutil.exe")
+                .args([
+                    "qe",
+                    "Application",
+                    &format!("/q:*[System[Provider[@Name='{name}']]]"),
+                    "/c:5",
+                    "/rd:true",
+                    "/f:text",
+                ])
+                .output()
+                .unwrap();
+            stdout(&events).contains("locate64 server failed")
+        });
+        // the SCM may be restarting the failed Service; remove copes with that
+        assert_eq!(run(&["remove"]).status.code(), Some(0));
+
+        // the removed service must be gone before its name is used again
+        crate::cli::until("the removed service is gone", || {
+            sc(&["query", &name]).status.code() == Some(1060)
+        });
+
+        // without a seed file install makes a starter one, under protected access rights
+        let fresh = dir.path().join("fresh");
+        let starter = fresh.join("conf").join("seed.toml");
+        let fresh_data = fresh.join("data");
+        let bind = format!("127.0.0.1:{}", free_port());
+        let out = locate64(&[
+            "--config",
+            starter.to_str().unwrap(),
+            "--data-dir",
+            fresh_data.to_str().unwrap(),
+            "service",
+            "--name",
+            &name,
+            "install",
+            "--bind",
+            &bind,
+        ]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        // a finished install starts at boot
+        assert!(stdout(&sc(&["qc", &name])).contains("AUTO_START"));
+        let text = std::fs::read_to_string(&starter).unwrap();
+        assert!(text.contains(&format!("bind = \"{bind}\"")), "{text}");
+        for (path, rights) in [
+            (&starter, "(R)"),
+            (&starter.parent().unwrap().to_path_buf(), "(R)"),
+            (&fresh_data, "(M)"),
+        ] {
+            assert_only_service_system_and_administrators(path, &name, rights);
+        }
+        assert_eq!(run_for(&starter, &fresh_data, &name, "remove"), 0);
+    }
+
+    /// `icacls` lists the service account, SYSTEM and Administrators and nothing
+    /// else (no Users, no Everyone, no inherited entry).
+    fn assert_only_service_system_and_administrators(
+        path: &Path,
+        name: &str,
+        service_rights: &str,
+    ) {
+        let out = Command::new("icacls.exe").arg(path).output().unwrap();
+        let listing = stdout(&out);
+        let entries = listing.lines().filter(|l| l.contains(":(")).count();
+        assert!(
+            !listing.contains("(I)"),
+            "inherited access on {}: {listing}",
+            path.display()
+        );
+        for who in [
+            r"BUILTIN\Users",
+            "Everyone",
+            r"NT AUTHORITY\Authenticated Users",
+        ] {
+            assert!(
+                !listing.contains(who),
+                "{who} on {}: {listing}",
+                path.display()
+            );
+        }
+        assert!(
+            listing.contains(&format!(r"NT SERVICE\{name}")),
+            "{listing}"
+        );
+        let service_line = listing
+            .lines()
+            .find(|l| l.contains(&format!(r"NT SERVICE\{name}:")))
+            .unwrap_or("");
+        assert!(
+            service_line.contains(service_rights),
+            "{service_line} on {}",
+            path.display()
+        );
+        assert!(listing.contains(r"NT AUTHORITY\SYSTEM"), "{listing}");
+        assert!(listing.contains(r"BUILTIN\Administrators"), "{listing}");
+        assert_eq!(entries, 3, "{listing}");
+    }
+
+    fn run_for(seed: &Path, data: &Path, name: &str, action: &str) -> i32 {
+        locate64(&[
+            "--config",
+            seed.to_str().unwrap(),
+            "--data-dir",
+            data.to_str().unwrap(),
+            "service",
+            "--name",
+            name,
+            action,
+        ])
+        .status
+        .code()
+        .unwrap_or(-1)
     }
 }

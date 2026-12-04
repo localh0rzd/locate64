@@ -10,7 +10,15 @@ use std::sync::Arc;
 /// The Server's settings from `--config` (seed file), the `LOCATE64_*`
 /// environment and `--data-dir`; shared with `healthcheck`.
 pub fn server_options(cli: &Cli) -> Result<ServerOptions, Failure> {
-    let seed_text = match &cli.config {
+    server_options_from(cli.config.as_deref(), cli.data_dir.clone())
+}
+
+/// `server_options` from the two flags it reads.
+pub fn server_options_from(
+    config: Option<&Path>,
+    data_dir: Option<std::path::PathBuf>,
+) -> Result<ServerOptions, Failure> {
+    let seed_text = match config {
         Some(path) => Some(
             std::fs::read_to_string(path)
                 .map_err(|e| Failure(format!("cannot read seed file {}: {e}", path.display())))?,
@@ -20,8 +28,22 @@ pub fn server_options(cli: &Cli) -> Result<ServerOptions, Failure> {
     Ok(ServerOptions::resolve_with_data_dir(
         seed_text.as_deref(),
         &|k| std::env::var(k).ok(),
-        cli.data_dir.clone(),
+        data_dir,
     )?)
+}
+
+/// What `serve` runs with: the settings of `server_options_from`, and plain HTTP
+/// when `insecure_http` is set.
+pub fn options_for_serving(
+    config: Option<&Path>,
+    data_dir: Option<std::path::PathBuf>,
+    insecure_http: bool,
+) -> Result<ServerOptions, Failure> {
+    let mut options = server_options_from(config, data_dir)?;
+    if insecure_http {
+        options.tls = Tls::Off;
+    }
+    Ok(options)
 }
 
 /// `http` for plain HTTP, else `https`.
@@ -48,19 +70,27 @@ pub fn server_url(options: &ServerOptions) -> String {
 }
 
 pub fn run(cli: &Cli, args: &ServeArgs) -> Result<u8, Failure> {
-    let mut options = server_options(cli)?;
-    if args.insecure_http {
-        options.tls = Tls::Off;
+    if args.windows_service {
+        #[cfg(windows)]
+        return crate::service_windows::run_as_service(cli, args);
+        #[cfg(not(windows))]
+        return Err(Failure(
+            "`serve --windows-service` is only available on Windows".into(),
+        ));
     }
+    let options = options_for_serving(
+        cli.config.as_deref(),
+        cli.data_dir.clone(),
+        args.insecure_http,
+    )?;
     // Before any thread, Root or socket exists.
     crate::privdrop::drop_if_requested(&options.data_dir)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     // The stop sources are built inside the runtime: registering SIGTERM needs a reactor.
-    let result = runtime.block_on(async {
-        serve(options, default_stop_sources(), stderr_log(), |_| {}).await
-    });
+    let result = runtime
+        .block_on(async { serve(options, default_stop_sources(), stderr_log(), |_| {}).await });
     // Dropping the runtime would wait for blocking work, such as an Update
     // that outlived the shutdown grace. Indexes are replaced atomically, so
     // leaving that work behind at exit is safe.
@@ -79,7 +109,10 @@ pub fn stderr_log() -> LogSink {
 
 /// A log sink that appends each line to `path` in the format of `update.log`
 /// (UTC time, newlines flattened), creating the parent directory.
-#[cfg_attr(not(test), expect(dead_code, reason = "server-service/06 points the sink at serve.log"))]
+#[cfg_attr(
+    not(any(test, windows)),
+    expect(dead_code, reason = "only the Windows Service logs to a file")
+)]
 pub fn file_log(path: &Path) -> LogSink {
     let path = path.to_path_buf();
     Arc::new(move |line: &str| {

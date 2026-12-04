@@ -41,7 +41,12 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # Includes the schedule round trip against the real Task Scheduler
       # (schedule_windows): install, run, status and remove without admin rights.
+      # Hosted runners are elevated and their workspace is not under a user
+      # profile, so the real Service Control Manager test (tests/service.rs,
+      # module `scm`) runs too.
       - run: cargo test --workspace
+        env:
+          LOCATE64_TEST_WINDOWS_SERVICE: "1"
 
   wasm:
     runs-on: ubuntu-latest

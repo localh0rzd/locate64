@@ -9,5 +9,6 @@ mod remote;
 mod schedule;
 #[cfg(windows)]
 mod schedule_windows;
-// `service` with a fake `systemctl` is unix only; the "not supported" case runs everywhere else.
+// `service`: the systemd cases that call `systemctl` (a fake one) are unix only, the SCM cases
+// (`scm`) are Windows only, and the "not supported" case runs on every other platform.
 mod service;

@@ -3401,6 +3401,7 @@ dependencies = [
  "unicode-width",
  "url",
  "webpki-roots",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
