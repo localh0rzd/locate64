@@ -6,7 +6,7 @@ use locate64_core::search_window::{
 };
 use locate64_core::settings_window::{
     AccessEffect, AccessPermission, ConnectionFailure, ConnectionStatus, PreviewAccess,
-    PreviewNodeKind, ServerUpdateState,
+    PreviewNodeKind, ServerUpdateState, ServerUpdateTrigger,
 };
 use locate64_core::{TransformPreset, duration_ms_text, duration_text, size_text};
 
@@ -375,13 +375,11 @@ pub fn last_update_text(
 ) -> String {
     let errors = match errors {
         0 => String::new(),
-        1 => ", 1 error".to_string(),
-        n => format!(", {n} errors"),
+        n => format!(", {}", update_record_errors_text(n as u64)),
     };
     let excluded = match excluded_dirs {
         0 => String::new(),
-        1 => ", skipped 1 excluded directory".to_string(),
-        n => format!(", skipped {n} excluded directories"),
+        n => format!(", {}", update_record_excluded_text(n as u64)),
     };
     let entries = entries
         .map(|n| format!(", {} entries", count_text(n)))
@@ -391,6 +389,62 @@ pub fn last_update_text(
         modified_text(finished_at as i64),
         duration_ms_text(duration_ms)
     )
+}
+
+/// The summary of a Database's Update history panel.
+// TODO(fluent)
+pub fn update_history_title(count: Option<usize>) -> String {
+    match count {
+        None => "Update history".to_string(),
+        Some(1) => "Update history (1 Update)".to_string(),
+        Some(n) => format!("Update history ({n} Updates)"),
+    }
+}
+
+/// The empty-state line of the Update history panel.
+// TODO(fluent)
+pub const UPDATE_HISTORY_NONE: &str = "No Updates recorded";
+
+/// The line of an Update history panel whose first answer has not arrived.
+// TODO(fluent)
+pub const UPDATE_HISTORY_LOADING: &str = "Loading\u{2026}";
+
+/// What started a recorded Update.
+// TODO(fluent)
+pub fn update_trigger_text(trigger: ServerUpdateTrigger) -> &'static str {
+    match trigger {
+        ServerUpdateTrigger::Manual => "started by hand",
+        ServerUpdateTrigger::Schedule => "scheduled",
+    }
+}
+
+/// "1,234 entries in 5.0 s": what a recorded Update made.
+// TODO(fluent)
+pub fn update_record_result_text(entries: u64, duration_ms: u64) -> String {
+    let unit = if entries == 1 { "entry" } else { "entries" };
+    format!(
+        "{} {unit} in {}",
+        count_text(entries),
+        duration_ms_text(duration_ms)
+    )
+}
+
+/// "skipped 2 excluded directories".
+// TODO(fluent)
+pub fn update_record_excluded_text(dirs: u64) -> String {
+    match dirs {
+        1 => "skipped 1 excluded directory".to_string(),
+        n => format!("skipped {n} excluded directories"),
+    }
+}
+
+/// "3 errors".
+// TODO(fluent)
+pub fn update_record_errors_text(errors: u64) -> String {
+    match errors {
+        1 => "1 error".to_string(),
+        n => format!("{n} errors"),
+    }
 }
 
 /// Where a Server's Database stands, as a few words; empty before the status is known.

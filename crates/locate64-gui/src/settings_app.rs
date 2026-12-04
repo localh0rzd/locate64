@@ -4,9 +4,9 @@
 use crate::{
     AccessAct as UiAccessAct, AccessKind as UiAccessKind, AccessLineData, AdminAct,
     AdminKind as UiAdminKind, AdminLineData, CredAct as UiCredAct, CredKind as UiCredKind,
-    CredLineData, LineKind as UiKind, MountLimitData, Preset, ServerRowData, SettingsLine,
-    SettingsWindow, SignInLinkDialog, SyncAct as UiSyncAct, SyncKind as UiSyncKind, SyncLineData,
-    UpdateFieldData, UserAct as UiUserAct, UserKind as UiUserKind, UserLineData,
+    CredLineData, HistoryEntryData, LineKind as UiKind, MountLimitData, Preset, ServerRowData,
+    SettingsLine, SettingsWindow, SignInLinkDialog, SyncAct as UiSyncAct, SyncKind as UiSyncKind,
+    SyncLineData, UpdateFieldData, UserAct as UiUserAct, UserKind as UiUserKind, UserLineData,
 };
 use locate64_core::settings_window::{
     self as model, ExcludePreset, Platform, Secret, SettingsWindowCommand,
@@ -539,6 +539,7 @@ fn wire(ui: &SettingsWindow) {
                 AdminAct::AddRoot => Act::AddRoot,
                 AdminAct::Save => Act::Save,
                 AdminAct::Cancel => Act::Cancel,
+                AdminAct::ToggleHistory => Act::ToggleHistory,
             },
         )
     });
@@ -1244,6 +1245,7 @@ fn admin_line_data(l: &AdminLine) -> AdminLineData {
             AdminKind::FormRootTools => UiAdminKind::FormRootTools,
             AdminKind::FormTools => UiAdminKind::FormTools,
             AdminKind::FormTransform => UiAdminKind::FormTransform,
+            AdminKind::History => UiAdminKind::History,
         },
         text: l.text.clone().into(),
         error: l.error.clone().into(),
@@ -1265,6 +1267,16 @@ fn admin_line_data(l: &AdminLine) -> AdminLineData {
         last: update.last,
         last_errors: update.last_errors,
         failure: update.failure,
+        history: slint::ModelRc::new(VecModel::from(
+            l.history
+                .iter()
+                .map(|e| HistoryEntryData {
+                    head: e.head.clone().into(),
+                    detail: e.detail.clone().into(),
+                    failed: e.failed,
+                })
+                .collect::<Vec<_>>(),
+        )),
     }
 }
 

@@ -4,8 +4,10 @@
 //! flat list keeps text fields alive across edits (see `rows::sync_rows`).
 
 use crate::format::{
-    database_form_title, message_text, server_database_delete_prompt, server_database_detail,
-    stop_prompt, transform_choice_labels, transform_index,
+    UPDATE_HISTORY_LOADING, UPDATE_HISTORY_NONE, database_form_title, message_text, modified_text,
+    more_errors_text, server_database_delete_prompt, server_database_detail, stop_prompt,
+    transform_choice_labels, transform_index, update_history_title, update_record_errors_text,
+    update_record_excluded_text, update_record_result_text, update_trigger_text,
 };
 use crate::settings_rows::{LastUpdate, UpdateBlock, build_update_block};
 use crate::views::{StopStep, confirmed_stop_if, stop_decision};
@@ -14,9 +16,9 @@ use locate64_core::settings_window::MessageArg;
 use locate64_core::settings_window::{
     AdminCall, AdminServerView, Message, ServerDatabaseAction, ServerDatabaseSpec,
     ServerDatabaseView, ServerDatabasesView, ServerFieldProblem, ServerRootSpec,
-    SettingsWindowEvent as Ev, TRANSFORM_CHOICES, ViewState,
+    ServerUpdateRecordView, SettingsWindowEvent as Ev, TRANSFORM_CHOICES, ViewState,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// What a line shows. The numbers are the `kind` the Slint list switches on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +61,8 @@ pub enum AdminKind {
     FormTools = 17,
     /// The form's Transform choice and custom ID.
     FormTransform = 18,
+    /// A Database's Update history panel: its summary, and when open its Updates.
+    History = 19,
 }
 
 /// What a line stands for.
@@ -71,6 +75,7 @@ pub enum AdminRow {
     Database(String),
     DeleteConfirm(String),
     Update(String),
+    History(String),
     NewDatabase,
     FormHeader,
     FormName,
@@ -124,6 +129,8 @@ pub struct AdminLine {
     pub enabled_extra: bool,
     /// On an Update line: the Database's Update controls and progress.
     pub update: Option<UpdateBlock>,
+    /// On a History line: the Updates shown, newest first (empty while closed).
+    pub history: Vec<HistoryEntry>,
 }
 
 fn line(kind: AdminKind) -> AdminLine {
@@ -143,7 +150,19 @@ fn line(kind: AdminKind) -> AdminLine {
         enabled: true,
         enabled_extra: false,
         update: None,
+        history: Vec::new(),
     }
+}
+
+/// One Update of the history panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryEntry {
+    /// When, what started it and how it ended (the failure, if it failed).
+    pub head: String,
+    /// Excluded directories, the error count and the first paths that could not be read.
+    pub detail: String,
+    /// The Update failed.
+    pub failed: bool,
 }
 
 /// What a control does. A control sends only what its line stands for.
@@ -183,6 +202,8 @@ pub enum Act {
     AddRoot,
     /// Save the form.
     Save,
+    /// Open or close a Database's Update history panel.
+    ToggleHistory,
     /// Close the form.
     Cancel,
 }
@@ -351,8 +372,17 @@ pub struct AdminUi {
     draft: Option<AdminDraft>,
     pending_stop: Option<PendingStop>,
     requested: HashSet<String>,
+    /// The Update history panels that are open, as (Server, Database).
+    history_open: HashMap<HistoryKey, bool>,
     /// Servers whose status call is not answered yet.
     status_in_flight: HashSet<String>,
+}
+
+/// An Update history panel: a Database of a Server.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct HistoryKey {
+    server: String,
+    name: String,
 }
 
 /// The Update whose Stop awaits the Admin's answer.
@@ -377,6 +407,60 @@ fn editable_database(db: &ServerDatabaseView) -> bool {
     !db.read_only || !db.schedule_read_only
 }
 
+/// One finished Update as the panel shows it.
+fn history_entry(r: &ServerUpdateRecordView) -> HistoryEntry {
+    let when = modified_text(r.finished as i64);
+    let trigger = update_trigger_text(r.trigger);
+    if r.succeeded {
+        let mut notes = Vec::new();
+        if r.excluded_dirs > 0 {
+            notes.push(update_record_excluded_text(r.excluded_dirs));
+        }
+        let mut detail = notes.join(", ");
+        if r.error_count > 0 {
+            let mut lines = vec![update_record_errors_text(r.error_count)];
+            lines.extend(
+                r.errors
+                    .iter()
+                    .map(|e| format!("{}: {}", e.path, e.message)),
+            );
+            let more = r.error_count.saturating_sub(r.errors.len() as u64);
+            if more > 0 {
+                lines.push(more_errors_text(more as usize));
+            }
+            if !detail.is_empty() {
+                detail.push('\n');
+            }
+            detail.push_str(&lines.join("\n"));
+        }
+        HistoryEntry {
+            head: format!(
+                "{when}, {trigger}, {}",
+                update_record_result_text(r.entries.unwrap_or(0), r.duration_ms)
+            ),
+            detail,
+            failed: false,
+        }
+    } else {
+        HistoryEntry {
+            head: format!("{when}, {trigger}, {}", message_text(&failure_message(r))),
+            detail: String::new(),
+            failed: true,
+        }
+    }
+}
+
+/// Why a failed Update failed, as the model's message.
+fn failure_message(r: &ServerUpdateRecordView) -> Message {
+    match &r.failure {
+        Some(why) => Message {
+            id: "settings-databases-update-failed",
+            args: vec![("problem", MessageArg::Text(why.clone()))],
+        },
+        None => Message::plain("settings-databases-update-failed-unknown"),
+    }
+}
+
 fn update_block(db: &ServerDatabaseView) -> UpdateBlock {
     // the last good result stays beside a newer failure, as in the local block
     let last = db.history.iter().find(|r| r.succeeded).map(|r| LastUpdate {
@@ -395,13 +479,7 @@ fn update_block(db: &ServerDatabaseView) -> UpdateBlock {
         .history
         .first()
         .filter(|r| !r.succeeded)
-        .map(|r| match &r.failure {
-            Some(why) => Message {
-                id: "settings-databases-update-failed",
-                args: vec![("problem", MessageArg::Text(why.clone()))],
-            },
-            None => Message::plain("settings-databases-update-failed-unknown"),
-        });
+        .map(failure_message);
     build_update_block(
         &db.update,
         &db.update_details,
@@ -474,17 +552,36 @@ impl AdminUi {
     pub fn observe(&mut self, event: &Ev) {
         if let Ev::AdminResponded {
             server,
-            call: AdminCall::Databases(ServerDatabaseAction::Status),
+            call: AdminCall::Databases(action),
             ..
         } = event
         {
-            self.status_in_flight.remove(server);
+            match action {
+                ServerDatabaseAction::Status => {
+                    self.status_in_flight.remove(server);
+                }
+                ServerDatabaseAction::History { name } => {
+                    let key = HistoryKey {
+                        server: server.clone(),
+                        name: name.clone(),
+                    };
+                    if let Some(loaded) = self.history_open.get_mut(&key) {
+                        *loaded = true;
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
     /// Lets go of what the view no longer has: a saved form, a Stop whose
     /// Update ended, a Server that is gone.
     fn settle(&mut self, view: &ViewState) {
+        // a panel of a Database or Server that is gone does not come back open
+        self.history_open.retain(|k, _| {
+            server_of(view, &k.server)
+                .is_some_and(|s| s.databases.databases.iter().any(|d| d.spec.name == k.name))
+        });
         if let Some(draft) = &mut self.draft {
             match server_of(view, &draft.server) {
                 None => self.draft = None,
@@ -619,6 +716,37 @@ impl AdminUi {
                     ..line(AdminKind::Update)
                 },
             );
+            let key = HistoryKey {
+                server: s.server.clone(),
+                name: name.clone(),
+            };
+            let loaded = self.history_open.get(&key).copied();
+            let open = loaded.is_some();
+            // the first answer has not arrived: nothing is known yet
+            let loading = loaded == Some(false) && db.history.is_empty();
+            push(
+                AdminRow::History(name.clone()),
+                AdminLine {
+                    text: update_history_title(
+                        (loaded == Some(true) || !db.history.is_empty())
+                            .then_some(db.history.len()),
+                    ),
+                    checked: open,
+                    note: if loading {
+                        UPDATE_HISTORY_LOADING.to_string()
+                    } else if open && db.history.is_empty() {
+                        UPDATE_HISTORY_NONE.to_string()
+                    } else {
+                        String::new()
+                    },
+                    history: if open {
+                        db.history.iter().map(history_entry).collect()
+                    } else {
+                        Vec::new()
+                    },
+                    ..line(AdminKind::History)
+                },
+            );
         }
         push(
             AdminRow::NewDatabase,
@@ -734,6 +862,21 @@ impl AdminUi {
             (AdminRow::Update(_), Act::Keep) => {
                 self.pending_stop = None;
                 None
+            }
+            (AdminRow::History(database), Act::ToggleHistory) => {
+                let key = HistoryKey {
+                    server: server.clone(),
+                    name: database.clone(),
+                };
+                if self.history_open.remove(&key).is_some() {
+                    None
+                } else {
+                    self.history_open.insert(key, false);
+                    Some(Ev::ServerUpdateHistoryRequested {
+                        server,
+                        database: database.clone(),
+                    })
+                }
             }
             (AdminRow::NewDatabase, Act::New) => {
                 self.draft = Some(AdminDraft::new(&server));

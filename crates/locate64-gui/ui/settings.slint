@@ -8,7 +8,7 @@ export enum Preset { node-modules, git, caches }
 
 // Which controls a line of the Server administration section has (see
 // settings_admin_rows.rs).
-export enum AdminKind { server, global-header, global-pattern, global-tools, database, delete-confirm, update, new-database, form-header, form-name, form-schedule, form-one-filesystem, form-scan, form-published, form-global, form-exclude, form-root-tools, form-tools, form-transform }
+export enum AdminKind { server, global-header, global-pattern, global-tools, database, delete-confirm, update, new-database, form-header, form-name, form-schedule, form-one-filesystem, form-scan, form-published, form-global, form-exclude, form-root-tools, form-tools, form-transform, history }
 
 // Which controls a line of the Server administration Users part has (see
 // settings_users_rows.rs).
@@ -98,8 +98,14 @@ export struct AccessLineData {
 }
 
 // What a button of an admin line asks for.
-export enum AdminAct { remove, add, preset, update-all, update-now, stop, refresh, new-database, edit, delete, confirm, keep, add-root, save, cancel }
+export enum AdminAct { remove, add, preset, update-all, update-now, stop, refresh, new-database, edit, delete, confirm, keep, add-root, save, cancel, toggle-history }
 
+
+export struct HistoryEntryData {
+    head: string,
+    detail: string,
+    failed: bool,
+}
 
 export struct UpdateFieldData {
     label: string,
@@ -129,6 +135,8 @@ export struct AdminLineData {
     last: string,
     last-errors: string,
     failure: string,
+    // The Update history panel of a Database (kind history; `checked` is open).
+    history: [HistoryEntryData],
 }
 
 export struct SettingsLine {
@@ -924,6 +932,22 @@ export component SettingsWindow inherits Window {
                             Button { text: root.stop-confirm-text; clicked => { root.admin-press(i, AdminAct.confirm, ""); } }
                             Button { text: root.stop-keep-text; clicked => { root.admin-press(i, AdminAct.keep, ""); } }
                         }
+                    }
+                }
+                if line.kind == AdminKind.history : VerticalLayout {
+                    spacing: 2px;
+                    HorizontalLayout {
+                        alignment: start;
+                        Button {
+                            text: (line.checked ? "\u{25BE} " : "\u{25B8} ") + line.text;
+                            clicked => { root.admin-press(i, AdminAct.toggle-history, ""); }
+                        }
+                    }
+                    if line.note != "" : Text { text: line.note; font-size: 11.5px; color: Pal.muted; wrap: word-wrap; }
+                    for entry in line.history : VerticalLayout {
+                        spacing: 1px;
+                        Text { text: entry.head; font-size: 11.5px; color: entry.failed ? Pal.error : Pal.text; wrap: word-wrap; }
+                        if entry.detail != "" : Text { text: entry.detail; font-size: 11px; color: Pal.muted; wrap: word-wrap; }
                     }
                 }
                 if line.kind == AdminKind.new-database : HorizontalLayout {

@@ -129,8 +129,10 @@ fn a_server_is_flattened_into_lines_in_display_order() {
             AdminKind::GlobalTools,
             AdminKind::Database,
             AdminKind::Update,
+            AdminKind::History,
             AdminKind::Database,
             AdminKind::Update,
+            AdminKind::History,
             AdminKind::NewDatabase,
         ]
     );
@@ -998,4 +1000,201 @@ fn the_delete_question_comes_from_the_text_module() {
         locate64_gui::format::server_database_delete_prompt("notes")
     );
     assert!(confirm.prompt.contains("notes"));
+}
+
+fn history_record(
+    finished: u64,
+    outcome: locate64_core::settings_window::ServerUpdateOutcome,
+) -> locate64_core::settings_window::ServerUpdateRecord {
+    locate64_core::settings_window::ServerUpdateRecord {
+        started: finished - 5,
+        finished,
+        duration_ms: 5000,
+        trigger: locate64_core::settings_window::ServerUpdateTrigger::Schedule,
+        outcome,
+    }
+}
+
+#[test]
+fn opening_the_update_history_asks_the_server_and_closing_does_not() {
+    let w = window();
+    let v = w.view();
+    let mut ui = AdminUi::default();
+    let row = target(AdminRow::History("notes".into()));
+    assert_eq!(
+        ui.act(&row, Act::ToggleHistory, &v),
+        Some(Ev::ServerUpdateHistoryRequested {
+            server: SRV.into(),
+            database: "notes".into()
+        })
+    );
+    assert!(
+        ui.lines(&v)[find(&ui.lines(&v), AdminRow::History("notes".into()))]
+            .1
+            .checked
+    );
+    assert_eq!(ui.act(&row, Act::ToggleHistory, &v), None);
+    let lines = ui.lines(&v);
+    assert!(
+        !lines[find(&lines, AdminRow::History("notes".into()))]
+            .1
+            .checked
+    );
+}
+
+#[test]
+fn an_open_update_history_lists_results_and_failures_and_says_when_empty() {
+    use locate64_core::settings_window::{ServerPathProblem, ServerUpdateOutcome};
+    let mut w = window();
+    let mut ui = AdminUi::default();
+    let row = target(AdminRow::History("notes".into()));
+    ui.act(&row, Act::ToggleHistory, &w.view());
+    let lines = ui.lines(&w.view());
+    let h = &lines[find(&lines, AdminRow::History("notes".into()))].1;
+    assert_eq!(h.kind, AdminKind::History);
+    assert!(h.history.is_empty());
+    assert_eq!(h.note, "Loading\u{2026}");
+    assert_eq!(h.text, "Update history");
+
+    // the first answer is empty: now it is known
+    answer_history(&mut ui, &mut w, vec![]);
+    let lines = ui.lines(&w.view());
+    let h = &lines[find(&lines, AdminRow::History("notes".into()))].1;
+    assert_eq!(h.note, "No Updates recorded");
+    assert_eq!(h.text, "Update history (0 Updates)");
+
+    respond(
+        &mut w,
+        Action::History {
+            name: "notes".into(),
+        },
+        Ok(AdminOutcome::ServerUpdateHistory {
+            name: "notes".into(),
+            records: vec![
+                history_record(
+                    1_700_000_100,
+                    ServerUpdateOutcome::Failed {
+                        why: "disk full".into(),
+                    },
+                ),
+                history_record(
+                    1_700_000_000,
+                    ServerUpdateOutcome::Succeeded {
+                        entries: 1234,
+                        error_count: 3,
+                        excluded_dirs: 2,
+                        errors: vec![ServerPathProblem {
+                            path: "/scan/x".into(),
+                            message: "permission denied".into(),
+                        }],
+                    },
+                ),
+            ],
+        }),
+    );
+    let lines = ui.lines(&w.view());
+    let h = &lines[find(&lines, AdminRow::History("notes".into()))].1;
+    assert_eq!(h.text, "Update history (2 Updates)");
+    assert_eq!(h.note, "");
+    assert_eq!(h.history.len(), 2);
+    assert!(h.history[0].failed);
+    assert!(
+        h.history[0].head.contains("scheduled"),
+        "{}",
+        h.history[0].head
+    );
+    assert!(
+        h.history[0].head.contains("disk full"),
+        "{}",
+        h.history[0].head
+    );
+    assert!(!h.history[1].failed);
+    assert!(
+        h.history[1].head.contains("1,234 entries in 5.0 s"),
+        "{}",
+        h.history[1].head
+    );
+    assert!(
+        h.history[1]
+            .detail
+            .contains("skipped 2 excluded directories"),
+        "{}",
+        h.history[1].detail
+    );
+    assert!(
+        h.history[1].detail.contains("3 errors"),
+        "{}",
+        h.history[1].detail
+    );
+    assert!(
+        h.history[1].detail.contains("/scan/x: permission denied"),
+        "{}",
+        h.history[1].detail
+    );
+    assert!(
+        h.history[1].detail.contains("and 2 more"),
+        "{}",
+        h.history[1].detail
+    );
+
+    // closed: the records are not shown
+    ui.act(&row, Act::ToggleHistory, &w.view());
+    let lines = ui.lines(&w.view());
+    let h = &lines[find(&lines, AdminRow::History("notes".into()))].1;
+    assert!(h.history.is_empty());
+    assert_eq!(h.note, "");
+    assert_eq!(h.text, "Update history (2 Updates)");
+}
+
+/// Answers the history call of `notes` the way the window does: the Admin UI
+/// sees the event on its way to the model.
+fn answer_history(
+    ui: &mut AdminUi,
+    w: &mut SettingsWindow,
+    records: Vec<locate64_core::settings_window::ServerUpdateRecord>,
+) {
+    let event = Ev::AdminResponded {
+        server: SRV.into(),
+        call: AdminCall::Databases(Action::History {
+            name: "notes".into(),
+        }),
+        result: Ok(AdminOutcome::ServerUpdateHistory {
+            name: "notes".into(),
+            records,
+        }),
+    };
+    ui.observe(&event);
+    w.send(event);
+}
+
+#[test]
+fn a_recreated_database_does_not_come_back_with_its_history_panel_open() {
+    let mut w = window();
+    let mut ui = AdminUi::default();
+    let row = target(AdminRow::History("notes".into()));
+    ui.act(&row, Act::ToggleHistory, &w.view());
+    answer_history(&mut ui, &mut w, vec![]);
+    // the Database is deleted ...
+    respond(
+        &mut w,
+        Action::List,
+        Ok(AdminOutcome::ServerDatabases(vec![listed(
+            "main",
+            Some(ManagedBy::Seed),
+        )])),
+    );
+    ui.lines(&w.view());
+    // ... and created again
+    respond(
+        &mut w,
+        Action::List,
+        Ok(AdminOutcome::ServerDatabases(vec![
+            listed("main", Some(ManagedBy::Seed)),
+            listed("notes", None),
+        ])),
+    );
+    let lines = ui.lines(&w.view());
+    let h = &lines[find(&lines, AdminRow::History("notes".into()))].1;
+    assert!(!h.checked);
+    assert_eq!(h.note, "");
 }
