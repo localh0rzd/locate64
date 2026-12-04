@@ -3818,15 +3818,11 @@ impl SearchWindow {
         }
         match key {
             // Tab completes the first suggestion; without one it moves focus.
-            Key::Tab
-                if query
-                    && !(modifiers.ctrl || modifiers.alt || modifiers.meta || modifiers.shift) =>
-            {
-                self.suggestions()
-                    .into_iter()
-                    .next()
-                    .map(KeyAction::AcceptSuggestion)
-            }
+            Key::Tab if query && modifiers == Modifiers::default() => self
+                .suggestions()
+                .into_iter()
+                .next()
+                .map(KeyAction::AcceptSuggestion),
             Key::Escape => Some(KeyAction::Cancel),
             Key::Down if query && !modifiers.shift => Some(KeyAction::QueryDown),
             Key::Down | Key::Up if results => Some(KeyAction::MoveFocus {

@@ -147,15 +147,15 @@ impl Keyboard {
         window: &SearchWindow,
         text_editing: bool,
     ) -> Routed {
-        let none = Routed {
+        let unclaimed = Routed {
             events: Vec::new(),
             accept: false,
         };
         if text_editing {
-            return none;
+            return unclaimed;
         }
         let Some((key, modifiers)) = model_key(input, self.macos) else {
-            return none;
+            return unclaimed;
         };
         Routed {
             events: vec![SearchWindowEvent::KeyPressed { key, modifiers }],

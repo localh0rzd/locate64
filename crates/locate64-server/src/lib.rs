@@ -171,8 +171,9 @@ pub struct UpdateSettings {
     /// written) and before the outcome is recorded. `None` in production.
     #[doc(hidden)]
     pub after_write: Option<UpdateHook>,
-    /// For tests only: runs once the Update's history entry is written, while
-    /// the Database is still reserved. `None` in production.
+    /// For tests only: runs once the Update's history entry is written and its
+    /// events are published, while the Database is still reserved. `None` in
+    /// production.
     #[doc(hidden)]
     pub after_record: Option<UpdateHook>,
     /// For tests only: runs on the first progress snapshot of the scan, on
