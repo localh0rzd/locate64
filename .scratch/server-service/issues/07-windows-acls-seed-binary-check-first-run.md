@@ -6,14 +6,18 @@
 
 **Blocked by:** 04, 05, 06
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
 - [ ] (moved to 06; its real-SCM test checks it, not yet run) The real-SCM test checks with `icacls` that the data directory and seed file grant only the Service account, SYSTEM and Administrators, with no inherited Users access
 - [ ] The real-SCM test sees the setup token printed by install
-- [ ] A binary only the installing user can read is refused (test)
+- [x] A binary only the installing user can read is refused (test)
 - [x] (done in 06) `--bind` with an existing seed file fails (test)
 - [ ] An existing seed file is left byte-for-byte unchanged by a reinstall (test)
 
 ## Comments
 
 - From 05: the SCM backend still has the trait defaults `installed_definition() = None`, `definition_text() = None` (so a Windows reinstall reports no changes) and `check_binary = Ok(())` (no readability check). 07 must implement them (the binary check for `NT SERVICE\locate64-server` or Users, and the reinstall report). `--group` is refused on SCM already (`supports_group() = false`).
+- 2026-12-04, implemented. `Scm` now has `check_binary`, which walks the binary's DACL for the Service token's SIDs and needs read, execute and SYNCHRONIZE. It treats callback denies as denies and refuses on object denies. The reinstall report is a `Registration` read-back covering account, start type, failure actions, preshutdown timeout and image path, and the first-run output reads `serve.log` from the install offset. Two reviews: the fixes are in. Windows: `cargo test -p locate64-cli` (63 unit, 96 integration) and clippy pass.
+  - **Left for a human (why the status is ready-for-human):**
+    - The env-gated real-SCM test has not been run. It needs an elevated shell: `LOCATE64_TEST_WINDOWS_SERVICE=1`, with `CARGO_TARGET_DIR` outside the user profile (see its doc comment). It covers the setup token, the unchanged seed file on reinstall and the 06 `icacls` check, so those boxes stay open.
+    - The `cfg(unix)` edits in `service_cmd.rs` (the `service_log` signature and the "Service definition" wording) were not compiled; they need a Linux or CI run.

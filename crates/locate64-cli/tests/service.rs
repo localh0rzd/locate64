@@ -563,7 +563,7 @@ mod with_fake_systemctl {
     }
 
     #[test]
-    fn a_reinstall_with_a_changed_flag_prints_the_changed_unit_lines() {
+    fn a_reinstall_with_a_changed_flag_prints_the_changed_definition_lines() {
         let env = Env::new();
         let first = env.run(&["install"]);
         assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
@@ -590,7 +590,11 @@ mod with_fake_systemctl {
         assert_eq!(env.run(&["install"]).status.code(), Some(0));
         let out = env.run(&["install"]);
         assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-        assert!(stdout(&out).contains("unit unchanged"), "{}", stdout(&out));
+        assert!(
+            stdout(&out).contains("Service definition unchanged"),
+            "{}",
+            stdout(&out)
+        );
     }
 
     #[test]
@@ -970,6 +974,11 @@ mod scm {
     }
 
     fn install_args<'a>(seed: &'a Path, data: &'a Path, more: &[&'a str]) -> Output {
+        // the binary under test sits in a profile the Service could not read, so the
+        // check looks at a system binary instead; `--root` is the drive itself, which
+        // leaves every path as it is
+        let root = seed.ancestors().last().unwrap().to_str().unwrap();
+        let system = format!(r"{}\System32\cmd.exe", std::env::var("SystemRoot").unwrap());
         let mut args = vec![
             "--config",
             seed.to_str().unwrap(),
@@ -982,7 +991,11 @@ mod scm {
             "scm",
             "--elevated",
             "true",
+            "--root",
+            root,
             "install",
+            "--check-binary",
+            &system,
         ];
         args.extend_from_slice(more);
         locate64(&args)
@@ -1103,6 +1116,49 @@ mod scm {
     }
 
     #[test]
+    fn a_binary_only_the_installing_user_can_read_is_refused_before_anything_is_registered() {
+        let dir = TempDir::new().unwrap();
+        let binary = dir.path().join("locate64.exe");
+        std::fs::write(&binary, "x").unwrap();
+        // like a binary in a user's profile: no access for Users
+        let user = std::env::var("USERNAME").unwrap();
+        let icacls = Command::new("icacls.exe")
+            .arg(&binary)
+            .args(["/inheritance:r", "/grant:r"])
+            .arg(format!("{user}:F"))
+            .output()
+            .unwrap();
+        assert!(icacls.status.success(), "{}", stdout(&icacls));
+        let root = dir.path().join("root");
+        let seed = dir.path().join("seed.toml");
+        let data = dir.path().join("data");
+        let out = locate64(&[
+            "--config",
+            seed.to_str().unwrap(),
+            "--data-dir",
+            data.to_str().unwrap(),
+            "service",
+            "--name",
+            NAME,
+            "--backend",
+            "scm",
+            "--elevated",
+            "true",
+            "--root",
+            root.to_str().unwrap(),
+            "install",
+            "--check-binary",
+            binary.to_str().unwrap(),
+        ]);
+        assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+        let err = stderr(&out);
+        assert!(err.contains(&binary.display().to_string()), "{err}");
+        assert!(err.contains("cannot read and execute"), "{err}");
+        assert!(!root.exists() && !data.exists() && !seed.exists());
+        assert!(stdout(&service(&[], &["status"])).contains("not installed"));
+    }
+
+    #[test]
     fn serve_windows_service_from_a_console_explains_itself() {
         let out = locate64(&["serve", "--windows-service"]);
         assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
@@ -1181,10 +1237,22 @@ mod scm {
     }
 
     /// Runs only with `LOCATE64_TEST_WINDOWS_SERVICE=1` in an elevated shell. The
-    /// test binary must not be under a user profile (a `target` directory in
+    /// test binary must not be under a user profile (install refuses it; a `target` directory in
     /// `C:\Users\<you>` is): the virtual account `NT SERVICE\<name>` cannot read the
     /// binary there and the Service would not start. The Windows CI runner's
     /// workspace is outside any profile.
+    ///
+    /// To run it locally, from an elevated PowerShell (Run as administrator), with the
+    /// build output outside any profile:
+    ///
+    /// ```text
+    /// $env:LOCATE64_TEST_WINDOWS_SERVICE = "1"
+    /// $env:CARGO_TARGET_DIR = "C:\locate64-target"
+    /// cargo test -p locate64-cli --test integration install_run_stop_and_remove_against_the_real_service_control_manager
+    /// ```
+    ///
+    /// It installs, stops and removes services named `l64test-scm-<pid>` and deletes
+    /// leftovers of a killed earlier run; it changes nothing else on the machine.
     #[test]
     fn install_run_stop_and_remove_against_the_real_service_control_manager() {
         if std::env::var_os("LOCATE64_TEST_WINDOWS_SERVICE").is_none_or(|v| v != "1") {
@@ -1220,6 +1288,28 @@ mod scm {
         let out = run(&["install"]);
         assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
         crate::cli::until("/healthz answers", || healthz_answers(&addr));
+        // install waited for /healthz and printed the URL and the one-time setup token
+        let text = stdout(&out);
+        assert!(text.contains(&format!("url: http://{addr}")), "{text}");
+        let token = text
+            .lines()
+            .find_map(|l| l.strip_prefix("setup token: "))
+            .unwrap_or_else(|| panic!("install prints the setup token: {text}"));
+        assert!(!token.trim().is_empty(), "{text}");
+
+        // a reinstall leaves the seed file byte for byte as it is and reports no change
+        let seed_before = std::fs::read(&seed).unwrap();
+        let again = run(&["install"]);
+        assert_eq!(again.status.code(), Some(0), "{}", stderr(&again));
+        assert_eq!(std::fs::read(&seed).unwrap(), seed_before);
+        assert!(
+            stdout(&again).contains("Service definition unchanged"),
+            "{}",
+            stdout(&again)
+        );
+        crate::cli::until("/healthz answers after the reinstall", || {
+            healthz_answers(&addr)
+        });
 
         let status = stdout(&run(&["status"]));
         assert!(status.contains("running: yes"), "{status}");

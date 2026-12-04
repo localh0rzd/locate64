@@ -114,9 +114,10 @@ pub(crate) trait ServiceManager {
     /// when the plan has one.
     fn render(&self, plan: &InstallPlan) -> Vec<Rendered>;
     fn install(&self, plan: &InstallPlan) -> Result<(), Failure>;
-    /// The Service's log, for the first-run step; `None` while the backend
+    /// The Service's log, for the first-run step, opened before `install` runs
+    /// (so a backend can note where the log ends now); `None` while the backend
     /// does not support reading it.
-    fn service_log(&self) -> Option<Box<dyn ServiceLog + '_>> {
+    fn service_log(&self, _plan: &InstallPlan) -> Option<Box<dyn ServiceLog + '_>> {
         None
     }
     fn remove(&self) -> Result<Option<Kept>, Failure>;
@@ -276,6 +277,7 @@ fn run_install(
         install.check_binary.as_deref().unwrap_or(&exe),
         install.group.as_deref(),
     )?;
+    let log = manager.service_log(&plan);
     let before = manager.installed_definition()?;
     let started = std::time::SystemTime::now();
     manager.install(&plan)?;
@@ -292,7 +294,7 @@ fn run_install(
             manager.on_disk(&plan.data_dir).display()
         )
     })?;
-    match manager.service_log() {
+    match log {
         Some(log) if install.wait_seconds > 0 => print_first_run(
             manager,
             &plan,
@@ -329,9 +331,9 @@ fn check_group_name(manager: &dyn ServiceManager, group: Option<&str>) -> Result
 fn report_changes(o: &mut dyn std::io::Write, before: &str, after: &str) -> std::io::Result<()> {
     let changes = changed_lines(before, after);
     if changes.is_empty() {
-        return writeln!(o, "unit unchanged");
+        return writeln!(o, "Service definition unchanged");
     }
-    writeln!(o, "unit changed:")?;
+    writeln!(o, "Service definition changed:")?;
     for line in changes {
         writeln!(o, "{line}")?;
     }
@@ -921,7 +923,7 @@ impl ServiceManager for Systemd {
         Ok(())
     }
 
-    fn service_log(&self) -> Option<Box<dyn ServiceLog + '_>> {
+    fn service_log(&self, _plan: &InstallPlan) -> Option<Box<dyn ServiceLog + '_>> {
         Some(Box::new(Journal {
             unit: self.unit_name(),
         }))

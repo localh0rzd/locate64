@@ -40,21 +40,25 @@ fn warn_line(line: &str) {
     let _ = writeln!(std::io::stderr(), "{line}");
 }
 
+/// `YYYY-MM-DDTHH:MM:SSZ` in UTC: the stamp that starts each log line, which
+/// sorts as text.
+pub(crate) fn utc_stamp(secs: i64) -> String {
+    let t = locate64_core::civil_from_unix(secs);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        t.year, t.month, t.day, t.hour, t.minute, t.second
+    )
+}
+
 /// One line `<UTC time> <result>`, newlines in `result` flattened.
 pub(crate) fn append_log_line(log: &std::path::Path, result: &str) -> Result<(), Failure> {
     use std::io::Write;
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
-    let t = locate64_core::civil_from_unix(secs);
     let line = format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z {}\n",
-        t.year,
-        t.month,
-        t.day,
-        t.hour,
-        t.minute,
-        t.second,
+        "{} {}\n",
+        utc_stamp(secs),
         result.replace(['\n', '\r'], " ")
     );
     if let Some(dir) = log.parent() {

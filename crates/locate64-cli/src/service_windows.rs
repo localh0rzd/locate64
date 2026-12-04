@@ -6,8 +6,8 @@
 //! automatically and is restarted by the SCM after a failure.
 //!
 //! `install` also creates the starter seed file and restricts the access to the
-//! data directory and the seed file (server-service/06 took that over from 07;
-//! the binary readability check and the first-run output are still 07's).
+//! data directory and the seed file (server-service/06 took that over from 07);
+//! it refuses a binary the Service account cannot run, and reads `serve.log` for the first-run output.
 use crate::cli::ServeArgs;
 use crate::serve_cmd::{StopSource, file_log, serve};
 use crate::service_cmd::{InstallPlan, Kept, Rendered, ServiceManager, ServiceStatus, below};
@@ -21,23 +21,25 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, ERROR_FAILED_SERVICE_CONTROLLER_CONNECT,
     ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_DOES_NOT_EXIST,
     ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_SPECIFIC_ERROR,
-    GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    GENERIC_ALL, GENERIC_EXECUTE, GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
-    SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    GetNamedSecurityInfoW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
-    GetTokenInformation, LookupAccountNameW, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_ELEVATION, TOKEN_QUERY,
-    TOKEN_USER, TokenElevation, TokenUser,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+    DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetSecurityDescriptorDacl,
+    GetSecurityDescriptorOwner, GetTokenInformation, INHERIT_ONLY_ACE, LookupAccountNameW,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
-    WRITE_OWNER,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_EXECUTE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE,
+    FILE_GENERIC_READ, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::EventLog::{
     DeregisterEventSource, EVENTLOG_ERROR_TYPE, EVENTLOG_INFORMATION_TYPE, RegisterEventSourceW,
@@ -48,6 +50,10 @@ use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegSetValueExW,
 };
 use windows_sys::Win32::System::Services::*;
+use windows_sys::Win32::System::SystemServices::{
+    ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, ACCESS_DENIED_CALLBACK_ACE_TYPE,
+    ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE, ACCESS_DENIED_OBJECT_ACE_TYPE,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// The service name the dispatcher table needs; with one service per process
@@ -265,8 +271,8 @@ fn query_status(service: &Sc) -> Result<SERVICE_STATUS_PROCESS, Failure> {
     }
 }
 
-/// The start type and the image path.
-fn query_config(service: &Sc) -> Result<(u32, String), Failure> {
+/// The start type, the image path and the account.
+fn query_config(service: &Sc) -> Result<(u32, String, String), Failure> {
     let mut needed = 0;
     // SAFETY: the first call only asks for the size.
     unsafe { QueryServiceConfigW(service.0, std::ptr::null_mut(), 0, &mut needed) };
@@ -279,13 +285,18 @@ fn query_config(service: &Sc) -> Result<(u32, String), Failure> {
         return Err(last_failure("cannot read the service configuration"));
     }
     // SAFETY: the call filled the structure; its strings point into `buf`.
-    let (start, image) = unsafe { ((*config).dwStartType, from_wide((*config).lpBinaryPathName)) };
-    Ok((start, image))
+    let (start, image, account) = unsafe {
+        (
+            (*config).dwStartType,
+            from_wide((*config).lpBinaryPathName),
+            from_wide((*config).lpServiceStartName),
+        )
+    };
+    Ok((start, image, account))
 }
 
-/// The most a stop may take overall: the pre-shutdown timeout set at install (the
-/// shutdown grace plus a margin), or the default grace's budget, plus a margin.
-fn stop_limit(service: &Sc) -> Duration {
+/// The pre-shutdown timeout in ms, `None` when the SCM cannot say.
+fn query_preshutdown(service: &Sc) -> Option<u32> {
     let mut needed = 0;
     let mut info = SERVICE_PRESHUTDOWN_INFO {
         dwPreshutdownTimeout: 0,
@@ -300,11 +311,61 @@ fn stop_limit(service: &Sc) -> Duration {
             &mut needed,
         )
     };
-    let budget = if ok != 0 {
-        Duration::from_millis(info.dwPreshutdownTimeout.into())
-    } else {
-        shutdown_budget(Duration::from_secs(10))
+    (ok != 0).then_some(info.dwPreshutdownTimeout)
+}
+
+/// The reset period and the failure actions (type, delay in ms), `None` when
+/// the SCM cannot say.
+fn query_failure_actions(service: &Sc) -> Option<FailureActions> {
+    let mut needed = 0;
+    // SAFETY: the first call only asks for the size.
+    unsafe {
+        QueryServiceConfig2W(
+            service.0,
+            SERVICE_CONFIG_FAILURE_ACTIONS,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        )
     };
+    // u64 elements keep the buffer aligned for SERVICE_FAILURE_ACTIONSW
+    let mut buf = vec![0u64; (needed as usize).div_ceil(8).max(1)];
+    // SAFETY: `buf` holds at least `needed` bytes.
+    let ok = unsafe {
+        QueryServiceConfig2W(
+            service.0,
+            SERVICE_CONFIG_FAILURE_ACTIONS,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * 8) as u32,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let config = buf.as_ptr().cast::<SERVICE_FAILURE_ACTIONSW>();
+    // SAFETY: the call filled the structure; the actions point into `buf`.
+    unsafe {
+        let count = (*config).cActions as usize;
+        let actions = if count == 0 || (*config).lpsaActions.is_null() {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts((*config).lpsaActions, count)
+        };
+        Some(FailureActions {
+            reset_secs: (*config).dwResetPeriod,
+            actions: actions.iter().map(|a| (a.Type, a.Delay)).collect(),
+        })
+    }
+}
+
+/// The most a stop may take overall: the pre-shutdown timeout set at install (the
+/// shutdown grace plus a margin), or the default grace's budget, plus a margin.
+fn stop_limit(service: &Sc) -> Duration {
+    let budget = query_preshutdown(service).map_or_else(
+        || shutdown_budget(Duration::from_secs(10)),
+        |ms| Duration::from_millis(ms.into()),
+    );
     budget + STOP_PATIENCE
 }
 
@@ -503,6 +564,7 @@ fn start_name(start_type: u32) -> &'static str {
     match start_type {
         SERVICE_AUTO_START => "automatic",
         SERVICE_DEMAND_START => "manual",
+        SERVICE_DISABLED => "disabled",
         _ => "other",
     }
 }
@@ -543,13 +605,26 @@ impl ServiceDefinition {
         }
     }
 
+    /// What `install` registers, as `registered` reads it back.
+    fn registration(&self) -> Registration {
+        Registration {
+            account: self.account.clone(),
+            start_type: self.start_type,
+            image_path: self.image_path.clone(),
+            preshutdown_ms: Some(self.preshutdown_ms),
+            failure: Some(FailureActions {
+                reset_secs: self.reset_period_secs,
+                actions: self
+                    .restart_delays_ms
+                    .iter()
+                    .map(|ms| (SC_ACTION_RESTART, *ms))
+                    .collect(),
+            }),
+        }
+    }
+
     /// What `--dry-run` prints for the registration.
     fn describe(&self) -> String {
-        let delays: Vec<String> = self
-            .restart_delays_ms
-            .iter()
-            .map(|ms| format!("{} s", ms / 1000))
-            .collect();
         format!(
             "name: {name}\n\
              display name: {display}\n\
@@ -563,12 +638,100 @@ impl ServiceDefinition {
             name = self.name,
             display = self.display_name,
             account = self.account,
-            delays = delays.join(", "),
+            delays = delays_text(&self.restart_delays_ms),
             reset = self.reset_period_secs / 3600,
             pre = self.preshutdown_ms / 1000,
             note = self.grace_note.unwrap_or(""),
             start = start_name(self.start_type),
             image = self.image_path,
+        )
+    }
+}
+
+/// What the SCM keeps of the registration that `install` sets from the plan, as
+/// a reinstall compares it before and after.
+struct Registration {
+    account: String,
+    start_type: u32,
+    image_path: String,
+    /// `None` when the SCM could not be asked.
+    preshutdown_ms: Option<u32>,
+    /// `None` when the SCM could not be asked.
+    failure: Option<FailureActions>,
+}
+
+/// The failure actions of a Service: what the SCM does after each failure.
+#[derive(Debug, Clone, PartialEq)]
+struct FailureActions {
+    /// After this long without a failure the failure count starts again.
+    reset_secs: u32,
+    /// Each action's type (`SC_ACTION_*`) and its delay in ms.
+    actions: Vec<(i32, u32)>,
+}
+
+/// An action type by name.
+fn action_name(kind: i32) -> String {
+    match kind {
+        SC_ACTION_NONE => "none".into(),
+        SC_ACTION_RESTART => "restart".into(),
+        SC_ACTION_REBOOT => "reboot".into(),
+        SC_ACTION_RUN_COMMAND => "run command".into(),
+        other => format!("action type {other}"),
+    }
+}
+
+impl FailureActions {
+    /// `restart after 5 s, 5 s, 30 s (the count resets after 24 h)`; actions that
+    /// are not all restarts are listed one by one with their names.
+    fn text(&self) -> String {
+        let what = if self.actions.is_empty() {
+            "nothing".to_string()
+        } else if self
+            .actions
+            .iter()
+            .all(|(kind, _)| *kind == SC_ACTION_RESTART)
+        {
+            let delays: Vec<u32> = self.actions.iter().map(|(_, ms)| *ms).collect();
+            format!("restart after {}", delays_text(&delays))
+        } else {
+            let each: Vec<String> = self
+                .actions
+                .iter()
+                .map(|(kind, ms)| format!("{} after {} s", action_name(*kind), ms / 1000))
+                .collect();
+            each.join(", ")
+        };
+        format!(
+            "{what} (the count resets after {} h)",
+            self.reset_secs / 3600
+        )
+    }
+}
+
+/// `5 s, 5 s, 30 s`, how `describe` lists the delays.
+fn delays_text(delays_ms: &[u32]) -> String {
+    let delays: Vec<String> = delays_ms
+        .iter()
+        .map(|ms| format!("{} s", ms / 1000))
+        .collect();
+    delays.join(", ")
+}
+
+impl Registration {
+    /// One setting per line, worded as `describe` words them.
+    fn text(&self) -> String {
+        let failure = self
+            .failure
+            .as_ref()
+            .map_or_else(|| "unknown".to_string(), FailureActions::text);
+        let shutdown = self.preshutdown_ms.map_or("unknown".to_string(), |ms| {
+            format!("the Service gets {} s to stop", ms / 1000)
+        });
+        format!(
+            "account: {}\nstart: {}\non failure: {failure}\nsystem shutdown: {shutdown}\nimage path: {}",
+            self.account,
+            start_name(self.start_type),
+            self.image_path
         )
     }
 }
@@ -997,6 +1160,186 @@ fn apply_access(
     Ok(())
 }
 
+/// The groups the token of a Service holds besides its own account: its rights
+/// are those of all of these together.
+const SERVICE_TOKEN_GROUPS: [&str; 7] = [
+    "S-1-1-0",      // Everyone
+    "S-1-5-32-545", // Users
+    "S-1-5-11",     // Authenticated Users
+    "S-1-5-6",      // SERVICE
+    "S-1-5-80-0",   // ALL SERVICES
+    "S-1-2-0",      // LOCAL
+    "S-1-5-15",     // This Organization
+];
+
+/// One access control entry that allows or denies `mask` to `sid`.
+#[derive(Debug, PartialEq)]
+struct Ace {
+    allow: bool,
+    sid: String,
+    mask: u32,
+}
+
+/// How an access control entry of a given type counts for the binary check.
+#[derive(Debug, PartialEq)]
+enum AceKind {
+    Allow,
+    Deny,
+    /// An object-specific deny: its effect cannot be told here.
+    Unevaluable,
+    /// An allow that is conditional or object-specific: counts for nothing.
+    Ignored,
+}
+
+fn ace_kind(ace_type: u32) -> AceKind {
+    match ace_type {
+        ACCESS_ALLOWED_ACE_TYPE => AceKind::Allow,
+        // a deny with a condition may apply: counted as applying
+        ACCESS_DENIED_ACE_TYPE | ACCESS_DENIED_CALLBACK_ACE_TYPE => AceKind::Deny,
+        ACCESS_DENIED_OBJECT_ACE_TYPE | ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE => {
+            AceKind::Unevaluable
+        }
+        _ => AceKind::Ignored,
+    }
+}
+
+/// The file rights a generic one stands for.
+fn specific_rights(mask: u32) -> u32 {
+    let mut out = mask;
+    if mask & GENERIC_ALL != 0 {
+        out |= FILE_ALL_ACCESS;
+    }
+    if mask & GENERIC_READ != 0 {
+        out |= FILE_GENERIC_READ;
+    }
+    if mask & GENERIC_EXECUTE != 0 {
+        out |= FILE_GENERIC_EXECUTE;
+    }
+    out
+}
+
+/// Whether a token holding `token_sids` is granted all of `need` by `aces`,
+/// which are taken in order as the system does: a right that an entry for the
+/// token denies before any entry for the token allows it is lost.
+fn access_granted(aces: &[Ace], token_sids: &[String], need: u32) -> bool {
+    let mut remaining = need;
+    for ace in aces.iter().filter(|a| token_sids.contains(&a.sid)) {
+        let mask = specific_rights(ace.mask);
+        if ace.allow {
+            remaining &= !mask;
+            if remaining == 0 {
+                return true;
+            }
+        } else if mask & remaining != 0 {
+            return false;
+        }
+    }
+    false
+}
+
+/// The entries of `dacl` that apply to the file itself, in order.
+fn aces_of(dacl: *mut ACL) -> Result<Vec<Ace>, Failure> {
+    let mut info = ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    // SAFETY: `dacl` is a valid ACL; `info` has the size the class needs.
+    let ok = unsafe {
+        GetAclInformation(
+            dacl,
+            (&raw mut info).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    };
+    if ok == 0 {
+        return Err(last_failure("cannot read the access rights of the binary"));
+    }
+    let mut aces = Vec::new();
+    for index in 0..info.AceCount {
+        let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: `index` is below the ACE count.
+        if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+            return Err(last_failure("cannot read the access rights of the binary"));
+        }
+        // SAFETY: every ACE starts with an ACE_HEADER.
+        let header = unsafe { *ace.cast::<ACE_HEADER>() };
+        // an entry only for what is created below the path does not apply to it
+        if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
+            continue;
+        }
+        let allow = match ace_kind(u32::from(header.AceType)) {
+            AceKind::Allow => true,
+            AceKind::Deny => false,
+            AceKind::Unevaluable => {
+                return Err(Failure(
+                    "the access rights of the binary could not be evaluated: its ACL holds an \
+                     object-specific deny entry"
+                        .into(),
+                ));
+            }
+            AceKind::Ignored => continue,
+        };
+        // SAFETY: allow and deny entries have the same layout; the SID follows the mask.
+        let (mask, sid) = unsafe {
+            let a = ace.cast::<ACCESS_ALLOWED_ACE>();
+            (
+                (*a).Mask,
+                (&raw mut (*a).SidStart).cast::<core::ffi::c_void>(),
+            )
+        };
+        aces.push(Ace {
+            allow,
+            sid: sid_to_string(sid)?,
+            mask,
+        });
+    }
+    Ok(aces)
+}
+
+/// Whether `NT SERVICE\<name>`, with the groups of a Service's token, can read
+/// and execute `binary` (process creation also opens it with SYNCHRONIZE). (Directories above it need no check: services hold the
+/// bypass-traverse privilege.)
+fn service_can_run(binary: &Path, account: &str) -> Result<bool, Failure> {
+    let path = wide(&binary.display().to_string());
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: the path is NUL-terminated; the out-pointers are valid.
+    let code = unsafe {
+        GetNamedSecurityInfoW(
+            path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if code != 0 {
+        return Err(os_failure(
+            &format!("cannot read the access rights of {}", binary.display()),
+            code,
+        ));
+    }
+    let _free = LocalMem(descriptor);
+    if dacl.is_null() {
+        // no DACL: everyone has full access
+        return Ok(true);
+    }
+    let mut sids: Vec<String> = SERVICE_TOKEN_GROUPS.iter().map(|s| s.to_string()).collect();
+    // before the first install the SID does not exist, so no entry can name it:
+    // leaving it out then loses nothing
+    sids.extend(account_sid(account).ok());
+    Ok(access_granted(
+        &aces_of(dacl)?,
+        &sids,
+        FILE_READ_DATA | FILE_EXECUTE | SYNCHRONIZE,
+    ))
+}
+
 // ---- the backend ----------------------------------------------------------
 
 pub struct Scm {
@@ -1024,6 +1367,24 @@ impl Scm {
     fn new_seed_dir(&self, plan: &InstallPlan) -> Option<PathBuf> {
         let dir = plan.seed.parent()?;
         (!dir.starts_with(&plan.data_dir) && !self.on_disk(dir).exists()).then(|| dir.to_path_buf())
+    }
+
+    /// What the installed Service is registered with, `None` when it is not
+    /// installed.
+    fn registered(&self) -> Result<Option<Registration>, Failure> {
+        let manager = open_manager(SC_MANAGER_CONNECT)?;
+        let access = SERVICE_QUERY_CONFIG;
+        let Some(service) = open_service(&manager, &self.name, access)? else {
+            return Ok(None);
+        };
+        let (start_type, image_path, account) = query_config(&service)?;
+        Ok(Some(Registration {
+            account,
+            start_type,
+            image_path,
+            preshutdown_ms: query_preshutdown(&service),
+            failure: query_failure_actions(&service),
+        }))
     }
 
     fn definition(&self, plan: &InstallPlan) -> ServiceDefinition {
@@ -1077,6 +1438,44 @@ impl ServiceManager for Scm {
     fn seed_notes(&self) -> &'static str {
         "# A change to `shutdown_grace_seconds` reaches the system's shutdown timeout for\n\
          # the Service only after `locate64 service install` is run again.\n"
+    }
+
+    fn check_binary(&self, binary: &Path, _group: Option<&str>) -> Result<(), Failure> {
+        let absolute = std::path::absolute(binary)?;
+        if !absolute.is_file() {
+            return Err(Failure(format!(
+                "the binary {} is not a file the Service could run",
+                binary.display()
+            )));
+        }
+        let account = format!(r"NT SERVICE\{}", self.name);
+        if service_can_run(&absolute, &account)? {
+            return Ok(());
+        }
+        Err(Failure(format!(
+            "the Service runs as {account}, which cannot read and execute {}: its access rights \
+             do not give Users (or the Service) read and execute; install the binary in a \
+             machine-wide location such as C:\\Program Files\\locate64 and run `service install` \
+             from there (a per-user install, such as Scoop's, is not readable by the Service)",
+            binary.display()
+        )))
+    }
+
+    fn installed_definition(&self) -> Result<Option<String>, Failure> {
+        Ok(self.registered()?.map(|r| r.text()))
+    }
+
+    fn definition_text(&self, plan: &InstallPlan) -> Option<String> {
+        Some(self.definition(plan).registration().text())
+    }
+
+    fn service_log(
+        &self,
+        plan: &InstallPlan,
+    ) -> Option<Box<dyn crate::service_first_run::ServiceLog + '_>> {
+        Some(Box::new(ServeLog::open(log_path(
+            &self.on_disk(&plan.data_dir),
+        ))))
     }
 
     fn render(&self, plan: &InstallPlan) -> Vec<Rendered> {
@@ -1217,7 +1616,7 @@ impl ServiceManager for Scm {
             return Ok(None);
         };
         let facts = query_config(&service)
-            .map(|(_, image)| parse_image_path(&image))
+            .map(|(_, image, _)| parse_image_path(&image))
             .ok();
         // a Service that will not stop is still deleted: it goes away once it stops
         if let Err(Failure(why)) = stop_service(&service, &self.name, stop_limit(&service)) {
@@ -1245,7 +1644,7 @@ impl ServiceManager for Scm {
             return Ok(None);
         };
         let state = query_status(&service)?.dwCurrentState;
-        let (start, image) = query_config(&service)?;
+        let (start, image, _) = query_config(&service)?;
         let facts = parse_image_path(&image);
         Ok(Some(ServiceStatus {
             running: Some(state == SERVICE_RUNNING),
@@ -1723,6 +2122,76 @@ fn log_path(data_dir: &Path) -> PathBuf {
     data_dir.join("serve.log")
 }
 
+/// The Service's `serve.log`, for the first-run step of `install`. Its lines
+/// start with a UTC stamp of whole seconds, which sorts as text.
+struct ServeLog {
+    path: PathBuf,
+    /// How long the file was before `install` started the Service: what is
+    /// before it is not read again.
+    offset: u64,
+}
+
+/// How much of the end of the log `tail` reads at most.
+const TAIL_BYTES: u64 = 16 * 1024;
+
+impl ServeLog {
+    /// The log as it is now (empty or absent: from the start).
+    fn open(path: PathBuf) -> ServeLog {
+        let offset = std::fs::metadata(&path).map_or(0, |m| m.len());
+        ServeLog { path, offset }
+    }
+
+    /// The bytes from `from` to the end, as text.
+    fn read_from(&self, from: u64) -> Result<String, String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let fail = |e: std::io::Error| format!("cannot read {}: {e}", self.path.display());
+        let mut file = std::fs::File::open(&self.path).map_err(fail)?;
+        let len = file.metadata().map_err(fail)?.len();
+        // a log that shrank was replaced: read it all
+        let from = if from > len { 0 } else { from };
+        file.seek(SeekFrom::Start(from)).map_err(fail)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(fail)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+impl crate::service_first_run::ServiceLog for ServeLog {
+    fn since(&self, started: std::time::SystemTime) -> Result<String, String> {
+        let secs = started
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let from = crate::update_cmd::utc_stamp(secs);
+        let text = self.read_from(self.offset)?;
+        Ok(text
+            .split_inclusive('\n')
+            .filter(|line| {
+                line.get(..from.len())
+                    .is_some_and(|stamp| stamp >= from.as_str())
+            })
+            .collect())
+    }
+
+    fn tail(&self, lines: usize) -> Result<String, String> {
+        let len = std::fs::metadata(&self.path)
+            .map_err(|e| format!("cannot read {}: {e}", self.path.display()))?
+            .len();
+        let from = len.saturating_sub(TAIL_BYTES);
+        let text = self.read_from(from)?;
+        // a cut in the middle of a line leaves a partial first line
+        let text = match from {
+            0 => text.as_str(),
+            _ => text.split_once('\n').map_or("", |(_, rest)| rest),
+        };
+        let all: Vec<&str> = text.split_inclusive('\n').collect();
+        Ok(all[all.len().saturating_sub(lines)..].concat())
+    }
+
+    fn show_hint(&self) -> String {
+        self.path.display().to_string()
+    }
+}
+
 fn run_server(name: &str, args: &RuntimeArgs, stop: &Arc<StopSignal>) -> Result<(), Failure> {
     let mut options = crate::serve_cmd::options_for_serving(
         args.config.as_deref(),
@@ -2075,5 +2544,308 @@ mod tests {
         assert_eq!(transition_of(SERVICE_STOP_PENDING), Some("stopping"));
         assert_eq!(transition_of(SERVICE_RUNNING), None);
         assert_eq!(transition_of(SERVICE_STOPPED), None);
+    }
+
+    fn plan(exe: &str) -> InstallPlan {
+        InstallPlan {
+            exe: exe.into(),
+            seed: r"C:\ProgramData\locate64\seed.toml".into(),
+            data_dir: r"C:\ProgramData\locate64".into(),
+            starter_seed: None,
+            group: None,
+        }
+    }
+
+    #[test]
+    fn the_definition_text_changes_with_the_binary_and_matches_what_is_read_back() {
+        let scm = Scm::new(None, "l64test-unit-text");
+        let old = scm.definition_text(&plan(r"C:\old\locate64.exe")).unwrap();
+        let new = scm.definition_text(&plan(r"C:\new\locate64.exe")).unwrap();
+        assert!(old.contains("start: automatic"), "{old}");
+        assert!(old.contains(r"C:\old\locate64.exe"), "{old}");
+        assert_ne!(old, new);
+        // what the SCM returns for an installed service is rendered the same way
+        let image = render_image_path(
+            r"C:\old\locate64.exe",
+            Path::new(r"C:\ProgramData\locate64\seed.toml"),
+            Path::new(r"C:\ProgramData\locate64"),
+        );
+        let read_back = Registration {
+            account: r"NT SERVICE\l64test-unit-text".into(),
+            start_type: SERVICE_AUTO_START,
+            image_path: image,
+            preshutdown_ms: Some(30_000),
+            failure: Some(FailureActions {
+                reset_secs: RESET_PERIOD_SECS,
+                actions: RESTART_DELAYS_MS
+                    .iter()
+                    .map(|ms| (SC_ACTION_RESTART, *ms))
+                    .collect(),
+            }),
+        };
+        assert_eq!(read_back.text(), old);
+    }
+
+    #[test]
+    fn a_changed_shutdown_grace_account_or_failure_action_changes_the_text() {
+        let scm = Scm::new(None, "l64test-unit-text");
+        let dir = tempfile::TempDir::new().unwrap();
+        let seed = dir.path().join("seed.toml");
+        let mut p = plan(r"C:\old\locate64.exe");
+        p.seed = seed.clone();
+        std::fs::write(&seed, "shutdown_grace_seconds = 10\n").unwrap();
+        let before = scm.definition_text(&p).unwrap();
+        assert!(before.contains("the Service gets 30 s to stop"), "{before}");
+        std::fs::write(&seed, "shutdown_grace_seconds = 60\n").unwrap();
+        let after = scm.definition_text(&p).unwrap();
+        assert!(after.contains("the Service gets 80 s to stop"), "{after}");
+        let mut other = scm.definition(&p).registration();
+        other.account = r"NT SERVICE\other".into();
+        assert_ne!(other.text(), after);
+        let mut other = scm.definition(&p).registration();
+        other.failure = Some(FailureActions {
+            reset_secs: RESET_PERIOD_SECS,
+            actions: vec![(SC_ACTION_NONE, 0)],
+        });
+        assert_ne!(other.text(), after);
+    }
+
+    /// A file whose access rights are only the entries `icacls_args` give (no
+    /// inheritance), for the binary check.
+    fn file_with_rights(dir: &Path, icacls_args: &[&str]) -> PathBuf {
+        let file = dir.join("locate64.exe");
+        std::fs::write(&file, "x").unwrap();
+        let out = std::process::Command::new("icacls.exe")
+            .arg(&file)
+            .arg("/inheritance:r")
+            .args(icacls_args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        file
+    }
+
+    #[test]
+    fn a_deny_for_users_cannot_be_cancelled_by_an_allow_for_everyone() {
+        // the DACL is (D;;FRFX;;;BU)(A;;FRFX;;;WD): Users are denied first
+        let dir = tempfile::TempDir::new().unwrap();
+        let user = std::env::var("USERNAME").unwrap();
+        let file = file_with_rights(
+            dir.path(),
+            &[
+                "/grant:r",
+                &format!("{user}:F"),
+                "/grant",
+                "*S-1-1-0:(RX)",
+                "/deny",
+                "*S-1-5-32-545:(RX)",
+            ],
+        );
+        let scm = Scm::new(None, "l64test-unit-bin");
+        assert!(scm.check_binary(&file, None).is_err());
+    }
+
+    #[test]
+    fn an_allow_for_a_group_of_the_services_token_is_enough() {
+        // SERVICE is in the token, and neither Users nor Everyone is named
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = file_with_rights(dir.path(), &["/grant:r", "*S-1-5-6:(RX)"]);
+        let scm = Scm::new(None, "l64test-unit-bin");
+        assert!(scm.check_binary(&file, None).is_ok());
+    }
+
+    fn ace(allow: bool, sid: &str, mask: u32) -> Ace {
+        Ace {
+            allow,
+            sid: sid.into(),
+            mask,
+        }
+    }
+
+    #[test]
+    fn entries_are_taken_in_order_and_rights_add_up_across_groups() {
+        let token: Vec<String> = ["S-1-1-0", "S-1-5-32-545"].map(String::from).to_vec();
+        let (read, exec) = (FILE_READ_DATA, FILE_EXECUTE);
+        let need = read | exec;
+        // read from one group, execute from another
+        let split = [ace(true, "S-1-1-0", read), ace(true, "S-1-5-32-545", exec)];
+        assert!(access_granted(&split, &token, need));
+        // a deny first wins, a deny after the allows does not
+        let deny_first = [ace(false, "S-1-5-32-545", exec), ace(true, "S-1-1-0", need)];
+        assert!(!access_granted(&deny_first, &token, need));
+        let deny_last = [ace(true, "S-1-1-0", need), ace(false, "S-1-5-32-545", exec)];
+        assert!(access_granted(&deny_last, &token, need));
+        // entries for accounts that are not in the token do not count
+        assert!(!access_granted(
+            &[ace(true, "S-1-5-21-1", need)],
+            &token,
+            need
+        ));
+        // a generic right counts as its file rights
+        assert!(access_granted(
+            &[ace(true, "S-1-1-0", GENERIC_ALL)],
+            &token,
+            need
+        ));
+    }
+
+    #[test]
+    fn a_binary_that_users_can_read_and_execute_is_accepted() {
+        let scm = Scm::new(None, "l64test-unit-bin");
+        let cmd = PathBuf::from(std::env::var("SystemRoot").unwrap()).join(r"System32\cmd.exe");
+        assert!(scm.check_binary(&cmd, None).is_ok());
+    }
+
+    #[test]
+    fn a_missing_binary_is_refused() {
+        let scm = Scm::new(None, "l64test-unit-bin");
+        assert!(
+            scm.check_binary(Path::new(r"C:\no\such\locate64.exe"), None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_service_that_is_not_installed_has_no_installed_definition() {
+        let scm = Scm::new(None, "l64test-unit-none");
+        assert!(scm.installed_definition().ok().unwrap().is_none());
+    }
+
+    #[test]
+    fn the_serve_log_since_a_start_keeps_the_lines_stamped_at_or_after_it() {
+        use crate::service_first_run::ServiceLog;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("serve.log");
+        std::fs::write(
+            &path,
+            "2026-12-04T10:00:00Z old line\n2026-12-04T10:00:05Z first\n2026-12-04T10:01:00Z second\n",
+        )
+        .unwrap();
+        let log = ServeLog {
+            path: path.clone(),
+            offset: 0,
+        };
+        // 10:00:05.5: the stamps have whole seconds, so that second counts
+        let started = std::time::UNIX_EPOCH + Duration::from_millis(1_796_378_405_500);
+        assert_eq!(
+            log.since(started).unwrap(),
+            "2026-12-04T10:00:05Z first\n2026-12-04T10:01:00Z second\n"
+        );
+        assert_eq!(log.tail(1).unwrap(), "2026-12-04T10:01:00Z second\n");
+        assert_eq!(log.show_hint(), path.display().to_string());
+        let missing = ServeLog::open(dir.path().join("none.log"));
+        assert!(missing.since(std::time::UNIX_EPOCH).is_err());
+    }
+
+    #[test]
+    fn the_log_is_read_from_where_it_ended_before_install_and_the_tail_is_bounded() {
+        use crate::service_first_run::ServiceLog;
+        use std::io::Write;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("serve.log");
+        // a long log of earlier runs, all stamped in the far future
+        let old: String = (0..2000)
+            .map(|i| format!("2999-01-01T00:00:00Z earlier line {i}\n"))
+            .collect();
+        std::fs::write(&path, &old).unwrap();
+        let log = ServeLog::open(path.clone());
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"2999-01-01T00:00:01Z new line\n")
+            .unwrap();
+        assert_eq!(
+            log.since(std::time::UNIX_EPOCH).unwrap(),
+            "2999-01-01T00:00:01Z new line\n"
+        );
+        assert_eq!(
+            log.tail(2).unwrap(),
+            "2999-01-01T00:00:00Z earlier line 1999\n2999-01-01T00:00:01Z new line\n"
+        );
+        // asked for more lines than the bound holds: only whole lines of the end
+        let all = log.tail(100_000).unwrap();
+        assert!(all.len() as u64 <= TAIL_BYTES, "{}", all.len());
+        assert!(all.starts_with("2999-"), "{}", &all[..40]);
+        // a log that was replaced by a shorter one is read from its start
+        std::fs::write(&path, "2999-01-01T00:00:02Z fresh\n").unwrap();
+        assert_eq!(
+            log.since(std::time::UNIX_EPOCH).unwrap(),
+            "2999-01-01T00:00:02Z fresh\n"
+        );
+    }
+
+    #[test]
+    fn a_right_set_without_synchronize_is_not_enough_to_run_a_binary() {
+        let token = vec!["S-1-1-0".to_string()];
+        let without = [ace(true, "S-1-1-0", FILE_READ_DATA | FILE_EXECUTE)];
+        assert!(access_granted(
+            &without,
+            &token,
+            FILE_READ_DATA | FILE_EXECUTE
+        ));
+        assert!(!access_granted(
+            &without,
+            &token,
+            FILE_READ_DATA | FILE_EXECUTE | SYNCHRONIZE
+        ));
+        let with = [ace(
+            true,
+            "S-1-1-0",
+            FILE_READ_DATA | FILE_EXECUTE | SYNCHRONIZE,
+        )];
+        assert!(access_granted(
+            &with,
+            &token,
+            FILE_READ_DATA | FILE_EXECUTE | SYNCHRONIZE
+        ));
+    }
+
+    #[test]
+    fn a_synchronize_less_file_is_refused_by_the_check() {
+        // icacls (RX) grants read, execute and SYNCHRONIZE; (RD,X) leaves SYNCHRONIZE out
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = file_with_rights(dir.path(), &["/grant:r", "*S-1-1-0:(RD,X)"]);
+        let scm = Scm::new(None, "l64test-unit-bin");
+        assert!(scm.check_binary(&file, None).is_err());
+    }
+
+    #[test]
+    fn conditional_denies_count_and_object_denies_cannot_be_evaluated() {
+        assert_eq!(ace_kind(ACCESS_ALLOWED_ACE_TYPE), AceKind::Allow);
+        assert_eq!(ace_kind(ACCESS_DENIED_ACE_TYPE), AceKind::Deny);
+        assert_eq!(ace_kind(ACCESS_DENIED_CALLBACK_ACE_TYPE), AceKind::Deny);
+        assert_eq!(
+            ace_kind(ACCESS_DENIED_OBJECT_ACE_TYPE),
+            AceKind::Unevaluable
+        );
+        assert_eq!(
+            ace_kind(ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE),
+            AceKind::Unevaluable
+        );
+        // allow-callback (9) and allow-object (5) grant nothing that is certain
+        assert_eq!(ace_kind(9), AceKind::Ignored);
+        assert_eq!(ace_kind(5), AceKind::Ignored);
+    }
+
+    #[test]
+    fn failure_actions_name_their_types_and_the_disabled_start_is_named() {
+        let f = FailureActions {
+            reset_secs: 7200,
+            actions: vec![
+                (SC_ACTION_NONE, 0),
+                (SC_ACTION_REBOOT, 60_000),
+                (SC_ACTION_RUN_COMMAND, 0),
+            ],
+        };
+        assert_eq!(
+            f.text(),
+            "none after 0 s, reboot after 60 s, run command after 0 s (the count resets after 2 h)"
+        );
+        assert_eq!(start_name(SERVICE_DISABLED), "disabled");
     }
 }
