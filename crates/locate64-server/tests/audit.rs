@@ -589,10 +589,6 @@ async fn an_empty_user_patch_leaves_no_record() {
     assert!(h.records("user.change").is_empty());
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[tokio::test]
 async fn database_and_root_changes_are_audited() {
     let h = harness(8).await;
@@ -601,7 +597,7 @@ async fn database_and_root_changes_are_audited() {
         let (h, admin) = (&h, admin.clone());
         async move { h.send(m, p, Some(&admin), b).await }
     };
-    let root = json!({"scan_path": "/data/x", "published_path": "/x"});
+    let root = json!({"scan_path": common::root("/data/x"), "published_path": "/x"});
     let (s, v) = call(
         Method::POST,
         "/api/v1/admin/databases",
@@ -609,7 +605,7 @@ async fn database_and_root_changes_are_audited() {
     )
     .await;
     assert_eq!(s, 201, "{v}");
-    let second = json!({"scan_path": "/data/y", "published_path": "/y"});
+    let second = json!({"scan_path": common::root("/data/y"), "published_path": "/y"});
     let (s, _) = call(
         Method::POST,
         "/api/v1/admin/databases/extra/roots",
@@ -617,7 +613,7 @@ async fn database_and_root_changes_are_audited() {
     )
     .await;
     assert_eq!(s, 201);
-    let third = json!({"scan_path": "/data/z", "published_path": "/z"});
+    let third = json!({"scan_path": common::root("/data/z"), "published_path": "/z"});
     let (s, _) = call(
         Method::PUT,
         "/api/v1/admin/databases/extra/roots/1",

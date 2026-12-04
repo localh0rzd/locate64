@@ -143,10 +143,10 @@ pub fn until(what: &str, mut cond: impl FnMut() -> bool) {
     }
 }
 
-/// Makes the POSIX scan paths of a config fixture (`scan_path = "/data"`) absolute
-/// on Windows too, by putting a drive in front. Elsewhere the text is unchanged.
-/// Only the config text a test loads is changed: texts the test builds for
-/// itself, and what it asserts about paths, keep the POSIX form.
+/// Makes the POSIX scan paths of a config text (`scan_path = "/data"`) absolute
+/// on Windows too, by putting a drive in front; elsewhere the text is unchanged.
+/// Only the `scan_path` keys of a config text a test loads are rewritten. A path
+/// a test builds or asserts goes through `root`.
 pub fn portable_roots(doc: &str) -> String {
     if !cfg!(windows) {
         return doc.to_string();
@@ -157,4 +157,15 @@ pub fn portable_roots(doc: &str) -> String {
             ["scan_path = ", "scan_path="].map(move |k| (format!("{k}{q}/"), format!("{k}{q}C:/")))
         })
         .fold(doc.to_string(), |d, (from, to)| d.replace(&from, &to))
+}
+
+/// A POSIX-looking absolute path as the product spells it on this platform:
+/// unchanged elsewhere, with a drive in front on Windows (`/data` -> `C:/data`).
+/// The counterpart of `portable_roots` for what a test asserts or builds.
+pub fn root(path: &str) -> String {
+    if cfg!(windows) {
+        format!("C:{path}")
+    } else {
+        path.to_string()
+    }
 }

@@ -248,10 +248,6 @@ async fn an_environment_admin_password_works_without_setup_and_beats_the_seed_fi
     assert_eq!(s.sign_in("from-file").await.status(), 401);
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[tokio::test]
 async fn the_seed_file_alone_can_set_everything() {
     let state = tempfile::tempdir().unwrap();
@@ -261,7 +257,7 @@ async fn the_seed_file_alone_can_set_everything() {
          [[databases.shares.roots]]\nscan_path = '/mnt/a'\npublished_path = '/srv/a'\nexclude = ['*.tmp']\n",
         toml_path(&state.path().join("data"))
     );
-    let opts = ServerOptions::resolve(Some(&seed), &env(&[])).unwrap();
+    let opts = ServerOptions::resolve(Some(&common::portable_roots(&seed)), &env(&[])).unwrap();
     let s = start(opts).await.unwrap();
     assert_eq!(s.sign_in("filepw").await.status(), 200);
     assert_eq!(
@@ -271,15 +267,11 @@ async fn the_seed_file_alone_can_set_everything() {
             "transform": "und-t-und-latn-d0-ascii", "schedule": null, "remap_suggestions": [],
             "managed_by": "seed", "schedule_managed_by": null,
             "one_filesystem": false,
-            "roots": [{"scan_path": "/mnt/a", "published_path": "/srv/a", "exclude": ["*.tmp"], "global_exclude": true}],
+            "roots": [{"scan_path": common::root("/mnt/a"), "published_path": "/srv/a", "exclude": ["*.tmp"], "global_exclude": true}],
         }])
     );
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[tokio::test]
 async fn environment_variables_replace_or_override_each_seed_setting() {
     let state = tempfile::tempdir().unwrap();
@@ -293,17 +285,21 @@ async fn environment_variables_replace_or_override_each_seed_setting() {
         // replaces the roots of a file-defined database, overrides its transform
         (
             "LOCATE64_DATABASE_SHARES_ROOTS",
-            "/mnt/b=/srv/b;/mnt/c".into(),
+            format!(
+                "{}=/srv/b;{}",
+                common::root("/mnt/b"),
+                common::root("/mnt/c")
+            ),
         ),
         ("LOCATE64_DATABASE_SHARES_TRANSFORM", "none".into()),
         ("LOCATE64_DATABASE_SHARES_EXCLUDE", "*.tmp,cache".into()),
         // defines a database that is not in the file
         ("LOCATE64_DATABASES", "extra,my-db".into()),
-        ("LOCATE64_DATABASE_EXTRA_ROOTS", "/mnt/x".into()),
+        ("LOCATE64_DATABASE_EXTRA_ROOTS", common::root("/mnt/x")),
         ("LOCATE64_DATABASE_EXTRA_ONE_FILESYSTEM", "false".into()),
-        ("LOCATE64_DATABASE_MY_DB_ROOTS", "/mnt/m".into()),
+        ("LOCATE64_DATABASE_MY_DB_ROOTS", common::root("/mnt/m")),
     ]);
-    let opts = ServerOptions::resolve(Some(file), &vars).unwrap();
+    let opts = ServerOptions::resolve(Some(&common::portable_roots(file)), &vars).unwrap();
     let s = start(opts).await.unwrap();
     let dbs = s.databases("pw").await;
     let by_name = |n: &str| {
@@ -320,15 +316,24 @@ async fn environment_variables_replace_or_override_each_seed_setting() {
             "name": "shares", "transform": null, "schedule": null, "remap_suggestions": [], "one_filesystem": true,
             "managed_by": "env", "schedule_managed_by": null,
             "roots": [
-                {"scan_path": "/mnt/b", "published_path": "/srv/b", "exclude": ["*.tmp", "cache"], "global_exclude": true},
-                {"scan_path": "/mnt/c", "published_path": "/mnt/c", "exclude": ["*.tmp", "cache"], "global_exclude": true},
+                {"scan_path": common::root("/mnt/b"), "published_path": "/srv/b", "exclude": ["*.tmp", "cache"], "global_exclude": true},
+                {"scan_path": common::root("/mnt/c"), "published_path": common::root("/mnt/c"), "exclude": ["*.tmp", "cache"], "global_exclude": true},
             ],
         })
     );
-    assert_eq!(by_name("kept")["roots"][0]["scan_path"], "/mnt/k");
+    assert_eq!(
+        by_name("kept")["roots"][0]["scan_path"],
+        common::root("/mnt/k")
+    );
     assert_eq!(by_name("extra")["one_filesystem"], false);
-    assert_eq!(by_name("extra")["roots"][0]["scan_path"], "/mnt/x");
-    assert_eq!(by_name("my-db")["roots"][0]["scan_path"], "/mnt/m");
+    assert_eq!(
+        by_name("extra")["roots"][0]["scan_path"],
+        common::root("/mnt/x")
+    );
+    assert_eq!(
+        by_name("my-db")["roots"][0]["scan_path"],
+        common::root("/mnt/m")
+    );
     assert_eq!(dbs.as_array().unwrap().len(), 4);
 }
 
@@ -384,7 +389,7 @@ fn database_names_that_share_environment_variables_are_refused() {
         ("LOCATE64_DATABASES", "my_db".into()),
     ]);
     let file = "[databases.my-db]\n[[databases.my-db.roots]]\nscan_path = '/a'\n";
-    let r = ServerOptions::resolve(Some(file), &vars);
+    let r = ServerOptions::resolve(Some(&common::portable_roots(file)), &vars);
     assert_seed_error(r, "my-db", "my_db");
 }
 
@@ -530,7 +535,7 @@ fn assert_seed_error(r: Result<ServerOptions, StartError>, entity: &str, problem
 #[test]
 fn invalid_config_is_a_startup_error_naming_the_entity_and_the_problem() {
     let vars = env(&[("LOCATE64_DATA_DIR", "/tmp/x".into())]);
-    let resolve = |file: &str| ServerOptions::resolve(Some(file), &vars);
+    let resolve = |file: &str| ServerOptions::resolve(Some(&common::portable_roots(file)), &vars);
 
     // bad Root
     assert_seed_error(
@@ -572,10 +577,6 @@ fn invalid_config_is_a_startup_error_naming_the_entity_and_the_problem() {
     );
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[tokio::test]
 async fn applying_the_same_seed_twice_changes_nothing_and_edits_are_applied() {
     let state = tempfile::tempdir().unwrap();
@@ -590,26 +591,33 @@ async fn applying_the_same_seed_twice_changes_nothing_and_edits_are_applied() {
         ("LOCATE64_BIND", "127.0.0.1:0".into()),
     ]);
     let first = {
-        let s = start(ServerOptions::resolve(Some(&seed_text("/mnt/a", "pw1")), &vars).unwrap())
-            .await
-            .unwrap();
-        s.databases("pw1").await
-    };
-    let s = start(ServerOptions::resolve(Some(&seed_text("/mnt/a", "pw1")), &vars).unwrap())
+        let s = start(
+            ServerOptions::resolve(Some(&seed_text(&common::root("/mnt/a"), "pw1")), &vars)
+                .unwrap(),
+        )
         .await
         .unwrap();
+        s.databases("pw1").await
+    };
+    let s = start(
+        ServerOptions::resolve(Some(&seed_text(&common::root("/mnt/a"), "pw1")), &vars).unwrap(),
+    )
+    .await
+    .unwrap();
     assert_eq!(s.databases("pw1").await, first);
     assert_eq!(first.as_array().unwrap().len(), 1);
     drop(s);
 
     // editing the seeded entities updates them
-    let s = start(ServerOptions::resolve(Some(&seed_text("/mnt/b", "pw2")), &vars).unwrap())
-        .await
-        .unwrap();
+    let s = start(
+        ServerOptions::resolve(Some(&seed_text(&common::root("/mnt/b"), "pw2")), &vars).unwrap(),
+    )
+    .await
+    .unwrap();
     assert_eq!(s.sign_in("pw1").await.status(), 401);
     let dbs = s.databases("pw2").await;
     assert_eq!(dbs.as_array().unwrap().len(), 1);
-    assert_eq!(dbs[0]["roots"][0]["scan_path"], "/mnt/b");
+    assert_eq!(dbs[0]["roots"][0]["scan_path"], common::root("/mnt/b"));
 }
 
 #[tokio::test]
@@ -704,10 +712,6 @@ fn entry(list: &Value, name: &str) -> Value {
         .clone()
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[tokio::test]
 async fn databases_report_whether_the_seed_file_or_an_environment_variable_manages_them() {
     let state = tempfile::tempdir().unwrap();
@@ -721,9 +725,9 @@ async fn databases_report_whether_the_seed_file_or_an_environment_variable_manag
         ("LOCATE64_DATABASE_BOTH_TRANSFORM", "none".into()),
         // naming a Database the file defines does not make it env-managed
         ("LOCATE64_DATABASES", "named,envonly".into()),
-        ("LOCATE64_DATABASE_ENVONLY_ROOTS", "/mnt/e".into()),
+        ("LOCATE64_DATABASE_ENVONLY_ROOTS", common::root("/mnt/e")),
     ]);
-    let s = start(ServerOptions::resolve(Some(file), &vars).unwrap())
+    let s = start(ServerOptions::resolve(Some(&common::portable_roots(file)), &vars).unwrap())
         .await
         .unwrap();
     let token = s.token("pw").await;
@@ -731,7 +735,7 @@ async fn databases_report_whether_the_seed_file_or_an_environment_variable_manag
         .http
         .post(s.url("/api/v1/admin/databases"))
         .bearer_auth(&token)
-        .json(&json!({"name": "byhand", "roots": [{"scan_path": "/mnt/h"}]}))
+        .json(&json!({"name": "byhand", "roots": [{"scan_path": common::root("/mnt/h")}]}))
         .send()
         .await
         .unwrap();
@@ -746,10 +750,6 @@ async fn databases_report_whether_the_seed_file_or_an_environment_variable_manag
     assert_eq!(entry(&dbs, "byhand")["managed_by"], Value::Null);
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[tokio::test]
 async fn a_schedule_is_managed_only_when_the_seed_states_it() {
     let state = tempfile::tempdir().unwrap();
@@ -762,7 +762,7 @@ async fn a_schedule_is_managed_only_when_the_seed_states_it() {
         ("LOCATE64_BIND", "127.0.0.1:0".into()),
         ("LOCATE64_DATABASE_ENVTIMED_SCHEDULE", "every 1h".into()),
     ]);
-    let s = start(ServerOptions::resolve(Some(file), &vars).unwrap())
+    let s = start(ServerOptions::resolve(Some(&common::portable_roots(file)), &vars).unwrap())
         .await
         .unwrap();
     let dbs = s.databases("pw").await;
@@ -992,10 +992,6 @@ fn an_invalid_environment_pattern_stops_the_server_naming_it() {
     );
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[tokio::test]
 async fn a_seeded_root_can_opt_out_of_the_global_list() {
     let state = tempfile::tempdir().unwrap();
@@ -1003,9 +999,15 @@ async fn a_seeded_root_can_opt_out_of_the_global_list() {
         [databases.d]\n\
         [[databases.d.roots]]\nscan_path = '/mnt/a'\nglobal_exclude = false\n\
         [[databases.d.roots]]\nscan_path = '/mnt/b'\n";
-    let s = start(ServerOptions::resolve(Some(file), &exclude_vars(state.path(), &[])).unwrap())
-        .await
-        .unwrap();
+    let s = start(
+        ServerOptions::resolve(
+            Some(&common::portable_roots(file)),
+            &exclude_vars(state.path(), &[]),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
     let dbs = s.databases("pw").await;
     assert_eq!(entry(&dbs, "d")["roots"][0]["global_exclude"], false);
     assert_eq!(entry(&dbs, "d")["roots"][1]["global_exclude"], true);

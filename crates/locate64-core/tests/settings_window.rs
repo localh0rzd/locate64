@@ -22,6 +22,11 @@ scan_path = "/data/media"
 scan_path = "/home/me/docs"
 "#;
 
+/// DOC with its scan paths absolute on this platform.
+fn pdoc() -> String {
+    common::portable_roots(DOC)
+}
+
 fn window(doc: &str) -> SettingsWindow {
     SettingsWindow::new(&common::portable_roots(doc), Platform::default()).unwrap()
 }
@@ -54,10 +59,6 @@ fn names(w: &SettingsWindow) -> Vec<String> {
     w.view().databases.iter().map(|d| d.name.clone()).collect()
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn applying_a_rename_keeps_comments_order_and_unknown_keys() {
     let mut w = window(DOC);
@@ -67,7 +68,7 @@ fn applying_a_rename_keeps_comments_order_and_unknown_keys() {
     w.send(Ev::Apply);
     let text = written(&mut w);
 
-    let expected = DOC.replace("databases.media", "databases.movies");
+    let expected = pdoc().replace("databases.media", "databases.movies");
     assert_eq!(text, expected);
     assert!(Config::parse(&text).unwrap().database("movies").is_some());
     assert!(!w.view().dirty);
@@ -114,7 +115,8 @@ fn validation_reports_what_the_config_module_reports() {
     let view = w.view();
     let error = view.databases[0].error.as_ref().expect("field error");
     let Err(ConfigError::Invalid { problem, .. }) = Config::parse(
-        &DOC.replace("databases.media", "databases.\"bad name\"")
+        &pdoc()
+            .replace("databases.media", "databases.\"bad name\"")
             .replace("future_key = \"kept\"", ""),
     ) else {
         panic!("Config accepts the name");
@@ -124,10 +126,6 @@ fn validation_reports_what_the_config_module_reports() {
     assert!(!view.apply_enabled);
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn renames_can_swap_names() {
     let mut w = window(DOC);
@@ -140,7 +138,7 @@ fn renames_can_swap_names() {
     let c = Config::parse(&text).unwrap();
     assert_eq!(
         c.database("docs").unwrap().roots()[0].scan_path().to_str(),
-        Some("/data/media")
+        Some(common::root("/data/media").as_str())
     );
 }
 
@@ -180,10 +178,6 @@ scan_path = "/c"
     );
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn renaming_works_when_databases_is_an_inline_table() {
     let doc = "databases = { media = { roots = [{ scan_path = \"/m\" }] }, docs = { roots = [{ scan_path = \"/d\" }] } }\n";
@@ -197,7 +191,7 @@ fn renaming_works_when_databases_is_an_inline_table() {
         config.database("movies").unwrap().roots()[0]
             .scan_path()
             .to_str(),
-        Some("/m")
+        Some(common::root("/m").as_str())
     );
     assert!(config.database("media").is_none());
 }
@@ -316,7 +310,7 @@ fn secrets_do_not_show_in_debug_output() {
 #[test]
 fn the_token_name_includes_the_device_name_when_given() {
     let mut w = SettingsWindow::new(
-        DOC,
+        &pdoc(),
         Platform {
             device_name: Some("laptop".into()),
             ..platform(true)
@@ -331,10 +325,6 @@ fn the_token_name_includes_the_device_name_when_given() {
     assert_eq!(token_name, "locate64 (laptop)");
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn successful_sign_in_stores_the_token_in_the_keychain_and_writes_the_server_entry() {
     let mut w = with_keychain(true);
@@ -363,7 +353,10 @@ fn successful_sign_in_stores_the_token_in_the_keychain_and_writes_the_server_ent
         }
     );
     let text = config_text(&cmds);
-    assert!(text.starts_with(DOC.trim_end()), "existing text preserved");
+    assert!(
+        text.starts_with(pdoc().trim_end()),
+        "existing text preserved"
+    );
     assert!(text.contains(&format!("[servers.\"{URL}\"]")));
     assert!(text.contains("username = \"alice\""));
     assert!(text.contains("token_id = 7"));
@@ -544,10 +537,6 @@ fn connection_test_shows_reachability_version_and_user() {
     );
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn removing_a_server_asks_revokes_then_cleans_up_once_the_revoke_is_answered() {
     for keychain in [true, false] {
@@ -588,7 +577,7 @@ fn removing_a_server_asks_revokes_then_cleans_up_once_the_revoke_is_answered() {
             }
             assert_eq!(&cmds[..expected.len()], expected.as_slice());
             assert_eq!(cmds.len(), expected.len() + 1);
-            assert_eq!(config_text(&cmds), DOC);
+            assert_eq!(config_text(&cmds), pdoc());
             let view = w.view();
             assert!(view.servers.is_empty());
             assert_eq!(view.server_leaving, None);
@@ -1216,7 +1205,7 @@ fn removal_confirmation_and_sign_in_disable_the_buttons() {
 
 /// DOC as hand-edited on disk: `future_key` has a new value.
 fn edited_on_disk() -> String {
-    DOC.replace("future_key = \"kept\"", "future_key = \"changed\"")
+    pdoc().replace("future_key = \"kept\"", "future_key = \"changed\"")
 }
 
 #[test]
@@ -1266,17 +1255,13 @@ fn close_answers_without_a_pending_close_are_ignored() {
     assert!(w.view().dirty);
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn a_reload_while_clean_updates_the_view_silently() {
     let mut w = window(DOC);
     let docs = row(&w, "docs");
     let media = row(&w, "media");
     w.send(Ev::ConfigReloaded {
-        text: DOC.replace("databases.docs", "databases.notes"),
+        text: pdoc().replace("databases.docs", "databases.notes"),
     });
     let view = w.view();
     assert!(!view.pending_external_change);
@@ -1318,10 +1303,6 @@ fn a_reload_of_what_was_just_written_is_not_an_external_change() {
     assert!(w.view().dirty);
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn a_reload_while_dirty_asks_and_reloading_discards_the_edits() {
     let mut w = window(DOC);
@@ -1364,10 +1345,6 @@ fn overwriting_keeps_the_edits_and_the_next_apply_writes_them() {
     assert!(text.contains("future_key = \"kept\""));
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn a_newer_external_change_replaces_the_pending_one() {
     let mut w = window(DOC);
@@ -1377,7 +1354,7 @@ fn a_newer_external_change_replaces_the_pending_one() {
         text: edited_on_disk(),
     });
     w.send(Ev::ConfigReloaded {
-        text: DOC.replace("kept", "newest"),
+        text: pdoc().replace("kept", "newest"),
     });
     w.send(Ev::ExternalChangeReload);
     let id = row(&w, "media");
@@ -1392,7 +1369,7 @@ fn cancelling_applies_a_pending_external_change() {
     let id = row(&w, "media");
     rename(&mut w, id, "movies");
     w.send(Ev::ConfigReloaded {
-        text: DOC.replace("databases.docs", "databases.notes"),
+        text: pdoc().replace("databases.docs", "databases.notes"),
     });
     w.send(Ev::Cancel);
     assert!(!w.view().pending_external_change);
@@ -1433,14 +1410,14 @@ fn a_reload_that_is_not_valid_toml_is_reported_and_changes_nothing() {
 fn a_clean_reload_shows_the_servers_of_the_new_document() {
     let mut w = connected(true);
     assert_eq!(w.view().servers.len(), 1);
-    w.send(Ev::ConfigReloaded { text: DOC.into() });
+    w.send(Ev::ConfigReloaded { text: pdoc() });
     assert!(w.view().servers.is_empty());
 }
 
 #[test]
 fn opening_the_config_file_emits_the_editor_command_with_the_path() {
     let mut w = SettingsWindow::new(
-        DOC,
+        &pdoc(),
         Platform {
             config_path: Some("/home/me/.config/locate64/config.toml".into()),
             ..Platform::default()
@@ -1524,10 +1501,6 @@ fn closing_for_good_drops_a_pending_external_change_and_report() {
     assert_eq!(view.external_config_error, None);
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn a_reload_makes_a_failing_write_in_flight_stop_restoring_its_snapshot() {
     let mut w = window(DOC);

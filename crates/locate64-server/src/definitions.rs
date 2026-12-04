@@ -119,6 +119,11 @@ fn probe(name: &str, transform: Option<&str>, roots: &[&RootInput]) -> Result<Co
     Config::parse(&config_text(name, transform, true, roots, &[])).map_err(problem_of)
 }
 
+/// An absolute path on this platform: it only stands in for a Root while one
+/// part of a definition is checked, and is never shown or stored.
+#[cfg(windows)]
+const PROBE_ROOT: &str = "C:/probe";
+#[cfg(not(windows))]
 const PROBE_ROOT: &str = "/probe";
 
 /// Checks a Database definition with the core `Config` rules. Each part is

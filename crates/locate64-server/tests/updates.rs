@@ -601,10 +601,6 @@ async fn a_clock_that_jumps_over_many_periods_fires_one_update() {
     assert_eq!(h.history("main").await.len(), 1);
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[tokio::test]
 async fn a_cron_schedule_fires_at_its_utc_time() {
     let h = harness(Setup::one()).await;
@@ -643,10 +639,6 @@ async fn a_cron_schedule_fires_at_its_utc_time() {
     .await;
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[tokio::test]
 async fn cron_day_of_week_and_month_fields_are_honoured() {
     let h = harness(Setup::one()).await;
@@ -677,10 +669,6 @@ async fn cron_day_of_week_and_month_fields_are_honoured() {
     );
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[tokio::test]
 async fn changing_or_removing_a_schedule_takes_effect_without_a_restart() {
     let h = harness(Setup {
@@ -750,10 +738,6 @@ async fn a_due_schedule_skips_a_database_whose_update_is_still_running() {
     assert_eq!(gate.entered().len(), 1);
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[tokio::test]
 async fn invalid_schedules_are_field_errors() {
     let h = harness(Setup::one()).await;
@@ -835,10 +819,6 @@ fn env_of<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String>
     }
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn schedules_and_the_update_limit_are_seeded_from_the_file_or_variables() {
     let file = r#"
@@ -849,8 +829,11 @@ roots = [{ scan_path = "/data", published_path = "/d" }]
 [databases.other]
 roots = [{ scan_path = "/other" }]
 "#;
-    let options =
-        ServerOptions::resolve(Some(file), &env_of(&[("LOCATE64_DATA_DIR", "/x")])).unwrap();
+    let options = ServerOptions::resolve(
+        Some(&common::portable_roots(file)),
+        &env_of(&[("LOCATE64_DATA_DIR", "/x")]),
+    )
+    .unwrap();
     assert_eq!(options.updates.max_concurrent, 3);
     let schedule = |options: &ServerOptions, name: &str| {
         options
@@ -866,15 +849,17 @@ roots = [{ scan_path = "/other" }]
     assert_eq!(schedule(&options, "other"), None);
 
     // a variable wins over the file, and can define a Database by itself
+    let extra_root = common::root("/e");
     let vars = [
         ("LOCATE64_DATA_DIR", "/x"),
         ("LOCATE64_MAX_CONCURRENT_UPDATES", "1"),
         ("LOCATE64_DATABASES", "main,extra"),
         ("LOCATE64_DATABASE_MAIN_SCHEDULE", "every 6h"),
-        ("LOCATE64_DATABASE_EXTRA_ROOTS", "/e"),
+        ("LOCATE64_DATABASE_EXTRA_ROOTS", extra_root.as_str()),
         ("LOCATE64_DATABASE_EXTRA_SCHEDULE", "0 4 * * 1"),
     ];
-    let options = ServerOptions::resolve(Some(file), &env_of(&vars)).unwrap();
+    let options =
+        ServerOptions::resolve(Some(&common::portable_roots(file)), &env_of(&vars)).unwrap();
     assert_eq!(options.updates.max_concurrent, 1);
     assert_eq!(schedule(&options, "main").as_deref(), Some("every 6h"));
     assert_eq!(schedule(&options, "extra").as_deref(), Some("0 4 * * 1"));
@@ -918,10 +903,6 @@ roots = [{ scan_path = "/data" }]
     assert!(ServerOptions::resolve(None, &env_of(&zero)).is_err());
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[tokio::test]
 async fn a_seeded_schedule_shows_in_the_definition_and_an_absent_one_leaves_the_stored_one() {
     let h = harness(Setup {
@@ -1294,10 +1275,6 @@ async fn an_update_stopped_during_the_scan_keeps_the_previous_index() {
     assert_eq!((s, &body["code"]), (409, &json!("not_running")));
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[tokio::test]
 async fn a_server_update_skips_the_global_list_unless_the_root_opts_out() {
     let h = harness(Setup {

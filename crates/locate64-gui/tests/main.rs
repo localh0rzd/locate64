@@ -2,6 +2,9 @@
 //! a build links the dependency tree once instead of once per file.
 
 mod appearance;
+#[path = "../../locate64-core/tests/common/mod.rs"]
+#[allow(unexpected_cfgs)]
+mod common;
 mod config_watch;
 mod desktop;
 mod exists;

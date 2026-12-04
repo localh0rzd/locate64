@@ -116,10 +116,6 @@ fn choosing_a_transform_writes_it_and_keeps_comments() {
     assert!(text.contains("# fold accents"));
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn choosing_none_removes_the_transform_key_and_keeps_the_rest() {
     let mut w = window();
@@ -127,7 +123,10 @@ fn choosing_none_removes_the_transform_key_and_keeps_the_rest() {
     let text = apply(&mut w);
     assert!(!text.contains("transform"), "{text}");
     assert!(text.contains("# my locate64 config"));
-    assert!(text.contains("scan_path = \"/data/media\""));
+    assert!(text.contains(&format!(
+        "scan_path = \"{}\"",
+        crate::common::root("/data/media")
+    )));
 }
 
 #[test]
@@ -258,10 +257,6 @@ fn choosing_custom_shows_the_error_at_once_while_the_id_is_empty() {
     );
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn update_state_follows_a_rename_and_goes_with_a_removed_database() {
     let mut w = window();
@@ -296,7 +291,7 @@ fn update_state_follows_a_rename_and_goes_with_a_removed_database() {
     let root = w.view().databases.last().unwrap().roots[0].id;
     w.send(Ev::FieldEdited {
         field: FieldId::ScanPath(root),
-        value: "/data/other".into(),
+        value: crate::common::root("/data/other"),
     });
     apply(&mut w);
     assert_eq!(view_of(&w, "media").update.last, None);
@@ -492,10 +487,6 @@ fn a_failed_apply_keeps_the_update_state_of_renamed_and_removed_databases() {
     assert_eq!(view_of(&w, "media").update.last.unwrap().entries, 4);
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn a_result_for_an_unknown_database_is_ignored() {
     let mut w = window();
@@ -514,7 +505,7 @@ fn a_result_for_an_unknown_database_is_ignored() {
     let root = w.view().databases.last().unwrap().roots[0].id;
     w.send(Ev::FieldEdited {
         field: FieldId::ScanPath(root),
-        value: "/data/ghost".into(),
+        value: crate::common::root("/data/ghost"),
     });
     apply(&mut w);
     assert_eq!(view_of(&w, "ghost").update.last, None);

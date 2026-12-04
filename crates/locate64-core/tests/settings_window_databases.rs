@@ -1,6 +1,6 @@
 //! Databases and Roots section of the settings model.
 
-use crate::common::portable_roots;
+use crate::common::{self, portable_roots};
 use locate64_core::Config;
 use locate64_core::settings_window::{
     DatabaseRowId, ExcludePreset, FieldId, PickTarget, Platform, RootRowId, SettingsWindow,
@@ -38,7 +38,7 @@ fn db(w: &SettingsWindow, name: &str) -> DatabaseRowId {
         .id
 }
 
-fn root(w: &SettingsWindow, name: &str, index: usize) -> RootRowId {
+fn root_id(w: &SettingsWindow, name: &str, index: usize) -> RootRowId {
     w.view()
         .databases
         .iter()
@@ -68,10 +68,6 @@ fn apply(w: &mut SettingsWindow) -> String {
     written(w)
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn picking_a_folder_for_a_new_root_fills_both_paths() {
     let mut w = window();
@@ -85,31 +81,40 @@ fn picking_a_folder_for_a_new_root_fills_both_paths() {
     );
     w.send(Ev::FolderPicked {
         target: PickTarget::NewRoot(docs),
-        path: "/srv/books".into(),
+        path: common::root("/srv/books"),
     });
     let view = w.view();
     let added = &view.databases[1].roots[1];
-    assert_eq!(added.scan_path, "/srv/books");
-    assert_eq!(added.published_path, "/srv/books");
+    assert_eq!(added.scan_path, common::root("/srv/books"));
+    assert_eq!(added.published_path, common::root("/srv/books"));
     assert!(added.published_is_default);
 
     let text = apply(&mut w);
     let config = Config::parse(&text).unwrap();
     let roots = config.database("docs").unwrap().roots();
-    assert_eq!(roots[1].scan_path().to_str(), Some("/srv/books"));
-    assert_eq!(roots[1].published_path(), "/srv/books");
+    assert_eq!(
+        roots[1].scan_path().to_str(),
+        Some(common::root("/srv/books").as_str())
+    );
+    assert_eq!(roots[1].published_path(), common::root("/srv/books"));
     // an unedited Published path is not written
-    assert!(!text.contains("published_path = \"/srv/books\""));
+    assert!(!text.contains(&format!(
+        "published_path = \"{}\"",
+        common::root("/srv/books")
+    )));
     // comments and unknown keys survive, the untouched Root is as it was
     assert!(text.contains("# my locate64 config"));
     assert!(text.contains("future_key = \"kept\""));
-    assert!(text.contains("scan_path = \"/data/media\" # the disk"));
+    assert!(text.contains(&format!(
+        "scan_path = \"{}\" # the disk",
+        common::root("/data/media")
+    )));
 }
 
 #[test]
 fn picking_a_folder_for_an_existing_root_replaces_its_scan_path() {
     let mut w = window();
-    let r = root(&w, "docs", 0);
+    let r = root_id(&w, "docs", 0);
     w.send(Ev::PickFolderRequested { root: r });
     assert_eq!(
         w.drain_commands(),
@@ -119,48 +124,64 @@ fn picking_a_folder_for_an_existing_root_replaces_its_scan_path() {
     );
     w.send(Ev::FolderPicked {
         target: PickTarget::Root(r),
-        path: "/home/me/papers".into(),
+        path: common::root("/home/me/papers"),
     });
     let view = w.view();
-    assert_eq!(view.databases[1].roots[0].scan_path, "/home/me/papers");
-    assert_eq!(view.databases[1].roots[0].published_path, "/home/me/papers");
+    assert_eq!(
+        view.databases[1].roots[0].scan_path,
+        common::root("/home/me/papers")
+    );
+    assert_eq!(
+        view.databases[1].roots[0].published_path,
+        common::root("/home/me/papers")
+    );
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn editing_the_scan_path_updates_only_an_unedited_published_path() {
     let mut w = window();
-    let docs_root = root(&w, "docs", 0);
-    edit(&mut w, FieldId::ScanPath(docs_root), "/home/me/docs2");
+    let docs_root = root_id(&w, "docs", 0);
+    edit(
+        &mut w,
+        FieldId::ScanPath(docs_root),
+        &common::root("/home/me/docs2"),
+    );
     let view = w.view();
-    assert_eq!(view.databases[1].roots[0].published_path, "/home/me/docs2");
+    assert_eq!(
+        view.databases[1].roots[0].published_path,
+        common::root("/home/me/docs2")
+    );
     assert!(view.databases[1].roots[0].published_is_default);
 
-    let media_root = root(&w, "media", 0);
-    edit(&mut w, FieldId::ScanPath(media_root), "/data/media2");
+    let media_root = root_id(&w, "media", 0);
+    edit(
+        &mut w,
+        FieldId::ScanPath(media_root),
+        &common::root("/data/media2"),
+    );
     let view = w.view();
     assert_eq!(view.databases[0].roots[0].published_path, "/mnt/tank/media");
     assert!(!view.databases[0].roots[0].published_is_default);
 
     // editing the Published path stops the following
     edit(&mut w, FieldId::PublishedPath(docs_root), "/pub/docs");
-    edit(&mut w, FieldId::ScanPath(docs_root), "/home/me/docs3");
+    edit(
+        &mut w,
+        FieldId::ScanPath(docs_root),
+        &common::root("/home/me/docs3"),
+    );
     assert_eq!(w.view().databases[1].roots[0].published_path, "/pub/docs");
 
     let text = apply(&mut w);
     let config = Config::parse(&text).unwrap();
     let d = config.database("docs").unwrap();
-    assert_eq!(d.roots()[0].scan_path().to_str(), Some("/home/me/docs3"));
+    assert_eq!(
+        d.roots()[0].scan_path().to_str(),
+        Some(common::root("/home/me/docs3").as_str())
+    );
     assert_eq!(d.roots()[0].published_path(), "/pub/docs");
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn adding_a_database_with_a_root_writes_a_new_table() {
     let mut w = window();
@@ -172,12 +193,15 @@ fn adding_a_database_with_a_root_writes_a_new_table() {
     edit(&mut w, FieldId::DatabaseName(new.id), "music");
     w.send(Ev::FolderPicked {
         target: PickTarget::NewRoot(new.id),
-        path: "/srv/music".into(),
+        path: common::root("/srv/music"),
     });
     let text = apply(&mut w);
     let config = Config::parse(&text).unwrap();
     let d = config.database("music").unwrap();
-    assert_eq!(d.roots()[0].scan_path().to_str(), Some("/srv/music"));
+    assert_eq!(
+        d.roots()[0].scan_path().to_str(),
+        Some(common::root("/srv/music").as_str())
+    );
     assert!(d.one_filesystem());
     assert!(text.contains("# the media disk"));
     assert!(!w.view().dirty);
@@ -193,14 +217,10 @@ fn a_new_database_gets_a_free_name() {
     assert_ne!(names[2], names[3]);
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn each_invalid_input_is_flagged_on_its_field() {
     let mut w = window();
-    let r = root(&w, "media", 0);
+    let r = root_id(&w, "media", 0);
 
     edit(&mut w, FieldId::PublishedPath(r), "relative/path");
     let view = w.view();
@@ -224,7 +244,7 @@ fn each_invalid_input_is_flagged_on_its_field() {
         "settings-error-scan-path-relative"
     );
 
-    edit(&mut w, FieldId::ScanPath(r), "/data/media");
+    edit(&mut w, FieldId::ScanPath(r), &common::root("/data/media"));
     edit(&mut w, FieldId::Exclude(r, 0), "[");
     let view = w.view();
     let excludes = &view.databases[0].roots[0].exclude;
@@ -250,18 +270,18 @@ fn each_invalid_input_is_flagged_on_its_field() {
     );
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn a_duplicate_published_path_is_flagged_on_the_later_root() {
     let mut w = window();
     let docs = db(&w, "docs");
     w.send(Ev::AddRoot { database: docs });
-    let r = root(&w, "docs", 1);
-    edit(&mut w, FieldId::ScanPath(r), "/other");
-    edit(&mut w, FieldId::PublishedPath(r), "/home/me/docs");
+    let r = root_id(&w, "docs", 1);
+    edit(&mut w, FieldId::ScanPath(r), &common::root("/other"));
+    edit(
+        &mut w,
+        FieldId::PublishedPath(r),
+        &common::root("/home/me/docs"),
+    );
     let view = w.view();
     assert_eq!(
         view.databases[1].roots[1]
@@ -273,37 +293,41 @@ fn a_duplicate_published_path_is_flagged_on_the_later_root() {
     );
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn overlapping_roots_in_one_database_are_flagged() {
     let mut w = window();
     let docs = db(&w, "docs");
     w.send(Ev::FolderPicked {
         target: PickTarget::NewRoot(docs),
-        path: "/home/me/docs/sub".into(),
+        path: common::root("/home/me/docs/sub"),
     });
     let view = w.view();
     let error = view.databases[1].roots[1].scan_path_error.as_ref().unwrap();
     assert_eq!(error.id, "settings-error-roots-overlap");
     assert!(!view.apply_enabled);
     // a sibling with a common name prefix is not an overlap
-    let r = root(&w, "docs", 1);
-    edit(&mut w, FieldId::ScanPath(r), "/home/me/docs-old");
+    let r = root_id(&w, "docs", 1);
+    edit(
+        &mut w,
+        FieldId::ScanPath(r),
+        &common::root("/home/me/docs-old"),
+    );
     assert!(w.view().databases[1].roots[1].scan_path_error.is_none());
     assert!(w.view().apply_enabled);
     // the same path in two different Databases is fine
-    let media_root = root(&w, "media", 0);
-    edit(&mut w, FieldId::ScanPath(media_root), "/home/me/docs");
+    let media_root = root_id(&w, "media", 0);
+    edit(
+        &mut w,
+        FieldId::ScanPath(media_root),
+        &common::root("/home/me/docs"),
+    );
     assert!(w.view().databases[0].roots[0].scan_path_error.is_none());
 }
 
 #[test]
 fn presets_insert_the_listed_globs_once() {
     let mut w = window();
-    let r = root(&w, "docs", 0);
+    let r = root_id(&w, "docs", 0);
     w.send(Ev::ExcludePresetAdded {
         root: r,
         preset: ExcludePreset::NodeModules,
@@ -347,7 +371,7 @@ fn presets_insert_the_listed_globs_once() {
 #[test]
 fn exclusions_can_be_added_edited_and_removed() {
     let mut w = window();
-    let r = root(&w, "media", 0);
+    let r = root_id(&w, "media", 0);
     w.send(Ev::ExcludeAdded {
         root: r,
         glob: "**/*.tmp".into(),
@@ -371,13 +395,13 @@ fn a_root_can_be_removed_and_the_others_keep_their_formatting() {
     let mut w = window();
     let docs = db(&w, "docs");
     w.send(Ev::AddRoot { database: docs });
-    let r = root(&w, "docs", 1);
-    edit(&mut w, FieldId::ScanPath(r), "/extra");
+    let r = root_id(&w, "docs", 1);
+    edit(&mut w, FieldId::ScanPath(r), &common::root("/extra"));
     w.send(Ev::RemoveRoot { root: r });
     assert_eq!(w.view().databases[1].roots.len(), 1);
     assert!(!w.view().dirty);
 
-    let media_root = root(&w, "media", 0);
+    let media_root = root_id(&w, "media", 0);
     w.send(Ev::RemoveRoot { root: media_root });
     assert_eq!(
         w.view().databases[0].error.as_ref().unwrap().id,
@@ -528,10 +552,6 @@ fn removing_a_database_that_was_never_applied_just_drops_it() {
     assert!(!w.view().dirty);
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn a_removed_database_does_not_clash_with_a_new_one_of_the_same_name() {
     let mut w = window();
@@ -545,7 +565,7 @@ fn a_removed_database_does_not_clash_with_a_new_one_of_the_same_name() {
     edit(&mut w, FieldId::DatabaseName(new), "docs");
     w.send(Ev::FolderPicked {
         target: PickTarget::NewRoot(new),
-        path: "/srv/docs".into(),
+        path: common::root("/srv/docs"),
     });
     let text = apply(&mut w);
     let config = Config::parse(&text).unwrap();
@@ -553,50 +573,45 @@ fn a_removed_database_does_not_clash_with_a_new_one_of_the_same_name() {
         config.database("docs").unwrap().roots()[0]
             .scan_path()
             .to_str(),
-        Some("/srv/docs")
+        Some(common::root("/srv/docs").as_str())
     );
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn roots_given_as_an_inline_array_can_be_edited() {
     let doc = "[databases.d]\nroots = [{ scan_path = \"/a\" }]\n";
     let mut w = SettingsWindow::new(&portable_roots(doc), Platform::default()).unwrap();
-    let r = root(&w, "d", 0);
-    edit(&mut w, FieldId::ScanPath(r), "/b");
+    let r = root_id(&w, "d", 0);
+    edit(&mut w, FieldId::ScanPath(r), &common::root("/b"));
     let text = apply(&mut w);
     let config = Config::parse(&text).unwrap();
     assert_eq!(
         config.database("d").unwrap().roots()[0]
             .scan_path()
             .to_str(),
-        Some("/b")
+        Some(common::root("/b").as_str())
     );
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn inline_roots_stay_inline_and_keep_comments_and_untouched_formatting() {
     // core Config rejects unknown keys inside Roots, so none can exist here
     let doc = "future = 1\n[databases.d]\nroots = [\n  { scan_path = \"/a\" }, # first\n  {scan_path=\"/c\"},\n]\n";
     let mut w = SettingsWindow::new(&portable_roots(doc), Platform::default()).unwrap();
-    let r = root(&w, "d", 0);
-    edit(&mut w, FieldId::ScanPath(r), "/b");
+    let r = root_id(&w, "d", 0);
+    edit(&mut w, FieldId::ScanPath(r), &common::root("/b"));
     let d = db(&w, "d");
     w.send(Ev::FolderPicked {
         target: PickTarget::NewRoot(d),
-        path: "/e".into(),
+        path: common::root("/e"),
     });
     let text = apply(&mut w);
     assert!(text.contains("future = 1"), "{text}");
     assert!(text.contains("# first"), "{text}");
-    assert!(text.contains("{scan_path=\"/c\"}"), "{text}");
+    assert!(
+        text.contains(&format!("{{scan_path=\"{}\"}}", common::root("/c"))),
+        "{text}"
+    );
     assert!(!text.contains("[[databases"), "{text}");
     let config = Config::parse(&text).unwrap();
     let paths: Vec<_> = config
@@ -606,7 +621,10 @@ fn inline_roots_stay_inline_and_keep_comments_and_untouched_formatting() {
         .iter()
         .map(|r| r.scan_path().to_str().unwrap().to_string())
         .collect();
-    assert_eq!(paths, ["/b", "/c", "/e"]);
+    assert_eq!(
+        paths,
+        [common::root("/b"), common::root("/c"), common::root("/e")]
+    );
 }
 
 #[test]
@@ -656,17 +674,13 @@ fn the_published_path_has_a_help_text() {
     );
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn picking_the_same_folder_twice_flags_the_new_root_as_overlapping() {
     let mut w = window();
     let docs = db(&w, "docs");
     w.send(Ev::FolderPicked {
         target: PickTarget::NewRoot(docs),
-        path: "/home/me/docs".into(),
+        path: common::root("/home/me/docs"),
     });
     let view = w.view();
     let first = &view.databases[1].roots[0];
@@ -676,7 +690,7 @@ fn picking_the_same_folder_twice_flags_the_new_root_as_overlapping() {
     let error = second.scan_path_error.as_ref().unwrap();
     assert_eq!(error.id, "settings-error-roots-overlap");
     assert!(error.args.iter().any(|(k, v)| *k == "other"
-        && *v == locate64_core::settings_window::MessageArg::Text("/home/me/docs".into())));
+        && *v == locate64_core::settings_window::MessageArg::Text(common::root("/home/me/docs"))));
     assert!(!view.apply_enabled);
 }
 
@@ -690,30 +704,28 @@ fn a_reload_that_brings_a_removed_database_back_cancels_its_index_deletion() {
     let Cmd::WriteConfig { id, .. } = w.drain_commands().remove(0) else {
         panic!()
     };
-    w.send(Ev::ConfigReloaded { text: DOC.into() });
+    w.send(Ev::ConfigReloaded {
+        text: portable_roots(DOC),
+    });
     assert_eq!(w.view().databases.len(), 2);
     w.send(Ev::ConfigWritten { id });
     assert!(w.drain_commands().is_empty());
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn emptying_the_published_path_goes_back_to_following_the_scan_path() {
     let mut w = window();
-    let r = root(&w, "media", 0);
+    let r = root_id(&w, "media", 0);
     edit(&mut w, FieldId::PublishedPath(r), "");
     let view = w.view();
     let root_view = &view.databases[0].roots[0];
     assert!(root_view.published_is_default);
-    assert_eq!(root_view.published_path, "/data/media");
+    assert_eq!(root_view.published_path, common::root("/data/media"));
     assert!(root_view.published_path_error.is_none());
-    edit(&mut w, FieldId::ScanPath(r), "/data/media2");
+    edit(&mut w, FieldId::ScanPath(r), &common::root("/data/media2"));
     assert_eq!(
         w.view().databases[0].roots[0].published_path,
-        "/data/media2"
+        common::root("/data/media2")
     );
     let text = apply(&mut w);
     assert!(!text.contains("published_path"));
@@ -739,10 +751,6 @@ fn written_at_once(w: &mut SettingsWindow, ev: Ev) -> String {
     }
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[test]
 fn a_valid_global_pattern_is_written_to_the_top_level_list_at_once() {
     let mut w = window();
@@ -757,7 +765,10 @@ fn a_valid_global_pattern_is_written_to_the_top_level_list_at_once() {
     assert_eq!(w.view().global_exclusions.error, None);
     // formatting and comments survive
     assert!(text.contains("# my locate64 config"));
-    assert!(text.contains("scan_path = \"/data/media\" # the disk"));
+    assert!(text.contains(&format!(
+        "scan_path = \"{}\" # the disk",
+        common::root("/data/media")
+    )));
     // unapplied edits are not written along
     assert!(!w.view().dirty);
 }
@@ -888,7 +899,7 @@ fn the_block_has_a_hint() {
 #[test]
 fn the_root_switch_writes_global_exclude_false_and_removes_it_again() {
     let mut w = window();
-    let r = root(&w, "docs", 0);
+    let r = root_id(&w, "docs", 0);
     assert!(w.view().databases[1].roots[0].global_exclude);
     w.send(Ev::RootGlobalExcludeSet {
         root: r,
@@ -1026,7 +1037,9 @@ fn a_reload_clears_the_refused_pattern_message() {
         pattern: "[".into(),
     });
     assert!(w.view().global_exclusions.error.is_some());
-    w.send(Ev::ConfigReloaded { text: DOC.into() });
+    w.send(Ev::ConfigReloaded {
+        text: portable_roots(DOC),
+    });
     assert!(w.view().global_exclusions.error.is_none());
 }
 

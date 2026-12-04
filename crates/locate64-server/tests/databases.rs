@@ -295,7 +295,7 @@ async fn the_list_needs_a_signed_in_user() {
 }
 
 fn root_json(scan: &str, published: &str) -> Value {
-    json!({"scan_path": scan, "published_path": published, "exclude": ["*.tmp"]})
+    json!({"scan_path": common::root(scan), "published_path": published, "exclude": ["*.tmp"]})
 }
 
 fn errors_of(body: &Value) -> Vec<String> {
@@ -308,10 +308,6 @@ fn errors_of(body: &Value) -> Vec<String> {
         .collect()
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[tokio::test]
 async fn the_admin_creates_a_database_with_roots_and_sees_it_listed() {
     let h = harness().await;
@@ -334,7 +330,7 @@ async fn the_admin_creates_a_database_with_roots_and_sees_it_listed() {
     assert_eq!(body["transform"], "und-t-und-latn-d0-ascii");
     assert_eq!(body["one_filesystem"], false);
     assert_eq!(body["schedule"], "every 6h");
-    assert_eq!(body["roots"][0]["scan_path"], "/data/media");
+    assert_eq!(body["roots"][0]["scan_path"], common::root("/data/media"));
     assert_eq!(body["roots"][0]["published_path"], "/mnt/tank/media");
     assert_eq!(body["roots"][0]["exclude"], json!(["*.tmp"]));
 
@@ -369,10 +365,6 @@ async fn the_admin_creates_a_database_with_roots_and_sees_it_listed() {
     assert_eq!(s, 409);
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[tokio::test]
 async fn invalid_databases_are_rejected_with_field_level_errors() {
     let h = harness().await;
@@ -383,8 +375,8 @@ async fn invalid_databases_are_rejected_with_field_level_errors() {
         "schedule": "whenever",
         "roots": [
             {"scan_path": "relative/dir"},
-            {"scan_path": "/ok", "published_path": "not-absolute"},
-            {"scan_path": "/ok2", "exclude": ["[bad"]},
+            {"scan_path": common::root("/ok"), "published_path": "not-absolute"},
+            {"scan_path": common::root("/ok2"), "exclude": ["[bad"]},
         ],
     }))
     .await;
@@ -415,10 +407,6 @@ async fn invalid_databases_are_rejected_with_field_level_errors() {
     assert_eq!(names(&list), ["main", "other", "fresh"]);
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[tokio::test]
 async fn the_admin_edits_a_database_and_its_roots() {
     let h = harness().await;
@@ -443,7 +431,7 @@ async fn the_admin_edits_a_database_and_its_roots() {
         .admin(
             Method::POST,
             "/api/v1/admin/databases/main/roots",
-            Some(json!({"scan_path": "/scan/third", "published_path": "/third"})),
+            Some(json!({"scan_path": common::root("/scan/third"), "published_path": "/third"})),
         )
         .await;
     assert_eq!(s, 201, "{body}");
@@ -452,11 +440,11 @@ async fn the_admin_edits_a_database_and_its_roots() {
         .admin(
             Method::PUT,
             "/api/v1/admin/databases/main/roots/1",
-            Some(json!({"scan_path": "/scan/extra2", "published_path": "/extra"})),
+            Some(json!({"scan_path": common::root("/scan/extra2"), "published_path": "/extra"})),
         )
         .await;
     assert_eq!(s, 200, "{body}");
-    assert_eq!(body["roots"][1]["scan_path"], "/scan/extra2");
+    assert_eq!(body["roots"][1]["scan_path"], common::root("/scan/extra2"));
     let (s, body) = h
         .admin(Method::DELETE, "/api/v1/admin/databases/main/roots/0", None)
         .await;
@@ -474,7 +462,7 @@ async fn the_admin_edits_a_database_and_its_roots() {
         .admin(
             Method::POST,
             "/api/v1/admin/databases/main/roots",
-            Some(json!({"scan_path": "/scan/dup", "published_path": "/third"})),
+            Some(json!({"scan_path": common::root("/scan/dup"), "published_path": "/third"})),
         )
         .await;
     assert_eq!(s, 400);
@@ -520,10 +508,6 @@ async fn the_admin_edits_a_database_and_its_roots() {
     assert_eq!(s, 404);
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[tokio::test]
 async fn deleting_a_database_removes_it_its_index_and_the_rules_naming_it() {
     let h = harness().await;
@@ -563,10 +547,6 @@ async fn deleting_a_database_removes_it_its_index_and_the_rules_naming_it() {
     assert_eq!(h.search_total(&h.admin, "db:main").await, 0);
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[tokio::test]
 async fn a_stale_index_left_in_the_data_directory_does_not_come_back_with_a_new_database() {
     let h = harness().await;
@@ -603,10 +583,6 @@ async fn a_delete_that_cannot_move_the_index_aside_leaves_the_database_intact() 
     assert!(names(&h.list(&h.admin).await).contains(&"other"));
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[tokio::test]
 async fn schedules_with_non_ascii_text_are_field_errors_not_crashes() {
     let h = harness().await;
@@ -623,10 +599,6 @@ async fn schedules_with_non_ascii_text_are_field_errors_not_crashes() {
     }
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[tokio::test]
 async fn a_published_path_used_by_two_roots_is_reported_on_the_second() {
     let h = harness().await;
@@ -841,10 +813,6 @@ async fn suggested_remap_rules_survive_editing_the_definition() {
     );
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[tokio::test]
 async fn schedule_intervals_are_capped_at_a_year() {
     let h = harness().await;
@@ -904,10 +872,6 @@ fn write_tombstones(dir: &Path, name: &str) -> [std::path::PathBuf; 2] {
     [a, b]
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "windows-support/02: fixtures assert or build POSIX paths such as /data that are not absolute on Windows"
-)]
 #[tokio::test]
 async fn leftover_delete_tombstones_are_swept_at_startup_and_on_create() {
     let state = tempfile::tempdir().unwrap();
