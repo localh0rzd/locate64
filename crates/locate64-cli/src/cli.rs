@@ -107,7 +107,7 @@ pub struct SyncArgs {
 
 #[derive(Args)]
 pub struct LoginArgs {
-    /// The Server's URL, e.g. `https://nas.example:8443` or `http://host:8080/locate64`
+    /// The Server's URL, e.g. `https://nas.example:8443` or `http://host:26464/locate64`
     #[arg(value_name = "URL")]
     pub url: String,
     /// The username (default: ask)

@@ -41,7 +41,7 @@ Databases as in the main documentation.
   address, which the compose file pins (`172.28.<n>.2`). The image default
   `172.16.0.0/12` covers every Docker bridge, including the gateway that
   clients of a published port appear to come from, so with it a client could
-  forge the header. Never publish the Server's port (`8080`) while header
+  forge the header. Never publish the Server's port (`26464`) while header
   auth is on. An empty `LOCATE64_TRUSTED_PROXIES` counts as unset; a
   whitespace-only value trusts nobody.
 - The subnets (`172.28.10.0/24`, `.11`, `.12`) and the proxy's address are

@@ -5,7 +5,7 @@
 # read-only (ProtectSystem=strict) and may write only to its state directory
 # /var/lib/locate64 (StateDirectory=), which holds its SQLite state, the Indexes,
 # the thumbnail cache and the self-signed certificate. It listens on
-# 127.0.0.1:8080 with a self-signed certificate until /etc/locate64/server.env
+# 127.0.0.1:26464 with a self-signed certificate until /etc/locate64/server.env
 # says otherwise (LOCATE64_BIND, LOCATE64_TLS=off, or your own certificate: use
 # the LoadCredential= lines below, a dynamic user cannot read your key files).
 [Unit]

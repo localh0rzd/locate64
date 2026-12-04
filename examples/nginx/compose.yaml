@@ -5,7 +5,7 @@
 # Header auth is on, and nginx removes any client-supplied Remote-User (see
 # locate64.conf), so only a forward-auth block you add can name a User. The
 # Server trusts Remote-User only from nginx's own address, pinned below.
-# Do not publish port 8080 of the locate64 service.
+# Do not publish port 26464 of the locate64 service.
 name: locate64-nginx
 
 services:

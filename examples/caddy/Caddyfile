@@ -1,7 +1,7 @@
 # locate64 behind Caddy (plain HTTP on :80 here; give the site a host name,
 # e.g. `files.example.com {`, and Caddy gets a certificate for it).
 :80 {
-	reverse_proxy locate64:8080 {
+	reverse_proxy locate64:26464 {
 		# Send each chunk as soon as the Server writes it: NDJSON search
 		# results and event streams must not be buffered.
 		flush_interval -1
@@ -22,7 +22,7 @@
 	# 		uri /api/authz/forward-auth
 	# 		copy_headers Remote-User
 	# 	}
-	# 	reverse_proxy locate64:8080 {
+	# 	reverse_proxy locate64:26464 {
 	# 		flush_interval -1
 	# 	}
 	# }

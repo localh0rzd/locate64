@@ -976,11 +976,11 @@ pub fn resolve(
     } else {
         "seed file `bind`"
     };
-    let bind = bind.as_deref().unwrap_or("127.0.0.1:8080");
+    let bind = bind.as_deref().unwrap_or("127.0.0.1:26464");
     let bind = bind.parse().map_err(|_| {
         seed_error(
             bind_source,
-            format!("`{bind}` is not a socket address like 127.0.0.1:8080"),
+            format!("`{bind}` is not a socket address like 127.0.0.1:26464"),
         )
     })?;
 

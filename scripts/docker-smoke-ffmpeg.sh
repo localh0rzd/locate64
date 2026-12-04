@@ -47,7 +47,7 @@ chmod -R a+rX "$work/fixture"
 run_variant() {
   local image="$1" variant="$2"
   rm -f "$work/jar" "$work/body"
-  docker run -d --name "$name" -p "127.0.0.1:$port:8080" \
+  docker run -d --name "$name" -p "127.0.0.1:$port:26464" \
     -v "$work/fixture:/data/fx:ro" -v "$work/config-$variant:/config" \
     -e "PUID=$(id -u)" -e "PGID=$(id -g)" -e LOCATE64_ADMIN_PASSWORD=smoke-pw \
     -e LOCATE64_DATABASES=fx -e 'LOCATE64_DATABASE_FX_ROOTS=/data/fx=/srv/fx' \

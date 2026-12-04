@@ -190,7 +190,7 @@ run_proxy() { # PROXY INDEX
   cid="$(compose "$proxy" ps -q locate64)"
   ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$cid")"
   [ -n "$ip" ] || fail "no address for the locate64 container"
-  local direct="http://$ip:8080"
+  local direct="http://$ip:26464"
 
   wait_ok "$direct/healthz" "$proxy: the Server did not come up"
   wait_ok "$proxy_url/healthz" "$proxy: /healthz does not pass through the proxy"
@@ -264,7 +264,7 @@ run_proxy() { # PROXY INDEX
   else
     local proxy_cid
     proxy_cid="$(compose "$proxy" ps -q "$proxy")"
-    timeout 30 docker exec "$proxy_cid" wget -qO- --header 'Remote-User: demo' http://locate64:8080/api/v1/user \
+    timeout 30 docker exec "$proxy_cid" wget -qO- --header 'Remote-User: demo' http://locate64:26464/api/v1/user \
       | grep -q '"username":"demo"' || fail "$proxy: header auth does not accept the header from the proxy's own address"
   fi
   # Straight to the container port the same header is refused (the peer is the

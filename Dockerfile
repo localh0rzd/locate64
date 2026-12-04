@@ -137,8 +137,8 @@ USER 0:0
 ENV LOCATE64_TLS=off \
     LOCATE64_TRUSTED_PROXIES=172.16.0.0/12 \
     LOCATE64_DATA_DIR=/config \
-    LOCATE64_BIND=0.0.0.0:8080
-EXPOSE 8080
+    LOCATE64_BIND=0.0.0.0:26464
+EXPOSE 26464
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["/usr/local/bin/locate64", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/locate64"]
@@ -169,8 +169,8 @@ USER 0:0
 ENV LOCATE64_TLS=off \
     LOCATE64_TRUSTED_PROXIES=172.16.0.0/12 \
     LOCATE64_DATA_DIR=/config \
-    LOCATE64_BIND=0.0.0.0:8080
-EXPOSE 8080
+    LOCATE64_BIND=0.0.0.0:26464
+EXPOSE 26464
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["/usr/local/bin/locate64", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/locate64"]

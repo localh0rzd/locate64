@@ -91,7 +91,7 @@ TLS. Mount each Root read-only and give it a Published path, which is the path
 your users know:
 
 ```sh
-docker run -d --name locate64 -p 127.0.0.1:8080:8080 \
+docker run -d --name locate64 -p 127.0.0.1:26464:26464 \
   -v /srv/photos:/data/photos:ro -v locate64-config:/config \
   -e LOCATE64_ADMIN_PASSWORD=change-me \
   -e 'LOCATE64_TRUSTED_PROXIES= ' \
@@ -101,7 +101,7 @@ docker run -d --name locate64 -p 127.0.0.1:8080:8080 \
   locate64:latest
 ```
 
-Open `http://localhost:8080`, sign in as `admin`, and search. Admins manage
+Open `http://localhost:26464`, sign in as `admin`, and search. Admins manage
 Users, Access rules, Databases, API tokens and Updates from the settings page.
 Until images are published on GHCR, build `locate64:latest` yourself with
 `docker build -t locate64 .`.

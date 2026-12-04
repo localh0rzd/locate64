@@ -9,7 +9,7 @@
 # the Server). Keep the middleware on every router that leads to locate64.
 #
 # The Server trusts Remote-User only from Traefik's own address, pinned below.
-# Do not publish port 8080 of the locate64 service.
+# Do not publish port 26464 of the locate64 service.
 name: locate64-traefik
 
 services:
@@ -60,7 +60,7 @@ services:
       traefik.http.routers.locate64.entrypoints: web
       traefik.http.routers.locate64.rule: PathPrefix(`/`)
       traefik.http.routers.locate64.middlewares: locate64-auth
-      traefik.http.services.locate64.loadbalancer.server.port: "8080"
+      traefik.http.services.locate64.loadbalancer.server.port: "26464"
       traefik.http.middlewares.locate64-auth.forwardauth.address: http://auth:80/
       traefik.http.middlewares.locate64-auth.forwardauth.authResponseHeaders: Remote-User
     restart: unless-stopped

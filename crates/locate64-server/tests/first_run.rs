@@ -378,12 +378,32 @@ fn database_names_that_share_environment_variables_are_refused() {
 }
 
 #[test]
+fn the_default_bind_is_loopback_port_26464() {
+    let vars = env(&[("LOCATE64_DATA_DIR", "/tmp/x".into())]);
+    let opts = ServerOptions::resolve(None, &vars).unwrap();
+    assert_eq!(opts.bind, "127.0.0.1:26464".parse().unwrap());
+}
+
+#[test]
+fn an_explicit_bind_keeps_its_port() {
+    let vars = env(&[("LOCATE64_DATA_DIR", "/tmp/x".into())]);
+    let from_file = ServerOptions::resolve(Some("bind = '0.0.0.0:8080'"), &vars).unwrap();
+    assert_eq!(from_file.bind, "0.0.0.0:8080".parse().unwrap());
+    let vars = env(&[
+        ("LOCATE64_DATA_DIR", "/tmp/x".into()),
+        ("LOCATE64_BIND", "0.0.0.0:9000".into()),
+    ]);
+    let from_env = ServerOptions::resolve(Some("bind = '0.0.0.0:8080'"), &vars).unwrap();
+    assert_eq!(from_env.bind, "0.0.0.0:9000".parse().unwrap());
+}
+
+#[test]
 fn a_bad_bind_names_where_it_came_from() {
     let vars = env(&[("LOCATE64_DATA_DIR", "/tmp/x".into())]);
     assert_seed_error(
         ServerOptions::resolve(Some("bind = 'nonsense'"), &vars),
         "seed file `bind`",
-        "address",
+        "like 127.0.0.1:26464",
     );
 }
 

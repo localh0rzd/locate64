@@ -35,7 +35,7 @@ chmod 777 "$work/config"   # the image's default user is nonroot (65532)
 echo marker > "$work/config/host-owned-marker"
 
 start() { # [extra docker run args...]
-  docker run -d --name "$name" -p "127.0.0.1:$port:8080" \
+  docker run -d --name "$name" -p "127.0.0.1:$port:26464" \
     -v "$work/fixture:/data/fx:ro" -v "$work/config:/config" \
     -e LOCATE64_ADMIN_PASSWORD=smoke-pw \
     -e LOCATE64_DATABASES=fx -e 'LOCATE64_DATABASE_FX_ROOTS=/data/fx=/srv/fx' \

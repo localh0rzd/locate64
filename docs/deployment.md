@@ -26,9 +26,9 @@ checked by `scripts/verify-systemd-unit.sh` in CI.
 ## Docker
 
 The image runs `locate64 serve` with `LOCATE64_TLS=off` (plain HTTP, for a
-proxy that terminates TLS), `LOCATE64_BIND=0.0.0.0:8080`,
+proxy that terminates TLS), `LOCATE64_BIND=0.0.0.0:26464`,
 `LOCATE64_DATA_DIR=/config` and `LOCATE64_TRUSTED_PROXIES=172.16.0.0/12`, and
-exposes port 8080. `/config` is a volume: the Server's SQLite state, the
+exposes port 26464. `/config` is a volume: the Server's SQLite state, the
 Indexes, the thumbnail cache and a self-signed certificate (if used) live
 there, so keep it on a named volume or a bind mount or they are lost with the
 container.
@@ -111,7 +111,7 @@ see and what Remap rules start from (`/srv/...`, the path Users know, e.g. the N
 each Root read-only.
 
 ```sh
-docker run -d --name locate64 -p 127.0.0.1:8080:8080 \
+docker run -d --name locate64 -p 127.0.0.1:26464:26464 \
   -v /srv/photos:/data/photos:ro -v locate64-config:/config \
   -e LOCATE64_ADMIN_PASSWORD=change-me \
   -e 'LOCATE64_TRUSTED_PROXIES= ' \
@@ -166,7 +166,7 @@ off explicitly:
 Caddy:
 
 ```
-reverse_proxy locate64:8080 {
+reverse_proxy locate64:26464 {
 	flush_interval -1
 }
 ```
@@ -227,7 +227,7 @@ Server logs a warning and header authentication does nothing.
 >   subnet overlaps a network on your host, change the subnet, the address and
 >   the variable together). Set it with the variable, not the seed file: in
 >   Docker the image's default overrides a seed-file key.
-> - **Never publish the Server's port (8080)** while header auth is on; only
+> - **Never publish the Server's port (26464)** while header auth is on; only
 >   the proxy's port.
 > - An empty `LOCATE64_TRUSTED_PROXIES` counts as unset, so the seed file
 >   decides (with no file key nobody is trusted). A whitespace-only variable or
@@ -434,6 +434,8 @@ terminate TLS at a proxy.
 
 ## Releases
 
+Whoever tags a release copies the `## Unreleased` entries of `CHANGELOG.md` into that release's notes and moves them under the new version.
+
 Every `v*` tag publishes a GitHub Release (`.github/workflows/release.yml`)
 with `locate64` archives for Windows (x86-64, `.zip`, C runtime linked
 statically), macOS (x86-64, ARM64 and universal), Linux (static musl, x86-64
@@ -574,7 +576,7 @@ What the unit does:
   grace below that ceiling.
 - Settings go in `/etc/locate64/server.env` (`KEY=value` per line, no quotes
   needed, mode 0600 because it may hold `LOCATE64_ADMIN_PASSWORD`). By default
-  the Server listens on `127.0.0.1:8080` with the self-signed certificate; set
+  the Server listens on `127.0.0.1:26464` with the self-signed certificate; set
   `LOCATE64_BIND=0.0.0.0:8443` to listen elsewhere, or put a proxy in front
   with `LOCATE64_TLS=off` as above. Define Databases with the variables from
   [Databases, Roots and Published paths](#databases-roots-and-published-paths)
