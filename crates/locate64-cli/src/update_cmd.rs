@@ -41,7 +41,7 @@ fn warn_line(line: &str) {
 }
 
 /// One line `<UTC time> <result>`, newlines in `result` flattened.
-fn append_log_line(log: &std::path::Path, result: &str) -> Result<(), Failure> {
+pub(crate) fn append_log_line(log: &std::path::Path, result: &str) -> Result<(), Failure> {
     use std::io::Write;
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
