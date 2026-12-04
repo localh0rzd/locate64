@@ -7,6 +7,7 @@ use crate::desktop::DesktopPlatform;
 use crate::exists::ExistenceChecker;
 use crate::secrets::SecretStore;
 use crate::server::{CancelSignal, Method, Request, TokenStore, Transport, endpoint};
+use crate::settings_schedule::{self as schedule, ScheduleRunner};
 use crate::sso::{SIGN_IN_TIMEOUT, SsoFlow};
 use crate::sync_host::SyncService;
 use locate64_core::settings_window::{
@@ -43,12 +44,11 @@ pub trait FolderDialog: Send + Sync {
 pub struct NativeFolderDialog;
 
 impl FolderDialog for NativeFolderDialog {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn pick_folder(&self) -> Option<PathBuf> {
         rfd::FileDialog::new().pick_folder()
     }
-    // TODO(settings-window/16 per-OS): Windows and macOS dialogs.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     fn pick_folder(&self) -> Option<PathBuf> {
         None
     }
@@ -78,6 +78,8 @@ pub struct SettingsHost {
     sso: Mutex<HashMap<String, CancelSignal>>,
     /// Looks at Remap targets without hanging on a dead share.
     checker: ExistenceChecker,
+    /// Runs `locate64 schedule`; without one the Schedule commands fail.
+    scheduler: Option<Arc<dyn ScheduleRunner>>,
 }
 
 struct Minted {
@@ -107,7 +109,14 @@ impl SettingsHost {
             sso_clock: Arc::new(SystemClock),
             sso: Mutex::new(HashMap::new()),
             checker: ExistenceChecker::native(),
+            scheduler: None,
         }
+    }
+
+    /// The runner of `locate64 schedule ...` for the Schedule commands.
+    pub fn with_scheduler(mut self, scheduler: Arc<dyn ScheduleRunner>) -> SettingsHost {
+        self.scheduler = Some(scheduler);
+        self
     }
 
     /// How long an SSO sign-in waits for the browser (default: a few minutes).
@@ -413,11 +422,15 @@ impl SettingsHost {
                 }
                 Vec::new()
             }
-            // TODO(settings-window/16): run `locate64 schedule install|remove|status` and answer
-            // ScheduleChanged / ScheduleStatusReported.
-            SettingsWindowCommand::InstallSchedule { .. }
-            | SettingsWindowCommand::RemoveSchedule
-            | SettingsWindowCommand::QuerySchedule => Vec::new(),
+            SettingsWindowCommand::InstallSchedule { schedule } => {
+                vec![schedule::install(self.scheduler.as_deref(), schedule)]
+            }
+            SettingsWindowCommand::RemoveSchedule => {
+                vec![schedule::remove(self.scheduler.as_deref())]
+            }
+            SettingsWindowCommand::QuerySchedule => {
+                vec![schedule::query(self.scheduler.as_deref())]
+            }
         }
     }
 

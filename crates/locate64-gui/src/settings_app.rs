@@ -30,11 +30,16 @@ use locate64_gui::settings_credentials_rows::{
 use locate64_gui::settings_rows::{
     Line, LineKind, RowRef, UpdateBlock, confirmed_stop, lines, stop_step,
 };
+use locate64_gui::settings_schedule::{
+    ExeScheduleRunner, ScheduleMode, ScheduleRunner, block as schedule_block,
+    prefill as schedule_prefill, request as schedule_request,
+};
 use locate64_gui::settings_sync_rows::{
     DeletionPrompt, SyncAct, SyncKind, SyncLine, SyncRef, deletion_prompt, event as sync_event,
     lines as sync_lines_of,
 };
 use locate64_gui::settings_users_rows::{UserAct, UserKind, UserLine, UserRef, UsersUi};
+use locate64_gui::update_host::ExeRunner;
 use locate64_gui::views::StopStep;
 use slint::{ComponentHandle, VecModel};
 use std::cell::RefCell;
@@ -87,6 +92,8 @@ struct Open {
     sync_shown: Vec<(SyncRef, SyncLine)>,
     /// The deletion offer the prompt shows.
     sync_prompt: Option<DeletionPrompt>,
+    /// The installed schedule the controls were last set from.
+    schedule_prefilled: Option<model::ScheduleStatus>,
     /// What each line of the Users part stands for.
     users_shown: Vec<(UserRef, UserLine)>,
     /// The Users part's add form and open password reset.
@@ -225,12 +232,12 @@ pub fn open(env: &Environment) {
         Ok(text) => text,
         Err(e) => return refuse(e),
     };
+    let scheduler = schedule_runner(env);
     let platform = Platform {
         keychain: env.secrets.has_keychain(),
         device_name: device_name(),
         config_path: Some(env.config_path.clone()),
-        // TODO(settings-window/16): true once the host executes `locate64 schedule`.
-        schedule_backend: false,
+        schedule_backend: scheduler.is_some(),
         remap_in_web_storage: false,
         remap_servers: Vec::new(),
         os_language: native_locale(),
@@ -246,8 +253,8 @@ pub fn open(env: &Environment) {
         Ok(m) => m,
         Err(e) => return refuse(e.to_string()),
     };
-    let host = Arc::new(
-        SettingsHost::new(
+    let host = {
+        let host = SettingsHost::new(
             Box::new(HttpTransport::new()),
             env.secrets.clone(),
             env.config_path.clone(),
@@ -260,8 +267,12 @@ pub fn open(env: &Environment) {
                 .collect()
         }))
         .with_folder_dialog(Arc::new(NativeFolderDialog))
-        .with_platform(Arc::new(NativePlatform::default())),
-    );
+        .with_platform(Arc::new(NativePlatform::default()));
+        Arc::new(match scheduler {
+            Some(runner) => host.with_scheduler(runner),
+            None => host,
+        })
+    };
     let ui = match SettingsWindow::new() {
         Ok(ui) => ui,
         Err(e) => return refuse(e.to_string()),
@@ -330,6 +341,7 @@ pub fn open(env: &Environment) {
             sync_lines,
             sync_shown: Vec::new(),
             sync_prompt: None,
+            schedule_prefilled: None,
             users_shown: Vec::new(),
             users: UsersUi::default(),
             _progress_timer: progress_timer,
@@ -341,6 +353,7 @@ pub fn open(env: &Environment) {
         crate::appearance_app::os_scheme(),
     )));
     dispatch(Some(Ev::Opened));
+    dispatch(Some(Ev::ScheduleStatusRequested));
     watch_config(generation, env.config_path.clone(), text);
 }
 
@@ -514,6 +527,16 @@ fn wire(ui: &SettingsWindow) {
             )
         });
         dispatch(event);
+    });
+    ui.on_schedule_set(|mode, text| {
+        dispatch(Some(Ev::ScheduleSetRequested {
+            request: schedule_request(ScheduleMode::from_index(mode), text.as_str()),
+        }));
+    });
+    ui.on_schedule_remove(|| {
+        dispatch(Some(Ev::ScheduleSetRequested {
+            request: schedule_request(ScheduleMode::Off, ""),
+        }));
     });
     ui.on_sync_deletion_confirmed(|| sync_answer(true));
     ui.on_sync_deletion_declined(|| sync_answer(false));
@@ -921,6 +944,7 @@ fn render(open: &mut Open, view: &model::ViewState) {
             }
         }
     }
+    render_schedule(ui, &mut open.schedule_prefilled, view);
     let access_shown = open.access.lines(view);
     sync_rows(
         &open.access_lines,
@@ -1190,5 +1214,47 @@ fn admin_line_data(l: &AdminLine) -> AdminLineData {
         last: update.last,
         last_errors: update.last_errors,
         failure: update.failure,
+    }
+}
+
+/// The `locate64 schedule` runner, when the CLI binary sits next to the GUI
+/// and its OS has a timer backend (systemd on Linux, Task Scheduler on Windows).
+fn schedule_runner(env: &Environment) -> Option<Arc<dyn ScheduleRunner>> {
+    if !cfg!(any(target_os = "linux", windows)) {
+        return None;
+    }
+    let exe = ExeRunner::cli_next_to(&std::env::current_exe().ok()?);
+    exe.is_file().then(|| {
+        Arc::new(ExeScheduleRunner::new(
+            exe,
+            env.config_path.clone(),
+            env.data_dir.clone(),
+        )) as Arc<dyn ScheduleRunner>
+    })
+}
+
+/// The Schedule section: its lines, and the controls set from the installed
+/// schedule once (a status that changed since is the user's cue, not ours to
+/// overwrite while typing).
+fn render_schedule(
+    ui: &SettingsWindow,
+    prefilled: &mut Option<model::ScheduleStatus>,
+    view: &model::ViewState,
+) {
+    let b = schedule_block(view);
+    ui.set_schedule_unavailable(b.unavailable.into());
+    ui.set_schedule_controls(b.controls);
+    ui.set_schedule_status(b.status.into());
+    ui.set_schedule_error(b.error.into());
+    ui.set_schedule_set_enabled(b.set_enabled);
+    ui.set_schedule_remove_enabled(b.remove_enabled);
+    if let model::ScheduleState::Installed(status) = &view.schedule.state
+        && prefilled.as_ref() != Some(status)
+    {
+        if let Some((mode, text)) = schedule_prefill(status) {
+            ui.set_schedule_mode_value(mode.index());
+            ui.set_schedule_text_value(text.into());
+        }
+        *prefilled = Some(status.clone());
     }
 }

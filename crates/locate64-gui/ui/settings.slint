@@ -369,6 +369,15 @@ export component SettingsWindow inherits Window {
     in property <string> stop-prompt;
     in property <string> stop-confirm-text;
     in property <string> stop-keep-text;
+    // the Schedule section (see settings_schedule.rs)
+    in property <string> schedule-unavailable;
+    in property <bool> schedule-controls;
+    in property <string> schedule-status;
+    in property <string> schedule-error;
+    in property <bool> schedule-set-enabled;
+    in property <bool> schedule-remove-enabled;
+    in property <int> schedule-mode-value;
+    in property <string> schedule-text-value;
 
     callback line-edited(int, string);
     callback browse(int);
@@ -405,6 +414,8 @@ export component SettingsWindow inherits Window {
     callback access-press(int, AccessAct);
     callback access-edited(int, string);
     callback access-selected(int, int);
+    callback schedule-set(int, string);
+    callback schedule-remove();
     callback close-confirmed();
     callback close-cancelled();
     callback external-reload();
@@ -589,6 +600,41 @@ export component SettingsWindow inherits Window {
                 alignment: end;
                 Button { text: "Cancel"; clicked => { root.cancel(); } }
                 Button { text: "Apply"; enabled: root.apply-enabled; primary: true; clicked => { root.apply(); } }
+            }
+
+            // TODO(fluent): the Schedule section's labels and mode names, like the other sections
+            Text { text: "Schedule"; font-weight: 700; }
+            if root.schedule-unavailable != "" : Text { text: root.schedule-unavailable; wrap: word-wrap; font-size: 11px; }
+            if root.schedule-controls : VerticalLayout {
+                spacing: 4px;
+                if root.schedule-status != "" : Text { text: root.schedule-status; wrap: word-wrap; font-size: 11px; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    schedule-mode := SyncedCombo {
+                        model: ["Every day at (HH:MM)", "Every N hours"];
+                        value: root.schedule-mode-value;
+                        enabled: root.schedule-set-enabled;
+                    }
+                    schedule-text := SyncedEdit {
+                        value: root.schedule-text-value;
+                        enabled: root.schedule-set-enabled;
+                        placeholder-text: schedule-mode.current-index == 0 ? "03:00" : "6";
+                        horizontal-stretch: 1;
+                        accepted => { root.schedule-set(schedule-mode.current-index, schedule-text.text); }
+                    }
+                    Button {
+                        text: "Set";
+                        enabled: root.schedule-set-enabled;
+                        primary: true;
+                        clicked => { root.schedule-set(schedule-mode.current-index, schedule-text.text); }
+                    }
+                    Button {
+                        text: "Remove the timer";
+                        enabled: root.schedule-remove-enabled;
+                        clicked => { root.schedule-remove(); }
+                    }
+                }
+                if root.schedule-error != "" : Text { text: root.schedule-error; color: Pal.error; wrap: word-wrap; }
             }
 
             Text { text: "Servers"; font-weight: 700; }

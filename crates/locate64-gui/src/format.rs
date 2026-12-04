@@ -931,6 +931,22 @@ pub fn message_text(message: &Message) -> String {
             "The schedule is set by an environment variable; changes here would be overwritten."
                 .into()
         }
+        // TODO(fluent)
+        "settings-schedule-unavailable" => {
+            "This system has no scheduler the Update timer could use.".into()
+        }
+        "settings-schedule-error-invalid-time" => "Enter the time as HH:MM, for example 03:00.".into(),
+        "settings-schedule-error-invalid-interval" => {
+            "Enter the interval as a number of hours.".into()
+        }
+        "settings-schedule-error-interval-not-divisor" => format!(
+            "The interval must divide 24: {}.",
+            arg_text(&message.args, "allowed")
+        ),
+        "settings-schedule-error-failed" => format!(
+            "The timer could not be changed: {}",
+            arg_text(&message.args, "problem")
+        ),
         "settings-databases-error-name" => "Give the Database a name.".into(),
         "settings-databases-error-remap" => {
             "A suggested Remap rule needs both a prefix and a target.".into()

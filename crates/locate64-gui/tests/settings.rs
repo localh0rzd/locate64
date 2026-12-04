@@ -2846,3 +2846,341 @@ fn a_mark_that_returns_by_a_change_of_the_file_unblocks_the_database() {
     host.config_changed();
     assert!(service.request_source(&source), "unblocked");
 }
+
+// ---- schedule: `locate64 schedule ...` through a scripted runner ----
+
+use locate64_core::settings_window::{ScheduleFailure, ScheduleSetting, ScheduleStatus};
+use locate64_gui::settings_schedule::ScheduleRunner;
+
+/// Answers each `locate64 schedule` call from a queue and records the arguments.
+#[derive(Clone, Default)]
+struct FakeScheduler {
+    seen: Arc<Mutex<Vec<Vec<String>>>>,
+    answers: Arc<Mutex<Vec<Result<String, String>>>>,
+}
+
+impl FakeScheduler {
+    fn answering(answer: Result<&str, &str>) -> FakeScheduler {
+        let f = FakeScheduler::default();
+        f.answers
+            .lock()
+            .unwrap()
+            .push(answer.map(String::from).map_err(String::from));
+        f
+    }
+    fn seen(&self) -> Vec<Vec<String>> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl ScheduleRunner for FakeScheduler {
+    fn run(&self, args: &[String]) -> Result<String, String> {
+        self.seen.lock().unwrap().push(args.to_vec());
+        self.answers.lock().unwrap().remove(0)
+    }
+}
+
+fn with_scheduler(answer: Result<&str, &str>) -> (SettingsHost, FakeScheduler) {
+    let scheduler = FakeScheduler::answering(answer);
+    let host = fixture().host.with_scheduler(Arc::new(scheduler.clone()));
+    (host, scheduler)
+}
+
+#[test]
+fn installing_a_daily_schedule_runs_schedule_install_daily() {
+    let (host, scheduler) = with_scheduler(Ok("schedule installed: daily 03:05\n"));
+    let events = host.execute(Cmd::InstallSchedule {
+        schedule: ScheduleSetting::Daily { hour: 3, minute: 5 },
+    });
+    assert_eq!(events, vec![Ev::ScheduleChanged { result: Ok(()) }]);
+    assert_eq!(scheduler.seen(), vec![vec!["install", "--daily", "03:05"]]);
+}
+
+#[test]
+fn installing_an_interval_runs_schedule_install_every() {
+    let (host, scheduler) = with_scheduler(Ok(""));
+    host.execute(Cmd::InstallSchedule {
+        schedule: ScheduleSetting::EveryHours(6),
+    });
+    assert_eq!(scheduler.seen(), vec![vec!["install", "--every", "6h"]]);
+}
+
+#[test]
+fn a_failed_install_reports_the_problem() {
+    let (host, _) = with_scheduler(Err("schtasks refused"));
+    let events = host.execute(Cmd::InstallSchedule {
+        schedule: ScheduleSetting::EveryHours(6),
+    });
+    assert_eq!(
+        events,
+        vec![Ev::ScheduleChanged {
+            result: Err(ScheduleFailure {
+                problem: "schtasks refused".into()
+            })
+        }]
+    );
+}
+
+#[test]
+fn removing_runs_schedule_remove() {
+    let (host, scheduler) = with_scheduler(Ok("schedule removed\n"));
+    let events = host.execute(Cmd::RemoveSchedule);
+    assert_eq!(events, vec![Ev::ScheduleChanged { result: Ok(()) }]);
+    assert_eq!(scheduler.seen(), vec![vec!["remove"]]);
+}
+
+#[test]
+fn status_of_an_installed_timer_is_parsed() {
+    let out = "installed\nschedule: daily 03:00\ntimer: enabled, active\nlast run: -\n\
+               next run: 2026-12-05 03:00\nlast result: (no log yet)\nlog: /x/update.log\n";
+    let (host, scheduler) = with_scheduler(Ok(out));
+    let events = host.execute(Cmd::QuerySchedule);
+    assert_eq!(scheduler.seen(), vec![vec!["status"]]);
+    assert_eq!(
+        events,
+        vec![Ev::ScheduleStatusReported {
+            result: Ok(Some(ScheduleStatus {
+                schedule: Some(ScheduleSetting::Daily { hour: 3, minute: 0 }),
+                timer: Some("enabled, active".into()),
+                last_run: None,
+                next_run: Some("2026-12-05 03:00".into()),
+                last_result: None,
+            }))
+        }]
+    );
+}
+
+#[test]
+fn status_keeps_a_real_last_result() {
+    let out = "installed\nschedule: every 6h\ntimer: -\nlast run: -\nnext run: -\n\
+               last result: 2026-12-04 ok: 10 entries\nlog: x\n";
+    let (host, _) = with_scheduler(Ok(out));
+    let events = host.execute(Cmd::QuerySchedule);
+    let Ev::ScheduleStatusReported {
+        result: Ok(Some(s)),
+    } = &events[0]
+    else {
+        panic!("{events:?}")
+    };
+    assert_eq!(s.last_result.as_deref(), Some("2026-12-04 ok: 10 entries"));
+    assert_eq!(s.timer, None);
+}
+
+#[test]
+fn status_not_installed_is_none() {
+    let (host, _) = with_scheduler(Ok("not installed\n"));
+    assert_eq!(
+        host.execute(Cmd::QuerySchedule),
+        vec![Ev::ScheduleStatusReported { result: Ok(None) }]
+    );
+}
+
+#[test]
+fn without_a_runner_every_schedule_command_still_answers_once() {
+    let host = fixture().host;
+    assert!(matches!(
+        host.execute(Cmd::QuerySchedule).as_slice(),
+        [Ev::ScheduleStatusReported { result: Err(_) }]
+    ));
+    assert!(matches!(
+        host.execute(Cmd::RemoveSchedule).as_slice(),
+        [Ev::ScheduleChanged { result: Err(_) }]
+    ));
+}
+
+// ---- schedule: the section's lines and the event its controls send ----
+
+use locate64_core::settings_window::ScheduleRequest;
+use locate64_gui::settings_schedule::{ScheduleMode, block, prefill, request};
+
+fn schedule_window(backend: bool) -> SettingsWindow {
+    SettingsWindow::new(
+        "",
+        Platform {
+            schedule_backend: backend,
+            ..Platform::default()
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_host_without_a_timer_backend_says_why_and_offers_no_controls() {
+    let b = block(&schedule_window(false).view());
+    assert_eq!(
+        b.unavailable,
+        "This system has no scheduler the Update timer could use."
+    );
+    assert!(!b.controls);
+}
+
+#[test]
+fn the_section_reports_the_timers_state_after_the_answer() {
+    let mut w = schedule_window(true);
+    w.send(Ev::ScheduleStatusRequested);
+    assert_eq!(block(&w.view()).status, "Checking the timer\u{2026}");
+    w.drain_commands();
+    w.send(Ev::ScheduleStatusReported { result: Ok(None) });
+    let b = block(&w.view());
+    assert!(b.controls);
+    assert_eq!(b.status, "No timer is installed.");
+    assert!(!b.remove_enabled);
+    w.send(Ev::ScheduleStatusRequested);
+    w.drain_commands();
+    w.send(Ev::ScheduleStatusReported {
+        result: Ok(Some(ScheduleStatus {
+            schedule: Some(ScheduleSetting::EveryHours(6)),
+            timer: Some("Ready".into()),
+            last_run: None,
+            next_run: Some("2026-12-05 03:00".into()),
+            last_result: None,
+        })),
+    });
+    let b = block(&w.view());
+    assert_eq!(
+        b.status,
+        "Timer installed: every 6h (Ready)\nLast run: unknown\nNext run: 2026-12-05 03:00\nLast result: no result yet"
+    );
+    assert!(b.remove_enabled);
+}
+
+#[test]
+fn a_failed_command_shows_its_problem_and_a_refused_time_its_reason() {
+    let mut w = schedule_window(true);
+    w.send(Ev::ScheduleSetRequested {
+        request: ScheduleRequest::Daily {
+            time: "25:00".into(),
+        },
+    });
+    assert_eq!(
+        block(&w.view()).error,
+        "Enter the time as HH:MM, for example 03:00."
+    );
+    w.send(Ev::ScheduleSetRequested {
+        request: ScheduleRequest::EveryHours { hours: "5".into() },
+    });
+    assert_eq!(
+        block(&w.view()).error,
+        "The interval must divide 24: 1, 2, 3, 4, 6, 8, 12, 24."
+    );
+    w.send(Ev::ScheduleSetRequested {
+        request: ScheduleRequest::EveryHours { hours: "x".into() },
+    });
+    assert_eq!(
+        block(&w.view()).error,
+        "Enter the interval as a number of hours."
+    );
+}
+
+#[test]
+fn the_controls_map_to_the_models_request() {
+    assert_eq!(
+        request(ScheduleMode::Daily, " 03:00 "),
+        ScheduleRequest::Daily {
+            time: " 03:00 ".into()
+        }
+    );
+    assert_eq!(
+        request(ScheduleMode::EveryHours, "6"),
+        ScheduleRequest::EveryHours { hours: "6".into() }
+    );
+    assert_eq!(request(ScheduleMode::Off, "ignored"), ScheduleRequest::Off);
+}
+
+#[test]
+fn the_controls_start_from_the_installed_schedule() {
+    let status = |s| ScheduleStatus {
+        schedule: Some(s),
+        timer: None,
+        last_run: None,
+        next_run: None,
+        last_result: None,
+    };
+    assert_eq!(
+        prefill(&status(ScheduleSetting::Daily {
+            hour: 4,
+            minute: 30
+        })),
+        Some((ScheduleMode::Daily, "04:30".into()))
+    );
+    assert_eq!(
+        prefill(&status(ScheduleSetting::EveryHours(8))),
+        Some((ScheduleMode::EveryHours, "8".into()))
+    );
+    assert_eq!(
+        prefill(&ScheduleStatus {
+            schedule: None,
+            ..status(ScheduleSetting::EveryHours(1))
+        }),
+        None
+    );
+}
+
+#[test]
+fn a_failed_install_shows_the_problem_in_the_section() {
+    let mut w = schedule_window(true);
+    w.send(Ev::ScheduleSetRequested {
+        request: ScheduleRequest::Daily {
+            time: "03:00".into(),
+        },
+    });
+    w.send(Ev::ScheduleChanged {
+        result: Err(ScheduleFailure {
+            problem: "schtasks refused".into(),
+        }),
+    });
+    assert_eq!(
+        block(&w.view()).error,
+        "The timer could not be changed: schtasks refused"
+    );
+}
+
+// ---- Windows Credential Manager (a real round trip) ----
+
+#[cfg(windows)]
+#[test]
+#[ignore = "settings-window/16: writes the real Credential Manager"]
+fn the_credential_manager_keeps_a_token_per_url() {
+    use locate64_gui::secrets_windows::WindowsKeychain;
+    /// Deletes the credential even when an assertion fails.
+    struct Cleanup(String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = WindowsKeychain.delete(&self.0);
+        }
+    }
+    let keychain = WindowsKeychain;
+    // a URL of this test only, so a real Server's token is never touched
+    let url = format!("http://locate64-test-{}.invalid", std::process::id());
+    let _cleanup = Cleanup(url.clone());
+    assert_eq!(keychain.get(&url).unwrap(), None);
+    keychain.set(&url, "l64_first").unwrap();
+    assert_eq!(keychain.get(&url).unwrap().as_deref(), Some("l64_first"));
+    keychain.set(&url, "l64_second").unwrap();
+    assert_eq!(keychain.get(&url).unwrap().as_deref(), Some("l64_second"));
+    keychain.delete(&url).unwrap();
+    assert_eq!(keychain.get(&url).unwrap(), None);
+    // deleting a missing one is fine
+    keychain.delete(&url).unwrap();
+}
+
+#[test]
+fn status_output_that_is_neither_installed_nor_not_installed_is_an_error() {
+    let (host, _) = with_scheduler(Ok("something else\n"));
+    assert_eq!(
+        host.execute(Cmd::QuerySchedule),
+        vec![Ev::ScheduleStatusReported {
+            result: Err(ScheduleFailure {
+                problem: "unexpected output from locate64 schedule status".into()
+            })
+        }]
+    );
+}
+
+#[test]
+fn the_mode_chooser_index_maps_both_ways() {
+    assert_eq!(ScheduleMode::from_index(0), ScheduleMode::Daily);
+    assert_eq!(ScheduleMode::from_index(1), ScheduleMode::EveryHours);
+    assert_eq!(ScheduleMode::Daily.index(), 0);
+    assert_eq!(ScheduleMode::EveryHours.index(), 1);
+}

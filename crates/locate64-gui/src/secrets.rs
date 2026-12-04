@@ -89,8 +89,8 @@ impl TokenStore for SecretStore {
 }
 
 /// The OS keychain of this machine, if this build has a backend for it and it
-/// can be reached. Linux (Secret Service) only for now.
-// TODO(settings-window/16 manual checklist): Windows Credential Manager and macOS Keychain.
+/// can be reached: Secret Service on Linux, Credential Manager on Windows
+/// (macOS is out of scope).
 pub fn system_keychain() -> Option<Box<dyn Keychain>> {
     #[cfg(target_os = "linux")]
     {
@@ -98,7 +98,11 @@ pub fn system_keychain() -> Option<Box<dyn Keychain>> {
         keyring_core::set_default_store(store);
         Some(Box::new(SystemKeychain))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        Some(Box::new(crate::secrets_windows::WindowsKeychain))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         None
     }
