@@ -217,7 +217,7 @@ export interface ViewState {
   sheet: "Sources" | "Preview" | null;
   /** The view modes the switcher offers (no Details on a phone). */
   view_modes: ViewMode[];
-  /** The History entry the arrow keys highlight (kept by the host, as native's `Keyboard` does). */
+  /** The History entry the arrow keys are on while the dropdown is open (the model keeps it). */
   history_highlight: number | null;
 }
 
@@ -273,7 +273,7 @@ export type ModelCommand =
 export interface Model {
   dispatch(eventJson: string): string;
   view(): string;
-  /** Whether the model acts on this `KeyPressed` event's key now. */
+  /** Whether the model acts on the key of this `KeyPressed` or `KeyPressedOutsideQueryField` event now. */
   claims_key(eventJson: string): boolean;
 }
 

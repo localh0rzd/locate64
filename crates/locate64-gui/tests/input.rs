@@ -5,8 +5,8 @@ use locate64_core::search_window::{
     Focus, Key, Modifiers, Platform, SearchWindow, SearchWindowEvent as Ev, Source,
 };
 use locate64_gui::input::{
-    ContextMenuSync, FocusSync, KeyContext, KeyInput, Keyboard, ROW_HEIGHT_PX, ScrollSync,
-    focused_row_index, model_key,
+    ContextMenuSync, FocusSync, KeyInput, Keyboard, ROW_HEIGHT_PX, ScrollSync, focused_row_index,
+    model_key,
 };
 use slint::platform::Key as SKey;
 
@@ -43,6 +43,7 @@ mod mapping {
         assert_eq!(key(" "), Some(Key::Space));
         assert_eq!(key("\n"), Some(Key::Enter));
         assert_eq!(key("\r"), Some(Key::Enter));
+        assert_eq!(key(&text(SKey::Tab)), Some(Key::Tab));
         assert_eq!(key(&text(SKey::Escape)), Some(Key::Escape));
         assert_eq!(key(&text(SKey::UpArrow)), Some(Key::Up));
         assert_eq!(key(&text(SKey::DownArrow)), Some(Key::Down));
@@ -53,7 +54,6 @@ mod mapping {
     #[test]
     fn keys_the_model_does_not_know_are_not_forwarded() {
         for t in [
-            text(SKey::Tab),
             text(SKey::Backspace),
             text(SKey::LeftArrow),
             text(SKey::Shift),
@@ -161,26 +161,31 @@ mod routing {
         w
     }
 
-    fn view(w: &SearchWindow) -> KeyContext {
-        KeyContext::of(&w.view())
+    /// Plays the toolkit: routes `input` and sends the events to the model.
+    fn press(kb: &mut Keyboard, w: &mut SearchWindow, input: &KeyInput<'_>) -> bool {
+        let routed = kb.route(input, w, false);
+        for e in routed.events {
+            w.send(e);
+        }
+        routed.accept
     }
 
     #[test]
-    fn every_key_is_forwarded_with_its_modifiers_and_left_to_the_toolkit() {
+    fn every_key_is_forwarded_with_its_modifiers() {
         let mut kb = Keyboard::new(false);
         let w = window();
-        let routed = kb.route(&ctrl("b"), &view(&w), false);
+        let routed = kb.route(&ctrl("v"), &w, false);
         assert_eq!(
             routed.events,
             vec![Ev::KeyPressed {
-                key: Key::Char('b'),
+                key: Key::Char('v'),
                 modifiers: Modifiers {
                     ctrl: true,
                     ..Modifiers::default()
                 }
             }]
         );
-        assert!(!routed.accept, "the text field still edits with it");
+        assert!(!routed.accept, "Ctrl+V in the Query field is the field's");
     }
 
     #[test]
@@ -188,19 +193,17 @@ mod routing {
         let mut kb = Keyboard::new(false);
         let w = window();
         for t in ["\n".to_string(), text(SKey::Escape), "a".to_string()] {
-            let routed = kb.route(&input(&t), &view(&w), true);
+            let routed = kb.route(&input(&t), &w, true);
             assert!(routed.events.is_empty() && !routed.accept, "{t:?}");
         }
     }
 
     #[test]
-    fn ctrl_b_through_the_model_toggles_the_sidebar() {
+    fn ctrl_b_through_the_model_toggles_the_sidebar_and_is_accepted() {
         let mut kb = Keyboard::new(false);
         let mut w = window();
         assert!(!w.view().sidebar.collapsed);
-        for e in kb.route(&ctrl("b"), &view(&w), false).events {
-            w.send(e);
-        }
+        assert!(press(&mut kb, &mut w, &ctrl("b")));
         assert!(w.view().sidebar.collapsed);
     }
 
@@ -210,93 +213,59 @@ mod routing {
         let mut w = window();
         w.send(Ev::QueryChanged("si".into()));
         w.send(Ev::CursorMoved(2));
-        let suggestions = w.view().suggestions;
-        assert!(!suggestions.is_empty());
-        let routed = kb.route(&input(&text(SKey::Tab)), &view(&w), false);
-        assert_eq!(
-            routed.events,
-            vec![Ev::SuggestionAccepted(suggestions[0].clone())]
-        );
-        assert!(routed.accept);
+        let first = w.view().suggestions[0].clone();
+        assert!(press(&mut kb, &mut w, &input(&text(SKey::Tab))));
+        assert_eq!(w.view().query, first);
     }
 
     #[test]
     fn tab_without_suggestions_is_left_to_the_toolkit() {
         let mut kb = Keyboard::new(false);
-        let w = window();
-        let routed = kb.route(&input(&text(SKey::Tab)), &view(&w), false);
-        assert!(routed.events.is_empty());
-        assert!(!routed.accept);
+        let mut w = window();
+        assert!(!press(&mut kb, &mut w, &input(&text(SKey::Tab))));
+        assert_eq!(w.view().query, "");
     }
 
     #[test]
     fn arrows_move_the_history_highlight_and_enter_picks_it() {
         let mut kb = Keyboard::new(false);
-        let w = with_history(&["newest", "middle", "oldest"]);
-        let v = view(&w);
+        let mut w = with_history(&["newest", "middle", "oldest"]);
         let down = text(SKey::DownArrow);
         let up = text(SKey::UpArrow);
-        kb.sync(&v);
-        assert_eq!(kb.history_highlight(), None);
-        kb.route(&input(&down), &v, false);
-        assert_eq!(kb.history_highlight(), Some(0));
-        kb.route(&input(&down), &v, false);
-        kb.route(&input(&down), &v, false);
-        kb.route(&input(&down), &v, false);
-        assert_eq!(kb.history_highlight(), Some(2), "stops at the last entry");
-        kb.route(&input(&up), &v, false);
-        assert_eq!(kb.history_highlight(), Some(1));
-        let routed = kb.route(&input("\n"), &v, false);
-        assert_eq!(routed.events, vec![Ev::HistoryItemChosen("middle".into())]);
-        assert!(routed.accept);
-    }
-
-    #[test]
-    fn enter_without_a_highlight_is_forwarded_and_the_arrows_still_reach_the_model() {
-        let mut kb = Keyboard::new(false);
-        let w = with_history(&["a"]);
-        let routed = kb.route(&input("\n"), &view(&w), false);
+        assert_eq!(w.view().history_highlight, None);
+        assert!(press(&mut kb, &mut w, &input(&down)));
+        assert_eq!(w.view().history_highlight, Some(0));
+        for _ in 0..3 {
+            press(&mut kb, &mut w, &input(&down));
+        }
         assert_eq!(
-            routed.events,
-            vec![Ev::KeyPressed {
-                key: Key::Enter,
-                modifiers: Modifiers::default()
-            }]
+            w.view().history_highlight,
+            Some(2),
+            "stops at the last entry"
         );
-        let routed = kb.route(&input(&text(SKey::DownArrow)), &view(&w), false);
-        assert!(matches!(
-            routed.events[..],
-            [Ev::KeyPressed { key: Key::Down, .. }]
-        ));
+        press(&mut kb, &mut w, &input(&up));
+        assert_eq!(w.view().history_highlight, Some(1));
+        assert!(press(&mut kb, &mut w, &input("\n")));
+        assert_eq!(w.view().query, "middle");
+        assert!(w.view().history.is_none());
     }
 
     #[test]
     fn the_highlight_is_revealed_once_per_change() {
         let mut kb = Keyboard::new(false);
-        let w = with_history(&["a", "b", "c"]);
-        let v = view(&w);
+        let mut w = with_history(&["a", "b", "c"]);
         let down = text(SKey::DownArrow);
-        assert_eq!(kb.highlight_to_reveal(), None);
-        kb.route(&input(&down), &v, false);
-        assert_eq!(kb.highlight_to_reveal(), Some(0));
+        assert_eq!(kb.highlight_to_reveal(w.view().history_highlight), None);
+        press(&mut kb, &mut w, &input(&down));
+        let h = w.view().history_highlight;
+        assert_eq!(kb.highlight_to_reveal(h), Some(0));
         assert_eq!(
-            kb.highlight_to_reveal(),
+            kb.highlight_to_reveal(h),
             None,
             "later renders leave a wheel scroll alone"
         );
-        kb.route(&input(&down), &v, false);
-        assert_eq!(kb.highlight_to_reveal(), Some(1));
-    }
-
-    #[test]
-    fn the_highlight_is_dropped_when_history_closes() {
-        let mut kb = Keyboard::new(false);
-        let mut w = with_history(&["a", "b"]);
-        kb.route(&input(&text(SKey::DownArrow)), &view(&w), false);
-        assert_eq!(kb.history_highlight(), Some(0));
-        w.send(Ev::HistoryDismissed);
-        kb.sync(&view(&w));
-        assert_eq!(kb.history_highlight(), None);
+        press(&mut kb, &mut w, &input(&down));
+        assert_eq!(kb.highlight_to_reveal(w.view().history_highlight), Some(1));
     }
 
     #[test]
@@ -305,9 +274,7 @@ mod routing {
         let mut kb = Keyboard::new(false);
         let mut w = window();
         w.send(Ev::FocusChanged(Focus::Results));
-        for e in kb.route(&input("x"), &view(&w), false).events {
-            w.send(e);
-        }
+        press(&mut kb, &mut w, &input("x"));
         let v = w.view();
         assert_eq!(v.query, "x");
         assert_eq!(v.focus, Focus::Query);
@@ -511,13 +478,14 @@ fn the_arrow_keys_reach_every_history_entry() {
     let many: Vec<String> = (0..30).map(|i| format!("q{i}")).collect();
     w.send(Ev::HistoryLoaded(many));
     w.send(Ev::HistoryRequested);
-    let ctx = KeyContext::of(&w.view());
-    assert_eq!(ctx.history.as_ref().unwrap().len(), 30);
     let down = char::from(SKey::DownArrow).to_string();
     for _ in 0..40 {
-        kb.route(&input(&down), &ctx, false);
+        for e in kb.route(&input(&down), &w, false).events {
+            w.send(e);
+        }
     }
-    assert_eq!(kb.history_highlight(), Some(29));
+    assert_eq!(w.view().history.as_ref().unwrap().len(), 30);
+    assert_eq!(w.view().history_highlight, Some(29));
 }
 
 #[test]

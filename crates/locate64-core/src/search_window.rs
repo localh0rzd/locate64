@@ -301,6 +301,8 @@ pub enum Key {
     F10,
     /// The Menu (context-menu) key.
     Menu,
+    /// Tab.
+    Tab,
 }
 
 /// The modifier keys held with a [`Key`]. `meta` is Cmd on macOS.
@@ -824,6 +826,16 @@ pub enum SearchWindowEvent {
     /// Esc closes the context menu, then History, then cancels a running
     /// stream, then returns focus to the Query.
     KeyPressed {
+        /// The key.
+        key: Key,
+        /// The modifiers held.
+        modifiers: Modifiers,
+    },
+    /// A key was pressed while the Query has the model's focus but the host's text
+    /// field does not hold the keyboard (the page's focus was elsewhere): a
+    /// printable character the model would leave to the field is typed at the end
+    /// of the Query instead, so it is not lost; any other key is a `KeyPressed`.
+    KeyPressedOutsideQueryField {
         /// The key.
         key: Key,
         /// The modifiers held.
@@ -1610,6 +1622,9 @@ pub struct ViewState {
     pub suggestions: Vec<String>,
     /// The History dropdown while open (most recent first); `None` while closed.
     pub history: Option<Vec<String>>,
+    /// The History entry the arrow keys are on while the dropdown is open:
+    /// ↑/↓ move it, Enter chooses it. `None` until ↓ moves onto the first entry.
+    pub history_highlight: Option<usize>,
     /// Whether a History request would open the dropdown: the Query is empty
     /// and there are entries.
     pub history_requestable: bool,
@@ -1854,7 +1869,7 @@ pub enum Sheet {
 }
 
 /// What a key press does (see `SearchWindow::key_action`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum KeyAction {
     Cancel,
     QueryDown,
@@ -1865,6 +1880,10 @@ enum KeyAction {
     ContextMenu { plain_f10: bool },
     Shortcut(char),
     Type(char),
+    HistoryDown,
+    HistoryUp,
+    ChooseHistory(String),
+    AcceptSuggestion(String),
 }
 
 /// The search-window model.
@@ -1930,6 +1949,8 @@ pub struct SearchWindow {
     /// How many entries `history` keeps.
     history_limit: usize,
     history_open: bool,
+    /// The History entry the arrow keys are on (see `history_highlight`).
+    history_highlight: Option<usize>,
     /// Search counter whose Query was already added to History.
     history_recorded: Option<u64>,
     /// Search counter a History pause timer was scheduled for.
@@ -2175,6 +2196,7 @@ impl SearchWindow {
             history: Vec::new(),
             history_limit,
             history_open: false,
+            history_highlight: None,
             history_recorded: None,
             history_pause_scheduled: None,
             scroll_top: 0,
@@ -2220,6 +2242,7 @@ impl SearchWindow {
                 | E::ContextMenuDismissed
                 | E::ActionInvoked(_)
                 | E::KeyPressed { .. }
+                | E::KeyPressedOutsideQueryField { .. }
                 | E::QueryChanged(_)
                 | E::SourceToggled { .. }
                 | E::FilterChipAdded(_)
@@ -2472,7 +2495,12 @@ impl SearchWindow {
             }
             SearchWindowEvent::PreviewOpenRequested => self.open_preview_target(),
             SearchWindowEvent::DragOutStarted => self.drag_out(),
-            SearchWindowEvent::KeyPressed { key, modifiers } => self.key_pressed(key, modifiers),
+            SearchWindowEvent::KeyPressed { key, modifiers } => {
+                self.press_key(key, modifiers, true)
+            }
+            SearchWindowEvent::KeyPressedOutsideQueryField { key, modifiers } => {
+                self.press_key(key, modifiers, false)
+            }
             SearchWindowEvent::ContextMenuDismissed => self.context_menu_open = false,
             SearchWindowEvent::FocusChanged(focus) => {
                 if focus != self.focus {
@@ -3007,6 +3035,9 @@ impl SearchWindow {
                 }
             }
             SearchWindowEvent::HistoryRequested => {
+                if !self.history_open {
+                    self.history_highlight = None;
+                }
                 self.history_open = self.history_requestable();
             }
             SearchWindowEvent::HistoryPauseElapsed { generation } => {
@@ -3587,6 +3618,7 @@ impl SearchWindow {
             sidebar: self.sidebar(),
             suggestions: self.suggestions(),
             history: self.history_open.then(|| self.history.clone()),
+            history_highlight: self.history_highlight(),
             history_requestable: self.history_requestable(),
             context_menu_open: self.context_menu_open,
             focus: self.focus,
@@ -3702,8 +3734,10 @@ impl SearchWindow {
         }
     }
 
-    fn key_pressed(&mut self, key: Key, modifiers: Modifiers) {
-        let Some(action) = self.key_action(key, modifiers) else {
+    /// Carries out a key press. `in_field` is false when the host's text field
+    /// did not hold the keyboard: the Query then gets the typed characters itself.
+    fn press_key(&mut self, key: Key, modifiers: Modifiers, in_field: bool) {
+        let Some(action) = self.key_action(key, modifiers, in_field) else {
             return;
         };
         match action {
@@ -3722,7 +3756,7 @@ impl SearchWindow {
             }
             KeyAction::QueryDown => {
                 if self.history_open {
-                    return; // the dropdown moves its own highlight
+                    return; // with a modifier held the dropdown still keeps the key
                 }
                 if self.typed.trim().is_empty() {
                     self.handle(SearchWindowEvent::HistoryRequested);
@@ -3741,28 +3775,60 @@ impl SearchWindow {
                 }
             }
             KeyAction::Shortcut(c) => self.shortcut(c),
-            KeyAction::Type(c) => {
-                let mut text = self.typed.clone();
-                text.push(c);
-                let end = text.chars().count();
-                self.replace_query(text, end);
-                // the User typed it
-                self.focus = Focus::Query;
+            KeyAction::Type(c) => self.type_char(c),
+            KeyAction::HistoryDown => {
+                let last = self.history.len().saturating_sub(1);
+                self.history_highlight =
+                    Some(self.history_highlight().map_or(0, |i| (i + 1).min(last)));
+            }
+            KeyAction::HistoryUp => {
+                self.history_highlight = self.history_highlight().map(|i| i.saturating_sub(1));
+            }
+            KeyAction::ChooseHistory(entry) => {
+                self.handle(SearchWindowEvent::HistoryItemChosen(entry))
+            }
+            KeyAction::AcceptSuggestion(text) => {
+                self.handle(SearchWindowEvent::SuggestionAccepted(text))
             }
         }
     }
 
     /// What a key press does now, or `None` when the model leaves it alone
     /// (text editing in the Query field: Ctrl+V, Ctrl+A, arrows, typing). The
-    /// one place that decides it: `key_pressed` carries the action out and
-    /// `claims_key` reports whether there is one.
-    fn key_action(&self, key: Key, modifiers: Modifiers) -> Option<KeyAction> {
+    /// one place that decides it: `press_key` carries the action out and
+    /// `claims_key` reports whether there is one. `in_field` is false when the
+    /// host's text field did not get the key (`KeyPressedOutsideQueryField`):
+    /// a character then goes to the Query even while the Query has focus.
+    fn key_action(&self, key: Key, modifiers: Modifiers, in_field: bool) -> Option<KeyAction> {
         let command = self.command_modifier(modifiers);
         let results = self.focus == Focus::Results;
         let query = self.focus == Focus::Query;
+        if self.history_open && !self.history.is_empty() && modifiers == Modifiers::default() {
+            match key {
+                Key::Down => return Some(KeyAction::HistoryDown),
+                Key::Up => return Some(KeyAction::HistoryUp),
+                Key::Enter => {
+                    if let Some(entry) = self.history_highlight().and_then(|i| self.history.get(i))
+                    {
+                        return Some(KeyAction::ChooseHistory(entry.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
         match key {
+            // Tab completes the first suggestion; without one it moves focus.
+            Key::Tab
+                if query
+                    && !(modifiers.ctrl || modifiers.alt || modifiers.meta || modifiers.shift) =>
+            {
+                self.suggestions()
+                    .into_iter()
+                    .next()
+                    .map(KeyAction::AcceptSuggestion)
+            }
             Key::Escape => Some(KeyAction::Cancel),
-            Key::Down if query => Some(KeyAction::QueryDown),
+            Key::Down if query && !modifiers.shift => Some(KeyAction::QueryDown),
             Key::Down | Key::Up if results => Some(KeyAction::MoveFocus {
                 step: if key == Key::Down { 1 } else { -1 },
                 extend: modifiers.shift,
@@ -3787,7 +3853,7 @@ impl SearchWindow {
                 }
             }
             Key::Char(c)
-                if !query
+                if (!query || !in_field)
                     && self.sheet.is_none()
                     && !modifiers.meta
                     && (!modifiers.ctrl || modifiers.alt) =>
@@ -3802,7 +3868,32 @@ impl SearchWindow {
     /// from also doing their own thing (a browser's Ctrl+L, the character the
     /// model moves to the Query). Everything else is left to the text field.
     pub fn claims_key(&self, key: Key, modifiers: Modifiers) -> bool {
-        self.key_action(key, modifiers).is_some()
+        self.key_action(key, modifiers, true).is_some()
+    }
+
+    /// Appends `c` to the Query (the User typed it) and focuses the Query.
+    fn type_char(&mut self, c: char) {
+        let mut text = self.typed.clone();
+        text.push(c);
+        let end = text.chars().count();
+        self.replace_query(text, end);
+        self.focus = Focus::Query;
+    }
+
+    /// The highlighted History entry while the dropdown is open, kept inside
+    /// the entries History has now.
+    fn history_highlight(&self) -> Option<usize> {
+        if !self.history_open || self.history.is_empty() {
+            return None;
+        }
+        self.history_highlight
+            .map(|i| i.min(self.history.len() - 1))
+    }
+
+    /// `claims_key` for a key that reached the window while the host's text field
+    /// did not hold the keyboard (`KeyPressedOutsideQueryField`).
+    pub fn claims_key_outside_query_field(&self, key: Key, modifiers: Modifiers) -> bool {
+        self.key_action(key, modifiers, false).is_some()
     }
 
     /// A Ctrl+letter/digit shortcut (Cmd on macOS).

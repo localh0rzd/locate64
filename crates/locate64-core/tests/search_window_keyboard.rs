@@ -661,3 +661,229 @@ fn an_unclaimed_key_changes_nothing() {
         }
     }
 }
+
+// History dropdown keys (search-window/21): the highlight is part of the view.
+fn with_history(entries: &[&str]) -> SearchWindow {
+    let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+    w.send(Ev::HistoryLoaded(
+        entries.iter().map(|e| e.to_string()).collect(),
+    ));
+    w
+}
+
+#[test]
+fn history_opens_with_nothing_highlighted_and_the_arrows_walk_the_entries() {
+    let mut w = with_history(&["a", "b", "c"]);
+    press(&mut w, Key::Down, NONE);
+    assert!(w.view().history.is_some());
+    assert_eq!(w.view().history_highlight, None);
+    press(&mut w, Key::Down, NONE);
+    assert_eq!(w.view().history_highlight, Some(0));
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, Key::Down, NONE);
+    assert_eq!(
+        w.view().history_highlight,
+        Some(2),
+        "stops at the last entry"
+    );
+    press(&mut w, Key::Up, NONE);
+    assert_eq!(w.view().history_highlight, Some(1));
+    press(&mut w, Key::Up, NONE);
+    press(&mut w, Key::Up, NONE);
+    assert_eq!(
+        w.view().history_highlight,
+        Some(0),
+        "stops at the first entry"
+    );
+    assert_eq!(
+        w.view().focus,
+        Focus::Query,
+        "the arrows do not leave the Query"
+    );
+}
+
+#[test]
+fn up_with_nothing_highlighted_keeps_it_that_way() {
+    let mut w = with_history(&["a", "b"]);
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, Key::Up, NONE);
+    assert_eq!(w.view().history_highlight, None);
+}
+
+#[test]
+fn enter_chooses_the_highlighted_entry_and_runs_it() {
+    let mut w = with_history(&["a", "b", "c"]);
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, Key::Enter, NONE);
+    let v = w.view();
+    assert_eq!(v.query, "b");
+    assert!(v.history.is_none());
+    assert_eq!(v.history_highlight, None);
+}
+
+#[test]
+fn enter_with_nothing_highlighted_is_not_a_choice() {
+    let mut w = with_history(&["a"]);
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, Key::Enter, NONE);
+    assert_eq!(w.view().query, "");
+}
+
+#[test]
+fn escape_closes_history_and_drops_the_highlight_and_reopening_starts_clean() {
+    let mut w = with_history(&["a", "b"]);
+    press(&mut w, Key::Down, NONE);
+    press(&mut w, Key::Down, NONE);
+    assert_eq!(w.view().history_highlight, Some(0));
+    press(&mut w, Key::Escape, NONE);
+    assert!(w.view().history.is_none());
+    assert_eq!(w.view().history_highlight, None);
+    press(&mut w, Key::Down, NONE);
+    assert!(w.view().history.is_some());
+    assert_eq!(w.view().history_highlight, None);
+}
+
+#[test]
+fn the_model_claims_the_history_arrows_and_enter_on_a_highlight() {
+    let mut w = with_history(&["a", "b"]);
+    press(&mut w, Key::Down, NONE);
+    assert!(w.claims_key(Key::Down, NONE));
+    assert!(w.claims_key(Key::Up, NONE));
+    press(&mut w, Key::Down, NONE);
+    assert!(w.claims_key(Key::Enter, NONE));
+    assert!(!w.claims_key(Key::Enter, CTRL));
+}
+
+#[test]
+fn a_highlight_that_history_no_longer_has_is_dropped() {
+    let mut w = with_history(&["a", "b", "c"]);
+    press(&mut w, Key::Down, NONE);
+    for _ in 0..3 {
+        press(&mut w, Key::Down, NONE);
+    }
+    assert_eq!(w.view().history_highlight, Some(2));
+    w.send(Ev::HistoryLimitChanged(1));
+    assert_eq!(w.view().history_highlight, Some(0));
+    w.send(Ev::HistoryLimitChanged(0));
+    assert_eq!(w.view().history_highlight, None);
+}
+
+// Tab accepts the first autocomplete suggestion (search-window/21).
+fn typing(text: &str) -> SearchWindow {
+    let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+    w.send(Ev::QueryChanged(text.into()));
+    w.send(Ev::CursorMoved(text.chars().count()));
+    w
+}
+
+#[test]
+fn tab_accepts_the_first_suggestion_in_the_query() {
+    let mut w = typing("siz");
+    assert_eq!(w.view().suggestions, ["size:"]);
+    assert!(w.claims_key(Key::Tab, NONE));
+    press(&mut w, Key::Tab, NONE);
+    assert_eq!(w.view().query, "size:");
+}
+
+#[test]
+fn tab_without_a_suggestion_is_not_claimed_and_changes_nothing() {
+    let mut w = typing("plain");
+    assert!(w.view().suggestions.is_empty());
+    assert!(!w.claims_key(Key::Tab, NONE));
+    press(&mut w, Key::Tab, NONE);
+    assert_eq!(w.view().query, "plain");
+}
+
+#[test]
+fn tab_with_a_modifier_or_outside_the_query_is_not_claimed() {
+    let mut w = typing("siz");
+    for m in [SHIFT, CTRL, META] {
+        assert!(!w.claims_key(Key::Tab, m));
+    }
+    w.send(Ev::FocusChanged(Focus::Results));
+    assert!(!w.claims_key(Key::Tab, NONE));
+    press(&mut w, Key::Tab, NONE);
+    assert_eq!(w.view().query, "siz");
+}
+
+// A character the model leaves alone while the Query has focus goes to the
+// Query when the host says its text field did not have the key.
+#[test]
+fn a_printable_key_outside_the_query_field_is_typed_into_the_query() {
+    let mut w = window();
+    assert_eq!(w.view().focus, Focus::Query);
+    w.send(Ev::KeyPressedOutsideQueryField {
+        key: ch('x'),
+        modifiers: NONE,
+    });
+    assert_eq!(w.view().query, "txtx");
+    w.send(Ev::KeyPressedOutsideQueryField {
+        key: ch('Y'),
+        modifiers: SHIFT,
+    });
+    assert_eq!(w.view().query, "txtxY");
+    assert_eq!(w.view().cursor, 5);
+}
+
+#[test]
+fn keys_outside_the_query_field_that_are_not_printable_work_as_usual() {
+    let mut w = window();
+    w.send(Ev::KeyPressedOutsideQueryField {
+        key: Key::Space,
+        modifiers: NONE,
+    });
+    assert_eq!(w.view().query, "txt");
+    w.send(Ev::KeyPressedOutsideQueryField {
+        key: ch('x'),
+        modifiers: CTRL,
+    });
+    assert_eq!(w.view().query, "txt");
+    w.send(Ev::KeyPressedOutsideQueryField {
+        key: Key::Down,
+        modifiers: NONE,
+    });
+    assert_eq!(w.view().focus, Focus::Results);
+}
+
+#[test]
+fn the_model_claims_a_printable_key_outside_the_query_field_only_while_the_query_has_focus() {
+    let mut w = window();
+    assert!(w.claims_key_outside_query_field(ch('x'), NONE));
+    assert!(w.claims_key_outside_query_field(ch('Y'), SHIFT));
+    assert!(!w.claims_key_outside_query_field(ch('x'), CTRL));
+    assert!(!w.claims_key_outside_query_field(Key::Space, NONE));
+    assert!(
+        w.claims_key_outside_query_field(Key::Down, NONE),
+        "the keys it claims anyway"
+    );
+    w.send(Ev::FocusChanged(Focus::Results));
+    // in the Results the usual rule (typing moves to the Query) already claims it
+    assert!(w.claims_key_outside_query_field(ch('x'), NONE));
+}
+
+#[test]
+fn an_altgr_character_outside_the_query_field_is_typed() {
+    let mut w = window();
+    let altgr = Modifiers {
+        ctrl: true,
+        alt: true,
+        ..NONE
+    };
+    assert!(w.claims_key_outside_query_field(ch('@'), altgr));
+    w.send(Ev::KeyPressedOutsideQueryField {
+        key: ch('@'),
+        modifiers: altgr,
+    });
+    assert_eq!(w.view().query, "txt@");
+}
+
+#[test]
+fn shift_down_in_the_query_is_left_to_the_text_field() {
+    let mut w = window();
+    assert!(!w.claims_key(Key::Down, SHIFT));
+    press(&mut w, Key::Down, SHIFT);
+    assert_eq!(w.view().focus, Focus::Query);
+}

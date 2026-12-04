@@ -107,8 +107,6 @@ export class Host extends ModelRunner<ModelCommand> {
   private timers = new Set<unknown>();
   private source: EventSourceLike | null = null;
   private latest: ViewState | null = null;
-  // TODO(search-window/21): the History highlight and Tab completion belong in the model; the GUI has a copy of this in `Keyboard::route`.
-  private highlight: number | null = null;
   private contentPermission: boolean;
   private refreshing = false;
   private refreshAgain = false;
@@ -131,11 +129,9 @@ export class Host extends ModelRunner<ModelCommand> {
     this.local = deps.local?.((event) => this.send(event)) ?? null;
   }
 
-  /** The current view, with the host's own History highlight. */
+  /** The current view. */
   view(): ViewState {
     const view = JSON.parse(this.model.view()) as ViewState;
-    this.syncHighlight(view);
-    view.history_highlight = this.highlight;
     this.latest = view;
     return view;
   }
@@ -150,43 +146,17 @@ export class Host extends ModelRunner<ModelCommand> {
   }
 
   /**
-   * Routes a key press as native's `Keyboard::route` does: every key goes to
-   * the model; the History dropdown's highlight and Tab on a suggestion are
-   * driven here. Returns whether the caller must stop the browser's own
-   * handling (`preventDefault`): only for keys the model claims, so paste,
-   * select-all and the like keep working in the Query field.
+   * Routes a key press: every key goes to the model, which decides what it
+   * means (the History dropdown's highlight and Tab completion included).
+   * `inQueryField` is false when the page's keyboard focus is outside the
+   * Query field: the model then also types a printable key into the Query.
+   * Returns whether the caller must stop the browser's own handling
+   * (`preventDefault`): only for keys the model claims, so paste, select-all
+   * and the like keep working in the Query field.
    */
-  pressKey(e: KeyLike): boolean {
-    const view = this.latest ?? this.view();
-    const plain = !(e.ctrlKey || e.altKey || e.metaKey);
-    if (e.key === "Tab" && plain && !e.shiftKey) {
-      const first = view.suggestions[0];
-      if (first !== undefined && view.focus === "Query") {
-        this.send({ SuggestionAccepted: first });
-        return true;
-      }
-      return false;
-    }
-    const event = keyEvent(e);
+  pressKey(e: KeyLike, inQueryField = true): boolean {
+    const event = keyEvent(e, inQueryField);
     if (event === null) return false;
-    const entries = view.history && view.history.length > 0 ? view.history : null;
-    if (entries && plain && !e.shiftKey) {
-      if (e.key === "ArrowDown") {
-        this.highlight = this.highlight === null ? 0 : Math.min(this.highlight + 1, entries.length - 1);
-        this.send(event);
-        return true;
-      }
-      if (e.key === "ArrowUp") {
-        this.highlight = this.highlight === null ? null : Math.max(this.highlight - 1, 0);
-        this.send(event);
-        return true;
-      }
-      const entry = this.highlight === null ? undefined : entries[this.highlight];
-      if (e.key === "Enter" && entry !== undefined) {
-        this.send({ HistoryItemChosen: entry });
-        return true;
-      }
-    }
     let claimed = false;
     try {
       claimed = this.model.claims_key(JSON.stringify(event));
@@ -195,12 +165,6 @@ export class Host extends ModelRunner<ModelCommand> {
     }
     this.send(event);
     return claimed;
-  }
-
-  /** Native drops a highlight that History no longer has. */
-  private syncHighlight(view: ViewState): void {
-    const n = view.history?.length ?? 0;
-    this.highlight = n === 0 || this.highlight === null ? null : Math.min(this.highlight, n - 1);
   }
 
   /** Opens the window: Opened, History, local and account Saved searches, the event stream. */

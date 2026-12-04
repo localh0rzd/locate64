@@ -13,6 +13,8 @@ function modelKey(key: string): unknown {
   switch (key) {
     case " ":
       return "Space";
+    case "Tab":
+      return "Tab";
     case "Enter":
       return "Enter";
     case "Escape":
@@ -26,17 +28,19 @@ function modelKey(key: string): unknown {
     case "ContextMenu":
       return "Menu";
     default:
-      return [...key].length === 1 ? { Char: key.toLowerCase() } : null;
+      return [...key].length === 1 ? { Char: key } : null;
   }
 }
 
 /**
- * The `KeyPressed` event for a key press, or `null` for keys the model has no
+ * The `KeyPressed` event for a key press (`KeyPressedOutsideQueryField` when the
+ * page's focus is outside the Query field), or `null` for keys the model has no
  * use for. Only the key's name and modifiers are translated; what the key
  * means (focus moves, shortcuts, Esc cancelling a stream) is the model's call.
  */
-export function keyEvent(e: KeyLike): ModelEvent | null {
+export function keyEvent(e: KeyLike, inQueryField = true): ModelEvent | null {
   const key = modelKey(e.key);
   if (key === null) return null;
-  return { KeyPressed: { key, modifiers: { ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey, meta: e.metaKey } } };
+  const modifiers = { ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey, meta: e.metaKey };
+  return inQueryField ? { KeyPressed: { key, modifiers } } : { KeyPressedOutsideQueryField: { key, modifiers } };
 }

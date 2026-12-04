@@ -97,9 +97,7 @@
   // Every key goes to the model, from wherever the page's focus is, except
   // the keys of a text field of its own and Enter/Space on a button, link,
   // checkbox or radio (that is the control's own activation). The browser's
-  // own handling stops only for keys the model claims. A character the model
-  // leaves alone while the Query has focus goes to the field, wherever the
-  // page's focus was.
+  // own handling stops only for keys the model claims.
   const ACTIVATES = "button, a, summary, [role=menuitem], input[type=checkbox], input[type=radio]";
   function onwindowkeydown(e: KeyboardEvent) {
     if (e.isComposing || e.keyCode === 229) return;
@@ -107,20 +105,9 @@
     if (isOtherEditor(target)) return;
     const activation = e.key === "Enter" || e.key === " ";
     if (activation && target?.closest(ACTIVATES)) return;
-    const claimed = host.pressKey(e);
-    if (claimed) {
-      e.preventDefault();
-    } else if (
-      view.focus === "Query" &&
-      !queryBar?.owns(target) &&
-      e.key !== " " &&
-      [...e.key].length === 1 &&
-      !e.ctrlKey &&
-      !e.metaKey &&
-      !e.altKey
-    ) {
-      queryBar?.focus();
-    }
+    // A key the Query field did not get (the page focus was elsewhere) is typed
+    // into the Query by the model.
+    if (host.pressKey(e, !!queryBar?.owns(target))) e.preventDefault();
   }
 </script>
 

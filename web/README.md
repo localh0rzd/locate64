@@ -59,10 +59,8 @@ builds `Platform`; `messages.ts` is the text table for the model's message ids
 `ViewState` and forward input as events. Nothing in Svelte sorts, derives
 chips or decides what is enabled.
 
-Keys: one window-level handler (`Search.svelte`) sends every key press to the model, wherever the page's focus is, except those of a text field of its own (the chip value, the sign-in fields, the language select) and Enter/Space on a button (`Host.pressKey`, mirroring native's
-`Keyboard::route`: the History highlight and Tab on a suggestion live in the
-host, as they do natively), and the page stops the browser's own handling only
-when `claims_key` says the model took the key. After every view the page moves its focus to the region `view.focus` names
+Keys: one window-level handler (`Search.svelte`) sends every key press to the model, wherever the page's focus is, except those of a text field of its own (the chip value, the sign-in fields, the language select) and Enter/Space on a button (`Host.pressKey`). The model owns what the keys mean: the History highlight (`view.history_highlight`), Tab on a suggestion, and a printable key the Query field did not get (the page's focus was elsewhere, reported as `KeyPressedOutsideQueryField`), which it types into the Query. The page stops the browser's own handling
+only when `claims_key` says the model took the key. After every view the page moves its focus to the region `view.focus` names
 (Query, results list, sidebar) unless it is already there or in a text field of
 its own.
 
@@ -159,7 +157,7 @@ const view = JSON.parse(model.view());
   `SearchWindowEvent` and returns the `SearchWindowCommand`s it caused, a JSON
   array the host executes (and answers with further events).
 - `model.view() -> viewJson`: the current `ViewState`.
-- `model.claims_key(keyPressedEventJson) -> bool`: whether the model acts on
+- `model.claims_key(keyPressedEventJson) -> bool` (a `KeyPressed` or `KeyPressedOutsideQueryField` event): whether the model acts on
   that key now (ask before `dispatch`). The host calls `preventDefault` only
   for those keys; paste, copy and select-all in the Query field are not
   claimed, Ctrl+L and typing while the results have focus are.

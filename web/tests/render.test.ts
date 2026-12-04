@@ -239,6 +239,18 @@ describe.skipIf(!built)("the search window renders the model's view", () => {
     await waitFor(() => expect(document.querySelector(".sidebar")).toBeNull());
   });
 
+  it("types a letter into the Query when the page's focus is on a toolbar button, and moves the focus there", async () => {
+    await open();
+    const field = screen.getByLabelText("Search files…") as HTMLInputElement;
+    const list = screen.getByRole("button", { name: "List" }) as HTMLButtonElement;
+    list.focus();
+    expect(document.activeElement).toBe(list);
+    // the model types the character (and the browser does not)
+    expect(await fireEvent.keyDown(list, { key: "x" })).toBe(false);
+    await waitFor(() => expect(field.value).toBe("x"));
+    await waitFor(() => expect(document.activeElement).toBe(field));
+  });
+
   it("does not pull the Tab focus back when results arrive from a timer or a search page", async () => {
     const { runTimers } = await open();
     await fireEvent.input(screen.getByLabelText("Search files…"), { target: { value: "beach" } });

@@ -4,7 +4,7 @@
 //! from echoing each other. No window code, so it is testable headless.
 
 use locate64_core::search_window::{
-    Focus, HitKey, Key, Modifiers, Row, SearchWindowEvent, ViewState,
+    Focus, HitKey, Key, Modifiers, Row, SearchWindow, SearchWindowEvent, ViewState,
 };
 use slint::platform::Key as SlintKey;
 
@@ -22,7 +22,7 @@ pub struct KeyInput<'a> {
 }
 
 /// The model's key and modifiers for `input`; `None` for keys the model does
-/// not know (Tab, Backspace, Left, modifier keys alone, composed text).
+/// not know (Backspace, Left, modifier keys alone, composed text).
 /// On macOS the toolkit swaps Control and Command, so they swap back.
 pub fn model_key(input: &KeyInput<'_>, macos: bool) -> Option<(Key, Modifiers)> {
     let mut chars = input.text.chars();
@@ -31,6 +31,8 @@ pub fn model_key(input: &KeyInput<'_>, macos: bool) -> Option<(Key, Modifiers)> 
         Key::Enter
     } else if c == ' ' {
         Key::Space
+    } else if c == char::from(SlintKey::Tab) {
+        Key::Tab
     } else if c == char::from(SlintKey::Escape) {
         Key::Escape
     } else if c == char::from(SlintKey::UpArrow) {
@@ -87,8 +89,9 @@ pub struct Routed {
     pub accept: bool,
 }
 
-/// What key routing needs to know of the view: small, so the host can keep a
-/// copy from the last render instead of rebuilding the view per key press.
+/// What the window needs to know of the view outside key routing (the
+/// suggestion and History dropdown clicks): small, so the host can keep a
+/// copy from the last render instead of rebuilding the view per click.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyContext {
     pub focus: Focus,
@@ -107,12 +110,11 @@ impl KeyContext {
     }
 }
 
-/// Routes key presses: every key goes to the model, and the History dropdown
-/// and the autocomplete list (which the model does not navigate) are driven here.
+/// Routes key presses: every key goes to the model, which owns what it means
+/// (the History dropdown's highlight and Tab completion included); the
+/// toolkit's text field sees only the keys the model does not claim.
 pub struct Keyboard {
     macos: bool,
-    /// The History entry the arrow keys highlight.
-    highlight: Option<usize>,
     /// The highlight the dropdown was last scrolled to.
     revealed: Option<usize>,
 }
@@ -121,100 +123,43 @@ impl Keyboard {
     pub fn new(macos: bool) -> Keyboard {
         Keyboard {
             macos,
-            highlight: None,
             revealed: None,
         }
     }
 
-    /// The highlighted History entry, while History is open.
-    pub fn history_highlight(&self) -> Option<usize> {
-        self.highlight
-    }
-
-    /// The highlighted entry, once per change: the dropdown scrolls to it then
-    /// and only then, so a wheel scroll is not pulled back by later renders.
-    pub fn highlight_to_reveal(&mut self) -> Option<usize> {
-        if self.highlight == self.revealed {
+    /// The model's highlighted History entry (`ViewState::history_highlight`),
+    /// once per change: the dropdown scrolls to it then and only then, so a
+    /// wheel scroll is not pulled back by later renders.
+    pub fn highlight_to_reveal(&mut self, highlight: Option<usize>) -> Option<usize> {
+        if highlight == self.revealed {
             return None;
         }
-        self.revealed = self.highlight;
-        self.highlight
-    }
-
-    /// Call after every render: drops a highlight that History no longer has.
-    pub fn sync(&mut self, context: &KeyContext) {
-        self.highlight = match (&context.history, self.highlight) {
-            (Some(entries), Some(i)) if !entries.is_empty() => Some(i.min(entries.len() - 1)),
-            _ => None,
-        };
-        if self.highlight.is_none() {
-            self.revealed = None;
-        }
+        self.revealed = highlight;
+        highlight
     }
 
     /// Routes one key press. `text_editing` is true while a text editor other
     /// than the Query field (the chip value editor) has the keys: they are
     /// not the model's.
-    pub fn route(&mut self, input: &KeyInput<'_>, view: &KeyContext, text_editing: bool) -> Routed {
+    pub fn route(
+        &mut self,
+        input: &KeyInput<'_>,
+        window: &SearchWindow,
+        text_editing: bool,
+    ) -> Routed {
+        let none = Routed {
+            events: Vec::new(),
+            accept: false,
+        };
         if text_editing {
-            return Routed {
-                events: Vec::new(),
-                accept: false,
-            };
-        }
-        let plain = !(input.control || input.alt || input.meta);
-        if input.text == char::from(SlintKey::Tab).to_string() && plain && !input.shift {
-            // Tab completes the first suggestion; without one it moves focus.
-            return match view.suggestions.first() {
-                Some(first) if view.focus == Focus::Query => Routed {
-                    events: vec![SearchWindowEvent::SuggestionAccepted(first.clone())],
-                    accept: true,
-                },
-                _ => Routed {
-                    events: Vec::new(),
-                    accept: false,
-                },
-            };
+            return none;
         }
         let Some((key, modifiers)) = model_key(input, self.macos) else {
-            return Routed {
-                events: Vec::new(),
-                accept: false,
-            };
+            return none;
         };
-        let forwarded = SearchWindowEvent::KeyPressed { key, modifiers };
-        if let Some(entries) = view.history.as_ref().filter(|e| !e.is_empty()) {
-            let none = modifiers == Modifiers::default();
-            match key {
-                Key::Down if none => {
-                    self.highlight =
-                        Some(self.highlight.map_or(0, |i| (i + 1).min(entries.len() - 1)));
-                    return Routed {
-                        events: vec![forwarded],
-                        accept: true,
-                    };
-                }
-                Key::Up if none => {
-                    self.highlight = self.highlight.map(|i| i.saturating_sub(1));
-                    return Routed {
-                        events: vec![forwarded],
-                        accept: true,
-                    };
-                }
-                Key::Enter if none => {
-                    if let Some(entry) = self.highlight.and_then(|i| entries.get(i)) {
-                        return Routed {
-                            events: vec![SearchWindowEvent::HistoryItemChosen(entry.clone())],
-                            accept: true,
-                        };
-                    }
-                }
-                _ => {}
-            }
-        }
         Routed {
-            events: vec![forwarded],
-            accept: false,
+            events: vec![SearchWindowEvent::KeyPressed { key, modifiers }],
+            accept: window.claims_key(key, modifiers),
         }
     }
 }

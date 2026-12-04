@@ -115,7 +115,8 @@ impl Model {
         serde_json::to_string(&value).map_err(|e| format!("view: {e}"))
     }
 
-    /// Whether the model acts on the key of this `KeyPressed` event JSON now
+    /// Whether the model acts on the key of this `KeyPressed` (or
+    /// `KeyPressedOutsideQueryField`) event JSON now
     /// (see `SearchWindow::claims_key`): the host calls `preventDefault` for
     /// those and leaves every other key to the browser. Call it before
     /// `dispatch`.
@@ -124,7 +125,10 @@ impl Model {
             SearchWindowEvent::KeyPressed { key, modifiers } => {
                 Ok(self.window.claims_key(key, modifiers))
             }
-            _ => Err("claims_key takes a KeyPressed event".into()),
+            SearchWindowEvent::KeyPressedOutsideQueryField { key, modifiers } => {
+                Ok(self.window.claims_key_outside_query_field(key, modifiers))
+            }
+            _ => Err("claims_key takes a KeyPressed or KeyPressedOutsideQueryField event".into()),
         }
     }
 }

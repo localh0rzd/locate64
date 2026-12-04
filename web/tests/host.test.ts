@@ -636,31 +636,33 @@ describe("Host key routing", () => {
     expect(t.model.events).toEqual([]);
   });
 
-  it("takes the first suggestion on Tab, and leaves Tab alone without one", () => {
+  it("sends every key as KeyPressed, Tab and the History arrows included: the model decides what they do", () => {
     const model = fakeModel();
-    model.view = () => JSON.stringify({ query: "si", suggestions: ["size:"], history: null, focus: "Query" });
     const t = new Host(model, setup().deps);
-    expect(t.pressKey(key("Tab"))).toBe(true);
-    expect(model.events).toEqual([{ SuggestionAccepted: "size:" }]);
-    const none = setup();
-    expect(none.host.pressKey(key("Tab"))).toBe(false);
+    for (const k of ["Tab", "ArrowDown", "ArrowUp", "Enter"]) t.pressKey(key(k));
+    expect(model.events.map((e) => e.KeyPressed.key)).toEqual(["Tab", "Down", "Up", "Enter"]);
   });
 
-  it("walks the History dropdown with the arrows and chooses with Enter", () => {
+  it("keeps the case of a typed character, which the model types into the Query", () => {
     const model = fakeModel();
-    model.view = () => JSON.stringify({ query: "", suggestions: [], history: ["a", "b", "c"], focus: "Query" });
     const t = new Host(model, setup().deps);
-    t.view();
-    expect(t.pressKey(key("ArrowDown"))).toBe(true);
-    expect(t.view().history_highlight).toBe(0);
-    t.pressKey(key("ArrowDown"));
-    t.pressKey(key("ArrowDown"));
-    t.pressKey(key("ArrowDown"));
-    expect(t.view().history_highlight).toBe(2);
-    t.pressKey(key("ArrowUp"));
-    expect(t.view().history_highlight).toBe(1);
-    expect(t.pressKey(key("Enter"))).toBe(true);
-    expect(model.events.at(-1)).toEqual({ HistoryItemChosen: "b" });
+    t.pressKey(key("Y", { shiftKey: true }));
+    expect(model.events[0].KeyPressed.key).toEqual({ Char: "Y" });
+  });
+
+  it("tells the model when the page's focus was outside the Query field, and still stops the browser only for claimed keys", () => {
+    const model = fakeModel(() => [], true);
+    const t = new Host(model, setup().deps);
+    expect(t.pressKey(key("x"), false)).toBe(true);
+    expect(model.events).toEqual([{ KeyPressedOutsideQueryField: { key: { Char: "x" }, modifiers: { ctrl: false, shift: false, alt: false, meta: false } } }]);
+    const unclaimed = setup();
+    expect(unclaimed.host.pressKey(key("x"), false)).toBe(false);
+  });
+
+  it("shows the model's History highlight in the view", () => {
+    const model = fakeModel();
+    model.view = () => JSON.stringify({ query: "", suggestions: [], history: ["a", "b"], history_highlight: 1, focus: "Query" });
+    expect(new Host(model, setup().deps).view().history_highlight).toBe(1);
   });
 });
 

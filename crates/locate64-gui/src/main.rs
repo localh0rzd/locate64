@@ -386,7 +386,6 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
         let chips_changed = now.chips != app.shown.chips;
         let focus_hit_moved = now.focused != app.shown.focused;
         let history_opened = now.keys.history.is_some() && app.shown.keys.history.is_none();
-        app.keyboard.sync(&now.keys);
         let focused_row = focused_row_index(&view.rows, view.focused_hit.as_ref());
         // The Hits are shared by the list, the grid and later width changes.
         now.rows = Rc::new(std::mem::take(&mut view.rows));
@@ -401,8 +400,8 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
             scroll_to,
             menu: app.context_menu.apply(view.context_menu_open),
             menu_row: focused_row,
-            highlight: app.keyboard.history_highlight(),
-            reveal_highlight: app.keyboard.highlight_to_reveal(),
+            highlight: view.history_highlight,
+            reveal_highlight: app.keyboard.highlight_to_reveal(view.history_highlight),
             history_opened,
         };
         let push = if from_field {
@@ -1208,8 +1207,8 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                     }
                 });
             });
-            // Every key goes to the model; Ctrl+A, Menu, Shift+F10, Ctrl+B and
-            // the rest are its to interpret.
+            // Every key goes to the model; Ctrl+A, Menu, Shift+F10, Ctrl+B, Tab,
+            // the History arrows and the rest are its to interpret.
             let key_ui = ui.as_weak();
             ui.on_key_input(move |text, control, shift, alt, meta| {
                 // The chip value editor is a text field of its own.
@@ -1226,7 +1225,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                         alt,
                         meta,
                     };
-                    app.keyboard.route(&input, &app.shown.keys, editing)
+                    app.keyboard.route(&input, &app.window, editing)
                 });
                 routed.events.into_iter().for_each(dispatch);
                 routed.accept

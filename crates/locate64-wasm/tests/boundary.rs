@@ -339,6 +339,13 @@ fn the_host_asks_which_keys_the_model_claims() {
     assert!(m.claims_key(&key(json!({"Char": "l"}), true)).unwrap());
     assert!(m.claims_key(&key(json!("Down"), false)).unwrap());
     assert!(m.claims_key(r#"{"QueryChanged":"x"}"#).is_err());
+    // Tab is the model's only with a suggestion; a character the field did not get is typed.
+    assert!(!m.claims_key(&key(json!("Tab"), false)).unwrap());
+    let outside = |k: Value| {
+        json!({"KeyPressedOutsideQueryField": {"key": k, "modifiers": {"ctrl": false, "shift": false, "alt": false, "meta": false}}}).to_string()
+    };
+    assert!(m.claims_key(&outside(json!({"Char": "x"}))).unwrap());
+    assert!(!m.claims_key(&outside(json!("Space"))).unwrap());
 }
 
 #[test]
