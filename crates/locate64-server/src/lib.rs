@@ -49,6 +49,12 @@ use std::sync::Arc;
 pub use stream::SearchHook;
 pub use trust::{HeaderAuth, TrustedProxies, TrustedProxy};
 
+/// What precedes the one-time Admin setup token on its log line.
+pub const SETUP_TOKEN_PREFIX: &str = "Admin setup token (one-time): ";
+/// Logged at start when the Admin already has a password, so that a reader of
+/// the log (`locate64 service install`) knows no setup token is coming.
+pub const ADMIN_ALREADY_SET: &str = "Admin password is already set; no setup step needed";
+
 /// Where the Server writes operational messages (the setup token, ...).
 /// One call per line.
 pub type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
@@ -616,10 +622,11 @@ impl Server {
             .admin_has_password()
             .map_err(|e| StartError::Store(e.0))?
         {
+            log(ADMIN_ALREADY_SET);
             None
         } else {
             let token = auth::random_token();
-            log(&format!("Admin setup token (one-time): {token}"));
+            log(&format!("{SETUP_TOKEN_PREFIX}{token}"));
             Some(token)
         };
         let base_path = options.base_path;

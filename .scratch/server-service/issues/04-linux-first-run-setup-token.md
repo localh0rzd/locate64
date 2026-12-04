@@ -4,10 +4,14 @@
 
 **Blocked by:** 03
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] With a fake `journalctl` that prints a setup-token line, install prints the token and the URL (test)
-- [ ] With an "already set up" log, install says so and prints no token (test)
-- [ ] With no token line, install prints the `journalctl` command (test)
-- [ ] When `/healthz` never answers, install exits non-zero within the timeout and shows the last log lines (test)
-- [ ] The healthcheck honours TLS, base path and a wildcard `bind` the same way `locate64 healthcheck` does
+- [x] With a fake `journalctl` that prints a setup-token line, install prints the token and the URL (test)
+- [x] With an "already set up" log, install says so and prints no token (test)
+- [x] With no token line, install prints the `journalctl` command (test)
+- [x] When `/healthz` never answers, install exits non-zero within the timeout and shows the last log lines (test)
+- [x] The healthcheck honours TLS, base path and a wildcard `bind` the same way `locate64 healthcheck` does
+
+## Comments
+
+- 2026-12-04, orchestrator: implemented and reviewed on the Windows VM. The four test boxes are covered by the Linux-only integration tests in `crates/locate64-cli/tests/service.rs` (`first_run` module, `#[cfg(unix)]`, fake `systemctl`/`journalctl` scripts). They compile out on Windows and **have not been executed yet**; the next Linux run or CI must run `cargo test -p locate64-cli --test integration service::first_run::`. The same logic is exercised cross-platform by the unit tests in `service_first_run.rs`, and by hand on Windows with fake `systemctl.exe`/`journalctl.exe` against a real `serve` (token, already set, not found, timeout). The Server now also logs "Admin password is already set; no setup step needed" (spec amendment 04). The Windows `serve.log` variant is ticket 07.

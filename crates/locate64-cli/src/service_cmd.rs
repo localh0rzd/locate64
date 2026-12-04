@@ -5,10 +5,12 @@
 //! supported.
 use crate::cli::{Cli, ServiceAction, ServiceArgs, ServiceBackend, ServiceInstallArgs};
 use crate::schedule_cmd::exec_word;
+use crate::service_first_run::{ServiceLog, Setup};
 use crate::{Failure, emit};
 use locate64_server::DEFAULT_BIND;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 /// What `install` was asked to set up, resolved by `run_install` and shared by
 /// every backend.
@@ -91,6 +93,11 @@ pub(crate) trait ServiceManager {
     /// when the plan has one.
     fn render(&self, plan: &InstallPlan) -> Vec<Rendered>;
     fn install(&self, plan: &InstallPlan) -> Result<(), Failure>;
+    /// The Service's log, for the first-run step; `None` while the backend
+    /// does not support reading it.
+    fn service_log(&self) -> Option<Box<dyn ServiceLog + '_>> {
+        None
+    }
     fn remove(&self) -> Result<Option<Kept>, Failure>;
     /// `None` when not installed.
     fn status(&self) -> Result<Option<ServiceStatus>, Failure>;
@@ -237,6 +244,7 @@ fn run_install(
         });
     }
     require_elevation(args, manager, "install")?;
+    let started = std::time::SystemTime::now();
     manager.install(&plan)?;
     emit(|o| {
         writeln!(o, "service installed")?;
@@ -246,6 +254,70 @@ fn run_install(
             "data directory: {}",
             manager.on_disk(&plan.data_dir).display()
         )
+    })?;
+    match manager.service_log() {
+        Some(log) if install.wait_seconds > 0 => print_first_run(
+            manager,
+            &plan,
+            log.as_ref(),
+            Duration::from_secs(install.wait_seconds),
+            started,
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// After `install` started the Service: wait for its `/healthz`, then print its
+/// URL and the setup token, that the Admin is already set up, or the command
+/// that shows the log. The URL and the check come from the seed file the
+/// Service reads, resolved as `locate64 healthcheck` resolves them.
+fn print_first_run(
+    manager: &dyn ServiceManager,
+    plan: &InstallPlan,
+    log: &dyn ServiceLog,
+    wait: Duration,
+    started: std::time::SystemTime,
+) -> Result<(), Failure> {
+    let seed_path = manager.on_disk(&plan.seed);
+    let seed_text = std::fs::read_to_string(&seed_path).map_err(|e| {
+        Failure(format!(
+            "cannot read the seed file {}: {e}",
+            seed_path.display()
+        ))
+    })?;
+    let url = url_from_seed(&seed_text, &manager.on_disk(&plan.data_dir)).map_err(|e| {
+        Failure(format!(
+            "the seed file {} has no usable settings ({e}); the Service cannot start",
+            seed_path.display()
+        ))
+    })?;
+    let setup = crate::service_first_run::first_run(
+        log,
+        &crate::healthcheck_cmd::probe,
+        &format!("{url}/healthz"),
+        wait,
+        crate::healthcheck_cmd::TIMEOUT,
+        started,
+        crate::service_first_run::SETTLE,
+    )
+    .map_err(Failure)?;
+    emit(|o| {
+        writeln!(o, "url: {url}")?;
+        match setup {
+            Setup::Token(token) => writeln!(
+                o,
+                "setup token: {token}\n\
+                 open the URL and use the one-time setup token to choose the Admin password"
+            ),
+            Setup::AlreadySet => {
+                writeln!(o, "the Admin is already set up; no setup token is needed")
+            }
+            Setup::NotFound => writeln!(
+                o,
+                "the setup token is not in the log; if the Admin has no password yet, find it with:\n  {}",
+                log.show_hint()
+            ),
+        }
     })
 }
 
@@ -262,15 +334,15 @@ fn run_remove(args: &ServiceArgs, manager: &dyn ServiceManager) -> Result<(), Fa
 }
 
 /// The URL of the Server a seed file describes, as a browser opens it.
-fn url_from_seed(seed_text: &str, data_dir: &Path) -> Option<String> {
+fn url_from_seed(seed_text: &str, data_dir: &Path) -> Result<String, String> {
     // the Service's definition sets no environment, so only the seed file counts
     let options = locate64_server::ServerOptions::resolve_with_data_dir(
         Some(seed_text),
         &|_| None,
         Some(data_dir.to_path_buf()),
     )
-    .ok()?;
-    Some(crate::serve_cmd::server_url(&options))
+    .map_err(|e| e.to_string())?;
+    Ok(crate::serve_cmd::server_url(&options))
 }
 
 fn run_status(manager: &dyn ServiceManager) -> Result<(), Failure> {
@@ -280,7 +352,7 @@ fn run_status(manager: &dyn ServiceManager) -> Result<(), Failure> {
     let seed_path = manager.on_disk(&status.seed);
     let url = match std::fs::read_to_string(&seed_path) {
         Ok(text) => url_from_seed(&text, &manager.on_disk(&status.data_dir))
-            .unwrap_or_else(|| "unknown (the seed file has no usable `bind`)".into()),
+            .unwrap_or_else(|e| format!("unknown (the seed file has no usable settings: {e})")),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             format!(
                 "unknown (the seed file is readable only by {})",
@@ -613,6 +685,43 @@ fn write_private(path: &Path, text: &str) -> Result<(), Failure> {
     Ok(())
 }
 
+/// The Service's journal, read with `journalctl` found on `PATH`.
+struct Journal {
+    unit: String,
+}
+
+impl Journal {
+    fn run(&self, extra: &[&str]) -> Result<String, String> {
+        let out = Command::new("journalctl")
+            .args(["-u", &self.unit, "--no-pager", "-o", "cat"])
+            .args(extra)
+            .output()
+            .map_err(|e| format!("cannot run journalctl: {e}"))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+    }
+}
+
+impl ServiceLog for Journal {
+    fn since(&self, started: std::time::SystemTime) -> Result<String, String> {
+        let secs = started
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.run(&["--since", &format!("@{secs}")])
+    }
+
+    fn tail(&self, lines: usize) -> Result<String, String> {
+        self.run(&["-n", &lines.to_string()])
+    }
+
+    fn show_hint(&self) -> String {
+        format!("journalctl -u {}", self.unit)
+    }
+}
+
 impl ServiceManager for Systemd {
     fn default_seed_path(&self) -> PathBuf {
         PathBuf::from(DEFAULT_SEED)
@@ -696,6 +805,12 @@ impl ServiceManager for Systemd {
             self.systemctl_checked(&["restart", &unit_name])?;
         }
         Ok(())
+    }
+
+    fn service_log(&self) -> Option<Box<dyn ServiceLog + '_>> {
+        Some(Box::new(Journal {
+            unit: self.unit_name(),
+        }))
     }
 
     fn remove(&self) -> Result<Option<Kept>, Failure> {
@@ -833,5 +948,19 @@ mod tests {
         assert_eq!(state("/var/lib/a%b"), None);
         assert_eq!(state("/var/lib/a:b"), None);
         assert_eq!(state("/var/lib/a-b_c.d/e").as_deref(), Some("a-b_c.d/e"));
+    }
+
+    #[test]
+    fn install_waits_30_seconds_for_the_healthcheck_by_default() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["locate64", "service", "install"]).unwrap();
+        let crate::cli::Command::Service(ServiceArgs {
+            action: ServiceAction::Install(install),
+            ..
+        }) = cli.command
+        else {
+            panic!("not a service install");
+        };
+        assert_eq!(install.wait_seconds, 30);
     }
 }

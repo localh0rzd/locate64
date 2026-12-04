@@ -236,6 +236,10 @@ pub struct ServiceInstallArgs {
     /// Print what would be created without writing anything
     #[arg(long)]
     pub dry_run: bool,
+    /// How long to wait for the Service to answer its healthcheck; 0 skips the
+    /// first-run step (for tests)
+    #[arg(long, hide = true, value_name = "SECS", default_value_t = 30)]
+    pub wait_seconds: u64,
 }
 #[derive(Args)]
 pub struct HealthcheckArgs {

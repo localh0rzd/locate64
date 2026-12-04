@@ -47,6 +47,12 @@ impl Env {
     }
 
     fn run_as(&self, elevated: &str, args: &[&str]) -> Output {
+        self.run_with(elevated, args, "0")
+    }
+
+    /// `install` waits `wait_seconds` for `/healthz` (0: the first-run step is
+    /// skipped, for the tests that are not about it).
+    fn run_with(&self, elevated: &str, args: &[&str], wait_seconds: &str) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_locate64"));
         command
             .arg("service")
@@ -61,6 +67,9 @@ impl Env {
                 elevated,
             ])
             .args(args);
+        if args.contains(&"install") {
+            command.args(["--wait-seconds", wait_seconds]);
+        }
         #[cfg(unix)]
         command.env("PATH", self.path_with_fake());
         command.output().unwrap()
@@ -277,7 +286,8 @@ fn status_says_why_the_url_is_unknown_when_the_seed_is_missing() {
 
 #[cfg(unix)]
 impl Env {
-    /// A fake `systemctl` that records its arguments and answers `show`.
+    /// A fake `systemctl` that records its arguments and answers `show`, and a
+    /// fake `journalctl` (see `first_run`); both go first on `PATH`.
     /// `disable-fails` makes `disable` fail; `not-loaded` makes `show` report
     /// `LoadState=not-found`.
     fn fake_systemctl(&self) {
@@ -297,6 +307,20 @@ impl Env {
         )
         .unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        // a fake `journalctl`: prints journal.txt, or tail.txt for `-n`
+        let journalctl = self.bin.path().join("journalctl");
+        fs::write(
+            &journalctl,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{dir}/journal-calls.txt'\n\
+                 case \"$*\" in\n\
+                 *' -n '*) cat '{dir}/tail.txt' 2>/dev/null;;\n\
+                 *) cat '{dir}/journal.txt' 2>/dev/null;;\n\
+                 esac\nexit 0\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&journalctl, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     /// `PATH` with the fake `systemctl` first.
@@ -483,6 +507,217 @@ mod with_fake_systemctl {
         );
         assert!(
             text.contains(&format!("data directory: {}", env.data_dir().display())),
+            "{text}"
+        );
+    }
+}
+
+/// First run of `install`: wait for `/healthz`, then the URL and the setup
+/// token (or why there is none). A fake `journalctl` stands in for the
+/// journal, a local listener or a real `serve` for the Server.
+#[cfg(unix)]
+mod first_run {
+    use super::{Env, NAME, stderr, stdout};
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    const TOKEN_LINE: &str = "Admin setup token (one-time): s3cr3t-token";
+
+    impl Env {
+        /// What the fake `journalctl` prints for the log since the start.
+        fn journal(&self, text: &str) {
+            fs::write(self.bin.path().join("journal.txt"), text).unwrap();
+        }
+
+        /// What it prints for the last lines (`-n`).
+        fn journal_tail(&self, text: &str) {
+            fs::write(self.bin.path().join("tail.txt"), text).unwrap();
+        }
+
+        fn journal_calls(&self) -> Vec<String> {
+            fs::read_to_string(self.bin.path().join("journal-calls.txt"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        /// A seed file the Service reads: plain HTTP on `port`.
+        fn seed_for(&self, port: u16, more: &str) {
+            fs::create_dir_all(self.seed().parent().unwrap()).unwrap();
+            fs::write(
+                self.seed(),
+                format!("bind = \"127.0.0.1:{port}\"\ntls = \"off\"\n{more}"),
+            )
+            .unwrap();
+        }
+    }
+
+    /// A `/healthz` that answers 200; records each request line.
+    fn healthz(paths: &Arc<Mutex<Vec<String>>>) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let paths = paths.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                paths
+                    .lock()
+                    .unwrap()
+                    .push(head.lines().next().unwrap_or("").to_string());
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn install_prints_the_url_and_the_setup_token_from_the_journal() {
+        let env = Env::new();
+        let port = healthz(&Arc::default());
+        env.seed_for(port, "");
+        env.journal(&format!("starting\n{TOKEN_LINE}\nlistening\n"));
+        let out = env.run_with("true", &["install"], "30");
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let text = stdout(&out);
+        assert!(
+            text.contains(&format!("url: http://127.0.0.1:{port}")),
+            "{text}"
+        );
+        assert!(text.contains("setup token: s3cr3t-token"), "{text}");
+        // only this start's log: `--since` a time, for this unit
+        let calls = env.journal_calls();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.contains(&format!("-u {NAME}.service")) && c.contains("--since @")),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn an_admin_who_already_has_a_password_is_told_so_and_gets_no_token() {
+        let env = Env::new();
+        let port = healthz(&Arc::default());
+        env.seed_for(port, "");
+        env.journal("Admin password is already set; no setup step needed\n");
+        let out = env.run_with("true", &["install"], "30");
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let text = stdout(&out);
+        assert!(text.contains("the Admin is already set up"), "{text}");
+        assert!(!text.contains("setup token:"), "{text}");
+    }
+
+    #[test]
+    fn without_a_token_line_install_prints_the_journalctl_command() {
+        let env = Env::new();
+        let port = healthz(&Arc::default());
+        env.seed_for(port, "");
+        env.journal("starting\nlistening\n");
+        let out = env.run_with("true", &["install"], "30");
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let text = stdout(&out);
+        assert!(
+            text.contains(&format!("journalctl -u {NAME}.service")),
+            "{text}"
+        );
+        assert!(!text.contains("setup token:"), "{text}");
+    }
+
+    #[test]
+    fn a_healthz_that_never_answers_fails_within_the_timeout_with_the_last_log_lines() {
+        let env = Env::new();
+        // accepts the connection and never replies
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let held = std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for stream in listener.incoming().flatten() {
+                open.push(stream);
+            }
+        });
+        env.seed_for(port, "");
+        env.journal_tail("boom: cannot open the database\n");
+        let started = Instant::now();
+        let out = env.run_with("true", &["install"], "2");
+        let took = started.elapsed();
+        assert_ne!(out.status.code(), Some(0));
+        assert!(took < Duration::from_secs(8), "{took:?}");
+        let err = stderr(&out);
+        assert!(err.contains("boom: cannot open the database"), "{err}");
+        assert!(err.contains("/healthz"), "{err}");
+        drop(held);
+    }
+
+    #[test]
+    fn the_healthcheck_follows_the_seed_files_base_path_and_a_wildcard_bind() {
+        let env = Env::new();
+        let paths = Arc::default();
+        let port = healthz(&paths);
+        fs::create_dir_all(env.seed().parent().unwrap()).unwrap();
+        // 0.0.0.0 is not an address to connect to: the check goes to loopback
+        fs::write(
+            env.seed(),
+            format!("bind = \"0.0.0.0:{port}\"\ntls = \"off\"\nbase_path = \"/lc\"\n"),
+        )
+        .unwrap();
+        env.journal(&format!("{TOKEN_LINE}\n"));
+        let out = env.run_with("true", &["install"], "30");
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        assert!(
+            stdout(&out).contains(&format!("url: http://127.0.0.1:{port}/lc")),
+            "{}",
+            stdout(&out)
+        );
+        let seen = paths.lock().unwrap().clone();
+        assert_eq!(seen, ["GET /lc/healthz HTTP/1.1"]);
+    }
+
+    #[test]
+    fn the_healthcheck_accepts_the_servers_self_signed_certificate() {
+        use std::process::{Command, Stdio};
+        let env = Env::new();
+        let port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        // TLS is the default: the seed file says nothing about it
+        fs::create_dir_all(env.seed().parent().unwrap()).unwrap();
+        fs::write(env.seed(), format!("bind = \"127.0.0.1:{port}\"\n")).unwrap();
+        let data = tempfile::TempDir::new().unwrap();
+        let serve_log = env.bin.path().join("serve.log");
+        let mut server = Command::new(env!("CARGO_BIN_EXE_locate64"))
+            .arg("serve")
+            .arg("--config")
+            .arg(env.seed())
+            .arg("--data-dir")
+            .arg(data.path())
+            .stderr(Stdio::from(fs::File::create(&serve_log).unwrap()))
+            .spawn()
+            .unwrap();
+        env.journal(&format!("{TOKEN_LINE}\n"));
+        let out = env.run_with("true", &["install"], "30");
+        server.kill().unwrap();
+        server.wait().unwrap();
+        let served = fs::read_to_string(&serve_log).unwrap_or_default();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}
+serve said:
+{served}",
+            stderr(&out)
+        );
+        let text = stdout(&out);
+        assert!(
+            text.contains(&format!("url: https://127.0.0.1:{port}")),
             "{text}"
         );
     }

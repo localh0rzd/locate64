@@ -4,7 +4,9 @@ use crate::common;
 
 use crate::support;
 
-use locate64_server::{RunningServer, Seed, SeedDatabase, Server, ServerOptions, StartError};
+use locate64_server::{
+    RunningServer, SETUP_TOKEN_PREFIX, Seed, SeedDatabase, Server, ServerOptions, StartError,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -26,8 +28,12 @@ impl Log {
             .lock()
             .unwrap()
             .iter()
-            .find(|l| l.contains("setup token"))
-            .map(|l| l.split_whitespace().last().unwrap().to_string())
+            .find_map(|l| l.split_once(SETUP_TOKEN_PREFIX))
+            .map(|(_, token)| token.trim().to_string())
+    }
+
+    fn has_line(&self, text: &str) -> bool {
+        self.0.lock().unwrap().iter().any(|l| l == text)
     }
 }
 
@@ -217,6 +223,11 @@ async fn a_seeded_admin_password_needs_no_setup_step() {
     };
     let s = start(options(state.path(), seed)).await.unwrap();
     assert_eq!(s.log.setup_token(), None);
+    // `locate64 service install` reads this line to tell "nothing to wait for"
+    assert!(
+        s.log
+            .has_line("Admin password is already set; no setup step needed")
+    );
     assert_eq!(s.sign_in("seeded").await.status(), 200);
     // the setup endpoint is closed
     assert_eq!(s.set_admin_password("anything", "x").await.status(), 403);

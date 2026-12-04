@@ -99,7 +99,9 @@ proxy settings.)
   start, so a password changed through the API is reverted by the next restart;
   remove the variable to let the stored one stand). Without it the Server
   prints `Admin setup token (one-time): ...` to its log until a password is
-  set through `POST /api/v1/setup/admin-password`.
+  set through `POST /api/v1/setup/admin-password`. When the Admin already has
+  a password it logs `Admin password is already set; no setup step needed`
+  instead (`locate64 service install` reads both lines).
 - **Logs** (operational messages and one JSON audit line per event) go to
   stderr: `docker logs`.
 

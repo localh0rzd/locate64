@@ -12,7 +12,8 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+/// How long one check waits for the connection and for the reply.
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn run(cli: &Cli, args: &HealthcheckArgs) -> Result<u8, Failure> {
     // every failure, bad settings included, is "unhealthy" (exit 1)
@@ -21,7 +22,7 @@ pub fn run(cli: &Cli, args: &HealthcheckArgs) -> Result<u8, Failure> {
             Some(url) => url.clone(),
             None => default_url(cli).map_err(|e| e.0)?,
         };
-        check(&HealthUrl::parse(&url)?).map_err(|e| format!("{url}: {e}"))
+        probe(&url, TIMEOUT)
     })();
     match outcome {
         Ok(()) => Ok(0),
@@ -36,6 +37,13 @@ pub fn run(cli: &Cli, args: &HealthcheckArgs) -> Result<u8, Failure> {
 /// setting, its own address from `bind` and its base path.
 fn default_url(cli: &Cli) -> Result<String, Failure> {
     Ok(format!("{}/healthz", server_url(&server_options(cli)?)))
+}
+
+/// One health check of `url` (a full `/healthz` URL): the certificate is not
+/// verified, a 200 reply is healthy. Shared with `service install`, which
+/// waits for the Service with it.
+pub(crate) fn probe(url: &str, timeout: Duration) -> Result<(), String> {
+    check(&HealthUrl::parse(url)?, timeout).map_err(|e| format!("{url}: {e}"))
 }
 
 /// A parsed `http://` or `https://` URL.
@@ -99,15 +107,15 @@ impl HealthUrl {
 }
 
 /// One GET; healthy means a 200 reply.
-fn check(url: &HealthUrl) -> Result<(), String> {
+fn check(url: &HealthUrl, timeout: Duration) -> Result<(), String> {
     let addr = (url.host.as_str(), url.port)
         .to_socket_addrs()
         .map_err(|e| e.to_string())?
         .next()
         .ok_or("no address")?;
-    let tcp = TcpStream::connect_timeout(&addr, TIMEOUT).map_err(|e| e.to_string())?;
-    tcp.set_read_timeout(Some(TIMEOUT)).ok();
-    tcp.set_write_timeout(Some(TIMEOUT)).ok();
+    let tcp = TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.to_string())?;
+    tcp.set_read_timeout(Some(timeout)).ok();
+    tcp.set_write_timeout(Some(timeout)).ok();
     let head = if url.tls {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = rustls::ClientConfig::builder_with_provider(provider.clone())
