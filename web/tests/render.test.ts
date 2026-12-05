@@ -245,6 +245,9 @@ describe.skipIf(!built)("the search window renders the model's view", () => {
     const list = screen.getByRole("button", { name: "List" }) as HTMLButtonElement;
     list.focus();
     expect(document.activeElement).toBe(list);
+    // Let the view that follows the Query's blur reach the page before the key, as in a browser,
+    // where the blur and the key press are separate tasks.
+    await new Promise((r) => setTimeout(r, 0));
     // the model types the character (and the browser does not)
     expect(await fireEvent.keyDown(list, { key: "x" })).toBe(false);
     await waitFor(() => expect(field.value).toBe("x"));
