@@ -100,8 +100,8 @@ fn tree() -> Vec<locate64_core::Entry> {
         // indexed names that only the Windows path check refuses before the
         // lookup: a backslash, and a drive letter
         file("/pub/back\\slash.txt", 1, 1),
-        dir("/C:", 1),
-        file("/C:/x", 1, 1),
+        dir("/C:foo", 1),
+        file("/C:foo/x", 1, 1),
     ]
 }
 
@@ -457,7 +457,7 @@ async fn windows_alternate_data_streams_get_404() {
     assert_eq!(h.fetch("/pub/hello.txt::$DATA").await.status(), 404);
     // indexed, so only the request path check refuses these: a drive letter
     // would otherwise be looked up (and be a missing file), not be refused
-    let (status, code) = code_of(h.fetch("/C:/x").await).await;
+    let (status, code) = code_of(h.fetch("/C:foo/x").await).await;
     assert_eq!((status, code.as_str()), (404, "not_found"));
     // `\` is no separator in a Published path
     let (status, code) = code_of(h.fetch(r"/pub/back\slash.txt").await).await;
@@ -861,4 +861,84 @@ async fn a_refusal_for_lack_of_permission_is_audited_as_a_failure_once_a_minute(
     assert_eq!(r.status(), 403);
     assert_eq!(h.records("content.preview").len(), 1);
     assert_eq!(h.records("content.read").len(), 2);
+}
+
+/// A drive Root published by default as `/C:/...`: a User with a content
+/// Access rule on that form downloads the file, one with a rule written in
+/// another case does too, and a rule elsewhere does not.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_user_with_an_access_rule_on_a_drive_root_downloads_its_content() {
+    let fixtures = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let scan = fixtures.path().join("tree");
+    write(&scan.join("sub/a.txt"), b"drive content");
+    let published = locate64_core::canonical_published_path(scan.to_str().unwrap());
+    let b = published.as_bytes();
+    assert!(
+        b[0] == b'/' && b[1].is_ascii_uppercase() && &published[2..4] == ":/",
+        "{published}"
+    );
+    let file_path = format!("{published}/sub/a.txt");
+
+    let index = fixtures.path().join("main.l64");
+    let entries = vec![
+        common::dir(&published, 1),
+        common::dir(&format!("{published}/sub"), 1),
+        common::file(&file_path, 13, 1_700_000_000),
+    ];
+    std::fs::write(&index, common::bytes_of(entries, None)).unwrap();
+    let users = [
+        user(
+            "exact",
+            vec![(Some(&published), Effect::Allow, Permission::Content)],
+        ),
+        user(
+            "shouting",
+            vec![(
+                Some(&published.to_ascii_uppercase()),
+                Effect::Allow,
+                Permission::Content,
+            )],
+        ),
+        user(
+            "elsewhere",
+            vec![(Some("/D:/other"), Effect::Allow, Permission::Content)],
+        ),
+    ];
+    let seed = Seed {
+        databases: vec![SeedDatabase {
+            name: "main".into(),
+            index_source: Some(index),
+            roots: vec![SeedRoot {
+                scan_path: scan,
+                published_path: published,
+                exclude: vec![],
+                global_exclude: true,
+            }],
+            ..SeedDatabase::default()
+        }],
+        users: users.to_vec(),
+        ..Seed::default()
+    };
+    let server = Server::start(ServerOptions::new(state.path().to_path_buf(), seed))
+        .await
+        .unwrap();
+    let base = format!("http://{}", server.addr());
+    let support::ApiTokens {
+        users: [exact, shouting, elsewhere],
+        ..
+    } = support::api_tokens_without_sign_in(state.path(), &users);
+    let http = reqwest::Client::new();
+    let get = |token: String| {
+        let url = content_url(&base, "main", &[("path", &file_path)]);
+        let http = http.clone();
+        async move { http.get(url).bearer_auth(token).send().await.unwrap() }
+    };
+    for token in [exact, shouting] {
+        let r = get(token).await;
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.text().await.unwrap(), "drive content");
+    }
+    assert_eq!(get(elsewhere).await.status(), 404);
 }

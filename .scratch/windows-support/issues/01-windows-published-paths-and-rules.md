@@ -4,7 +4,7 @@
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
 On Windows a default Published path looks like `C:\Users\...\tree/sub/a.mkv`: the scan path is written with backslashes and the rest with `/`, so the separators are mixed (reproduced with the CLI). Two consequences:
 
@@ -13,10 +13,10 @@ On Windows a default Published path looks like `C:\Users\...\tree/sub/a.mkv`: th
 
 Decisions needed at triage: the canonical form of a Windows Published path (forward slashes, drive letter kept? ADR-0006), whether the Full rule set should be "everything" rather than the path `/`, and how a rule path names a drive.
 
-- [ ] A Server on Windows gives an Admin a non-empty sync Export of a Windows Root
-- [ ] A default Published path on Windows has one kind of separator, in the form `/C:/Users/x/tree/sub/a.mkv`
-- [ ] Access rules can name a path under a Windows Root
-- [ ] The cli `remote` tests ignored on Windows for this ticket run there
+- [x] A Server on Windows gives an Admin a non-empty sync Export of a Windows Root
+- [x] A default Published path on Windows has one kind of separator, in the form `/C:/Users/x/tree/sub/a.mkv`
+- [x] Access rules can name a path under a Windows Root
+- [x] The cli `remote` tests ignored on Windows for this ticket run there
 
 ## Comments
 
@@ -25,3 +25,5 @@ Decisions needed at triage: the canonical form of a Windows Published path (forw
 - The Server maps the Published path back to the Scan path for content (drop the leading `/`, `/` → `\`); UNC Roots (`\\host\share`) publish as `//host/share/...` (leave for a follow-up if it grows the ticket, but don't break them).
 - Record the form in ADR-0006 (an addendum) and CONTEXT.md's Published path entry.
 - Remap rules on clients match the new form; a Windows client remapping `/C:/...` to its own drive is the same prefix rewrite as today.
+
+- 2026-12-05, orchestrator: done. Canonical form `/C:/...` via `canonical_published_path` (`index.rs`); verbatim `\?\` Scan paths publish like plain ones; on Windows rule, Root, Remap and Access comparisons fold ASCII case (non-ASCII is not folded, macOS is left out: ADR-0006 addendum). The Server's content check `plain_path` accepts a first segment `X:`. Two reviews; no security finding above low. UNC paths in Access rules: windows-support/04.

@@ -90,7 +90,8 @@ pub use hit::{Hit, RankClass};
 pub use hit_json::{HitJson, WireHit};
 pub use index::{
     BuildError, BuiltIndex, Entry, EntryFlags, EntryKind, FolderSizePass, FolderTotals, Index,
-    IndexBuilder, LoadError,
+    IndexBuilder, LoadError, canonical_published_path, published_subtree_holds,
+    same_published_path,
 };
 #[cfg(feature = "native")]
 pub use index::{OpenError, open_index};

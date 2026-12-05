@@ -101,31 +101,33 @@ pub struct Effective {
     pub deny: Vec<String>,
 }
 
-/// Whether the subtree at `root` (a normalised Published path) holds `path`:
-/// `path` is `root` or lies beneath it; `/` holds everything.
-pub fn subtree_covers(root: &str, path: &str) -> bool {
-    root == "/" || path == root || path.strip_prefix(root).is_some_and(|r| r.starts_with('/'))
-}
-
 impl Effective {
     /// Whether the `content` Permission holds on anything in this Database:
     /// some allow grants it and no deny at or above that path covers it.
     /// Says nothing about where, so it leaks no path.
     pub fn has_content(&self) -> bool {
         self.allow.iter().any(|(path, permission)| {
-            *permission == Permission::Content && !self.deny.iter().any(|d| subtree_covers(d, path))
+            *permission == Permission::Content
+                && !self
+                    .deny
+                    .iter()
+                    .any(|d| locate64_core::published_subtree_holds(d, path))
         })
     }
 
     /// The highest Permission an allow rule grants at `path` (a normalised
     /// Published path), `None` when none does or a deny covers it.
     pub fn permission_at(&self, path: &str) -> Option<Permission> {
-        if self.deny.iter().any(|d| subtree_covers(d, path)) {
+        if self
+            .deny
+            .iter()
+            .any(|d| locate64_core::published_subtree_holds(d, path))
+        {
             return None;
         }
         self.allow
             .iter()
-            .filter(|(p, _)| subtree_covers(p, path))
+            .filter(|(p, _)| locate64_core::published_subtree_holds(p, path))
             .map(|(_, permission)| *permission)
             .max()
     }
@@ -143,7 +145,10 @@ pub fn effective(rules: &[Rule]) -> Result<Effective, InvalidRulePath> {
     let mut allow: Vec<(String, Permission)> = Vec::new();
     for r in rules.iter().filter(|r| r.effect == Effect::Allow) {
         let path = path_of(r)?;
-        match allow.iter_mut().find(|(p, _)| *p == path) {
+        match allow
+            .iter_mut()
+            .find(|(p, _)| locate64_core::same_published_path(p, &path))
+        {
             Some((_, permission)) => *permission = (*permission).max(r.permission),
             None => allow.push((path, r.permission)),
         }
@@ -164,7 +169,10 @@ pub fn effective(rules: &[Rule]) -> Result<Effective, InvalidRulePath> {
         set = set.deny(p)?;
     }
     // an allow that a deny covers (same path or above it) shows nothing
-    let covered = |allow_path: &str| deny.iter().any(|d| subtree_covers(d, allow_path));
+    let covered = |allow_path: &str| {
+        deny.iter()
+            .any(|d| locate64_core::published_subtree_holds(d, allow_path))
+    };
     let nothing_visible = allow.iter().all(|(p, _)| covered(p));
     let visibility = if nothing_visible {
         Visibility::Hidden
@@ -570,6 +578,29 @@ mod tests {
         assert_eq!(e.allow, [("/r".to_string(), Content)]);
         assert_eq!(e.deny, ["/r/x"]);
         assert!(matches!(e.visibility, Visibility::Restricted(_)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_a_deny_in_another_case_still_denies() {
+        use Effect::*;
+        use Permission::*;
+        let e = effective(&[
+            rule(Some("/C:/Data"), Allow, Content),
+            rule(Some("/c:/data/secret"), Deny, Content),
+        ])
+        .unwrap();
+        assert_eq!(e.permission_at("/C:/Data/Secret/x"), None);
+        assert_eq!(e.permission_at("/C:/Data/ok"), Some(Content));
+    }
+
+    #[test]
+    fn a_sibling_with_the_same_prefix_is_not_covered_in_any_case() {
+        use Effect::*;
+        use Permission::*;
+        let e = effective(&[rule(Some("/C:/data"), Allow, Content)]).unwrap();
+        assert_eq!(e.permission_at("/C:/Datax"), None);
+        assert_eq!(e.permission_at("/C:/data/x"), Some(Content));
     }
 
     #[test]

@@ -20,6 +20,7 @@ mod sync_options;
 
 pub use crate::RemapRuleText;
 use crate::config::{remove_synced, set_pin, set_server};
+use crate::index::canonical_published_path;
 pub use crate::message::{Message, MessageArg};
 use crate::search_window::{Language, PathState};
 use crate::server_token::normalise_server_url;
@@ -1920,7 +1921,7 @@ struct RootState {
 impl RootState {
     fn new(scan_path: String) -> RootState {
         RootState {
-            published_path: scan_path.clone(),
+            published_path: canonical_published_path(&scan_path),
             scan_path,
             published_edited: false,
             exclude: Vec::new(),
@@ -2006,7 +2007,7 @@ impl RootDraft {
     /// Sets the Scan path; an unedited Published path follows it.
     fn set_scan_path(&mut self, path: String) {
         if !self.state.published_edited {
-            self.state.published_path = path.clone();
+            self.state.published_path = canonical_published_path(&path);
         }
         self.state.scan_path = path;
     }
@@ -3695,7 +3696,7 @@ impl SettingsWindow {
                     // emptying the field goes back to following the Scan path
                     r.state.published_edited = !value.is_empty();
                     r.state.published_path = if value.is_empty() {
-                        r.state.scan_path.clone()
+                        canonical_published_path(&r.state.scan_path)
                     } else {
                         value
                     };
@@ -4987,7 +4988,7 @@ fn read_roots(entry: &dyn TableLike) -> Vec<RootState> {
             let published = text("published_path");
             RootState {
                 published_edited: published.is_some(),
-                published_path: published.unwrap_or_else(|| scan_path.clone()),
+                published_path: published.unwrap_or_else(|| canonical_published_path(&scan_path)),
                 scan_path,
                 global_exclude: t
                     .get("global_exclude")

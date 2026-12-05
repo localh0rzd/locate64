@@ -1,7 +1,10 @@
 //! Rule sets: the effective Access rules for one User on one Database
 //! (ADR-0007), and the filtered Export they produce.
 
-use crate::index::{BuildError, Entry, Index, IndexBuilder, LoadError, is_ancestor, normalise};
+use crate::index::{
+    BuildError, Entry, Index, IndexBuilder, LoadError, canonical_published_path, fold_bytes,
+    is_ancestor, normalise, published_subtree_holds,
+};
 use crate::text::nfc_cow;
 
 /// A rule path that is not an absolute Published path.
@@ -18,15 +21,47 @@ impl std::error::Error for InvalidRulePath {}
 
 /// A subtree named by an Access rule: an absolute Published path, normalised
 /// once (trailing slashes trimmed, NFC like the paths in an Index).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone)]
 pub struct RulePath(String);
+
+// Equality, order and hash compare the path as the Index does: ignoring ASCII
+// case on Windows, so `/C:/A` and `/C:/a` are one rule there.
+impl PartialEq for RulePath {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for RulePath {}
+impl PartialOrd for RulePath {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for RulePath {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        fold_bytes(&self.0).cmp(fold_bytes(&other.0))
+    }
+}
+impl std::hash::Hash for RulePath {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        fold_bytes(&self.0).for_each(|b| b.hash(state));
+    }
+}
 
 impl RulePath {
     /// Normalises an absolute Published path (as a rule path or an Index
     /// path); `//` and `/` are the root, `/r/pub/` is `/r/pub`. Empty, `.` and
-    /// `..` segments (`/r//x`, `/r/../x`) are refused.
-    pub fn new(path: &str) -> Result<Self, InvalidRulePath> {
-        let trimmed = normalise(path);
+    /// `..` segments (`/r//x`, `/r/../x`) are refused. A Windows root is named
+    /// as `/C:/x`: on Windows the drive letter of `/c:/x` is upper-cased, and
+    /// a bare drive path (`C:/x`) is refused like any path not starting with
+    /// `/`. The error keeps the path as given.
+    pub fn new(input: &str) -> Result<Self, InvalidRulePath> {
+        let path = if input.starts_with('/') {
+            canonical_published_path(input)
+        } else {
+            input.to_string()
+        };
+        let trimmed = normalise(&path);
         // a `//`, `.` or `..` segment would never match an Index path, so a
         // deny containing one would silently hide nothing
         let bad_segment = trimmed
@@ -34,9 +69,9 @@ impl RulePath {
             .skip(1)
             .any(|seg| seg.is_empty() || seg == "." || seg == "..");
         if !path.starts_with('/') || (trimmed != "/" && bad_segment) {
-            return Err(InvalidRulePath(path.to_string()));
+            return Err(InvalidRulePath(input.to_string()));
         }
-        Ok(RulePath(nfc_cow(normalise(path)).into_owned()))
+        Ok(RulePath(nfc_cow(trimmed).into_owned()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -45,7 +80,7 @@ impl RulePath {
 
     /// Whether `path` is the rule's path or lies beneath it.
     pub fn covers(&self, path: &str) -> bool {
-        path == self.0 || is_ancestor(&self.0, path)
+        published_subtree_holds(&self.0, path)
     }
 }
 
@@ -102,7 +137,10 @@ impl RuleSet {
             for rule in rules {
                 // a path may hold any character but is never empty, so a
                 // newline ends a rule unambiguously only with its length
-                text.push_str(&format!("{tag}{}:{}\n", rule.as_str().len(), rule.as_str()));
+                // on Windows `/C:/A` and `/C:/a` are one rule
+                let path: Vec<u8> = fold_bytes(rule.as_str()).collect();
+                let path = String::from_utf8_lossy(&path);
+                text.push_str(&format!("{tag}{}:{path}\n", path.len()));
             }
         }
         blake3::hash(text.as_bytes()).to_hex().to_string()

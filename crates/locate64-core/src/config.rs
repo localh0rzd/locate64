@@ -6,7 +6,7 @@
 
 use crate::Fingerprint;
 use crate::exclude::{ExclusionMatcher, compile_exclusions};
-use crate::index::normalise;
+use crate::index::{canonical_published_path, normalise, same_published_path};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -877,8 +877,8 @@ fn validate_database(
                     "published_path is empty".into(),
                 ));
             }
-            Some(p) => p,
-            None => r.scan_path.clone(),
+            Some(p) => canonical_published_path(&p),
+            None => canonical_published_path(&r.scan_path),
         };
         if !PathBuf::from(&r.scan_path).is_absolute() {
             return Err(invalid(
@@ -929,7 +929,7 @@ fn validate_database(
         }
         if roots
             .iter()
-            .any(|o| normalise(&o.published_path) == normalise(&published_path))
+            .any(|o| same_published_path(normalise(&o.published_path), normalise(&published_path)))
         {
             return Err(invalid(
                 Some(&r.scan_path),

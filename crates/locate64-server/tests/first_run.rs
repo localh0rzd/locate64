@@ -317,7 +317,7 @@ async fn environment_variables_replace_or_override_each_seed_setting() {
             "managed_by": "env", "schedule_managed_by": null,
             "roots": [
                 {"scan_path": common::root("/mnt/b"), "published_path": "/srv/b", "exclude": ["*.tmp", "cache"], "global_exclude": true},
-                {"scan_path": common::root("/mnt/c"), "published_path": common::root("/mnt/c"), "exclude": ["*.tmp", "cache"], "global_exclude": true},
+                {"scan_path": common::root("/mnt/c"), "published_path": locate64_core::canonical_published_path(&common::root("/mnt/c")), "exclude": ["*.tmp", "cache"], "global_exclude": true},
             ],
         })
     );

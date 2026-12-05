@@ -95,3 +95,76 @@ fn restricted_databases_omit_hidden_ones_and_search_only_the_views() {
             .is_err()
     );
 }
+
+#[test]
+fn a_rule_path_can_name_a_windows_root_with_an_upper_case_drive_but_a_bare_drive_path_is_refused() {
+    assert_eq!(
+        locate64_core::RulePath::new("/c:/Users/x/")
+            .unwrap()
+            .as_str(),
+        "/C:/Users/x"
+    );
+    assert!(locate64_core::RulePath::new("C:/x").is_err());
+    let rules = RuleSet::new().allow("/c:/Users").unwrap();
+    assert_eq!(rules, RuleSet::new().allow("/C:/Users").unwrap());
+    let path = locate64_core::RulePath::new("/C:/Users").unwrap();
+    assert!(path.covers("/C:/Users/x/a.mkv"));
+}
+
+#[cfg(windows)]
+#[test]
+fn on_windows_rule_paths_ignore_case_in_covering_and_in_the_rule_sets_identity() {
+    let idx = index_of([
+        dir("/C:", 1),
+        dir("/C:/Data", 1),
+        file("/C:/Data/ok.mkv", 5, 1),
+        dir("/C:/Data/Secret", 1),
+        file("/C:/Data/Secret/x.mkv", 7, 1),
+    ]);
+    let view = idx
+        .filtered(&rules(&["/C:/data"], &["/c:/DATA/secret"]))
+        .unwrap();
+    let hits = view.search(&Query::parse("").unwrap());
+    assert_eq!(paths(&hits), ["/C:/Data", "/C:/Data/ok.mkv"]);
+    assert_eq!(rules(&["/C:/A"], &[]), rules(&["/C:/a", "/C:/A"], &[]));
+    assert_eq!(
+        rules(&["/C:/A"], &[]).identity(),
+        rules(&["/C:/a"], &[]).identity()
+    );
+}
+
+#[cfg(not(windows))]
+#[test]
+fn off_windows_rule_paths_and_drive_letters_keep_their_case() {
+    assert_eq!(
+        locate64_core::RulePath::new("/c:/x").unwrap().as_str(),
+        "/c:/x"
+    );
+    assert_ne!(rules(&["/r/A"], &[]), rules(&["/r/a"], &[]));
+}
+
+#[test]
+fn a_remap_rule_from_a_windows_path_is_canonical_and_matches_ignoring_case_on_windows() {
+    use locate64_core::{RemapRule, remap_path};
+    let rule = RemapRule::new(r"C:\Data\", "/mnt/data");
+    assert_eq!(
+        remap_path(std::slice::from_ref(&rule), "/C:/Data/a.mkv").0,
+        "/mnt/data/a.mkv"
+    );
+    let folded = remap_path(&[rule], "/C:/DATA/a.mkv").0;
+    assert_eq!(
+        folded,
+        if cfg!(windows) {
+            "/mnt/data/a.mkv"
+        } else {
+            "/C:/DATA/a.mkv"
+        }
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn on_windows_roots_covering_ignores_case() {
+    let got = locate64_core::roots_covering(&["/C:/Data"], "/c:/data/Sub/a.mkv");
+    assert_eq!(got, [(0, "Sub/a.mkv".to_string())]);
+}

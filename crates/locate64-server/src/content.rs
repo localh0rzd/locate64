@@ -657,12 +657,18 @@ fn describe(
 
 /// Whether `path` is a plain absolute Published path: segments only, none
 /// empty, `.` or `..`, no NUL, no trailing slash. On Windows also no `\`
-/// and no drive-letter form (a `:` in the first segment, as in `/C:/x`):
+/// and no `:` in the first segment other than a drive Root's `/C:` (ADR-0006):
 /// those are refused before anything is looked up or opened.
 fn plain_path(path: &str) -> Option<Vec<&str>> {
-    // `\` separates folders on Windows, and `C:` there names a drive
+    // `\` separates folders on Windows, and a `:` in the first segment names
+    // a drive or a stream: only a drive Root's own `/C:/...` form is a path
     #[cfg(windows)]
-    if path.contains('\\') || path.split('/').nth(1).is_some_and(|s| s.contains(':')) {
+    if path.contains('\\')
+        || path.split('/').nth(1).is_some_and(|s| {
+            let drive = s.len() == 2 && s.as_bytes()[0].is_ascii_alphabetic();
+            s.contains(':') && !(drive && s.ends_with(':'))
+        })
+    {
         return None;
     }
     let rest = path.strip_prefix('/')?;

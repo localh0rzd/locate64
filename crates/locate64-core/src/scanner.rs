@@ -216,7 +216,7 @@ pub fn roots_covering(published_paths: &[&str], path: &str) -> Vec<(usize, Strin
             let rest = if published == "/" {
                 path.strip_prefix('/')?
             } else {
-                path.strip_prefix(published.as_str())?.strip_prefix('/')?
+                crate::index::strip_prefix_fold(path, published.as_str())?.strip_prefix('/')?
             };
             Some((i, rest.to_string()))
         })

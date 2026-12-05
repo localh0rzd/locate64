@@ -78,7 +78,7 @@ fn stderr(o: &Output) -> String {
 
 /// Search output lines with the tree root stripped, in output order.
 fn lines(env: &Env, o: &Output) -> Vec<String> {
-    let root = env.root().to_str().unwrap().to_string();
+    let root = locate64_core::canonical_published_path(env.root().to_str().unwrap());
     stdout(o)
         .lines()
         .map(|l| l.strip_prefix(&root).unwrap_or(l).to_string())
@@ -527,7 +527,7 @@ fn nul_output_survives_names_with_newlines() {
     // Trailing separator leaves one empty slice.
     assert_eq!(names.len(), 3);
     assert_eq!(names[2], b"");
-    let root = env.root().to_str().unwrap().to_string();
+    let root = locate64_core::canonical_published_path(env.root().to_str().unwrap());
     let mut got: Vec<String> = names[..2]
         .iter()
         .map(|n| String::from_utf8(n.to_vec()).unwrap().replace(&root, ""))

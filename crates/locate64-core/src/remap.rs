@@ -1,6 +1,8 @@
 //! Client-side Remap rules (ADR-0006): prefix substitutions from a Published
 //! path to the path where this client reaches the same file.
 
+use crate::index::canonical_published_path;
+
 /// A Remap rule. Rules are kept per Server and tried in order; the first
 /// that matches a Published path wins.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
@@ -37,13 +39,15 @@ impl RemapRule {
             to.trim_end_matches('/').to_string()
         };
         RemapRule {
-            from: from.into().trim_end_matches('/').to_string(),
+            from: canonical_published_path(&from.into())
+                .trim_end_matches('/')
+                .to_string(),
             to,
         }
     }
 
     fn strip<'a>(&self, path: &'a str) -> Option<&'a str> {
-        let rest = path.strip_prefix(self.from.as_str())?;
+        let rest = crate::index::strip_prefix_fold(path, self.from.as_str())?;
         (rest.is_empty() || rest.starts_with('/')).then_some(rest)
     }
 }

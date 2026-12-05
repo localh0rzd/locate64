@@ -86,7 +86,14 @@ fn picking_a_folder_for_a_new_root_fills_both_paths() {
     let view = w.view();
     let added = &view.databases[1].roots[1];
     assert_eq!(added.scan_path, common::root("/srv/books"));
-    assert_eq!(added.published_path, common::root("/srv/books"));
+    assert_eq!(
+        added.published_path,
+        if cfg!(windows) {
+            "/C:/srv/books"
+        } else {
+            "/srv/books"
+        }
+    );
     assert!(added.published_is_default);
 
     let text = apply(&mut w);
@@ -96,7 +103,10 @@ fn picking_a_folder_for_a_new_root_fills_both_paths() {
         roots[1].scan_path().to_str(),
         Some(common::root("/srv/books").as_str())
     );
-    assert_eq!(roots[1].published_path(), common::root("/srv/books"));
+    assert_eq!(
+        roots[1].published_path(),
+        locate64_core::canonical_published_path(&common::root("/srv/books"))
+    );
     // an unedited Published path is not written
     assert!(!text.contains(&format!(
         "published_path = \"{}\"",
@@ -133,7 +143,7 @@ fn picking_a_folder_for_an_existing_root_replaces_its_scan_path() {
     );
     assert_eq!(
         view.databases[1].roots[0].published_path,
-        common::root("/home/me/papers")
+        published("/home/me/papers")
     );
 }
 
@@ -149,7 +159,7 @@ fn editing_the_scan_path_updates_only_an_unedited_published_path() {
     let view = w.view();
     assert_eq!(
         view.databases[1].roots[0].published_path,
-        common::root("/home/me/docs2")
+        published("/home/me/docs2")
     );
     assert!(view.databases[1].roots[0].published_is_default);
 
@@ -720,12 +730,12 @@ fn emptying_the_published_path_goes_back_to_following_the_scan_path() {
     let view = w.view();
     let root_view = &view.databases[0].roots[0];
     assert!(root_view.published_is_default);
-    assert_eq!(root_view.published_path, common::root("/data/media"));
+    assert_eq!(root_view.published_path, published("/data/media"));
     assert!(root_view.published_path_error.is_none());
     edit(&mut w, FieldId::ScanPath(r), &common::root("/data/media2"));
     assert_eq!(
         w.view().databases[0].roots[0].published_path,
-        common::root("/data/media2")
+        published("/data/media2")
     );
     let text = apply(&mut w);
     assert!(!text.contains("published_path"));
@@ -1086,4 +1096,14 @@ fn editing_the_add_field_clears_its_own_error_but_not_a_problem_of_the_list() {
     assert!(before.is_some());
     w.send(Ev::GlobalExcludeTextEdited { text: "x".into() });
     assert_eq!(w.view().global_exclusions.error, before);
+}
+
+/// The Published path a Root with this POSIX-looking Scan path gets by
+/// default: the Windows form `/C:/...` on Windows, the path itself elsewhere.
+fn published(path: &str) -> String {
+    if cfg!(windows) {
+        format!("/C:{path}")
+    } else {
+        path.to_string()
+    }
 }

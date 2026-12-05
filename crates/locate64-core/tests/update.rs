@@ -55,7 +55,7 @@ fn search(index: &Index, q: &str) -> Vec<Hit> {
 }
 
 fn rel(hits: &[Hit], root: &Path) -> Vec<String> {
-    let root = root.to_str().unwrap().replace('\\', "/");
+    let root = locate64_core::canonical_published_path(root.to_str().unwrap());
     hits.iter()
         .map(|h| h.published_path().strip_prefix(&root).unwrap().to_string())
         .collect()
@@ -157,7 +157,9 @@ fn exclusion_globs_remove_matching_subtrees() {
         .iter()
         .map(|e| {
             e.published_path
-                .strip_prefix(&t.to_str().unwrap().replace('\\', "/"))
+                .strip_prefix(&locate64_core::canonical_published_path(
+                    t.to_str().unwrap(),
+                ))
                 .unwrap()
                 .to_string()
         })

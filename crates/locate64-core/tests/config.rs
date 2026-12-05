@@ -43,10 +43,17 @@ fn a_valid_config_gives_typed_database_definitions() {
 }
 
 #[test]
-fn published_path_defaults_to_the_scan_path_and_one_filesystem_is_on_by_default() {
+fn published_path_defaults_to_the_canonical_scan_path_and_one_filesystem_is_on_by_default() {
     let config = Config::parse(&common::portable_roots(VALID)).unwrap();
     let photos = &config.database("media").unwrap().roots()[1];
-    assert_eq!(photos.published_path(), common::root("/data/photos"));
+    assert_eq!(
+        photos.published_path(),
+        if cfg!(windows) {
+            "/C:/data/photos"
+        } else {
+            "/data/photos"
+        }
+    );
     let docs = config.database("docs").unwrap();
     assert!(docs.one_filesystem());
     assert_eq!(docs.transform(), TransformPreset::None);
@@ -579,4 +586,50 @@ fn a_guest_entry_without_a_token_ignores_its_username() {
     let s = &c.servers()[0];
     assert!(s.guest);
     assert_eq!(s.username, "");
+}
+
+#[test]
+fn a_windows_scan_path_publishes_with_forward_slashes_and_a_leading_slash() {
+    use locate64_core::canonical_published_path as canon;
+    assert_eq!(canon(r"C:\Users\x\tree"), "/C:/Users/x/tree");
+    assert_eq!(canon("c:/Users/x"), "/C:/Users/x");
+    assert_eq!(canon("/c:/Users/x"), "/C:/Users/x");
+    assert_eq!(canon("/C:/Users/x"), "/C:/Users/x");
+    assert_eq!(canon(r"C:\"), "/C:/");
+    assert_eq!(canon(r"\\host\share\dir"), "//host/share/dir");
+    assert_eq!(canon("//host/share/dir"), "//host/share/dir");
+    // POSIX paths are left alone
+    assert_eq!(canon("/mnt/tank/media"), "/mnt/tank/media");
+    assert_eq!(canon("/data/c:/x"), "/data/c:/x");
+}
+
+#[test]
+fn a_verbatim_scan_path_publishes_like_the_plain_one() {
+    use locate64_core::canonical_published_path as canon;
+    assert_eq!(canon(r"\\?\C:\x"), "/C:/x");
+    assert_eq!(canon(r"\\?\UNC\h\s\x"), "//h/s/x");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn off_windows_a_backslash_after_a_slash_led_drive_name_is_kept() {
+    assert_eq!(
+        locate64_core::canonical_published_path(r"/c:/a\b"),
+        r"/c:/a\b"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn on_windows_published_paths_differing_in_case_are_the_same_root_path() {
+    let toml = r#"
+[databases.d]
+[[databases.d.roots]]
+scan_path = "C:/a"
+published_path = "/C:/Data"
+[[databases.d.roots]]
+scan_path = "C:/b"
+published_path = "/c:/data"
+"#;
+    assert!(Config::parse(toml).is_err());
 }

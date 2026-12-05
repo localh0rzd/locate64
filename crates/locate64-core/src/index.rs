@@ -175,6 +175,72 @@ pub(crate) fn normalise(path: &str) -> &str {
     }
 }
 
+/// The canonical form of a Published path (ADR-0006 addendum): a Windows
+/// path `C:\Users\x` or `c:/Users/x` becomes `/C:/Users/x` (forward slashes,
+/// a leading `/` before an upper-case drive letter, like a file URI), and a
+/// UNC path `\\host\share\d` becomes `//host/share/d`. Any other path is
+/// returned unchanged. The drive letter of an already slash-led `/c:/x` is
+/// upper-cased only on Windows: elsewhere it is a POSIX directory name.
+pub fn canonical_published_path(path: &str) -> String {
+    // a verbatim Scan path (`\\?\C:\x`, `\\?\UNC\h\s\x`) names the same file
+    let unverbatim;
+    let path = if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        unverbatim = format!(r"\\{rest}");
+        unverbatim.as_str()
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest
+    } else {
+        path
+    };
+    let b = path.as_bytes();
+    let drive_at = |i: usize| {
+        b.len() >= i + 2
+            && b[i].is_ascii_alphabetic()
+            && b[i + 1] == b':'
+            && b.get(i + 2).is_none_or(|c| *c == b'/' || *c == b'\\')
+    };
+    let slashed = |s: &str| s.replace('\\', "/");
+    if drive_at(0) {
+        let rest = slashed(&path[2..]);
+        format!("/{}:{rest}", b[0].to_ascii_uppercase() as char)
+    } else if b.first() == Some(&b'/') && drive_at(1) {
+        // a POSIX path may hold a backslash: only on Windows is it a separator
+        let (drive, rest) = if cfg!(windows) {
+            (b[1].to_ascii_uppercase(), slashed(&path[3..]))
+        } else {
+            (b[1], path[3..].to_string())
+        };
+        format!("/{}:{rest}", drive as char)
+    } else if path.starts_with(r"\\") {
+        slashed(path)
+    } else {
+        path.to_string()
+    }
+}
+
+/// `path` without `prefix`, comparing ASCII case-insensitively on Windows
+/// (paths there ignore case, ADR-0011) and exactly elsewhere.
+pub(crate) fn strip_prefix_fold<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if cfg!(windows) {
+        let head = path.get(..prefix.len())?;
+        head.eq_ignore_ascii_case(prefix)
+            .then(|| &path[prefix.len()..])
+    } else {
+        path.strip_prefix(prefix)
+    }
+}
+
+/// The path's bytes as compared: ASCII-lowercased on Windows.
+pub(crate) fn fold_bytes(path: &str) -> impl Iterator<Item = u8> + '_ {
+    path.bytes().map(|b| {
+        if cfg!(windows) {
+            b.to_ascii_lowercase()
+        } else {
+            b
+        }
+    })
+}
+
 /// Orders paths segment by segment, so a directory is followed by everything
 /// under it before its next sibling (`a`, `a/b`, `a-b`), which plain byte order
 /// would not do (`-` sorts before `/`).
@@ -198,9 +264,21 @@ pub(crate) fn parent_path(path: &str) -> Option<&str> {
     Some(if head.is_empty() { "/" } else { head })
 }
 
+/// Whether Published paths `a` and `b` are the same path: ignoring ASCII case
+/// on Windows, exactly elsewhere.
+pub fn same_published_path(a: &str, b: &str) -> bool {
+    fold_bytes(a).eq(fold_bytes(b))
+}
+
+/// Whether the subtree at the normalised Published path `root` holds `path`:
+/// `path` is `root` or lies beneath it (case-insensitively on Windows).
+pub fn published_subtree_holds(root: &str, path: &str) -> bool {
+    root == "/" || same_published_path(root, path) || is_ancestor(root, path)
+}
+
 pub(crate) fn is_ancestor(ancestor: &str, path: &str) -> bool {
     path.len() > ancestor.len()
-        && path.starts_with(ancestor)
+        && strip_prefix_fold(path, ancestor).is_some()
         && (ancestor.ends_with('/') || path.as_bytes()[ancestor.len()] == b'/')
 }
 

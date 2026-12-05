@@ -28,6 +28,7 @@ _Avoid_: real path, internal path
 
 **Published path**:
 The path under which a Root's Entries are shown to users and from which Remap rules start.
+Always `/`-separated and starting with `/`; on Windows `C:\Users\x` publishes as `/C:/Users/x` and a UNC Root as `//host/share/...` (ADR-0006).
 _Avoid_: display path, external path, host path
 
 **Entry**:
