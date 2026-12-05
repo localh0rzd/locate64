@@ -604,10 +604,15 @@ pub enum SearchWindowEvent {
     /// existing local path, and nothing otherwise.
     DragOutStarted,
     /// Answer to [`SearchWindowCommand::CheckPathsExist`]. The host answers
-    /// every requested path, verbatim, in one event; a requested path left
-    /// out counts as `Unreachable`. Answers for paths not currently
+    /// every requested path of a batch, verbatim, in one event; a path of
+    /// that batch left out counts as `Unreachable`. Answers for paths not currently
     /// requested (no longer selected, or from an earlier search) are ignored.
+    /// `batch` is the one of the command being answered: only paths still
+    /// requested in that batch are touched, so a late answer never closes a
+    /// newer request.
     PathsChecked {
+        /// The batch of the `CheckPathsExist` this answers.
+        batch: u64,
         /// What was found for each path.
         results: Vec<(String, PathState)>,
     },
@@ -1187,8 +1192,11 @@ pub enum SearchWindowCommand {
     },
     /// Check which of these local paths exist and answer with `PathsChecked`
     /// (native). The paths are those of selected Hits: remapped paths of
-    /// Server Hits and the as-indexed paths of local Hits.
+    /// Server Hits and the as-indexed paths of local Hits. The host answers
+    /// each batch with its own `PathsChecked` echoing `batch`.
     CheckPathsExist {
+        /// Identifies this request; the host echoes it in `PathsChecked`.
+        batch: u64,
         /// The paths on this machine.
         paths: Vec<String>,
     },
@@ -2508,17 +2516,21 @@ impl SearchWindow {
                 }
                 self.focus = focus;
             }
-            SearchWindowEvent::PathsChecked { results } => {
-                // The batch is the one of the first requested path answered.
-                let batch = results
-                    .iter()
-                    .find_map(|(path, _)| match self.existence.get(path) {
-                        Some(Existence::Requested(batch)) => Some(*batch),
-                        _ => None,
-                    });
-                let Some(batch) = batch else { return };
+            SearchWindowEvent::PathsChecked { batch, results } => {
+                // Only paths still requested in this very batch are touched.
+                // The early return also keeps a stale answer from consuming
+                // `pending_shell_menu`.
+                if !self
+                    .existence
+                    .values()
+                    .any(|e| *e == Existence::Requested(batch))
+                {
+                    return;
+                }
                 for (path, state) in results {
-                    if let Some(e @ Existence::Requested(_)) = self.existence.get_mut(&path) {
+                    if let Some(e) = self.existence.get_mut(&path)
+                        && *e == Existence::Requested(batch)
+                    {
                         *e = Existence::Answered(state);
                     }
                 }
@@ -3311,8 +3323,10 @@ impl SearchWindow {
         }
         if !asking.is_empty() {
             self.next_check_batch += 1;
-            self.commands
-                .push(SearchWindowCommand::CheckPathsExist { paths: asking });
+            self.commands.push(SearchWindowCommand::CheckPathsExist {
+                batch,
+                paths: asking,
+            });
         }
     }
 

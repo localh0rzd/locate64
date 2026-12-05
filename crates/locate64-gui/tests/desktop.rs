@@ -282,6 +282,7 @@ fn a_failing_copy_reports_a_copy_error() {
 fn commands_it_does_not_own_make_no_platform_call() {
     let (mut host, fake) = host();
     let events = host.execute(Cmd::CheckPathsExist {
+        batch: 0,
         paths: vec!["/a".into()],
     });
     assert!(events.is_empty());
@@ -999,7 +1000,17 @@ fn copy_and_drag(
         modifier: ClickModifier::Plain,
     });
     if let Some(state) = state {
+        let batch =
+            r.w.drain_commands()
+                .into_iter()
+                .find_map(|c| match c {
+                    Cmd::CheckPathsExist { batch, .. } => Some(batch),
+                    _ => None,
+                })
+                // An unmapped Hit asks for no check; its answer is then stray.
+                .unwrap_or(0);
         r.w.send(Ev::PathsChecked {
+            batch,
             results: vec![(r.published.clone(), state)],
         });
     }

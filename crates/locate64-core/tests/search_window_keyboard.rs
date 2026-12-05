@@ -97,8 +97,9 @@ fn effects(w: &mut SearchWindow) -> Vec<Cmd> {
 fn into_results_with_files_present(w: &mut SearchWindow) {
     press(w, Key::Down, NONE);
     for c in w.drain_commands() {
-        if let Cmd::CheckPathsExist { paths } = c {
+        if let Cmd::CheckPathsExist { batch, paths } = c {
             w.send(Ev::PathsChecked {
+                batch,
                 results: paths
                     .into_iter()
                     .map(|p| (p, locate64_core::search_window::PathState::Exists))
@@ -905,4 +906,44 @@ fn shift_down_in_the_query_is_left_to_the_text_field() {
     assert!(!w.claims_key(Key::Down, SHIFT));
     press(&mut w, Key::Down, SHIFT);
     assert_eq!(w.view().focus, Focus::Query);
+}
+
+#[test]
+fn shift_down_twice_before_any_answer_ends_with_every_selected_path_checked_and_open_enabled() {
+    let mut w = window();
+    press(&mut w, Key::Down, NONE);
+    let mut batches: Vec<(u64, Vec<String>)> = Vec::new();
+    let mut collect = |w: &mut SearchWindow| {
+        for c in w.drain_commands() {
+            if let Cmd::CheckPathsExist { batch, paths } = c {
+                batches.push((batch, paths));
+            }
+        }
+    };
+    collect(&mut w);
+    press(&mut w, Key::Down, SHIFT);
+    collect(&mut w);
+    press(&mut w, Key::Down, SHIFT);
+    collect(&mut w);
+    assert_eq!(batches.len(), 3);
+    assert_eq!(selected(&w).len(), 3);
+    // The host answers the newest batch first, then the older ones.
+    for (batch, paths) in batches.into_iter().rev() {
+        w.send(Ev::PathsChecked {
+            batch,
+            results: paths
+                .into_iter()
+                .map(|p| (p, locate64_core::search_window::PathState::Exists))
+                .collect(),
+        });
+    }
+    // The view exposes existence only through the actions: enabled, no reason.
+    let open = w
+        .view()
+        .actions
+        .into_iter()
+        .find(|i| i.action == locate64_core::search_window::Action::Open)
+        .unwrap();
+    assert!(open.enabled, "{:?}", open.disabled_reason);
+    assert!(open.disabled_reason.is_none());
 }

@@ -3,8 +3,8 @@ use locate64_core::search_window::PathState;
 use locate64_core::search_window::SearchWindowEvent;
 use locate64_gui::clock::{Clock, ManualClock};
 use locate64_gui::exists::{
-    CheckerConfig, Checks, ExistenceChecker, FsProbe, KeyResolver, MountTable, StdProbe,
-    answer_batches, prefix_of,
+    CheckRequest, CheckerConfig, Checks, ExistenceChecker, FsProbe, KeyResolver, MountTable,
+    StdProbe, answer_batches, prefix_of,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -518,12 +518,22 @@ fn queued_batches_are_answered_one_event_each_probing_shared_paths_once() {
     let checker = ExistenceChecker::new(fs.clone(), patient());
     let events = answer_batches(
         &checker,
-        &[paths(&["/data/a", "/data/missing"]), paths(&["/data/a"])],
+        &[
+            CheckRequest {
+                batch: 4,
+                paths: paths(&["/data/a", "/data/missing"]),
+            },
+            CheckRequest {
+                batch: 7,
+                paths: paths(&["/data/a"]),
+            },
+        ],
     );
     assert_eq!(events.len(), 2);
     assert_eq!(
         events[0],
         SearchWindowEvent::PathsChecked {
+            batch: 4,
             results: vec![
                 ("/data/a".to_string(), PathState::Exists),
                 ("/data/missing".to_string(), PathState::Missing),
@@ -533,6 +543,7 @@ fn queued_batches_are_answered_one_event_each_probing_shared_paths_once() {
     assert_eq!(
         events[1],
         SearchWindowEvent::PathsChecked {
+            batch: 7,
             results: vec![("/data/a".to_string(), PathState::Exists)]
         }
     );
@@ -549,11 +560,12 @@ fn check_batches_reach_the_deliver_callback_as_paths_checked_events() {
     let checks = Checks::spawn(checker, move |event| {
         let _ = tx.lock().unwrap().send(event);
     });
-    checks.check(paths(&["/mnt/hung/a", "/data/a", "/data/missing"]));
+    checks.check(3, paths(&["/mnt/hung/a", "/data/a", "/data/missing"]));
     let event = rx.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(
         event,
         SearchWindowEvent::PathsChecked {
+            batch: 3,
             results: vec![
                 ("/mnt/hung/a".to_string(), PathState::Unreachable),
                 ("/data/a".to_string(), PathState::Exists),
@@ -573,10 +585,11 @@ fn a_dead_checking_thread_answers_every_path_unreachable() {
     let checks = Checks::over(sender, move |event| {
         let _ = tx.lock().unwrap().send(event);
     });
-    checks.check(paths(&["/data/a", "/data/b"]));
+    checks.check(9, paths(&["/data/a", "/data/b"]));
     assert_eq!(
         rx.try_recv().unwrap(),
         SearchWindowEvent::PathsChecked {
+            batch: 9,
             results: vec![
                 ("/data/a".to_string(), PathState::Unreachable),
                 ("/data/b".to_string(), PathState::Unreachable),

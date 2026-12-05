@@ -588,10 +588,10 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
             SearchWindowCommand::CancelServerSearch { generation, source } => {
                 servers.cancel(generation, &source);
             }
-            SearchWindowCommand::CheckPathsExist { paths } => {
+            SearchWindowCommand::CheckPathsExist { batch, paths } => {
                 // Probing can hang on a dead mount: a thread of its own
                 // answers with `PathsChecked`, never the UI or action thread.
-                checks.check(paths);
+                checks.check(batch, paths);
             }
             command @ (SearchWindowCommand::Open { .. }
             | SearchWindowCommand::OpenFolder { .. }

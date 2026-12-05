@@ -338,7 +338,9 @@ fn opening_a_hit_before_the_pause_is_over_adds_the_query() {
     // Select without the click recording (a Hit of another Query cannot be
     // clicked), so use the action path on its own: Ctrl+A style selection.
     w.send(Ev::SelectAll);
+    let batch = checked_batch(&mut w);
     w.send(Ev::PathsChecked {
+        batch,
         results: vec![("/d/report.txt".into(), PathState::Exists)],
     });
     w.send(Ev::ActionInvoked(Action::Open));
@@ -364,7 +366,9 @@ fn opening_a_folder_or_open_with_adds_the_query() {
         answer(&mut w, 1, "report");
         w.drain_commands();
         w.send(Ev::SelectAll);
+        let batch = checked_batch(&mut w);
         w.send(Ev::PathsChecked {
+            batch,
             results: vec![("/d/report.txt".into(), PathState::Exists)],
         });
         w.send(Ev::ActionInvoked(action));
@@ -504,4 +508,16 @@ fn loaded_history_is_cut_to_the_limit() {
     let mut w = limited(2);
     w.send(Ev::HistoryLoaded(vec!["x".into(), "y".into(), "z".into()]));
     assert_eq!(shown_history(&mut w), ["x", "y"]);
+}
+
+/// The batch of the last existence check the window asked for.
+fn checked_batch(w: &mut SearchWindow) -> u64 {
+    w.drain_commands()
+        .into_iter()
+        .rev()
+        .find_map(|c| match c {
+            Cmd::CheckPathsExist { batch, .. } => Some(batch),
+            _ => None,
+        })
+        .expect("a CheckPathsExist command")
 }

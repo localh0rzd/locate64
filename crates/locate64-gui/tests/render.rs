@@ -426,7 +426,19 @@ mod window {
             hit: key,
             modifier: ClickModifier::Plain,
         });
+        let batch = w
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                locate64_core::search_window::SearchWindowCommand::CheckPathsExist {
+                    batch,
+                    ..
+                } => Some(batch),
+                _ => None,
+            })
+            .expect("a CheckPathsExist command");
         w.send(Ev::PathsChecked {
+            batch,
             results: vec![(
                 "/mnt/m/x.bin".into(),
                 locate64_core::search_window::PathState::Exists,

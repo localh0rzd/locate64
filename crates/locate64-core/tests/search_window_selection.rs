@@ -298,8 +298,10 @@ fn file_actions_are_disabled_for_a_remote_hit_no_rule_maps() {
 fn local_hit_file_actions_wait_for_the_existence_check() {
     let mut w = window();
     click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    let commands = w.drain_commands();
+    let batch = batch_of(&commands);
     assert_eq!(
-        w.drain_commands(),
+        commands,
         [
             Cmd::AppendHistory {
                 query: "txt".into()
@@ -308,6 +310,7 @@ fn local_hit_file_actions_wait_for_the_existence_check() {
                 entries: vec!["txt".into()]
             },
             Cmd::CheckPathsExist {
+                batch,
                 paths: vec!["/data/a.txt".into()]
             }
         ]
@@ -315,9 +318,7 @@ fn local_hit_file_actions_wait_for_the_existence_check() {
     let i = item(&w, Action::Open);
     assert!(!i.enabled);
     assert_eq!(i.disabled_reason.unwrap().id, "action-checking-path");
-    w.send(Ev::PathsChecked {
-        results: vec![("/data/a.txt".into(), PathState::Exists)],
-    });
+    answer_batch(&mut w, batch, "/data/a.txt", PathState::Exists);
     assert!(item(&w, Action::Open).enabled);
     assert!(item(&w, Action::OpenFolder).enabled);
     assert!(item(&w, Action::OpenWith).enabled);
@@ -327,9 +328,7 @@ fn local_hit_file_actions_wait_for_the_existence_check() {
 fn a_missing_local_path_disables_file_actions_with_a_reason() {
     let mut w = window();
     click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
-    w.send(Ev::PathsChecked {
-        results: vec![("/data/a.txt".into(), PathState::Missing)],
-    });
+    reply(&mut w, vec![("/data/a.txt".into(), PathState::Missing)]);
     let i = item(&w, Action::Open);
     assert!(!i.enabled);
     let reason = i.disabled_reason.unwrap();
@@ -345,8 +344,10 @@ fn remapped_remote_hit_checks_the_remapped_path() {
         vec![RemapRule::new("/data", "/mnt/nas")],
     );
     click(&mut w, "m@a", "/data/a.txt", ClickModifier::Plain);
+    let commands = w.drain_commands();
+    let batch = batch_of(&commands);
     assert_eq!(
-        w.drain_commands(),
+        commands,
         [
             Cmd::AppendHistory {
                 query: "txt".into()
@@ -355,13 +356,12 @@ fn remapped_remote_hit_checks_the_remapped_path() {
                 entries: vec!["txt".into()]
             },
             Cmd::CheckPathsExist {
+                batch,
                 paths: vec!["/mnt/nas/a.txt".into()]
             }
         ]
     );
-    w.send(Ev::PathsChecked {
-        results: vec![("/mnt/nas/a.txt".into(), PathState::Exists)],
-    });
+    answer_batch(&mut w, batch, "/mnt/nas/a.txt", PathState::Exists);
     assert!(item(&w, Action::Open).enabled);
 }
 
@@ -370,9 +370,7 @@ fn file_actions_need_every_selected_hit_to_be_reachable() {
     let mut w = window();
     click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
     click(&mut w, "m@a", "/data/b.txt", ClickModifier::Toggle);
-    w.send(Ev::PathsChecked {
-        results: vec![("/data/a.txt".into(), PathState::Exists)],
-    });
+    reply(&mut w, vec![("/data/a.txt".into(), PathState::Exists)]);
     let i = item(&w, Action::Open);
     assert!(!i.enabled);
     assert_eq!(i.disabled_reason.unwrap().id, "action-disabled-no-remap");
@@ -386,12 +384,13 @@ fn open_emits_a_command_for_every_selected_hit_with_remapped_paths() {
     );
     click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
     click(&mut w, "m@a", "/data/b.txt", ClickModifier::Toggle);
-    w.send(Ev::PathsChecked {
-        results: vec![
+    reply(
+        &mut w,
+        vec![
             ("/data/a.txt".into(), PathState::Exists),
             ("/mnt/nas/b.txt".into(), PathState::Exists),
         ],
-    });
+    );
     w.drain_commands();
     w.send(Ev::ActionInvoked(Action::Open));
     let cmds = w.drain_commands();
@@ -558,14 +557,37 @@ fn context_menu_matches_the_action_bar_and_selects_an_unselected_hit() {
     assert_eq!(v.context_menu, v.actions);
 }
 
-fn checks(w: &mut SearchWindow) -> Vec<Vec<String>> {
+/// The (batch, paths) of every check the window asked for since the last drain.
+fn asked(w: &mut SearchWindow) -> Vec<(u64, Vec<String>)> {
     w.drain_commands()
         .into_iter()
         .filter_map(|c| match c {
-            Cmd::CheckPathsExist { paths } => Some(paths),
+            Cmd::CheckPathsExist { batch, paths } => Some((batch, paths)),
             _ => None,
         })
         .collect()
+}
+
+fn checks(w: &mut SearchWindow) -> Vec<Vec<String>> {
+    asked(w).into_iter().map(|(_, paths)| paths).collect()
+}
+
+/// The batch of the last check among `commands`.
+fn batch_of(commands: &[Cmd]) -> u64 {
+    commands
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            Cmd::CheckPathsExist { batch, .. } => Some(*batch),
+            _ => None,
+        })
+        .expect("a CheckPathsExist command")
+}
+
+/// Answers the last check the window asked for, as the host would.
+fn reply(w: &mut SearchWindow, results: Vec<(String, PathState)>) {
+    let batch = batch_of(&w.drain_commands());
+    w.send(Ev::PathsChecked { batch, results });
 }
 
 fn answer(w: &mut SearchWindow, source: &str, hits_query: &str, generation: u64) {
@@ -667,9 +689,7 @@ fn checks_are_batched_in_one_command() {
 fn a_new_searchs_results_clear_confirmed_paths_and_check_again() {
     let mut w = window();
     click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
-    w.send(Ev::PathsChecked {
-        results: vec![("/data/a.txt".into(), PathState::Exists)],
-    });
+    reply(&mut w, vec![("/data/a.txt".into(), PathState::Exists)]);
     w.drain_commands();
     assert!(item(&w, Action::Open).enabled);
     w.send(Ev::QueryChanged("a.txt".into()));
@@ -684,9 +704,7 @@ fn a_new_searchs_results_clear_confirmed_paths_and_check_again() {
 fn changing_the_selection_forgets_paths_no_longer_selected() {
     let mut w = window();
     click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
-    w.send(Ev::PathsChecked {
-        results: vec![("/data/a.txt".into(), PathState::Exists)],
-    });
+    reply(&mut w, vec![("/data/a.txt".into(), PathState::Exists)]);
     click(&mut w, "home", "/data/b.txt", ClickModifier::Plain);
     w.drain_commands();
     // a.txt was forgotten: selecting it again asks again.
@@ -711,9 +729,7 @@ fn a_still_requested_path_is_asked_again_on_the_next_selection_event() {
 fn an_unreachable_path_disables_file_actions_with_its_own_reason() {
     let mut w = window();
     click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
-    w.send(Ev::PathsChecked {
-        results: vec![("/data/a.txt".into(), PathState::Unreachable)],
-    });
+    reply(&mut w, vec![("/data/a.txt".into(), PathState::Unreachable)]);
     let i = item(&w, Action::Open);
     assert!(!i.enabled);
     let reason = i.disabled_reason.unwrap();
@@ -725,13 +741,11 @@ fn an_unreachable_path_disables_file_actions_with_its_own_reason() {
 fn a_late_answer_for_a_deselected_path_is_ignored_and_reselecting_checks_again() {
     let mut w = window();
     click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
-    w.drain_commands();
+    let batch = batch_of(&w.drain_commands());
     click(&mut w, "home", "/data/b.txt", ClickModifier::Plain);
     w.drain_commands();
     // a.txt is no longer selected; the host's answer arrives late.
-    w.send(Ev::PathsChecked {
-        results: vec![("/data/a.txt".into(), PathState::Exists)],
-    });
+    answer_batch(&mut w, batch, "/data/a.txt", PathState::Exists);
     click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
     assert_eq!(checks(&mut w), [vec!["/data/a.txt".to_string()]]);
     assert!(!item(&w, Action::Open).enabled);
@@ -751,9 +765,7 @@ fn a_chip_edit_checks_once_when_the_new_results_arrive() {
     use locate64_core::search_window::Chip;
     let mut w = window();
     click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
-    w.send(Ev::PathsChecked {
-        results: vec![("/data/a.txt".into(), PathState::Exists)],
-    });
+    reply(&mut w, vec![("/data/a.txt".into(), PathState::Exists)]);
     w.drain_commands();
     w.send(Ev::ChipSet {
         chip: Chip::Ext,
@@ -770,10 +782,7 @@ fn a_requested_path_the_host_left_out_is_unreachable_not_stuck_checking() {
     let mut w = window();
     click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
     click(&mut w, "home", "/data/b.txt", ClickModifier::Toggle);
-    w.drain_commands();
-    w.send(Ev::PathsChecked {
-        results: vec![("/data/a.txt".into(), PathState::Exists)],
-    });
+    reply(&mut w, vec![("/data/a.txt".into(), PathState::Exists)]);
     let reason = item(&w, Action::Open).disabled_reason.unwrap();
     assert_eq!(reason.id, "action-disabled-path-unreachable");
     assert_eq!(text_arg(&reason, "path").as_deref(), Some("/data/b.txt"));
@@ -958,21 +967,27 @@ fn same_named_folders_of_two_sources_keep_their_own_folder_sizes() {
     assert_eq!(w.view().selection.total_size, 510);
 }
 
-fn select_local_a(w: &mut SearchWindow) {
+/// Selects a.txt and returns the batch of its existence check.
+fn select_local_a(w: &mut SearchWindow) -> u64 {
     click(w, "home", "/data/a.txt", ClickModifier::Plain);
-    w.drain_commands();
+    batch_of(&w.drain_commands())
+}
+
+fn answer_batch(w: &mut SearchWindow, batch: u64, path: &str, state: PathState) {
+    w.send(Ev::PathsChecked {
+        batch,
+        results: vec![(path.into(), state)],
+    });
 }
 
 #[test]
 fn copy_as_file_is_a_native_action_enabled_like_the_file_actions() {
     let mut w = window();
-    select_local_a(&mut w);
+    let batch = select_local_a(&mut w);
     let i = item(&w, Action::CopyAsFile);
     assert!(!i.enabled);
     assert_eq!(i.disabled_reason.unwrap().id, "action-checking-path");
-    w.send(Ev::PathsChecked {
-        results: vec![("/data/a.txt".into(), PathState::Exists)],
-    });
+    answer_batch(&mut w, batch, "/data/a.txt", PathState::Exists);
     assert!(item(&w, Action::CopyAsFile).enabled);
     w.send(Ev::ActionInvoked(Action::CopyAsFile));
     assert_eq!(
@@ -998,10 +1013,8 @@ fn copy_as_file_is_disabled_for_unmapped_and_missing_paths() {
     w.send(Ev::ActionInvoked(Action::CopyAsFile));
     assert!(w.drain_commands().is_empty());
 
-    select_local_a(&mut w);
-    w.send(Ev::PathsChecked {
-        results: vec![("/data/a.txt".into(), PathState::Missing)],
-    });
+    let batch = select_local_a(&mut w);
+    answer_batch(&mut w, batch, "/data/a.txt", PathState::Missing);
     let i = item(&w, Action::CopyAsFile);
     assert_eq!(
         i.disabled_reason.unwrap().id,
@@ -1014,10 +1027,8 @@ fn copy_as_file_is_disabled_for_unmapped_and_missing_paths() {
 #[test]
 fn dragging_out_asks_the_host_to_drag_the_selection_when_every_path_exists() {
     let mut w = window();
-    select_local_a(&mut w);
-    w.send(Ev::PathsChecked {
-        results: vec![("/data/a.txt".into(), PathState::Exists)],
-    });
+    let batch = select_local_a(&mut w);
+    answer_batch(&mut w, batch, "/data/a.txt", PathState::Exists);
     w.send(Ev::DragOutStarted);
     let cmds = w.drain_commands();
     assert!(matches!(
@@ -1034,12 +1045,10 @@ fn dragging_out_does_nothing_for_unmapped_missing_or_unchecked_paths() {
     w.send(Ev::DragOutStarted);
     assert!(w.drain_commands().is_empty());
 
-    select_local_a(&mut w);
+    let batch = select_local_a(&mut w);
     w.send(Ev::DragOutStarted); // not checked yet
     assert!(w.drain_commands().is_empty());
-    w.send(Ev::PathsChecked {
-        results: vec![("/data/a.txt".into(), PathState::Missing)],
-    });
+    answer_batch(&mut w, batch, "/data/a.txt", PathState::Missing);
     w.send(Ev::DragOutStarted);
     assert!(w.drain_commands().is_empty());
 }
@@ -1053,10 +1062,8 @@ fn copy_as_file_is_disabled_when_the_host_cannot_copy_files() {
         },
         vec![],
     );
-    select_local_a(&mut w);
-    w.send(Ev::PathsChecked {
-        results: vec![("/data/a.txt".into(), PathState::Exists)],
-    });
+    let batch = select_local_a(&mut w);
+    answer_batch(&mut w, batch, "/data/a.txt", PathState::Exists);
     let i = item(&w, Action::CopyAsFile);
     assert!(!i.enabled);
     assert_eq!(i.disabled_reason.unwrap().id, "action-disabled-unsupported");
@@ -1076,10 +1083,8 @@ fn dragging_out_does_nothing_when_the_host_cannot_drag() {
         },
         vec![],
     );
-    select_local_a(&mut w);
-    w.send(Ev::PathsChecked {
-        results: vec![("/data/a.txt".into(), PathState::Exists)],
-    });
+    let batch = select_local_a(&mut w);
+    answer_batch(&mut w, batch, "/data/a.txt", PathState::Exists);
     w.send(Ev::DragOutStarted);
     assert!(w.drain_commands().is_empty());
     assert!(item(&w, Action::CopyAsFile).enabled);
@@ -1186,12 +1191,13 @@ fn checked_window(platform: Platform, paths: &[&str]) -> SearchWindow {
         };
         click(&mut w, "home", p, modifier);
     }
-    w.send(Ev::PathsChecked {
-        results: paths
+    reply(
+        &mut w,
+        paths
             .iter()
             .map(|p| (p.to_string(), PathState::Exists))
             .collect(),
-    });
+    );
     w.drain_commands();
     w
 }
@@ -1232,12 +1238,13 @@ fn spanning_window() -> SearchWindow {
     let mut w = window_with(shell_platform(), vec![RemapRule::new("/data", "/mnt/nas")]);
     click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
     click(&mut w, "m@a", "/data/a.txt", ClickModifier::Toggle);
-    w.send(Ev::PathsChecked {
-        results: vec![
+    reply(
+        &mut w,
+        vec![
             ("/data/a.txt".into(), PathState::Exists),
             ("/mnt/nas/a.txt".into(), PathState::Exists),
         ],
-    });
+    );
     w.drain_commands();
     w
 }
@@ -1275,17 +1282,19 @@ fn shell_menus(commands: &[Cmd]) -> Vec<(&Vec<ActionTarget>, bool)> {
 }
 
 /// Shift+right-click on b.txt while a.txt is selected: b.txt is now being checked.
-fn pending_shift_request() -> SearchWindow {
+/// Returns the window and the batch of that check.
+fn pending_shift_request() -> (SearchWindow, u64) {
     let mut w = checked_window(shell_platform(), &["/data/a.txt"]);
     w.send(Ev::ExplorerMenuRequested {
         hit: key("home", "/data/b.txt"),
     });
-    w
+    let batch = batch_of(&w.drain_commands());
+    (w, batch)
 }
 
 #[test]
 fn shift_right_click_on_a_hit_still_being_checked_waits_for_the_check() {
-    let mut w = pending_shift_request();
+    let (mut w, _) = pending_shift_request();
     // Checking can block on a dead share: no OS menu, and none of ours either, yet.
     assert!(shell_menus(&w.drain_commands()).is_empty());
     assert!(!w.view().context_menu_open);
@@ -1293,11 +1302,9 @@ fn shift_right_click_on_a_hit_still_being_checked_waits_for_the_check() {
 
 #[test]
 fn the_pending_shift_request_shows_the_os_menu_once_every_path_exists() {
-    let mut w = pending_shift_request();
+    let (mut w, batch) = pending_shift_request();
     w.drain_commands();
-    w.send(Ev::PathsChecked {
-        results: vec![("/data/b.txt".into(), PathState::Exists)],
-    });
+    answer_batch(&mut w, batch, "/data/b.txt", PathState::Exists);
     let commands = w.drain_commands();
     let [(targets, extended)] = shell_menus(&commands)[..] else {
         panic!("one ShellMenu command in {commands:?}");
@@ -1310,24 +1317,23 @@ fn the_pending_shift_request_shows_the_os_menu_once_every_path_exists() {
 
 #[test]
 fn the_pending_shift_request_falls_back_to_our_menu_when_a_path_is_missing() {
-    let mut w = pending_shift_request();
+    let (mut w, batch) = pending_shift_request();
     w.drain_commands();
-    w.send(Ev::PathsChecked {
-        results: vec![("/data/b.txt".into(), PathState::Missing)],
-    });
+    answer_batch(&mut w, batch, "/data/b.txt", PathState::Missing);
     assert!(shell_menus(&w.drain_commands()).is_empty());
     assert!(w.view().context_menu_open);
 }
 
-fn exists_b() -> Ev {
+fn exists_b(batch: u64) -> Ev {
     Ev::PathsChecked {
+        batch,
         results: vec![("/data/b.txt".into(), PathState::Exists)],
     }
 }
 
 #[test]
 fn focus_and_background_events_keep_the_pending_shift_request() {
-    let mut w = pending_shift_request();
+    let (mut w, batch) = pending_shift_request();
     w.drain_commands();
     w.send(Ev::FocusChanged(
         locate64_core::search_window::Focus::Results,
@@ -1336,41 +1342,38 @@ fn focus_and_background_events_keep_the_pending_shift_request() {
         source: SourceId::new("home"),
         health: locate64_core::search_window::SourceHealth::Reachable,
     });
-    w.send(exists_b());
+    w.send(exists_b(batch));
     assert_eq!(shell_menus(&w.drain_commands()).len(), 1);
 }
 
 #[test]
 fn an_unrelated_paths_checked_keeps_the_pending_shift_request() {
-    let mut w = pending_shift_request();
+    let (mut w, batch) = pending_shift_request();
     w.drain_commands();
-    w.send(Ev::PathsChecked {
-        results: vec![("/data/elsewhere.txt".into(), PathState::Exists)],
-    });
+    answer_batch(&mut w, batch + 1, "/data/elsewhere.txt", PathState::Exists);
     assert!(shell_menus(&w.drain_commands()).is_empty());
-    w.send(exists_b());
+    w.send(exists_b(batch));
     assert_eq!(shell_menus(&w.drain_commands()).len(), 1);
 }
 
 #[test]
 fn a_click_drops_the_pending_shift_request() {
-    let mut w = pending_shift_request();
+    let (mut w, batch) = pending_shift_request();
     w.drain_commands();
     click(&mut w, "home", "/data/c.txt", ClickModifier::Plain);
-    w.send(exists_b());
-    w.send(Ev::PathsChecked {
-        results: vec![("/data/c.txt".into(), PathState::Exists)],
-    });
+    let c_batch = batch_of(&w.drain_commands());
+    w.send(exists_b(batch));
+    answer_batch(&mut w, c_batch, "/data/c.txt", PathState::Exists);
     assert!(shell_menus(&w.drain_commands()).is_empty());
     assert!(!w.view().context_menu_open);
 }
 
 #[test]
 fn a_query_change_drops_the_pending_shift_request() {
-    let mut w = pending_shift_request();
+    let (mut w, batch) = pending_shift_request();
     w.drain_commands();
     w.send(Ev::QueryChanged("b".into()));
-    w.send(exists_b());
+    w.send(exists_b(batch));
     assert!(shell_menus(&w.drain_commands()).is_empty());
 }
 
@@ -1397,4 +1400,106 @@ fn the_explorer_menu_request_does_nothing_without_a_host_menu() {
     });
     assert!(w.drain_commands().is_empty());
     assert!(w.view().context_menu_open);
+}
+
+fn answer_all(batch: u64, paths: &[String], state: PathState) -> Ev {
+    Ev::PathsChecked {
+        batch,
+        results: paths.iter().map(|p| (p.clone(), state)).collect(),
+    }
+}
+
+#[test]
+fn answers_to_checks_still_out_when_the_selection_is_extended_quickly_leave_every_path_existing() {
+    let mut w = window();
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    let first = asked(&mut w);
+    click(&mut w, "home", "/data/b.txt", ClickModifier::Toggle);
+    let second = asked(&mut w);
+    click(&mut w, "home", "/data/c.txt", ClickModifier::Toggle);
+    let third = asked(&mut w);
+    assert_eq!(first.len() + second.len() + third.len(), 3);
+    // The answers come in the order asked, each for its own batch.
+    for (batch, paths) in first.iter().chain(&second).chain(&third) {
+        w.send(answer_all(*batch, paths, PathState::Exists));
+    }
+    for action in [Action::Open, Action::OpenFolder, Action::OpenWith] {
+        let i = item(&w, action);
+        assert!(i.enabled, "{action:?}: {:?}", i.disabled_reason);
+    }
+}
+
+#[test]
+fn a_late_older_answer_does_not_close_the_newer_batch() {
+    let mut w = window();
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    let (old, old_paths) = asked(&mut w).remove(0);
+    click(&mut w, "home", "/data/b.txt", ClickModifier::Toggle);
+    let (new, new_paths) = asked(&mut w).remove(0);
+    assert_ne!(old, new);
+    // Only the newer batch holds b.txt; the older answer arrives first.
+    w.send(answer_all(old, &old_paths, PathState::Exists));
+    let reason = item(&w, Action::Open).disabled_reason.unwrap();
+    assert_eq!(reason.id, "action-checking-path");
+    w.send(answer_all(new, &new_paths, PathState::Exists));
+    assert!(item(&w, Action::Open).enabled);
+}
+
+#[test]
+fn a_path_deselected_and_selected_again_while_its_check_is_out_is_not_closed_by_the_older_answer() {
+    let mut w = window();
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    let (old, old_paths) = asked(&mut w).remove(0);
+    click(&mut w, "home", "/data/b.txt", ClickModifier::Plain);
+    asked(&mut w);
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    let (new, new_paths) = asked(&mut w).remove(0);
+    assert_eq!(new_paths, ["/data/a.txt"]);
+    w.send(answer_all(old, &old_paths, PathState::Exists));
+    // Still waiting for its own answer.
+    let i = item(&w, Action::Open);
+    assert_eq!(i.disabled_reason.unwrap().id, "action-checking-path");
+    w.send(answer_all(new, &new_paths, PathState::Exists));
+    assert!(item(&w, Action::Open).enabled);
+}
+
+#[test]
+fn an_answer_for_an_older_batch_leaves_the_paths_of_a_newer_batch_requested() {
+    // The rules change adds a second check without forgetting the first.
+    let mut w = window_with(native_platform(), vec![]);
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    w.drain_commands();
+    click(&mut w, "m@a", "/data/b.txt", ClickModifier::Toggle);
+    let (old, old_paths) = asked(&mut w).remove(0);
+    assert_eq!(old_paths, ["/data/a.txt"]);
+    w.send(Ev::RemapRulesChanged {
+        server: "a.test".into(),
+        rules: vec![RemapRule::new("/data", "/mnt/nas")],
+    });
+    let (new, new_paths) = asked(&mut w).remove(0);
+    assert_ne!(old, new);
+    assert_eq!(new_paths, ["/mnt/nas/b.txt"]);
+    w.send(answer_all(old, &old_paths, PathState::Exists));
+    let reason = item(&w, Action::Open).disabled_reason.unwrap();
+    assert_eq!(reason.id, "action-checking-path");
+    w.send(answer_all(new, &new_paths, PathState::Exists));
+    let i = item(&w, Action::Open);
+    assert!(i.enabled, "{:?}", i.disabled_reason);
+}
+
+#[test]
+fn missing_and_unreachable_paths_are_asked_again_on_the_next_selection_event() {
+    for state in [PathState::Missing, PathState::Unreachable] {
+        let mut w = window();
+        click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+        let (batch, paths) = asked(&mut w).remove(0);
+        w.send(answer_all(batch, &paths, state));
+        click(&mut w, "home", "/data/b.txt", ClickModifier::Toggle);
+        let again = asked(&mut w);
+        assert_eq!(again.len(), 1, "{state:?}");
+        assert_ne!(again[0].0, batch);
+        let mut asked_paths = again[0].1.clone();
+        asked_paths.sort();
+        assert_eq!(asked_paths, ["/data/a.txt", "/data/b.txt"], "{state:?}");
+    }
 }

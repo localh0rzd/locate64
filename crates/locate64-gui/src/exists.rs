@@ -716,31 +716,46 @@ impl Batch {
     }
 }
 
+/// A `CheckPathsExist` on its way to the checking thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckRequest {
+    /// The batch to echo in the answer.
+    pub batch: u64,
+    /// The paths to check.
+    pub paths: Vec<String>,
+}
+
 /// The `PathsChecked` events answering `batches`, one per batch and in the
 /// same order. Paths asked in several batches are probed once.
 pub fn answer_batches(
     checker: &ExistenceChecker,
-    batches: &[Vec<String>],
+    batches: &[CheckRequest],
 ) -> Vec<SearchWindowEvent> {
     let mut seen = HashSet::new();
     let unique: Vec<String> = batches
         .iter()
-        .flatten()
+        .flat_map(|request| &request.paths)
         .filter(|p| seen.insert(p.as_str()))
         .cloned()
         .collect();
     let states: HashMap<String, PathState> = checker.exists(&unique).into_iter().collect();
     batches
         .iter()
-        .map(|batch| SearchWindowEvent::PathsChecked {
-            results: batch.iter().map(|p| (p.clone(), states[p])).collect(),
+        .map(|request| SearchWindowEvent::PathsChecked {
+            batch: request.batch,
+            results: request
+                .paths
+                .iter()
+                .map(|p| (p.clone(), states[p]))
+                .collect(),
         })
         .collect()
 }
 
 /// The answer for a batch that could not be checked at all.
-pub fn unreachable_answer(paths: Vec<String>) -> SearchWindowEvent {
+pub fn unreachable_answer(batch: u64, paths: Vec<String>) -> SearchWindowEvent {
     SearchWindowEvent::PathsChecked {
+        batch,
         results: paths
             .into_iter()
             .map(|p| (p, PathState::Unreachable))
@@ -757,7 +772,7 @@ type Deliver = Arc<dyn Fn(SearchWindowEvent) + Send + Sync>;
 /// per batch. Stale answers are not filtered: the model ignores those it no
 /// longer waits for.
 pub struct Checks {
-    sender: Sender<Vec<String>>,
+    sender: Sender<CheckRequest>,
     deliver: Deliver,
 }
 
@@ -768,7 +783,7 @@ impl Checks {
         deliver: impl Fn(SearchWindowEvent) + Send + Sync + 'static,
     ) -> Checks {
         let deliver: Deliver = Arc::new(deliver);
-        let (sender, receiver) = mpsc::channel::<Vec<String>>();
+        let (sender, receiver) = mpsc::channel::<CheckRequest>();
         let out = deliver.clone();
         let _ = std::thread::Builder::new()
             .name("exists-checks".into())
@@ -789,9 +804,9 @@ impl Checks {
     /// Checks `paths`, in the background. If the checking thread is gone,
     /// answers every path `Unreachable` at once rather than leaving the Hits
     /// "being checked" for good.
-    pub fn check(&self, paths: Vec<String>) {
-        if let Err(mpsc::SendError(paths)) = self.sender.send(paths) {
-            (self.deliver)(unreachable_answer(paths));
+    pub fn check(&self, batch: u64, paths: Vec<String>) {
+        if let Err(mpsc::SendError(request)) = self.sender.send(CheckRequest { batch, paths }) {
+            (self.deliver)(unreachable_answer(request.batch, request.paths));
         }
     }
 
@@ -799,7 +814,7 @@ impl Checks {
     /// a dead checking thread).
     #[doc(hidden)]
     pub fn over(
-        sender: Sender<Vec<String>>,
+        sender: Sender<CheckRequest>,
         deliver: impl Fn(SearchWindowEvent) + Send + Sync + 'static,
     ) -> Checks {
         Checks {
