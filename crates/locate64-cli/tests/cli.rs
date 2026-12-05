@@ -1190,8 +1190,6 @@ fn healthcheck_exits_1_for_unusable_settings_or_a_bad_url() {
 
 /// The Server re-runs its own executable as the SVG renderer, so the
 /// shipped binary carries that hidden mode (and does not list it).
-// unix only: the Server renders SVG only on unix (windows-support/03).
-#[cfg(unix)]
 #[test]
 fn the_binary_renders_an_svg_in_its_hidden_mode() {
     use std::io::Write;

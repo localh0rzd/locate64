@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! Thumbnails (`GET /api/v1/databases/{db}/thumbnail`) over real HTTP: image
 //! fixtures built here, seeded Users, an in-process Server with an injected
 //! clock for the negative-cache TTL.
@@ -573,6 +572,7 @@ async fn without_ffmpeg_a_video_has_no_thumbnail_and_start_up_logs_it_once() {
     assert_eq!(h.thumb("photo.png", 128).await.status, 200);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_present_ffmpeg_is_logged_with_its_path_once_at_start_up() {
     let dir = tempfile::tempdir().unwrap();
@@ -590,6 +590,7 @@ async fn a_present_ffmpeg_is_logged_with_its_path_once_at_start_up() {
 
 /// An executable "ffmpeg" in `dir` that runs `body` for anything but the
 /// start-up probe (`-version`), which it answers.
+#[cfg(unix)]
 fn fake_ffmpeg(dir: &Path, body: &str) -> String {
     use std::os::unix::fs::PermissionsExt;
     let script = dir.join("ffmpeg");
@@ -606,12 +607,14 @@ fn fake_ffmpeg(dir: &Path, body: &str) -> String {
 }
 
 /// A fake ffmpeg that hangs, recording its process id.
+#[cfg(unix)]
 fn hanging_ffmpeg(dir: &Path) -> (String, PathBuf) {
     let pid = dir.join("pid");
     let script = fake_ffmpeg(dir, &format!("echo $$ > {}\nexec sleep 60", pid.display()));
     (script, pid)
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_hanging_ffmpeg_is_killed_at_the_timeout_and_reaped() {
     let tools = tempfile::tempdir().unwrap();
@@ -642,6 +645,7 @@ async fn a_hanging_ffmpeg_is_killed_at_the_timeout_and_reaped() {
     assert_eq!(h.thumb("photo.png", 128).await.status, 200);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn ffmpeg_does_not_inherit_the_servers_environment() {
     let tools = tempfile::tempdir().unwrap();
@@ -713,6 +717,7 @@ fn the_ffmpeg_path_has_a_default_a_variable_and_a_file_setting() {
 }
 
 /// A fake SVG renderer that hangs, recording its process id.
+#[cfg(unix)]
 fn hanging_renderer(dir: &Path) -> (String, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let script = dir.join("render");
@@ -726,6 +731,38 @@ fn hanging_renderer(dir: &Path) -> (String, PathBuf) {
     (script.display().to_string(), pid)
 }
 
+/// A renderer that burns CPU for ever: a batch file in `dir`.
+#[cfg(windows)]
+fn spinning_renderer(dir: &Path) -> String {
+    let script = dir.join("render.bat");
+    std::fs::write(&script, "@echo off\r\n:again\r\ngoto again\r\n").unwrap();
+    script.display().to_string()
+}
+
+/// On Windows the renderer runs in a Job Object: a real one renders, and
+/// one that never ends is stopped and yields no thumbnail, without holding
+/// up the next request (the Job's own CPU and memory limits are tested where
+/// the Job is made, in `subprocess`).
+#[cfg(windows)]
+#[tokio::test]
+async fn on_windows_the_real_svg_renderer_works_in_its_job_and_a_spinning_one_is_stopped() {
+    let tools = tempfile::tempdir().unwrap();
+    let script = spinning_renderer(tools.path());
+    let h = harness_with(|c| {
+        c.svg_renderer_path = script;
+        c.thumbnail_timeout = Duration::from_secs(1);
+        c.thumbnail_concurrency = 1;
+    })
+    .await;
+    let started = std::time::Instant::now();
+    assert_eq!(h.thumb("logo.svg", 128).await.status, 204);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(h.thumb("photo.png", 128).await.status, 200);
+    let real = harness().await;
+    assert_eq!(real.thumb("logo.svg", 128).await.status, 200);
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn a_slow_svg_renderer_is_killed_at_the_timeout_reaped_and_frees_its_permit() {
     let tools = tempfile::tempdir().unwrap();

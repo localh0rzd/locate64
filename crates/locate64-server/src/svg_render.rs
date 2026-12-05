@@ -3,8 +3,9 @@
 //!
 //! Drawing an SVG cannot be interrupted and a few hundred bytes can take
 //! minutes or gigabytes, so the Server runs this in a process it kills at
-//! its deadline. The process also limits itself (address space, CPU time) as
-//! a backstop. It is a hidden mode of the binaries that host the Server
+//! its deadline. Limits on memory and CPU time are a backstop: the process
+//! sets them on itself on unix, and the Server puts it in a Job Object that
+//! has them on Windows. It is a hidden mode of the binaries that host the Server
 //! (`locate64`): their `main` calls `run_if_requested` before anything else, and the
 //! Server runs its own executable with `__svg-render`.
 //!
@@ -18,8 +19,8 @@ use locate64_core::content::THUMBNAIL_BUCKETS;
 pub const SVG_RENDER_ARG: &str = "__svg-render";
 
 /// The most address space the renderer may use.
-#[cfg(unix)]
-const MAX_ADDRESS_SPACE: u64 = 1 << 30;
+#[cfg(any(unix, windows))]
+pub(crate) const MAX_ADDRESS_SPACE: u64 = 1 << 30;
 
 /// Call first thing in `main`, before logging, runtimes or a UI: when the
 /// first argument is `__svg-render` this renders and exits the process,
@@ -68,12 +69,21 @@ pub fn run(args: &[String]) -> i32 {
     render(bucket, max_source_bytes, cpu_seconds)
 }
 
-#[cfg(unix)]
+/// Renders as `run` says. The resource limits are the process's own on
+/// unix; on Windows the Server confines it in a Job Object before it runs
+/// (see `subprocess::run_in_job`). The source-bytes limit is enforced here on
+/// both.
+#[cfg(any(unix, windows))]
 fn render(bucket: u32, max_source_bytes: u64, cpu_seconds: u64) -> i32 {
     use locate64_core::content::{ThumbnailFormat, ThumbnailLimits, svg_thumbnail};
     use std::io::Write;
-    limit(libc::RLIMIT_AS as i32, MAX_ADDRESS_SPACE);
-    limit(libc::RLIMIT_CPU as i32, cpu_seconds.max(1));
+    #[cfg(unix)]
+    {
+        limit(libc::RLIMIT_AS as i32, MAX_ADDRESS_SPACE);
+        limit(libc::RLIMIT_CPU as i32, cpu_seconds.max(1));
+    }
+    #[cfg(not(unix))]
+    let _ = cpu_seconds;
     let limits = ThumbnailLimits {
         max_source_bytes,
         ..ThumbnailLimits::default()
@@ -93,8 +103,8 @@ fn render(bucket: u32, max_source_bytes: u64, cpu_seconds: u64) -> i32 {
     i32::from(written.is_err())
 }
 
-/// SVG rendering is not available off unix yet (windows-support/03).
-#[cfg(not(unix))]
+/// SVG rendering is not available on other platforms.
+#[cfg(not(any(unix, windows)))]
 fn render(_bucket: u32, _max_source_bytes: u64, _cpu_seconds: u64) -> i32 {
     1
 }
