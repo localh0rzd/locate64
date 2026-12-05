@@ -1367,11 +1367,17 @@ mod scm {
         assert!(stdout(&run(&["status"])).contains("not installed"));
 
         // a start failure (a `bind` that is no address): `StartService` succeeds
-        // once the dispatcher connects, so install exits 0, and the explanation
-        // is in the Event Log
+        // once the dispatcher connects, so the Service is registered and started,
+        // then install's first-run wait says it cannot start (exit 2), and the
+        // explanation is in the Event Log
         std::fs::write(&seed, "bind = \"not an address\"\n").unwrap();
         let out = run(&["install"]);
-        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+        assert!(
+            stderr(&out).contains("the Service cannot start"),
+            "{}",
+            stderr(&out)
+        );
         crate::cli::until("the start failure is in the Event Log", || {
             let events = Command::new("wevtutil.exe")
                 .args([

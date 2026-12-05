@@ -8,11 +8,11 @@
 
 **Status:** ready-for-human
 
-- [ ] (moved to 06; its real-SCM test checks it, not yet run) The real-SCM test checks with `icacls` that the data directory and seed file grant only the Service account, SYSTEM and Administrators, with no inherited Users access
-- [ ] The real-SCM test sees the setup token printed by install
+- [x] (moved to 06; checked by its real-SCM test) The real-SCM test checks with `icacls` that the data directory and seed file grant only the Service account, SYSTEM and Administrators, with no inherited Users access
+- [x] The real-SCM test sees the setup token printed by install
 - [x] A binary only the installing user can read is refused (test)
 - [x] (done in 06) `--bind` with an existing seed file fails (test)
-- [ ] An existing seed file is left byte-for-byte unchanged by a reinstall (test)
+- [x] An existing seed file is left byte-for-byte unchanged by a reinstall (test)
 
 ## Comments
 
@@ -21,3 +21,5 @@
   - **Left for a human (why the status is ready-for-human):**
     - The env-gated real-SCM test has not been run. It needs an elevated shell: `LOCATE64_TEST_WINDOWS_SERVICE=1`, with `CARGO_TARGET_DIR` outside the user profile (see its doc comment). It covers the setup token, the unchanged seed file on reinstall and the 06 `icacls` check, so those boxes stay open.
     - The `cfg(unix)` edits in `service_cmd.rs` (the `service_log` signature and the "Service definition" wording) were not compiled; they need a Linux or CI run.
+
+- 2026-12-05, orchestrator: the real-SCM test passes elevated on the Windows VM (see 06): the setup token printed by install, the seed file unchanged byte for byte by a reinstall, and the `icacls` check. Still open, so the status stays ready-for-human: the `cfg(unix)` edits in `service_cmd.rs` have not been compiled (needs Linux or CI).

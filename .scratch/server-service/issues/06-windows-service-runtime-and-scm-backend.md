@@ -4,11 +4,11 @@
 
 **Blocked by:** 02, 03
 
-**Status:** ready-for-human
+**Status:** done
 
-- [ ] Opt-in test through the binary against the real SCM (`LOCATE64_TEST_WINDOWS_SERVICE=1`, set on the Windows CI runner), with a test-specific `--name`, temporary config and data directories and a free port: install → `/healthz` answers → status shows running → stop through the SCM → `serve.log` shows the graceful shutdown → remove → the service is gone and the data directory remains
-- [ ] The test sweeps services a killed earlier run left behind, following the Windows schedule test
-- [ ] A start failure appears in the Event Log
+- [x] Opt-in test through the binary against the real SCM (`LOCATE64_TEST_WINDOWS_SERVICE=1`, set on the Windows CI runner), with a test-specific `--name`, temporary config and data directories and a free port: install → `/healthz` answers → status shows running → stop through the SCM → `serve.log` shows the graceful shutdown → remove → the service is gone and the data directory remains
+- [x] The test sweeps services a killed earlier run left behind, following the Windows schedule test
+- [x] A start failure appears in the Event Log
 - [x] Non-elevated install is refused with a clear message
 - [x] `--dry-run` prints the service parameters without registering anything
 
@@ -50,3 +50,5 @@
 - A reinstall now drops the start type to demand-start when it writes the new image path, and switches back to automatic only after the access rights and starter seed worked. Only failures before that switch roll back a fresh install; if only `StartService` fails the Service and its event source stay and install says "installed but did not start".
 - The starter seed is written with `create_new`. The start and stop checkpoint tickers stop once their budget (`WAIT_HINT_MS`, the stop hint) is spent, so a real hang shows; `stop_service` has an overall limit (the Service's pre-shutdown timeout plus 15 s).
 - Opt-in test: `data\old.txt` exists before the first install and must show exactly the three accounts, all inherited, no Users; `sc qc` shows `AUTO_START` after the starter-seed install. Unverified here as before (needs elevation); the hard-link tree case is a unit test that runs here.
+
+- 2026-12-05, orchestrator: the opt-in real-SCM test ran elevated on the Windows 11 VM (`LOCATE64_TEST_WINDOWS_SERVICE=1`, `CARGO_TARGET_DIR=C:\locate64-target`) and passes: install with the setup token, an unchanged reinstall, status, `sc qc`/`sc qfailure`, the `icacls` checks (including the file already in the data directory), the graceful stop through the SCM in `serve.log`, remove keeping data and seed, the start failure in the Event Log, and the starter-seed install. The sweep ran at the start; there were no leftovers to delete, and none were left after. One stale assertion was fixed: since server-service/04's first-run wait, install with an unusable `bind` registers and starts the Service, then exits 2 with "the Service cannot start" (the test expected 0). The test now asserts that and still finds the Event Log entry.
