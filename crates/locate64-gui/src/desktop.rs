@@ -23,6 +23,8 @@ mod windows_handlers;
 #[cfg(windows)]
 mod windows_shell_menu;
 #[cfg(windows)]
+mod windows_transfer;
+#[cfg(windows)]
 pub use windows::WindowsPlatform;
 
 /// The platform of the running OS. Linux and Windows are implemented; macOS
@@ -194,8 +196,7 @@ pub trait DesktopPlatform {
     }
     /// Puts the files themselves on the clipboard ("Copy as file"), so that a
     /// file manager can paste them. A platform without it fails.
-    // TODO(desktop-integration/07): Windows (`CF_HDROP` through the
-    // clipboard) and macOS (`NSPasteboard` file URLs); not built.
+    // Windows: windows_transfer.rs. macOS: out of scope.
     fn copy_files(&self, _paths: &[PathBuf]) -> Result<(), PlatformError> {
         Err(PlatformError::Failed)
     }
@@ -206,8 +207,7 @@ pub trait DesktopPlatform {
     }
     /// Starts an OS drag of the files, with their paths as text for text
     /// fields. Only called when [`DesktopPlatform::can_drag_out`].
-    // TODO(desktop-integration/07): Windows (`DoDragDrop` with `CF_HDROP`
-    // from the window's raw handle) and macOS (`NSDraggingSession`).
+    // Windows: windows_transfer.rs. macOS: out of scope.
     fn start_drag(&self, _paths: &[PathBuf]) -> Result<(), PlatformError> {
         Err(PlatformError::Failed)
     }

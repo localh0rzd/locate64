@@ -9,22 +9,21 @@
 use super::os_appearance;
 use super::windows_handlers;
 use super::windows_shell_menu;
+use super::windows_transfer;
 use super::{DesktopPlatform, Handler, PlatformError, ShellMenuRequest};
 use crate::icons::{IconImage, IconTarget, TypeKey};
-use crate::win32::{Bitmap, ComPtr, ComScope, bitmap_bgra, bitmap_pixels, shell_text, wide_path};
+use crate::win32::{
+    Bitmap, ComPtr, ComScope, bitmap_bgra, bitmap_pixels, shell_text, wide, wide_path,
+};
 use locate64_core::settings_window::ColorScheme;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION, ERROR_PATH_NOT_FOUND,
-    GetLastError, GlobalFree, HANDLE,
+    GetLastError,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
-use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-};
-use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::{
@@ -76,6 +75,22 @@ impl DesktopPlatform for WindowsPlatform {
 
     fn copy_paths(&self, text: &str) -> Result<(), PlatformError> {
         set_clipboard_text(&crlf(text))
+    }
+
+    fn can_copy_files(&self) -> bool {
+        true
+    }
+
+    fn copy_files(&self, paths: &[PathBuf]) -> Result<(), PlatformError> {
+        windows_transfer::copy_files(paths)
+    }
+
+    fn can_drag_out(&self) -> bool {
+        true
+    }
+
+    fn start_drag(&self, paths: &[PathBuf]) -> Result<(), PlatformError> {
+        windows_transfer::start_drag(paths)
     }
 
     fn open_url(&self, url: &str) -> Result<(), PlatformError> {
@@ -507,49 +522,7 @@ fn crlf(text: &str) -> String {
 }
 
 /// Replaces the clipboard's content with `text` as `CF_UNICODETEXT`.
-fn set_clipboard_text(text: &str) -> Result<(), PlatformError> {
-    let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    let bytes = wide.len() * 2;
-    // SAFETY: the memory block is written while locked and then owned by the
-    // clipboard on success, or freed here when it was not taken.
-    unsafe {
-        // Another program may hold the clipboard for a moment.
-        let mut opened = false;
-        for _ in 0..50 {
-            if OpenClipboard(null_mut()) != 0 {
-                opened = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        if !opened {
-            return Err(PlatformError::Failed);
-        }
-        let result = (|| {
-            if EmptyClipboard() == 0 {
-                return Err(PlatformError::Failed);
-            }
-            let block: HANDLE = GlobalAlloc(GMEM_MOVEABLE, bytes);
-            if block.is_null() {
-                return Err(PlatformError::Failed);
-            }
-            let dest = GlobalLock(block) as *mut u16;
-            if dest.is_null() {
-                GlobalFree(block);
-                return Err(PlatformError::Failed);
-            }
-            std::ptr::copy_nonoverlapping(wide.as_ptr(), dest, wide.len());
-            GlobalUnlock(block);
-            if SetClipboardData(CF_UNICODETEXT as u32, block).is_null() {
-                GlobalFree(block);
-                return Err(PlatformError::Failed);
-            }
-            Ok(())
-        })();
-        CloseClipboard();
-        result
-    }
-}
+fn set_clipboard_text(text: &str) -> Result<(), PlatformError> {    let bytes = wide(text).into_iter().flat_map(u16::to_le_bytes).collect();    windows_transfer::set_clipboard(&[(CF_UNICODETEXT as u32, bytes)])}
 
 #[cfg(test)]
 mod tests {

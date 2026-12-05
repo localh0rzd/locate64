@@ -322,6 +322,10 @@ fn linux_clipboard_round_trip_where_a_display_is_available() {
     drop(platform);
 }
 
+/// Serialises the tests that write the real clipboard and compare its content.
+#[cfg(windows)]
+static CLIPBOARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The clipboard's `CF_UNICODETEXT` read with the raw API: `Ok(None)` when
 /// there is no text on it, `Err` when the clipboard cannot be opened at all.
 #[cfg(windows)]
@@ -375,6 +379,7 @@ fn read_clipboard_text() -> Result<Option<String>, String> {
 #[cfg(windows)]
 #[test]
 fn windows_clipboard_round_trip_of_two_paths() {
+    let _guard = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
     use locate64_gui::desktop::WindowsPlatform;
     let saved = match read_clipboard_text() {
         Ok(saved) => saved,
@@ -1232,5 +1237,97 @@ mod windows_open_with {
         let (_dir, file) = file("locate64-note.txt");
         // Returns at once; the dialog stays up until closed by hand.
         assert_eq!(WindowsPlatform.system_open_with_dialog(&file), Ok(()));
+    }
+}
+
+/// "Copy as file" on Windows, read back from the real clipboard.
+#[cfg(windows)]
+mod windows_copy_as_file {
+    use super::{CLIPBOARD, read_clipboard_text};
+    use locate64_gui::desktop::{DesktopPlatform, WindowsPlatform};
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Ole::CF_HDROP;
+    use windows_sys::Win32::UI::Shell::DragQueryFileW;
+
+    /// The `CF_HDROP` file list and the Preferred DropEffect; `None` when the clipboard cannot be opened.
+    fn read_files_and_effect() -> Option<(Vec<String>, Option<u32>)> {
+        // SAFETY: handles come from the open clipboard and are copied out before it closes.
+        unsafe {
+            let mut opened = false;
+            for _ in 0..50 {
+                if OpenClipboard(std::ptr::null_mut()) != 0 {
+                    opened = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if !opened {
+                return None;
+            }
+            let mut files = Vec::new();
+            let drop = GetClipboardData(CF_HDROP as u32);
+            if !drop.is_null() {
+                let count = DragQueryFileW(drop, u32::MAX, std::ptr::null_mut(), 0);
+                for i in 0..count {
+                    let len = DragQueryFileW(drop, i, std::ptr::null_mut(), 0);
+                    let mut buf = vec![0u16; len as usize + 1];
+                    DragQueryFileW(drop, i, buf.as_mut_ptr(), buf.len() as u32);
+                    files.push(String::from_utf16_lossy(&buf[..len as usize]));
+                }
+            }
+            let name: Vec<u16> = "Preferred DropEffect\0".encode_utf16().collect();
+            let handle = GetClipboardData(RegisterClipboardFormatW(name.as_ptr()));
+            let mut effect = None;
+            if !handle.is_null() {
+                let ptr = GlobalLock(handle) as *const u32;
+                if !ptr.is_null() {
+                    effect = Some(*ptr);
+                    GlobalUnlock(handle);
+                }
+            }
+            CloseClipboard();
+            Some((files, effect))
+        }
+    }
+
+    #[test]
+    fn copied_files_are_a_file_list_with_the_paths_as_text_and_a_copy_effect() {
+        let _guard = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("one.txt");
+        let b = dir.path().join("two é.txt");
+        std::fs::write(&a, "1").unwrap();
+        std::fs::write(&b, "2").unwrap();
+        let platform = WindowsPlatform;
+        assert!(platform.can_copy_files());
+        // Skip where the clipboard is unavailable; keep the user's text to put back.
+        let saved = match read_clipboard_text() {
+            Ok(saved) => saved,
+            Err(why) => return eprintln!("skipped: {why}"),
+        };
+        let copied = platform.copy_files(&[a.clone(), b.clone()]);
+        let files = read_files_and_effect();
+        let text = read_clipboard_text();
+        if let Some(saved) = saved {
+            platform.copy_paths(&saved).unwrap();
+        }
+        copied.unwrap();
+        let (files, effect) = files.unwrap();
+        let shown = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        assert_eq!(files, vec![shown(&a), shown(&b)]);
+        assert_eq!(
+            text.unwrap().as_deref(),
+            Some(format!("{}\r\n{}", shown(&a), shown(&b)).as_str())
+        );
+        // DROPEFFECT_COPY
+        assert_eq!(effect, Some(1));
+    }
+
+    #[test]
+    fn dragging_out_is_available() {
+        assert!(WindowsPlatform.can_drag_out());
     }
 }

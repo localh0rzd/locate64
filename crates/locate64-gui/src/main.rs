@@ -606,7 +606,7 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
                 // An OS drag must start on the UI thread, inside the pointer
                 // handler that began the gesture (the platform needs the
                 // triggering event), so it is not routed to the action
-                // worker. No platform can start one yet (see
+                // worker. Only Windows can start one so far (see
                 // desktop-integration/07); the model only emits this when
                 // `can_drag_out` is true.
                 let paths: Vec<PathBuf> = targets.iter().map(|t| PathBuf::from(&t.path)).collect();

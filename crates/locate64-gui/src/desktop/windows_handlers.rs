@@ -357,7 +357,7 @@ pub(super) fn open_with(handler: &Handler, paths: &[PathBuf]) -> Result<(), Plat
 }
 
 /// A shell data object carrying `paths` as files.
-fn data_object_for(paths: &[PathBuf]) -> Result<ComPtr, PlatformError> {
+pub(super) fn data_object_for(paths: &[PathBuf]) -> Result<ComPtr, PlatformError> {
     let pidls: Vec<Pidl> = paths
         .iter()
         .map(|p| Pidl::parse(p))

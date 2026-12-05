@@ -29,7 +29,7 @@ The verdicts below are a **desk analysis; no prototype was run** on any OS. Stor
 
 ### Remaining
 
-- Windows and macOS `copy_files` (`CF_HDROP`; `NSPasteboard` file URLs) and `start_drag`.
+- ~~Windows `copy_files` and `start_drag`~~ built 2026-12-05 (see the comment below). macOS is out of scope (wontfix for the project).
 - **Follow-up gap: X11 "Copy as file".** Feasible as a selection owner with custom targets through `x11rb` 0.13 (already in the tree via arboard), not built here; on X11 and on GNOME Wayland the item is disabled.
 - Linux drag out (see above).
 - The Slint GUI has no selection events wired yet (search-window/16 pass 3), so nothing was tried by hand.
@@ -38,5 +38,20 @@ The verdicts below are a **desk analysis; no prototype was run** on any OS. Stor
   - [ ] Paste into an email composer or chat window: file attached
   - [ ] Paste into a text field: the path appears (not a `file://` URI)
   - [ ] Copy as file is disabled with a reason for a Server Hit with no Remap rule, a missing file, and on GNOME/X11
-  - [ ] Windows/macOS (after implementing): drag one and several Hits into an email client (attached), a file manager (copied) and a text field (paths dropped as text)
+  - [ ] Windows (built, never dragged by hand): drag one and several Hits into an email client (attached), a file manager (copied) and a text field (paths dropped as text)
   - [ ] Drag does not start for Hits with an unmapped or missing path
+  - [ ] Windows: dropping the dragged Hits back onto locate64's own window is a harmless no-op
+
+### 2026-12-05: Windows Copy as file and drag out
+
+**Built** (`crates/locate64-gui/src/desktop/windows_transfer.rs`, wired in `windows.rs`):
+- `WindowsPlatform::can_copy_files()` and `can_drag_out()` are true.
+- `copy_files(paths)`: replaces the clipboard with `CF_HDROP` (a wide `DROPFILES` block), `CF_UNICODETEXT` (paths, CR LF separated, so a text field gets paths, not URIs) and the registered "Preferred DropEffect" = `DROPEFFECT_COPY`. Empty input, an unopenable clipboard or a failed set map to `PlatformError::Failed`.
+- `start_drag(paths)`: `OleInitialize` (balanced), the shell data object of `SHCreateDataObject` over PIDLs (the existing `data_object_for` of the Open with code, now `pub(super)`), `CF_UNICODETEXT` added with `IDataObject::SetData` (best effort), then `SHDoDragDrop` with a null window and null drop source (the shell supplies its default source), effects COPY and LINK only (no MOVE, so a drag never moves a Hit's file). Empty input fails. `main.rs` already runs `DragOut` on the UI thread via `drag_out`; no HWND is passed because `SHDoDragDrop` takes a null one. Winit also initialises OLE on the UI thread; the extra balanced `OleInitialize` is harmless.
+- Dependency: none added. Only the existing `windows-sys` feature `Win32_System_Com_StructuredStorage` (for `STGMEDIUM`) was enabled for the normal build (it was already a dev-dependency feature).
+
+**Verified** (Windows VM): integration test `windows_copy_as_file::copied_files_are_a_file_list_with_the_paths_as_text_and_a_copy_effect` calls `copy_files` with two real files (one with a non-ASCII name) and reads the real clipboard back: `CF_HDROP` via `DragQueryFileW`, `CF_UNICODETEXT`, Preferred DropEffect == 1. Unit tests for the `DROPFILES` block layout, the text, and refusing empty input (`copy_files` and `start_drag`). Clippy clean for `locate64-gui`; full workspace suite result in the run report.
+
+**Not verified:** no real drag was run (a drag needs pointer input on a selection, and the GUI has no selection events wired yet, search-window/16), so the shell data object plus `SetData` of text, the drop into an email client, a file manager and a text field are untested. Real paste of the clipboard into Explorer or an email client was not tried either (the VM is a live desktop). Linux drag stays disabled; macOS out of scope.
+
+**Review round (2026-12-05):** a shared `set_clipboard(&[(format, bytes)])` in `windows_transfer.rs` now serves both `copy_files` and `set_clipboard_text`; all blocks are allocated before `EmptyClipboard`, so an allocation failure leaves the user's clipboard untouched (if `SetClipboardData` fails part way, the formats set so far stay on the already emptied clipboard and the rest are missing; the error is returned). The text is built from the paths' UTF-16 units (an unpaired surrogate survives; unit test). `DRAGDROP_S_CANCEL` from `SHDoDragDrop` is logged to stderr (`locate64-gui: the drag out ended without a drop (cancelled)`); the return stays `Ok`. The two real-clipboard tests share a `CLIPBOARD` mutex, and the new one saves and restores the user's clipboard text. Manual checklist gained: dropping Hits back onto locate64's own window is a no-op.
