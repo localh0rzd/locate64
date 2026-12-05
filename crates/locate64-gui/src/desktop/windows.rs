@@ -522,7 +522,10 @@ fn crlf(text: &str) -> String {
 }
 
 /// Replaces the clipboard's content with `text` as `CF_UNICODETEXT`.
-fn set_clipboard_text(text: &str) -> Result<(), PlatformError> {    let bytes = wide(text).into_iter().flat_map(u16::to_le_bytes).collect();    windows_transfer::set_clipboard(&[(CF_UNICODETEXT as u32, bytes)])}
+fn set_clipboard_text(text: &str) -> Result<(), PlatformError> {
+    let bytes = wide(text).into_iter().flat_map(u16::to_le_bytes).collect();
+    windows_transfer::set_clipboard(&[(CF_UNICODETEXT as u32, bytes)])
+}
 
 #[cfg(test)]
 mod tests {

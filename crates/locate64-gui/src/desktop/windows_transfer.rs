@@ -249,7 +249,10 @@ mod tests {
     #[test]
     fn the_text_is_one_path_per_line_and_nul_terminated() {
         let text = paths_text(&[PathBuf::from("C:\\a"), PathBuf::from("C:\\b")]);
-        assert_eq!(String::from_utf16(&units(&text)).unwrap(), "C:\\a\r\nC:\\b\0");
+        assert_eq!(
+            String::from_utf16(&units(&text)).unwrap(),
+            "C:\\a\r\nC:\\b\0"
+        );
     }
 
     #[test]
