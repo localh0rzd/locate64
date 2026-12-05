@@ -881,6 +881,25 @@ fn an_altgr_character_outside_the_query_field_is_typed() {
 }
 
 #[test]
+fn a_plain_alt_letter_outside_the_query_field_is_left_to_the_host() {
+    let mut w = window();
+    let alt = Modifiers { alt: true, ..NONE };
+    assert!(!w.claims_key_outside_query_field(ch('v'), alt));
+    w.send(Ev::KeyPressedOutsideQueryField {
+        key: ch('v'),
+        modifiers: alt,
+    });
+    assert_eq!(w.view().query, "txt");
+    // in the Results too
+    press(&mut w, Key::Down, NONE);
+    assert_eq!(w.view().focus, Focus::Results);
+    assert!(!w.claims_key(ch('v'), alt));
+    press(&mut w, ch('v'), alt);
+    assert_eq!(w.view().query, "txt");
+    assert_eq!(w.view().focus, Focus::Results);
+}
+
+#[test]
 fn shift_down_in_the_query_is_left_to_the_text_field() {
     let mut w = window();
     assert!(!w.claims_key(Key::Down, SHIFT));

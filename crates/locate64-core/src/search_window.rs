@@ -3852,7 +3852,9 @@ impl SearchWindow {
                 if (!query || !in_field)
                     && self.sheet.is_none()
                     && !modifiers.meta
-                    && (!modifiers.ctrl || modifiers.alt) =>
+                    // neither Ctrl nor Alt, or both (AltGr); a lone one is a shortcut or
+                    // a menu mnemonic, left to the host
+                    && modifiers.ctrl == modifiers.alt =>
             {
                 Some(KeyAction::Type(c))
             }

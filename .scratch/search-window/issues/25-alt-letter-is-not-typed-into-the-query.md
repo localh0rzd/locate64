@@ -10,12 +10,17 @@
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Plain Alt+letter outside the field is not claimed by the model. It is not typed, and on the web it is not `preventDefault`ed.
-- [ ] AltGr (Ctrl+Alt) characters outside the field are still typed into the Query
-- [ ] Core tests for both. The web key tests pass and the wasm package is rebuilt, if the web checks run in this environment. Otherwise say so on this ticket.
+- [x] Plain Alt+letter outside the field is not claimed by the model. It is not typed, and on the web it is not `preventDefault`ed.
+- [x] AltGr (Ctrl+Alt) characters outside the field are still typed into the Query
+- [x] Core tests for both. The web key tests pass and the wasm package is rebuilt, if the web checks run in this environment. Otherwise say so on this ticket.
 
 ## Comments
 
 - 2026-12-05, orchestrator: filed from the search-window/21 review, finding (c), left unfixed. The user asked for it to be fixed.
+- 2026-12-05, orchestrator: done.
+  - **Change:** the `Key::Char` arm of `key_action` now types a character only when `modifiers.ctrl == modifiers.alt`: neither key, or both (AltGr). Meta is still excluded.
+  - **Tests:** `a_plain_alt_letter_outside_the_query_field_is_left_to_the_host` checks that plain Alt+V is not claimed, through `claims_key_outside_query_field` (the web/wasm path) and through `claims_key` with focus on the Results (the GUI path), and that it is not typed. AltGr was already covered by `an_altgr_character_outside_the_query_field_is_typed` and `altgr_characters_type_instead_of_triggering_shortcuts`.
+  - **Web checks not run:** `node`, `npm` and `wasm-pack` are not installed in this environment, so the web key tests were not run and the wasm package was not rebuilt. The review read `web/src/lib/keys.ts`, `host.ts` and `web/tests/host.test.ts`. They only forward `altKey` and leave the decision to the model, so no web source change is expected. Rebuild the wasm package (`npm run wasm` in `web/`) and run `npm test` where Node is available.
+  - **Outside this ticket:** in the GUI, plain Alt+letter is no longer typed, but the hand-built menu bar in `ui/main.slint` handles no Alt mnemonics either. So Alt+V now does nothing instead of opening View.
