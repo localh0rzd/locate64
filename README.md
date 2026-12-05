@@ -222,12 +222,46 @@ cargo build --release -p locate64-cli     # the locate64 binary (CLI + Server)
 cargo build --release -p locate64-gui     # the desktop app
 ```
 
-The Server embeds `web/dist` when that directory exists. Build the web app
-first if you want it, otherwise the Server answers the API only:
+### The web app
 
-```sh
-cd web && npm ci && npm run build          # builds locate64-wasm, then the Svelte app
-```
+The web app is not deployed on its own. It is a Svelte + WASM bundle that the
+`locate64` binary embeds and serves at its base path, next to `/api`. Build the
+bundle first, then the binary, then deploy the binary.
+
+1. **Prerequisites** (once): Node 22 or later, the `wasm32-unknown-unknown`
+   target, the `wasm-bindgen` CLI at the version in `Cargo.lock`, and `jq` or
+   `python3` (the build script reads `cargo metadata` with one of them). On
+   Windows, `npm run build` runs `sh`, so Git Bash's `sh` must be on `PATH`.
+
+   ```sh
+   rustup target add wasm32-unknown-unknown
+   cargo install wasm-bindgen-cli --version 0.2.130 --locked
+   ```
+
+2. **Build the bundle** into `web/dist/`:
+
+   ```sh
+   cd web && npm ci && npm run build   # builds locate64-wasm, then the Svelte app
+   ```
+
+   `npm run build:app` reruns only the Vite step when the WASM is already built.
+
+3. **Build the binary**: `cargo build --release -p locate64-cli`.
+   `crates/locate64-server/build.rs` embeds `web/dist` when it holds an
+   `index.html` (`LOCATE64_WEB_DIST=<dir>` picks another directory). Without a
+   bundle the Server answers the API only. If cargo does not pick up a newly
+   created `web/dist`, touch `crates/locate64-server/build.rs`.
+
+4. **Deploy** the binary as usual: the Docker image (the
+   [Dockerfile](Dockerfile) builds the bundle itself), a
+   [Service](#quick-start-the-server-as-a-service-no-docker), or
+   `locate64 serve`. Then open the Server's URL. To serve it under a sub-path
+   such as `/locate64/` behind a reverse proxy, set the Server's base path; see
+   [docs/deployment.md](docs/deployment.md) and [examples/](examples/).
+
+For development, `npm run dev` starts the Vite dev server (run `npm run wasm`
+once first). API calls go to the dev origin, so proxy `/api` to a running
+Server yourself, or use the built bundle.
 
 See [web/README.md](web/README.md) for the contract between the bundle and the
 Server.
