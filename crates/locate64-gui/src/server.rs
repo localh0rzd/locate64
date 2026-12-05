@@ -4,11 +4,14 @@
 //! HTTP sits behind [`Transport`] so the paging logic is testable without a
 //! network.
 
+use locate64_client::{ClientError, Tls, Trust};
 use locate64_core::search_window::{
     SavedSearch, SavedSearchStore, SearchWindowEvent, Source, SourceHealth, SourceId,
     saved_search_from_json, saved_search_to_json,
 };
-use locate64_core::{Config, Hit, Order, TokenStorage, WireHit, normal_url, server_source_id};
+use locate64_core::{
+    Config, Fingerprint, Hit, Order, TokenStorage, WireHit, normal_url, server_source_id,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
@@ -41,6 +44,9 @@ pub struct Request {
     pub timeout: Duration,
     /// The most bytes `send_bytes` reads from the answer.
     pub max_body: u64,
+    /// Trust exactly the certificate with this fingerprint (https only); without
+    /// one the Server's origin pin of the transport, else the system roots.
+    pub pin: Option<Fingerprint>,
 }
 
 impl Request {
@@ -55,12 +61,19 @@ impl Request {
             headers: Vec::new(),
             timeout,
             max_body: MAX_BYTES_BODY,
+            pin: None,
         }
     }
 
     /// Limits how many bytes `send_bytes` reads from the answer.
     pub fn max_body(mut self, bytes: u64) -> Request {
         self.max_body = bytes;
+        self
+    }
+
+    /// Trusts exactly this certificate (see [`Request::pin`]).
+    pub fn pinned(mut self, pin: Fingerprint) -> Request {
+        self.pin = Some(pin);
         self
     }
 
@@ -220,15 +233,81 @@ pub enum StreamReply {
     Cancelled,
 }
 
-/// Sends requests; `Err` means the Server could not be reached.
+/// Why a request got no answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransportError {
+    /// The Server could not be reached, or its answer was unusable.
+    Failed(String),
+    /// The Server's certificate is not trusted and nothing is pinned for it.
+    Untrusted { fingerprint: Fingerprint },
+    /// The answer is over the request's size limit: the Server did answer.
+    TooLarge,
+    /// The Server presented another certificate than the pinned one.
+    Changed {
+        pinned: Fingerprint,
+        presented: Fingerprint,
+    },
+}
+
+impl std::fmt::Display for TransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TransportError::Failed(message) => f.write_str(message),
+            TransportError::TooLarge => f.write_str(ANSWER_TOO_LARGE),
+            TransportError::Untrusted { fingerprint } => write!(
+                f,
+                "the Server's certificate is not trusted (SHA-256 fingerprint {fingerprint})"
+            ),
+            TransportError::Changed { pinned, presented } => write!(
+                f,
+                "the Server's certificate is not the pinned one: pinned {pinned}, presented {presented}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TransportError {}
+
+impl From<String> for TransportError {
+    fn from(message: String) -> Self {
+        TransportError::Failed(message)
+    }
+}
+
+impl From<&str> for TransportError {
+    fn from(message: &str) -> Self {
+        TransportError::Failed(message.to_string())
+    }
+}
+
+impl From<TransportError> for String {
+    fn from(e: TransportError) -> String {
+        e.to_string()
+    }
+}
+
+impl From<ClientError> for TransportError {
+    fn from(e: ClientError) -> Self {
+        match e {
+            ClientError::Failed(message) => TransportError::Failed(message),
+            ClientError::Untrusted { fingerprint, .. } => TransportError::Untrusted { fingerprint },
+            ClientError::Changed { pinned, presented } => {
+                TransportError::Changed { pinned, presented }
+            }
+        }
+    }
+}
+
+/// Sends requests; `Err` means there was no answer: the Server could not be
+/// reached, or its certificate was refused.
 pub trait Transport: Send + Sync {
-    fn send(&self, request: &Request) -> Result<Response, String>;
+    fn send(&self, request: &Request) -> Result<Response, TransportError>;
 
     /// Sends `request` and returns the body as bytes, whatever it holds.
     /// Without support a transport reports the Server as unreachable.
-    fn send_bytes(&self, request: &Request) -> Result<BytesResponse, String> {
+    fn send_bytes(&self, request: &Request) -> Result<BytesResponse, TransportError> {
         let _ = request;
-        Err("this transport cannot fetch bytes".to_string())
+        Err("this transport cannot fetch bytes".into())
     }
 
     /// Sends `request`, whose answer may be an NDJSON stream (`Content-Type:
@@ -244,33 +323,130 @@ pub trait Transport: Send + Sync {
         request: &Request,
         cancel: &CancelSignal,
         on_line: &mut dyn FnMut(&str) -> bool,
-    ) -> Result<StreamReply, String> {
+    ) -> Result<StreamReply, TransportError> {
         let _ = (cancel, on_line);
         self.send(request).map(StreamReply::Json)
     }
 }
 
-/// Plain-HTTP transport over `reqwest`: blocking for ordinary requests, async
-/// (on a runtime of its own per call) for streams, so that they can be aborted.
+/// HTTP and HTTPS transport over `reqwest`: blocking for ordinary requests,
+/// async (on a runtime of its own per call) for streams, so that they can be
+/// aborted.
+///
+/// TLS trust is decided by `locate64-client`'s verifier, the one the CLI uses:
+/// a certificate is accepted when it chains to the bundled web PKI roots or,
+/// for a Server with a pin (`Request::pin`, or the pin of its origin from
+/// [`HttpTransport::with_pins`]), when it is exactly the pinned one. A refused
+/// certificate is reported as [`TransportError::Untrusted`] / `Changed`.
 pub struct HttpTransport {
-    client: reqwest::blocking::Client,
+    /// The pin of each Server's origin (`https://host:port`), for requests
+    /// that carry none of their own.
+    pins: HashMap<String, Fingerprint>,
+    /// One pair of clients per trust (no pin, or one pin).
+    clients: Mutex<HashMap<Option<Fingerprint>, Arc<Clients>>>,
+}
+
+struct Clients {
+    /// Built on first use by a blocking call: never inside an async context.
+    client: std::sync::OnceLock<reqwest::blocking::Client>,
     streaming: reqwest::Client,
+    tls: Tls,
 }
 
 impl HttpTransport {
     pub fn new() -> HttpTransport {
-        let client = reqwest::blocking::Client::builder()
-            .connect_timeout(DISCOVERY_TIMEOUT)
-            .build()
-            .expect("HTTP client builds");
+        HttpTransport {
+            pins: HashMap::new(),
+            clients: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// A transport that trusts the pinned certificates of the Servers of `config`.
+    pub fn for_config(config: &Config) -> HttpTransport {
+        HttpTransport::new().with_pins(
+            config
+                .servers()
+                .iter()
+                .filter_map(|s| Some((s.url.clone(), s.tls_fingerprint.clone()?))),
+        )
+    }
+
+    /// Pins the Servers at these URLs: their requests that carry no pin of
+    /// their own are sent trusting exactly that certificate.
+    pub fn with_pins(
+        mut self,
+        pins: impl IntoIterator<Item = (String, Fingerprint)>,
+    ) -> HttpTransport {
+        for (url, pin) in pins {
+            if let Some(origin) = origin_of(&url) {
+                self.pins.insert(origin, pin);
+            }
+        }
+        self
+    }
+
+    /// The pin to trust for `request`: its own, else its origin's.
+    fn pin_for(&self, request: &Request) -> Option<Fingerprint> {
+        request
+            .pin
+            .clone()
+            .or_else(|| self.pins.get(&origin_of(&request.url)?).cloned())
+    }
+
+    fn clients_for(&self, request: &Request) -> Result<Arc<Clients>, TransportError> {
+        let pin = self.pin_for(request);
+        let mut clients = self.clients.lock().unwrap();
+        if let Some(found) = clients.get(&pin) {
+            return Ok(found.clone());
+        }
+        // Both clients below take the same preconfigured rustls config: a rustls
+        // version split between reqwest and locate64-client would make them
+        // build as "unknown backend" and fail the TLS tests (settings_tls).
+        let tls = Tls::for_trust(match &pin {
+            Some(pin) => Trust::Pinned(pin.clone()),
+            None => Trust::System,
+        })?;
         // Every stream runs on a runtime of its own that ends with it: no idle
         // connection may outlive that runtime's dispatch task.
         let streaming = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls.client_config())
             .connect_timeout(DISCOVERY_TIMEOUT)
             .pool_max_idle_per_host(0)
             .build()
-            .expect("HTTP client builds");
-        HttpTransport { client, streaming }
+            .map_err(|e| e.to_string())?;
+        let made = Arc::new(Clients {
+            client: std::sync::OnceLock::new(),
+            streaming,
+            tls,
+        });
+        clients.insert(pin, made.clone());
+        Ok(made)
+    }
+}
+
+/// `scheme://host:port` of `url`, which is what a pin belongs to.
+fn origin_of(url: &str) -> Option<String> {
+    let origin = reqwest::Url::parse(url).ok()?.origin();
+    origin.is_tuple().then(|| origin.ascii_serialization())
+}
+
+impl Clients {
+    fn blocking(&self) -> Result<&reqwest::blocking::Client, TransportError> {
+        if let Some(client) = self.client.get() {
+            return Ok(client);
+        }
+        let client = reqwest::blocking::Client::builder()
+            .tls_backend_preconfigured(self.tls.client_config())
+            .connect_timeout(DISCOVERY_TIMEOUT)
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(self.client.get_or_init(|| client))
+    }
+
+    /// What a failed request means: a refused certificate is told apart from
+    /// a connection that simply broke.
+    fn explain(&self, e: reqwest::Error) -> TransportError {
+        TransportError::from(self.tls.explain(&e))
     }
 }
 
@@ -343,16 +519,17 @@ fn is_line_stream(headers: &reqwest::header::HeaderMap) -> bool {
 }
 
 impl Transport for HttpTransport {
-    fn send(&self, request: &Request) -> Result<Response, String> {
-        let mut builder = self
-            .client
+    fn send(&self, request: &Request) -> Result<Response, TransportError> {
+        let clients = self.clients_for(request)?;
+        let mut builder = clients
+            .blocking()?
             .request(http_method(request.method), &request.url)
             .headers(request_headers(request)?)
             .timeout(request.timeout);
         if let Some(body) = &request.body {
             builder = builder.json(body);
         }
-        let response = builder.send().map_err(|e| e.to_string())?;
+        let response = builder.send().map_err(|e| clients.explain(e))?;
         let (status, cookie, retry_after) = response_meta(response.status(), response.headers());
         let body = response.json().unwrap_or(Value::Null);
         Ok(Response {
@@ -363,14 +540,15 @@ impl Transport for HttpTransport {
         })
     }
 
-    fn send_bytes(&self, request: &Request) -> Result<BytesResponse, String> {
-        let response = self
-            .client
+    fn send_bytes(&self, request: &Request) -> Result<BytesResponse, TransportError> {
+        let clients = self.clients_for(request)?;
+        let response = clients
+            .blocking()?
             .request(http_method(request.method), &request.url)
             .headers(request_headers(request)?)
             .timeout(request.timeout)
             .send()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| clients.explain(e))?;
         let (status, _, retry_after) = response_meta(response.status(), response.headers());
         let etag = response
             .headers()
@@ -381,13 +559,13 @@ impl Transport for HttpTransport {
         // limit rather than cut it short
         let limit = request.max_body;
         if response.content_length().is_some_and(|n| n > limit) {
-            return Err(ANSWER_TOO_LARGE.to_string());
+            return Err(TransportError::TooLarge);
         }
         let mut body = Vec::new();
         std::io::Read::read_to_end(&mut std::io::Read::take(response, limit + 1), &mut body)
             .map_err(|e| e.to_string())?;
         if body.len() as u64 > limit {
-            return Err(ANSWER_TOO_LARGE.to_string());
+            return Err(TransportError::TooLarge);
         }
         Ok(BytesResponse {
             status,
@@ -402,7 +580,7 @@ impl Transport for HttpTransport {
         request: &Request,
         cancel: &CancelSignal,
         on_line: &mut dyn FnMut(&str) -> bool,
-    ) -> Result<StreamReply, String> {
+    ) -> Result<StreamReply, TransportError> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -420,8 +598,9 @@ impl HttpTransport {
         request: &Request,
         cancel: &CancelSignal,
         on_line: &mut dyn FnMut(&str) -> bool,
-    ) -> Result<StreamReply, String> {
-        let mut builder = self
+    ) -> Result<StreamReply, TransportError> {
+        let clients = self.clients_for(request)?;
+        let mut builder = clients
             .streaming
             .request(http_method(request.method), &request.url)
             .headers(request_headers(request)?);
@@ -434,7 +613,7 @@ impl HttpTransport {
             () = cancel.cancelled() => return Ok(StreamReply::Cancelled),
             head = tokio::time::timeout(request.timeout, builder.send()) => head
                 .map_err(|_| "the Server did not answer in time".to_string())?
-                .map_err(|e| e.to_string())?,
+                .map_err(|e| clients.explain(e))?,
         };
         if !is_line_stream(response.headers()) {
             let (status, cookie, retry_after) =
@@ -572,7 +751,7 @@ impl<'a> ServerContent<'a> {
         let request = Request::new(Method::Get, url, CONTENT_TIMEOUT).bearer(&self.token);
         match self.transport.send_bytes(&request) {
             // the Server served it, too big to take: no local read either
-            Err(e) if e == ANSWER_TOO_LARGE => ThumbnailAnswer::GrantedNothing,
+            Err(TransportError::TooLarge) => ThumbnailAnswer::GrantedNothing,
             Err(_) => ThumbnailAnswer::Unreachable,
             Ok(response) => match response.status {
                 200 if !response.body.is_empty() => ThumbnailAnswer::Image(response.body),

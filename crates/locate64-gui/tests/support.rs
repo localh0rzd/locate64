@@ -1,4 +1,8 @@
 //! Helpers the integration tests share.
+//!
+//! Any test that builds a `reqwest` client must call
+//! `locate64_client::install_default_crypto_provider()` first: reqwest has no
+//! provider of its own here.
 
 use std::time::{Duration, Instant};
 
@@ -16,6 +20,7 @@ pub fn until(what: &str, mut cond: impl FnMut() -> bool) {
 /// Signs `user` in against the Server at `base` and mints an API token for
 /// them; returns the token's value.
 pub fn sign_in_token(base: &str, user: &str, password: &str) -> String {
+    locate64_client::install_default_crypto_provider();
     let http = reqwest::blocking::Client::new();
     let session = http
         .post(format!("{base}/api/v1/session"))

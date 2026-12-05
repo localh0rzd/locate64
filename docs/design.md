@@ -45,6 +45,7 @@ Everything is written in **Rust** around one core crate (ADR-0001).
 crates/
   locate64-core     Index format, scanner, query parser/engine, Transforms,
                     Rule-set filtering, chunking/sync, Remap rules
+  locate64-client   HTTP(S) client for a Server's API with certificate pinning (CLI and GUI)
   locate64-cli      `locate64` binary: update, search, serve, remote …
   locate64-server   HTTP API, auth, scheduler, thumbnails (linked into the CLI binary)
   locate64-gui      Slint desktop app (`locate64-gui`)

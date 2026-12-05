@@ -6,7 +6,9 @@ use crate::clock::{Clock, SystemClock};
 use crate::desktop::DesktopPlatform;
 use crate::exists::ExistenceChecker;
 use crate::secrets::SecretStore;
-use crate::server::{CancelSignal, Method, Request, TokenStore, Transport, endpoint};
+use crate::server::{
+    CancelSignal, Method, Request, TokenStore, Transport, TransportError, endpoint,
+};
 use crate::settings_schedule::{self as schedule, ScheduleRunner};
 use crate::sso::{SIGN_IN_TIMEOUT, SsoFlow};
 use crate::sync_host::SyncService;
@@ -32,6 +34,104 @@ use std::time::Duration;
 /// Time allowed for one Settings request.
 const TIMEOUT: Duration = Duration::from_secs(15);
 const CSRF_HEADER: &str = "X-Locate64-Csrf";
+
+thread_local! {
+    /// The pin of the command being executed on this thread (see
+    /// [`SettingsHost::execute`]): requests that carry none get it.
+    static SCOPE_PIN: std::cell::RefCell<Option<Fingerprint>> = const { std::cell::RefCell::new(None) };
+    /// The last refused certificate seen on this thread.
+    static CERTIFICATE_PROBLEM: std::cell::RefCell<Option<TransportError>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The host's transport: gives each request the pin of the command being
+/// executed, and remembers a refused certificate so that `execute` can answer
+/// with `CertificateUntrusted` / `CertificateChanged` instead of "unreachable".
+struct Pinning(Box<dyn Transport>);
+
+impl Pinning {
+    fn scoped<'a>(request: &'a Request) -> std::borrow::Cow<'a, Request> {
+        if request.pin.is_some() {
+            return std::borrow::Cow::Borrowed(request);
+        }
+        match SCOPE_PIN.with(|p| p.borrow().clone()) {
+            Some(pin) => std::borrow::Cow::Owned(request.clone().pinned(pin)),
+            None => std::borrow::Cow::Borrowed(request),
+        }
+    }
+
+    fn note<T>(result: Result<T, TransportError>) -> Result<T, TransportError> {
+        if let Err(e @ (TransportError::Untrusted { .. } | TransportError::Changed { .. })) =
+            &result
+        {
+            CERTIFICATE_PROBLEM.with(|p| *p.borrow_mut() = Some(e.clone()));
+        }
+        result
+    }
+}
+
+impl Transport for Pinning {
+    fn send(&self, request: &Request) -> Result<crate::server::Response, TransportError> {
+        Self::note(self.0.send(&Self::scoped(request)))
+    }
+
+    fn send_bytes(
+        &self,
+        request: &Request,
+    ) -> Result<crate::server::BytesResponse, TransportError> {
+        Self::note(self.0.send_bytes(&Self::scoped(request)))
+    }
+
+    fn send_streaming(
+        &self,
+        request: &Request,
+        cancel: &CancelSignal,
+        on_line: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<crate::server::StreamReply, TransportError> {
+        Self::note(
+            self.0
+                .send_streaming(&Self::scoped(request), cancel, on_line),
+        )
+    }
+}
+
+/// The Server and pin a command carries.
+struct CommandTarget<'a> {
+    url: &'a str,
+    pin: Option<&'a Fingerprint>,
+    /// An untrusted certificate is offered for confirmation (sign-in and the
+    /// Add Server lookup); other commands just fail.
+    offers_confirmation: bool,
+}
+
+fn target<'a>(
+    url: &'a str,
+    pin: &'a Option<Fingerprint>,
+    offers_confirmation: bool,
+) -> Option<CommandTarget<'a>> {
+    Some(CommandTarget {
+        url,
+        pin: pin.as_ref(),
+        offers_confirmation,
+    })
+}
+
+fn pin_of(command: &SettingsWindowCommand) -> Option<CommandTarget<'_>> {
+    use SettingsWindowCommand as C;
+    match command {
+        C::SignIn { url, pin, .. }
+        | C::SsoSignIn { url, pin, .. }
+        | C::LookUpServerInfo { url, pin }
+        | C::ConnectAsGuest { url, pin } => target(url, pin, true),
+        C::TestGuestConnection { url, pin }
+        | C::TestConnection { url, pin, .. }
+        | C::RevokeToken { url, pin, .. } => target(url, pin, false),
+        C::FetchRemapSuggestions { server, pin, .. }
+        | C::AdminRequest { server, pin, .. }
+        | C::FetchSyncDatabases { server, pin, .. } => target(server, pin, false),
+        _ => None,
+    }
+}
 
 /// Asks the user for a folder with the platform's native dialog.
 pub trait FolderDialog: Send + Sync {
@@ -66,6 +166,9 @@ pub struct SettingsHost {
     /// The sync coordinators running now: they let go of a Synced index before
     /// it is deleted, and do not make it again.
     sync_services: Option<Arc<dyn Fn() -> Vec<Arc<SyncService>> + Send + Sync>>,
+    /// The pin each Server was last called with, for a token that is revoked later
+    /// without a command of its own (`discard_token`).
+    pins: Mutex<HashMap<String, Fingerprint>>,
     /// The token and id of the last sign-in, until it is stored.
     minted: Mutex<Option<Minted>>,
     folder_dialog: Option<Arc<dyn FolderDialog>>,
@@ -96,7 +199,8 @@ impl SettingsHost {
         config_path: PathBuf,
     ) -> SettingsHost {
         SettingsHost {
-            transport,
+            transport: Box::new(Pinning(transport)),
+            pins: Mutex::new(HashMap::new()),
             secrets,
             config_path,
             data_dir: None,
@@ -172,6 +276,44 @@ impl SettingsHost {
 
     /// Runs one command (blocking) and returns the events to feed back.
     pub fn execute(&self, command: SettingsWindowCommand) -> Vec<SettingsWindowEvent> {
+        let Some(target) = pin_of(&command) else {
+            return self.run(command);
+        };
+        let (url, pin, prompts) = (
+            target.url.to_string(),
+            target.pin.cloned(),
+            target.offers_confirmation,
+        );
+        match &pin {
+            Some(pin) => {
+                self.pins.lock().unwrap().insert(url.clone(), pin.clone());
+            }
+            // the model has no pin for this Server (any more)
+            None => {
+                self.pins.lock().unwrap().remove(&url);
+            }
+        }
+        CERTIFICATE_PROBLEM.with(|p| p.borrow_mut().take());
+        SCOPE_PIN.with(|p| *p.borrow_mut() = pin.clone());
+        let events = self.run(command);
+        SCOPE_PIN.with(|p| p.borrow_mut().take());
+        match CERTIFICATE_PROBLEM.with(|p| p.borrow_mut().take()) {
+            Some(TransportError::Changed { pinned, presented }) => {
+                vec![SettingsWindowEvent::CertificateChanged {
+                    url,
+                    pinned,
+                    presented,
+                }]
+            }
+            Some(TransportError::Untrusted { fingerprint }) if prompts && pin.is_none() => {
+                vec![SettingsWindowEvent::CertificateUntrusted { url, fingerprint }]
+            }
+            _ => events,
+        }
+    }
+
+    /// Runs one command without looking at certificates.
+    fn run(&self, command: SettingsWindowCommand) -> Vec<SettingsWindowEvent> {
         match command {
             SettingsWindowCommand::WriteConfig { id, text } => {
                 match replace_user_file(&self.config_path, text.as_bytes(), Mode::KeepExisting) {
@@ -190,13 +332,10 @@ impl SettingsHost {
                 username,
                 password,
                 token_name,
-                // TODO(settings-window/16, pass 7): the GUI transport speaks plain
-                // HTTP only; pinned TLS (and CertificateUntrusted / CertificateChanged
-                // answers) waits for it.
+                // the pin is applied and certificate refusals are answered by `execute`
                 pin: _,
             } => vec![self.sign_in(url, &username, &password, &token_name)],
-            // The GUI transport speaks plain HTTP only (see `SignIn` above): a
-            // pinned or https Server cannot sign in through SSO either yet.
+            // Certificates as for `SignIn`: `execute` answers them.
             SettingsWindowCommand::SsoSignIn {
                 url,
                 token_name,
@@ -318,8 +457,6 @@ impl SettingsHost {
             SettingsWindowCommand::AdminRequest {
                 server,
                 storage,
-                // TODO(settings-window/16, pass 7): the GUI transport speaks plain HTTP only (see
-                // `SignIn` above), so a pin is not used yet.
                 pin: _,
                 action,
             } => {
@@ -400,11 +537,16 @@ impl SettingsHost {
                     }]
                 }
             },
-            // TODO(settings-window/16): delete every Synced index of the Server. Synced
-            // indexes exist (export-sync); the command carries only the URL, so it needs the
-            // User and the pin too (the model has them), and each matching `SyncService` must
-            // let go first, as `delete_synced_index` does.
-            SettingsWindowCommand::DeleteSyncedIndexes { .. } => Vec::new(),
+            // The model has no event for a failure here (the entry is gone by then): it is
+            // only printed.
+            SettingsWindowCommand::DeleteSyncedIndexes { url, username, pin } => {
+                for (database, e) in self.delete_synced_indexes(&url, &username, pin.as_ref()) {
+                    eprintln!(
+                        "locate64-gui: deleting the Synced index of {database:?} on {url} failed: {e}"
+                    );
+                }
+                Vec::new()
+            }
             // Local Updates run as `locate64 update` processes (update_host.rs); their
             // progress and end come back through the service's news, not as answers here.
             SettingsWindowCommand::StartUpdate { database } => {
@@ -449,9 +591,10 @@ impl SettingsHost {
     /// Revokes a freshly minted token that will not be kept (the Settings
     /// window went away, or it could not be stored), authenticating with it.
     pub fn discard_token(&self, url: &str, token_id: i64, token: &Secret) {
-        let request = self
+        let mut request = self
             .request(Method::Delete, url, &format!("/api/v1/tokens/{token_id}"))
             .bearer(token.expose());
+        request.pin = self.pins.lock().unwrap().get(url).cloned();
         if self.transport.send(&request).is_err() {
             eprintln!("locate64-gui: could not revoke an unused API token on {url}");
         }
@@ -767,11 +910,53 @@ impl SettingsHost {
         if self.file_marks(url, username, database) {
             return Err(format!("the config marks {database:?} for syncing again"));
         }
-        let Some(root) = self
-            .sync_dir
+        self.forget_synced_index(url, username, pin, database)
+    }
+
+    /// Deletes every Synced index of `username` on the Server (the config entry
+    /// is removed right after, so, unlike `delete_synced_index`, the config's
+    /// marks do not hold it back). Returns the Databases that could not be deleted.
+    fn delete_synced_indexes(
+        &self,
+        url: &str,
+        username: &str,
+        pin: Option<&Fingerprint>,
+    ) -> Vec<(String, String)> {
+        let Some(root) = self.sync_root() else {
+            return vec![(
+                String::new(),
+                "there is no directory for Synced indexes".into(),
+            )];
+        };
+        let databases = locate64_core::SyncedStorage::new(root)
+            .server(url, pin)
+            .databases(username);
+        databases
+            .into_iter()
+            .filter_map(|database| {
+                self.forget_synced_index(url, username, pin, &database)
+                    .err()
+                    .map(|e| (database, e))
+            })
+            .collect()
+    }
+
+    fn sync_root(&self) -> Option<PathBuf> {
+        self.sync_dir
             .clone()
             .or_else(locate64_core::default_sync_dir)
-        else {
+    }
+
+    /// Lets the running coordinators of this Server and User go of the
+    /// Database's Synced index, then deletes it.
+    fn forget_synced_index(
+        &self,
+        url: &str,
+        username: &str,
+        pin: Option<&Fingerprint>,
+        database: &str,
+    ) -> Result<(), String> {
+        let Some(root) = self.sync_root() else {
             return Err("there is no directory for Synced indexes".into());
         };
         for service in self.sync_services.iter().flat_map(|f| f()) {

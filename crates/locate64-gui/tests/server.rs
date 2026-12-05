@@ -6,6 +6,7 @@ use locate64_core::search_window::{
 };
 use locate64_core::{Config, Direction, Order, SortKey, TokenStorage, server_source_id};
 use locate64_gui::secrets::SecretStore;
+use locate64_gui::server::TransportError;
 use locate64_gui::server::{
     CancelSignal, Method, Request, Response, ServerSearcher, StreamReply, TokenStore, Transport,
 };
@@ -16,7 +17,7 @@ const URL: &str = "http://srv.test";
 
 /// A path and the NDJSON lines its answer delivers.
 type StreamScript = Vec<(String, Vec<String>)>;
-type Script = Vec<(Method, String, Result<Response, String>)>;
+type Script = Vec<(Method, String, Result<Response, TransportError>)>;
 
 /// Answers each request from a script of (method, path-and-query, response) and
 /// records every request it sees.
@@ -54,7 +55,7 @@ impl FakeServer {
             }),
         )
     }
-    fn reply(&self, method: Method, path: &str, r: Result<Response, String>) -> &Self {
+    fn reply(&self, method: Method, path: &str, r: Result<Response, TransportError>) -> &Self {
         self.script.lock().unwrap().push((method, path.into(), r));
         self
     }
@@ -69,7 +70,7 @@ impl Transport for FakeServer {
         request: &Request,
         cancel: &CancelSignal,
         on_line: &mut dyn FnMut(&str) -> bool,
-    ) -> Result<StreamReply, String> {
+    ) -> Result<StreamReply, TransportError> {
         let path = request.url.strip_prefix(URL).unwrap_or(&request.url);
         let lines = self
             .streams
@@ -100,7 +101,7 @@ impl Transport for FakeServer {
         Ok(StreamReply::Lines)
     }
 
-    fn send(&self, request: &Request) -> Result<Response, String> {
+    fn send(&self, request: &Request) -> Result<Response, TransportError> {
         self.seen.lock().unwrap().push(request.clone());
         let path = request.url.strip_prefix(URL).unwrap_or(&request.url);
         self.script
@@ -262,7 +263,7 @@ fn discover_text(text: &str, fake: &FakeServer) -> ServerSearcher {
     )
 }
 
-fn status(code: u16) -> Result<Response, String> {
+fn status(code: u16) -> Result<Response, TransportError> {
     Ok(Response {
         status: code,
         body: Value::Null,
@@ -411,7 +412,7 @@ fn reachable_and_unreachable_servers_keep_config_order() {
     // the fake answers by path only; make the "down" Servers refuse by URL
     struct ByHost;
     impl Transport for ByHost {
-        fn send(&self, request: &Request) -> Result<Response, String> {
+        fn send(&self, request: &Request) -> Result<Response, TransportError> {
             if request.url.starts_with("http://up.test") {
                 Ok(Response {
                     status: 200,
@@ -653,7 +654,7 @@ fn a_401_is_told_apart_from_an_unreachable_server() {
     );
 }
 
-fn rate_limited(retry_after: Option<u64>) -> Result<Response, String> {
+fn rate_limited(retry_after: Option<u64>) -> Result<Response, TransportError> {
     Ok(Response {
         status: 429,
         body: json!({"code": "rate_limited"}),

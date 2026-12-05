@@ -6,6 +6,7 @@ use locate64_core::search_window::{
     SearchWindowEvent as Ev, Source, SourceId, UserMenuItem, ViewMode, ViewSettings,
 };
 use locate64_core::{Config, TokenStorage};
+use locate64_gui::server::TransportError;
 use locate64_gui::server::{Method, Request, Response, ServerSearcher, TokenStore, Transport};
 use locate64_gui::storage::{
     Lane, Storage, StorageJob, StorageQueue, UserMenuResult, job_for, user_menu_action,
@@ -22,7 +23,7 @@ struct Fake {
 }
 
 impl Transport for Fake {
-    fn send(&self, request: &Request) -> Result<Response, String> {
+    fn send(&self, request: &Request) -> Result<Response, TransportError> {
         self.seen.lock().unwrap().push(request.clone());
         let ok = |status, body| {
             Ok(Response {
@@ -366,7 +367,7 @@ fn files_and_server_calls_use_different_lanes() {
 /// A Server whose transport panics.
 struct Panicking;
 impl Transport for Panicking {
-    fn send(&self, request: &Request) -> Result<Response, String> {
+    fn send(&self, request: &Request) -> Result<Response, TransportError> {
         if request.url.ends_with("/databases") {
             return Ok(Response {
                 status: 200,
@@ -409,7 +410,7 @@ fn a_panicking_job_still_answers_the_model_and_the_worker_lives_on() {
 fn a_local_job_does_not_wait_behind_a_stuck_server_call() {
     struct StuckTransport(Mutex<Option<std::sync::mpsc::Receiver<()>>>);
     impl Transport for StuckTransport {
-        fn send(&self, request: &Request) -> Result<Response, String> {
+        fn send(&self, request: &Request) -> Result<Response, TransportError> {
             if request.url.ends_with("/databases") {
                 return Ok(Response {
                     status: 200,

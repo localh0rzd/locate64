@@ -6,9 +6,9 @@ use crate::remote_cmd::{
     Pick, Stop, bearer, config_dir, explain, finish, login_hint, pick_server, read_config_text,
     read_token, remove_synced_mark, unauthorized_text,
 };
-use crate::server_client::{Client, Request, Trust};
 use crate::{Failure, resolve_config_path};
 use hyper::Method;
+use locate64_client::{Client, Request, Trust};
 use locate64_core::{
     Conditions, Config, HttpGet, HttpReply, ServerDef, ServerStorage, StateError, StoredSync,
     StoredSyncError, SyncedDatabaseDef, SyncedIndex, SyncedSource, SyncedStorage, default_sync_dir,
@@ -232,7 +232,7 @@ impl HttpGet for Transport {
                 let (status, etag) = (reply.status, reply.etag.clone());
                 // a refusal's body is of no use
                 let body = reply.bytes().await?;
-                Ok::<_, crate::server_client::ClientError>(HttpReply { status, etag, body })
+                Ok::<_, locate64_client::ClientError>(HttpReply { status, etag, body })
             })
             .inspect(|reply| {
                 if reply.status == 401 {

@@ -6,6 +6,7 @@ use locate64_core::EntryKind;
 use locate64_core::content::{ThumbnailLimits, thumbnail};
 use locate64_core::search_window::SourceKind;
 use locate64_gui::preview::{Body, Limits, MediaKind, Notice, Target, body_of};
+use locate64_gui::server::TransportError;
 use locate64_gui::server::{BytesResponse, Request, Response, ServerContent, Transport};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -66,7 +67,7 @@ impl FakeServer {
 }
 
 impl Transport for FakeServer {
-    fn send(&self, request: &Request) -> Result<Response, String> {
+    fn send(&self, request: &Request) -> Result<Response, TransportError> {
         let path = request.url.strip_prefix(SERVER).unwrap_or(&request.url);
         self.seen.lock().unwrap().push(path.to_string());
         assert_eq!(request.token, "tok", "requests carry the API token");
@@ -76,9 +77,9 @@ impl Transport for FakeServer {
             .iter()
             .find(|(p, _)| path.starts_with(p.as_str()))
             .map(|(_, r)| r.clone())
-            .ok_or_else(|| "connection refused".to_string())
+            .ok_or_else(|| "connection refused".into())
     }
-    fn send_bytes(&self, request: &Request) -> Result<BytesResponse, String> {
+    fn send_bytes(&self, request: &Request) -> Result<BytesResponse, TransportError> {
         let path = request.url.strip_prefix(SERVER).unwrap_or(&request.url);
         self.seen.lock().unwrap().push(path.to_string());
         self.bytes
@@ -87,7 +88,7 @@ impl Transport for FakeServer {
             .iter()
             .find(|(p, _)| path.starts_with(p.as_str()))
             .map(|(_, r)| r.clone())
-            .ok_or_else(|| "connection refused".to_string())
+            .ok_or_else(|| "connection refused".into())
     }
 }
 

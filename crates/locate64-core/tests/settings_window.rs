@@ -573,7 +573,11 @@ fn removing_a_server_asks_revokes_then_cleans_up_once_the_revoke_is_answered() {
                 storage: storage(keychain),
             }];
             if delete_synced {
-                expected.push(Cmd::DeleteSyncedIndexes { url: URL.into() });
+                expected.push(Cmd::DeleteSyncedIndexes {
+                    url: URL.into(),
+                    username: "alice".into(),
+                    pin: None,
+                });
             }
             assert_eq!(&cmds[..expected.len()], expected.as_slice());
             assert_eq!(cmds.len(), expected.len() + 1);

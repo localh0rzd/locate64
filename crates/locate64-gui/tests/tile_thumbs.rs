@@ -7,6 +7,7 @@ use locate64_core::search_window::{
     Platform, Row, SearchWindow, SearchWindowEvent as Ev, Source, SourceId,
 };
 use locate64_gui::preview::Target;
+use locate64_gui::server::TransportError;
 use locate64_gui::server::{
     BytesResponse, Request as ServerRequest, Response, ServerContent, Transport,
 };
@@ -298,12 +299,12 @@ fn the_least_recently_used_answers_go_first_when_the_bytes_run_out() {
 
 /// A Server that answers `thumbnail` requests as scripted.
 struct FakeServer {
-    answer: Result<(u16, Vec<u8>), String>,
+    answer: Result<(u16, Vec<u8>), TransportError>,
     asked: Mutex<Vec<String>>,
 }
 
 impl FakeServer {
-    fn new(answer: Result<(u16, Vec<u8>), String>) -> Self {
+    fn new(answer: Result<(u16, Vec<u8>), TransportError>) -> Self {
         FakeServer {
             answer,
             asked: Mutex::default(),
@@ -312,10 +313,10 @@ impl FakeServer {
 }
 
 impl Transport for FakeServer {
-    fn send(&self, _: &ServerRequest) -> Result<Response, String> {
+    fn send(&self, _: &ServerRequest) -> Result<Response, TransportError> {
         Err("not used".into())
     }
-    fn send_bytes(&self, request: &ServerRequest) -> Result<BytesResponse, String> {
+    fn send_bytes(&self, request: &ServerRequest) -> Result<BytesResponse, TransportError> {
         self.asked.lock().unwrap().push(request.url.clone());
         self.answer.clone().map(|(status, body)| BytesResponse {
             status,
@@ -478,10 +479,10 @@ fn a_404_is_final_and_never_marks_the_server_down() {
 struct ByPath(Vec<u8>);
 
 impl Transport for ByPath {
-    fn send(&self, _: &ServerRequest) -> Result<Response, String> {
+    fn send(&self, _: &ServerRequest) -> Result<Response, TransportError> {
         Err("not used".into())
     }
-    fn send_bytes(&self, request: &ServerRequest) -> Result<BytesResponse, String> {
+    fn send_bytes(&self, request: &ServerRequest) -> Result<BytesResponse, TransportError> {
         let (status, body) = if request.url.contains("a.jpg") {
             (404, Vec::new())
         } else {
@@ -522,7 +523,10 @@ fn a_404_tile_does_not_stop_a_later_tile_of_the_same_server_from_being_asked() {
 
 #[test]
 fn a_failed_server_is_not_asked_again_for_the_rest_of_the_list_though_files_answer() {
-    for answer in [Ok((500, Vec::new())), Err("timed out".to_string())] {
+    for answer in [
+        Ok((500, Vec::new())),
+        Err(TransportError::from("timed out")),
+    ] {
         let rows = rows(&[("/m/a.jpg", "file", true), ("/m/b.jpg", "file", true)]);
         let fake = Arc::new(FakeServer::new(answer));
         let seen = fake.clone();
@@ -557,7 +561,7 @@ fn local_file_of(bytes: &[u8]) -> impl Fn(&Target, u32) -> Option<Vec<u8>> + '_ 
 
 #[test]
 fn an_answer_too_large_to_take_is_a_grant_with_nothing_to_show() {
-    let fake = FakeServer::new(Err(locate64_gui::server::ANSWER_TOO_LARGE.to_string()));
+    let fake = FakeServer::new(Err(TransportError::TooLarge));
     let server = ServerContent::new(&fake, "http://srv.test", "tok", "media");
     let job = server_job("/m/a.jpg", true);
     let reads = std::cell::Cell::new(0);

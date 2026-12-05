@@ -9,7 +9,6 @@ mod remote_cmd;
 mod schedule_cmd;
 mod search_cmd;
 mod serve_cmd;
-mod server_client;
 mod service_binary_access;
 mod service_cmd;
 mod service_first_run;

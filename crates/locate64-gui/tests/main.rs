@@ -33,6 +33,7 @@ mod settings_credentials_rows;
 mod settings_prefs_rows;
 mod settings_rows;
 mod settings_sync_rows;
+mod settings_tls;
 mod settings_users_rows;
 mod single_instance;
 mod sso;

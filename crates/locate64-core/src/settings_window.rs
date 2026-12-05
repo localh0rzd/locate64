@@ -1692,10 +1692,16 @@ pub enum SettingsWindowCommand {
         /// The Database's name.
         database: String,
     },
-    /// Delete every Synced index of this Server.
+    /// Delete every Synced index of this Server of this User (the state, the
+    /// Index files, and the Chunks only they use), as `DeleteSyncedIndex` does
+    /// for one Database.
     DeleteSyncedIndexes {
         /// The Server's base URL.
         url: String,
+        /// The User the Server was signed in as (a Synced index is per User).
+        username: String,
+        /// The Server's pin, which names its storage.
+        pin: Option<Fingerprint>,
     },
 }
 
@@ -4398,7 +4404,11 @@ impl SettingsWindow {
             } => {
                 if delete_synced_indexes {
                     self.commands
-                        .push(SettingsWindowCommand::DeleteSyncedIndexes { url: url.clone() });
+                        .push(SettingsWindowCommand::DeleteSyncedIndexes {
+                            url: url.clone(),
+                            username: server.username.clone(),
+                            pin: server.tls_fingerprint.clone(),
+                        });
                 }
                 remove_server(&mut self.applied, &url);
             }

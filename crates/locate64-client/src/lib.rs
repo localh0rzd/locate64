@@ -18,7 +18,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{CertificateError, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -83,15 +83,62 @@ fn failed(e: impl fmt::Display) -> ClientError {
     ClientError::Failed(e.to_string())
 }
 
-/// Remembers the fingerprint of a certificate the verifier turned down.
-type Rejected = Arc<Mutex<Option<(Fingerprint, String)>>>;
+/// Installs ring as the process's default rustls crypto provider, once. HTTP
+/// stacks that do not take a provider from us (a plain `reqwest` client) need
+/// one; a provider installed by someone else first is left alone.
+pub fn install_default_crypto_provider() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+/// Why the verifier turned a certificate down, carried inside the
+/// `rustls::Error` of the handshake (`CertificateError::Other`), so that the
+/// error of one request names the certificate that request was shown and no
+/// state is shared between requests.
+#[derive(Debug)]
+struct Refused {
+    presented: Fingerprint,
+    reason: String,
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "certificate {} refused: {}", self.presented, self.reason)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The certificate a failed request or handshake was refused with, found in
+/// the chain of `error`. An `io::Error` hides its inner error from `source`,
+/// so it is looked into with `get_ref`.
+fn refusal<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a Refused> {
+    let mut current = Some(error);
+    while let Some(e) = current {
+        let inner = e
+            .downcast_ref::<std::io::Error>()
+            .and_then(|io| io.get_ref())
+            .map(|i| i as &(dyn std::error::Error + 'static));
+        for candidate in [Some(e), inner].into_iter().flatten() {
+            if let Some(rustls::Error::InvalidCertificate(CertificateError::Other(other))) =
+                candidate.downcast_ref::<rustls::Error>()
+                && let Some(refused) = other.0.downcast_ref::<Refused>()
+            {
+                return Some(refused);
+            }
+        }
+        current = inner.or_else(|| e.source());
+    }
+    None
+}
 
 #[derive(Debug)]
 struct Verifier {
     provider: Arc<rustls::crypto::CryptoProvider>,
     trust: Trust,
     roots: Arc<WebPkiServerVerifier>,
-    rejected: Rejected,
 }
 
 impl ServerCertVerifier for Verifier {
@@ -115,8 +162,13 @@ impl ServerCertVerifier for Verifier {
                     .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
             }
         };
-        if let Err(e @ rustls::Error::InvalidCertificate(_)) = &verdict {
-            *self.rejected.lock().unwrap() = Some((presented, e.to_string()));
+        if let Err(rustls::Error::InvalidCertificate(why)) = &verdict {
+            return Err(rustls::Error::InvalidCertificate(CertificateError::Other(
+                rustls::OtherError(Arc::new(Refused {
+                    presented,
+                    reason: rustls::Error::InvalidCertificate(why.clone()).to_string(),
+                })),
+            )));
         }
         verdict
     }
@@ -313,10 +365,15 @@ pub struct Client {
     tls: Option<Tls>,
 }
 
-struct Tls {
+/// The TLS side of a client: what it trusts, and how to read a refusal out of an error.
+///
+/// Other HTTP stacks (the GUI's `reqwest`) take [`Tls::client_config`] so
+/// that every client of the project decides trust the same way, then ask
+/// [`Tls::explain`] why a request failed.
+pub struct Tls {
+    config: Arc<rustls::ClientConfig>,
     connector: TlsConnector,
     trust: Trust,
-    rejected: Rejected,
 }
 
 impl Client {
@@ -326,7 +383,7 @@ impl Client {
         let url = Url::parse(base).map_err(|e| failed(format!("`{base}`: {e}")))?;
         let tls = match url.scheme() {
             "http" => None,
-            "https" => Some(Tls::new(trust, &[])?),
+            "https" => Some(Tls::for_trust(trust)?),
             other => return Err(failed(format!("`{other}` is not http or https"))),
         };
         if url.host_str().is_none() {
@@ -345,7 +402,7 @@ impl Client {
     ) -> Result<Client, ClientError> {
         let mut client = Client::new(base, trust.clone())?;
         if client.tls.is_some() {
-            client.tls = Some(Tls::new(trust, roots)?);
+            client.tls = Some(Tls::new_with_roots(trust, roots)?);
         }
         Ok(client)
     }
@@ -405,11 +462,14 @@ impl Client {
             Some(tls) => {
                 let name = ServerName::try_from(bare_host.to_string())
                     .map_err(|_| failed("the host is not a valid TLS name"))?;
-                let stream = tls
-                    .connector
-                    .connect(name, tcp)
-                    .await
-                    .map_err(|e| tls.explain(e))?;
+                let stream =
+                    tls.connector
+                        .connect(name, tcp)
+                        .await
+                        .map_err(|e| match tls.explain(&e) {
+                            ClientError::Failed(_) => failed(format!("TLS failed: {e}")),
+                            refused => refused,
+                        })?;
                 roundtrip(TokioIo::new(stream), http).await
             }
         }
@@ -417,9 +477,23 @@ impl Client {
 }
 
 impl Tls {
+    /// The TLS client for `trust`, with the bundled web PKI roots.
+    pub fn for_trust(trust: Trust) -> Result<Tls, ClientError> {
+        Tls::new_with_roots(trust, &[])
+    }
+
+    /// A configuration for another HTTP stack to use. A certificate it refuses
+    /// ends the handshake with an error that [`Tls::explain`] can read.
+    pub fn client_config(&self) -> rustls::ClientConfig {
+        (*self.config).clone()
+    }
+
     /// `extra_roots` is a test seam (see `Client::with_extra_roots`);
     /// production passes `&[]`.
-    fn new(trust: Trust, extra_roots: &[CertificateDer<'static>]) -> Result<Tls, ClientError> {
+    fn new_with_roots(
+        trust: Trust,
+        extra_roots: &[CertificateDer<'static>],
+    ) -> Result<Tls, ClientError> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut roots = RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
@@ -431,39 +505,41 @@ impl Tls {
             WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
                 .build()
                 .map_err(failed)?;
-        let rejected = Rejected::default();
         let verifier = Verifier {
             provider: provider.clone(),
             trust: trust.clone(),
             roots: web_pki,
-            rejected: rejected.clone(),
         };
-        let config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(failed)?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(verifier))
-            .with_no_client_auth();
+        let config = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(failed)?
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(verifier))
+                .with_no_client_auth(),
+        );
         Ok(Tls {
-            connector: TlsConnector::from(Arc::new(config)),
+            connector: TlsConnector::from(config.clone()),
+            config,
             trust,
-            rejected,
         })
     }
 
-    /// The error for a failed handshake: a refused certificate is told
-    /// apart from a connection that simply broke.
-    fn explain(&self, e: std::io::Error) -> ClientError {
-        match (self.rejected.lock().unwrap().take(), &self.trust) {
-            (Some((presented, _)), Trust::Pinned(pin)) => ClientError::Changed {
+    /// The error for a failed request: a certificate the verifier refused is
+    /// told apart from a connection that simply broke. `error` is the error of
+    /// the HTTP stack or of the handshake; the refusal is looked up in its
+    /// chain, so it belongs to that request alone.
+    pub fn explain(&self, error: &(dyn std::error::Error + 'static)) -> ClientError {
+        match (refusal(error), &self.trust) {
+            (Some(r), Trust::Pinned(pin)) => ClientError::Changed {
                 pinned: pin.clone(),
-                presented,
+                presented: r.presented.clone(),
             },
-            (Some((fingerprint, reason)), Trust::System) => ClientError::Untrusted {
-                fingerprint,
-                reason,
+            (Some(r), Trust::System) => ClientError::Untrusted {
+                fingerprint: r.presented.clone(),
+                reason: r.reason.clone(),
             },
-            (None, _) => failed(format!("TLS failed: {e}")),
+            (None, _) => failed(error),
         }
     }
 }
@@ -619,5 +695,75 @@ mod tests {
                 other.map(|_| ())
             ),
         }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn two_servers_on_one_host_each_report_their_own_certificate() {
+        let rt = runtime();
+        let (a, b) = (pki(), pki());
+        let urls = [
+            format!("https://localhost:{}", serve(&rt, &a)),
+            format!("https://localhost:{}", serve(&rt, &b)),
+        ];
+        let expected = [Fingerprint::of_der(&a.leaf), Fingerprint::of_der(&b.leaf)];
+        let clients = urls
+            .iter()
+            .map(|url| Client::new(url, Trust::System).unwrap())
+            .collect::<Vec<_>>();
+        std::thread::scope(|s| {
+            for ((url, client), expected) in urls.iter().zip(&clients).zip(&expected) {
+                for _ in 0..4 {
+                    let rt = &rt;
+                    s.spawn(move || {
+                        for _ in 0..10 {
+                            match healthz(rt, client) {
+                                Err(ClientError::Untrusted { fingerprint, .. }) => {
+                                    assert_eq!(&fingerprint, expected, "{url}")
+                                }
+                                other => panic!("{url}: {other:?}"),
+                            }
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn concurrent_refused_requests_to_one_server_all_see_its_fingerprint() {
+        let rt = runtime();
+        let server = pki();
+        let url = format!("https://localhost:{}", serve(&rt, &server));
+        let expected = Fingerprint::of_der(&server.leaf);
+        // one client shared by every request, as the GUI's transport does
+        let client = Client::new(&url, Trust::System).unwrap();
+        let wrong_pin = Client::new(&url, Trust::Pinned(Fingerprint::of_der(&pki().leaf))).unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..10 {
+                        match healthz(&rt, &client) {
+                            Err(ClientError::Untrusted { fingerprint, .. }) => {
+                                assert_eq!(fingerprint, expected)
+                            }
+                            other => panic!("{other:?}"),
+                        }
+                        match healthz(&rt, &wrong_pin) {
+                            Err(ClientError::Changed { presented, .. }) => {
+                                assert_eq!(presented, expected)
+                            }
+                            other => panic!("{other:?}"),
+                        }
+                    }
+                });
+            }
+        });
     }
 }

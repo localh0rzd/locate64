@@ -22,10 +22,11 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "u
 clap = { version = "4.6.8", features = ["derive"] }
 gethostname = "1.1.0"
 # The built-in thumbnail generator (image and SVG decoders) is the core `content` one.
+locate64-client = { path = "../locate64-client" }
 locate64-core = { path = "../locate64-core", features = ["content"] }
 rand = "0.10.4"
-# Plain HTTP only until Server TLS lands (server/13); the Server is expected behind a reverse proxy.
-reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json"] }
+# TLS trust is decided by locate64-client (preconfigured rustls), not by reqwest.
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "rustls-no-provider"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"

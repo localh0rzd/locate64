@@ -3383,11 +3383,10 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "fs4",
- "http-body-util",
  "hyper",
- "hyper-util",
  "jiff",
  "libc",
+ "locate64-client",
  "locate64-core",
  "locate64-server",
  "rcgen",
@@ -3397,11 +3396,25 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "tokio-rustls",
  "unicode-width",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "locate64-client"
+version = "0.1.0"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "locate64-core",
+ "rcgen",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
  "url",
  "webpki-roots",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3454,6 +3467,7 @@ dependencies = [
  "gethostname",
  "keyring-core",
  "libc",
+ "locate64-client",
  "locate64-core",
  "locate64-server",
  "md-5",

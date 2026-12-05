@@ -7,9 +7,9 @@
 use crate::cli::{Cli, LoginArgs, RemoteAction, RemoteArgs, RemoteSearchArgs};
 use crate::output::write_hits;
 use crate::search_cmd::{NO_USABLE_INDEX, composed_query, query_error_at, sort_key};
-use crate::server_client::{Client, ClientError, Reply, Request, Trust};
 use crate::{Failure, emit, resolve_config_path, shell_word};
 use hyper::Method;
+use locate64_client::{Client, ClientError, Reply, Request, Trust};
 use locate64_core::search_window::sort_hits;
 use locate64_core::{
     Config, Direction, Fingerprint, Hit, Order, ServerDef, TokenStorage, WireHit, WriteMode,

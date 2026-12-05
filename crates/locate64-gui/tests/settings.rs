@@ -1,7 +1,6 @@
 //! The Settings host: executes the settings model's commands against a
 //! scripted fake Server and an in-memory keychain.
 
-use locate64_core::TokenStorage;
 use locate64_core::settings_window::{
     AccessAction, AccessEffect, AccessPermission, AccessPrincipal, AdminAction, AdminFailure,
     AdminOutcome, ConnectionFailure, ConnectionInfo, DatabasePreview, GuestAccessAction,
@@ -12,8 +11,10 @@ use locate64_core::settings_window::{
     ServerUpdateState, ServerUpdateTrigger, SettingsWindow, SettingsWindowCommand as Cmd,
     SettingsWindowEvent as Ev, SignInFailure,
 };
+use locate64_core::{Fingerprint, TokenStorage};
 use locate64_gui::desktop::{DesktopPlatform, PlatformError};
 use locate64_gui::secrets::{Keychain, SecretStore};
+use locate64_gui::server::TransportError;
 use locate64_gui::server::{Method, Request, Response, TokenStore, Transport};
 use locate64_gui::settings::{FolderDialog, SettingsHost};
 use serde_json::{Value, json};
@@ -24,7 +25,7 @@ use std::time::Duration;
 
 const URL: &str = "http://srv.test";
 
-type Script = Vec<(Method, String, Result<Response, String>)>;
+type Script = Vec<(Method, String, Result<Response, TransportError>)>;
 
 #[derive(Clone, Default)]
 struct FakeServer {
@@ -34,7 +35,7 @@ struct FakeServer {
     hook: Arc<Mutex<Option<Hook>>>,
 }
 
-type Answer = Option<Result<Response, String>>;
+type Answer = Option<Result<Response, TransportError>>;
 type Hook = Box<dyn FnMut(&Request) -> Answer + Send>;
 
 impl FakeServer {
@@ -70,7 +71,7 @@ impl FakeServer {
 }
 
 impl Transport for FakeServer {
-    fn send(&self, request: &Request) -> Result<Response, String> {
+    fn send(&self, request: &Request) -> Result<Response, TransportError> {
         self.seen.lock().unwrap().push(request.clone());
         if let Some(hook) = self.hook.lock().unwrap().as_mut()
             && let Some(answer) = hook(request)
@@ -875,6 +876,7 @@ fn a_token_minted_after_a_cancel_is_revoked_and_not_reported() {
             let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
             let callback = format!("{}?code=c&state={}", q["loopback"], q["state"]);
             std::thread::spawn(move || {
+                locate64_client::install_default_crypto_provider();
                 let _ = reqwest::blocking::get(callback);
             });
         })),
@@ -3211,4 +3213,233 @@ fn a_chosen_language_is_in_the_config_the_host_wrote_and_changing_it_needs_nothi
     assert!(changed);
     let text = std::fs::read_to_string(f.dir.path().join("config.toml")).unwrap();
     assert!(text.contains("language = \"de\""), "{text}");
+}
+
+#[test]
+fn deleting_every_synced_index_of_a_server_keeps_other_users_and_servers() {
+    use locate64_core::SyncedStorage;
+    let f = fixture();
+    let root = f.dir.path().join("sync");
+    let host = f.host.with_sync_dir(root.clone());
+    let pin = Fingerprint::parse(&"ab".repeat(32)).unwrap();
+    let put = |url: &str, pin: Option<&Fingerprint>, user: &str, database: &str| {
+        let path = SyncedStorage::new(root.clone())
+            .server(url, pin)
+            .state(user, database)
+            .path()
+            .to_path_buf();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"x").unwrap();
+        path
+    };
+    let (docs, media) = (
+        put(URL, Some(&pin), "ann", "docs"),
+        put(URL, Some(&pin), "ann", "media"),
+    );
+    let (bob, unpinned, elsewhere) = (
+        put(URL, Some(&pin), "bob", "docs"),
+        put(URL, None, "ann", "docs"),
+        put("http://other.example", None, "ann", "docs"),
+    );
+    let events = host.execute(Cmd::DeleteSyncedIndexes {
+        url: URL.into(),
+        username: "ann".into(),
+        pin: Some(pin),
+    });
+    assert!(events.is_empty());
+    assert!(!docs.exists() && !media.exists());
+    assert!(bob.exists(), "another User's");
+    assert!(unpinned.exists(), "the storage of another pin");
+    assert!(elsewhere.exists(), "another Server's");
+}
+
+/// A coordinator of `username`'s Synced indexes of `url` whose sink calls
+/// `heard` with each event it sends.
+fn service_of(
+    f: &Fixture,
+    root: &std::path::Path,
+    url: &str,
+    username: &str,
+    heard: impl Fn(locate64_core::search_window::SearchWindowEvent) + Send + Sync + 'static,
+) -> Arc<locate64_gui::sync_host::SyncService> {
+    use locate64_core::{SyncedDatabaseDef, SyncedStorage};
+    use locate64_gui::sync_host::SyncService;
+    use locate64_gui::update_host::ServerLink;
+    SyncService::new(
+        ServerLink {
+            url: url.into(),
+            token: "tok".into(),
+        },
+        username,
+        SyncedStorage::new(root.to_path_buf()).server(url, None),
+        vec![SyncedDatabaseDef {
+            database: "docs".into(),
+            folded_names: true,
+            automatic: false,
+        }],
+        Arc::new(f.server.clone()),
+        Box::new(heard),
+    )
+    .with_runner(Arc::new(|_job| {}))
+}
+
+fn state_path(root: &std::path::Path, url: &str, user: &str) -> PathBuf {
+    locate64_core::SyncedStorage::new(root)
+        .server(url, None)
+        .state(user, "docs")
+        .path()
+        .to_path_buf()
+}
+
+fn write_state_file(path: &PathBuf) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, b"x").unwrap();
+}
+
+#[test]
+fn deleting_every_synced_index_makes_the_running_coordinator_let_go_first() {
+    let f = fixture();
+    let root = f.dir.path().join("sync");
+    let state = state_path(&root, URL, "ann");
+    write_state_file(&state);
+    // what the state file looked like when the coordinator let go
+    let seen: Arc<Mutex<Vec<bool>>> = Arc::default();
+    let (sink, watched) = (seen.clone(), state.clone());
+    let service = service_of(&f, &root, URL, "ann", move |_| {
+        sink.lock().unwrap().push(watched.exists())
+    });
+    let source = locate64_core::server_source_id(URL, "docs");
+    let services = vec![service.clone()];
+    // the config still marks the Database: a Server is removed before its entry is
+    let host = f
+        .host
+        .with_sync_dir(root)
+        .with_sync_services(Arc::new(move || services.clone()));
+    host.execute(Cmd::WriteConfig {
+        id: 1,
+        text: marking_config(URL),
+    });
+    assert!(service.request_source(&source));
+    host.execute(Cmd::DeleteSyncedIndexes {
+        url: URL.into(),
+        username: "ann".into(),
+        pin: None,
+    });
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [true],
+        "the coordinator let go once, while the state still existed"
+    );
+    assert!(!service.request_source(&source), "blocked");
+    assert!(!state.exists());
+}
+
+#[test]
+fn deleting_every_synced_index_leaves_other_users_and_servers_coordinators_alone() {
+    let f = fixture();
+    let root = f.dir.path().join("sync");
+    write_state_file(&state_path(&root, URL, "ann"));
+    let heard: Arc<Mutex<usize>> = Arc::default();
+    let mut services = Vec::new();
+    for (url, user) in [(URL, "bob"), ("http://other.example", "ann")] {
+        let count = heard.clone();
+        services.push(service_of(&f, &root, url, user, move |_| {
+            *count.lock().unwrap() += 1
+        }));
+    }
+    let sources = [
+        locate64_core::server_source_id(URL, "docs"),
+        locate64_core::server_source_id("http://other.example", "docs"),
+    ];
+    let host = f.host.with_sync_dir(root).with_sync_services(Arc::new({
+        let services = services.clone();
+        move || services.clone()
+    }));
+    host.execute(Cmd::DeleteSyncedIndexes {
+        url: URL.into(),
+        username: "ann".into(),
+        pin: None,
+    });
+    assert_eq!(*heard.lock().unwrap(), 0);
+    for (service, source) in services.iter().zip(&sources) {
+        assert!(service.request_source(source), "not blocked");
+    }
+}
+
+#[test]
+fn deleting_every_synced_index_removes_its_own_chunks_and_keeps_shared_ones() {
+    use locate64_core::{
+        ChunkStore, ContentDefinedChunker, Entry, EntryKind, FoldedNames, Index, IndexBuilder,
+        RuleSet, SavedState, SyncedStorage,
+    };
+    let f = fixture();
+    let root = f.dir.path().join("sync");
+    let server = SyncedStorage::new(&root).server(URL, None);
+    let mut store = server.chunks().unwrap();
+    let saved = |count: u64, store: &mut locate64_core::DirChunkStore| {
+        let mut builder = IndexBuilder::new().version(1);
+        builder.add(Entry {
+            published_path: "/r".into(),
+            kind: EntryKind::Dir,
+            size: 0,
+            mtime: 2,
+            btime: None,
+            flags: Default::default(),
+        });
+        for i in 0..count {
+            builder.add(Entry {
+                published_path: format!("/r/file-{i:05}-with-a-longer-name.dat"),
+                kind: EntryKind::File,
+                size: i * 7919 % 1000,
+                mtime: 2,
+                btime: None,
+                flags: Default::default(),
+            });
+        }
+        let index = Index::load(builder.build().unwrap()).unwrap();
+        let export = index.export(&RuleSet::new().allow("/").unwrap()).unwrap();
+        let list = export
+            .chunk_into(&ContentDefinedChunker::new(64, 256, 1024), store)
+            .unwrap();
+        SavedState {
+            list,
+            etag: Some("\"e\"".into()),
+            last_synced: 42,
+            folded_names: FoldedNames::Include,
+        }
+    };
+    let kept = saved(1500, &mut store);
+    let forgotten = saved(3000, &mut store);
+    let own: Vec<_> = forgotten
+        .live_hashes()
+        .difference(&kept.live_hashes())
+        .copied()
+        .collect();
+    let shared: Vec<_> = forgotten
+        .live_hashes()
+        .intersection(&kept.live_hashes())
+        .copied()
+        .collect();
+    assert!(
+        !own.is_empty() && !shared.is_empty(),
+        "the fixture needs both"
+    );
+    server.state("bob", "docs").save(&kept).unwrap();
+    server.state("ann", "docs").save(&forgotten).unwrap();
+
+    let host = f.host.with_sync_dir(root);
+    host.execute(Cmd::DeleteSyncedIndexes {
+        url: URL.into(),
+        username: "ann".into(),
+        pin: None,
+    });
+
+    assert!(server.databases("ann").is_empty());
+    assert_eq!(server.databases("bob"), ["docs"]);
+    let have: std::collections::BTreeSet<_> = store.list().unwrap().into_iter().collect();
+    assert!(own.iter().all(|h| !have.contains(h)), "its own Chunks go");
+    assert!(
+        shared.iter().all(|h| have.contains(h)),
+        "shared Chunks stay"
+    );
 }

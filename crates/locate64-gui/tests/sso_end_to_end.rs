@@ -58,6 +58,7 @@ impl DesktopPlatform for StubBrowser {
 /// The browser's trip: the Server's login, the provider (approving), the
 /// Server's callback, then the loopback address of the desktop app.
 fn browse(stub: &oidc_stub::StubState, login: &str) {
+    locate64_client::install_default_crypto_provider();
     let browser = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()

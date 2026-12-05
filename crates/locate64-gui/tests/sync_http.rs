@@ -9,6 +9,7 @@ use locate64_core::{
     SyncError, SyncOptions, SyncState, SyncedSource, collect_garbage, sync,
 };
 use locate64_gui::server::HttpTransport;
+use locate64_gui::server::TransportError;
 use locate64_gui::sync_http::TransportGet;
 use locate64_server::{
     Effect, Permission, SearchSettings, Seed, SeedDatabase, SeedRoot, SeedRule, SeedUser, Server,
@@ -199,6 +200,7 @@ impl World {
 
     /// An Access rule for alice, added as the Admin.
     fn rule(&self, path: &str, effect: &str) {
+        locate64_client::install_default_crypto_provider();
         let r = reqwest::blocking::Client::new()
             .post(format!("{}/api/v1/users/alice/rules", self.base()))
             .bearer_auth(&self.admin)
@@ -216,6 +218,7 @@ impl World {
             Order::By(SortKey::Name, d) => ("name", d.wire_name()),
             Order::By(..) => unimplemented!("a column the tests do not sort by"),
         };
+        locate64_client::install_default_crypto_provider();
         let r = reqwest::blocking::Client::new()
             .post(format!("{}/api/v1/search", self.base()))
             .bearer_auth(&self.alice)
@@ -431,6 +434,7 @@ impl World {
     /// Asks the Admin's Update of `main` to run and waits until the history
     /// has `finished` entries.
     fn update(&self, finished: usize) {
+        locate64_client::install_default_crypto_provider();
         let http = reqwest::blocking::Client::new();
         let r = http
             .post(format!(
@@ -612,11 +616,14 @@ mod coordinator {
     }
 
     impl Transport for Spy {
-        fn send(&self, request: &Request) -> Result<locate64_gui::server::Response, String> {
+        fn send(
+            &self,
+            request: &Request,
+        ) -> Result<locate64_gui::server::Response, TransportError> {
             self.inner.send(request)
         }
 
-        fn send_bytes(&self, request: &Request) -> Result<BytesResponse, String> {
+        fn send_bytes(&self, request: &Request) -> Result<BytesResponse, TransportError> {
             let path = request.url.split_once("/api/").map_or("", |(_, p)| p);
             self.paths.lock().unwrap().push(format!("/api/{path}"));
             if path.starts_with("v1/chunks/") {
@@ -1431,7 +1438,10 @@ mod coordinator {
     }
 
     impl Transport for Flaky {
-        fn send(&self, request: &Request) -> Result<locate64_gui::server::Response, String> {
+        fn send(
+            &self,
+            request: &Request,
+        ) -> Result<locate64_gui::server::Response, TransportError> {
             if self.fails_now() {
                 return Err("connection refused".into());
             }
@@ -1443,7 +1453,7 @@ mod coordinator {
             request: &Request,
             cancel: &locate64_gui::server::CancelSignal,
             on_line: &mut dyn FnMut(&str) -> bool,
-        ) -> Result<locate64_gui::server::StreamReply, String> {
+        ) -> Result<locate64_gui::server::StreamReply, TransportError> {
             if self.fails_now() {
                 return Err("connection refused".into());
             }

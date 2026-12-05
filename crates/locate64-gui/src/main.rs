@@ -794,7 +794,7 @@ fn start_sync_hosts(
         servers,
         searcher,
         storage: &storage,
-        transport: Arc::new(HttpTransport::new()),
+        transport: Arc::new(HttpTransport::for_config(config)),
         sink: Arc::new(|event| {
             let _ = slint::invoke_from_event_loop(move || dispatch(event));
         }),
@@ -822,6 +822,7 @@ fn start_sync_hosts(
 /// Starts the host that runs local Updates as `locate64 update` processes,
 /// watches them and the Servers' event streams, and feeds both windows.
 fn start_update_service(
+    config: &Config,
     config_path: &std::path::Path,
     data_dir: &std::path::Path,
     servers: &ServerSearcher,
@@ -887,7 +888,7 @@ fn start_update_service(
     let service = Arc::new(UpdateService::new(
         host,
         Box::new(DesktopNotifier),
-        Arc::new(HttpTransport::new()),
+        Arc::new(HttpTransport::for_config(config)),
         links,
         servers.update_targets(),
         sink,
@@ -1009,6 +1010,7 @@ fn show_unloaded(
 fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
     #[cfg(windows)]
     locate64_gui::console::attach_parent();
+    locate64_client::install_default_crypto_provider();
     let args = Args::parse();
     if args.register_protocol || args.unregister_protocol {
         return Ok(change_protocol_registration(args.register_protocol));
@@ -1094,7 +1096,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
             let servers = Arc::new(ServerSearcher::discover(
                 &config,
                 &*secrets,
-                Box::new(HttpTransport::new()),
+                Box::new(HttpTransport::for_config(&config)),
             ));
             let sources: Vec<Source> = searcher
                 .sources()
@@ -1125,7 +1127,14 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
             }
             install_icons(searcher.source_ids());
             let syncs = start_sync_hosts(&config, &servers, &searcher);
-            start_update_service(&config_path, &data_dir, &servers, searcher.clone(), syncs);
+            start_update_service(
+                &config,
+                &config_path,
+                &data_dir,
+                &servers,
+                searcher.clone(),
+                syncs,
+            );
             let history = HistoryFile::in_dir(&config_dir);
             let stored_history = history.load();
             let storage = Storage::new(&config_dir, servers.clone());

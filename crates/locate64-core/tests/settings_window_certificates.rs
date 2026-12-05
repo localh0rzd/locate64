@@ -422,3 +422,27 @@ fn a_change_for_a_certificate_that_is_not_the_pinned_one_is_ignored() {
     });
     assert!(w.view().servers[0].certificate_changed.is_none());
 }
+
+#[test]
+fn removing_a_server_deletes_its_synced_indexes_of_that_user_and_pin() {
+    let mut w = pinned();
+    w.send(Ev::RemoveServerRequested { url: URL.into() });
+    w.send(Ev::RemoveServerConfirmed {
+        delete_synced_indexes: true,
+    });
+    w.drain_commands();
+    w.send(Ev::TokenRevoked {
+        url: URL.into(),
+        token_id: 7,
+        result: Ok(()),
+    });
+    let cmds = w.drain_commands();
+    assert!(
+        cmds.contains(&Cmd::DeleteSyncedIndexes {
+            url: URL.into(),
+            username: "alice".into(),
+            pin: Some(fp(1)),
+        }),
+        "{cmds:?}"
+    );
+}

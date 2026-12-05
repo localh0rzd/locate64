@@ -4,6 +4,7 @@
 use locate64_core::search_window::{SearchWindowEvent as Ev, SourceId};
 use locate64_core::settings_window::{SettingsWindowEvent as SEv, UpdateFailure};
 use locate64_core::{UpdateOutcome, UpdatePhase, lock_path, server_source_id};
+use locate64_gui::server::TransportError;
 use locate64_gui::server::{CancelSignal, Method, Request, Response, StreamReply, Transport};
 use locate64_gui::update_host::{
     Announcement, BUSY_POLL, ChildExit, IDLE_POLL, NewsKind, Notices, Notifier, ProcessRunner,
@@ -511,7 +512,7 @@ struct FakeServer {
 }
 
 impl Transport for FakeServer {
-    fn send(&self, request: &Request) -> Result<Response, String> {
+    fn send(&self, request: &Request) -> Result<Response, TransportError> {
         self.requests
             .lock()
             .unwrap()
@@ -535,7 +536,7 @@ impl Transport for FakeServer {
         request: &Request,
         _cancel: &CancelSignal,
         on_line: &mut dyn FnMut(&str) -> bool,
-    ) -> Result<StreamReply, String> {
+    ) -> Result<StreamReply, TransportError> {
         self.requests
             .lock()
             .unwrap()

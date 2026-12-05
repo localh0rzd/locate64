@@ -7,6 +7,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use locate64_core::settings_window::SignInFailure;
 use locate64_gui::clock::{Clock, ManualClock, SystemClock};
 use locate64_gui::desktop::PlatformError;
+use locate64_gui::server::TransportError;
 use locate64_gui::server::{CancelSignal, Method, Request, Response, Transport};
 use locate64_gui::sso::SsoFlow;
 use serde_json::{Value, json};
@@ -21,7 +22,7 @@ use std::time::Duration;
 const SERVER: &str = "http://srv.test";
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-type Handler = Box<dyn Fn(&Request) -> Result<Response, String> + Send + Sync>;
+type Handler = Box<dyn Fn(&Request) -> Result<Response, TransportError> + Send + Sync>;
 
 /// A Server whose answers a closure scripts; it keeps what it was asked.
 struct Scripted {
@@ -30,13 +31,13 @@ struct Scripted {
 }
 
 impl Transport for Scripted {
-    fn send(&self, request: &Request) -> Result<Response, String> {
+    fn send(&self, request: &Request) -> Result<Response, TransportError> {
         self.seen.lock().unwrap().push(request.clone());
         (self.handler)(request)
     }
 }
 
-fn reply(status: u16, body: Value) -> Result<Response, String> {
+fn reply(status: u16, body: Value) -> Result<Response, TransportError> {
     Ok(Response {
         status,
         body,
@@ -48,7 +49,7 @@ fn reply(status: u16, body: Value) -> Result<Response, String> {
 /// A Server with SSO: the probe (a redeem without a code) is refused as a bad
 /// request, a redeem answers with `redeemed`.
 fn server_with(
-    redeemed: impl Fn() -> Result<Response, String> + Send + Sync + 'static,
+    redeemed: impl Fn() -> Result<Response, TransportError> + Send + Sync + 'static,
 ) -> (Scripted, Arc<Mutex<Vec<Request>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let handler: Handler = Box::new(move |request| {
@@ -67,7 +68,7 @@ fn server_with(
     )
 }
 
-fn minted() -> Result<Response, String> {
+fn minted() -> Result<Response, TransportError> {
     reply(
         200,
         json!({"username": "alice", "token_id": 7, "token": "l64_minted"}),
