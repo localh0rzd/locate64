@@ -56,6 +56,9 @@ export class LocalClient {
   private timer: unknown = null;
   private opts: Required<ClientOptions>;
   private readyWaiters: (() => void)[] = [];
+  private busyListeners = new Set<(database: string, busy: boolean) => void>();
+  /** The Sources the Worker has said it is busy with and not yet free of. */
+  private busyWith: string[] = [];
 
   constructor(
     private create: () => WorkerLike,
@@ -76,6 +79,27 @@ export class LocalClient {
   onState(listener: (state: ClientState) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  /**
+   * Called when the Worker starts (`true`) or ends (`false`) loading or assembling the Synced index of a Database: it
+   * answers nothing else meanwhile. A new listener is told at once of each Database already busy. A Worker that dies
+   * reports free for each Database it was busy with.
+   */
+  onBusy(listener: (database: string, busy: boolean) => void): () => void {
+    for (const database of this.busyWith) listener(database, true);
+    this.busyListeners.add(listener);
+    return () => this.busyListeners.delete(listener);
+  }
+
+  private reportBusy(database: string, busy: boolean): void {
+    if (busy) this.busyWith.push(database);
+    else {
+      const at = this.busyWith.indexOf(database);
+      if (at < 0) return;
+      this.busyWith.splice(at, 1);
+    }
+    for (const listener of this.busyListeners) listener(database, busy);
   }
 
   /** Starts the Worker (once). Resolves with the state it settles in. */
@@ -112,6 +136,7 @@ export class LocalClient {
     this.worker?.terminate();
     this.worker = null;
     this.set({ state: "unavailable", reason: wasReady ? "crashed" : reason });
+    for (const database of [...this.busyWith]) this.reportBusy(database, false);
     for (const [id, p] of [...this.pending]) {
       this.pending.delete(id);
       p.reject(new LocalError("unavailable"));
@@ -128,7 +153,8 @@ export class LocalClient {
         if (m.type === "result") p.resolve(m.value);
         else p.reject(new LocalError(m.kind, m.message));
       }
-    } else if (m.type === "ready" && this.current.state === "starting") this.set({ state: "ready" });
+    } else if (m.type === "busy" || m.type === "free") this.reportBusy(m.database, m.type === "busy");
+    else if (m.type === "ready" && this.current.state === "starting") this.set({ state: "ready" });
     else if (m.type === "unavailable") this.fail(m.reason as Unavailable);
   }
 

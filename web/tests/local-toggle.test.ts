@@ -106,6 +106,7 @@ function stubClient(over: Record<string, unknown> = {}) {
     start: async () => ({ state: "ready" }),
     state: { state: "ready" },
     close: () => {},
+    onBusy: () => () => {},
     ...over,
   } as unknown as LocalDeps["client"];
 }

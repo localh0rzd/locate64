@@ -10,7 +10,7 @@ const BASE = "https://nas.example/app/";
 const alice = { server: "https://nas.example/app", user: "alice" };
 const bob = { server: "https://nas.example/app", user: "bob" };
 
-function setup(list = ["aa", "bb", "cc"]) {
+function setup(list = ["aa", "bb", "cc"], busy: (database: string, busy: boolean) => void = () => {}) {
   let clock = 1_000_000;
   const root = newRoot(() => clock);
   const api = fakeApi();
@@ -24,10 +24,41 @@ function setup(list = ["aa", "bb", "cc"]) {
     fetch: server.fetch,
     now: () => clock,
     channel: { post: (m) => posted.push(m), onMessage: (l) => channelListeners.push(l) },
+    busy,
   });
   const request = (key = alice, database = "home"): SyncRequest => ({ key, base: BASE, database, foldedNames: false });
   return { root, api, server, service, request, posted, channelListeners, advance: (ms: number) => (clock += ms) };
 }
+
+describe("the Worker's busy state", () => {
+  it("is busy while a sync assembles the index and while a restore loads it, free in between and after", async () => {
+    const reports: string[] = [];
+    const busy = (database: string, on: boolean) => void reports.push(`${on ? "busy" : "free"} ${database}`);
+    const { service, request, root } = setup(["aa", "bb", "cc"], busy);
+    await service.sync(request(), undefined, () => {});
+    expect(reports).toEqual(["busy home", "free home"]);
+    reports.length = 0;
+    // A new session: the index is stored but not loaded.
+    const fresh = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: fakeServer([]).fetch, now: () => 1, busy });
+    await fresh.restore({ key: alice, base: BASE, database: "home" });
+    expect(reports).toEqual(["busy home", "free home"]);
+  });
+
+  it("is free again after a restore that fails", async () => {
+    const reports: string[] = [];
+    const busy = (database: string, on: boolean) => void reports.push(`${on ? "busy" : "free"} ${database}`);
+    const { service, request, root } = setup(["aa", "bb", "cc"], busy);
+    await service.sync(request(), undefined, () => {});
+    reports.length = 0;
+    const api = fakeApi();
+    api.engine.restore = () => {
+      throw new Error("engine failed");
+    };
+    const fresh = new SyncService({ api, root: root as never, locks: processLocks(), fetch: fakeServer([]).fetch, now: () => 1, busy });
+    await fresh.restore({ key: alice, base: BASE, database: "home" }).catch(() => {});
+    expect(reports).toEqual(["busy home", "free home"]);
+  });
+});
 
 describe("syncing into OPFS", () => {
   it("fetches the Chunks, stores them under the User, saves the state and makes the index searchable", async () => {
@@ -104,7 +135,7 @@ describe("syncing into OPFS", () => {
     server.etag = '"v2"';
     const outcome = await service.sync(request(), undefined, () => {});
     expect(outcome).toMatchObject({ status: "synced" });
-    const fresh = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: server.fetch, now: () => 5_000_000 });
+    const fresh = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: server.fetch, now: () => 5_000_000, busy: () => {} });
     expect(await fresh.restore({ key: alice, base: BASE, database: "home" })).toMatchObject({ status: "restored" });
   });
 
@@ -143,7 +174,7 @@ describe("restoring at start-up", () => {
   it("loads the saved index again without the network and reports its age", async () => {
     const { service, request, root, server } = setup();
     await service.sync(request(), undefined, () => {});
-    const later = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: (async () => { throw new Error("no network"); }) as never, now: () => 9_000_000 });
+    const later = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: (async () => { throw new Error("no network"); }) as never, now: () => 9_000_000, busy: () => {} });
     expect(await later.restore({ key: alice, base: BASE, database: "home" })).toEqual({ status: "restored", lastSynced: 1000, storedBytes: 24 });
     expect(later.search({ key: alice, database: "home", query: "c", order: "ranked", now: 1, zone: null }).hits).toEqual([{ path: "/cc" }]);
     expect(server.requests.length).toBeGreaterThan(0);
@@ -162,7 +193,7 @@ describe("restoring at start-up", () => {
     const parts = files[0]!.split("/");
     for (const part of parts.slice(0, -1)) dir = dir.children.get(part);
     dir.children.delete(parts.at(-1)!);
-    const fresh = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: fakeServer([]).fetch, now: () => 1 });
+    const fresh = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: fakeServer([]).fetch, now: () => 1, busy: () => {} });
     expect(await fresh.restore({ key: alice, base: BASE, database: "home" })).toEqual({ status: "evicted" });
     expect(tree(root)).toEqual([]);
     expect(fresh.isLoaded(alice, "home")).toBe(false);
@@ -178,7 +209,7 @@ describe("restoring at start-up", () => {
     const good = dir.children.get("state.1");
     const torn = dir.children.set("state.2", Object.assign(Object.create(Object.getPrototypeOf(good)), good, { name: "state.2", data: good.data.slice(0, 10), handleOpen: false })).get("state.2");
     expect(torn.data.length).toBe(10);
-    const fresh = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: fakeServer([]).fetch, now: () => 1 });
+    const fresh = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: fakeServer([]).fetch, now: () => 1, busy: () => {} });
     expect(await fresh.restore({ key: alice, base: BASE, database: "home" })).toMatchObject({ status: "restored", lastSynced: 1000 });
   });
 });
@@ -241,7 +272,7 @@ describe("deleting", () => {
     let release!: () => void;
     const holding = new Promise<void>((r) => (release = r));
     const busy = locks.request(lock, "exclusive", undefined, () => holding);
-    const queued = new SyncService({ api: fakeApi(), root: root as never, locks, fetch: server.fetch, now: () => 1 });
+    const queued = new SyncService({ api: fakeApi(), root: root as never, locks, fetch: server.fetch, now: () => 1, busy: () => {} });
     const syncing = queued.sync(request(), undefined, () => {});
     const wiping = queued.wipe(alice);
     release();
@@ -320,7 +351,7 @@ function twoTabs(list = ["aa", "bb"]) {
   const root = newRoot(() => 1_000_000);
   const locks = processLocks();
   const server = fakeServer(list);
-  const make = (now: number) => new SyncService({ api: fakeApi(), root: root as never, locks, fetch: server.fetch, now: () => now });
+  const make = (now: number) => new SyncService({ api: fakeApi(), root: root as never, locks, fetch: server.fetch, now: () => now, busy: () => {} });
   return { root, server, a: make(2_000_000), b: make(3_000_000) };
 }
 
@@ -364,6 +395,7 @@ describe("several tabs of one browser", () => {
       fetch: fakeServer(["aa"]).fetch,
       now: () => 1,
       channel: { post: () => {}, onMessage: (l) => listeners.push(l) },
+      busy: () => {},
     });
     expect(await service.sync(request(), undefined, () => {})).toEqual({ status: "cancelled" });
     expect(service.isLoaded(alice, "home")).toBe(false);
@@ -443,7 +475,7 @@ describe("a full disk", () => {
         if (!file.name.startsWith("state.")) throw new DomError("QuotaExceededError");
       },
     });
-    const service = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: fakeServer(["aa"]).fetch, now: () => 1 });
+    const service = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: fakeServer(["aa"]).fetch, now: () => 1, busy: () => {} });
     expect(await service.sync(request(), undefined, () => {})).toMatchObject({ status: "failed", kind: "quota" });
     expect(anyOpenHandle(root)).toBe(false);
   });
@@ -459,11 +491,11 @@ describe("an interrupted first sync", () => {
       },
     });
     const server = fakeServer(["aa", "bb", "cc"]);
-    const service = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: server.fetch, now: () => 1 });
+    const service = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: server.fetch, now: () => 1, busy: () => {} });
     expect(await service.sync(request(), controller.signal, () => {})).toEqual({ status: "cancelled" });
     const kept = tree(root).filter((f) => f.includes("/chunks/")).length;
     expect(kept).toBeGreaterThan(0);
-    const fresh = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: server.fetch, now: () => 1 });
+    const fresh = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: server.fetch, now: () => 1, busy: () => {} });
     expect(await fresh.restore({ key: alice, base: BASE, database: "home" })).toEqual({ status: "none" });
     expect(tree(root).filter((f) => f.includes("/chunks/")).length).toBe(kept);
     const before = server.requests.length;
@@ -524,7 +556,7 @@ describe("a state written by a newer build", () => {
     await service.sync(req(), undefined, () => {});
     const state = await newer(root);
     const before = tree(root);
-    const fresh = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: fakeServer([]).fetch, now: () => 1 });
+    const fresh = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: fakeServer([]).fetch, now: () => 1, busy: () => {} });
     expect(await fresh.restore({ key: alice, base: BASE, database: "home" })).toEqual({ status: "newer-build" });
     expect(tree(root)).toEqual(before);
     expect(state).toBeTruthy();
@@ -535,7 +567,7 @@ describe("a state written by a newer build", () => {
     await service.sync(req(), undefined, () => {});
     await newer(root);
     const before = tree(root);
-    const fresh = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: server.fetch, now: () => 1 });
+    const fresh = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: server.fetch, now: () => 1, busy: () => {} });
     const asked = server.requests.length;
     expect(await fresh.sync(req(), undefined, () => {})).toMatchObject({ status: "failed", kind: "newer-build" });
     expect(tree(root)).toEqual(before);
@@ -548,7 +580,7 @@ describe("discarding when the engine fails", () => {
     const api = fakeApi();
     const root = newRoot();
     const server = fakeServer(["aa"]);
-    const service = new SyncService({ api, root: root as never, locks: processLocks(), fetch: server.fetch, now: () => 1 });
+    const service = new SyncService({ api, root: root as never, locks: processLocks(), fetch: server.fetch, now: () => 1, busy: () => {} });
     await service.sync(request(), undefined, () => {});
     api.engine.forget = () => {
       throw new Error("unreachable");
@@ -665,7 +697,7 @@ describe("another tab deleting while this one loads", () => {
       listeners[0]!(alice); // the wipe is announced while the Chunks are being opened
       return real(state);
     };
-    const late = new SyncService({ api, root: root as never, locks: processLocks(), fetch: fakeServer([]).fetch, now: () => 1, channel: { post: () => {}, onMessage: (l) => listeners.push(l) } });
+    const late = new SyncService({ api, root: root as never, locks: processLocks(), fetch: fakeServer([]).fetch, now: () => 1, channel: { post: () => {}, onMessage: (l) => listeners.push(l) }, busy: () => {} });
     expect(await late.restore({ key: alice, base: BASE, database: "home" })).toEqual({ status: "cancelled" });
     expect(late.isLoaded(alice, "home")).toBe(false);
     expect(() => late.search(query())).toThrow();
@@ -685,7 +717,7 @@ describe("another tab deleting while this one loads", () => {
       return session;
     };
     const root = newRoot(() => 1);
-    const service = new SyncService({ api, root: root as never, locks: processLocks(), fetch: fakeServer(["aa"]).fetch, now: () => 1, channel: { post: () => {}, onMessage: (l) => listeners.push(l) } });
+    const service = new SyncService({ api, root: root as never, locks: processLocks(), fetch: fakeServer(["aa"]).fetch, now: () => 1, channel: { post: () => {}, onMessage: (l) => listeners.push(l) }, busy: () => {} });
     expect(await service.sync(request(), undefined, () => {})).toEqual({ status: "cancelled" });
     expect(service.isLoaded(alice, "home")).toBe(false);
     expect(tree(root).some((f) => f.includes("/state."))).toBe(false);
@@ -696,7 +728,7 @@ describe("another tab deleting while this one loads", () => {
     const root = newRoot(() => clock);
     const server = fakeServer(["aa"]);
     const listeners: ((m: { server: string; user: string; database?: string; removedAt?: number }) => void)[] = [];
-    const service = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: server.fetch, now: () => clock, channel: { post: () => {}, onMessage: (l) => listeners.push(l) } });
+    const service = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: server.fetch, now: () => clock, channel: { post: () => {}, onMessage: (l) => listeners.push(l) }, busy: () => {} });
     await service.sync(request(), undefined, () => {});
     listeners[0]!({ ...alice, database: "home", removedAt: clock + 10 }); // removed after this tab loaded
     expect(service.isLoaded(alice, "home")).toBe(false);
@@ -804,7 +836,7 @@ describe("discarding", () => {
   it("waits for a sync's lock instead of being aborted by a second discard", async () => {
     const root = newRoot();
     const locks = processLocks();
-    const service = new SyncService({ api: fakeApi(), root: root as never, locks, fetch: fakeServer(["aa"]).fetch, now: () => 1 });
+    const service = new SyncService({ api: fakeApi(), root: root as never, locks, fetch: fakeServer(["aa"]).fetch, now: () => 1, busy: () => {} });
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     const holding = locks.request(await databaseLockName(alice, "home"), "exclusive", undefined, () => gate);

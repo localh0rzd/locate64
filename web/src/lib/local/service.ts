@@ -74,6 +74,11 @@ export interface ServiceDeps {
   /** Milliseconds since the Unix epoch. */
   now: () => number;
   channel?: Channel;
+  /**
+   * Called around the synchronous work that loads or assembles a Synced index (it blocks every other request of the
+   * Worker), so the page can search other Sources on the Server meanwhile.
+   */
+  busy: (database: string, busy: boolean) => void;
 }
 
 export interface SyncRequest {
@@ -385,7 +390,7 @@ export class SyncService {
         await backend.prepare(live, false);
         // A wipe or discard announced while the Chunks were being opened: loading now would bring a deleted index back.
         signal.throwIfAborted();
-        const answer = JSON.parse(api.engine.restore(slot, serverKey(base), database, saved.text, backend)) as { status: string };
+        const answer = this.whileBusy(database, () => JSON.parse(api.engine.restore(slot, serverKey(base), database, saved.text, backend)) as { status: string });
         if (answer.status === "restored" && head) {
           this.markLoaded(slot, head, head.last_synced);
           return { status: "restored", lastSynced: head.last_synced };
@@ -541,7 +546,7 @@ export class SyncService {
           await backend.prepare(session.live(), false);
           // Same as before a restore: a deletion announced meanwhile must not be assembled and swapped in.
           signal.throwIfAborted();
-          const finished = JSON.parse(session.finish(Math.floor(this.deps.now() / 1000))) as {
+          const finished = this.whileBusy(database, () => JSON.parse(session.finish(Math.floor(this.deps.now() / 1000)))) as {
             result: "swapped" | "incomplete" | "repair";
             state?: string;
             hashes?: string[];
@@ -571,6 +576,16 @@ export class SyncService {
       throw this.storeFailure(e, backend);
     } finally {
       await backend.close();
+    }
+  }
+
+  /** Runs blocking engine work, reporting the Worker busy with `database` until it ends (or throws). */
+  private whileBusy<T>(database: string, work: () => T): T {
+    this.deps.busy(database, true);
+    try {
+      return work();
+    } finally {
+      this.deps.busy(database, false);
     }
   }
 

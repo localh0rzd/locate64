@@ -16,6 +16,9 @@ export type WorkerRequest =
 export type WorkerMessage =
   | { type: "ready" }
   | { type: "unavailable"; reason: string }
+  /** The Worker starts loading or assembling a Synced index and answers nothing else until `free`. */
+  | { type: "busy"; database: string }
+  | { type: "free"; database: string }
   | { id: number; type: "progress"; percent: number }
   | { id: number; type: "result"; value: unknown }
   | { id: number; type: "error"; kind: string; message: { id: string; args?: unknown } | null };

@@ -720,6 +720,21 @@ pub enum SearchWindowEvent {
         /// The Source.
         source: SourceId,
     },
+    /// The host's local search engine (web: the Worker) began loading or
+    /// assembling the Synced index of a Source, and answers nothing else
+    /// until `LocalEngineFree`. Meanwhile every other locally searched Source
+    /// is searched on the Server (search-window/24). Reports may overlap; each
+    /// `LocalEngineFree` ends one `LocalEngineBusy`.
+    LocalEngineBusy {
+        /// The Source whose index is being loaded or assembled.
+        source: SourceId,
+    },
+    /// The engine finished (or gave up) the work `LocalEngineBusy` reported
+    /// for the Source. The other Sources' next Queries are searched locally again.
+    LocalEngineFree {
+        /// The Source.
+        source: SourceId,
+    },
     /// The user asked to sync a locally searched Database now (the "sync
     /// available" hint). Emits a manual `SyncSource`; ignored while syncing.
     SyncRequested {
@@ -1748,6 +1763,20 @@ struct SourceState {
     in_flight_generation: Option<u64>,
     /// A local search was started for the current Query and has not answered.
     local_in_flight: bool,
+    /// The host's engine is busy with another Source: this one is searched on
+    /// the Server for now, even when it has a Synced index.
+    engine_busy_elsewhere: bool,
+    /// The path that searched the Hits held (decided when that search started,
+    /// so a busy report cannot change how an answered search is counted).
+    held_path: SearchPath,
+    /// The generation of the last search started for this Source and not
+    /// abandoned since: a search for it has answered or is running. `pending()`
+    /// reads it so a Source whose search was abandoned counts as waiting again.
+    searched_for_generation: Option<u64>,
+    /// The generation of a local search the engine's busy report moved to the
+    /// Server: the host may still answer it, and it is taken again if the
+    /// Source goes back to Local before a Server search starts.
+    abandoned_local: Option<u64>,
     health: SourceHealth,
     storage_problem: Option<StorageProblem>,
     last_synced_age_secs: Option<u64>,
@@ -1812,7 +1841,8 @@ impl SourceState {
     /// Which search path serves it: a Server's Database whose Synced index is
     /// searched locally takes the local, as-you-type path.
     fn search_path(&self) -> SearchPath {
-        if self.searches_synced_index() || self.source.kind == SourceKind::Local {
+        let synced_here = self.searches_synced_index() && !self.engine_busy_elsewhere;
+        if synced_here || self.source.kind == SourceKind::Local {
             SearchPath::Local
         } else {
             SearchPath::Server
@@ -1912,6 +1942,9 @@ pub struct SearchWindow {
     commands: Vec<SearchWindowCommand>,
     /// The `PersistSearchLocally` set the host was last told.
     persisted_search_locally: Vec<SourceId>,
+    /// The Sources the host's local engine is loading or assembling now, one
+    /// entry per unanswered `LocalEngineBusy`.
+    engine_busy: Vec<SourceId>,
     /// The Settings page's list is open: storage figures are kept current.
     storage_list_open: bool,
     search_locally_storage: Option<StorageEstimate>,
@@ -2158,6 +2191,10 @@ impl SearchWindow {
                     elapsed: None,
                     in_flight_generation: None,
                     local_in_flight: false,
+                    engine_busy_elsewhere: false,
+                    held_path: SearchPath::Local,
+                    searched_for_generation: None,
+                    abandoned_local: None,
                     health: SourceHealth::Reachable,
                     storage_problem: None,
                     last_synced_age_secs: None,
@@ -2181,6 +2218,7 @@ impl SearchWindow {
             hits_generation: None,
             commands: Vec::new(),
             persisted_search_locally: Vec::new(),
+            engine_busy: Vec::new(),
             storage_list_open: false,
             search_locally_storage: None,
             local_started: false,
@@ -2565,6 +2603,8 @@ impl SearchWindow {
             | SearchWindowEvent::SearchLocallyRestoring { .. }
             | SearchWindowEvent::SearchLocallyRestoreEnded { .. }
             | SearchWindowEvent::LocalSearchUnavailable { .. }
+            | SearchWindowEvent::LocalEngineBusy { .. }
+            | SearchWindowEvent::LocalEngineFree { .. }
             | SearchWindowEvent::SyncRequested { .. }
             | SearchWindowEvent::SyncProgressChanged { .. }
             | SearchWindowEvent::SyncFailed { .. }) => self.handle_web(event),
@@ -2778,11 +2818,7 @@ impl SearchWindow {
                     let was_checked = self.sources[pos].checked;
                     self.sources[pos].checked = checked;
                     if !checked {
-                        self.cancel_in_flight(pos);
-                        self.sources[pos].local_in_flight = false;
-                        self.sources[pos].clear_result();
-                        self.sources[pos].refresh_pending = false;
-                        self.hits_revision += 1;
+                        self.abandon_search(pos, true);
                         self.scroll_top = 0;
                         self.new_above = 0;
                         self.prune_selection();
@@ -3530,14 +3566,14 @@ impl SearchWindow {
         // The largest cap among capped Sources: the local limit, or the Server's total.
         let cap = checked()
             .filter(|s| s.capped)
-            .map(|s| match s.search_path() {
+            .map(|s| match s.held_path {
                 SearchPath::Local => LOCAL_HIT_LIMIT as u64,
                 SearchPath::Server => s.total,
             })
             .max();
         // Local Sources count their Hits; Servers report their own total.
         let count: u64 = checked()
-            .map(|s| match s.search_path() {
+            .map(|s| match s.held_path {
                 SearchPath::Local => s.hits.len() as u64,
                 SearchPath::Server => s.total,
             })
@@ -4512,13 +4548,34 @@ impl SearchWindow {
 
     /// A Server search for the current Query is waiting to start or still running.
     fn pending(&self) -> bool {
-        let waiting = !self.server_started && self.active(SearchPath::Server).next().is_some();
+        // A Source that already searched for this Query is not waiting, whatever path it would take now.
+        let waiting = !self.server_started
+            && self
+                .active(SearchPath::Server)
+                .any(|(_, s)| s.searched_for_generation != Some(self.generation));
         // Unchecking clears both in-flight markers, so no `checked` test is needed.
         waiting
             || self
                 .sources
                 .iter()
                 .any(|s| s.in_flight_generation.is_some() || s.local_in_flight)
+    }
+
+    /// Abandons a Source's search: the running one is cancelled (a late answer
+    /// is dropped), nothing counts as searched for this Query, and the held
+    /// Hits are cleared when `clear_hits`.
+    fn abandon_search(&mut self, pos: usize, clear_hits: bool) {
+        self.cancel_in_flight(pos);
+        let state = &mut self.sources[pos];
+        state.local_in_flight = false;
+        state.searched_for_generation = None;
+        state.abandoned_local = None;
+        state.refresh_pending = false;
+        state.narrow.forget();
+        if clear_hits {
+            state.clear_result();
+            self.hits_revision += 1;
+        }
     }
 
     fn cancel_in_flight(&mut self, pos: usize) {
@@ -4547,8 +4604,10 @@ impl SearchWindow {
             return;
         }
         self.server_started = true;
+        // A Source that already searched for this Query (locally, before the engine got busy) is not searched again.
         let started: Vec<_> = self
             .active(SearchPath::Server)
+            .filter(|(_, s)| s.searched_for_generation != Some(self.generation))
             .map(|(pos, _)| pos)
             .collect();
         for pos in started {
@@ -4557,9 +4616,12 @@ impl SearchWindow {
     }
 
     fn run_local(&mut self, pos: usize) {
+        self.sources[pos].searched_for_generation = Some(self.generation);
         if self.narrowed_or_start_search(pos) {
             return;
         }
+        self.sources[pos].held_path = SearchPath::Local;
+        self.sources[pos].abandoned_local = None;
         self.sources[pos].local_in_flight = true;
         self.commands.push(SearchWindowCommand::RunLocalSearch {
             generation: self.generation,
@@ -4575,9 +4637,12 @@ impl SearchWindow {
             // Fall back to the Synced index while the Server stays unreachable.
             return self.run_local(pos);
         }
+        self.sources[pos].searched_for_generation = Some(self.generation);
         if self.narrowed_or_start_search(pos) {
             return;
         }
+        self.sources[pos].held_path = SearchPath::Server;
+        self.sources[pos].abandoned_local = None;
         self.sources[pos].in_flight_generation = Some(self.generation);
         self.sources[pos].streamed = false;
         // a re-run starts clean: neither a 429 nor a 401 of the last one

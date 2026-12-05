@@ -46,7 +46,7 @@ async function open(metered: boolean, guest = false, page: { root?: ReturnType<t
   const browserStore = page.browserStore ?? memoryStore();
   const kept = new SearchLocallyStore(browserStore, key);
   const server = fakeServer(["aa", "bb"]);
-  const service = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: server.fetch, now: () => 5_000_000 });
+  const service = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: server.fetch, now: () => 5_000_000, busy: () => {} });
   const running = new Map<number, AbortController>();
   const worker: any = { sent: [], onmessage: null, onerror: null, terminate() {}, postMessage(m: any) { void handle(service, m, (r) => queueMicrotask(() => worker.onmessage?.({ data: r })), running); } };
   const client = new LocalClient(() => worker);
@@ -262,6 +262,7 @@ describe.skipIf(!built)("another tab's sign-out, with two Sources over the real 
       start: async () => ({ state: "ready" }),
       state: { state: "ready" },
       close: () => {},
+      onBusy: () => () => {},
     } as unknown as ConstructorParameters<typeof LocalSearch>[0]["client"];
     local = new LocalSearch({
       client, wipeDirect: async () => {}, discardDirect: async () => {}, key, base: BASE, send, now: () => 5_000_000, timeZone: "UTC",

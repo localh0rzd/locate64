@@ -371,6 +371,16 @@ impl SearchWindow {
                     }
                 }
             }
+            E::LocalEngineBusy { source } => {
+                self.engine_busy.push(source);
+                self.engine_busy_changed();
+            }
+            E::LocalEngineFree { source } => {
+                if let Some(at) = self.engine_busy.iter().position(|s| *s == source) {
+                    self.engine_busy.remove(at);
+                    self.engine_busy_changed();
+                }
+            }
             E::SearchLocallyRestored { source, age_secs } => {
                 if let Some(pos) = self.toggle_pos(&source) {
                     let was = self.sources[pos].searches_synced_index();
@@ -583,22 +593,74 @@ impl SearchWindow {
     /// index: its held Hits are searched again on the other side.
     pub(super) fn search_path_changed(&mut self, pos: usize) {
         let state = &mut self.sources[pos];
-        state.narrow.forget();
-        state.refresh_pending = false;
         state.local_sync.switched_during_sync = state.local_sync.view.syncing;
         if !state.checked {
+            state.narrow.forget();
+            state.refresh_pending = false;
             return;
         }
-        self.cancel_in_flight(pos);
-        self.sources[pos].local_in_flight = false;
-        self.sources[pos].clear_result();
-        self.hits_revision += 1;
+        self.research_source(pos, true);
+    }
+
+    /// Abandons what a checked Source is searching and searches it again for
+    /// the current Query on its path now (a late answer of the abandoned
+    /// search is dropped). The held Hits are cleared when `clear_hits`. When
+    /// the phase of its new path has not started, the Source waits for it (the
+    /// Server pause is scheduled if needed).
+    fn research_source(&mut self, pos: usize, clear_hits: bool) {
+        self.abandon_search(pos, clear_hits);
         if self.is_start_panel() {
             return;
         }
         self.search_source_if_started(pos);
         if self.sources[pos].search_path() == SearchPath::Server && !self.server_started {
             self.schedule_server_pause();
+        }
+    }
+
+    /// The host's engine started or stopped loading a Synced index: every
+    /// other locally searched Source is searched on the Server while it is
+    /// busy, and locally again once it is free. A local search still waiting
+    /// behind the engine moves to the Server at once, when it can go there
+    /// (its late answer is dropped: nothing awaits it any more); held Hits stay
+    /// until the next Query. A Source that falls back to its Synced index
+    /// because its Server is unreachable keeps waiting for the engine.
+    fn engine_busy_changed(&mut self) {
+        for pos in 0..self.sources.len() {
+            let id = &self.sources[pos].source.id;
+            let busy_elsewhere = self.engine_busy.iter().any(|b| b != id);
+            let state = &mut self.sources[pos];
+            if state.engine_busy_elsewhere == busy_elsewhere {
+                continue;
+            }
+            let before = state.search_path();
+            state.engine_busy_elsewhere = busy_elsewhere;
+            if !state.checked || state.search_path() == before {
+                continue;
+            }
+            // Back to Local with the abandoned local search still the host's to
+            // answer: take it again instead of sending the same one twice.
+            if state.search_path() == SearchPath::Local
+                && state.abandoned_local == Some(self.generation)
+                && !state.is_searching()
+            {
+                state.abandoned_local = None;
+                state.local_in_flight = true;
+                state.searched_for_generation = Some(self.generation);
+                state.held_path = SearchPath::Local;
+                continue;
+            }
+            // A search under way moves only when it can go to the Server; one
+            // not started yet (or abandoned) simply starts on the new path.
+            let unsearched = state.searched_for_generation != Some(self.generation);
+            let moves = state.local_in_flight && !state.falls_back_to_synced();
+            if unsearched || moves {
+                let was_local = self.sources[pos].local_in_flight;
+                self.research_source(pos, false);
+                if was_local {
+                    self.sources[pos].abandoned_local = Some(self.generation);
+                }
+            }
         }
     }
 }

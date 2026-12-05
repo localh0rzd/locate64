@@ -1821,3 +1821,355 @@ fn a_looked_up_export_size_shows_in_the_row_and_an_unknown_one_does_not_erase_it
     let m = row(&w, &media()).search_locally.unwrap();
     assert_eq!((m.export_size, m.stored_bytes), (Some(700), Some(9)));
 }
+
+// --- a busy Worker (search-window/24) ----------------------------------
+
+/// Both Databases searched locally and synced.
+fn both_synced() -> SearchWindow {
+    let mut w = web(false);
+    for id in [media(), docs()] {
+        enable(&mut w, &id);
+        finish_sync(&mut w, &id);
+    }
+    w.drain_commands();
+    w
+}
+
+fn started_on(commands: &[Cmd]) -> Vec<String> {
+    commands
+        .iter()
+        .filter_map(|c| match c {
+            Cmd::StartServerSearch { source, .. } => Some(format!("server:{}", source.as_str())),
+            Cmd::RunLocalSearch { source, .. } => Some(format!("local:{}", source.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn while_the_worker_loads_one_source_another_local_source_is_searched_on_the_server() {
+    let mut w = both_synced();
+    w.send(Ev::LocalEngineBusy { source: media() });
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::ServerPauseElapsed { generation: 1 });
+    // The Source that is itself loading keeps its path; docs goes to the Server.
+    assert_eq!(
+        started_on(&w.drain_commands()),
+        ["local:media", "server:docs"]
+    );
+
+    w.send(Ev::LocalEngineFree { source: media() });
+    w.send(Ev::QueryChanged("txts".into()));
+    w.send(Ev::DebounceElapsed { generation: 2 });
+    assert_eq!(
+        started_on(&w.drain_commands()),
+        ["local:media", "local:docs"],
+        "free again: searched locally"
+    );
+}
+
+/// The Hits of a one-Entry index at `path` for the Query `txt`.
+fn hit(path: &str) -> Vec<locate64_core::Hit> {
+    let mut b = locate64_core::IndexBuilder::new();
+    b.add(locate64_core::Entry {
+        published_path: path.into(),
+        kind: locate64_core::EntryKind::File,
+        size: 1,
+        mtime: 1,
+        btime: None,
+        flags: Default::default(),
+    });
+    locate64_core::Index::load(b.build().unwrap())
+        .unwrap()
+        .search_with(
+            &locate64_core::Query::parse("txt").unwrap(),
+            &locate64_core::SearchContext::utc(0),
+        )
+}
+
+fn paths_of(w: &SearchWindow, source: &SourceId) -> Vec<String> {
+    w.view()
+        .rows
+        .iter()
+        .filter(|r| &r.source == source)
+        .map(|r| r.path.clone())
+        .collect()
+}
+
+fn count_status(w: &SearchWindow) -> Option<(&'static str, u64)> {
+    use locate64_core::search_window::MessageArg;
+    w.view().status.map(|m| {
+        let n = m.args.iter().find_map(|(k, v)| match (*k, v) {
+            ("count", MessageArg::Number(n)) => Some(*n),
+            _ => None,
+        });
+        (m.id, n.expect("count"))
+    })
+}
+
+#[test]
+fn a_local_search_queued_behind_the_busy_worker_moves_to_the_server_and_its_late_answer_is_dropped()
+{
+    let mut w = both_synced();
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.drain_commands();
+    w.send(Ev::LocalEngineBusy { source: media() });
+    assert_eq!(kinds(&w.drain_commands()), ["pause"]);
+    w.send(Ev::ServerPauseElapsed { generation: 1 });
+    assert_eq!(started_on(&w.drain_commands()), ["server:docs"]);
+
+    w.send(Ev::ServerPageReceived {
+        generation: 1,
+        source: docs(),
+        offset: 0,
+        hits: hit("/a.txt"),
+        total: 1,
+        capped: false,
+    });
+    w.send(Ev::ServerSearchFinished {
+        generation: 1,
+        source: docs(),
+    });
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: docs(),
+        hits: hit("/b.txt"),
+        capped: false,
+    });
+    assert_eq!(
+        paths_of(&w, &docs()),
+        ["/a.txt"],
+        "the late local answer is dropped"
+    );
+    assert_eq!(count_status(&w), None, "media still searching");
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: media(),
+        hits: vec![],
+        capped: false,
+    });
+    assert_eq!(count_status(&w), Some(("status-hit-count", 1)));
+}
+
+#[test]
+fn a_search_moved_to_the_server_keeps_the_status_away_until_it_answers() {
+    let mut w = both_synced();
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::LocalEngineBusy { source: media() });
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: media(),
+        hits: hit("/m.txt"),
+        capped: false,
+    });
+    assert_eq!(
+        count_status(&w),
+        None,
+        "docs has not even started on the Server"
+    );
+    w.send(Ev::ServerPauseElapsed { generation: 1 });
+    assert_eq!(count_status(&w), None, "docs is searching");
+}
+
+#[test]
+fn a_busy_report_between_the_query_and_the_debounce_still_searches_the_other_source() {
+    let mut w = both_synced();
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::LocalEngineBusy { source: media() });
+    assert!(
+        kinds(&w.drain_commands()).contains(&"pause"),
+        "a Server pause is scheduled for the Source that moved"
+    );
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::ServerPauseElapsed { generation: 1 });
+    let mut started = started_on(&w.drain_commands());
+    started.sort();
+    assert_eq!(started, ["local:media", "server:docs"]);
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: media(),
+        hits: hit("/m.txt"),
+        capped: false,
+    });
+    w.send(Ev::ServerPageReceived {
+        generation: 1,
+        source: docs(),
+        offset: 0,
+        hits: hit("/d.txt"),
+        total: 1,
+        capped: false,
+    });
+    w.send(Ev::ServerSearchFinished {
+        generation: 1,
+        source: docs(),
+    });
+    assert_eq!(count_status(&w), Some(("status-hit-count", 2)));
+}
+
+#[test]
+fn a_free_report_between_the_debounce_and_the_server_pause_still_searches_the_other_source() {
+    let mut w = both_synced();
+    w.send(Ev::LocalEngineBusy { source: media() });
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::LocalEngineFree { source: media() });
+    w.send(Ev::ServerPauseElapsed { generation: 1 });
+    let mut started = started_on(&w.drain_commands());
+    started.sort();
+    assert_eq!(started, ["local:docs", "local:media"]);
+    for (id, path) in [(media(), "/m.txt"), (docs(), "/d.txt")] {
+        w.send(Ev::LocalHitsReceived {
+            generation: 1,
+            source: id,
+            hits: hit(path),
+            capped: false,
+        });
+    }
+    assert_eq!(count_status(&w), Some(("status-hit-count", 2)));
+}
+
+#[test]
+fn a_busy_report_does_not_hide_the_status_of_searches_already_answered() {
+    let mut w = both_synced();
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    for id in [media(), docs()] {
+        w.send(Ev::LocalHitsReceived {
+            generation: 1,
+            source: id,
+            hits: hit("/a.txt"),
+            capped: false,
+        });
+    }
+    assert_eq!(count_status(&w), Some(("status-hit-count", 2)));
+    w.send(Ev::LocalEngineBusy { source: media() });
+    assert_eq!(count_status(&w), Some(("status-hit-count", 2)));
+    w.send(Ev::LocalEngineFree { source: media() });
+    assert_eq!(count_status(&w), Some(("status-hit-count", 2)));
+}
+
+#[test]
+fn hits_the_server_answered_while_busy_are_still_counted_by_the_servers_total_after_free() {
+    let mut w = both_synced();
+    w.send(Ev::LocalEngineBusy { source: media() });
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::ServerPauseElapsed { generation: 1 });
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: media(),
+        hits: vec![],
+        capped: false,
+    });
+    w.send(Ev::ServerPageReceived {
+        generation: 1,
+        source: docs(),
+        offset: 0,
+        hits: hit("/a.txt"),
+        total: 5,
+        capped: false,
+    });
+    w.send(Ev::ServerSearchFinished {
+        generation: 1,
+        source: docs(),
+    });
+    w.send(Ev::LocalEngineFree { source: media() });
+    assert_eq!(count_status(&w), Some(("status-hit-count", 5)));
+}
+
+#[test]
+fn an_unreachable_sources_local_search_in_flight_is_not_sent_again_when_the_worker_gets_busy() {
+    let mut w = both_synced();
+    w.send(Ev::SourceHealthChanged {
+        source: docs(),
+        health: locate64_core::search_window::SourceHealth::Unreachable,
+    });
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.drain_commands();
+    w.send(Ev::LocalEngineBusy { source: media() });
+    assert!(started_on(&w.drain_commands()).is_empty());
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: docs(),
+        hits: hit("/a.txt"),
+        capped: false,
+    });
+    assert_eq!(paths_of(&w, &docs()), ["/a.txt"]);
+}
+
+#[test]
+fn a_source_with_no_reachable_server_waits_for_the_busy_worker() {
+    let mut w = both_synced();
+    w.send(Ev::SourceHealthChanged {
+        source: docs(),
+        health: locate64_core::search_window::SourceHealth::Unreachable,
+    });
+    w.send(Ev::LocalEngineBusy { source: media() });
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::ServerPauseElapsed { generation: 1 });
+    let started = started_on(&w.drain_commands());
+    assert!(started.contains(&"local:docs".to_string()), "{started:?}");
+    assert!(!started.contains(&"server:docs".to_string()), "{started:?}");
+}
+
+/// Both Sources searched locally, media answered; docs' answer is in `docs_hits`.
+fn answered_then_busy() -> SearchWindow {
+    let mut w = both_synced();
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    for id in [media(), docs()] {
+        w.send(Ev::LocalHitsReceived {
+            generation: 1,
+            source: id,
+            hits: hit("/a.txt"),
+            capped: false,
+        });
+    }
+    w.drain_commands();
+    w.send(Ev::LocalEngineBusy { source: media() });
+    w
+}
+
+#[test]
+fn a_server_pause_that_elapses_while_busy_does_not_search_an_answered_source_again() {
+    let mut w = answered_then_busy();
+    w.send(Ev::ServerPauseElapsed { generation: 1 });
+    assert!(started_on(&w.drain_commands()).is_empty());
+    assert_eq!(paths_of(&w, &docs()), ["/a.txt"]);
+    assert_eq!(count_status(&w), Some(("status-hit-count", 2)));
+}
+
+#[test]
+fn enter_while_busy_does_not_search_an_answered_source_again() {
+    let mut w = answered_then_busy();
+    w.send(Ev::EnterPressed);
+    assert!(started_on(&w.drain_commands()).is_empty());
+    assert_eq!(paths_of(&w, &docs()), ["/a.txt"]);
+    assert_eq!(count_status(&w), Some(("status-hit-count", 2)));
+}
+
+#[test]
+fn busy_then_free_before_the_pause_keeps_the_local_search_already_sent() {
+    let mut w = both_synced();
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.drain_commands();
+    w.send(Ev::LocalEngineBusy { source: media() });
+    w.send(Ev::LocalEngineFree { source: media() });
+    assert!(
+        started_on(&w.drain_commands()).is_empty(),
+        "no second search"
+    );
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: docs(),
+        hits: hit("/a.txt"),
+        capped: false,
+    });
+    assert_eq!(paths_of(&w, &docs()), ["/a.txt"], "the first answer shows");
+}

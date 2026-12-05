@@ -138,11 +138,66 @@ describe("LocalClient", () => {
   });
 });
 
+describe("LocalClient busy reports", () => {
+  it("passes the Worker's busy and free on, and frees what is busy when the Worker dies", async () => {
+    const worker = new FakeWorker();
+    const client = new LocalClient(() => worker);
+    const seen: string[] = [];
+    client.onBusy((database, busy) => seen.push(`${busy ? "busy" : "free"} ${database}`));
+    const started = client.start();
+    worker.say({ type: "ready" });
+    await started;
+    worker.say({ type: "busy", database: "home" });
+    worker.say({ type: "free", database: "home" });
+    expect(seen).toEqual(["busy home", "free home"]);
+    worker.say({ type: "busy", database: "work" });
+    worker.onerror?.({});
+    expect(seen.slice(2)).toEqual(["busy work", "free work"]);
+  });
+
+  it("tells a listener that comes later about what is busy already", async () => {
+    const worker = new FakeWorker();
+    const client = new LocalClient(() => worker);
+    const started = client.start();
+    worker.say({ type: "ready" });
+    await started;
+    worker.say({ type: "busy", database: "home" });
+    const seen: string[] = [];
+    client.onBusy((database, busy) => seen.push(`${busy ? "busy" : "free"} ${database}`));
+    expect(seen).toEqual(["busy home"]);
+  });
+});
+
+describe("LocalSearch busy reports", () => {
+  it("tells the model when the Worker is busy with a Source and when it is free", () => {
+    const worker = new FakeWorker();
+    const client = new LocalClient(() => worker);
+    const events: ModelEvent[] = [];
+    const local = new LocalSearch({
+      client,
+      wipeDirect: async () => {},
+      discardDirect: async () => {},
+      key,
+      base: BASE,
+      send: (e) => events.push(e),
+      now: () => 5_000_000,
+      timeZone: null,
+    });
+    void client.start();
+    worker.say({ type: "busy", database: "home" });
+    worker.say({ type: "free", database: "home" });
+    expect(events).toEqual([{ LocalEngineBusy: { source: "home" } }, { LocalEngineFree: { source: "home" } }]);
+    local.close();
+    worker.say({ type: "busy", database: "home" });
+    expect(events).toHaveLength(2);
+  });
+});
+
 describe("the Worker's dispatch", () => {
   it("posts progress then one result, and nothing for a cancelled request", async () => {
     const root = newRoot();
     const server = fakeServer(["aa", "bb"]);
-    const service = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: server.fetch, now: () => 5000 });
+    const service = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: server.fetch, now: () => 5000, busy: () => {} });
     const posted: WorkerMessage[] = [];
     const running = new Map<number, AbortController>();
     await handle(service, { id: 1, op: "sync", request: { key, base: BASE, database: "home", foldedNames: false } }, (m) => posted.push(m), running);
@@ -171,7 +226,7 @@ describe("the Worker's dispatch", () => {
   });
 
   it("answers an engine failure as an error with its kind", async () => {
-    const service = new SyncService({ api: fakeApi(), root: newRoot() as never, locks: processLocks(), fetch: fakeServer([]).fetch, now: () => 1 });
+    const service = new SyncService({ api: fakeApi(), root: newRoot() as never, locks: processLocks(), fetch: fakeServer([]).fetch, now: () => 1, busy: () => {} });
     const posted: WorkerMessage[] = [];
     await handle(service, { id: 7, op: "search", request: { key, database: "none", query: "a", order: "ranked", now: 1, zone: null } }, (m) => posted.push(m), new Map());
     expect(posted).toEqual([{ id: 7, type: "error", kind: "no-index", message: { id: "sync-error-source" } }]);
@@ -181,7 +236,7 @@ describe("the Worker's dispatch", () => {
 function controllerSetup(over: Partial<LocalDeps> = {}) {
   const root = newRoot();
   const server = fakeServer(["aa", "bb"]);
-  const service = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: server.fetch, now: () => 5_000_000 });
+  const service = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: server.fetch, now: () => 5_000_000, busy: () => {} });
   const running = new Map<number, AbortController>();
   // A client wired straight to the service (no Worker): same protocol, same cancel semantics.
   const worker = new (class extends FakeWorker {
@@ -367,6 +422,7 @@ function stubClient(over: Record<string, unknown> = {}) {
     start: async () => ({ state: "ready" }),
     state: { state: "ready" },
     close: () => {},
+    onBusy: () => () => {},
     ...over,
   } as unknown as LocalDeps["client"];
 }

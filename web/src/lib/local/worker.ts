@@ -52,6 +52,7 @@ async function start(): Promise<void> {
     locks: navigator.locks ? webLocks(navigator.locks as never) : processLocks(),
     fetch: (input, init) => fetch(input, init),
     now: () => Date.now(),
+    busy: (database, busy) => post({ type: busy ? "busy" : "free", database }),
     ...(channel
       ? {
           channel: {

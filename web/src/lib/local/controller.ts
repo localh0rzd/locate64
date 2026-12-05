@@ -12,7 +12,7 @@ export type StorageProblem = "Refused" | "Evicted" | "Unavailable";
 
 /** What the page tells the controller about itself. */
 export interface LocalDeps {
-  client: Pick<LocalClient, "sync" | "restore" | "discard" | "wipe" | "stored" | "search" | "start" | "state" | "close">;
+  client: Pick<LocalClient, "sync" | "restore" | "discard" | "wipe" | "stored" | "search" | "start" | "state" | "close" | "onBusy">;
   /** Deletes the User's OPFS data without the Worker (it never started, or is gone). */
   wipeDirect(key: StoreKey): Promise<void>;
   /** Deletes one Database's OPFS data without the Worker (it failed to do it). */
@@ -82,6 +82,7 @@ export class LocalSearch {
   /** The Databases the model says are searched locally, last time it said. */
   private modelSet: string[] = [];
   private stopListening: (() => void) | null = null;
+  private stopBusy: (() => void) | null = null;
   private createdAt: number;
   /** Databases whose restore is running. */
   private restoring = new Set<string>();
@@ -98,6 +99,12 @@ export class LocalSearch {
       deps.onWipe?.((m) => {
         if (m.server === deps.key.server && m.user === deps.key.user && m.database === undefined) this.otherTabSignedOut(m.removedAt);
       }) ?? null;
+    // The model searches the other Sources on the Server while the Worker is busy with one.
+    this.stopBusy =
+      deps.client.onBusy((database, busy) => {
+        if (this.closed || this.ended) return;
+        this.deps.send(busy ? { LocalEngineBusy: { source: database } } : { LocalEngineFree: { source: database } });
+      });
   }
 
   /**
@@ -543,6 +550,7 @@ export class LocalSearch {
   close(): void {
     this.closed = true;
     this.stopListening?.();
+    this.stopBusy?.();
     for (const stop of [...this.timers]) stop();
     for (const a of this.syncs.values()) a.controller.abort();
     for (const a of this.searches.values()) a.controller.abort();
