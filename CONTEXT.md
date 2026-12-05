@@ -39,6 +39,10 @@ _Avoid_: record, item, file (when the indexed metadata is meant)
 The stored, searchable form of a Database at one Index version.
 _Avoid_: database file, cache
 
+**Local data directory**:
+The directory where `locate64 update` writes Index files and from which Local searches and the desktop GUI read them.
+_Avoid_: data dir, index dir (unqualified)
+
 **Index version**:
 An immutable snapshot identifier of an Index, produced by each update.
 _Avoid_: revision, generation, ETag
@@ -118,6 +122,10 @@ _Avoid_: daemon, host
 **Service**:
 A Server registered with the operating system's service manager (systemd or the Windows Service Control Manager), so that it starts at boot and stops with the system.
 _Avoid_: daemon, background server, system server
+
+**Server data directory**:
+The directory holding one Server's own state: its Users and settings, its Indexes, its Export cache and its TLS certificate. Separate from the Local data directory, even on the same machine; a Service merely uses a different default for it.
+_Avoid_: data dir, state dir (unqualified)
 
 **Chunk**:
 A content-addressed piece of a serialized Index (or of its Folded names).
