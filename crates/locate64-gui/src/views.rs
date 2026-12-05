@@ -199,6 +199,27 @@ pub fn tile_row_height(size: u32) -> f32 {
     size as f32 + TILE_LABEL_PX + TILE_GAP_PX
 }
 
+/// The tiles (indexes into the Hits) of the grid rows a viewport shows:
+/// `offset` is how far the grid is scrolled and `viewport` its visible height,
+/// both in px; a row shows while any part of it does.
+pub fn visible_tiles(
+    offset: f32,
+    viewport: f32,
+    size: u32,
+    columns: usize,
+    total: usize,
+) -> std::ops::Range<usize> {
+    if viewport <= 0.0 || total == 0 {
+        return 0..0;
+    }
+    let row_height = tile_row_height(size);
+    let first = (offset.max(0.0) / row_height).floor() as usize;
+    let end = ((offset.max(0.0) + viewport) / row_height).ceil() as usize;
+    let columns = columns.max(1);
+    let start = (first * columns).min(total);
+    start..(end * columns).clamp(start, total)
+}
+
 /// How many tiles fit side by side in `available_px`; at least one.
 pub fn tile_columns(available_px: f32, size: u32) -> usize {
     ((available_px / tile_cell_width(size)).floor() as usize).max(1)

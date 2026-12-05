@@ -50,6 +50,7 @@ pub mod storage;
 pub mod sync_host;
 pub mod sync_http;
 pub mod thumbnails;
+pub mod tile_thumbs;
 pub mod update_host;
 pub mod view_settings;
 pub mod views;

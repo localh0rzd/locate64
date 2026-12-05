@@ -4,11 +4,11 @@
 
 **Blocked by:** 09
 
-**Status:** ready-for-human
+**Status:** done
 
 - [x] Windows: `IShellItemImageFactory::GetImage` backend; CI smoke test on `windows-latest` returns an image for a PNG fixture or reports "unavailable" without error
 - [ ] ~~macOS: QuickLook `QLThumbnailGenerator` backend; CI smoke test on `macos-latest` returns an image for a PNG fixture or reports "unavailable" without error~~ — wontfix: macOS is out of scope (2026-12-03)
-- [ ] Manual checklist, Windows: photos, videos and PDFs on a local disk show Explorer-like thumbnails in the Thumbnails view
+- [x] Manual checklist, Windows: photos, videos and PDFs on a local disk show Explorer-like thumbnails in the Thumbnails view
 - [ ] ~~Manual checklist, macOS: photos, videos and PDFs on a local disk show Finder-like thumbnails in the Thumbnails view~~ — wontfix: macOS is out of scope (2026-12-03)
 
 ## Comments
@@ -29,3 +29,4 @@
     - The PDF shows a generic page, exactly as Explorer does on this VM, which has no PDF thumbnail handler.
   - **Thumbnails view: no thumbnails, only the OS file-type icons.** No code requests thumbnails for tiles: `present.rs` `set_tiles` builds `TilesModel` with only `icon_size`, and main.slint's tile comment says thumbnails are content-access/08. The Executor is used only by the Preview pane (`preview.rs` `media_executor`).
   - **Box:** stays unticked. Filed content-access/14 for the missing wiring.
+- 2026-12-05, orchestrator: the last Windows box is now ticked. content-access/14 connected the tiles to the Executor. In the Thumbnails view on the Windows 11 VM, the MP4, PNG and JPG show Explorer-like thumbnails, and the PDF keeps its icon, as it does in Explorer here. The macOS boxes are wontfix, so this ticket is done.

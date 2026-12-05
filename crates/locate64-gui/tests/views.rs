@@ -115,7 +115,22 @@ mod preview {
 
 mod tiles {
     use super::*;
-    use locate64_gui::views::{tile_cell, tile_columns, tile_row_height};
+    use locate64_gui::views::{tile_cell, tile_columns, tile_row_height, visible_tiles};
+
+    #[test]
+    fn the_visible_tiles_are_those_of_the_rows_in_the_viewport() {
+        let h = tile_row_height(128);
+        // top of the list: rows 0 and 1 are in view (the second only partly)
+        assert_eq!(visible_tiles(0.0, h * 1.5, 128, 4, 100), 0..8);
+        // scrolled half a row: rows 0..=2
+        assert_eq!(visible_tiles(h * 0.5, h * 2.0, 128, 4, 100), 0..12);
+        // scrolled to row 5 exactly
+        assert_eq!(visible_tiles(h * 5.0, h, 128, 4, 100), 20..24);
+        // past the end clamps, an empty viewport shows nothing
+        assert_eq!(visible_tiles(h * 24.0, h * 3.0, 128, 4, 100), 96..100);
+        assert_eq!(visible_tiles(0.0, 0.0, 128, 4, 100), 0..0);
+        assert_eq!(visible_tiles(0.0, h, 128, 4, 0), 0..0);
+    }
 
     #[test]
     fn as_many_columns_as_fit_and_at_least_one() {

@@ -68,6 +68,9 @@ export struct TileData {
     folded-name: string,
     icon: image,
     has-icon: bool,
+    /// The content thumbnail, once it arrived (content-access/14); the icon shows until then.
+    thumb: image,
+    has-thumb: bool,
 }
 
 export struct TileRowData {
@@ -676,6 +679,10 @@ export component MainWindow inherits Window {
     /// Starts as the focus area's; the grid's ListView then sets it to its
     /// own visible width (without its scrollbar), so tiles never clip.
     in-out property <length> tiles-width: fs.width;
+    /// The grid's scroll position and visible height: the host asks for the thumbnails of the tiles in view.
+    in-out property <length> tiles-content-y;
+    in-out property <length> tiles-visible-height;
+    callback tiles-scrolled();
     // Preview pane.
     in property <bool> preview-open;
     in property <length> preview-width: 360px;
@@ -1556,10 +1563,35 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
-                    // Thumbnails view: a grid of tiles (OS icons from desktop-integration/06; thumbnails are content-access/08).
+                    // Thumbnails view: a grid of tiles (OS icons from desktop-integration/06, content thumbnails from content-access/14).
                     if root.view-mode == ViewKind.thumbnails && !root.show-message && !root.show-start : ListView {
-                        init => { root.tiles-width = self.visible-width; }
+                        // The ListView owns its scroll position; the host only reads it.
+                        // (A two-way binding to a root property kept an offset the new rows
+                        // no longer reach, after the grid shrank or was recreated.)
+                        init => {
+                            root.tiles-width = self.visible-width;
+                            root.tiles-visible-height = self.visible-height;
+                            root.tiles-content-y = self.content-y;
+                            root.tiles-scrolled();
+                        }
                         changed visible-width => { root.tiles-width = self.visible-width; }
+                        changed content-y => {
+                            root.tiles-content-y = self.content-y;
+                            root.tiles-scrolled();
+                        }
+                        // Fewer or shorter rows (a new query, a smaller size, a wider grid)
+                        // leave the offset past the end: bring it back into range.
+                        changed content-height => {
+                            let lowest = Math.min(0px, self.visible-height - self.content-height);
+                            if self.content-y < lowest { self.content-y = lowest; }
+                            root.tiles-scrolled();
+                        }
+                        changed visible-height => {
+                            root.tiles-visible-height = self.visible-height;
+                            let lowest = Math.min(0px, self.visible-height - self.content-height);
+                            if self.content-y < lowest { self.content-y = lowest; }
+                            root.tiles-scrolled();
+                        }
                         for trow in root.tile-rows : HorizontalLayout {
                             height: root.tile-row-height;
                             padding-left: 10px;
@@ -1599,11 +1631,17 @@ export component MainWindow inherits Window {
                                         border-color: Pal.border;
                                         border-radius: 6px;
                                         clip: true;
-                                        FileIcon {
+                                        if !tile.has-thumb : FileIcon {
                                             icon: tile.icon;
                                             has-icon: tile.has-icon;
                                             folder: tile.folder;
                                             size: parent.height * (tile.has-icon ? 0.6 : 0.4);
+                                        }
+                                        if tile.has-thumb : Image {
+                                            source: tile.thumb;
+                                            width: parent.width;
+                                            height: parent.height;
+                                            image-fit: contain;
                                         }
                                     }
                                     HorizontalLayout {

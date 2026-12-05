@@ -35,9 +35,11 @@ use locate64_gui::startup_config::{StartupConfig, startup_config};
 use locate64_gui::storage::{
     Storage, StorageJob, StorageQueue, UserMenuResult, job_for, user_menu_action,
 };
+use locate64_gui::tile_thumbs::{TileThumbnails, make_tile, tile_jobs};
 use locate64_gui::views::{
     StopStep, confirmed_stop_event, preview_content, preview_width_px, sync_now_event,
     thumbnail_size_px, update_all_event, update_start_event, update_stop_step, user_menu_event,
+    visible_tiles,
 };
 use present::{Shown, area_of, at, cursor_byte, focus_of, hit_key, mode_of};
 use std::cell::RefCell;
@@ -89,6 +91,8 @@ struct App {
     preview_shown: Option<(HitKey, locate64_gui::preview::Target)>,
     /// Loads the Preview pane's content, one Hit at a time, newest first.
     preview: Latest<PreviewJob>,
+    /// Makes the Thumbnails view's tile thumbnails, for the tiles in view.
+    tile_thumbs: TileThumbnails,
 }
 
 /// A Preview pane content load to start.
@@ -99,6 +103,60 @@ struct PreviewJob {
 
 /// How long the focus must rest on a Hit before its content is loaded.
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(120);
+
+/// How long the tiles in view rest before their thumbnails are asked for
+/// (a fast scroll asks for the tiles it stops on).
+const TILE_THUMBNAIL_DEBOUNCE: Duration = Duration::from_millis(60);
+
+/// Starts the thread that makes the Thumbnails view's thumbnails; each answer
+/// lands on its tile. Like the Preview pane, a Server Hit is asked of its
+/// Server first, and a Hit the Server refuses or cannot answer, that a Remap
+/// rule matches, is read from its file through the thumbnail Executor.
+fn spawn_tile_thumbnails(
+    servers: Arc<ServerSearcher>,
+    media: Arc<MediaExecutor>,
+) -> TileThumbnails {
+    TileThumbnails::spawn(
+        TILE_THUMBNAIL_DEBOUNCE,
+        move |job, server_down| {
+            let server = servers.content(&job.id.hit.source);
+            make_tile(job, server.as_ref(), server_down, &|target, bucket| {
+                media_thumbnail(&media, target, bucket)
+            })
+        },
+        |result| {
+            let _ = slint::invoke_from_event_loop(move || present::store_tile_thumb(result));
+        },
+    )
+}
+
+/// Asks for the thumbnails of the tiles now in view (and for none when the
+/// Thumbnails view is not shown). UI thread.
+fn ask_for_visible_tile_thumbnails(ui: &MainWindow) {
+    let jobs = if ui.get_view_mode() == ViewKind::Thumbnails {
+        let rows = shown(|s| s.rows.clone());
+        let visible = visible_tiles(
+            -ui.get_tiles_content_y(),
+            ui.get_tiles_visible_height(),
+            ui.get_thumb_size() as u32,
+            ui.get_tile_columns() as usize,
+            rows.len(),
+        );
+        tile_jobs(
+            &rows,
+            visible,
+            present::tile_thumbs_bucket(),
+            &present::tile_thumb_known,
+        )
+    } else {
+        Vec::new()
+    };
+    APP.with(|app| {
+        if let Some(app) = app.borrow().as_ref() {
+            app.tile_thumbs.want(jobs);
+        }
+    });
+}
 
 /// Starts the thread that loads the Preview pane's content: local files, or
 /// the Server's preview and thumbnail endpoints.
@@ -461,6 +519,7 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
     }) = rendered
     {
         present::render(&ui, view, &shown, push, chips_changed, effects.highlight);
+        ask_for_visible_tile_thumbnails(&ui);
         stop_app::dismiss_if_over(&shown.sidebar);
         apply_effects(&ui, effects);
         if preview_changed {
@@ -1077,6 +1136,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                 locate64_core::default_thumbnail_cache_dir()
                     .unwrap_or_else(|| std::env::temp_dir().join("locate64-thumbnails")),
             ));
+            let tile_thumbs = spawn_tile_thumbnails(servers.clone(), media.clone());
             let preview = spawn_preview_loader(servers.clone(), media);
             APP.with(|app| {
                 *app.borrow_mut() = Some(App {
@@ -1099,6 +1159,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                     shell_anchor: None,
                     preview_shown: None,
                     preview,
+                    tile_thumbs,
                 })
             });
             ui.on_source_toggled(|source, checked| {
@@ -1281,6 +1342,11 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                     size,
                 )));
             });
+            ui.on_tiles_scrolled(|| {
+                if let Some(ui) = current_ui() {
+                    ask_for_visible_tile_thumbnails(&ui);
+                }
+            });
             ui.on_list_width_changed(|_| {
                 if let Some(ui) = current_ui() {
                     present::set_column_widths(&ui);
@@ -1293,6 +1359,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                 }
                 let (rows, focused) = shown(|s| (s.rows.clone(), s.focused.clone()));
                 present::set_tiles(&ui, &rows, focused, ui.get_thumb_size() as u32);
+                ask_for_visible_tile_thumbnails(&ui);
             });
             ui.on_saved_chosen(|i| {
                 if let Some(key) = shown(|s| nth(&s.saved, i)) {

@@ -24,10 +24,12 @@ use locate64_gui::render::{
     has_sort_reset, header_cells, new_above_text, row_view, status_line,
 };
 use locate64_gui::rows::strings;
+use locate64_gui::tile_thumbs::{Answer, TileKey, TileResult, TileStore};
 use locate64_gui::views::{
     PreviewContentCell, PreviewKind, SavedLine, preview_cell, save_target_labels, saved_keys,
     saved_lines, start_cells, tile_cell, tile_columns, tile_row_height,
 };
+use slint::ComponentHandle as _;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -104,6 +106,16 @@ struct TilesModel {
     focused: Option<HitKey>,
 }
 
+impl TilesModel {
+    /// The tile of `key` has a new thumbnail: its grid row redraws.
+    fn tile_changed(&self, key: &TileKey) {
+        let at = self.rows.iter().position(|row| key.matches(row));
+        if let Some(at) = at {
+            self.notify.row_changed(at / self.columns.max(1));
+        }
+    }
+}
+
 impl slint::Model for TilesModel {
     type Data = TileRowData;
 
@@ -120,7 +132,10 @@ impl slint::Model for TilesModel {
             .map(|row| {
                 let tile = tile_cell(row, self.focused.as_ref());
                 let icon = row_icon(row, self.icon_size);
+                let thumb = tile_thumb(&TileKey::of(row));
                 TileData {
+                    has_thumb: thumb.is_some(),
+                    thumb: thumb.unwrap_or_default(),
                     has_icon: icon.is_some(),
                     icon: icon.unwrap_or_default(),
                     name_segments: runs(tile.name_segments),
@@ -171,6 +186,62 @@ pub fn install_icons(local_sources: Vec<SourceId>, wake: impl Fn() + Send + Sync
         images: RefCell::default(),
     };
     ICONS.with(|i| *i.borrow_mut() = Some(Rc::new(view)));
+}
+
+/// The most bytes of thumbnail pixels the tiles keep.
+const TILE_THUMBS_BYTES: u64 = 64 << 20;
+/// The most answers (images and refusals) the tiles keep.
+const TILE_THUMBS_KEPT: usize = 4096;
+
+thread_local! {
+    static TILE_THUMBS: RefCell<TileStore<slint::Image>> =
+        RefCell::new(TileStore::new(TILE_THUMBS_BYTES, TILE_THUMBS_KEPT));
+}
+
+fn tile_thumb(key: &TileKey) -> Option<slint::Image> {
+    TILE_THUMBS.with(|t| t.borrow_mut().get(key).cloned())
+}
+
+/// Whether the tile of `key` has its answer already. UI thread.
+pub fn tile_thumb_known(key: &TileKey) -> bool {
+    TILE_THUMBS.with(|t| t.borrow().contains(key))
+}
+
+/// The size the tile thumbnails are wanted at. UI thread.
+pub fn tile_thumbs_bucket() -> u32 {
+    TILE_THUMBS.with(|t| t.borrow().bucket())
+}
+
+/// A thumbnail answer arrived: the tile of its Hit shows the image, or keeps
+/// its icon for `None`. An answer made for another size is dropped. UI thread.
+pub fn store_tile_thumb(result: TileResult) {
+    let TileResult {
+        key,
+        bucket,
+        answer,
+    } = result;
+    let (image, cost) = match answer {
+        // not a final answer: nothing is kept, the tile is asked for again
+        Answer::Unreachable => return,
+        Answer::NoThumbnail => (None, 0),
+        Answer::Image(p) => (
+            Some(slint::Image::from_rgba8(slint::SharedPixelBuffer::<
+                slint::Rgba8Pixel,
+            >::clone_from_slice(
+                &p.rgba, p.width, p.height
+            ))),
+            u64::from(p.width) * u64::from(p.height) * 4,
+        ),
+    };
+    let arrived = image.is_some();
+    let kept = TILE_THUMBS.with(|t| t.borrow_mut().insert(key.clone(), bucket, image, cost));
+    if kept && arrived {
+        TILES_MODEL.with(|m| {
+            if let Some(m) = m.borrow().as_ref() {
+                m.tile_changed(&key);
+            }
+        });
+    }
 }
 
 /// The shown rows and tiles read their icons again. UI thread.
@@ -409,6 +480,13 @@ fn sidebar_data(
 
 /// Shows the grid of the Thumbnails view for the window's current width.
 pub fn set_tiles(ui: &MainWindow, rows: &Rc<Vec<Row>>, focused: Option<HitKey>, size: u32) {
+    // A new size makes the thumbnails again, at the bucket that holds the tile in physical pixels.
+    TILE_THUMBS.with(|t| {
+        t.borrow_mut()
+            .set_bucket(locate64_core::thumbnail_bucket_for(
+                (size as f32 * ui.window().scale_factor()).ceil() as u32,
+            ))
+    });
     let columns = tile_columns(ui.get_tiles_width(), size);
     ui.set_tile_columns(columns as i32);
     let model = Rc::new(TilesModel {
