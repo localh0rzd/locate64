@@ -10,7 +10,7 @@
 - [ ] Platform input is forwarded only as model events; no sorting, chip or enablement logic in Slint code
 - [ ] Virtualised results scroll smoothly at 1M Hits
 - [ ] Light/dark follows the OS with an override; English and German both render
-- [ ] Manual smoke check of the keyboard model on Windows and Linux (macOS: wontfix, out of scope 2026-12-03)
+- [x] Manual smoke check of the keyboard model on Windows and Linux (macOS: wontfix, out of scope 2026-12-03)
 
 ## Comments
 
@@ -67,3 +67,11 @@
   - **1M Hits:** smooth scrolling at 1M Hits has not been measured.
   - **German:** there are no Fluent catalogs for German yet, so "English and German both render" is not possible.
   - **Linux:** the keyboard smoke check needs a Linux machine. The Windows keyboard path was used heavily by hand on 2026-12-04 (arrows, Shift+arrows, Return, Shift+F10, Escape) and works.
+
+- 2026-12-05, orchestrator: Linux hand check. Debug build at `1904384` in a private headless gnome-shell, with the GUI on a nested Xwayland and driven by xdotool. Two local Databases: this repo, and a fixture of 1,000,002 empty files.
+  - **Keyboard (Linux box):** typing into the Query works. Down from the Query moves into the results, Shift+Down extends the selection, Up collapses it to one Hit, Shift+F10 opens the context menu under the selected row, and Escape closes it. Return was not pressed, because it would open a file on the desktop. Home, End, PageUp and PageDown do nothing; the model has no such keys (already listed as not done in search-window/12). The Linux half of the box passes apart from that; Windows was checked on 2026-12-04. Box ticked.
+  - **Found:** extending the selection quickly with Shift+Down leaves an existing file marked "cannot be reached", so Open, Open folder and Open with stay disabled. Filed as search-window/26.
+  - **1M Hits:** still not measurable locally. Local search stops at 10,000 Hits per Source (`LOCAL_HIT_LIMIT`), so the Query `file` over the 1M fixture showed "10k+ Hits — refine your Query". At 10k Hits, wheel scrolling and a scrollbar drag to the end rendered the rows at once, with no blank rows. 1M Hits needs a Server Source; the box stays open.
+  - **Theme:** "Dark" in Settings restyles both open windows at once and writes `theme = "dark"`. Following the OS theme could not be checked in the headless session (no desktop portal; the log says it is not following the OS theme).
+  - **German:** Settings offers Deutsch and writes `language = "de"`, but every string stays English, because there are no Fluent catalogs. No ticket covers the catalogs yet. The box stays open.
+  - **Correction:** the ☀-looking button at the right of the toolbar is the Settings button (a gear), not a theme toggle. The theme override lives in Settings › Appearance.
