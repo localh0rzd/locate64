@@ -18,7 +18,7 @@ Either route the Server answer through `decide` / the Executor's `Backends::serv
 
 **Blocked by:** none (content-access/08, /10 and /14 are done)
 
-**Status:** needs-triage
+**Status:** ready-for-agent
 
 - [ ] Thumbnails view: a remapped Server Hit whose Server grants `content` but has no thumbnail keeps its icon, and its local file is not read
 - [ ] Preview pane: the same Hit shows the pane's notice, and its local file is not read
@@ -29,3 +29,5 @@ Either route the Server answer through `decide` / the Executor's `Backends::serv
 ## Comments
 
 - 2026-12-05, orchestrator: found in content-access/14's second review. The tiles copied the Preview pane's Server-first-then-local order, so the gap is in both. The ticket names that order as "the same backend the Preview pane already uses", so it was not fixed there.
+
+- 2026-12-05, triage (maintainer decisions): an unreachable Server keeps today's local fallback for a remapped Hit (the `content` grant is unknown then). Only the Server's "granted, nothing to show" answer (204 from the thumbnail and preview endpoints) stops the local read; 403 `no_content_permission` keeps the 08 Remap policy. Confirmed in the code: `ServerClient::thumbnail` (`crates/locate64-gui/src/server.rs`) maps every non-200 status to `Ok(None)`, so it has to return the three outcomes separately (e.g. an enum: image, granted-but-none, refused), and the Server answers 204 (`content.rs`) vs 403 (`error.rs` `no_content_permission`). One shared decision function for `preview.rs` `body_of` and `tile_thumbs.rs` `make_tile`.
