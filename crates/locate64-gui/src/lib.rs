@@ -56,6 +56,7 @@ pub mod view_settings;
 pub mod views;
 #[cfg(windows)]
 mod win32;
+pub mod window_placement;
 #[cfg(unix)]
 mod xdg;
 

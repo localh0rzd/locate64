@@ -122,7 +122,7 @@ fn show_host_events(
                 handlers,
                 can_choose_other,
             } => {
-                if let Err(e) = ask_handler(*id, handlers, *can_choose_other, answers.clone()) {
+                if let Err(e) = ask_handler(*id, handlers, *can_choose_other, answers.clone(), ui) {
                     let _ = answers.send(WorkerMsg::OpenWithAnswer {
                         id: *id,
                         choice: HandlerChoice::Cancel,
@@ -131,7 +131,7 @@ fn show_host_events(
                 }
             }
             HostEvent::ConfirmOpen { id, count } => {
-                if let Err(e) = ask_open_many(*id, *count, answers.clone()) {
+                if let Err(e) = ask_open_many(*id, *count, answers.clone(), ui) {
                     // Without a dialog the safe answer is no.
                     let _ = answers.send(WorkerMsg::OpenAnswer {
                         id: *id,
@@ -164,6 +164,7 @@ fn ask_open_many(
     id: u64,
     count: usize,
     answers: mpsc::Sender<WorkerMsg>,
+    ui: &slint::Weak<MainWindow>,
 ) -> Result<(), slint::PlatformError> {
     close_dialog();
     let window = ConfirmWindow::new()?;
@@ -192,6 +193,7 @@ fn ask_open_many(
         slint::CloseRequestResponse::HideWindow
     });
     window.show()?;
+    place_over(&window, ui);
     // The window needs a strong handle while it is open.
     DIALOG.with(|d| {
         *d.borrow_mut() = Some(OpenDialog {
@@ -209,6 +211,7 @@ fn ask_handler(
     handlers: &[Handler],
     can_choose_other: bool,
     answers: mpsc::Sender<WorkerMsg>,
+    ui: &slint::Weak<MainWindow>,
 ) -> Result<(), slint::PlatformError> {
     close_dialog();
     let window = OpenWithWindow::new()?;
@@ -255,6 +258,7 @@ fn ask_handler(
         slint::CloseRequestResponse::HideWindow
     });
     window.show()?;
+    place_over(&window, ui);
     DIALOG.with(|d| {
         *d.borrow_mut() = Some(OpenDialog {
             window: DialogWindow::OpenWith(window),
@@ -262,4 +266,54 @@ fn ask_handler(
         })
     });
     Ok(())
+}
+
+/// How many times [`place_over`] looks for the dialog's OS window, 10 ms apart.
+const PLACE_ATTEMPTS: u32 = 50;
+
+/// Centres the just-shown dialog over the search window and brings it to the
+/// front with keyboard focus. The OS window of a dialog only exists a few
+/// event-loop turns after `show()`, so this retries (up to
+/// [`PLACE_ATTEMPTS`] times) until it does; a later improvement could take
+/// the window from the winit backend's `winit_window()` instead.
+///
+/// Best effort. A search window that is gone still gets the dialog in front,
+/// just not moved. A move between monitors of different scale factors may
+/// land a few pixels off. Off Windows the outer rectangle mixes Slint's outer
+/// position with its inner size, and on Wayland the position is meaningless.
+fn place_over<C: ComponentHandle + 'static>(dialog: &C, ui: &slint::Weak<MainWindow>) {
+    place_over_attempt(dialog.as_weak(), ui.clone(), PLACE_ATTEMPTS);
+}
+
+fn place_over_attempt<C: ComponentHandle + 'static>(
+    dialog: slint::Weak<C>,
+    ui: slint::Weak<MainWindow>,
+    attempts_left: u32,
+) {
+    // A real Timer, not the crate's `Clock`: this waits on a real OS window,
+    // which no manual clock can advance.
+    slint::Timer::single_shot(std::time::Duration::from_millis(10), move || {
+        let Some(window) = dialog.upgrade() else {
+            return;
+        };
+        // Answered or closed meanwhile: never move or activate it.
+        if !window.window().is_visible() {
+            return;
+        }
+        let main = ui.upgrade();
+        let ready = locate64_gui::window_placement::centre_over(
+            window.window(),
+            main.as_ref().map(|m| m.window()),
+        );
+        if ready {
+            return;
+        }
+        if attempts_left > 1 {
+            place_over_attempt(dialog, ui, attempts_left - 1);
+        } else {
+            eprintln!(
+                "locate64-gui: the dialog's window never appeared; it stays where the OS put it"
+            );
+        }
+    });
 }

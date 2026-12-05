@@ -45,4 +45,5 @@ mod tile_thumbs;
 mod update_host;
 mod view_settings;
 mod views;
+mod window_placement;
 mod windows_subsystem;
