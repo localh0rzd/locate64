@@ -222,6 +222,10 @@ cargo build --release -p locate64-cli     # the locate64 binary (CLI + Server)
 cargo build --release -p locate64-gui     # the desktop app
 ```
 
+To build all three for release in the right order, run
+`scripts/build-release.sh`. `scripts/build-web.sh`, `scripts/build-server.sh`
+and `scripts/build-gui.sh` build one part each.
+
 ### The web app
 
 The web app is not deployed on its own. It is a Svelte + WASM bundle that the

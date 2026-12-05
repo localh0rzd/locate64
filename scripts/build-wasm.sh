@@ -9,13 +9,18 @@
 # Needs the wasm32-unknown-unknown target (`rustup target add ...`) and the
 # wasm-bindgen CLI at exactly the version in Cargo.lock:
 #   cargo install wasm-bindgen-cli --version 0.2.130 --locked
-# Set WASM_BINDGEN to use a CLI that is not on PATH. Cargo honours
+# A CLI that is neither on PATH nor in Cargo's bin needs WASM_BINDGEN. Cargo honours
 # CARGO_TARGET_DIR / CARGO_BUILD_BUILD_DIR as usual.
 set -eu
 cd "$(dirname "$0")/.."
 
 wanted=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;q}' Cargo.lock)
 cli=${WASM_BINDGEN:-wasm-bindgen}
+# `cargo install` puts it here, which is not on every PATH.
+cargo_cli=${CARGO_HOME:-$HOME/.cargo}/bin/wasm-bindgen
+if [ -z "${WASM_BINDGEN:-}" ] && ! command -v "$cli" >/dev/null 2>&1 && [ -x "$cargo_cli" ]; then
+    cli=$cargo_cli
+fi
 if ! command -v "$cli" >/dev/null 2>&1; then
     echo "build-wasm: wasm-bindgen CLI not found; run: cargo install wasm-bindgen-cli --version $wanted --locked" >&2
     exit 1
