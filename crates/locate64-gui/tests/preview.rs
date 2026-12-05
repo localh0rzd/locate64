@@ -47,9 +47,17 @@ impl FakeServer {
             BytesResponse {
                 status,
                 etag: None,
+                retry_after: None,
                 body,
             },
         ));
+        self
+    }
+    fn thumbnail_answer(&self, response: BytesResponse) -> &Self {
+        self.bytes
+            .lock()
+            .unwrap()
+            .push(("/api/v1/databases/media/thumbnail".into(), response));
         self
     }
     fn seen(&self) -> Vec<String> {
@@ -520,6 +528,158 @@ mod server_hits {
             panic!("text");
         };
         assert_eq!(text, "from the server");
+    }
+
+    /// The pane's body for `t` with a count of the local media thumbnails made
+    /// (a local read of the pdf fixture makes one).
+    fn counted_body(t: &Target, fake: &FakeServer) -> (Body, u32) {
+        let reads = std::cell::Cell::new(0);
+        let body = body_of(t, Some(&content(fake)), &Limits::default(), &|_| {
+            reads.set(reads.get() + 1);
+            None
+        });
+        (body, reads.get())
+    }
+
+    #[test]
+    fn a_remapped_hit_whose_server_grants_content_but_has_no_thumbnail_is_not_read_locally() {
+        let dir = fixtures();
+        let t = remapped_hit(dir.path(), "paper.pdf");
+        let pdf = FakeServer::default();
+        pdf.preview(200, json!({"kind": "pdf", "content_url": "/x"}));
+        pdf.thumbnail(204, vec![]);
+        assert_eq!(
+            counted_body(&t, &pdf),
+            (
+                Body::Media {
+                    kind: MediaKind::Pdf,
+                    thumbnail: None
+                },
+                0
+            )
+        );
+        // an image's local read is not counted by `media_thumbnail`: the notice
+        // (not the local image) is the guard
+        let image = FakeServer::default();
+        image.preview(200, json!({"kind": "image", "content_url": "/x"}));
+        image.thumbnail(204, vec![]);
+        let t = remapped_hit(dir.path(), "photo.png");
+        assert_eq!(
+            counted_body(&t, &image),
+            (Body::Notice(Notice::ImageUnreadable), 0)
+        );
+    }
+
+    #[test]
+    fn a_remapped_hit_whose_thumbnail_is_refused_reads_its_file() {
+        let dir = fixtures();
+        let fake = FakeServer::default();
+        fake.preview(200, json!({"kind": "pdf", "content_url": "/x"}));
+        fake.thumbnail(403, vec![]);
+        let t = remapped_hit(dir.path(), "paper.pdf");
+        let (_, reads) = counted_body(&t, &fake);
+        assert_eq!(reads, 1);
+        // an image: the local read is not counted, the body is the guard
+        let image = FakeServer::default();
+        image.preview(200, json!({"kind": "image", "content_url": "/x"}));
+        image.thumbnail(403, vec![]);
+        let t = remapped_hit(dir.path(), "photo.png");
+        assert_eq!(
+            server_body(&t, &image),
+            local_body(&local(dir.path(), "photo.png"))
+        );
+    }
+
+    #[test]
+    fn a_server_error_on_the_thumbnail_leaves_the_remapped_file_to_the_pane() {
+        let dir = fixtures();
+        for status in [500, 429, 404] {
+            let fake = FakeServer::default();
+            fake.preview(200, json!({"kind": "pdf", "content_url": "/x"}));
+            fake.thumbnail(status, vec![]);
+            let t = remapped_hit(dir.path(), "paper.pdf");
+            assert_eq!(counted_body(&t, &fake).1, 1, "{status}");
+        }
+        for status in [500, 429] {
+            let fake = FakeServer::default();
+            fake.preview(200, json!({"kind": "image", "content_url": "/x"}));
+            fake.thumbnail(status, vec![]);
+            let t = remapped_hit(dir.path(), "photo.png");
+            assert_eq!(
+                server_body(&t, &fake),
+                local_body(&local(dir.path(), "photo.png")),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_429_on_the_thumbnail_keeps_the_servers_retry_after() {
+        let dir = fixtures();
+        let t = server_hit(dir.path(), "photo.png");
+        let fake = FakeServer::default();
+        fake.preview(200, json!({"kind": "image", "content_url": "/x"}));
+        fake.thumbnail_answer(BytesResponse {
+            status: 429,
+            etag: None,
+            retry_after: Some(7),
+            body: vec![],
+        });
+        assert_eq!(
+            server_body(&t, &fake),
+            Body::Notice(Notice::RateLimited { seconds: 7 })
+        );
+    }
+
+    #[test]
+    fn a_remapped_hit_whose_preview_fails_reads_its_file_before_any_notice() {
+        let dir = fixtures();
+        let t = remapped_hit(dir.path(), "notes.txt");
+        let expected = local_body(&local(dir.path(), "notes.txt"));
+        for (status, body) in [
+            (401, json!({"code": "unauthorized"})),
+            (404, json!({"code": "not_found"})),
+            (404, json!({"code": "file_missing"})),
+            (429, json!({"code": "rate_limited"})),
+            (500, json!({"code": "internal"})),
+        ] {
+            let fake = FakeServer::default();
+            fake.preview(status, body);
+            assert_eq!(server_body(&t, &fake), expected, "{status}");
+        }
+    }
+
+    #[test]
+    fn a_server_error_on_an_images_thumbnail_is_not_a_missing_permission() {
+        let dir = fixtures();
+        let t = server_hit(dir.path(), "photo.png");
+        for (status, notice) in [
+            (500, Notice::Unavailable),
+            (404, Notice::Unavailable),
+            (401, Notice::SignInAgain),
+            (429, Notice::RateLimited { seconds: 1 }),
+            (403, Notice::NoContentPermission),
+        ] {
+            let fake = FakeServer::default();
+            fake.preview(200, json!({"kind": "image", "content_url": "/x"}));
+            fake.thumbnail(status, vec![]);
+            assert_eq!(server_body(&t, &fake), Body::Notice(notice), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_remapped_hit_whose_server_is_unreachable_reads_its_file_once() {
+        let dir = fixtures();
+        let t = remapped_hit(dir.path(), "paper.pdf");
+        let (body, reads) = counted_body(&t, &FakeServer::default());
+        assert_eq!(
+            body,
+            Body::Media {
+                kind: MediaKind::Pdf,
+                thumbnail: None
+            }
+        );
+        assert_eq!(reads, 1);
     }
 
     #[test]

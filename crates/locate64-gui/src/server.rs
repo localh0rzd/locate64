@@ -116,6 +116,10 @@ pub fn session_cookie<'a>(set_cookies: impl IntoIterator<Item = &'a str>) -> Opt
         .map(str::to_string)
 }
 
+/// The transport's error for an answer over the request's size limit: the
+/// Server did answer.
+pub const ANSWER_TOO_LARGE: &str = "the Server's answer is too large";
+
 /// Time allowed to list a Server's Databases at startup.
 pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time allowed for one Saved search request.
@@ -150,6 +154,8 @@ pub struct BytesResponse {
     pub status: u16,
     /// The `ETag` header, if the answer has one.
     pub etag: Option<String>,
+    /// The `Retry-After` of the answer, in whole seconds, if it has one.
+    pub retry_after: Option<u64>,
     pub body: Vec<u8>,
 }
 
@@ -365,7 +371,7 @@ impl Transport for HttpTransport {
             .timeout(request.timeout)
             .send()
             .map_err(|e| e.to_string())?;
-        let status = response.status().as_u16();
+        let (status, _, retry_after) = response_meta(response.status(), response.headers());
         let etag = response
             .headers()
             .get(reqwest::header::ETAG)
@@ -375,15 +381,20 @@ impl Transport for HttpTransport {
         // limit rather than cut it short
         let limit = request.max_body;
         if response.content_length().is_some_and(|n| n > limit) {
-            return Err("the Server's answer is too large".to_string());
+            return Err(ANSWER_TOO_LARGE.to_string());
         }
         let mut body = Vec::new();
         std::io::Read::read_to_end(&mut std::io::Read::take(response, limit + 1), &mut body)
             .map_err(|e| e.to_string())?;
         if body.len() as u64 > limit {
-            return Err("the Server's answer is too large".to_string());
+            return Err(ANSWER_TOO_LARGE.to_string());
         }
-        Ok(BytesResponse { status, etag, body })
+        Ok(BytesResponse {
+            status,
+            etag,
+            retry_after,
+            body,
+        })
     }
 
     fn send_streaming(
@@ -527,30 +538,90 @@ impl<'a> ServerContent<'a> {
             .map_err(|e| e.to_string())
     }
 
-    /// The preview descriptor of the Entry at Published path `path`.
-    pub fn preview(&self, path: &str) -> Result<Response, String> {
-        let request = Request::new(
-            Method::Get,
-            self.url_for("preview", &[("path", path)])?,
-            CONTENT_TIMEOUT,
-        )
-        .bearer(&self.token);
-        self.transport.send(&request)
+    /// The Server's preview descriptor of the Entry at Published path `path`.
+    pub fn preview(&self, path: &str) -> PreviewAnswer {
+        let url = match self.url_for("preview", &[("path", path)]) {
+            Ok(url) => url,
+            Err(_) => return PreviewAnswer::Unreachable,
+        };
+        let request = Request::new(Method::Get, url, CONTENT_TIMEOUT).bearer(&self.token);
+        match self.transport.send(&request) {
+            Err(_) => PreviewAnswer::Unreachable,
+            Ok(response) => {
+                let code = response.body["code"].as_str();
+                match (response.status, code) {
+                    (200, _) => PreviewAnswer::Descriptor(response.body),
+                    (403, Some("no_content_permission")) => PreviewAnswer::Refused,
+                    (404, Some("file_missing")) => PreviewAnswer::FileMissing,
+                    (status, _) => PreviewAnswer::Failed(Failure {
+                        status,
+                        retry_after: response.retry_after,
+                    }),
+                }
+            }
+        }
     }
 
-    /// The Server's thumbnail of `path` for size bucket `size`; `Ok(None)`
-    /// when it has none.
-    pub fn thumbnail(&self, path: &str, size: u32) -> Result<Option<Vec<u8>>, String> {
+    /// The Server's thumbnail of `path` for size bucket `size`.
+    pub fn thumbnail(&self, path: &str, size: u32) -> ThumbnailAnswer {
         let size = size.to_string();
-        let request = Request::new(
-            Method::Get,
-            self.url_for("thumbnail", &[("path", path), ("size", &size)])?,
-            CONTENT_TIMEOUT,
-        )
-        .bearer(&self.token);
-        let response = self.transport.send_bytes(&request)?;
-        Ok((response.status == 200 && !response.body.is_empty()).then_some(response.body))
+        let url = match self.url_for("thumbnail", &[("path", path), ("size", &size)]) {
+            Ok(url) => url,
+            Err(_) => return ThumbnailAnswer::Unreachable,
+        };
+        let request = Request::new(Method::Get, url, CONTENT_TIMEOUT).bearer(&self.token);
+        match self.transport.send_bytes(&request) {
+            // the Server served it, too big to take: no local read either
+            Err(e) if e == ANSWER_TOO_LARGE => ThumbnailAnswer::GrantedNothing,
+            Err(_) => ThumbnailAnswer::Unreachable,
+            Ok(response) => match response.status {
+                200 if !response.body.is_empty() => ThumbnailAnswer::Image(response.body),
+                200 | 204 => ThumbnailAnswer::GrantedNothing,
+                403 => ThumbnailAnswer::Refused,
+                status => ThumbnailAnswer::Failed(Failure {
+                    status,
+                    retry_after: response.retry_after,
+                }),
+            },
+        }
     }
+}
+
+/// An answer of a content endpoint that says nothing about the `content`
+/// grant (401, 404, 429, 5xx ...).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub status: u16,
+    /// The `Retry-After` of the answer, in whole seconds, if it has one.
+    pub retry_after: Option<u64>,
+}
+
+/// What a Server's preview endpoint said (content-access/15).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PreviewAnswer {
+    /// 200: the descriptor.
+    Descriptor(Value),
+    /// 403 `no_content_permission`.
+    Refused,
+    /// 404 `file_missing`.
+    FileMissing,
+    Failed(Failure),
+    /// No answer at all.
+    Unreachable,
+}
+
+/// What a Server's thumbnail endpoint said (content-access/15).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThumbnailAnswer {
+    Image(Vec<u8>),
+    /// The `content` Permission is granted but there is no thumbnail (204).
+    GrantedNothing,
+    /// No `content` Permission (403).
+    Refused,
+    /// Any other status: no verdict on the grant.
+    Failed(Failure),
+    /// No answer at all.
+    Unreachable,
 }
 
 /// Searches the Databases of the configured Servers.

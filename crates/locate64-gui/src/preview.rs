@@ -7,10 +7,10 @@
 //!
 //! Everything here blocks (files, HTTP): call from a worker thread.
 
-use crate::server::ServerContent;
+use crate::server::{Failure, PreviewAnswer, ServerContent, ThumbnailAnswer};
 use crate::thumbnails::{
-    Backends, Executor, FsKindProbe, Image, OsBackends, OsThumbnailer, Outcome, Request, Source,
-    SystemFsProbe, ThumbnailSettings,
+    Asked, Backends, Executor, FsKindProbe, Image, OsBackends, OsThumbnailer, Outcome, Request,
+    Source, SystemFsProbe, ThumbnailSettings,
 };
 use locate64_core::EntryKind;
 use locate64_core::content::{
@@ -153,16 +153,13 @@ pub fn body_of(
         (SourceKind::Local, Some(path)) => local(path),
         (SourceKind::Local, None) => Body::Notice(Notice::Unavailable),
         (SourceKind::Server, local_path) => {
-            let asked = server.map(|server| server_body(server, &target.published_path));
-            match (asked, local_path) {
-                // refused or unreachable: a remapped Hit still has its file
-                (
-                    Some(Body::Notice(Notice::NoContentPermission | Notice::Unavailable)) | None,
-                    Some(path),
-                ) => local(path),
-                (Some(body), _) => body,
-                // no connection to ask and nothing local: the Permission is unknown
-                (None, None) => Body::Notice(Notice::Unavailable),
+            let (body, asked) = server
+                .map(|server| server_body(server, &target.published_path))
+                .unwrap_or((Body::Notice(Notice::Unavailable), Asked::Unknown));
+            match local_path {
+                // refused or no verdict: a remapped Hit still has its file
+                Some(path) if asked.allows_local_read() => local(path),
+                _ => body,
             }
         }
     }
@@ -248,34 +245,52 @@ fn local_body(
     }
 }
 
-fn server_body(server: &ServerContent<'_>, path: &str) -> Body {
-    let Ok(response) = server.preview(path) else {
-        return Body::Notice(Notice::Unavailable);
-    };
-    let d = &response.body;
-    match (response.status, d["code"].as_str()) {
-        (200, _) => {}
-        (403, Some("no_content_permission")) => return Body::Notice(Notice::NoContentPermission),
-        (404, Some("file_missing")) => return Body::Notice(Notice::FileMissing),
-        (401, _) => return Body::Notice(Notice::SignInAgain),
-        (429, _) => {
-            return Body::Notice(Notice::RateLimited {
-                seconds: response.retry_after.unwrap_or(1).max(1),
-            });
-        }
-        _ => return Body::Notice(Notice::Unavailable),
+/// The notice for an answer that says nothing about the grant, for both
+/// endpoints: 401 asks to sign in, 429 says when to try again.
+fn failure_notice(failure: Failure) -> Notice {
+    match failure.status {
+        401 => Notice::SignInAgain,
+        429 => Notice::RateLimited {
+            seconds: failure.retry_after.unwrap_or(1).max(1),
+        },
+        _ => Notice::Unavailable,
     }
-    let media = |kind| Body::Media {
-        kind,
-        thumbnail: server.thumbnail(path, PREVIEW_BUCKET).ok().flatten(),
+}
+
+/// The pane's body for a Server Hit, and what the Server's answers said
+/// about the `content` grant (the answers are classified in `server.rs`;
+/// here they become bodies).
+fn server_body(server: &ServerContent<'_>, path: &str) -> (Body, Asked) {
+    let notice = |notice, asked| (Body::Notice(notice), asked);
+    let d = match server.preview(path) {
+        PreviewAnswer::Descriptor(d) => d,
+        PreviewAnswer::Refused => return notice(Notice::NoContentPermission, Asked::Refused),
+        PreviewAnswer::FileMissing => return notice(Notice::FileMissing, Asked::Unknown),
+        PreviewAnswer::Failed(failure) => return notice(failure_notice(failure), Asked::Unknown),
+        PreviewAnswer::Unreachable => return notice(Notice::Unavailable, Asked::Unknown),
     };
+    let d = &d;
+    let ask_thumbnail = || {
+        let answer = server.thumbnail(path, PREVIEW_BUCKET);
+        let asked = Asked::from(&answer);
+        (answer, asked)
+    };
+    let media = |kind| {
+        let (answer, asked) = ask_thumbnail();
+        let thumbnail = match answer {
+            ThumbnailAnswer::Image(bytes) => Some(bytes),
+            _ => None,
+        };
+        (Body::Media { kind, thumbnail }, asked)
+    };
+    let granted = |body| (body, Asked::Granted);
     match d["kind"].as_str() {
-        Some("text") => Body::Text {
+        Some("text") => granted(Body::Text {
             text: d["text"].as_str().unwrap_or_default().to_string(),
             encoding: d["encoding"].as_str().unwrap_or_default().to_string(),
             truncated: d["truncated"].as_bool().unwrap_or(false),
-        },
-        Some("archive") => Body::Archive {
+        }),
+        Some("archive") => granted(Body::Archive {
             entries: d["entries"]
                 .as_array()
                 .into_iter()
@@ -284,23 +299,29 @@ fn server_body(server: &ServerContent<'_>, path: &str) -> Body {
                 .collect(),
             remaining: d["remaining"].as_u64().unwrap_or(0),
             remaining_exact: d["remaining_exact"].as_bool().unwrap_or(true),
-        },
-        Some("image") => match server.thumbnail(path, PREVIEW_BUCKET) {
-            Ok(Some(bytes)) => Body::Image(bytes),
-            Ok(None) => Body::Notice(Notice::ImageUnreadable),
-            Err(_) => Body::Notice(Notice::Unavailable),
-        },
+        }),
+        Some("image") => {
+            let (answer, asked) = ask_thumbnail();
+            let body = match answer {
+                ThumbnailAnswer::Image(bytes) => Body::Image(bytes),
+                ThumbnailAnswer::GrantedNothing => Body::Notice(Notice::ImageUnreadable),
+                ThumbnailAnswer::Refused => Body::Notice(Notice::NoContentPermission),
+                ThumbnailAnswer::Failed(failure) => Body::Notice(failure_notice(failure)),
+                ThumbnailAnswer::Unreachable => Body::Notice(Notice::Unavailable),
+            };
+            (body, asked)
+        }
         Some("pdf") => media(MediaKind::Pdf),
         Some("audio") => media(MediaKind::Audio),
         Some("video") => media(MediaKind::Video),
-        Some("folder") => Body::None,
-        Some("none") => match d["reason"].as_str() {
+        Some("folder") => granted(Body::None),
+        Some("none") => granted(match d["reason"].as_str() {
             Some("binary") => Body::Notice(Notice::Binary),
             Some("symlink") => Body::None,
             Some(reason) => Body::Notice(archive_reason_notice(reason)),
             None => Body::Notice(Notice::Unavailable),
-        },
-        _ => Body::Notice(Notice::Unavailable),
+        }),
+        _ => notice(Notice::Unavailable, Asked::Unknown),
     }
 }
 

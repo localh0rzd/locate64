@@ -320,6 +320,7 @@ impl Transport for FakeServer {
         self.answer.clone().map(|(status, body)| BytesResponse {
             status,
             etag: None,
+            retry_after: None,
             body,
         })
     }
@@ -375,7 +376,7 @@ fn an_unreachable_server_is_not_a_final_answer_unless_the_file_has_one() {
     );
     assert_eq!(
         make_tile(&job, Some(&server), false, &local_file(b"from file")),
-        Made::Image(b"from file".to_vec())
+        Made::ImageServerDown(b"from file".to_vec())
     );
     // a Server known to be down is not asked again
     let asked = fake.asked.lock().unwrap().len();
@@ -384,6 +385,187 @@ fn an_unreachable_server_is_not_a_final_answer_unless_the_file_has_one() {
         Made::Unreachable
     );
     assert_eq!(fake.asked.lock().unwrap().len(), asked);
+}
+
+/// A `local` that counts the Hit's file reads.
+fn counting_local(reads: &std::cell::Cell<u32>) -> impl Fn(&Target, u32) -> Option<Vec<u8>> {
+    move |_, _| {
+        reads.set(reads.get() + 1);
+        Some(b"from file".to_vec())
+    }
+}
+
+#[test]
+fn a_remapped_hit_whose_server_grants_content_but_has_no_thumbnail_keeps_its_icon_unread() {
+    let fake = FakeServer::new(Ok((204, Vec::new())));
+    let server = ServerContent::new(&fake, "http://srv.test", "tok", "media");
+    let job = server_job("/m/a.jpg", true);
+    let reads = std::cell::Cell::new(0);
+    assert_eq!(
+        make_tile(&job, Some(&server), false, &counting_local(&reads)),
+        Made::NoThumbnail
+    );
+    assert_eq!(reads.get(), 0, "the local file is not read");
+}
+
+#[test]
+fn a_remapped_hit_whose_server_refuses_reads_its_file_once() {
+    let fake = FakeServer::new(Ok((403, Vec::new())));
+    let server = ServerContent::new(&fake, "http://srv.test", "tok", "media");
+    let job = server_job("/m/a.jpg", true);
+    let reads = std::cell::Cell::new(0);
+    assert_eq!(
+        make_tile(&job, Some(&server), false, &counting_local(&reads)),
+        Made::Image(b"from file".to_vec())
+    );
+    assert_eq!(reads.get(), 1);
+}
+
+#[test]
+fn a_remapped_hit_whose_server_is_unreachable_reads_its_file_once() {
+    let fake = FakeServer::new(Err("timed out".into()));
+    let server = ServerContent::new(&fake, "http://srv.test", "tok", "media");
+    let job = server_job("/m/a.jpg", true);
+    let reads = std::cell::Cell::new(0);
+    assert_eq!(
+        make_tile(&job, Some(&server), false, &counting_local(&reads)),
+        Made::ImageServerDown(b"from file".to_vec())
+    );
+    assert_eq!(reads.get(), 1);
+}
+
+#[test]
+fn a_server_error_is_retried_and_a_remapped_hit_reads_its_file() {
+    for status in [500, 429] {
+        let fake = FakeServer::new(Ok((status, Vec::new())));
+        let server = ServerContent::new(&fake, "http://srv.test", "tok", "media");
+        let remapped = server_job("/m/a.jpg", true);
+        let reads = std::cell::Cell::new(0);
+        assert_eq!(
+            make_tile(&remapped, Some(&server), false, &counting_local(&reads)),
+            Made::ImageServerDown(b"from file".to_vec()),
+            "{status}"
+        );
+        assert_eq!(reads.get(), 1);
+        let unmapped = server_job("/m/a.jpg", false);
+        assert_eq!(
+            make_tile(&unmapped, Some(&server), false, &no_local),
+            Made::Unreachable,
+            "{status}"
+        );
+    }
+}
+
+#[test]
+fn a_404_is_final_and_never_marks_the_server_down() {
+    let fake = FakeServer::new(Ok((404, Vec::new())));
+    let server = ServerContent::new(&fake, "http://srv.test", "tok", "media");
+    let unmapped = server_job("/m/a.jpg", false);
+    assert_eq!(
+        make_tile(&unmapped, Some(&server), false, &no_local),
+        Made::NoThumbnail
+    );
+    let remapped = server_job("/m/a.jpg", true);
+    let reads = std::cell::Cell::new(0);
+    assert_eq!(
+        make_tile(&remapped, Some(&server), false, &counting_local(&reads)),
+        Made::Image(b"from file".to_vec())
+    );
+    assert_eq!(reads.get(), 1);
+}
+
+/// A Server that answers by path: `/m/a.jpg` is 404, anything else a picture.
+struct ByPath(Vec<u8>);
+
+impl Transport for ByPath {
+    fn send(&self, _: &ServerRequest) -> Result<Response, String> {
+        Err("not used".into())
+    }
+    fn send_bytes(&self, request: &ServerRequest) -> Result<BytesResponse, String> {
+        let (status, body) = if request.url.contains("a.jpg") {
+            (404, Vec::new())
+        } else {
+            (200, self.0.clone())
+        };
+        Ok(BytesResponse {
+            status,
+            etag: None,
+            retry_after: None,
+            body,
+        })
+    }
+}
+
+#[test]
+fn a_404_tile_does_not_stop_a_later_tile_of_the_same_server_from_being_asked() {
+    let rows = rows(&[("/m/a.jpg", "file", false), ("/m/b.jpg", "file", false)]);
+    let transport = Arc::new(ByPath(png_bytes()));
+    let (tx, rx) = mpsc::channel();
+    let thumbs = TileThumbnails::spawn(
+        Duration::ZERO,
+        move |job, server_down| {
+            let server = ServerContent::new(&*transport, "http://srv.test", "tok", "media");
+            make_tile(job, Some(&server), server_down, &no_local)
+        },
+        move |result| tx.send(result).unwrap(),
+    );
+    thumbs.want(tile_jobs(&rows, 0..2, 128, &none_known));
+    let rx = Mutex::new(rx);
+    let mut got = Vec::new();
+    until("both tiles answered", || {
+        got.extend(rx.lock().unwrap().try_iter());
+        got.len() == 2
+    });
+    assert!(matches!(got[0].answer, Answer::NoThumbnail));
+    assert!(matches!(got[1].answer, Answer::Image(_)));
+}
+
+#[test]
+fn a_failed_server_is_not_asked_again_for_the_rest_of_the_list_though_files_answer() {
+    for answer in [Ok((500, Vec::new())), Err("timed out".to_string())] {
+        let rows = rows(&[("/m/a.jpg", "file", true), ("/m/b.jpg", "file", true)]);
+        let fake = Arc::new(FakeServer::new(answer));
+        let seen = fake.clone();
+        let png = png_bytes();
+        let (tx, rx) = mpsc::channel();
+        let thumbs = TileThumbnails::spawn(
+            Duration::ZERO,
+            move |job, server_down| {
+                let server = ServerContent::new(&*fake, "http://srv.test", "tok", "media");
+                make_tile(job, Some(&server), server_down, &local_file_of(&png))
+            },
+            move |result| tx.send(result).unwrap(),
+        );
+        thumbs.want(tile_jobs(&rows, 0..2, 128, &none_known));
+        let mut got = Vec::new();
+        until("both tiles answered", || {
+            got.extend(rx.try_iter());
+            got.len() == 2
+        });
+        assert!(got.iter().all(|r| matches!(r.answer, Answer::Image(_))));
+        assert_eq!(
+            seen.asked.lock().unwrap().len(),
+            1,
+            "only the first is asked"
+        );
+    }
+}
+
+fn local_file_of(bytes: &[u8]) -> impl Fn(&Target, u32) -> Option<Vec<u8>> + '_ {
+    move |_, _| Some(bytes.to_vec())
+}
+
+#[test]
+fn an_answer_too_large_to_take_is_a_grant_with_nothing_to_show() {
+    let fake = FakeServer::new(Err(locate64_gui::server::ANSWER_TOO_LARGE.to_string()));
+    let server = ServerContent::new(&fake, "http://srv.test", "tok", "media");
+    let job = server_job("/m/a.jpg", true);
+    let reads = std::cell::Cell::new(0);
+    assert_eq!(
+        make_tile(&job, Some(&server), false, &counting_local(&reads)),
+        Made::NoThumbnail
+    );
+    assert_eq!(reads.get(), 0, "the Server served it: no local read");
 }
 
 #[test]

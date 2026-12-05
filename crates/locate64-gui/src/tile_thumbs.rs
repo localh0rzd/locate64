@@ -4,7 +4,8 @@
 
 use crate::latest::Latest;
 use crate::preview::Target;
-use crate::server::ServerContent;
+use crate::server::{Failure, ServerContent, ThumbnailAnswer};
+use crate::thumbnails::Asked;
 use locate64_core::EntryKind;
 use locate64_core::content::{Pixels, decode_rgba, mime_for};
 use locate64_core::search_window::{HitKey, Row, SourceId, SourceKind};
@@ -97,18 +98,41 @@ pub fn tile_jobs(
 pub enum Made {
     /// The encoded image.
     Image(Vec<u8>),
+    /// The encoded image of the Hit's own file, found because its Server was
+    /// unreachable or answered 401, 429 or 5xx: the Server is not asked
+    /// again for the rest of the list, like for [`Made::Unreachable`].
+    ImageServerDown(Vec<u8>),
     /// There is none (refused, or nothing makes one): the tile keeps its icon.
     NoThumbnail,
-    /// The Server could not be reached: not a final answer, the tile is asked
-    /// again later.
+    /// The Server could not be reached, or answered 401, 429 or 5xx: not a
+    /// final answer, the tile is asked again later (and the Server is not
+    /// asked again for the rest of the list). Other failures (404 ...) are
+    /// [`Made::NoThumbnail`].
     Unreachable,
+}
+
+/// The Server gave no answer, or one that a later request may improve (401,
+/// 429, 5xx): not final for a tile. Any other status (404, 400 ...) is.
+fn is_transient(answer: &ThumbnailAnswer) -> bool {
+    match answer {
+        ThumbnailAnswer::Unreachable => true,
+        ThumbnailAnswer::Failed(Failure { status, .. }) => {
+            matches!(status, 401 | 429) || *status >= 500
+        }
+        _ => false,
+    }
 }
 
 /// Makes the thumbnail of `job`, like the Preview pane does: a Hit with
 /// `ask_server` is asked of its Server (`server`, `None` when there is no
 /// connection) unless `server_down`; an image from it wins, and a refusal or
-/// an unreachable Server leaves the Hit's file (a Remap match) to `local`.
-/// With no file either, an unreachable Server is [`Made::Unreachable`].
+/// any failure (unreachable, 401, 404, 429, 5xx ...) leaves the Hit's file (a
+/// Remap match) to `local` ([`Made::ImageServerDown`] when the failure was
+/// transient, so the worker stops asking that Server).
+/// A Server that granted `content` but has no thumbnail (204) leaves the
+/// icon, the file unread ([`Asked::allows_local_read`]).
+/// With no file either, an unreachable Server or a transient failure (401,
+/// 429, 5xx) is [`Made::Unreachable`], any other failure [`Made::NoThumbnail`].
 pub fn make_tile(
     job: &TileJob,
     server: Option<&ServerContent<'_>>,
@@ -120,13 +144,18 @@ pub fn make_tile(
         && !server_down
         && let Some(server) = server
     {
-        match server.thumbnail(&job.target.published_path, job.bucket) {
-            Ok(Some(bytes)) => return Made::Image(bytes),
-            Ok(None) => {}
-            Err(_) => unreachable = true,
+        let answer = server.thumbnail(&job.target.published_path, job.bucket);
+        let asked = Asked::from(&answer);
+        unreachable = is_transient(&answer);
+        if !asked.allows_local_read() {
+            return match answer {
+                ThumbnailAnswer::Image(bytes) => Made::Image(bytes),
+                _ => Made::NoThumbnail,
+            };
         }
     }
     match local(&job.target, job.bucket) {
+        Some(bytes) if unreachable => Made::ImageServerDown(bytes),
         Some(bytes) => Made::Image(bytes),
         None if unreachable || (job.ask_server && server_down) => Made::Unreachable,
         None => Made::NoThumbnail,
@@ -142,14 +171,22 @@ pub struct TileResult {
     pub answer: Answer,
 }
 
+fn image_answer(bytes: &[u8]) -> Answer {
+    match decode_rgba(bytes) {
+        Some(pixels) => Answer::Image(pixels),
+        None => Answer::NoThumbnail,
+    }
+}
+
 #[derive(Debug)]
 pub enum Answer {
     /// The decoded thumbnail.
     Image(Pixels),
     /// The tile keeps its icon (the policy said no, or the backend had none).
     NoThumbnail,
-    /// Not answered: the Server was unreachable. Nothing is kept; the tile is
-    /// asked for again with a later list.
+    /// Not answered: the Server was unreachable or failed transiently (401,
+    /// 429, 5xx). Nothing is kept; the tile is asked for again with a later
+    /// list.
     Unreachable,
 }
 
@@ -165,9 +202,10 @@ pub struct TileThumbnails {
 
 impl TileThumbnails {
     /// `make` makes one job's thumbnail; its second argument says that the
-    /// job's Server was unreachable for an earlier job of this list (it is
-    /// not asked again for the rest of the list, so a dead Server does not
-    /// stall the queue). `deliver` gets each answer, on the worker thread.
+    /// job's Server was unreachable (or failed transiently) for an earlier
+    /// job of this list (it is not asked again for the rest of the list, so a
+    /// dead Server does not stall the queue; a 404 on one Hit does not
+    /// count). `deliver` gets each answer, on the worker thread.
     pub fn spawn(
         debounce: Duration,
         make: impl Fn(&TileJob, bool) -> Made + Send + 'static,
@@ -183,10 +221,12 @@ impl TileThumbnails {
                 }
                 let server_down = down.contains(&job.id.hit.source);
                 let answer = match make(&job, server_down) {
-                    Made::Image(bytes) => match decode_rgba(&bytes) {
-                        Some(pixels) => Answer::Image(pixels),
-                        None => Answer::NoThumbnail,
-                    },
+                    Made::Image(bytes) => image_answer(&bytes),
+                    Made::ImageServerDown(bytes) => {
+                        down.insert(job.id.hit.source.clone());
+                        forget.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                        image_answer(&bytes)
+                    }
                     Made::NoThumbnail => Answer::NoThumbnail,
                     Made::Unreachable => {
                         down.insert(job.id.hit.source.clone());

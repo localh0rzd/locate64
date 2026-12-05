@@ -132,6 +132,40 @@ pub enum Decision {
     IconOnly,
 }
 
+/// How a Server answered a request for a Server Hit's content
+/// (content-access/15): what it says about the `content` grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// It served content, or said "granted, nothing to show" (204).
+    Granted,
+    /// It refused: no `content` Permission (403).
+    Refused,
+    /// No connection, or an answer that says nothing about the grant (401,
+    /// 404, 429, 5xx ...).
+    Unknown,
+}
+
+impl Asked {
+    /// Whether a remapped Server Hit's own file may be read after this answer
+    /// (the Remap policy of [`decide`]'s callers): a Server that granted
+    /// `content` is the only source, so its "nothing to show" keeps the icon
+    /// or notice.
+    pub fn allows_local_read(self) -> bool {
+        self != Asked::Granted
+    }
+}
+
+impl From<&crate::server::ThumbnailAnswer> for Asked {
+    fn from(answer: &crate::server::ThumbnailAnswer) -> Asked {
+        use crate::server::ThumbnailAnswer as A;
+        match answer {
+            A::Image(_) | A::GrantedNothing => Asked::Granted,
+            A::Refused => Asked::Refused,
+            A::Failed(_) | A::Unreachable => Asked::Unknown,
+        }
+    }
+}
+
 /// Whether [`decide`] needs [`FsInfo`] for `request`: it is read locally.
 pub fn needs_fs_info(request: &Request) -> bool {
     !matches!(
