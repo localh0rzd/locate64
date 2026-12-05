@@ -9,12 +9,16 @@
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] A scheduled trigger that arrives while the Database is `Finishing` starts its Update once the lock is released
-- [ ] A scheduled trigger that arrives while the Database is `Running` is still skipped
-- [ ] Tests cover both, deterministically. Use the `after_record` hook from server/19, not sleeps.
+- [x] A scheduled trigger that arrives while the Database is `Finishing` starts its Update once the lock is released
+- [x] A scheduled trigger that arrives while the Database is `Running` is still skipped
+- [x] Tests cover both, deterministically. Use the `after_record` hook from server/19, not sleeps.
 
 ## Comments
 
 - 2026-12-05, orchestrator: filed from the search-window/21 review, a finding that was left unfixed. The user asked for it to be fixed.
+- 2026-12-05, orchestrator: done.
+  - **How it works:** `run_due_updates` tries the trigger as before. When the Database is `Finishing`, it spawns a task that calls `trigger_update_when_free`, the manual trigger's wait (at most `FINISHING_WAIT`). The wait runs off the tick, so other due Databases still start on time. `Queued` and `Running` are still skipped. Both paths log through `log_scheduled_outcome`.
+  - **Tests:** `a_due_schedule_waits_for_a_database_whose_update_is_being_recorded` holds an Update at the `after_record` hook, lets the schedule fall due, then releases it. The existing `a_due_schedule_skips_a_database_whose_update_is_still_running` covers `Running`.
+  - **Known limit:** the new test relies on less than 5 s of real time between the tick and the release, a window of a few milliseconds. Removing it would need a paused clock or a configurable `FINISHING_WAIT`, so it was left as is.

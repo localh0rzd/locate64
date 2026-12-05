@@ -336,8 +336,10 @@ impl AppState {
     }
 
     /// Like [`AppState::trigger_update`], but a Database whose previous
-    /// Update is only being recorded is waited for, so a client that has seen
-    /// the history entry can trigger again at once.
+    /// Update is only being recorded is waited for, at most `FINISHING_WAIT`:
+    /// by a manual trigger, so a client that has seen
+    /// the history entry can trigger again at once, and by a due schedule, so
+    /// it is not lost to the window.
     pub async fn trigger_update_when_free(
         self: &Arc<Self>,
         name: &str,
@@ -398,24 +400,37 @@ impl AppState {
         self.reconcile_schedules();
         let now = self.clock.now();
         for name in self.updates.take_due(now) {
-            match self.trigger_update(
-                &name,
-                Trigger::Schedule,
-                Requester {
-                    actor: Actor::System("scheduler"),
-                    client_ip: None,
-                },
-            ) {
-                Ok(_) => {}
-                Err(TriggerError::Reserved(_)) => (self.log)(&format!(
-                    "scheduled update of `{name}` skipped: one is already in progress"
-                )),
-                Err(TriggerError::UnknownDatabase) => {}
-                Err(TriggerError::Store(e)) => (self.log)(&format!(
-                    "scheduled update of `{name}` not started: {}",
-                    e.0
-                )),
+            let requester = || Requester {
+                actor: Actor::System("scheduler"),
+                client_ip: None,
+            };
+            match self.trigger_update(&name, Trigger::Schedule, requester()) {
+                // only the short window of a recorded Update is waited
+                // through, off the tick so other Databases start on time
+                Err(TriggerError::Reserved(Phase::Finishing)) => {
+                    let app = self.clone();
+                    tokio::spawn(async move {
+                        let result = app
+                            .trigger_update_when_free(&name, Trigger::Schedule, requester())
+                            .await;
+                        app.log_scheduled_outcome(&name, result);
+                    });
+                }
+                other => self.log_scheduled_outcome(&name, other),
             }
+        }
+    }
+
+    fn log_scheduled_outcome(&self, name: &str, result: Result<Phase, TriggerError>) {
+        match result {
+            Ok(_) | Err(TriggerError::UnknownDatabase) => {}
+            Err(TriggerError::Reserved(_)) => (self.log)(&format!(
+                "scheduled update of `{name}` skipped: one is already in progress"
+            )),
+            Err(TriggerError::Store(e)) => (self.log)(&format!(
+                "scheduled update of `{name}` not started: {}",
+                e.0
+            )),
         }
     }
 }

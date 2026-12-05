@@ -1412,6 +1412,40 @@ async fn a_trigger_sent_once_the_history_shows_an_update_waits_for_the_release_a
 }
 
 #[tokio::test]
+async fn a_due_schedule_waits_for_a_database_whose_update_is_being_recorded() {
+    let gate = Gate::closed();
+    let h = harness(Setup {
+        databases: vec![("main", Some("every 1h"))],
+        settings: UpdateSettings {
+            after_record: Some(gate.hook()),
+            ..fast_settings()
+        },
+    })
+    .await;
+    assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
+    support::until("gate.entered().len() == 1", || async {
+        gate.entered().len() == 1
+    })
+    .await;
+    assert_eq!(h.history("main").await.len(), 1);
+    h.clock.advance(60 * MINUTE);
+    h.ticks.a_few().await;
+    // the schedule was due while the Database was finishing: it is not lost
+    gate.allow(1);
+    support::until("the scheduled Update reaches the gate", || async {
+        gate.entered().len() == 2
+    })
+    .await;
+    gate.allow(1);
+    support::until("the scheduled Update is in the history", || async {
+        h.history("main").await.len() == 2
+    })
+    .await;
+    assert_eq!(h.history("main").await[0]["trigger"], "schedule");
+    h.settled("main").await;
+}
+
+#[tokio::test]
 async fn a_stop_after_the_history_shows_an_update_is_not_running() {
     let (h, gate) = held_after_record().await;
     let (s, body) = h.stop(&h.admin, "main").await;
