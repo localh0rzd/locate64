@@ -6,7 +6,7 @@
 
 **Blocked by:** 04, 05, 06
 
-**Status:** ready-for-human
+**Status:** done
 
 - [x] (moved to 06; checked by its real-SCM test) The real-SCM test checks with `icacls` that the data directory and seed file grant only the Service account, SYSTEM and Administrators, with no inherited Users access
 - [x] The real-SCM test sees the setup token printed by install
@@ -23,3 +23,5 @@
     - The `cfg(unix)` edits in `service_cmd.rs` (the `service_log` signature and the "Service definition" wording) were not compiled; they need a Linux or CI run.
 
 - 2026-12-05, orchestrator: the real-SCM test passes elevated on the Windows VM (see 06): the setup token printed by install, the seed file unchanged byte for byte by a reinstall, and the `icacls` check. Still open, so the status stays ready-for-human: the `cfg(unix)` edits in `service_cmd.rs` have not been compiled (needs Linux or CI).
+
+- 2026-12-05, orchestrator (Linux, Ubuntu x86_64): the `cfg(unix)` edits in `service_cmd.rs` compile; `cargo test -p locate64-cli` passes (all `service::` tests) and clippy `-D warnings` is clean. Closed.

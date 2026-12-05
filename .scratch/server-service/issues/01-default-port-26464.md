@@ -10,9 +10,10 @@
 - [x] An explicit `bind` or `LOCATE64_BIND` is unaffected (test)
 - [x] No reference to port 8080 is left in code, examples, scripts or docs, apart from the release note and places where 8080 is not this Server's port
 - [ ] The Docker smoke script and the proxy tests pass against 26464
-- [ ] The CI `systemd-unit` job still passes
+- [x] The CI `systemd-unit` job still passes
 - [x] The release notes mention the new default port
 
 ## Comments
 
 - Implementer (Windows): default `bind` and its error message in `seed.rs` now 26464; tests `the_default_bind_is_loopback_port_26464`, `an_explicit_bind_keeps_its_port` and the bad-bind message check in `crates/locate64-server/tests/first_run.rs`. Dockerfile, examples, README, deployment.md, smoke and proxy scripts, CLI help moved to 26464. Release note: carried in a new `CHANGELOG.md` under `## Unreleased` (docs/deployment.md "Releases" says the tagger copies it into the release notes); the workflow is unchanged. Left at 8080 on purpose: the proxy examples' `LOCATE64_PROXY_PORT` default (the proxy's published port, not the Server's) and the GUI tests' `nas:8080` fixtures (a remote host). Not run here (Linux/Docker only): Docker smoke script, proxy tests, CI `systemd-unit` job, so those two checkboxes stay unticked.
+- 2026-12-05, orchestrator (Linux, Ubuntu x86_64): `scripts/verify-systemd-unit.sh` (what the CI `systemd-unit` job runs) passes. The Docker smoke and proxy tests are still to run (they need a fresh image build).

@@ -67,7 +67,7 @@ On Unix, the content endpoint walks from the Root's handle one folder at a time 
 - [x] Folders get the existing typed "not downloadable" error, and other non-files are refused, as on Unix
 - [x] Excluded files and `one_filesystem` behave as in the Unix open. An NFD request for an NFC file name is served on Windows as on Unix
 - [x] The content tests that don't depend on the platform also run on Windows, and Windows-only tests cover the cases above. A `windows-latest` CI job runs them and passes
-- [ ] `cargo check -p locate64-server --target x86_64-pc-windows-msvc` passes, and the Linux suite still passes
+- [x] `cargo check -p locate64-server --target x86_64-pc-windows-msvc` passes, and the Linux suite still passes
 - [ ] Manual checklist (maintainer, real Windows): a OneDrive "online-only" file gets 404 and doesn't download; a downloaded one is served
 
 **Out of scope:**
@@ -79,3 +79,5 @@ On Unix, the content endpoint walks from the Root's handle one folder at a time 
 - 2026-12-04, orchestrator: the remaining boxes, on the Windows 11 VM.
   - **`cargo check -p locate64-server --target x86_64-pc-windows-msvc`:** passes, and the full Windows suites of all crates pass. The Linux suite could not be run here, so that box stays unticked until a Linux run (CI or a Linux machine).
   - **OneDrive:** it is not installed on this VM (no OneDriveSetup.exe), and it needs a signed-in account, so the online-only check stays with the maintainer. `cloud_placeholders_are_refused_until_downloaded` (unit test in `content/windows.rs`) covers the attribute rule.
+
+- 2026-12-05, orchestrator (Linux, Ubuntu x86_64): the Linux suite passes (`cargo test -p locate64-server`, 25 `content::` tests including `a_name_containing_a_colon_is_served_on_unix`; clippy clean). Only the OneDrive online-only check is left for the maintainer, so the status stays ready-for-human.

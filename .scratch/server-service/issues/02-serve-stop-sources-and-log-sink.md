@@ -4,9 +4,9 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-human
+**Status:** done
 
-- [ ] `serve` still shuts down gracefully on Ctrl-C and (Unix) SIGTERM; existing tests pass unchanged
+- [x] `serve` still shuts down gracefully on Ctrl-C and (Unix) SIGTERM; existing tests pass unchanged
 - [x] A test triggers a stop through an injected source and sees the graceful shutdown
 - [x] A test points the log sink at a file and finds the setup-token line there, not on stderr
 - [x] With the default sink, output on stderr is unchanged
@@ -17,3 +17,4 @@
 - Implementer (review fixes): the first checkbox is unticked because only Linux CI can confirm Ctrl-C/SIGTERM shutdown (cannot be run or cross-compiled here). `default_stop_sources()` is now called inside `block_on` (it must run in a Tokio runtime; documented). `serve` takes an `on_started(SocketAddr)` hook, called after `Server::start` succeeds; the tests wait on it instead of sleeping. `file_log` now reuses `update_cmd::append_log_line` (UTC timestamp, flattened newlines, creates the parent directory) and returns a `LogSink` directly. An empty source set stops at once, and a panicking source counts as a stop (documented on `serve`). `stderr_log()` stays because the CLI's own lines need a sink and the Server's default is private.
 - Orchestrator: ready-for-human only for the unticked box, which needs Linux CI (or a Linux run of `serve` plus `kill -TERM`).
 - Note for 06: leave Ctrl-C out of the service's source list (a failed console-handler registration resolves that source), and the audit sink still goes to stderr, which a service loses, so 06 must decide where audit records go.
+- 2026-12-05, orchestrator (Linux, Ubuntu x86_64): `cargo test -p locate64-cli -p locate64-server` passes, including `cli::serve_stops_promptly_on_sigterm`. Ctrl-C checked by hand: `serve` answering `/healthz` 200, SIGINT sent to the process, "locate64 server shutting down" printed, exit 0. Closed.

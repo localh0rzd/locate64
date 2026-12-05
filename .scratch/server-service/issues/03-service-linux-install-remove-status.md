@@ -4,16 +4,16 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-human
+**Status:** done
 
-- [ ] CLI tests through the binary with `--root`, `--name` and a fake `systemctl` first on `PATH`, following the schedule tests
+- [x] CLI tests through the binary with `--root`, `--name` and a fake `systemctl` first on `PATH`, following the schedule tests
 - [x] `--dry-run` writes nothing and prints the unit and the starter seed file
-- [ ] Install writes the unit and a 0600 seed file and calls `daemon-reload` then `enable --now`
-- [ ] A second install rewrites the unit, keeps the seed file and restarts the Service
+- [x] Install writes the unit and a 0600 seed file and calls `daemon-reload` then `enable --now`
+- [x] A second install rewrites the unit, keeps the seed file and restarts the Service
 - [x] `--bind` with an existing seed file fails with a message naming the seed's `bind`
 - [x] Non-root install is refused with a clear message
-- [ ] Remove keeps the data and seed file, prints their paths, and a second remove is a no-op exiting 0
-- [ ] Status prints the fields from `systemctl show`
+- [x] Remove keeps the data and seed file, prints their paths, and a second remove is a no-op exiting 0
+- [x] Status prints the fields from `systemctl show`
 - [x] The rendered unit is the documented example's hardening with only the listed differences
 
 ## Comments
@@ -26,3 +26,5 @@ Deliberate departures from the spec and the example unit:
 - **Dropped lines.** `EnvironmentFile=`, `ReadOnlyPaths=` and `Environment=LOCATE64_DATA_DIR=` (the Service sets no environment; `--data-dir` is in `ExecStart`). `ProtectHome=read-only` replaces `ProtectHome=yes`.
 - **Status source.** The binary, seed file and data directory in `status` come from the unit file, not from `systemctl show`; only running and enabled come from `systemctl show`. Without root the seed file cannot be read, so `status` prints `url: unknown (the seed file is readable only by root)`.
 - `remove` needs root too, and fails when `systemctl disable --now` fails unless systemd reports `LoadState=not-found`.
+
+- 2026-12-05, orchestrator (Linux, Ubuntu x86_64): the unix-only cases pass: all 11 `service::with_fake_systemctl` tests (install writes the unit and a 0600 seed and calls `daemon-reload` then `enable --now`; a second install rewrites the unit, keeps the seed and restarts; remove keeps seed and data, a second remove is a no-op; status prints the `systemctl show` fields) and the `service::first_run` tests. `scripts/verify-systemd-unit.sh` (the CI `systemd-unit` job) passes for the example and the rendered units. Clippy `-D warnings` clean. Closed.
