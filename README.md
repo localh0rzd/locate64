@@ -88,7 +88,8 @@ same config and Indexes.
 
 The Server is meant to run in Docker behind a reverse proxy that terminates
 TLS. Mount each Root read-only and give it a Published path, which is the path
-your users know:
+your users know. To run it without Docker, see
+[the Server as a Service](#quick-start-the-server-as-a-service-no-docker).
 
 ```sh
 docker run -d --name locate64 -p 127.0.0.1:26464:26464 \
@@ -124,6 +125,73 @@ locate64 remote sync                 # keep Synced indexes for offline search
 (in [examples/](examples/)), trusted proxies and header auth, guest access,
 OIDC, the self-signed certificate, `PUID`/`PGID`, the `-ffmpeg` image variant
 for video thumbnails, and running on bare metal under systemd.
+
+## Quick start: the Server as a Service (no Docker)
+
+`locate64 service install` registers the Server as a Service that starts at
+boot. On Linux this is a hardened systemd unit and on Windows a Windows service.
+First [build](#building-from-source) the `locate64` binary. Build the web app
+before it, otherwise the Server answers the API only.
+
+**Linux** (systemd 248 or newer):
+
+```sh
+sudo install -m 0755 target/release/locate64 /usr/local/bin/locate64
+sudo locate64 service install          # add --bind 0.0.0.0:26464 to serve your LAN
+locate64 service status
+```
+
+**Windows**, from an elevated PowerShell (Run as administrator):
+
+```powershell
+New-Item -ItemType Directory -Force "C:\Program Files\locate64"
+Copy-Item target\release\locate64.exe "C:\Program Files\locate64\"
+& "C:\Program Files\locate64\locate64.exe" service install
+& "C:\Program Files\locate64\locate64.exe" service status
+```
+
+Run `install` from the binary you want the Service to run, and keep that binary
+in a machine-wide location such as `/usr/local/bin` or `C:\Program Files`.
+Install refuses a binary under your home directory, because the Service's account
+cannot read it there. By default the Server listens on `127.0.0.1:26464`, so
+only this machine can reach it.
+
+`install` starts the Service and prints its URL and a one-time **setup token**.
+Open the URL, accept the self-signed certificate, and use the token to choose
+the Admin password. To read the token again, run `journalctl -u locate64-server`
+on Linux. On Windows it is in `%ProgramData%\locate64\serve.log`, which you
+read as Administrator.
+
+Then add Databases to the seed file, or add them in the web settings once you
+have signed in:
+
+```toml
+# Linux: /etc/locate64/seed.toml   Windows: %ProgramData%\locate64\seed.toml
+bind = "127.0.0.1:26464"
+
+[databases.photos]
+schedule = "every 6h"
+
+[[databases.photos.roots]]
+scan_path = "/srv/photos"              # Windows: 'D:\Photos' (single quotes)
+```
+
+Restart the Service after you edit the seed file. On Linux run
+`sudo systemctl restart locate64-server`, and on Windows run
+`Restart-Service locate64-server`. The Service runs as its own account, so it
+must be able to read each Root:
+
+- **Linux:** a Root that "other" can read works. For a private tree, install
+  with `--group <name>` so the Service gets a group that can read it.
+- **Windows:** grant the Service account read access:
+  `icacls "D:\Photos" /grant "NT SERVICE\locate64-server:(OI)(CI)RX"`.
+
+To upgrade, put the new binary in place and run `service install` again. On
+Windows run `net stop locate64-server` before you replace the binary. On Linux
+replace it with `install` or `mv`, not `cp`. Reinstalling keeps your seed file
+and your data. `locate64 service remove` deletes the Service and keeps both. See
+[Run as a Service](docs/deployment.md#run-as-a-service) for every flag, the
+file locations, the logs and the access rights.
 
 ## Query language
 
