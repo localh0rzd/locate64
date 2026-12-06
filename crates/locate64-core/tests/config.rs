@@ -593,7 +593,6 @@ fn a_windows_scan_path_publishes_with_forward_slashes_and_a_leading_slash() {
     use locate64_core::canonical_published_path as canon;
     assert_eq!(canon(r"C:\Users\x\tree"), "/C:/Users/x/tree");
     assert_eq!(canon("c:/Users/x"), "/C:/Users/x");
-    assert_eq!(canon("/c:/Users/x"), "/C:/Users/x");
     assert_eq!(canon("/C:/Users/x"), "/C:/Users/x");
     assert_eq!(canon(r"C:\"), "/C:/");
     assert_eq!(canon(r"\\host\share\dir"), "//host/share/dir");
@@ -601,6 +600,24 @@ fn a_windows_scan_path_publishes_with_forward_slashes_and_a_leading_slash() {
     // POSIX paths are left alone
     assert_eq!(canon("/mnt/tank/media"), "/mnt/tank/media");
     assert_eq!(canon("/data/c:/x"), "/data/c:/x");
+}
+
+#[cfg(windows)]
+#[test]
+fn on_windows_a_slash_led_lower_case_drive_is_upper_cased_when_published() {
+    assert_eq!(
+        locate64_core::canonical_published_path("/c:/Users/x"),
+        "/C:/Users/x"
+    );
+}
+
+#[cfg(not(windows))]
+#[test]
+fn off_windows_a_slash_led_lower_case_drive_name_is_a_path_of_its_own() {
+    assert_eq!(
+        locate64_core::canonical_published_path("/c:/Users/x"),
+        "/c:/Users/x"
+    );
 }
 
 #[test]

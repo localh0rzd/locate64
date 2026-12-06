@@ -4,10 +4,11 @@
   import AdminGuestAccess from "./AdminGuestAccess.svelte";
   import AdminAccess from "./AdminAccess.svelte";
   import AdminCredentials from "./AdminCredentials.svelte";
+  import AdminUpdateHistory from "./AdminUpdateHistory.svelte";
   import AdminUsers from "./AdminUsers.svelte";
   import SignInLinkDialog from "./SignInLinkDialog.svelte";
 
-  /** The Server category: Users, their tokens, Guest access and Access rules. */
+  /** The Server category: Users, their tokens, Guest access, Access rules and the Update history. */
   let { admin, send }: { admin: AdminView; send: (e: ModelEvent) => void } = $props();
 </script>
 
@@ -19,6 +20,7 @@
       <AdminCredentials view={server} {send} />
       <AdminGuestAccess view={server} {send} />
       <AdminAccess view={server} {send} />
+      <AdminUpdateHistory view={server} {send} />
       {#if server.credentials.sign_in_link}
         {@const link = server.credentials.sign_in_link}
         <SignInLinkDialog user={link.user} url={link.url} expires={link.expires} ondismiss={() => send({ AdminSignInLinkDismissed: { server: server.server } })} />

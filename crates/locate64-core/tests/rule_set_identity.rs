@@ -99,16 +99,29 @@ fn restricted_databases_omit_hidden_ones_and_search_only_the_views() {
 #[test]
 fn a_rule_path_can_name_a_windows_root_with_an_upper_case_drive_but_a_bare_drive_path_is_refused() {
     assert_eq!(
-        locate64_core::RulePath::new("/c:/Users/x/")
+        locate64_core::RulePath::new("/C:/Users/x/")
             .unwrap()
             .as_str(),
         "/C:/Users/x"
     );
     assert!(locate64_core::RulePath::new("C:/x").is_err());
-    let rules = RuleSet::new().allow("/c:/Users").unwrap();
-    assert_eq!(rules, RuleSet::new().allow("/C:/Users").unwrap());
     let path = locate64_core::RulePath::new("/C:/Users").unwrap();
     assert!(path.covers("/C:/Users/x/a.mkv"));
+}
+
+#[cfg(windows)]
+#[test]
+fn on_windows_a_lower_case_drive_in_a_rule_path_is_upper_cased() {
+    assert_eq!(
+        locate64_core::RulePath::new("/c:/Users/x/")
+            .unwrap()
+            .as_str(),
+        "/C:/Users/x"
+    );
+    assert_eq!(
+        RuleSet::new().allow("/c:/Users").unwrap(),
+        RuleSet::new().allow("/C:/Users").unwrap()
+    );
 }
 
 #[cfg(windows)]
@@ -141,6 +154,10 @@ fn off_windows_rule_paths_and_drive_letters_keep_their_case() {
         "/c:/x"
     );
     assert_ne!(rules(&["/r/A"], &[]), rules(&["/r/a"], &[]));
+    assert_ne!(
+        RuleSet::new().allow("/c:/Users").unwrap(),
+        RuleSet::new().allow("/C:/Users").unwrap()
+    );
 }
 
 #[test]

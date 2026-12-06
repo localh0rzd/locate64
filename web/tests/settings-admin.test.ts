@@ -481,7 +481,7 @@ describe.skipIf(!built)("the Admin section: Server Databases", () => {
     expect(requests.some((r) => r.method === "DELETE")).toBe(false);
   });
 
-  it("starts an Update and polls the Server for its progress until it ends, then shows the history with its errors", async () => {
+  it("starts an Update and polls the Server for its progress until it ends, and reads the history when it ends", async () => {
     const state = { exclude: [], updating: false };
     const timers: (() => void)[] = [];
     const { requests } = await openSettings({
@@ -508,11 +508,11 @@ describe.skipIf(!built)("the Admin section: Server Databases", () => {
     await settle();
     timers.splice(0).forEach((fn) => fn());
     await waitFor(() => expect(requests.some((r) => r.path === "api/v1/admin/databases/docs/updates")).toBe(true));
-    const history = await within(databases()).findByRole("list", { name: "Updates of docs" });
-    expect(history.textContent).toContain("3 errors");
-    expect(history.textContent).toContain("skipped 312 excluded directories");
-    expect(history.textContent).toContain("/srv/docs/x");
-    expect(history.textContent).toContain("The Update failed: disk full. The previous Index is kept.");
+    // the history it read is what the Server category then shows
+    await fireEvent.click(screen.getByRole("button", { name: /^Server/ }));
+    const history = await screen.findByRole("region", { name: "Update history" });
+    const docs = within(history).getByRole("heading", { name: "docs" }).closest("li") as HTMLElement;
+    await waitFor(() => expect(within(docs).getByText("Update history (2 Updates)")).toBeTruthy());
   });
 
   it("asks before stopping an Update that needs it, and stops it", async () => {
@@ -539,15 +539,9 @@ describe.skipIf(!built)("the Admin section: Server Databases", () => {
     expect(to().value).toBe("/mnt/typed");
   });
 
-  it("shows an Update history disclosure for every Database, asks the Server when it is opened, and says when there is none", async () => {
-    const { requests } = await openSettings({ admin: true, category: "IndexedFolders", route: databasesServer({ exclude: [], updating: false }, (r) => (r.path === "api/v1/admin/databases/media/updates" ? json([]) : undefined)) });
-    const media = within(databases()).getByText("media", { selector: "strong" }).closest("li")!;
-    const disclosure = within(media).getByText(/Update history/).closest("details")!;
-    expect(disclosure.open).toBe(false);
-    disclosure.open = true;
-    await fireEvent(disclosure, new Event("toggle"));
-    await waitFor(() => expect(requests.some((r) => r.path === "api/v1/admin/databases/media/updates")).toBe(true));
-    await waitFor(() => expect(within(disclosure).getByText("No Updates recorded")).toBeTruthy());
+  it("does not show the Update history under Indexed folders", async () => {
+    await openSettings({ admin: true, category: "IndexedFolders", route: databasesServer({ exclude: [], updating: false }) });
+    expect(within(databases()).queryByText(/Update history/)).toBeNull();
   });
 
   it("edits the suggested Remap rules of a Database", async () => {
@@ -559,6 +553,35 @@ describe.skipIf(!built)("the Admin section: Server Databases", () => {
     await fireEvent.click(within(rules.closest("details")!).getByRole("button", { name: "Save suggestions" }));
     await waitFor(() => expect(requests.some((r) => r.method === "PUT" && r.path.endsWith("remap-suggestions"))).toBe(true));
     expect(requests.find((r) => r.path.endsWith("remap-suggestions"))!.body).toEqual({ rules: [{ from: "/srv/docs", to: "/mnt/documents" }] });
+  });
+});
+
+describe.skipIf(!built)("the Admin section: Update history under Server", () => {
+  const history = () => screen.getByRole("region", { name: "Update history" });
+  const databaseItem = (name: string) => within(history()).getByRole("heading", { name }).closest("li") as HTMLElement;
+
+  it("shows an Update history disclosure for every Database, asks the Server when it is opened, and says when there is none", async () => {
+    const { requests } = await openSettings({ admin: true, category: "Server", route: databasesServer({ exclude: [], updating: false }, (r) => (r.path === "api/v1/admin/databases/media/updates" ? json([]) : undefined)) });
+    const disclosure = within(databaseItem("media")).getByText(/Update history/).closest("details")!;
+    expect(within(history()).getByRole("heading", { name: "docs" })).toBeTruthy();
+    expect(disclosure.open).toBe(false);
+    disclosure.open = true;
+    await fireEvent(disclosure, new Event("toggle"));
+    await waitFor(() => expect(requests.some((r) => r.path === "api/v1/admin/databases/media/updates")).toBe(true));
+    await waitFor(() => expect(within(disclosure).getByText("No Updates recorded")).toBeTruthy());
+  });
+
+  it("shows the Update history of a Database with its errors", async () => {
+    const { requests } = await openSettings({ admin: true, category: "Server", route: databasesServer({ exclude: [], updating: false }) });
+    const disclosure = within(databaseItem("docs")).getByText(/Update history/).closest("details")!;
+    disclosure.open = true;
+    await fireEvent(disclosure, new Event("toggle"));
+    await waitFor(() => expect(requests.some((r) => r.path === "api/v1/admin/databases/docs/updates")).toBe(true));
+    const list = await within(databaseItem("docs")).findByRole("list", { name: "Updates of docs" });
+    expect(list.textContent).toContain("3 errors");
+    expect(list.textContent).toContain("skipped 312 excluded directories");
+    expect(list.textContent).toContain("/srv/docs/x");
+    expect(list.textContent).toContain("The Update failed: disk full. The previous Index is kept.");
   });
 });
 
