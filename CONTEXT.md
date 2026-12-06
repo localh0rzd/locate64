@@ -170,3 +170,7 @@ _Avoid_: role, right
 **Remap rule**:
 A client-defined prefix substitution from a Published path to the path where the client can reach the same file.
 _Avoid_: mapping, alias, mount rule
+
+**Web link**:
+A Server-stored rule from a Published path prefix to a web address that serves the same files (a copyparty or other web file server), so a Hit can be opened in a browser. The Admin sets Web links for everyone; a User may add their own, which win over the Admin's on the same prefix. The Server works out each Hit's address for the viewer, whatever their Permission; the target server does its own access checks. Unlike a Remap rule it is not per client and its target is a URL, not a path.
+_Avoid_: URL mapping, web remap, share link

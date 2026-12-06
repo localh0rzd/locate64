@@ -84,6 +84,16 @@ Result: `docker run` a Server, open its URL, sign in, search and administer it f
 
 First after the MVP: guest access (`.scratch/guest-access/`, decided 2026-12-01). The order is 01 → 02, 03 → 04 → 05, 06 → 07.
 
+**Web UI redesign and Web links** (planned 2026-12-06 from the web UI prototype, variant A; `.scratch/web-ui-redesign/`, `.scratch/web-links/`). After guest access, in this order:
+
+1. web-ui-redesign/01: query-field order and jumping-band fixes (already in the working tree; review and commit first)
+2. web-ui-redesign/02, 03, 06: settings categories; own effective rules; folder browse (independent of each other)
+3. web-links/01 → 02 → 03
+4. web-ui-redesign/04, 05: "What you can search"; web Settings dialog
+5. web-links/04: Web link actions and settings category
+6. web-ui-redesign/07: add-folder wizard, then 08: search window like the desktop
+7. web-links/06, then web-links/05 and web-ui-redesign/09 (desktop), web-links/07 (docs)
+
 Then: search-window/20 and settings-window/23 ("Search locally" on the web), once export-sync/01–10 are done.
 
 ## After that
