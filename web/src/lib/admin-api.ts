@@ -193,27 +193,28 @@ function accessOutcome(a: AccessAction, body: Json): AdminOutcome {
       }),
     };
   }
-  if ("Preview" in a) {
-    const access: Record<string, "None" | "Full" | "Restricted"> = { none: "None", full: "Full", restricted: "Restricted" };
-    return {
-      Preview: items(body).flatMap((d) => {
-        if (!isStr(d.database) || !isStr(d.access) || !(d.access in access)) return [];
-        return [
-          {
-            database: d.database,
-            access: access[d.access],
-            allow: list(d.allow).flatMap((x) => {
-              const p = permission(x.permission);
-              return isStr(x.path) && p !== null ? [{ path: x.path, permission: p }] : [];
-            }),
-            deny: strings(d.deny),
-            entries: isNum(d.entries) ? d.entries : null,
-          },
-        ];
-      }),
-    };
-  }
+  if ("Preview" in a) return { Preview: previewsOf(body) };
   return "Done";
+}
+
+/** The effective Rule sets of an `effective-rules` answer (the Admin's per-User and the viewer's own). */
+export function previewsOf(json: Json) {
+  const access: Record<string, "None" | "Full" | "Restricted"> = { none: "None", full: "Full", restricted: "Restricted" };
+  return items(json).flatMap((d) => {
+    if (!isStr(d.database) || !isStr(d.access) || !(d.access in access)) return [];
+    return [
+      {
+        database: d.database,
+        access: access[d.access],
+        allow: list(d.allow).flatMap((x) => {
+          const p = permission(x.permission);
+          return isStr(x.path) && p !== null ? [{ path: x.path, permission: p }] : [];
+        }),
+        deny: strings(d.deny),
+        entries: isNum(d.entries) ? d.entries : null,
+      },
+    ];
+  });
 }
 
 function databaseOutcome(a: ServerDatabaseAction, json: Json): AdminOutcome {

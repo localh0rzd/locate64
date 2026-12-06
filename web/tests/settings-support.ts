@@ -75,6 +75,7 @@ export async function openSettings(options: OpenOptions) {
   const notices: string[] = [];
   const responses = new AdminResponses();
   const signedOut = vi.fn();
+  const signIn = vi.fn();
   let alive = true;
   let rerender: ((props: any) => Promise<void>) | undefined;
   const host: SettingsHost = new SettingsHost(model, {
@@ -96,6 +97,8 @@ export async function openSettings(options: OpenOptions) {
     onNotice: (m) => void notices.push(m.id),
     onLanguage: setLanguage,
     onSignedOut: signedOut,
+    onSignIn: signIn,
+    guest: options.viewer === "guest",
     responses,
     ...(options.timers ?? {}),
   });
@@ -108,7 +111,7 @@ export async function openSettings(options: OpenOptions) {
     host.close();
   });
   await settle();
-  return { host, requests, notices, signedOut };
+  return { host, requests, notices, signedOut, signIn };
 }
 
 /** Lets the pending answers and re-renders happen. */

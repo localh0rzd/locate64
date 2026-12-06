@@ -10,6 +10,7 @@ mod admin;
 mod credentials;
 mod exclusions;
 mod managed;
+mod own_rules;
 mod own_tokens;
 mod preferences;
 mod protocol;
@@ -47,6 +48,8 @@ pub use credentials::{
 };
 pub use exclusions::{GLOBAL_EXCLUDE_PRESET, GlobalExclusionsView};
 pub use managed::{ManagedBy, ManagedUser};
+use own_rules::OwnRules;
+pub use own_rules::{OwnRuleRow, OwnRulesView};
 use own_tokens::OwnTokens;
 pub use own_tokens::OwnTokensView;
 use preferences::PreferencesSection;
@@ -155,6 +158,8 @@ pub enum SettingsSection {
     History,
     /// The User's API tokens (web).
     ApiTokens,
+    /// The viewer's own effective Rule set, read-only (web).
+    OwnRules,
     /// A link to the account's Saved searches (web).
     SavedSearches,
     /// Per-Database local search (web, while `Platform::local_search`).
@@ -772,6 +777,15 @@ pub enum SettingsWindowEvent {
     /// Web: the user asked to list their own tokens again. Emits
     /// `ListOwnTokens`.
     OwnTokensReloadRequested,
+    /// Web: the answer to `LoadOwnEffectiveRules`.
+    OwnRulesLoaded(Vec<DatabasePreview>),
+    /// Web: `LoadOwnEffectiveRules` failed.
+    OwnRulesLoadFailed,
+    /// Web: the user asked to load their own rules again. Emits
+    /// `LoadOwnEffectiveRules`.
+    OwnRulesReloadRequested,
+    /// Web: the Guest asked to sign in. Emits `OpenSignIn`; ignored for a User.
+    SignInRequested,
     /// Settings were opened, on `category` when given. One this viewer does
     /// not have opens the first.
     SettingsOpened {
@@ -1695,6 +1709,13 @@ pub enum SettingsWindowCommand {
     /// Answer with `OwnTokensListed` or `OwnTokensListFailed`. Emitted once,
     /// when the model is made.
     ListOwnTokens,
+    /// Web: fetch the viewer's own effective Rule set
+    /// (`GET /api/v1/user/effective-rules`). Answer with `OwnRulesLoaded` or
+    /// `OwnRulesLoadFailed`. Emitted when "What you can search" (or "What
+    /// guests see") is first opened.
+    LoadOwnEffectiveRules,
+    /// Web: take the Guest to the sign-in page.
+    OpenSignIn,
     /// Web: revoke one of the User's own API tokens
     /// (`DELETE /api/v1/tokens/{id}`). Answer with `OwnTokenRevoked` or
     /// `OwnTokenRevokeFailed`.
@@ -1959,6 +1980,8 @@ pub struct ViewState {
     pub history: HistoryView,
     /// The User's own API tokens; `None` natively.
     pub own_tokens: Option<OwnTokensView>,
+    /// "What you can search" / "What guests see"; `None` natively.
+    pub own_rules: Option<OwnRulesView>,
     /// The parts of the page to show, in order: those of `categories`.
     pub sections: Vec<SettingsSection>,
     /// The categories this viewer and platform have, in list order.
@@ -2169,6 +2192,7 @@ pub struct SettingsWindow {
     preferences_answered: bool,
     chosen: preferences::Chosen,
     own_tokens: OwnTokens,
+    own_rules: OwnRules,
     admin: AdminSection,
     /// Theme and language the host was last told (or started with).
     announced: preferences::Effective,
@@ -2323,6 +2347,7 @@ impl SettingsWindow {
             preferences_answered: false,
             chosen: preferences::Chosen::default(),
             own_tokens: OwnTokens::default(),
+            own_rules: OwnRules::default(),
             admin: AdminSection::new(if platform.viewer.is_guest() {
                 &[]
             } else {
@@ -2430,9 +2455,33 @@ impl SettingsWindow {
             }
             SettingsWindowEvent::SettingsOpened { category } => {
                 self.wanted_category = category.map(|c| (c, None));
+                self.load_own_rules_if_open();
             }
             SettingsWindowEvent::CategoryChosen(category) => {
                 self.wanted_category = Some((category, None));
+                self.load_own_rules_if_open();
+            }
+            SettingsWindowEvent::OwnRulesLoaded(previews) => {
+                if self.web {
+                    self.own_rules.loaded(previews)
+                }
+            }
+            SettingsWindowEvent::OwnRulesLoadFailed => {
+                if self.web {
+                    self.own_rules.load_failed()
+                }
+            }
+            SettingsWindowEvent::OwnRulesReloadRequested => {
+                if self.web && self.has_own_rules_category() {
+                    self.own_rules.start_loading();
+                    self.commands
+                        .push(SettingsWindowCommand::LoadOwnEffectiveRules);
+                }
+            }
+            SettingsWindowEvent::SignInRequested => {
+                if self.web && self.viewer.is_guest() {
+                    self.commands.push(SettingsWindowCommand::OpenSignIn);
+                }
             }
             SettingsWindowEvent::ServerCategoryChosen { server } => {
                 self.wanted_category = Some((SettingsCategory::Server, Some(server)));
@@ -4613,6 +4662,27 @@ impl SettingsWindow {
         self.commands.push(SettingsWindowCommand::ListOwnTokens);
     }
 
+    /// Whether this viewer has "What you can search" / "What guests see" (not an Admin).
+    fn has_own_rules_category(&self) -> bool {
+        self.categories()
+            .iter()
+            .any(|c| c.category == SettingsCategory::WhatYouCanSearch)
+    }
+
+    /// Fetches the viewer's own rules the first time their category is open.
+    fn load_own_rules_if_open(&mut self) {
+        if !self.web {
+            return;
+        }
+        let categories = self.categories();
+        if self.open_category(&categories).0 == SettingsCategory::WhatYouCanSearch
+            && self.own_rules.first_request()
+        {
+            self.commands
+                .push(SettingsWindowCommand::LoadOwnEffectiveRules);
+        }
+    }
+
     /// Keeps a changed theme, language or History limit: in the browser's
     /// storage on the web (`StorePreferences`), in the config file otherwise.
     fn preferences_changed(&mut self) {
@@ -4739,6 +4809,8 @@ impl SettingsWindow {
             pending_sync_index_deletions: self.sync.pending_deletions(),
             protocol: self.protocol.view(),
             own_tokens: (self.web && !self.viewer.is_guest()).then(|| self.own_tokens.view()),
+            own_rules: (self.web && self.own_rules.requested())
+                .then(|| self.own_rules.view(self.viewer.is_guest())),
             // Without repeats: natively each administered Server has its own
             // Server category holding `Admin`, scoped by `category_server`.
             sections: {
@@ -4821,13 +4893,13 @@ impl SettingsWindow {
         }
         list.push(entry(C::General, None, general));
         if guest {
-            list.push(entry(C::WhatYouCanSearch, None, Vec::new()));
+            list.push(entry(C::WhatYouCanSearch, None, vec![S::OwnRules]));
             return list;
         }
         if !self.web || admin {
             list.push(entry(C::IndexedFolders, None, folders));
         } else {
-            list.push(entry(C::WhatYouCanSearch, None, Vec::new()));
+            list.push(entry(C::WhatYouCanSearch, None, vec![S::OwnRules]));
         }
         list.push(entry(C::WebLinks, None, vec![S::Remap]));
         list.push(entry(C::Account, None, account));

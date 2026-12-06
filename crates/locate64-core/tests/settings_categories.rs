@@ -2,8 +2,9 @@
 //! sections sit in them, and how one is chosen.
 
 use locate64_core::settings_window::{
-    Platform, SettingsCategory as Cat, SettingsSection as Section, SettingsWindow,
-    SettingsWindowEvent as Ev, ViewState, Viewer,
+    AccessPermission as Perm, DatabasePreview, Platform, PreviewAccess, PreviewAllow,
+    SettingsCategory as Cat, SettingsSection as Section, SettingsWindow,
+    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, ViewState, Viewer,
 };
 
 fn web(viewer: Viewer, admin: bool) -> SettingsWindow {
@@ -284,4 +285,162 @@ fn the_guests_remap_rules_live_in_general() {
     );
     assert_eq!(general.note.id, "settings-category-general-guest-note");
     assert_eq!(general.label.id, "settings-category-general");
+}
+
+fn preview(database: &str, access: PreviewAccess, allow: &[(&str, Perm)]) -> DatabasePreview {
+    DatabasePreview {
+        database: database.into(),
+        access,
+        allow: allow
+            .iter()
+            .map(|(path, permission)| PreviewAllow {
+                path: (*path).into(),
+                permission: *permission,
+            })
+            .collect(),
+        deny: Vec::new(),
+        entries: Some(3),
+    }
+}
+
+fn opened_on_what_you_can_search(viewer: Viewer) -> SettingsWindow {
+    let mut w = web(viewer, false);
+    w.drain_commands();
+    w.send(Ev::SettingsOpened {
+        category: Some(Cat::WhatYouCanSearch),
+    });
+    w
+}
+
+#[test]
+fn opening_what_you_can_search_asks_the_host_for_the_own_rules_once() {
+    let mut w = opened_on_what_you_can_search(Viewer::User);
+    assert_eq!(w.drain_commands(), [Cmd::LoadOwnEffectiveRules]);
+    let own = w.view().own_rules.unwrap();
+    assert!(own.loading);
+    assert!(own.rows.is_empty());
+    // choosing it again does not ask again
+    w.send(Ev::CategoryChosen(Cat::WhatYouCanSearch));
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn other_categories_do_not_load_the_own_rules() {
+    let mut w = web(Viewer::User, false);
+    w.drain_commands();
+    w.send(Ev::CategoryChosen(Cat::Account));
+    assert!(!w.drain_commands().contains(&Cmd::LoadOwnEffectiveRules));
+    // nothing of the section exists until its category is opened
+    assert!(w.view().own_rules.is_none());
+}
+
+#[test]
+fn the_rows_follow_the_servers_answer_and_skip_databases_with_nothing_visible() {
+    let mut w = opened_on_what_you_can_search(Viewer::User);
+    w.send(Ev::OwnRulesLoaded(vec![
+        preview("main", PreviewAccess::Full, &[("/", Perm::Content)]),
+        preview(
+            "docs",
+            PreviewAccess::Restricted,
+            &[("/team/a", Perm::Content), ("/pub", Perm::Metadata)],
+        ),
+        preview("secret", PreviewAccess::None, &[]),
+        preview("empty", PreviewAccess::Restricted, &[]),
+    ]));
+    let own = w.view().own_rules.unwrap();
+    assert!(!own.loading);
+    let rows: Vec<_> = own
+        .rows
+        .iter()
+        .map(|r| {
+            (
+                r.database.as_str(),
+                r.path.as_str(),
+                r.permission,
+                r.label.id,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("main", "/", Perm::Content, "settings-own-rules-content"),
+            (
+                "docs",
+                "/team/a",
+                Perm::Content,
+                "settings-own-rules-content"
+            ),
+            (
+                "docs",
+                "/pub",
+                Perm::Metadata,
+                "settings-own-rules-metadata"
+            ),
+        ]
+    );
+    assert_eq!(own.admin_note.id, "settings-own-rules-admin-sets");
+}
+
+#[test]
+fn a_failed_load_says_so_and_a_reload_asks_again() {
+    let mut w = opened_on_what_you_can_search(Viewer::User);
+    w.drain_commands();
+    w.send(Ev::OwnRulesLoadFailed);
+    let own = w.view().own_rules.unwrap();
+    assert!(!own.loading);
+    assert_eq!(own.error.unwrap().id, "settings-own-rules-error-load");
+    w.send(Ev::OwnRulesReloadRequested);
+    assert_eq!(w.drain_commands(), [Cmd::LoadOwnEffectiveRules]);
+    let own = w.view().own_rules.unwrap();
+    assert!(own.loading);
+    assert!(own.error.is_none());
+}
+
+#[test]
+fn only_the_guest_is_offered_sign_in_and_it_asks_the_host() {
+    let user = opened_on_what_you_can_search(Viewer::User);
+    assert!(!user.view().own_rules.unwrap().sign_in);
+    let mut guest = opened_on_what_you_can_search(Viewer::Guest);
+    assert!(guest.view().own_rules.unwrap().sign_in);
+    guest.drain_commands();
+    guest.send(Ev::SignInRequested);
+    assert_eq!(guest.drain_commands(), [Cmd::OpenSignIn]);
+    let mut user = user;
+    user.drain_commands();
+    user.send(Ev::SignInRequested);
+    assert!(user.drain_commands().is_empty());
+}
+
+#[test]
+fn natively_there_are_no_own_rules() {
+    let mut n = native(&[]);
+    n.send(Ev::OwnRulesLoaded(Vec::new()));
+    assert!(n.view().own_rules.is_none());
+}
+
+#[test]
+fn the_title_is_the_categorys_label_for_each_viewer() {
+    let user = opened_on_what_you_can_search(Viewer::User);
+    assert_eq!(
+        user.view().own_rules.unwrap().title.id,
+        "settings-category-what-you-can-search"
+    );
+    let guest = opened_on_what_you_can_search(Viewer::Guest);
+    assert_eq!(
+        guest.view().own_rules.unwrap().title.id,
+        "settings-category-what-guests-see"
+    );
+}
+
+#[test]
+fn the_admin_has_no_own_rules_and_a_reload_sends_nothing() {
+    let mut w = web(Viewer::User, true);
+    w.drain_commands();
+    w.send(Ev::SettingsOpened {
+        category: Some(Cat::WhatYouCanSearch),
+    });
+    w.send(Ev::OwnRulesReloadRequested);
+    assert!(w.drain_commands().is_empty());
+    assert!(w.view().own_rules.is_none());
 }

@@ -478,6 +478,10 @@ impl SettingsHost {
             SettingsWindowCommand::ListOwnTokens | SettingsWindowCommand::RevokeOwnToken { .. } => {
                 Vec::new()
             }
+            // Web only: the desktop has no read-only "What you can search" page.
+            SettingsWindowCommand::LoadOwnEffectiveRules | SettingsWindowCommand::OpenSignIn => {
+                Vec::new()
+            }
             // The windows' colours follow in settings_app.rs.
             SettingsWindowCommand::ThemeChanged { .. }
             | SettingsWindowCommand::ColorSchemeChanged { .. } => Vec::new(),

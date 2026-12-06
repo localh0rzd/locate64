@@ -82,6 +82,7 @@ fn a_guest_sees_only_the_personal_sections() {
             SettingsSection::History,
             SettingsSection::Remap,
             SettingsSection::SearchLocally,
+            SettingsSection::OwnRules,
         ]
     );
     assert!(w.view().own_tokens.is_none());

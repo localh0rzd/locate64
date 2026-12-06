@@ -1,6 +1,6 @@
 import { apiUrl } from "./base";
 import type { AdminResponses } from "./admin-responses";
-import { callOf, fetchRemapSuggestions, runAdminAction } from "./admin-api";
+import { callOf, fetchRemapSuggestions, previewsOf, runAdminAction } from "./admin-api";
 import { WRITE_HEADERS } from "./http";
 import type { UpdateEnds } from "./update-ends";
 import { ModelRunner } from "./model-runner";
@@ -36,6 +36,10 @@ export interface SettingsHostDeps {
   onLanguage(language: Language): void;
   /** The Server answered 401: the session is over. */
   onSignedOut(): void;
+  /** The Guest chose "Sign in to see more": show the sign-in page. */
+  onSignIn?(): void;
+  /** The viewer is the Guest: a 401 is then no lost session. */
+  guest?: boolean;
   /** Timers for the progress polling of a Server's running Updates (the browser's by default). */
   setTimeout?: (fn: () => void, ms: number) => unknown;
   clearTimeout?: (handle: unknown) => void;
@@ -130,6 +134,8 @@ export class SettingsHost extends ModelRunner<SettingsCommand> {
   protected execute(command: SettingsCommand): void {
     if (command === "LoadPreferences") return this.send({ PreferencesLoaded: this.deps.state.preferences() });
     if (command === "ListOwnTokens") return void this.listTokens();
+    if (command === "LoadOwnEffectiveRules") return void this.loadOwnRules();
+    if (command === "OpenSignIn") return this.deps.onSignIn?.();
     if (command === "ClearHistory") {
       this.deps.state.clearHistory();
       return this.deps.onHistoryCleared?.();
@@ -196,6 +202,18 @@ export class SettingsHost extends ModelRunner<SettingsCommand> {
       this.send({ OwnTokensListed: (await response.json()) as ListedToken[] });
     } catch {
       this.send("OwnTokensListFailed");
+    }
+  }
+
+  private async loadOwnRules(): Promise<void> {
+    try {
+      const response = await this.deps.fetch(apiUrl(this.deps.base, "api/v1/user/effective-rules"), { credentials: "same-origin" });
+      // a Guest has no session to lose: only a User's 401 ends the window
+      if (response.status === 401 && !this.deps.guest) return this.signedOut();
+      if (!response.ok) throw new Error(String(response.status));
+      this.send({ OwnRulesLoaded: previewsOf(await response.json()) });
+    } catch {
+      this.send("OwnRulesLoadFailed");
     }
   }
 

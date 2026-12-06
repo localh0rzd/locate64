@@ -232,6 +232,8 @@
       updateEnds,
       onRemapRules: (remapServer, rules) => host?.send({ RemapRulesChanged: { server: remapServer, rules } }),
       onSignedOut: signedOut,
+      onSignIn: signInRequested,
+      guest: session.viewer === "guest",
       responses: adminResponses,
     });
     // the browser's colours first, so the first view has the right scheme

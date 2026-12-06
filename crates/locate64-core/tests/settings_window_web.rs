@@ -27,6 +27,7 @@ fn native_only_sections_are_absent_on_the_web() {
         vec![
             Section::Appearance,
             Section::History,
+            Section::OwnRules,
             Section::Remap,
             Section::ApiTokens,
             Section::SavedSearches

@@ -479,6 +479,7 @@ fn the_web_settings_view_lists_the_non_native_sections() {
         json!([
             "Appearance",
             "History",
+            "OwnRules",
             "Remap",
             "ApiTokens",
             "SavedSearches"

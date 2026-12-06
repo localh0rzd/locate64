@@ -327,6 +327,7 @@ export type SettingsSection =
   | "Appearance"
   | "History"
   | "ApiTokens"
+  | "OwnRules"
   | "SavedSearches"
   | "SearchLocally"
   | "ServerDatabases"
@@ -358,6 +359,7 @@ export interface SettingsViewState {
   remap: { first_match_wins: Message; servers: RemapServerView[] };
   appearance: { theme: Theme; language: Language; language_from_os: boolean; color_scheme: "Light" | "Dark" };
   history: { limit: number; limit_text: string; limit_error: Message | null; clear_pending: boolean };
+  own_rules: { title: Message; rows: { database: string; path: string; permission: "Metadata" | "Content"; label: Message }[]; loading: boolean; error: Message | null; admin_note: Message; sign_in: boolean } | null;
   own_tokens: { tokens: ListedToken[]; loading: boolean; error: Message | null; revoking: number[] } | null;
   /** Server administration; `null` unless the User is an Admin. */
   admin: AdminView | null;
@@ -367,6 +369,8 @@ export interface SettingsViewState {
 export type SettingsCommand =
   | "LoadPreferences"
   | "ListOwnTokens"
+  | "LoadOwnEffectiveRules"
+  | "OpenSignIn"
   | "ClearHistory"
   | { StorePreferences: StoredPreferences }
   | { LoadRemapRules: { server: string } }

@@ -12,6 +12,7 @@
     server,
     send,
     onback,
+    onsignin = () => {},
     focusSection = null,
     notice = null,
     ondismiss = () => {},
@@ -24,6 +25,8 @@
     server: string;
     send: (e: ModelEvent) => void;
     onback: () => void;
+    /** The Guest chose "Sign in to see more". */
+    onsignin?: () => void;
     /** The section the page opens at (from the User menu). */
     focusSection?: string | null;
     notice?: string | null;
@@ -204,6 +207,29 @@
           {/each}
         </ul>
         <button type="button" onclick={() => send("OwnTokensReloadRequested")}>{t("ui-settings-tokens-reload")}</button>
+      </section>
+    {/if}
+
+    {#if has("OwnRules") && view.own_rules}
+      {@const own = view.own_rules}
+      <section id="own-rules" aria-labelledby="own-rules-title">
+        <h2 id="own-rules-title">{m(own.title)}</h2>
+        <p class="muted">{m(own.admin_note)}</p>
+        {#if own.error}<p class="query-error" role="alert">{m(own.error)}</p>{/if}
+        {#if own.loading}<p class="muted" role="status">{t("ui-loading")}</p>{/if}
+        <ul class="own-rules" aria-label={m(own.title)}>
+          {#each own.rows as row (row.database + "\u0000" + row.path)}
+            <li>
+              <strong>{row.database}</strong>
+              <code>{row.path}</code>
+              <span class="pill" data-permission={row.permission}>{m(row.label)}</span>
+            </li>
+          {:else}
+            {#if !own.loading}<li class="muted">{t("ui-settings-own-rules-none")}</li>{/if}
+          {/each}
+        </ul>
+        <button type="button" onclick={() => send("OwnRulesReloadRequested")}>{t("ui-reload")}</button>
+        {#if own.sign_in}<button type="button" onclick={() => send("SignInRequested")}>{t("ui-settings-own-rules-sign-in")}</button>{/if}
       </section>
     {/if}
 
