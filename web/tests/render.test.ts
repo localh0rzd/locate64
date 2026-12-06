@@ -95,7 +95,7 @@ describe.skipIf(!built)("the search window renders the model's view", () => {
     await open();
     expect(screen.getByText("Home")).toBeTruthy();
     await fireEvent.click(screen.getByRole("button", { name: /Account/ }));
-    expect(screen.getAllByRole("menuitem").map((e) => e.textContent)).toEqual(["API tokens", "Saved searches", "Sign out"]);
+    expect(screen.getAllByRole("menuitem").map((e) => e.textContent)).toEqual(["Account\u2026", "Saved searches", "Sign out"]);
     const language = screen.getByLabelText("Language") as HTMLSelectElement;
     expect([...language.options].map((o) => o.value)).toEqual(["en", "de"]);
   });

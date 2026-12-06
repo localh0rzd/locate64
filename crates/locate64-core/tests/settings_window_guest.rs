@@ -78,9 +78,9 @@ fn a_guest_sees_only_the_personal_sections() {
     assert_eq!(
         w.view().sections,
         vec![
-            SettingsSection::Remap,
             SettingsSection::Appearance,
             SettingsSection::History,
+            SettingsSection::Remap,
             SettingsSection::SearchLocally,
         ]
     );

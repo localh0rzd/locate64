@@ -51,7 +51,7 @@ fn the_guests_header_says_guest_and_offers_sign_in_instead_of_the_user_menu() {
     assert_eq!(
         user.user_menu,
         vec![
-            UserMenuItem::ApiTokens,
+            UserMenuItem::Account,
             UserMenuItem::AccountSavedSearches,
             UserMenuItem::SignOut
         ]
@@ -62,7 +62,7 @@ fn the_guests_header_says_guest_and_offers_sign_in_instead_of_the_user_menu() {
 fn the_guest_can_choose_sign_in_but_no_account_item() {
     let mut w = window(Viewer::Guest);
     for item in [
-        UserMenuItem::ApiTokens,
+        UserMenuItem::Account,
         UserMenuItem::AccountSavedSearches,
         UserMenuItem::SignOut,
     ] {
@@ -75,9 +75,8 @@ fn the_guest_can_choose_sign_in_but_no_account_item() {
     });
     assert_eq!(
         w.drain_commands(),
-        [Cmd::UserMenuAction {
-            item: UserMenuItem::SignIn,
-            server: None
+        [Cmd::OpenSettings {
+            category: Some(locate64_core::settings_window::SettingsCategory::SignIn)
         }]
     );
 }
@@ -377,9 +376,9 @@ fn menu_items_are_checked_against_the_servers_viewer() {
         });
         w.drain_commands().len()
     };
-    assert_eq!(choose(&mut w, UserMenuItem::ApiTokens, "guest.srv"), 0);
+    assert_eq!(choose(&mut w, UserMenuItem::Account, "guest.srv"), 0);
     assert_eq!(choose(&mut w, UserMenuItem::SignIn, "guest.srv"), 1);
-    assert_eq!(choose(&mut w, UserMenuItem::ApiTokens, "user.srv"), 1);
+    assert_eq!(choose(&mut w, UserMenuItem::Account, "user.srv"), 1);
     assert_eq!(choose(&mut w, UserMenuItem::SignIn, "user.srv"), 0);
 }
 

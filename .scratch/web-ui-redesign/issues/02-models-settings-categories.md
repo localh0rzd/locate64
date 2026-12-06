@@ -4,11 +4,15 @@
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Category list per viewer matches the spec's table on the web; native lists General, Indexed folders, Web links, Account (Servers), and Server per administered Server
-- [ ] A request for a missing category opens the first
-- [ ] The three entry points emit `OpenSettings`; "API tokens" is gone from the User menu
-- [ ] No section is reachable from two categories
+- [x] Category list per viewer matches the spec's table on the web; native lists General, Indexed folders, Web links, Account (Servers), and Server per administered Server
+- [x] A request for a missing category opens the first
+- [x] The three entry points emit `OpenSettings`; "API tokens" is gone from the User menu
+- [x] No section is reachable from two categories
 
 ## Comments
+
+- Thumbnails for the web Admin and Account's sign-in state / change password have no model sections yet; left for ticket 05 or a follow-up.
+- The Guest's Remap rules live in General (web Guest only): the spec's table gives the Guest no Web links category, but the rules still apply to their Hits.
+- Native has one Indexed folders category holding every administered Server's Databases (`ServerDatabases`); the Server category is per Server. Note for ticket 09.

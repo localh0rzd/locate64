@@ -330,6 +330,14 @@ pub enum Focus {
     Panel,
 }
 
+/// A command of the window's menu bar. The host sends it for the menu item,
+/// the gear and (through the keyboard model) the shortcut alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub enum MenuAction {
+    /// Tools ▸ Settings, the gear, Ctrl+,. Emits `OpenSettings`.
+    Settings,
+}
+
 /// The results view (Ctrl+1/2/3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ViewMode {
@@ -620,6 +628,8 @@ pub enum SearchWindowEvent {
     /// Emits `SetLanguage`. Hosts turn a language code into a [`Language`]
     /// with [`Language::from_code`].
     LanguageChosen(Language),
+    /// A menu-bar entry, the toolbar's gear or its shortcut was used.
+    MenuAction(MenuAction),
     /// An item of the User menu was chosen: on web, the header's (`server` is
     /// `None`, the one Server); on native, a Server's ⋯ menu (`server` is that
     /// Server's name, as in [`Source::server`], and must be one of the
@@ -1181,8 +1191,14 @@ pub enum SearchWindowCommand {
         /// The language.
         language: Language,
     },
-    /// Carry out an item of the web User menu: open the API tokens page or
-    /// the account Saved searches page, or sign out.
+    /// Open Settings, on `category` or, with `None`, the first. Emitted by
+    /// `MenuAction::Settings`, the User menu's Account and the Guest's Sign in.
+    OpenSettings {
+        /// The category to open.
+        category: Option<crate::settings_window::SettingsCategory>,
+    },
+    /// Carry out an item of the web User menu: open the account Saved
+    /// searches page, or sign out.
     UserMenuAction {
         /// The item.
         item: UserMenuItem,
@@ -2446,6 +2462,9 @@ impl SearchWindow {
                     self.request_view_settings(database);
                 }
             }
+            SearchWindowEvent::MenuAction(MenuAction::Settings) => self
+                .commands
+                .push(SearchWindowCommand::OpenSettings { category: None }),
             SearchWindowEvent::SaveSearchRequested { name, store } => self.save_search(name, store),
             SearchWindowEvent::SavedSearchesLoaded {
                 store,
@@ -3891,7 +3910,7 @@ impl SearchWindow {
                 match c {
                     // the focus would leave the open sheet, behind the page's inert backdrop
                     'l' if self.sheet.is_some() => None,
-                    'l' | 'b' | 's' | '1' | '2' | '3' => Some(KeyAction::Shortcut(c)),
+                    'l' | 'b' | 's' | '1' | '2' | '3' | ',' => Some(KeyAction::Shortcut(c)),
                     'h' if query => Some(KeyAction::Shortcut(c)),
                     // In the Query field these belong to the text field.
                     'c' | 'a' if results => Some(KeyAction::Shortcut(c)),
@@ -3953,6 +3972,7 @@ impl SearchWindow {
             'l' => self.focus = Focus::Query,
             'b' => self.handle(SearchWindowEvent::SidebarToggled),
             'h' => self.handle(SearchWindowEvent::HistoryRequested),
+            ',' => self.handle(SearchWindowEvent::MenuAction(MenuAction::Settings)),
             's' => self.save_search(None, SavedSearchStore::Local),
             '1' => self.handle(SearchWindowEvent::ViewSwitched(ViewMode::Details)),
             '2' => self.handle(SearchWindowEvent::ViewSwitched(ViewMode::List)),

@@ -260,20 +260,42 @@ describe("Host commands", () => {
     expect(t.model.events.at(-1)).toEqual({ SyncFinished: { source: "home" } });
   });
 
-  it("opens the settings page for the User menu's API tokens and Saved searches items, and says so when it cannot", () => {
+  it("opens the settings page for the User menu's Account and Saved searches items, and says so when it cannot", () => {
     const onOpenSettings = vi.fn();
     const t = setup(
       (e) =>
         e === "Opened"
-          ? [{ UserMenuAction: { item: "ApiTokens", server: null } }, { UserMenuAction: { item: "AccountSavedSearches", server: null } }]
+          ? [{ OpenSettings: { category: "Account" } }, { UserMenuAction: { item: "AccountSavedSearches", server: null } }]
           : [],
       { onOpenSettings },
     );
     t.host.send("Opened");
-    expect(onOpenSettings.mock.calls).toEqual([["ApiTokens"], ["AccountSavedSearches"]]);
-    const bare = setup((e) => (e === "Opened" ? [{ UserMenuAction: { item: "ApiTokens", server: null } }] : []));
+    expect(onOpenSettings.mock.calls).toEqual([["Account"], ["AccountSavedSearches"]]);
+    const bare = setup((e) => (e === "Opened" ? [{ OpenSettings: { category: "Account" } }] : []));
     bare.host.send("Opened");
     expect(bare.deps.onNotice).toHaveBeenCalledWith({ id: "user-menu-unavailable", args: {} });
+  });
+
+  it("shows the sign-in form when the Guest's Sign in opens the SignIn category", () => {
+    const onSignIn = vi.fn();
+    const t = setup((e) => (e === "Opened" ? [{ OpenSettings: { category: "SignIn" } }] : []), { onSignIn });
+    t.host.send("Opened");
+    expect(onSignIn).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the Guest the sign-in form for a bare Settings request, and a User the settings page", () => {
+    const events = (e: unknown) => (e === "SidebarToggled" ? [{ OpenSettings: { category: null } }] : []);
+    const onSignIn = vi.fn();
+    const guest = setup(events, { onSignIn, onOpenSettings: vi.fn() });
+    guest.host.start({ admin: false, guest: true });
+    guest.host.send("SidebarToggled");
+    expect(onSignIn).toHaveBeenCalledTimes(1);
+    expect(guest.deps.onOpenSettings).not.toHaveBeenCalled();
+    const onOpenSettings = vi.fn();
+    const user = setup(events, { onSignIn: vi.fn(), onOpenSettings });
+    user.host.start({ admin: false, username: "alice" });
+    user.host.send("SidebarToggled");
+    expect(onOpenSettings).toHaveBeenCalledWith("Account");
   });
 
   it("loads local History and Saved searches and account ones when it starts", async () => {

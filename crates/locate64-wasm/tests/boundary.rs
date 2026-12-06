@@ -35,7 +35,7 @@ fn the_platform_decides_the_web_header_and_missing_fields_default() {
     assert_eq!(v["header"]["server_name"], "Home server");
     assert_eq!(
         v["header"]["user_menu"],
-        json!(["ApiTokens", "AccountSavedSearches", "SignOut"])
+        json!(["Account", "AccountSavedSearches", "SignOut"])
     );
     assert_eq!(
         v["header"]["languages"][0],
@@ -477,9 +477,9 @@ fn the_web_settings_view_lists_the_non_native_sections() {
     assert_eq!(
         v["sections"],
         json!([
-            "Remap",
             "Appearance",
             "History",
+            "Remap",
             "ApiTokens",
             "SavedSearches"
         ])

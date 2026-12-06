@@ -159,8 +159,51 @@ pub enum SettingsSection {
     SavedSearches,
     /// Per-Database local search (web, while `Platform::local_search`).
     SearchLocally,
-    /// Server administration (an Admin).
+    /// A Server's Databases and Global exclusions (an Admin).
+    ServerDatabases,
+    /// The rest of Server administration: Users, Access rules, Guest access
+    /// and Update history (an Admin).
     Admin,
+}
+
+/// A group of [`SettingsSection`]s the dialog or window lists by name. Which
+/// ones a viewer has depends on who they are and the platform; see
+/// [`CategoryView`].
+// serde without the `json` feature gate: `SearchWindowCommand::OpenSettings`
+// carries it, and that enum derives serde unconditionally.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SettingsCategory {
+    /// Appearance, History, Thumbnails, Protocol, Search locally.
+    General,
+    /// The Databases that are indexed: local ones and Schedule natively, a
+    /// Server's Databases and Global exclusions for its Admin.
+    IndexedFolders,
+    /// Web links and Remap rules ("Paths on this computer").
+    WebLinks,
+    /// Sign-in state, API tokens, Saved searches (web); Servers (native).
+    Account,
+    /// Server administration (an Admin), once per administered Server natively.
+    Server,
+    /// Read-only: what the viewer can search ("What guests see" for the Guest).
+    WhatYouCanSearch,
+    /// The Guest's way to sign in.
+    SignIn,
+}
+
+/// One entry of the category list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
+pub struct CategoryView {
+    /// The category.
+    pub category: SettingsCategory,
+    /// For [`SettingsCategory::Server`] natively: the Server it administers.
+    pub server: Option<String>,
+    /// Its name (`settings-category-*`).
+    pub label: Message,
+    /// A one-line description (`settings-category-*-note`).
+    pub note: Message,
+    /// The sections it holds, in order. A section is in one category only.
+    pub sections: Vec<SettingsSection>,
 }
 
 /// The preferences the web keeps in the browser's storage, whole.
@@ -729,6 +772,20 @@ pub enum SettingsWindowEvent {
     /// Web: the user asked to list their own tokens again. Emits
     /// `ListOwnTokens`.
     OwnTokensReloadRequested,
+    /// Settings were opened, on `category` when given. One this viewer does
+    /// not have opens the first.
+    SettingsOpened {
+        /// The category asked for.
+        category: Option<SettingsCategory>,
+    },
+    /// A category was chosen from the list (the first Server category, when
+    /// there are several). One this viewer does not have opens the first.
+    CategoryChosen(SettingsCategory),
+    /// Native: the Server category of this Server was chosen.
+    ServerCategoryChosen {
+        /// The Server's base URL.
+        server: String,
+    },
     /// A theme was picked. Natively writes `[appearance] theme` at once; on
     /// the web emits `StorePreferences` instead. Emits `ThemeChanged`.
     ThemeChosen(Theme),
@@ -1902,8 +1959,14 @@ pub struct ViewState {
     pub history: HistoryView,
     /// The User's own API tokens; `None` natively.
     pub own_tokens: Option<OwnTokensView>,
-    /// The parts of the page to show, in order.
+    /// The parts of the page to show, in order: those of `categories`.
     pub sections: Vec<SettingsSection>,
+    /// The categories this viewer and platform have, in list order.
+    pub categories: Vec<CategoryView>,
+    /// The open category: the one asked for, or the first.
+    pub category: SettingsCategory,
+    /// The Server of the open category, when it is a Server's.
+    pub category_server: Option<String>,
     /// Native thumbnail settings; `None` on the web.
     pub thumbnails: Option<ThumbnailsView>,
     /// Server administration; `None` unless the User is an Admin.
@@ -2100,6 +2163,8 @@ pub struct SettingsWindow {
     web: bool,
     local_search: bool,
     viewer: Viewer,
+    /// The category asked for (and the Server's, for a Server category).
+    wanted_category: Option<(SettingsCategory, Option<String>)>,
     /// The web's stored preferences were answered, or the user chose one.
     preferences_answered: bool,
     chosen: preferences::Chosen,
@@ -2254,6 +2319,7 @@ impl SettingsWindow {
             web: platform.web,
             local_search: platform.local_search,
             viewer: platform.viewer,
+            wanted_category: None,
             preferences_answered: false,
             chosen: preferences::Chosen::default(),
             own_tokens: OwnTokens::default(),
@@ -2361,6 +2427,15 @@ impl SettingsWindow {
                 if self.web && !self.viewer.is_guest() {
                     self.own_tokens.list_failed()
                 }
+            }
+            SettingsWindowEvent::SettingsOpened { category } => {
+                self.wanted_category = category.map(|c| (c, None));
+            }
+            SettingsWindowEvent::CategoryChosen(category) => {
+                self.wanted_category = Some((category, None));
+            }
+            SettingsWindowEvent::ServerCategoryChosen { server } => {
+                self.wanted_category = Some((SettingsCategory::Server, Some(server)));
             }
             SettingsWindowEvent::OwnTokensReloadRequested => {
                 if self.web && !self.viewer.is_guest() {
@@ -4563,6 +4638,8 @@ impl SettingsWindow {
 
     /// The current view state.
     pub fn view(&self) -> ViewState {
+        let categories = self.categories();
+        let open = self.open_category(&categories);
         let problems = self.validate(&self.edited_document());
         let apply_enabled = (self.dirty() || self.write_error.is_some()) && !problems.any();
         let global_exclusions = GlobalExclusionsView {
@@ -4662,7 +4739,20 @@ impl SettingsWindow {
             pending_sync_index_deletions: self.sync.pending_deletions(),
             protocol: self.protocol.view(),
             own_tokens: (self.web && !self.viewer.is_guest()).then(|| self.own_tokens.view()),
-            sections: self.sections(),
+            // Without repeats: natively each administered Server has its own
+            // Server category holding `Admin`, scoped by `category_server`.
+            sections: {
+                let mut all = Vec::new();
+                for section in categories.iter().flat_map(|c| &c.sections) {
+                    if !all.contains(section) {
+                        all.push(*section);
+                    }
+                }
+                all
+            },
+            category: open.0,
+            category_server: open.1,
+            categories,
             appearance: self.preferences.appearance_view(&self.applied),
             history: self.preferences.history_view(&self.applied),
             thumbnails: self.preferences.thumbnails_view(&self.applied),
@@ -4670,31 +4760,98 @@ impl SettingsWindow {
         }
     }
 
-    fn sections(&self) -> Vec<SettingsSection> {
+    /// The categories of this viewer and platform, in list order.
+    fn categories(&self) -> Vec<CategoryView> {
+        use SettingsCategory as C;
         use SettingsSection as S;
-        let mut sections = Vec::new();
+        let guest = self.viewer.is_guest();
+        let admin_servers: Vec<String> = if guest {
+            Vec::new()
+        } else {
+            self.admin
+                .view()
+                .map(|a| a.servers.into_iter().map(|s| s.server).collect())
+                .unwrap_or_default()
+        };
+        let admin = !admin_servers.is_empty();
+
+        let mut general = vec![S::Appearance, S::History];
         if !self.web {
-            sections.extend([S::Databases, S::Servers, S::Schedule]);
             if self.preferences.has_thumbnails() {
-                sections.push(S::Thumbnails);
+                general.push(S::Thumbnails);
             }
             if self.protocol.view().is_some() {
-                sections.push(S::Protocol);
+                general.push(S::Protocol);
             }
-        }
-        sections.extend([S::Remap, S::Appearance, S::History]);
-        if self.web {
-            if !self.viewer.is_guest() {
-                sections.extend([S::ApiTokens, S::SavedSearches]);
+        } else {
+            // The Guest has no Web links category, but the Remap rules kept in
+            // this browser still apply to its Hits: they live in General.
+            if guest {
+                general.push(S::Remap);
             }
             if self.local_search {
-                sections.push(S::SearchLocally);
+                general.push(S::SearchLocally);
             }
         }
-        if !self.viewer.is_guest() && self.admin.view().is_some() {
-            sections.push(S::Admin);
+
+        let mut folders = Vec::new();
+        if !self.web {
+            folders.extend([S::Databases, S::Schedule]);
         }
-        sections
+        if admin {
+            folders.push(S::ServerDatabases);
+        }
+
+        let account = if !self.web {
+            vec![S::Servers]
+        } else {
+            vec![S::ApiTokens, S::SavedSearches]
+        };
+
+        let entry = |category, server: Option<String>, sections| CategoryView {
+            label: Message::plain(category_ids(category, guest).0),
+            note: Message::plain(category_ids(category, guest).1),
+            category,
+            server,
+            sections,
+        };
+        let mut list = Vec::new();
+        if guest {
+            list.push(entry(C::SignIn, None, Vec::new()));
+        }
+        list.push(entry(C::General, None, general));
+        if guest {
+            list.push(entry(C::WhatYouCanSearch, None, Vec::new()));
+            return list;
+        }
+        if !self.web || admin {
+            list.push(entry(C::IndexedFolders, None, folders));
+        } else {
+            list.push(entry(C::WhatYouCanSearch, None, Vec::new()));
+        }
+        list.push(entry(C::WebLinks, None, vec![S::Remap]));
+        list.push(entry(C::Account, None, account));
+        if self.web {
+            if admin {
+                list.push(entry(C::Server, None, vec![S::Admin]));
+            }
+        } else {
+            for server in admin_servers {
+                list.push(entry(C::Server, Some(server), vec![S::Admin]));
+            }
+        }
+        list
+    }
+
+    /// The category open: the one asked for if this viewer has it, else the first.
+    fn open_category(&self, categories: &[CategoryView]) -> (SettingsCategory, Option<String>) {
+        let found = self.wanted_category.as_ref().and_then(|(c, server)| {
+            categories
+                .iter()
+                .find(|x| x.category == *c && (server.is_none() || x.server == *server))
+        });
+        let open = found.or(categories.first()).expect("a General category");
+        (open.category, open.server.clone())
     }
 
     fn dirty(&self) -> bool {
@@ -5189,5 +5346,32 @@ fn sign_in_failure_message(reason: SignInFailure) -> Message {
         SignInFailure::SsoUnavailable => Message::plain("settings-servers-error-sso-unavailable"),
         SignInFailure::SsoRefused => Message::plain("settings-servers-error-sso-refused"),
         SignInFailure::GuestAccessOff => Message::plain("settings-servers-error-guest-access-off"),
+    }
+}
+
+/// A category's message ids, `(name, note)`: `settings-category-{stem}` and
+/// `settings-category-{note stem}-note`.
+fn category_ids(category: SettingsCategory, guest: bool) -> (&'static str, &'static str) {
+    macro_rules! ids {
+        ($stem:literal) => {
+            ids!($stem, $stem)
+        };
+        ($stem:literal, $note:literal) => {
+            (
+                concat!("settings-category-", $stem),
+                concat!("settings-category-", $note, "-note"),
+            )
+        };
+    }
+    match category {
+        SettingsCategory::General if guest => ids!("general", "general-guest"),
+        SettingsCategory::General => ids!("general"),
+        SettingsCategory::IndexedFolders => ids!("indexed-folders"),
+        SettingsCategory::WebLinks => ids!("web-links"),
+        SettingsCategory::Account => ids!("account"),
+        SettingsCategory::Server => ids!("server"),
+        SettingsCategory::WhatYouCanSearch if guest => ids!("what-guests-see"),
+        SettingsCategory::WhatYouCanSearch => ids!("what-you-can-search"),
+        SettingsCategory::SignIn => ids!("sign-in"),
     }
 }

@@ -100,7 +100,7 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     const { default: App } = await import("../src/App.svelte");
     render(App);
     await fireEvent.click(await screen.findByRole("button", { name: /Account/ }));
-    await fireEvent.click(screen.getByRole("menuitem", { name: "API tokens" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Account\u2026" }));
     expect(await screen.findByRole("heading", { name: "Settings" })).toBeTruthy();
     expect(location.pathname).toBe("/settings");
     expect(await screen.findByText("laptop")).toBeTruthy();
@@ -134,7 +134,7 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     const { default: App } = await import("../src/App.svelte");
     render(App);
     await fireEvent.click(await screen.findByRole("button", { name: /Account/ }));
-    await fireEvent.click(screen.getByRole("menuitem", { name: "API tokens" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Account\u2026" }));
     await fireEvent.change(await screen.findByLabelText("Language"), { target: { value: "de" } });
     await fireEvent.click(await screen.findByRole("button", { name: /Zurück/ }));
     const picker = (await screen.findByLabelText("Sprache")) as HTMLSelectElement;
@@ -164,7 +164,7 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     const { default: App } = await import("../src/App.svelte");
     render(App);
     await fireEvent.click(await screen.findByRole("button", { name: /Account/ }));
-    await fireEvent.click(screen.getByRole("menuitem", { name: "API tokens" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Account\u2026" }));
     await fireEvent.input(await screen.findByLabelText("Published path"), { target: { value: "/pics" } });
     await fireEvent.input(screen.getByLabelText("Target on this machine"), { target: { value: "/mnt/pics" } });
     await fireEvent.click(screen.getByRole("button", { name: "Add rule" }));
@@ -196,7 +196,7 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     const first = render(App);
     // the stored choice wins
     await fireEvent.click(await screen.findByRole("button", { name: /Konto|Account/ }));
-    await fireEvent.click(screen.getByRole("menuitem", { name: "API-Token" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Konto\u2026" }));
     const picker = (await screen.findByLabelText("Sprache")) as HTMLSelectElement;
     expect(picker.value).toBe("de");
     await fireEvent.change(picker, { target: { value: "" } });
@@ -231,7 +231,7 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     const { default: App } = await import("../src/App.svelte");
     render(App);
     await fireEvent.click(await screen.findByRole("button", { name: /Account/ }));
-    await fireEvent.click(screen.getByRole("menuitem", { name: "API tokens" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Account\u2026" }));
     const limit = await screen.findByLabelText("Entries to keep");
     await fireEvent.input(limit, { target: { value: "0" } });
     await fireEvent.keyDown(limit, { key: "Enter" });

@@ -11,6 +11,7 @@ use super::{
     SearchPath, SearchWindow, SearchWindowCommand, SearchWindowEvent, SourceId, SourceKind,
     SourceState,
 };
+use crate::settings_window::SettingsCategory;
 
 /// The languages the window is available in at launch (Fluent catalogs).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -44,8 +45,9 @@ impl Language {
 /// An item of the User menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum UserMenuItem {
-    /// The User's API tokens.
-    ApiTokens,
+    /// "Account…": opens Settings on the Account category (API tokens,
+    /// Saved searches link, sign-in state).
+    Account,
     /// The Saved searches stored in the User's account.
     AccountSavedSearches,
     /// End the session.
@@ -57,7 +59,7 @@ pub enum UserMenuItem {
 impl UserMenuItem {
     /// Every item of a User's menu, in menu order.
     pub const ALL: [UserMenuItem; 3] = [
-        UserMenuItem::ApiTokens,
+        UserMenuItem::Account,
         UserMenuItem::AccountSavedSearches,
         UserMenuItem::SignOut,
     ];
@@ -273,8 +275,16 @@ impl SearchWindow {
                         .map(Some)
                 };
                 if let Some(server) = server {
-                    self.commands
-                        .push(SearchWindowCommand::UserMenuAction { item, server });
+                    let command = match item {
+                        UserMenuItem::Account => SearchWindowCommand::OpenSettings {
+                            category: Some(SettingsCategory::Account),
+                        },
+                        UserMenuItem::SignIn => SearchWindowCommand::OpenSettings {
+                            category: Some(SettingsCategory::SignIn),
+                        },
+                        _ => SearchWindowCommand::UserMenuAction { item, server },
+                    };
+                    self.commands.push(command);
                 }
             }
             E::SearchLocallyToggled { source, enabled } => {

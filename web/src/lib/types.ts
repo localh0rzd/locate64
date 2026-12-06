@@ -252,6 +252,7 @@ export type ModelCommand =
   | { NotifyUpdate: { source: string; server: string | null; outcome: "Succeeded" | "Failed" | "Cancelled" } }
   | { SetLanguage: { language: Language } }
   | { UserMenuAction: { item: string; server: string | null } }
+  | { OpenSettings: { category: SettingsCategory | null } }
   // Native-only or local-search commands: nothing to do here.
   | { Open: unknown }
   | { OpenFolder: unknown }
@@ -313,6 +314,9 @@ export interface ListedToken {
   created: number;
 }
 
+/** The groups the Settings dialog lists; which ones depend on the viewer (`SettingsCategory` in core). */
+export type SettingsCategory = "General" | "IndexedFolders" | "WebLinks" | "Account" | "Server" | "WhatYouCanSearch" | "SignIn";
+
 export type SettingsSection =
   | "Databases"
   | "Servers"
@@ -325,6 +329,7 @@ export type SettingsSection =
   | "ApiTokens"
   | "SavedSearches"
   | "SearchLocally"
+  | "ServerDatabases"
   | "Admin";
 
 export interface RemapServerView {
@@ -347,6 +352,9 @@ export interface RemapServerView {
 /** The part of the settings model's `ViewState` the non-Admin web sections read. */
 export interface SettingsViewState {
   sections: SettingsSection[];
+  categories: { category: SettingsCategory; server: string | null; label: Message; note: Message; sections: SettingsSection[] }[];
+  category: SettingsCategory;
+  category_server: string | null;
   remap: { first_match_wins: Message; servers: RemapServerView[] };
   appearance: { theme: Theme; language: Language; language_from_os: boolean; color_scheme: "Light" | "Dark" };
   history: { limit: number; limit_text: string; limit_error: Message | null; clear_pending: boolean };

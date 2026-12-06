@@ -25,9 +25,9 @@ fn native_only_sections_are_absent_on_the_web() {
     assert_eq!(
         sections,
         vec![
-            Section::Remap,
             Section::Appearance,
             Section::History,
+            Section::Remap,
             Section::ApiTokens,
             Section::SavedSearches
         ]

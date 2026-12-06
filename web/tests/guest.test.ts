@@ -176,7 +176,7 @@ describe.skipIf(!existsSync(wasmFile))("Guest on the web", () => {
     render(App);
     await signInFromGuest();
     await fireEvent.click(await screen.findByRole("button", { name: /Account/ }));
-    await waitFor(() => expect(screen.getAllByRole("menuitem").map((i) => i.textContent)).toEqual(["API tokens", "Saved searches", "Sign out"]));
+    await waitFor(() => expect(screen.getAllByRole("menuitem").map((i) => i.textContent)).toEqual(["Account\u2026", "Saved searches", "Sign out"]));
     expect(screen.queryByText("Guest")).toBeNull();
     await new Promise((r) => setTimeout(r, 50));
     // boot, then the boot after signing in: nothing more

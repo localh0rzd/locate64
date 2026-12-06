@@ -283,7 +283,7 @@ mod user_menu {
         assert_eq!(
             entries,
             [
-                (UserMenuItem::ApiTokens, "API tokens"),
+                (UserMenuItem::Account, "Account\u{2026}"),
                 (UserMenuItem::AccountSavedSearches, "Account Saved searches"),
                 (UserMenuItem::SignOut, "Sign out"),
             ]

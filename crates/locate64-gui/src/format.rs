@@ -227,7 +227,7 @@ pub struct UserMenuEntry {
 // TODO(fluent)
 pub fn user_menu_entry(item: UserMenuItem) -> UserMenuEntry {
     let label = match item {
-        UserMenuItem::ApiTokens => "API tokens",
+        UserMenuItem::Account => "Account\u{2026}",
         UserMenuItem::AccountSavedSearches => "Account Saved searches",
         UserMenuItem::SignOut => "Sign out",
         UserMenuItem::SignIn => "Sign in",
@@ -937,6 +937,23 @@ pub fn message_text(message: &Message) -> String {
             "The Synced index of \"{}\" could not be deleted.",
             arg_text(&message.args, "database")
         ),
+        "settings-category-general" => "General".into(),
+        "settings-category-general-note" => "Appearance, History and how this app behaves.".into(),
+        "settings-category-general-guest-note" => "These settings are kept in this browser only.".into(),
+        "settings-category-indexed-folders" => "Indexed folders".into(),
+        "settings-category-indexed-folders-note" => "The folders and Databases that are searched.".into(),
+        "settings-category-web-links" => "Web links".into(),
+        "settings-category-web-links-note" => "Open a file in a browser or on this computer.".into(),
+        "settings-category-account" => "Account".into(),
+        "settings-category-account-note" => "Your sign-in, API tokens and saved searches.".into(),
+        "settings-category-server" => "Server".into(),
+        "settings-category-server-note" => "Users, who sees what, and Guests.".into(),
+        "settings-category-what-you-can-search" => "What you can search".into(),
+        "settings-category-what-you-can-search-note" => "The folders you can search and whether you may open them.".into(),
+        "settings-category-what-guests-see" => "What guests see".into(),
+        "settings-category-what-guests-see-note" => "What you can search without signing in, and what signing in adds.".into(),
+        "settings-category-sign-in" => "Sign in".into(),
+        "settings-category-sign-in-note" => "Sign in to see more and keep your settings.".into(),
         "settings-servers-token-in-file" => {
             "No OS keychain: the API token is kept in a private file.".into()
         }

@@ -173,7 +173,7 @@
           if (!fromSettings) settingsHost?.send({ LanguageChosen: language });
         },
         onOpenSettings(item) {
-          goTo(true, item === "ApiTokens" ? "api-tokens" : "saved-searches");
+          goTo(true, item === "Account" ? "api-tokens" : "saved-searches");
         },
         onSignedOut: signedOut,
         onSignIn: signInRequested,

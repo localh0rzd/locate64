@@ -260,14 +260,14 @@ fn a_server_that_cannot_list_sends_nothing() {
 }
 
 #[test]
-fn the_user_menu_sends_sign_out_and_tokens_to_settings_and_reloads_account_searches() {
+fn the_user_menu_sends_sign_out_to_settings_and_reloads_account_searches() {
     assert_eq!(
         user_menu_action(UserMenuItem::SignOut, Some(URL)),
         UserMenuResult::OpenSettings
     );
     assert_eq!(
-        user_menu_action(UserMenuItem::ApiTokens, Some(URL)),
-        UserMenuResult::OpenSettings
+        user_menu_action(UserMenuItem::Account, Some(URL)),
+        UserMenuResult::Nothing
     );
     assert_eq!(
         user_menu_action(UserMenuItem::AccountSavedSearches, Some(URL)),

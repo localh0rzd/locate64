@@ -105,7 +105,7 @@ fn the_web_header_has_the_server_name_user_menu_and_language_picker() {
             server_name: Some("Home server".into()),
             guest: false,
             user_menu: vec![
-                UserMenuItem::ApiTokens,
+                UserMenuItem::Account,
                 UserMenuItem::AccountSavedSearches,
                 UserMenuItem::SignOut,
             ],
@@ -180,11 +180,7 @@ fn the_platform_language_is_the_one_selected_at_start() {
 #[test]
 fn user_menu_items_become_commands() {
     let mut w = web(false);
-    for item in [
-        UserMenuItem::ApiTokens,
-        UserMenuItem::AccountSavedSearches,
-        UserMenuItem::SignOut,
-    ] {
+    for item in [UserMenuItem::AccountSavedSearches, UserMenuItem::SignOut] {
         w.send(Ev::UserMenuItemChosen { item, server: None });
         assert_eq!(
             w.drain_commands(),
@@ -975,7 +971,7 @@ fn native_server_groups_carry_the_user_menu_and_web_groups_do_not() {
     assert_eq!(
         groups[1].user_menu,
         [
-            UserMenuItem::ApiTokens,
+            UserMenuItem::Account,
             UserMenuItem::AccountSavedSearches,
             UserMenuItem::SignOut
         ]
@@ -2172,4 +2168,85 @@ fn busy_then_free_before_the_pause_keeps_the_local_search_already_sent() {
         capped: false,
     });
     assert_eq!(paths_of(&w, &docs()), ["/a.txt"], "the first answer shows");
+}
+
+// --- one way into Settings ---------------------------------------------
+
+mod settings_entry {
+    use super::*;
+    use locate64_core::search_window::{Key, MenuAction, Modifiers};
+    use locate64_core::settings_window::SettingsCategory;
+
+    fn open_settings(category: Option<SettingsCategory>) -> Vec<Cmd> {
+        vec![Cmd::OpenSettings { category }]
+    }
+
+    #[test]
+    fn the_settings_menu_action_opens_settings_on_the_first_category() {
+        let mut w = web(false);
+        w.drain_commands();
+        w.send(Ev::MenuAction(MenuAction::Settings));
+        assert_eq!(w.drain_commands(), open_settings(None));
+    }
+
+    #[test]
+    fn ctrl_comma_is_the_settings_shortcut_in_any_focus() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let mut w = web(false);
+        w.drain_commands();
+        assert!(w.claims_key(Key::Char(','), ctrl));
+        w.send(Ev::KeyPressed {
+            key: Key::Char(','),
+            modifiers: ctrl,
+        });
+        assert_eq!(w.drain_commands(), open_settings(None));
+        // without Ctrl a comma stays with the text field
+        assert!(!w.claims_key(Key::Char(','), Modifiers::default()));
+    }
+
+    #[test]
+    fn the_user_menu_has_account_instead_of_api_tokens_and_it_opens_that_category() {
+        let mut w = web(false);
+        assert_eq!(
+            w.view().header.unwrap().user_menu,
+            [
+                UserMenuItem::Account,
+                UserMenuItem::AccountSavedSearches,
+                UserMenuItem::SignOut
+            ]
+        );
+        w.drain_commands();
+        w.send(Ev::UserMenuItemChosen {
+            item: UserMenuItem::Account,
+            server: None,
+        });
+        assert_eq!(
+            w.drain_commands(),
+            open_settings(Some(SettingsCategory::Account))
+        );
+    }
+
+    #[test]
+    fn the_guests_sign_in_opens_the_sign_in_category() {
+        let mut w = SearchWindow::new(
+            vec![Source::server("media", "srv", "Media")],
+            Platform {
+                web: true,
+                viewer: locate64_core::search_window::Viewer::Guest,
+                ..Platform::default()
+            },
+        );
+        w.drain_commands();
+        w.send(Ev::UserMenuItemChosen {
+            item: UserMenuItem::SignIn,
+            server: None,
+        });
+        assert_eq!(
+            w.drain_commands(),
+            open_settings(Some(SettingsCategory::SignIn))
+        );
+    }
 }

@@ -45,7 +45,7 @@ export interface HostDeps {
   /** The Guest chose Sign in: the page shows the sign-in form. */
   onSignIn?(): void;
   /** The User menu asked for a page of the app: the settings page, at the section of the item. */
-  onOpenSettings?(item: "ApiTokens" | "AccountSavedSearches"): void;
+  onOpenSettings?(item: "Account" | "AccountSavedSearches"): void;
   /**
    * The session is not the one the window was opened for (another tab signed out, in, or as someone else): the page boots
    * again, without the Query. Without it, `onSignedOut` runs.
@@ -436,10 +436,17 @@ export class Host extends ModelRunner<ModelCommand> {
     if ("UserMenuAction" in command) {
       const item = command.UserMenuAction.item;
       if (item === "SignOut") return void this.signOut();
-      if (item === "SignIn" && this.deps.onSignIn) return this.deps.onSignIn();
-      if (item === "ApiTokens" || item === "AccountSavedSearches") {
-        if (this.deps.onOpenSettings) return this.deps.onOpenSettings(item);
-      }
+      if (item === "AccountSavedSearches" && this.deps.onOpenSettings) return this.deps.onOpenSettings(item);
+      return this.deps.onNotice({ id: "user-menu-unavailable", args: {} });
+    }
+    if ("OpenSettings" in command) {
+      // The Settings dialog is web-ui-redesign/05; until then every request opens the settings page, except
+      // the Guest's: Sign in is the Guest's first category, so a bare request (Ctrl+, or the gear) or an
+      // explicit SignIn shows the sign-in form.
+      const category = command.OpenSettings.category;
+      const guest = this.opened.guest;
+      if ((category === "SignIn" || (category === null && guest)) && this.deps.onSignIn) return this.deps.onSignIn();
+      if (this.deps.onOpenSettings) return this.deps.onOpenSettings("Account");
       return this.deps.onNotice({ id: "user-menu-unavailable", args: {} });
     }
     // Sync and local search go to the Worker. File

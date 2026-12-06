@@ -668,6 +668,9 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
             | SearchWindowCommand::DiscardSyncedIndex { .. }
             | SearchWindowCommand::PersistSearchLocally { .. }
             | SearchWindowCommand::SetLanguage { .. } => {}
+            // The Settings window opens on its first category until the GUI
+            // lists the categories (web-ui-redesign/09).
+            SearchWindowCommand::OpenSettings { .. } => open_settings(),
             SearchWindowCommand::UserMenuAction { item, server } => {
                 match user_menu_action(item, server.as_deref()) {
                     UserMenuResult::OpenSettings => open_settings(),

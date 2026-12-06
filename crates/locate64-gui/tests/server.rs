@@ -204,7 +204,8 @@ fn settle(w: &mut SearchWindow, s: &ServerSearcher) {
             | Cmd::CancelSync { .. }
             | Cmd::DiscardSyncedIndex { .. }
             | Cmd::SetLanguage { .. }
-            | Cmd::UserMenuAction { .. } => {}
+            | Cmd::UserMenuAction { .. }
+            | Cmd::OpenSettings { .. } => {}
             // Syncs run in the host service (sync_host.rs), not in this test host.
             Cmd::SyncNow { .. } => {}
             // Updates run in the host service (update_host.rs), not in this test host.
