@@ -254,6 +254,17 @@ impl Harness {
         paths
     }
 
+    /// `GET path` (with `token` as bearer when given), the status and JSON.
+    async fn get_json(&self, path: &str, token: Option<&str>) -> (u16, Value) {
+        let mut r = self.http.get(self.url(path));
+        if let Some(t) = token {
+            r = r.bearer_auth(t);
+        }
+        let r = r.send().await.unwrap();
+        let status = r.status().as_u16();
+        (status, r.json().await.unwrap_or(Value::Null))
+    }
+
     async fn admin_post(&self, path: &str, body: Value) -> reqwest::Response {
         self.http
             .post(self.url(path))
@@ -2138,4 +2149,106 @@ async fn head_on_a_preview_or_a_thumbnail_costs_nothing() {
     // nothing was spent: the first GET is let in and spends it
     assert_eq!(h.get_from(preview, ADDR, None).await.status(), 200);
     assert_rate_limited(h.get_from(preview, ADDR, None).await, "content_bytes").await;
+}
+
+#[tokio::test]
+async fn own_effective_rules_equal_the_admins_view_of_the_same_principal() {
+    let h = harness(on()).await;
+    h.allow_guest(Some("/r/pub"), "metadata").await;
+    // alice is seeded with a whole-Database rule; narrow it to one file
+    let seeded: Vec<Value> = h
+        .http
+        .get(h.url("/api/v1/users/alice/rules"))
+        .bearer_auth(&h.admin)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for rule in seeded {
+        let r = h
+            .http
+            .delete(h.url(&format!("/api/v1/users/alice/rules/{}", rule["id"])))
+            .bearer_auth(&h.admin)
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+    }
+    let r = h
+        .admin_post(
+            "/api/v1/users/alice/rules",
+            json!({"database": "main", "path": "/r/top.bin", "effect": "allow"}),
+        )
+        .await;
+    assert_eq!(r.status(), 201);
+    // (own endpoint, credentials, the Admin's endpoint for the same principal)
+    for (token, admin_path) in [
+        (None, "/api/v1/guest/effective-rules"),
+        (Some(&h.alice), "/api/v1/users/alice/effective-rules"),
+    ] {
+        for query in ["", "?database=main"] {
+            let (status, own) = h
+                .get_json(
+                    &format!("/api/v1/user/effective-rules{query}"),
+                    token.map(|t| t.as_str()),
+                )
+                .await;
+            assert_eq!(status, 200, "{admin_path}{query}");
+            let (_, admin) = h
+                .get_json(&format!("{admin_path}{query}"), Some(&h.admin))
+                .await;
+            assert_eq!(own, admin);
+            assert_eq!(own[0]["access"], "restricted");
+        }
+    }
+    // an unknown Database is refused as for the Admin
+    let r = h
+        .http
+        .get(h.url("/api/v1/user/effective-rules?database=nope"))
+        .bearer_auth(&h.alice)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+}
+
+#[tokio::test]
+async fn own_effective_rules_never_show_paths_outside_the_rules() {
+    let h = harness(on()).await;
+    h.allow_guest(Some("/r/pub"), "metadata").await;
+    let r = h
+        .http
+        .get(h.url("/api/v1/user/effective-rules"))
+        .send()
+        .await
+        .unwrap();
+    let text = r.text().await.unwrap();
+    assert!(text.contains("/r/pub"), "{text}");
+    for outside in ["\"/r\"", "/r/top.bin", "\"/\""] {
+        assert!(!text.contains(outside), "{outside} in {text}");
+    }
+}
+
+#[tokio::test]
+async fn own_effective_rules_without_credentials_and_guest_access_off_is_401() {
+    let h = harness(Opts::default()).await;
+    let r = h
+        .http
+        .get(h.url("/api/v1/user/effective-rules"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+}
+
+#[tokio::test]
+async fn own_effective_rules_with_bad_credentials_is_401_even_with_guest_access_on() {
+    let h = harness(on()).await;
+    h.allow_guest(Some("/r/pub"), "metadata").await;
+    let (status, _) = h
+        .get_json("/api/v1/user/effective-rules", Some("not-a-token"))
+        .await;
+    assert_eq!(status, 401);
 }

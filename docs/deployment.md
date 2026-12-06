@@ -295,6 +295,12 @@ Admin API, or sync Databases for offline search.
   only). While the Guest sees at least one Database, the web app opens
   straight into the search window instead of the sign-in page, with a "Sign
   in" button.
+- **A viewer's own rules** are at `GET /api/v1/user/effective-rules`, with
+  an optional `?database=`, for a signed-in User or, with guest access on,
+  the Guest. The answer has the Admin endpoints' shape, but lists only the
+  Databases the viewer can see (naming a hidden one is an `unknown_database`
+  400, as for an unknown name) and only deny paths inside their allowed
+  subtrees, so no path outside their rules appears.
 - **`LOCATE64_SERVER_NAME`** is the name the public `GET /api/v1/server-info`
   reports, which the web app shows in its header. It defaults to the host the
   request came in on. The same response says whether guest access is on and

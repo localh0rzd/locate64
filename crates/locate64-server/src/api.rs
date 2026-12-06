@@ -780,6 +780,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             put(replace_guest_rule).delete(delete_guest_rule),
         )
         .route("/api/v1/guest/effective-rules", get(guest_effective_rules))
+        .route("/api/v1/user/effective-rules", get(own_effective_rules))
         .route(
             "/api/v1/admin/settings/guest-access",
             get(get_guest_access).put(put_guest_access),
@@ -1556,6 +1557,69 @@ async fn guest_effective_rules(
     axum::extract::Query(q): axum::extract::Query<PreviewQuery>,
 ) -> Result<Json<Value>, ApiError> {
     effective_rules_of(app, Principal::Guest, q.database).await
+}
+
+/// What the caller (a User or the Guest) can see of each Database: the
+/// Admin's per-principal answer for them, cut to what they may see.
+async fn own_effective_rules(
+    State(app): Shared,
+    viewer: Viewer,
+    axum::extract::Query(q): axum::extract::Query<PreviewQuery>,
+) -> Result<Json<Value>, ApiError> {
+    effective_rules_of_viewer(app, viewer.principal, q.database).await
+}
+
+/// The viewer's own view of [`preview`]: Databases hidden from them are
+/// absent, and naming one is refused as an unknown name is, so nothing can
+/// be probed. A deny path is kept only inside one of the visible allow
+/// subtrees, since any other would reveal a path the viewer cannot see.
+async fn effective_rules_of_viewer(
+    app: Arc<AppState>,
+    owner: Principal,
+    database: Option<String>,
+) -> Result<Json<Value>, ApiError> {
+    tokio::task::spawn_blocking(move || {
+        let (_, names) = app.databases()?;
+        let visible = app.visibility_of(owner.owner(), &names)?;
+        if let Some(o) = database.as_deref()
+            && !visible.contains_key(o)
+        {
+            return Err(ApiError::unknown_database(o));
+        }
+        let Value::Array(all) = preview(&app, owner.owner(), database.as_deref())? else {
+            return Err(ApiError::internal());
+        };
+        let own = all
+            .into_iter()
+            .filter(|d| {
+                d["database"]
+                    .as_str()
+                    .is_some_and(|n| visible.contains_key(n))
+            })
+            .map(|mut d| {
+                let allow: Vec<String> = d["allow"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|a| a["path"].as_str().map(str::to_string))
+                    .collect();
+                if let Some(Value::Array(deny)) = d.get_mut("deny") {
+                    deny.retain(|p| {
+                        p.as_str().is_some_and(|p| {
+                            allow
+                                .iter()
+                                .any(|a| locate64_core::published_subtree_holds(a, p))
+                        })
+                    });
+                }
+                d
+            })
+            .collect();
+        Ok(Value::Array(own))
+    })
+    .await
+    .map_err(|_| ApiError::internal())?
+    .map(Json)
 }
 
 /// Server counters for the Admin: the Rule-set view cache's and the Export

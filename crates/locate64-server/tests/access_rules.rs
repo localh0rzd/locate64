@@ -1045,3 +1045,56 @@ async fn streamed_directory_hits_carry_the_same_totals_as_paged_ones() {
         .await;
     assert!(hit(&files, "/r/top.bin")["folder_size"].is_null());
 }
+
+#[tokio::test]
+async fn own_effective_rules_leave_out_hidden_databases_and_denies_outside_the_allows() {
+    let h = harness().await;
+    let kid = h.create_user("kid").await;
+    h.rule("kid", allow("main", Some("/r/team/alice"))).await;
+    h.rule("kid", deny("main", Some("/r/pub/secret"))).await;
+    h.rule("kid", deny("main", Some("/r/team/alice/private")))
+        .await;
+    let (status, own) = h
+        .send(Method::GET, "/api/v1/user/effective-rules", &kid, None)
+        .await;
+    assert_eq!(status, 200);
+    // the Database "other" is hidden: absent, not listed as "none"
+    assert_eq!(own.as_array().unwrap().len(), 1);
+    assert_eq!(own[0]["database"], "main");
+    // a deny outside every allow subtree would leak a path
+    assert_eq!(own[0]["deny"], json!(["/r/team/alice/private"]));
+    // the Admin's view of the same User keeps everything
+    let (_, admin) = h
+        .send(
+            Method::GET,
+            "/api/v1/users/kid/effective-rules",
+            &h.admin,
+            None,
+        )
+        .await;
+    assert_eq!(admin.as_array().unwrap().len(), 2);
+    assert_eq!(
+        admin[0]["deny"],
+        json!(["/r/pub/secret", "/r/team/alice/private"])
+    );
+    // a hidden Database answers as an unknown one does
+    let (hidden_status, hidden) = h
+        .send(
+            Method::GET,
+            "/api/v1/user/effective-rules?database=other",
+            &kid,
+            None,
+        )
+        .await;
+    let (unknown_status, unknown) = h
+        .send(
+            Method::GET,
+            "/api/v1/user/effective-rules?database=nope",
+            &kid,
+            None,
+        )
+        .await;
+    assert_eq!((hidden_status, unknown_status), (400, 400));
+    assert_eq!(hidden["code"], "unknown_database");
+    assert_eq!(hidden["code"], unknown["code"]);
+}
