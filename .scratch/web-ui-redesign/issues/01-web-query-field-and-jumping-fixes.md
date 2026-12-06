@@ -4,11 +4,11 @@
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
 Already implemented in the working tree (uncommitted): `web/src/components/QueryBar.svelte`, `Results.svelte`, `web/src/app.css`, `web/tests/query-bar.test.ts`. What is left: a reviewer pass, a hand check in a real browser, and a commit. Leave out `web/package.json`'s `prototype` script and `web/src/prototype/`; they belong on the prototype branch.
 
 - [x] jsdom: characters keep the typed order before any key comes up, including a character outside the BMP
-- [ ] Hand check: fast typing, a long Query, a narrow window; no header overlap, no jump when the notice appears
+- [x] Hand check: fast typing, a long Query, a narrow window; no header overlap, no jump when the notice appears
 
 ## Comments

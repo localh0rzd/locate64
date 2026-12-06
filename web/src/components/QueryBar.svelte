@@ -11,8 +11,10 @@
   $effect(() => {
     if (!input) return;
     if (input.value !== view.query) input.value = view.query;
-    if (document.activeElement === input && input.selectionStart !== view.cursor) {
-      input.setSelectionRange(view.cursor, view.cursor);
+    // the model counts characters, the field UTF-16 units
+    const at = unitsAt(view.query, view.cursor);
+    if (document.activeElement === input && input.selectionStart !== at) {
+      input.setSelectionRange(at, at);
     }
   });
   export function focus() {
@@ -23,8 +25,26 @@
     return element !== null && element === input;
   }
 
+  /** The model counts characters, the field UTF-16 units: the field's caret, in characters. */
+  function caretChars(field: HTMLInputElement): number {
+    return [...field.value.slice(0, field.selectionStart ?? 0)].length;
+  }
+  /** A cursor in characters, as an offset in UTF-16 units of `text`. */
+  function unitsAt(text: string, chars: number): number {
+    return [...text].slice(0, chars).join("").length;
+  }
+
   function cursor() {
-    if (input) send({ CursorMoved: input.selectionStart ?? 0 });
+    if (input) send({ CursorMoved: caretChars(input) });
+  }
+
+  // The caret goes with the edit: an edit alone leaves the model's cursor where
+  // it was, and the field would follow it there before the key comes up.
+  function edited() {
+    if (!input) return;
+    const at = caretChars(input); // before the model hears of the edit: its reply moves the caret
+    send({ QueryChanged: input.value });
+    send({ CursorMoved: at });
   }
 </script>
 
@@ -34,6 +54,7 @@
       bind:this={input}
       type="search"
       class="query"
+      class:has-star={view.can_save}
       data-query-field
       role="combobox"
       aria-expanded={view.suggestions.length > 0 || view.history !== null}
@@ -42,7 +63,7 @@
       placeholder={t("ui-search-placeholder")}
       autocomplete="off"
       spellcheck="false"
-      oninput={(e) => send({ QueryChanged: e.currentTarget.value })}
+      oninput={edited}
       onkeyup={cursor}
       onclick={cursor}
       onfocus={() => send({ FocusChanged: "Query" })}

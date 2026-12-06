@@ -13,7 +13,7 @@
   import StartPanel from "./StartPanel.svelte";
   import StatusBar from "./StatusBar.svelte";
   import Toolbar from "./Toolbar.svelte";
-  import { m, t } from "../lib/i18n.svelte";
+  import { t } from "../lib/i18n.svelte";
 
   let {
     view,
@@ -133,7 +133,6 @@
       {#if view.mode === "StartPanel" && view.start_panel}
         <StartPanel panel={view.start_panel} notice={view.notice} {send} />
       {:else}
-        {#if view.rows.length === 0 && view.notice}<p class="notice empty" role="status">{m(view.notice)}</p>{/if}
         <Results bind:this={results} {view} {send} {base} />
       {/if}
     </main>

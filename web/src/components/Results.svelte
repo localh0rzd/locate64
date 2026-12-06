@@ -18,6 +18,10 @@
   let viewportW = $state(800);
   let scrollTop = $state(0);
   let columnMenu = $state(false);
+  // The header's own buttons sit at its right end: the columns (header and rows alike) stop before them.
+  // The buttons never change the width of that slot (Ranked is hidden, not removed), so nothing shifts when a sort is picked.
+  let headerToolsWidth = $state(160);
+  const columnsPadding = $derived(`${headerToolsWidth + 16}px`);
   let menuAt = $state({ x: 0, y: 0 });
 
   const thumbs = $derived(view.view_mode === "thumbnails");
@@ -33,9 +37,11 @@
   const topRow = $derived(Math.floor(scrollTop / lineH) * perRow);
   const gridColumns = $derived(
     [
-      "minmax(160px, 2fr)",
-      ...view.columns.slice(1).map((c) => (c === "path" ? "minmax(120px, 3fr)" : c === "size" ? "90px" : c === "modified" ? "150px" : "80px")),
-      ...(view.show_source_column ? ["150px"] : []),
+      // every column may shrink: the header does not scroll sideways with the rows
+      // and all of them give way together, each down to a floor
+      "minmax(80px, 4fr)",
+      ...view.columns.slice(1).map((c) => (c === "path" ? "minmax(60px, 6fr)" : c === "size" ? "minmax(72px, 1fr)" : c === "modified" ? "minmax(60px, 1.7fr)" : "minmax(40px, 1fr)")),
+      ...(view.show_source_column ? ["minmax(40px, 1.7fr)"] : []),
     ].join(" "),
   );
 
@@ -169,15 +175,15 @@
 
 <div class="results" class:thumbnails={thumbs}>
   {#if view.view_mode === "details"}
-    <div class="details-header row-grid" role="row" style:grid-template-columns={gridColumns}>
+    <div class="details-header row-grid" role="row" style:grid-template-columns={gridColumns} style:padding-right={columnsPadding}>
       {#each view.columns as column (column)}
         <button type="button" role="columnheader" class="column-header" onclick={() => send({ ColumnClicked: column })}>
           {t(`ui-col-${column}`)}{sortMark(column)}
         </button>
       {/each}
       {#if view.show_source_column}<span role="columnheader" class="column-header">{t("ui-col-source")}</span>{/if}
-      <span class="header-tools">
-        {#if view.sort !== "ranked"}<button type="button" class="small" onclick={() => send("SortReset")}>{t("ui-ranked")}</button>{/if}
+      <span class="header-tools" bind:offsetWidth={headerToolsWidth}>
+        <button type="button" class="small" style:visibility={view.sort === "ranked" ? "hidden" : "visible"} onclick={() => send("SortReset")}>{t("ui-ranked")}</button>
         <button type="button" class="small" aria-haspopup="menu" aria-expanded={columnMenu} onclick={() => (columnMenu = !columnMenu)}>{t("ui-add-column")}</button>
         {#if columnMenu}
           <ul class="menu popover" role="menu">
@@ -198,6 +204,7 @@
       </span>
     </div>
   {/if}
+  <div class="list-area">
   <div
     class="scroller"
     role="listbox"
@@ -247,6 +254,7 @@
               class:focused={sameHit(row, view.focused_hit)}
               style:height="{rowH}px"
               style:grid-template-columns={view.view_mode === "details" ? gridColumns : undefined}
+              style:padding-right={view.view_mode === "details" ? columnsPadding : undefined}
               onclick={(e) => click(e, row)}
               onkeydown={() => {}}
               oncontextmenu={(e) => context(e, row)}
@@ -280,6 +288,8 @@
         {/each}
       </div>
     </div>
+  </div>
+  {#if view.rows.length === 0 && view.notice}<p class="notice empty" role="status">{m(view.notice)}</p>{/if}
   </div>
   {#if view.new_above > 0}
     <button type="button" class="new-above" onclick={() => send("NewAboveActivated")}>{t("ui-new-above", { count: view.new_above })}</button>
