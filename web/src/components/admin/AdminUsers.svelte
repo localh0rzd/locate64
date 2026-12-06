@@ -2,6 +2,7 @@
   import { getContext, onMount } from "svelte";
   import { ADMIN_RESPONSES, type AdminResponses } from "../../lib/admin-responses";
   import { m, t } from "../../lib/i18n.svelte";
+  import InlineConfirm from "../InlineConfirm.svelte";
   import type { AdminServerView, ModelEvent } from "../../lib/types";
 
   let { view, send }: { view: AdminServerView; send: (e: ModelEvent) => void } = $props();
@@ -62,11 +63,9 @@
           {#if reason}<small class="muted">{m(reason)}</small>{/if}
         {/each}
         {#if view.pending_delete === user.name}
-          <span role="alertdialog" aria-label={t("ui-admin-user-delete")}>
+          <InlineConfirm label={t("ui-admin-user-delete")} confirmLabel={t("ui-admin-user-delete")} onconfirm={() => send({ AdminUserDeleteConfirmed: { server } })} oncancel={() => send({ AdminUserDeleteCancelled: { server } })}>
             {t("ui-admin-user-delete-confirm", { name: user.name })}
-            <button type="button" onclick={() => send({ AdminUserDeleteConfirmed: { server } })}>{t("ui-admin-user-delete")}</button>
-            <button type="button" onclick={() => send({ AdminUserDeleteCancelled: { server } })}>{t("ui-cancel")}</button>
-          </span>
+          </InlineConfirm>
         {/if}
         {#if resetting === user.name}
           <form class="inline-form" onsubmit={(e) => reset(e, user.name)}>

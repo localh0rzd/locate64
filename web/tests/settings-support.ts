@@ -10,7 +10,7 @@ import { setLanguage } from "../src/lib/i18n.svelte";
 import { buildSettingsPlatform } from "../src/lib/platform";
 import { SettingsHost } from "../src/lib/settings-host";
 import { LocalState } from "../src/lib/storage";
-import type { SettingsModel, SettingsViewState } from "../src/lib/types";
+import type { SettingsCategory, SettingsModel, SettingsViewState } from "../src/lib/types";
 
 // These tests run the real settings model: they need `npm run wasm` (scripts/build-wasm.sh).
 export const wasmFile = join(process.cwd(), "src/lib/wasm/locate64_wasm_bg.wasm");
@@ -54,11 +54,13 @@ export interface OpenOptions {
   viewer?: "user" | "guest";
   /** Answers the Server's API; a request nobody answers gets 404. */
   route?: Route;
+  /** The category to open on (the model's own `SettingsOpened`); the first one by default. */
+  category?: SettingsCategory;
   /** Timers for the progress polling; the default is the browser's. */
   timers?: { setTimeout: (fn: () => void, ms: number) => unknown; clearTimeout: (h: unknown) => void };
 }
 
-/** Opens the settings page over the real model, with a fake fetch; returns what it asked of the Server. */
+/** Opens the Settings dialog over the real model, with a fake fetch; returns what it asked of the Server. */
 export async function openSettings(options: OpenOptions) {
   const wasm: any = await import("../src/lib/wasm/locate64_wasm.js");
   wasm.initSync({ module: readFileSync(wasmFile) });
@@ -103,15 +105,17 @@ export async function openSettings(options: OpenOptions) {
     ...(options.timers ?? {}),
   });
   host.start();
+  if (options.category) host.send({ SettingsOpened: { category: options.category } });
+  const back = vi.fn();
   const transformPresets: TransformPresetChoice[] = JSON.parse(wasm.transformPresets());
-  const result = render(Settings, { view: host.view(), server: SERVER, send: (e: any) => host.send(e), onback: () => {}, responses, transformPresets });
+  const result = render(Settings, { view: host.view(), server: SERVER, send: (e: any) => host.send(e), onback: back, responses, transformPresets });
   rerender = result.rerender as any;
   stops.push(() => {
     alive = false;
     host.close();
   });
   await settle();
-  return { host, requests, notices, signedOut, signIn };
+  return { host, requests, notices, signedOut, signIn, back };
 }
 
 /** Lets the pending answers and re-renders happen. */

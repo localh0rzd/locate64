@@ -318,6 +318,7 @@ export interface ListedToken {
 export type SettingsCategory = "General" | "IndexedFolders" | "WebLinks" | "Account" | "Server" | "WhatYouCanSearch" | "SignIn";
 
 export type SettingsSection =
+  | "SignIn"
   | "Databases"
   | "Servers"
   | "Schedule"

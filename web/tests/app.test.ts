@@ -94,7 +94,13 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     return new Response("[]", { status: 200 });
   };
 
-  it("opens the settings page from the User menu, at its own route, and goes back to the search window", async () => {
+  /** The open Settings dialog (the search window stays in the page behind it, inert). */
+  const dialog = () => within(screen.getByRole("dialog", { name: /Settings|Einstellungen/ }));
+  const category = async (name: string) => {
+    await fireEvent.click(within(await screen.findByRole("navigation", { name: /categories|Kategorien/ })).getByRole("button", { name }));
+  };
+
+  it("opens the Settings dialog from the User menu, at its own route, and goes back to the search window", async () => {
     vi.stubGlobal("EventSource", FakeEventSource);
     vi.stubGlobal("fetch", async (url: string) => api(url));
     const { default: App } = await import("../src/App.svelte");
@@ -104,9 +110,150 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     expect(await screen.findByRole("heading", { name: "Settings" })).toBeTruthy();
     expect(location.pathname).toBe("/settings");
     expect(await screen.findByText("laptop")).toBeTruthy();
-    await fireEvent.click(screen.getByRole("button", { name: /Back/ }));
+    await fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(await screen.findByRole("button", { name: /Account/ })).toBeTruthy();
-    expect(location.pathname).toBe("/");
+    await waitFor(() => expect(location.pathname).toBe("/"));
+  });
+
+  describe("the Settings dialog over the search window", () => {
+    const boot = async () => {
+      vi.stubGlobal("EventSource", FakeEventSource);
+      vi.stubGlobal("fetch", async (url: string) => api(url));
+      const { default: App } = await import("../src/App.svelte");
+      render(App);
+      await screen.findByRole("button", { name: "Tools" });
+    };
+    const query = () => document.querySelector<HTMLInputElement>("[data-query-field]")!;
+    const closed = () => expect(screen.queryByRole("dialog", { name: "Settings" })).toBeNull();
+
+    it("opens from Tools, closes on Escape, and gives focus back to Tools with the search window kept", async () => {
+      await boot();
+      await fireEvent.input(query(), { target: { value: "report" } });
+      await fireEvent.click(screen.getByRole("button", { name: "Tools" }));
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Settings\u2026" }));
+      const dialog = await screen.findByRole("dialog", { name: "Settings" });
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      expect(query().value).toBe("report");
+      await fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      await waitFor(closed);
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Tools" }));
+      expect(query().value).toBe("report");
+      await waitFor(() => expect(location.pathname).toBe("/"));
+    });
+
+    it("offers a signed-in User no Sign in in the menu bar", async () => {
+      await boot();
+      expect(within(screen.getByRole("navigation", { name: "Menu" })).queryByRole("button", { name: "Sign in" })).toBeNull();
+    });
+
+    it("closes the Tools menu on Escape without clearing the Query", async () => {
+      await boot();
+      await fireEvent.input(query(), { target: { value: "report" } });
+      const tools = screen.getByRole("button", { name: "Tools" });
+      await fireEvent.click(tools);
+      await fireEvent.keyDown(screen.getByRole("menuitem", { name: "Settings\u2026" }), { key: "Escape" });
+      expect(screen.queryByRole("menuitem", { name: "Settings\u2026" })).toBeNull();
+      expect(document.activeElement).toBe(tools);
+      expect(query().value).toBe("report");
+    });
+
+    it("opens from the gear and returns focus to it", async () => {
+      await boot();
+      const gear = screen.getByRole("button", { name: "Settings" });
+      gear.focus();
+      await fireEvent.click(gear);
+      await screen.findByRole("dialog", { name: "Settings" });
+      await fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      await waitFor(closed);
+      expect(document.activeElement).toBe(gear);
+    });
+
+    it("opens on Ctrl+, from the Query field and does not type the comma", async () => {
+      await boot();
+      query().focus();
+      await fireEvent.keyDown(query(), { key: ",", ctrlKey: true });
+      await screen.findByRole("dialog", { name: "Settings" });
+      expect(query().value).toBe("");
+    });
+
+    it("opens for the settings route over the search window, and a click on the backdrop closes it", async () => {
+      history.replaceState({}, "", "/settings");
+      await boot();
+      await screen.findByRole("dialog", { name: "Settings" });
+      expect(query()).toBeTruthy();
+      await fireEvent.pointerDown(document.querySelector(".settings-backdrop")!);
+      await fireEvent.click(document.querySelector(".settings-backdrop")!);
+      await waitFor(closed);
+      expect(query()).toBeTruthy();
+    });
+
+    it("goes back in the browser's history on close when this session opened Settings, so Back does not reopen it", async () => {
+      await boot();
+      const back = vi.spyOn(history, "back");
+      const push = vi.spyOn(history, "pushState");
+      await fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+      await screen.findByRole("dialog", { name: "Settings" });
+      expect(location.pathname).toBe("/settings");
+      push.mockClear();
+      await fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      await waitFor(closed);
+      expect(back).toHaveBeenCalledTimes(1);
+      expect(push).not.toHaveBeenCalled();
+      await waitFor(() => expect(location.pathname).toBe("/"));
+    });
+
+    it("pushes the search window's address on close when Settings was entered by the route", async () => {
+      history.replaceState({}, "", "/settings");
+      await boot();
+      await screen.findByRole("dialog", { name: "Settings" });
+      const back = vi.spyOn(history, "back");
+      const push = vi.spyOn(history, "pushState");
+      await fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      await waitFor(closed);
+      expect(back).not.toHaveBeenCalled();
+      expect(push).toHaveBeenCalledTimes(1);
+    });
+
+    it("opens on the first category when the browser's Forward enters Settings again", async () => {
+      await boot();
+      await fireEvent.click(screen.getByRole("button", { name: /Account/ }));
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Account\u2026" }));
+      const nav = () => within(screen.getByRole("navigation", { name: "Settings categories" }));
+      await screen.findByRole("dialog", { name: "Settings" });
+      expect(nav().getByRole("button", { name: "Account" }).getAttribute("aria-current")).toBe("true");
+      await fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      await waitFor(closed);
+      await waitFor(() => expect(location.pathname).toBe("/"));
+      history.forward();
+      await screen.findByRole("dialog", { name: "Settings" });
+      expect(nav().getByRole("button", { name: "General" }).getAttribute("aria-current")).toBe("true");
+    });
+
+    it("moves through the Tools menu with the arrow keys, starting on its first item", async () => {
+      await boot();
+      await fireEvent.click(screen.getByRole("button", { name: "Tools" }));
+      await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "Settings\u2026" })));
+      await fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+      expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "Settings\u2026" }));
+      await fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Tools" }));
+    });
+
+    it("does not send the keys typed in the dialog to the search window", async () => {
+      await boot();
+      await fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+      const dialog = await screen.findByRole("dialog", { name: "Settings" });
+      await fireEvent.keyDown(within(dialog).getByRole("button", { name: "Close" }), { key: "a" });
+      expect(query().value).toBe("");
+    });
+
+    it("opens Account from the User menu on the Account category", async () => {
+      await boot();
+      await fireEvent.click(screen.getByRole("button", { name: /Account/ }));
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Account\u2026" }));
+      const nav = within(await screen.findByRole("navigation", { name: "Settings categories" }));
+      expect(nav.getByRole("button", { name: "Account" }).getAttribute("aria-current")).toBe("true");
+    });
   });
 
   it("opens straight at the settings route when the page is loaded there", async () => {
@@ -135,8 +282,9 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     render(App);
     await fireEvent.click(await screen.findByRole("button", { name: /Account/ }));
     await fireEvent.click(screen.getByRole("menuitem", { name: "Account\u2026" }));
-    await fireEvent.change(await screen.findByLabelText("Language"), { target: { value: "de" } });
-    await fireEvent.click(await screen.findByRole("button", { name: /Zurück/ }));
+    await category("General");
+    await fireEvent.change(await dialog().findByLabelText("Language"), { target: { value: "de" } });
+    await fireEvent.click(await dialog().findByRole("button", { name: "Schließen" }));
     const picker = (await screen.findByLabelText("Sprache")) as HTMLSelectElement;
     expect(picker.value).toBe("de");
     expect(localStorage.getItem("locate64:/:language")).toBe('"de"');
@@ -165,11 +313,12 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     render(App);
     await fireEvent.click(await screen.findByRole("button", { name: /Account/ }));
     await fireEvent.click(screen.getByRole("menuitem", { name: "Account\u2026" }));
-    await fireEvent.input(await screen.findByLabelText("Published path"), { target: { value: "/pics" } });
-    await fireEvent.input(screen.getByLabelText("Target on this machine"), { target: { value: "/mnt/pics" } });
-    await fireEvent.click(screen.getByRole("button", { name: "Add rule" }));
-    await waitFor(() => expect(screen.getAllByRole("button", { name: "Remove" })).toHaveLength(1));
-    await fireEvent.click(screen.getByRole("button", { name: /Back/ }));
+    await category("Web links");
+    await fireEvent.input(await dialog().findByLabelText("Published path"), { target: { value: "/pics" } });
+    await fireEvent.input(dialog().getByLabelText("Target on this machine"), { target: { value: "/mnt/pics" } });
+    await fireEvent.click(dialog().getByRole("button", { name: "Add rule" }));
+    await waitFor(() => expect(dialog().getAllByRole("button", { name: "Remove" })).toHaveLength(1));
+    await fireEvent.click(dialog().getByRole("button", { name: "Close" }));
     const copied: string[] = [];
     await copyPathOfBeach(copied);
     await waitFor(() => expect(copied).toEqual(["/mnt/pics/Beach.jpg"]));
@@ -197,13 +346,14 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     // the stored choice wins
     await fireEvent.click(await screen.findByRole("button", { name: /Konto|Account/ }));
     await fireEvent.click(screen.getByRole("menuitem", { name: "Konto\u2026" }));
-    const picker = (await screen.findByLabelText("Sprache")) as HTMLSelectElement;
+    await category("Allgemein");
+    const picker = (await dialog().findByLabelText("Sprache")) as HTMLSelectElement;
     expect(picker.value).toBe("de");
     await fireEvent.change(picker, { target: { value: "" } });
     await waitFor(() => expect(screen.getByRole("heading", { name: "Settings" })).toBeTruthy());
     expect(localStorage.getItem("locate64:/:language")).toBeNull();
     // going back to the search window must not pin the language again
-    await fireEvent.click(screen.getByRole("button", { name: /Back/ }));
+    await fireEvent.click(dialog().getByRole("button", { name: "Close" }));
     await screen.findByRole("button", { name: /Account/ });
     expect(localStorage.getItem("locate64:/:language")).toBeNull();
     first.unmount();
@@ -232,10 +382,11 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     render(App);
     await fireEvent.click(await screen.findByRole("button", { name: /Account/ }));
     await fireEvent.click(screen.getByRole("menuitem", { name: "Account\u2026" }));
-    const limit = await screen.findByLabelText("Entries to keep");
+    await category("General");
+    const limit = await dialog().findByLabelText("Entries to keep");
     await fireEvent.input(limit, { target: { value: "0" } });
     await fireEvent.keyDown(limit, { key: "Enter" });
-    await fireEvent.click(screen.getByRole("button", { name: /Back/ }));
+    await fireEvent.click(dialog().getByRole("button", { name: "Close" }));
     await fireEvent.input(await screen.findByLabelText("Search files…"), { target: { value: "beach" } });
     await waitFor(() => screen.getByText("Beach.jpg", { exact: false }), { timeout: 3000 });
     await fireEvent.keyDown(screen.getByLabelText("Search files…"), { key: "Enter" });
@@ -437,6 +588,7 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
       await fireEvent.click(screen.getByRole("button", { name: /Account/ }));
       await fireEvent.click(screen.getAllByRole("menuitem")[0]!);
       await screen.findByRole("heading", { name: "Settings" });
+      await category("Indexed folders");
       await within(await screen.findByRole("list", { name: "Databases" })).findByText("media");
       notices.length = 0;
       emit("update_failed", { database: "media" });
@@ -491,6 +643,7 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
       const items = screen.getAllByRole("menuitem");
       await fireEvent.click(items[0]!);
       await screen.findByRole("heading", { name: "Settings" });
+      await category("Indexed folders");
       const databases = await screen.findByRole("list", { name: "Databases" });
       emit("update_detail", detail("docs"));
       await waitFor(() => expect(within(databases).getByText("Recently scanned")).toBeTruthy());

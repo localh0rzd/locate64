@@ -8,7 +8,7 @@ import { setLanguage } from "../src/lib/i18n.svelte";
 import { buildSettingsPlatform } from "../src/lib/platform";
 import { SettingsHost } from "../src/lib/settings-host";
 import { LocalState } from "../src/lib/storage";
-import type { SettingsModel, SettingsViewState } from "../src/lib/types";
+import type { SettingsCategory, SettingsModel, SettingsViewState } from "../src/lib/types";
 
 // These tests run the real settings model: they need `npm run wasm` (scripts/build-wasm.sh).
 const wasmFile = join(process.cwd(), "src/lib/wasm/locate64_wasm_bg.wasm");
@@ -34,7 +34,7 @@ function browserStorage() {
 
 type Answer = (url: string, init?: RequestInit) => Response | Promise<Response>;
 
-async function open(storage = browserStorage(), answer: Answer = () => new Response(JSON.stringify(TOKENS), { status: 200 })) {
+async function open(storage = browserStorage(), answer: Answer = () => new Response(JSON.stringify(TOKENS), { status: 200 }), category?: SettingsCategory) {
   const wasm: any = await import("../src/lib/wasm/locate64_wasm.js");
   wasm.initSync({ module: readFileSync(wasmFile) });
   const model: SettingsModel = new wasm.SettingsWindowModel(
@@ -61,6 +61,7 @@ async function open(storage = browserStorage(), answer: Answer = () => new Respo
     onSignedOut: () => {},
   });
   host.start();
+  if (category) host.send({ SettingsOpened: { category } });
   const result = render(Settings, { view: host.view(), server: SERVER, send: (e: any) => host.send(e), onback: back });
   rerender = result.rerender as any;
   stops.push(() => {
@@ -81,15 +82,19 @@ afterEach(async () => {
   setLanguage("en");
 });
 
-describe.skipIf(!built)("the settings page renders the model's non-Admin web sections", () => {
-  it("shows Remap rules, Appearance, History, API tokens and the Saved searches link, and nothing native", async () => {
+describe.skipIf(!built)("the settings page renders the model's non-Admin web sections by category", () => {
+  it("shows Remap rules, Appearance, History, API tokens and the Saved searches link by category, and nothing native", async () => {
+    const headings = () => screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent);
     await open();
-    const headings = screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent);
-    expect(headings).toEqual(["Remap rules", "Appearance", "History", "API tokens", "Saved searches"]);
+    expect(headings()).toEqual(["Appearance", "History"]);
+    await fireEvent.click(screen.getByRole("button", { name: "Web links" }));
+    expect(headings()).toEqual(["Remap rules"]);
+    await fireEvent.click(screen.getByRole("button", { name: "Account" }));
+    expect(headings()).toEqual(["API tokens", "Saved searches"]);
   });
 
   it("keeps Remap rules in the browser's storage across a reload, and lets the User edit, move and remove them", async () => {
-    const first = await open();
+    const first = await open(undefined, undefined, "WebLinks");
     await fireEvent.input(screen.getAllByLabelText("Published path").at(-1)!, { target: { value: "/media" } });
     await fireEvent.input(screen.getAllByLabelText("Target on this machine").at(-1)!, { target: { value: "/mnt/media" } });
     await fireEvent.click(screen.getByRole("button", { name: "Add rule" }));
@@ -108,7 +113,7 @@ describe.skipIf(!built)("the settings page renders the model's non-Admin web sec
     // a reload: a new model over the same storage
     cleanup();
     stops.splice(0).forEach((s) => s());
-    await open(first.storage);
+    await open(first.storage, undefined, "WebLinks");
     expect((screen.getAllByDisplayValue(/^\/(media|docs)$/) as HTMLInputElement[]).map((i) => i.value)).toEqual(["/docs", "/media"]);
 
     await fireEvent.click(screen.getAllByRole("button", { name: "Remove" })[0]!);
@@ -117,7 +122,7 @@ describe.skipIf(!built)("the settings page renders the model's non-Admin web sec
   });
 
   it("says why the model refused a rule, and keeps what was typed", async () => {
-    await open();
+    await open(undefined, undefined, "WebLinks");
     await fireEvent.input(screen.getByLabelText("Published path"), { target: { value: "media" } });
     await fireEvent.input(screen.getByLabelText("Target on this machine"), { target: { value: "/mnt/media" } });
     await fireEvent.click(screen.getByRole("button", { name: "Add rule" }));
@@ -126,7 +131,7 @@ describe.skipIf(!built)("the settings page renders the model's non-Admin web sec
   });
 
   it("tests a path against the rules", async () => {
-    await open();
+    await open(undefined, undefined, "WebLinks");
     await fireEvent.input(screen.getByLabelText("Published path"), { target: { value: "/media" } });
     await fireEvent.input(screen.getByLabelText("Target on this machine"), { target: { value: "/mnt/media" } });
     await fireEvent.click(screen.getByRole("button", { name: "Add rule" }));
@@ -171,7 +176,7 @@ describe.skipIf(!built)("the settings page renders the model's non-Admin web sec
   });
 
   it("shows the model's value again in a rule's box after it refused the edit", async () => {
-    await open();
+    await open(undefined, undefined, "WebLinks");
     await fireEvent.input(screen.getByLabelText("Published path"), { target: { value: "/media" } });
     await fireEvent.input(screen.getByLabelText("Target on this machine"), { target: { value: "/mnt/media" } });
     await fireEvent.click(screen.getByRole("button", { name: "Add rule" }));
@@ -192,7 +197,7 @@ describe.skipIf(!built)("the settings page renders the model's non-Admin web sec
   });
 
   it("lists the User's own API tokens from the Server's tokens endpoint", async () => {
-    const { requests } = await open();
+    const { requests } = await open(undefined, undefined, "Account");
     expect(requests[0]).toMatchObject({ url: "https://h.example/locate64/api/v1/tokens", method: "GET" });
     expect(screen.getByText("laptop")).toBeTruthy();
     expect(screen.getByText("phone")).toBeTruthy();
@@ -205,7 +210,7 @@ describe.skipIf(!built)("the settings page renders the model's non-Admin web sec
     let refuse = false;
     const answer: Answer = (url, init) =>
       init?.method === "DELETE" ? new Response(null, { status: refuse ? 500 : 204 }) : new Response(JSON.stringify(TOKENS), { status: 200 });
-    const { requests } = await open(browserStorage(), answer);
+    const { requests } = await open(browserStorage(), answer, "Account");
     refuse = true;
     await fireEvent.click(screen.getAllByRole("button", { name: "Revoke" })[0]!);
     expect((await screen.findByRole("alert")).textContent).toBe("The API token could not be revoked");
@@ -222,7 +227,7 @@ describe.skipIf(!built)("the settings page renders the model's non-Admin web sec
   it("says when the tokens cannot be listed, and lists them again on Reload", async () => {
     let failing = true;
     const answer: Answer = () => (failing ? new Response("no", { status: 500 }) : new Response(JSON.stringify(TOKENS), { status: 200 }));
-    const { requests } = await open(browserStorage(), answer);
+    const { requests } = await open(browserStorage(), answer, "Account");
     expect((await screen.findByRole("alert")).textContent).toBe("The API tokens could not be loaded");
     failing = false;
     await fireEvent.click(screen.getByRole("button", { name: "Reload" }));
@@ -231,7 +236,7 @@ describe.skipIf(!built)("the settings page renders the model's non-Admin web sec
   });
 
   it("links back to the search window, where the Saved searches are", async () => {
-    const { back } = await open();
+    const { back } = await open(undefined, undefined, "Account");
     await fireEvent.click(screen.getByRole("link", { name: "Open the Saved searches" }));
     expect(back).toHaveBeenCalled();
   });

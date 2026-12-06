@@ -4,7 +4,7 @@
 
 **Blocked by:** 02 (04 for the read-only category)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] jsdom: opens from Tools, the gear, Ctrl+, and the `settings` route; Escape closes; focus returns
 - [ ] jsdom: categories come from the view for Admin, User and Guest

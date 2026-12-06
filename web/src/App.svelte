@@ -12,7 +12,7 @@
   import { PHONE_QUERY, buildPlatform, buildSettingsPlatform, canSearchLocally, isMetered } from "./lib/platform";
   import { localFor } from "./lib/local/browser";
   import { LocalState } from "./lib/storage";
-  import type { Message, SettingsViewState, TransformPresetChoice, ViewState } from "./lib/types";
+  import type { Message, SettingsCategory, SettingsViewState, TransformPresetChoice, ViewState } from "./lib/types";
   import { createModel, createSettingsModel, loadTransformPresets } from "./lib/wasm";
   import LinkInvalid from "./components/LinkInvalid.svelte";
   import Search from "./components/Search.svelte";
@@ -41,9 +41,9 @@
   const adminResponses = new AdminResponses();
   let settingsView = $state.raw<SettingsViewState | null>(null);
   let transformPresets = $state.raw<TransformPresetChoice[]>([]);
-  // The page the client route names: the search window, or the settings page (`settings` below the base).
+  // The page the client route names: the search window, or the Settings dialog over it (`settings` below the base).
   let onSettings = $state(routeOf(base, location) === "settings");
-  let settingsSection = $state<string | null>(null);
+  // The history entry of the dialog was pushed by this session (or reached with Forward): closing goes back one.
   const server = serverKey(base);
 
   const chosen = local.language();
@@ -86,16 +86,20 @@
     settingsView = null;
   }
 
-  /** Moves between the search window and the settings page; the Server serves the same bundle for both paths. */
-  function goTo(settings: boolean, section: string | null = null) {
-    if (settings !== onSettings) {
-      history.pushState({}, "", new URL(settings ? "settings" : "", base));
-    }
-    if (!settings && onSettings) {
-      // History may have been cleared on the settings page
+  /** Moves between the search window and the Settings dialog; the Server serves the same bundle for both paths. */
+  function goTo(settings: boolean, category: SettingsCategory | null = null) {
+    if (settings && !onSettings) {
+      history.pushState({ settingsOverSearch: true }, "", new URL("settings", base));
+    } else if (!settings && onSettings) {
+      // Closing takes back the entry pushed over the search window (marked in its state), so that Back does not open
+      // Settings again; an entry without the mark (a page loaded at the route) has no search window before it: that one is pushed.
+      if (history.state?.settingsOverSearch) history.back();
+      else history.pushState({}, "", new URL("", base));
+      // History may have been cleared in the Settings dialog
       host?.send({ HistoryLoaded: own.history() });
     }
-    settingsSection = section;
+    // a dialog opened again starts at the category asked for, or the first
+    if (settings) settingsHost?.send({ SettingsOpened: { category } });
     onSettings = settings;
   }
 
@@ -172,9 +176,7 @@
           // A pick in the header is a choice, and Settings stores it; what Settings itself sent here is not.
           if (!fromSettings) settingsHost?.send({ LanguageChosen: language });
         },
-        onOpenSettings(item) {
-          goTo(true, item === "Account" ? "api-tokens" : "saved-searches");
-        },
+        onOpenSettings: (category) => goTo(true, category),
         onSignedOut: signedOut,
         onSignIn: signInRequested,
         onSessionChanged() {
@@ -281,8 +283,15 @@
   onMount(() => {
     void boot();
     const popped = () => {
-      onSettings = routeOf(base, location) === "settings";
-      if (!onSettings) host?.send({ HistoryLoaded: own.history() });
+      const entering = routeOf(base, location) === "settings";
+      if (entering && !onSettings) {
+        // a dialog entered with Forward starts at the first category, as any open does
+        settingsHost?.send({ SettingsOpened: { category: null } });
+      }
+      if (!entering) {
+        if (onSettings) host?.send({ HistoryLoaded: own.history() });
+      }
+      onSettings = entering;
     };
     window.addEventListener("popstate", popped);
     return () => {
@@ -311,19 +320,19 @@
   <SignIn onsubmit={submit} failure={signInFailure} notice={notice?.text ?? null} />
 {:else if screen === "link-invalid"}
   <LinkInvalid />
-{:else if onSettings && settingsView && settingsHost}
-  <Settings
-    view={settingsView}
-    {server}
-    send={(e) => settingsHost?.send(e)}
-    onback={() => goTo(false)}
-    focusSection={settingsSection}
-    notice={notice?.text ?? null}
-    ondismiss={() => (notice = null)}
-    responses={adminResponses}
-    {transformPresets}
-    search={view && host ? { view, send: (e) => host?.send(e) } : null}
-  />
 {:else if view && host}
-  <Search {view} {host} {base} notice={notice?.text ?? null} ondismiss={() => (notice = null)} />
+  <Search {view} {host} {base} notice={onSettings && settingsView ? null : (notice?.text ?? null)} ondismiss={() => (notice = null)} modal={onSettings && !!settingsView} />
+  {#if onSettings && settingsView && settingsHost}
+    <Settings
+      view={settingsView}
+      {server}
+      send={(e) => settingsHost?.send(e)}
+      onback={() => goTo(false)}
+      notice={notice?.text ?? null}
+      ondismiss={() => (notice = null)}
+      responses={adminResponses}
+      {transformPresets}
+      search={{ view, send: (e) => host?.send(e) }}
+    />
+  {/if}
 {/if}

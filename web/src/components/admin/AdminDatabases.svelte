@@ -2,6 +2,7 @@
   import { formatDate } from "../../lib/format";
   import { m, page, t } from "../../lib/i18n.svelte";
   import type { AdminServerView, ModelEvent, ServerDatabaseView, TransformPresetChoice } from "../../lib/types";
+  import InlineConfirm from "../InlineConfirm.svelte";
   import StopConfirm from "../StopConfirm.svelte";
   import DatabaseForm from "./DatabaseForm.svelte";
   import RemapSuggestions from "./RemapSuggestions.svelte";
@@ -104,11 +105,9 @@
           <StopConfirm {name} onstop={() => { confirmingStop = null; send({ ServerUpdateStopRequested: { server, database: name } }); }} onkeep={() => (confirmingStop = null)} />
         {/if}
         {#if databases.pending_delete === name}
-          <div role="alertdialog" aria-label={t("ui-admin-db-delete-of", { name })}>
+          <InlineConfirm label={t("ui-admin-db-delete-of", { name })} confirmLabel={t("ui-admin-user-delete")} onconfirm={() => send({ ServerDatabaseDeleteConfirmed: { server } })} oncancel={() => send({ ServerDatabaseDeleteCancelled: { server } })}>
             {t("ui-admin-db-delete-confirm", { name })}
-            <button type="button" onclick={() => send({ ServerDatabaseDeleteConfirmed: { server } })}>{t("ui-admin-user-delete")}</button>
-            <button type="button" onclick={() => send({ ServerDatabaseDeleteCancelled: { server } })}>{t("ui-cancel")}</button>
-          </div>
+          </InlineConfirm>
         {/if}
 
         <details ontoggle={(e) => e.currentTarget.open && send({ ServerUpdateHistoryRequested: { server, database: name } })}>

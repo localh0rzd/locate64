@@ -444,3 +444,16 @@ fn the_admin_has_no_own_rules_and_a_reload_sends_nothing() {
     assert!(w.drain_commands().is_empty());
     assert!(w.view().own_rules.is_none());
 }
+
+#[test]
+fn the_guests_sign_in_category_carries_the_sign_in_section() {
+    let view = web(Viewer::Guest, false).view();
+    let sign_in = view
+        .categories
+        .iter()
+        .find(|c| c.category == Cat::SignIn)
+        .unwrap();
+    assert_eq!(sign_in.sections, [locate64_core::settings_window::SettingsSection::SignIn]);
+    let user = web(Viewer::User, false).view();
+    assert!(!user.sections.contains(&locate64_core::settings_window::SettingsSection::SignIn));
+}

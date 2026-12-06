@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -137,7 +137,7 @@ describe.skipIf(!existsSync(wasmFile))("Guest on the web", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  it("shows the Guest a visible Sign in button in the header that opens the sign-in page", async () => {
+  it("shows the Guest a visible Sign in button in the menu bar that opens the sign-in page", async () => {
     serverOf();
     const { default: App } = await import("../src/App.svelte");
     render(App);
@@ -212,12 +212,17 @@ describe.skipIf(!existsSync(wasmFile))("Guest on the web", () => {
     expect(screen.queryByText("guest-history")).toBeNull();
   });
 
-  it("opens the settings page for the Guest with only the sections kept in the browser", async () => {
+  it("opens the Settings dialog for the Guest with only the sections kept in the browser", async () => {
     history.replaceState({}, "", "/settings");
     const { calls } = serverOf();
     const { default: App } = await import("../src/App.svelte");
     render(App);
     expect(await screen.findByRole("heading", { name: "Settings" })).toBeTruthy();
+    // Sign in is the first category, and the Guest has no account ones
+    const nav = within(screen.getByRole("navigation", { name: "Settings categories" }));
+    expect(nav.queryByRole("button", { name: "Account" })).toBeNull();
+    expect(nav.getByRole("button", { name: "Sign in" }).getAttribute("aria-current")).toBe("true");
+    await fireEvent.click(nav.getByRole("button", { name: "General" }));
     expect(screen.getByRole("heading", { name: "History" })).toBeTruthy();
     expect(screen.queryByRole("heading", { name: "API tokens" })).toBeNull();
     expect(screen.queryByRole("heading", { name: "Administration" })).toBeNull();

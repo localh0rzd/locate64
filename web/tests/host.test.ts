@@ -260,7 +260,7 @@ describe("Host commands", () => {
     expect(t.model.events.at(-1)).toEqual({ SyncFinished: { source: "home" } });
   });
 
-  it("opens the settings page for the User menu's Account and Saved searches items, and says so when it cannot", () => {
+  it("opens the Settings dialog for the User menu's Account and Saved searches items, and says so when it cannot", () => {
     const onOpenSettings = vi.fn();
     const t = setup(
       (e) =>
@@ -270,7 +270,7 @@ describe("Host commands", () => {
       { onOpenSettings },
     );
     t.host.send("Opened");
-    expect(onOpenSettings.mock.calls).toEqual([["Account"], ["AccountSavedSearches"]]);
+    expect(onOpenSettings.mock.calls).toEqual([["Account"], ["Account"]]);
     const bare = setup((e) => (e === "Opened" ? [{ OpenSettings: { category: "Account" } }] : []));
     bare.host.send("Opened");
     expect(bare.deps.onNotice).toHaveBeenCalledWith({ id: "user-menu-unavailable", args: {} });
@@ -283,19 +283,19 @@ describe("Host commands", () => {
     expect(onSignIn).toHaveBeenCalledTimes(1);
   });
 
-  it("shows the Guest the sign-in form for a bare Settings request, and a User the settings page", () => {
+  it("opens the Settings dialog on the first category for a bare request, whoever asks (Tools, the gear, Ctrl+,)", () => {
     const events = (e: unknown) => (e === "SidebarToggled" ? [{ OpenSettings: { category: null } }] : []);
     const onSignIn = vi.fn();
     const guest = setup(events, { onSignIn, onOpenSettings: vi.fn() });
     guest.host.start({ admin: false, guest: true });
     guest.host.send("SidebarToggled");
-    expect(onSignIn).toHaveBeenCalledTimes(1);
-    expect(guest.deps.onOpenSettings).not.toHaveBeenCalled();
+    expect(onSignIn).not.toHaveBeenCalled();
+    expect(guest.deps.onOpenSettings).toHaveBeenCalledWith(null);
     const onOpenSettings = vi.fn();
     const user = setup(events, { onSignIn: vi.fn(), onOpenSettings });
     user.host.start({ admin: false, username: "alice" });
     user.host.send("SidebarToggled");
-    expect(onOpenSettings).toHaveBeenCalledWith("Account");
+    expect(onOpenSettings).toHaveBeenCalledWith(null);
   });
 
   it("loads local History and Saved searches and account ones when it starts", async () => {

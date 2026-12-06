@@ -10,7 +10,6 @@
   <strong class="server-name">{header.server_name ?? "locate64"}</strong>
   {#if header.guest}
     <span class="guest-badge">{t("ui-guest")}</span>
-    <button type="button" onclick={() => send({ UserMenuItemChosen: { item: "SignIn", server: null } })}>{t("ui-SignIn")}</button>
   {/if}
   <span class="spacer"></span>
   <label class="language">

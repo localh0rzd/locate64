@@ -9,7 +9,7 @@ import { runServerSearch } from "./search";
 import { SERVER_EVENT_NAMES, modelEventFor } from "./server-events";
 import { isSavedSearch, type LocalState } from "./storage";
 import type { UpdateEnds } from "./update-ends";
-import type { ActionTarget, Language, Message, Model, ModelCommand, ModelEvent, Row, SavedSearch, ViewState } from "./types";
+import type { ActionTarget, Language, Message, Model, ModelCommand, ModelEvent, Row, SavedSearch, SettingsCategory, ViewState } from "./types";
 
 export interface EventSourceLike {
   readonly readyState?: number;
@@ -44,8 +44,8 @@ export interface HostDeps {
   onSignedOut(): void;
   /** The Guest chose Sign in: the page shows the sign-in form. */
   onSignIn?(): void;
-  /** The User menu asked for a page of the app: the settings page, at the section of the item. */
-  onOpenSettings?(item: "Account" | "AccountSavedSearches"): void;
+  /** Settings were asked for (Tools, the gear, Ctrl+, or the User menu): the dialog opens on `category`, or the first one. */
+  onOpenSettings?(category: SettingsCategory | null): void;
   /**
    * The session is not the one the window was opened for (another tab signed out, in, or as someone else): the page boots
    * again, without the Query. Without it, `onSignedOut` runs.
@@ -436,17 +436,15 @@ export class Host extends ModelRunner<ModelCommand> {
     if ("UserMenuAction" in command) {
       const item = command.UserMenuAction.item;
       if (item === "SignOut") return void this.signOut();
-      if (item === "AccountSavedSearches" && this.deps.onOpenSettings) return this.deps.onOpenSettings(item);
+      // the Saved searches link lives in the Account category
+      if (item === "AccountSavedSearches" && this.deps.onOpenSettings) return this.deps.onOpenSettings("Account");
       return this.deps.onNotice({ id: "user-menu-unavailable", args: {} });
     }
     if ("OpenSettings" in command) {
-      // The Settings dialog is web-ui-redesign/05; until then every request opens the settings page, except
-      // the Guest's: Sign in is the Guest's first category, so a bare request (Ctrl+, or the gear) or an
-      // explicit SignIn shows the sign-in form.
+      // The Guest's own "Sign in" goes straight to the sign-in page; every other request opens the dialog.
       const category = command.OpenSettings.category;
-      const guest = this.opened.guest;
-      if ((category === "SignIn" || (category === null && guest)) && this.deps.onSignIn) return this.deps.onSignIn();
-      if (this.deps.onOpenSettings) return this.deps.onOpenSettings("Account");
+      if (category === "SignIn" && this.deps.onSignIn) return this.deps.onSignIn();
+      if (this.deps.onOpenSettings) return this.deps.onOpenSettings(category);
       return this.deps.onNotice({ id: "user-menu-unavailable", args: {} });
     }
     // Sync and local search go to the Worker. File

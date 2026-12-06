@@ -140,6 +140,8 @@ pub struct Platform {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub enum SettingsSection {
+    /// The Guest's way to sign in: a note and a Sign in action (web).
+    SignIn,
     /// Databases, Roots and Global exclusions (native).
     Databases,
     /// Servers (native).
@@ -4889,7 +4891,7 @@ impl SettingsWindow {
         };
         let mut list = Vec::new();
         if guest {
-            list.push(entry(C::SignIn, None, Vec::new()));
+            list.push(entry(C::SignIn, None, vec![S::SignIn]));
         }
         list.push(entry(C::General, None, general));
         if guest {

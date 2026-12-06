@@ -4,6 +4,7 @@
   import type { ViewState } from "../lib/types";
   import ActionBar from "./ActionBar.svelte";
   import Chips from "./Chips.svelte";
+  import MenuBar from "./MenuBar.svelte";
   import Header from "./Header.svelte";
   import Preview from "./Preview.svelte";
   import QueryBar from "./QueryBar.svelte";
@@ -21,12 +22,15 @@
     base,
     notice,
     ondismiss,
+    modal = false,
   }: {
     view: ViewState;
     host: Pick<Host, "send" | "pressKey" | "loadPreview" | "resolve">;
     base: string;
     notice: string | null;
     ondismiss: () => void;
+    /** A dialog (Settings) is open over the window: it gets the keys and the focus, the window is inert. */
+    modal?: boolean;
   } = $props();
 
   const send = (e: Parameters<Host["send"]>[0]) => host.send(e);
@@ -55,12 +59,15 @@
   // The view that follows a blur of the Query field: the User has already moved the
   // focus (Tab, a tap); the page does not move it again, it only takes note of the model's.
   let blurView = false;
+  let wasModal = false;
   function sendFromQuery(e: Parameters<Host["send"]>[0]) {
     if (e === "QueryBlurred") blurView = true;
     // the browser blurs a focused field as it removes the window, when the App has already dropped the Host
     (host as typeof host | null)?.send(e);
   }
   function noteUserAction() {
+    // what is done in a dialog over the window is not the window's: the focus is not moved after it
+    if (modal) return;
     userAction = true;
     // the view the action causes is built in the same task; later ones are not the User's
     setTimeout(() => (userAction = false), 0);
@@ -68,7 +75,18 @@
 
   $effect(() => {
     const target = view.focus;
+    if (modal) {
+      wasModal = true;
+      return;
+    }
     untrack(() => {
+      if (wasModal) {
+        // the dialog just closed: it gave the focus back itself; only take note of the model's
+        wasModal = false;
+        appliedFocus = target;
+        userAction = false;
+        return;
+      }
       const changed = target !== appliedFocus;
       appliedFocus = target;
       if (blurView) {
@@ -100,7 +118,7 @@
   // own handling stops only for keys the model claims.
   const ACTIVATES = "button, a, summary, [role=menuitem], input[type=checkbox], input[type=radio]";
   function onwindowkeydown(e: KeyboardEvent) {
-    if (e.isComposing || e.keyCode === 229) return;
+    if (modal || e.isComposing || e.keyCode === 229) return;
     const target = e.target as Element | null;
     if (isOtherEditor(target)) return;
     const activation = e.key === "Enter" || e.key === " ";
@@ -119,7 +137,8 @@
 
 <div class="window-layout" class:phone={view.phone}>
   <!-- inert while a sheet is open: the sheet is the only thing the User can reach -->
-  <div class="underlay" inert={view.sheet !== null}>
+  <div class="underlay" inert={view.sheet !== null || modal}>
+  <MenuBar {send} guest={view.header?.guest === true} />
   {#if view.header}<Header header={view.header} {send} />{/if}
   {#if notice}<p class="notice banner" role="alert">{notice} <button type="button" class="small" aria-label={t("ui-dismiss")} onclick={ondismiss}>×</button></p>{/if}
   <div class="top">

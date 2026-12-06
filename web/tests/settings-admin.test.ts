@@ -47,7 +47,7 @@ describe.skipIf(!built)("the Admin section: Users", () => {
   });
 
   it("lists the Users from the Server and creates one with the CSRF header", async () => {
-    const { requests } = await openSettings({ admin: true, route: server() });
+    const { requests } = await openSettings({ admin: true, category: "Server", route: server() });
     const users = section("Users");
     expect(within(users).getAllByRole("listitem").map((li) => li.textContent)).toEqual(
       expect.arrayContaining([expect.stringContaining("alice"), expect.stringContaining("bob")]),
@@ -76,8 +76,18 @@ const CREDENTIALS: Route = (r) => {
 const aliceRow = () => screen.getByText("alice", { selector: "strong" }).closest("li")!;
 
 describe.skipIf(!built)("the Admin section: tokens, sessions and sign-in links", () => {
+  it("cancels the delete confirmation of a User on Escape and keeps Settings open", async () => {
+    const { requests, back } = await openSettings({ admin: true, category: "Server", route: server(CREDENTIALS) });
+    await fireEvent.click(within(aliceRow()).getByRole("button", { name: "Delete" }));
+    const ask = await screen.findByRole("alertdialog");
+    await fireEvent.keyDown(within(ask).getByRole("button", { name: "Delete" }), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(back).not.toHaveBeenCalled();
+    expect(requests.some((r) => r.method === "DELETE")).toBe(false);
+  });
+
   it("lists a User's tokens and sessions and revokes them with the CSRF header", async () => {
-    const { requests } = await openSettings({ admin: true, route: server(CREDENTIALS) });
+    const { requests } = await openSettings({ admin: true, category: "Server", route: server(CREDENTIALS) });
     await fireEvent.click(within(aliceRow()).getByRole("button", { name: "Tokens and sessions" }));
     const creds = await screen.findByRole("region", { name: "Tokens and sessions of alice" });
     await waitFor(() => expect(within(creds).getByText("laptop")).toBeTruthy());
@@ -94,7 +104,7 @@ describe.skipIf(!built)("the Admin section: tokens, sessions and sign-in links",
   it("shows the one-time sign-in link in a modal dialog; Copy copies it and Close dismisses it", async () => {
     const writeText = vi.fn(async () => {});
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
-    await openSettings({ admin: true, route: server(CREDENTIALS) });
+    await openSettings({ admin: true, category: "Server", route: server(CREDENTIALS) });
     await fireEvent.click(within(aliceRow()).getByRole("button", { name: "Sign-in link" }));
 
     const dialog = await screen.findByRole("dialog", { name: "Sign-in link for alice" });
@@ -109,22 +119,24 @@ describe.skipIf(!built)("the Admin section: tokens, sessions and sign-in links",
     expect(writeText).toHaveBeenCalledWith(`https://h.example/locate64/api/v1/sign-in/abc`);
 
     await fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /Sign-in link/ })).toBeNull());
   });
 
   it("closes the dialog with Escape, and says so when the Server refuses the link", async () => {
-    await openSettings({ admin: true, route: server(CREDENTIALS) });
+    const { back } = await openSettings({ admin: true, category: "Server", route: server(CREDENTIALS) });
     await fireEvent.click(within(aliceRow()).getByRole("button", { name: "Sign-in link" }));
-    const dialog = await screen.findByRole("dialog");
+    const dialog = await screen.findByRole("dialog", { name: /Sign-in link/ });
     await fireEvent.keyDown(dialog, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /Sign-in link/ })).toBeNull());
+    // the Escape was the link dialog's: Settings stays open
+    expect(back).not.toHaveBeenCalled();
   });
 
   it("shows no link and an error when the Server answers 403", async () => {
-    await openSettings({ admin: true, route: server((r) => (r.path.endsWith("sign-in-link") ? { status: 403 } : undefined)) });
+    await openSettings({ admin: true, category: "Server", route: server((r) => (r.path.endsWith("sign-in-link") ? { status: 403 } : undefined)) });
     await fireEvent.click(within(aliceRow()).getByRole("button", { name: "Sign-in link" }));
     await settle();
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("dialog", { name: /Sign-in link/ })).toBeNull();
     expect((await screen.findAllByRole("alert")).map((a) => a.textContent)).toContain("Only the Admin may do this.");
   });
 });
@@ -133,7 +145,7 @@ describe.skipIf(!built)("the Admin section: managing Users", () => {
   const row = (name: string) => screen.getByText(name, { selector: "strong" }).closest("li")!;
 
   it("resets a password, disables a User, and asks before deleting", async () => {
-    const { requests } = await openSettings({ admin: true, route: server() });
+    const { requests } = await openSettings({ admin: true, category: "Server", route: server() });
     await fireEvent.click(within(row("alice")).getByRole("button", { name: "Reset password" }));
     await fireEvent.input(within(row("alice")).getByLabelText("New password"), { target: { value: "n3w" } });
     await fireEvent.click(within(row("alice")).getAllByRole("button", { name: "Reset password" }).at(-1)!);
@@ -153,7 +165,7 @@ describe.skipIf(!built)("the Admin section: managing Users", () => {
   });
 
   it("explains a seed-managed User and does not offer what the seed owns", async () => {
-    await openSettings({ admin: true, route: server() });
+    await openSettings({ admin: true, category: "Server", route: server() });
     const bob = row("bob");
     expect(bob.textContent).toContain("Set by the seed file; changes here would be overwritten.");
     expect((within(bob).getByRole("button", { name: "Reset password" }) as HTMLButtonElement).disabled).toBe(true);
@@ -162,6 +174,7 @@ describe.skipIf(!built)("the Admin section: managing Users", () => {
   it("shows the Server's refusal and keeps what was typed", async () => {
     await openSettings({
       admin: true,
+      category: "Server",
       route: server((r) => (r.method === "POST" && r.path === "api/v1/users" ? json({ code: "user_exists" }, 409) : undefined)),
     });
     const users = section("Users");
@@ -173,7 +186,7 @@ describe.skipIf(!built)("the Admin section: managing Users", () => {
   });
 
   it("does not wipe the add form when the list is reloaded, even if the typed name is listed", async () => {
-    await openSettings({ admin: true, route: server() });
+    await openSettings({ admin: true, category: "Server", route: server() });
     const users = section("Users");
     await fireEvent.input(within(users).getByLabelText("New User name"), { target: { value: "alice" } });
     await fireEvent.input(within(users).getByLabelText("Password"), { target: { value: "pw" } });
@@ -184,7 +197,7 @@ describe.skipIf(!built)("the Admin section: managing Users", () => {
   });
 
   it("does not call the Server for an empty password and says why", async () => {
-    const { requests } = await openSettings({ admin: true, route: server() });
+    const { requests } = await openSettings({ admin: true, category: "Server", route: server() });
     const users = section("Users");
     await fireEvent.input(within(users).getByLabelText("New User name"), { target: { value: "dave" } });
     await fireEvent.click(within(users).getByRole("button", { name: "Add User" }));
@@ -193,7 +206,7 @@ describe.skipIf(!built)("the Admin section: managing Users", () => {
   });
 
   it("treats a 401 as the end of the session", async () => {
-    const { signedOut } = await openSettings({ admin: true, route: () => ({ status: 401 }) });
+    const { signedOut } = await openSettings({ admin: true, category: "Server", route: () => ({ status: 401 }) });
     await settle();
     expect(signedOut).toHaveBeenCalled();
   });
@@ -221,7 +234,7 @@ const ACCESS: Route = (r) => {
 
 describe.skipIf(!built)("the Admin section: Access rules", () => {
   async function chooseAlice() {
-    const opened = await openSettings({ admin: true, route: server(ACCESS) });
+    const opened = await openSettings({ admin: true, category: "Server", route: server(ACCESS) });
     const access = section("Access rules");
     await pickWho(access, "alice");
     await waitFor(() => expect(within(access).getAllByRole("listitem").length).toBeGreaterThan(1));
@@ -345,7 +358,7 @@ describe.skipIf(!built)("the Admin section: Server Databases", () => {
   const databases = () => section("Databases");
 
   it("lists the Databases with their state, and says which one the seed manages", async () => {
-    await openSettings({ admin: true, route: databasesServer({ exclude: ["node_modules/"], updating: false }) });
+    await openSettings({ admin: true, category: "IndexedFolders", route: databasesServer({ exclude: ["node_modules/"], updating: false }) });
     const list = within(databases()).getByRole("list", { name: "Databases" });
     const [docs, media] = within(list).getAllByRole("listitem", { hidden: false }).filter((li) => li.classList.contains("database"));
     expect(docs!.textContent).toContain("docs");
@@ -358,7 +371,7 @@ describe.skipIf(!built)("the Admin section: Server Databases", () => {
 
   it("edits the Global exclusions: add, preset, remove, with the CSRF header", async () => {
     const state = { exclude: ["node_modules/"], updating: false };
-    const { requests } = await openSettings({ admin: true, route: databasesServer(state) });
+    const { requests } = await openSettings({ admin: true, category: "IndexedFolders", route: databasesServer(state) });
     const global = within(databases()).getByRole("group", { name: "Global exclusions" });
     expect(within(global).getByText("node_modules/")).toBeTruthy();
     await fireEvent.input(within(global).getByLabelText("Pattern to exclude"), { target: { value: "*.bak" } });
@@ -379,6 +392,7 @@ describe.skipIf(!built)("the Admin section: Server Databases", () => {
     let reject = true;
     const { requests } = await openSettings({
       admin: true,
+      category: "IndexedFolders",
       route: databasesServer(state, (r) => {
         if (r.method === "POST" && r.path === "api/v1/admin/databases")
           return reject ? json({ code: "invalid", args: { errors: [{ field: "roots[0].scan_path", problem: "must be absolute" }] } }, 400) : json({}, 201);
@@ -417,6 +431,7 @@ describe.skipIf(!built)("the Admin section: Server Databases", () => {
     const state = { exclude: [], updating: false };
     const { requests } = await openSettings({
       admin: true,
+      category: "IndexedFolders",
       route: databasesServer(state, (r) => {
         if (r.method === "POST" && r.path === "api/v1/admin/databases") return json({}, 201);
         // the status call that follows the save fails
@@ -434,7 +449,7 @@ describe.skipIf(!built)("the Admin section: Server Databases", () => {
 
   it("edits a Database: the name is fixed, a seed-managed definition is read-only but its schedule is not", async () => {
     const state = { exclude: [], updating: false };
-    const { requests } = await openSettings({ admin: true, route: databasesServer(state, (r) => (r.method === "PUT" && r.path === "api/v1/admin/databases/media" ? { status: 204 } : undefined)) });
+    const { requests } = await openSettings({ admin: true, category: "IndexedFolders", route: databasesServer(state, (r) => (r.method === "PUT" && r.path === "api/v1/admin/databases/media" ? { status: 204 } : undefined)) });
     await fireEvent.click(within(databases()).getByRole("button", { name: "Edit media" }));
     const form = await screen.findByRole("form", { name: "Edit media" });
     expect((within(form).getByLabelText("Name") as HTMLInputElement).disabled).toBe(true);
@@ -447,7 +462,7 @@ describe.skipIf(!built)("the Admin section: Server Databases", () => {
   });
 
   it("asks before deleting a Database", async () => {
-    const { requests } = await openSettings({ admin: true, route: databasesServer({ exclude: [], updating: false }, (r) => (r.method === "DELETE" && r.path === "api/v1/admin/databases/docs" ? { status: 204 } : undefined)) });
+    const { requests } = await openSettings({ admin: true, category: "IndexedFolders", route: databasesServer({ exclude: [], updating: false }, (r) => (r.method === "DELETE" && r.path === "api/v1/admin/databases/docs" ? { status: 204 } : undefined)) });
     await fireEvent.click(within(databases()).getByRole("button", { name: "Delete docs" }));
     expect(requests.some((r) => r.method === "DELETE")).toBe(false);
     const ask = await screen.findByRole("alertdialog", { name: "Delete docs" });
@@ -456,11 +471,22 @@ describe.skipIf(!built)("the Admin section: Server Databases", () => {
     await waitFor(() => expect(requests.some((r) => r.method === "DELETE" && r.path === "api/v1/admin/databases/docs")).toBe(true));
   });
 
+  it("cancels the delete confirmation of a Database on Escape and keeps Settings open", async () => {
+    const { requests, back } = await openSettings({ admin: true, category: "IndexedFolders", route: databasesServer({ exclude: [], updating: false }) });
+    await fireEvent.click(within(databases()).getByRole("button", { name: "Delete docs" }));
+    const ask = await screen.findByRole("alertdialog", { name: "Delete docs" });
+    await fireEvent.keyDown(within(ask).getByRole("button", { name: "Delete" }), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(back).not.toHaveBeenCalled();
+    expect(requests.some((r) => r.method === "DELETE")).toBe(false);
+  });
+
   it("starts an Update and polls the Server for its progress until it ends, then shows the history with its errors", async () => {
     const state = { exclude: [], updating: false };
     const timers: (() => void)[] = [];
     const { requests } = await openSettings({
       admin: true,
+      category: "IndexedFolders",
       route: databasesServer(state),
       timers: { setTimeout: (fn) => timers.push(fn), clearTimeout: () => {} },
     });
@@ -492,7 +518,7 @@ describe.skipIf(!built)("the Admin section: Server Databases", () => {
   it("asks before stopping an Update that needs it, and stops it", async () => {
     const state = { exclude: [], updating: true };
     const timers: (() => void)[] = [];
-    const { requests } = await openSettings({ admin: true, route: databasesServer(state), timers: { setTimeout: (fn) => timers.push(fn), clearTimeout: () => {} } });
+    const { requests } = await openSettings({ admin: true, category: "IndexedFolders", route: databasesServer(state), timers: { setTimeout: (fn) => timers.push(fn), clearTimeout: () => {} } });
     timers.splice(0).forEach((fn) => fn());
     await waitFor(() => expect((within(databases()).getByRole("button", { name: "Stop the Update of docs" }) as HTMLButtonElement).disabled).toBe(false));
     await fireEvent.click(within(databases()).getByRole("button", { name: "Stop the Update of docs" }));
@@ -504,7 +530,7 @@ describe.skipIf(!built)("the Admin section: Server Databases", () => {
   it("keeps unsaved edits of the suggested Remap rules across other events and a progress poll", async () => {
     const state = { exclude: [], updating: true };
     const timers: (() => void)[] = [];
-    const { host } = await openSettings({ admin: true, route: databasesServer(state), timers: { setTimeout: (fn) => timers.push(fn), clearTimeout: () => {} } });
+    const { host } = await openSettings({ admin: true, category: "IndexedFolders", route: databasesServer(state), timers: { setTimeout: (fn) => timers.push(fn), clearTimeout: () => {} } });
     const to = () => within(databases()).getByLabelText("Suggested target") as HTMLInputElement;
     await fireEvent.input(to(), { target: { value: "/mnt/typed" } });
     host.send({ ServerGlobalExcludeTextEdited: { server: SERVER, text: "x" } });
@@ -514,7 +540,7 @@ describe.skipIf(!built)("the Admin section: Server Databases", () => {
   });
 
   it("shows an Update history disclosure for every Database, asks the Server when it is opened, and says when there is none", async () => {
-    const { requests } = await openSettings({ admin: true, route: databasesServer({ exclude: [], updating: false }, (r) => (r.path === "api/v1/admin/databases/media/updates" ? json([]) : undefined)) });
+    const { requests } = await openSettings({ admin: true, category: "IndexedFolders", route: databasesServer({ exclude: [], updating: false }, (r) => (r.path === "api/v1/admin/databases/media/updates" ? json([]) : undefined)) });
     const media = within(databases()).getByText("media", { selector: "strong" }).closest("li")!;
     const disclosure = within(media).getByText(/Update history/).closest("details")!;
     expect(disclosure.open).toBe(false);
@@ -525,7 +551,7 @@ describe.skipIf(!built)("the Admin section: Server Databases", () => {
   });
 
   it("edits the suggested Remap rules of a Database", async () => {
-    const { requests } = await openSettings({ admin: true, route: databasesServer({ exclude: [], updating: false }, (r) => (r.method === "PUT" && r.path === "api/v1/admin/databases/docs/remap-suggestions" ? { status: 204 } : undefined)) });
+    const { requests } = await openSettings({ admin: true, category: "IndexedFolders", route: databasesServer({ exclude: [], updating: false }, (r) => (r.method === "PUT" && r.path === "api/v1/admin/databases/docs/remap-suggestions" ? { status: 204 } : undefined)) });
     const rules = within(databases()).getByRole("list", { name: "Suggested Remap rules of docs" });
     const to = within(rules).getByLabelText("Suggested target") as HTMLInputElement;
     expect(to.value).toBe("/mnt/docs");
@@ -538,7 +564,7 @@ describe.skipIf(!built)("the Admin section: Server Databases", () => {
 
 describe.skipIf(!built)("the Admin section in German", () => {
   it("renders its labels and the model's messages in German", async () => {
-    await openSettings({ admin: true, route: server((r) => (r.method === "POST" && r.path === "api/v1/users" ? json({ code: "user_exists" }, 409) : undefined)) });
+    await openSettings({ admin: true, category: "Server", route: server((r) => (r.method === "POST" && r.path === "api/v1/users" ? json({ code: "user_exists" }, 409) : undefined)) });
     setLanguage("de");
     await settle();
     expect(screen.getByRole("heading", { name: "Verwaltung" })).toBeTruthy();
@@ -559,7 +585,7 @@ describe.skipIf(!built)("suggested Remap rules from the Server", () => {
   };
 
   it("offers the Server's suggestions to any User and adds the ones chosen to the Remap rules", async () => {
-    await openSettings({ admin: false, route: suggestions });
+    await openSettings({ admin: false, category: "WebLinks", route: suggestions });
     await fireEvent.click(screen.getByRole("button", { name: "Import suggested rules" }));
     const list = await screen.findByRole("list", { name: "Suggested rules" });
     expect(within(list).getAllByRole("checkbox")).toHaveLength(2);
@@ -570,7 +596,7 @@ describe.skipIf(!built)("suggested Remap rules from the Server", () => {
   });
 
   it("says why the suggestions could not be read", async () => {
-    await openSettings({ admin: false, route: (r) => (r.path === "api/v1/databases" ? { status: 500 } : undefined) });
+    await openSettings({ admin: false, category: "WebLinks", route: (r) => (r.path === "api/v1/databases" ? { status: 500 } : undefined) });
     await fireEvent.click(screen.getByRole("button", { name: "Import suggested rules" }));
     expect((await screen.findAllByRole("alert")).map((a) => a.textContent)).toContain("The Server answered with status 500.");
   });
@@ -600,7 +626,7 @@ describe.skipIf(!built)("the Admin section: Guest access", () => {
 
   it("shows the switch as the Server has it, and flips it with a PUT", async () => {
     const state = { enabled: false, locked: false, has_access: true };
-    const { requests } = await openSettings({ admin: true, route: guestServer(state) });
+    const { requests } = await openSettings({ admin: true, category: "Server", route: guestServer(state) });
     const box = within(guestAccess()).getByRole("checkbox", { name: "Guest access" }) as HTMLInputElement;
     expect(box.checked).toBe(false);
     expect(box.disabled).toBe(false);
@@ -612,17 +638,17 @@ describe.skipIf(!built)("the Admin section: Guest access", () => {
   });
 
   it("says the Guest can see nothing yet while access is on and server-info says the Guest has none", async () => {
-    await openSettings({ admin: true, route: guestServer({ enabled: true, locked: false, has_access: false }) });
+    await openSettings({ admin: true, category: "Server", route: guestServer({ enabled: true, locked: false, has_access: false }) });
     expect(guestAccess().textContent).toContain("Guest can see nothing yet");
   });
 
   it("shows no hint once the Guest can see something", async () => {
-    await openSettings({ admin: true, route: guestServer({ enabled: true, locked: false, has_access: true }) });
+    await openSettings({ admin: true, category: "Server", route: guestServer({ enabled: true, locked: false, has_access: true }) });
     expect(guestAccess().textContent).not.toContain("Guest can see nothing yet");
   });
 
   it("locks the switch with the reason when the environment or seed file sets it", async () => {
-    const { requests } = await openSettings({ admin: true, route: guestServer({ enabled: true, locked: true, has_access: true }) });
+    const { requests } = await openSettings({ admin: true, category: "Server", route: guestServer({ enabled: true, locked: true, has_access: true }) });
     const box = within(guestAccess()).getByRole("checkbox", { name: "Guest access" }) as HTMLInputElement;
     expect(box.disabled).toBe(true);
     expect(guestAccess().textContent).toContain("Set by the seed file or an environment variable");
@@ -630,7 +656,7 @@ describe.skipIf(!built)("the Admin section: Guest access", () => {
   });
 
   it("lists the Guest first in the Access rules picker and edits its rules at the guest endpoints", async () => {
-    const { requests } = await openSettings({ admin: true, route: guestServer({ enabled: true, locked: false, has_access: true }) });
+    const { requests } = await openSettings({ admin: true, category: "Server", route: guestServer({ enabled: true, locked: false, has_access: true }) });
     const access = section("Access rules");
     const options = within(access).getByLabelText("User").querySelectorAll("option");
     expect([...options].map((o) => o.textContent)).toEqual(["Choose a User…", "Guest", "root", "alice", "bob"]);
@@ -647,7 +673,7 @@ describe.skipIf(!built)("the Admin section: Guest access", () => {
   });
 
   it("asks the Server again whether the Guest sees anything after the Guest's rules change", async () => {
-    const { requests } = await openSettings({ admin: true, route: guestServer({ enabled: true, locked: false, has_access: true }) });
+    const { requests } = await openSettings({ admin: true, category: "Server", route: guestServer({ enabled: true, locked: false, has_access: true }) });
     const access = section("Access rules");
     await pickWho(access, "Guest");
     await waitFor(() => expect(within(access).getByRole("list", { name: "Rules" })).toBeTruthy());
@@ -672,7 +698,7 @@ describe.skipIf(!built)("the Access rules picker when the User list reloads", ()
   };
 
   it("keeps showing the User whose rules are edited when an earlier User is deleted", async () => {
-    const { requests } = await openSettings({ admin: true, route: server(undefined, { users: [...USERS] }) });
+    const { requests } = await openSettings({ admin: true, category: "Server", route: server(undefined, { users: [...USERS] }) });
     const access = section("Access rules");
     await pickWho(access, "alice");
     await pickWho(access, "bob");
@@ -693,7 +719,7 @@ describe.skipIf(!built)("the Access rules picker when the User list reloads", ()
       state.users.unshift({ name: r.body.name, is_admin: false, disabled: false, managed: {} });
       return json({}, 201);
     };
-    await openSettings({ admin: true, route: server(added, state) });
+    await openSettings({ admin: true, category: "Server", route: server(added, state) });
     const access = section("Access rules");
     await addUser("carol");
     await pickWho(access, "carol");
@@ -704,9 +730,9 @@ describe.skipIf(!built)("the Access rules picker when the User list reloads", ()
   });
 });
 
-describe.skipIf(!built)("the settings page for the Guest", () => {
+describe.skipIf(!built)("the Settings dialog for the Guest", () => {
   it("shows only the sections kept in the browser", async () => {
-    const { requests } = await openSettings({ admin: false, viewer: "guest", route: server() });
+    const { requests } = await openSettings({ admin: false, viewer: "guest", category: "General", route: server() });
     expect(screen.getByRole("heading", { name: "Remap rules" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "Appearance" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "History" })).toBeTruthy();
