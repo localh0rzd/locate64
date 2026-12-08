@@ -39,6 +39,7 @@ mod server_token;
 pub mod settings_window;
 mod text;
 mod viewer;
+mod web_link;
 mod zone;
 pub use text::nfc;
 mod transform;
@@ -136,4 +137,5 @@ pub use update_runtime::{
     running_updates, stop_path, update_published, wait_until_idle,
 };
 pub use viewer::Viewer;
+pub use web_link::{WebLinkError, WebLinkRule, web_link};
 pub use zone::QueryZone;

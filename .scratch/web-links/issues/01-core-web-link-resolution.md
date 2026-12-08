@@ -4,10 +4,12 @@
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Table tests: longest prefix, `/media` not matching `/mediathek`, `/` as a prefix, own over Admin, encoding of space, `#`, `?`, `%`, non-ASCII, URL with and without a trailing slash
-- [ ] Validation rejects relative prefixes, non-http(s) URLs, URLs with a query or fragment
-- [ ] A `WireHit` without `web_link` still deserializes; `HitJson` omits it when `None`
+- [x] Table tests: longest prefix, `/media` not matching `/mediathek`, `/` as a prefix, own over Admin, encoding of space, `#`, `?`, `%`, non-ASCII, URL with and without a trailing slash
+- [x] Validation rejects relative prefixes, non-http(s) URLs, URLs with a query or fragment
+- [x] A `WireHit` without `web_link` still deserializes; `HitJson` omits it when `None`
 
 ## Comments
+
+- 2026-12-08, done: `web_link.rs` in locate64-core. A prefix is built through `RulePath::new` (canonical drive form, NFC, trailing slash trimmed, `\host` accepted), so it accepts what an Access rule accepts. Matching ignores ASCII case on Windows like other path comparisons. A URL with userinfo (`@`) is refused, so a credential never reaches viewers. Encoding shares `encode_except` with `percent_encode_component`.

@@ -187,18 +187,25 @@ impl FromStr for Link {
     }
 }
 
-/// A name as one URL path segment or query value: every byte but
-/// `A-Za-z0-9-._~` is percent-encoded (UTF-8 bytes of non-ASCII text too).
-pub fn percent_encode_component(s: &str) -> String {
+/// `s` with every byte but `A-Za-z0-9` and `keep` percent-encoded (the UTF-8
+/// bytes of non-ASCII text too).
+pub(crate) fn encode_except(s: &str, keep: &[u8]) -> String {
+    use std::fmt::Write;
     let mut out = String::with_capacity(s.len());
     for &b in s.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+        if b.is_ascii_alphanumeric() || keep.contains(&b) {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            let _ = write!(out, "%{b:02X}");
         }
     }
     out
+}
+
+/// A name as one URL path segment or query value: every byte but
+/// `A-Za-z0-9-._~` is percent-encoded (UTF-8 bytes of non-ASCII text too).
+pub fn percent_encode_component(s: &str) -> String {
+    encode_except(s, b"-._~")
 }
 
 fn decode(s: &str) -> Result<String, LinkError> {

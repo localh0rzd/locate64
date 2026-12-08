@@ -69,4 +69,5 @@ mod text_matching;
 mod transform;
 mod update;
 mod update_control;
+mod web_link;
 mod wasm_fixture;

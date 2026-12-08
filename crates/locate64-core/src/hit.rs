@@ -36,6 +36,8 @@ pub(crate) struct HitExtras {
     pub(crate) folded_name: Option<String>,
     pub(crate) name_ranges: Vec<Range<usize>>,
     pub(crate) path_ranges: Vec<Range<usize>>,
+    /// The viewer's Web link (ADR-0016), set by the Server.
+    pub(crate) web_link: Option<String>,
 }
 
 /// An Entry that matches a Query: the public view every client renders.
@@ -63,6 +65,18 @@ impl Hit {
     /// with one ([`crate::Index::with_database`]).
     pub fn database(&self) -> Option<&str> {
         self.extras.database.as_deref()
+    }
+
+    /// The address that opens this Hit in a browser (a Web link), when a rule
+    /// covers it. Only a Server's Hits have one.
+    pub fn web_link(&self) -> Option<&str> {
+        self.extras.web_link.as_deref()
+    }
+
+    /// This Hit with its Web link set (or cleared).
+    pub fn with_web_link(mut self, web_link: Option<String>) -> Hit {
+        self.extras.web_link = web_link;
+        self
     }
 
     /// The Hit's Ranked-order class.
