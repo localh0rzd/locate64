@@ -35,6 +35,7 @@ mod trust;
 mod updates;
 mod video;
 mod web_app;
+mod web_links_api;
 pub use web_app::WebApp;
 
 pub use access::{Effect, Permission};
@@ -437,6 +438,18 @@ pub struct Seed {
     /// Guest access: `None` leaves the stored switch alone; a stated value
     /// is made the stored one on every start.
     pub guest_access: Option<bool>,
+    /// The Admin's Web links (ADR-0016). `None` leaves the stored list
+    /// alone. A stated list (even an empty one) is stored when it differs
+    /// from the one last applied, so an Admin's later edit survives a restart
+    /// with the seed unchanged.
+    pub web_links: Option<Vec<SeedWebLink>>,
+}
+
+/// A Web link of the seed: a Published path prefix and the URL it is served at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeedWebLink {
+    pub prefix: String,
+    pub url: String,
 }
 
 /// A User to register.

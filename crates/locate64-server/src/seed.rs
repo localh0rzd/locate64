@@ -943,6 +943,7 @@ pub fn resolve(
     let tls = take_tls(&mut table, env)?;
     let (header_auth, trusted_proxies) = take_header_auth(&mut table, env)?;
     let guest_access = take_bool(&mut table, "guest_access", "LOCATE64_GUEST_ACCESS", env)?;
+    let web_links = take_web_links(&mut table)?;
     let server_name = take_string(&mut table, "server_name", "LOCATE64_SERVER_NAME", env)?
         .map(|n| n.trim().to_string())
         .filter(|n| !n.is_empty());
@@ -1100,6 +1101,7 @@ pub fn resolve(
             exclude: exclude_set.then(|| config.exclude().to_vec()),
             exclude_from_env,
             guest_access,
+            web_links,
         },
         admin_password_from_env,
         log: None,
@@ -1112,5 +1114,67 @@ pub fn resolve(
         trusted_proxies,
         oidc,
         server_name,
+    })
+}
+
+/// `web_links = [{ prefix, url }]`: the Admin's Web links (ADR-0016).
+fn take_web_links(table: &mut toml::Table) -> Result<Option<Vec<crate::SeedWebLink>>, StartError> {
+    let list = match table.remove("web_links") {
+        None => return Ok(None),
+        Some(toml::Value::Array(list)) => list,
+        Some(_) => {
+            return Err(seed_error(
+                "seed file",
+                "`web_links` must be an array of tables",
+            ));
+        }
+    };
+    let mut out = Vec::new();
+    for (i, item) in list.into_iter().enumerate() {
+        let entity = format!("web link {}", i + 1);
+        let toml::Value::Table(mut t) = item else {
+            return Err(seed_error(&entity, "must be a table"));
+        };
+        let prefix = take_file_string(&mut t, "prefix", &entity)?
+            .ok_or_else(|| seed_error(&entity, "needs a `prefix`"))?;
+        let url = take_file_string(&mut t, "url", &entity)?
+            .ok_or_else(|| seed_error(&entity, "needs a `url`"))?;
+        if let Some(key) = t.keys().next() {
+            return Err(seed_error(&entity, format!("unknown setting `{key}`")));
+        }
+        out.push(crate::SeedWebLink { prefix, url });
+    }
+    check_seed_web_links(&out)?;
+    Ok(Some(out))
+}
+
+/// Checks a seed's Web links and returns them in their stored form
+/// (normalised prefixes). The error names the link (counting from 1).
+pub(crate) fn check_seed_web_links(
+    links: &[crate::SeedWebLink],
+) -> Result<Vec<crate::store::StoredWebLink>, StartError> {
+    let rows: Vec<crate::store::StoredWebLink> = links
+        .iter()
+        .map(|l| crate::store::StoredWebLink {
+            prefix: l.prefix.clone(),
+            url: l.url.clone(),
+        })
+        .collect();
+    crate::definitions::check_web_links(&rows).map_err(|errors| {
+        let e = &errors[0];
+        // `links[N].prefix` / `links[N].url`
+        let row = e
+            .field
+            .trim_start_matches("links[")
+            .split(']')
+            .next()
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(0);
+        let problem = match e.problem.as_str() {
+            "invalid_prefix" => "`prefix` must be an absolute Published path",
+            "duplicate_prefix" => "`prefix` is already used by another web link",
+            _ => "`url` must be an absolute http(s) URL without query or fragment",
+        };
+        seed_error(&format!("web link {}", row + 1), problem)
     })
 }

@@ -2,7 +2,7 @@
 //! through the Admin API. The Database and Root rules are the core
 //! `Config`'s; this module only finds out which field a rejection belongs to.
 use crate::access::normalise_path;
-use crate::store::{StoredRemap, StoredRoot};
+use crate::store::{StoredRemap, StoredRoot, StoredWebLink};
 use locate64_core::{Config, ConfigError, DatabaseDef, RuleSet};
 use serde::Deserialize;
 
@@ -323,6 +323,39 @@ pub fn check_exclude(patterns: &[String]) -> Result<(), Vec<FieldError>> {
         .collect();
     if errors.is_empty() {
         Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Checks a list of Web links (ADR-0016): each prefix must be a Published
+/// path (stored normalised), each URL absolute `http`/`https` without query
+/// or fragment, and no prefix may repeat. `links[i].prefix` / `links[i].url`
+/// name the rejected field; the problem is `invalid_prefix`, `invalid_url`
+/// or `duplicate_prefix`.
+pub fn check_web_links(rows: &[StoredWebLink]) -> Result<Vec<StoredWebLink>, Vec<FieldError>> {
+    use locate64_core::{WebLinkError, WebLinkRule};
+    let mut errors = Vec::new();
+    let mut out: Vec<StoredWebLink> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        match WebLinkRule::new(row.prefix.as_str(), row.url.as_str(), false) {
+            Ok(rule) if out.iter().any(|o| o.prefix == rule.prefix()) => {
+                errors.push(field(format!("links[{i}].prefix"), "duplicate_prefix"));
+            }
+            Ok(rule) => out.push(StoredWebLink {
+                prefix: rule.prefix().to_string(),
+                url: rule.url().to_string(),
+            }),
+            Err(WebLinkError::InvalidPrefix) => {
+                errors.push(field(format!("links[{i}].prefix"), "invalid_prefix"));
+            }
+            Err(WebLinkError::InvalidUrl) => {
+                errors.push(field(format!("links[{i}].url"), "invalid_url"));
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(out)
     } else {
         Err(errors)
     }

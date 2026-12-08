@@ -129,7 +129,7 @@ pub enum UserChanged {
 }
 
 /// The latest schema version (`PRAGMA user_version`).
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 12;
 
 /// Brings the database up to [`SCHEMA_VERSION`] in one immediate
 /// transaction (so two starts cannot migrate at once); the version is read
@@ -319,6 +319,21 @@ fn migrate(conn: &mut Connection) -> Result<bool, StoreError> {
         )?;
         tx.execute_batch("PRAGMA user_version = 11;")?;
     }
+    if version < 12 {
+        // Web links (ADR-0016): the Admin's (NULL owner) and each User's own.
+        // A User's follow the User like sessions do. Unique per owner and
+        // prefix; the expression makes NULL owners collide too.
+        tx.execute_batch(
+            "CREATE TABLE web_links (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 prefix TEXT NOT NULL,
+                 url TEXT NOT NULL,
+                 owner TEXT REFERENCES users(name) ON DELETE CASCADE ON UPDATE CASCADE
+             );
+             CREATE UNIQUE INDEX web_links_unique ON web_links (COALESCE(owner, ''), prefix);
+             PRAGMA user_version = 12;",
+        )?;
+    }
     tx.commit()?;
     Ok(replaced_guest_id_holder)
 }
@@ -448,6 +463,14 @@ pub struct PathProblem {
     pub message: String,
 }
 
+/// A Web link as stored and as the API shows it (ADR-0016).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredWebLink {
+    pub prefix: String,
+    pub url: String,
+}
+
 /// A Root as persisted (JSON in `databases.roots`). Separate from the
 /// public seed type so that the stored format changes only on purpose.
 #[derive(Serialize, Deserialize)]
@@ -483,6 +506,9 @@ pub struct StoredDatabase {
 
 /// The `server_settings` key of the Global exclusion list.
 const GLOBAL_EXCLUDE_KEY: &str = "global_exclude";
+/// The Web links list the seed last applied (JSON), to tell a changed seed
+/// from a restart with the seed unchanged.
+const WEB_LINKS_SEEDED_KEY: &str = "web_links_seeded";
 
 const DATABASE_COLUMNS: &str =
     "name, transform, one_filesystem, roots, schedule, remap_suggestions";
@@ -530,6 +556,36 @@ fn write_database(conn: &Connection, db: &StoredDatabase) -> Result<usize, Store
              schedule = excluded.schedule, remap_suggestions = excluded.remap_suggestions",
         params![db.name, db.transform, db.one_filesystem, roots, db.schedule, remap],
     )?)
+}
+
+fn web_links_in(conn: &Connection, owner: Option<&str>) -> rusqlite::Result<Vec<StoredWebLink>> {
+    let mut stmt = conn
+        .prepare("SELECT prefix, url FROM web_links WHERE COALESCE(owner, '') = ?1 ORDER BY id")?;
+    stmt.query_map(params![owner.unwrap_or("")], |r| {
+        Ok(StoredWebLink {
+            prefix: r.get(0)?,
+            url: r.get(1)?,
+        })
+    })?
+    .collect()
+}
+
+fn replace_web_links_in(
+    conn: &Connection,
+    owner: Option<&str>,
+    links: &[StoredWebLink],
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM web_links WHERE COALESCE(owner, '') = ?1",
+        params![owner.unwrap_or("")],
+    )?;
+    for link in links {
+        conn.execute(
+            "INSERT INTO web_links (prefix, url, owner) VALUES (?1, ?2, ?3)",
+            params![link.prefix, link.url, owner],
+        )?;
+    }
+    Ok(())
 }
 
 /// Stores a `server_settings` value, replacing an earlier one.
@@ -646,6 +702,11 @@ impl Store {
     /// later change through the API is reverted by the next restart), an
     /// absent one leaves the stored state alone. Changes are logged.
     ///
+    /// A stated `web_links` list is different: it is stored only when it
+    /// differs from the list the seed last applied (kept under
+    /// `web_links_seeded`), so an Admin's later edit survives a restart with
+    /// the seed unchanged, and a changed seed list replaces the stored one.
+    ///
     /// Renaming a seed-defined User through the API makes the next start
     /// create the seed's original name again (the renamed User stays too).
     ///
@@ -728,6 +789,25 @@ impl Store {
         }
         if let Some(on) = seed.guest_access {
             set_setting(&conn, GUEST_ACCESS_KEY, &on.to_string()).map_err(store_err)?;
+        }
+        if let Some(list) = &seed.web_links {
+            let checked = crate::seed::check_seed_web_links(list)?;
+            // applied when the seed's list changed since it was last applied,
+            // so a later Admin edit survives a restart with the seed unchanged
+            let text =
+                serde_json::to_string(&checked).map_err(|e| StartError::Store(e.to_string()))?;
+            let last: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM server_settings WHERE key = ?1",
+                    params![WEB_LINKS_SEEDED_KEY],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(store_err)?;
+            if last.as_deref() != Some(text.as_str()) {
+                replace_web_links_in(&conn, None, &checked).map_err(store_err)?;
+                set_setting(&conn, WEB_LINKS_SEEDED_KEY, &text).map_err(store_err)?;
+            }
         }
         if let Some(list) = &seed.exclude {
             // a seed built in code is checked here; `resolve` checks its own earlier
@@ -841,6 +921,45 @@ impl Store {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// The stored Web links of `owner` (`None`: the Admin's), in the order
+    /// they were stored.
+    pub fn web_links(&self, owner: Option<&str>) -> Result<Vec<StoredWebLink>, StoreError> {
+        Ok(web_links_in(&self.conn.lock().unwrap(), owner)?)
+    }
+
+    /// The Web link rules that apply to `username`: the Admin's, then their own.
+    pub fn web_link_rules(
+        &self,
+        username: &str,
+    ) -> Result<Vec<locate64_core::WebLinkRule>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut rules = Vec::new();
+        for (own, owner) in [(false, None), (true, Some(username))] {
+            for link in web_links_in(&conn, owner)? {
+                // stored rows were validated on the way in; one that no
+                // longer is (a hand-edited store) is skipped, not fatal
+                if let Ok(rule) = locate64_core::WebLinkRule::new(link.prefix, link.url, own) {
+                    rules.push(rule);
+                }
+            }
+        }
+        Ok(rules)
+    }
+
+    /// Replaces the Web links of `owner` (`None`: the Admin's) with `links`,
+    /// which must already be checked (normalised prefixes, no duplicates).
+    pub fn replace_web_links(
+        &self,
+        owner: Option<&str>,
+        links: &[StoredWebLink],
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        replace_web_links_in(&tx, owner, links)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1654,6 +1773,7 @@ mod tests {
                     },
                 )
                 .unwrap();
+            exec(&store, "DROP TABLE web_links");
             exec(&store, "PRAGMA user_version = 10");
         }
         let store = Store::open(&path).unwrap();

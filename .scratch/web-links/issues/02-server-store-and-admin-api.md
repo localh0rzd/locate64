@@ -4,10 +4,12 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] A Hit under a linked prefix carries the encoded address in all three search modes
-- [ ] `PUT` by a non-Admin is 403; field errors name the row and the code
-- [ ] Seeding twice leaves one copy; an Admin edit survives a restart with the seed file unchanged
+- [x] A Hit under a linked prefix carries the encoded address in all three search modes
+- [x] `PUT` by a non-Admin is 403; field errors name the row and the code
+- [x] Seeding twice leaves one copy; an Admin edit survives a restart with the seed file unchanged
 
 ## Comments
+
+- 2026-12-08, done: store migration 12, `web_links_api.rs`, validation in `definitions.rs::check_web_links`. The seeded list is stored only when it differs from the one last applied (`server_settings.web_links_seeded`), so an Admin edit survives a restart; documented in deployment.md. `GET` already returns `own` (always empty until 03) and resolution already merges own rows. The Guest gets `{admin: []}`: per-prefix visibility is ticket 03's (an early filter leaked prefixes under a whole-Database grant or a deny, so it was removed).

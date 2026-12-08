@@ -22,7 +22,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use locate64_core::{
-    Databases, Direction, FilterError, Order, Query, QueryZone, SearchContext, SearchOptions,
+    Databases, Direction, FilterError, Hit, Order, Query, QueryZone, SearchContext, SearchOptions,
     SearchWarning, SortKey,
 };
 use serde::Deserialize;
@@ -794,6 +794,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(crate::content::routes())
         .merge(crate::exports::routes())
         .merge(crate::saved_searches::routes())
+        .merge(crate::web_links_api::routes())
         .merge(crate::admin_credentials::routes())
         .merge(crate::oidc::routes())
         .with_state(state)
@@ -1989,7 +1990,8 @@ fn run_stream(
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     return false;
                 }
-                let Ok(hits) = crate::results::hits_json(part) else {
+                let Ok(hits) = crate::results::hits_json(&prepared.linked(part.iter().cloned()))
+                else {
                     return false;
                 };
                 if !send_line(tx, end, line(&json!({"type": "hits", "hits": hits}))) {
@@ -2084,9 +2086,21 @@ struct Prepared {
     databases: Arc<Databases>,
     visibility: VisibleSet,
     index_versions: Value,
+    /// The Web links that apply to the viewer (Admin's, then their own).
+    web_rules: Vec<locate64_core::WebLinkRule>,
 }
 
 impl Prepared {
+    /// `hits` with the viewer's Web link on each Hit under a linked prefix.
+    fn linked(&self, hits: impl IntoIterator<Item = Hit>) -> Vec<Hit> {
+        hits.into_iter()
+            .map(|h| {
+                let link = locate64_core::web_link(h.published_path(), &self.web_rules);
+                h.with_web_link(link)
+            })
+            .collect()
+    }
+
     /// The Server's clock with the client's zone: never the Server's own.
     fn context(&self) -> SearchContext {
         SearchContext::system_clock_in(self.zone.clone())
@@ -2113,6 +2127,7 @@ fn prepare(app: &AppState, username: &str, req: &SearchRequest) -> Result<Prepar
     }
     let (databases, visibility) = app.databases_selected(username, req.databases.as_deref())?;
     databases.check(&query).map_err(bad_query)?;
+    let web_rules = app.store.web_link_rules(username)?;
     let index_versions = Value::Object(index_versions(&databases));
     Ok(Prepared {
         query,
@@ -2121,6 +2136,7 @@ fn prepare(app: &AppState, username: &str, req: &SearchRequest) -> Result<Prepar
         databases,
         visibility,
         index_versions,
+        web_rules,
     })
 }
 
@@ -2151,6 +2167,7 @@ fn run_paged(
     let capped = results.hits.len() > app.max_hits;
     let mut hits = results.hits;
     hits.truncate(app.max_hits);
+    let hits = prepared.linked(hits);
     let id = random_token();
     let result = StoredResult {
         owner: username.to_string(),

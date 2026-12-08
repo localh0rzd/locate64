@@ -141,6 +141,13 @@ nobody; see above.)
   `LOCATE64_MAX_CONCURRENT_UPDATES` (default 2) limits Updates at once.
 - Databases defined this way are stored on start; Admins can also manage
   Databases in the web app and the Admin API.
+- `web_links = [{ prefix = "/media", url = "https://files.example.net/media" }]`
+  in the seed file (no variable) states the Admin's **Web links**: Hits under
+  a Published path prefix get an address on a web file server. Unlike the
+  other seed keys, a stated list is stored only when it differs from the list
+  the seed last applied, so an Admin's later edit in the Admin API survives a
+  restart with the seed unchanged; change the seed's list and the next start
+  replaces the stored one.
 
 ## Base path
 

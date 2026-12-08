@@ -12,3 +12,5 @@
 - [ ] Deleting a User drops their links
 
 ## Comments
+
+- 2026-12-08, from 02: `GET /web-links` already answers `{admin, own}` for Users and `web_link_rules` already merges own rows (owner column, cascading on user delete/rename); test them here. The Guest gets `{admin: []}` until this ticket filters by what it can see. Mind whole-Database grants and denies, which a first attempt leaked through.
