@@ -12,3 +12,5 @@
 - [ ] Hand check at desktop and phone width against a running Server
 
 ## Comments
+
+- 2026-12-09, from 07: the web host must render `view.folder_wizard`, execute `BrowseFolder{server,path}` (answer `FolderWizardBrowsed`), handle `OpenAddFolder{server}` by sending `FolderWizardOpened`, and add `AddFolder` to the menu and `types.ts`. Message ids are already in messages.ts.

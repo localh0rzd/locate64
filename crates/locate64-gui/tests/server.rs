@@ -192,6 +192,7 @@ fn settle(w: &mut SearchWindow, s: &ServerSearcher) {
             | Cmd::CopyLink { .. }
             | Cmd::OpenUrl { .. }
             | Cmd::AddWebLink { .. }
+            | Cmd::OpenAddFolder { .. }
             | Cmd::AppendHistory { .. }
             | Cmd::StoreHistory { .. }
             | Cmd::ScheduleHistoryPause { .. }

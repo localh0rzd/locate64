@@ -468,6 +468,9 @@ impl SettingsHost {
                 }]
             }
             SettingsWindowCommand::LoadRemapRules { .. } => Vec::new(),
+            // TODO(web-ui-redesign/09): call GET /api/v1/admin/browse and answer with
+            // FolderWizardBrowsed.
+            SettingsWindowCommand::BrowseFolder { .. } => Vec::new(),
             // TODO(web-links/05): call the Server and answer with the Web links events.
             SettingsWindowCommand::LoadWebLinks { .. }
             | SettingsWindowCommand::StoreAdminWebLinks { .. }

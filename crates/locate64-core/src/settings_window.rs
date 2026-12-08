@@ -19,6 +19,7 @@ mod schedule;
 mod server_databases;
 mod sync_options;
 mod web_links;
+mod wizard;
 
 pub use crate::RemapRuleText;
 use crate::config::{remove_synced, set_pin, set_server};
@@ -91,6 +92,12 @@ use web_links::WebLinksSection;
 pub use web_links::{
     WebLinkField, WebLinkFieldError, WebLinkListView, WebLinkMatch, WebLinkProblem, WebLinkRowView,
     WebLinkScope, WebLinkTestView, WebLinkText, WebLinksFailure, WebLinksServerView, WebLinksView,
+};
+use wizard::FolderWizard;
+pub use wizard::{
+    Breadcrumb, BrowseFailure, FolderEntry, FolderListing, FolderStepView, FolderWizardStep,
+    FolderWizardTarget, FolderWizardView, SkipPreset, SkipPresetView, SkipStepView, SourceChoice,
+    WebLinkStepView, WhereStepView,
 };
 
 /// The API token name used when the host gives no device name.
@@ -893,6 +900,98 @@ pub enum SettingsWindowEvent {
     /// A category was chosen from the list (the first Server category, when
     /// there are several). One this viewer does not have opens the first.
     CategoryChosen(SettingsCategory),
+    /// "Add a folder…" (Tools, Indexed folders), or "Edit…" on a Root when
+    /// `edit` names it: the add-folder wizard opens on the Server's folders.
+    /// Ignored unless the viewer is the Admin of `server` (and, for an edit,
+    /// the Database and Root are listed). Emits `BrowseFolder`, and the calls
+    /// for what Finish needs that are not there yet (`AdminRequest` List,
+    /// `LoadWebLinks`).
+    FolderWizardOpened {
+        /// The Server's base URL.
+        server: String,
+        /// The Root to edit; `None` adds one.
+        edit: Option<FolderWizardTarget>,
+    },
+    /// Wizard, Folder: a breadcrumb was clicked or a path typed. Emits
+    /// `BrowseFolder`; the folder shown becomes the Scan path once listed.
+    FolderWizardBrowseRequested {
+        /// The Server path.
+        path: String,
+    },
+    /// Wizard, Folder: a subfolder of the folder shown was opened.
+    FolderWizardEntered {
+        /// The subfolder's name.
+        name: String,
+    },
+    /// Wizard, Folder: Up.
+    FolderWizardUpRequested,
+    /// The host's answer to `BrowseFolder`.
+    FolderWizardBrowsed {
+        /// The path that was asked for.
+        path: String,
+        /// The listing, or why there is none.
+        result: Result<FolderListing, BrowseFailure>,
+    },
+    /// Wizard: the Source was chosen (ignored for an edit, which stays in its
+    /// Database).
+    FolderWizardSourceChosen {
+        /// The choice.
+        source: SourceChoice,
+    },
+    /// Wizard, Where it shows: the new Database's name was typed (which
+    /// chooses a new Database).
+    FolderWizardNewDatabaseNamed {
+        /// The name as typed.
+        name: String,
+    },
+    /// Wizard, Where it shows: the Published path was typed.
+    FolderWizardPublishedEdited {
+        /// The path as typed.
+        path: String,
+    },
+    /// Wizard: Next. Ignored while the step is not valid.
+    FolderWizardNext,
+    /// Wizard: Back.
+    FolderWizardBack,
+    /// Wizard, What to skip: a preset was switched on or off.
+    FolderWizardPresetToggled {
+        /// The preset.
+        preset: SkipPreset,
+    },
+    /// Wizard, What to skip: the add field was edited (clears its error).
+    FolderWizardPatternTextEdited {
+        /// The text as typed.
+        text: String,
+    },
+    /// Wizard, What to skip: a pattern was added. Checked like a Global
+    /// exclusion: one that does not compile stays in the field with the
+    /// reason; blank and repeated ones are ignored.
+    FolderWizardPatternAdded {
+        /// The pattern as typed.
+        pattern: String,
+    },
+    /// Wizard, What to skip: a pattern's Remove.
+    FolderWizardPatternRemoved {
+        /// Its position.
+        index: usize,
+    },
+    /// Wizard, Web link: the prefix was typed.
+    FolderWizardWebLinkPrefixEdited {
+        /// The prefix as typed.
+        prefix: String,
+    },
+    /// Wizard, Web link: the URL was typed; empty adds no link.
+    FolderWizardWebLinkUrlEdited {
+        /// The URL as typed.
+        url: String,
+    },
+    /// Wizard: Finish. Emits the Admin call that creates the Database or
+    /// replaces it with the Root added or replaced; once the Server accepted
+    /// it, `StoreAdminWebLinks` when a link was given. Ignored before the
+    /// last step or while a step is invalid.
+    FolderWizardFinish,
+    /// Wizard: closed (Cancel, Escape, or after Finish by the host).
+    FolderWizardClosed,
     /// Native: the Server category of this Server was chosen.
     ServerCategoryChosen {
         /// The Server's base URL.
@@ -1749,6 +1848,14 @@ pub enum SettingsWindowCommand {
         /// The whole list, in order.
         rules: Vec<RemapRuleText>,
     },
+    /// Wizard: list a Server folder (`GET /api/v1/admin/browse?path=`) with
+    /// the Admin's token or session. Answer with `FolderWizardBrowsed`.
+    BrowseFolder {
+        /// The Server's base URL.
+        server: String,
+        /// The absolute path on the Server.
+        path: String,
+    },
     /// Fetch the Server's Web links (`GET /api/v1/web-links`, `{admin, own}`)
     /// with the signed-in token or session. Answer with `WebLinksLoaded` or
     /// `WebLinksLoadFailed`. Emitted for each Server the viewer is signed in
@@ -2120,6 +2227,8 @@ pub struct ViewState {
     pub admin: Option<AdminView>,
     /// The Global exclusions block at the top of the Databases section.
     pub global_exclusions: GlobalExclusionsView,
+    /// The add-folder wizard, while it is open.
+    pub folder_wizard: Option<FolderWizardView>,
 }
 
 /// A Root as edited. While `published_edited` is false the Published path
@@ -2305,6 +2414,11 @@ pub struct SettingsWindow {
     schedule: ScheduleSection,
     remap: RemapSection,
     web_links: WebLinksSection,
+    /// The add-folder wizard, while it is open.
+    wizard: Option<FolderWizard>,
+    /// Servers whose wizard was closed or finished since their category was
+    /// last opened: an empty Server does not open it again by itself.
+    wizard_dismissed: std::collections::BTreeSet<String>,
     /// Web: the page's own Server when the viewer is its Admin or the page
     /// has Remap rules for it (`Platform::admin_servers`, `remap_servers`).
     web_link_servers: Vec<String>,
@@ -2463,6 +2577,8 @@ impl SettingsWindow {
             schedule: ScheduleSection::new(platform.schedule_backend),
             remap: RemapSection::new(platform.remap_in_web_storage),
             web_links: WebLinksSection::default(),
+            wizard: None,
+            wizard_dismissed: Default::default(),
             web_link_servers: if platform.web {
                 let mut servers = platform.remap_servers.clone();
                 for s in &platform.admin_servers {
@@ -2564,6 +2680,17 @@ impl SettingsWindow {
         }
         self.request_remap_checks();
         self.request_web_links();
+        self.keep_wizard_for_admins();
+        self.open_wizard_for_empty_server();
+    }
+
+    /// Closes the wizard of a Server the viewer no longer administers.
+    fn keep_wizard_for_admins(&mut self) {
+        if let Some(w) = &self.wizard
+            && !self.admin.is_admin_of(w.server())
+        {
+            self.wizard = None;
+        }
     }
 
     fn handle(&mut self, event: SettingsWindowEvent) {
@@ -2597,11 +2724,100 @@ impl SettingsWindow {
             }
             SettingsWindowEvent::SettingsOpened { category } => {
                 self.wanted_category = category.map(|c| (c, None));
+                self.wizard_dismissed.clear();
                 self.load_own_rules_if_open();
             }
             SettingsWindowEvent::CategoryChosen(category) => {
                 self.wanted_category = Some((category, None));
+                self.wizard_dismissed.clear();
                 self.load_own_rules_if_open();
+            }
+            SettingsWindowEvent::FolderWizardOpened { server, edit } => {
+                self.open_wizard(&server, edit)
+            }
+            SettingsWindowEvent::FolderWizardBrowseRequested { path } => {
+                let path = self.wizard.as_mut().and_then(|w| w.browse(path));
+                self.browse_command(path);
+            }
+            SettingsWindowEvent::FolderWizardEntered { name } => {
+                let path = self.wizard.as_mut().and_then(|w| w.enter(&name));
+                self.browse_command(path);
+            }
+            SettingsWindowEvent::FolderWizardUpRequested => {
+                let path = self.wizard.as_mut().and_then(|w| w.up());
+                self.browse_command(path);
+            }
+            SettingsWindowEvent::FolderWizardSourceChosen { source } => {
+                if let Some(w) = self.wizard.as_mut() {
+                    w.choose_source(source);
+                }
+            }
+            SettingsWindowEvent::FolderWizardNewDatabaseNamed { name } => {
+                if let Some(w) = self.wizard.as_mut() {
+                    w.name_new(name);
+                }
+            }
+            SettingsWindowEvent::FolderWizardPublishedEdited { path } => {
+                if let Some(w) = self.wizard.as_mut() {
+                    w.edit_published(path);
+                }
+            }
+            SettingsWindowEvent::FolderWizardNext => {
+                let ctx = self
+                    .wizard
+                    .as_ref()
+                    .map(|w| self.wizard_context(w.server()));
+                if let (Some(w), Some(ctx)) = (self.wizard.as_mut(), ctx) {
+                    w.go_next(&ctx);
+                }
+            }
+            SettingsWindowEvent::FolderWizardBack => {
+                if let Some(w) = self.wizard.as_mut() {
+                    w.go_back();
+                }
+            }
+            SettingsWindowEvent::FolderWizardPresetToggled { preset } => {
+                if let Some(w) = self.wizard.as_mut() {
+                    w.toggle_preset(preset);
+                }
+            }
+            SettingsWindowEvent::FolderWizardPatternTextEdited { text } => {
+                if let Some(w) = self.wizard.as_mut() {
+                    w.edit_pattern_text(text);
+                }
+            }
+            SettingsWindowEvent::FolderWizardPatternAdded { pattern } => {
+                if let Some(w) = self.wizard.as_mut() {
+                    w.add_pattern(&pattern);
+                }
+            }
+            SettingsWindowEvent::FolderWizardPatternRemoved { index } => {
+                if let Some(w) = self.wizard.as_mut() {
+                    w.remove_pattern(index);
+                }
+            }
+            SettingsWindowEvent::FolderWizardWebLinkPrefixEdited { prefix } => {
+                if let Some(w) = self.wizard.as_mut() {
+                    w.edit_link_prefix(prefix);
+                }
+            }
+            SettingsWindowEvent::FolderWizardWebLinkUrlEdited { url } => {
+                if let Some(w) = self.wizard.as_mut() {
+                    w.edit_link_url(url);
+                }
+            }
+            SettingsWindowEvent::FolderWizardFinish => self.finish_wizard(),
+            SettingsWindowEvent::FolderWizardClosed => {
+                // while Finish is on its way the Database or its link would be
+                // left half done: closing waits
+                if self.wizard.as_ref().is_some_and(|w| w.closable()) {
+                    self.close_wizard_done();
+                }
+            }
+            SettingsWindowEvent::FolderWizardBrowsed { path, result } => {
+                if let Some(w) = self.wizard.as_mut() {
+                    w.browsed(&path, result);
+                }
             }
             SettingsWindowEvent::OwnRulesLoaded(previews) => {
                 if self.web {
@@ -2999,8 +3215,18 @@ impl SettingsWindow {
                 call,
                 result,
             } => {
-                for action in self.admin.responded(&server, &call, result) {
+                let wizard = self.wizard.as_mut().filter(|w| w.server() == server);
+                let by_wizard = wizard.as_ref().is_some_and(|w| w.owns(&call));
+                let answered = wizard.map(|w| w.database_answered(&call, &result));
+                for action in self.admin.responded(&server, &call, result, by_wizard) {
                     self.admin_call(&server, Some(action));
+                }
+                match answered {
+                    Some(wizard::Answered::Close) => self.close_wizard_done(),
+                    Some(wizard::Answered::StoreLink(link)) => {
+                        self.store_wizard_link(&server, link)
+                    }
+                    _ => {}
                 }
             }
             SettingsWindowEvent::RemapRuleAdded { server, from, to } => {
@@ -3062,7 +3288,23 @@ impl SettingsWindow {
                 server,
                 scope,
                 result,
-            } => self.web_links.stored(&server, scope, result),
+            } => {
+                let wizard_done = (scope == WebLinkScope::Admin)
+                    .then(|| {
+                        self.wizard
+                            .as_mut()
+                            .filter(|w| w.server() == server)
+                            .and_then(|w| w.link_stored(&result))
+                    })
+                    .flatten();
+                self.web_links.stored(&server, scope, result);
+                match wizard_done {
+                    Some(true) => self.close_wizard_done(),
+                    // the refused link is no edit of the Web links list
+                    Some(false) => self.web_links.discard_admin_edits(&server),
+                    None => {}
+                }
+            }
             SettingsWindowEvent::WebLinkTestPathEdited { server, path } => {
                 self.web_links.set_test_path(&server, path)
             }
@@ -3742,6 +3984,138 @@ impl SettingsWindow {
                 .map(|s| (s.url.clone(), s.remap.clone()))
                 .collect()
         }
+    }
+
+    /// What the wizard reads of the rest of the model.
+    fn wizard_context(&self, server: &str) -> wizard::Context {
+        wizard::Context {
+            databases: self.admin.listed_roots(server),
+            global: self.admin.global_patterns(server),
+            managed: self.admin.managed_names(server),
+            links: self.web_links.admin_status(server),
+        }
+    }
+
+    /// Opens the wizard of an administered Server; the calls that follow.
+    fn open_wizard(&mut self, server: &str, edit: Option<FolderWizardTarget>) {
+        if !self.admin.is_admin_of(server) {
+            return;
+        }
+        // Add a folder… from anywhere shows Indexed folders behind the wizard
+        self.wanted_category = Some((SettingsCategory::IndexedFolders, None));
+        let ctx = self.wizard_context(server);
+        let Some((wizard, path)) = FolderWizard::open(server, edit, &ctx) else {
+            return;
+        };
+        self.wizard = Some(wizard);
+        self.wizard_dismissed.remove(server);
+        self.browse_command(Some(path));
+        if ctx.databases.is_none() {
+            let actions = self.admin.databases(server).map(|d| d.list());
+            self.database_calls(server, actions.into_iter().flatten());
+        }
+        let load = self.web_links.load_needed([server]);
+        self.commands.extend(load);
+    }
+
+    /// The wizard is over: its Server's list is read again before it may open
+    /// the wizard by itself.
+    fn close_wizard_done(&mut self) {
+        if let Some(w) = self.wizard.take() {
+            self.wizard_dismissed.insert(w.server().to_string());
+        }
+    }
+
+    /// Adds the wizard's link to the Admin's list and stores it; when the list
+    /// cannot take it now, the wizard says why.
+    fn store_wizard_link(&mut self, server: &str, link: WebLinkText) {
+        match self.web_links.store_appended(server, link) {
+            Some((index, command)) => {
+                if let Some(w) = self.wizard.as_mut() {
+                    w.link_row(index);
+                }
+                self.commands.push(command);
+            }
+            None => {
+                let ctx = self.wizard_context(server);
+                if let Some(w) = self.wizard.as_mut() {
+                    w.link_unavailable(&ctx);
+                }
+            }
+        }
+    }
+
+    /// Finish: the Database call, or the link store when the Database is in.
+    fn finish_wizard(&mut self) {
+        let Some(server) = self.wizard.as_ref().map(|w| w.server().to_string()) else {
+            return;
+        };
+        let ctx = self.wizard_context(&server);
+        let Some(step) = self.wizard.as_mut().and_then(|w| w.finish(&ctx)) else {
+            return;
+        };
+        match step {
+            wizard::FinishStep::Close => self.close_wizard_done(),
+            wizard::FinishStep::Link(link) => self.store_wizard_link(&server, link),
+            wizard::FinishStep::Database(action) => {
+                // the same checks as the Databases form: a name is trimmed, a
+                // Database the seed manages is refused with the reason
+                let (sent, refusal) = match self.admin.databases(&server) {
+                    Some(d) => {
+                        let sent = match action {
+                            ServerDatabaseAction::Create(spec) => d.create(spec),
+                            ServerDatabaseAction::Replace(spec) => d.replace(spec),
+                            _ => None,
+                        };
+                        (sent, d.error())
+                    }
+                    None => (None, None),
+                };
+                if let Some(w) = self.wizard.as_mut() {
+                    w.database_call(sent.clone(), refusal);
+                }
+                self.database_calls(&server, sent);
+            }
+        }
+    }
+
+    /// Opens the wizard of an Admin's empty Server when Indexed folders is
+    /// the open category.
+    fn open_wizard_for_empty_server(&mut self) {
+        if self.wizard.is_some() || self.databases.iter().any(DatabaseDraft::live) {
+            return;
+        }
+        let categories = self.categories();
+        if self.open_category(&categories).0 != SettingsCategory::IndexedFolders {
+            return;
+        }
+        let empty = categories
+            .iter()
+            .find(|c| c.category == SettingsCategory::IndexedFolders)
+            .and_then(|_| self.admin.view())
+            .into_iter()
+            .flat_map(|a| a.servers)
+            .find(|s| {
+                !self.wizard_dismissed.contains(&s.server)
+                    && self
+                        .admin
+                        .listed_roots(&s.server)
+                        .is_some_and(|d| d.is_empty())
+            })
+            .map(|s| s.server);
+        if let Some(server) = empty {
+            self.open_wizard(&server, None);
+        }
+    }
+
+    fn browse_command(&mut self, path: Option<String>) {
+        let (Some(path), Some(w)) = (path, self.wizard.as_ref()) else {
+            return;
+        };
+        self.commands.push(SettingsWindowCommand::BrowseFolder {
+            server: w.server().to_string(),
+            path,
+        });
     }
 
     fn database_calls(
@@ -5105,6 +5479,10 @@ impl SettingsWindow {
             history: self.preferences.history_view(&self.applied),
             thumbnails: self.preferences.thumbnails_view(&self.applied),
             admin: self.admin.view(),
+            folder_wizard: self
+                .wizard
+                .as_ref()
+                .map(|w| w.view(&self.wizard_context(w.server()))),
         }
     }
 

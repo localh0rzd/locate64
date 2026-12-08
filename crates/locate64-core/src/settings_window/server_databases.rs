@@ -478,6 +478,8 @@ pub(super) struct DatabasesState {
     /// Registration order of the last listing.
     order: Vec<String>,
     loading: bool,
+    /// The Databases were listed at least once.
+    listed: bool,
     error: Option<Message>,
     field_errors: Vec<ServerFieldProblem>,
     remap_errors: Vec<ServerFieldProblem>,
@@ -559,6 +561,36 @@ impl DatabasesState {
             pending_delete: self.pending_delete.clone(),
             saved: self.saved,
         }
+    }
+
+    /// Why the last call failed or was refused.
+    pub(super) fn error(&self) -> Option<Message> {
+        self.error.clone()
+    }
+
+    /// The Databases with their Roots in listing order; `None` until listed.
+    pub(super) fn listed_roots(&self) -> Option<Vec<ServerDatabaseSpec>> {
+        self.listed.then(|| {
+            self.order
+                .iter()
+                .filter_map(|n| self.databases.get(n)?.listed.as_ref())
+                .map(|d| d.spec.clone())
+                .collect()
+        })
+    }
+
+    /// The names of the Databases the seed file or the environment defines.
+    pub(super) fn managed_names(&self) -> Vec<String> {
+        self.databases
+            .iter()
+            .filter(|(_, d)| d.listed.as_ref().is_some_and(|l| l.managed_by.is_some()))
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
+
+    /// The Global exclusion patterns, once read.
+    pub(super) fn global_patterns(&self) -> Option<Vec<String>> {
+        self.exclusions.as_ref().map(|e| e.patterns.clone())
     }
 
     fn managed_by(&self, name: &str) -> Option<ManagedBy> {
@@ -855,12 +887,14 @@ impl DatabasesState {
         &mut self,
         action: &Action,
         result: Result<AdminOutcome, AdminFailure>,
+        by_wizard: bool,
     ) -> Vec<Action> {
         if matches!(action, Action::List) {
             self.loading = false;
         }
         match result {
             Ok(AdminOutcome::ServerDatabases(list)) => {
+                self.listed = true;
                 self.order = list.iter().map(|d| d.spec.name.clone()).collect();
                 let mut old = std::mem::take(&mut self.databases);
                 for d in list {
@@ -956,6 +990,10 @@ impl DatabasesState {
                 }
             }
             Ok(AdminOutcome::Rejected(problems)) => {
+                // the wizard shows its own field errors, not the form's
+                if by_wizard {
+                    return Vec::new();
+                }
                 if matches!(action, Action::SetRemapSuggestions { .. }) {
                     self.remap_errors = problems;
                 } else {
@@ -966,7 +1004,8 @@ impl DatabasesState {
             }
             Ok(AdminOutcome::Done) => {
                 self.error = None;
-                if matches!(action, Action::Create(_) | Action::Replace(_)) {
+                // the wizard's own calls must not close a Database form
+                if matches!(action, Action::Create(_) | Action::Replace(_)) && !by_wizard {
                     self.saved += 1;
                 }
                 if let Action::Delete { name } = action {
@@ -989,6 +1028,9 @@ impl DatabasesState {
                     && let Some(entry) = self.databases.get_mut(name)
                 {
                     entry.control.start_rejected();
+                }
+                if by_wizard {
+                    return Vec::new();
                 }
                 self.error = Some(super::admin::problem(other));
                 if running {

@@ -631,6 +631,8 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
             | SearchWindowCommand::CopyLink { .. }
             | SearchWindowCommand::OpenUrl { .. }
             | SearchWindowCommand::AddWebLink { .. } => {}
+            // TODO(web-ui-redesign/09): open Settings and send FolderWizardOpened.
+            SearchWindowCommand::OpenAddFolder { .. } => {}
             SearchWindowCommand::StartUpdate { source } => {
                 if let Some(service) = locate64_gui::update_host::service() {
                     // A Server's Update is an HTTP call: off the UI thread.

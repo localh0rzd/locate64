@@ -336,6 +336,9 @@ pub enum Focus {
 pub enum MenuAction {
     /// Tools ▸ Settings, the gear, Ctrl+,. Emits `OpenSettings`.
     Settings,
+    /// Tools ▸ Add a folder…: emits `OpenAddFolder` for a Server the viewer
+    /// administers, and nothing otherwise.
+    AddFolder,
 }
 
 /// The results view (Ctrl+1/2/3).
@@ -1206,6 +1209,13 @@ pub enum SearchWindowCommand {
         /// The category to open.
         category: Option<crate::settings_window::SettingsCategory>,
     },
+    /// Open Settings on Indexed folders with the add-folder wizard open for
+    /// `server` (`MenuAction::AddFolder`): the host sends the settings model
+    /// `FolderWizardOpened` for the Server, which also opens the category.
+    OpenAddFolder {
+        /// The Server, as `ServerAdminChanged` named it.
+        server: String,
+    },
     /// Carry out an item of the web User menu: open the account Saved
     /// searches page, or sign out.
     UserMenuAction {
@@ -2057,6 +2067,8 @@ pub struct SearchWindow {
     context_menu_open: bool,
     /// The Database whose view settings are remembered: the only checked Source.
     settings_scope: Option<SourceId>,
+    /// The Servers the viewer is the Admin of.
+    admin_servers: std::collections::BTreeSet<String>,
     /// The Database a `LoadViewSettings` was asked for and not yet answered.
     /// Nothing is persisted meanwhile, so settings left over from before the
     /// scope changed are never written under it.
@@ -2298,6 +2310,7 @@ impl SearchWindow {
             context_menu_open: false,
             pending_shell_menu: false,
             settings_scope: None,
+            admin_servers: Default::default(),
             pending_load: None,
             saved_searches: Vec::new(),
             in_use: None,
@@ -2492,6 +2505,13 @@ impl SearchWindow {
             SearchWindowEvent::MenuAction(MenuAction::Settings) => self
                 .commands
                 .push(SearchWindowCommand::OpenSettings { category: None }),
+            SearchWindowEvent::MenuAction(MenuAction::AddFolder) => {
+                if let Some(server) = self.admin_servers.iter().next() {
+                    self.commands.push(SearchWindowCommand::OpenAddFolder {
+                        server: server.clone(),
+                    });
+                }
+            }
             SearchWindowEvent::SaveSearchRequested { name, store } => self.save_search(name, store),
             SearchWindowEvent::SavedSearchesLoaded {
                 store,
@@ -3073,6 +3093,11 @@ impl SearchWindow {
                 }
             }
             SearchWindowEvent::ServerAdminChanged { server, admin } => {
+                if admin && !self.is_guest_server(Some(&server)) {
+                    self.admin_servers.insert(server.clone());
+                } else {
+                    self.admin_servers.remove(&server);
+                }
                 // the Guest is never the Admin
                 let access = if admin && !self.is_guest_server(Some(&server)) {
                     UpdateAccess::ServerAdmin

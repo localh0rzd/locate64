@@ -195,6 +195,15 @@ pub struct WebLinksView {
     pub servers: Vec<WebLinksServerView>,
 }
 
+/// A Published-path prefix in the form the Server compares it, `None` when it
+/// is not a valid prefix.
+pub(super) fn prefix_key(prefix: &str) -> Option<String> {
+    // the URL is a placeholder: only the prefix is asked about
+    WebLinkRule::new(prefix, "http://x", false)
+        .ok()
+        .map(|r| r.prefix().to_string())
+}
+
 #[derive(Default, PartialEq, Eq)]
 enum Phase {
     #[default]
@@ -338,6 +347,67 @@ impl WebLinksSection {
                 })
             })
             .collect()
+    }
+
+    /// Where the Admin's list of `server` stands, for the wizard.
+    pub(super) fn admin_status(&self, server: &str) -> super::wizard::LinksStatus {
+        use super::wizard::LinksStatus;
+        match self.servers.get(server) {
+            Some(s) if s.phase == Phase::Loaded => LinksStatus::Loaded {
+                dirty: s.admin.rows != s.admin.saved,
+                saving: s.admin.saving,
+                rows: s.admin.rows.clone(),
+            },
+            Some(s) if s.phase == Phase::Failed => LinksStatus::Failed,
+            _ => LinksStatus::Loading,
+        }
+    }
+
+    /// The wizard's Web link: `link` is added to the Admin's list (its row
+    /// replaced when the prefix is there) and the list stored. The row and
+    /// the command; `None` unless the list is loaded, saved and idle.
+    pub(super) fn store_appended(
+        &mut self,
+        server: &str,
+        link: WebLinkText,
+    ) -> Option<(usize, SettingsWindowCommand)> {
+        let state = self.servers.get_mut(server)?;
+        let list = &mut state.admin;
+        if state.phase != Phase::Loaded || list.saving || list.rows != list.saved {
+            return None;
+        }
+        let key = prefix_key(&link.prefix)?;
+        let at = list
+            .rows
+            .iter()
+            .position(|r| prefix_key(&r.prefix).as_deref() == Some(key.as_str()));
+        let index = match at {
+            Some(i) => {
+                list.rows[i] = link;
+                i
+            }
+            None => {
+                list.rows.push(link);
+                list.rows.len() - 1
+            }
+        };
+        list.edited();
+        list.saving = true;
+        Some((
+            index,
+            SettingsWindowCommand::StoreAdminWebLinks {
+                server: server.to_string(),
+                links: list.rows.clone(),
+            },
+        ))
+    }
+
+    /// Drops the edits of the Admin's list: the rows are what the Server has.
+    pub(super) fn discard_admin_edits(&mut self, server: &str) {
+        if let Some(state) = self.servers.get_mut(server) {
+            let saved = state.admin.saved.clone();
+            state.admin.set(saved);
+        }
     }
 
     /// Retry: `LoadWebLinks` again.

@@ -29,7 +29,7 @@ use super::credentials::{
 };
 use super::managed::{ManagedBy, ManagedUser};
 use super::server_databases::{
-    DatabasesState, ServerDatabase, ServerDatabaseAction, ServerDatabaseStatus,
+    DatabasesState, ServerDatabase, ServerDatabaseAction, ServerDatabaseSpec, ServerDatabaseStatus,
     ServerDatabasesView, ServerFieldProblem, ServerGlobalExclusions, ServerUpdateRecord,
     ServerUpdateState,
 };
@@ -737,6 +737,7 @@ impl AdminSection {
         server: &str,
         call: &AdminCall,
         result: Result<AdminOutcome, AdminFailure>,
+        by_wizard: bool,
     ) -> Vec<AdminAction> {
         if result == Err(AdminFailure::NotSignedIn) {
             // the token is gone or rejected: no longer an Admin of the Server
@@ -749,7 +750,7 @@ impl AdminSection {
         if let AdminCall::Databases(action) = call {
             return state
                 .databases
-                .responded(action, result)
+                .responded(action, result, by_wizard)
                 .into_iter()
                 .map(AdminAction::Databases)
                 .collect();
@@ -822,6 +823,24 @@ impl AdminSection {
     /// The Databases state of an administered Server.
     pub(super) fn databases(&mut self, server: &str) -> Option<&mut DatabasesState> {
         self.servers.get_mut(server).map(|s| &mut s.databases)
+    }
+
+    /// The Databases of an administered Server with their Roots, once listed.
+    pub(super) fn listed_roots(&self, server: &str) -> Option<Vec<ServerDatabaseSpec>> {
+        self.servers.get(server)?.databases.listed_roots()
+    }
+
+    /// The Databases of an administered Server that the seed or the environment defines.
+    pub(super) fn managed_names(&self, server: &str) -> Vec<String> {
+        self.servers
+            .get(server)
+            .map(|s| s.databases.managed_names())
+            .unwrap_or_default()
+    }
+
+    /// The Global exclusions of an administered Server, once read.
+    pub(super) fn global_patterns(&self, server: &str) -> Option<Vec<String>> {
+        self.servers.get(server)?.databases.global_patterns()
     }
 
     /// The credentials state of an administered Server.
