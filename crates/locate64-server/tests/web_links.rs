@@ -5,8 +5,8 @@ use crate::common;
 use crate::support;
 
 use locate64_server::{
-    AuditRecord, Effect, Permission, SearchSettings, Seed, SeedDatabase, SeedRule, SeedUser,
-    SeedWebLink, Server, ServerOptions,
+    AuditRecord, Effect, Permission, SearchSettings, Seed, SeedDatabase, SeedRoot, SeedRule,
+    SeedUser, SeedWebLink, Server, ServerOptions,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -19,6 +19,7 @@ struct Harness {
     base: String,
     admin: String,
     kid: String,
+    pal: String,
     audit: Arc<Mutex<Vec<AuditRecord>>>,
 }
 
@@ -53,14 +54,31 @@ fn seed(fixtures: &Path, web_links: Option<Vec<SeedWebLink>>) -> Seed {
         databases: vec![SeedDatabase {
             name: "main".into(),
             index_source: Some(write_index(fixtures)),
+            roots: ["/m", "/other"]
+                .iter()
+                .map(|p| SeedRoot {
+                    scan_path: fixtures.to_path_buf(),
+                    published_path: (*p).into(),
+                    exclude: vec![],
+                    global_exclude: true,
+                })
+                .collect(),
             ..SeedDatabase::default()
         }],
-        users: vec![SeedUser {
-            name: "kid".into(),
-            password: Some("kidpw".into()),
-            disabled: None,
-            rules: Some(vec![rule("/m")]),
-        }],
+        users: vec![
+            SeedUser {
+                name: "kid".into(),
+                password: Some("kidpw".into()),
+                disabled: None,
+                rules: Some(vec![rule("/m")]),
+            },
+            SeedUser {
+                name: "pal".into(),
+                password: Some("palpw".into()),
+                disabled: None,
+                rules: Some(vec![rule("/m")]),
+            },
+        ],
         guest_access: Some(true),
         web_links,
         ..Seed::default()
@@ -95,12 +113,14 @@ async fn start(state: &Path, seed: Seed, stream: bool) -> Harness {
     let base = format!("http://{}", server.addr());
     let admin = support::api_token_for(&http, &base, "admin", "pw", "t").await;
     let kid = support::api_token_for(&http, &base, "kid", "kidpw", "t").await;
+    let pal = support::api_token_for(&http, &base, "pal", "palpw", "t").await;
     Harness {
         server: server,
         http,
         base,
         admin,
         kid,
+        pal,
         audit,
     }
 }
@@ -123,6 +143,18 @@ impl Harness {
             .send()
             .await
             .unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn put_own(&self, token: Option<&str>, links: Value) -> (u16, Value) {
+        let mut r = self
+            .http
+            .put(format!("{}/api/v1/web-links/own", self.base))
+            .json(&json!({"links": links}));
+        if let Some(t) = token {
+            r = r.bearer_auth(t);
+        }
+        let r = r.send().await.unwrap();
         (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
     }
 
@@ -314,11 +346,293 @@ async fn hits_carry_the_encoded_address_in_paged_and_streaming_search() {
 }
 
 #[tokio::test]
-async fn the_guest_lists_no_links_yet_but_its_hits_carry_them() {
-    let (h, _s, _f) = harness(Some(vec![link("/m", "https://files.example.net/media")])).await;
+async fn a_user_replaces_their_own_list_and_it_wins_for_them_only() {
+    let admin_links = vec![link("/m", "https://files.example.net/media")];
+    let (state, fixtures) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    for stream in [false, true] {
+        let h = start(
+            state.path(),
+            seed(fixtures.path(), Some(admin_links.clone())),
+            stream,
+        )
+        .await;
+        let (status, body) = h
+            .put_own(
+                Some(&h.kid),
+                json!([{"prefix": "/m/", "url": "https://mine.example/m"}]),
+            )
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            body["own"],
+            json!([{"prefix": "/m", "url": "https://mine.example/m"}])
+        );
+        let (_, listed) = h.get(Some(&h.kid)).await;
+        assert_eq!(
+            listed,
+            json!({
+                "admin": [{"prefix": "/m", "url": "https://files.example.net/media"}],
+                "own": [{"prefix": "/m", "url": "https://mine.example/m"}],
+            })
+        );
+        // another User sees the Admin's links and none of kid's
+        assert_eq!(h.get(Some(&h.pal)).await.1["own"], json!([]));
+        let kid = h.search(Some(&h.kid), "plain", stream).await;
+        assert_eq!(
+            kid,
+            vec![(
+                "/m/plain.txt".to_string(),
+                json!("https://mine.example/m/plain.txt")
+            )]
+        );
+        let pal = h.search(Some(&h.pal), "plain", stream).await;
+        assert_eq!(
+            pal,
+            vec![(
+                "/m/plain.txt".to_string(),
+                json!("https://files.example.net/media/plain.txt")
+            )]
+        );
+        // replacing with nothing drops them
+        h.put_own(Some(&h.kid), json!([])).await;
+        assert_eq!(h.get(Some(&h.kid)).await.1["own"], json!([]));
+        h.server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn own_links_on_a_metadata_only_hit_still_resolve() {
+    let (h, _s, _f) = harness(None).await;
+    h.put_own(
+        Some(&h.kid),
+        json!([{"prefix": "/", "url": "https://mine.example/root"}]),
+    )
+    .await;
+    let hits = h.search(Some(&h.kid), "plain", false).await;
+    assert_eq!(
+        hits,
+        vec![(
+            "/m/plain.txt".to_string(),
+            json!("https://mine.example/root/m/plain.txt")
+        )]
+    );
+}
+
+#[tokio::test]
+async fn own_list_errors_name_the_row_and_the_guest_is_refused() {
+    let (h, _s, _f) = harness(None).await;
+    let (status, body) = h
+        .put_own(
+            Some(&h.kid),
+            json!([
+                {"prefix": "/ok", "url": "https://a.example/ok"},
+                {"prefix": "nope", "url": "https://a.example/x"},
+                {"prefix": "/ok/", "url": "https://a.example/y"},
+                {"prefix": "/q", "url": "ftp://a.example/y"},
+            ]),
+        )
+        .await;
+    assert_eq!(status, 400);
+    assert_eq!(body["code"], "invalid_web_links");
+    let pairs: Vec<(&str, &str)> = body["args"]["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["field"].as_str().unwrap(), e["problem"].as_str().unwrap()))
+        .collect();
+    assert!(
+        pairs.contains(&("links[1].prefix", "invalid_prefix")),
+        "{pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("links[3].url", "invalid_url")),
+        "{pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("links[2].prefix", "duplicate_prefix")),
+        "{pairs:?}"
+    );
+    assert_eq!(h.get(Some(&h.kid)).await.1["own"], json!([]));
     h.allow_guest("/m").await;
-    // listing for the Guest waits for a per-prefix visibility check
+    let (status, _) = h
+        .put_own(
+            None,
+            json!([{"prefix": "/m", "url": "https://a.example/m"}]),
+        )
+        .await;
+    assert_eq!(status, 401);
+}
+
+#[tokio::test]
+async fn a_users_links_follow_a_rename_and_go_with_a_delete() {
+    let (h, _s, _f) = harness(None).await;
+    let mine = json!([{"prefix": "/m", "url": "https://mine.example/m"}]);
+    h.put_own(Some(&h.kid), mine.clone()).await;
+    let r = h
+        .http
+        .patch(format!("{}/api/v1/users/kid", h.base))
+        .bearer_auth(&h.admin)
+        .json(&json!({"name": "kid2"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let kid2 = support::api_token_for(&h.http, &h.base, "kid2", "kidpw", "t").await;
+    assert_eq!(h.get(Some(&kid2)).await.1["own"], mine);
+    let r = h
+        .http
+        .delete(format!("{}/api/v1/users/kid2", h.base))
+        .bearer_auth(&h.admin)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success());
+    // a new User of that name starts without links
+    let r = h
+        .http
+        .post(format!("{}/api/v1/users", h.base))
+        .bearer_auth(&h.admin)
+        .json(&json!({"name": "kid2", "password": "again"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    let again = support::api_token_for(&h.http, &h.base, "kid2", "again", "t").await;
+    assert_eq!(h.get(Some(&again)).await.1["own"], json!([]));
+}
+
+/// Three Databases, each with a Root: `a` at `/a`, `b` at `/b`, `m` at `/m`.
+async fn guest_world(links: &[(&str, &str)]) -> (Harness, tempfile::TempDir, tempfile::TempDir) {
+    let (state, fixtures) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let databases = ["a", "b", "m"]
+        .iter()
+        .map(|name| {
+            let root = format!("/{name}");
+            let index = fixtures.path().join(format!("{name}.l64"));
+            std::fs::write(
+                &index,
+                common::bytes_of(
+                    vec![
+                        common::dir(&root, 1),
+                        common::file(&format!("{root}/f.txt"), 1, 2),
+                    ],
+                    None,
+                ),
+            )
+            .unwrap();
+            SeedDatabase {
+                name: (*name).into(),
+                index_source: Some(index),
+                roots: vec![SeedRoot {
+                    scan_path: fixtures.path().to_path_buf(),
+                    published_path: root,
+                    exclude: vec![],
+                    global_exclude: true,
+                }],
+                ..SeedDatabase::default()
+            }
+        })
+        .collect();
+    let s = Seed {
+        admin_password: Some("pw".into()),
+        databases,
+        users: ["kid", "pal"]
+            .iter()
+            .map(|n| SeedUser {
+                name: (*n).into(),
+                password: Some(format!("{n}pw")),
+                disabled: None,
+                rules: None,
+            })
+            .collect(),
+        guest_access: Some(true),
+        web_links: Some(links.iter().map(|(p, u)| link(p, u)).collect()),
+        ..Seed::default()
+    };
+    (start(state.path(), s, false).await, state, fixtures)
+}
+
+impl Harness {
+    async fn guest_rule(&self, database: &str, path: Option<&str>, effect: &str) {
+        let r = self
+            .http
+            .post(format!("{}/api/v1/guest/rules", self.base))
+            .bearer_auth(&self.admin)
+            .json(&json!({"database": database, "path": path, "effect": effect, "permission": "metadata"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 201, "{database} {path:?} {effect}");
+    }
+
+    /// The prefixes `GET /web-links` shows the Guest.
+    async fn guest_sees(&self) -> Vec<String> {
+        let (status, body) = self.get(None).await;
+        assert_eq!(status, 200);
+        body["admin"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["prefix"].as_str().unwrap().to_string())
+            .collect()
+    }
+}
+
+const U: &str = "https://w.example/x";
+
+#[tokio::test]
+async fn a_whole_database_grant_shows_only_prefixes_under_its_own_roots() {
+    let (h, _s, _f) =
+        guest_world(&[("/a", U), ("/a/sub", U), ("/b", U), ("/b/x", U), ("/m", U)]).await;
+    assert_eq!(h.guest_sees().await, Vec::<String>::new());
+    h.guest_rule("a", None, "allow").await;
+    assert_eq!(h.guest_sees().await, vec!["/a", "/a/sub"]);
+}
+
+#[tokio::test]
+async fn a_deny_under_an_allow_hides_the_denied_prefixes() {
+    let (h, _s, _f) = guest_world(&[
+        ("/m", U),
+        ("/m/secret", U),
+        ("/m/secret/deep", U),
+        ("/m/pub", U),
+    ])
+    .await;
+    h.guest_rule("m", Some("/m"), "allow").await;
+    h.guest_rule("m", Some("/m/secret"), "deny").await;
+    assert_eq!(h.guest_sees().await, vec!["/m", "/m/pub"]);
+}
+
+#[tokio::test]
+async fn restricted_allows_show_their_subtrees_and_the_ancestors_above() {
+    let (h, _s, _f) = guest_world(&[
+        ("/m", U),
+        ("/m/pub", U),
+        ("/m/pub/deep", U),
+        ("/m/other", U),
+        ("/a", U),
+    ])
+    .await;
+    h.guest_rule("m", Some("/m/pub"), "allow").await;
+    assert_eq!(h.guest_sees().await, vec!["/m", "/m/pub", "/m/pub/deep"]);
+}
+
+#[tokio::test]
+async fn the_guest_lists_only_links_under_what_it_sees_and_its_hits_carry_them() {
+    let (h, _s, _f) = harness(Some(vec![
+        link("/m", "https://files.example.net/media"),
+        link("/other", "https://files.example.net/other"),
+    ]))
+    .await;
     assert_eq!(h.get(None).await, (200, json!({"admin": []})));
+    h.allow_guest("/m").await;
+    assert_eq!(
+        h.get(None).await,
+        (
+            200,
+            json!({"admin": [{"prefix": "/m", "url": "https://files.example.net/media"}]})
+        )
+    );
     let hits = h.search(None, "plain", false).await;
     assert_eq!(
         hits,
@@ -430,4 +744,27 @@ fn the_seed_file_states_web_links() {
     );
     let bad = r#"web_links = [{ prefix = "/m", url = "ftp://x" }]"#;
     assert!(ServerOptions::resolve(Some(bad), &|_| None).is_err());
+}
+
+#[tokio::test]
+async fn a_whole_database_grant_with_a_deny_hides_the_denied_and_other_databases() {
+    let (h, _s, _f) = guest_world(&[("/a", U), ("/a/secret", U), ("/b", U), ("/m", U)]).await;
+    h.guest_rule("a", None, "allow").await;
+    h.guest_rule("a", Some("/a/secret"), "deny").await;
+    // `/b` and `/m` lie outside database a's only Root, `/a`
+    assert_eq!(h.guest_sees().await, vec!["/a"]);
+}
+
+#[tokio::test]
+async fn a_users_own_change_is_audited_apart_from_the_admins() {
+    let (h, _s, _f) = harness(None).await;
+    h.put_own(Some(&h.kid), json!([])).await;
+    let records = h.audit.lock().unwrap();
+    let own: Vec<_> = records
+        .iter()
+        .filter(|r| r.action == "web_links.own.change")
+        .collect();
+    assert_eq!(own.len(), 1);
+    assert_eq!(own[0].target, "kid");
+    assert!(records.iter().all(|r| r.action != "web_links.change"));
 }

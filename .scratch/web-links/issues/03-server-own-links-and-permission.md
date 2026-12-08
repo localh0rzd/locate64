@@ -4,13 +4,15 @@
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] A User's own link overrides the Admin's for them only; another User still gets the Admin's
-- [ ] A `metadata`-only Hit carries its link for the Guest and for a User
-- [ ] The Guest's `GET /web-links` hides prefixes outside its rules
-- [ ] Deleting a User drops their links
+- [x] A User's own link overrides the Admin's for them only; another User still gets the Admin's
+- [x] A `metadata`-only Hit carries its link for the Guest and for a User
+- [x] The Guest's `GET /web-links` hides prefixes outside its rules
+- [x] Deleting a User drops their links
 
 ## Comments
 
 - 2026-12-08, from 02: `GET /web-links` already answers `{admin, own}` for Users and `web_link_rules` already merges own rows (owner column, cascading on user delete/rename); test them here. The Guest gets `{admin: []}` until this ticket filters by what it can see. Mind whole-Database grants and denies, which a first attempt leaked through.
+
+- 2026-12-08: done. `PUT /api/v1/web-links/own` (audit `web_links.own.change`); the Guest GET lists the Admin links whose prefix lies inside or above a Root of a Database it sees and passes its rules. Ancestor prefixes are shown; a Database with no Roots lists none. Known edge: overlapping Roots with Exclusions can expose a prefix URL (no Entries).
