@@ -655,28 +655,29 @@ fn describe(
     })
 }
 
-/// Whether `path` is a plain absolute Published path: segments only, none
-/// empty, `.` or `..`, no NUL, no trailing slash. On Windows also no `\`
-/// and no `:` in the first segment other than a drive Root's `/C:` (ADR-0006):
-/// those are refused before anything is looked up or opened.
+/// Whether `path` is a plain absolute Published path: segments only (after
+/// an optional UNC `//`, see `published_segments`), none empty, `.` or `..`,
+/// no NUL, no trailing slash. On Windows also no `\` and no `:` in the first
+/// segment (the host of a UNC path, else the drive) other than a drive
+/// Root's `/C:` (ADR-0006): those are refused before anything is looked up
+/// or opened.
 fn plain_path(path: &str) -> Option<Vec<&str>> {
+    let parsed = locate64_core::published_segments(path)?;
+    let segments = &parsed.segments;
+    if segments.iter().any(|s| s.contains('\0')) {
+        return None;
+    }
     // `\` separates folders on Windows, and a `:` in the first segment names
     // a drive or a stream: only a drive Root's own `/C:/...` form is a path
     #[cfg(windows)]
-    if path.contains('\\')
-        || path.split('/').nth(1).is_some_and(|s| {
-            let drive = s.len() == 2 && s.as_bytes()[0].is_ascii_alphabetic();
-            s.contains(':') && !(drive && s.ends_with(':'))
-        })
     {
-        return None;
+        let first = segments[0];
+        let drive = !parsed.unc && first.len() == 2 && first.as_bytes()[0].is_ascii_alphabetic();
+        if path.contains('\\') || (first.contains(':') && !(drive && first.ends_with(':'))) {
+            return None;
+        }
     }
-    let rest = path.strip_prefix('/')?;
-    let segments: Vec<&str> = rest.split('/').collect();
-    let ok = segments
-        .iter()
-        .all(|s| !s.is_empty() && *s != "." && *s != ".." && !s.contains('\0'));
-    ok.then_some(segments)
+    Some(parsed.segments)
 }
 
 /// An Entry the caller may read the content of, with the Roots to find it in.
@@ -1290,5 +1291,21 @@ mod tests {
         assert_eq!(http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
         assert_eq!(http_date(1_700_000_000), "Tue, 14 Nov 2023 22:13:20 GMT");
         assert_eq!(http_date(951_782_400), "Tue, 29 Feb 2000 00:00:00 GMT");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod plain_path_tests {
+    use super::plain_path;
+
+    #[test]
+    fn a_unc_host_with_a_colon_is_refused_and_plain_ones_pass() {
+        for bad in ["//C:/x", "//host:s/x", "/C:x/y", "/a:b"] {
+            assert!(plain_path(bad).is_none(), "{bad}");
+        }
+        for good in ["//host/share/x", "/C:/x", "/a/b"] {
+            assert!(plain_path(good).is_some(), "{good}");
+        }
+        assert!(plain_path("///x").is_none());
     }
 }

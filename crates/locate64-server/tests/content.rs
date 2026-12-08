@@ -942,3 +942,97 @@ async fn a_user_with_an_access_rule_on_a_drive_root_downloads_its_content() {
     }
     assert_eq!(get(elsewhere).await.status(), 404);
 }
+
+/// A Root at a UNC path (the admin share of the local drive, which needs
+/// Administrator rights; the test is skipped without them) publishes as
+/// `//localhost/C$/...`: a User with a content Access rule on a folder
+/// under it downloads the file there, and not one elsewhere under the Root,
+/// and the search shows only the Entries under that folder. Without access to
+/// the admin share the test prints "skipped" and passes.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_user_with_an_access_rule_under_a_unc_root_downloads_its_content() {
+    let fixtures = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let local = fixtures.path().join("tree");
+    write(&local.join("sub/a.txt"), b"unc content");
+    write(&local.join("other/b.txt"), b"other content");
+    let local = local.to_str().unwrap().trim_start_matches(r"\\?\");
+    let (drive, rest) = local.split_at(2);
+    let scan = std::path::PathBuf::from(format!(r"\\localhost\{}${rest}", &drive[..1]));
+    if std::fs::read(scan.join("sub/a.txt")).is_err() {
+        eprintln!("skipped: no access to the admin share {}", scan.display());
+        return;
+    }
+    let published = locate64_core::canonical_published_path(scan.to_str().unwrap());
+    assert!(published.starts_with("//localhost/"), "{published}");
+    let file_path = format!("{published}/sub/a.txt");
+    let other_path = format!("{published}/other/b.txt");
+
+    let index = fixtures.path().join("main.l64");
+    let entries = vec![
+        common::dir(&published, 1),
+        common::dir(&format!("{published}/sub"), 1),
+        common::file(&file_path, 11, 1_700_000_000),
+        common::dir(&format!("{published}/other"), 1),
+        common::file(&other_path, 13, 1_700_000_000),
+    ];
+    std::fs::write(&index, common::bytes_of(entries, None)).unwrap();
+    let users = [user(
+        "kid",
+        vec![(
+            Some(&format!("{published}/sub")),
+            Effect::Allow,
+            Permission::Content,
+        )],
+    )];
+    let seed = Seed {
+        databases: vec![SeedDatabase {
+            name: "main".into(),
+            index_source: Some(index),
+            roots: vec![SeedRoot {
+                scan_path: scan,
+                published_path: published,
+                exclude: vec![],
+                global_exclude: true,
+            }],
+            ..SeedDatabase::default()
+        }],
+        users: users.to_vec(),
+        ..Seed::default()
+    };
+    let server = Server::start(ServerOptions::new(state.path().to_path_buf(), seed))
+        .await
+        .unwrap();
+    let base = format!("http://{}", server.addr());
+    let support::ApiTokens { users: [kid], .. } =
+        support::api_tokens_without_sign_in(state.path(), &users);
+    let http = reqwest::Client::new();
+    let get = |path: String| {
+        let url = content_url(&base, "main", &[("path", &path)]);
+        let (http, token) = (http.clone(), kid.clone());
+        async move { http.get(url).bearer_auth(token).send().await.unwrap() }
+    };
+    let r = get(file_path.clone()).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.text().await.unwrap(), "unc content");
+    assert_eq!(get(other_path.clone()).await.status(), 404);
+    let search = http
+        .post(format!("{base}/api/v1/search"))
+        .bearer_auth(&kid)
+        .json(&serde_json::json!({"query": "txt"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(search.status(), 200);
+    let body: Value = search.json().await.unwrap();
+    let mut seen: Vec<&str> = body["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["path"].as_str().unwrap())
+        .collect();
+    seen.sort();
+    assert!(seen.contains(&file_path.as_str()), "{seen:?}");
+    assert!(!seen.contains(&other_path.as_str()), "{seen:?}");
+}

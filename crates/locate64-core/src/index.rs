@@ -175,6 +175,34 @@ pub(crate) fn normalise(path: &str) -> &str {
     }
 }
 
+/// The segments of an absolute Published path (see `published_segments`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedSegments<'a> {
+    /// Whether the path is a UNC path: it starts with `//` and a host.
+    pub unc: bool,
+    /// The segments; for a UNC path the first is the host.
+    pub segments: Vec<&'a str>,
+}
+
+/// The segments of an absolute Published path, and whether it is a UNC path.
+/// The path starts with `/`, or with exactly `//` and a host (`//host/share`,
+/// ADR-0006). No segment may be empty, `.` or `..` (so `///x` and `//h//x`
+/// give `None`), and the root `/` has no segments, so it gives `None` too.
+/// The one place that decides this, for rule paths and the Server's content
+/// paths alike.
+pub fn published_segments(path: &str) -> Option<PublishedSegments<'_>> {
+    let rest = path.strip_prefix('/')?;
+    let (unc, rest) = match rest.strip_prefix('/') {
+        Some(host_and_rest) => (true, host_and_rest),
+        None => (false, rest),
+    };
+    let segments: Vec<&str> = rest.split('/').collect();
+    let plain = segments
+        .iter()
+        .all(|s| !s.is_empty() && *s != "." && *s != "..");
+    plain.then_some(PublishedSegments { unc, segments })
+}
+
 /// The canonical form of a Published path (ADR-0006 addendum): a Windows
 /// path `C:\Users\x` or `c:/Users/x` becomes `/C:/Users/x` (forward slashes,
 /// a leading `/` before an upper-case drive letter, like a file URI), and a

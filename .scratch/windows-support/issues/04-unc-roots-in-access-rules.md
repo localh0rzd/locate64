@@ -4,13 +4,13 @@
 
 **Blocked by:** windows-support/01
 
-**Status:** ready-for-agent
+**Status:** done
 
 Decisions needed at triage: whether a rule path may start with `//` (UNC only, or any doubled leading slash), and whether the host name compares case-insensitively like the drive letter (ADR-0011).
 
-- [ ] An Access rule `//host/share/sub` is accepted and covers `//host/share/sub/...`
-- [ ] A rule path with an empty segment elsewhere (`/a//b`) is still refused
-- [ ] A Server with a UNC Root serves its content to a non-Admin User through such a rule
+- [x] An Access rule `//host/share/sub` is accepted and covers `//host/share/sub/...`
+- [x] A rule path with an empty segment elsewhere (`/a//b`) is still refused
+- [x] A Server with a UNC Root serves its content to a non-Admin User through such a rule
 
 ## Comments
 
@@ -40,15 +40,17 @@ A UNC Root `\host\share` publishes as `//host/share/...`. The Full rule set `all
 - Any check outside `RulePath` that refuses a path starting with `//`, for example in the Server's Access rule handlers, Settings window validation, or the Server's content path check. It must accept a UNC path that a rule grants. It must still map content through the covering Root, never by parsing the Published path (ADR-0006 addendum).
 
 **Acceptance criteria:**
-- [ ] `RulePath::new` accepts `//host`, `//host/share` and `//host/share/sub/`, normalised to `//host/share/sub`
-- [ ] `RulePath::new` still refuses `/a//b`, `///x`, `//host//x`, `//host/../x` and `//host/./x`, and `//` still means `/`
-- [ ] Covering: `//host` covers `//host/share/x` but not `/host/x` or `//hostile/x`, and `/host` does not cover `//host/x`
-- [ ] On Windows, `//HOST/Share` and `//host/share` are equal rules with one Rule set identity
-- [ ] The Settings window's Access section accepts `//host/share/sub` as a rule path
-- [ ] By hand on the Windows VM: a Server with a UNC Root, plus a non-Admin User with an Access rule `content` on `//host/share/sub`. The User sees and fetches content under `sub`, and sees nothing elsewhere under the Root.
+- [x] `RulePath::new` accepts `//host`, `//host/share` and `//host/share/sub/`, normalised to `//host/share/sub`
+- [x] `RulePath::new` still refuses `/a//b`, `///x`, `//host//x`, `//host/../x` and `//host/./x`, and `//` still means `/`
+- [x] Covering: `//host` covers `//host/share/x` but not `/host/x` or `//hostile/x`, and `/host` does not cover `//host/x`
+- [x] On Windows, `//HOST/Share` and `//host/share` are equal rules with one Rule set identity
+- [x] The Settings window's Access section accepts `//host/share/sub` as a rule path
+- [x] By hand on the Windows VM: a Server with a UNC Root, plus a non-Admin User with an Access rule `content` on `//host/share/sub`. The User sees and fetches content under `sub`, and sees nothing elsewhere under the Root.
 
 **Out of scope:**
 - Remap rules, which already accept `//host/share`
 - Folding non-ASCII case, and folding case on macOS (ADR-0006 addendum limits)
 - Device paths (`\.\`) and verbatim forms other than `\?\UNC\`, which `canonical_published_path` already handles
 - Discovering UNC Roots, or any change to how they are scanned or published
+
+- 2026-12-08, done: `RulePath` accepts `//host/...` on every platform; `published_segments` (index.rs) is the one parser for rule and content paths; the Settings Access picker lists a UNC host at the top level. The by-hand criterion is covered on the Windows VM by `a_user_with_an_access_rule_under_a_unc_root_downloads_its_content`, which serves a real `\localhost\C$` Root (content and search visibility).

@@ -495,7 +495,8 @@ impl AccessState {
                     None
                 } else {
                     Some(match base.rfind('/') {
-                        Some(0) | None => "/".to_string(),
+                        // `/x` and the UNC host `//host` sit at the top
+                        Some(0 | 1) | None => "/".to_string(),
                         Some(i) => base[..i].to_string(),
                     })
                 };
@@ -736,10 +737,16 @@ impl AccessState {
                             .iter()
                             .filter_map(|path| {
                                 let rest = path.strip_prefix(&prefix)?;
+                                // at the top, `//host/..` (a UNC Root) has
+                                // `//host` as its first segment
+                                let (lead, rest) = match (base.is_empty(), rest.strip_prefix('/')) {
+                                    (true, Some(unc)) => ("/", unc),
+                                    _ => ("", rest),
+                                };
                                 let name = rest.split('/').next()?;
                                 (!name.is_empty()).then(|| PickerEntry {
-                                    name: name.to_string(),
-                                    path: format!("{prefix}{name}"),
+                                    name: format!("{}{name}", if lead.is_empty() { "" } else { "//" }),
+                                    path: format!("{prefix}{lead}{name}"),
                                 })
                             })
                             .collect();

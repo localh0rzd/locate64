@@ -751,6 +751,55 @@ fn a_root_below_the_top_shows_its_first_segment_as_the_top_folder() {
 }
 
 #[test]
+fn a_unc_root_shows_its_host_at_the_top_and_can_be_browsed_into() {
+    let mut w = with_rules(vec![]);
+    w.send(Ev::AccessPickerOpened {
+        server: SRV.into(),
+        database: "main".into(),
+    });
+    w.drain_commands();
+    directories(
+        &mut w,
+        &["//host/share", "//host/share/x", "//host/share/x/y", "/srv/a"],
+        "main",
+        "type:dir",
+    );
+    let kids: Vec<_> = access(&w)
+        .picker
+        .unwrap()
+        .children
+        .into_iter()
+        .map(|c| c.path)
+        .collect();
+    assert_eq!(kids, vec!["//host", "/srv"]);
+    for (enter, answer, expected, parent) in [
+        (
+            "//host",
+            vec!["//host/share", "//host/share/x"],
+            "//host/share",
+            "/",
+        ),
+        (
+            "//host/share",
+            vec!["//host/share/x", "//host/share/x/y"],
+            "//host/share/x",
+            "//host",
+        ),
+    ] {
+        w.send(Ev::AccessPickerEntered {
+            server: SRV.into(),
+            path: enter.into(),
+        });
+        let (_, query) = picker_query(&w.drain_commands());
+        directories(&mut w, &answer, "main", &query);
+        let p = access(&w).picker.unwrap();
+        assert_eq!(p.parent.as_deref(), Some(parent), "{enter}");
+        let kids: Vec<_> = p.children.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(kids, vec![expected], "{enter}");
+    }
+}
+
+#[test]
 fn a_relative_folder_is_not_entered() {
     let mut w = with_rules(vec![]);
     w.send(Ev::AccessPickerOpened {
@@ -879,6 +928,30 @@ fn a_rule_is_sent_with_its_normalised_path() {
         vec![AccessAction::AddRule {
             who: AccessPrincipal::User("ann".into()),
             rule: spec("main", Some("/r/pub"), AccessEffect::Allow),
+        }]
+    );
+}
+
+#[test]
+fn a_unc_rule_path_is_sent_to_the_server() {
+    let mut w = with_rules(vec![]);
+    w.send(Ev::AccessRuleAdded {
+        server: SRV.into(),
+        database: "main".into(),
+        path: Some("//host/share/sub".into()),
+        effect: AccessEffect::Allow,
+        permission: AccessPermission::Content,
+    });
+    assert_eq!(
+        access_requests(&w.drain_commands()),
+        vec![AccessAction::AddRule {
+            who: AccessPrincipal::User("ann".into()),
+            rule: RuleSpec {
+                database: "main".into(),
+                path: Some("//host/share/sub".into()),
+                effect: AccessEffect::Allow,
+                permission: AccessPermission::Content,
+            },
         }]
     );
 }

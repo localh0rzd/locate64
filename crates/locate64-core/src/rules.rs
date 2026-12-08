@@ -3,7 +3,7 @@
 
 use crate::index::{
     BuildError, Entry, Index, IndexBuilder, LoadError, canonical_published_path, fold_bytes,
-    is_ancestor, normalise, published_subtree_holds,
+    is_ancestor, normalise, published_segments, published_subtree_holds,
 };
 use crate::text::nfc_cow;
 
@@ -16,8 +16,8 @@ impl std::fmt::Display for InvalidRulePath {
         write!(f, "rule path `{}` is not an absolute path", self.0)
     }
 }
-
 impl std::error::Error for InvalidRulePath {}
+
 
 /// A subtree named by an Access rule: an absolute Published path, normalised
 /// once (trailing slashes trimmed, NFC like the paths in an Index).
@@ -54,21 +54,26 @@ impl RulePath {
     /// `..` segments (`/r//x`, `/r/../x`) are refused. A Windows root is named
     /// as `/C:/x`: on Windows the drive letter of `/c:/x` is upper-cased, and
     /// a bare drive path (`C:/x`) is refused like any path not starting with
-    /// `/`. The error keeps the path as given.
+    /// `/`. A UNC Root is named as `//host/share/x` (`\\host\share\x` is
+    /// turned into it): a path may start with exactly `//` followed by a
+    /// non-empty host, on every platform; `///x` is refused. The error keeps
+    /// the path as given.
     pub fn new(input: &str) -> Result<Self, InvalidRulePath> {
         let path = if input.starts_with('/') {
+            canonical_published_path(input)
+        } else if let Some(host) = input.strip_prefix(r"\\") {
+            // a UNC path, but not a verbatim or device form (`\\?\`, `\\.\`)
+            if host.starts_with(['?', '.']) {
+                return Err(InvalidRulePath(input.to_string()));
+            }
             canonical_published_path(input)
         } else {
             input.to_string()
         };
         let trimmed = normalise(&path);
-        // a `//`, `.` or `..` segment would never match an Index path, so a
-        // deny containing one would silently hide nothing
-        let bad_segment = trimmed
-            .split('/')
-            .skip(1)
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..");
-        if !path.starts_with('/') || (trimmed != "/" && bad_segment) {
+        // an empty, `.` or `..` segment would never match an Index path, so
+        // a deny containing one would silently hide nothing
+        if trimmed != "/" && published_segments(trimmed).is_none() {
             return Err(InvalidRulePath(input.to_string()));
         }
         Ok(RulePath(nfc_cow(trimmed).into_owned()))

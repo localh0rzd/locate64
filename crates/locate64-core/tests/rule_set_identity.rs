@@ -185,3 +185,81 @@ fn on_windows_roots_covering_ignores_case() {
     let got = locate64_core::roots_covering(&["/C:/Data"], "/c:/data/Sub/a.mkv");
     assert_eq!(got, [(0, "Sub/a.mkv".to_string())]);
 }
+
+#[test]
+fn a_rule_path_may_name_a_unc_root_on_every_platform() {
+    use locate64_core::RulePath;
+    for (given, expected) in [
+        ("//host", "//host"),
+        ("//host/share", "//host/share"),
+        ("//host/share/sub/", "//host/share/sub"),
+        (r"\\host\share\sub", "//host/share/sub"),
+        ("//", "/"),
+    ] {
+        assert_eq!(RulePath::new(given).unwrap().as_str(), expected, "{given}");
+    }
+    for bad in ["/a//b", "///x", "//host//x", "//host/../x", "//host/./x"] {
+        assert!(RulePath::new(bad).is_err(), "{bad} should be refused");
+    }
+}
+
+#[test]
+fn a_unc_rule_covers_only_its_own_subtree() {
+    use locate64_core::RulePath;
+    let unc = RulePath::new("//host").unwrap();
+    assert!(unc.covers("//host/share/x"));
+    assert!(unc.covers("//host"));
+    assert!(!unc.covers("/host/x"));
+    assert!(!unc.covers("//hostile/x"));
+    assert!(!RulePath::new("/host").unwrap().covers("//host/x"));
+    let rules = RuleSet::new()
+        .allow("/")
+        .unwrap()
+        .deny("//host/share")
+        .unwrap();
+    assert!(!rules.permits("//host/share/a.mkv"));
+    assert!(rules.permits("//host/other/a.mkv"));
+}
+
+#[cfg(windows)]
+#[test]
+fn on_windows_unc_rules_differing_in_case_are_one_rule() {
+    let a = RuleSet::new().allow("//HOST/Share").unwrap();
+    let b = RuleSet::new().allow("//host/share").unwrap();
+    assert_eq!(a, b);
+    assert_eq!(a.identity(), b.identity());
+}
+
+#[test]
+fn verbatim_and_device_forms_are_not_rule_paths_and_a_bare_unc_prefix_is_the_root() {
+    use locate64_core::RulePath;
+    for bad in [r"\\?\C:\x", r"\\?\UNC\host\share\x", r"\\.\C:\x", r"C:\x"] {
+        assert!(RulePath::new(bad).is_err(), "{bad} should be refused");
+    }
+    assert_eq!(RulePath::new(r"\\").unwrap().as_str(), "/");
+}
+
+#[test]
+fn published_segments_allow_one_leading_double_slash() {
+    use locate64_core::{PublishedSegments, published_segments};
+    assert_eq!(
+        published_segments("/a/b"),
+        Some(PublishedSegments { unc: false, segments: vec!["a", "b"] })
+    );
+    assert_eq!(
+        published_segments("//host/share"),
+        Some(PublishedSegments { unc: true, segments: vec!["host", "share"] })
+    );
+    for bad in [
+        "///x",
+        "//host//x",
+        "/a//b",
+        "//host/./x",
+        "/a/../b",
+        "a/b",
+        "/",
+        "//",
+    ] {
+        assert_eq!(published_segments(bad), None, "{bad}");
+    }
+}
