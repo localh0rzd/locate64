@@ -10,6 +10,7 @@ mod access_rules;
 mod admin_credentials;
 mod audit;
 mod auth;
+mod browse;
 mod content;
 mod databases;
 mod deployment;

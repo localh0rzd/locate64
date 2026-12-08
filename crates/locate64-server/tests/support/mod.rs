@@ -226,3 +226,10 @@ impl Drop for Gate {
         self.shared.changed.notify_all();
     }
 }
+
+/// The browse endpoint's URL for a filesystem path.
+pub fn browse_url(path: &std::path::Path) -> String {
+    let query: String =
+        url::form_urlencoded::byte_serialize(path.to_str().unwrap().as_bytes()).collect();
+    format!("/api/v1/admin/browse?path={query}")
+}

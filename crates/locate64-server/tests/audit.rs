@@ -1046,3 +1046,43 @@ async fn a_header_naming_nobody_who_may_sign_in_is_audited_once_per_name() {
     assert_eq!(records[1].actor, "phantom");
     assert!(h.records("user.create").is_empty());
 }
+
+#[tokio::test]
+async fn browsing_a_server_folder_is_audited_with_its_path_and_failures_too() {
+    let h = harness(8).await;
+    let admin = h.admin_token().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    let (s, v) = h
+        .send(
+            Method::GET,
+            &support::browse_url(dir.path()),
+            Some(&admin),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    let records = h.records("folder.browse");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].target, path);
+    assert_eq!(records[0].outcome, Outcome::Success);
+    // a missing or relative path is a refused call, recorded as a failure
+    let (s, _) = h
+        .send(
+            Method::GET,
+            "/api/v1/admin/browse?path=rel/dir",
+            Some(&admin),
+            None,
+        )
+        .await;
+    assert_eq!(s, 400);
+    let (s, _) = h
+        .send(Method::GET, "/api/v1/admin/browse", Some(&admin), None)
+        .await;
+    assert_eq!(s, 400);
+    let records = h.records("folder.browse");
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[1].target, "rel/dir");
+    assert_eq!(records[1].outcome, Outcome::Failure);
+    assert_eq!(records[2].outcome, Outcome::Failure);
+}

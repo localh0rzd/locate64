@@ -5,6 +5,7 @@ mod admin_credentials;
 mod api;
 mod audit;
 mod auth;
+mod browse_api;
 mod clock;
 mod content;
 mod databases_api;
