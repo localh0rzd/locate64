@@ -65,6 +65,8 @@ fn settle(w: &mut SearchWindow, searcher: &LocalSearcher) {
             | Cmd::ShellMenu { .. }
             | Cmd::Download { .. }
             | Cmd::CopyLink { .. }
+            | Cmd::OpenUrl { .. }
+            | Cmd::AddWebLink { .. }
             | Cmd::AppendHistory { .. }
             | Cmd::StoreHistory { .. }
             | Cmd::ScheduleHistoryPause { .. }

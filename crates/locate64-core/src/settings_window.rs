@@ -18,6 +18,7 @@ mod remap;
 mod schedule;
 mod server_databases;
 mod sync_options;
+mod web_links;
 
 pub use crate::RemapRuleText;
 use crate::config::{remove_synced, set_pin, set_server};
@@ -86,6 +87,11 @@ pub use sync_options::{
     SyncDatabaseInfo, SyncDatabaseView, SyncIndexDeletion, SyncOption, SyncServerView,
 };
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
+use web_links::WebLinksSection;
+pub use web_links::{
+    WebLinkField, WebLinkFieldError, WebLinkListView, WebLinkMatch, WebLinkProblem, WebLinkRowView,
+    WebLinkScope, WebLinkTestView, WebLinkText, WebLinksFailure, WebLinksServerView, WebLinksView,
+};
 
 /// The API token name used when the host gives no device name.
 pub const DEFAULT_TOKEN_NAME: &str = "locate64";
@@ -152,6 +158,8 @@ pub enum SettingsSection {
     Thumbnails,
     /// The `locate64://` handler registration (where the host can).
     Protocol,
+    /// Web links: the Admin's list and the User's own (not the Guest's).
+    WebLinks,
     /// Remap rules.
     Remap,
     /// Theme and language.
@@ -743,6 +751,94 @@ pub enum SettingsWindowEvent {
         server: String,
         /// The stored list.
         rules: Vec<RemapRuleText>,
+    },
+    /// The answer to `LoadWebLinks`: the Admin's list and the User's own.
+    WebLinksLoaded {
+        /// The Server's base URL.
+        server: String,
+        /// The Admin's links.
+        admin: Vec<WebLinkText>,
+        /// The User's own links.
+        own: Vec<WebLinkText>,
+    },
+    /// `LoadWebLinks` failed.
+    WebLinksLoadFailed {
+        /// The Server's base URL.
+        server: String,
+    },
+    /// Retry after a failed `LoadWebLinks`. Emits `LoadWebLinks`.
+    WebLinksReloadRequested {
+        /// The Server's base URL.
+        server: String,
+    },
+    /// A link was added at the end of a list. Ignored for a list the viewer
+    /// may not edit (the Admin's, for a User) and until the lists loaded.
+    WebLinkAdded {
+        /// The Server's base URL.
+        server: String,
+        /// The list.
+        scope: WebLinkScope,
+        /// The prefix as typed.
+        prefix: String,
+        /// The URL as typed.
+        url: String,
+    },
+    /// The link at `index` was edited. Rows with a problem stay in the list,
+    /// marked (`WebLinkRowView`).
+    WebLinkEdited {
+        /// The Server's base URL.
+        server: String,
+        /// The list.
+        scope: WebLinkScope,
+        /// The row.
+        index: usize,
+        /// The prefix as typed.
+        prefix: String,
+        /// The URL as typed.
+        url: String,
+    },
+    /// The link at `index` was deleted.
+    WebLinkRemoved {
+        /// The Server's base URL.
+        server: String,
+        /// The list.
+        scope: WebLinkScope,
+        /// The row.
+        index: usize,
+    },
+    /// Save was pressed on a list. Emits `StoreAdminWebLinks` or
+    /// `StoreOwnWebLinks` when the list is edited and every row is valid.
+    WebLinksSaveRequested {
+        /// The Server's base URL.
+        server: String,
+        /// The list.
+        scope: WebLinkScope,
+    },
+    /// The host's answer to a `StoreAdminWebLinks` or `StoreOwnWebLinks`.
+    WebLinksStored {
+        /// The Server's base URL.
+        server: String,
+        /// The list that was stored.
+        scope: WebLinkScope,
+        /// Whether the Server took it, and why not.
+        result: Result<(), WebLinksFailure>,
+    },
+    /// The "try a path" box was typed into (a Published path).
+    WebLinkTestPathEdited {
+        /// The Server's base URL.
+        server: String,
+        /// The path in the box.
+        path: String,
+    },
+    /// "Add a web link for me…" on a folder (the search window's
+    /// `SearchWindowCommand::AddWebLink`): open at the Web links with a row
+    /// for the folder's Published path in the own list, its URL still to
+    /// type. Ignored for the Guest and for a Server that is not listed.
+    OwnWebLinkRequested {
+        /// The Server's base URL (any spelling that normalises the same).
+        server: String,
+        /// The folder's Published path.
+        prefix: String,
     },
     /// The host's answer to `CheckPathExists`.
     RemapTargetChecked {
@@ -1653,6 +1749,30 @@ pub enum SettingsWindowCommand {
         /// The whole list, in order.
         rules: Vec<RemapRuleText>,
     },
+    /// Fetch the Server's Web links (`GET /api/v1/web-links`, `{admin, own}`)
+    /// with the signed-in token or session. Answer with `WebLinksLoaded` or
+    /// `WebLinksLoadFailed`. Emitted for each Server the viewer is signed in
+    /// to (not the Guest), once the Web links category is open.
+    LoadWebLinks {
+        /// The Server's base URL.
+        server: String,
+    },
+    /// Replace the Admin's Web links (`PUT /api/v1/admin/web-links`, `{links}`).
+    /// Answer with `WebLinksStored`.
+    StoreAdminWebLinks {
+        /// The Server's base URL.
+        server: String,
+        /// The whole list, in order.
+        links: Vec<WebLinkText>,
+    },
+    /// Replace the User's own Web links (`PUT /api/v1/web-links/own`, `{links}`).
+    /// Answer with `WebLinksStored`.
+    StoreOwnWebLinks {
+        /// The Server's base URL.
+        server: String,
+        /// The whole list, in order.
+        links: Vec<WebLinkText>,
+    },
     /// Fetch the Server's suggested Remap rules: `GET
     /// /api/v1/databases/{name}/remap-suggestions` for each Database of the
     /// Server (answers `{"database", "rules": [{"from", "to"}]}`), merged in
@@ -1970,6 +2090,8 @@ pub struct ViewState {
     pub schedule: ScheduleView,
     /// The Remap rules section.
     pub remap: RemapView,
+    /// The Web links section; `None` for the Guest.
+    pub web_links: Option<WebLinksView>,
     /// Per-Database sync options of each signed-in Server, in URL order.
     pub sync: Vec<SyncServerView>,
     /// The Synced indexes whose deletion awaits the user's choice, oldest first.
@@ -2182,6 +2304,10 @@ pub struct SettingsWindow {
     external_error: Option<Message>,
     schedule: ScheduleSection,
     remap: RemapSection,
+    web_links: WebLinksSection,
+    /// Web: the page's own Server when the viewer is its Admin or the page
+    /// has Remap rules for it (`Platform::admin_servers`, `remap_servers`).
+    web_link_servers: Vec<String>,
     sync: SyncSection,
     protocol: ProtocolSection,
     preferences: PreferencesSection,
@@ -2336,6 +2462,18 @@ impl SettingsWindow {
             external_error: None,
             schedule: ScheduleSection::new(platform.schedule_backend),
             remap: RemapSection::new(platform.remap_in_web_storage),
+            web_links: WebLinksSection::default(),
+            web_link_servers: if platform.web {
+                let mut servers = platform.remap_servers.clone();
+                for s in &platform.admin_servers {
+                    if !servers.contains(s) {
+                        servers.push(s.clone());
+                    }
+                }
+                servers
+            } else {
+                Vec::new()
+            },
             sync: SyncSection::default(),
             protocol: ProtocolSection::default(),
             preferences: PreferencesSection::new(
@@ -2406,6 +2544,7 @@ impl SettingsWindow {
         window.protocol = protocol;
         window.commands.extend(check);
         window.request_remap_checks();
+        window.request_web_links();
         window.announced = window.preferences.effective(&window.applied);
         window.announced_history_limit = history_limit_from_text(&window.applied.to_string());
         Ok(window)
@@ -2424,6 +2563,7 @@ impl SettingsWindow {
             self.remap.refresh_checks();
         }
         self.request_remap_checks();
+        self.request_web_links();
     }
 
     fn handle(&mut self, event: SettingsWindowEvent) {
@@ -2872,6 +3012,72 @@ impl SettingsWindow {
             }
             SettingsWindowEvent::RemapNewRuleEdited { server, from, to } => {
                 self.remap.edit_new_rule(server, from, to)
+            }
+            SettingsWindowEvent::WebLinksLoaded { server, admin, own } => {
+                self.web_links.loaded(&server, admin, own)
+            }
+            SettingsWindowEvent::WebLinksLoadFailed { server } => {
+                self.web_links.load_failed(&server)
+            }
+            SettingsWindowEvent::WebLinksReloadRequested { server } => {
+                if self.web_links_listed(&server) {
+                    let command = self.web_links.reload(&server);
+                    self.commands.extend(command);
+                }
+            }
+            SettingsWindowEvent::WebLinkAdded {
+                server,
+                scope,
+                prefix,
+                url,
+            } => self.edit_web_links(&server, scope, |rows| {
+                rows.push(WebLinkText::new(prefix, url))
+            }),
+            SettingsWindowEvent::WebLinkEdited {
+                server,
+                scope,
+                index,
+                prefix,
+                url,
+            } => self.edit_web_links(&server, scope, |rows| {
+                if let Some(row) = rows.get_mut(index) {
+                    *row = WebLinkText::new(prefix, url);
+                }
+            }),
+            SettingsWindowEvent::WebLinkRemoved {
+                server,
+                scope,
+                index,
+            } => self.edit_web_links(&server, scope, |rows| {
+                if index < rows.len() {
+                    rows.remove(index);
+                }
+            }),
+            SettingsWindowEvent::WebLinksSaveRequested { server, scope } => {
+                let editable = self.web_links_editable(&server, scope);
+                let command = self.web_links.save(&server, scope, editable);
+                self.commands.extend(command);
+            }
+            SettingsWindowEvent::WebLinksStored {
+                server,
+                scope,
+                result,
+            } => self.web_links.stored(&server, scope, result),
+            SettingsWindowEvent::WebLinkTestPathEdited { server, path } => {
+                self.web_links.set_test_path(&server, path)
+            }
+            SettingsWindowEvent::OwnWebLinkRequested { server, prefix } => {
+                // The folder's Server is normalised; the config may spell it otherwise.
+                let wanted = normalise_server_url(&server);
+                let listed = self
+                    .web_links_servers()
+                    .into_iter()
+                    .map(|(url, _)| url)
+                    .find(|url| wanted.is_some() && normalise_server_url(url) == wanted);
+                if let Some(url) = listed {
+                    self.web_links.own_requested(&url, prefix);
+                    self.wanted_category = Some((SettingsCategory::WebLinks, None));
+                }
             }
             SettingsWindowEvent::RemapRuleDraftRequested { server, prefix } => {
                 // The link's Server is normalised; the config may spell it otherwise.
@@ -4646,6 +4852,73 @@ impl SettingsWindow {
         self.sync.view(&self.server_defs)
     }
 
+    /// The Servers with a Web links list: the page's own on the web, the
+    /// signed-in ones natively; each with whether the viewer is its Admin.
+    /// None for the Guest.
+    fn web_links_servers(&self) -> Vec<(String, bool)> {
+        if self.viewer.is_guest() {
+            return Vec::new();
+        }
+        let urls: Vec<String> = if self.web {
+            self.web_link_servers.clone()
+        } else {
+            self.server_defs
+                .iter()
+                .filter(|s| !s.guest && s.token_id.is_some())
+                .map(|s| s.url.clone())
+                .collect()
+        };
+        urls.into_iter()
+            .map(|url| {
+                let admin = self.admin.is_admin_of(&url);
+                (url, admin)
+            })
+            .collect()
+    }
+
+    fn web_links_listed(&self, server: &str) -> bool {
+        self.web_links_servers()
+            .iter()
+            .any(|(url, _)| url == server)
+    }
+
+    /// Whether the viewer may edit the list: their own always, the Admin's
+    /// when they are its Admin.
+    fn web_links_editable(&self, server: &str, scope: WebLinkScope) -> bool {
+        self.web_links_servers()
+            .iter()
+            .find(|(url, _)| url == server)
+            .is_some_and(|(_, admin)| scope == WebLinkScope::Own || *admin)
+    }
+
+    fn edit_web_links(
+        &mut self,
+        server: &str,
+        scope: WebLinkScope,
+        change: impl FnOnce(&mut Vec<WebLinkText>),
+    ) {
+        let editable = self.web_links_editable(server, scope);
+        self.web_links.edit(server, scope, editable, change);
+    }
+
+    /// Asks for the lists of each Server listed and not asked yet, once the
+    /// Web links category is the one open.
+    fn request_web_links(&mut self) {
+        let categories = self.categories();
+        if self.open_category(&categories).0 != SettingsCategory::WebLinks {
+            return;
+        }
+        let servers = self.web_links_servers();
+        let commands = self
+            .web_links
+            .load_needed(servers.iter().map(|(url, _)| url.as_str()));
+        self.commands.extend(commands);
+    }
+
+    fn web_links_view(&self) -> Option<WebLinksView> {
+        (!self.viewer.is_guest()).then(|| self.web_links.view(&self.web_links_servers()))
+    }
+
     /// The Remap section's view; a Guest (or a guest Server) has no account to
     /// fetch suggested rules with.
     fn remap_view(&self) -> RemapView {
@@ -4807,6 +5080,7 @@ impl SettingsWindow {
             open_config_enabled: self.config_path.is_some(),
             schedule: self.schedule.view(),
             remap: self.remap_view(),
+            web_links: self.web_links_view(),
             sync: self.sync_view(),
             pending_sync_index_deletions: self.sync.pending_deletions(),
             protocol: self.protocol.view(),
@@ -4903,7 +5177,7 @@ impl SettingsWindow {
         } else {
             list.push(entry(C::WhatYouCanSearch, None, vec![S::OwnRules]));
         }
-        list.push(entry(C::WebLinks, None, vec![S::Remap]));
+        list.push(entry(C::WebLinks, None, vec![S::WebLinks, S::Remap]));
         list.push(entry(C::Account, None, account));
         if self.web {
             if admin {

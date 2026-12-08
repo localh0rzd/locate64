@@ -625,7 +625,12 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
                     request_shell_menu(paths, shell_menu_position(&ui, extended), extended);
                 }
             }
-            SearchWindowCommand::Download { .. } | SearchWindowCommand::CopyLink { .. } => {}
+            // TODO(web-links/05): open the URL with the default browser, forward
+            // AddWebLink to the Settings window.
+            SearchWindowCommand::Download { .. }
+            | SearchWindowCommand::CopyLink { .. }
+            | SearchWindowCommand::OpenUrl { .. }
+            | SearchWindowCommand::AddWebLink { .. } => {}
             SearchWindowCommand::StartUpdate { source } => {
                 if let Some(service) = locate64_gui::update_host::service() {
                     // A Server's Update is an HTTP call: off the UI thread.

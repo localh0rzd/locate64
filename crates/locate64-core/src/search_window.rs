@@ -427,6 +427,15 @@ pub enum Action {
     Download,
     /// Copy a `locate64://` link (web).
     CopyLink,
+    /// Open the Hit's Web link in the browser. Present only when the one
+    /// selected Hit has a Web link.
+    OpenWebLink,
+    /// Copy the Web links of the selected Hits. Present only when every
+    /// selected Hit has one.
+    CopyWebLink,
+    /// "Add a web link for me…" on a folder: a User's own Web link, prefilled
+    /// with the folder's Published path. In the context menu only.
+    AddWebLink,
 }
 
 /// An Action bar item with its enablement.
@@ -1266,7 +1275,8 @@ pub enum SearchWindowCommand {
         /// The selected Hits.
         targets: Vec<ActionTarget>,
     },
-    /// Put `text` (the remapped paths, one per line) on the clipboard.
+    /// Put `text` on the clipboard: the remapped paths, or the Web links, one
+    /// per line.
     CopyToClipboard {
         /// The text.
         text: String,
@@ -1280,6 +1290,20 @@ pub enum SearchWindowCommand {
     CopyLink {
         /// The selected Hits.
         targets: Vec<ActionTarget>,
+    },
+    /// Open `url` (a Web link) in the default browser.
+    OpenUrl {
+        /// The address.
+        url: String,
+    },
+    /// Open the own-Web-link form of the Settings for `server`, prefilled
+    /// with `published_path`: the host forwards it to the Settings model as
+    /// `SettingsWindowEvent::OwnWebLinkRequested`.
+    AddWebLink {
+        /// The Server of the folder's Source, as given to [`Source::server`].
+        server: String,
+        /// The folder's Published path.
+        published_path: String,
     },
     /// Store `search` as a Saved search in its store: locally (replacing the
     /// one of the same name), or in the User's account on a Server. For an
@@ -1495,6 +1519,8 @@ pub struct Row {
     pub path_ranges: Vec<Range<usize>>,
     /// The Source's readable name for the Source column, e.g. `media (srv.test)`.
     pub source_name: Arc<str>,
+    /// Whether the Hit has a Web link (the globe marker, the actions).
+    pub has_web_link: bool,
     /// Whether the Hit is selected.
     pub selected: bool,
 }
@@ -1706,7 +1732,8 @@ pub struct ViewState {
     pub new_above: u64,
     /// Action bar items; empty while nothing is selected.
     pub actions: Vec<ActionItem>,
-    /// Context-menu items: always the same as `actions`.
+    /// Context-menu items: `actions` plus ExplorerMenu and AddWebLink where
+    /// they apply.
     pub context_menu: Vec<ActionItem>,
     /// The context menu is open (Menu key, Shift+F10, or a context-menu request).
     pub context_menu_open: bool,
@@ -3206,6 +3233,7 @@ impl SearchWindow {
                                 remapped: prefix.is_some(),
                                 path_ranges,
                                 source_name: state.column_name.clone(),
+                                has_web_link: hit.web_link().is_some(),
                                 selected: self.selection.contains(&HitKey::new(
                                     state.source.id.clone(),
                                     hit.published_path(),
@@ -3239,17 +3267,30 @@ impl SearchWindow {
         &'a self,
         rows: &'a [RowData],
     ) -> impl Iterator<Item = (ActionTarget, bool)> + 'a {
-        rows.iter()
-            .filter(|d| d.row.selected)
-            .map(|d| (self.action_target(d), d.reachable))
+        Self::selected_rows(rows).map(|d| (self.action_target(d), d.reachable))
+    }
+
+    fn selected_rows(rows: &[RowData]) -> impl Iterator<Item = &RowData> {
+        rows.iter().filter(|d| d.row.selected)
+    }
+
+    /// The Web links of the selected Hits that have one, in display order.
+    fn web_links_of(rows: &[RowData]) -> Vec<String> {
+        Self::selected_rows(rows)
+            .filter_map(|d| d.row.hit.web_link().map(str::to_string))
+            .collect()
+    }
+
+    fn source_of(&self, d: &RowData) -> &Source {
+        &self.sources[self.position_of(&d.row.source).expect("known Source")].source
     }
 
     fn action_target(&self, d: &RowData) -> ActionTarget {
-        let state = &self.sources[self.position_of(&d.row.source).expect("known Source")];
+        let source = self.source_of(d);
         ActionTarget {
             source: d.row.source.clone(),
             published_path: d.row.hit.published_path().to_string(),
-            server: state.source.server.clone(),
+            server: source.server.clone(),
             path: d.row.path.clone(),
         }
     }
@@ -3438,9 +3479,26 @@ impl SearchWindow {
         };
         let shell_menu =
             (!self.platform.web && self.platform.can_shell_menu).then_some(Action::ExplorerMenu);
+        let selected: Vec<&RowData> = Self::selected_rows(rows).collect();
+        let open_web_link =
+            (selected.len() == 1 && selected[0].row.has_web_link).then_some(Action::OpenWebLink);
+        let copy_web_link = selected
+            .iter()
+            .all(|d| d.row.has_web_link)
+            .then_some(Action::CopyWebLink);
+        let add_web_link = match selected[..] {
+            [d] if d.row.hit.kind() == crate::EntryKind::Dir => {
+                let source = self.source_of(d);
+                (source.kind == SourceKind::Server && !source.guest).then_some(Action::AddWebLink)
+            }
+            _ => None,
+        };
         kinds
             .iter()
             .copied()
+            .chain(open_web_link)
+            .chain(copy_web_link)
+            .chain(add_web_link)
             .chain(shell_menu)
             .map(|action| {
                 let disabled_reason = match action {
@@ -3555,6 +3613,16 @@ impl SearchWindow {
             },
             Action::Download => SearchWindowCommand::Download { targets },
             Action::CopyLink => SearchWindowCommand::CopyLink { targets },
+            Action::OpenWebLink => SearchWindowCommand::OpenUrl {
+                url: Self::web_links_of(&rows).remove(0),
+            },
+            Action::CopyWebLink => SearchWindowCommand::CopyToClipboard {
+                text: Self::web_links_of(&rows).join("\n"),
+            },
+            Action::AddWebLink => SearchWindowCommand::AddWebLink {
+                server: targets[0].server.clone().expect("a Server folder"),
+                published_path: targets[0].published_path.clone(),
+            },
             Action::CopyPath => SearchWindowCommand::CopyToClipboard {
                 text: targets
                     .iter()
@@ -3650,7 +3718,7 @@ impl SearchWindow {
             context_menu: actions.clone(),
             actions: actions
                 .into_iter()
-                .filter(|i| i.action != Action::ExplorerMenu)
+                .filter(|i| !matches!(i.action, Action::ExplorerMenu | Action::AddWebLink))
                 .collect(),
             query: self.typed.clone(),
             mode: if start {
@@ -3914,6 +3982,14 @@ impl SearchWindow {
                     'h' if query => Some(KeyAction::Shortcut(c)),
                     // In the Query field these belong to the text field.
                     'c' | 'a' if results => Some(KeyAction::Shortcut(c)),
+                    // Open in browser / Copy web link: only while the selection has one,
+                    // so the browser's own Ctrl+O and Ctrl+K stay otherwise.
+                    'o' if results && self.web_link_key_ready(Action::OpenWebLink) => {
+                        Some(KeyAction::Shortcut(c))
+                    }
+                    'k' if results && self.web_link_key_ready(Action::CopyWebLink) => {
+                        Some(KeyAction::Shortcut(c))
+                    }
                     _ => None,
                 }
             }
@@ -3963,6 +4039,10 @@ impl SearchWindow {
         self.key_action(key, modifiers, false).is_some()
     }
 
+    fn web_link_key_ready(&self, action: Action) -> bool {
+        self.action_enabled(&self.ordered_rows(), action)
+    }
+
     /// A Ctrl+letter/digit shortcut (Cmd on macOS).
     ///
     /// `key_action` has already decided which letters are shortcuts in which
@@ -3978,6 +4058,8 @@ impl SearchWindow {
             '2' => self.handle(SearchWindowEvent::ViewSwitched(ViewMode::List)),
             '3' => self.handle(SearchWindowEvent::ViewSwitched(ViewMode::Thumbnails)),
             'c' => self.invoke(Action::CopyPath),
+            'o' => self.invoke(Action::OpenWebLink),
+            'k' => self.invoke(Action::CopyWebLink),
             'a' => self.handle(SearchWindowEvent::SelectAll),
             _ => {}
         }

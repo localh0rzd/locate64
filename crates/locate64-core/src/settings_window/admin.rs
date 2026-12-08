@@ -842,6 +842,11 @@ impl AdminSection {
             .unwrap_or_default()
     }
 
+    /// Whether the viewer is the Admin of the Server.
+    pub(super) fn is_admin_of(&self, server: &str) -> bool {
+        self.servers.contains_key(server)
+    }
+
     /// Whether the Server's User list marks `name` as the Admin.
     pub(super) fn is_admin_user(&self, server: &str, name: &str) -> bool {
         self.servers.get(server).is_some_and(|s| s.is_admin(name))

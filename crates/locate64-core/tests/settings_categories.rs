@@ -132,7 +132,7 @@ fn sections_sit_in_the_categories_of_the_spec_table() {
         [Section::Appearance, Section::History]
     );
     assert_eq!(sections(Cat::IndexedFolders), [Section::ServerDatabases]);
-    assert_eq!(sections(Cat::WebLinks), [Section::Remap]);
+    assert_eq!(sections(Cat::WebLinks), [Section::WebLinks, Section::Remap]);
     assert_eq!(
         sections(Cat::Account),
         [Section::ApiTokens, Section::SavedSearches]
@@ -453,7 +453,14 @@ fn the_guests_sign_in_category_carries_the_sign_in_section() {
         .iter()
         .find(|c| c.category == Cat::SignIn)
         .unwrap();
-    assert_eq!(sign_in.sections, [locate64_core::settings_window::SettingsSection::SignIn]);
+    assert_eq!(
+        sign_in.sections,
+        [locate64_core::settings_window::SettingsSection::SignIn]
+    );
     let user = web(Viewer::User, false).view();
-    assert!(!user.sections.contains(&locate64_core::settings_window::SettingsSection::SignIn));
+    assert!(
+        !user
+            .sections
+            .contains(&locate64_core::settings_window::SettingsSection::SignIn)
+    );
 }

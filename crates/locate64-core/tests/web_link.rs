@@ -283,3 +283,19 @@ fn a_windows_native_prefix_becomes_the_published_form() {
     let r = WebLinkRule::new("/c:/Media", "https://f.example", false).unwrap();
     assert_eq!(r.prefix(), "/C:/Media");
 }
+
+#[test]
+fn the_matching_rule_is_the_one_web_link_uses() {
+    use locate64_core::matching_web_link_rule;
+    let rules = [
+        admin("/media", "https://a.example"),
+        admin("/media/tv", "https://b.example"),
+        own("/media/tv", "https://c.example"),
+        admin("/other", "https://d.example"),
+    ];
+    let (i, _) = matching_web_link_rule("/media/tv/x", &rules).unwrap();
+    assert_eq!(i, 2);
+    let (i, _) = matching_web_link_rule("/media/film", &rules).unwrap();
+    assert_eq!(i, 0);
+    assert!(matching_web_link_rule("/nowhere", &rules).is_none());
+}

@@ -92,8 +92,7 @@ pub use hit_json::{HitJson, WireHit};
 pub use index::{
     BuildError, BuiltIndex, Entry, EntryFlags, EntryKind, FolderSizePass, FolderTotals, Index,
     IndexBuilder, LoadError, PublishedSegments, canonical_published_path, published_segments,
-    published_subtree_holds,
-    same_published_path,
+    published_subtree_holds, same_published_path,
 };
 #[cfg(feature = "native")]
 pub use index::{OpenError, open_index};
@@ -137,5 +136,5 @@ pub use update_runtime::{
     running_updates, stop_path, update_published, wait_until_idle,
 };
 pub use viewer::Viewer;
-pub use web_link::{WebLinkError, WebLinkRule, web_link};
+pub use web_link::{WebLinkError, WebLinkRule, matching_web_link_rule, web_link};
 pub use zone::QueryZone;

@@ -28,6 +28,7 @@ fn native_only_sections_are_absent_on_the_web() {
             Section::Appearance,
             Section::History,
             Section::OwnRules,
+            Section::WebLinks,
             Section::Remap,
             Section::ApiTokens,
             Section::SavedSearches

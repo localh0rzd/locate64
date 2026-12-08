@@ -76,16 +76,28 @@ fn valid_url(u: &str) -> bool {
         && !u.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// The rule [`web_link`] resolves `published` with: the longest prefix that
+/// matches on a segment boundary, an own rule over the Admin's on equal
+/// prefixes, with its position in `rules`. For showing which rule applies
+/// ("try a path").
+pub fn matching_web_link_rule<'a>(
+    published: &str,
+    rules: &'a [WebLinkRule],
+) -> Option<(usize, &'a WebLinkRule)> {
+    rules
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| published_subtree_holds(&r.prefix, published))
+        .max_by_key(|(_, r)| (r.prefix.len(), r.own))
+}
+
 /// The address `published` has under the longest-matching rule: the rule's
 /// URL with the rest of the path appended, each segment percent-encoded and
 /// one `/` between. A prefix matches on whole path segments (ignoring ASCII
 /// case on Windows, like every path comparison there). On equal prefixes an
 /// own rule wins over the Admin's. `None` when no rule matches.
 pub fn web_link(published: &str, rules: &[WebLinkRule]) -> Option<String> {
-    let rule = rules
-        .iter()
-        .filter(|r| published_subtree_holds(&r.prefix, published))
-        .max_by_key(|r| (r.prefix.len(), r.own))?;
+    let (_, rule) = matching_web_link_rule(published, rules)?;
     let rest = if rule.prefix == "/" {
         &published[1..]
     } else {

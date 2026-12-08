@@ -468,6 +468,10 @@ impl SettingsHost {
                 }]
             }
             SettingsWindowCommand::LoadRemapRules { .. } => Vec::new(),
+            // TODO(web-links/05): call the Server and answer with the Web links events.
+            SettingsWindowCommand::LoadWebLinks { .. }
+            | SettingsWindowCommand::StoreAdminWebLinks { .. }
+            | SettingsWindowCommand::StoreOwnWebLinks { .. } => Vec::new(),
             // Web only: the desktop keeps Remap rules in the config.
             SettingsWindowCommand::StoreRemapRules { .. } => Vec::new(),
             // Web only: the desktop keeps these in the config.

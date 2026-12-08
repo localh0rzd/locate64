@@ -452,6 +452,9 @@ pub fn action_cells(items: &[ActionItem]) -> Vec<ActionCell> {
                 Action::ExplorerMenu => "Explorer menu",
                 Action::Download => "Download",
                 Action::CopyLink => "Copy link",
+                Action::OpenWebLink => "Open in browser",
+                Action::CopyWebLink => "Copy web link",
+                Action::AddWebLink => "Add a web link for me\u{2026}",
             },
             enabled: item.enabled,
             tooltip: item
