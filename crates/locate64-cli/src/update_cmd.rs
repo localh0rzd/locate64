@@ -55,15 +55,7 @@ fn write_path_error(out: &mut impl Write, path: &str, message: &str) {
     );
 }
 
-/// `YYYY-MM-DDTHH:MM:SSZ` in UTC: the stamp that starts each log line, which
-/// sorts as text.
-pub(crate) fn utc_stamp(secs: i64) -> String {
-    let t = locate64_core::civil_from_unix(secs);
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        t.year, t.month, t.day, t.hour, t.minute, t.second
-    )
-}
+pub(crate) use locate64_client::logging::utc_stamp;
 
 /// One line `<UTC time> <result>`, newlines in `result` flattened.
 pub(crate) fn append_log_line(log: &std::path::Path, result: &str) -> Result<(), Failure> {

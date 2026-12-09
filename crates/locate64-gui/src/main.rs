@@ -25,6 +25,7 @@ use locate64_gui::input::{
     focused_row_index, reveal_offset,
 };
 use locate64_gui::latest::Latest;
+use locate64_gui::logging::Origin;
 use locate64_gui::preview::{
     Limits, MediaExecutor, body_of, media_executor, media_thumbnail, target_of,
 };
@@ -745,6 +746,12 @@ struct Args {
     /// Directory holding the Index files (default: <data dir>/locate64)
     #[arg(long, value_name = "DIR")]
     data_dir: Option<PathBuf>,
+    /// Show debug events (twice: trace, with the dependencies' own)
+    #[arg(short = 'v', long, action = clap::ArgAction::Count, conflicts_with = "quiet")]
+    verbose: u8,
+    /// Show only warnings and errors
+    #[arg(short = 'q', long)]
+    quiet: bool,
     /// Make this program the handler of locate64:// links for the current
     /// user, then exit
     #[arg(long, conflicts_with_all = ["unregister_protocol", "link"])]
@@ -780,7 +787,7 @@ fn change_protocol_registration(register: bool) -> std::process::ExitCode {
             std::process::ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("locate64-gui: could not change the locate64:// registration: {e:?}");
+            tracing::error!("locate64-gui: could not change the locate64:// registration: {e:?}");
             std::process::ExitCode::FAILURE
         }
     }
@@ -936,7 +943,7 @@ fn single_instance(link: &str, received: mpsc::Sender<String>) -> Instance {
     let dir = match runtime_dir() {
         Ok(dir) => dir,
         Err(e) => {
-            eprintln!("locate64-gui: no single-instance guard: {e}");
+            tracing::error!("locate64-gui: no single-instance guard: {e}");
             return Instance::Unguarded;
         }
     };
@@ -949,7 +956,7 @@ fn single_instance(link: &str, received: mpsc::Sender<String>) -> Instance {
         }
         Ok(Launch::Forwarded) => Instance::Forwarded,
         Err(AcquireError::Setup(e)) => {
-            eprintln!("locate64-gui: no single-instance guard: {e}");
+            tracing::error!("locate64-gui: no single-instance guard: {e}");
             Instance::Unguarded
         }
         Err(e @ AcquireError::Forward(_)) => Instance::Refused(e.to_string()),
@@ -1022,6 +1029,7 @@ fn show_unloaded(
     message: String,
     settings_can_open: bool,
 ) {
+    tracing::error!("locate64-gui: {message}");
     let config_text = std::fs::read_to_string(&paths.config_path).unwrap_or_default();
     appearance_app::start(ui, paths.config_path.clone(), config_text);
     install_settings(ui, paths, secrets);
@@ -1029,7 +1037,7 @@ fn show_unloaded(
     ui.on_open_config_file(move || {
         let platform = NativePlatform::default();
         if let Err(e) = platform.open(std::slice::from_ref(&config_path)) {
-            eprintln!("locate64-gui: cannot open {}: {e:?}", config_path.display());
+            tracing::error!("locate64-gui: cannot open {}: {e:?}", config_path.display());
         }
     });
     ui.set_show_open_config(!settings_can_open);
@@ -1042,6 +1050,14 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
     locate64_gui::console::attach_parent();
     locate64_client::install_default_crypto_provider();
     let args = Args::parse();
+    // a bad LOCATE64_LOG is ignored with a warning, never a refusal to start
+    locate64_gui::logging::init(
+        locate64_gui::logging::Verbosity {
+            verbose: args.verbose,
+            quiet: args.quiet,
+        },
+        locate64_gui::logging::configured_from_env().as_deref(),
+    );
     if args.register_protocol || args.unregister_protocol {
         return Ok(change_protocol_registration(args.register_protocol));
     }
@@ -1054,7 +1070,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
         Instance::Primary | Instance::Unguarded => {}
         Instance::Forwarded => return Ok(std::process::ExitCode::SUCCESS),
         Instance::Refused(why) => {
-            eprintln!("locate64-gui: {why}");
+            tracing::error!("locate64-gui: {why}");
             return Ok(std::process::ExitCode::FAILURE);
         }
     }
@@ -1072,8 +1088,20 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
             let _ = slint::invoke_from_event_loop(move || link_app::handle(text, &link_ui));
         }
     });
+    let config_origin = Origin::of(args.config.is_some(), "--config");
+    let data_dir_origin = Origin::of(args.data_dir.is_some(), "--data-dir");
     match load(args) {
         Ok((paths, startup)) => {
+            locate64_gui::logging::log_startup(
+                &paths.config_path,
+                config_origin,
+                &paths.data_dir,
+                data_dir_origin,
+                match &startup {
+                    StartupConfig::Loaded(config) => Some(config),
+                    _ => None,
+                },
+            );
             let secrets = Arc::new(SecretStore::new(
                 paths.config_dir.clone(),
                 system_keychain(),
@@ -1460,7 +1488,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                             let event = shown(|s| confirmed_stop_event(&s.sidebar, &source));
                             event.into_iter().for_each(dispatch);
                         }) {
-                            eprintln!("locate64-gui: cannot ask to stop: {e}");
+                            tracing::error!("locate64-gui: cannot ask to stop: {e}");
                         }
                     }
                     Some(StopStep::Nothing) | None => {}
@@ -1514,6 +1542,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
             }
         }
         Err(message) => {
+            tracing::error!("locate64-gui: {message}");
             ui.set_show_message(true);
             ui.set_message(message.into());
         }

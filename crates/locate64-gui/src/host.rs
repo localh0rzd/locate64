@@ -79,7 +79,7 @@ impl LocalSearcher {
                     let fresh = Arc::new(Databases::new().with_index(id.as_str(), index));
                     *slot.write().unwrap_or_else(|e| e.into_inner()) = fresh;
                 }
-                Err(e) => eprintln!(
+                Err(e) => tracing::error!(
                     "locate64-gui: cannot reopen the Index of {}: {e}",
                     id.as_str()
                 ),
@@ -127,7 +127,7 @@ impl LocalSearcher {
         let started = Instant::now();
         let mut hits = catch_unwind(AssertUnwindSafe(|| self.search(source, query, order)))
             .unwrap_or_else(|_| {
-                eprintln!("locate64-gui: local search of {} panicked", source.as_str());
+                tracing::error!("locate64-gui: local search of {} panicked", source.as_str());
                 Vec::new()
             });
         let elapsed_ms = started.elapsed().as_millis() as u64;

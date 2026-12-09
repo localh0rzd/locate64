@@ -299,7 +299,7 @@ impl SyncService {
     /// the run ends as a failure of the coordinator's.
     fn end_blocked(&self, database: &str) {
         if let Err(e) = self.storage.forget(&self.username, database) {
-            eprintln!("locate64-gui: deleting the Synced index of {database} failed: {e}");
+            tracing::error!("locate64-gui: deleting the Synced index of {database} failed: {e}");
         }
         self.detach(database);
         (self.sink)(SearchWindowEvent::LastSyncedChanged {

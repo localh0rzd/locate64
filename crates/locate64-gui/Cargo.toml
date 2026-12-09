@@ -31,6 +31,9 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
 tokio = { version = "1.54.1", features = ["rt", "time", "sync", "macros"] }
+# The operational log (ADR-0015), as in the CLI.
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt", "std"] }
 # Pinned: the software renderer on winit needs no GPU or system GL libraries.
 slint = { version = "=1.19.0", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "raw-window-handle-06"] }
 
@@ -86,9 +89,6 @@ axum = "0.8.9"
 locate64-server = { path = "../locate64-server" }
 ring = "0.17.14"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "macros", "sync", "time"] }
-# The Server tests capture its events, as the Server crate's tests do.
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
 
 [[test]]
 name = "integration"

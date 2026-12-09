@@ -115,6 +115,9 @@ pub struct Platform {
     /// Where the config file is, for "open config file"; `None` where there
     /// is no file (web).
     pub config_path: Option<PathBuf>,
+    /// Where the Local data directory (the Index files) is, shown with an
+    /// "open folder" action; `None` where there is none (web).
+    pub local_data_dir: Option<PathBuf>,
     /// Whether the host can register an OS timer (`locate64 schedule`); when
     /// not, the Schedule section is disabled and says why.
     pub schedule_backend: bool,
@@ -1623,6 +1626,8 @@ pub enum SettingsWindowEvent {
     ExternalChangeOverwrite,
     /// The user asked to open the config file in their editor.
     OpenConfigFileRequested,
+    /// "Open folder" beside the Local data directory was pressed.
+    OpenLocalDataDirRequested,
     /// The user asked to register or unregister the `locate64://` handler.
     /// Emits `SetProtocolRegistration`; ignored while one is running.
     ProtocolRegistrationRequested {
@@ -1988,6 +1993,11 @@ pub enum SettingsWindowCommand {
         /// The config file.
         path: PathBuf,
     },
+    /// Open a folder in the platform file manager.
+    OpenFolder {
+        /// The folder.
+        path: PathBuf,
+    },
     /// List the Databases the User sees on the Server (`GET
     /// /api/v1/databases`: `name`, `transform`, `export_size`,
     /// `has_folded_names`; the last two are null until the Export was built).
@@ -2209,6 +2219,8 @@ pub struct ViewState {
     pub external_config_error: Option<Message>,
     /// Whether "open config file" can be used (the host has a config path).
     pub open_config_enabled: bool,
+    /// The Local data directory, when the host has one.
+    pub local_data_dir: Option<PathBuf>,
     /// The Schedule section.
     pub schedule: ScheduleView,
     /// The Remap rules section.
@@ -2420,6 +2432,7 @@ pub struct SettingsWindow {
     global_error: Option<Message>,
     /// The text of the Global exclusions add field.
     global_add_text: String,
+    local_data_dir: Option<PathBuf>,
     config_path: Option<PathBuf>,
     pending_close: bool,
     /// Update state per Database name.
@@ -2589,6 +2602,7 @@ impl SettingsWindow {
             global_error: None,
             global_add_text: String::new(),
             config_path: platform.config_path,
+            local_data_dir: platform.local_data_dir,
             pending_close: false,
             updates: BTreeMap::new(),
             pending_external_doc: None,
@@ -3714,6 +3728,12 @@ impl SettingsWindow {
                 if let Some(path) = self.config_path.clone() {
                     self.commands
                         .push(SettingsWindowCommand::OpenInEditor { path });
+                }
+            }
+            SettingsWindowEvent::OpenLocalDataDirRequested => {
+                if let Some(path) = self.local_data_dir.clone() {
+                    self.commands
+                        .push(SettingsWindowCommand::OpenFolder { path });
                 }
             }
             SettingsWindowEvent::ProtocolRegistrationRequested { register } => {
@@ -5530,6 +5550,7 @@ impl SettingsWindow {
             pending_external_change: self.pending_external_doc.is_some(),
             external_config_error: self.external_error.clone(),
             open_config_enabled: self.config_path.is_some(),
+            local_data_dir: self.local_data_dir.clone(),
             schedule: self.schedule.view(),
             remap: self.remap_view(),
             web_links: self.web_links_view(),

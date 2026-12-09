@@ -1539,3 +1539,34 @@ fn a_reload_keeps_a_config_write_error_for_the_retry() {
     });
     assert!(w.view().config_write_error.is_some());
 }
+
+#[test]
+fn opening_the_local_data_directory_emits_the_open_folder_command_with_the_path() {
+    let mut w = SettingsWindow::new(
+        &pdoc(),
+        Platform {
+            local_data_dir: Some("/home/me/.local/share/locate64".into()),
+            ..Platform::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        w.view().local_data_dir,
+        Some("/home/me/.local/share/locate64".into())
+    );
+    w.send(Ev::OpenLocalDataDirRequested);
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::OpenFolder {
+            path: "/home/me/.local/share/locate64".into()
+        }]
+    );
+}
+
+#[test]
+fn without_a_local_data_directory_there_is_nothing_to_open() {
+    let mut w = window(DOC);
+    assert_eq!(w.view().local_data_dir, None);
+    w.send(Ev::OpenLocalDataDirRequested);
+    assert!(w.drain_commands().is_empty());
+}

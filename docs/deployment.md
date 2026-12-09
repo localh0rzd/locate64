@@ -223,6 +223,17 @@ are not, because the GUI reads them: the final `error: ...` line of a failed
 command, and the `  <path>: <message>` lines `update` prints for entries it
 could not read (always shown, whatever the level).
 
+`locate64-gui` logs the same way, to stderr only and never to a file, so start
+it from a terminal to see it. It takes `-v`, `-vv` and `-q` and reads
+`LOCATE64_LOG` like the CLI. Unlike the CLI it starts anyway when
+`LOCATE64_LOG` does not parse: it uses the default level and logs a warning.
+At startup it logs the config file and the Local data directory with their
+sources, then one `Server: <url>` line per configured
+Server; `-q` hides them. Its failures (a config write, an Index that cannot be
+reopened, a missing file manager) are logged as errors with the text they
+always had. Settings shows the Local data directory with an "Open folder"
+button that opens it in the file manager (creating the folder if it is missing).
+
 ## Base path
 
 To serve the Server under a prefix (`https://example.com/locate64/`), set

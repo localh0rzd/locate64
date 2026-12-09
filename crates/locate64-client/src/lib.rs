@@ -24,6 +24,8 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use url::Url;
 
+pub mod logging;
+
 /// How long connecting, the TLS handshake and waiting for the response head
 /// may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);

@@ -22,6 +22,7 @@ pub mod icons;
 pub mod input;
 pub mod latest;
 pub mod link_handling;
+pub mod logging;
 #[cfg(target_os = "linux")]
 mod mime_db;
 pub mod preview;

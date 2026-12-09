@@ -263,7 +263,7 @@ pub fn open(env: &Environment) {
         return;
     }
     let refuse = |message: String| {
-        eprintln!("locate64-gui: cannot open Settings: {message}");
+        tracing::error!("locate64-gui: cannot open Settings: {message}");
         (env.notify)(format!("Cannot open Settings: {message}"));
     };
     let text = match read_config_text(&env.config_path) {
@@ -275,6 +275,7 @@ pub fn open(env: &Environment) {
         keychain: env.secrets.has_keychain(),
         device_name: device_name(),
         config_path: Some(env.config_path.clone()),
+        local_data_dir: Some(env.data_dir.clone()),
         schedule_backend: scheduler.is_some(),
         remap_in_web_storage: false,
         remap_servers: Vec::new(),
@@ -685,6 +686,7 @@ fn wire(ui: &SettingsWindow) {
     ui.on_external_reload(|| dispatch(Some(Ev::ExternalChangeReload)));
     ui.on_external_overwrite(|| dispatch(Some(Ev::ExternalChangeOverwrite)));
     ui.on_open_config(|| dispatch(Some(Ev::OpenConfigFileRequested)));
+    ui.on_open_data_dir(|| dispatch(Some(Ev::OpenLocalDataDirRequested)));
     ui.on_apply(|| dispatch(Some(Ev::Apply)));
     ui.on_cancel(|| dispatch(Some(Ev::Cancel)));
     ui.on_sign_in(|url, username, password| {
@@ -907,7 +909,7 @@ fn dispatch(event: Option<Ev>) {
                 // A small file removal, done here so the search window is told only if it worked.
                 SettingsWindowCommand::ClearHistory => {
                     if let Err(message) = clear_history(&open.history, || (open.history_cleared)()) {
-                        eprintln!("locate64-gui: {message}");
+                        tracing::error!("locate64-gui: {message}");
                         (open.notify)(message);
                     }
                 }
@@ -1181,6 +1183,13 @@ fn render(open: &mut Open, view: &model::ViewState) {
     ui.set_external_change_pending(view.pending_external_change);
     ui.set_external_error(text(&view.external_config_error));
     ui.set_open_config_enabled(view.open_config_enabled);
+    ui.set_local_data_dir(
+        view.local_data_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+            .into(),
+    );
     ui.set_database_removal_prompt(
         view.pending_database_removal
             .and_then(|id| view.databases.iter().find(|d| d.id == id))

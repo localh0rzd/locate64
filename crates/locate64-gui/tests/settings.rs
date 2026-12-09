@@ -477,6 +477,7 @@ fn adding_then_signing_out_of_a_server_walks_through_the_model() {
             keychain: true,
             device_name: None,
             config_path: None,
+            local_data_dir: None,
             schedule_backend: false,
             remap_in_web_storage: false,
             remap_servers: Vec::new(),
@@ -3811,4 +3812,30 @@ mod browse_folder {
         });
         assert_eq!(f.server.seen()[0].pin, Some(pin));
     }
+}
+
+#[test]
+fn open_folder_opens_the_folder_with_the_platform() {
+    let f = fixture();
+    let platform = FakePlatform::default();
+    let host = f.host.with_platform(Arc::new(platform.clone()));
+    let path = f.dir.path().to_path_buf();
+    assert_eq!(host.execute(Cmd::OpenFolder { path: path.clone() }), vec![]);
+    assert_eq!(*platform.opened.lock().unwrap(), vec![path]);
+}
+
+#[test]
+fn a_failed_open_folder_does_not_break_the_host() {
+    let f = fixture();
+    let platform = FakePlatform {
+        fail: true,
+        ..FakePlatform::default()
+    };
+    let host = f.host.with_platform(Arc::new(platform));
+    assert_eq!(
+        host.execute(Cmd::OpenFolder {
+            path: "/x/data".into()
+        }),
+        vec![]
+    );
 }

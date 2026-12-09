@@ -104,7 +104,7 @@ impl StorageQueue {
                 });
             // No thread: the sender is dead and `submit` reports the fallback.
             if started.is_err() {
-                eprintln!("locate64-gui: cannot start the {name} storage thread");
+                tracing::error!("locate64-gui: cannot start the {name} storage thread");
             }
             tx
         };
@@ -193,7 +193,7 @@ impl Storage {
             }
             StorageJob::PersistViewSettings(database, settings) => {
                 if let Err(e) = self.view_settings.store(&database, &settings) {
-                    eprintln!("locate64-gui: cannot store the view settings: {e}");
+                    tracing::error!("locate64-gui: cannot store the view settings: {e}");
                 }
                 Vec::new()
             }
@@ -209,14 +209,14 @@ impl Storage {
                 match stored {
                     Ok(id) => vec![SearchWindowEvent::SaveSearchStored { key, id }],
                     Err(e) => {
-                        eprintln!("locate64-gui: cannot store the Saved search: {e}");
+                        tracing::error!("locate64-gui: cannot store the Saved search: {e}");
                         vec![SearchWindowEvent::SaveSearchFailed { key }]
                     }
                 }
             }
             StorageJob::StoreHistory(entries) => {
                 if let Err(e) = self.history.store(&entries) {
-                    eprintln!("locate64-gui: cannot write the History file: {e}");
+                    tracing::error!("locate64-gui: cannot write the History file: {e}");
                 }
                 Vec::new()
             }

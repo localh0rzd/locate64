@@ -636,6 +636,8 @@ export component SettingsWindow inherits Window {
     in property <bool> external-change-pending;
     in property <string> external-error;
     in property <bool> open-config-enabled;
+    // where the Index files are, shown read-only
+    in property <string> local-data-dir;
     in property <string> database-removal-prompt;
     in property <string> stop-prompt;
     in property <string> stop-confirm-text;
@@ -728,6 +730,7 @@ export component SettingsWindow inherits Window {
     callback external-reload();
     callback external-overwrite();
     callback open-config();
+    callback open-data-dir();
     callback apply();
     callback cancel();
     callback sign-in(string, string, string);
@@ -812,6 +815,12 @@ export component SettingsWindow inherits Window {
             alignment: start;
 
             if root.external-error != "" : Text { text: root.external-error; color: Pal.error; wrap: word-wrap; }
+            HorizontalLayout {
+                spacing: 6px;
+                Text { text: "Local data directory"; vertical-alignment: center; font-weight: 700; }
+                Text { text: root.local-data-dir; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
+                Button { text: "Open folder"; clicked => { root.open-data-dir(); } }
+            }
             HorizontalLayout {
                 alignment: end;
                 Button { text: "Open config file"; enabled: root.open-config-enabled; clicked => { root.open-config(); } }

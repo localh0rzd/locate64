@@ -800,7 +800,7 @@ impl Notifier for DesktopNotifier {
                     });
                 }
             }
-            None => eprintln!("locate64-gui: {text}"),
+            None => tracing::info!("locate64-gui: {text}"),
         }
     }
 }

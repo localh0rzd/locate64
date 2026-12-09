@@ -179,6 +179,29 @@ pub fn show_shell_menu<P: DesktopPlatform + ?Sized>(
     error_events(platform.shell_context_menu(request), PlatformError::message)
 }
 
+/// Opens `dir` in the platform file manager, making it first when it does not
+/// exist yet (a Local data directory is only created by the first Update).
+/// A failure is logged here, with its cause, and returned.
+pub fn open_folder<P: DesktopPlatform + ?Sized>(
+    platform: &P,
+    dir: &std::path::Path,
+) -> Result<(), PlatformError> {
+    if !dir.exists()
+        && let Err(e) = std::fs::create_dir_all(dir)
+    {
+        tracing::error!("locate64-gui: cannot create {}: {e}", dir.display());
+        return Err(match e.kind() {
+            std::io::ErrorKind::PermissionDenied => PlatformError::PermissionDenied,
+            _ => PlatformError::Failed,
+        });
+    }
+    platform
+        .open(std::slice::from_ref(&dir.to_path_buf()))
+        .inspect_err(|e| {
+            tracing::error!("locate64-gui: cannot open {}: {e:?}", dir.display());
+        })
+}
+
 /// What the OS does for the search window. Paths are local, already remapped.
 pub trait DesktopPlatform {
     /// Opens each path with its default application (a folder in the file

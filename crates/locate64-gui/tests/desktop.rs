@@ -4,7 +4,7 @@ use locate64_core::settings_window::{
 };
 use locate64_gui::desktop::{
     ActionHost, ClientPoint, DesktopPlatform, Handler, HostEvent, OPEN_CONFIRM_THRESHOLD,
-    PlatformError, ShellMenuRequest, forward_os_theme, show_shell_menu,
+    PlatformError, ShellMenuRequest, forward_os_theme, open_folder, show_shell_menu,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1385,4 +1385,46 @@ mod windows_copy_as_file {
     fn dragging_out_is_available() {
         assert!(WindowsPlatform.can_drag_out());
     }
+}
+
+#[test]
+fn open_folder_opens_the_folder_in_the_file_manager() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::default();
+    open_folder(&fake, dir.path()).unwrap();
+    assert_eq!(
+        *fake.calls.borrow(),
+        [Call::Open(vec![dir.path().to_path_buf()])]
+    );
+}
+
+#[test]
+fn open_folder_makes_a_folder_that_does_not_exist_yet() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("locate64");
+    let fake = Fake::default();
+    open_folder(&fake, &missing).unwrap();
+    assert!(missing.is_dir());
+    assert_eq!(*fake.calls.borrow(), [Call::Open(vec![missing])]);
+}
+
+#[test]
+fn open_folder_says_why_the_file_manager_did_not_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::default();
+    *fake.fail_with.borrow_mut() = Some(PlatformError::NoHandler);
+    assert_eq!(
+        open_folder(&fake, dir.path()),
+        Err(PlatformError::NoHandler)
+    );
+}
+
+#[test]
+fn open_folder_fails_when_the_folder_cannot_be_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a-file");
+    std::fs::write(&file, "x").unwrap();
+    let fake = Fake::default();
+    assert!(open_folder(&fake, &file.join("locate64")).is_err());
+    assert!(fake.calls.borrow().is_empty());
 }
