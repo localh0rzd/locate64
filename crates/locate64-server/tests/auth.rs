@@ -384,8 +384,11 @@ async fn a_successful_sign_in_leaves_other_failures_counted_below_the_limit() {
         h.sign_in("wrong").await;
     }
     assert_eq!(h.sign_in(PASSWORD).await.status(), 200);
-    // one more failure is the fifth within the window
-    assert_eq!(h.sign_in("wrong").await.status(), 401);
+    // this address is now exempt from the per-username limit (see
+    // header_auth), but six more failures are its tenth within the window
+    for _ in 0..6 {
+        assert_eq!(h.sign_in("wrong").await.status(), 401);
+    }
     assert_eq!(h.sign_in(PASSWORD).await.status(), 429);
 }
 

@@ -1,4 +1,10 @@
 //! Rate limiting of failed sign-ins, per username and per address.
+//!
+//! The per-username limit alone would let anyone lock a User (the Admin
+//! above all) out of password sign-in by failing five times every window.
+//! So an address the User has recently signed in from is exempt from it:
+//! there only the per-address limit applies, and a flood from elsewhere
+//! cannot keep the User out of their usual places.
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::Mutex;
@@ -11,6 +17,9 @@ const USER_LIMIT: usize = 5;
 /// than the per-username limit so that one household behind one NAT
 /// address is not locked out by a single mistyped password.
 const ADDRESS_LIMIT: usize = 10;
+/// How long, in seconds, an address a User signed in from stays exempt from
+/// that User's per-username limit.
+const KNOWN_FOR: u64 = 30 * 24 * 60 * 60;
 
 #[derive(Default)]
 pub struct SignInLimiter {
@@ -21,6 +30,9 @@ pub struct SignInLimiter {
 struct Inner {
     users: HashMap<String, VecDeque<u64>>,
     addrs: HashMap<IpAddr, VecDeque<u64>>,
+    /// (username, address key) of successful sign-ins, with the latest time.
+    /// Only a correct password adds an entry, so a flood cannot grow it.
+    known: HashMap<(String, IpAddr), u64>,
 }
 
 /// A sign-in that has been counted as a failure until it succeeds.
@@ -66,9 +78,12 @@ impl SignInLimiter {
             prune(t, now);
             !t.is_empty()
         });
+        inner.known.retain(|_, at| *at + KNOWN_FOR > now);
+        let known = inner.known.contains_key(&(user.clone(), addr));
         let by_user = inner
             .users
             .get(&user)
+            .filter(|_| !known)
             .and_then(|t| wait(t, USER_LIMIT, now));
         let by_addr = inner
             .addrs
@@ -86,7 +101,8 @@ impl SignInLimiter {
         })
     }
 
-    /// The sign-in succeeded: it does not count as a failure after all.
+    /// The sign-in succeeded: it does not count as a failure after all, and
+    /// its address is now known for the User.
     pub fn succeeded(&self, attempt: Attempt) {
         let mut inner = self.inner.lock().unwrap();
         let drop_one = |times: Option<&mut VecDeque<u64>>| {
@@ -98,5 +114,6 @@ impl SignInLimiter {
         };
         drop_one(inner.users.get_mut(&attempt.user));
         drop_one(inner.addrs.get_mut(&attempt.addr));
+        inner.known.insert((attempt.user, attempt.addr), attempt.at);
     }
 }

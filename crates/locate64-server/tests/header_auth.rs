@@ -486,6 +486,44 @@ async fn forwarded_for_is_ignored_from_an_untrusted_peer() {
     assert_eq!(failures(&h, &["203.0.113.200"], 1, 10).await, [429]);
 }
 
+/// A password sign-in as the admin from a client behind the trusted proxy.
+async fn admin_sign_in(h: &Harness, client: &str, password: &str) -> u16 {
+    h.http
+        .post(format!("{}/api/v1/session", h.base))
+        .header("x-forwarded-for", client)
+        .json(&json!({"username": "admin", "password": password}))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+#[tokio::test]
+async fn failures_from_elsewhere_do_not_lock_a_user_out_of_an_address_they_signed_in_from() {
+    let h = harness(&["127.0.0.0/8"], false).await;
+    assert_eq!(admin_sign_in(&h, "198.51.100.1", "pw").await, 200);
+    // an attacker keeps the admin's name at its per-username limit
+    for _ in 0..5 {
+        assert_eq!(admin_sign_in(&h, "203.0.113.66", "wrong").await, 401);
+    }
+    assert_eq!(admin_sign_in(&h, "203.0.113.66", "pw").await, 429);
+    assert_eq!(admin_sign_in(&h, "192.0.2.9", "pw").await, 429);
+    // the admin's own address still gets in
+    assert_eq!(admin_sign_in(&h, "198.51.100.1", "pw").await, 200);
+    // and a known address is still held to the per-address limit
+    for _ in 0..10 {
+        assert_eq!(admin_sign_in(&h, "198.51.100.1", "wrong").await, 401);
+    }
+    assert_eq!(admin_sign_in(&h, "198.51.100.1", "pw").await, 429);
+    // the exemption lapses after 30 days without a sign-in from there
+    h.clock.advance(Duration::from_secs(30 * 24 * 60 * 60));
+    for _ in 0..5 {
+        assert_eq!(admin_sign_in(&h, "203.0.113.66", "wrong").await, 401);
+    }
+    assert_eq!(admin_sign_in(&h, "198.51.100.1", "pw").await, 429);
+}
+
 #[tokio::test]
 async fn ipv6_clients_share_one_limit_per_slash_64() {
     let h = harness(&["127.0.0.0/8"], false).await;
