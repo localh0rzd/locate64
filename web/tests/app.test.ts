@@ -462,9 +462,9 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
       expect(screen.queryByRole("menuitem", { name: "Add a folder…" })).toBeNull();
     });
 
-    it("starts with the sidebar closed at 760px or narrower, and open on a wider screen", async () => {
+    it("starts with the sidebar closed below 1024px, and open on a wider screen", async () => {
       serve(false);
-      screenOf(["(max-width: 760px)"]);
+      screenOf(["(max-width: 1023.98px)"]);
       // the stored preference is an open Preview
       const stored = { view: "details", optional_columns: [], sort: "ranked", preview_open: true, preview_width: 360, thumbnail_size: 128 };
       const store = new LocalState(localStorage, "/");

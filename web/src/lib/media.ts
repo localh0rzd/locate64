@@ -10,5 +10,5 @@ export function watchMedia(query: string, set: (matches: boolean) => void): () =
 
 /** Below this width (CSS pixels) the toolbar has no view-mode segments: the View menu has them. The same 560px is the `@media` breakpoint in app.css that hides the pane buttons' labels: keep the two together. */
 export const NARROW_TOOLBAR_QUERY = "(max-width: 559.98px)";
-/** At or below this width the sidebar and the Preview start closed. */
-export const SMALL_SCREEN_QUERY = "(max-width: 760px)";
+/** Below 1024px (portrait tablets and narrower) the sidebar and the Preview start closed. */
+export const SMALL_SCREEN_QUERY = "(max-width: 1023.98px)";
