@@ -981,6 +981,9 @@ fn spawn_serve(
     command
         .arg("serve")
         .args(args)
+        // a developer shell may be under systemd or have a level set
+        .env_remove("JOURNAL_STREAM")
+        .env_remove("LOCATE64_LOG")
         .env("LOCATE64_DATA_DIR", dir)
         .env("LOCATE64_BIND", "127.0.0.1:0")
         .env("LOCATE64_ADMIN_PASSWORD", "pw")
@@ -1053,9 +1056,7 @@ fn serve_without_tls_settings_uses_https_and_prints_the_fingerprint() {
     child.kill().unwrap();
     child.wait().unwrap();
     assert!(
-        lines
-            .iter()
-            .any(|l| l.starts_with("TLS certificate SHA-256 fingerprint: ")),
+        has_line(&lines, "TLS certificate SHA-256 fingerprint: "),
         "{lines:?}"
     );
     assert!(lines.last().unwrap().contains("https://"), "{lines:?}");
@@ -1277,4 +1278,197 @@ fn version_prints_semver_commit_and_target() {
     );
     let target = rest.strip_suffix(')').expect(line);
     assert!(target.starts_with(std::env::consts::ARCH), "{line}");
+}
+
+/// Runs `locate64 serve --insecure-http` (plus `args`) on a free port until
+/// `/healthz` answers, stops it, and returns every line it wrote to stderr.
+fn serve_log(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Vec<String> {
+    use std::io::{Read, Write};
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let bind = format!("127.0.0.1:{port}");
+    let mut all_args = vec!["--insecure-http"];
+    all_args.extend_from_slice(args);
+    let mut all_env = vec![("LOCATE64_BIND", bind.as_str())];
+    all_env.extend_from_slice(env);
+    let (mut child, rx) = spawn_serve(dir, &all_args, &all_env);
+    until("the Server answers /healthz", || {
+        let Ok(mut tcp) = std::net::TcpStream::connect(&bind) else {
+            return false;
+        };
+        let _ = tcp.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let _ = tcp.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        let mut reply = String::new();
+        let _ = tcp.read_to_string(&mut reply);
+        reply.starts_with("HTTP/1.1 200")
+    });
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let mut lines = Vec::new();
+    while let Ok(line) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        lines.push(line);
+    }
+    lines
+}
+
+fn has_line(lines: &[String], text: &str) -> bool {
+    lines.iter().any(|l| l.contains(text))
+}
+
+/// Lines a dependency wrote: `<target>: <message>` with a module path as target.
+fn dependency_lines(lines: &[String]) -> Vec<&String> {
+    lines
+        .iter()
+        .filter(|l| {
+            let text = l.split_once(' ').map_or(l.as_str(), |(_, rest)| rest);
+            text.split_once(": ")
+                .is_some_and(|(target, _)| target.contains("::") && !target.contains(' '))
+        })
+        .collect()
+}
+
+/// Starts the Server with no Admin password, so that it logs a setup token.
+const NO_ADMIN_PASSWORD: (&str, &str) = ("LOCATE64_ADMIN_PASSWORD", "");
+
+/// Whether `line` starts with a `YYYY-MM-DDTHH:MM:SSZ ` stamp.
+fn has_utc_stamp(line: &str) -> bool {
+    let b = line.as_bytes();
+    b.len() > 20
+        && b[..20].iter().enumerate().all(|(i, c)| match i {
+            4 | 7 => *c == b'-',
+            10 => *c == b'T',
+            13 | 16 => *c == b':',
+            19 => *c == b'Z',
+            _ => c.is_ascii_digit(),
+        })
+        && b[20] == b' '
+}
+
+#[test]
+fn serve_logs_its_lines_at_the_default_level_with_a_utc_stamp() {
+    let dir = TempDir::new().unwrap();
+    let lines = serve_log(dir.path(), &[], &[NO_ADMIN_PASSWORD]);
+    assert!(
+        has_line(&lines, "Admin setup token (one-time): "),
+        "{lines:?}"
+    );
+    assert!(
+        has_line(&lines, "locate64 server listening on http://"),
+        "{lines:?}"
+    );
+    assert!(lines.iter().all(|l| has_utc_stamp(l)), "{lines:?}");
+    assert!(
+        !has_line(&lines, "log filter"),
+        "debug is hidden: {lines:?}"
+    );
+}
+
+#[test]
+fn serve_under_the_journal_writes_lines_without_a_stamp() {
+    let dir = TempDir::new().unwrap();
+    let lines = serve_log(dir.path(), &[], &[("JOURNAL_STREAM", "8:1234")]);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("locate64 server listening on http://")),
+        "{lines:?}"
+    );
+    assert!(!lines.iter().any(|l| has_utc_stamp(l)), "{lines:?}");
+}
+
+#[test]
+fn serve_quiet_hides_info_lines_but_keeps_warnings() {
+    let dir = TempDir::new().unwrap();
+    // a trusted header without trusted proxies is warned about at start
+    let env = [("LOCATE64_TRUSTED_HEADER", "X-Forwarded-User")];
+    let lines = serve_log(dir.path(), &["-q"], &env);
+    assert!(
+        has_line(&lines, "warning: a trusted auth header"),
+        "{lines:?}"
+    );
+    assert!(!has_line(&lines, "listening on"), "{lines:?}");
+    // the setup token is a warning: -q still says how to set up the Admin
+    let fresh = TempDir::new().unwrap();
+    let lines = serve_log(fresh.path(), &["-q"], &[NO_ADMIN_PASSWORD]);
+    assert!(
+        has_line(&lines, "Admin setup token (one-time): "),
+        "{lines:?}"
+    );
+    assert!(!has_line(&lines, "listening on"), "{lines:?}");
+    let lines = serve_log(dir.path(), &["-q"], &[]);
+    assert!(
+        has_line(&lines, "Admin password is already set"),
+        "{lines:?}"
+    );
+    let lines = serve_log(dir.path(), &[], &env);
+    assert!(
+        has_line(&lines, "warning: a trusted auth header"),
+        "{lines:?}"
+    );
+    assert!(has_line(&lines, "listening on"), "{lines:?}");
+}
+
+#[test]
+fn serve_verbose_shows_debug_events() {
+    let dir = TempDir::new().unwrap();
+    let lines = serve_log(dir.path(), &["-v"], &[]);
+    assert!(has_line(&lines, "log filter: "), "{lines:?}");
+    assert!(has_line(&lines, "listening on"), "{lines:?}");
+    // -v is for our crates (the dependencies write nothing at trace in this build, so the
+    // unit tests in logging.rs carry the proof that they are hidden)
+    assert!(dependency_lines(&lines).is_empty(), "{lines:?}");
+    let lines = serve_log(dir.path(), &["-vv"], &[]);
+    assert!(has_line(&lines, "log filter: trace"), "{lines:?}");
+}
+
+#[test]
+fn serve_honours_locate64_log_as_a_level_or_a_filter() {
+    let dir = TempDir::new().unwrap();
+    let lines = serve_log(dir.path(), &[], &[("LOCATE64_LOG", "debug,hyper=info")]);
+    assert!(
+        has_line(&lines, "log filter: ") && has_line(&lines, "hyper=info"),
+        "{lines:?}"
+    );
+    let lines = serve_log(dir.path(), &[], &[("LOCATE64_LOG", "warn")]);
+    assert!(!has_line(&lines, "listening on"), "{lines:?}");
+}
+
+#[test]
+fn serve_takes_log_level_from_the_seed_file_and_environment_then_flags_override_it() {
+    let dir = TempDir::new().unwrap();
+    let seed = dir.path().join("seed.toml");
+    fs::write(&seed, "log_level = \"debug\"\n").unwrap();
+    let seed_arg = seed.to_str().unwrap();
+    let lines = serve_log(dir.path(), &["--config", seed_arg], &[]);
+    assert!(has_line(&lines, "log filter: locate64=debug"), "{lines:?}");
+    // a bare level in the seed file is for our crates alone
+    assert!(dependency_lines(&lines).is_empty(), "{lines:?}");
+    // the environment beats the seed file
+    let env = [("LOCATE64_LOG", "warn")];
+    let lines = serve_log(dir.path(), &["--config", seed_arg], &env);
+    assert!(!has_line(&lines, "log filter"), "{lines:?}");
+    assert!(!has_line(&lines, "listening on"), "{lines:?}");
+    // and a flag beats both
+    let lines = serve_log(dir.path(), &["--config", seed_arg, "-q"], &[]);
+    assert!(!has_line(&lines, "log filter"), "{lines:?}");
+    assert!(!has_line(&lines, "listening on"), "{lines:?}");
+    let lines = serve_log(dir.path(), &["--config", seed_arg, "-v"], &env);
+    assert!(has_line(&lines, "log filter: locate64=debug"), "{lines:?}");
+}
+
+#[test]
+fn a_log_filter_that_does_not_parse_stops_serve_with_an_error() {
+    let dir = TempDir::new().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_locate64"))
+        .arg("serve")
+        .env("LOCATE64_DATA_DIR", dir.path())
+        .env("LOCATE64_LOG", "loud[")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("error:") && err.contains("loud["), "{err}");
 }

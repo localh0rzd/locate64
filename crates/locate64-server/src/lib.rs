@@ -29,6 +29,9 @@ mod stream;
 mod subprocess;
 mod svg;
 pub mod svg_render;
+mod task;
+#[cfg(test)]
+mod test_log;
 mod thumbnails;
 mod tls;
 mod trust;
@@ -57,10 +60,6 @@ pub const SETUP_TOKEN_PREFIX: &str = "Admin setup token (one-time): ";
 /// the log (`locate64 service install`) knows no setup token is coming.
 pub const ADMIN_ALREADY_SET: &str = "Admin password is already set; no setup step needed";
 
-/// Where the Server writes operational messages (the setup token, ...).
-/// One call per line.
-pub type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
-
 /// How to start a Server.
 pub struct ServerOptions {
     /// Holds the SQLite state and the Databases' Index files.
@@ -70,8 +69,6 @@ pub struct ServerOptions {
     /// The seed's Admin password came from an environment variable rather
     /// than the seed file (reported as `managed_by: env`).
     pub admin_password_from_env: bool,
-    /// `None` logs to stderr.
-    pub log: Option<LogSink>,
     /// Where audit records (sign-ins, User and Access-rule changes, tokens,
     /// Updates) go; `None` writes one JSON line per record to stderr.
     pub audit: Option<AuditSink>,
@@ -101,6 +98,11 @@ pub struct ServerOptions {
     /// How long a shutdown lets requests and Updates finish before it drops
     /// the requests still open.
     pub shutdown_grace: std::time::Duration,
+    /// The log level or `tracing` filter directive of `LOCATE64_LOG` or the
+    /// seed file's `log_level` (the variable wins); `None` leaves the default
+    /// to the caller. The Server only emits events: the program that runs it
+    /// installs the subscriber and applies this.
+    pub log_level: Option<String>,
 }
 
 /// A validated base path: empty (the root) or `/a/b`, with a leading slash,
@@ -373,7 +375,6 @@ impl ServerOptions {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             seed,
             admin_password_from_env: false,
-            log: Some(Arc::new(|_: &str| {})),
             audit: Some(Arc::new(|_: &AuditRecord| {})),
             search: SearchSettings::default(),
             content: ContentSettings::default(),
@@ -387,6 +388,7 @@ impl ServerOptions {
             base_path: BasePath::default(),
             web_app: None,
             shutdown_grace: std::time::Duration::from_secs(10),
+            log_level: None,
         }
     }
 
@@ -627,30 +629,28 @@ impl Server {
         let store = store::Store::open(&options.data_dir.join("state.sqlite3"))
             .map_err(|e| StartError::Store(e.0))?;
         seed::install_indexes(&options.seed, &options.data_dir)?;
-        let log: LogSink = options
-            .log
-            .unwrap_or_else(|| Arc::new(|line: &str| eprintln!("{line}")));
         let audit: AuditSink = options.audit.unwrap_or_else(audit::stderr_sink);
         if options.header_auth.header_name().is_some() && options.trusted_proxies.is_empty() {
-            log(
+            tracing::warn!(
                 "warning: a trusted auth header is configured but no trusted proxies are, so header authentication is inert",
             );
         }
-        databases_api::sweep_tombstones(&options.data_dir, &log);
-        store.seed(&options.seed, &log)?;
+        databases_api::sweep_tombstones(&options.data_dir);
+        store.seed(&options.seed)?;
         let setup_token = if store
             .admin_has_password()
             .map_err(|e| StartError::Store(e.0))?
         {
-            log(ADMIN_ALREADY_SET);
+            // at warn: a Server run with `-q` or `log_level = "warn"` must still say how to set up the Admin
+            tracing::warn!("{ADMIN_ALREADY_SET}");
             None
         } else {
             let token = auth::random_token();
-            log(&format!("{SETUP_TOKEN_PREFIX}{token}"));
+            tracing::warn!("{SETUP_TOKEN_PREFIX}{token}");
             Some(token)
         };
         let base_path = options.base_path;
-        let acceptor = tls::acceptor(&options.tls, &options.data_dir, &log)?;
+        let acceptor = tls::acceptor(&options.tls, &options.data_dir)?;
         let oidc = options
             .oidc
             .clone()
@@ -662,22 +662,19 @@ impl Server {
             })?;
         // a few seconds at most, and only once
         let (ffmpeg, svg_renderer) = {
-            let (ffmpeg, svg, log) = (
+            let (ffmpeg, svg) = (
                 options.content.ffmpeg_path.clone(),
                 options.content.svg_renderer_path.clone(),
-                log.clone(),
             );
-            tokio::task::spawn_blocking(move || {
-                (video::probe(&ffmpeg, &log), svg::probe(&svg, &log))
-            })
-            .await
-            .map_err(|e| StartError::Io(std::io::Error::other(e.to_string())))?
+            crate::task::spawn_blocking(move || (video::probe(&ffmpeg), svg::probe(&svg)))
+                .await
+                .map_err(|e| StartError::Io(std::io::Error::other(e.to_string())))?
         };
         let state = api::AppState::new(
             store,
             setup_token,
             clock,
-            api::Sinks { log, audit },
+            audit,
             &options.search,
             &options.updates,
             api::Deployment {
@@ -725,7 +722,7 @@ impl Server {
         let scheduler = updates::spawn_scheduler(state.clone(), options.updates.scheduler_tick);
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let grace = options.shutdown_grace;
-        let task = tokio::spawn(serve::run(listener, acceptor, app, stopped));
+        let task = crate::task::spawn(serve::run(listener, acceptor, app, stopped));
         Ok(RunningServer {
             addr,
             task,

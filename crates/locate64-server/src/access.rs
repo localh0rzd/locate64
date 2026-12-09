@@ -1,6 +1,5 @@
 //! Access rules and the Rule sets they add up to (ADR-0007): per User and
 //! Database, what may be seen, and the cache of filtered views.
-use crate::LogSink;
 use crate::clock::Clock;
 use crate::store::{Store, StoreError};
 use locate64_core::{FilterError, Index, InvalidRulePath, RulePath, RuleSet};
@@ -265,7 +264,6 @@ pub struct CacheStats {
 pub struct ViewCache {
     capacity: usize,
     entries: Mutex<CacheSlots>,
-    log: LogSink,
     /// Evictions are logged at most this often (the first one at once), with
     /// the number that happened since the last report.
     log_interval: u64,
@@ -274,15 +272,9 @@ pub struct ViewCache {
 
 impl ViewCache {
     /// `log_interval` is in seconds, read from `clock`.
-    pub fn new(
-        capacity: usize,
-        log: LogSink,
-        clock: Arc<dyn Clock>,
-        log_interval: u64,
-    ) -> ViewCache {
+    pub fn new(capacity: usize, clock: Arc<dyn Clock>, log_interval: u64) -> ViewCache {
         ViewCache {
             capacity: capacity.max(1),
-            log,
             clock,
             log_interval,
             entries: Mutex::new(CacheSlots {
@@ -376,13 +368,13 @@ impl ViewCache {
             return;
         }
         e.last_logged = Some(now);
-        (self.log)(&format!(
+        tracing::info!(
             "view cache: evicted {} least recently used views since the last report; {} views ({} bytes) kept, {} evictions in total",
             e.unreported,
             e.map.len(),
             e.bytes,
             e.evictions
-        ));
+        );
         e.unreported = 0;
     }
 
@@ -395,6 +387,7 @@ impl ViewCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_log::LogCapture;
     use locate64_core::{Entry, EntryKind, IndexBuilder};
 
     fn index(version: u64) -> Arc<Index> {
@@ -416,12 +409,7 @@ mod tests {
 
     #[test]
     fn identical_rule_sets_on_one_index_version_share_a_view() {
-        let cache = ViewCache::new(
-            4,
-            Arc::new(|_: &str| {}),
-            Arc::new(crate::clock::ManualClock::new(0)),
-            0,
-        );
+        let cache = ViewCache::new(4, Arc::new(crate::clock::ManualClock::new(0)), 0);
         let i = index(1);
         let a = cache
             .view(
@@ -445,12 +433,7 @@ mod tests {
 
     #[test]
     fn the_least_recently_used_view_is_evicted_first() {
-        let cache = ViewCache::new(
-            2,
-            Arc::new(|_: &str| {}),
-            Arc::new(crate::clock::ManualClock::new(0)),
-            0,
-        );
+        let cache = ViewCache::new(2, Arc::new(crate::clock::ManualClock::new(0)), 0);
         let i = index(1);
         let a = cache.view(&i, &allow("/a")).unwrap();
         cache.view(&i, &allow("/b")).unwrap();
@@ -466,17 +449,11 @@ mod tests {
     fn logged_cache(
         capacity: usize,
         interval: u64,
-    ) -> (
-        ViewCache,
-        Arc<Mutex<Vec<String>>>,
-        Arc<crate::clock::ManualClock>,
-    ) {
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let sink = lines.clone();
-        let log: LogSink = Arc::new(move |l: &str| sink.lock().unwrap().push(l.to_string()));
+    ) -> (ViewCache, LogCapture, Arc<crate::clock::ManualClock>) {
+        let lines = LogCapture::install();
         let clock = Arc::new(crate::clock::ManualClock::new(1000));
         (
-            ViewCache::new(capacity, log, clock.clone(), interval),
+            ViewCache::new(capacity, clock.clone(), interval),
             lines,
             clock,
         )
@@ -492,16 +469,16 @@ mod tests {
             cache.view(&i, &allow(p)).unwrap();
         }
         assert_eq!(cache.evictions(), 4);
-        assert_eq!(lines.lock().unwrap().len(), 1);
-        assert!(lines.lock().unwrap()[0].contains("evicted 1 "));
+        assert_eq!(lines.lines().len(), 1);
+        assert!(lines.lines()[0].contains("evicted 1 "));
 
         // held back inside the interval, reported by a later hit once it
         // has passed
         cache.view(&i, &allow("/e")).unwrap();
-        assert_eq!(lines.lock().unwrap().len(), 1);
+        assert_eq!(lines.lines().len(), 1);
         clock.advance(MINUTE);
         cache.view(&i, &allow("/e")).unwrap();
-        let lines = lines.lock().unwrap();
+        let lines = lines.lines();
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[1].contains("evicted 3 "), "{}", lines[1]);
     }
@@ -513,12 +490,12 @@ mod tests {
         for p in ["/a", "/b", "/c"] {
             cache.view(&i, &allow(p)).unwrap();
         }
-        assert_eq!(lines.lock().unwrap().len(), 1);
+        assert_eq!(lines.lines().len(), 1);
         cache.stats();
-        assert_eq!(lines.lock().unwrap().len(), 1);
+        assert_eq!(lines.lines().len(), 1);
         clock.advance(MINUTE);
         cache.stats();
-        assert_eq!(lines.lock().unwrap().len(), 2);
+        assert_eq!(lines.lines().len(), 2);
     }
 
     #[test]
@@ -528,7 +505,7 @@ mod tests {
         for p in ["/a", "/b", "/c"] {
             cache.view(&i, &allow(p)).unwrap();
         }
-        assert_eq!(lines.lock().unwrap().len(), 2);
+        assert_eq!(lines.lines().len(), 2);
     }
 
     #[test]

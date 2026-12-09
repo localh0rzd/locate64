@@ -14,7 +14,7 @@ use locate64_gui::server::{HttpTransport, Method, Request, TokenStore, Transport
 use locate64_gui::settings::SettingsHost;
 use locate64_server::{ManualClock, Seed, Server, ServerOptions, Tls};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 struct World {
@@ -35,8 +35,7 @@ fn world() -> World {
         .build()
         .unwrap();
     let state = tempfile::tempdir().unwrap();
-    let logged: Arc<Mutex<Vec<String>>> = Arc::default();
-    let sink = logged.clone();
+    let logged = crate::test_log::LogCapture::install();
     let mut options = ServerOptions::new(
         state.path().to_path_buf(),
         Seed {
@@ -45,9 +44,6 @@ fn world() -> World {
         },
     );
     options.tls = Tls::SelfSigned;
-    options.log = Some(Arc::new(move |line: &str| {
-        sink.lock().unwrap().push(line.to_string())
-    }));
     let server = runtime
         .block_on(Server::start_with_clock(
             options,
@@ -55,8 +51,7 @@ fn world() -> World {
         ))
         .unwrap();
     let fingerprint = logged
-        .lock()
-        .unwrap()
+        .lines()
         .iter()
         .find_map(|l| l.strip_prefix("TLS certificate SHA-256 fingerprint: "))
         .map(|f| Fingerprint::parse(f.trim()).unwrap())

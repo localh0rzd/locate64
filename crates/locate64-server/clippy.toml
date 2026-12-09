@@ -1,0 +1,5 @@
+disallowed-methods = [
+    { path = "tokio::spawn", reason = "use crate::task::spawn: it carries the tracing subscriber into the task" },
+    { path = "tokio::task::spawn_blocking", reason = "use crate::task::spawn_blocking: it carries the tracing subscriber into the thread" },
+    { path = "tokio::task::JoinSet::spawn", reason = "use crate::task::spawn_in" },
+]

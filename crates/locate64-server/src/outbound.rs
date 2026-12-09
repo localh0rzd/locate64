@@ -160,7 +160,7 @@ where
     let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
         .await
         .map_err(|e| format!("HTTP handshake failed: {e}"))?;
-    tokio::spawn(async move {
+    crate::task::spawn(async move {
         let _ = connection.await;
     });
     let response = sender

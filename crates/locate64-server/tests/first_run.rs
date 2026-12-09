@@ -3,6 +3,7 @@
 use crate::common;
 
 use crate::support;
+use crate::test_log::LogCapture;
 
 use locate64_server::{
     RunningServer, SETUP_TOKEN_PREFIX, Seed, SeedDatabase, Server, ServerOptions, StartError,
@@ -10,37 +11,23 @@ use locate64_server::{
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
-/// Captures what the Server logs.
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<String>>>);
+/// The one-time setup token, when one was printed.
+fn setup_token(log: &LogCapture) -> Option<String> {
+    log.lines()
+        .iter()
+        .find_map(|l| l.split_once(SETUP_TOKEN_PREFIX))
+        .map(|(_, token)| token.trim().to_string())
+}
 
-impl Log {
-    fn sink(&self) -> Arc<dyn Fn(&str) + Send + Sync> {
-        let lines = self.0.clone();
-        Arc::new(move |l: &str| lines.lock().unwrap().push(l.to_string()))
-    }
-
-    /// The one-time setup token, when one was printed.
-    fn setup_token(&self) -> Option<String> {
-        self.0
-            .lock()
-            .unwrap()
-            .iter()
-            .find_map(|l| l.split_once(SETUP_TOKEN_PREFIX))
-            .map(|(_, token)| token.trim().to_string())
-    }
-
-    fn has_line(&self, text: &str) -> bool {
-        self.0.lock().unwrap().iter().any(|l| l == text)
-    }
+fn has_line(log: &LogCapture, text: &str) -> bool {
+    log.lines().iter().any(|l| l == text)
 }
 
 struct Running {
     server: RunningServer,
     http: reqwest::Client,
-    log: Log,
+    log: LogCapture,
 }
 
 impl Running {
@@ -119,8 +106,7 @@ fn options(data_dir: &Path, seed: Seed) -> ServerOptions {
 }
 
 async fn start(mut options: ServerOptions) -> Result<Running, StartError> {
-    let log = Log::default();
-    options.log = Some(log.sink());
+    let log = LogCapture::install();
     // these tests talk plain HTTP (a resolved seed defaults to TLS)
     options.tls = locate64_server::Tls::Off;
     let server = Server::start(options).await?;
@@ -154,7 +140,7 @@ fn sample_index(dir: &Path, name: &str, paths: &[&str]) -> PathBuf {
 async fn without_an_admin_password_a_one_time_setup_token_sets_it_exactly_once() {
     let state = tempfile::tempdir().unwrap();
     let s = start(options(state.path(), Seed::default())).await.unwrap();
-    let token = s.log.setup_token().expect("a setup token is logged");
+    let token = setup_token(&s.log).expect("a setup token is logged");
 
     // no default password exists
     assert_eq!(s.sign_in("").await.status(), 401);
@@ -182,7 +168,7 @@ async fn without_an_admin_password_a_one_time_setup_token_sets_it_exactly_once()
 async fn an_empty_password_is_refused_and_does_not_spend_the_token() {
     let state = tempfile::tempdir().unwrap();
     let s = start(options(state.path(), Seed::default())).await.unwrap();
-    let token = s.log.setup_token().unwrap();
+    let token = setup_token(&s.log).unwrap();
     assert_eq!(s.set_admin_password(&token, "").await.status(), 400);
     assert_eq!(s.set_admin_password(&token, "pw").await.status(), 204);
 }
@@ -192,11 +178,11 @@ async fn after_setup_a_restart_prints_no_token_and_keeps_the_password() {
     let state = tempfile::tempdir().unwrap();
     {
         let s = start(options(state.path(), Seed::default())).await.unwrap();
-        let token = s.log.setup_token().unwrap();
+        let token = setup_token(&s.log).unwrap();
         assert_eq!(s.set_admin_password(&token, "chosen").await.status(), 204);
     }
     let s = start(options(state.path(), Seed::default())).await.unwrap();
-    assert_eq!(s.log.setup_token(), None);
+    assert_eq!(setup_token(&s.log), None);
     assert_eq!(s.sign_in("chosen").await.status(), 200);
 }
 
@@ -205,10 +191,10 @@ async fn a_restart_before_setup_issues_a_fresh_token_and_the_old_one_stops_worki
     let state = tempfile::tempdir().unwrap();
     let old = {
         let s = start(options(state.path(), Seed::default())).await.unwrap();
-        s.log.setup_token().unwrap()
+        setup_token(&s.log).unwrap()
     };
     let s = start(options(state.path(), Seed::default())).await.unwrap();
-    let new = s.log.setup_token().unwrap();
+    let new = setup_token(&s.log).unwrap();
     assert_ne!(old, new);
     assert_eq!(s.set_admin_password(&old, "pw").await.status(), 403);
     assert_eq!(s.set_admin_password(&new, "pw").await.status(), 204);
@@ -222,12 +208,12 @@ async fn a_seeded_admin_password_needs_no_setup_step() {
         ..Seed::default()
     };
     let s = start(options(state.path(), seed)).await.unwrap();
-    assert_eq!(s.log.setup_token(), None);
+    assert_eq!(setup_token(&s.log), None);
     // `locate64 service install` reads this line to tell "nothing to wait for"
-    assert!(
-        s.log
-            .has_line("Admin password is already set; no setup step needed")
-    );
+    assert!(has_line(
+        &s.log,
+        "Admin password is already set; no setup step needed"
+    ));
     assert_eq!(s.sign_in("seeded").await.status(), 200);
     // the setup endpoint is closed
     assert_eq!(s.set_admin_password("anything", "x").await.status(), 403);
@@ -243,7 +229,7 @@ async fn an_environment_admin_password_works_without_setup_and_beats_the_seed_fi
     ]);
     let opts = ServerOptions::resolve(Some("admin_password = 'from-file'"), &vars).unwrap();
     let s = start(opts).await.unwrap();
-    assert_eq!(s.log.setup_token(), None);
+    assert_eq!(setup_token(&s.log), None);
     assert_eq!(s.sign_in("from-env").await.status(), 200);
     assert_eq!(s.sign_in("from-file").await.status(), 401);
 }
@@ -401,6 +387,20 @@ fn the_default_bind_is_loopback_port_26464() {
 }
 
 #[test]
+fn the_log_level_comes_from_the_seed_file_and_the_environment_wins() {
+    let vars = env(&[("LOCATE64_DATA_DIR", "/tmp/x".into())]);
+    assert_eq!(ServerOptions::resolve(None, &vars).unwrap().log_level, None);
+    let from_file = ServerOptions::resolve(Some("log_level = 'debug'"), &vars).unwrap();
+    assert_eq!(from_file.log_level.as_deref(), Some("debug"));
+    let vars = env(&[
+        ("LOCATE64_DATA_DIR", "/tmp/x".into()),
+        ("LOCATE64_LOG", "warn,hyper=info".into()),
+    ]);
+    let from_env = ServerOptions::resolve(Some("log_level = 'debug'"), &vars).unwrap();
+    assert_eq!(from_env.log_level.as_deref(), Some("warn,hyper=info"));
+}
+
+#[test]
 fn an_explicit_bind_keeps_its_port() {
     let vars = env(&[("LOCATE64_DATA_DIR", "/tmp/x".into())]);
     let from_file = ServerOptions::resolve(Some("bind = '0.0.0.0:8080'"), &vars).unwrap();
@@ -453,7 +453,7 @@ async fn a_server_01_state_store_is_migrated_in_place() {
         .unwrap();
     }
     let s = start(options(&data, Seed::default())).await.unwrap();
-    assert_eq!(s.log.setup_token(), None);
+    assert_eq!(setup_token(&s.log), None);
     assert_eq!(s.sign_in("old-password").await.status(), 200);
     assert_eq!(
         s.databases("old-password").await,

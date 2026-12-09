@@ -291,7 +291,7 @@ pub(crate) async fn events(
         .get("last-event-id")
         .map(|v| v.to_str().ok().and_then(|v| app.events.parse_id(v)));
     let (tx, rx) = mpsc::channel(16);
-    tokio::spawn(pump(app, user, last_id, tx, permit));
+    crate::task::spawn(pump(app, user, last_id, tx, permit));
     let mut response = Response::new(Body::from_stream(LineStream {
         rx,
         _cancel: CancelOnDrop::new(),

@@ -22,24 +22,22 @@ const MAX_OUTPUT_BYTES: usize = 16 << 20;
 #[cfg(windows)]
 #[derive(Clone)]
 struct JobLog {
-    sink: crate::LogSink,
     logged: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(windows)]
 impl JobLog {
-    fn new(sink: &crate::LogSink) -> JobLog {
+    fn new() -> JobLog {
         JobLog {
-            sink: sink.clone(),
             logged: std::sync::Arc::default(),
         }
     }
 
     fn failed(&self, why: &str) {
         if !self.logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            (self.sink)(&format!(
+            tracing::warn!(
                 "SVG renderer cannot be confined ({why}): SVG files will have no thumbnails"
-            ));
+            );
         }
     }
 }
@@ -77,12 +75,12 @@ pub(crate) struct Renderer {
 /// executable in its hidden mode; otherwise the command it names (a path,
 /// or a name searched for in `PATH`). Logs the absence, once (this runs once,
 /// at start-up).
-pub(crate) fn probe(setting: &str, log: &crate::LogSink) -> Option<Renderer> {
+pub(crate) fn probe(setting: &str) -> Option<Renderer> {
     let renderer = |program, mode| Renderer {
         program,
         mode,
         #[cfg(windows)]
-        job_log: JobLog::new(log),
+        job_log: JobLog::new(),
     };
     let found = if setting.is_empty() {
         std::env::current_exe()
@@ -92,14 +90,14 @@ pub(crate) fn probe(setting: &str, log: &crate::LogSink) -> Option<Renderer> {
         resolve(setting, std::env::var_os("PATH")).map(|program| renderer(program, None))
     };
     if found.is_none() {
-        log(&format!(
+        tracing::warn!(
             "SVG renderer not found ({}): SVG files will have no thumbnails",
             if setting.is_empty() {
                 "own executable"
             } else {
                 setting
             }
-        ));
+        );
     }
     found
 }
@@ -158,18 +156,17 @@ mod tests {
 
     #[test]
     fn an_empty_setting_means_the_own_executable_in_its_hidden_mode() {
-        let renderer = probe("", &(std::sync::Arc::new(|_: &str| {}) as crate::LogSink)).unwrap();
+        let renderer = probe("").unwrap();
         assert_eq!(renderer.program, std::env::current_exe().unwrap());
         assert_eq!(renderer.mode, Some("__svg-render"));
     }
 
     #[test]
     fn a_named_helper_takes_the_arguments_directly() {
-        let log: crate::LogSink = std::sync::Arc::new(|_: &str| {});
         // any program that exists on every OS: the test binary itself
         let exe = std::env::current_exe().unwrap();
-        let renderer = probe(exe.to_str().unwrap(), &log).unwrap();
+        let renderer = probe(exe.to_str().unwrap()).unwrap();
         assert_eq!((renderer.program, renderer.mode), (exe, None));
-        assert_eq!(probe("/nonexistent/render", &log), None);
+        assert_eq!(probe("/nonexistent/render"), None);
     }
 }

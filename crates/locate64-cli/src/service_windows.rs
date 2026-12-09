@@ -9,7 +9,7 @@
 //! data directory and the seed file (server-service/06 took that over from 07);
 //! it refuses a binary the Service account cannot run, and reads `serve.log` for the first-run output.
 use crate::cli::ServeArgs;
-use crate::serve_cmd::{StopSource, file_log, serve};
+use crate::serve_cmd::{StopSource, serve};
 use crate::service_cmd::{InstallPlan, Kept, Rendered, ServiceManager, ServiceStatus, below};
 use crate::{Cli, Failure};
 use std::os::windows::fs::MetadataExt;
@@ -1926,6 +1926,7 @@ struct RuntimeArgs {
     config: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     insecure_http: bool,
+    verbosity: crate::logging::Verbosity,
 }
 
 /// Sends `state` to the SCM (with a growing checkpoint while it stays pending).
@@ -2056,6 +2057,7 @@ pub fn run_as_service(cli: &Cli, args: &ServeArgs) -> Result<u8, Failure> {
         config: cli.config.clone(),
         data_dir: cli.data_dir.clone(),
         insecure_http: args.insecure_http,
+        verbosity: cli.verbosity(),
     });
     let mut name = wide(DEFAULT_NAME);
     let table = [
@@ -2199,16 +2201,18 @@ fn run_server(name: &str, args: &RuntimeArgs, stop: &Arc<StopSignal>) -> Result<
         args.insecure_http,
     )?;
     set_stop_hint(options.shutdown_grace);
-    let log = file_log(&log_path(&options.data_dir));
+    let log_file = log_path(&options.data_dir);
+    crate::logging::init_file(args.verbosity, options.log_level.as_deref(), &log_file)?;
     // a Service has no stderr: audit records go to serve.log with the rest
-    let audit_log = log.clone();
-    options.audit = Some(Arc::new(move |r| audit_log(&r.to_json_line())));
+    options.audit = Some(Arc::new(move |r| {
+        let _ = crate::update_cmd::append_log_line(&log_file, &r.to_json_line());
+    }));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     let started_name = name.to_string();
     let result = runtime.block_on(async {
-        serve(options, vec![stop.source()], log.clone(), |addr| {
+        serve(options, vec![stop.source()], |addr| {
             report(SERVICE_RUNNING, None);
             report_event(
                 &started_name,
@@ -2219,7 +2223,7 @@ fn run_server(name: &str, args: &RuntimeArgs, stop: &Arc<StopSignal>) -> Result<
         .await
     });
     if let Err(Failure(message)) = &result {
-        log(&format!("error: {message}"));
+        tracing::error!("error: {message}");
     }
     // an Update that outlived the grace is left behind: Indexes are replaced atomically
     runtime.shutdown_timeout(Duration::ZERO);

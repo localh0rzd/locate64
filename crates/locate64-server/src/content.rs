@@ -56,7 +56,7 @@ async fn blocking<T: Send + 'static>(
     work: impl FnOnce(&AppState) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
     let app = app.clone();
-    tokio::task::spawn_blocking(move || work(&app))
+    crate::task::spawn_blocking(move || work(&app))
         .await
         .map_err(|_| ApiError::internal())?
 }
@@ -1152,7 +1152,7 @@ impl FileStream {
         mut grant: ContentGrant,
     ) -> FileStream {
         let (tx, rx) = mpsc::channel(QUEUED_CHUNKS);
-        tokio::spawn(async move {
+        crate::task::spawn(async move {
             let mut file = tokio::fs::File::from_std(file);
             if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
                 let _ = tx.send(Err(std::io::ErrorKind::Other.into())).await;

@@ -35,7 +35,7 @@ struct World {
     scheme: &'static str,
     /// The Server's limit on the Guest's searches per minute.
     guest_searches_per_minute: u64,
-    log: Arc<Mutex<Vec<String>>>,
+    log: crate::test_log::LogCapture,
 }
 
 fn stdout(o: &Output) -> String {
@@ -96,7 +96,7 @@ impl World {
                 "https"
             },
             guest_searches_per_minute,
-            log: Arc::default(),
+            log: crate::test_log::LogCapture::install(),
         };
         let r = w.tree.path();
         std::fs::create_dir(r.join("sub")).unwrap();
@@ -127,13 +127,9 @@ impl World {
     }
 
     fn start_server(&mut self, tls: Tls, threshold: Duration, state: PathBuf, bind: &str) {
-        let log = self.log.clone();
         let options = ServerOptions {
             bind: bind.parse().unwrap(),
             tls,
-            log: Some(Arc::new(move |l: &str| {
-                log.lock().unwrap().push(l.to_string())
-            })),
             search: SearchSettings {
                 stream_threshold: threshold,
                 guest_searches_per_minute: self.guest_searches_per_minute,
@@ -188,8 +184,8 @@ impl World {
     /// The fingerprint the Server logged for its certificate.
     fn fingerprint(&self) -> String {
         const PREFIX: &str = "TLS certificate SHA-256 fingerprint: ";
-        let lines = self.log.lock().unwrap();
-        lines
+        self.log
+            .lines()
             .iter()
             .rev()
             .find_map(|l| l.strip_prefix(PREFIX).map(str::to_string))
@@ -655,12 +651,8 @@ fn the_server_is_found_under_a_base_path() {
     let mut w = World::start(Tls::Off, Duration::from_secs(3600));
     w.rt.block_on(w.server.take().unwrap().shutdown());
     let state = TempDir::new().unwrap();
-    let log = w.log.clone();
     let options = ServerOptions {
         base_path: locate64_server::BasePath::parse("/locate64").unwrap(),
-        log: Some(Arc::new(move |l: &str| {
-            log.lock().unwrap().push(l.to_string())
-        })),
         ..ServerOptions::new(
             state.path().to_path_buf(),
             Seed {

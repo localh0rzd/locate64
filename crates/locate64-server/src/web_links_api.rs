@@ -30,7 +30,7 @@ struct ListBody {
 /// `GET /api/v1/web-links`: the Admin's links, and for a User their own.
 /// The Guest gets the Admin's links whose prefix it can see.
 async fn list(State(app): Shared, viewer: Viewer) -> Result<Json<Value>, ApiError> {
-    tokio::task::spawn_blocking(move || match &viewer.principal {
+    crate::task::spawn_blocking(move || match &viewer.principal {
         Principal::User(name) => Ok(json!({
             "admin": app.store.web_links(None)?,
             "own": app.store.web_links(Some(name))?,

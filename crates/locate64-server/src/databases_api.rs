@@ -59,7 +59,7 @@ pub fn routes() -> Router<Arc<AppState>> {
 /// The Databases `user` can see, with what the User's own view of each
 /// holds. A Database that is hidden from them is absent, name included.
 async fn list_databases(State(app): Shared, user: Viewer) -> Result<Json<Value>, ApiError> {
-    tokio::task::spawn_blocking(move || {
+    crate::task::spawn_blocking(move || {
         let (databases, visibility) = app.databases_selected(user.owner(), None)?;
         let summaries = crate::exports::cached_summaries(&app, user.owner())?;
         let defs = app.store.database_definitions()?;
@@ -258,7 +258,7 @@ fn remove_if_exists(file: &std::path::Path) -> std::io::Result<()> {
 
 /// Removes the tombstones of deleted Databases left in `data_dir` (by a
 /// crash between moving a file aside and removing it), logging each.
-pub(crate) fn sweep_tombstones(data_dir: &std::path::Path, log: &crate::LogSink) {
+pub(crate) fn sweep_tombstones(data_dir: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(data_dir) else {
         return;
     };
@@ -268,8 +268,8 @@ pub(crate) fn sweep_tombstones(data_dir: &std::path::Path, log: &crate::LogSink)
             || name.ends_with(&format!(".l64.totals{TOMBSTONE_SUFFIX}"))
         {
             match std::fs::remove_file(entry.path()) {
-                Ok(()) => log(&format!("removed leftover {name} of a deleted Database")),
-                Err(e) => log(&format!("cannot remove leftover {name}: {e}")),
+                Ok(()) => tracing::info!("removed leftover {name} of a deleted Database"),
+                Err(e) => tracing::warn!("cannot remove leftover {name}: {e}"),
             }
         }
     }
@@ -404,7 +404,7 @@ async fn delete_database(
             Ok(()) => moved.push((file, tomb)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => {
-                undo_moves(&moved, &app.log);
+                undo_moves(&moved);
                 return Err(ApiError::internal());
             }
         }
@@ -413,37 +413,37 @@ async fn delete_database(
         Ok(true) => {}
         Ok(false) => {
             // deleted by someone else meanwhile: the files are no one's
-            discard(&moved, &app.log);
+            discard(&moved);
             return Err(ApiError::not_found());
         }
         Err(e) => {
-            undo_moves(&moved, &app.log);
+            undo_moves(&moved);
             return Err(e.into());
         }
     }
-    discard(&moved, &app.log);
+    discard(&moved);
     app.exports.forget_database(&name).await;
     app.reconcile_schedules();
     app.audit_record(admin.record(&app, "database.delete", &name));
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn undo_moves(moved: &[(PathBuf, PathBuf)], log: &crate::LogSink) {
+fn undo_moves(moved: &[(PathBuf, PathBuf)]) {
     for (file, tomb) in moved {
         if let Err(e) = std::fs::rename(tomb, file) {
-            log(&format!(
+            tracing::warn!(
                 "cannot restore {} from {}: {e}",
                 file.display(),
                 tomb.display()
-            ));
+            );
         }
     }
 }
 
-fn discard(moved: &[(PathBuf, PathBuf)], log: &crate::LogSink) {
+fn discard(moved: &[(PathBuf, PathBuf)]) {
     for (_, tomb) in moved {
         if let Err(e) = std::fs::remove_file(tomb) {
-            log(&format!("cannot remove {}: {e}", tomb.display()));
+            tracing::warn!("cannot remove {}: {e}", tomb.display());
         }
     }
 }

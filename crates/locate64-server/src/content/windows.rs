@@ -276,7 +276,7 @@ fn disk_name(handle: &OwnedHandle) -> Option<String> {
         // closed, so say why once
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
-            eprintln!(
+            tracing::warn!(
                 "warning: content: this file system cannot give normalized file names                  (status {status:#x}); its files cannot be served"
             );
         });

@@ -1347,7 +1347,6 @@ async fn the_environment_and_the_seed_file_state_guest_access_and_the_server_nam
     o.bind = "127.0.0.1:0".parse().unwrap();
     o.web_app = None;
     o.tls = locate64_server::Tls::Off;
-    o.log = Some(Arc::new(|_: &str| {}));
     o.audit = Some(Arc::new(|_: &AuditRecord| {}));
     let server = Server::start(o).await.unwrap();
     let support::ApiTokens { admin, .. } = support::api_tokens_without_sign_in(state.path(), &[]);

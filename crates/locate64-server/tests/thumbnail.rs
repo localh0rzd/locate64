@@ -535,23 +535,18 @@ async fn a_video_yields_a_thumbnail_when_ffmpeg_is_present() {
 /// A Server whose log lines are collected.
 async fn harness_logging(
     configure: impl FnOnce(&mut ContentSettings),
-) -> (Harness, Arc<std::sync::Mutex<Vec<String>>>) {
-    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = lines.clone();
+) -> (Harness, crate::test_log::LogCapture) {
+    let lines = crate::test_log::LogCapture::install();
     let h = harness_full(|o| {
-        o.log = Some(Arc::new(move |l: &str| {
-            sink.lock().unwrap().push(l.to_string())
-        }));
         configure(&mut o.content);
     })
     .await;
     (h, lines)
 }
 
-fn ffmpeg_lines(lines: &Arc<std::sync::Mutex<Vec<String>>>) -> usize {
+fn ffmpeg_lines(lines: &crate::test_log::LogCapture) -> usize {
     lines
-        .lock()
-        .unwrap()
+        .lines()
         .iter()
         .filter(|l| l.contains("ffmpeg"))
         .count()
@@ -567,7 +562,7 @@ async fn without_ffmpeg_a_video_has_no_thumbnail_and_start_up_logs_it_once() {
         assert_eq!(a.status, 204);
         assert!(a.body.is_empty());
     }
-    assert_eq!(ffmpeg_lines(&lines), 1, "{:?}", lines.lock().unwrap());
+    assert_eq!(ffmpeg_lines(&lines), 1, "{:?}", lines.lines());
     // images are unaffected
     assert_eq!(h.thumb("photo.png", 128).await.status, 200);
 }
@@ -578,7 +573,7 @@ async fn a_present_ffmpeg_is_logged_with_its_path_once_at_start_up() {
     let dir = tempfile::tempdir().unwrap();
     let fake = fake_ffmpeg(dir.path(), "exit 1");
     let (_h, lines) = harness_logging(|c| c.ffmpeg_path = fake.clone()).await;
-    let lines = lines.lock().unwrap();
+    let lines = lines.lines();
     let found: Vec<_> = lines
         .iter()
         .filter(|l| l.contains("ffmpeg found"))
@@ -795,12 +790,11 @@ async fn without_the_svg_renderer_an_svg_has_no_thumbnail_and_start_up_logs_it_o
         assert_eq!(h.thumb("logo.svg", 128).await.status, 204);
     }
     let logged = lines
-        .lock()
-        .unwrap()
+        .lines()
         .iter()
         .filter(|l| l.contains("SVG renderer"))
         .count();
-    assert_eq!(logged, 1, "{:?}", lines.lock().unwrap());
+    assert_eq!(logged, 1, "{:?}", lines.lines());
     assert_eq!(h.thumb("photo.png", 128).await.status, 200);
 }
 

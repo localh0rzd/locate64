@@ -34,7 +34,7 @@ struct Harness {
     /// Requests that reached the Export cache.
     requests: Arc<AtomicUsize>,
     /// What the Server logged.
-    log: Arc<std::sync::Mutex<Vec<String>>>,
+    log: crate::test_log::LogCapture,
 }
 
 fn tree() -> Vec<locate64_core::Entry> {
@@ -191,7 +191,7 @@ async fn harness_with(mut search: SearchSettings) -> Harness {
         whole,
         builds,
         requests,
-        log: Arc::default(),
+        log: crate::test_log::LogCapture::install(),
     }
 }
 
@@ -819,13 +819,10 @@ async fn start_scanned(
     state: &std::path::Path,
     fixtures: &std::path::Path,
     search: SearchSettings,
-    log: Arc<std::sync::Mutex<Vec<String>>>,
+    _log: crate::test_log::LogCapture,
 ) -> locate64_server::RunningServer {
     let mut options = ServerOptions::new(state.to_path_buf(), scanned_seed(fixtures));
     options.search = search;
-    options.log = Some(Arc::new(move |line: &str| {
-        log.lock().unwrap().push(line.to_string())
-    }));
     Server::start(options).await.unwrap()
 }
 
@@ -843,7 +840,7 @@ async fn scanned_harness(search: SearchSettings) -> Scanned {
 /// files of an earlier Server, see [`Scanned::into_fixtures`]).
 async fn scanned_harness_in(fixtures: tempfile::TempDir, search: SearchSettings) -> Scanned {
     let state = tempfile::tempdir().unwrap();
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = crate::test_log::LogCapture::install();
     let server = start_scanned(state.path(), fixtures.path(), search, log.clone()).await;
     let support::ApiTokens {
         admin,
@@ -909,7 +906,7 @@ impl Scanned {
             ..
         } = h;
         _server.shutdown().await;
-        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = crate::test_log::LogCapture::install();
         let server = start_scanned(&state_dir, &fixtures_dir, search, log.clone()).await;
         Scanned {
             h: Harness {
@@ -950,8 +947,7 @@ impl Harness {
         let collected = format!("Export cache: Update of `{database}`");
         let lines = || {
             self.log
-                .lock()
-                .unwrap()
+                .lines()
                 .iter()
                 .filter(|l| l.starts_with(&collected))
                 .count()
@@ -1351,12 +1347,11 @@ async fn without_a_versions_file_the_order_is_rebuilt_from_the_sets_and_nothing_
     .await;
     assert!(
         h.log
-            .lock()
-            .unwrap()
+            .lines()
             .iter()
             .any(|l| l.contains("rebuilt the order")),
         "{:?}",
-        h.log.lock().unwrap()
+        h.log.lines()
     );
     // an Update of another Database collects: the retained list is intact
     h.update_db("other", "x.dat", 1).await;
@@ -1409,8 +1404,7 @@ async fn at_start_only_set_files_count_and_only_a_file_that_was_read_and_is_dama
     assert!(unreadable.is_dir(), "a file that cannot be read stays");
     assert!(
         h.log
-            .lock()
-            .unwrap()
+            .lines()
             .iter()
             .any(|l| l.contains("cannot read the retained Chunk list")),
     );
@@ -1435,8 +1429,7 @@ async fn an_update_still_saves_the_versions_when_the_chunk_store_cannot_be_opene
     assert_eq!(versions["other"].as_array().unwrap().len(), 1, "{versions}");
     assert!(
         h.log
-            .lock()
-            .unwrap()
+            .lines()
             .iter()
             .any(|l| l.contains("cannot open the Chunk store")),
     );

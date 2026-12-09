@@ -600,14 +600,12 @@ fn a_blank_trusted_header_means_off() {
 #[tokio::test]
 async fn a_header_without_trusted_proxies_is_warned_about_at_start() {
     let state = tempfile::tempdir().unwrap();
-    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let sink = lines.clone();
+    let lines = crate::test_log::LogCapture::install();
     let _server = Server::start(ServerOptions {
         header_auth: HeaderAuth::new(Some(HEADER), false).unwrap(),
-        log: Some(Arc::new(move |l: &str| sink.lock().unwrap().push(l.into()))),
         ..ServerOptions::new(state.path().to_path_buf(), Seed::default())
     })
     .await
     .unwrap();
-    assert!(lines.lock().unwrap().iter().any(|l| l.contains("inert")));
+    assert!(lines.lines().iter().any(|l| l.contains("inert")));
 }

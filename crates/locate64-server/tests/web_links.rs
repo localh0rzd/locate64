@@ -115,7 +115,7 @@ async fn start(state: &Path, seed: Seed, stream: bool) -> Harness {
     let kid = support::api_token_for(&http, &base, "kid", "kidpw", "t").await;
     let pal = support::api_token_for(&http, &base, "pal", "palpw", "t").await;
     Harness {
-        server: server,
+        server,
         http,
         base,
         admin,

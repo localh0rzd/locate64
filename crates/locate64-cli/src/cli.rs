@@ -16,8 +16,23 @@ pub struct Cli {
     /// (default: <data dir>/locate64/server)
     #[arg(long, global = true, value_name = "DIR")]
     pub data_dir: Option<PathBuf>,
+    /// Show debug events (twice: trace, with the dependencies' own)
+    #[arg(short = 'v', long, global = true, action = clap::ArgAction::Count, conflicts_with = "quiet")]
+    pub verbose: u8,
+    /// Show only warnings and errors
+    #[arg(short = 'q', long, global = true)]
+    pub quiet: bool,
     #[command(subcommand)]
     pub command: Command,
+}
+
+impl Cli {
+    pub fn verbosity(&self) -> crate::logging::Verbosity {
+        crate::logging::Verbosity {
+            verbose: self.verbose,
+            quiet: self.quiet,
+        }
+    }
 }
 
 #[derive(Subcommand)]

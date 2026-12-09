@@ -1,11 +1,10 @@
 //! `locate64 serve`: runs the Server until it is killed.
 use crate::Failure;
 use crate::cli::{Cli, ServeArgs};
-use locate64_server::{LogSink, Server, ServerOptions, Tls};
+use locate64_server::{Server, ServerOptions, Tls};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
 
 /// The Server's settings from `--config` (seed file), the `LOCATE64_*`
 /// environment and `--data-dir`; shared with `healthcheck`.
@@ -83,14 +82,14 @@ pub fn run(cli: &Cli, args: &ServeArgs) -> Result<u8, Failure> {
         cli.data_dir.clone(),
         args.insecure_http,
     )?;
+    crate::logging::init(cli.verbosity(), options.log_level.as_deref())?;
     // Before any thread, Root or socket exists.
     crate::privdrop::drop_if_requested(&options.data_dir)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     // The stop sources are built inside the runtime: registering SIGTERM needs a reactor.
-    let result = runtime
-        .block_on(async { serve(options, default_stop_sources(), stderr_log(), |_| {}).await });
+    let result = runtime.block_on(async { serve(options, default_stop_sources(), |_| {}).await });
     // Dropping the runtime would wait for blocking work, such as an Update
     // that outlived the shutdown grace. Indexes are replaced atomically, so
     // leaving that work behind at exit is safe.
@@ -101,45 +100,22 @@ pub fn run(cli: &Cli, args: &ServeArgs) -> Result<u8, Failure> {
 /// A way to ask `serve` to stop: resolves when a stop is requested.
 pub type StopSource = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// The Server's operational log (listening address, setup token, shutdown
-/// messages): one line per call. The default is stderr.
-pub fn stderr_log() -> LogSink {
-    Arc::new(|line: &str| eprintln!("{line}"))
-}
-
-/// A log sink that appends each line to `path` in the format of `update.log`
-/// (UTC time, newlines flattened), creating the parent directory.
-#[cfg_attr(
-    not(any(test, windows)),
-    expect(dead_code, reason = "only the Windows Service logs to a file")
-)]
-pub fn file_log(path: &Path) -> LogSink {
-    let path = path.to_path_buf();
-    Arc::new(move |line: &str| {
-        let _ = crate::update_cmd::append_log_line(&path, line);
-    })
-}
-
 /// Runs the Server until any of `stops` resolves, then shuts it down
-/// gracefully. All operational messages go to `log`. `on_started` is called
-/// with the bound address once `Server::start` has succeeded (before the wait).
+/// gracefully. Its events go to the `tracing` subscriber of the caller.
+/// `on_started` is called with the bound address once `Server::start` has
+/// succeeded (before the wait).
 /// An empty `stops` stops at once; a source that panics counts as a stop.
 pub async fn serve(
-    mut options: ServerOptions,
+    options: ServerOptions,
     stops: Vec<StopSource>,
-    log: LogSink,
     on_started: impl FnOnce(std::net::SocketAddr),
 ) -> Result<u8, Failure> {
     let scheme = scheme(&options.tls);
-    options.log = Some(log.clone());
     let server = Server::start(options).await?;
     on_started(server.addr());
-    log(&format!(
-        "locate64 server listening on {scheme}://{}",
-        server.addr()
-    ));
+    tracing::info!("locate64 server listening on {scheme}://{}", server.addr());
     wait_for_stop(stops).await;
-    log("locate64 server shutting down");
+    tracing::info!("locate64 server shutting down");
     server.shutdown().await;
     Ok(0)
 }
@@ -176,6 +152,7 @@ pub fn default_stop_sources() -> Vec<StopSource> {
 mod tests {
     use super::*;
     use locate64_server::Seed;
+    use tracing::instrument::WithSubscriber;
 
     fn options(dir: &Path) -> ServerOptions {
         ServerOptions::new(dir.to_path_buf(), Seed::default())
@@ -191,42 +168,40 @@ mod tests {
     #[test]
     fn an_injected_source_stops_serve_gracefully() {
         let dir = tempfile::TempDir::new().unwrap();
-        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let sink: LogSink = {
-            let lines = lines.clone();
-            Arc::new(move |l: &str| lines.lock().unwrap().push(l.to_string()))
-        };
+        let buffer = crate::logging::capture::Buffer::default();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let never: StopSource = Box::pin(std::future::pending());
         let injected: StopSource = Box::pin(async move {
             let _ = stopped.await;
         });
-        let code = runtime().block_on(async {
-            let (started_tx, started) = tokio::sync::oneshot::channel();
-            let task = tokio::spawn(serve(
-                options(dir.path()),
-                vec![never, injected],
-                sink,
-                move |addr| {
-                    let _ = started_tx.send(addr);
-                },
-            ));
-            tokio::time::timeout(std::time::Duration::from_secs(10), started)
-                .await
-                .expect("serve did not start")
-                .unwrap();
-            assert!(!task.is_finished(), "serve stopped without a request");
-            stop.send(()).unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(10), task)
-                .await
-                .expect("serve did not stop")
-                .unwrap()
+        let code = tracing::subscriber::with_default(buffer.subscriber(), || {
+            runtime().block_on(async {
+                let (started_tx, started) = tokio::sync::oneshot::channel();
+                let task = tokio::spawn(WithSubscriber::with_current_subscriber(serve(
+                    options(dir.path()),
+                    vec![never, injected],
+                    move |addr| {
+                        let _ = started_tx.send(addr);
+                    },
+                )));
+                tokio::time::timeout(std::time::Duration::from_secs(10), started)
+                    .await
+                    .expect("serve did not start")
+                    .unwrap();
+                assert!(!task.is_finished(), "serve stopped without a request");
+                stop.send(()).unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(10), task)
+                    .await
+                    .expect("serve did not stop")
+                    .unwrap()
+            })
         });
         assert_eq!(code.map_err(|e| e.0).unwrap(), 0);
-        let lines = lines.lock().unwrap();
+        let text = buffer.text();
+        let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines.last().unwrap(),
-            "locate64 server shutting down",
+            &"locate64 server shutting down",
             "{lines:?}"
         );
         assert!(
@@ -238,21 +213,26 @@ mod tests {
     }
 
     #[test]
-    fn the_log_sink_can_point_at_a_file_with_the_setup_token_in_it() {
+    fn the_log_can_point_at_a_file_with_the_setup_token_in_it() {
         let dir = tempfile::TempDir::new().unwrap();
         let log_path = dir.path().join("serve.log");
-        // The line is not on stderr because `serve` replaces `options.log` in-process.
-        let sink = file_log(&log_path);
+        let file = crate::logging::subscriber(
+            crate::logging::filter(Default::default(), None)
+                .map_err(|f| f.0)
+                .unwrap(),
+            false,
+            crate::logging::FileLog(log_path.clone()),
+        );
         let ready: StopSource = Box::pin(async {});
-        let code = runtime()
-            .block_on(serve(
+        let code = tracing::subscriber::with_default(file, || {
+            runtime().block_on(serve(
                 options(&dir.path().join("data")),
                 vec![ready],
-                sink,
                 |_| {},
             ))
-            .map_err(|e| e.0)
-            .unwrap();
+        })
+        .map_err(|e| e.0)
+        .unwrap();
         assert_eq!(code, 0);
         let text = std::fs::read_to_string(&log_path).unwrap();
         assert!(text.contains("Admin setup token (one-time): "), "{text}");

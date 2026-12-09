@@ -2,6 +2,7 @@
 //! It has no matching logic; flags are translated into Query text.
 mod cli;
 mod healthcheck_cmd;
+mod logging;
 mod output;
 mod privdrop;
 mod query_text;
@@ -107,6 +108,15 @@ fn main() -> ExitCode {
     // before anything else: the Server re-runs this executable as its SVG renderer
     locate64_server::svg_render::run_if_requested();
     let cli = Cli::parse();
+    if !matches!(cli.command, Command::Serve(_)) {
+        // `serve` reads `log_level` from its seed file first, so it installs its own
+        if let Err(Failure(message)) =
+            logging::init(cli.verbosity(), logging::configured_from_env().as_deref())
+        {
+            eprintln!("error: {message}");
+            return ExitCode::from(EXIT_ERROR);
+        }
+    }
     let result = match &cli.command {
         // the Server's `--config` is its optional seed file, not the local config
         Command::Serve(args) => serve_cmd::run(&cli, args),

@@ -2,7 +2,7 @@
 //! graceful shutdown.
 use axum::Router;
 use axum::extract::ConnectInfo;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
 use std::time::Duration;
@@ -34,7 +34,7 @@ pub async fn run(
                     let app = app.clone().layer(axum::Extension(ConnectInfo(peer)));
                     let acceptor = acceptor.clone();
                     let shutdown = shutdown.clone();
-                    connections.spawn(async move {
+                    crate::task::spawn_in(&mut connections, async move {
                         match acceptor {
                             None => {
                                 serve_connection(stream, app, shutdown, Protocols::Http1Only).await
@@ -94,7 +94,7 @@ async fn serve_connection<I>(
             }
         }
         Protocols::Negotiated => {
-            let builder = auto::Builder::new(TokioExecutor::new());
+            let builder = auto::Builder::new(crate::task::Executor);
             let connection = builder.serve_connection_with_upgrades(io, service);
             tokio::pin!(connection);
             tokio::select! {

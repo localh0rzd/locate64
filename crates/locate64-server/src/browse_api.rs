@@ -62,7 +62,7 @@ fn has_dot_segment(path: &str) -> bool {
     path.split(is_sep).any(|s| s == "." || s == "..")
 }
 
-fn list(path: &Path, log: &crate::LogSink) -> Result<Listing, ApiError> {
+fn list(path: &Path) -> Result<Listing, ApiError> {
     use std::io::ErrorKind;
     let map = |e: std::io::Error| match e.kind() {
         // a file in the middle of the path, or a name the OS cannot hold
@@ -71,7 +71,7 @@ fn list(path: &Path, log: &crate::LogSink) -> Result<Listing, ApiError> {
         }
         ErrorKind::PermissionDenied => ApiError::new(StatusCode::FORBIDDEN, "permission_denied"),
         _ => {
-            log(&format!("browse {}: {e}", path.display()));
+            tracing::warn!("browse {}: {e}", path.display());
             ApiError::internal()
         }
     };
@@ -124,8 +124,8 @@ async fn browse(
     let result = if path.is_empty() || !p.is_absolute() || has_dot_segment(&path) {
         Err(ApiError::invalid_request())
     } else {
-        let (owned, log) = (p.to_path_buf(), app.log.clone());
-        tokio::task::spawn_blocking(move || list(&owned, &log))
+        let owned = p.to_path_buf();
+        crate::task::spawn_blocking(move || list(&owned))
             .await
             .map_err(|_| ApiError::internal())?
     };

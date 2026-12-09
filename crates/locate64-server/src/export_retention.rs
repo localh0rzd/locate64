@@ -120,7 +120,7 @@ impl Retention {
     ///   rebuilt from the sets (oldest file first), and the next Update trims
     ///   it.
     /// - With one, a set of a version not among its Database's is deleted.
-    pub fn load(&self, log: &dyn Fn(&str)) -> Loaded {
+    pub fn load(&self) -> Loaded {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return Loaded::default();
         };
@@ -128,13 +128,13 @@ impl Retention {
             Ok(bytes) => match serde_json::from_slice(&bytes) {
                 Ok(v) => Some(v),
                 Err(e) => {
-                    log(&format!("Export cache: {VERSIONS_FILE} is damaged ({e})"));
+                    tracing::warn!("Export cache: {VERSIONS_FILE} is damaged ({e})");
                     None
                 }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
-                log(&format!("Export cache: cannot read {VERSIONS_FILE}: {e}"));
+                tracing::warn!("Export cache: cannot read {VERSIONS_FILE}: {e}");
                 None
             }
         };
@@ -155,9 +155,7 @@ impl Retention {
             let bytes = match std::fs::read(&path) {
                 Ok(bytes) => bytes,
                 Err(e) => {
-                    log(&format!(
-                        "Export cache: cannot read the retained Chunk list {name}: {e}"
-                    ));
+                    tracing::warn!("Export cache: cannot read the retained Chunk list {name}: {e}");
                     continue;
                 }
             };
@@ -167,9 +165,9 @@ impl Retention {
                     found.push((modified, path, set));
                 }
                 None => {
-                    log(&format!(
+                    tracing::warn!(
                         "Export cache: the retained Chunk list {name} is damaged; removed it"
-                    ));
+                    );
                     let _ = std::fs::remove_file(&path);
                 }
             }
@@ -185,11 +183,11 @@ impl Retention {
                 }
             }
             if !found.is_empty() {
-                log(&format!(
+                tracing::info!(
                     "Export cache: rebuilt the order of the Index versions of {} Databases from {} retained Chunk lists",
                     order.len(),
                     found.len()
-                ));
+                );
             }
             order
         });

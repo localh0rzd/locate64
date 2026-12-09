@@ -391,7 +391,7 @@ pub(crate) async fn run_limited<T: Send + 'static>(
     let flag = started.clone();
     let run = async {
         let permit = permits.acquire_owned().await.map_err(|_| Limited::Failed)?;
-        tokio::task::spawn_blocking(move || {
+        crate::task::spawn_blocking(move || {
             let _permit = permit;
             flag.store(true, Ordering::SeqCst);
             job()
@@ -489,7 +489,7 @@ mod tests {
     async fn a_second_job_waits_for_the_permit() {
         let permits = Arc::new(Semaphore::new(1));
         let (release, hold) = mpsc::channel::<()>();
-        let first = tokio::spawn(run_limited(
+        let first = crate::task::spawn(run_limited(
             permits.clone(),
             Duration::from_secs(60),
             move || {
@@ -501,7 +501,8 @@ mod tests {
         while permits.available_permits() != 0 {
             tokio::task::yield_now().await;
         }
-        let second = tokio::spawn(run_limited(permits.clone(), Duration::from_secs(60), || 2));
+        let second =
+            crate::task::spawn(run_limited(permits.clone(), Duration::from_secs(60), || 2));
         let mut second = Box::pin(second);
         assert!(
             tokio::time::timeout(Duration::from_millis(100), &mut second)

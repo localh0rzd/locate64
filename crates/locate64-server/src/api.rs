@@ -55,7 +55,6 @@ pub struct AppState {
     before_stream_scan: Option<crate::SearchHook>,
     /// The one-time token that sets the Admin's password; present until used.
     setup_token: Mutex<Option<String>>,
-    pub(crate) log: crate::LogSink,
     audit: crate::AuditSink,
     throttles: crate::audit::Throttles,
     pub(crate) updates: crate::updates::Updates,
@@ -115,12 +114,6 @@ impl SearchTokens {
             false
         });
     }
-}
-
-/// Where the Server writes its operational log and its audit records.
-pub struct Sinks {
-    pub log: crate::LogSink,
-    pub audit: crate::AuditSink,
 }
 
 /// What keeps overwriting a setting on every start.
@@ -357,14 +350,12 @@ impl AppState {
         store: Store,
         setup_token: Option<String>,
         clock: Arc<dyn Clock>,
-        sinks: Sinks,
+        audit: crate::AuditSink,
         settings: &crate::SearchSettings,
         updates: &crate::UpdateSettings,
         deployment: Deployment,
     ) -> Arc<AppState> {
-        let Sinks { log, audit } = sinks;
         let data_dir = deployment.data_dir.clone();
-        let export_log = log.clone();
         let thumbnails = crate::thumbnails::Thumbnails::new(
             &data_dir,
             &deployment.content,
@@ -377,13 +368,7 @@ impl AppState {
             clock: clock.clone(),
             sign_in_limiter: SignInLimiter::default(),
             loaded: Mutex::new(None),
-            views: ViewCache::new(
-                settings.view_cache_views,
-                log.clone(),
-                clock.clone(),
-                CACHE_LOG_INTERVAL,
-            ),
-            log,
+            views: ViewCache::new(settings.view_cache_views, clock.clone(), CACHE_LOG_INTERVAL),
             audit,
             throttles: Default::default(),
             results: ResultStore::new(settings.result_ttl, settings.max_stored_hits),
@@ -409,7 +394,6 @@ impl AppState {
                 &deployment.data_dir,
                 settings.into(),
                 crate::exports::ExportEnv {
-                    log: export_log,
                     clock: clock.clone(),
                     log_interval: CACHE_LOG_INTERVAL,
                 },
@@ -912,7 +896,7 @@ async fn sign_in(
         })?;
     let store_app = app.clone();
     let tried = body.username.clone();
-    let user = tokio::task::spawn_blocking(move || {
+    let user = crate::task::spawn_blocking(move || {
         store_app
             .store
             .verify_password(&body.username, &body.password)
@@ -1092,7 +1076,7 @@ async fn set_admin_password(
     // From here on the token is spent; give it back if the write fails.
     let restore = |app: &AppState| *app.setup_token.lock().unwrap() = Some(body.token.clone());
     let password = body.password.clone();
-    let hash = tokio::task::spawn_blocking(move || crate::store::hash_password(&password))
+    let hash = crate::task::spawn_blocking(move || crate::store::hash_password(&password))
         .await
         .ok()
         .and_then(Result::ok);
@@ -1163,7 +1147,7 @@ struct NewUser {
 }
 
 async fn hash_in_background(password: String) -> Result<String, ApiError> {
-    tokio::task::spawn_blocking(move || crate::store::hash_password(&password))
+    crate::task::spawn_blocking(move || crate::store::hash_password(&password))
         .await
         .map_err(|_| ApiError::internal())?
         .map_err(|_| ApiError::internal())
@@ -1487,7 +1471,7 @@ async fn server_info(
 ) -> Result<Json<Value>, ApiError> {
     let guest_access = app.store.guest_access()?;
     let guest_has_access = guest_access
-        && tokio::task::spawn_blocking({
+        && crate::task::spawn_blocking({
             let app = app.clone();
             move || -> Result<bool, ApiError> {
                 let names = app.store.database_names()?;
@@ -1580,7 +1564,7 @@ async fn effective_rules_of_viewer(
     owner: Principal,
     database: Option<String>,
 ) -> Result<Json<Value>, ApiError> {
-    tokio::task::spawn_blocking(move || {
+    crate::task::spawn_blocking(move || {
         let (_, names) = app.databases()?;
         let visible = app.visibility_of(owner.owner(), &names)?;
         if let Some(o) = database.as_deref()
@@ -1686,7 +1670,7 @@ async fn effective_rules_of(
     owner: Principal,
     database: Option<String>,
 ) -> Result<Json<Value>, ApiError> {
-    tokio::task::spawn_blocking(move || preview(&app, owner.owner(), database.as_deref()))
+    crate::task::spawn_blocking(move || preview(&app, owner.owner(), database.as_deref()))
         .await
         .map_err(|_| ApiError::internal())?
         .map(Json)
@@ -1838,7 +1822,7 @@ async fn search(
         let app = app.clone();
         let owner = user.owner().to_string();
         let req = req.clone();
-        tokio::task::spawn_blocking(move || prepare(&app, &owner, &req))
+        crate::task::spawn_blocking(move || prepare(&app, &owner, &req))
             .await
             .map_err(|_| ApiError::internal())??
     };
@@ -1854,7 +1838,7 @@ async fn search(
             let (app, prepared, slot) = (app.clone(), prepared.clone(), slot.clone());
             let owner = user.owner().to_string();
             let token = paged_cancel.token();
-            tokio::task::spawn_blocking(move || {
+            crate::task::spawn_blocking(move || {
                 let _slot = slot;
                 if let Some(hook) = &app.before_paged_scan {
                     (hook.0)(&token);
@@ -1933,7 +1917,7 @@ fn stream_response(
     // the Guest's stream slot is also held by the body, so a stream whose
     // evaluation is done but whose lines are unread is still open
     let held = guest.clone();
-    tokio::task::spawn_blocking(move || {
+    crate::task::spawn_blocking(move || {
         let _permits = (running, guest);
         run_stream(
             &app,
@@ -2028,7 +2012,7 @@ async fn search_page(
     axum::extract::Query(params): axum::extract::Query<PageParams>,
 ) -> Result<Json<Value>, ApiError> {
     let offset = params.offset.unwrap_or(0);
-    tokio::task::spawn_blocking(move || {
+    crate::task::spawn_blocking(move || {
         let result = app
             .results
             .get(&id, user.owner(), app.clock.now())
@@ -2195,10 +2179,7 @@ mod tests {
             store,
             None,
             Arc::new(crate::SystemClock),
-            Sinks {
-                log: Arc::new(|_: &str| {}),
-                audit: Arc::new(|_: &AuditRecord| {}),
-            },
+            Arc::new(|_: &AuditRecord| {}),
             &crate::SearchSettings::default(),
             &crate::UpdateSettings::default(),
             Deployment {
@@ -2267,7 +2248,7 @@ mod tests {
         let app = app_for_test(store, &dir);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let task = tokio::spawn(async move {
+        let task = crate::task::spawn(async move {
             let _ = axum::serve(
                 listener,
                 router(app).into_make_service_with_connect_info::<SocketAddr>(),

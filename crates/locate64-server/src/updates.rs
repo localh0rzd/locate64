@@ -329,9 +329,9 @@ impl AppState {
             .insert(name.to_string(), stop.clone());
         let app = self.clone();
         let name = name.to_string();
-        tokio::spawn(
-            async move { run_update(app, name, trigger, requester, reservation, stop).await },
-        );
+        crate::task::spawn(async move {
+            run_update(app, name, trigger, requester, reservation, stop).await
+        });
         Ok(Phase::Queued)
     }
 
@@ -391,7 +391,7 @@ impl AppState {
             Ok(defs) => self
                 .updates
                 .reconcile_schedules(&defs, self.clock.now(), last_update_of),
-            Err(e) => (self.log)(&format!("scheduler: cannot read the schedules: {}", e.0)),
+            Err(e) => tracing::warn!("scheduler: cannot read the schedules: {}", e.0),
         }
     }
 
@@ -409,7 +409,7 @@ impl AppState {
                 // through, off the tick so other Databases start on time
                 Err(TriggerError::Reserved(Phase::Finishing)) => {
                     let app = self.clone();
-                    tokio::spawn(async move {
+                    crate::task::spawn(async move {
                         let result = app
                             .trigger_update_when_free(&name, Trigger::Schedule, requester())
                             .await;
@@ -424,13 +424,12 @@ impl AppState {
     fn log_scheduled_outcome(&self, name: &str, result: Result<Phase, TriggerError>) {
         match result {
             Ok(_) | Err(TriggerError::UnknownDatabase) => {}
-            Err(TriggerError::Reserved(_)) => (self.log)(&format!(
-                "scheduled update of `{name}` skipped: one is already in progress"
-            )),
-            Err(TriggerError::Store(e)) => (self.log)(&format!(
-                "scheduled update of `{name}` not started: {}",
-                e.0
-            )),
+            Err(TriggerError::Reserved(_)) => {
+                tracing::info!("scheduled update of `{name}` skipped: one is already in progress")
+            }
+            Err(TriggerError::Store(e)) => {
+                tracing::warn!("scheduled update of `{name}` not started: {}", e.0)
+            }
         }
     }
 }
@@ -465,7 +464,7 @@ async fn run_update(
     let result = if removed_from_queue {
         Err(ScanStop::Cancelled)
     } else {
-        (app.log)(&format!("update of `{name}` started ({})", trigger.name()));
+        tracing::info!("update of `{name}` started ({})", trigger.name());
         app.audit_record(
             app.record_by(&requester, "update.start", &name)
                 .detail(format!("trigger: {}", trigger.name())),
@@ -484,7 +483,7 @@ async fn run_update(
             let app = app.clone();
             let name = name.clone();
             let stop = stop.clone();
-            tokio::task::spawn_blocking(move || scan(&app, &name, stop.flag()))
+            crate::task::spawn_blocking(move || scan(&app, &name, stop.flag()))
         };
         worker
             .await
@@ -515,14 +514,14 @@ async fn run_update(
                 "{entries} entries, {error_count} unreadable paths, {excluded_dirs} excluded directories, {} ms",
                 record.duration_ms
             );
-            (app.log)(&format!("update of `{name}` finished: {text}"));
+            tracing::info!("update of `{name}` finished: {text}");
             app.audit_record(
                 app.record_by(&requester, "update.finish", &name)
                     .detail(text),
             );
         }
         UpdateOutcome::Failed { why } => {
-            (app.log)(&format!("update of `{name}` failed: {why}"));
+            tracing::warn!("update of `{name}` failed: {why}");
             app.audit_record(
                 app.record_by(&requester, "update.fail", &name)
                     .outcome(Outcome::Failure)
@@ -530,7 +529,7 @@ async fn run_update(
             );
         }
         UpdateOutcome::Cancelled => {
-            (app.log)(&format!("update of `{name}` cancelled"));
+            tracing::info!("update of `{name}` cancelled");
             app.audit_record(app.record_by(&requester, "update.cancel", &name));
         }
     }
@@ -545,7 +544,7 @@ async fn run_update(
     // is free again.
     reservation.finishing();
     if let Err(e) = app.store.record_update(&record) {
-        (app.log)(&format!("cannot record the update of `{name}`: {}", e.0));
+        tracing::warn!("cannot record the update of `{name}`: {}", e.0);
     }
     // Everything is published while the Database is still reserved, so the
     // events of two Updates of one Database never interleave. Events carry no
@@ -574,7 +573,7 @@ async fn run_update(
     }
     if let Some(hook) = app.updates.after_record.clone() {
         let name = name.clone();
-        let _ = tokio::task::spawn_blocking(move || hook(&name)).await;
+        let _ = crate::task::spawn_blocking(move || hook(&name)).await;
     }
     drop(reservation);
 }
@@ -692,7 +691,7 @@ pub fn spawn_scheduler(app: Arc<AppState>, tick: Duration) -> tokio::task::JoinH
     // An `every` schedule resumes from the last recorded Update; others are
     // planned from the start time.
     app.reconcile_schedules_with(&|name| app.store.last_scheduled_update(name).ok().flatten());
-    tokio::spawn(async move {
+    crate::task::spawn(async move {
         let mut interval = tokio::time::interval(tick.max(Duration::from_millis(1)));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

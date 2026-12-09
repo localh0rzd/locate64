@@ -876,21 +876,17 @@ fn write_tombstones(dir: &Path, name: &str) -> [std::path::PathBuf; 2] {
 async fn leftover_delete_tombstones_are_swept_at_startup_and_on_create() {
     let state = tempfile::tempdir().unwrap();
     let left = write_tombstones(state.path(), "crashed");
-    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let sink = lines.clone();
-    let mut options = ServerOptions::new(
+    let lines = crate::test_log::LogCapture::install();
+    let options = ServerOptions::new(
         state.path().to_path_buf(),
         Seed {
             admin_password: Some("pw".into()),
             ..Seed::default()
         },
     );
-    options.log = Some(std::sync::Arc::new(move |l: &str| {
-        sink.lock().unwrap().push(l.to_string())
-    }));
     let server = Server::start(options).await.unwrap();
     assert!(left.iter().all(|f| !f.exists()));
-    assert!(lines.lock().unwrap().iter().any(|l| l.contains("crashed")));
+    assert!(lines.lines().iter().any(|l| l.contains("crashed")));
 
     let http = reqwest::Client::new();
     let base = format!("http://{}", server.addr());

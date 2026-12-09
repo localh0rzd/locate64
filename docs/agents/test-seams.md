@@ -24,3 +24,7 @@ Exceptions, kept on purpose:
 
 - `format::pin_date_format` (GUI): the date format is read from a thread-local deep inside rendering, with no component to build, so the test pins it for its thread; a guard undoes it.
 - `Index::folder_size_pass_for_bench` and `FolderSizePass` (core): for the benchmarks (`docs/benchmarks.md`), not tests; they time private work.
+
+## Log capture
+
+Tests read the Server's operational log through a `tracing` subscriber, never a sink: `LogCapture::install()` (`crates/locate64-server/src/test_log.rs`, shared with the CLI and GUI tests by `#[path]`) makes one per thread and returns the lines (`lines()`, `line_containing`). It is **pinned to the test's thread**: it works because tests run on a current-thread runtime or call `block_on` on that thread, and because the Server spawns only through `crate::task` (`spawn`, `spawn_in`, `spawn_blocking`, and the executor of hyper's HTTP/2 connections), which carries the caller's subscriber into the task. `clippy.toml` in the Server crate forbids `tokio::spawn` and `spawn_blocking` elsewhere; a new spawn site goes through `crate::task`, or its events vanish from the capture. A second `install` on a thread replaces the first. Capture is at info, the default level.

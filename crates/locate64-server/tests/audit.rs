@@ -22,7 +22,7 @@ struct Harness {
     scan: std::path::PathBuf,
     clock: Arc<ManualClock>,
     audit: Arc<Mutex<Vec<AuditRecord>>>,
-    log: Arc<Mutex<Vec<String>>>,
+    log: crate::test_log::LogCapture,
     http: reqwest::Client,
     base: String,
 }
@@ -79,16 +79,13 @@ async fn harness_with(opts: Opts) -> Harness {
     )
     .unwrap();
     let audit = Arc::new(Mutex::new(Vec::new()));
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let (audit_sink, log_sink) = (audit.clone(), log.clone());
+    let log = crate::test_log::LogCapture::install();
+    let audit_sink = audit.clone();
     let clock = Arc::new(ManualClock::new(T0));
     let server = Server::start_with_clock(
         ServerOptions {
             audit: Some(Arc::new(move |r: &AuditRecord| {
                 audit_sink.lock().unwrap().push(r.clone())
-            })),
-            log: Some(Arc::new(move |l: &str| {
-                log_sink.lock().unwrap().push(l.to_string())
             })),
             search: SearchSettings {
                 view_cache_views: opts.view_cache_views,
@@ -204,7 +201,7 @@ impl Harness {
     /// Everything the Server wrote anywhere: audit lines, debug text of the
     /// records and the operational log.
     fn everything_logged(&self) -> String {
-        let mut text = self.log.lock().unwrap().join("\n");
+        let mut text = self.log.lines().join("\n");
         for r in self.audit.lock().unwrap().iter() {
             text.push('\n');
             text.push_str(&r.to_json_line());

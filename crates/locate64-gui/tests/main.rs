@@ -45,6 +45,8 @@ mod startup_config;
 mod storage;
 mod support;
 mod sync_http;
+#[path = "../../locate64-server/src/test_log.rs"]
+mod test_log;
 mod tile_thumbs;
 mod update_host;
 mod view_settings;

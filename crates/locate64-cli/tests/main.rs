@@ -3,6 +3,8 @@
 
 mod cli;
 mod remote;
+#[path = "../../locate64-server/src/test_log.rs"]
+mod test_log;
 // Fakes `systemctl`/`crontab`/`schtasks` with shell scripts on PATH, so unix only;
 // `schedule_windows` runs the real Task Scheduler.
 #[cfg(unix)]

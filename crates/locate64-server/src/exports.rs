@@ -182,10 +182,9 @@ impl From<&crate::SearchSettings> for ExportLimits {
     }
 }
 
-/// What the Export cache logs with and tells time by.
+/// What the Export cache tells time by.
 #[derive(Clone)]
 pub struct ExportEnv {
-    pub log: crate::LogSink,
     pub clock: Arc<dyn Clock>,
     /// Evictions are logged at most this often (seconds of `clock`).
     pub log_interval: u64,
@@ -335,7 +334,7 @@ impl Exports {
         before_build: Option<ExportHook>,
     ) -> Exports {
         let retention = Arc::new(Retention::new(data_dir.join("chunk-lists")));
-        let Loaded { sets, versions } = retention.load(&*env.log);
+        let Loaded { sets, versions } = retention.load();
         let mut state = State {
             versions,
             ..State::default()
@@ -379,12 +378,12 @@ impl Exports {
         match self.store.handle() {
             Ok(store) => {
                 if let Ok(Ok(bytes)) =
-                    tokio::task::spawn_blocking(move || store.stored_bytes()).await
+                    crate::task::spawn_blocking(move || store.stored_bytes()).await
                 {
                     self.store_bytes.store(bytes, Ordering::Relaxed);
                 }
             }
-            Err(e) => (self.env.log)(&format!("Export cache: cannot open the Chunk store: {e}")),
+            Err(e) => tracing::warn!("Export cache: cannot open the Chunk store: {e}"),
         }
         self.evict_over_cap(None).await;
     }
@@ -455,16 +454,16 @@ impl Exports {
         let hook = self.before_build.clone();
         let (gate, counters, state) =
             (self.gate.clone(), self.counters.clone(), self.state.clone());
-        let (retention, log) = (self.retention.clone(), self.env.log.clone());
+        let retention = self.retention.clone();
         let task_key = key.clone();
-        let built = tokio::spawn(async move {
+        let built = crate::task::spawn(async move {
             let _guard = guard;
             let _building = gate.read_owned().await;
             let name = task_key.0.clone();
             let persist_key = task_key.clone();
             let built = cell
                 .get_or_try_init(|| async move {
-                    tokio::task::spawn_blocking(move || {
+                    crate::task::spawn_blocking(move || {
                         if let Some(hook) = hook {
                             (hook.0)(&name);
                         }
@@ -472,9 +471,7 @@ impl Exports {
                         counters.builds.fetch_add(1, Ordering::Relaxed);
                         if let Err(e) = retention.write_set(&persist_key, version, &built.retained)
                         {
-                            log(&format!(
-                                "Export cache: cannot write a retained Chunk list: {e}"
-                            ));
+                            tracing::warn!("Export cache: cannot write a retained Chunk list: {e}");
                         }
                         Ok::<_, ApiError>(built)
                     })
@@ -592,21 +589,18 @@ impl Exports {
             .flat_map(|(_, _, r)| r.hashes.iter().copied())
             .collect();
         let store = self.store.handle();
-        let (retention, state, bytes, grace, log) = (
+        let (retention, state, bytes, grace) = (
             self.retention.clone(),
             self.state.clone(),
             self.store_bytes.clone(),
             self.limits.gc_grace,
-            self.env.log.clone(),
         );
-        tokio::task::spawn_blocking(move || {
+        crate::task::spawn_blocking(move || {
             retention.remove(&files);
             if write_versions
                 && let Err(e) = retention.write_versions(|| lock(&state).versions.clone())
             {
-                log(&format!(
-                    "Export cache: cannot write the Index versions kept: {e}"
-                ));
+                tracing::warn!("Export cache: cannot write the Index versions kept: {e}");
             }
             match store {
                 Ok(inner) => {
@@ -614,9 +608,7 @@ impl Exports {
                     locate64_core::collect_garbage(&mut store, live, grace)
                 }
                 Err(e) => {
-                    log(&format!(
-                        "Export cache: cannot open the Chunk store to collect: {e}"
-                    ));
+                    tracing::warn!("Export cache: cannot open the Chunk store to collect: {e}");
                     0
                 }
             }
@@ -645,11 +637,11 @@ impl Exports {
             let state = self.state();
             (state.retained().count(), state.total_bytes())
         };
-        (self.env.log)(&format!(
+        tracing::info!(
             "Export cache: evicted the Exports of {} least recently used Rule sets since the last report; {entries} Exports ({bytes} stored Chunk bytes) kept, {} evictions in total",
             log.unreported,
             self.counters.evictions.load(Ordering::Relaxed)
-        ));
+        );
         log.unreported = 0;
     }
 
@@ -669,9 +661,7 @@ impl Exports {
             .retention
             .write_versions(|| self.state().versions.clone())
         {
-            (self.env.log)(&format!(
-                "Export cache: cannot write the Index versions kept: {e}"
-            ));
+            tracing::warn!("Export cache: cannot write the Index versions kept: {e}");
         }
     }
 
@@ -700,17 +690,11 @@ impl Exports {
             state.versions.remove(database);
             files
         };
-        let (retention, state, log) = (
-            self.retention.clone(),
-            self.state.clone(),
-            self.env.log.clone(),
-        );
-        let _ = tokio::task::spawn_blocking(move || {
+        let (retention, state) = (self.retention.clone(), self.state.clone());
+        let _ = crate::task::spawn_blocking(move || {
             retention.remove(&files);
             if let Err(e) = retention.write_versions(|| lock(&state).versions.clone()) {
-                log(&format!(
-                    "Export cache: cannot write the Index versions kept: {e}"
-                ));
+                tracing::warn!("Export cache: cannot write the Index versions kept: {e}");
             }
         })
         .await;
@@ -754,10 +738,14 @@ impl Exports {
         self.note_evicted(evicted);
         self.note_collected(removed);
         let s = self.stats();
-        (self.env.log)(&format!(
+        tracing::info!(
             "Export cache: Update of `{database}` (Index version {version}) removed {removed} unused Chunks; {} Exports ({} stored Chunk bytes) retained, Chunk store {} bytes; {} Exports built and {} Chunks served so far",
-            s.entries, s.bytes, s.chunk_store_bytes, s.builds, s.chunks_served
-        ));
+            s.entries,
+            s.bytes,
+            s.chunk_store_bytes,
+            s.builds,
+            s.chunks_served
+        );
     }
 
     pub(crate) fn served_chunk(&self) {
@@ -959,7 +947,7 @@ async fn resolve_now(
     database: &str,
 ) -> Result<Resolved, ApiError> {
     let (app, username, database) = (app.clone(), username.to_string(), database.to_string());
-    tokio::task::spawn_blocking(move || resolve(&app, &username, &database))
+    crate::task::spawn_blocking(move || resolve(&app, &username, &database))
         .await
         .map_err(|_| ApiError::internal())?
 }
@@ -1076,7 +1064,7 @@ async fn chunk(
         .map(str::to_string);
     // authorised first, so a Chunk the User may not see is a 404 whatever
     // they send; a revalidation then reads no file
-    let bytes = tokio::task::spawn_blocking(move || {
+    let bytes = crate::task::spawn_blocking(move || {
         let (_, names) = worker.databases()?;
         let visible: Vec<(String, RuleSet)> = worker
             .visibility_of(&username, &names)?

@@ -149,6 +149,23 @@ nobody; see above.)
   restart with the seed unchanged; change the seed's list and the next start
   replaces the stored one.
 
+## Logging
+
+The Server logs through `tracing` (ADR-0015): one line per event on stderr,
+starting with a UTC timestamp (none under systemd, where `JOURNAL_STREAM` is
+set and the journal adds one) and then the message; there is no level column,
+and a dependency's line starts with its module (`hyper::proto: ...`). The Windows Service writes `serve.log` in the
+data directory instead, with the stamp format of `update.log`. The default level
+is info. The setup token line is logged as a warning, so `-q` still shows it.
+
+- `locate64 -v serve` shows debug events, `-vv` trace events (and what the
+  dependencies log), `-q` only warnings and errors.
+- `LOCATE64_LOG` or `log_level` in the seed file sets a level (`debug`, for
+  our crates alone) or a filter (`debug,hyper=info`, taken as written). Seed file, then environment, then flags, with
+  the flags winning.
+- Our own crates are shown at the chosen level; rustls, hyper and the OIDC
+  client show only at trace or when a filter names them.
+
 ## Base path
 
 To serve the Server under a prefix (`https://example.com/locate64/`), set

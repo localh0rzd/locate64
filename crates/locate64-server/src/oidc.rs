@@ -1111,7 +1111,7 @@ fn mapped_name(claims: &Value, claim: &str) -> Result<String, Failure> {
 /// Logs why a sign-in failed (never a token or secret) and gives the
 /// browser the bare error.
 fn refuse(app: &AppState, client: IpAddr, failure: Refusal) -> ApiError {
-    (app.log)(&format!("OIDC sign-in refused: {}", failure.reason));
+    tracing::warn!("OIDC sign-in refused: {}", failure.reason);
     let actor = match failure.audit {
         Audit::Not => None,
         Audit::Anonymous => Some(Actor::Anonymous),

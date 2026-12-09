@@ -3,6 +3,7 @@
 use crate::common;
 
 use crate::support;
+use crate::test_log::LogCapture;
 
 use locate64_server::{
     BasePath, SearchHook, SearchSettings, Seed, SeedDatabase, SeedRoot, Server, ServerOptions, Tls,
@@ -11,51 +12,17 @@ use locate64_server::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Log lines of a Server.
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<String>>>, Arc<tokio::sync::Notify>);
-
-impl Log {
-    fn sink(&self) -> locate64_server::LogSink {
-        let (lines, logged) = (self.0.clone(), self.1.clone());
-        Arc::new(move |l: &str| {
-            lines.lock().unwrap().push(l.to_string());
-            logged.notify_waiters();
-        })
-    }
-
-    /// Waits for a line that contains `text`, and returns it.
-    async fn line_containing(&self, text: &str) -> String {
-        let wait = async {
-            loop {
-                let logged = self.1.notified();
-                if let Some(l) = self.lines().into_iter().find(|l| l.contains(text)) {
-                    return l;
-                }
-                logged.await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(10), wait)
-            .await
-            .unwrap_or_else(|_| panic!("no log line with `{text}`; got {:?}", self.lines()))
-    }
-
-    fn lines(&self) -> Vec<String> {
-        self.0.lock().unwrap().clone()
-    }
-
-    /// The fingerprint the Server logged.
-    fn fingerprint(&self) -> String {
-        const PREFIX: &str = "TLS certificate SHA-256 fingerprint: ";
-        self.lines()
-            .iter()
-            .find_map(|l| l.strip_prefix(PREFIX).map(str::to_string))
-            .expect("a fingerprint line was logged")
-    }
+/// The fingerprint the Server logged.
+fn fingerprint(log: &LogCapture) -> String {
+    const PREFIX: &str = "TLS certificate SHA-256 fingerprint: ";
+    log.lines()
+        .iter()
+        .find_map(|l| l.strip_prefix(PREFIX).map(str::to_string))
+        .expect("a fingerprint line was logged")
 }
 
 fn fixture_index(dir: &Path) -> PathBuf {
@@ -83,9 +50,8 @@ fn seed(dir: &Path) -> Seed {
     }
 }
 
-fn options(state: &Path, fixtures: &Path, log: &Log) -> ServerOptions {
+fn options(state: &Path, fixtures: &Path) -> ServerOptions {
     ServerOptions {
-        log: Some(log.sink()),
         ..ServerOptions::new(state.to_path_buf(), seed(fixtures))
     }
 }
@@ -120,7 +86,7 @@ async fn sign_in(http: &reqwest::Client, base: &str) -> reqwest::Response {
 #[tokio::test]
 async fn plain_http_serves_and_its_session_cookie_is_not_secure() {
     let (state, fixtures) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let server = Server::start(options(state.path(), fixtures.path(), &Log::default()))
+    let server = Server::start(options(state.path(), fixtures.path()))
         .await
         .unwrap();
     let base = format!("http://{}", server.addr());
@@ -144,7 +110,7 @@ async fn with_a_base_path_every_route_works_under_it_and_not_at_the_root() {
     let (state, fixtures) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let server = Server::start(ServerOptions {
         base_path: BasePath::parse("/locate64").unwrap(),
-        ..options(state.path(), fixtures.path(), &Log::default())
+        ..options(state.path(), fixtures.path())
     })
     .await
     .unwrap();
@@ -184,7 +150,7 @@ async fn server_info_names_the_host_over_http2_where_there_is_no_host_header() {
     let (cert_pem, cert, key) = write_cert(certs.path());
     let server = Server::start(ServerOptions {
         tls: Tls::Files { cert, key },
-        ..options(state.path(), fixtures.path(), &Log::default())
+        ..options(state.path(), fixtures.path())
     })
     .await
     .unwrap();
@@ -214,7 +180,7 @@ async fn a_configured_certificate_is_used_and_a_client_trusting_it_connects_over
     let (cert_pem, cert, key) = write_cert(certs.path());
     let server = Server::start(ServerOptions {
         tls: Tls::Files { cert, key },
-        ..options(state.path(), fixtures.path(), &Log::default())
+        ..options(state.path(), fixtures.path())
     })
     .await
     .unwrap();
@@ -261,10 +227,10 @@ async fn without_a_certificate_one_is_generated_logged_and_reused_after_a_restar
         .unwrap();
     let mut seen = Vec::new();
     for _ in 0..2 {
-        let log = Log::default();
+        let log = LogCapture::install();
         let server = Server::start(ServerOptions {
             tls: Tls::SelfSigned,
-            ..options(state.path(), fixtures.path(), &log)
+            ..options(state.path(), fixtures.path())
         })
         .await
         .unwrap();
@@ -281,8 +247,8 @@ async fn without_a_certificate_one_is_generated_logged_and_reused_after_a_restar
             .peer_certificate()
             .unwrap()
             .to_vec();
-        assert_eq!(log.fingerprint(), fingerprint_of(&der));
-        seen.push(log.fingerprint());
+        assert_eq!(fingerprint(&log), fingerprint_of(&der));
+        seen.push(fingerprint(&log));
         server.shutdown().await;
     }
     assert_eq!(seen[0], seen[1], "the certificate is reused");
@@ -312,7 +278,7 @@ async fn an_ndjson_stream_and_its_cancel_work_over_http2() {
             before_stream_scan: Some(hold),
             ..SearchSettings::default()
         },
-        ..options(state.path(), fixtures.path(), &Log::default())
+        ..options(state.path(), fixtures.path())
     })
     .await
     .unwrap();
@@ -373,7 +339,7 @@ async fn shutdown_cancels_in_flight_searches_and_stops_accepting() {
         },
         // long: the search must be cancelled at once, not after the grace
         shutdown_grace: Duration::from_secs(60),
-        ..options(state.path(), fixtures.path(), &Log::default())
+        ..options(state.path(), fixtures.path())
     })
     .await
     .unwrap();
@@ -412,7 +378,7 @@ async fn shutdown_during_an_update_keeps_the_previous_index_usable_after_restart
     let scan = fixtures.path().join("scan");
     std::fs::create_dir_all(&scan).unwrap();
     std::fs::write(scan.join("new.bin"), b"12345").unwrap();
-    let log = Log::default();
+    let log = LogCapture::install();
     let make_options = || {
         let mut s = seed(fixtures.path());
         s.databases[0].roots = vec![SeedRoot {
@@ -422,7 +388,6 @@ async fn shutdown_during_an_update_keeps_the_previous_index_usable_after_restart
             global_exclude: true,
         }];
         ServerOptions {
-            log: Some(log.sink()),
             ..ServerOptions::new(state.path().to_path_buf(), s)
         }
     };
@@ -541,7 +506,7 @@ async fn an_interrupted_certificate_generation_is_redone_on_the_next_start() {
     std::fs::write(state.path().join("tls-key.pem"), "half a key").unwrap();
     let server = Server::start(ServerOptions {
         tls: Tls::SelfSigned,
-        ..options(state.path(), fixtures.path(), &Log::default())
+        ..options(state.path(), fixtures.path())
     })
     .await
     .unwrap();
@@ -624,7 +589,7 @@ async fn debris_of_an_update_killed_while_writing_blocks_neither_searches_nor_th
 #[tokio::test]
 async fn plain_http_is_http1_only_without_h2c() {
     let (state, fixtures) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let server = Server::start(options(state.path(), fixtures.path(), &Log::default()))
+    let server = Server::start(options(state.path(), fixtures.path()))
         .await
         .unwrap();
     let url = format!("http://{}/healthz", server.addr());

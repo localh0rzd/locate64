@@ -20,7 +20,7 @@ struct Harness {
     server: locate64_server::RunningServer,
     clock: Arc<ManualClock>,
     audit: Arc<Mutex<Vec<AuditRecord>>>,
-    log: Arc<Mutex<Vec<String>>>,
+    log: crate::test_log::LogCapture,
     http: reqwest::Client,
     admin: String,
     _dirs: Vec<tempfile::TempDir>,
@@ -35,16 +35,13 @@ impl Harness {
         std::fs::write(&sample, common::bytes_of(common::sample_tree(), None)).unwrap();
         let state = tempfile::tempdir().unwrap();
         let audit = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let (audit_sink, log_sink) = (audit.clone(), log.clone());
+        let log = crate::test_log::LogCapture::install();
+        let audit_sink = audit.clone();
         let clock = Arc::new(ManualClock::new(1_800_000_000));
         let server = Server::start_with_clock(
             ServerOptions {
                 audit: Some(Arc::new(move |r: &AuditRecord| {
                     audit_sink.lock().unwrap().push(r.clone())
-                })),
-                log: Some(Arc::new(move |l: &str| {
-                    log_sink.lock().unwrap().push(l.to_string())
                 })),
                 ..ServerOptions::new(
                     state.path().join("server"),
@@ -170,7 +167,7 @@ impl Harness {
     }
 
     fn everything_logged(&self) -> String {
-        let mut text = self.log.lock().unwrap().join("\n");
+        let mut text = self.log.lines().join("\n");
         for r in self.audit.lock().unwrap().iter() {
             text.push('\n');
             text.push_str(&r.to_json_line());

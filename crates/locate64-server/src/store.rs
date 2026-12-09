@@ -714,10 +714,10 @@ impl Store {
     /// is configured, it is re-applied on every start, so a later password
     /// change through the API is reverted by the next restart. Remove the
     /// seeded password to let the stored one stand.
-    pub fn seed(&self, seed: &Seed, log: &crate::LogSink) -> Result<(), StartError> {
+    pub fn seed(&self, seed: &Seed) -> Result<(), StartError> {
         let store_err = |e: rusqlite::Error| StartError::Store(e.to_string());
         if self.replaced_guest_id_holder {
-            log(
+            tracing::warn!(
                 "warning: a User held the id reserved for the Guest; it was removed with its sessions, tokens, Saved searches and rules",
             );
         }
@@ -843,11 +843,11 @@ impl Store {
                         )
                         .map_err(store_err)?;
                     }
-                    log(&format!(
+                    tracing::info!(
                         "seed: user `{}` is now {}",
                         user.name,
                         if disabled { "disabled" } else { "enabled" }
-                    ));
+                    );
                 }
             }
             if let Some(password) = &user.password {
@@ -914,11 +914,11 @@ impl Store {
                 for rule in &wanted {
                     insert_rule(&conn, &user.name, rule).map_err(store_err)?;
                 }
-                log(&format!(
+                tracing::info!(
                     "seed: the rules of user `{}` were changed to match the seed ({} rules)",
                     user.name,
                     wanted.len()
-                ));
+                );
             }
         }
         Ok(())

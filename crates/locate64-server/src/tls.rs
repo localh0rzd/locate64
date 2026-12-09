@@ -1,6 +1,6 @@
 //! TLS certificates: configured files, or a self-signed one generated on
 //! first run and kept in the data directory.
-use crate::{LogSink, StartError, Tls};
+use crate::{StartError, Tls};
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
@@ -21,11 +21,7 @@ fn fail(what: String) -> StartError {
 
 /// The acceptor for `tls`, or `None` for plain HTTP. Logs the certificate's
 /// fingerprint.
-pub fn acceptor(
-    tls: &Tls,
-    data_dir: &Path,
-    log: &LogSink,
-) -> Result<Option<TlsAcceptor>, StartError> {
+pub fn acceptor(tls: &Tls, data_dir: &Path) -> Result<Option<TlsAcceptor>, StartError> {
     let (cert_path, key_path) = match tls {
         Tls::Off => return Ok(None),
         Tls::Files { cert, key } => (cert.clone(), key.clone()),
@@ -49,10 +45,10 @@ pub fn acceptor(
     };
     let certs = read_certs(&cert_path)?;
     let key = read_key(&key_path)?;
-    log(&format!(
+    tracing::info!(
         "TLS certificate SHA-256 fingerprint: {}",
         locate64_core::Fingerprint::of_der(&certs[0])
-    ));
+    );
     let mut config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
         .with_safe_default_protocol_versions()
         .map_err(|e| fail(format!("TLS setup: {e}")))?

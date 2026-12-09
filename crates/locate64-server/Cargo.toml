@@ -32,6 +32,7 @@ url = "2.5.8"
 base64 = "0.23.1"
 bytes = "1"
 flate2 = "1.1.11"
+tracing = "0.1.44"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
@@ -42,6 +43,8 @@ windows-sys = { version = "0.61.2", features = ["Wdk_Foundation", "Wdk_Storage_F
 [dev-dependencies]
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "http2"] }
 tempfile = "3.27.0"
+# tests capture the Server's events through a subscriber
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
 # archive fixtures are built in tests
 sevenz-rust2 = { version = "0.20.2", default-features = false, features = ["compress"] }
 tar = "0.4.46"

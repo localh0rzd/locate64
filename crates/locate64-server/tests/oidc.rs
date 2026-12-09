@@ -132,7 +132,7 @@ struct Harness {
     _dirs: (tempfile::TempDir, tempfile::TempDir),
     stub: Stub,
     clock: Arc<ManualClock>,
-    log: Arc<Mutex<Vec<String>>>,
+    log: crate::test_log::LogCapture,
     audit: Arc<Mutex<Vec<locate64_server::AuditRecord>>>,
     http: reqwest::Client,
     base: String,
@@ -176,15 +176,11 @@ async fn harness(opts: Opts) -> Harness {
         certificate,
     )
     .await;
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let sink = log.clone();
+    let log = crate::test_log::LogCapture::install();
     let audit = Arc::new(Mutex::new(Vec::new()));
     let audit_sink = audit.clone();
     let server = Server::start_with_clock(
         ServerOptions {
-            log: Some(Arc::new(move |line: &str| {
-                sink.lock().unwrap().push(line.to_string())
-            })),
             audit: Some(Arc::new(move |r: &locate64_server::AuditRecord| {
                 audit_sink.lock().unwrap().push(r.clone())
             })),
@@ -965,7 +961,7 @@ async fn the_client_secret_and_tokens_never_reach_the_log() {
         .unwrap()
         .clone()
         .unwrap();
-    let log = h.log.lock().unwrap().join("\n");
+    let log = h.log.lines().join("\n");
     assert!(log.contains("OIDC sign-in refused"), "{log}");
     assert!(!log.contains(SECRET), "{log}");
     assert!(!log.contains(&form["code"]), "{log}");
@@ -1058,8 +1054,7 @@ async fn forged_state_and_provider_outages_are_not_audited() {
     assert_eq!(h.audit.lock().unwrap().len(), before);
     assert!(
         h.log
-            .lock()
-            .unwrap()
+            .lines()
             .iter()
             .any(|l| l.contains("OIDC sign-in refused"))
     );
@@ -1125,8 +1120,7 @@ async fn an_unreachable_provider_is_not_audited() {
     assert_eq!(h.audit.lock().unwrap().len(), before);
     assert!(
         h.log
-            .lock()
-            .unwrap()
+            .lines()
             .iter()
             .any(|l| l.contains("OIDC sign-in refused"))
     );
@@ -1326,7 +1320,7 @@ async fn a_discovery_document_cannot_move_an_endpoint_off_https() {
             (502, "oidc_provider_error".into()),
             "{field}"
         );
-        assert!(h.log.lock().unwrap().join("\n").contains(field));
+        assert!(h.log.lines().join("\n").contains(field));
     }
 }
 

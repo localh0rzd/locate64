@@ -619,6 +619,9 @@ const MAX_THUMBNAIL_NEGATIVE_TTL_SECONDS: u64 = 30 * 24 * 3600;
 ///   (default 10, at most 600) and `LOCATE64_THUMBNAIL_NEGATIVE_TTL_SECONDS` /
 ///   `thumbnail_negative_ttl_seconds` (how long a failure is remembered,
 ///   default 3600, at most 30 days); each at least 1;
+/// - `LOCATE64_LOG` / `log_level` (a log level, `error` to `trace`, or a
+///   `tracing` filter such as `debug,hyper=info`; the default is `info`;
+///   `locate64 -v`, `-vv` and `-q` win over it);
 /// - `LOCATE64_FFMPEG_PATH` / `ffmpeg_path` (the ffmpeg executable for video
 ///   thumbnails, default `ffmpeg` from `PATH`; probed once at start-up;
 ///   it runs with an empty environment but for `LD_LIBRARY_PATH`) and
@@ -879,6 +882,9 @@ pub fn resolve(
     )? {
         content.thumbnail_negative_ttl = std::time::Duration::from_secs(n);
     }
+    let log_level = take_string(&mut table, "log_level", "LOCATE64_LOG", env)?
+        .map(|level| level.trim().to_string())
+        .filter(|level| !level.is_empty());
     if let Some(path) = take_string(&mut table, "ffmpeg_path", "LOCATE64_FFMPEG_PATH", env)? {
         content.ffmpeg_path = path;
     }
@@ -1094,6 +1100,7 @@ pub fn resolve(
         base_path,
         web_app: crate::WebApp::embedded(),
         shutdown_grace,
+        log_level,
         seed: crate::Seed {
             admin_password: admin_password.filter(|p| !p.is_empty()),
             databases,
@@ -1104,7 +1111,6 @@ pub fn resolve(
             web_links,
         },
         admin_password_from_env,
-        log: None,
         audit: None,
         search,
         content,

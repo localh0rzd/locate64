@@ -224,7 +224,7 @@ mod tests {
     #[tokio::test]
     async fn a_send_held_up_by_an_unread_receiver_ends_when_the_guests_signal_fires() {
         let (tx, _rx, off, mut end) = full_channel();
-        let sender = tokio::task::spawn_blocking(move || send_line(&tx, &mut end, bytes("more")));
+        let sender = crate::task::spawn_blocking(move || send_line(&tx, &mut end, bytes("more")));
         // the sender is waiting for room; the receiver is not read
         off.send_modify(|n| *n += 1);
         assert!(!within("the held-up send gave up", sender).await.unwrap());
@@ -234,14 +234,14 @@ mod tests {
     async fn a_waiting_send_succeeds_once_the_receiver_drains_and_fails_once_it_is_dropped() {
         let (tx, mut rx, _off, mut end) = full_channel();
         let t = tx.clone();
-        let sender = tokio::task::spawn_blocking(move || send_line(&t, &mut end, bytes("more")));
+        let sender = crate::task::spawn_blocking(move || send_line(&t, &mut end, bytes("more")));
         assert_eq!(rx.recv().await.unwrap(), bytes("queued"));
         assert!(within("the send went through", sender).await.unwrap());
         assert_eq!(rx.recv().await.unwrap(), bytes("more"));
 
         tx.try_send(bytes("queued")).unwrap();
         let mut user = GuestEnd::new(None);
-        let sender = tokio::task::spawn_blocking(move || send_line(&tx, &mut user, bytes("lost")));
+        let sender = crate::task::spawn_blocking(move || send_line(&tx, &mut user, bytes("lost")));
         drop(rx);
         assert!(
             !within("the send saw the receiver go", sender)
