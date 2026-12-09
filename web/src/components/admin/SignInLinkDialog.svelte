@@ -1,7 +1,9 @@
 <script lang="ts">
   import { tick } from "svelte";
+  import { copyText } from "../../lib/clipboard";
   import { formatDate } from "../../lib/format";
   import { page, t } from "../../lib/i18n.svelte";
+  import { showCopyToast } from "../../lib/toast.svelte";
 
   let {
     user,
@@ -11,7 +13,6 @@
   }: { user: string; url: string; expires: number; ondismiss: () => void } = $props();
 
   let dialog: HTMLElement | undefined = $state();
-  let copied = $state<"yes" | "no" | null>(null);
 
   $effect(() => {
     // the dialog opens with the focus on Close, and the page behind it does not take keys
@@ -19,12 +20,7 @@
   });
 
   async function copy() {
-    try {
-      await navigator.clipboard.writeText(url);
-      copied = "yes";
-    } catch {
-      copied = "no";
-    }
+    showCopyToast(await copyText(url));
   }
 
   /** Keeps Tab inside the dialog; Escape closes it. */
@@ -59,6 +55,5 @@
       <button type="button" onclick={copy}>{t("ui-admin-link-copy")}</button>
       <button type="button" data-close onclick={ondismiss}>{t("ui-admin-link-close")}</button>
     </div>
-    {#if copied}<p role="status" class="muted">{copied === "yes" ? t("ui-admin-link-copied") : t("ui-admin-link-copy-failed")}</p>{/if}
   </div>
 </div>

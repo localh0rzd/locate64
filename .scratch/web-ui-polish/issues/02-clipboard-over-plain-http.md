@@ -9,3 +9,5 @@
 - [ ] Unit test of the helper with `navigator.clipboard` undefined, rejecting, and working
 - [ ] Toast shown on success and on failure, localized (en, de)
 - [ ] Hand check: Copy path over `http://<lan-ip>:26464` in Firefox and Chromium
+
+- 2026-12-10, orchestrator: built. `web/src/lib/clipboard.ts` `copyText` tries `navigator.clipboard`, then a hidden textarea with `execCommand("copy")`, and never rejects. Copy path, Copy link and the sign-in link dialog all use it; the App adapter shows a short `role="status"` toast (`Toast.svelte`, cleared after 2 s, separate from the notice banner) with "Copied" / "Couldn't copy" (en, de). The dialog's own inline status and its two messages are gone. Unit tests cover missing, rejecting and working clipboards; an App test covers "Couldn't copy". Hand check in Firefox and Chromium over plain http still to do.

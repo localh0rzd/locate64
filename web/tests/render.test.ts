@@ -54,7 +54,7 @@ async function open(contentPermission = true, phone = false, hits: object[] = [H
     }) as unknown as typeof fetch,
     base: BASE,
     state: new LocalState({ getItem: (k) => store.get(k) ?? null, setItem: (k, v) => void store.set(k, v), removeItem: (k) => void store.delete(k) }, "/"),
-    clipboard: { writeText: async (text: string) => void written.push(text) },
+    clipboard: { copy: async (text: string) => (written.push(text), true) },
     download: () => {},
     setTimeout: (fn) => (timers.push(fn), timers.length),
     clearTimeout: () => {},

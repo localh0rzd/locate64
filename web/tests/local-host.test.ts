@@ -60,7 +60,7 @@ async function open(metered: boolean, guest = false, page: { root?: ReturnType<t
     fetch: (async () => new Response("{}", { status: 200 })) as unknown as typeof fetch,
     base: BASE,
     state: new LocalState({ getItem: () => null, setItem: () => {}, removeItem: () => {} }, "/app/"),
-    clipboard: { writeText: async () => {} },
+    clipboard: { copy: async () => true },
     download: () => {},
     setTimeout: () => 1,
     clearTimeout: () => {},

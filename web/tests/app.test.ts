@@ -325,6 +325,23 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     await waitFor(() => expect(copied).toEqual(["/mnt/pics/Beach.jpg"]));
   });
 
+  it("says Couldn't copy when neither navigator.clipboard nor execCommand can copy", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    vi.stubGlobal("fetch", async (url: string) => searchApi(url));
+    (document as any).execCommand = () => false;
+    try {
+      const { default: App } = await import("../src/App.svelte");
+      render(App);
+      await fireEvent.input(await screen.findByLabelText("Search files…"), { target: { value: "beach" } });
+      await waitFor(() => screen.getByText("Beach.jpg", { exact: false }), { timeout: 3000 });
+      await fireEvent.click(document.querySelector<HTMLElement>(".scroller [role=option]")!);
+      await fireEvent.click(screen.getByRole("button", { name: "Copy path" }));
+      await waitFor(() => expect(screen.getByText("Couldn't copy").getAttribute("role")).toBe("status"));
+    } finally {
+      delete (document as any).execCommand;
+    }
+  });
+
   it("starts with the Remap rules stored by an earlier visit", async () => {
     const server = location.origin;
     localStorage.setItem(`locate64:/:remap:${server}`, JSON.stringify([{ from: "/pics", to: "/home/me/pics" }]));

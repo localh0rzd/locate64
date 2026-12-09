@@ -1,6 +1,7 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/svelte";
 import { describe, expect, it, vi } from "vitest";
 import { setLanguage } from "../src/lib/i18n.svelte";
+import { toast } from "../src/lib/toast.svelte";
 import { BASE, SERVER, built, json, openSettings, settle, useAppCss, type Request, type Route } from "./settings-support";
 
 const USERS = [
@@ -114,8 +115,9 @@ describe.skipIf(!built)("the Admin section: tokens, sessions and sign-in links",
     expect(dialog.textContent).toContain(new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short" }).format(new Date(1_700_200_000_000)));
     await waitFor(() => expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "Close" })));
 
+    toast.ok = null;
     await fireEvent.click(within(dialog).getByRole("button", { name: "Copy" }));
-    await waitFor(() => expect(within(dialog).getByText("Copied.")).toBeTruthy());
+    await waitFor(() => expect(toast.ok).toBe(true));
     expect(writeText).toHaveBeenCalledWith(`https://h.example/locate64/api/v1/sign-in/abc`);
 
     await fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));

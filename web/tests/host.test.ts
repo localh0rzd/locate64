@@ -39,7 +39,7 @@ function setup(script?: (e: any) => any[], overrides: Partial<HostDeps> = {}) {
     }) as unknown as typeof fetch,
     base: BASE,
     state: new LocalState(memory(), "/locate64/"),
-    clipboard: { writeText: async (t) => void written.push(t) },
+    clipboard: { copy: async (t) => (written.push(t), true) },
     download: (url, name) => void downloads.push([url, name]),
     setTimeout: (fn, ms) => {
       timers.push({ fn, ms });
@@ -121,6 +121,14 @@ describe("Host commands", () => {
       "/a b/é.txt",
       "locate64://open?server=https%3A%2F%2Fh.example%2Flocate64&db=media&path=%2Fa%20b%2F%C3%A9.txt",
     ]);
+  });
+
+  it("hands every copy to the clipboard dependency and leaves notices alone", async () => {
+    const t = setup((e) => (e === "Opened" ? [{ CopyToClipboard: { text: "/a" } }] : []));
+    t.host.send("Opened");
+    await flush();
+    expect(t.written).toEqual(["/a"]);
+    expect(t.deps.onNotice).not.toHaveBeenCalled();
   });
 
   it("opens a Web link in a new window with no opener, and only http(s) addresses", () => {

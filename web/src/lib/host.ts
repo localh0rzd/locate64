@@ -22,7 +22,8 @@ export interface HostDeps {
   /** The base URL (`document.baseURI`); every API call is relative to it. */
   base: string;
   state: LocalState;
-  clipboard: { writeText(text: string): Promise<void> };
+  /** Resolves true when the text was copied (it never rejects); the App adapter shows the toast. */
+  clipboard: { copy(text: string): Promise<boolean> };
   /** The `content_permission` the model was built with (default: held); changes are sent to it when the Databases list says so. */
   contentPermission?: boolean;
   /** The Databases the window has as Sources; a grant elsewhere in the list does not count. Unset: every listed Database. */
@@ -418,11 +419,11 @@ export class Host extends ModelRunner<ModelCommand> {
     // History is kept whole: what StoreHistory says (the native host does the same; AppendHistory is ignored by both).
     if ("StoreHistory" in command) return this.deps.state.saveHistory(command.StoreHistory.entries);
     if ("SaveSearch" in command) return void this.saveSearch(command.SaveSearch.search);
-    if ("CopyToClipboard" in command) return void this.deps.clipboard.writeText(command.CopyToClipboard.text).catch(() => {});
+    if ("CopyToClipboard" in command) return this.copy(command.CopyToClipboard.text);
     if ("CopyLink" in command) {
       const server = serverKey(this.deps.base);
       const links = command.CopyLink.targets.map((t) => locateLink(server, t.source, t.published_path));
-      return void this.deps.clipboard.writeText(links.join("\n")).catch(() => {});
+      return this.copy(links.join("\n"));
     }
     if ("OpenUrl" in command) return this.openUrl(command.OpenUrl.url);
     if ("AddWebLink" in command) return this.deps.onAddWebLink?.(command.AddWebLink.server, command.AddWebLink.published_path);
@@ -462,6 +463,11 @@ export class Host extends ModelRunner<ModelCommand> {
     // Sync and local search go to the Worker. File
     // actions and path checks are native: the model does not emit them for this platform.
     this.local?.handle(command);
+  }
+
+  /** The clipboard dependency says by itself (a toast) whether the copy worked. */
+  private copy(text: string): void {
+    void this.deps.clipboard.copy(text);
   }
 
   /** A Web link opens in a new window the page cannot reach back into; the Server vouches for http(s) addresses only. */

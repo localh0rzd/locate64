@@ -2,10 +2,12 @@
   import { onMount } from "svelte";
   import { baseUrl, routeOf, serverKey } from "./lib/base";
   import { loadSession, signIn, type Session } from "./lib/bootstrap";
+  import { copyText } from "./lib/clipboard";
   import { Host } from "./lib/host";
   import { page, setLanguage, t } from "./lib/i18n.svelte";
   import { render } from "./lib/messages";
   import { settingsEventFor } from "./lib/server-events";
+  import { showCopyToast } from "./lib/toast.svelte";
   import { UpdateEnds } from "./lib/update-ends";
   import { AdminResponses } from "./lib/admin-responses";
   import { SettingsHost } from "./lib/settings-host";
@@ -19,6 +21,7 @@
   import Search from "./components/Search.svelte";
   import Settings from "./components/Settings.svelte";
   import SignIn from "./components/SignIn.svelte";
+  import Toast from "./components/Toast.svelte";
 
   const base = baseUrl();
   // Theme, language, view settings and Remap rules are one set for every viewer; History and local Saved searches are the viewer's own (`own`).
@@ -157,7 +160,7 @@
         state: own,
         contentPermission: platform.content_permission,
         databases: session.sources.map((s) => s.id),
-        clipboard: { writeText: (text) => navigator.clipboard.writeText(text) },
+        clipboard: { copy: (text) => copyText(text).then((ok) => (showCopyToast(ok), ok)) },
         download(url, filename) {
           const a = document.createElement("a");
           a.href = url;
@@ -324,6 +327,8 @@
     else signInFailure = { retryAfter: result.retryAfter };
   }
 </script>
+
+<Toast />
 
 {#if screen === "loading"}
   <p class="center">{t("ui-loading")}</p>
