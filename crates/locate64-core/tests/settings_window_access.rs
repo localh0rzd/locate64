@@ -509,6 +509,31 @@ fn closing_the_picker_drops_it() {
     assert!(access(&w).picker.is_none());
 }
 
+#[test]
+fn closing_a_loaded_picker_drops_it_and_reopening_starts_at_the_root() {
+    let mut w = with_rules(vec![]);
+    w.send(Ev::AccessPickerOpened {
+        server: SRV.into(),
+        database: "main".into(),
+    });
+    w.drain_commands();
+    directories(&mut w, &["/r/a", "/r/b"], "main", "type:dir");
+    w.send(Ev::AccessPickerEntered {
+        server: SRV.into(),
+        path: "/r".into(),
+    });
+    w.drain_commands();
+    w.send(Ev::AccessPickerClosed { server: SRV.into() });
+    assert!(access(&w).picker.is_none());
+    w.send(Ev::AccessPickerOpened {
+        server: SRV.into(),
+        database: "main".into(),
+    });
+    let p = access(&w).picker.unwrap();
+    assert_eq!(p.path, "/");
+    assert!(p.children.is_empty());
+}
+
 // ---- effective Rule-set preview
 
 fn preview_of(db: &str, access: PreviewAccess) -> DatabasePreview {

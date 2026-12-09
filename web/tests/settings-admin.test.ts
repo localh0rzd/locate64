@@ -297,6 +297,20 @@ describe.skipIf(!built)("the Admin section: Access rules", () => {
     expect((within(access).getByLabelText("Subtree") as HTMLInputElement).value).toBe("/srv/pub");
   });
 
+  it("closes the folder picker on Close, and reopening starts at the Database root again", async () => {
+    const { access } = await chooseAlice();
+    await fireEvent.click(within(access).getByRole("button", { name: "Browse…" }));
+    let picker = await screen.findByRole("group", { name: "Choose a folder" });
+    await waitFor(() => expect(within(picker).getByRole("button", { name: "srv" })).toBeTruthy());
+    await fireEvent.click(within(picker).getByRole("button", { name: "srv" }));
+    await waitFor(() => expect(within(picker).getByText("/srv")).toBeTruthy());
+    await fireEvent.click(within(picker).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("group", { name: "Choose a folder" })).toBeNull());
+    await fireEvent.click(within(access).getByRole("button", { name: "Browse…" }));
+    picker = await screen.findByRole("group", { name: "Choose a folder" });
+    await waitFor(() => expect(within(picker).getByText("/")).toBeTruthy());
+  });
+
   it("previews what the User sees as a small tree", async () => {
     const { access, requests } = await chooseAlice();
     await fireEvent.click(within(access).getByRole("button", { name: "What does alice see?" }));
