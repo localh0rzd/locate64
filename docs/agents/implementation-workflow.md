@@ -21,7 +21,7 @@ Neither has the `Skill` tool, so they can't pull in other skills mid-run.
 
 4. **Fix.** Send the findings back to the step-2 implementer with `SendMessage`, so it keeps its context. If the fixes are non-trivial, repeat step 3 with a new reviewer.
 
-5. **Close out.** The orchestrator runs the tests (with the same two variables), then frees the RAM with `rm -rf /tmp/locate64-cargo && scripts/cargo-dirs.sh` and reports `du -sh /tmp/locate64-cargo` before that. Dependency builds are never purged. It sets the ticket's `Status:` line to done (per `issue-tracker.md`), and commits only when the user asks.
+5. **Close out.** The orchestrator runs the tests (with the same two variables), then frees the RAM with `rm -rf /tmp/locate64-cargo && scripts/cargo-dirs.sh` and reports `du -sh /tmp/locate64-cargo` before that. Once no cargo command is running, it deletes the stale builds of locate64's own packages with `scripts/prune-own-builds.sh` (same `CARGO_BUILD_BUILD_DIR`) and reports the MB it freed: every edit makes cargo build an own package under a new hash and leaves the old one behind. The script keeps the latest build of each own package and never touches dependencies. Dependency builds are never purged. It sets the ticket's `Status:` line to done (per `issue-tracker.md`), and commits only when the user asks.
 
 ## Rules
 
@@ -40,6 +40,6 @@ Neither has the `Skill` tool, so they can't pull in other skills mid-run.
 
 ## On Windows
 
-- `scripts/cargo-dirs.sh` and `scripts/stale-guard.sh` need Linux (`/proc`, `setsid`, a RAM-backed `/tmp`). On Windows the orchestrator gives both cargo variables the one on-disk directory `C:/Users/<user>/.cache/locate64-tickets/target-win`, and subagents wrap commands in `timeout` instead of the stale guard (`stale-guard.sh` fails at once there: `setsid: command not found`).
+- `scripts/cargo-dirs.sh` and `scripts/stale-guard.sh` need Linux (`/proc`, `setsid`, a RAM-backed `/tmp`). On Windows the orchestrator gives both cargo variables the one on-disk directory `C:/Users/<user>/.cache/locate64-tickets/target-win`, and subagents wrap commands in `timeout` instead of the stale guard (`stale-guard.sh` fails at once there: `setsid: command not found`). With no RAM-backed `/tmp` there, own-package builds pile up on disk (66 GB by 2026-12-09), so the close-out run of `scripts/prune-own-builds.sh` is what keeps `target-win` small; it runs under Git Bash.
 - Tests ignored on Windows cite the ticket that owns the gap (`#[cfg_attr(windows, ignore = "<feature>/<NN> ...")]`); test-only portability gaps cite `windows-support/02`.
 - The Windows machine is the user's live desktop. Subagents do not open files, folders, URLs or apps there (Notepad, Explorer, the browser) unless the orchestrator asks for that run; such tests stay `#[ignore]`d. The GUI may be started for a by-hand check, but it is closed afterwards.
