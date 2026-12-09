@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { clamp } from "../lib/clamp";
   import { t } from "../lib/i18n.svelte";
   import type { Header, ModelEvent } from "../lib/types";
 
@@ -28,7 +29,7 @@
       {t("ui-user-menu")} ▾
     </button>
     {#if open}
-      <ul role="menu" class="menu">
+      <ul role="menu" class="menu" use:clamp>
         {#each header.user_menu as item (item)}
           <li role="none">
             <button

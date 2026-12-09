@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { clamp } from "../lib/clamp";
   import { m, t } from "../lib/i18n.svelte";
   import type { ModelEvent, ViewState } from "../lib/types";
 
@@ -38,6 +39,13 @@
     if (input) send({ CursorMoved: caretChars(input) });
   }
 
+  /** The × empties the Query, as Escape does through the model's `Cancel`; the focus stays in the field. */
+  function clear() {
+    send({ QueryChanged: "" });
+    send({ CursorMoved: 0 });
+    input?.focus();
+  }
+
   // The caret goes with the edit: an edit alone leaves the model's cursor where
   // it was, and the field would follow it there before the key comes up.
   function edited() {
@@ -69,11 +77,23 @@
       onfocus={() => send({ FocusChanged: "Query" })}
       onblur={() => send("QueryBlurred")}
     />
+    <!-- the slot stays when the Query is empty: the field never changes width under the pointer -->
+    <button
+      type="button"
+      class="clear-query"
+      class:vacant={view.query === ""}
+      aria-label={t("ui-clear-query")}
+      title={t("ui-clear-query")}
+      tabindex={view.query === "" ? -1 : 0}
+      aria-hidden={view.query === "" ? "true" : undefined}
+      onmousedown={(e) => e.preventDefault()}
+      onclick={clear}>×</button
+    >
     {#if view.can_save}
       <span class="save-wrap">
         <button type="button" class="star" title={t("ui-save-search")} aria-label={t("ui-save-search")} aria-expanded={saveOpen} onclick={() => (saveOpen = !saveOpen)}>☆</button>
         {#if saveOpen}
-          <ul role="menu" class="menu popover">
+          <ul role="menu" class="menu popover" use:clamp>
             {#each view.save_targets as store (JSON.stringify(store))}
               <li role="none">
                 <button
@@ -91,7 +111,7 @@
       </span>
     {/if}
     {#if view.suggestions.length > 0}
-      <ul id="suggestions" role="listbox" class="suggestions popover">
+      <ul id="suggestions" role="listbox" class="suggestions popover" use:clamp>
         {#each view.suggestions as s (s)}
           <li role="option" aria-selected="false">
             <button type="button" onmousedown={(e) => e.preventDefault()} onclick={() => send({ SuggestionAccepted: s })}>{s}</button>
@@ -99,7 +119,7 @@
         {/each}
       </ul>
     {:else if view.history !== null}
-      <ul id="suggestions" role="listbox" class="suggestions popover history">
+      <ul id="suggestions" role="listbox" class="suggestions popover history" use:clamp>
         {#each view.history as h, i (h)}
           <li role="option" aria-selected={i === view.history_highlight} class:highlighted={i === view.history_highlight}>
             <button type="button" onmousedown={(e) => e.preventDefault()} onclick={() => send({ HistoryItemChosen: h })}>{h}</button>
@@ -113,9 +133,9 @@
     <button type="button" class="history-button" title={t("ui-recent")} aria-label={t("ui-recent")} onclick={() => send("HistoryRequested")}>⌄</button>
   {/if}
 </div>
-{#if view.query_error}
-  <p class="query-error" role="alert">{m(view.query_error)}</p>
-{/if}
-{#if view.saved_search_notice}
-  <p class="notice" role="status">{m(view.saved_search_notice)}</p>
+{#if view.query_error || view.saved_search_notice}
+  <div class="toolbar-overlays">
+    {#if view.query_error}<p class="query-error" role="alert">{m(view.query_error)}</p>{/if}
+    {#if view.saved_search_notice}<p class="notice" role="status">{m(view.saved_search_notice)}</p>{/if}
+  </div>
 {/if}

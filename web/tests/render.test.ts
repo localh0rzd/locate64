@@ -27,10 +27,10 @@ const HIT = {
   rank_class: "prefix",
 };
 
-async function open(contentPermission = true, phone = false, hits: object[] = [HIT], written: string[] = []) {
+async function open(contentPermission = true, phone = false, hits: object[] = [HIT], written: string[] = [], viewer: "user" | "guest" = "user", previewStatus = 200) {
   const wasm: any = await import("../src/lib/wasm/locate64_wasm.js");
   wasm.initSync({ module: readFileSync(wasmFile) });
-  const platform = buildPlatform({ navigator: { language: "en-US" }, timeZone: "Europe/Berlin", serverName: "Home", contentPermission, phone });
+  const platform = buildPlatform({ navigator: { language: "en-US" }, timeZone: "Europe/Berlin", serverName: "Home", contentPermission, phone, viewer });
   const model: Model = new wasm.SearchWindowModel(
     JSON.stringify([{ id: "media", server: "https://h.example", display_name: "Media" }]),
     JSON.stringify(platform),
@@ -43,7 +43,10 @@ async function open(contentPermission = true, phone = false, hits: object[] = [H
   const host: Host = new Host(model, {
     fetch: (async (url: string, init?: RequestInit) => {
       requests.push({ url, body: init?.body ? JSON.parse(init.body as string) : undefined });
-      if (url.includes("/preview")) return new Response(JSON.stringify({ kind: "text", text: "hello preview" }), { status: 200 });
+      if (url.includes("/preview")) {
+        if (previewStatus !== 200) return new Response(JSON.stringify({ code: "no_content_permission" }), { status: previewStatus });
+        return new Response(JSON.stringify({ kind: "text", text: "hello preview" }), { status: 200 });
+      }
       if (url.endsWith("api/v1/search")) {
         return new Response(JSON.stringify({ result_id: null, offset: 0, hits, total: hits.length, capped: false }), { status: 200 });
       }
@@ -62,7 +65,7 @@ async function open(contentPermission = true, phone = false, hits: object[] = [H
     onLanguage: setLanguage,
     onSignedOut: () => {},
   });
-  host.start({ admin: false });
+  host.start({ admin: false, guest: viewer === "guest" });
   const result = render(Search, { view: host.view(), host, base: BASE, notice: null, ondismiss: () => {} });
   rerender = result.rerender as any;
   open_.push(host);
@@ -71,7 +74,7 @@ async function open(contentPermission = true, phone = false, hits: object[] = [H
     while (timers.length) timers.shift()!();
     await new Promise((r) => setTimeout(r, 0));
   };
-  return { host, requests, runTimers, store };
+  return { host, requests, runTimers, store, notice: (text: string | null) => rerender!({ view: host.view(), notice: text }) };
 }
 
 // Hosts opened by a test: closed before the components go, so no late
@@ -551,12 +554,11 @@ describe.skipIf(!built)("the phone layout renders the model's sheets and two-lin
     expect(chips.compareDocumentPosition(editor) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
-  it("opens a chip's editor under its own chip on a desktop, and below the row on a phone", async () => {
+  it("hangs a chip's editor from the row, outside the scrolling chips, on a desktop too", async () => {
     await open(true, false);
     await fireEvent.click(screen.getByRole("button", { name: /^Size/ }));
-    const wrap = screen.getByRole("button", { name: /^Size/ }).closest(".chip-wrap")!;
-    expect(wrap.querySelector(".chip-editor.popover")).not.toBeNull();
-    expect(document.querySelectorAll(".chips ~ .chip-editor")).toHaveLength(0);
+    expect(document.querySelector(".chips .chip-editor")).toBeNull();
+    expect(document.querySelector(".chip-row > .chip-editor")).not.toBeNull();
   });
 
   it("keeps the desktop layout on a desktop", async () => {
@@ -610,5 +612,106 @@ describe.skipIf(!built)("Web links in the search window", () => {
     await fireEvent.click(rowOf("Plain.jpg"));
     expect(screen.queryByRole("button", { name: "Open in browser" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Copy web link" })).toBeNull();
+  });
+});
+
+// The jsdom has no layout, but it cascades the stylesheet: a band's `height` and a notice's `position` are what the page decides.
+function useAppCss() {
+  const style = document.createElement("style");
+  style.textContent = readFileSync(join(process.cwd(), "src/app.css"), "utf8");
+  document.head.appendChild(style);
+  stops.push(() => style.remove());
+}
+
+async function searched(...args: Parameters<typeof open>) {
+  const opened = await open(...args);
+  await fireEvent.input(screen.getByLabelText("Search files…"), { target: { value: "beach" } });
+  await opened.runTimers();
+  await waitFor(() => screen.getByText("Beach.jpg", { exact: false }));
+  return opened;
+}
+
+describe.skipIf(!built)("the search window is laid out like the desktop", () => {
+  const BANDS = [".menu-bar", ".toolbar", ".chip-row", ".status-bar"];
+  const heights = () => BANDS.map((b) => getComputedStyle(document.querySelector(b)!).height);
+
+  it("gives the menu bar, toolbar, chip row and status bar a fixed height each", async () => {
+    useAppCss();
+    await open();
+    for (const h of heights()) expect(h).toMatch(/^\d+px$/);
+  });
+
+  it("keeps every band's height when a notice, a Query error and a long status appear", async () => {
+    useAppCss();
+    const { notice, host } = await searched();
+    const before = heights();
+    await notice("The Server could not be reached, please check the connection and try again later, this is long.");
+    expect(heights()).toEqual(before);
+    expect(getComputedStyle(document.querySelector(".notice.banner")!).position).toBe("absolute");
+    host.send({ QueryChanged: "size:>1M (" });
+    await waitFor(() => expect(document.querySelector(".query-error")).not.toBeNull());
+    expect(heights()).toEqual(before);
+    expect(getComputedStyle(document.querySelector(".toolbar-overlays")!).position).toBe("absolute");
+    host.send("SelectAll");
+    // a status line far longer than the bar stays in its band
+    document.querySelector(".status-bar span")!.textContent = "x".repeat(2000);
+    expect(heights()).toEqual(before);
+    const bar = getComputedStyle(document.querySelector(".status-bar")!);
+    expect([bar.overflow, bar.whiteSpace]).toEqual(["hidden", "nowrap"]);
+  });
+
+  it("clears the Query with the × and keeps the focus in the field", async () => {
+    await searched();
+    const field = screen.getByLabelText("Search files…") as HTMLInputElement;
+    await fireEvent.click(screen.getByRole("button", { name: "Clear Query" }));
+    await waitFor(() => expect(field.value).toBe(""));
+    expect(document.activeElement).toBe(field);
+  });
+
+  it("clears the Query with Escape in the field and keeps the focus there", async () => {
+    await searched();
+    const field = screen.getByLabelText("Search files…") as HTMLInputElement;
+    field.focus();
+    await fireEvent.keyDown(field, { key: "Escape" });
+    await waitFor(() => expect(field.value).toBe(""));
+    expect(document.activeElement).toBe(field);
+  });
+});
+
+describe.skipIf(!built)("a Hit whose content is not allowed has a locked Preview", () => {
+  async function previewed(...args: Parameters<typeof open>) {
+    const opened = await searched(...args);
+    await fireEvent.click(document.querySelector<HTMLElement>(".scroller [role=option]")!);
+    await fireEvent.click(screen.getByRole("button", { name: /^Preview/ }));
+    return opened;
+  }
+
+  it("tells the Guest to sign in, offers Sign in, and asks the Server for nothing", async () => {
+    const { requests } = await previewed(false, false, [HIT], [], "guest");
+    const pane = await screen.findByRole("complementary", { name: "Preview" });
+    expect(pane.textContent).toContain("Sign in to see its content");
+    expect(within(pane).getByRole("button", { name: "Sign in" })).toBeTruthy();
+    expect(requests.some((r) => r.url.includes("/preview"))).toBe(false);
+  });
+
+  it("tells a User to ask the Admin, without a Sign in", async () => {
+    await previewed(false);
+    const pane = await screen.findByRole("complementary", { name: "Preview" });
+    expect(pane.textContent).toContain("Ask the Admin");
+    expect(within(pane).queryByRole("button", { name: "Sign in" })).toBeNull();
+  });
+
+  it("locks the Preview when the Server refuses the content, and keeps the Web link", async () => {
+    await previewed(true, false, [{ ...HIT, web_link: "https://files.example/Beach.jpg" }], [], "user", 403);
+    const pane = await screen.findByRole("complementary", { name: "Preview" });
+    await waitFor(() => expect(pane.textContent).toContain("Ask the Admin"));
+    // the button asks the model, whose host opens the address (the one gate on it)
+    const opened = vi.spyOn(window, "open").mockReturnValue(null);
+    try {
+      await fireEvent.click(within(pane).getByRole("button", { name: "Open in browser" }));
+      expect(opened).toHaveBeenCalledExactlyOnceWith("https://files.example/Beach.jpg", "_blank", "noopener");
+    } finally {
+      opened.mockRestore();
+    }
   });
 });

@@ -320,6 +320,30 @@ describe("Host commands", () => {
     expect(onOpenSettings).toHaveBeenCalledWith(null);
   });
 
+  it("opens the add-folder wizard for the Server the model names, and says so when the page cannot", () => {
+    const onOpenAddFolder = vi.fn();
+    const events = (e: unknown) => (e === "SidebarToggled" ? [{ OpenAddFolder: { server: "https://h.example" } }] : []);
+    const t = setup(events, { onOpenAddFolder });
+    t.host.send("SidebarToggled");
+    expect(onOpenAddFolder).toHaveBeenCalledWith("https://h.example");
+    const without = setup(events);
+    without.host.send("SidebarToggled");
+    expect(without.deps.onNotice).toHaveBeenCalledWith({ id: "user-menu-unavailable", args: {} });
+  });
+
+  it("tells the model when the Server refuses a Hit's content for its Preview, and not when the request was dropped", async () => {
+    const row = { source: "media", hit: { path: "/pics/a.jpg" } } as never;
+    const refuse = () => new Response(JSON.stringify({ code: "no_content_permission" }), { status: 403 });
+    const t = setup(undefined, { fetch: (async () => refuse()) as unknown as typeof fetch });
+    expect(await t.host.loadPreview(row, new AbortController().signal)).toEqual({ kind: "none", reason: "no_content_permission" });
+    expect(t.model.events).toEqual([{ ContentRefused: { source: "media", published_path: "/pics/a.jpg" } }]);
+    const dropped = setup(undefined, { fetch: (async () => refuse()) as unknown as typeof fetch });
+    const gone = new AbortController();
+    gone.abort();
+    await dropped.host.loadPreview(row, gone.signal);
+    expect(dropped.model.events).toEqual([]);
+  });
+
   it("loads local History and Saved searches and account ones when it starts", async () => {
     const store = memory();
     const state = new LocalState(store, "/locate64/");

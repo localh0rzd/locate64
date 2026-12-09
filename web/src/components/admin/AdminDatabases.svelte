@@ -95,6 +95,14 @@
             {/each}
           </dl>
         {/if}
+        <ul class="database-roots" aria-label={t("ui-wizard-roots", { name })}>
+          {#each db.spec.roots as root, i (i)}
+            <li>
+              <code>{root.published_path ?? root.scan_path}</code>
+              <button type="button" aria-label={t("ui-wizard-edit-of", { path: root.published_path ?? root.scan_path })} onclick={() => send({ FolderWizardOpened: { server, edit: { database: name, root: i } } })}>{t("ui-wizard-edit")}</button>
+            </li>
+          {/each}
+        </ul>
         <div class="database-actions">
           <button type="button" aria-label={t("ui-admin-db-update-now-of", { name })} disabled={!db.update.can_start} onclick={() => send({ ServerUpdateTriggered: { server, database: name } })}>{t("ui-admin-db-update-now")}</button>
           <button type="button" aria-label={t("ui-admin-db-stop-of", { name })} disabled={!db.update.can_stop} onclick={() => stop(db)}>{t("ui-admin-db-stop")}</button>

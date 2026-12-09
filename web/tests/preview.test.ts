@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, describe, expect, it } from "vitest";
 import Preview from "../src/components/Preview.svelte";
@@ -18,7 +20,7 @@ const row = {
 } as unknown as Row;
 
 function show(descriptor: PreviewDescriptor) {
-  const view = { preview_target: row, preview_width: 360, phone: false } as unknown as ViewState;
+  const view = { preview_target: row, preview_lock: null, preview_width: 360, phone: false } as unknown as ViewState;
   return render(Preview, {
     view,
     send: () => {},
@@ -82,7 +84,7 @@ describe("the Preview pane renders descriptors", () => {
   it("shows a Hit's own Folder size without asking the Server, which may be unreachable", async () => {
     const dir = { ...row, hit: { name: "docs", path: "/docs", type: "dir", mtime: 1_700_000_000, folder_size: 2048, entry_count: 1 } } as unknown as Row;
     let asked = 0;
-    render(Preview, { view: { preview_target: dir, preview_width: 360, phone: false } as unknown as ViewState, send: () => {}, load: async () => (asked++, { kind: "none" }), resolve: (u: string) => u });
+    render(Preview, { view: { preview_target: dir, preview_lock: null, preview_width: 360, phone: false } as unknown as ViewState, send: () => {}, load: async () => (asked++, { kind: "none" }), resolve: (u: string) => u });
     expect(screen.getByText("Folder · 1 Entry · 2.0 KiB")).toBeTruthy();
     expect(asked).toBe(0);
   });
@@ -90,7 +92,7 @@ describe("the Preview pane renders descriptors", () => {
   it("leaves \"Loading…\" when a folder is replaced by a file at the same path", async () => {
     const dir = { ...row, hit: { name: "x", path: "/x", type: "dir", mtime: 1, folder_size: 2048, entry_count: 1 } } as unknown as Row;
     const file = { ...row, hit: { name: "x", path: "/x", type: "file", mtime: 1, folder_size: null, entry_count: null }, display: { size: "5 B" } } as unknown as Row;
-    const props = (target: Row) => ({ view: { preview_target: target, preview_width: 360, phone: false } as unknown as ViewState, send: () => {}, load: async () => ({ kind: "text" as const, text: "contents" }), resolve: (u: string) => u });
+    const props = (target: Row) => ({ view: { preview_target: target, preview_lock: null, preview_width: 360, phone: false } as unknown as ViewState, send: () => {}, load: async () => ({ kind: "text" as const, text: "contents" }), resolve: (u: string) => u });
     const { rerender } = render(Preview, props(dir));
     expect(screen.getByText("Folder · 1 Entry · 2.0 KiB")).toBeTruthy();
     await rerender(props(file));
@@ -138,5 +140,39 @@ describe("the Preview pane renders descriptors", () => {
     await waitFor(() => expect(screen.getByText(/^Folder/)).toBeTruthy());
     expect(screen.getByText("A folder cannot be downloaded")).toBeTruthy();
     expect(folder.container.querySelector("a[download]")).toBeNull();
+  });
+});
+
+describe("the Preview's actions", () => {
+  const withLink = { ...row, has_web_link: true } as unknown as Row;
+  const OPEN = [{ action: "OpenWebLink", enabled: true }];
+
+  it("are one column of buttons of the same width and height, each with an icon", async () => {
+    const style = document.createElement("style");
+    style.textContent = readFileSync(join(process.cwd(), "src/app.css"), "utf8");
+    document.head.appendChild(style);
+    const view = { preview_target: withLink, preview_lock: null, actions: OPEN, preview_width: 360, phone: false } as unknown as ViewState;
+    const sent: unknown[] = [];
+    const { container } = render(Preview, { view, send: (e: unknown) => void sent.push(e), load: async () => ({ kind: "text", text: "x" }), resolve: (u: string) => u });
+    await waitFor(() => expect(container.querySelector("a[download]")).not.toBeNull());
+    const actions = container.querySelector<HTMLElement>(".preview-actions")!;
+    expect(getComputedStyle(actions).flexDirection).toBe("column");
+    const items = [...actions.children] as HTMLElement[];
+    expect(items.map((i) => i.textContent?.trim())).toEqual(["⬇Download", "↗Open in browser"]);
+    expect(new Set(items.map((i) => getComputedStyle(i).width)).size).toBe(1);
+    expect(new Set(items.map((i) => getComputedStyle(i).height)).size).toBe(1);
+    expect(getComputedStyle(items[0]!).height).toMatch(/^\d+px$/);
+    for (const item of items) expect(item.querySelector(".icon")).not.toBeNull();
+    // Open in browser is the model's action, not a link of the page's own
+    items[1]!.click();
+    expect(sent).toEqual([{ ActionInvoked: "OpenWebLink" }]);
+    style.remove();
+  });
+
+  it("offers Open in browser only while the model offers it", async () => {
+    const view = { preview_target: withLink, preview_lock: null, actions: [], preview_width: 360, phone: false } as unknown as ViewState;
+    const { container } = render(Preview, { view, send: () => {}, load: async () => ({ kind: "text", text: "x" }), resolve: (u: string) => u });
+    await waitFor(() => expect(container.querySelector("a[download]")).not.toBeNull());
+    expect(container.querySelector(".preview-web-link")).toBeNull();
   });
 });

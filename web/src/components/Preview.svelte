@@ -3,7 +3,7 @@
   import { databasePath } from "../lib/base";
   import { formatDate } from "../lib/format";
   import type { PreviewDescriptor } from "../lib/host";
-  import { page, t } from "../lib/i18n.svelte";
+  import { m, page, t } from "../lib/i18n.svelte";
   import PdfViewer from "./PdfViewer.svelte";
   import type { ModelEvent, Row, ViewState } from "../lib/types";
 
@@ -20,6 +20,10 @@
   } = $props();
 
   const row: Row | null = $derived(view.preview_target);
+  // A Hit whose content the viewer may not see: the model says why and which action helps; nothing is fetched.
+  const locked = $derived(view.preview_lock !== null);
+  // The model offers Open in browser for the one selected Hit that has a Web link; the host's `openUrl` is the only gate on the address.
+  const webLink = $derived(!!row?.has_web_link && view.actions.some((a) => a.action === "OpenWebLink" && a.enabled));
   // A Hit that carries a Folder size says its own summary: no fetch (the Server may be unreachable, and the Hit already has the figures of the viewer's own view).
   const folderHit = $derived(row !== null && row.hit.type === "dir" && row.hit.folder_size !== null && row.hit.entry_count !== null);
   let descriptor = $state<PreviewDescriptor | null>(null);
@@ -48,7 +52,7 @@
   const targetKey = $derived(row ? `${row.source}\u0000${row.hit.path}` : null);
   $effect(() => {
     descriptor = null;
-    const target = targetKey === null || folderHit ? null : untrack(() => view.preview_target);
+    const target = targetKey === null || folderHit || locked ? null : untrack(() => view.preview_target);
     if (!target) return;
     const controller = new AbortController();
     load(target, controller.signal).then((d) => !controller.signal.aborted && (descriptor = d));
@@ -80,7 +84,9 @@
     <p class="preview-meta">
       {#if row.display.size}{row.display.size} · {/if}{formatDate(page.language, row.hit.mtime)}
     </p>
-    {#if shown === null}
+    {#if view.preview_lock}
+      <p class="preview-locked" role="note"><span aria-hidden="true">🔒</span> {m(view.preview_lock.reason)}</p>
+    {:else if shown === null}
       <p class="muted">{t("ui-preview-loading")}</p>
     {:else if shown.kind === "text"}
       <pre class="preview-text">{shown.text}</pre>
@@ -118,9 +124,18 @@
     {:else}
       <p class="muted">{reasonText(shown.reason, shown.retry_after)}</p>
     {/if}
-    {#if downloadable}
-      <p><a class="preview-download" href={downloadUrl} download={row.hit.name}>{t("ui-Download")}</a></p>
-    {/if}
+    <!-- the actions: one column of equal buttons -->
+    <div class="preview-actions">
+      {#if view.preview_lock?.sign_in}
+        <button type="button" onclick={() => send({ UserMenuItemChosen: { item: "SignIn", server: null } })}><span class="icon" aria-hidden="true">⎆</span>{t("ui-SignIn")}</button>
+      {/if}
+      {#if !locked && downloadable}
+        <a class="preview-download" href={downloadUrl} download={row.hit.name}><span class="icon" aria-hidden="true">⬇</span>{t("ui-Download")}</a>
+      {/if}
+      {#if webLink}
+        <button type="button" class="preview-web-link" onclick={() => send({ ActionInvoked: "OpenWebLink" })}><span class="icon" aria-hidden="true">↗</span>{t("ui-OpenWebLink")}</button>
+      {/if}
+    </div>
   {:else}
     <p class="muted">{t("ui-preview-none")}</p>
   {/if}

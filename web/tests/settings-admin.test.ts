@@ -1,7 +1,7 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/svelte";
 import { describe, expect, it, vi } from "vitest";
 import { setLanguage } from "../src/lib/i18n.svelte";
-import { BASE, SERVER, built, json, openSettings, settle, type Request, type Route } from "./settings-support";
+import { BASE, SERVER, built, json, openSettings, settle, useAppCss, type Request, type Route } from "./settings-support";
 
 const USERS = [
   { name: "root", is_admin: true, disabled: false, managed: {} },
@@ -764,5 +764,102 @@ describe.skipIf(!built)("the Settings dialog for the Guest", () => {
     expect(screen.queryByRole("heading", { name: "Administration" })).toBeNull();
     // and asks the Server for no tokens
     expect(requests.some((r) => r.path === "api/v1/tokens")).toBe(false);
+  });
+});
+
+describe.skipIf(!built)("the add-folder wizard", () => {
+  /** The folders of a fake Server disk, as `GET /api/v1/admin/browse` lists them. */
+  const DISK: Record<string, string[]> = { "/": ["srv", "home"], "/srv": ["media", ".cache", "docs"], "/srv/media": [] };
+  const browse: Route = (r) => {
+    if (r.path === "api/v1/admin/databases") return json([]);
+    if (r.path === "api/v1/databases") return json([{ name: "docs" }]);
+    if (!r.path.startsWith("api/v1/admin/browse?path=")) return undefined;
+    const path = decodeURIComponent(r.path.slice("api/v1/admin/browse?path=".length));
+    const names = DISK[path];
+    if (names === undefined) return json({ code: "not_found" }, 404);
+    const parent = path === "/" ? null : path.slice(0, path.lastIndexOf("/")) || "/";
+    const entries = names.map((name) => ({ name, is_dir: true, symlink: name === "home", hidden: name.startsWith(".") }));
+    return json({ path, parent, entries, truncated: false });
+  };
+  const wizard = () => screen.getByRole("dialog", { name: "Add a folder" });
+
+  async function opened(route: Route = browse) {
+    const t = await openSettings({ admin: true, category: "IndexedFolders", route: server(route) });
+    t.host.send({ FolderWizardOpened: { server: SERVER, edit: null } });
+    await settle();
+    return t;
+  }
+
+  it("lists the Server's folders and browses into one, with breadcrumbs and Up", async () => {
+    const { requests } = await opened();
+    expect(requests.some((r) => r.path.startsWith("api/v1/admin/browse?path="))).toBe(true);
+    const names = within(wizard()).getAllByRole("listitem").map((li) => li.textContent);
+    expect(names.join("|")).toContain("srv");
+    await fireEvent.click(within(wizard()).getByRole("button", { name: "srv" }));
+    await settle();
+    expect(within(wizard()).getByRole("button", { name: "media" })).toBeTruthy();
+    // a hidden folder and a symlink are marked
+    expect(within(wizard()).getByText("hidden")).toBeTruthy();
+    await fireEvent.click(within(wizard()).getByRole("button", { name: "Up" }));
+    await settle();
+    expect(within(wizard()).getByRole("button", { name: "home" })).toBeTruthy();
+    expect(within(wizard()).getByText("symlink")).toBeTruthy();
+  });
+
+  it("opens on a Root from Edit… in Indexed folders, with its Database and position", async () => {
+    const root = { scan_path: "/srv/media", published_path: "/media", exclude: [], global_exclude: false };
+    const route: Route = (r) => (r.path === "api/v1/admin/databases" ? json([{ name: "docs", transform: null, one_filesystem: true, schedule: "daily", roots: [root], managed_by: null, schedule_managed_by: null, remap_suggestions: [] }]) : browse(r));
+    const { host } = await openSettings({ admin: true, category: "IndexedFolders", route: server(route) });
+    await settle();
+    await fireEvent.click(await screen.findByRole("button", { name: "Edit the folder /media" }));
+    await settle();
+    expect(host.view().folder_wizard!.editing).toEqual({ database: "docs", root: 0 });
+    expect(screen.getByRole("dialog", { name: "Edit a folder" })).toBeTruthy();
+  });
+
+  it("opens from Add a folder… in Indexed folders", async () => {
+    await openSettings({ admin: true, category: "IndexedFolders", route: server(browse) });
+    await fireEvent.click(screen.getByRole("button", { name: "Add a folder…" }));
+    await settle();
+    expect(wizard()).toBeTruthy();
+  });
+
+  it("says why a folder could not be listed", async () => {
+    await opened();
+    const field = within(wizard()).getByLabelText("Path") as HTMLInputElement;
+    await fireEvent.input(field, { target: { value: "/nowhere" } });
+    await fireEvent.click(within(wizard()).getByRole("button", { name: "Go" }));
+    await settle();
+    const error = within(wizard()).getByText("That folder does not exist on the Server.");
+    // the search window's Query error floats over its chip row; an error in a form stays in the flow
+    useAppCss();
+    expect(getComputedStyle(error).position).not.toBe("absolute");
+  });
+
+  it("walks the four steps and closes on Cancel and on Escape", async () => {
+    const { host } = await opened();
+    await fireEvent.click(within(wizard()).getByRole("button", { name: "srv" }));
+    await settle();
+    const next = () => within(wizard()).getByRole("button", { name: "Next" }) as HTMLButtonElement;
+    expect(next().disabled).toBe(false);
+    await fireEvent.click(next());
+    expect(within(wizard()).getByLabelText("Shown as")).toBeTruthy();
+    await fireEvent.click(next());
+    expect(within(wizard()).getByLabelText("Pattern to skip, e.g. build/")).toBeTruthy();
+    await fireEvent.click(within(wizard()).getByLabelText(".git"));
+    await settle();
+    expect(host.view().folder_wizard!.what_to_skip.presets.find((p) => p.preset === "Git")!.on).toBe(true);
+    await fireEvent.click(next());
+    expect(within(wizard()).getByLabelText("Address")).toBeTruthy();
+    expect(within(wizard()).getByRole("button", { name: "Finish" })).toBeTruthy();
+    await fireEvent.click(within(wizard()).getByRole("button", { name: "Back" }));
+    await fireEvent.click(within(wizard()).getByRole("button", { name: "Cancel" }));
+    await settle();
+    expect(screen.queryByRole("dialog", { name: "Add a folder" })).toBeNull();
+    host.send({ FolderWizardOpened: { server: SERVER, edit: null } });
+    await settle();
+    await fireEvent.keyDown(within(wizard()).getByLabelText("Path"), { key: "Escape" });
+    await settle();
+    expect(screen.queryByRole("dialog", { name: "Add a folder" })).toBeNull();
   });
 });

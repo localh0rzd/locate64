@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { existsSync } from "node:fs";
+import { LocalState } from "../src/lib/storage";
 
 const wasmFile = join(process.cwd(), "src/lib/wasm/locate64_wasm_bg.wasm");
 
@@ -416,6 +417,97 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     const own = await waitFor(() => settings.getByRole("group", { name: "Your own links, which win over the Admin's" }));
     expect((within(own).getByLabelText("Path prefix") as HTMLInputElement).value).toBe("/media/pics");
     expect(document.activeElement).toBe(within(own).getByLabelText("Web address"));
+  });
+
+  describe("Tools and the screen's size", () => {
+    const serve = (admin: boolean, requested: string[] = []) => {
+      vi.stubGlobal("EventSource", FakeEventSource);
+      vi.stubGlobal("fetch", async (url: string) => {
+        const path = new URL(url).pathname + new URL(url).search;
+        requested.push(path);
+        if (path.endsWith("api/v1/user")) return new Response(JSON.stringify({ username: "u", is_admin: admin }), { status: 200 });
+        if (path.endsWith("api/v1/databases")) return new Response(JSON.stringify([{ name: "media" }]), { status: 200 });
+        if (path.includes("api/v1/admin/browse")) {
+          return new Response(JSON.stringify({ path: "/", parent: null, entries: [{ name: "srv", is_dir: true, symlink: false, hidden: false }], truncated: false }), { status: 200 });
+        }
+        return new Response("[]", { status: 200 });
+      });
+    };
+    const screenOf = (widthQueries: string[]) =>
+      vi.stubGlobal("matchMedia", (query: string) => ({
+        matches: widthQueries.includes(query),
+        media: query,
+        addEventListener() {},
+        removeEventListener() {},
+      }));
+
+    it("opens the add-folder wizard from Tools ▸ Add a folder… for the Admin, over Indexed folders", async () => {
+      const requested: string[] = [];
+      serve(true, requested);
+      const { default: App } = await import("../src/App.svelte");
+      render(App);
+      await fireEvent.click(await screen.findByRole("button", { name: "Tools" }));
+      await fireEvent.click(await screen.findByRole("menuitem", { name: "Add a folder…" }));
+      const wizard = await screen.findByRole("dialog", { name: "Add a folder" });
+      expect(await within(wizard).findByRole("button", { name: "srv" })).toBeTruthy();
+      expect(requested.some((p) => p.includes("api/v1/admin/browse?path="))).toBe(true);
+      expect(location.pathname).toBe("/settings");
+    });
+
+    it("does not offer Add a folder… to a User who is not the Admin", async () => {
+      serve(false);
+      const { default: App } = await import("../src/App.svelte");
+      render(App);
+      await fireEvent.click(await screen.findByRole("button", { name: "Tools" }));
+      expect(screen.queryByRole("menuitem", { name: "Add a folder…" })).toBeNull();
+    });
+
+    it("starts with the sidebar closed at 760px or narrower, and open on a wider screen", async () => {
+      serve(false);
+      screenOf(["(max-width: 760px)"]);
+      // the stored preference is an open Preview
+      const stored = { view: "details", optional_columns: [], sort: "ranked", preview_open: true, preview_width: 360, thumbnail_size: 128 };
+      const store = new LocalState(localStorage, "/");
+      store.saveViewSettings("media", stored as never);
+      const { default: App } = await import("../src/App.svelte");
+      render(App);
+      await screen.findByRole("button", { name: "Tools" });
+      await waitFor(() => expect(document.querySelector(".sidebar")).toBeNull());
+      expect(screen.getByRole("button", { name: "Sources" }).getAttribute("aria-pressed")).toBe("false");
+      expect(document.querySelector(".preview")).toBeNull();
+      expect(screen.getByRole("button", { name: "Preview" }).getAttribute("aria-pressed")).toBe("false");
+      // and the closed start was not stored
+      expect(store.viewSettings("media")).toMatchObject({ preview_open: true });
+      cleanup();
+      localStorage.clear();
+      screenOf([]);
+      render(App);
+      await screen.findByRole("button", { name: "Tools" });
+      await waitFor(() => expect(document.querySelector(".sidebar")).not.toBeNull());
+    });
+
+    it("drops the view-mode segments below 560px and keeps the modes in the View menu", async () => {
+      serve(false);
+      screenOf(["(max-width: 559.98px)"]);
+      const { default: App } = await import("../src/App.svelte");
+      render(App);
+      await fireEvent.click(await screen.findByRole("button", { name: "View" }));
+      expect(document.querySelector(".segmented")).toBeNull();
+      const modes = screen.getAllByRole("menuitemradio");
+      expect(modes.map((m) => m.textContent)).toEqual(["Details", "List", "Thumbnails"]);
+      await fireEvent.click(modes[1]!);
+      await fireEvent.click(screen.getByRole("button", { name: "View" }));
+      expect(screen.getByRole("menuitemradio", { name: "List" }).getAttribute("aria-checked")).toBe("true");
+    });
+
+    it("keeps the segments at 560px and wider", async () => {
+      serve(false);
+      screenOf([]);
+      const { default: App } = await import("../src/App.svelte");
+      render(App);
+      await screen.findByRole("button", { name: "Tools" });
+      expect([...document.querySelectorAll(".segmented button")].map((b) => b.textContent)).toEqual(["Details", "List", "Thumbnails"]);
+    });
   });
 
   describe("Update control", () => {

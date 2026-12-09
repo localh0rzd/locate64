@@ -35,6 +35,14 @@ export type Route = (request: Request) => Answer | Promise<Answer>;
 export const json = (body: unknown, status = 200) => ({ status, body });
 
 const stops: (() => void)[] = [];
+
+/** The page's stylesheet in the document: jsdom has no layout but it does cascade (`position`, `height`). */
+export function useAppCss() {
+  const style = document.createElement("style");
+  style.textContent = readFileSync(join(process.cwd(), "src/app.css"), "utf8");
+  document.head.appendChild(style);
+  stops.push(() => style.remove());
+}
 export function stopAll() {
   for (const stop of stops.splice(0)) stop();
 }

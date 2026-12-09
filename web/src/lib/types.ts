@@ -77,6 +77,8 @@ export interface Row {
   source_name: string;
   /** The Hit has a Web link (the globe, Open in browser, Copy web link). */
   has_web_link: boolean;
+  /** The viewer may see the Hit's content (Preview, Download); false locks its Preview. */
+  content_allowed: boolean;
   selected: boolean;
 }
 
@@ -206,6 +208,8 @@ export interface ViewState {
   preview_open: boolean;
   preview_width: number;
   preview_target: Row | null;
+  /** Set while the Preview target is locked: why, and whether Sign in helps. */
+  preview_lock: { reason: Message; sign_in: boolean } | null;
   thumbnail_size: number | null;
   saved_search_notice: Message | null;
   active_saved_search: SavedSearchKey | null;
@@ -259,6 +263,7 @@ export type ModelCommand =
   | { SetLanguage: { language: Language } }
   | { UserMenuAction: { item: string; server: string | null } }
   | { OpenSettings: { category: SettingsCategory | null } }
+  | { OpenAddFolder: { server: string } }
   // Native-only or local-search commands: nothing to do here.
   | { Open: unknown }
   | { OpenFolder: unknown }
@@ -373,6 +378,8 @@ export interface SettingsViewState {
   web_links: { servers: WebLinksServerView[] } | null;
   /** Server administration; `null` unless the User is an Admin. */
   admin: AdminView | null;
+  /** The add-folder wizard, while it is open. */
+  folder_wizard: FolderWizardView | null;
 }
 
 /** The commands the web host executes for the non-Admin sections (`SettingsWindowCommand`). */
@@ -394,6 +401,7 @@ export type SettingsCommand =
   | { StoreAdminWebLinks: { server: string; links: WebLinkText[] } }
   | { StoreOwnWebLinks: { server: string; links: WebLinkText[] } }
   | { AdminRequest: { server: string; action: AdminAction } }
+  | { BrowseFolder: { server: string; path: string } }
   | { NotifyUpdate: { server: string | null; database: string; outcome: "Succeeded" | "Failed" | "Cancelled" } };
 // The model emits others too (native-only ones); the host leaves those alone.
 
@@ -760,4 +768,78 @@ export interface AdminServerView {
 
 export interface AdminView {
   servers: AdminServerView[];
+}
+
+// ---- The add-folder wizard (`FolderWizardView` of the settings model) ----
+
+export type FolderWizardStep = "Folder" | "WhereItShows" | "WhatToSkip" | "WebLink";
+export type SkipPreset = "Git" | "NodeModules" | "Caches" | "Thumbnails";
+export type SourceChoice = "New" | { Existing: string };
+
+export interface FolderEntry {
+  name: string;
+  symlink: boolean;
+  hidden: boolean;
+}
+
+/** The host's answer to `BrowseFolder`: `GET /api/v1/admin/browse`, folders only. */
+export interface FolderListing {
+  path: string;
+  parent: string | null;
+  entries: FolderEntry[];
+  truncated: boolean;
+}
+export type BrowseFailure = "NotFound" | "NotADirectory" | "PermissionDenied" | "InvalidPath" | "Failed";
+
+export interface FolderWizardView {
+  server: string;
+  editing: { database: string; root: number } | null;
+  step: FolderWizardStep;
+  can_back: boolean;
+  can_next: boolean;
+  next_blocked: Message | null;
+  can_finish: boolean;
+  finish_blocked: Message | null;
+  finishing: boolean;
+  database_saved: boolean;
+  error: Message | null;
+  folder: {
+    path: string | null;
+    loading: boolean;
+    error: Message | null;
+    breadcrumbs: { name: string; path: string }[];
+    parent: string | null;
+    entries: FolderEntry[];
+    truncated: boolean;
+    server_error: Message | null;
+  };
+  where_it_shows: {
+    databases: string[];
+    source: SourceChoice;
+    source_locked: boolean;
+    new_name: string;
+    new_name_error: Message | null;
+    published: string;
+    published_error: Message | null;
+    example_hit: string;
+    server_error: Message | null;
+  };
+  what_to_skip: {
+    presets: { preset: SkipPreset; on: boolean }[];
+    patterns: string[];
+    add_text: string;
+    add_error: Message | null;
+    sample: string[];
+    sample_total: number;
+    server_error: Message | null;
+  };
+  web_link: {
+    prefix: string;
+    url: string;
+    prefix_error: Message | null;
+    url_error: Message | null;
+    will_add: boolean;
+    replaces: boolean;
+    server_error: Message | null;
+  };
 }

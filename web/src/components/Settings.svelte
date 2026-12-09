@@ -4,6 +4,7 @@
   import { formatDate } from "../lib/format";
   import AdminFolders from "./admin/AdminFolders.svelte";
   import AdminServer from "./admin/AdminServer.svelte";
+  import FolderWizard from "./admin/FolderWizard.svelte";
   import InlineConfirm from "./InlineConfirm.svelte";
   import SearchLocallySettings from "./SearchLocallySettings.svelte";
   import WebLinks from "./WebLinks.svelte";
@@ -128,7 +129,8 @@
     <button type="button" aria-label={t("ui-close")} onclick={onback}>×</button>
   </header>
   {#if notice}<p class="notice banner" role="alert">{notice} <button type="button" class="small" aria-label={t("ui-dismiss")} onclick={ondismiss}>×</button></p>{/if}
-  <div class="settings-body">
+  <!-- the wizard over the dialog takes the keys and the focus: what is behind it is inert -->
+  <div class="settings-body" inert={view.folder_wizard !== null}>
   <nav class="settings-categories" aria-label={t("ui-settings-categories")}>
     {#each view.categories as entry (entry.category + (entry.server ?? ""))}
       {@const current = entry === open}
@@ -330,5 +332,6 @@
     {/if}
   </div>
   </div>
+  {#if view.folder_wizard}<FolderWizard wizard={view.folder_wizard} {send} />{/if}
   </div>
 </div>

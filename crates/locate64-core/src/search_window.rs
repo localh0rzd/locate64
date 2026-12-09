@@ -517,6 +517,11 @@ pub enum SearchWindowEvent {
     ThumbnailSizeChanged(u32),
     /// The Preview pane was toggled (Space, or the toolbar button).
     PreviewToggled,
+    /// A small screen starts with the sidebar and the Preview closed. Only
+    /// for this session: the stored `preview_open` is neither changed nor
+    /// written (`PersistViewSettings` is not emitted); the next
+    /// `PreviewToggled` opens the Preview and stores that, as any toggle.
+    PanesStartClosed,
     /// The Preview pane was resized. Hosts send it when the drag ends, not per
     /// pixel: every change is persisted.
     PreviewWidthChanged(u32),
@@ -791,6 +796,10 @@ pub enum SearchWindowEvent {
     /// open (web: the Access rules were edited). Download follows it, in the
     /// Action bar and the open context menu alike.
     ContentPermissionChanged(bool),
+    /// The Server refused the content of a Hit (403 `no_content_permission`
+    /// for its Preview): the Hit's row is `content_allowed: false` and its
+    /// Preview locked, until the `content` Permission changes.
+    ContentRefused(HitKey),
     /// The Query text was edited.
     QueryChanged(String),
     /// A debounce timer requested earlier has elapsed.
@@ -1506,6 +1515,15 @@ pub enum Mode {
     Results,
 }
 
+/// Why a Preview is locked, and which action helps.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PreviewLock {
+    /// `preview-locked-guest` (sign in) or `preview-locked-user` (ask the Admin).
+    pub reason: Message,
+    /// The Guest can sign in to see it: the Preview offers Sign in.
+    pub sign_in: bool,
+}
+
 /// One visible row of the result list.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Row {
@@ -1531,6 +1549,12 @@ pub struct Row {
     pub source_name: Arc<str>,
     /// Whether the Hit has a Web link (the globe marker, the actions).
     pub has_web_link: bool,
+    /// Whether the viewer may see the Hit's content (Preview, Download). False
+    /// for a Server Hit when the web viewer holds no `content` Permission, or
+    /// when the Server refused this Hit's content (`ContentRefused`); a local
+    /// Hit is always allowed. The Preview of a Hit that is not allowed is
+    /// locked (`ViewState::preview_lock`).
+    pub content_allowed: bool,
     /// Whether the Hit is selected.
     pub selected: bool,
 }
@@ -1760,6 +1784,9 @@ pub struct ViewState {
     /// What the open Preview pane shows: the focused Hit, if it is still
     /// shown. The row carries the Hit's Folder size and Entry count.
     pub preview_target: Option<Row>,
+    /// Set while the Preview target's content is not allowed (a file Hit the
+    /// viewer may see by name only): the Preview says why instead of loading.
+    pub preview_lock: Option<PreviewLock>,
     /// The thumbnail size in pixels; present only in Thumbnails view.
     pub thumbnail_size: Option<u32>,
     /// Why the last Saved-search action did nothing or was rolled back
@@ -2060,6 +2087,8 @@ pub struct SearchWindow {
     selection_touched: bool,
     /// The Hit the arrow keys move from.
     focused_hit: Option<HitKey>,
+    /// Hits whose content the Server refused (`ContentRefused`).
+    content_refused: HashSet<HitKey>,
     /// A Shift+right-click waits for the existence check of its selection:
     /// the OS menu starts only once every path is known to exist (a dead
     /// share would block the host's UI thread). Any other event drops it.
@@ -2084,6 +2113,9 @@ pub struct SearchWindow {
     /// search was restored or ended. Not persisted, and not an edit made
     /// while the Database's settings load.
     change_is_not_an_edit: bool,
+    /// `PanesStartClosed`: the Preview is hidden although the stored setting
+    /// says open, until the user toggles it.
+    preview_start_closed: bool,
     /// Why the last Saved-search action did nothing or was rolled back.
     saved_search_notice: Option<Message>,
     /// Saves the host has not answered yet.
@@ -2307,6 +2339,7 @@ impl SearchWindow {
             focus: if phone { Focus::Results } else { Focus::Query },
             selection_touched: false,
             focused_hit: None,
+            content_refused: HashSet::new(),
             context_menu_open: false,
             pending_shell_menu: false,
             settings_scope: None,
@@ -2315,6 +2348,7 @@ impl SearchWindow {
             saved_searches: Vec::new(),
             in_use: None,
             change_is_not_an_edit: false,
+            preview_start_closed: false,
             saved_search_notice: None,
             pending_saves: Vec::new(),
             edits_during_load: LoadEdits::default(),
@@ -2540,9 +2574,19 @@ impl SearchWindow {
             SearchWindowEvent::PreviewToggled if self.platform.phone => {
                 self.toggle_sheet(Sheet::Preview)
             }
+            SearchWindowEvent::PreviewToggled if self.preview_start_closed => {
+                self.preview_start_closed = false;
+                self.settings.preview_open = true;
+            }
             SearchWindowEvent::PreviewToggled => {
                 self.settings.preview_open = !self.settings.preview_open
             }
+            SearchWindowEvent::PanesStartClosed if !self.platform.phone => {
+                self.sidebar_collapsed = true;
+                self.leave_panel();
+                self.preview_start_closed = true;
+            }
+            SearchWindowEvent::PanesStartClosed => {}
             SearchWindowEvent::QueryBlurred => {
                 if self.platform.phone && self.focus == Focus::Query {
                     self.focus = Focus::Results;
@@ -2649,6 +2693,11 @@ impl SearchWindow {
             }
             SearchWindowEvent::ContentPermissionChanged(held) => {
                 self.platform.content_permission = held;
+                // the rules changed: a refusal of before is asked again
+                self.content_refused.clear();
+            }
+            SearchWindowEvent::ContentRefused(hit) => {
+                self.content_refused.insert(hit);
             }
             SearchWindowEvent::RemapRulesChanged { server, rules } => {
                 self.remap_rules.insert(server_key(&server), rules);
@@ -2697,6 +2746,7 @@ impl SearchWindow {
                 };
                 self.parsed = parsed;
                 self.generation += 1;
+                self.content_refused.clear();
                 self.local_started = false;
                 self.server_started = false;
                 self.server_pause_scheduled = false;
@@ -3259,6 +3309,7 @@ impl SearchWindow {
                                 path_ranges,
                                 source_name: state.column_name.clone(),
                                 has_web_link: hit.web_link().is_some(),
+                                content_allowed: self.content_allowed(&state.source, hit),
                                 selected: self.selection.contains(&HitKey::new(
                                     state.source.id.clone(),
                                     hit.published_path(),
@@ -3550,7 +3601,10 @@ impl SearchWindow {
                             })
                             .or_else(file_reason)
                     }
-                    Action::Download if !self.platform.content_permission => {
+                    Action::Download
+                        if !self.platform.content_permission
+                            || selected.iter().any(|d| !d.row.content_allowed) =>
+                    {
                         disabled("action-disabled-no-content-permission", vec![])
                     }
                     _ => None,
@@ -3788,6 +3842,7 @@ impl SearchWindow {
             view_mode: self.shown_view_mode(),
             preview_open: self.preview_shown(),
             preview_width: self.settings.preview_width,
+            preview_lock: preview_target.as_ref().and_then(|r| self.preview_lock(r)),
             preview_target,
             thumbnail_size: (self.settings.view == ViewMode::Thumbnails)
                 .then_some(self.settings.thumbnail_size),
@@ -3820,13 +3875,45 @@ impl SearchWindow {
         command_modifier(modifiers, self.platform.macos)
     }
 
+    /// Whether the viewer may see the content of `hit` (see `Row::content_allowed`).
+    fn content_allowed(&self, source: &Source, hit: &Hit) -> bool {
+        if source.kind == SourceKind::Local {
+            return true;
+        }
+        let held = !self.platform.web || self.platform.content_permission;
+        held && !self
+            .content_refused
+            .contains(&HitKey::new(source.id.clone(), hit.published_path()))
+    }
+
+    /// Why the Preview of `row` is locked, when it is.
+    fn preview_lock(&self, row: &Row) -> Option<PreviewLock> {
+        // a folder's summary is the Hit's own figures, not content
+        if row.content_allowed || row.hit.kind() == crate::EntryKind::Dir {
+            return None;
+        }
+        let guest = self.platform.viewer.is_guest()
+            || self
+                .sources
+                .iter()
+                .any(|s| s.source.id == row.source && s.source.guest);
+        Some(PreviewLock {
+            reason: Message::plain(if guest {
+                "preview-locked-guest"
+            } else {
+                "preview-locked-user"
+            }),
+            sign_in: guest,
+        })
+    }
+
     /// Whether the Preview shows: the sheet on a phone, the stored setting
     /// of the Database elsewhere.
     fn preview_shown(&self) -> bool {
         if self.platform.phone {
             self.sheet == Some(Sheet::Preview)
         } else {
-            self.settings.preview_open
+            self.settings.preview_open && !self.preview_start_closed
         }
     }
 
@@ -3912,6 +3999,9 @@ impl SearchWindow {
                     self.history_open = false;
                 } else if self.sources.iter().any(|s| s.streaming) {
                     self.cancel_streams();
+                } else if self.focus == Focus::Query && !self.typed.is_empty() {
+                    // nothing else to dismiss: Escape in the field starts the Query over
+                    self.handle(SearchWindowEvent::QueryChanged(String::new()));
                 } else {
                     self.focus = self.rest_focus();
                 }
@@ -4296,6 +4386,7 @@ impl SearchWindow {
             .any(|s| s.checked && (s.streaming || s.streamed));
         if !keeps_stream {
             self.generation += 1;
+            self.content_refused.clear();
             self.server_pause_scheduled = false;
             for pos in 0..self.sources.len() {
                 self.cancel_in_flight(pos);

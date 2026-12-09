@@ -58,3 +58,43 @@ describe("moving the caret", () => {
     expect(sent).toEqual([{ CursorMoved: 2 }]);
   });
 });
+
+describe("a Query error and a Saved-search notice", () => {
+  it("share one overlay column, so neither covers the other", () => {
+    const view = { query: "a", cursor: 1, suggestions: [], history: null, save_targets: [], query_error: { id: "x", args: {} }, saved_search_notice: { id: "y", args: {} } } as unknown as ViewState;
+    render(QueryBar, { view, send: () => {} });
+    const column = document.querySelector(".toolbar-overlays")!;
+    expect(column.querySelectorAll("p")).toHaveLength(2);
+  });
+});
+
+describe("the clear button", () => {
+  /** QueryBar with a fixed view, for what the field offers. */
+  function field(query: string, sent: ModelEvent[] = []) {
+    const view = { query, cursor: [...query].length, suggestions: [], history: null, save_targets: [] } as unknown as ViewState;
+    render(QueryBar, { view, send: (e: ModelEvent) => void sent.push(e) });
+    return screen.getByRole("combobox") as HTMLInputElement;
+  }
+  const clearButton = () => document.querySelector<HTMLElement>(".query-field .clear-query");
+
+  it("clears the Query and keeps the focus in the field", async () => {
+    const sent: ModelEvent[] = [];
+    const input = field("tone", sent);
+    await fireEvent.click(screen.getByRole("button", { name: "Clear Query" }));
+    expect(sent).toContainEqual({ QueryChanged: "" });
+    expect(document.activeElement).toBe(input);
+  });
+
+  it("keeps its slot, hidden, while the Query is empty", () => {
+    field("");
+    const clear = clearButton()!;
+    expect(clear).not.toBeNull();
+    // not a tab stop and not read out, but still in the layout: it only turns invisible
+    expect(clear.getAttribute("aria-hidden")).toBe("true");
+    expect(clear.tabIndex).toBe(-1);
+    expect(clear.classList.contains("vacant")).toBe(true);
+    cleanup();
+    field("a");
+    expect(clearButton()!.classList.contains("vacant")).toBe(false);
+  });
+});

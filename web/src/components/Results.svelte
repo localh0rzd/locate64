@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
+  import { clamp } from "../lib/clamp";
   import { formatDate, formatDay, highlight } from "../lib/format";
   import { hitKey, sameHit } from "../lib/ids";
   import { m, page, t } from "../lib/i18n.svelte";
@@ -191,7 +192,7 @@
         <button type="button" class="small" style:visibility={view.sort === "ranked" ? "hidden" : "visible"} onclick={() => send("SortReset")}>{t("ui-ranked")}</button>
         <button type="button" class="small" aria-haspopup="menu" aria-expanded={columnMenu} onclick={() => (columnMenu = !columnMenu)}>{t("ui-add-column")}</button>
         {#if columnMenu}
-          <ul class="menu popover" role="menu">
+          <ul class="menu popover" role="menu" use:clamp>
             {#each OPTIONAL as column (column)}
               <li role="none">
                 <label>
@@ -301,7 +302,7 @@
     <button type="button" class="new-above" onclick={() => send("NewAboveActivated")}>{t("ui-new-above", { count: view.new_above })}</button>
   {/if}
   {#if view.context_menu_open}
-    <ul class="menu context-menu" role="menu" style:left="{menuAt.x}px" style:top="{menuAt.y}px">
+    <ul class="menu context-menu" role="menu" style:left="{menuAt.x}px" style:top="{menuAt.y}px" use:clamp>
       {#each view.context_menu as item (item.action)}
         <li role="none">
           <button

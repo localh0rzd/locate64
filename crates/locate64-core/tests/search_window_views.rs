@@ -97,6 +97,34 @@ fn thumbnail_size_exists_only_in_thumbnails_view_and_is_remembered() {
 }
 
 #[test]
+fn a_small_screen_starts_with_the_panes_closed_without_storing_that() {
+    let mut w = window();
+    w.send(Ev::PreviewToggled); // the stored preference: open
+    assert!(w.view().preview_open);
+    w.drain_commands();
+    w.send(Ev::PanesStartClosed);
+    let v = w.view();
+    assert!(!v.preview_open && v.sidebar.collapsed);
+    assert!(
+        !w.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Cmd::PersistViewSettings { .. })),
+        "nothing is written for a session's start"
+    );
+    // the stored preference is still "open": the user's first toggle opens it
+    w.send(Ev::PreviewToggled);
+    assert!(w.view().preview_open);
+    // and the next one closes it, and that is stored
+    w.send(Ev::PreviewToggled);
+    assert!(!w.view().preview_open);
+    assert!(
+        w.drain_commands().iter().any(
+            |c| matches!(c, Cmd::PersistViewSettings { settings, .. } if !settings.preview_open)
+        )
+    );
+}
+
+#[test]
 fn preview_toggles_and_follows_the_focused_hit() {
     let mut w = window();
     assert!(!w.view().preview_open);

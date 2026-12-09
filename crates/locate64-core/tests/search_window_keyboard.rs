@@ -166,6 +166,33 @@ fn the_focused_hit_follows_the_arrows() {
 }
 
 #[test]
+fn escape_in_the_query_clears_a_typed_query_and_leaves_the_focus_there() {
+    let mut w = window();
+    w.send(Ev::QueryChanged("beach".into()));
+    w.send(Ev::CursorMoved(5));
+    assert_eq!(w.view().focus, Focus::Query);
+    press(&mut w, Key::Escape, NONE);
+    let v = w.view();
+    assert_eq!(v.query, "");
+    assert_eq!(v.cursor, 0);
+    assert_eq!(v.focus, Focus::Query);
+    // with nothing typed, Escape has nothing to clear
+    press(&mut w, Key::Escape, NONE);
+    assert_eq!(w.view().focus, Focus::Query);
+}
+
+#[test]
+fn escape_in_the_results_returns_to_the_query_and_keeps_the_query() {
+    let mut w = window();
+    w.send(Ev::QueryChanged("a".into()));
+    press(&mut w, Key::Down, NONE);
+    assert_eq!(w.view().focus, Focus::Results);
+    press(&mut w, Key::Escape, NONE);
+    assert_eq!(w.view().focus, Focus::Query);
+    assert_eq!(w.view().query, "a");
+}
+
+#[test]
 fn escape_in_the_results_returns_to_the_query() {
     let mut w = window();
     press(&mut w, Key::Down, NONE);

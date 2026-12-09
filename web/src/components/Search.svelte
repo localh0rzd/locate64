@@ -23,6 +23,7 @@
     notice,
     ondismiss,
     modal = false,
+    admin = false,
   }: {
     view: ViewState;
     host: Pick<Host, "send" | "pressKey" | "loadPreview" | "resolve">;
@@ -31,6 +32,8 @@
     ondismiss: () => void;
     /** A dialog (Settings) is open over the window: it gets the keys and the focus, the window is inert. */
     modal?: boolean;
+    /** The viewer is the Admin of this Server (Tools has "Add a folder…"). */
+    admin?: boolean;
   } = $props();
 
   const send = (e: Parameters<Host["send"]>[0]) => host.send(e);
@@ -138,17 +141,19 @@
 <div class="window-layout" class:phone={view.phone}>
   <!-- inert while a sheet is open: the sheet is the only thing the User can reach -->
   <div class="underlay" inert={view.sheet !== null || modal}>
-  <MenuBar {send} guest={view.header?.guest === true} />
+  <MenuBar {send} guest={view.header?.guest === true} {admin} viewModes={view.view_modes} viewMode={view.view_mode} />
   {#if view.header}<Header header={view.header} {send} />{/if}
   {#if notice}<p class="notice banner" role="alert">{notice} <button type="button" class="small" aria-label={t("ui-dismiss")} onclick={ondismiss}>×</button></p>{/if}
-  <div class="top">
-    <QueryBar bind:this={queryBar} {view} send={sendFromQuery} />
-    <Chips chips={view.chips} filterMenu={view.filter_menu} notice={view.chip_notice} phone={view.phone} {send} />
-    <Toolbar {view} {send} />
-  </div>
+  <Toolbar {view} {send}>
+    {#snippet query()}<QueryBar bind:this={queryBar} {view} send={sendFromQuery} />{/snippet}
+  </Toolbar>
+  <Chips chips={view.chips} filterMenu={view.filter_menu} notice={view.chip_notice} {send} />
   <div class="body">
     {#if !view.phone && !view.sidebar.collapsed}<Sidebar bind:this={sidebar} {view} {send} />{/if}
     <main class="main">
+      {#if view.header?.guest}
+        <p class="guest-note">{t("ui-guest-note")} <button type="button" class="link" onclick={() => send({ UserMenuItemChosen: { item: "SignIn", server: null } })}>{t("ui-SignIn")}</button></p>
+      {/if}
       {#if view.mode === "StartPanel" && view.start_panel}
         <StartPanel panel={view.start_panel} notice={view.notice} {send} />
       {:else}

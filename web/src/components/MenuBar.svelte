@@ -1,38 +1,56 @@
 <script lang="ts">
   import { tick } from "svelte";
+  import { clamp } from "../lib/clamp";
   import { t } from "../lib/i18n.svelte";
-  import type { ModelEvent } from "../lib/types";
+  import type { ModelEvent, ViewMode } from "../lib/types";
 
-  let { send, guest = false }: { send: (e: ModelEvent) => void; /** The viewer is the Guest: "Sign in" is offered here. */ guest?: boolean } = $props();
+  let {
+    send,
+    guest = false,
+    admin = false,
+    viewModes = [],
+    viewMode = null,
+  }: {
+    send: (e: ModelEvent) => void;
+    /** The viewer is the Guest: "Sign in" is offered here. */
+    guest?: boolean;
+    /** The viewer is the Admin: Tools has "Add a folder…". */
+    admin?: boolean;
+    /** The view modes the window offers; View lists them, which stay there when the toolbar is too narrow for its segments. */
+    viewModes?: ViewMode[];
+    viewMode?: ViewMode | null;
+  } = $props();
 
-  // Tools holds Settings; the other menus have no items yet, so they are shown but not offered.
-  const BEFORE = ["file", "edit", "view"] as const;
-  let toolsOpen = $state(false);
+  // File, Edit and Help have no items yet, so they are shown but not offered.
+  type Menu = "view" | "tools";
+  let open = $state<Menu | null>(null);
   let root: HTMLElement | undefined = $state();
-  let tools: HTMLButtonElement | undefined = $state();
+  const triggers: Partial<Record<Menu, HTMLButtonElement>> = $state({});
 
-  function settings() {
-    toolsOpen = false;
+  function choose(event: ModelEvent) {
+    const menu = open;
+    open = null;
     // the item goes with the menu: focus rests on its trigger, where the dialog gives it back
-    tools?.focus();
-    send({ MenuAction: "Settings" });
+    if (menu) triggers[menu]?.focus();
+    send(event);
   }
 
   function close(returnFocus: boolean) {
-    toolsOpen = false;
-    if (returnFocus) tools?.focus();
+    const menu = open;
+    open = null;
+    if (returnFocus && menu) triggers[menu]?.focus();
   }
 
-  function toggleTools() {
-    toolsOpen = !toolsOpen;
+  function toggle(menu: Menu) {
+    open = open === menu ? null : menu;
     // the menu takes the focus on its first item
-    if (toolsOpen) void tick().then(() => items()[0]?.focus());
+    if (open) void tick().then(() => items()[0]?.focus());
   }
 
-  const items = () => [...(root?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])];
+  const items = () => [...(root?.querySelectorAll<HTMLElement>("[role^=menuitem]") ?? [])];
 
   function onkeydown(e: KeyboardEvent) {
-    if (toolsOpen && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+    if (open && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
       e.preventDefault();
       e.stopPropagation();
       const list = items();
@@ -42,7 +60,7 @@
       list[next]!.focus();
       return;
     }
-    if (e.key === "Escape" && toolsOpen) {
+    if (e.key === "Escape" && open) {
       // the menu's own: the model's Escape (clear the Query) is not for it
       e.preventDefault();
       e.stopPropagation();
@@ -51,18 +69,33 @@
   }
 </script>
 
-<svelte:window onclick={(e) => toolsOpen && !root?.contains(e.target as Node) && close(false)} />
+<svelte:window onclick={(e) => open && !root?.contains(e.target as Node) && close(false)} />
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions: Escape closes the open menu, as in any menu bar -->
 <nav class="menu-bar" aria-label={t("ui-menu-bar")} bind:this={root} {onkeydown}>
-  {#each BEFORE as id (id)}
+  {#each ["file", "edit"] as id (id)}
     <div class="menu-wrap"><button type="button" class="menu-title" disabled>{t(`ui-menu-${id}`)}</button></div>
   {/each}
   <div class="menu-wrap">
-    <button type="button" class="menu-title" bind:this={tools} aria-haspopup="menu" aria-expanded={toolsOpen} onclick={toggleTools}>{t("ui-menu-tools")}</button>
-    {#if toolsOpen}
-      <ul role="menu" class="menu menu-popup">
-        <li role="none"><button type="button" role="menuitem" onclick={settings}>{t("ui-menu-settings")}</button></li>
+    <button type="button" class="menu-title" bind:this={triggers.view} aria-haspopup="menu" aria-expanded={open === "view"} onclick={() => toggle("view")}>{t("ui-menu-view")}</button>
+    {#if open === "view"}
+      <ul role="menu" class="menu menu-popup" use:clamp>
+        {#each viewModes as mode (mode)}
+          <li role="none">
+            <button type="button" role="menuitemradio" aria-checked={viewMode === mode} onclick={() => choose({ ViewSwitched: mode })}>{t(`ui-${mode}`)}</button>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  </div>
+  <div class="menu-wrap">
+    <button type="button" class="menu-title" bind:this={triggers.tools} aria-haspopup="menu" aria-expanded={open === "tools"} onclick={() => toggle("tools")}>{t("ui-menu-tools")}</button>
+    {#if open === "tools"}
+      <ul role="menu" class="menu menu-popup" use:clamp>
+        <li role="none"><button type="button" role="menuitem" onclick={() => choose({ MenuAction: "Settings" })}>{t("ui-menu-settings")}</button></li>
+        {#if admin}
+          <li role="none"><button type="button" role="menuitem" onclick={() => choose({ MenuAction: "AddFolder" })}>{t("ui-menu-add-folder")}</button></li>
+        {/if}
       </ul>
     {/if}
   </div>

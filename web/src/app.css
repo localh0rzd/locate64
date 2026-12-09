@@ -35,7 +35,8 @@ input[type="search"], input:not([type]), input[type="password"] { border: 1px so
 .card label { display: flex; flex-direction: column; gap: 4px; }
 
 .window-layout { display: flex; flex-direction: column; height: 100%; }
-.app-header { display: flex; align-items: center; gap: 12px; padding: 6px 12px; border-bottom: 1px solid var(--line); background: var(--panel); }
+/* Every band of the window has one height, whatever comes and goes inside it: notices and errors are laid over, never inserted. */
+.app-header { display: flex; align-items: center; gap: 12px; padding: 0 12px; height: 38px; flex: none; border-bottom: 1px solid var(--line); background: var(--panel); }
 .guest-badge { border: 1px solid var(--line); border-radius: 10px; padding: 0 8px; font-size: 12px; color: var(--muted); }
 .user-menu, .chip-wrap { position: relative; }
 .menu { list-style: none; margin: 0; padding: 4px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2); z-index: 20; min-width: 160px; }
@@ -45,30 +46,42 @@ input[type="search"], input:not([type]), input[type="password"] { border: 1px so
 .popover { position: absolute; top: 100%; left: 0; }
 .context-menu { position: fixed; }
 .banner { margin: 0; padding: 6px 12px; background: var(--select); }
-.top { padding: 8px 12px 0; display: flex; flex-direction: column; gap: 6px; }
+/* a notice from the page floats above the status bar */
+.underlay > .notice.banner { position: absolute; left: 12px; right: 12px; bottom: 36px; z-index: 25; border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2); }
+.toolbar-query { position: relative; flex: 1; min-width: 0; }
 .query-bar { display: flex; gap: 6px; }
 .query-field { position: relative; flex: 1; display: flex; align-items: center; }
-.query { width: 100%; font-size: 16px; }
-/* the Query ends before the star (and the field's own clear button beyond it) */
+.query { width: 100%; font-size: 16px; padding-right: 30px; }
+/* the Query ends before the clear ×, which keeps its slot while the field is empty, and before the star */
 .query.has-star { padding-right: 68px; }
+.clear-query { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); width: 22px; height: 22px; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--muted); line-height: 1; font-size: 16px; }
+.clear-query.vacant { visibility: hidden; }
 /* the wrap is what sits in the field: the star and its menu are placed from it */
-.save-wrap { position: absolute; right: 36px; top: 0; bottom: 0; display: flex; align-items: center; }
+.save-wrap { position: absolute; right: 34px; top: 0; bottom: 0; display: flex; align-items: center; }
 .save-wrap .popover { left: auto; right: 0; }
 .star { background: none; border: 0; padding: 0 4px; font-size: 18px; line-height: 1; }
 .suggestions { list-style: none; margin: 0; padding: 4px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; z-index: 20; width: 100%; max-height: 260px; overflow: auto; }
 .suggestions button { width: 100%; text-align: left; border: 0; background: none; }
+/* a Query error and a Saved-search notice hang over the chip row, in one column, a line each: arriving and leaving moves nothing */
+.toolbar-overlays { position: absolute; left: 0; right: 0; top: 100%; z-index: 6; display: flex; flex-direction: column; gap: 2px; pointer-events: none; }
+.toolbar-overlays > p { margin: 0; padding: 2px 8px; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: auto; }
 .query-error { color: var(--danger); margin: 2px 12px; }
 .notice { color: var(--muted); margin: 6px 12px; }
 /* over the empty list, below its header: arriving and leaving moves nothing */
 .notice.empty { position: absolute; top: 0; left: 0; z-index: 1; }
-.chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.chip-row { position: relative; height: 36px; flex: none; padding: 0 12px; display: flex; align-items: center; }
+/* the chips scroll sideways at any width; their editor and menu hang from the row, outside the scroller, so nothing clips them */
+.chips { display: flex; flex: 1; flex-wrap: nowrap; gap: 6px; align-items: center; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.chip-row > .chip-editor, .chip-row > .chip-menu { position: absolute; top: 100%; left: 12px; }
 .chip { border-radius: 999px; padding: 1px 12px; }
 .chip.set { background: var(--select); border-color: var(--accent); }
 .chip.custom { border-style: dashed; }
 .chip-editor { display: flex; gap: 4px; padding: 6px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; z-index: 20; }
-.chip-notice { color: var(--warn); }
-.toolbar { display: flex; gap: 8px; align-items: center; padding-bottom: 6px; }
-.segmented { display: inline-flex; }
+.chip-notice { color: var(--warn); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.toolbar { display: flex; gap: 8px; align-items: center; height: 46px; flex: none; padding: 0 12px; }
+.pane-toggle { flex: none; white-space: nowrap; }
+.guest-note { display: flex; align-items: center; gap: 8px; height: 30px; flex: none; margin: 0; padding: 0 12px; background: var(--select); border-bottom: 1px solid var(--line); overflow: hidden; white-space: nowrap; }
+.segmented { display: inline-flex; flex: none; }
 .segmented button { border-radius: 0; }
 .body { display: flex; flex: 1; min-height: 0; border-top: 1px solid var(--line); }
 .sidebar { width: 240px; padding: 8px; border-right: 1px solid var(--line); overflow: auto; background: var(--panel); }
@@ -112,7 +125,12 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 .resize-handle { position: absolute; left: -3px; top: 0; bottom: 0; width: 6px; cursor: col-resize; }
 .preview-text { margin: 8px 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; }
 .preview-image { max-width: 100%; }
-.action-bar { display: flex; gap: 8px; padding: 6px 12px; border-top: 1px solid var(--line); background: var(--panel); }
+.action-bar { display: flex; gap: 8px; padding: 6px 12px; border-top: 1px solid var(--line); background: var(--panel); flex: none; }
+.preview-locked { margin: 12px 0 0; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+/* the Preview's actions: one column, every button the same width and height */
+.preview-actions { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; }
+.preview-actions > button, .preview-actions > a { display: flex; align-items: center; gap: 8px; width: 100%; height: 32px; padding: 0 10px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); color: inherit; text-decoration: none; text-align: left; cursor: pointer; }
+.preview-actions .icon { width: 1.2em; text-align: center; flex: none; }
 .status-bar { display: flex; gap: 16px; align-items: center; padding: 4px 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; height: 27px; box-sizing: border-box; overflow: hidden; flex-wrap: nowrap; white-space: nowrap; }
 /* the Cancel button must not make the bar taller, on the phone either */
 .status-bar button.small { min-height: 0; height: 20px; padding-block: 0; }
@@ -128,17 +146,15 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 .sheet-body .sidebar { width: auto; border-right: 0; background: none; }
 .preview.in-sheet { width: auto; border-left: 0; background: none; }
 
-.phone .top { padding: 6px 8px 0; }
-.phone .chips { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; padding-bottom: 4px; }
+.phone .toolbar { padding: 0 8px; height: 56px; }
+.phone .chip-row { padding: 0 8px; height: 52px; }
+.phone .chips { -webkit-overflow-scrolling: touch; }
 .phone .chip { flex: none; white-space: nowrap; }
-/* the chips scroll, so their editor and menu open in the flow below the row */
-.phone .chip-editor, .phone .chip-menu { position: static; box-shadow: none; }
+.phone .chip-editor, .phone .chip-menu { left: 8px; right: 8px; z-index: 20; }
 .phone .chip-editor input { flex: 1; min-width: 0; }
 .phone .chip-menu { display: flex; flex-wrap: wrap; gap: 4px; }
 .phone .chip-menu li button { width: auto; }
-.window-layout > .underlay { display: flex; flex-direction: column; flex: 1; min-height: 0; }
-.phone .toolbar { overflow-x: auto; }
-.phone .toolbar button { flex: none; }
+.window-layout > .underlay { display: flex; flex-direction: column; flex: 1; min-height: 0; position: relative; }
 .phone button, .phone select, .phone .chip { min-height: 44px; }
 .phone .sidebar label, .phone .sheet-body label { min-height: 44px; display: flex; align-items: center; gap: 8px; }
 .phone input[type="checkbox"] { width: 22px; height: 22px; }
@@ -158,6 +174,12 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 .menu-title { border: 0; background: none; padding: 2px 8px; }
 .menu-title:disabled { opacity: 0.5; }
 .menu-popup { position: absolute; left: 0; top: 100%; }
+.menu-popup button[aria-checked="true"]::before { content: "✓ "; }
+/* narrow toolbar: the pane buttons keep their icon only; their names stay in aria-label and title.
+   The same 560px as NARROW_TOOLBAR_QUERY in lib/media.ts, which hides the view-mode segments: keep the two together. */
+@media (max-width: 559.98px) {
+  .pane-toggle .label { display: none; }
+}
 .menu-bar .gear { border: 0; background: none; }
 /* Settings: a modal dialog over the search window. */
 .settings-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.4); z-index: 35; display: flex; align-items: center; justify-content: center; padding: 12px; }
@@ -221,6 +243,18 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
   .settings button, .settings select, .settings input { min-height: 44px; }
   .modal button, .modal input { min-height: 44px; }
 }
+/* The add-folder wizard, over the Settings dialog. */
+.modal.wizard { max-width: 560px; max-height: 100%; overflow: auto; }
+.wizard-steps { display: flex; flex-wrap: wrap; gap: 4px 12px; list-style: none; margin: 0; padding: 0; color: var(--muted); }
+.wizard-steps .current { color: var(--fg); font-weight: 600; }
+.wizard-body { display: flex; flex-direction: column; gap: 8px; min-height: 200px; }
+.wizard .crumbs, .wizard .presets { display: flex; flex-wrap: wrap; gap: 4px; }
+.wizard label { display: flex; flex-direction: column; gap: 2px; }
+.wizard label.check { flex-direction: row; align-items: center; gap: 6px; }
+.wizard .inline-form label { flex: 1; min-width: 0; }
+.folder-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; max-height: 240px; overflow: auto; }
+.folder-list li { display: flex; gap: 8px; align-items: center; }
+.wizard .warn { color: var(--warn); margin: 0; }
 .preview-media { width: 100%; max-height: 60vh; }
 .preview-archive { width: 100%; border-collapse: collapse; font-size: 12px; }
 .preview-archive th, .preview-archive td { text-align: left; padding: 2px 6px; border-bottom: 1px solid var(--line); word-break: break-all; }

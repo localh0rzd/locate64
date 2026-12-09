@@ -1,7 +1,7 @@
 import { contentPermissionOf } from "./bootstrap";
 import { apiUrl, databasePath, serverKey } from "./base";
 import { JSON_WRITE_HEADERS, WRITE_HEADERS, retryAfterSeconds } from "./http";
-import { savedKey } from "./ids";
+import { hitKey, savedKey } from "./ids";
 import { ModelRunner } from "./model-runner";
 import { keyEvent, type KeyLike } from "./keys";
 import { locateLink } from "./links";
@@ -46,6 +46,8 @@ export interface HostDeps {
   onSignIn?(): void;
   /** Settings were asked for (Tools, the gear, Ctrl+, or the User menu): the dialog opens on `category`, or the first one. */
   onOpenSettings?(category: SettingsCategory | null): void;
+  /** "Add a folder…" (Tools): Settings opens on Indexed folders with the add-folder wizard open for `server`. */
+  onOpenAddFolder?(server: string): void;
   /** "Add a web link for me…" on a folder: the page opens Settings at the Web links with a row for `publishedPath` on `server`. */
   onAddWebLink?(server: string, publishedPath: string): void;
   /**
@@ -216,6 +218,8 @@ export class Host extends ModelRunner<ModelCommand> {
       if (response.status === 429) return { kind: "none", reason: "rate_limited", retry_after: retryAfterSeconds(response) ?? 1 };
       // an error body says why (`no_content_permission`, `file_missing`); a bare status is the fallback
       const body = (await response.json().catch(() => null)) as { code?: string } | null;
+      // the model locks the Hit's Preview and says why (a signed-in User is told to ask the Admin, the Guest to sign in)
+      if (body?.code === "no_content_permission" && !signal.aborted) this.send({ ContentRefused: hitKey(row) });
       return { kind: "none", reason: body?.code ?? String(response.status) };
     } catch {
       return { kind: "none", reason: "unreachable" };
@@ -449,6 +453,10 @@ export class Host extends ModelRunner<ModelCommand> {
       const category = command.OpenSettings.category;
       if (category === "SignIn" && this.deps.onSignIn) return this.deps.onSignIn();
       if (this.deps.onOpenSettings) return this.deps.onOpenSettings(category);
+      return this.deps.onNotice({ id: "user-menu-unavailable", args: {} });
+    }
+    if ("OpenAddFolder" in command) {
+      if (this.deps.onOpenAddFolder) return this.deps.onOpenAddFolder(command.OpenAddFolder.server);
       return this.deps.onNotice({ id: "user-menu-unavailable", args: {} });
     }
     // Sync and local search go to the Worker. File

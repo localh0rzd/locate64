@@ -4,13 +4,19 @@
 
 **Blocked by:** 01, 05
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
-- [ ] jsdom: × and Escape clear the Query and keep focus in the field
-- [ ] jsdom: band heights unchanged when a notice, a Query error or a long status appears
-- [ ] Locked Preview for the Guest (Sign in) and a User (ask the Admin)
+- [x] jsdom: × and Escape clear the Query and keep focus in the field
+- [x] jsdom: band heights unchanged when a notice, a Query error or a long status appears
+- [x] Locked Preview for the Guest (Sign in) and a User (ask the Admin)
 - [ ] Hand check at desktop and phone width against a running Server
 
 ## Comments
 
 - 2026-12-09, from 07: the web host must render `view.folder_wizard`, execute `BrowseFolder{server,path}` (answer `FolderWizardBrowsed`), handle `OpenAddFolder{server}` by sending `FolderWizardOpened`, and add `AddFolder` to the menu and `types.ts`. Message ids are already in messages.ts.
+- 2026-12-09 (orchestrator): Implemented and reviewed twice; the hand check is left.
+  - Escape in the Query field now clears a non-empty Query through the shared `Cancel`, so the desktop app behaves the same way (the spec asks for this).
+  - A Hit's content is locked when the viewer has no `content` Permission on any Database, or after the Server answers 403 for it (`ContentRefused`, cleared on each new generation). A Guest on a `metadata` path is therefore locked after one request, not before: the search model has no per-path rules.
+  - Narrow start uses `PanesStartClosed`, which does not persist.
+  - The folder wizard from 07, Tools ▸ Add a folder… and "Edit…" per Root are in.
+  - **For a human:** hand check at desktop and phone width against a running Server. Check that popups flip near the bottom edge, that the chip row and its editor work in a narrow desktop window and on a phone, that the notice floats above the status bar, and how the wizard looks.

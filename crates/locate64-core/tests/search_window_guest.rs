@@ -522,3 +522,144 @@ fn a_successful_answer_after_a_cut_off_stream_is_complete() {
     });
     assert!(w.view().complete);
 }
+
+// A Hit whose content the viewer may not see (web-ui-redesign/08): the Preview
+// is locked and says why, and which action helps.
+
+fn previewing(viewer: Viewer, content_permission: bool) -> SearchWindow {
+    let mut w = SearchWindow::new(
+        vec![Source::server("media", "srv", "Media")],
+        Platform {
+            web: true,
+            viewer,
+            content_permission,
+            ..Platform::default()
+        },
+    );
+    let g = started(&mut w, "f-");
+    w.send(page(g, found()));
+    w.send(Ev::PreviewToggled);
+    w.drain_commands();
+    w
+}
+
+fn first_hit(w: &SearchWindow) -> locate64_core::search_window::HitKey {
+    w.view()
+        .rows
+        .iter()
+        .find(|r| r.hit.published_path().ends_with("f-a"))
+        .expect("the file")
+        .key()
+}
+
+fn focus_file(w: &mut SearchWindow) {
+    let hit = first_hit(w);
+    w.send(Ev::HitClicked {
+        hit,
+        modifier: locate64_core::search_window::ClickModifier::Plain,
+    });
+}
+
+#[test]
+fn a_hit_with_content_allowed_has_an_unlocked_preview() {
+    let mut w = previewing(Viewer::User, true);
+    focus_file(&mut w);
+    let v = w.view();
+    assert!(v.rows.iter().all(|r| r.content_allowed));
+    assert!(v.preview_target.is_some());
+    assert!(v.preview_lock.is_none());
+}
+
+#[test]
+fn the_guest_without_the_content_permission_gets_a_locked_preview_that_offers_sign_in() {
+    let mut w = previewing(Viewer::Guest, false);
+    focus_file(&mut w);
+    let v = w.view();
+    assert!(v.rows.iter().all(|r| !r.content_allowed));
+    let lock = v.preview_lock.expect("locked");
+    assert_eq!(lock.reason.id, "preview-locked-guest");
+    assert!(lock.sign_in);
+}
+
+#[test]
+fn a_user_without_the_content_permission_is_told_to_ask_the_admin() {
+    let mut w = previewing(Viewer::User, false);
+    focus_file(&mut w);
+    let lock = w.view().preview_lock.expect("locked");
+    assert_eq!(lock.reason.id, "preview-locked-user");
+    assert!(!lock.sign_in);
+}
+
+#[test]
+fn a_refused_preview_locks_that_hit_only_until_the_permission_changes() {
+    let mut w = previewing(Viewer::User, true);
+    focus_file(&mut w);
+    let key = first_hit(&w);
+    w.send(Ev::ContentRefused(key.clone()));
+    let v = w.view();
+    assert!(
+        !v.rows
+            .iter()
+            .find(|r| r.key() == key)
+            .unwrap()
+            .content_allowed
+    );
+    assert!(
+        v.rows
+            .iter()
+            .filter(|r| r.key() != key)
+            .all(|r| r.content_allowed)
+    );
+    assert_eq!(
+        v.preview_lock.expect("locked").reason.id,
+        "preview-locked-user"
+    );
+    w.send(Ev::ContentPermissionChanged(true));
+    assert!(
+        w.view().preview_lock.is_none(),
+        "the rules changed: ask again"
+    );
+}
+
+#[test]
+fn download_is_disabled_for_a_hit_whose_content_was_refused() {
+    let mut w = previewing(Viewer::User, true);
+    focus_file(&mut w);
+    let enabled = |w: &SearchWindow| {
+        w.view()
+            .actions
+            .iter()
+            .find(|a| a.action == locate64_core::search_window::Action::Download)
+            .map(|a| a.enabled)
+    };
+    assert_eq!(enabled(&w), Some(true));
+    let key = first_hit(&w);
+    w.send(Ev::ContentRefused(key));
+    assert_eq!(enabled(&w), Some(false));
+}
+
+#[test]
+fn a_refusal_is_forgotten_when_the_results_are_replaced() {
+    let mut w = previewing(Viewer::User, true);
+    focus_file(&mut w);
+    let key = first_hit(&w);
+    w.send(Ev::ContentRefused(key));
+    assert!(w.view().rows.iter().any(|r| !r.content_allowed));
+    let g = started(&mut w, "f-a");
+    w.send(page(g, found()));
+    assert!(w.view().rows.iter().all(|r| r.content_allowed));
+}
+
+#[test]
+fn a_local_hit_is_never_locked() {
+    let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+    w.send(Ev::QueryChanged("f-".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: SourceId::new("home"),
+        hits: found(),
+        capped: false,
+    });
+    assert!(w.view().rows.iter().all(|r| r.content_allowed));
+}

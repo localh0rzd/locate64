@@ -9,6 +9,7 @@
   import { UpdateEnds } from "./lib/update-ends";
   import { AdminResponses } from "./lib/admin-responses";
   import { SettingsHost } from "./lib/settings-host";
+  import { SMALL_SCREEN_QUERY } from "./lib/media";
   import { PHONE_QUERY, buildPlatform, buildSettingsPlatform, canSearchLocally, isMetered } from "./lib/platform";
   import { localFor } from "./lib/local/browser";
   import { LocalState } from "./lib/storage";
@@ -40,6 +41,8 @@
   let settingsHost = $state.raw<SettingsHost | null>(null);
   const adminResponses = new AdminResponses();
   let settingsView = $state.raw<SettingsViewState | null>(null);
+  // The signed-in User administers this Server (Tools has "Add a folder…").
+  let admin = $state(false);
   let transformPresets = $state.raw<TransformPresetChoice[]>([]);
   // The page the client route names: the search window, or the Settings dialog over it (`settings` below the base).
   let onSettings = $state(routeOf(base, location) === "settings");
@@ -144,6 +147,7 @@
     // only now: until the old window is gone, a popstate must still read and write its principal's History
     own = local.as(session.viewer);
     transformPresets = presets;
+    admin = session.admin;
     notice = null;
     host = new Host(
       model,
@@ -177,6 +181,11 @@
           if (!fromSettings) settingsHost?.send({ LanguageChosen: language });
         },
         onOpenSettings: (category) => goTo(true, category),
+        onOpenAddFolder(folderServer) {
+          // the dialog opens on Indexed folders, with the wizard over it
+          goTo(true, "IndexedFolders");
+          settingsHost?.send({ FolderWizardOpened: { server: folderServer, edit: null } });
+        },
         onAddWebLink(linkServer, prefix) {
           // the dialog opens at the Web links, then the model adds the own row for the folder
           goTo(true, "WebLinks");
@@ -254,6 +263,8 @@
     const same = resume?.viewer === session.viewer && resume.username === session.username;
     host.start({ admin: session.admin, guest: session.viewer === "guest", username: session.username, query: same ? resume!.query : "" });
     resume = null;
+    // a small screen starts on the results; the model keeps that to this session and ignores it on a phone (sheets)
+    if (window.matchMedia?.(SMALL_SCREEN_QUERY).matches) host.send("PanesStartClosed");
     const connection = (navigator as any).connection;
     const changed = () => host?.send({ MeteredConnectionChanged: isMetered(navigator) });
     connection?.addEventListener?.("change", changed);
@@ -326,7 +337,7 @@
 {:else if screen === "link-invalid"}
   <LinkInvalid />
 {:else if view && host}
-  <Search {view} {host} {base} notice={onSettings && settingsView ? null : (notice?.text ?? null)} ondismiss={() => (notice = null)} modal={onSettings && !!settingsView} />
+  <Search {view} {host} {base} {admin} notice={onSettings && settingsView ? null : (notice?.text ?? null)} ondismiss={() => (notice = null)} modal={onSettings && !!settingsView} />
   {#if onSettings && settingsView && settingsHost}
     <Settings
       view={settingsView}

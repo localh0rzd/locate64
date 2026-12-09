@@ -142,7 +142,18 @@ describe.skipIf(!existsSync(wasmFile))("Guest on the web", () => {
     const { default: App } = await import("../src/App.svelte");
     render(App);
     await screen.findByText("Guest");
-    await fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await fireEvent.click(within(screen.getByRole("navigation", { name: "Menu" })).getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByLabelText("Password")).toBeTruthy();
+  });
+
+  it("puts a note with Sign in above the Guest's results, and it opens the sign-in page too", async () => {
+    serverOf();
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    await screen.findByText("Guest");
+    const note = document.querySelector<HTMLElement>(".main .guest-note")!;
+    expect(note.textContent).toContain("browsing as the Guest");
+    await fireEvent.click(within(note).getByRole("button", { name: "Sign in" }));
     expect(await screen.findByLabelText("Password")).toBeTruthy();
   });
 

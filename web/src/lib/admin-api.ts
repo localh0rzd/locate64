@@ -8,7 +8,9 @@ import type {
   AdminAction,
   AdminFailure,
   AdminOutcome,
+  BrowseFailure,
   CredentialAction,
+  FolderListing,
   ManagedBy,
   ServerDatabaseAction,
   ServerDatabaseSpec,
@@ -456,5 +458,32 @@ export async function fetchRemapSuggestions(api: AdminApi): Promise<SuggestionsR
     return { Ok: rules };
   } catch {
     return { Err: "Unreachable" };
+  }
+}
+
+/** The model's `Result<FolderListing, BrowseFailure>` as JSON; a lost session is the host's to handle. */
+export type BrowseResult = { Ok: FolderListing } | { Err: BrowseFailure | "NotSignedIn" };
+
+const BROWSE_FAILURES: Record<string, BrowseFailure> = {
+  not_found: "NotFound",
+  not_a_directory: "NotADirectory",
+  permission_denied: "PermissionDenied",
+  invalid_request: "InvalidPath",
+};
+
+/** `GET /api/v1/admin/browse?path=`: the subfolders of a folder on the Server's disk, for the add-folder wizard. */
+export async function browseFolder(api: AdminApi, path: string): Promise<BrowseResult> {
+  try {
+    const response = await api.fetch(apiUrl(api.base, `api/v1/admin/browse?path=${enc(path)}`), { credentials: "same-origin" });
+    if (response.status === 401) return { Err: "NotSignedIn" };
+    if (!response.ok) return { Err: BROWSE_FAILURES[(await errorCode(response)) ?? ""] ?? "Failed" };
+    const body = obj(await json(response));
+    if (!isStr(body.path)) return { Err: "Failed" };
+    const entries = list(body.entries)
+      .filter((e) => isStr(e.name) && e.is_dir !== false)
+      .map((e) => ({ name: e.name as string, symlink: e.symlink === true, hidden: e.hidden === true }));
+    return { Ok: { path: body.path, parent: isStr(body.parent) ? body.parent : null, entries, truncated: body.truncated === true } };
+  } catch {
+    return { Err: "Failed" };
   }
 }
