@@ -9,14 +9,14 @@ use unicode_width::UnicodeWidthChar;
 
 fn warn(w: &SearchWarning, hint_flags: &str) {
     match w {
-        SearchWarning::NeverUpdated { database } => eprintln!(
+        SearchWarning::NeverUpdated { database } => tracing::warn!(
             "warning: database `{database}` has no index yet; run `locate64 update {database}{hint_flags}`"
         ),
         SearchWarning::Unreadable { database, message } => {
-            eprintln!("warning: database `{database}` is unreadable: {message}")
+            tracing::warn!("warning: database `{database}` is unreadable: {message}")
         }
         SearchWarning::SourceUnavailable { source, .. } => {
-            eprintln!("warning: source `{source}` is not available in the local CLI")
+            tracing::warn!("warning: source `{source}` is not available in the local CLI")
         }
     }
 }
@@ -104,7 +104,7 @@ pub fn composed_query(args: &SearchArgs) -> Result<(String, Query), Failure> {
 pub fn run(env: &Env, args: &SearchArgs) -> Result<u8, Failure> {
     let (composed, query) = composed_query(args)?;
     let (synced, synced_warnings) = crate::sync_cmd::load_synced_indexes(&env.config);
-    synced_warnings.iter().for_each(|w| eprintln!("{w}"));
+    synced_warnings.iter().for_each(|w| tracing::warn!("{w}"));
     let databases = synced.iter().fold(
         Databases::open(&env.data_dir, &env.config),
         Databases::with_synced_index,

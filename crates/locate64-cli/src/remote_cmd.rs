@@ -61,7 +61,7 @@ pub(crate) fn finish(result: Result<u8, Stop>) -> Result<u8, Failure> {
         Ok(code) => Ok(code),
         Err(Stop::Error(m)) => Err(Failure(m)),
         Err(Stop::SignIn(m)) => {
-            eprintln!("error: {m}");
+            tracing::error!("error: {m}");
             Ok(EXIT_SIGN_IN)
         }
     }
@@ -207,7 +207,7 @@ fn try_login(cli: &Cli, args: &LoginArgs) -> Result<u8, Stop> {
         .as_ref()
         .is_some_and(|s| s.token_storage == TokenStorage::Keychain)
     {
-        eprintln!(
+        tracing::info!(
             "note: the token is now stored in a file; the OS keychain entry for {url} is no longer used"
         );
     }
@@ -258,7 +258,7 @@ fn login_as_guest(
             write_config(config_path, &updated)?;
             println!("Added {url} as the Guest; no token is stored");
             if !guest_has_access {
-                eprintln!(
+                tracing::info!(
                     "note: the Guest can see nothing on {url} yet; an Admin gives it Access rules"
                 );
             }
@@ -592,7 +592,7 @@ impl Drop for EchoOff {
     fn drop(&mut self) {
         // SAFETY: restores the settings read in `new`.
         if unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, &self.original) } != 0 {
-            eprintln!("warning: could not restore the terminal's echo; run `stty echo`");
+            tracing::warn!("warning: could not restore the terminal's echo; run `stty echo`");
         }
     }
 }
@@ -661,7 +661,7 @@ fn try_search(cli: &Cli, args: &RemoteSearchArgs, query: &str) -> Result<u8, Sto
             FetchError::SignIn => sign_in(),
             FetchError::RateLimited(wait) => Stop::Error(rate_limited_text(&server.url, wait)),
         })?;
-    found.warnings.iter().for_each(|w| eprintln!("{w}"));
+    found.warnings.iter().for_each(|w| tracing::warn!("{w}"));
     // Nothing found, or Databases that could not be searched: is there
     // anything that can be searched at all?
     let nothing_found = args.search.db.is_empty() && found.total == 0;

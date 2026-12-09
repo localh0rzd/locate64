@@ -1522,3 +1522,93 @@ fn serve_insecure_http_names_its_flag_as_the_tls_source() {
         "{lines:?}"
     );
 }
+
+#[test]
+fn update_says_which_config_file_and_data_directory_it_uses() {
+    let env = Env::new();
+    env.write_config(&[("main", &env.root())]);
+    let out = env.run(&["update"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains(&format!(
+            "Config file: {} (from --config)\n",
+            env.config_path().display()
+        )),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!(
+            "Local data directory: {} (from --data-dir)\n",
+            env.data.path().display()
+        )),
+        "{err}"
+    );
+    // quiet: only warnings and errors
+    let quiet = env.run(&["-q", "update"]);
+    assert_eq!(quiet.status.code(), Some(0), "{}", stderr(&quiet));
+    assert!(
+        !stderr(&quiet).contains("Config file"),
+        "{}",
+        stderr(&quiet)
+    );
+}
+
+#[test]
+fn search_is_silent_on_stderr_until_verbose_and_keeps_hits_on_stdout() {
+    let env = Env::new();
+    fs::write(env.root().join("needle.txt"), "x").unwrap();
+    env.write_config_and_update();
+    let out = env.run(&["search", "needle"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stderr(&out), "");
+    assert!(stdout(&out).contains("needle.txt"));
+    let verbose = env.run(&["-v", "search", "needle"]);
+    let err = stderr(&verbose);
+    assert!(err.contains("Config file: "), "{err}");
+    assert!(err.contains("Local data directory: "), "{err}");
+    assert!(!stdout(&verbose).contains("Config file"));
+}
+
+#[test]
+fn a_timer_update_log_records_the_directories_it_used() {
+    let env = Env::new();
+    env.write_config(&[("main", &env.root())]);
+    let log = env.cfg.path().join("update.log");
+    let out = env.run(&["update", "--log", log.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = fs::read_to_string(&log).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    for l in &lines {
+        assert_eq!(l.find('Z'), Some(19), "{text}");
+    }
+    assert!(
+        lines[0].ends_with(&format!(
+            "Z Config file: {} (from --config)",
+            env.config_path().display()
+        )),
+        "{text}"
+    );
+    assert!(
+        lines[1].contains("Z Local data directory: ") && lines[1].ends_with("(from --data-dir)"),
+        "{text}"
+    );
+    assert!(lines[2].ends_with("Z ok"), "{text}");
+}
+
+#[test]
+fn update_log_records_the_directories_even_when_the_level_hides_them_on_stderr() {
+    let env = Env::new();
+    env.write_config(&[("main", &env.root())]);
+    let log = env.cfg.path().join("update.log");
+    let out = env
+        .command(&["-q", "update", "--log", log.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("Config file"), "{}", stderr(&out));
+    let text = fs::read_to_string(&log).unwrap();
+    assert!(text.contains("Z Config file: "), "{text}");
+    assert!(text.contains("Z Local data directory: "), "{text}");
+}

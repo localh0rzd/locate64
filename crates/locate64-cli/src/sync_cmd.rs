@@ -115,7 +115,7 @@ fn try_run(cli: &Cli, args: &SyncArgs) -> Result<u8, Stop> {
         match outcome {
             Ok(line) => println!("{line}"),
             Err(message) => {
-                eprintln!("error: {}: {message}", job.database);
+                tracing::error!("error: {}: {message}", job.database);
                 failed = true;
             }
         }
@@ -180,7 +180,7 @@ fn forget(
         let removed = match here.forget(&server.username, name) {
             Ok(removed) => removed,
             Err(e) => {
-                eprintln!("error: {name}: cannot delete the Synced index: {e}");
+                tracing::error!("error: {name}: cannot delete the Synced index: {e}");
                 code = EXIT_FAILED;
                 continue;
             }
@@ -196,7 +196,7 @@ fn forget(
             Ok(true) => println!("{name}: removed its mark from {}", config_path.display()),
             Ok(false) => {}
             Err(Failure(message)) => {
-                eprintln!("error: {name}: {message}");
+                tracing::error!("error: {name}: {message}");
                 code = EXIT_FAILED;
             }
         }

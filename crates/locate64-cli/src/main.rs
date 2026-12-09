@@ -86,6 +86,41 @@ pub(crate) fn resolve_config_path(cli: &Cli) -> Result<PathBuf, Failure> {
     }
 }
 
+/// The two lines naming the config file and the Local data directory in use, each
+/// with where it came from.
+pub(crate) fn location_lines(cli: &Cli) -> Result<[String; 2], Failure> {
+    let source = |flag: &Option<PathBuf>, name: &str| match flag {
+        Some(_) => format!("from {name}"),
+        None => "default".to_string(),
+    };
+    Ok([
+        format!(
+            "Config file: {} ({})",
+            resolve_config_path(cli)?.display(),
+            source(&cli.config, "--config")
+        ),
+        format!(
+            "Local data directory: {} ({})",
+            resolve_data_dir(cli)?.display(),
+            source(&cli.data_dir, "--data-dir")
+        ),
+    ])
+}
+
+/// Logs the lines of [`location_lines`] at `level` (info for `update`, debug for
+/// `search`, whose stdout carries Hits) and returns them; none when a path
+/// cannot be determined (the command then fails with that error itself).
+pub(crate) fn log_locations(cli: &Cli, level: tracing::Level) -> Option<[String; 2]> {
+    let lines = location_lines(cli).ok()?;
+    for l in &lines {
+        match level {
+            tracing::Level::DEBUG => tracing::debug!("{l}"),
+            _ => tracing::info!("{l}"),
+        }
+    }
+    Some(lines)
+}
+
 pub(crate) fn load_env(cli: &Cli) -> Result<Env, Failure> {
     let config_path = resolve_config_path(cli)?;
     let config = Config::load(&config_path)?;
@@ -125,13 +160,55 @@ fn main() -> ExitCode {
         Command::Service(args) => service_cmd::run(&cli, args),
         Command::Remote(args) => remote_cmd::run(&cli, args),
         Command::Update(args) => update_cmd::run(&cli, args),
-        Command::Search(args) => load_env(&cli).and_then(|env| search_cmd::run(&env, args)),
+        Command::Search(args) => {
+            log_locations(&cli, tracing::Level::DEBUG);
+            load_env(&cli).and_then(|env| search_cmd::run(&env, args))
+        }
     };
     match result {
         Ok(code) => ExitCode::from(code),
         Err(Failure(message)) => {
+            // unstamped on purpose: the GUI strips a leading `error: ` from the
+            // stderr of the schedule commands (settings_schedule.rs)
             eprintln!("error: {message}");
             ExitCode::from(EXIT_ERROR)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn location_lines_say_default_unless_a_flag_gave_the_path() {
+        let default = location_lines(&Cli::parse_from(["locate64", "update"]))
+            .map_err(|f| f.0)
+            .unwrap();
+        assert!(
+            default[0].starts_with("Config file: ") && default[0].ends_with(" (default)"),
+            "{default:?}"
+        );
+        assert!(
+            default[1].starts_with("Local data directory: ") && default[1].ends_with(" (default)"),
+            "{default:?}"
+        );
+        let given = location_lines(&Cli::parse_from([
+            "locate64",
+            "--config",
+            "c.toml",
+            "--data-dir",
+            "d",
+            "update",
+        ]))
+        .map_err(|f| f.0)
+        .unwrap();
+        assert_eq!(
+            given,
+            [
+                "Config file: c.toml (from --config)",
+                "Local data directory: d (from --data-dir)"
+            ]
+        );
     }
 }

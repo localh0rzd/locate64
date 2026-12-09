@@ -285,10 +285,11 @@ fn update_log_appends_a_result_line_that_status_reports() {
         .unwrap();
     assert_eq!(update.status.code(), Some(0), "{}", stderr(&update));
     let text = fs::read_to_string(&log).unwrap();
-    assert_eq!(text.lines().count(), 1, "{text}");
+    assert_eq!(text.lines().count(), 3, "{text}");
+    assert!(text.contains("Z Config file: "), "{text}");
     assert!(text.contains(" ok"), "{text}");
 
-    // a failing run appends a second line, which is the last result
+    // a failing run appends its two directory lines and then its result, which is the last line
     let failed = Command::new(env!("CARGO_BIN_EXE_locate64"))
         .arg("--config")
         .arg(&cfg)
@@ -301,7 +302,7 @@ fn update_log_appends_a_result_line_that_status_reports() {
         .unwrap();
     assert_eq!(failed.status.code(), Some(2));
     let text = fs::read_to_string(&log).unwrap();
-    assert_eq!(text.lines().count(), 2, "{text}");
+    assert_eq!(text.lines().count(), 6, "{text}");
 
     env.run(&["install", "--daily", "03:00"]);
     let status = stdout(&env.run(&["status"]));

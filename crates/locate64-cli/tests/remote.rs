@@ -351,11 +351,11 @@ fn remote_search_matches_local_search_in_every_format_and_exit_code() {
             assert_eq!(r.status.code(), l.status.code(), "{case:?}: {}", stderr(&r));
             assert_eq!(stdout(&r), stdout(&l), "{case:?} (threshold {threshold:?})");
             // the messages are the same, but for warnings, which name the
-            // `update` command locally
+            // `update` command locally (a line starts with its UTC stamp)
             let errors = |o: &Output| -> Vec<String> {
                 stderr(o)
                     .lines()
-                    .filter(|l| !l.starts_with("warning:"))
+                    .filter(|l| !l.contains(" warning:"))
                     .map(str::to_string)
                     .collect()
             };

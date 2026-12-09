@@ -17,6 +17,18 @@ pub fn run(cli: &Cli, args: &UpdateArgs) -> Result<u8, Failure> {
         return stop(cli, args);
     }
     let mut failures = Vec::new();
+    // before the config loads: a config that fails to load still says which file.
+    // The log file gets the lines whatever the level: it records which
+    // directories a timer run used.
+    if let Some(lines) = crate::log_locations(cli, tracing::Level::INFO)
+        && let Some(log) = &args.log
+    {
+        for l in &lines {
+            if let Err(Failure(why)) = append_log_line(log, l) {
+                tracing::warn!("cannot write {}: {why}", log.display());
+            }
+        }
+    }
     // loading the config is part of the run: its failure is logged too
     let result = load_env(cli).and_then(|env| run_updates(&env, args, &mut failures));
     if let Some(log) = &args.log {
@@ -33,11 +45,14 @@ pub fn run(cli: &Cli, args: &UpdateArgs) -> Result<u8, Failure> {
     result
 }
 
-/// One line on stderr. A reader that has gone (the GUI that started this
-/// Update has exited) must not turn a finished Update into a panic.
-fn warn_line(line: &str) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stderr(), "{line}");
+/// One path-error line on `out`. A reader that has gone (the GUI that started
+/// this Update has exited) must not turn a finished Update into a panic.
+fn write_path_error(out: &mut impl Write, path: &str, message: &str) {
+    let _ = writeln!(
+        out,
+        "{}",
+        locate64_core::format_path_error_line(path, message)
+    );
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` in UTC: the stamp that starts each log line, which
@@ -94,14 +109,14 @@ fn stop(cli: &Cli, args: &UpdateArgs) -> Result<u8, Failure> {
             }
             Ok(true) => {
                 failed += 1;
-                warn_line(&format!(
+                tracing::error!(
                     "error: {name}: still running after {} s",
                     STOP_WAIT.as_secs()
-                ));
+                );
             }
             Err(e) => {
                 failed += 1;
-                warn_line(&format!("error: {name}: cannot request a stop: {e}"));
+                tracing::error!("error: {name}: cannot request a stop: {e}");
             }
         }
     }
@@ -250,13 +265,17 @@ fn run_updates(env: &Env, args: &UpdateArgs, failures: &mut Vec<String>) -> Resu
                         report.excluded_dirs()
                     )
                 })?;
+                // Straight to stderr, unstamped and whatever the log level: these
+                // lines are the protocol with the GUI, which parses them
+                // (`parse_path_error_line`). The second exception, with the
+                // progress line, to logging through `tracing`.
                 for e in errors.paths() {
-                    warn_line(&locate64_core::format_path_error_line(&e.path, &e.message));
+                    write_path_error(&mut std::io::stderr(), &e.path, &e.message);
                 }
             }
             Err(e) => {
                 failed += 1;
-                warn_line(&format!("error: {}: {e}", db.name()));
+                tracing::error!("error: {}: {e}", db.name());
                 failures.push(format!("{}: {e}", db.name()));
             }
         }
@@ -268,4 +287,21 @@ fn run_updates(env: &Env, args: &UpdateArgs, failures: &mut Vec<String>) -> Resu
     } else {
         0
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_error_line_is_unstamped_and_parses_for_the_gui() {
+        let mut out = Vec::new();
+        write_path_error(&mut out, "/data/secret", "permission denied");
+        let line = String::from_utf8(out).unwrap();
+        assert_eq!(
+            locate64_core::parse_path_error_line(line.trim_end()),
+            Some(("/data/secret", "permission denied")),
+            "{line:?}"
+        );
+    }
 }

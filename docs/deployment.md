@@ -212,6 +212,17 @@ is info. The setup token line is logged as a warning, so `-q` still shows it.
   0.0.0.0:26464`. Secrets show only as `set` or `unset`; no passwords,
   tokens or session cookies are logged.
 
+The other commands log the same way. `locate64 update` always prints the config
+file and the Local data directory it uses, each with its source (`default`,
+`from --config` or `from --data-dir`); a timer-driven `update --log` always
+appends those two lines to `update.log` before its result line, whatever the
+level. `locate64 search` prints nothing extra on stderr, because stdout carries
+the Hits, and prints the same two lines only with `-v`. `-q` leaves warnings
+and errors only. Warnings are stamped like every other line; two kinds of line
+are not, because the GUI reads them: the final `error: ...` line of a failed
+command, and the `  <path>: <message>` lines `update` prints for entries it
+could not read (always shown, whatever the level).
+
 ## Base path
 
 To serve the Server under a prefix (`https://example.com/locate64/`), set

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Logging: `locate64 update` prints `Config file: <path> (default)` and `Local data directory: <path> (default)` (or `from --config` / `from --data-dir`) on stderr, and a timer-driven `update --log` appends them to `update.log` before its result line. `search` prints them only with `-v`. The CLI's other warnings and notes in `update`, `search` and `remote` go through `tracing`, so `-q` and `LOCATE64_LOG` apply and each line starts with a UTC timestamp, except the final `error: ...` line and the path-error lines of `update`.
 - Logging: with `-v` the Server logs why the scheduler starts or skips an Update, each Root's progress during an Update, Export cache hits, builds and evictions, successful sign-ins with their method, which Access rules and Rule set apply to a User's first request, and how each setting was resolved layer by layer (secrets only as `set`/`unset`).
 - Logging: the Server logs through `tracing` with levels. `locate64 -v` shows debug events, `-vv` trace events and `-q` only warnings and errors; `LOCATE64_LOG` (a level or a filter such as `debug,hyper=info`) and `log_level` in the seed file set the same, with flags winning. Lines have a UTC timestamp, except under systemd (`JOURNAL_STREAM`). `ServerOptions` no longer has a `log` sink (ADR-0015).
 - Scoop: releases update a Scoop bucket with `locate64` (CLI) and `locate64-gui` (desktop app) manifests; the release also carries `locate64-gui-<tag>-x86_64-windows.zip`. The Homebrew tap is not planned (no macOS package).
