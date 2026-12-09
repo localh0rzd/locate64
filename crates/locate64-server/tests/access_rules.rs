@@ -414,6 +414,67 @@ async fn a_disabled_user_cannot_sign_in_or_use_a_token_or_session() {
 }
 
 #[tokio::test]
+async fn a_password_change_ends_the_users_sessions_but_not_the_changers_own() {
+    let h = harness().await;
+    let kid = h.create_user("kid").await;
+    let session = |name: &'static str, password: &'static str| {
+        let (http, base) = (h.http.clone(), h.base.clone());
+        async move {
+            let r = http
+                .post(format!("{base}/api/v1/session"))
+                .json(&json!({"username": name, "password": password}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200);
+            support::cookie_pair(&r)
+        }
+    };
+    let whoami = |cookie: String| {
+        let (http, base) = (h.http.clone(), h.base.clone());
+        async move {
+            http.get(format!("{base}/api/v1/user"))
+                .header("cookie", cookie)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
+    let kid_cookie = session("kid", "kid-pw").await;
+    let (status, _) = h
+        .as_admin(
+            Method::PATCH,
+            "/api/v1/users/kid",
+            json!({"password": "new-pw"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(whoami(kid_cookie).await, 401);
+    // API tokens are revoked on their own, not by a password change
+    let (status, _) = h.send(Method::GET, "/api/v1/user", &kid, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(whoami(session("kid", "new-pw").await).await, 200);
+
+    // an Admin changing their own password stays signed in where they did it
+    let mine = session("admin", "pw").await;
+    let other = session("admin", "pw").await;
+    let r = h
+        .http
+        .patch(format!("{}/api/v1/users/admin", h.base))
+        .header("cookie", &mine)
+        .header(support::CSRF, "1")
+        .json(&json!({"password": "pw2"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(whoami(mine).await, 200);
+    assert_eq!(whoami(other).await, 401);
+}
+
+#[tokio::test]
 async fn users_can_be_created_renamed_and_deleted_and_the_admin_is_protected() {
     let h = harness().await;
     let kid = h.create_user("kid").await;

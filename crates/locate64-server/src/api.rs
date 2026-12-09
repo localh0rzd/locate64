@@ -1298,10 +1298,15 @@ async fn change_user(
         Some(p) => Some(hash_in_background(p).await?),
         None => None,
     };
+    let keep_session = match &admin.0.credential {
+        Credential::Session(secret) => Some(hash_secret(secret)),
+        _ => None,
+    };
     let change = UserChange {
         new_name: body.name.clone(),
         disabled: body.disabled,
         password_hash,
+        keep_session,
     };
     match app.store.change_user(&name, &change)? {
         UserChanged::Done => {}

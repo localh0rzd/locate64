@@ -119,7 +119,11 @@ pub struct UserInfo {
 pub struct UserChange {
     pub new_name: Option<String>,
     pub disabled: Option<bool>,
+    /// A new password; it ends the User's sessions, all but `keep_session`.
     pub password_hash: Option<String>,
+    /// The hash of the session making the change, kept when an Admin
+    /// changes their own password.
+    pub keep_session: Option<String>,
 }
 
 pub enum UserChanged {
@@ -750,6 +754,11 @@ impl Store {
                     params![ADMIN, hash],
                 )
                 .map_err(store_err)?;
+                // a seeded password that replaces another ends the sessions
+                if current.is_some() {
+                    conn.execute("DELETE FROM sessions WHERE username = ?1", params![ADMIN])
+                        .map_err(store_err)?;
+                }
             }
         }
         for db in &seed.databases {
@@ -873,6 +882,14 @@ impl Store {
                         params![user.name, hash],
                     )
                     .map_err(store_err)?;
+                    // a seeded password that replaces another ends the sessions
+                    if current.is_some() {
+                        conn.execute(
+                            "DELETE FROM sessions WHERE username = ?1",
+                            params![user.name],
+                        )
+                        .map_err(store_err)?;
+                    }
                 }
             }
             // the seed defines the User's rules only when it has a `rules` key
@@ -1303,6 +1320,11 @@ impl Store {
             tx.execute(
                 "UPDATE users SET password_hash = ?2 WHERE name = ?1",
                 params![name, hash],
+            )?;
+            // a password reset is how an Admin answers a stolen account
+            tx.execute(
+                "DELETE FROM sessions WHERE username = ?1 AND hash IS NOT ?2",
+                params![name, change.keep_session],
             )?;
         }
         if let Some(new_name) = &change.new_name

@@ -188,6 +188,34 @@ async fn after_setup_a_restart_prints_no_token_and_keeps_the_password() {
 }
 
 #[tokio::test]
+async fn a_changed_seeded_password_ends_the_old_sessions_and_an_unchanged_one_keeps_them() {
+    let state = tempfile::tempdir().unwrap();
+    let seed = |pw: &str| Seed {
+        admin_password: Some(pw.into()),
+        ..Seed::default()
+    };
+    let cookie = {
+        let s = start(options(state.path(), seed("first"))).await.unwrap();
+        let r = s.sign_in("first").await;
+        assert_eq!(r.status(), 200);
+        support::cookie_pair(&r)
+    };
+    let whoami = |s: &Running, cookie: &str| {
+        s.http
+            .get(s.url("/api/v1/user"))
+            .header("cookie", cookie.to_string())
+            .send()
+    };
+    {
+        let s = start(options(state.path(), seed("first"))).await.unwrap();
+        assert_eq!(whoami(&s, &cookie).await.unwrap().status(), 200);
+    }
+    let s = start(options(state.path(), seed("second"))).await.unwrap();
+    assert_eq!(whoami(&s, &cookie).await.unwrap().status(), 401);
+    assert_eq!(s.sign_in("second").await.status(), 200);
+}
+
+#[tokio::test]
 async fn a_restart_before_setup_issues_a_fresh_token_and_the_old_one_stops_working() {
     let state = tempfile::tempdir().unwrap();
     let old = {
