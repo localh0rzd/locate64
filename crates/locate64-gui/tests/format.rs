@@ -565,14 +565,15 @@ fn every_storage_warning_message_has_english_text() {
 #[test]
 fn certificate_texts_tell_what_to_check() {
     use locate64_gui::format::{certificate_changed_text, certificate_prompt_text};
-    let prompt = certificate_prompt_text("https://h");
-    assert!(prompt.contains("https://h"), "{prompt}");
-    assert!(prompt.contains("printed"), "{prompt}");
-    let changed = certificate_changed_text("AA:AA", "BB:BB");
-    assert!(changed.contains("Nothing is sent"), "{changed}");
-    assert!(changed.contains("printed"), "{changed}");
-    assert!(
-        changed.contains("AA:AA") && changed.contains("BB:BB"),
-        "{changed}"
+    assert_eq!(
+        certificate_prompt_text("https://h"),
+        "https://h presented a certificate that is not publicly trusted. Compare this \
+         SHA-256 fingerprint with the one the Server printed, and trust it only if they match."
+    );
+    assert_eq!(
+        certificate_changed_text("AA:AA", "BB:BB"),
+        "Warning: this Server's certificate changed. Nothing is sent to it until you act. \
+         Check the new fingerprint against the one the Server printed before you trust it.\n\
+         Pinned: AA:AA\nPresented now: BB:BB"
     );
 }

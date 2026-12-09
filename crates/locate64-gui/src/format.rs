@@ -513,7 +513,8 @@ pub fn server_database_delete_prompt(name: &str) -> String {
 // TODO(fluent)
 pub fn certificate_prompt_text(url: &str) -> String {
     format!(
-        "{url} presented a certificate that is not publicly trusted. Compare this SHA-256 \n         fingerprint with the one the Server printed, and trust it only if they match."
+        "{url} presented a certificate that is not publicly trusted. Compare this SHA-256 \
+         fingerprint with the one the Server printed, and trust it only if they match."
     )
 }
 
@@ -521,9 +522,9 @@ pub fn certificate_prompt_text(url: &str) -> String {
 // TODO(fluent)
 pub fn certificate_changed_text(pinned: &str, presented: &str) -> String {
     format!(
-        "Warning: this Server's certificate changed. Nothing is sent to it until you act. \n         Check the new fingerprint against the one the Server printed before you trust it.
-\n         Pinned: {pinned}
-Presented now: {presented}"
+        "Warning: this Server's certificate changed. Nothing is sent to it until you act. \
+         Check the new fingerprint against the one the Server printed before you trust it.\n\
+         Pinned: {pinned}\nPresented now: {presented}"
     )
 }
 
