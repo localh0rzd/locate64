@@ -250,7 +250,8 @@ pub struct Deployment {
     pub managed: Managed,
     /// The directory holding the state database and the Indexes.
     pub data_dir: PathBuf,
-    /// The session cookie carries `Secure` (the Server terminates TLS).
+    /// Cookies carry `Secure` (the Server terminates TLS). Behind a trusted
+    /// proxy that forwards `X-Forwarded-Proto: https` they carry it anyway.
     pub secure_cookies: bool,
     /// The normalised base path (empty or `/a/b`), which scopes the cookie.
     pub base_path: crate::BasePath,
@@ -869,7 +870,59 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(crate::web_links_api::routes())
         .merge(crate::admin_credentials::routes())
         .merge(crate::oidc::routes())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            secure_cookies_behind_https_proxy,
+        ))
         .with_state(state)
+}
+
+/// Whether the request came through a trusted proxy that says the client
+/// used HTTPS: the first `X-Forwarded-Proto` value, set by the proxy nearest
+/// the client. From any other peer the header is ignored.
+fn forwarded_https(app: &AppState, request: &Request) -> bool {
+    let trusted = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|c| app.trusted_proxies().is_trusted(c.0.ip()));
+    trusted
+        && request
+            .headers()
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
+}
+
+/// Every cookie the Server sets carries `Secure` when the client is on
+/// HTTPS, also when a proxy terminates TLS and the Server itself only sees
+/// plain HTTP. Without it a session cookie would also be sent over plain
+/// HTTP to the same host, before the proxy's redirect to HTTPS.
+async fn secure_cookies_behind_https_proxy(
+    State(app): Shared,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let add_secure = !app.deployment.secure_cookies && forwarded_https(&app, &request);
+    let mut response = next.run(request).await;
+    if add_secure {
+        let headers = response.headers_mut();
+        let cookies: Vec<_> = headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .cloned()
+            .collect();
+        headers.remove(header::SET_COOKIE);
+        for cookie in cookies {
+            let secured = cookie
+                .to_str()
+                .ok()
+                .filter(|c| !c.contains("; Secure"))
+                .and_then(|c| axum::http::HeaderValue::from_str(&format!("{c}; Secure")).ok());
+            headers.append(header::SET_COOKIE, secured.unwrap_or(cookie));
+        }
+    }
+    response
 }
 
 /// A JSON body whose rejection is the shared error shape.

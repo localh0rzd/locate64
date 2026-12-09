@@ -486,6 +486,59 @@ async fn forwarded_for_is_ignored_from_an_untrusted_peer() {
     assert_eq!(failures(&h, &["203.0.113.200"], 1, 10).await, [429]);
 }
 
+/// The `Set-Cookie` of a password sign-in as the admin with these headers.
+async fn sign_in_cookie(h: &Harness, headers: &[(&str, &str)]) -> String {
+    let mut r = h
+        .http
+        .post(format!("{}/api/v1/session", h.base))
+        .json(&json!({"username": "admin", "password": "pw"}));
+    for (k, v) in headers {
+        r = r.header(*k, *v);
+    }
+    let r = r.send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    r.headers()["set-cookie"].to_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn cookies_are_secure_when_a_trusted_proxy_says_the_client_used_https() {
+    let h = harness(&["127.0.0.0/8"], false).await;
+    let https = sign_in_cookie(&h, &[("x-forwarded-proto", "https")]).await;
+    assert!(https.ends_with("; Secure"), "{https}");
+    assert_eq!(https.matches("Secure").count(), 1, "{https}");
+    // the first value is the client's side of the nearest proxy
+    let chain = sign_in_cookie(&h, &[("x-forwarded-proto", "HTTPS, http")]).await;
+    assert!(chain.contains("; Secure"), "{chain}");
+    for plain in [&[][..], &[("x-forwarded-proto", "http")][..]] {
+        let cookie = sign_in_cookie(&h, plain).await;
+        assert!(!cookie.contains("Secure"), "{cookie}");
+    }
+    // so is the cookie that ends the session
+    let pair = https.split(';').next().unwrap().to_string();
+    let r = h
+        .http
+        .delete(format!("{}/api/v1/session", h.base))
+        .header("cookie", pair)
+        .header(support::CSRF, "1")
+        .header("x-forwarded-proto", "https")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204);
+    let cleared = r.headers()["set-cookie"].to_str().unwrap();
+    assert!(
+        cleared.contains("Max-Age=0") && cleared.contains("; Secure"),
+        "{cleared}"
+    );
+}
+
+#[tokio::test]
+async fn an_untrusted_peer_cannot_claim_https() {
+    let h = harness(&["10.0.0.0/8"], false).await;
+    let cookie = sign_in_cookie(&h, &[("x-forwarded-proto", "https")]).await;
+    assert!(!cookie.contains("Secure"), "{cookie}");
+}
+
 /// A password sign-in as the admin from a client behind the trusted proxy.
 async fn admin_sign_in(h: &Harness, client: &str, password: &str) -> u16 {
     h.http

@@ -283,8 +283,10 @@ comment, so a proxy idle timeout above that is enough.
 
 Also pass the client address and scheme (nginx: `proxy_set_header
 X-Forwarded-For $remote_addr;` and `X-Forwarded-Proto $scheme`). The Server
-reads `X-Forwarded-For` only from a trusted proxy, for rate limits and audit
-records.
+reads both only from a trusted proxy: `X-Forwarded-For` for rate limits and
+audit records, and `X-Forwarded-Proto: https` to mark its cookies `Secure`, so
+a browser never sends the session cookie over plain HTTP. Caddy and Traefik
+send both on their own. Also send `Strict-Transport-Security` from the proxy.
 
 ## Trusted proxies and the trusted auth header
 
