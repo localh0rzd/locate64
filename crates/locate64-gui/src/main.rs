@@ -308,6 +308,14 @@ fn open_settings_at_remap(server: String, prefix: String) {
     }
 }
 
+/// Opens the Settings window at the Web links with an own link for `prefix` on
+/// `server` added (a folder row's "Add a web link for me…").
+fn open_settings_at_web_links(server: String, prefix: String) {
+    if let Some(env) = SETTINGS.with(|s| s.borrow().clone()) {
+        settings_app::open_at_web_links(&env, server, prefix);
+    }
+}
+
 /// Starts the storage threads; the answers are fed to the model on the UI thread.
 fn spawn_storage(storage: Storage) -> Arc<StorageQueue> {
     Arc::new(StorageQueue::spawn(storage, |events| {
@@ -597,6 +605,7 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
             | SearchWindowCommand::OpenFolder { .. }
             | SearchWindowCommand::OpenWith { .. }
             | SearchWindowCommand::CopyAsFile { .. }
+            | SearchWindowCommand::OpenUrl { .. }
             | SearchWindowCommand::CopyToClipboard { .. }) => {
                 // Platform calls can block (D-Bus, a stale network mount), so
                 // the action worker runs them off the UI thread, in order.
@@ -625,12 +634,13 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
                     request_shell_menu(paths, shell_menu_position(&ui, extended), extended);
                 }
             }
-            // TODO(web-links/05): open the URL with the default browser, forward
-            // AddWebLink to the Settings window.
-            SearchWindowCommand::Download { .. }
-            | SearchWindowCommand::CopyLink { .. }
-            | SearchWindowCommand::OpenUrl { .. }
-            | SearchWindowCommand::AddWebLink { .. } => {}
+            SearchWindowCommand::AddWebLink {
+                server,
+                published_path,
+            } => {
+                open_settings_at_web_links(server, published_path);
+            }
+            SearchWindowCommand::Download { .. } | SearchWindowCommand::CopyLink { .. } => {}
             // TODO(web-ui-redesign/09): open Settings and send FolderWizardOpened.
             SearchWindowCommand::OpenAddFolder { .. } => {}
             SearchWindowCommand::StartUpdate { source } => {

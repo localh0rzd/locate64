@@ -239,6 +239,8 @@ pub struct TileCell {
     /// The name a Folded match was found under; empty when none (the tile
     /// shows ≈ then).
     pub folded_name: String,
+    /// The Hit has a Web link: the tile shows the globe.
+    pub has_web_link: bool,
 }
 
 /// The tile for `row`; `focused` is the keyboard cursor Hit.
@@ -246,6 +248,7 @@ pub fn tile_cell(row: &Row, focused: Option<&HitKey>) -> TileCell {
     TileCell {
         name_segments: highlight_segments(row.hit.name(), row.hit.name_match_ranges()),
         folder: row.hit.kind() == EntryKind::Dir,
+        has_web_link: row.has_web_link,
         selected: row.selected,
         focused: focused == Some(&row.key()),
         source_id: row.source.as_str().to_string(),

@@ -28,7 +28,7 @@
 //! the model has it plus the new row; the wizard asks for that list when it
 //! opens, and a link cannot be finished before the list is there (or while
 //! the list in the Web links category has unsaved edits). A 400
-//! `invalid_database` or 422 `invalid_web_links` returns to the step the
+//! `invalid_database` or 400 `invalid_web_links` returns to the step the
 //! field belongs to.
 
 use super::admin::{AdminCall, AdminFailure, AdminOutcome};

@@ -1,0 +1,319 @@
+//! The Web links section as flat lines (one list for every signed-in Server):
+//! the Admin's list (editable for the Admin, read-only for a User), the
+//! User's own list, "try a path" with the rule that matched, and Save. The
+//! window decides nothing: which lists are editable, which rows are wrong and
+//! why, whether Save can be used and what the test finds come from the
+//! model's view; a control becomes a model event.
+//!
+//! The model loads the lists only once its Web links category is the open
+//! one. This window shows every section on one page, so until that category
+//! is chosen the section is a single "Show Web links" line.
+
+use crate::format::message_text;
+use locate64_core::settings_window::{
+    SettingsCategory, SettingsWindowEvent as Ev, ViewState, WebLinkListView, WebLinkScope,
+    WebLinksServerView,
+};
+
+/// What a line shows. The numbers are the `kind` the Slint list switches on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebLinkKind {
+    /// The category is not open yet: a button that opens it.
+    Show = 0,
+    /// A Server's title.
+    Server = 1,
+    /// "Loading..." while the lists are fetched.
+    Loading = 2,
+    /// Why the lists could not be fetched, with a Retry.
+    LoadError = 3,
+    /// A list's title (and whether it is read-only).
+    Heading = 4,
+    /// One link of a list.
+    Row = 5,
+    /// A list's form for one more link.
+    AddForm = 6,
+    /// A list's Save, and why the last store failed.
+    Tools = 7,
+    /// The "try a path" box.
+    TestPath = 8,
+    /// What "try a path" found.
+    TestResult = 9,
+}
+
+/// What a line stands for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebLinkRef {
+    /// The Server's base URL; empty on the "Show" line.
+    pub server: String,
+    /// The list; `None` on the Server's own lines.
+    pub scope: Option<WebLinkScope>,
+    /// The link, on a row's line.
+    pub index: Option<usize>,
+}
+
+/// The text and state of one line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebLinkLine {
+    pub kind: WebLinkKind,
+    /// A title, the "try a path" text or the address it found.
+    pub text: String,
+    /// A row's prefix.
+    pub prefix: String,
+    /// A row's URL.
+    pub url: String,
+    /// What is wrong with the prefix.
+    pub prefix_error: String,
+    /// What is wrong with the URL.
+    pub url_error: String,
+    /// A load or store error, or the rule "try a path" matched.
+    pub note: String,
+    /// The fields and buttons of the line can be used (the list is the
+    /// viewer's to edit).
+    pub editable: bool,
+    /// The row is the one "try a path" matched.
+    pub matched: bool,
+    /// The URL field takes the keyboard focus (the row "Add a web link for
+    /// me…" added).
+    pub focus_url: bool,
+    /// Save can be used.
+    pub can_save: bool,
+    /// A store is in flight.
+    pub saving: bool,
+}
+
+/// What a control does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WebLinkAct {
+    /// "Show Web links".
+    Show,
+    /// A row's prefix field was typed into.
+    PrefixEdited(String),
+    /// A row's URL field was typed into.
+    UrlEdited(String),
+    /// A row's delete button.
+    Remove,
+    /// The add form's button, with its two fields.
+    Add { prefix: String, url: String },
+    /// A list's Save.
+    Save,
+    /// A Server's Retry.
+    Retry,
+    /// The "try a path" box was typed into.
+    TestEdited(String),
+}
+
+fn line(kind: WebLinkKind, text: &str) -> WebLinkLine {
+    WebLinkLine {
+        kind,
+        text: text.into(),
+        prefix: String::new(),
+        url: String::new(),
+        prefix_error: String::new(),
+        url_error: String::new(),
+        note: String::new(),
+        editable: false,
+        matched: false,
+        focus_url: false,
+        can_save: false,
+        saving: false,
+    }
+}
+
+fn scope_title(scope: WebLinkScope, editable: bool) -> &'static str {
+    // TODO(fluent): these texts.
+    match (scope, editable) {
+        (WebLinkScope::Admin, true) => "Links for everyone",
+        (WebLinkScope::Admin, false) => "Links set by the Admin (read-only)",
+        (WebLinkScope::Own, _) => "Your own links, which win over the Admin's",
+    }
+}
+
+fn list_lines(
+    out: &mut Vec<(WebLinkRef, WebLinkLine)>,
+    server: &WebLinksServerView,
+    scope: WebLinkScope,
+    list: &WebLinkListView,
+) {
+    let at = |index: Option<usize>| WebLinkRef {
+        server: server.url.clone(),
+        scope: Some(scope),
+        index,
+    };
+    out.push((
+        at(None),
+        line(WebLinkKind::Heading, scope_title(scope, list.editable)),
+    ));
+    let matched = server
+        .test
+        .as_ref()
+        .and_then(|t| t.matched)
+        .filter(|m| m.scope == scope)
+        .map(|m| m.index);
+    let focused = (scope == WebLinkScope::Own)
+        .then_some(server.focused_own_row)
+        .flatten();
+    for (i, row) in list.rows.iter().enumerate() {
+        out.push((
+            at(Some(i)),
+            WebLinkLine {
+                prefix: row.prefix.clone(),
+                url: row.url.clone(),
+                prefix_error: row
+                    .prefix_error
+                    .as_ref()
+                    .map(message_text)
+                    .unwrap_or_default(),
+                url_error: row.url_error.as_ref().map(message_text).unwrap_or_default(),
+                editable: list.editable,
+                matched: matched == Some(i),
+                focus_url: focused == Some(i),
+                ..line(WebLinkKind::Row, "")
+            },
+        ));
+    }
+    if list.editable {
+        out.push((
+            at(None),
+            WebLinkLine {
+                editable: true,
+                ..line(WebLinkKind::AddForm, "")
+            },
+        ));
+        out.push((
+            at(None),
+            WebLinkLine {
+                editable: true,
+                can_save: list.can_save,
+                saving: list.saving,
+                note: list.error.as_ref().map(message_text).unwrap_or_default(),
+                ..line(WebLinkKind::Tools, "")
+            },
+        ));
+    }
+}
+
+/// The lines of every signed-in Server, in display order; none when the
+/// viewer has no Web links (the Guest).
+pub fn lines(view: &ViewState) -> Vec<(WebLinkRef, WebLinkLine)> {
+    let Some(web_links) = &view.web_links else {
+        return Vec::new();
+    };
+    if web_links.servers.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if view.category != SettingsCategory::WebLinks {
+        let at = WebLinkRef {
+            server: String::new(),
+            scope: None,
+            index: None,
+        };
+        out.push((at, line(WebLinkKind::Show, "")));
+        return out;
+    }
+    for server in &web_links.servers {
+        let own = |scope, index| WebLinkRef {
+            server: server.url.clone(),
+            scope,
+            index,
+        };
+        out.push((own(None, None), line(WebLinkKind::Server, &server.url)));
+        if server.loading {
+            out.push((own(None, None), line(WebLinkKind::Loading, "")));
+        }
+        if let Some(error) = &server.load_error {
+            out.push((
+                own(None, None),
+                WebLinkLine {
+                    note: message_text(error),
+                    ..line(WebLinkKind::LoadError, "")
+                },
+            ));
+            continue;
+        }
+        if server.loading {
+            continue;
+        }
+        list_lines(&mut out, server, WebLinkScope::Admin, &server.admin);
+        list_lines(&mut out, server, WebLinkScope::Own, &server.own);
+        out.push((
+            own(None, None),
+            line(WebLinkKind::TestPath, &server.test_path),
+        ));
+        if let Some(test) = &server.test {
+            let matched = test.matched.and_then(|m| {
+                let list = match m.scope {
+                    WebLinkScope::Admin => &server.admin,
+                    WebLinkScope::Own => &server.own,
+                };
+                let row = list.rows.get(m.index)?;
+                Some(format!(
+                    "Matched {} link {}: {}",
+                    match m.scope {
+                        WebLinkScope::Admin => "the Admin's",
+                        WebLinkScope::Own => "your own",
+                    },
+                    m.index + 1,
+                    row.prefix
+                ))
+            });
+            out.push((
+                own(None, None),
+                WebLinkLine {
+                    note: matched.unwrap_or_default(),
+                    ..line(
+                        WebLinkKind::TestResult,
+                        test.url.as_deref().unwrap_or("No web link for this path"),
+                    )
+                },
+            ));
+        }
+    }
+    out
+}
+
+/// The model event a control of `target` (with its current `shown` state)
+/// stands for. A field edit that leaves the text as it is sends nothing, so
+/// that a row the model has just rewritten does not echo.
+pub fn event(target: &(WebLinkRef, WebLinkLine), act: WebLinkAct) -> Option<Ev> {
+    let (r, shown) = target;
+    let server = r.server.clone();
+    match act {
+        WebLinkAct::Show => Some(Ev::CategoryChosen(SettingsCategory::WebLinks)),
+        WebLinkAct::Retry => Some(Ev::WebLinksReloadRequested { server }),
+        WebLinkAct::TestEdited(path) => {
+            (path != shown.text).then_some(Ev::WebLinkTestPathEdited { server, path })
+        }
+        WebLinkAct::PrefixEdited(prefix) => (prefix != shown.prefix).then_some(Ev::WebLinkEdited {
+            server,
+            scope: r.scope?,
+            index: r.index?,
+            prefix,
+            url: shown.url.clone(),
+        }),
+        WebLinkAct::UrlEdited(url) => (url != shown.url).then_some(Ev::WebLinkEdited {
+            server,
+            scope: r.scope?,
+            index: r.index?,
+            prefix: shown.prefix.clone(),
+            url,
+        }),
+        WebLinkAct::Remove => Some(Ev::WebLinkRemoved {
+            server,
+            scope: r.scope?,
+            index: r.index?,
+        }),
+        WebLinkAct::Add { prefix, url } => {
+            (!prefix.is_empty() || !url.is_empty()).then_some(Ev::WebLinkAdded {
+                server,
+                scope: r.scope?,
+                prefix,
+                url,
+            })
+        }
+        WebLinkAct::Save => Some(Ev::WebLinksSaveRequested {
+            server,
+            scope: r.scope?,
+        }),
+    }
+}

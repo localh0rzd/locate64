@@ -81,6 +81,7 @@ impl slint::Model for RowsModel {
             size_tooltip: view.size_tooltip.into(),
             size_label: view.size_label.into(),
             folded_name: view.folded_name.unwrap_or_default().into(),
+            has_web_link: view.has_web_link,
             selected: view.selected,
             focused,
             source_id: view.source_id.into(),
@@ -145,6 +146,7 @@ impl slint::Model for TilesModel {
                     source_id: tile.source_id.into(),
                     published_path: tile.published_path.into(),
                     folded_name: tile.folded_name.into(),
+                    has_web_link: tile.has_web_link,
                 }
             })
             .collect();

@@ -10,7 +10,7 @@ use super::os_appearance;
 use super::windows_handlers;
 use super::windows_shell_menu;
 use super::windows_transfer;
-use super::{DesktopPlatform, Handler, PlatformError, ShellMenuRequest};
+use super::{DesktopPlatform, Handler, PlatformError, ShellMenuRequest, is_web_url};
 use crate::icons::{IconImage, IconTarget, TypeKey};
 use crate::win32::{
     Bitmap, ComPtr, ComScope, bitmap_bgra, bitmap_pixels, shell_text, wide, wide_path,
@@ -364,12 +364,6 @@ pub(super) fn win_error(code: u32) -> PlatformError {
 fn shell_open(path: &Path) -> Result<(), PlatformError> {
     check_exists(path)?;
     shell_execute(&wide_path(path))
-}
-
-/// Whether `url` is one `open_url` hands to the shell: `http://` or `https://`.
-fn is_web_url(url: &str) -> bool {
-    let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://")
 }
 
 /// `ShellExecuteExW` with the default verb on a NUL-terminated `file`.

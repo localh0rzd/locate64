@@ -35,6 +35,7 @@ mod settings_rows;
 mod settings_sync_rows;
 mod settings_tls;
 mod settings_users_rows;
+mod settings_web_links_rows;
 mod single_instance;
 mod sso;
 mod sso_end_to_end;

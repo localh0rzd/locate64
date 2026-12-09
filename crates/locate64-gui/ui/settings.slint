@@ -59,6 +59,28 @@ export struct SyncLineData {
     options-enabled: bool,
 }
 
+// Which controls a line of the Web links section has (see
+// settings_web_links_rows.rs).
+export enum WebLinkKind { show, server, loading, load-error, heading, row, add-form, tools, test-path, test-result }
+
+// What a button of a Web links line asks for.
+export enum WebLinkAct { show, remove, save, retry }
+
+export struct WebLinkLineData {
+    kind: WebLinkKind,
+    text: string,
+    prefix: string,
+    url: string,
+    prefix-error: string,
+    url-error: string,
+    note: string,
+    editable: bool,
+    matched: bool,
+    focus-url: bool,
+    can-save: bool,
+    saving: bool,
+}
+
 export struct CredLineData {
     kind: CredKind,
     text: string,
@@ -166,9 +188,11 @@ export struct SettingsLine {
 // breaks a plain `text: value` binding).
 component SyncedEdit inherits LineEdit {
     in property <string> value;
+    // Takes the keyboard focus when it is set (a row just added for the user to fill in).
+    in property <bool> take-focus;
     // Every change of the text, typed or cleared by the field itself.
     callback text-changed(string);
-    init => { self.text = self.value; }
+    init => { self.text = self.value; if self.take-focus { self.focus(); } }
     changed value => { self.text = self.value; }
     changed text => { self.text-changed(self.text); }
 }
@@ -362,6 +386,7 @@ export component SettingsWindow inherits Window {
     in property <[AccessLineData]> access-lines;
     in property <[CredLineData]> cred-lines;
     in property <[SyncLineData]> sync-lines;
+    in property <[WebLinkLineData]> web-link-lines;
     // asks whether to delete a Synced index after "keep" was turned off; empty: no offer
     in property <string> sync-deletion-prompt;
     in property <string> form-errors;
@@ -458,6 +483,11 @@ export component SettingsWindow inherits Window {
     callback sync-press(int, SyncAct, bool);
     callback sync-deletion-confirmed();
     callback sync-deletion-declined();
+    callback web-link-press(int, WebLinkAct);
+    callback web-link-prefix-edited(int, string);
+    callback web-link-url-edited(int, string);
+    callback web-link-added(int, string, string);
+    callback web-link-test-edited(int, string);
     callback access-press(int, AccessAct);
     callback access-edited(int, string);
     callback access-selected(int, int);
@@ -792,6 +822,81 @@ export component SettingsWindow inherits Window {
                 }
             }
 
+            if root.web-link-lines.length > 0 : Text { text: "Web links"; font-weight: 700; }
+            for line[i] in root.web-link-lines : VerticalLayout {
+                spacing: 2px;
+                if line.kind == WebLinkKind.show : HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    Text { text: "Open Hits in a browser from a web server that shares the same folders."; vertical-alignment: center; font-size: 11px; color: Pal.muted; }
+                    Button { text: "Show web links"; clicked => { root.web-link-press(i, WebLinkAct.show); } }
+                }
+                if line.kind == WebLinkKind.server : Text { text: line.text; overflow: elide; }
+                if line.kind == WebLinkKind.loading : Text { text: "Loading\u{2026}"; font-size: 11px; color: Pal.muted; }
+                if line.kind == WebLinkKind.load-error : HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: line.note; color: Pal.error; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+                    Button { text: "Retry"; clicked => { root.web-link-press(i, WebLinkAct.retry); } }
+                }
+                if line.kind == WebLinkKind.heading : Text { text: line.text; font-weight: 600; font-size: 12px; wrap: word-wrap; }
+                if line.kind == WebLinkKind.row : VerticalLayout {
+                    spacing: 2px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        if line.editable : SyncedEdit {
+                            horizontal-stretch: 1;
+                            placeholder-text: "/path/prefix";
+                            value: line.prefix;
+                            edited(t) => { root.web-link-prefix-edited(i, t); }
+                        }
+                        if line.editable : SyncedEdit {
+                            horizontal-stretch: 2;
+                            placeholder-text: "https://files.example/";
+                            value: line.url;
+                            take-focus: line.focus-url;
+                            edited(t) => { root.web-link-url-edited(i, t); }
+                        }
+                        if line.editable : Button { text: "Remove"; clicked => { root.web-link-press(i, WebLinkAct.remove); } }
+                        if !line.editable : Text { text: line.prefix; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                        if !line.editable : Text { text: line.url; horizontal-stretch: 2; overflow: elide; vertical-alignment: center; color: Pal.muted; }
+                        if line.matched : Text { text: "\u{2190} matched"; font-size: 11px; color: Pal.accent; vertical-alignment: center; }
+                    }
+                    if line.prefix-error != "" : Text { text: line.prefix-error; color: Pal.error; font-size: 11px; wrap: word-wrap; }
+                    if line.url-error != "" : Text { text: line.url-error; color: Pal.error; font-size: 11px; wrap: word-wrap; }
+                }
+                if line.kind == WebLinkKind.add-form : HorizontalLayout {
+                    spacing: 6px;
+                    add-prefix := SyncedEdit { horizontal-stretch: 1; placeholder-text: "New prefix /path"; value: ""; }
+                    add-url := SyncedEdit { horizontal-stretch: 2; placeholder-text: "New URL https://\u{2026}"; value: ""; }
+                    Button {
+                        text: "Add";
+                        clicked => {
+                            root.web-link-added(i, add-prefix.text, add-url.text);
+                            add-prefix.text = "";
+                            add-url.text = "";
+                        }
+                    }
+                }
+                if line.kind == WebLinkKind.tools : VerticalLayout {
+                    spacing: 2px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        Button { text: line.saving ? "Saving\u{2026}" : "Save"; enabled: line.can-save; clicked => { root.web-link-press(i, WebLinkAct.save); } }
+                    }
+                    if line.note != "" : Text { text: line.note; color: Pal.error; wrap: word-wrap; }
+                }
+                if line.kind == WebLinkKind.test-path : HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: "Try a path"; vertical-alignment: center; min-width: 80px; }
+                    SyncedEdit { placeholder-text: "/published/path/to/file.txt"; value: line.text; edited(t) => { root.web-link-test-edited(i, t); } }
+                }
+                if line.kind == WebLinkKind.test-result : VerticalLayout {
+                    spacing: 2px;
+                    Text { text: line.text; wrap: word-wrap; }
+                    if line.note != "" : Text { text: line.note; font-size: 11px; color: Pal.muted; wrap: word-wrap; }
+                }
+            }
             if root.pending-removal != "" : VerticalLayout {
                 spacing: 4px;
                 Text { text: root.remove-prompt; wrap: word-wrap; }

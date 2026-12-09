@@ -295,6 +295,23 @@ mod window {
     }
 
     #[test]
+    fn a_row_shows_the_globe_only_when_its_hit_has_a_web_link() {
+        let linked: WireHit = serde_json::from_value(json!({
+            "database": "media", "path": "/x/a.txt", "type": "file",
+            "flags": {"hidden": false, "system": false, "readonly": false, "symlink": false},
+            "size": 1, "folder_size": null, "entry_count": null, "mtime": 0, "btime": null,
+            "name_match_ranges": [], "path_match_ranges": [],
+            "folded_name": null, "rank_class": "substring",
+            "web_link": "https://files.example/a.txt"
+        }))
+        .unwrap();
+        let w = server_window(vec![linked, wire("/x/b.txt", 1, &[], None)], "a");
+        let v = view_of(&w);
+        assert!(row_view(&v.rows[0], &v.columns).has_web_link);
+        assert!(!row_view(&v.rows[1], &v.columns).has_web_link);
+    }
+
+    #[test]
     fn status_line_shows_count_time_and_selection_size() {
         let mut w = server_window(
             vec![

@@ -518,3 +518,44 @@ fn an_unused_token_is_discarded_over_the_pin_last_used_unless_the_pin_is_gone() 
     host.discard_token(&world.url, id, &token);
     assert!(works(), "the token was not revoked");
 }
+
+#[test]
+fn a_changed_certificate_on_a_web_links_call_is_reported_not_swallowed() {
+    let world = world();
+    let pin = other_pin();
+    let app = app();
+    app.secrets
+        .write(&world.url, "tok", TokenStorage::File)
+        .unwrap();
+    let changed = Ev::CertificateChanged {
+        url: world.url.clone(),
+        pinned: pin.clone(),
+        presented: world.fingerprint.clone(),
+    };
+    for command in [
+        Cmd::LoadWebLinks {
+            server: world.url.clone(),
+            storage: TokenStorage::File,
+            pin: Some(pin.clone()),
+        },
+        Cmd::StoreAdminWebLinks {
+            server: world.url.clone(),
+            storage: TokenStorage::File,
+            pin: Some(pin.clone()),
+            links: vec![],
+        },
+        Cmd::StoreOwnWebLinks {
+            server: world.url.clone(),
+            storage: TokenStorage::File,
+            pin: Some(pin.clone()),
+            links: vec![],
+        },
+    ] {
+        assert_eq!(
+            app.host.execute(command.clone()),
+            vec![changed.clone()],
+            "{command:?}"
+        );
+    }
+    drop(world.runtime);
+}

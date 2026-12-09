@@ -3443,3 +3443,230 @@ fn deleting_every_synced_index_removes_its_own_chunks_and_keeps_shared_ones() {
         "shared Chunks stay"
     );
 }
+
+mod web_links {
+    use super::*;
+    use locate64_core::settings_window::{
+        WebLinkField, WebLinkFieldError, WebLinkProblem, WebLinkScope, WebLinkText, WebLinksFailure,
+    };
+
+    fn signed_in() -> Fixture {
+        let f = fixture();
+        f.keychain.set(URL, "tok").unwrap();
+        f
+    }
+
+    fn links(pairs: &[(&str, &str)]) -> Vec<WebLinkText> {
+        pairs
+            .iter()
+            .map(|(p, u)| WebLinkText::new(*p, *u))
+            .collect()
+    }
+
+    fn load() -> Cmd {
+        Cmd::LoadWebLinks {
+            server: URL.into(),
+            storage: TokenStorage::Keychain,
+            pin: None,
+        }
+    }
+
+    #[test]
+    fn loading_reads_the_admins_and_the_own_list_with_the_token() {
+        let f = signed_in();
+        f.server.reply(
+            Method::Get,
+            "/api/v1/web-links",
+            200,
+            json!({
+                "admin": [{"prefix": "/srv", "url": "https://files.example/"}],
+                "own": [{"prefix": "/srv/me", "url": "https://me.example/"}],
+            }),
+        );
+        assert_eq!(
+            f.host.execute(load()),
+            vec![Ev::WebLinksLoaded {
+                server: URL.into(),
+                admin: links(&[("/srv", "https://files.example/")]),
+                own: links(&[("/srv/me", "https://me.example/")]),
+            }]
+        );
+        assert_eq!(f.server.seen()[0].token, "tok");
+    }
+
+    #[test]
+    fn loading_without_an_own_list_leaves_it_empty() {
+        let f = signed_in();
+        f.server
+            .reply(Method::Get, "/api/v1/web-links", 200, json!({"admin": []}));
+        assert_eq!(
+            f.host.execute(load()),
+            vec![Ev::WebLinksLoaded {
+                server: URL.into(),
+                admin: vec![],
+                own: vec![],
+            }]
+        );
+    }
+
+    #[test]
+    fn loading_fails_when_not_signed_in_unreachable_or_refused() {
+        let failed = Ev::WebLinksLoadFailed { server: URL.into() };
+        // no config, no token
+        let f = fixture();
+        assert_eq!(f.host.execute(load()), vec![failed.clone()]);
+        // signed in, Server unreachable
+        let f = signed_in();
+        assert_eq!(f.host.execute(load()), vec![failed.clone()]);
+        // an answer that is not the two lists
+        let f = signed_in();
+        f.server
+            .reply(Method::Get, "/api/v1/web-links", 200, json!([1]));
+        assert_eq!(f.host.execute(load()), vec![failed.clone()]);
+        let f = signed_in();
+        f.server
+            .reply(Method::Get, "/api/v1/web-links", 401, Value::Null);
+        assert_eq!(f.host.execute(load()), vec![failed]);
+    }
+
+    fn store(scope: WebLinkScope, rows: Vec<WebLinkText>) -> Cmd {
+        match scope {
+            WebLinkScope::Admin => Cmd::StoreAdminWebLinks {
+                server: URL.into(),
+                storage: TokenStorage::Keychain,
+                pin: None,
+                links: rows,
+            },
+            WebLinkScope::Own => Cmd::StoreOwnWebLinks {
+                server: URL.into(),
+                storage: TokenStorage::Keychain,
+                pin: None,
+                links: rows,
+            },
+        }
+    }
+
+    fn stored(scope: WebLinkScope, result: Result<(), WebLinksFailure>) -> Vec<Ev> {
+        vec![Ev::WebLinksStored {
+            server: URL.into(),
+            scope,
+            result,
+        }]
+    }
+
+    #[test]
+    fn storing_puts_the_whole_list_to_the_endpoint_of_its_scope() {
+        for (scope, path) in [
+            (WebLinkScope::Admin, "/api/v1/admin/web-links"),
+            (WebLinkScope::Own, "/api/v1/web-links/own"),
+        ] {
+            let f = signed_in();
+            f.server.reply(Method::Put, path, 200, json!({"links": []}));
+            let rows = links(&[("/a", "https://a.example/"), ("/b", "https://b.example/")]);
+            assert_eq!(f.host.execute(store(scope, rows)), stored(scope, Ok(())));
+            let seen = f.server.seen();
+            assert_eq!(seen[0].token, "tok");
+            assert_eq!(
+                seen[0].body,
+                Some(json!({"links": [
+                    {"prefix": "/a", "url": "https://a.example/"},
+                    {"prefix": "/b", "url": "https://b.example/"},
+                ]}))
+            );
+        }
+    }
+
+    #[test]
+    fn a_refusal_with_field_errors_is_passed_on_row_by_row() {
+        {
+            let status = 400;
+            let f = signed_in();
+            f.server.reply(
+                Method::Put,
+                "/api/v1/web-links/own",
+                status,
+                json!({"code": "invalid_web_links", "args": {"errors": [
+                    {"field": "links[1].prefix", "problem": "invalid_prefix"},
+                    {"field": "links[2].url", "problem": "invalid_url"},
+                    {"field": "links[3].prefix", "problem": "duplicate_prefix"},
+                    {"field": "links[x].prefix", "problem": "invalid_prefix"},
+                    {"field": "links[4].other", "problem": "invalid_prefix"},
+                    {"field": "links[5].url", "problem": "something_new"},
+                ]}}),
+            );
+            let result = f
+                .host
+                .execute(store(WebLinkScope::Own, links(&[("/", "https://a/")])));
+            assert_eq!(
+                result,
+                stored(
+                    WebLinkScope::Own,
+                    Err(WebLinksFailure::Rejected(vec![
+                        WebLinkFieldError {
+                            index: 1,
+                            field: WebLinkField::Prefix,
+                            problem: WebLinkProblem::InvalidPrefix,
+                        },
+                        WebLinkFieldError {
+                            index: 2,
+                            field: WebLinkField::Url,
+                            problem: WebLinkProblem::InvalidUrl,
+                        },
+                        WebLinkFieldError {
+                            index: 3,
+                            field: WebLinkField::Prefix,
+                            problem: WebLinkProblem::DuplicatePrefix,
+                        },
+                    ]))
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn any_other_failure_to_store_is_plain_failed() {
+        let rows = || links(&[("/a", "https://a.example/")]);
+        // not signed in
+        assert_eq!(
+            fixture().host.execute(store(WebLinkScope::Admin, rows())),
+            stored(WebLinkScope::Admin, Err(WebLinksFailure::Failed))
+        );
+        for (status, body) in [
+            (403, Value::Null),
+            (500, Value::Null),
+            (400, json!({"code": "bad_request"})),
+        ] {
+            let f = signed_in();
+            f.server
+                .reply(Method::Put, "/api/v1/admin/web-links", status, body);
+            assert_eq!(
+                f.host.execute(store(WebLinkScope::Admin, rows())),
+                stored(WebLinkScope::Admin, Err(WebLinksFailure::Failed))
+            );
+        }
+        // unreachable
+        let f = signed_in();
+        assert_eq!(
+            f.host.execute(store(WebLinkScope::Own, rows())),
+            stored(WebLinkScope::Own, Err(WebLinksFailure::Failed))
+        );
+    }
+
+    #[test]
+    fn the_pin_of_the_command_is_used() {
+        let f = signed_in();
+        let pin = Fingerprint::parse(&"ab".repeat(32)).unwrap();
+        f.server.reply(
+            Method::Get,
+            "/api/v1/web-links",
+            200,
+            json!({"admin": [], "own": []}),
+        );
+        f.host.execute(Cmd::LoadWebLinks {
+            server: URL.into(),
+            storage: TokenStorage::Keychain,
+            pin: Some(pin.clone()),
+        });
+        assert_eq!(f.server.seen()[0].pin, Some(pin));
+    }
+}

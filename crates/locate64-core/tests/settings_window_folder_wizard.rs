@@ -79,7 +79,11 @@ fn opening_browses_the_servers_root_and_asks_for_what_finish_needs() {
     open(&mut w);
     let cmds = w.drain_commands();
     assert_eq!(browses(&cmds), ["/"]);
-    assert!(cmds.contains(&Cmd::LoadWebLinks { server: SRV.into() }));
+    assert!(cmds.contains(&Cmd::LoadWebLinks {
+        server: SRV.into(),
+        storage: Default::default(),
+        pin: None
+    }));
     assert!(cmds.iter().any(|c| matches!(
         c,
         Cmd::AdminRequest {
@@ -822,6 +826,8 @@ fn a_link_is_stored_by_appending_to_the_admins_list_once_the_database_is_in() {
     let cmds = w.drain_commands();
     assert!(cmds.contains(&Cmd::StoreAdminWebLinks {
         server: SRV.into(),
+        storage: Default::default(),
+        pin: None,
         links: vec![
             WebLinkText::new("/a", "https://a.test"),
             WebLinkText::new("/srv/media", "https://files.test/media"),
@@ -855,6 +861,8 @@ fn a_link_for_a_prefix_the_list_has_replaces_its_url() {
     answer(&mut w, sent[0].clone(), Ok(AdminOutcome::Done));
     assert!(w.drain_commands().contains(&Cmd::StoreAdminWebLinks {
         server: SRV.into(),
+        storage: Default::default(),
+        pin: None,
         links: vec![
             WebLinkText::new("/a", "https://a.test"),
             WebLinkText::new("/srv/media", "https://files.test/media"),
@@ -907,6 +915,8 @@ fn a_refused_link_returns_to_its_step_and_a_retry_stores_only_the_link() {
     );
     assert!(cmds.contains(&Cmd::StoreAdminWebLinks {
         server: SRV.into(),
+        storage: Default::default(),
+        pin: None,
         links: vec![WebLinkText::new("/srv/media", "https://files.test/m")],
     }));
     w.send(Ev::WebLinksStored {

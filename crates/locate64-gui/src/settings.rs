@@ -21,7 +21,8 @@ use locate64_core::settings_window::{
     ServerGlobalExclusions, ServerInfo, ServerListFailure, ServerPathProblem,
     ServerRemapSuggestion, ServerRootSpec, ServerUpdateOutcome, ServerUpdateRecord,
     ServerUpdateState, ServerUpdateTrigger, SettingsWindowCommand, SettingsWindowEvent,
-    SignInFailure, SyncDatabaseInfo,
+    SignInFailure, SyncDatabaseInfo, WebLinkField, WebLinkFieldError, WebLinkProblem, WebLinkScope,
+    WebLinkText, WebLinksFailure,
 };
 use locate64_core::{Fingerprint, TokenStorage, valid_database_name};
 use locate64_core::{WriteMode as Mode, replace_user_file};
@@ -128,6 +129,9 @@ fn pin_of(command: &SettingsWindowCommand) -> Option<CommandTarget<'_>> {
         | C::RevokeToken { url, pin, .. } => target(url, pin, false),
         C::FetchRemapSuggestions { server, pin, .. }
         | C::AdminRequest { server, pin, .. }
+        | C::LoadWebLinks { server, pin, .. }
+        | C::StoreAdminWebLinks { server, pin, .. }
+        | C::StoreOwnWebLinks { server, pin, .. }
         | C::FetchSyncDatabases { server, pin, .. } => target(server, pin, false),
         _ => None,
     }
@@ -471,10 +475,29 @@ impl SettingsHost {
             // TODO(web-ui-redesign/09): call GET /api/v1/admin/browse and answer with
             // FolderWizardBrowsed.
             SettingsWindowCommand::BrowseFolder { .. } => Vec::new(),
-            // TODO(web-links/05): call the Server and answer with the Web links events.
-            SettingsWindowCommand::LoadWebLinks { .. }
-            | SettingsWindowCommand::StoreAdminWebLinks { .. }
-            | SettingsWindowCommand::StoreOwnWebLinks { .. } => Vec::new(),
+            SettingsWindowCommand::LoadWebLinks {
+                server,
+                storage,
+                pin: _,
+            } => {
+                vec![self.load_web_links(server, storage)]
+            }
+            SettingsWindowCommand::StoreAdminWebLinks {
+                server,
+                storage,
+                pin: _,
+                links,
+            } => {
+                vec![self.store_web_links(server, storage, WebLinkScope::Admin, &links)]
+            }
+            SettingsWindowCommand::StoreOwnWebLinks {
+                server,
+                storage,
+                pin: _,
+                links,
+            } => {
+                vec![self.store_web_links(server, storage, WebLinkScope::Own, &links)]
+            }
             // Web only: the desktop keeps Remap rules in the config.
             SettingsWindowCommand::StoreRemapRules { .. } => Vec::new(),
             // Web only: the desktop keeps these in the config.
@@ -592,6 +615,82 @@ impl SettingsHost {
             SettingsWindowCommand::QuerySchedule => {
                 vec![schedule::query(self.scheduler.as_deref())]
             }
+        }
+    }
+
+    /// One call to a Web links endpoint with the signed-in token; the pin is
+    /// the command's (see `execute`). `None` when not signed in or unreachable.
+    fn web_links_call(
+        &self,
+        server: &str,
+        storage: TokenStorage,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Option<crate::server::Response> {
+        let token = self.secrets.token(server, storage)?;
+        let mut request = self.request(method, server, path).bearer(&token);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        self.transport.send(&request).ok()
+    }
+
+    /// `GET /api/v1/web-links`: the Admin's links and the User's own.
+    fn load_web_links(&self, server: String, storage: TokenStorage) -> SettingsWindowEvent {
+        let links = |v: &Value| -> Option<Vec<WebLinkText>> {
+            v.as_array()?
+                .iter()
+                .map(|l| Some(WebLinkText::new(l["prefix"].as_str()?, l["url"].as_str()?)))
+                .collect()
+        };
+        let lists = self
+            .web_links_call(&server, storage, Method::Get, "/api/v1/web-links", None)
+            .filter(|r| r.status == 200)
+            .and_then(|r| {
+                // a Guest's answer has no own list
+                let own = if r.body["own"].is_null() {
+                    Vec::new()
+                } else {
+                    links(&r.body["own"])?
+                };
+                Some((links(&r.body["admin"])?, own))
+            });
+        match lists {
+            Some((admin, own)) => SettingsWindowEvent::WebLinksLoaded { server, admin, own },
+            None => SettingsWindowEvent::WebLinksLoadFailed { server },
+        }
+    }
+
+    /// `PUT /api/v1/admin/web-links` or `PUT /api/v1/web-links/own`: replaces a
+    /// list. The Server's refusal of rows (a 400 `invalid_web_links`) is passed
+    /// on field by field.
+    fn store_web_links(
+        &self,
+        server: String,
+        storage: TokenStorage,
+        scope: WebLinkScope,
+        links: &[WebLinkText],
+    ) -> SettingsWindowEvent {
+        let path = match scope {
+            WebLinkScope::Admin => "/api/v1/admin/web-links",
+            WebLinkScope::Own => "/api/v1/web-links/own",
+        };
+        let body = json!({"links": links
+            .iter()
+            .map(|l| json!({"prefix": l.prefix, "url": l.url}))
+            .collect::<Vec<_>>()});
+        let result = match self.web_links_call(&server, storage, Method::Put, path, Some(body)) {
+            Some(r) if (200..300).contains(&r.status) => Ok(()),
+            Some(r) if r.status == 400 && r.body["code"].as_str() == Some("invalid_web_links") => {
+                Err(WebLinksFailure::Rejected(web_link_field_errors(&r.body)))
+            }
+            _ => Err(WebLinksFailure::Failed),
+        };
+        SettingsWindowEvent::WebLinksStored {
+            server,
+            scope,
+            result,
         }
     }
 
@@ -1413,6 +1512,33 @@ fn spec_json(spec: &ServerDatabaseSpec) -> Value {
             "global_exclude": r.global_exclude,
         })).collect::<Vec<_>>(),
     })
+}
+
+/// The field errors of an `invalid_web_links` body: `links[i].prefix` or
+/// `links[i].url` with `invalid_prefix`, `invalid_url` or `duplicate_prefix`.
+/// An entry that is none of these is left out.
+fn web_link_field_errors(body: &Value) -> Vec<WebLinkFieldError> {
+    field_problems(body)
+        .into_iter()
+        .filter_map(|e| {
+            let rest = e.field.strip_prefix("links[")?;
+            let (index, field) = rest.split_once("].")?;
+            Some(WebLinkFieldError {
+                index: index.parse().ok()?,
+                field: match field {
+                    "prefix" => WebLinkField::Prefix,
+                    "url" => WebLinkField::Url,
+                    _ => return None,
+                },
+                problem: match e.problem.as_str() {
+                    "invalid_prefix" => WebLinkProblem::InvalidPrefix,
+                    "invalid_url" => WebLinkProblem::InvalidUrl,
+                    "duplicate_prefix" => WebLinkProblem::DuplicatePrefix,
+                    _ => return None,
+                },
+            })
+        })
+        .collect()
 }
 
 /// The field problems of a 400 error body (`args.errors`).

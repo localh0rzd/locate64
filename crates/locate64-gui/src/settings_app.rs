@@ -7,6 +7,7 @@ use crate::{
     CredLineData, HistoryEntryData, LineKind as UiKind, MountLimitData, Preset, ServerRowData,
     SettingsLine, SettingsWindow, SignInLinkDialog, SyncAct as UiSyncAct, SyncKind as UiSyncKind,
     SyncLineData, UpdateFieldData, UserAct as UiUserAct, UserKind as UiUserKind, UserLineData,
+    WebLinkAct as UiWebLinkAct, WebLinkKind as UiWebLinkKind, WebLinkLineData,
 };
 use locate64_core::settings_window::{
     self as model, ExcludePreset, Platform, Secret, SettingsWindowCommand,
@@ -44,6 +45,10 @@ use locate64_gui::settings_sync_rows::{
     lines as sync_lines_of,
 };
 use locate64_gui::settings_users_rows::{UserAct, UserKind, UserLine, UserRef, UsersUi};
+use locate64_gui::settings_web_links_rows::{
+    WebLinkAct, WebLinkKind, WebLinkLine, WebLinkRef, event as web_link_event,
+    lines as web_link_lines_of,
+};
 use locate64_gui::update_host::ExeRunner;
 use locate64_gui::views::StopStep;
 use slint::{ComponentHandle, VecModel};
@@ -108,6 +113,9 @@ struct Open {
     sync_shown: Vec<(SyncRef, SyncLine)>,
     /// The deletion offer the prompt shows.
     sync_prompt: Option<DeletionPrompt>,
+    web_link_lines: Rc<VecModel<WebLinkLineData>>,
+    /// What each line of the Web links section stands for.
+    web_link_shown: Vec<(WebLinkRef, WebLinkLine)>,
     /// The installed schedule the controls were last set from.
     schedule_prefilled: Option<model::ScheduleStatus>,
     /// What each line of the Users part stands for.
@@ -230,6 +238,13 @@ pub fn open_at_remap(env: &Environment, server: String, prefix: String) {
     dispatch(Some(Ev::RemapRuleDraftRequested { server, prefix }));
 }
 
+/// Shows the Settings window at the Web links, with an own link for `prefix`
+/// on `server` added and its URL still to type.
+pub fn open_at_web_links(env: &Environment, server: String, prefix: String) {
+    open(env);
+    dispatch(Some(Ev::OwnWebLinkRequested { server, prefix }));
+}
+
 /// Shows the Settings window (the one already open if there is one).
 pub fn open(env: &Environment) {
     if OPEN.with(|o| {
@@ -308,6 +323,8 @@ pub fn open(env: &Environment) {
     ui.set_cred_lines(cred_lines.clone().into());
     let sync_lines = Rc::new(VecModel::default());
     ui.set_sync_lines(sync_lines.clone().into());
+    let web_link_lines = Rc::new(VecModel::default());
+    ui.set_web_link_lines(web_link_lines.clone().into());
     let access_lines = Rc::new(VecModel::default());
     ui.set_access_lines(access_lines.clone().into());
     wire(&ui);
@@ -364,6 +381,8 @@ pub fn open(env: &Environment) {
             sync_lines,
             sync_shown: Vec::new(),
             sync_prompt: None,
+            web_link_lines,
+            web_link_shown: Vec::new(),
             schedule_prefilled: None,
             users_shown: Vec::new(),
             users: UsersUi::default(),
@@ -581,6 +600,29 @@ fn wire(ui: &SettingsWindow) {
             )
         });
         dispatch(event);
+    });
+    ui.on_web_link_press(|i, act| {
+        web_link_act(
+            i,
+            match act {
+                UiWebLinkAct::Show => WebLinkAct::Show,
+                UiWebLinkAct::Remove => WebLinkAct::Remove,
+                UiWebLinkAct::Save => WebLinkAct::Save,
+                UiWebLinkAct::Retry => WebLinkAct::Retry,
+            },
+        )
+    });
+    ui.on_web_link_prefix_edited(|i, text| web_link_act(i, WebLinkAct::PrefixEdited(text.into())));
+    ui.on_web_link_url_edited(|i, text| web_link_act(i, WebLinkAct::UrlEdited(text.into())));
+    ui.on_web_link_test_edited(|i, text| web_link_act(i, WebLinkAct::TestEdited(text.into())));
+    ui.on_web_link_added(|i, prefix, url| {
+        web_link_act(
+            i,
+            WebLinkAct::Add {
+                prefix: prefix.into(),
+                url: url.into(),
+            },
+        )
     });
     ui.on_schedule_set(|mode, text| {
         dispatch(Some(Ev::ScheduleSetRequested {
@@ -985,6 +1027,15 @@ fn render(open: &mut Open, view: &model::ViewState) {
             .unwrap_or_default()
             .into(),
     );
+    let web_link_shown = web_link_lines_of(view);
+    sync_rows(
+        &open.web_link_lines,
+        web_link_shown
+            .iter()
+            .map(|(_, l)| web_link_line_data(l))
+            .collect(),
+    );
+    open.web_link_shown = web_link_shown;
     let cred_shown = open.cred.lines(view);
     sync_rows(
         &open.cred_lines,
@@ -1355,4 +1406,42 @@ fn render_prefs(ui: &SettingsWindow, view: &model::ViewState) {
             .collect::<Vec<_>>(),
     )));
     ui.set_sso_waiting_text(sso_waiting_text(view).into());
+}
+
+fn web_link_line_data(l: &WebLinkLine) -> WebLinkLineData {
+    WebLinkLineData {
+        kind: match l.kind {
+            WebLinkKind::Show => UiWebLinkKind::Show,
+            WebLinkKind::Server => UiWebLinkKind::Server,
+            WebLinkKind::Loading => UiWebLinkKind::Loading,
+            WebLinkKind::LoadError => UiWebLinkKind::LoadError,
+            WebLinkKind::Heading => UiWebLinkKind::Heading,
+            WebLinkKind::Row => UiWebLinkKind::Row,
+            WebLinkKind::AddForm => UiWebLinkKind::AddForm,
+            WebLinkKind::Tools => UiWebLinkKind::Tools,
+            WebLinkKind::TestPath => UiWebLinkKind::TestPath,
+            WebLinkKind::TestResult => UiWebLinkKind::TestResult,
+        },
+        text: l.text.clone().into(),
+        prefix: l.prefix.clone().into(),
+        url: l.url.clone().into(),
+        prefix_error: l.prefix_error.clone().into(),
+        url_error: l.url_error.clone().into(),
+        note: l.note.clone().into(),
+        editable: l.editable,
+        matched: l.matched,
+        focus_url: l.focus_url,
+        can_save: l.can_save,
+        saving: l.saving,
+    }
+}
+
+/// Sends the model event the control of Web links line `i` stands for.
+fn web_link_act(i: i32, act: WebLinkAct) {
+    let event = OPEN.with(|o| {
+        let o = o.borrow();
+        let target = o.as_ref()?.web_link_shown.get(usize::try_from(i).ok()?)?;
+        web_link_event(target, act)
+    });
+    dispatch(event);
 }

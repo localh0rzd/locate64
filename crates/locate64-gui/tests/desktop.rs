@@ -18,6 +18,7 @@ enum Call {
     Open(Vec<PathBuf>),
     Reveal(Vec<PathBuf>),
     CopyPaths(String),
+    OpenUrl(String),
     OpenWith(String, Vec<PathBuf>),
     Dialog(PathBuf),
     CopyFiles(Vec<PathBuf>),
@@ -47,6 +48,9 @@ impl Fake {
 }
 
 impl DesktopPlatform for Fake {
+    fn open_url(&self, url: &str) -> Result<(), PlatformError> {
+        self.record(Call::OpenUrl(url.to_string()))
+    }
     fn open(&self, paths: &[PathBuf]) -> Result<(), PlatformError> {
         self.record(Call::Open(paths.to_vec()))
     }
@@ -153,6 +157,46 @@ fn copy_hands_the_model_text_to_the_clipboard_unchanged() {
         *fake.calls.borrow(),
         vec![Call::CopyPaths("/mnt/a.txt\n/srv/b.txt".into())]
     );
+}
+
+#[test]
+fn open_url_hands_the_web_link_to_the_browser() {
+    let (mut host, fake) = host();
+    let events = host.execute(Cmd::OpenUrl {
+        url: "https://files.example/a b.txt".into(),
+    });
+    assert!(events.is_empty());
+    assert_eq!(
+        *fake.calls.borrow(),
+        vec![Call::OpenUrl("https://files.example/a b.txt".into())]
+    );
+}
+
+#[test]
+fn open_url_refuses_an_address_that_is_not_http_or_https() {
+    let (mut host, fake) = host();
+    for url in [
+        "file:///c:/windows/system32/calc.exe",
+        "calc.exe",
+        "javascript:1",
+    ] {
+        let events = host.execute(Cmd::OpenUrl { url: url.into() });
+        match events.as_slice() {
+            [HostEvent::Error(m)] => assert_eq!(m.id, "action-error-failed"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(fake.calls.borrow().is_empty());
+}
+
+#[test]
+fn a_failing_browser_launch_reports_an_error() {
+    let (mut host, fake) = host();
+    *fake.fail_with.borrow_mut() = Some(PlatformError::Failed);
+    let events = host.execute(Cmd::OpenUrl {
+        url: "http://x.example/".into(),
+    });
+    assert!(matches!(events.as_slice(), [HostEvent::Error(_)]));
 }
 
 fn many(n: usize) -> Vec<ActionTarget> {

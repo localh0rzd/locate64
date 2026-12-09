@@ -4,7 +4,7 @@
 //! `LoadWebLinks` (`GET /api/v1/web-links`, answered `{admin, own}`) and
 //! replaces one with `StoreAdminWebLinks` (`PUT /api/v1/admin/web-links`) or
 //! `StoreOwnWebLinks` (`PUT /api/v1/web-links/own`), each with `{links:
-//! [{prefix, url}]}`; a 422 `invalid_web_links` names `links[i].prefix` or
+//! [{prefix, url}]}`; a 400 `invalid_web_links` names `links[i].prefix` or
 //! `links[i].url` with a problem (`invalid_prefix`, `invalid_url`,
 //! `duplicate_prefix`), which the host passes on as
 //! [`WebLinksFailure::Rejected`].
@@ -88,7 +88,7 @@ impl WebLinkProblem {
     }
 }
 
-/// One field error of a Server's 422, `links[index].field`.
+/// One field error of a Server's 400, `links[index].field`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct WebLinkFieldError {
@@ -342,6 +342,8 @@ impl WebLinksSection {
                 (state.phase == Phase::Idle).then(|| {
                     state.phase = Phase::Loading;
                     SettingsWindowCommand::LoadWebLinks {
+                        storage: Default::default(),
+                        pin: None,
                         server: server.to_string(),
                     }
                 })
@@ -396,6 +398,8 @@ impl WebLinksSection {
         Some((
             index,
             SettingsWindowCommand::StoreAdminWebLinks {
+                storage: Default::default(),
+                pin: None,
                 server: server.to_string(),
                 links: list.rows.clone(),
             },
@@ -418,6 +422,8 @@ impl WebLinksSection {
         }
         state.phase = Phase::Loading;
         Some(SettingsWindowCommand::LoadWebLinks {
+            storage: Default::default(),
+            pin: None,
             server: server.to_string(),
         })
     }
@@ -504,8 +510,18 @@ impl WebLinksSection {
         let links = list.rows.clone();
         let server = server.to_string();
         Some(match scope {
-            WebLinkScope::Admin => SettingsWindowCommand::StoreAdminWebLinks { server, links },
-            WebLinkScope::Own => SettingsWindowCommand::StoreOwnWebLinks { server, links },
+            WebLinkScope::Admin => SettingsWindowCommand::StoreAdminWebLinks {
+                server,
+                storage: Default::default(),
+                pin: None,
+                links,
+            },
+            WebLinkScope::Own => SettingsWindowCommand::StoreOwnWebLinks {
+                server,
+                storage: Default::default(),
+                pin: None,
+                links,
+            },
         })
     }
 

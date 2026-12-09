@@ -453,6 +453,15 @@ impl<P: DesktopPlatform> ActionHost<P> {
             SearchWindowCommand::DragOut { targets } => {
                 drag_out(&self.platform, &local_paths(&targets))
             }
+            SearchWindowCommand::OpenUrl { url } => {
+                // The Server only stores http(s) addresses; the host does not
+                // hand anything else to the shell.
+                if is_web_url(&url) {
+                    error_events(self.platform.open_url(&url), PlatformError::message)
+                } else {
+                    vec![HostEvent::Error(PlatformError::Failed.message())]
+                }
+            }
             SearchWindowCommand::CopyToClipboard { text } => {
                 error_events(self.platform.copy_paths(&text), copy_failed)
             }
@@ -573,6 +582,12 @@ pub fn drag_out<P: DesktopPlatform + ?Sized>(platform: &P, paths: &[PathBuf]) ->
 }
 
 /// The message for a failed clipboard write.
+/// Whether `url` is one `open_url` hands to the shell: `http://` or `https://`.
+pub(crate) fn is_web_url(url: &str) -> bool {
+    let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
 fn copy_failed(_: PlatformError) -> Message {
     Message::plain("action-error-copy-failed")
 }

@@ -1863,12 +1863,20 @@ pub enum SettingsWindowCommand {
     LoadWebLinks {
         /// The Server's base URL.
         server: String,
+        /// Where the Server's API token is kept.
+        storage: TokenStorage,
+        /// The Server's pin, as for `AdminRequest`.
+        pin: Option<Fingerprint>,
     },
     /// Replace the Admin's Web links (`PUT /api/v1/admin/web-links`, `{links}`).
     /// Answer with `WebLinksStored`.
     StoreAdminWebLinks {
         /// The Server's base URL.
         server: String,
+        /// Where the Server's API token is kept.
+        storage: TokenStorage,
+        /// The Server's pin, as for `AdminRequest`.
+        pin: Option<Fingerprint>,
         /// The whole list, in order.
         links: Vec<WebLinkText>,
     },
@@ -1877,6 +1885,10 @@ pub enum SettingsWindowCommand {
     StoreOwnWebLinks {
         /// The Server's base URL.
         server: String,
+        /// Where the Server's API token is kept.
+        storage: TokenStorage,
+        /// The Server's pin, as for `AdminRequest`.
+        pin: Option<Fingerprint>,
         /// The whole list, in order.
         links: Vec<WebLinkText>,
     },
@@ -5350,9 +5362,38 @@ impl SettingsWindow {
         self.push_write(self.applied.to_string(), None, Vec::new());
     }
 
-    /// Takes the side effects queued since the last call.
+    /// Takes the side effects queued since the last call. The Web links
+    /// commands leave the section without the Server's token storage and pin;
+    /// they are filled in here, the way an Admin call has them (the web has no
+    /// Server entry: its defaults).
     pub fn drain_commands(&mut self) -> Vec<SettingsWindowCommand> {
-        std::mem::take(&mut self.commands)
+        let mut commands = std::mem::take(&mut self.commands);
+        for command in &mut commands {
+            if let SettingsWindowCommand::LoadWebLinks {
+                server,
+                storage,
+                pin,
+            }
+            | SettingsWindowCommand::StoreAdminWebLinks {
+                server,
+                storage,
+                pin,
+                ..
+            }
+            | SettingsWindowCommand::StoreOwnWebLinks {
+                server,
+                storage,
+                pin,
+                ..
+            } = command
+            {
+                (*storage, *pin) = self
+                    .server(server)
+                    .map(|d| (d.token_storage, d.tls_fingerprint))
+                    .unwrap_or_default();
+            }
+        }
+        commands
     }
 
     /// The current view state.

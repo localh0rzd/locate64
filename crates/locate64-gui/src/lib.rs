@@ -42,6 +42,7 @@ pub mod settings_rows;
 pub mod settings_schedule;
 pub mod settings_sync_rows;
 pub mod settings_users_rows;
+pub mod settings_web_links_rows;
 #[cfg(unix)]
 pub mod single_instance;
 pub mod sso;

@@ -51,10 +51,11 @@ fn nothing_is_asked_while_another_category_is_open() {
             .any(|c| matches!(c, Cmd::LoadWebLinks { .. }))
     );
     w.send(Ev::CategoryChosen(Cat::WebLinks));
-    assert!(
-        w.drain_commands()
-            .contains(&Cmd::LoadWebLinks { server: SRV.into() })
-    );
+    assert!(w.drain_commands().contains(&Cmd::LoadWebLinks {
+        server: SRV.into(),
+        storage: Default::default(),
+        pin: None
+    }));
 }
 
 fn loaded(mut w: SettingsWindow, admin: &[(&str, &str)], own: &[(&str, &str)]) -> SettingsWindow {
@@ -110,7 +111,7 @@ fn the_model_asks_the_host_for_each_servers_links() {
     assert_eq!(
         w.drain_commands()
             .iter()
-            .filter(|c| matches!(c, Cmd::LoadWebLinks { server } if server == SRV))
+            .filter(|c| matches!(c, Cmd::LoadWebLinks { server, .. } if server == SRV))
             .count(),
         1
     );
@@ -138,7 +139,11 @@ fn a_failed_load_says_so_and_can_be_retried() {
     w.send(Ev::WebLinksReloadRequested { server: SRV.into() });
     assert_eq!(
         w.drain_commands(),
-        [Cmd::LoadWebLinks { server: SRV.into() }]
+        [Cmd::LoadWebLinks {
+            server: SRV.into(),
+            storage: Default::default(),
+            pin: None
+        }]
     );
     assert!(server(&w).loading);
 }
@@ -186,6 +191,8 @@ fn the_admin_edits_the_admins_list_and_saves_it_with_the_store_command() {
         w.drain_commands(),
         [Cmd::StoreAdminWebLinks {
             server: SRV.into(),
+            storage: Default::default(),
+            pin: None,
             links: vec![link("/media", "https://f.test/media")]
         }]
     );
@@ -235,6 +242,8 @@ fn a_user_sees_the_admins_list_read_only_and_edits_their_own() {
         w.drain_commands(),
         [Cmd::StoreOwnWebLinks {
             server: SRV.into(),
+            storage: Default::default(),
+            pin: None,
             links: vec![
                 link("/home", "https://me.test/h"),
                 link("/work", "https://me.test/w")
@@ -499,7 +508,9 @@ fn native_servers_each_get_a_section_entry_and_signed_out_guest_servers_do_not()
         .collect();
     assert_eq!(urls, ["http://a.test"]);
     assert!(w.drain_commands().contains(&Cmd::LoadWebLinks {
-        server: "http://a.test".into()
+        server: "http://a.test".into(),
+        storage: Default::default(),
+        pin: None,
     }));
 }
 
@@ -521,10 +532,11 @@ fn add_a_web_link_for_me_survives_the_lazy_load_while_another_category_is_open()
         prefix: "/media/tv".into(),
     });
     assert_eq!(w.view().category, Cat::WebLinks);
-    assert!(
-        w.drain_commands()
-            .contains(&Cmd::LoadWebLinks { server: SRV.into() })
-    );
+    assert!(w.drain_commands().contains(&Cmd::LoadWebLinks {
+        server: SRV.into(),
+        storage: Default::default(),
+        pin: None
+    }));
     w.send(Ev::WebLinksLoaded {
         server: SRV.into(),
         admin: vec![],
@@ -533,4 +545,42 @@ fn add_a_web_link_for_me_survives_the_lazy_load_while_another_category_is_open()
     let s = server(&w);
     assert_eq!(rows(&s.own), [("/media/tv".into(), String::new())]);
     assert_eq!(s.focused_own_row, Some(0));
+}
+
+#[test]
+fn the_commands_carry_the_servers_token_storage_and_pin() {
+    use locate64_core::{Fingerprint, TokenStorage};
+    let pin = "ab".repeat(32);
+    let doc = format!(
+        "[servers.\"http://n.test\"]\nusername = \"ann\"\ntoken_id = 1\ntoken_storage = \"keychain\"\ntls_fingerprint = \"{pin}\"\n"
+    );
+    let mut w = SettingsWindow::new(&doc, Platform::default()).unwrap();
+    w.send(Ev::CategoryChosen(Cat::WebLinks));
+    let pin = Fingerprint::parse(&pin).unwrap();
+    assert!(w.drain_commands().contains(&Cmd::LoadWebLinks {
+        server: "http://n.test".into(),
+        storage: TokenStorage::Keychain,
+        pin: Some(pin.clone()),
+    }));
+    w.send(Ev::WebLinksLoaded {
+        server: "http://n.test".into(),
+        admin: vec![],
+        own: vec![],
+    });
+    w.send(Ev::WebLinkAdded {
+        server: "http://n.test".into(),
+        scope: Scope::Own,
+        prefix: "/a".into(),
+        url: "https://a.test/".into(),
+    });
+    w.send(Ev::WebLinksSaveRequested {
+        server: "http://n.test".into(),
+        scope: Scope::Own,
+    });
+    assert!(w.drain_commands().contains(&Cmd::StoreOwnWebLinks {
+        server: "http://n.test".into(),
+        storage: TokenStorage::Keychain,
+        pin: Some(pin),
+        links: vec![link("/a", "https://a.test/")],
+    }));
 }

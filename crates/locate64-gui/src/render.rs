@@ -287,6 +287,8 @@ pub struct RowView {
     pub folded_name: Option<String>,
     /// Texts of the optional columns, in the order of the shown columns.
     pub extras: Vec<String>,
+    /// The Hit has a Web link: the globe marker.
+    pub has_web_link: bool,
     pub selected: bool,
     /// The Hit identity (`HitKey`) the GUI sends back: the Source ...
     pub source_id: String,
@@ -335,6 +337,7 @@ pub fn row_view(row: &Row, columns: &[Column]) -> RowView {
             .filter(|c| !c.is_default())
             .map(|&c| extra_cell(&row.hit, c))
             .collect(),
+        has_web_link: row.has_web_link,
         selected: row.selected,
         source_id: row.source.as_str().to_string(),
         published_path: row.hit.published_path().to_string(),
