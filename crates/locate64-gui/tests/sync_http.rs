@@ -923,6 +923,20 @@ mod coordinator {
         assert_eq!(f.fallback_hits("file"), Vec::<String>::new());
     }
 
+    /// Every file below `dir`.
+    fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                found.extend(files_under(&path));
+            } else {
+                found.push(path);
+            }
+        }
+        found
+    }
+
     #[test]
     fn a_sync_running_during_the_deletion_does_not_bring_the_index_back() {
         let f = Fixture::new();
@@ -938,6 +952,8 @@ mod coordinator {
         crate::support::until("the sync is over", || !service.is_running("main"));
         assert_eq!(f.stored_version(), None, "the files are gone again");
         assert_eq!(f.fallback_hits("file"), Vec::<String>::new());
+        let left = files_under(f._cache.path());
+        assert!(left.is_empty(), "files of the Synced index stay: {left:?}");
         assert_eq!(
             f.events().last(),
             Some(&Ev::LastSyncedChanged {

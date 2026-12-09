@@ -298,10 +298,11 @@ impl SyncService {
     /// The Synced index of `database` was deleted: nothing of it stays, and
     /// the run ends as a failure of the coordinator's.
     fn end_blocked(&self, database: &str) {
+        // the searcher lets go first: a mapped file cannot be deleted on Windows
+        self.detach(database);
         if let Err(e) = self.storage.forget(&self.username, database) {
             tracing::error!("locate64-gui: deleting the Synced index of {database} failed: {e}");
         }
-        self.detach(database);
         (self.sink)(SearchWindowEvent::LastSyncedChanged {
             source: server_source_id(&self.link.url, database),
             age_secs: None,

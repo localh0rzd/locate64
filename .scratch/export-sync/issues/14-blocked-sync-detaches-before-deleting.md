@@ -6,7 +6,11 @@ Found by the logging/05 review (2026-12-09). It is not verified on Windows by a 
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `end_blocked` detaches the searcher before deleting the Synced index's files
-- [ ] A test shows that after a sync running during the deletion ends, no file of that Synced index remains (on Windows too)
+- [x] `end_blocked` detaches the searcher before deleting the Synced index's files
+- [x] A test shows that after a sync running during the deletion ends, no file of that Synced index remains (on Windows too)
+
+## Comments
+
+- 2026-12-09 (orchestrator): `end_blocked` now detaches before it calls `forget`, the same order as `forget_synced_index`. `a_sync_running_during_the_deletion_does_not_bring_the_index_back` now also asserts that no file is left under the Synced storage cache. The red case did not reproduce on the Windows VM: with the old order, `forget` still deleted the state file and all 28 Chunks while the index was attached. So in this setup the test guards the "no file stays" outcome rather than the ordering itself. The change is small, and the orchestrator reviewed it without a separate reviewer.
