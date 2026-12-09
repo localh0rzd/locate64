@@ -1,7 +1,7 @@
 //! `locate64 serve`: runs the Server until it is killed.
 use crate::Failure;
 use crate::cli::{Cli, ServeArgs};
-use locate64_server::{Server, ServerOptions, Tls};
+use locate64_server::{Server, ServerOptions, SettingSource, Tls};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -17,17 +17,18 @@ pub fn server_options_from(
     config: Option<&Path>,
     data_dir: Option<std::path::PathBuf>,
 ) -> Result<ServerOptions, Failure> {
-    let seed_text = match config {
-        Some(path) => Some(
+    let seed = match config {
+        Some(path) => Some((
+            path,
             std::fs::read_to_string(path)
                 .map_err(|e| Failure(format!("cannot read seed file {}: {e}", path.display())))?,
-        ),
+        )),
         None => None,
     };
-    Ok(ServerOptions::resolve_with_data_dir(
-        seed_text.as_deref(),
+    Ok(ServerOptions::resolve_from(
+        seed.as_ref().map(|(path, text)| (*path, text.as_str())),
         &|k| std::env::var(k).ok(),
-        data_dir,
+        data_dir.map(|d| (d, SettingSource::Flag("--data-dir".to_string()))),
     )?)
 }
 
@@ -41,6 +42,7 @@ pub fn options_for_serving(
     let mut options = server_options_from(config, data_dir)?;
     if insecure_http {
         options.tls = Tls::Off;
+        options.sources.tls = SettingSource::Flag("--insecure-http".to_string());
     }
     Ok(options)
 }

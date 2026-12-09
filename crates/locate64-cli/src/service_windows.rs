@@ -739,10 +739,13 @@ impl Registration {
 /// The Server's shutdown grace as the seed file sets it (the Service sets no
 /// environment), the default when it cannot be read.
 fn shutdown_grace(seed_text: Option<&str>, data_dir: &Path) -> Duration {
-    locate64_server::ServerOptions::resolve_with_data_dir(
-        seed_text,
+    locate64_server::ServerOptions::resolve_from(
+        seed_text.map(|text| (Path::new("seed.toml"), text)),
         &|_| None,
-        Some(data_dir.to_path_buf()),
+        Some((
+            data_dir.to_path_buf(),
+            locate64_server::SettingSource::Flag("--data-dir".to_string()),
+        )),
     )
     .map_or(Duration::from_secs(10), |o| o.shutdown_grace)
 }

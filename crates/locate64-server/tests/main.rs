@@ -28,6 +28,7 @@ mod oidc;
 mod paged_search;
 mod preview;
 mod saved_searches;
+mod startup_summary;
 mod streaming;
 mod thumbnail;
 mod updates;

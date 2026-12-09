@@ -126,6 +126,18 @@ fn take_string(
     Ok(env(env_name).or(from_file))
 }
 
+/// Where `key`/`env_name` would take their value from: the variable, else the
+/// seed file's key, else the default. Call before the value is taken.
+fn source_of(table: &toml::Table, key: &str, env_name: &str, env: Env) -> crate::SettingSource {
+    if env(env_name).is_some() {
+        crate::SettingSource::Env(env_name.to_string())
+    } else if table.contains_key(key) {
+        crate::SettingSource::SeedFile
+    } else {
+        crate::SettingSource::Default
+    }
+}
+
 fn parse_bool(entity: &str, text: &str) -> Result<bool, StartError> {
     match text.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Ok(true),
@@ -708,7 +720,8 @@ const MAX_THUMBNAIL_NEGATIVE_TTL_SECONDS: u64 = 30 * 24 * 3600;
 pub fn resolve(
     seed_toml: Option<&str>,
     raw_env: Env,
-    data_dir_override: Option<std::path::PathBuf>,
+    data_dir_override: Option<(std::path::PathBuf, crate::SettingSource)>,
+    seed_file: Option<std::path::PathBuf>,
 ) -> Result<crate::ServerOptions, StartError> {
     let env: Env = &|k| raw_env(k).filter(|v| !v.is_empty());
     let mut table: toml::Table = match seed_toml {
@@ -716,6 +729,15 @@ pub fn resolve(
             .parse()
             .map_err(|e: toml::de::Error| seed_error("seed file", e.message()))?,
         None => toml::Table::new(),
+    };
+    let mut sources = crate::SettingSources {
+        data_dir: source_of(&table, "data_dir", "LOCATE64_DATA_DIR", env),
+        bind: source_of(&table, "bind", "LOCATE64_BIND", env),
+        base_path: source_of(&table, "base_path", "LOCATE64_BASE_PATH", env),
+        tls: source_of(&table, "tls", "LOCATE64_TLS", env),
+        tls_cert: source_of(&table, "tls_cert", "LOCATE64_TLS_CERT", env),
+        tls_key: source_of(&table, "tls_key", "LOCATE64_TLS_KEY", env),
+        seed_file: None,
     };
     let data_dir = take_string(&mut table, "data_dir", "LOCATE64_DATA_DIR", env)?;
     let bind = take_string(&mut table, "bind", "LOCATE64_BIND", env)?;
@@ -968,7 +990,15 @@ pub fn resolve(
         shutdown_grace = std::time::Duration::from_secs(n);
     }
 
-    let data_dir = match data_dir_override.or(data_dir.map(std::path::PathBuf::from)) {
+    sources.seed_file = seed_file;
+    let data_dir = match data_dir_override {
+        Some((dir, source)) => {
+            sources.data_dir = source;
+            Some(dir)
+        }
+        None => data_dir.map(std::path::PathBuf::from),
+    };
+    let data_dir = match data_dir {
         Some(d) => d,
         // a subdirectory, so the Server's state never mixes with the Index
         // files of `locate64 update`
@@ -1101,6 +1131,7 @@ pub fn resolve(
         web_app: crate::WebApp::embedded(),
         shutdown_grace,
         log_level,
+        sources,
         seed: crate::Seed {
             admin_password: admin_password.filter(|p| !p.is_empty()),
             databases,

@@ -53,11 +53,11 @@ proxy settings.)
 
 - **Video thumbnails: the `-ffmpeg` variant.** The plain image has no ffmpeg,
   so video files get no thumbnail (the Server logs
-  `ffmpeg not found or not working ...` once at start-up). The `-ffmpeg` tag
+  `ffmpeg: not found or not working ...` once at start-up). The `-ffmpeg` tag
   (see [Container images](#container-images)) is the same image plus ffmpeg at
   `/usr/local/bin/ffmpeg` (277 MB against 46 MB for the plain image on amd64, as `docker image ls`
   reports). It turns video thumbnails on, and start-up logs
-  `ffmpeg found: ...`; the Server behaves the same otherwise. Build it from the
+  `ffmpeg: <path>`; the Server behaves the same otherwise. Build it from the
   Dockerfile with `--target ffmpeg`. Its base is `distroless/cc-debian12` (glibc,
   still no shell) rather than `distroless/static`, because this ffmpeg links
   glibc dynamically.

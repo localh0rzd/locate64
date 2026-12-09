@@ -6,7 +6,8 @@ use crate::support;
 use crate::test_log::LogCapture;
 
 use locate64_server::{
-    RunningServer, SETUP_TOKEN_PREFIX, Seed, SeedDatabase, Server, ServerOptions, StartError,
+    RunningServer, SETUP_TOKEN_PREFIX, Seed, SeedDatabase, Server, ServerOptions, SettingSource,
+    StartError,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -492,7 +493,12 @@ async fn a_data_dir_override_beats_the_environment_and_the_file() {
         ("LOCATE64_DATA_DIR", "/definitely/not/used".into()),
         ("LOCATE64_BIND", "127.0.0.1:0".into()),
     ]);
-    let opts = ServerOptions::resolve_with_data_dir(None, &vars, Some(chosen.clone())).unwrap();
+    let opts = ServerOptions::resolve_from(
+        None,
+        &vars,
+        Some((chosen.clone(), SettingSource::Flag("--data-dir".into()))),
+    )
+    .unwrap();
     let _s = start(opts).await.unwrap();
     assert!(chosen.join("state.sqlite3").exists());
 }

@@ -6,8 +6,8 @@ use crate::support;
 use crate::test_log::LogCapture;
 
 use locate64_server::{
-    BasePath, SearchHook, SearchSettings, Seed, SeedDatabase, SeedRoot, Server, ServerOptions, Tls,
-    UpdateSettings,
+    BasePath, SearchHook, SearchSettings, Seed, SeedDatabase, SeedRoot, Server, ServerOptions,
+    SettingSource, Tls, UpdateSettings,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -455,7 +455,7 @@ async fn shutdown_during_an_update_keeps_the_previous_index_usable_after_restart
 fn resolved(
     pairs: &'static [(&'static str, &'static str)],
 ) -> Result<ServerOptions, locate64_server::StartError> {
-    ServerOptions::resolve_with_data_dir(
+    ServerOptions::resolve_from(
         None,
         &move |k| {
             pairs
@@ -463,7 +463,10 @@ fn resolved(
                 .find(|(name, _)| *name == k)
                 .map(|(_, v)| v.to_string())
         },
-        Some(PathBuf::from("/tmp/unused-locate64-state")),
+        Some((
+            PathBuf::from("/tmp/unused-locate64-state"),
+            SettingSource::Flag("--data-dir".into()),
+        )),
     )
 }
 

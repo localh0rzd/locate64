@@ -425,10 +425,13 @@ fn run_remove(args: &ServiceArgs, manager: &dyn ServiceManager) -> Result<(), Fa
 /// The URL of the Server a seed file describes, as a browser opens it.
 fn url_from_seed(seed_text: &str, data_dir: &Path) -> Result<String, String> {
     // the Service's definition sets no environment, so only the seed file counts
-    let options = locate64_server::ServerOptions::resolve_with_data_dir(
-        Some(seed_text),
+    let options = locate64_server::ServerOptions::resolve_from(
+        Some((Path::new("seed.toml"), seed_text)),
         &|_| None,
-        Some(data_dir.to_path_buf()),
+        Some((
+            data_dir.to_path_buf(),
+            locate64_server::SettingSource::Flag("--data-dir".to_string()),
+        )),
     )
     .map_err(|e| e.to_string())?;
     Ok(crate::serve_cmd::server_url(&options))

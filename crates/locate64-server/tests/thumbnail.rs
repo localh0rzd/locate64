@@ -576,7 +576,7 @@ async fn a_present_ffmpeg_is_logged_with_its_path_once_at_start_up() {
     let lines = lines.lines();
     let found: Vec<_> = lines
         .iter()
-        .filter(|l| l.contains("ffmpeg found"))
+        .filter(|l| l.starts_with("ffmpeg: ") && !l.contains("not found"))
         .collect();
     assert_eq!(found.len(), 1, "{lines:?}");
     assert!(found[0].contains(&fake), "{found:?}");

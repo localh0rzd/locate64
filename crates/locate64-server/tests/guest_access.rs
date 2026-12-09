@@ -9,7 +9,8 @@ use crate::support;
 
 use locate64_server::{
     AuditRecord, Effect, EventSettings, HeaderAuth, ManualClock, Permission, Seed, SeedDatabase,
-    SeedRoot, SeedRule, SeedUser, Server, ServerOptions, TrustedProxies, TrustedProxy,
+    SeedRoot, SeedRule, SeedUser, Server, ServerOptions, SettingSource, TrustedProxies,
+    TrustedProxy,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -1333,8 +1334,15 @@ async fn the_environment_and_the_seed_file_state_guest_access_and_the_server_nam
     assert_eq!(o.seed.guest_access, Some(false));
     assert_eq!(o.server_name.as_deref(), Some("From file"));
     // the variable wins over the file
-    let mut o =
-        ServerOptions::resolve_with_data_dir(Some(file), &env, Some(state.path().into())).unwrap();
+    let mut o = ServerOptions::resolve_from(
+        Some((std::path::Path::new("seed.toml"), file)),
+        &env,
+        Some((
+            state.path().into(),
+            SettingSource::Flag("--data-dir".into()),
+        )),
+    )
+    .unwrap();
     assert_eq!(o.seed.guest_access, Some(true));
     assert_eq!(o.server_name.as_deref(), Some("Mirror"));
     assert!(

@@ -915,7 +915,7 @@ fn serve_starts_from_the_environment_alone_and_answers_healthz() {
             .spawn()
             .unwrap(),
     );
-    // other start-up lines (such as "ffmpeg found") may come first
+    // other start-up lines (such as "ffmpeg: <path>") may come first
     let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
     let line = lines
         .by_ref()
@@ -1471,4 +1471,54 @@ fn a_log_filter_that_does_not_parse_stops_serve_with_an_error() {
     assert_eq!(out.status.code(), Some(2));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("error:") && err.contains("loud["), "{err}");
+}
+
+#[test]
+fn serve_logs_a_startup_summary_naming_the_sources_and_quiet_hides_it() {
+    let dir = TempDir::new().unwrap();
+    let other = TempDir::new().unwrap();
+    let seed = dir.path().join("seed.toml");
+    fs::write(&seed, "server_name = \"seeded\"\n").unwrap();
+    let seed_arg = seed.to_str().unwrap();
+    let lines = serve_log(dir.path(), &["--config", seed_arg], &[]);
+    assert!(
+        has_line(
+            &lines,
+            &format!(
+                "Server data directory: {} (from LOCATE64_DATA_DIR)",
+                dir.path().display()
+            )
+        ),
+        "{lines:?}"
+    );
+    assert!(
+        has_line(&lines, &format!("Seed file: {seed_arg}")),
+        "{lines:?}"
+    );
+    assert!(has_line(&lines, "Base path: none (default)"), "{lines:?}");
+    // the flag beats the variable
+    let flag = other.path().to_str().unwrap();
+    let lines = serve_log(dir.path(), &["--data-dir", flag], &[]);
+    assert!(
+        has_line(
+            &lines,
+            &format!("Server data directory: {flag} (from --data-dir)")
+        ),
+        "{lines:?}"
+    );
+    assert!(has_line(&lines, "Seed file: none"), "{lines:?}");
+    // -q hides the summary
+    let lines = serve_log(dir.path(), &["-q"], &[]);
+    assert!(!has_line(&lines, "Server data directory"), "{lines:?}");
+}
+
+#[test]
+fn serve_insecure_http_names_its_flag_as_the_tls_source() {
+    let dir = TempDir::new().unwrap();
+    // `serve_log` always passes `--insecure-http`
+    let lines = serve_log(dir.path(), &[], &[]);
+    assert!(
+        has_line(&lines, "TLS: off (from --insecure-http)"),
+        "{lines:?}"
+    );
 }

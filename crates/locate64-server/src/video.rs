@@ -35,7 +35,7 @@ const FORMATS: &str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,flv,mpegts,mpeg
 
 /// Resolves the setting and runs `<path> -version` once with a timeout; the
 /// absolute path if it is a working ffmpeg. Logs the outcome, once (this
-/// runs once, at start-up): `ffmpeg found: <path>` or the absence.
+/// runs once, at start-up): `ffmpeg: <path>` or `ffmpeg: not found ...`.
 pub(crate) fn probe(setting: &str) -> Option<PathBuf> {
     let found = resolve(setting, std::env::var_os("PATH")).filter(|path| {
         let mut command = std::process::Command::new(path);
@@ -44,9 +44,9 @@ pub(crate) fn probe(setting: &str) -> Option<PathBuf> {
             .is_some_and(|(status, _)| status.success())
     });
     match &found {
-        Some(path) => tracing::info!("ffmpeg found: {}", path.display()),
+        Some(path) => tracing::info!("ffmpeg: {}", path.display()),
         None => tracing::warn!(
-            "ffmpeg not found or not working (`{setting}`): video files will have no thumbnails"
+            "ffmpeg: not found or not working (`{setting}`): video files will have no thumbnails"
         ),
     }
     found

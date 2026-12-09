@@ -213,6 +213,26 @@ fn forwarded_address(entry: &str) -> Option<IpAddr> {
         .map(|ip| ip.to_canonical())
 }
 
+impl std::fmt::Display for TrustedProxy {
+    /// `addr`, or `addr/prefix` for a range.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let full = if self.net.is_ipv4() { 32 } else { 128 };
+        if self.prefix == full {
+            write!(f, "{}", self.net)
+        } else {
+            write!(f, "{}/{}", self.net, self.prefix)
+        }
+    }
+}
+
+impl TrustedProxies {
+    /// The entries, comma-separated, for the startup summary.
+    pub fn describe(&self) -> String {
+        let list: Vec<String> = self.0.iter().map(ToString::to_string).collect();
+        list.join(", ")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

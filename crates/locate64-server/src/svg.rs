@@ -73,8 +73,8 @@ pub(crate) struct Renderer {
 
 /// The renderer to use: with an empty `setting`, the Server's own
 /// executable in its hidden mode; otherwise the command it names (a path,
-/// or a name searched for in `PATH`). Logs the absence, once (this runs once,
-/// at start-up).
+/// or a name searched for in `PATH`). Logs the outcome, once (this runs once, at
+/// start-up): `SVG renderer: <path>` or `SVG renderer: not found ...`.
 pub(crate) fn probe(setting: &str) -> Option<Renderer> {
     let renderer = |program, mode| Renderer {
         program,
@@ -89,9 +89,12 @@ pub(crate) fn probe(setting: &str) -> Option<Renderer> {
     } else {
         resolve(setting, std::env::var_os("PATH")).map(|program| renderer(program, None))
     };
+    if let Some(renderer) = &found {
+        tracing::info!("SVG renderer: {}", renderer.program.display());
+    }
     if found.is_none() {
         tracing::warn!(
-            "SVG renderer not found ({}): SVG files will have no thumbnails",
+            "SVG renderer: not found ({}): SVG files will have no thumbnails",
             if setting.is_empty() {
                 "own executable"
             } else {

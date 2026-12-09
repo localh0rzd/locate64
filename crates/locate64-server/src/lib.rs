@@ -27,6 +27,7 @@ mod serve;
 mod store;
 mod stream;
 mod subprocess;
+mod summary;
 mod svg;
 pub mod svg_render;
 mod task;
@@ -49,7 +50,7 @@ pub use exports::ExportHook;
 pub use oidc::OidcSettings;
 pub use seed::DEFAULT_BIND;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 pub use stream::SearchHook;
 pub use trust::{HeaderAuth, TrustedProxies, TrustedProxy};
@@ -103,6 +104,49 @@ pub struct ServerOptions {
     /// to the caller. The Server only emits events: the program that runs it
     /// installs the subscriber and applies this.
     pub log_level: Option<String>,
+    /// Where the settings the startup summary names came from.
+    pub sources: SettingSources,
+}
+
+/// Where a setting's value came from (ADR-0015): the startup summary names it
+/// next to the value.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SettingSource {
+    /// The built-in default.
+    #[default]
+    Default,
+    SeedFile,
+    /// The named `LOCATE64_...` variable.
+    Env(String),
+    /// The named flag, such as `--data-dir`.
+    Flag(String),
+}
+
+impl SettingSource {
+    /// ` (default)` or ` (from <where>)`, to follow a value.
+    pub fn suffix(&self) -> String {
+        match self {
+            SettingSource::Default => " (default)".to_string(),
+            SettingSource::SeedFile => " (from seed file)".to_string(),
+            SettingSource::Env(name) | SettingSource::Flag(name) => format!(" (from {name})"),
+        }
+    }
+}
+
+/// The sources of the settings the startup summary reports; all default for
+/// options built in code.
+#[derive(Clone, Debug, Default)]
+pub struct SettingSources {
+    /// The seed file read, if any (the program that resolved the options
+    /// knows it; the text alone does not say).
+    pub seed_file: Option<PathBuf>,
+    pub data_dir: SettingSource,
+    pub bind: SettingSource,
+    pub base_path: SettingSource,
+    /// The `tls` setting (`off`).
+    pub tls: SettingSource,
+    pub tls_cert: SettingSource,
+    pub tls_key: SettingSource,
 }
 
 /// A validated base path: empty (the root) or `/a/b`, with a leading slash,
@@ -389,6 +433,7 @@ impl ServerOptions {
             web_app: None,
             shutdown_grace: std::time::Duration::from_secs(10),
             log_level: None,
+            sources: SettingSources::default(),
         }
     }
 
@@ -400,17 +445,24 @@ impl ServerOptions {
         seed_toml: Option<&str>,
         env: &dyn Fn(&str) -> Option<String>,
     ) -> Result<ServerOptions, StartError> {
-        seed::resolve(seed_toml, env, None)
+        seed::resolve(seed_toml, env, None, None)
     }
 
-    /// Like [`ServerOptions::resolve`], with a data directory that wins over
-    /// the variable, the seed file and the default (`<data dir>/locate64/server`).
-    pub fn resolve_with_data_dir(
-        seed_toml: Option<&str>,
+    /// Like [`ServerOptions::resolve`], for a seed file read from `seed_file`
+    /// (path and text) and a data directory that wins over the variable, the
+    /// seed file and the default, with the `source` the startup summary names
+    /// for it (for example a flag). Fills in every [`SettingSources`] entry.
+    pub fn resolve_from(
+        seed_file: Option<(&Path, &str)>,
         env: &dyn Fn(&str) -> Option<String>,
-        data_dir: Option<PathBuf>,
+        data_dir: Option<(PathBuf, SettingSource)>,
     ) -> Result<ServerOptions, StartError> {
-        seed::resolve(seed_toml, env, data_dir)
+        seed::resolve(
+            seed_file.map(|(_, text)| text),
+            env,
+            data_dir,
+            seed_file.map(|(path, _)| path.to_path_buf()),
+        )
     }
 }
 
@@ -626,6 +678,7 @@ impl Server {
             ))
         })?;
         seed::validate(&options.seed)?;
+        summary::log_settings(&options);
         let store = store::Store::open(&options.data_dir.join("state.sqlite3"))
             .map_err(|e| StartError::Store(e.0))?;
         seed::install_indexes(&options.seed, &options.data_dir)?;
@@ -637,6 +690,12 @@ impl Server {
         }
         databases_api::sweep_tombstones(&options.data_dir);
         store.seed(&options.seed)?;
+        summary::log_stored(
+            &options.oidc,
+            &options.header_auth,
+            &options.trusted_proxies,
+            &store,
+        )?;
         let setup_token = if store
             .admin_has_password()
             .map_err(|e| StartError::Store(e.0))?
