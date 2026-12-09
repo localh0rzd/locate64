@@ -165,6 +165,11 @@ One grammar, parsed in the core and shared by every client. GUI and web filter w
   - a request field `"stream": false` opts out and always gets JSON pages; a stream that ends without a trailer is incomplete;
   - a configurable per-User limit on concurrent searches (default 4) is refused with `429 too_many_searches`.
 - An optional request field `"time_zone"` names the searcher's IANA time zone (`Asia/Tokyo`), in which calendar dates of `modified:` / `created:` count days (ADR 0013). It is UTC when absent, never the Server's own zone. An unknown name is `400 invalid_request`.
+- **Web links** (ADR-0016, setup in `docs/deployment.md`): every Hit the Server returns (paged, Streaming mode) may carry an optional string field `web_link`, the address of the file on a web file server; it is absent when no link matches. It does not depend on the viewer's Permission. Three endpoints:
+  - `GET /api/v1/web-links`: for a User `{"admin": [...], "own": [...]}`; for the Guest `{"admin": [...]}`, only the prefixes it can see. Each link is `{"prefix", "url"}`.
+  - `PUT /api/v1/admin/web-links` (Admin): body `{"links": [...]}` replaces the Admin's list and returns `{"admin": [...]}`.
+  - `PUT /api/v1/web-links/own` (any User, not the Guest): the same for the caller's own list, returning `{"own": [...]}`.
+  - A bad list is `400 invalid_web_links` with `args.errors` of `{"field": "links[i].prefix"|"links[i].url", "problem": "invalid_prefix"|"invalid_url"|"duplicate_prefix"}`; nothing is stored.
 - Hit cap: configurable, default 1M. Beyond it the response reports "1M+, refine your Query".
   - In Streaming mode a capped result holds the *first* `max_hits` Hits found, unsorted, not the best `max_hits` as in paged mode (the stream is unsorted, so nothing better is known); the trailer's `capped: true` and `complete: false` flag this.
 - **Narrowing locally:** if the previous result was complete (not capped) and the new Query only narrows it, the client filters the Hits it already has without asking the server.

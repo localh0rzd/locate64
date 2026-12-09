@@ -141,13 +141,49 @@ nobody; see above.)
   `LOCATE64_MAX_CONCURRENT_UPDATES` (default 2) limits Updates at once.
 - Databases defined this way are stored on start; Admins can also manage
   Databases in the web app and the Admin API.
-- `web_links = [{ prefix = "/media", url = "https://files.example.net/media" }]`
-  in the seed file (no variable) states the Admin's **Web links**: Hits under
-  a Published path prefix get an address on a web file server. Unlike the
-  other seed keys, a stated list is stored only when it differs from the list
-  the seed last applied, so an Admin's later edit in the Admin API survives a
-  restart with the seed unchanged; change the seed's list and the next start
-  replaces the stored one.
+- `web_links` in the seed file (no variable) states the Admin's **Web links**;
+  see [Web links](#web-links). Unlike the other seed keys, a stated list is
+  stored only when it differs from the list the seed last applied, so an
+  Admin's later edit in the Admin API survives a restart with the seed
+  unchanged; change the seed's list and the next start replaces the stored one.
+
+## Web links
+
+A **Web link** says where a web file server (copyparty, nginx autoindex and
+the like) serves a Published path, so a Hit under it can be opened in a
+browser by someone who has no mount. Example: the Database's Root has the
+Published path `/media`, and copyparty serves the same folder at
+`https://files.example.net/media`. Put this in the seed file:
+
+```toml
+web_links = [{ prefix = "/media", url = "https://files.example.net/media" }]
+```
+
+A Hit at `/media/Holiday pics/beach #1.jpg` then carries the `web_link`
+`https://files.example.net/media/Holiday%20pics/beach%20%231.jpg`. Each
+segment after the prefix is percent-encoded. (The Server's test suite loads
+exactly this line and checks that address.)
+
+- **The Admin's links** apply to everyone, the Guest included. Set them in
+  the seed file (no environment variable; see the note under
+  [Databases, Roots and Published paths](#databases-roots-and-published-paths)
+  for how a seeded list and later edits interact) or with
+  `PUT /api/v1/admin/web-links`.
+- **A User's own links** are seen only by that User, and win over the
+  Admin's for the same prefix. `PUT /api/v1/web-links/own` sets them; the
+  Guest has none.
+- **Which link:** the longest prefix that matches whole path segments wins
+  (`/media` does not match `/mediathek`); `/` matches everything.
+- **A prefix** is an absolute Published path; a **URL** is absolute `http` or
+  `https`, with no query, fragment, spaces or login.
+- **Name-only Hits get the link too.** A Hit the viewer may see only by name
+  (Permission `metadata`) has its Web link like any other: `metadata` only
+  stops locate64 from sending the bytes, and the web server decides who gets
+  the file. So a viewer may follow a link that the web server then refuses.
+- **Hits with no match have none**, and so do **local Hits** (a local Index
+  or a Synced index): the rules are not exported, only the Server adds links.
+- Changing a link shows in the next search; Hits of an earlier search,
+  including its later pages, keep their old address.
 
 ## Logging
 

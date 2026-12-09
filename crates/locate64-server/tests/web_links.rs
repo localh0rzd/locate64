@@ -768,3 +768,58 @@ async fn a_users_own_change_is_audited_apart_from_the_admins() {
     assert_eq!(own[0].target, "kid");
     assert!(records.iter().all(|r| r.action != "web_links.change"));
 }
+
+/// The copyparty example of docs/deployment.md ("Web links"), word for word:
+/// the seed line, a Root published at `/media`.
+#[tokio::test]
+async fn the_documented_copyparty_example_links_a_hit() {
+    let documented = r#"web_links = [{ prefix = "/media", url = "https://files.example.net/media" }]"#;
+    let docs = include_str!("../../../docs/deployment.md");
+    assert!(
+        docs.lines().any(|l| l == documented),
+        "docs/deployment.md no longer shows the tested seed line"
+    );
+    let (state, fixtures) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let index = fixtures.path().join("media.l64");
+    std::fs::write(
+        &index,
+        common::bytes_of(
+            vec![
+                common::dir("/media", 1),
+                common::dir("/media/Holiday pics", 1),
+                common::file("/media/Holiday pics/beach #1.jpg", 1, 2),
+            ],
+            None,
+        ),
+    )
+    .unwrap();
+    let mut seed = seed(fixtures.path(), None);
+    seed.web_links = ServerOptions::resolve(Some(documented), &|_| None)
+        .unwrap()
+        .seed
+        .web_links;
+    // the helper's Users have rules on its own Database `main`, which is gone
+    for u in &mut seed.users {
+        u.rules = None;
+    }
+    seed.databases = vec![SeedDatabase {
+        name: "media".into(),
+        index_source: Some(index),
+        roots: vec![SeedRoot {
+            scan_path: fixtures.path().to_path_buf(),
+            published_path: "/media".into(),
+            exclude: vec![],
+            global_exclude: true,
+        }],
+        ..SeedDatabase::default()
+    }];
+    let h = start(state.path(), seed, false).await;
+    let hits = h.search(Some(&h.admin), "beach", false).await;
+    assert_eq!(
+        hits,
+        vec![(
+            "/media/Holiday pics/beach #1.jpg".to_string(),
+            json!("https://files.example.net/media/Holiday%20pics/beach%20%231.jpg")
+        )]
+    );
+}
