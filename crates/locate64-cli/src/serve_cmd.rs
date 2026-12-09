@@ -43,6 +43,9 @@ pub fn options_for_serving(
     if insecure_http {
         options.tls = Tls::Off;
         options.sources.tls = SettingSource::Flag("--insecure-http".to_string());
+        options
+            .sources
+            .add_flag_layer("tls", "--insecure-http", "off");
     }
     Ok(options)
 }
@@ -79,11 +82,12 @@ pub fn run(cli: &Cli, args: &ServeArgs) -> Result<u8, Failure> {
             "`serve --windows-service` is only available on Windows".into(),
         ));
     }
-    let options = options_for_serving(
+    let mut options = options_for_serving(
         cli.config.as_deref(),
         cli.data_dir.clone(),
         args.insecure_http,
     )?;
+    crate::logging::note_flags(&mut options.sources, cli.verbosity());
     crate::logging::init(cli.verbosity(), options.log_level.as_deref())?;
     // Before any thread, Root or socket exists.
     crate::privdrop::drop_if_requested(&options.data_dir)?;
@@ -240,5 +244,23 @@ mod tests {
         assert!(text.contains("Admin setup token (one-time): "), "{text}");
         assert!(text.contains("locate64 server listening on"), "{text}");
         assert!(text.contains("locate64 server shutting down"), "{text}");
+    }
+
+    #[test]
+    fn insecure_http_is_the_last_layer_of_the_tls_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = options_for_serving(None, Some(dir.path().to_path_buf()), true)
+            .map_err(|e| e.0)
+            .unwrap();
+        let line = options
+            .sources
+            .layers
+            .iter()
+            .find(|l| l.starts_with("tls: "))
+            .unwrap();
+        assert_eq!(
+            line,
+            "tls: default self-signed, seed file unset, LOCATE64_TLS unset, --insecure-http → off"
+        );
     }
 }

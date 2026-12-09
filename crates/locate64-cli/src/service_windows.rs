@@ -2205,6 +2205,7 @@ fn run_server(name: &str, args: &RuntimeArgs, stop: &Arc<StopSignal>) -> Result<
     )?;
     set_stop_hint(options.shutdown_grace);
     let log_file = log_path(&options.data_dir);
+    crate::logging::note_flags(&mut options.sources, args.verbosity);
     crate::logging::init_file(args.verbosity, options.log_level.as_deref(), &log_file)?;
     // a Service has no stderr: audit records go to serve.log with the rest
     options.audit = Some(Arc::new(move |r| {

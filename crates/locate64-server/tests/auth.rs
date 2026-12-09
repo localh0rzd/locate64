@@ -20,6 +20,7 @@ struct Harness {
 }
 
 impl Harness {
+    /// Starts the Server; a test that reads its log installs a capture first.
     async fn start() -> Harness {
         let fixtures = tempfile::tempdir().unwrap();
         let sample = fixtures.path().join("sample.l64");
@@ -532,4 +533,32 @@ async fn usernames_and_token_names_are_capped_at_200_characters() {
     assert_eq!(create("n".repeat(200)).await.unwrap().status(), 201);
     // characters, not bytes
     assert_eq!(create("é".repeat(200)).await.unwrap().status(), 201);
+}
+
+#[tokio::test]
+async fn with_debug_a_password_sign_in_logs_the_user_and_the_method_and_never_the_password() {
+    let log = crate::test_log::LogCapture::install_debug();
+    let h = Harness::start().await;
+    assert_eq!(h.sign_in("wrong password").await.status(), 401);
+    assert_eq!(h.sign_in(PASSWORD).await.status(), 200);
+    let line = log.line_containing("`admin` signed in").await;
+    assert!(line.contains("password"), "{line}");
+    let lines = log.lines();
+    assert_eq!(
+        lines.iter().filter(|l| l.contains("signed in")).count(),
+        1,
+        "{lines:#?}"
+    );
+    for secret in [PASSWORD, "wrong password"] {
+        assert!(!lines.iter().any(|l| l.contains(secret)), "{lines:#?}");
+    }
+}
+
+#[tokio::test]
+async fn without_debug_a_password_sign_in_logs_nothing() {
+    let log = crate::test_log::LogCapture::install();
+    let h = Harness::start().await;
+    assert_eq!(h.sign_in(PASSWORD).await.status(), 200);
+    let lines = log.lines();
+    assert!(!lines.iter().any(|l| l.contains("admin")), "{lines:#?}");
 }

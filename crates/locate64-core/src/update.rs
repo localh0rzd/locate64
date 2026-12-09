@@ -9,7 +9,7 @@ use crate::config::DatabaseDef;
 use crate::index::{BuildError, IndexBuilder};
 use crate::scanner::{ErrorReport, ScanError, ScanStop, scan_tracked};
 use crate::update_progress::Tracker;
-pub use crate::update_progress::{ProgressSink, UpdateClock, UpdatePhase};
+pub use crate::update_progress::{ProgressSink, RootSink, UpdateClock, UpdatePhase};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -108,6 +108,7 @@ pub fn lock_path(data_dir: &Path, database: &str) -> PathBuf {
 pub struct UpdateOptions<'a> {
     wait: bool,
     sink: Option<ProgressSink<'a>>,
+    roots: Option<RootSink<'a>>,
     cancel: Option<&'a AtomicBool>,
     clock: Option<UpdateClock<'a>>,
     /// A second cancel flag, ORed with `cancel` (set by the stop-file poller).
@@ -154,6 +155,13 @@ impl<'a> UpdateOptions<'a> {
     /// while scanning, and one at each phase change.
     pub fn progress(mut self, sink: ProgressSink<'a>) -> Self {
         self.sink = Some(sink);
+        self
+    }
+
+    /// Receive a [`RootProgress`] as each Root starts and finishes its scan.
+    /// Roots are scanned in parallel, so the calls come from scan threads.
+    pub fn roots(mut self, sink: RootSink<'a>) -> Self {
+        self.roots = Some(sink);
         self
     }
 
@@ -342,7 +350,8 @@ fn update_locked(
         options.cancel,
         options.also_cancel,
         options.clock,
-    );
+    )
+    .with_root_sink(options.roots);
     track.emit(UpdatePhase::Scanning);
     let scanned = scan_tracked(db, &track).map_err(|e| match e {
         ScanStop::Failed(e) => UpdateError::Scan(e),

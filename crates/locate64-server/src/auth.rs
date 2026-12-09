@@ -263,6 +263,12 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
                         );
                     }
                 }
+                if let Some(user) = &found
+                    && tracing::enabled!(tracing::Level::DEBUG)
+                    && app.first_seen(crate::api::Seen::Header(user.name.clone()))
+                {
+                    app.log_sign_in(&user.name, "auth header");
+                }
                 found.map(|u| u.name)
             }
             Credential::Refused | Credential::None => None,
@@ -272,6 +278,9 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
         let ambient = matches!(credential, Credential::Session(_) | Credential::Header(_));
         if username.is_some() && ambient && !is_safe(&parts.method) && !has_csrf_header(parts) {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "csrf_header_required"));
+        }
+        if let Some(username) = &username {
+            app.log_access(username);
         }
         username
             .map(|username| AuthUser {
@@ -375,11 +384,23 @@ impl FromRequestParts<Arc<AppState>> for Viewer {
                 return Err(ApiError::unauthenticated());
             }
             let client_ip = client_ip_of(parts, app);
-            return Ok(Viewer {
+            let viewer = Viewer {
                 principal: Principal::Guest,
                 credential: Credential::None,
                 client_ip,
-            });
+            };
+            // the Access line is once per Server process (the Guest is one
+            // principal); the request line is once per visitor
+            if tracing::enabled!(tracing::Level::DEBUG)
+                && app.first_seen(crate::api::Seen::Guest(viewer.pool_key()))
+            {
+                tracing::debug!(
+                    "Guest request from {}",
+                    client_ip.map_or("an unknown address".to_string(), |ip| ip.to_string())
+                );
+            }
+            app.log_access(crate::store::GUEST);
+            return Ok(viewer);
         }
         AuthUser::from_request_parts(parts, app)
             .await

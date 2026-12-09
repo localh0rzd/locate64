@@ -609,3 +609,57 @@ async fn a_header_without_trusted_proxies_is_warned_about_at_start() {
     .unwrap();
     assert!(lines.lines().iter().any(|l| l.contains("inert")));
 }
+
+#[tokio::test]
+async fn with_debug_the_first_header_sign_in_of_a_user_is_logged_once_with_its_method() {
+    let log = crate::test_log::LogCapture::install_debug();
+    let h = harness(&["127.0.0.0/8"], false).await;
+    assert_eq!(h.whoami(Some("alice")).await.status(), 200);
+    assert_eq!(h.whoami(Some("alice")).await.status(), 200);
+    let line = log.line_containing("`alice` signed in").await;
+    assert!(line.contains("auth header"), "{line}");
+    let lines = log.lines();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.contains("`alice` signed in"))
+            .count(),
+        1,
+        "{lines:#?}"
+    );
+}
+
+#[tokio::test]
+async fn with_debug_a_guests_first_request_is_logged_as_a_guest_sign_in() {
+    let log = crate::test_log::LogCapture::install_debug();
+    let state = tempfile::tempdir().unwrap();
+    let server = Server::start(ServerOptions::new(
+        state.path().to_path_buf(),
+        Seed {
+            admin_password: Some("pw".into()),
+            guest_access: Some(true),
+            ..Seed::default()
+        },
+    ))
+    .await
+    .unwrap();
+    let http = reqwest::Client::new();
+    let search = || {
+        http.post(format!("http://{}/api/v1/search", server.addr()))
+            .json(&json!({"query": "bin"}))
+            .send()
+    };
+    assert_eq!(search().await.unwrap().status(), 200);
+    assert_eq!(search().await.unwrap().status(), 200);
+    let line = log.line_containing("Guest request from").await;
+    assert!(line.contains("127.0.0.1"), "{line}");
+    let lines = log.lines();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.contains("Guest request from"))
+            .count(),
+        1,
+        "{lines:#?}"
+    );
+}

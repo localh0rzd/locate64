@@ -52,6 +52,7 @@ struct Harness {
     kid: String,
     clock: Arc<ManualClock>,
     ticks: Ticks,
+    log: crate::test_log::LogCapture,
 }
 
 /// Counts the looks of the Server's scheduler at the clock.
@@ -110,6 +111,7 @@ fn scan_dir(fixtures: &Path, name: &str) -> PathBuf {
 }
 
 async fn harness(setup: Setup) -> Harness {
+    let log = crate::test_log::LogCapture::install_debug();
     let fixtures = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let databases = setup
@@ -183,6 +185,7 @@ async fn harness(setup: Setup) -> Harness {
         kid,
         clock,
         ticks,
+        log,
     }
 }
 
@@ -1453,4 +1456,86 @@ async fn a_stop_after_the_history_shows_an_update_is_not_running() {
     gate.allow(1);
     h.settled("main").await;
     assert_eq!(h.history("main").await[0]["state"], "succeeded");
+}
+
+/// The index of the first line that contains `text`, after the `from`th.
+fn line_at(lines: &[String], from: usize, text: &str) -> usize {
+    from + lines[from..]
+        .iter()
+        .position(|l| l.contains(text))
+        .unwrap_or_else(|| panic!("no line with `{text}` after {from}; got {lines:#?}"))
+}
+
+#[tokio::test]
+async fn a_scheduled_update_logs_why_it_started_and_each_roots_progress_in_order() {
+    let h = harness(Setup {
+        databases: vec![("main", Some("every 1h"))],
+        ..Setup::one()
+    })
+    .await;
+    h.clock.advance(59 * MINUTE);
+    h.ticks.a_few().await;
+    let skipped = h.log.line_containing("`main` not due").await;
+    assert!(skipped.contains("every 1h"), "{skipped}");
+
+    h.clock.advance(MINUTE);
+    h.log.line_containing("update of `main` finished").await;
+    let lines = h.log.lines();
+    let decision = line_at(&lines, 0, "`main` is due");
+    assert!(lines[decision].contains("every 1h"), "{lines:#?}");
+    let started = line_at(&lines, decision, "update of `main` started");
+    let root_start = line_at(&lines, started, "Root /r started");
+    let root_end = line_at(&lines, root_start, "Root /r finished");
+    assert!(lines[root_end].contains("2 Entries"), "{lines:#?}");
+    assert!(lines[root_end].contains(" ms"), "{lines:#?}");
+    line_at(&lines, root_end, "update of `main` finished");
+}
+
+#[tokio::test]
+async fn a_due_schedule_logs_why_it_skipped_a_running_database() {
+    let gate = Gate::closed();
+    let h = harness(Setup {
+        databases: vec![("main", Some("every 1h"))],
+        settings: UpdateSettings {
+            before_scan: Some(gate.hook()),
+            ..fast_settings()
+        },
+    })
+    .await;
+    assert_eq!(h.trigger(&h.admin, "main").await.0, 202);
+    support::until("gate.entered().len() == 1", || async {
+        gate.entered().len() == 1
+    })
+    .await;
+    h.clock.advance(60 * MINUTE);
+    let line = h
+        .log
+        .line_containing("scheduled update of `main` skipped")
+        .await;
+    assert!(line.contains("already in progress"), "{line}");
+    gate.allow(1);
+    h.settled("main").await;
+}
+
+#[tokio::test]
+async fn a_schedule_that_is_not_due_is_logged_once_with_its_next_time_in_utc() {
+    let h = harness(Setup {
+        databases: vec![("main", Some("every 1h"))],
+        ..Setup::one()
+    })
+    .await;
+    h.ticks.a_few().await;
+    h.clock.advance(MINUTE);
+    h.ticks.a_few().await;
+    let lines = h.log.lines();
+    let not_due: Vec<_> = lines
+        .iter()
+        .filter(|l| l.contains("`main` not due"))
+        .collect();
+    assert_eq!(not_due.len(), 1, "{lines:#?}");
+    assert!(
+        not_due[0].contains("2026-01-01 01:00:00 UTC"),
+        "{}",
+        not_due[0]
+    );
 }

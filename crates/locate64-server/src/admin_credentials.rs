@@ -161,6 +161,7 @@ async fn redeem_link(
         return Err(ApiError::unauthenticated());
     };
     let cookie = start_session(&app, &user, now)?;
+    app.log_sign_in(&user, "sign-in link");
     app.audit_record(
         app.new_record(Actor::User(user), "sign_in", "link", Outcome::Success)
             .client_ip(client),

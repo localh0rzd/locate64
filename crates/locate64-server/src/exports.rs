@@ -432,6 +432,10 @@ impl Exports {
             (hook.0)(database);
         }
         if let Some(built) = self.cached(database, &identity, version) {
+            tracing::debug!(
+                "Export cache: hit for `{database}`, Rule set {}, Index version {version}",
+                crate::access::short_identity(&identity)
+            );
             return Ok(built);
         }
         let key: Key = (database.to_string(), identity);
@@ -467,7 +471,14 @@ impl Exports {
                         if let Some(hook) = hook {
                             (hook.0)(&name);
                         }
+                        let timer = std::time::Instant::now();
                         let built = build(&index, &rules, store)?;
+                        tracing::debug!(
+                            "Export cache: built `{}`, Rule set {}, Index version {version} in {} ms",
+                            persist_key.0,
+                            crate::access::short_identity(&persist_key.1),
+                            timer.elapsed().as_millis()
+                        );
                         counters.builds.fetch_add(1, Ordering::Relaxed);
                         if let Err(e) = retention.write_set(&persist_key, version, &built.retained)
                         {
@@ -556,6 +567,11 @@ impl Exports {
                 break;
             }
             if let Some(id) = state.ids.remove(&key) {
+                tracing::debug!(
+                    "Export cache: evicted Export of `{}`, Rule set {} ({bytes} stored Chunk bytes)",
+                    key.0,
+                    crate::access::short_identity(&key.1)
+                );
                 files.extend(id.slots.keys().map(|v| self.retention.set_file(&key, *v)));
             }
             total -= bytes;

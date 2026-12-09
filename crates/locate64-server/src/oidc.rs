@@ -908,6 +908,7 @@ fn hand_back(
 
 /// Records a successful OIDC sign-in.
 fn signed_in(app: &AppState, username: &str, client: IpAddr, detail: Option<&'static str>) {
+    app.log_sign_in(username, "OIDC");
     let record = app
         .new_record(
             Actor::Oidc(username.to_string()),

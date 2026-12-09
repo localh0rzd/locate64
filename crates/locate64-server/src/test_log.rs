@@ -1,6 +1,7 @@
 //! Captures the events of a test's Server through a `tracing` subscriber,
-//! one line per event with only its message, at the default level (info).
-//! Shared by the unit tests and, through `#[path]`, the integration tests.
+//! one line per event with only its message, at the default level (info), or
+//! at debug for `install_debug`. Shared by the unit tests and, through
+//! `#[path]`, the integration tests.
 #![allow(dead_code)]
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -62,10 +63,19 @@ impl LogCapture {
     /// blocking work a Server started on it spawns (`crate::task`). It lasts as
     /// long as the thread; a second `install` on it replaces the first.
     pub fn install() -> LogCapture {
+        Self::install_at(tracing::Level::INFO)
+    }
+
+    /// [`install`](Self::install) at debug level, as with `-v`.
+    pub fn install_debug() -> LogCapture {
+        Self::install_at(tracing::Level::DEBUG)
+    }
+
+    fn install_at(level: tracing::Level) -> LogCapture {
         let capture = LogCapture::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(capture.clone())
-            .with_max_level(tracing::Level::INFO)
+            .with_max_level(level)
             .without_time()
             .with_target(false)
             .with_level(false)

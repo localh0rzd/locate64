@@ -201,6 +201,16 @@ is info. The setup token line is logged as a warning, so `-q` still shows it.
   the flags winning.
 - Our own crates are shown at the chosen level; rustls, hyper and the OIDC
   client show only at trace or when a filter names them.
+- With `-v` the Server also says why it does what it does: why the scheduler
+  starts or skips an Update, each Root's start and finish with its Entry count
+  and time, Export cache hits, builds and evictions, each successful sign-in
+  with its method (password, OIDC, auth header, sign-in link) and each
+  Guest's first request, which Access rules and Rule set apply to a User on
+  their first request, and how every setting was resolved, layer by layer
+  (default, seed file, variable, flag), for example `bind: default
+  127.0.0.1:26464, seed file 0.0.0.0:26464, LOCATE64_BIND unset →
+  0.0.0.0:26464`. Secrets show only as `set` or `unset`; no passwords,
+  tokens or session cookies are logged.
 
 ## Base path
 

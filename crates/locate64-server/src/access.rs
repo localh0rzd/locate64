@@ -89,6 +89,36 @@ pub enum Visibility {
     Restricted(RuleSet),
 }
 
+impl Effective {
+    /// What a debug line says of it: the Access rules that applied and the
+    /// Rule set made of them. A Database hidden from the User is not
+    /// described (callers leave it out), so it only gets a placeholder.
+    pub(crate) fn describe(&self) -> String {
+        let rules: Vec<String> = self
+            .allow
+            .iter()
+            .map(|(path, permission)| format!("allow {path} ({})", permission.as_str()))
+            .chain(self.deny.iter().map(|path| format!("deny {path}")))
+            .collect();
+        match &self.visibility {
+            Visibility::Hidden => "hidden".to_string(),
+            Visibility::Full => format!(
+                "the whole Database; Access rules {}; no Rule set",
+                rules.join(", ")
+            ),
+            Visibility::Restricted(rule_set) => format!(
+                "Access rules {}; Rule set {}",
+                rules.join(", "),
+                short_identity(&rule_set.identity())
+            ),
+        }
+    }
+}
+
+/// The start of a Rule set's identity, enough to tell Rule sets apart in a log.
+pub(crate) fn short_identity(identity: &str) -> &str {
+    identity.get(..12).unwrap_or(identity)
+}
 /// A User's effective Rule set for one Database: what is visible, and the
 /// rules behind it for previews.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -147,6 +147,22 @@ pub struct SettingSources {
     pub tls: SettingSource,
     pub tls_cert: SettingSource,
     pub tls_key: SettingSource,
+    /// How each setting was resolved, layer by layer, one line each, for the
+    /// debug level. Secrets show as `set` or `unset`.
+    pub layers: Vec<String>,
+}
+
+impl SettingSources {
+    /// Adds a flag's layer to the line of `key`: it came after the others
+    /// and gave `result`. `flag` is the flag with its value, if it has one.
+    pub fn add_flag_layer(&mut self, key: &str, flag: &str, result: &str) {
+        let start = format!("{key}: ");
+        if let Some(line) = self.layers.iter_mut().find(|l| l.starts_with(&start))
+            && let Some((head, _)) = line.rsplit_once(" → ")
+        {
+            *line = format!("{head}, {flag} → {result}");
+        }
+    }
 }
 
 /// A validated base path: empty (the root) or `/a/b`, with a leading slash,

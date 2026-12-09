@@ -7,7 +7,7 @@ use crate::config::{DatabaseDef, RootDef};
 use crate::exclude::ExclusionMatcher;
 use crate::index::{Entry, EntryFlags, EntryKind, last_segment, normalise, parent_path};
 use crate::text::nfc;
-use crate::update_progress::Tracker;
+use crate::update_progress::{RootProgress, Tracker};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fs::{self, Metadata};
@@ -256,6 +256,10 @@ fn missing_ancestors(published: &str, have: &HashMap<String, bool>) -> Vec<Entry
 }
 
 fn scan_root(root: &RootDef, one_filesystem: bool, track: &Tracker) -> Result<RootScan, ScanError> {
+    let began = track.now_ms();
+    track.root_progress(RootProgress::Started {
+        published_path: root.published_path(),
+    });
     let fail = |source| ScanError {
         root: root.scan_path().to_path_buf(),
         source,
@@ -294,9 +298,15 @@ fn scan_root(root: &RootDef, one_filesystem: bool, track: &Tracker) -> Result<Ro
     });
     // the walk's last counts, before the work that follows it (throttled)
     track.tick();
+    let entries = ctx.entries.into_inner().unwrap();
+    track.root_progress(RootProgress::Finished {
+        published_path: root.published_path(),
+        entries: entries.len(),
+        elapsed: std::time::Duration::from_millis(track.now_ms().saturating_sub(began)),
+    });
     Ok(RootScan {
         published: published.to_string(),
-        entries: ctx.entries.into_inner().unwrap(),
+        entries,
         errors: ctx.errors.into_inner().unwrap(),
         excluded_dirs: ctx.excluded_dirs.into_inner(),
     })

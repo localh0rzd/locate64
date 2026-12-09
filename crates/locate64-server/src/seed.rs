@@ -5,6 +5,9 @@ use std::path::Path;
 /// The `bind` a Server listens on when no setting names one (ADR-0014).
 pub const DEFAULT_BIND: &str = "127.0.0.1:26464";
 
+/// How long a shutdown lets requests and Updates finish, unless set.
+const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 10;
+
 fn invalid(entity: String, problem: &str) -> StartError {
     StartError::Seed {
         entity,
@@ -118,6 +121,28 @@ fn take_string(
     env_name: &str,
     env: Env,
 ) -> Result<Option<String>, StartError> {
+    take_string_as(table, key, env_name, env, false)
+}
+
+/// Like [`take_string`], for a secret: the debug lines that show how a
+/// setting was resolved say only whether it is set.
+fn take_secret_string(
+    table: &mut toml::Table,
+    key: &str,
+    env_name: &str,
+    env: Env,
+) -> Result<Option<String>, StartError> {
+    take_string_as(table, key, env_name, env, true)
+}
+
+fn take_string_as(
+    table: &mut toml::Table,
+    key: &str,
+    env_name: &str,
+    env: Env,
+    secret: bool,
+) -> Result<Option<String>, StartError> {
+    note_taken(table, key, env_name, env, secret);
     let from_file = match table.remove(key) {
         None => None,
         Some(toml::Value::String(s)) => Some(s),
@@ -367,6 +392,7 @@ fn take_whole(
     env: Env,
     allow_zero: bool,
 ) -> Result<Option<u64>, StartError> {
+    note_taken(table, key, env_name, env, false);
     let (entity, text) = match (env(env_name), table.remove(key)) {
         (Some(v), _) => (env_name.to_string(), v),
         (None, Some(toml::Value::Integer(n))) => (format!("seed file `{key}`"), n.to_string()),
@@ -392,6 +418,7 @@ fn take_bool(
     env_name: &str,
     env: Env,
 ) -> Result<Option<bool>, StartError> {
+    note_taken(table, key, env_name, env, false);
     match (env(env_name), table.remove(key)) {
         (Some(v), _) => parse_bool(env_name, &v).map(Some),
         (None, Some(toml::Value::Boolean(b))) => Ok(Some(b)),
@@ -453,7 +480,7 @@ fn take_oidc(
 ) -> Result<Option<crate::OidcSettings>, StartError> {
     let issuer = trimmed(table, "oidc_issuer", "LOCATE64_OIDC_ISSUER", env)?;
     let client_id = trimmed(table, "oidc_client_id", "LOCATE64_OIDC_CLIENT_ID", env)?;
-    let client_secret = take_string(
+    let client_secret = take_secret_string(
         table,
         "oidc_client_secret",
         "LOCATE64_OIDC_CLIENT_SECRET",
@@ -730,6 +757,7 @@ pub fn resolve(
             .map_err(|e: toml::de::Error| seed_error("seed file", e.message()))?,
         None => toml::Table::new(),
     };
+    TAKEN.with(|t| t.borrow_mut().clear());
     let mut sources = crate::SettingSources {
         data_dir: source_of(&table, "data_dir", "LOCATE64_DATA_DIR", env),
         bind: source_of(&table, "bind", "LOCATE64_BIND", env),
@@ -738,10 +766,12 @@ pub fn resolve(
         tls_cert: source_of(&table, "tls_cert", "LOCATE64_TLS_CERT", env),
         tls_key: source_of(&table, "tls_key", "LOCATE64_TLS_KEY", env),
         seed_file: None,
+        layers: Vec::new(),
     };
     let data_dir = take_string(&mut table, "data_dir", "LOCATE64_DATA_DIR", env)?;
     let bind = take_string(&mut table, "bind", "LOCATE64_BIND", env)?;
-    let admin_password = take_string(&mut table, "admin_password", "LOCATE64_ADMIN_PASSWORD", env)?;
+    let admin_password =
+        take_secret_string(&mut table, "admin_password", "LOCATE64_ADMIN_PASSWORD", env)?;
     let admin_password_from_env = env("LOCATE64_ADMIN_PASSWORD").is_some();
 
     let mut search = crate::SearchSettings::default();
@@ -980,7 +1010,7 @@ pub fn resolve(
         .transpose()?
         .unwrap_or_default();
     let oidc = take_oidc(&mut table, env, &base_path)?;
-    let mut shutdown_grace = std::time::Duration::from_secs(10);
+    let mut shutdown_grace = std::time::Duration::from_secs(DEFAULT_SHUTDOWN_GRACE_SECS);
     if let Some(n) = take_count_or_zero(
         &mut table,
         "shutdown_grace_seconds",
@@ -990,6 +1020,13 @@ pub fn resolve(
         shutdown_grace = std::time::Duration::from_secs(n);
     }
 
+    sources.layers = layer_lines(
+        TAKEN.with(|t| std::mem::take(&mut *t.borrow_mut())),
+        match &data_dir_override {
+            Some((dir, crate::SettingSource::Flag(name))) => Some((name.as_str(), dir.as_path())),
+            _ => None,
+        },
+    );
     sources.seed_file = seed_file;
     let data_dir = match data_dir_override {
         Some((dir, source)) => {
@@ -1000,16 +1037,12 @@ pub fn resolve(
     };
     let data_dir = match data_dir {
         Some(d) => d,
-        // a subdirectory, so the Server's state never mixes with the Index
-        // files of `locate64 update`
-        None => locate64_core::default_data_dir()
-            .map(|d| d.join("server"))
-            .ok_or_else(|| {
-                seed_error(
-                    "LOCATE64_DATA_DIR",
-                    "no data directory configured and no default is known",
-                )
-            })?,
+        None => default_server_data_dir().ok_or_else(|| {
+            seed_error(
+                "LOCATE64_DATA_DIR",
+                "no data directory configured and no default is known",
+            )
+        })?,
     };
     let bind_source = if env("LOCATE64_BIND").is_some() {
         "LOCATE64_BIND"
@@ -1214,4 +1247,216 @@ pub(crate) fn check_seed_web_links(
         };
         seed_error(&format!("web link {}", row + 1), problem)
     })
+}
+
+/// One setting `resolve` read: its seed file key, its variable and what each
+/// held. Recorded by the `take_*` functions, so the debug lines that show how
+/// each setting was resolved cannot drift from the settings read.
+struct Taken {
+    key: String,
+    var: String,
+    file: Option<String>,
+    env: Option<String>,
+    /// Read by `take_secret_string`: shown only as `set` or `unset`.
+    secret: bool,
+}
+
+thread_local! {
+    /// The settings read by the `resolve` running on this thread.
+    static TAKEN: std::cell::RefCell<Vec<Taken>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Notes that `key` / `var` are about to be read. Call before the value is
+/// removed from `table`.
+fn note_taken(table: &toml::Table, key: &str, var: &str, env: Env, secret: bool) {
+    // a setting that looks like a secret must be read as one
+    debug_assert!(
+        secret
+            || !["password", "secret", "token"]
+                .iter()
+                .any(|word| key.contains(word)),
+        "`{key}` looks like a secret: read it with `take_secret_string`"
+    );
+    let trimmed = |text: String| text.trim().to_string();
+    let file = table.get(key).map(|v| match v {
+        toml::Value::String(s) => trimmed(s.clone()),
+        other => other.to_string(),
+    });
+    TAKEN.with(|t| {
+        t.borrow_mut().push(Taken {
+            key: key.to_string(),
+            var: var.to_string(),
+            file,
+            env: env(var).map(trimmed),
+            secret,
+        })
+    });
+}
+
+/// What a setting is when no layer sets it.
+fn default_of(key: &str) -> Option<String> {
+    let search = crate::SearchSettings::default();
+    let content = crate::ContentSettings::default();
+    let events = crate::EventSettings::default();
+    let updates = crate::UpdateSettings::default();
+    Some(match key {
+        "bind" => DEFAULT_BIND.to_string(),
+        "data_dir" => default_server_data_dir()?.display().to_string(),
+        "base_path" => "none".into(),
+        "tls" => "self-signed".into(),
+        "admin_password" | "oidc_client_secret" => "unset".into(),
+        "log_level" => "info".into(),
+        "tls_cert" | "tls_key" | "server_name" | "trusted_header" | "trusted_proxies"
+        | "oidc_issuer" | "oidc_client_id" | "oidc_external_url" | "oidc_redirect_url"
+        | "oidc_scopes" | "oidc_user_claim" | "oidc_ca_file" | "svg_renderer_path" => "none".into(),
+        "guest_access" | "trusted_header_auto_create" | "oidc_auto_create" | "oidc_allow_http" => {
+            "off".into()
+        }
+        "max_hits" => search.max_hits.to_string(),
+        "result_ttl_seconds" => search.result_ttl.as_secs().to_string(),
+        "max_stored_hits" => search.max_stored_hits.to_string(),
+        "stream_threshold_ms" => search.stream_threshold.as_millis().to_string(),
+        "max_concurrent_searches_per_user" => search.max_concurrent_searches_per_user.to_string(),
+        "guest_searches_per_minute" => search.guest_searches_per_minute.to_string(),
+        "guest_streams" => search.guest_streams.to_string(),
+        "guest_content_bytes_per_minute" => search.guest_content_bytes_per_minute.to_string(),
+        "view_cache_views" => search.view_cache_views.to_string(),
+        "export_cache_bytes" => search.export_cache_bytes.to_string(),
+        "export_retained_versions" => search.export_retained_versions.to_string(),
+        "export_gc_grace_seconds" => search.export_gc_grace.as_secs().to_string(),
+        "text_preview_bytes" => content.text_preview_bytes.to_string(),
+        "archive_listing_entries" => content.archive_listing_entries.to_string(),
+        "thumbnail_cache_bytes" => content.thumbnail_cache_bytes.to_string(),
+        "thumbnail_max_source_bytes" => content.thumbnail_max_source_bytes.to_string(),
+        "thumbnail_concurrency" => content.thumbnail_concurrency.to_string(),
+        "thumbnail_timeout_seconds" => content.thumbnail_timeout.as_secs().to_string(),
+        "thumbnail_negative_ttl_seconds" => content.thumbnail_negative_ttl.as_secs().to_string(),
+        "ffmpeg_path" => content.ffmpeg_path,
+        "sse_keepalive_seconds" => events.keepalive.as_secs().to_string(),
+        "sse_max_streams_per_user" => events.max_streams_per_user.to_string(),
+        "max_concurrent_updates" => updates.max_concurrent.to_string(),
+        "shutdown_grace_seconds" => DEFAULT_SHUTDOWN_GRACE_SECS.to_string(),
+        _ => return None,
+    })
+}
+
+/// One line per setting `resolve` read, saying what each layer (the default,
+/// the seed file, the variable, a flag) gave and what won, for the debug
+/// level. Values are trimmed, and the one in force (after the arrow) is as the
+/// Server uses it; secrets show as `set` or `unset`.
+fn layer_lines(taken: Vec<Taken>, data_dir_flag: Option<(&str, &std::path::Path)>) -> Vec<String> {
+    taken
+        .into_iter()
+        .map(
+            |Taken {
+                 key,
+                 var,
+                 file,
+                 env,
+                 secret,
+             }| {
+                let shown = |text: &Option<String>| match text {
+                    Some(_) if secret => "set".to_string(),
+                    Some(text) => text.clone(),
+                    None => "unset".to_string(),
+                };
+                let default = default_of(&key);
+                let mut line = format!("{key}: ");
+                if let Some(default) = default.as_ref().filter(|_| !secret) {
+                    line.push_str(&format!("default {default}, "));
+                }
+                line.push_str(&format!(
+                    "seed file {}, {var} {}",
+                    shown(&file),
+                    shown(&env)
+                ));
+                let mut winner = env.or(file).filter(|text| !text.is_empty());
+                if key == "data_dir"
+                    && let Some((flag, dir)) = data_dir_flag
+                {
+                    line.push_str(&format!(", {flag} {}", dir.display()));
+                    winner = Some(dir.display().to_string());
+                }
+                let result = match winner {
+                    Some(_) if secret => "set".to_string(),
+                    // the base path as the Server normalises it
+                    Some(text) if key == "base_path" => {
+                        crate::BasePath::parse(&text).map_or(text, |p| match p.as_str() {
+                            "" => "none".to_string(),
+                            path => path.to_string(),
+                        })
+                    }
+                    Some(text) => text,
+                    None => default.unwrap_or_else(|| "default".to_string()),
+                };
+                line.push_str(&format!(" → {result}"));
+                line
+            },
+        )
+        .collect()
+}
+
+/// The Server data directory when nothing sets one: a subdirectory of the
+/// platform data directory, so the Server's state never mixes with the Index
+/// files of `locate64 update`.
+fn default_server_data_dir() -> Option<std::path::PathBuf> {
+    locate64_core::default_data_dir().map(|d| d.join("server"))
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::*;
+
+    fn lines(seed: Option<&str>, vars: &'static [(&str, &str)]) -> Vec<String> {
+        let env = move |k: &str| {
+            vars.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        };
+        resolve(seed, &env, None, None).unwrap().sources.layers
+    }
+
+    #[test]
+    fn every_setting_read_shows_its_default_when_no_layer_sets_it() {
+        let lines = lines(None, &[("LOCATE64_DATA_DIR", "/d")]);
+        assert!(lines.len() > 40, "{lines:#?}");
+        let bare: Vec<_> = lines.iter().filter(|l| l.ends_with("→ default")).collect();
+        assert!(bare.is_empty(), "no default known for {bare:#?}");
+    }
+
+    #[test]
+    fn a_secret_shows_only_whether_it_is_set() {
+        let seed = "admin_password = \"file-secret\"\n";
+        let lines = lines(
+            Some(seed),
+            &[
+                ("LOCATE64_OIDC_ISSUER", "https://idp.example/"),
+                ("LOCATE64_OIDC_CLIENT_ID", "c"),
+                ("LOCATE64_OIDC_EXTERNAL_URL", "https://x.example/"),
+                ("LOCATE64_OIDC_CLIENT_SECRET", "env-secret"),
+            ],
+        );
+        let all = lines.join("\n");
+        assert!(
+            !all.contains("file-secret") && !all.contains("env-secret"),
+            "{all}"
+        );
+        assert!(all.contains("admin_password: seed file set, LOCATE64_ADMIN_PASSWORD unset → set"));
+    }
+
+    #[test]
+    fn the_value_in_force_is_trimmed_and_a_base_path_is_normalised() {
+        let lines = lines(
+            Some("server_name = \"  files  \"\n"),
+            &[("LOCATE64_BASE_PATH", "locate64/")],
+        );
+        assert!(
+            lines.contains(
+                &"server_name: default none, seed file files, LOCATE64_SERVER_NAME unset → files"
+                    .to_string()
+            ),
+            "{lines:#?}"
+        );
+        assert!(lines.contains(&"base_path: default none, seed file unset, LOCATE64_BASE_PATH locate64/ → /locate64".to_string()), "{lines:#?}");
+    }
 }

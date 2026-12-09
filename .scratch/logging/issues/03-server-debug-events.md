@@ -4,7 +4,7 @@
 
 **Blocked by:** logging/01
 
-**Status:** ready-for-agent
+**Status:** done
 
 - Scheduler: on each tick, which Database it starts an Update for and why, or why it skips one (not due, already running, reserved)
 - Update: each Root starting and finishing, with its Entry count and elapsed time
@@ -15,7 +15,11 @@
 
 No event may contain a password, token, session cookie or OIDC secret.
 
-- [ ] With `-v`, a scheduled Update's start decision, every Root's progress and its completion appear in order
-- [ ] With `-v`, an Export request logs a cache hit or a build
-- [ ] With `-v`, a password sign-in logs the User and `password`. Without `-v`, it logs nothing
-- [ ] A test exercising password, OIDC and setup-token flows shows that no event contains the secret
+- [x] With `-v`, a scheduled Update's start decision, every Root's progress and its completion appear in order
+- [x] With `-v`, an Export request logs a cache hit or a build
+- [x] With `-v`, a password sign-in logs the User and `password`. Without `-v`, it logs nothing
+- [x] A test exercising password, OIDC and setup-token flows shows that no event contains the secret
+
+## Comments
+
+- 2026-12-09 (orchestrator): Done after two review rounds. Debug events now cover the scheduler (due, each Root started/finished with Entries, outcome; "not due" once per next_due in UTC), Export cache hit/build/evict, the Access line once per session (also "no Database visible"), sign-in lines (password, header, OIDC, sign-in link, Guest request per visitor) and a settings table that shows each setting's source and the value in force. Secrets are marked where read (`take_secret_string`) and shown only as set/unset. The record of what was read is still a thread-local (`TAKEN` in seed.rs): passing a recorder through every `take_*` call was judged not worth it.

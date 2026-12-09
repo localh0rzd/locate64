@@ -159,6 +159,7 @@ async fn start(
 async fn harness_with(mut search: SearchSettings) -> Harness {
     let fixtures = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
+    let log = crate::test_log::LogCapture::install_debug();
     let builds = Arc::new(AtomicUsize::new(0));
     let requests = Arc::new(AtomicUsize::new(0));
     let (b, r) = (builds.clone(), requests.clone());
@@ -191,7 +192,7 @@ async fn harness_with(mut search: SearchSettings) -> Harness {
         whole,
         builds,
         requests,
-        log: crate::test_log::LogCapture::install(),
+        log,
     }
 }
 
@@ -840,7 +841,7 @@ async fn scanned_harness(search: SearchSettings) -> Scanned {
 /// files of an earlier Server, see [`Scanned::into_fixtures`]).
 async fn scanned_harness_in(fixtures: tempfile::TempDir, search: SearchSettings) -> Scanned {
     let state = tempfile::tempdir().unwrap();
-    let log = crate::test_log::LogCapture::install();
+    let log = crate::test_log::LogCapture::install_debug();
     let server = start_scanned(state.path(), fixtures.path(), search, log.clone()).await;
     let support::ApiTokens {
         admin,
@@ -1463,4 +1464,46 @@ async fn a_lower_cap_after_a_restart_evicts_at_start_and_frees_the_disk() {
     let kept = |hashes: &[ChunkHash]| hashes.iter().all(|x| h.stored(x));
     let gone = |hashes: &[ChunkHash]| hashes.iter().all(|x| !h.stored(x));
     assert!((kept(&only_kid) && gone(&only_admin)) || (kept(&only_admin) && gone(&only_kid)));
+}
+
+#[tokio::test]
+async fn an_export_request_logs_a_build_and_then_a_cache_hit() {
+    let h = harness().await;
+    h.get("/api/v1/databases/main/export", &h.kid, &[]).await;
+    let built = h.log.line_containing("Export cache: built").await;
+    assert!(built.contains("`main`"), "{built}");
+    assert!(built.contains("Index version 77"), "{built}");
+    assert!(built.contains("Rule set"), "{built}");
+    assert!(built.contains(" ms"), "{built}");
+    assert!(
+        !h.log
+            .lines()
+            .iter()
+            .any(|l| l.contains("Export cache: hit")),
+        "{:?}",
+        h.log.lines()
+    );
+
+    h.get("/api/v1/databases/main/export", &h.twin, &[]).await;
+    let hit = h.log.line_containing("Export cache: hit").await;
+    assert!(hit.contains("`main`"), "{hit}");
+    assert!(hit.contains("Index version 77"), "{hit}");
+}
+
+#[tokio::test]
+async fn an_eviction_logs_which_database_and_rule_set_went() {
+    let h = scanned_harness(SearchSettings {
+        export_cache_bytes: 1,
+        ..keeping(3)
+    })
+    .await;
+    h.update_with_file("a.dat", 1).await;
+    h.list("main", &h.kid).await;
+    h.list("main", &h.mid).await;
+    let line = h
+        .log
+        .line_containing("Export cache: evicted Export of")
+        .await;
+    assert!(line.contains("`main`"), "{line}");
+    assert!(line.contains("Rule set"), "{line}");
 }

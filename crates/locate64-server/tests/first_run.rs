@@ -107,7 +107,7 @@ fn options(data_dir: &Path, seed: Seed) -> ServerOptions {
 }
 
 async fn start(mut options: ServerOptions) -> Result<Running, StartError> {
-    let log = LogCapture::install();
+    let log = LogCapture::install_debug();
     // these tests talk plain HTTP (a resolved seed defaults to TLS)
     options.tls = locate64_server::Tls::Off;
     let server = Server::start(options).await?;
@@ -1017,4 +1017,33 @@ async fn a_seeded_root_can_opt_out_of_the_global_list() {
     let dbs = s.databases("pw").await;
     assert_eq!(entry(&dbs, "d")["roots"][0]["global_exclude"], false);
     assert_eq!(entry(&dbs, "d")["roots"][1]["global_exclude"], true);
+}
+
+#[tokio::test]
+async fn with_debug_the_setup_flow_logs_no_password_and_no_token_beyond_its_own_line() {
+    let state = tempfile::tempdir().unwrap();
+    let s = start(options(state.path(), Seed::default())).await.unwrap();
+    let token = setup_token(&s.log).expect("a setup token is logged");
+    assert_eq!(
+        s.set_admin_password("not-the-token", "wrong-pw")
+            .await
+            .status(),
+        403
+    );
+    assert_eq!(
+        s.set_admin_password(&token, "chosen-pw").await.status(),
+        204
+    );
+    assert_eq!(s.sign_in("chosen-pw").await.status(), 200);
+    s.log
+        .line_containing("`admin` signed in with password")
+        .await;
+
+    let lines = s.log.lines();
+    for secret in ["chosen-pw", "wrong-pw", "not-the-token"] {
+        assert!(!lines.iter().any(|l| l.contains(secret)), "{lines:#?}");
+    }
+    // the setup token is printed once, on the line made for it
+    let with_token = lines.iter().filter(|l| l.contains(&token)).count();
+    assert_eq!(with_token, 1, "{lines:#?}");
 }

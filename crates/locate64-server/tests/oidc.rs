@@ -176,7 +176,7 @@ async fn harness(opts: Opts) -> Harness {
         certificate,
     )
     .await;
-    let log = crate::test_log::LogCapture::install();
+    let log = crate::test_log::LogCapture::install_debug();
     let audit = Arc::new(Mutex::new(Vec::new()));
     let audit_sink = audit.clone();
     let server = Server::start_with_clock(
@@ -2028,4 +2028,24 @@ async fn a_user_disabled_between_the_callback_and_the_redeem_gets_no_token() {
     let r = h.redeem_code(&seen["code"], VERIFIER).await;
     assert_eq!(code_of(r).await, (400, "invalid_grant".into()));
     assert!(h.token_records().is_empty());
+}
+
+#[tokio::test]
+async fn with_debug_an_oidc_sign_in_logs_the_user_and_the_method_and_no_secret() {
+    let h = harness(Opts::default()).await;
+    let login = h.begin(None).await;
+    let r = h.finish(&login).await;
+    assert_eq!(r.status(), 200);
+    let session = session_cookie(&r).expect("a session cookie");
+    let session_secret = pair_of(&session).split_once('=').unwrap().1.to_string();
+
+    let line = h.log.line_containing("`alice` signed in").await;
+    assert!(line.contains("OIDC"), "{line}");
+    let lines = h.log.lines();
+    for secret in [SECRET, &session_secret, &login.code, &login.state] {
+        assert!(
+            !lines.iter().any(|l| l.contains(secret)),
+            "`{secret}` in {lines:#?}"
+        );
+    }
 }

@@ -38,6 +38,18 @@ use tokio::sync::watch;
 /// most this often (seconds).
 const CACHE_LOG_INTERVAL: u64 = 60;
 
+/// A debug event that is logged once, not on every request (see
+/// `AppState::first_seen`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Seen {
+    /// A User's Access report; the Guest's is one per Server process.
+    Access(String),
+    /// A User's first sign-in through the trusted header.
+    Header(String),
+    /// A Guest visitor, by the key the limits use for them.
+    Guest(String),
+}
+
 pub struct AppState {
     pub(crate) store: Store,
     pub(crate) data_dir: PathBuf,
@@ -55,6 +67,8 @@ pub struct AppState {
     before_stream_scan: Option<crate::SearchHook>,
     /// The one-time token that sets the Admin's password; present until used.
     setup_token: Mutex<Option<String>>,
+    /// Debug events already logged once per User or client (see `first_seen`).
+    seen: Mutex<std::collections::HashSet<Seen>>,
     audit: crate::AuditSink,
     throttles: crate::audit::Throttles,
     pub(crate) updates: crate::updates::Updates,
@@ -379,6 +393,7 @@ impl AppState {
             before_paged_scan: settings.before_paged_scan.clone(),
             before_stream_scan: settings.before_stream_scan.clone(),
             setup_token: Mutex::new(setup_token),
+            seen: Mutex::default(),
             updates: crate::updates::Updates::new(updates),
             events: crate::events::EventBus::new(&deployment.events),
             event_streams: Arc::default(),
@@ -561,6 +576,30 @@ impl AppState {
         &self.deployment.trusted_proxies
     }
 
+    /// Whether `key` is new: debug events that would otherwise repeat on
+    /// every request (a header sign-in, a Guest's visit) are logged on the
+    /// first. The set is dropped when it grows large, so a flood of keys
+    /// cannot use up memory; the worst effect is a repeated line.
+    pub(crate) fn first_seen(&self, key: Seen) -> bool {
+        const MAX_KEYS: usize = 4096;
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= MAX_KEYS {
+            seen.clear();
+        }
+        seen.insert(key)
+    }
+
+    /// Logs a successful sign-in at debug level, and starts the User's
+    /// access report over: the next request of the new session says which
+    /// Access rules applied (see `visibility_of`).
+    pub(crate) fn log_sign_in(&self, user: &str, method: &str) {
+        tracing::debug!("sign-in: `{user}` signed in with {method}");
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&Seen::Access(user.to_string()));
+    }
+
     pub(crate) fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -649,6 +688,51 @@ impl AppState {
             .filter(|(_, e)| e.visibility != Visibility::Hidden)
             .map(|(d, e)| (d, e.visibility))
             .collect())
+    }
+
+    /// On the first request of a User's session, logs at debug level which
+    /// Access rules and Rule set apply to each Database they can see. Called
+    /// for a request of the User (or the Guest) itself, with every Database
+    /// considered, not for the Databases one endpoint happens to ask about.
+    ///
+    /// Once per sign-in of a User (a new password or OIDC sign-in starts it
+    /// over). The Guest is one principal, so its Access line appears once
+    /// per Server process; the `Guest request from` line appears once per
+    /// visitor (see `Viewer`).
+    pub(crate) fn log_access(&self, username: &str) {
+        if !tracing::enabled!(tracing::Level::DEBUG)
+            || !self.first_seen(Seen::Access(username.to_string()))
+        {
+            return;
+        }
+        let Ok(names) = self.store.database_names() else {
+            return;
+        };
+        let Ok(effective) = effective_all(&self.store, username, &names) else {
+            return;
+        };
+        let admin = self.store.is_admin(username).unwrap_or(false);
+        let who = if username == crate::store::GUEST {
+            "Guest".to_string()
+        } else {
+            format!("`{username}`")
+        };
+        let mut seen: Vec<_> = effective
+            .iter()
+            .filter(|(_, e)| e.visibility != Visibility::Hidden)
+            .collect();
+        seen.sort_by(|a, b| a.0.cmp(b.0));
+        for (database, e) in &seen {
+            let what = if admin {
+                "the whole Database (Admin, no Access rules)".to_string()
+            } else {
+                e.describe()
+            };
+            tracing::debug!("Access: {who}, Database `{database}`: {what}");
+        }
+        if seen.is_empty() {
+            tracing::debug!("Access: {who}: no Database visible");
+        }
     }
 
     /// The Databases as `username` sees them (hidden ones omitted, the rest
@@ -920,6 +1004,7 @@ async fn sign_in(
     };
     app.sign_in_limiter.succeeded(attempt);
     let cookie = start_session(&app, &username, now)?;
+    app.log_sign_in(&username, "password");
     app.audit_record(
         app.new_record(
             Actor::User(username.clone()),

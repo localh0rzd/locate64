@@ -7,6 +7,9 @@ use crate::{ServerOptions, Tls};
 /// Logged before anything that can fail on them.
 pub(crate) fn log_settings(options: &ServerOptions) {
     let sources = &options.sources;
+    for line in &sources.layers {
+        tracing::debug!("{line}");
+    }
     tracing::info!(
         "Server data directory: {}{}",
         options.data_dir.display(),

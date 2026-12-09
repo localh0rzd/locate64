@@ -6,7 +6,9 @@ use crate::events::EventKind;
 use crate::schedule::Schedule;
 use crate::store::{PathProblem, StoredDatabase, Trigger, UpdateOutcome, UpdateRecord};
 use crate::{TickHook, UpdateHook, UpdateSettings};
-use locate64_core::{UpdateError, UpdateOptions, UpdatePhase, UpdateProgress, update_with};
+use locate64_core::{
+    RootProgress, UpdateError, UpdateOptions, UpdatePhase, UpdateProgress, update_with,
+};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -161,6 +163,9 @@ struct Planned {
     text: String,
     schedule: Schedule,
     next_due: u64,
+    /// Whether the debug line saying it is not due has been logged for
+    /// `next_due`, so a tick that changes nothing says nothing.
+    not_due_logged: bool,
 }
 
 pub struct Updates {
@@ -273,6 +278,7 @@ impl Updates {
                         text: text.clone(),
                         schedule,
                         next_due,
+                        not_due_logged: false,
                     },
                 );
             }
@@ -286,12 +292,30 @@ impl Updates {
         let mut due = Vec::new();
         planned.retain(|name, p| {
             if p.next_due > now {
+                if !std::mem::replace(&mut p.not_due_logged, true) {
+                    let t = locate64_core::civil_from_unix(p.next_due as i64);
+                    tracing::debug!(
+                        "scheduler: `{name}` not due (schedule `{}`, next at {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC)",
+                        p.text,
+                        t.year,
+                        t.month,
+                        t.day,
+                        t.hour,
+                        t.minute,
+                        t.second
+                    );
+                }
                 return true;
             }
+            tracing::debug!(
+                "scheduler: `{name}` is due (schedule `{}`)",
+                p.text
+            );
             due.push(name.clone());
             match p.schedule.next_after(now) {
                 Some(next) => {
                     p.next_due = next;
+                    p.not_due_logged = false;
                     true
                 }
                 None => false,
@@ -424,7 +448,18 @@ impl AppState {
     fn log_scheduled_outcome(&self, name: &str, result: Result<Phase, TriggerError>) {
         match result {
             Ok(_) | Err(TriggerError::UnknownDatabase) => {}
-            Err(TriggerError::Reserved(_)) => {
+            Err(TriggerError::Reserved(phase)) => {
+                // the info line says it is in progress; the debug line adds
+                // the reasons that line does not give
+                match phase {
+                    Phase::Queued | Phase::Running => {}
+                    Phase::Finishing => tracing::debug!(
+                        "scheduler: `{name}` not started: its previous update is being recorded"
+                    ),
+                    Phase::Busy => tracing::debug!(
+                        "scheduler: `{name}` not started: an Admin is creating or deleting it"
+                    ),
+                }
                 tracing::info!("scheduled update of `{name}` skipped: one is already in progress")
             }
             Err(TriggerError::Store(e)) => {
@@ -651,10 +686,31 @@ fn scan(app: &AppState, name: &str, cancel: &AtomicBool) -> Result<(UpdateOutcom
         app.events
             .publish_detail(name, detail_json(p, previous_entries));
     };
+    // Roots are scanned on rayon's threads, which carry no subscriber of
+    // their own: the events go to the one of this thread.
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let root_sink = |p: RootProgress<'_>| {
+        tracing::dispatcher::with_default(&dispatch, || match p {
+            RootProgress::Started { published_path } => {
+                tracing::debug!("update of `{name}`: Root {published_path} started")
+            }
+            RootProgress::Finished {
+                published_path,
+                entries,
+                elapsed,
+            } => tracing::debug!(
+                "update of `{name}`: Root {published_path} finished: {entries} Entries, {} ms",
+                elapsed.as_millis()
+            ),
+        })
+    };
     let written = update_with(
         &def,
         app.data_dir(),
-        &UpdateOptions::default().progress(&sink).cancel(cancel),
+        &UpdateOptions::default()
+            .progress(&sink)
+            .roots(&root_sink)
+            .cancel(cancel),
     );
     // too late to stop: a later stop request is `not_running`
     app.updates.stops.lock().unwrap().remove(name);

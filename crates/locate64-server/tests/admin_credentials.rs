@@ -35,7 +35,7 @@ impl Harness {
         std::fs::write(&sample, common::bytes_of(common::sample_tree(), None)).unwrap();
         let state = tempfile::tempdir().unwrap();
         let audit = Arc::new(Mutex::new(Vec::new()));
-        let log = crate::test_log::LogCapture::install();
+        let log = crate::test_log::LogCapture::install_debug();
         let audit_sink = audit.clone();
         let clock = Arc::new(ManualClock::new(1_800_000_000));
         let server = Server::start_with_clock(
@@ -455,4 +455,15 @@ async fn a_failed_redemption_is_audited_once_a_minute_without_the_link() {
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].outcome, Outcome::Failure);
     assert!(!h.everything_logged().contains("secret-guess"));
+}
+
+#[tokio::test]
+async fn with_debug_a_sign_in_link_logs_the_user_and_the_method_but_not_the_link() {
+    let h = Harness::start().await;
+    let link = h.make_link("kid").await;
+    assert!(h.redeem(&link).await.status().is_redirection());
+    let line = h.log.line_containing("`kid` signed in").await;
+    assert!(line.contains("sign-in link"), "{line}");
+    let token = link.rsplit(['/', '=']).next().unwrap().to_string();
+    assert!(!h.everything_logged().contains(&token));
 }

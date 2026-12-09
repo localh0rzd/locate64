@@ -20,6 +20,19 @@ pub struct Verbosity {
     pub quiet: bool,
 }
 
+impl Verbosity {
+    /// The flag given and the level it sets, when there is one: `-q` beats
+    /// `-v`, and more than `-vv` is `-vv`. The one place the flags are read.
+    fn flag(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Verbosity { quiet: true, .. } => Some(("-q", "warn")),
+            Verbosity { verbose: 0, .. } => None,
+            Verbosity { verbose: 1, .. } => Some(("-v", "debug")),
+            _ => Some(("-vv", "trace")),
+        }
+    }
+}
+
 /// The target prefix of our own crates.
 const OURS: &str = "locate64";
 
@@ -30,15 +43,14 @@ const OURS: &str = "locate64";
 /// names them. A bare level is such a choice for our crates alone, so `debug`
 /// means `off,locate64=debug`.
 pub fn filter(verbosity: Verbosity, configured: Option<&str>) -> Result<EnvFilter, Failure> {
-    let directive = match (verbosity, configured) {
-        (Verbosity { quiet: true, .. }, _) => format!("off,{OURS}=warn"),
-        (Verbosity { verbose: 0, .. }, Some(text)) if is_level(text) => {
+    let directive = match (verbosity.flag(), configured) {
+        (Some((_, "trace")), _) => "trace".to_string(),
+        (Some((_, level)), _) => format!("off,{OURS}={level}"),
+        (None, Some(text)) if is_level(text) => {
             format!("off,{OURS}={}", text.to_ascii_lowercase())
         }
-        (Verbosity { verbose: 0, .. }, Some(text)) => text.to_string(),
-        (Verbosity { verbose: 0, .. }, None) => format!("off,{OURS}=info"),
-        (Verbosity { verbose: 1, .. }, _) => format!("off,{OURS}=debug"),
-        _ => "trace".to_string(),
+        (None, Some(text)) => text.to_string(),
+        (None, None) => format!("off,{OURS}=info"),
     };
     EnvFilter::try_new(&directive).map_err(|e| {
         Failure(format!(
@@ -146,6 +158,15 @@ impl<'a> MakeWriter<'a> for FileLog {
             path: self.0.clone(),
             text: Vec::new(),
         }
+    }
+}
+
+/// Adds the `-v`, `-vv` or `-q` flag the Server was started with to the
+/// debug line of its `log_level` setting. Call before [`init`], whose
+/// `log filter` event follows the settings' lines.
+pub fn note_flags(sources: &mut locate64_server::SettingSources, verbosity: Verbosity) {
+    if let Some((flag, level)) = verbosity.flag() {
+        sources.add_flag_layer("log_level", flag, level);
     }
 }
 
@@ -403,5 +424,35 @@ from us
         assert!(lines[0].ends_with("Z first"), "{text}");
         assert!(lines[1].ends_with("Z second"), "{text}");
         assert_eq!(lines[0].find('Z'), Some(19), "{text}");
+    }
+
+    #[test]
+    fn a_verbosity_flag_is_the_last_layer_of_the_log_level_line() {
+        let env = |k: &str| (k == "LOCATE64_LOG").then(|| "info".to_string());
+        let sources = |verbosity| {
+            let mut options = locate64_server::ServerOptions::resolve(None, &env).unwrap();
+            note_flags(&mut options.sources, verbosity);
+            options
+                .sources
+                .layers
+                .into_iter()
+                .find(|l| l.starts_with("log_level: "))
+                .unwrap()
+        };
+        let verbose = |verbose| Verbosity {
+            verbose,
+            quiet: false,
+        };
+        assert_eq!(
+            sources(verbose(1)),
+            "log_level: default info, seed file unset, LOCATE64_LOG info, -v → debug"
+        );
+        assert!(sources(verbose(2)).ends_with(", -vv → trace"));
+        let quiet = Verbosity {
+            verbose: 0,
+            quiet: true,
+        };
+        assert!(sources(quiet).ends_with(", -q → warn"));
+        assert!(sources(verbose(0)).ends_with("LOCATE64_LOG info → info"));
     }
 }

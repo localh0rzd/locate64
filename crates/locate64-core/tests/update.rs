@@ -1120,3 +1120,43 @@ mod runtime_files {
         ));
     }
 }
+
+#[test]
+fn each_root_reports_its_start_and_finish_with_entries_and_elapsed_time_on_the_clock() {
+    use locate64_core::{RootProgress, UpdateOptions, update_with};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+    let s = setup();
+    fs::write(s.tree.path().join("a.txt"), b"1").unwrap();
+    let config = Config::parse(&toml_for(s.tree.path(), Some("/r"), &[], true)).unwrap();
+    let events = Mutex::new(Vec::new());
+    let sink = |p: RootProgress<'_>| {
+        events.lock().unwrap().push(match p {
+            RootProgress::Started { published_path } => format!("start {published_path}"),
+            RootProgress::Finished {
+                published_path,
+                entries,
+                elapsed,
+            } => format!("finish {published_path} {entries} {}", elapsed.as_secs()),
+        });
+    };
+    // the clock moves one second each time it is read
+    let ticks = AtomicU64::new(0);
+    let clock = || Duration::from_secs(ticks.fetch_add(1, Ordering::Relaxed));
+    update_with(
+        config.database("test").unwrap(),
+        s.data.path(),
+        &UpdateOptions::default().roots(&sink).clock(&clock),
+    )
+    .unwrap();
+    let events = events.into_inner().unwrap();
+    assert_eq!(events[0], "start /r");
+    let finish = &events[1];
+    assert!(finish.starts_with("finish /r 2 "), "{finish}");
+    assert!(
+        finish.rsplit(' ').next().unwrap().parse::<u64>().unwrap() >= 1,
+        "{finish}"
+    );
+    assert_eq!(events.len(), 2);
+}

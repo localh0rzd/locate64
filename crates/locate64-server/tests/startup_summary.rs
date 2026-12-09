@@ -19,7 +19,7 @@ fn vars(pairs: &[(&str, String)]) -> impl Fn(&str) -> Option<String> + use<> {
 /// Starts a Server on `options` and returns the lines it logged. A start that
 /// fails after the summary (a missing certificate) still has its lines.
 async fn summary(options: Result<ServerOptions, StartError>) -> Vec<String> {
-    let log = LogCapture::install();
+    let log = LogCapture::install_debug();
     let started = tokio::time::timeout(Duration::from_secs(20), Server::start(options.unwrap()))
         .await
         .expect("start returned");
@@ -368,4 +368,43 @@ async fn schedules_guest_access_and_databases_report_what_is_stored_not_only_the
         scan.display()
     );
     assert!(has(&lines, &want), "{lines:?}");
+}
+
+#[tokio::test]
+async fn with_debug_each_setting_is_logged_layer_by_layer() {
+    let state = tempfile::tempdir().unwrap();
+    let env = vars(&[
+        ("LOCATE64_BIND", "127.0.0.1:0".into()),
+        ("LOCATE64_TLS", "off".into()),
+        ("LOCATE64_ADMIN_PASSWORD", "sekrit-admin-pw".into()),
+    ]);
+    let file = Path::new("seed.toml");
+    let lines = summary(ServerOptions::resolve_from(
+        Some((file, "bind = \"0.0.0.0:26464\"\nmax_hits = 500\n")),
+        &env,
+        Some((
+            state.path().to_path_buf(),
+            SettingSource::Flag("--data-dir".into()),
+        )),
+    ))
+    .await;
+    let default_dir = locate64_core::default_data_dir().unwrap().join("server");
+    for want in [
+        "bind: default 127.0.0.1:26464, seed file 0.0.0.0:26464, LOCATE64_BIND 127.0.0.1:0 → 127.0.0.1:0".to_string(),
+        "max_hits: default 1000000, seed file 500, LOCATE64_MAX_HITS unset → 500".to_string(),
+        "max_stored_hits: default 2000000, seed file unset, LOCATE64_MAX_STORED_HITS unset → 2000000".to_string(),
+        "admin_password: seed file unset, LOCATE64_ADMIN_PASSWORD set → set".to_string(),
+        format!(
+            "data_dir: default {}, seed file unset, LOCATE64_DATA_DIR unset, --data-dir {} → {}",
+            default_dir.display(),
+            state.path().display(),
+            state.path().display()
+        ),
+    ] {
+        assert!(has(&lines, &want), "missing `{want}` in {lines:#?}");
+    }
+    assert!(
+        !lines.iter().any(|l| l.contains("sekrit-admin-pw")),
+        "{lines:#?}"
+    );
 }

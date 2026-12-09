@@ -70,6 +70,22 @@ pub struct UpdateProgress {
 
 /// Where snapshots go. Called from scan threads.
 pub type ProgressSink<'a> = &'a (dyn Fn(&UpdateProgress) + Sync);
+
+/// One Root of an Update starting or finishing its scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootProgress<'a> {
+    /// The scan of the Root with this Published path began.
+    Started { published_path: &'a str },
+    /// The scan of the Root ended with this many Entries.
+    Finished {
+        published_path: &'a str,
+        entries: usize,
+        elapsed: Duration,
+    },
+}
+
+/// Where [`RootProgress`] goes. Called from scan threads.
+pub type RootSink<'a> = &'a (dyn Fn(RootProgress<'_>) + Sync);
 /// Time since some fixed point; injectable so throttling is testable.
 ///
 /// Why this shape: core builds for wasm32, where `Instant::now` panics, so
@@ -84,7 +100,7 @@ pub(crate) use tracker::Tracker;
 
 #[cfg(feature = "native")]
 mod tracker {
-    use super::{ProgressSink, UpdateClock, UpdatePhase, UpdateProgress};
+    use super::{ProgressSink, RootProgress, RootSink, UpdateClock, UpdatePhase, UpdateProgress};
     use crate::index::{Entry, EntryKind};
     use crate::scanner::PathError;
     use std::sync::Mutex;
@@ -109,6 +125,7 @@ mod tracker {
         recent: Mutex<String>,
         /// Serialises snapshot + sink call so snapshots arrive in order.
         gate: Mutex<()>,
+        roots: Option<RootSink<'a>>,
     }
 
     impl<'a> Tracker<'a> {
@@ -132,6 +149,18 @@ mod tracker {
                 last_ms: AtomicU64::new(0),
                 recent: Mutex::new(String::new()),
                 gate: Mutex::new(()),
+                roots: None,
+            }
+        }
+
+        pub(crate) fn with_root_sink(mut self, roots: Option<RootSink<'a>>) -> Self {
+            self.roots = roots;
+            self
+        }
+
+        pub(crate) fn root_progress(&self, progress: RootProgress<'_>) {
+            if let Some(roots) = self.roots {
+                roots(progress);
             }
         }
 
@@ -163,7 +192,7 @@ mod tracker {
                 .any(|c| c.load(Ordering::Relaxed))
         }
 
-        fn now_ms(&self) -> u64 {
+        pub(crate) fn now_ms(&self) -> u64 {
             let d = match self.clock {
                 Some(c) => c(),
                 None => self.t0.elapsed(),

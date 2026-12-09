@@ -14,6 +14,7 @@ struct Harness {
     http: reqwest::Client,
     base: String,
     admin: String,
+    log: crate::test_log::LogCapture,
 }
 
 fn write_index(dir: &Path, name: &str, entries: Vec<locate64_core::Entry>) -> std::path::PathBuf {
@@ -77,6 +78,7 @@ async fn harness_searching(
 ) -> Harness {
     let fixtures = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
+    let log = crate::test_log::LogCapture::install_debug();
     let seed = seed_with(users, fixtures.path());
     let server = Server::start(ServerOptions {
         search,
@@ -94,6 +96,7 @@ async fn harness_searching(
         http,
         base,
         admin,
+        log,
     }
 }
 
@@ -1097,4 +1100,95 @@ async fn own_effective_rules_leave_out_hidden_databases_and_denies_outside_the_a
     assert_eq!((hidden_status, unknown_status), (400, 400));
     assert_eq!(hidden["code"], "unknown_database");
     assert_eq!(hidden["code"], unknown["code"]);
+}
+
+#[tokio::test]
+async fn with_debug_a_users_first_request_logs_the_access_rules_and_rule_set_once() {
+    let h = harness_seeded(|_| seeded_kid()).await;
+    let kid = support::api_token_for(&h.http, &h.base, "kid", "kid-pw", "t").await;
+    h.search(&kid, "bin").await;
+    let line = h.log.line_containing("Access: `kid`").await;
+    assert!(line.contains("`main`"), "{line}");
+    assert!(line.contains("allow /r/pub (metadata)"), "{line}");
+    assert!(line.contains("deny /r/pub/secret"), "{line}");
+    assert!(line.contains("Rule set "), "{line}");
+    // `other` has no rule for kid, so it is hidden and not mentioned
+    assert!(!line.contains("other"), "{line}");
+
+    h.search(&kid, "bin").await;
+    let count = || {
+        h.log
+            .lines()
+            .iter()
+            .filter(|l| l.contains("Access: `kid`"))
+            .count()
+    };
+    assert_eq!(count(), 1, "{:#?}", h.log.lines());
+
+    // the Admin sees every Database whole
+    h.search(&h.admin, "bin").await;
+    let admin = h
+        .log
+        .line_containing("Access: `admin`, Database `main`")
+        .await;
+    assert!(admin.contains("whole"), "{admin}");
+}
+
+#[tokio::test]
+async fn the_access_report_covers_every_visible_database_whichever_endpoint_comes_first() {
+    use locate64_server::{Effect, Permission, SeedRule, SeedUser};
+    let rule = |database: &str| SeedRule {
+        database: database.into(),
+        path: None,
+        effect: Effect::Allow,
+        permission: Permission::Metadata,
+    };
+    let h = harness_seeded(|_| {
+        vec![SeedUser {
+            name: "wide".into(),
+            password: Some("wide-pw".into()),
+            disabled: None,
+            rules: Some(vec![rule("main"), rule("other")]),
+        }]
+    })
+    .await;
+    let wide = support::api_token_for(&h.http, &h.base, "wide", "wide-pw", "t").await;
+    // a search that asks about one Database only
+    let (status, _) = h
+        .send(
+            Method::POST,
+            "/api/v1/search",
+            &wide,
+            Some(json!({"query": "db:main bin"})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let main = h
+        .log
+        .line_containing("Access: `wide`, Database `main`")
+        .await;
+    let other = h
+        .log
+        .line_containing("Access: `wide`, Database `other`")
+        .await;
+    // a whole-Database grant says which rule applies
+    assert!(main.contains("allow / (metadata)"), "{main}");
+    assert!(other.contains("allow / (metadata)"), "{other}");
+    assert!(main.contains("no Rule set"), "{main}");
+    // the Admin has no Access rules
+    h.search(&h.admin, "bin").await;
+    let admin = h
+        .log
+        .line_containing("Access: `admin`, Database `other`")
+        .await;
+    assert!(admin.contains("Admin, no Access rules"), "{admin}");
+}
+
+#[tokio::test]
+async fn a_user_who_sees_no_database_still_gets_an_access_line() {
+    let h = harness().await;
+    let nobody = h.create_user("nobody").await;
+    h.search(&nobody, "bin").await;
+    let line = h.log.line_containing("Access: `nobody`").await;
+    assert!(line.contains("no Database visible"), "{line}");
 }
