@@ -706,6 +706,7 @@ pub fn render(
     ui.set_status_streaming(status.streaming.into());
     ui.set_new_above_text(new_above_text(view.new_above).into());
     ui.set_streaming(view.streaming.is_some());
+    ui.set_searching(view.searching);
     ui.set_view_mode(kind_of(view.view_mode));
     ui.set_suggestions(strings(view.suggestions.iter().map(String::as_str)));
     ui.set_history_open(view.history.is_some());

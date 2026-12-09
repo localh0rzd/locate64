@@ -678,6 +678,49 @@ describe.skipIf(!built)("the search window is laid out like the desktop", () => 
   });
 });
 
+describe.skipIf(!built)("a running search shows busy feedback after a short delay", () => {
+  const spinner = () => within(document.querySelector<HTMLElement>(".status-bar")!).queryByText("Searching\u2026");
+
+  it("dims the Hits and shows a spinner in the status bar after 150 ms, and removes both when the search ends", async () => {
+    const { runTimers } = await open();
+    await fireEvent.input(screen.getByLabelText("Search files\u2026"), { target: { value: "beach" } });
+    // the debounce has not fired: the search is pending
+    expect(spinner()).toBeNull();
+    await waitFor(() => expect(spinner()).not.toBeNull(), { timeout: 1000 });
+    expect(document.querySelector(".status-bar [aria-hidden=true].spinner")).not.toBeNull();
+    expect(document.querySelector(".main.busy")).not.toBeNull();
+    await runTimers();
+    await waitFor(() => screen.getByText("Beach.jpg", { exact: false }));
+    await waitFor(() => expect(spinner()).toBeNull());
+    expect(document.querySelector(".main.busy")).toBeNull();
+  });
+
+  it("shows nothing for a search that answers within the delay", async () => {
+    const { runTimers } = await open();
+    await fireEvent.input(screen.getByLabelText("Search files\u2026"), { target: { value: "beach" } });
+    expect(spinner()).toBeNull();
+    await runTimers();
+    expect(spinner()).toBeNull();
+    await waitFor(() => screen.getByText("Beach.jpg", { exact: false }));
+    expect(spinner()).toBeNull();
+    expect(document.querySelector(".main.busy")).toBeNull();
+    await new Promise((r) => setTimeout(r, 250));
+    expect(spinner()).toBeNull();
+    expect(document.querySelector(".main.busy")).toBeNull();
+  });
+
+  it("still shows the spinner 150 ms after the search began when new views keep arriving meanwhile", async () => {
+    const { notice } = await open();
+    await fireEvent.input(screen.getByLabelText("Search files\u2026"), { target: { value: "beach" } });
+    // a stream's batches: a new view every 80 ms, searching stays true
+    for (const text of ["a", "b", "c"]) {
+      await new Promise((r) => setTimeout(r, 80));
+      await notice(text);
+    }
+    expect(spinner()).not.toBeNull();
+  });
+});
+
 describe.skipIf(!built)("a Hit whose content is not allowed has a locked Preview", () => {
   async function previewed(...args: Parameters<typeof open>) {
     const opened = await searched(...args);

@@ -668,6 +668,16 @@ export component MainWindow inherits Window {
     in property <string> status-streaming;
     /// A stream is running: the Cancel button shows.
     in property <bool> streaming;
+    /// A search is under way (`ViewState::searching`); `busy` follows it after 150 ms.
+    in property <bool> searching;
+    /// The search has lasted 150 ms: the Hits are dimmed and the status bar shows a spinner.
+    out property <bool> busy;
+    busy-timer := Timer {
+        interval: 150ms;
+        running: root.searching;
+        triggered => { root.busy = true; }
+    }
+    changed searching => { if !root.searching { root.busy = false; } }
     /// Height of one list row; the host's single source for it.
     in property <length> row-height: 22px;
     /// Height of the History dropdown.
@@ -1577,6 +1587,7 @@ export component MainWindow inherits Window {
                     }
                     // Thumbnails view: a grid of tiles (OS icons from desktop-integration/06, content thumbnails from content-access/14).
                     if root.view-mode == ViewKind.thumbnails && !root.show-message && !root.show-start : ListView {
+                        opacity: root.busy ? 0.5 : 1;
                         // The ListView owns its scroll position; the host only reads it.
                         // (A two-way binding to a root property kept an offset the new rows
                         // no longer reach, after the grid shrank or was recreated.)
@@ -1680,6 +1691,7 @@ export component MainWindow inherits Window {
                         }
                     }
                     if !root.show-message && !root.show-start && root.view-mode != ViewKind.thumbnails : ListView {
+                        opacity: root.busy ? 0.5 : 1;
                         content-y <=> root.list-content-y;
                         init => { root.scrolled(-self.content-y, self.visible-height); }
                         changed content-y => { root.scrolled(-self.content-y, self.visible-height); }
@@ -1955,6 +1967,25 @@ export component MainWindow inherits Window {
                     font-size: 12px;
                     color: Pal.muted;
                     vertical-alignment: center;
+                }
+                if root.busy : Path {
+                    // A spinner: three quarters of a ring, turning once every 800 ms.
+                    property <angle> start: 360deg * Math.mod(animation-tick() / 800ms, 1);
+                    width: 12px;
+                    height: 12px;
+                    viewbox-width: 12;
+                    viewbox-height: 12;
+                    stroke: Pal.muted;
+                    stroke-width: 2px;
+                    MoveTo { x: 6 + 5 * Math.cos(parent.start); y: 6 + 5 * Math.sin(parent.start); }
+                    ArcTo {
+                        radius-x: 5;
+                        radius-y: 5;
+                        x: 6 + 5 * Math.cos(parent.start + 270deg);
+                        y: 6 + 5 * Math.sin(parent.start + 270deg);
+                        large-arc: true;
+                        sweep: true;
+                    }
                 }
                 if root.streaming : Text { text: root.status-streaming; font-size: 12px; color: Pal.muted; vertical-alignment: center; }
                 if root.streaming : Rectangle {

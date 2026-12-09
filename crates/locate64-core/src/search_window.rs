@@ -1764,6 +1764,11 @@ pub struct ViewState {
     /// Search time of the current search: the slowest Source's own search,
     /// excluding the typing debounce and Server pause. Once reported.
     pub elapsed_ms: Option<u64>,
+    /// A search is under way: from the keystroke or chip change (debounce
+    /// included) until every checked Source has answered, failed or been
+    /// cancelled; a stream counts until its last Hit. `false` in the Start
+    /// panel. Hosts dim the Hits and show a spinner once it has lasted ~150 ms.
+    pub searching: bool,
     /// `true` once the current search has answered and its result is not
     /// capped; `false` while pending, in the Start panel, or when capped.
     pub complete: bool,
@@ -3918,7 +3923,9 @@ impl SearchWindow {
                 })
             })
             .flatten();
+        let searching = !start && self.searching();
         ViewState {
+            searching,
             streaming,
             scroll_top,
             new_above: self.new_above,
@@ -4923,6 +4930,18 @@ impl SearchWindow {
                 .sources
                 .iter()
                 .any(|s| s.in_flight_generation.is_some() || s.local_in_flight)
+    }
+
+    /// A search for the current Query is under way: a Server search is waiting
+    /// or running, or a local search is still in its debounce or running.
+    /// Counts from the keystroke (debounce included) to the last answer, the
+    /// end of a stream, a failure or a cancel. The caller excludes the Start panel.
+    fn searching(&self) -> bool {
+        self.pending()
+            || (!self.local_started
+                && self
+                    .active(SearchPath::Local)
+                    .any(|(_, s)| s.searched_for_generation != Some(self.generation)))
     }
 
     /// Abandons a Source's search: the running one is cancelled (a late answer

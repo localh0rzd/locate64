@@ -194,6 +194,8 @@ export interface ViewState {
   elapsed_text: string | null;
   /** The size the Server's thumbnail endpoint is asked for (128, 256 or 512), in Thumbnails view. */
   thumbnail_bucket: number | null;
+  /** A search is under way (the keystroke to the last answer); the page shows it after ~150 ms. */
+  searching: boolean;
   complete: boolean;
   query_error: Message | null;
   notice: Message | null;

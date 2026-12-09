@@ -36,6 +36,20 @@
     admin?: boolean;
   } = $props();
 
+  // Busy feedback: a search that lasts BUSY_DELAY_MS dims the Hits and shows a spinner; a fast one shows nothing.
+  const BUSY_DELAY_MS = 150;
+  let busy = $state(false);
+  // Only the flag: every new view object must not restart the timer.
+  const searching = $derived(view.searching);
+  $effect(() => {
+    if (!searching) {
+      busy = false;
+      return;
+    }
+    const timer = setTimeout(() => (busy = true), BUSY_DELAY_MS);
+    return () => clearTimeout(timer);
+  });
+
   const send = (e: Parameters<Host["send"]>[0]) => host.send(e);
   let queryBar: ReturnType<typeof QueryBar> | undefined = $state();
   let results: ReturnType<typeof Results> | undefined = $state();
@@ -150,7 +164,7 @@
   <Chips chips={view.chips} filterMenu={view.filter_menu} notice={view.chip_notice} {send} />
   <div class="body">
     {#if !view.phone && !view.sidebar.collapsed}<Sidebar bind:this={sidebar} {view} {send} />{/if}
-    <main class="main">
+    <main class="main" class:busy>
       {#if view.header?.guest}
         <p class="guest-note">{t("ui-guest-note")} <button type="button" class="link" onclick={() => send({ UserMenuItemChosen: { item: "SignIn", server: null } })}>{t("ui-SignIn")}</button></p>
       {/if}
@@ -163,7 +177,7 @@
     {#if !view.phone && view.preview_open}{@render preview()}{/if}
   </div>
   <ActionBar {view} {send} />
-  <StatusBar {view} {send} />
+  <StatusBar {view} {send} {busy} />
   </div>
   {#if view.phone && view.sheet === "Sources"}
     <Sheet bind:this={sheet} label={t("ui-sources")} onclose={() => send({ SheetClosed: "Sources" })}>

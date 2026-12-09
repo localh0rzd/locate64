@@ -20,6 +20,21 @@ impl Platform for Headless {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
         Ok(MinimalSoftwareWindow::new(Default::default()))
     }
+
+    /// Slint's timers read this: a test moves it with `advance`.
+    fn duration_since_start(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(NOW_MS.get())
+    }
+}
+
+thread_local! {
+    static NOW_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Moves the window's time and runs the timers that fall due.
+fn advance(ms: u64) {
+    NOW_MS.set(NOW_MS.get() + ms);
+    slint::platform::update_timers_and_animations();
 }
 
 fn main_window() -> MainWindow {
@@ -903,5 +918,53 @@ mod hints {
             render_saved(&ui, list, Vec::new());
             assert_eq!(ui.get_hint(), "");
         }
+    }
+}
+
+/// Busy feedback (web-ui-polish/03): a search that lasts 150 ms dims the Hits and shows the spinner.
+mod busy {
+    use super::*;
+
+    #[test]
+    fn a_search_that_lasts_150_ms_shows_busy_and_its_end_clears_it() {
+        let ui = main_window();
+        assert!(!ui.get_busy());
+        ui.set_searching(true);
+        advance(0); // the event loop notices the new state
+        advance(149);
+        assert!(!ui.get_busy(), "a fast search shows nothing yet");
+        advance(2);
+        assert!(ui.get_busy());
+        ui.set_searching(false);
+        advance(0);
+        assert!(!ui.get_busy());
+    }
+
+    #[test]
+    fn a_search_that_ends_within_the_delay_never_shows_busy() {
+        let ui = main_window();
+        ui.set_searching(true);
+        advance(0);
+        advance(100);
+        ui.set_searching(false);
+        advance(300);
+        assert!(!ui.get_busy());
+    }
+
+    #[test]
+    fn a_new_search_starts_the_delay_again() {
+        let ui = main_window();
+        ui.set_searching(true);
+        advance(0);
+        advance(200);
+        ui.set_searching(false);
+        advance(0);
+        assert!(!ui.get_busy());
+        ui.set_searching(true);
+        advance(0);
+        advance(100);
+        assert!(!ui.get_busy(), "the delay counts from the new search");
+        advance(60);
+        assert!(ui.get_busy());
     }
 }

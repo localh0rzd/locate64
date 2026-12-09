@@ -163,6 +163,10 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 .status-bar { display: flex; flex: none; gap: 16px; align-items: center; padding: 4px 16px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; height: var(--status-h); box-sizing: border-box; overflow: hidden; flex-wrap: nowrap; white-space: nowrap; }
 /* the Cancel button must not make the bar taller, on the phone either */
 .status-bar button.small { min-height: 0; height: 20px; padding-block: 0; }
+.status-bar > .spinner { flex: none; width: 12px; height: 12px; min-width: 12px; box-sizing: border-box; border: 2px solid var(--line); border-top-color: var(--muted); border-radius: 50%; animation: spin 0.8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .status-bar > .spinner { animation-duration: 3s; } }
+.main.busy .results { opacity: 0.5; }
 .status-bar .warning { color: var(--warn); }
 .status-bar > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 

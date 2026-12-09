@@ -2076,3 +2076,107 @@ fn the_web_row_has_no_sync_line_even_while_it_syncs_locally() {
     w.send(Ev::SyncFailed { source: srv() });
     assert_eq!(row_of(&w, &srv()).sync_line, None);
 }
+
+// -- searching flag (web-ui-polish/03) --
+
+#[test]
+fn searching_is_false_in_the_start_panel_and_true_from_the_keystroke_until_the_answer() {
+    let index = fixture();
+    let mut w = window();
+    assert!(!w.view().searching);
+    let (g, _) = type_text(&mut w, "report");
+    assert!(w.view().searching, "debounce included");
+    w.send(Ev::DebounceElapsed { generation: g });
+    assert!(w.view().searching, "search running");
+    w.send(Ev::LocalHitsReceived {
+        generation: g,
+        capped: false,
+        source: home(),
+        hits: run(&index, "report"),
+    });
+    assert!(!w.view().searching);
+    w.send(Ev::QueryChanged(String::new()));
+    assert!(!w.view().searching, "back in the Start panel");
+}
+
+#[test]
+fn searching_stays_until_both_sources_have_answered() {
+    let index = fixture();
+    let mut w = mixed();
+    let (g, _) = type_text(&mut w, "report");
+    w.send(Ev::DebounceElapsed { generation: g });
+    w.send(Ev::LocalHitsReceived {
+        generation: g,
+        capped: false,
+        source: home(),
+        hits: run(&index, "report"),
+    });
+    assert!(w.view().searching, "Server pause still scheduled");
+    w.send(Ev::ServerPauseElapsed { generation: g });
+    assert!(w.view().searching, "Server search running");
+    w.send(page(g, 0, run(&index, "report"), false));
+    assert!(w.view().searching, "pages arrived, search not finished");
+    w.send(Ev::ServerSearchFinished {
+        generation: g,
+        source: srv(),
+    });
+    assert!(!w.view().searching);
+}
+
+#[test]
+fn searching_ends_when_the_server_search_fails() {
+    let mut w = SearchWindow::new(
+        vec![Source::server("srv", "Work", "media")],
+        Platform::default(),
+    );
+    w.send(Ev::QueryChanged("report".into()));
+    w.send(Ev::EnterPressed);
+    assert!(w.view().searching);
+    w.send(Ev::ServerSearchFailed {
+        generation: 1,
+        source: srv(),
+    });
+    assert!(!w.view().searching);
+}
+
+#[test]
+fn searching_lasts_through_a_streams_hits_and_ends_at_its_finish() {
+    let (mut w, g) = streaming_window();
+    w.send(Ev::StreamBatchReceived {
+        generation: g,
+        source: srv(),
+        hits: run(&fixture(), "report"),
+    });
+    assert!(w.view().searching, "Hits received, stream still running");
+    w.send(Ev::StreamTrailerReceived {
+        generation: g,
+        source: srv(),
+        total: 1,
+        capped: false,
+        complete: true,
+    });
+    assert!(!w.view().searching);
+}
+
+#[test]
+fn searching_ends_when_a_stream_is_cancelled() {
+    let (mut w, _) = streaming_window();
+    assert!(w.view().searching, "streaming");
+    w.send(Ev::StreamCancelRequested);
+    assert!(!w.view().searching);
+}
+
+/// A Server-only window with a started stream; returns the generation.
+fn streaming_window() -> (SearchWindow, u64) {
+    let mut w = SearchWindow::new(
+        vec![Source::server("srv", "Work", "media")],
+        Platform::default(),
+    );
+    w.send(Ev::QueryChanged("report".into()));
+    w.send(Ev::EnterPressed);
+    w.send(Ev::StreamStarted {
+        generation: 1,
+        source: srv(),
+    });
+    (w, 1)
+}
