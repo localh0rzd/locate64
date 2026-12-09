@@ -113,6 +113,10 @@ _Avoid_: toolbar (which is the Query/filter row), selection bar
 A named Query with its view settings, stored locally or in the user's Server account.
 _Avoid_: bookmark, favorite
 
+**Hit link**:
+A web address of a Server's web UI that opens one Hit for whoever follows it: the search window with that Hit selected and previewed, within the follower's own Permission. Unlike a Web link it points at locate64 itself, not at another file server.
+_Avoid_: share link, permalink, web link
+
 ### Distribution
 
 **Server**:
@@ -126,6 +130,10 @@ _Avoid_: daemon, background server, system server
 **Server data directory**:
 The directory holding one Server's own state: its Users and settings, its Indexes, its Export cache and its TLS certificate. Separate from the Local data directory, even on the same machine; a Service merely uses a different default for it.
 _Avoid_: data dir, state dir (unqualified)
+
+**Public URL**:
+The complete address people use to reach a Server's web UI from outside, when it differs from what the Server sees itself (a reverse proxy, a port forward). Every address the Server hands out (Hit links, sign-in links, the single sign-on callback) starts with it when set.
+_Avoid_: external URL, base URL, host name
 
 **Chunk**:
 A content-addressed piece of a serialized Index (or of its Folded names).

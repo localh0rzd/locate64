@@ -1,0 +1,13 @@
+# 05: Public URL setting
+
+**What to build:** A Server-wide **Public URL** (ADR 0017): the complete address people use to reach the web UI, nothing appended. The Admin sets it in Settings → Server (web and desktop) or with the `public_url` seed key. `oidc_external_url` is still read as an alias: its value plus the base path. Validation: `http` or `https`, no query or fragment, trailing slash trimmed; `http` is accepted with a warning ("Links over http can't be copied with one click on other machines"). Hint under the field: "Used in links you copy. Leave empty to use the address in your browser." When set it is used for the single sign-on callback (`oidc_redirect_url` still wins) and for sign-in links; clients read it from `GET /api/v1/version` as `public_url` (`null` when unset). Changing it emits `config_changed` `settings` once 04 is in. See spec, Public URL.
+
+**Blocked by:** none
+
+**Status:** ready-for-agent
+
+- [ ] Seed key, alias, and both set → `public_url` wins; the alias gets the base path appended
+- [ ] Validation errors and the http warning, localized (en, de)
+- [ ] The OIDC callback and sign-in links use it when set, the request's address when not
+- [ ] `GET /api/v1/version` returns it
+- [ ] Docs: README / config reference mention `public_url` and the alias
