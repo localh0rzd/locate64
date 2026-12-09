@@ -8,7 +8,7 @@ export enum Preset { node-modules, git, caches }
 
 // Which controls a line of the Server administration section has (see
 // settings_admin_rows.rs).
-export enum AdminKind { server, global-header, global-pattern, global-tools, database, delete-confirm, update, new-database, form-header, form-name, form-schedule, form-one-filesystem, form-scan, form-published, form-global, form-exclude, form-root-tools, form-tools, form-transform, history }
+export enum AdminKind { server, global-header, global-pattern, global-tools, database, delete-confirm, update, new-database, form-header, form-name, form-schedule, form-one-filesystem, form-scan, form-published, form-global, form-exclude, form-root-tools, form-tools, form-transform, history, root }
 
 // Which controls a line of the Server administration Users part has (see
 // settings_users_rows.rs).
@@ -61,10 +61,10 @@ export struct SyncLineData {
 
 // Which controls a line of the Web links section has (see
 // settings_web_links_rows.rs).
-export enum WebLinkKind { show, server, loading, load-error, heading, row, add-form, tools, test-path, test-result }
+export enum WebLinkKind { server, loading, load-error, heading, row, add-form, tools, test-path, test-result }
 
 // What a button of a Web links line asks for.
-export enum WebLinkAct { show, remove, save, retry }
+export enum WebLinkAct { remove, save, retry }
 
 export struct WebLinkLineData {
     kind: WebLinkKind,
@@ -120,7 +120,7 @@ export struct AccessLineData {
 }
 
 // What a button of an admin line asks for.
-export enum AdminAct { remove, add, preset, update-all, update-now, stop, refresh, new-database, edit, delete, confirm, keep, add-root, save, cancel, toggle-history }
+export enum AdminAct { remove, add, preset, update-all, update-now, stop, refresh, new-database, edit, delete, confirm, keep, add-root, save, cancel, toggle-history, add-folder, edit-folder }
 
 
 export struct HistoryEntryData {
@@ -371,6 +371,228 @@ export component SignInLinkDialog inherits Window {
     }
 }
 
+export struct CategoryRowData {
+    label: string,
+    note: string,
+    selected: bool,
+}
+
+export struct CrumbData {
+    name: string,
+    path: string,
+}
+
+export struct FolderRowData {
+    name: string,
+    note: string,
+}
+
+export struct PresetData {
+    name: string,
+    on: bool,
+}
+
+// The add-folder wizard of a Server (see settings_wizard_page.rs): the window
+// shows what the model's view says and sends every control to the model.
+export component FolderWizardDialog inherits Window {
+    title: root.title-text;
+    background: Pal.window;
+    in property <bool> dark;
+    init => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    changed dark => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    preferred-width: 560px;
+    preferred-height: 460px;
+    in property <string> title-text;
+    in property <string> server;
+    in property <int> step;
+    in property <[string]> steps;
+    in property <bool> can-back;
+    in property <bool> can-next;
+    in property <bool> can-finish;
+    in property <bool> finishing;
+    in property <string> reason;
+    in property <string> error;
+    // Folder
+    in property <string> folder-path;
+    in property <bool> folder-loading;
+    in property <string> folder-error;
+    in property <[CrumbData]> crumbs;
+    in property <bool> can-up;
+    in property <[FolderRowData]> entries;
+    in property <string> truncated;
+    in property <string> folder-server-error;
+    // Where it shows
+    in property <[string]> source-choices;
+    in property <int> source-choice;
+    in property <bool> source-locked;
+    in property <string> new-name;
+    in property <string> new-name-error;
+    in property <string> published;
+    in property <string> published-error;
+    in property <string> example;
+    in property <string> where-server-error;
+    // What to skip
+    in property <[PresetData]> presets;
+    in property <[string]> patterns;
+    in property <string> add-text;
+    in property <string> add-error;
+    in property <[string]> sample;
+    in property <string> sample-note;
+    in property <string> skip-server-error;
+    // Web link
+    in property <string> link-prefix;
+    in property <string> link-url;
+    in property <string> link-prefix-error;
+    in property <string> link-url-error;
+    in property <string> link-note;
+    in property <string> link-server-error;
+
+    callback browse(string);
+    callback entered(string);
+    callback up();
+    callback source-chosen(int);
+    callback new-name-edited(string);
+    callback published-edited(string);
+    callback preset-toggled(int);
+    callback pattern-text-edited(string);
+    callback pattern-added(string);
+    callback pattern-removed(int);
+    callback link-prefix-edited(string);
+    callback link-url-edited(string);
+    callback back();
+    callback next();
+    callback finish();
+    callback cancel();
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        Text { text: root.server; font-size: 11px; color: Pal.muted; overflow: elide; }
+        HorizontalLayout {
+            spacing: 12px;
+            for name[i] in root.steps : Text {
+                text: (i + 1) + ". " + name;
+                font-weight: i == root.step ? 700 : 400;
+                color: i == root.step ? Pal.text : Pal.muted;
+            }
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: 6px;
+                alignment: start;
+                if root.step == 0 : VerticalLayout {
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 4px;
+                        for c in root.crumbs : Button { text: c.name; clicked => { root.browse(c.path); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: "Path"; vertical-alignment: center; }
+                        path-field := SyncedEdit {
+                            value: root.folder-path;
+                            accepted => { root.browse(self.text); }
+                        }
+                        Button { text: "Go"; clicked => { root.browse(path-field.text); } }
+                        Button { text: "Up"; enabled: root.can-up; clicked => { root.up(); } }
+                    }
+                    if root.folder-loading : Text { text: "Loading\u{2026}"; font-size: 11px; color: Pal.muted; }
+                    if root.folder-error != "" : Text { text: root.folder-error; color: Pal.error; wrap: word-wrap; }
+                    for e in root.entries : HorizontalLayout {
+                        spacing: 6px;
+                        Button { text: e.name; clicked => { root.entered(e.name); } }
+                        Text { text: e.note; font-size: 11px; color: Pal.muted; vertical-alignment: center; }
+                    }
+                    if root.truncated != "" : Text { text: root.truncated; font-size: 11px; color: Pal.warn; wrap: word-wrap; }
+                    if root.folder-server-error != "" : Text { text: root.folder-server-error; color: Pal.error; wrap: word-wrap; }
+                }
+                if root.step == 1 : VerticalLayout {
+                    spacing: 6px;
+                    LabelledCombo {
+                        label: "Database";
+                        choices: root.source-choices;
+                        value: root.source-choice;
+                        combo-enabled: !root.source-locked;
+                        selected(c) => { root.source-chosen(c); }
+                    }
+                    if root.source-choice == root.source-choices.length - 1 && !root.source-locked : HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: "New name"; vertical-alignment: center; min-width: 80px; }
+                        SyncedEdit { value: root.new-name; edited(t) => { root.new-name-edited(t); } }
+                    }
+                    if root.new-name-error != "" : Text { text: root.new-name-error; color: Pal.error; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: "Shown as"; vertical-alignment: center; min-width: 80px; }
+                        SyncedEdit { value: root.published; edited(t) => { root.published-edited(t); } }
+                    }
+                    if root.published-error != "" : Text { text: root.published-error; color: Pal.error; wrap: word-wrap; }
+                    if root.example != "" : Text { text: root.example; font-size: 11px; color: Pal.muted; wrap: word-wrap; }
+                    if root.where-server-error != "" : Text { text: root.where-server-error; color: Pal.error; wrap: word-wrap; }
+                }
+                if root.step == 2 : VerticalLayout {
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        for p[i] in root.presets : SyncedCheck {
+                            text: p.name;
+                            value: p.on;
+                            toggled => { root.preset-toggled(i); }
+                        }
+                    }
+                    for pattern[i] in root.patterns : HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: pattern; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                        Button { text: "Remove"; clicked => { root.pattern-removed(i); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        pattern-field := SyncedEdit {
+                            placeholder-text: "pattern to skip, e.g. build/";
+                            value: root.add-text;
+                            edited(t) => { root.pattern-text-edited(t); }
+                            accepted => { root.pattern-added(self.text); }
+                        }
+                        Button { text: "Add"; clicked => { root.pattern-added(pattern-field.text); } }
+                    }
+                    if root.add-error != "" : Text { text: root.add-error; color: Pal.error; wrap: word-wrap; }
+                    if root.sample-note != "" : Text { text: root.sample-note; font-size: 11px; color: Pal.muted; }
+                    for s in root.sample : Text { text: s; font-size: 11px; color: Pal.muted; overflow: elide; }
+                    if root.skip-server-error != "" : Text { text: root.skip-server-error; color: Pal.error; wrap: word-wrap; }
+                }
+                if root.step == 3 : VerticalLayout {
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: "Path"; vertical-alignment: center; min-width: 80px; }
+                        SyncedEdit { value: root.link-prefix; edited(t) => { root.link-prefix-edited(t); } }
+                    }
+                    if root.link-prefix-error != "" : Text { text: root.link-prefix-error; color: Pal.error; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: "Address"; vertical-alignment: center; min-width: 80px; }
+                        SyncedEdit { placeholder-text: "https://files.example/"; value: root.link-url; edited(t) => { root.link-url-edited(t); } }
+                    }
+                    if root.link-url-error != "" : Text { text: root.link-url-error; color: Pal.error; wrap: word-wrap; }
+                    if root.link-note != "" : Text { text: root.link-note; font-size: 11px; color: Pal.muted; wrap: word-wrap; }
+                    if root.link-server-error != "" : Text { text: root.link-server-error; color: Pal.error; wrap: word-wrap; }
+                }
+            }
+        }
+        if root.error != "" : Text { text: root.error; color: Pal.error; wrap: word-wrap; }
+        if root.reason != "" : Text { text: root.reason; font-size: 11px; color: Pal.warn; wrap: word-wrap; }
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: end;
+            Button { text: "Cancel"; clicked => { root.cancel(); } }
+            Button { text: "Back"; enabled: root.can-back && !root.finishing; clicked => { root.back(); } }
+            if root.step < 3 : Button { text: "Next"; primary: true; enabled: root.can-next; clicked => { root.next(); } }
+            if root.step == 3 : Button { text: root.finishing ? "Saving\u{2026}" : "Finish"; primary: true; enabled: root.can-finish && !root.finishing; clicked => { root.finish(); } }
+        }
+    }
+}
+
 export component SettingsWindow inherits Window {
     title: "locate64 Settings";
     background: Pal.window;
@@ -387,6 +609,13 @@ export component SettingsWindow inherits Window {
     in property <[CredLineData]> cred-lines;
     in property <[SyncLineData]> sync-lines;
     in property <[WebLinkLineData]> web-link-lines;
+    // the category list, and which sections the open category shows (settings_page.rs)
+    in property <[CategoryRowData]> categories;
+    in property <bool> show-databases;
+    in property <bool> show-schedule;
+    in property <bool> show-servers;
+    in property <bool> show-appearance;
+    in property <bool> show-history;
     // asks whether to delete a Synced index after "keep" was turned off; empty: no offer
     in property <string> sync-deletion-prompt;
     in property <string> form-errors;
@@ -483,6 +712,7 @@ export component SettingsWindow inherits Window {
     callback sync-press(int, SyncAct, bool);
     callback sync-deletion-confirmed();
     callback sync-deletion-declined();
+    callback category-chosen(int);
     callback web-link-press(int, WebLinkAct);
     callback web-link-prefix-edited(int, string);
     callback web-link-url-edited(int, string);
@@ -556,7 +786,26 @@ export component SettingsWindow inherits Window {
                 }
             }
         }
+    HorizontalLayout {
+    VerticalLayout {
+        width: 190px;
+        padding: 8px;
+        spacing: 2px;
+        alignment: start;
+        for c[i] in root.categories : Rectangle {
+            background: c.selected ? Pal.sel : transparent;
+            border-radius: 4px;
+            TouchArea { clicked => { root.category-chosen(i); } }
+            VerticalLayout {
+                padding: 6px;
+                spacing: 1px;
+                Text { text: c.label; font-weight: c.selected ? 700 : 400; overflow: elide; }
+                Text { text: c.note; font-size: 10.5px; color: Pal.muted; wrap: word-wrap; }
+            }
+        }
+    }
     ScrollView {
+        horizontal-stretch: 1;
         VerticalLayout {
             padding: 12px;
             spacing: 10px;
@@ -568,207 +817,216 @@ export component SettingsWindow inherits Window {
                 Button { text: "Open config file"; enabled: root.open-config-enabled; clicked => { root.open-config(); } }
             }
 
-            Text { text: "Databases"; font-weight: 700; }
-            for line[i] in root.lines : VerticalLayout {
-                spacing: 2px;
-                if line.kind == LineKind.database-name : HorizontalLayout {
-                    spacing: 6px;
-                    Text { text: "Name"; vertical-alignment: center; font-weight: 700; }
-                    SyncedEdit {
-                        value: line.text;
-                        edited(t) => { root.line-edited(i, t); }
-                    }
-                }
-                if line.kind == LineKind.scan-path : HorizontalLayout {
-                    spacing: 6px;
-                    Text { text: "Scan path"; vertical-alignment: center; min-width: 80px; }
-                    SyncedEdit {
-                        value: line.text;
-                        edited(t) => { root.line-edited(i, t); }
-                    }
-                    Button { text: "Browse\u{2026}"; clicked => { root.browse(i); } }
-                    Button { text: "Remove Root"; clicked => { root.remove-root(i); } }
-                }
-                if line.kind == LineKind.published-path : VerticalLayout {
+            if root.show-databases : VerticalLayout {
+                spacing: 10px;
+                Text { text: "Databases"; font-weight: 700; }
+                for line[i] in root.lines : VerticalLayout {
                     spacing: 2px;
-                    HorizontalLayout {
+                    if line.kind == LineKind.database-name : HorizontalLayout {
                         spacing: 6px;
-                        Text { text: "Published path"; vertical-alignment: center; min-width: 80px; }
+                        Text { text: "Name"; vertical-alignment: center; font-weight: 700; }
                         SyncedEdit {
                             value: line.text;
                             edited(t) => { root.line-edited(i, t); }
                         }
-                        if line.published-is-default : Text { text: "(same as Scan path)"; vertical-alignment: center; font-size: 11px; }
                     }
-                    Text { text: line.note; font-size: 11px; wrap: word-wrap; }
-                }
-                if line.kind == LineKind.global-header : GlobalHeaderView { note: line.note; }
-                if line.kind == LineKind.global-pattern : GlobalPatternView {
-                    text: line.text;
-                    remove => { root.remove-global(i); }
-                }
-                if line.kind == LineKind.global-tools : GlobalToolsView {
-                    value: line.text;
-                    error: line.error;
-                    update-all-enabled: line.update-all-enabled;
-                    edited(t) => { root.line-edited(i, t); }
-                    add(t) => { root.add-global(i, t); }
-                    preset => { root.add-global-preset(i); }
-                    update-all => { root.update-all(i); }
-                }
-                if line.kind == LineKind.root-global : SyncedCheck {
-                    text: "Use global exclusions";
-                    value: line.global-exclude;
-                    toggled => { root.root-global(i, self.checked); }
-                }
-                if line.kind == LineKind.exclude : HorizontalLayout {
-                    spacing: 6px;
-                    Text { text: "Exclude"; vertical-alignment: center; min-width: 80px; }
-                    SyncedEdit {
-                        value: line.text;
-                        edited(t) => { root.line-edited(i, t); }
-                    }
-                    Button { text: "Remove"; clicked => { root.remove-exclude(i); } }
-                }
-                if line.kind == LineKind.root-tools : HorizontalLayout {
-                    spacing: 6px;
-                    exclude-field := LineEdit { placeholder-text: "pattern to exclude, e.g. build/"; }
-                    Button {
-                        text: "Add exclusion";
-                        clicked => { root.add-exclude(i, exclude-field.text); exclude-field.text = ""; }
-                    }
-                    Button { text: "node_modules"; clicked => { root.add-preset(i, Preset.node-modules); } }
-                    Button { text: ".git"; clicked => { root.add-preset(i, Preset.git); } }
-                    Button { text: "caches"; clicked => { root.add-preset(i, Preset.caches); } }
-                }
-                if line.kind == LineKind.transform : VerticalLayout {
-                    spacing: 2px;
-                    HorizontalLayout {
+                    if line.kind == LineKind.scan-path : HorizontalLayout {
                         spacing: 6px;
-                        Text { text: "Transform"; vertical-alignment: center; min-width: 80px; }
-                        SyncedCombo {
-                            model: line.choices;
-                            value: line.choice;
-                            selected(_) => { root.transform-chosen(i, self.current-index); }
-                        }
-                        if line.custom-id-shown : SyncedEdit {
-                            placeholder-text: "Transform ID";
+                        Text { text: "Scan path"; vertical-alignment: center; min-width: 80px; }
+                        SyncedEdit {
                             value: line.text;
                             edited(t) => { root.line-edited(i, t); }
                         }
+                        Button { text: "Browse\u{2026}"; clicked => { root.browse(i); } }
+                        Button { text: "Remove Root"; clicked => { root.remove-root(i); } }
                     }
-                    if line.note != "" : Text { text: line.note; font-size: 11px; color: Pal.warn; wrap: word-wrap; }
-                }
-                if line.kind == LineKind.database-tools : VerticalLayout {
-                    spacing: 4px;
-                    SyncedCheck {
-                        text: "Stay on one filesystem";
-                        value: line.one-filesystem;
-                        toggled => { root.one-filesystem(i, self.checked); }
+                    if line.kind == LineKind.published-path : VerticalLayout {
+                        spacing: 2px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text { text: "Published path"; vertical-alignment: center; min-width: 80px; }
+                            SyncedEdit {
+                                value: line.text;
+                                edited(t) => { root.line-edited(i, t); }
+                            }
+                            if line.published-is-default : Text { text: "(same as Scan path)"; vertical-alignment: center; font-size: 11px; }
+                        }
+                        Text { text: line.note; font-size: 11px; wrap: word-wrap; }
                     }
-                    if line.note != "" : Text { text: line.note; font-size: 11px; wrap: word-wrap; }
-                    HorizontalLayout {
+                    if line.kind == LineKind.global-header : GlobalHeaderView { note: line.note; }
+                    if line.kind == LineKind.global-pattern : GlobalPatternView {
+                        text: line.text;
+                        remove => { root.remove-global(i); }
+                    }
+                    if line.kind == LineKind.global-tools : GlobalToolsView {
+                        value: line.text;
+                        error: line.error;
+                        update-all-enabled: line.update-all-enabled;
+                        edited(t) => { root.line-edited(i, t); }
+                        add(t) => { root.add-global(i, t); }
+                        preset => { root.add-global-preset(i); }
+                        update-all => { root.update-all(i); }
+                    }
+                    if line.kind == LineKind.root-global : SyncedCheck {
+                        text: "Use global exclusions";
+                        value: line.global-exclude;
+                        toggled => { root.root-global(i, self.checked); }
+                    }
+                    if line.kind == LineKind.exclude : HorizontalLayout {
                         spacing: 6px;
-                        Button { text: "Add Root"; clicked => { root.add-root(i, false); } }
-                        Button { text: "Add Root\u{2026}"; clicked => { root.add-root(i, true); } }
-                        Button { text: "Remove Database"; clicked => { root.remove-database(i); } }
+                        Text { text: "Exclude"; vertical-alignment: center; min-width: 80px; }
+                        SyncedEdit {
+                            value: line.text;
+                            edited(t) => { root.line-edited(i, t); }
+                        }
+                        Button { text: "Remove"; clicked => { root.remove-exclude(i); } }
                     }
-                }
-                if line.kind == LineKind.update-tools : UpdateControls {
-                    can-start: line.can-start;
-                    can-stop: line.can-stop;
-                    update-line: line.update-line;
-                    fields: line.fields;
-                    last: line.last;
-                    last-errors: line.last-errors;
-                    failure: line.failure;
-                    start => { root.update-now(i); }
-                    stop => { root.update-stop(i); }
-                }
-                if line.error != "" && line.kind != LineKind.global-tools : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
-            }
-            Button { text: "Add Database"; clicked => { root.add-database(); } }
-            if root.form-errors != "" : Text { text: root.form-errors; color: Pal.error; wrap: word-wrap; }
-            if root.config-error != "" : Text { text: root.config-error; color: Pal.error; wrap: word-wrap; }
-            HorizontalLayout {
-                spacing: 6px;
-                alignment: end;
-                Button { text: "Cancel"; clicked => { root.cancel(); } }
-                Button { text: "Apply"; enabled: root.apply-enabled; primary: true; clicked => { root.apply(); } }
-            }
-
-            // TODO(fluent): the Schedule section's labels and mode names, like the other sections
-            Text { text: "Schedule"; font-weight: 700; }
-            if root.schedule-unavailable != "" : Text { text: root.schedule-unavailable; wrap: word-wrap; font-size: 11px; }
-            if root.schedule-controls : VerticalLayout {
-                spacing: 4px;
-                if root.schedule-status != "" : Text { text: root.schedule-status; wrap: word-wrap; font-size: 11px; }
-                HorizontalLayout {
-                    spacing: 6px;
-                    schedule-mode := SyncedCombo {
-                        model: ["Every day at (HH:MM)", "Every N hours"];
-                        value: root.schedule-mode-value;
-                        enabled: root.schedule-set-enabled;
+                    if line.kind == LineKind.root-tools : HorizontalLayout {
+                        spacing: 6px;
+                        exclude-field := LineEdit { placeholder-text: "pattern to exclude, e.g. build/"; }
+                        Button {
+                            text: "Add exclusion";
+                            clicked => { root.add-exclude(i, exclude-field.text); exclude-field.text = ""; }
+                        }
+                        Button { text: "node_modules"; clicked => { root.add-preset(i, Preset.node-modules); } }
+                        Button { text: ".git"; clicked => { root.add-preset(i, Preset.git); } }
+                        Button { text: "caches"; clicked => { root.add-preset(i, Preset.caches); } }
                     }
-                    schedule-text := SyncedEdit {
-                        value: root.schedule-text-value;
-                        enabled: root.schedule-set-enabled;
-                        placeholder-text: schedule-mode.current-index == 0 ? "03:00" : "6";
-                        horizontal-stretch: 1;
-                        accepted => { root.schedule-set(schedule-mode.current-index, schedule-text.text); }
+                    if line.kind == LineKind.transform : VerticalLayout {
+                        spacing: 2px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text { text: "Transform"; vertical-alignment: center; min-width: 80px; }
+                            SyncedCombo {
+                                model: line.choices;
+                                value: line.choice;
+                                selected(_) => { root.transform-chosen(i, self.current-index); }
+                            }
+                            if line.custom-id-shown : SyncedEdit {
+                                placeholder-text: "Transform ID";
+                                value: line.text;
+                                edited(t) => { root.line-edited(i, t); }
+                            }
+                        }
+                        if line.note != "" : Text { text: line.note; font-size: 11px; color: Pal.warn; wrap: word-wrap; }
                     }
-                    Button {
-                        text: "Set";
-                        enabled: root.schedule-set-enabled;
-                        primary: true;
-                        clicked => { root.schedule-set(schedule-mode.current-index, schedule-text.text); }
-                    }
-                    Button {
-                        text: "Remove the timer";
-                        enabled: root.schedule-remove-enabled;
-                        clicked => { root.schedule-remove(); }
-                    }
-                }
-                if root.schedule-error != "" : Text { text: root.schedule-error; color: Pal.error; wrap: word-wrap; }
-            }
-
-            Text { text: "Servers"; font-weight: 700; }
-            for server in root.servers : VerticalLayout {
-                spacing: 2px;
-                HorizontalLayout {
-                    spacing: 6px;
-                    Text {
-                        text: server.title;
-                        horizontal-stretch: 1;
-                        overflow: elide;
-                        vertical-alignment: center;
-                    }
-                    Button {
-                        text: "Test";
-                        enabled: server.test-enabled;
-                        clicked => { root.test-connection(server.url); }
-                    }
-                    if !server.guest : Button {
-                        text: "Sign out";
-                        enabled: server.sign-out-enabled;
-                        clicked => { root.sign-out(server.url); }
-                    }
-                    // the form below takes the URL; signing in replaces the guest entry
-                    if server.guest : Button {
-                        text: "Sign in";
-                        clicked => {
-                            url-field.text = server.url;
-                            root.url-edited(server.url);
-                            user-field.focus();
+                    if line.kind == LineKind.database-tools : VerticalLayout {
+                        spacing: 4px;
+                        SyncedCheck {
+                            text: "Stay on one filesystem";
+                            value: line.one-filesystem;
+                            toggled => { root.one-filesystem(i, self.checked); }
+                        }
+                        if line.note != "" : Text { text: line.note; font-size: 11px; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Button { text: "Add Root"; clicked => { root.add-root(i, false); } }
+                            Button { text: "Add Root\u{2026}"; clicked => { root.add-root(i, true); } }
+                            Button { text: "Remove Database"; clicked => { root.remove-database(i); } }
                         }
                     }
-                    Button {
-                        text: "Remove";
-                        enabled: server.remove-enabled;
-                        clicked => { root.remove-server(server.url); }
+                    if line.kind == LineKind.update-tools : UpdateControls {
+                        can-start: line.can-start;
+                        can-stop: line.can-stop;
+                        update-line: line.update-line;
+                        fields: line.fields;
+                        last: line.last;
+                        last-errors: line.last-errors;
+                        failure: line.failure;
+                        start => { root.update-now(i); }
+                        stop => { root.update-stop(i); }
                     }
+                    if line.error != "" && line.kind != LineKind.global-tools : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
                 }
-                if server.status != "" : Text { text: server.status; font-size: 11px; }
+                Button { text: "Add Database"; clicked => { root.add-database(); } }
+                if root.form-errors != "" : Text { text: root.form-errors; color: Pal.error; wrap: word-wrap; }
+                if root.config-error != "" : Text { text: root.config-error; color: Pal.error; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: end;
+                    Button { text: "Cancel"; clicked => { root.cancel(); } }
+                    Button { text: "Apply"; enabled: root.apply-enabled; primary: true; clicked => { root.apply(); } }
+                }
+            }
+
+            if root.show-schedule : VerticalLayout {
+                spacing: 10px;
+                // TODO(fluent): the Schedule section's labels and mode names, like the other sections
+                Text { text: "Schedule"; font-weight: 700; }
+                if root.schedule-unavailable != "" : Text { text: root.schedule-unavailable; wrap: word-wrap; font-size: 11px; }
+                if root.schedule-controls : VerticalLayout {
+                    spacing: 4px;
+                    if root.schedule-status != "" : Text { text: root.schedule-status; wrap: word-wrap; font-size: 11px; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        schedule-mode := SyncedCombo {
+                            model: ["Every day at (HH:MM)", "Every N hours"];
+                            value: root.schedule-mode-value;
+                            enabled: root.schedule-set-enabled;
+                        }
+                        schedule-text := SyncedEdit {
+                            value: root.schedule-text-value;
+                            enabled: root.schedule-set-enabled;
+                            placeholder-text: schedule-mode.current-index == 0 ? "03:00" : "6";
+                            horizontal-stretch: 1;
+                            accepted => { root.schedule-set(schedule-mode.current-index, schedule-text.text); }
+                        }
+                        Button {
+                            text: "Set";
+                            enabled: root.schedule-set-enabled;
+                            primary: true;
+                            clicked => { root.schedule-set(schedule-mode.current-index, schedule-text.text); }
+                        }
+                        Button {
+                            text: "Remove the timer";
+                            enabled: root.schedule-remove-enabled;
+                            clicked => { root.schedule-remove(); }
+                        }
+                    }
+                    if root.schedule-error != "" : Text { text: root.schedule-error; color: Pal.error; wrap: word-wrap; }
+                }
+            }
+
+            if root.show-servers : VerticalLayout {
+                spacing: 10px;
+                Text { text: "Servers"; font-weight: 700; }
+                for server in root.servers : VerticalLayout {
+                    spacing: 2px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: server.title;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                        Button {
+                            text: "Test";
+                            enabled: server.test-enabled;
+                            clicked => { root.test-connection(server.url); }
+                        }
+                        if !server.guest : Button {
+                            text: "Sign out";
+                            enabled: server.sign-out-enabled;
+                            clicked => { root.sign-out(server.url); }
+                        }
+                        // the form below takes the URL; signing in replaces the guest entry
+                        if server.guest : Button {
+                            text: "Sign in";
+                            clicked => {
+                                url-field.text = server.url;
+                                root.url-edited(server.url);
+                                user-field.focus();
+                            }
+                        }
+                        Button {
+                            text: "Remove";
+                            enabled: server.remove-enabled;
+                            clicked => { root.remove-server(server.url); }
+                        }
+                    }
+                    if server.status != "" : Text { text: server.status; font-size: 11px; }
+                }
             }
 
             if root.sync-lines.length > 0 : Text { text: "Synced indexes"; font-weight: 700; }
@@ -825,12 +1083,6 @@ export component SettingsWindow inherits Window {
             if root.web-link-lines.length > 0 : Text { text: "Web links"; font-weight: 700; }
             for line[i] in root.web-link-lines : VerticalLayout {
                 spacing: 2px;
-                if line.kind == WebLinkKind.show : HorizontalLayout {
-                    spacing: 6px;
-                    alignment: start;
-                    Text { text: "Open Hits in a browser from a web server that shares the same folders."; vertical-alignment: center; font-size: 11px; color: Pal.muted; }
-                    Button { text: "Show web links"; clicked => { root.web-link-press(i, WebLinkAct.show); } }
-                }
                 if line.kind == WebLinkKind.server : Text { text: line.text; overflow: elide; }
                 if line.kind == WebLinkKind.loading : Text { text: "Loading\u{2026}"; font-size: 11px; color: Pal.muted; }
                 if line.kind == WebLinkKind.load-error : HorizontalLayout {
@@ -897,72 +1149,78 @@ export component SettingsWindow inherits Window {
                     if line.note != "" : Text { text: line.note; font-size: 11px; color: Pal.muted; wrap: word-wrap; }
                 }
             }
-            if root.pending-removal != "" : VerticalLayout {
-                spacing: 4px;
-                Text { text: root.remove-prompt; wrap: word-wrap; }
-                HorizontalLayout {
-                    spacing: 6px;
-                    Button { text: "Remove"; clicked => { root.remove-confirmed(false); } }
-                    Button { text: "Remove and delete Synced indexes"; clicked => { root.remove-confirmed(true); } }
-                    Button { text: "Keep"; clicked => { root.remove-cancelled(); } }
+            // always laid out (the guest rows of the list above fill its fields), but empty off its page
+            VerticalLayout {
+                visible: root.show-servers;
+                max-height: root.show-servers ? 100000px : 0px;
+                spacing: 10px;
+                if root.pending-removal != "" : VerticalLayout {
+                    spacing: 4px;
+                    Text { text: root.remove-prompt; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Button { text: "Remove"; clicked => { root.remove-confirmed(false); } }
+                        Button { text: "Remove and delete Synced indexes"; clicked => { root.remove-confirmed(true); } }
+                        Button { text: "Keep"; clicked => { root.remove-cancelled(); } }
+                    }
                 }
-            }
-            if root.revoke-error != "" : VerticalLayout {
-                spacing: 4px;
-                Text { text: root.revoke-error; color: Pal.error; wrap: word-wrap; }
-                HorizontalLayout {
-                    spacing: 6px;
-                    Button { text: "Proceed anyway"; clicked => { root.proceed-without-revoking(); } }
-                    Button { text: "Keep"; clicked => { root.remove-cancelled(); } }
+                if root.revoke-error != "" : VerticalLayout {
+                    spacing: 4px;
+                    Text { text: root.revoke-error; color: Pal.error; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Button { text: "Proceed anyway"; clicked => { root.proceed-without-revoking(); } }
+                        Button { text: "Keep"; clicked => { root.remove-cancelled(); } }
+                    }
                 }
-            }
 
-            Text { text: "Add a Server"; font-weight: 700; }
-            // Return in URL / User name moves focus to the next field (it does not
-            // submit); Return in Password signs in, like the button, unless disabled.
-            url-field := LineEdit {
-                placeholder-text: "http://server.example";
-                accepted => { user-field.focus(); }
-                // the model decides what an edit means and whether a lookup is due
-                edited(text) => { root.url-edited(text); }
-                // leaving the field (also Return, which moves on) asks the Server what it offers
-                changed has-focus => { if !self.has-focus { root.lookup-server(self.text); } }
-            }
-            if root.url-error != "" : Text { text: root.url-error; color: Pal.error; }
-            user-field := LineEdit { placeholder-text: "User name"; accepted => { password-field.focus(); } }
-            password-field := LineEdit {
-                placeholder-text: "Password";
-                input-type: password;
-                accepted => {
-                    if (root.sign-in-enabled) {
+                Text { text: "Add a Server"; font-weight: 700; }
+                // Return in URL / User name moves focus to the next field (it does not
+                // submit); Return in Password signs in, like the button, unless disabled.
+                url-field := LineEdit {
+                    placeholder-text: "http://server.example";
+                    accepted => { user-field.focus(); }
+                    // the model decides what an edit means and whether a lookup is due
+                    edited(text) => { root.url-edited(text); }
+                    // leaving the field (also Return, which moves on) asks the Server what it offers
+                    changed has-focus => { if !self.has-focus { root.lookup-server(self.text); } }
+                }
+                if root.url-error != "" : Text { text: root.url-error; color: Pal.error; }
+                user-field := LineEdit { placeholder-text: "User name"; accepted => { password-field.focus(); } }
+                password-field := LineEdit {
+                    placeholder-text: "Password";
+                    input-type: password;
+                    accepted => {
+                        if (root.sign-in-enabled) {
+                            root.sign-in(url-field.text, user-field.text, password-field.text);
+                            password-field.text = "";
+                        }
+                    }
+                }
+                if root.guest-offer != "" : Button {
+                    text: "Continue as guest";
+                    clicked => { root.continue-as-guest(url-field.text); }
+                }
+                if root.token-note != "" : Text { text: root.token-note; font-size: 11px; wrap: word-wrap; }
+                if root.sign-in-error != "" : Text { text: root.sign-in-error; color: Pal.error; wrap: word-wrap; }
+                Button {
+                    text: root.sign-in-label;
+                    enabled: root.sign-in-enabled;
+                    clicked => {
                         root.sign-in(url-field.text, user-field.text, password-field.text);
                         password-field.text = "";
                     }
                 }
-            }
-            if root.guest-offer != "" : Button {
-                text: "Continue as guest";
-                clicked => { root.continue-as-guest(url-field.text); }
-            }
-            if root.token-note != "" : Text { text: root.token-note; font-size: 11px; wrap: word-wrap; }
-            if root.sign-in-error != "" : Text { text: root.sign-in-error; color: Pal.error; wrap: word-wrap; }
-            Button {
-                text: root.sign-in-label;
-                enabled: root.sign-in-enabled;
-                clicked => {
-                    root.sign-in(url-field.text, user-field.text, password-field.text);
-                    password-field.text = "";
+                HorizontalLayout {
+                    spacing: 6px;
+                    Button {
+                        text: "Sign in with SSO";
+                        enabled: root.sign-in-enabled;
+                        clicked => { root.sso-start(url-field.text); }
+                    }
+                    if root.sso-waiting-text != "" : Text { text: root.sso-waiting-text; vertical-alignment: center; font-size: 11px; color: Pal.muted; }
+                    if root.sso-waiting-text != "" : Button { text: "Cancel"; clicked => { root.sso-cancel(); } }
                 }
-            }
-            HorizontalLayout {
-                spacing: 6px;
-                Button {
-                    text: "Sign in with SSO";
-                    enabled: root.sign-in-enabled;
-                    clicked => { root.sso-start(url-field.text); }
-                }
-                if root.sso-waiting-text != "" : Text { text: root.sso-waiting-text; vertical-alignment: center; font-size: 11px; color: Pal.muted; }
-                if root.sso-waiting-text != "" : Button { text: "Cancel"; clicked => { root.sso-cancel(); } }
             }
 
             if root.admin-lines.length > 0 : Text { text: "Server administration"; font-weight: 700; }
@@ -974,6 +1232,7 @@ export component SettingsWindow inherits Window {
                         spacing: 6px;
                         Text { text: line.text; font-weight: 700; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
                         if line.busy : Text { text: "Loading\u{2026}"; vertical-alignment: center; font-size: 11px; color: Pal.muted; }
+                        Button { text: "Add a folder\u{2026}"; enabled: line.enabled; clicked => { root.admin-press(i, AdminAct.add-folder, ""); } }
                         Button { text: "Refresh"; enabled: !line.busy; clicked => { root.admin-press(i, AdminAct.refresh, ""); } }
                     }
                     Text { text: "Databases"; font-weight: 700; }
@@ -1006,6 +1265,12 @@ export component SettingsWindow inherits Window {
                         Button { text: "Delete"; enabled: line.enabled; clicked => { root.admin-press(i, AdminAct.delete, ""); } }
                     }
                     if line.reason != "" : Text { text: line.reason; font-size: 11px; color: Pal.warn; wrap: word-wrap; }
+                }
+                if line.kind == AdminKind.root : HorizontalLayout {
+                    spacing: 6px;
+                    padding-left: 16px;
+                    Text { text: line.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                    Button { text: "Edit\u{2026}"; enabled: line.enabled; clicked => { root.admin-press(i, AdminAct.edit-folder, ""); } }
                 }
                 if line.kind == AdminKind.delete-confirm : VerticalLayout {
                     spacing: 4px;
@@ -1342,44 +1607,50 @@ export component SettingsWindow inherits Window {
             }
 
             // TODO(fluent): the labels of the Appearance, History and Thumbnails parts
-            Text { text: "Appearance"; font-weight: 700; }
-            LabelledCombo {
-                label: "Theme";
-                choices: root.theme-choices;
-                value: root.theme-choice;
-                selected(c) => { root.theme-chosen(c); }
-            }
-            LabelledCombo {
-                label: "Language";
-                choices: root.language-choices;
-                value: root.language-choice;
-                selected(c) => { root.language-chosen(c); }
+            if root.show-appearance : VerticalLayout {
+                spacing: 10px;
+                Text { text: "Appearance"; font-weight: 700; }
+                LabelledCombo {
+                    label: "Theme";
+                    choices: root.theme-choices;
+                    value: root.theme-choice;
+                    selected(c) => { root.theme-chosen(c); }
+                }
+                LabelledCombo {
+                    label: "Language";
+                    choices: root.language-choices;
+                    value: root.language-choice;
+                    selected(c) => { root.language-chosen(c); }
+                }
             }
 
-            Text { text: "History"; font-weight: 700; }
-            HorizontalLayout {
-                spacing: 6px;
-                Text { text: "Keep at most"; vertical-alignment: center; }
-                history-limit-field := SyncedEdit {
-                    value: root.history-limit;
-                    horizontal-stretch: 0;
-                    max-width: 100px;
-                    min-width: 80px;
-                    edited(t) => { root.history-limit-edited(t); }
-                    accepted => { root.history-limit-committed(); }
-                    changed has-focus => { if !self.has-focus { root.history-limit-committed(); } }
-                }
-                Text { text: "Queries"; vertical-alignment: center; }
-                Button { text: "Clear History"; clicked => { root.history-clear(); } }
-            }
-            if root.history-error != "" : Text { text: root.history-error; color: Pal.error; wrap: word-wrap; }
-            if root.clear-prompt != "" : VerticalLayout {
-                spacing: 4px;
-                Text { text: root.clear-prompt; wrap: word-wrap; font-weight: 700; }
+            if root.show-history : VerticalLayout {
+                spacing: 10px;
+                Text { text: "History"; font-weight: 700; }
                 HorizontalLayout {
                     spacing: 6px;
-                    Button { text: "Clear History"; clicked => { root.history-clear-answered(true); } }
-                    Button { text: "Keep"; clicked => { root.history-clear-answered(false); } }
+                    Text { text: "Keep at most"; vertical-alignment: center; }
+                    history-limit-field := SyncedEdit {
+                        value: root.history-limit;
+                        horizontal-stretch: 0;
+                        max-width: 100px;
+                        min-width: 80px;
+                        edited(t) => { root.history-limit-edited(t); }
+                        accepted => { root.history-limit-committed(); }
+                        changed has-focus => { if !self.has-focus { root.history-limit-committed(); } }
+                    }
+                    Text { text: "Queries"; vertical-alignment: center; }
+                    Button { text: "Clear History"; clicked => { root.history-clear(); } }
+                }
+                if root.history-error != "" : Text { text: root.history-error; color: Pal.error; wrap: word-wrap; }
+                if root.clear-prompt != "" : VerticalLayout {
+                    spacing: 4px;
+                    Text { text: root.clear-prompt; wrap: word-wrap; font-weight: 700; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Button { text: "Clear History"; clicked => { root.history-clear-answered(true); } }
+                        Button { text: "Keep"; clicked => { root.history-clear-answered(false); } }
+                    }
                 }
             }
 
@@ -1427,6 +1698,7 @@ export component SettingsWindow inherits Window {
                 if root.mount-error != "" : Text { text: root.mount-error; color: Pal.error; wrap: word-wrap; }
             }
         }
+    }
     }
     }
 }

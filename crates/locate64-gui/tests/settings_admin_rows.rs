@@ -128,9 +128,11 @@ fn a_server_is_flattened_into_lines_in_display_order() {
             AdminKind::GlobalPattern,
             AdminKind::GlobalTools,
             AdminKind::Database,
+            AdminKind::Root,
             AdminKind::Update,
             AdminKind::History,
             AdminKind::Database,
+            AdminKind::Root,
             AdminKind::Update,
             AdminKind::History,
             AdminKind::NewDatabase,
@@ -1197,4 +1199,45 @@ fn a_recreated_database_does_not_come_back_with_its_history_panel_open() {
     let h = &lines[find(&lines, AdminRow::History("notes".into()))].1;
     assert!(!h.checked);
     assert_eq!(h.note, "");
+}
+
+#[test]
+fn add_a_folder_opens_the_wizard_of_the_server() {
+    let w = window();
+    let mut ui = AdminUi::default();
+    let lines = ui.lines(&w.view());
+    assert!(lines[0].1.enabled);
+    assert_eq!(
+        ui.act(&target(AdminRow::Server), Act::AddFolder, &w.view()),
+        Some(Ev::FolderWizardOpened {
+            server: SRV.into(),
+            edit: None
+        })
+    );
+}
+
+#[test]
+fn each_root_lists_its_scan_path_with_an_edit_into_the_wizard() {
+    use locate64_core::settings_window::FolderWizardTarget;
+    let w = window();
+    let mut ui = AdminUi::default();
+    let lines = ui.lines(&w.view());
+    let at = find(&lines, AdminRow::Root("notes".into(), 0));
+    assert_eq!(lines[at].1.kind, AdminKind::Root);
+    assert_eq!(lines[at].1.text, "/scan/notes");
+    assert!(lines[at].1.enabled);
+    assert_eq!(
+        ui.act(
+            &target(AdminRow::Root("notes".into(), 0)),
+            Act::EditFolder,
+            &w.view()
+        ),
+        Some(Ev::FolderWizardOpened {
+            server: SRV.into(),
+            edit: Some(FolderWizardTarget {
+                database: "notes".into(),
+                root: 0
+            })
+        })
+    );
 }

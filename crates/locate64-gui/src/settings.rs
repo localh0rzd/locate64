@@ -14,15 +14,15 @@ use crate::sso::{SIGN_IN_TIMEOUT, SsoFlow};
 use crate::sync_host::SyncService;
 use locate64_core::settings_window::{
     AccessAction, AccessEffect, AccessPermission, AccessPrincipal, AdminAction, AdminFailure,
-    AdminOutcome, ConnectionFailure, ConnectionInfo, CredentialAction, DatabasePreview,
-    GuestAccessAction, ListedRule, ListedSession, ListedToken, ListedUser, ManagedBy, ManagedUser,
-    PreviewAccess, PreviewAllow, RemapRuleText, RevokeFailure, RuleSpec, Secret, ServerDatabase,
-    ServerDatabaseAction, ServerDatabaseSpec, ServerDatabaseStatus, ServerFieldProblem,
-    ServerGlobalExclusions, ServerInfo, ServerListFailure, ServerPathProblem,
-    ServerRemapSuggestion, ServerRootSpec, ServerUpdateOutcome, ServerUpdateRecord,
-    ServerUpdateState, ServerUpdateTrigger, SettingsWindowCommand, SettingsWindowEvent,
-    SignInFailure, SyncDatabaseInfo, WebLinkField, WebLinkFieldError, WebLinkProblem, WebLinkScope,
-    WebLinkText, WebLinksFailure,
+    AdminOutcome, BrowseFailure, ConnectionFailure, ConnectionInfo, CredentialAction,
+    DatabasePreview, FolderEntry, FolderListing, GuestAccessAction, ListedRule, ListedSession,
+    ListedToken, ListedUser, ManagedBy, ManagedUser, PreviewAccess, PreviewAllow, RemapRuleText,
+    RevokeFailure, RuleSpec, Secret, ServerDatabase, ServerDatabaseAction, ServerDatabaseSpec,
+    ServerDatabaseStatus, ServerFieldProblem, ServerGlobalExclusions, ServerInfo,
+    ServerListFailure, ServerPathProblem, ServerRemapSuggestion, ServerRootSpec,
+    ServerUpdateOutcome, ServerUpdateRecord, ServerUpdateState, ServerUpdateTrigger,
+    SettingsWindowCommand, SettingsWindowEvent, SignInFailure, SyncDatabaseInfo, WebLinkField,
+    WebLinkFieldError, WebLinkProblem, WebLinkScope, WebLinkText, WebLinksFailure,
 };
 use locate64_core::{Fingerprint, TokenStorage, valid_database_name};
 use locate64_core::{WriteMode as Mode, replace_user_file};
@@ -130,6 +130,7 @@ fn pin_of(command: &SettingsWindowCommand) -> Option<CommandTarget<'_>> {
         C::FetchRemapSuggestions { server, pin, .. }
         | C::AdminRequest { server, pin, .. }
         | C::LoadWebLinks { server, pin, .. }
+        | C::BrowseFolder { server, pin, .. }
         | C::StoreAdminWebLinks { server, pin, .. }
         | C::StoreOwnWebLinks { server, pin, .. }
         | C::FetchSyncDatabases { server, pin, .. } => target(server, pin, false),
@@ -472,9 +473,15 @@ impl SettingsHost {
                 }]
             }
             SettingsWindowCommand::LoadRemapRules { .. } => Vec::new(),
-            // TODO(web-ui-redesign/09): call GET /api/v1/admin/browse and answer with
-            // FolderWizardBrowsed.
-            SettingsWindowCommand::BrowseFolder { .. } => Vec::new(),
+            SettingsWindowCommand::BrowseFolder {
+                server,
+                path,
+                storage,
+                pin: _,
+            } => {
+                let result = self.browse_folder(&server, storage, &path);
+                vec![SettingsWindowEvent::FolderWizardBrowsed { path, result }]
+            }
             SettingsWindowCommand::LoadWebLinks {
                 server,
                 storage,
@@ -618,9 +625,10 @@ impl SettingsHost {
         }
     }
 
-    /// One call to a Web links endpoint with the signed-in token; the pin is
-    /// the command's (see `execute`). `None` when not signed in or unreachable.
-    fn web_links_call(
+    /// One call to a Server endpoint (Web links, folder browsing) with the
+    /// signed-in token; the pin is the command's (see `execute`). `None` when
+    /// not signed in or unreachable.
+    fn authed_call(
         &self,
         server: &str,
         storage: TokenStorage,
@@ -636,6 +644,51 @@ impl SettingsHost {
         self.transport.send(&request).ok()
     }
 
+    /// `GET /api/v1/admin/browse?path=`: the subfolders of a Server folder,
+    /// with the Admin's token; the pin is the command's (see `execute`).
+    fn browse_folder(
+        &self,
+        server: &str,
+        storage: TokenStorage,
+        path: &str,
+    ) -> Result<FolderListing, BrowseFailure> {
+        let url = format!(
+            "/api/v1/admin/browse?path={}",
+            locate64_core::percent_encode_component(path)
+        );
+        let response = self
+            .authed_call(server, storage, Method::Get, &url, None)
+            .ok_or(BrowseFailure::Failed)?;
+        let body = &response.body;
+        match (response.status, body["code"].as_str()) {
+            (200, _) => {}
+            (404, _) => return Err(BrowseFailure::NotFound),
+            (400, Some("not_a_directory")) => return Err(BrowseFailure::NotADirectory),
+            (403, Some("permission_denied")) => return Err(BrowseFailure::PermissionDenied),
+            (400, Some("invalid_request")) => return Err(BrowseFailure::InvalidPath),
+            _ => return Err(BrowseFailure::Failed),
+        }
+        let entries = body["entries"]
+            .as_array()
+            .ok_or(BrowseFailure::Failed)?
+            .iter()
+            .map(|e| {
+                Some(FolderEntry {
+                    name: e["name"].as_str()?.to_string(),
+                    symlink: e["symlink"].as_bool().unwrap_or(false),
+                    hidden: e["hidden"].as_bool().unwrap_or(false),
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or(BrowseFailure::Failed)?;
+        Ok(FolderListing {
+            path: body["path"].as_str().unwrap_or(path).to_string(),
+            parent: body["parent"].as_str().map(str::to_string),
+            entries,
+            truncated: body["truncated"].as_bool().unwrap_or(false),
+        })
+    }
+
     /// `GET /api/v1/web-links`: the Admin's links and the User's own.
     fn load_web_links(&self, server: String, storage: TokenStorage) -> SettingsWindowEvent {
         let links = |v: &Value| -> Option<Vec<WebLinkText>> {
@@ -645,7 +698,7 @@ impl SettingsHost {
                 .collect()
         };
         let lists = self
-            .web_links_call(&server, storage, Method::Get, "/api/v1/web-links", None)
+            .authed_call(&server, storage, Method::Get, "/api/v1/web-links", None)
             .filter(|r| r.status == 200)
             .and_then(|r| {
                 // a Guest's answer has no own list
@@ -680,7 +733,7 @@ impl SettingsHost {
             .iter()
             .map(|l| json!({"prefix": l.prefix, "url": l.url}))
             .collect::<Vec<_>>()});
-        let result = match self.web_links_call(&server, storage, Method::Put, path, Some(body)) {
+        let result = match self.authed_call(&server, storage, Method::Put, path, Some(body)) {
             Some(r) if (200..300).contains(&r.status) => Ok(()),
             Some(r) if r.status == 400 && r.body["code"].as_str() == Some("invalid_web_links") => {
                 Err(WebLinksFailure::Rejected(web_link_field_errors(&r.body)))

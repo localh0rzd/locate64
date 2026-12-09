@@ -6,8 +6,8 @@
 //! model's view; a control becomes a model event.
 //!
 //! The model loads the lists only once its Web links category is the open
-//! one. This window shows every section on one page, so until that category
-//! is chosen the section is a single "Show Web links" line.
+//! one; the window lists its lines only on that category's page, and while the
+//! category is not open there are no lines.
 
 use crate::format::message_text;
 use locate64_core::settings_window::{
@@ -18,32 +18,30 @@ use locate64_core::settings_window::{
 /// What a line shows. The numbers are the `kind` the Slint list switches on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WebLinkKind {
-    /// The category is not open yet: a button that opens it.
-    Show = 0,
     /// A Server's title.
-    Server = 1,
+    Server = 0,
     /// "Loading..." while the lists are fetched.
-    Loading = 2,
+    Loading = 1,
     /// Why the lists could not be fetched, with a Retry.
-    LoadError = 3,
+    LoadError = 2,
     /// A list's title (and whether it is read-only).
-    Heading = 4,
+    Heading = 3,
     /// One link of a list.
-    Row = 5,
+    Row = 4,
     /// A list's form for one more link.
-    AddForm = 6,
+    AddForm = 5,
     /// A list's Save, and why the last store failed.
-    Tools = 7,
+    Tools = 6,
     /// The "try a path" box.
-    TestPath = 8,
+    TestPath = 7,
     /// What "try a path" found.
-    TestResult = 9,
+    TestResult = 8,
 }
 
 /// What a line stands for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WebLinkRef {
-    /// The Server's base URL; empty on the "Show" line.
+    /// The Server's base URL.
     pub server: String,
     /// The list; `None` on the Server's own lines.
     pub scope: Option<WebLinkScope>,
@@ -84,8 +82,6 @@ pub struct WebLinkLine {
 /// What a control does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WebLinkAct {
-    /// "Show Web links".
-    Show,
     /// A row's prefix field was typed into.
     PrefixEdited(String),
     /// A row's URL field was typed into.
@@ -203,13 +199,7 @@ pub fn lines(view: &ViewState) -> Vec<(WebLinkRef, WebLinkLine)> {
     }
     let mut out = Vec::new();
     if view.category != SettingsCategory::WebLinks {
-        let at = WebLinkRef {
-            server: String::new(),
-            scope: None,
-            index: None,
-        };
-        out.push((at, line(WebLinkKind::Show, "")));
-        return out;
+        return Vec::new();
     }
     for server in &web_links.servers {
         let own = |scope, index| WebLinkRef {
@@ -279,7 +269,6 @@ pub fn event(target: &(WebLinkRef, WebLinkLine), act: WebLinkAct) -> Option<Ev> 
     let (r, shown) = target;
     let server = r.server.clone();
     match act {
-        WebLinkAct::Show => Some(Ev::CategoryChosen(SettingsCategory::WebLinks)),
         WebLinkAct::Retry => Some(Ev::WebLinksReloadRequested { server }),
         WebLinkAct::TestEdited(path) => {
             (path != shown.text).then_some(Ev::WebLinkTestPathEdited { server, path })

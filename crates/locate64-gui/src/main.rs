@@ -9,7 +9,9 @@ use locate64_core::search_window::{
     Focus, HitKey, Platform, SearchWindow, SearchWindowCommand, SearchWindowEvent,
 };
 use locate64_core::search_window::{Source, SourceId};
-use locate64_core::settings_window::{history_limit_from_text, language_from_text};
+use locate64_core::settings_window::{
+    SettingsCategory, history_limit_from_text, language_from_text,
+};
 use locate64_gui::LocalSearcher;
 use locate64_gui::desktop::{
     ClientPoint, DesktopPlatform, HostEvent, NativePlatform, PlatformError, ShellMenuRequest,
@@ -293,10 +295,19 @@ fn install_icons(local_sources: Vec<SourceId>) {
     });
 }
 
-/// Opens the Settings window, if the app has a config to edit.
-fn open_settings() {
+/// Opens the Settings window on `category` (the first when `None`), for Tools
+/// ▸ Settings, the gear, Ctrl+, and the User menu.
+fn open_settings_at(category: Option<SettingsCategory>) {
     if let Some(env) = SETTINGS.with(|s| s.borrow().clone()) {
-        settings_app::open(&env);
+        settings_app::open_at(&env, category);
+    }
+}
+
+/// Opens the Settings window on Indexed folders with the add-folder wizard of
+/// `server` open (Tools ▸ Add a folder…).
+fn open_settings_add_folder(server: String) {
+    if let Some(env) = SETTINGS.with(|s| s.borrow().clone()) {
+        settings_app::open_add_folder(&env, server);
     }
 }
 
@@ -641,8 +652,7 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
                 open_settings_at_web_links(server, published_path);
             }
             SearchWindowCommand::Download { .. } | SearchWindowCommand::CopyLink { .. } => {}
-            // TODO(web-ui-redesign/09): open Settings and send FolderWizardOpened.
-            SearchWindowCommand::OpenAddFolder { .. } => {}
+            SearchWindowCommand::OpenAddFolder { server } => open_settings_add_folder(server),
             SearchWindowCommand::StartUpdate { source } => {
                 if let Some(service) = locate64_gui::update_host::service() {
                     // A Server's Update is an HTTP call: off the UI thread.
@@ -685,12 +695,12 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
             | SearchWindowCommand::DiscardSyncedIndex { .. }
             | SearchWindowCommand::PersistSearchLocally { .. }
             | SearchWindowCommand::SetLanguage { .. } => {}
-            // The Settings window opens on its first category until the GUI
-            // lists the categories (web-ui-redesign/09).
-            SearchWindowCommand::OpenSettings { .. } => open_settings(),
+            SearchWindowCommand::OpenSettings { category } => open_settings_at(category),
             SearchWindowCommand::UserMenuAction { item, server } => {
                 match user_menu_action(item, server.as_deref()) {
-                    UserMenuResult::OpenSettings => open_settings(),
+                    UserMenuResult::OpenSettings => {
+                        open_settings_at(Some(SettingsCategory::Account))
+                    }
                     UserMenuResult::Job(job) => {
                         submit(&storage, job);
                     }
@@ -1000,7 +1010,7 @@ fn install_settings(ui: &MainWindow, paths: &Paths, secrets: Arc<SecretStore>) {
         }),
     });
     SETTINGS.with(|s| *s.borrow_mut() = Some(env));
-    ui.on_open_settings(open_settings);
+    ui.on_open_settings(|| open_settings_at(None));
 }
 
 /// The main window for a config that did not load: the message, Settings

@@ -14,9 +14,10 @@ use crate::views::{StopStep, confirmed_stop_if, stop_decision};
 use locate64_core::TransformPreset;
 use locate64_core::settings_window::MessageArg;
 use locate64_core::settings_window::{
-    AdminCall, AdminServerView, Message, ServerDatabaseAction, ServerDatabaseSpec,
-    ServerDatabaseView, ServerDatabasesView, ServerFieldProblem, ServerRootSpec,
-    ServerUpdateRecordView, SettingsWindowEvent as Ev, TRANSFORM_CHOICES, ViewState,
+    AdminCall, AdminServerView, FolderWizardTarget, Message, ServerDatabaseAction,
+    ServerDatabaseSpec, ServerDatabaseView, ServerDatabasesView, ServerFieldProblem,
+    ServerRootSpec, ServerUpdateRecordView, SettingsWindowEvent as Ev, TRANSFORM_CHOICES,
+    ViewState,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -63,6 +64,8 @@ pub enum AdminKind {
     FormTransform = 18,
     /// A Database's Update history panel: its summary, and when open its Updates.
     History = 19,
+    /// A Root of a Database: its Scan path, with Edit in the wizard.
+    Root = 20,
 }
 
 /// What a line stands for.
@@ -73,6 +76,7 @@ pub enum AdminRow {
     GlobalPattern(usize),
     GlobalTools,
     Database(String),
+    Root(String, usize),
     DeleteConfirm(String),
     Update(String),
     History(String),
@@ -186,6 +190,10 @@ pub enum Act {
     Stop,
     /// Refresh the Server's Databases.
     Refresh,
+    /// "Add a folder…": the wizard on a new folder.
+    AddFolder,
+    /// A Root's "Edit…": the wizard on that folder.
+    EditFolder,
     /// "New Database".
     New,
     /// A Database's Edit.
@@ -636,6 +644,7 @@ impl AdminUi {
                 text: s.server.clone(),
                 error: text(&d.error),
                 busy: d.loading,
+                enabled: !d.loading,
                 ..line(AdminKind::Server)
             },
         );
@@ -688,6 +697,16 @@ impl AdminUi {
                     ..line(AdminKind::Database)
                 },
             );
+            for (root, spec) in db.spec.roots.iter().enumerate() {
+                push(
+                    AdminRow::Root(name.clone(), root),
+                    AdminLine {
+                        text: spec.scan_path.clone(),
+                        enabled: !db.read_only,
+                        ..line(AdminKind::Root)
+                    },
+                );
+            }
             if d.pending_delete.as_deref() == Some(name.as_str()) {
                 push(
                     AdminRow::DeleteConfirm(name.clone()),
@@ -766,6 +785,16 @@ impl AdminUi {
         let server = target.server.clone();
         match (&target.row, act) {
             (AdminRow::Server, Act::Refresh) => Some(Ev::ServerDatabasesRequested { server }),
+            (AdminRow::Server, Act::AddFolder) => {
+                Some(Ev::FolderWizardOpened { server, edit: None })
+            }
+            (AdminRow::Root(database, root), Act::EditFolder) => Some(Ev::FolderWizardOpened {
+                server,
+                edit: Some(FolderWizardTarget {
+                    database: database.clone(),
+                    root: *root,
+                }),
+            }),
             (AdminRow::GlobalPattern(index), Act::Remove) => Some(Ev::ServerGlobalExcludeRemoved {
                 server,
                 index: *index,

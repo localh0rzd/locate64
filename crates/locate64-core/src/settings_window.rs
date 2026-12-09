@@ -1855,6 +1855,10 @@ pub enum SettingsWindowCommand {
         server: String,
         /// The absolute path on the Server.
         path: String,
+        /// Where the Server's API token is kept.
+        storage: TokenStorage,
+        /// The Server's pin, as for `AdminRequest`.
+        pin: Option<Fingerprint>,
     },
     /// Fetch the Server's Web links (`GET /api/v1/web-links`, `{admin, own}`)
     /// with the signed-in token or session. Answer with `WebLinksLoaded` or
@@ -2431,6 +2435,9 @@ pub struct SettingsWindow {
     /// Servers whose wizard was closed or finished since their category was
     /// last opened: an empty Server does not open it again by itself.
     wizard_dismissed: std::collections::BTreeSet<String>,
+    /// A wizard asked for before the Server was known to be administered
+    /// (the connection test has not answered yet): opened once it is.
+    pending_wizard: Option<(String, Option<FolderWizardTarget>)>,
     /// Web: the page's own Server when the viewer is its Admin or the page
     /// has Remap rules for it (`Platform::admin_servers`, `remap_servers`).
     web_link_servers: Vec<String>,
@@ -2591,6 +2598,7 @@ impl SettingsWindow {
             web_links: WebLinksSection::default(),
             wizard: None,
             wizard_dismissed: Default::default(),
+            pending_wizard: None,
             web_link_servers: if platform.web {
                 let mut servers = platform.remap_servers.clone();
                 for s in &platform.admin_servers {
@@ -2736,11 +2744,13 @@ impl SettingsWindow {
             }
             SettingsWindowEvent::SettingsOpened { category } => {
                 self.wanted_category = category.map(|c| (c, None));
+                self.pending_wizard = None;
                 self.wizard_dismissed.clear();
                 self.load_own_rules_if_open();
             }
             SettingsWindowEvent::CategoryChosen(category) => {
                 self.wanted_category = Some((category, None));
+                self.pending_wizard = None;
                 self.wizard_dismissed.clear();
                 self.load_own_rules_if_open();
             }
@@ -2855,6 +2865,7 @@ impl SettingsWindow {
             }
             SettingsWindowEvent::ServerCategoryChosen { server } => {
                 self.wanted_category = Some((SettingsCategory::Server, Some(server)));
+                self.pending_wizard = None;
             }
             SettingsWindowEvent::OwnTokensReloadRequested => {
                 if self.web && !self.viewer.is_guest() {
@@ -3871,6 +3882,12 @@ impl SettingsWindow {
                     Err(ConnectionFailure::Unauthorized) => self.admin.set_admin(&url, false),
                     Err(_) => {}
                 }
+                // the answer, whatever it is, settles a waiting wizard request
+                if let Some((server, edit)) = self.pending_wizard.take_if(|(s, _)| *s == url)
+                    && self.admin.is_admin_of(&server)
+                {
+                    self.open_wizard(&server, edit);
+                }
                 if !testing {
                     return;
                 }
@@ -4010,7 +4027,18 @@ impl SettingsWindow {
 
     /// Opens the wizard of an administered Server; the calls that follow.
     fn open_wizard(&mut self, server: &str, edit: Option<FolderWizardTarget>) {
+        // one open for this Server stays as it is: what was typed is kept
+        if self.wizard.as_ref().is_some_and(|w| w.server() == server) {
+            return;
+        }
         if !self.admin.is_admin_of(server) {
+            // not known yet: the connection test answers soon
+            self.pending_wizard = self
+                .signed_in_server(server)
+                .map(|_| (server.to_string(), edit));
+            if self.pending_wizard.is_some() {
+                self.wanted_category = Some((SettingsCategory::IndexedFolders, None));
+            }
             return;
         }
         // Add a folder… from anywhere shows Indexed folders behind the wizard
@@ -4127,6 +4155,8 @@ impl SettingsWindow {
         self.commands.push(SettingsWindowCommand::BrowseFolder {
             server: w.server().to_string(),
             path,
+            storage: TokenStorage::default(),
+            pin: None,
         });
     }
 
@@ -5107,6 +5137,7 @@ impl SettingsWindow {
             return;
         };
         let url = leaving.url;
+        self.pending_wizard.take_if(|(s, _)| *s == url);
         let Some(server) = self.server(&url) else {
             return;
         };
@@ -5373,6 +5404,12 @@ impl SettingsWindow {
                 server,
                 storage,
                 pin,
+            }
+            | SettingsWindowCommand::BrowseFolder {
+                server,
+                storage,
+                pin,
+                ..
             }
             | SettingsWindowCommand::StoreAdminWebLinks {
                 server,

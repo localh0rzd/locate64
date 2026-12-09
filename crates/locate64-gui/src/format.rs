@@ -954,6 +954,78 @@ pub fn message_text(message: &Message) -> String {
         "settings-category-what-guests-see-note" => "What you can search without signing in, and what signing in adds.".into(),
         "settings-category-sign-in" => "Sign in".into(),
         "settings-category-sign-in-note" => "Sign in to see more and keep your settings.".into(),
+        "settings-web-links-error-invalid-prefix" => "Enter an absolute path such as /media".into(),
+        "settings-web-links-error-invalid-url" => {
+            "Enter an http or https address without ? or #".into()
+        }
+        "settings-web-links-error-duplicate-prefix" => {
+            "Another link already uses this path".into()
+        }
+        "settings-web-links-error-store" => "The links could not be saved".into(),
+        "settings-web-links-error-load" => "The links could not be loaded".into(),
+        "settings-wizard-title-add" => "Add a folder".into(),
+        "settings-wizard-title-edit" => "Edit a folder".into(),
+        "settings-wizard-step-folder" => "Folder".into(),
+        "settings-wizard-step-where" => "Where it shows".into(),
+        "settings-wizard-step-skip" => "What to skip".into(),
+        "settings-wizard-step-web-link" => "Web link".into(),
+        "settings-wizard-new-database" => "New Database".into(),
+        "settings-wizard-truncated" => "The list is cut off. Type the path to go further.".into(),
+        "settings-wizard-entry-symlink" => "symlink".into(),
+        "settings-wizard-entry-hidden" => "hidden".into(),
+        "settings-wizard-preset-git" => ".git".into(),
+        "settings-wizard-preset-node-modules" => "node_modules".into(),
+        "settings-wizard-preset-caches" => "caches".into(),
+        "settings-wizard-preset-thumbnails" => "thumbnails".into(),
+        "settings-wizard-sample-skipped" => format!(
+            "{} of the listed folders would be skipped.",
+            arg_text(&message.args, "count")
+        ),
+        "settings-wizard-link-replaces" => {
+            "The list already has a link for this path: Finish replaces its address.".into()
+        }
+        "settings-wizard-browse-not-found" => "That folder does not exist on the Server.".into(),
+        "settings-wizard-browse-not-a-directory" => "That is a file, not a folder.".into(),
+        "settings-wizard-browse-permission-denied" => {
+            "The Server may not read that folder.".into()
+        }
+        "settings-wizard-browse-invalid-path" => "Enter an absolute path on the Server.".into(),
+        "settings-wizard-browse-failed" => "The folder could not be listed.".into(),
+        "settings-wizard-reason-folder-none" => "Choose a folder first.".into(),
+        "settings-wizard-reason-folder-loading" => "The folder is being listed.".into(),
+        "settings-wizard-reason-databases-loading" => {
+            "The Server's Databases are being listed.".into()
+        }
+        "settings-wizard-reason-source-missing" => "That Database no longer exists.".into(),
+        "settings-wizard-reason-name-empty" => "Name the new Database.".into(),
+        "settings-wizard-reason-name-taken" => "A Database of that name exists.".into(),
+        "settings-wizard-reason-published-empty" => "Enter the path people will see.".into(),
+        "settings-wizard-reason-published-relative" => "The path people see starts with /.".into(),
+        "settings-wizard-reason-published-invalid" => {
+            "That path has an empty part or a . or .. part.".into()
+        }
+        "settings-wizard-reason-published-duplicate" => {
+            "Another folder of this Database already shows under that path.".into()
+        }
+        "settings-wizard-reason-web-link-prefix" => "The web link's path is not valid.".into(),
+        "settings-wizard-reason-web-link-url" => "The web link's address is not valid.".into(),
+        "settings-wizard-reason-web-links-loading" => "The web links are being loaded.".into(),
+        "settings-wizard-reason-web-links-failed" => {
+            "The web links could not be loaded.".into()
+        }
+        "settings-wizard-reason-web-links-unsaved" => {
+            "Save or discard your edits in Web links first.".into()
+        }
+        "settings-wizard-reason-web-links-saving" => {
+            "The web links are being saved. Try again in a moment.".into()
+        }
+        "settings-wizard-error-root-gone" => {
+            "The folder you are editing is no longer in this Database.".into()
+        }
+        "settings-wizard-server-problem" => format!(
+            "The Server refused it: {}",
+            arg_text(&message.args, "problem")
+        ),
         "settings-servers-token-in-file" => {
             "No OS keychain: the API token is kept in a private file.".into()
         }

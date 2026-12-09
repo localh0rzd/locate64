@@ -66,7 +66,7 @@ fn browsed(w: &mut SettingsWindow, path: &str, parent: Option<&str>, names: &[&s
 fn browses(cmds: &[Cmd]) -> Vec<String> {
     cmds.iter()
         .filter_map(|c| match c {
-            Cmd::BrowseFolder { server, path } if server == SRV => Some(path.clone()),
+            Cmd::BrowseFolder { server, path, .. } if server == SRV => Some(path.clone()),
             _ => None,
         })
         .collect()
@@ -1428,4 +1428,152 @@ fn opening_the_wizard_also_opens_indexed_folders() {
     open(&mut w);
     assert_eq!(w.view().category, Cat::IndexedFolders);
     assert!(w.view().folder_wizard.is_some());
+}
+
+#[test]
+fn browsing_carries_the_servers_token_storage_and_pin() {
+    use locate64_core::{Fingerprint, TokenStorage};
+    let pin = "ab".repeat(32);
+    let doc = format!(
+        "[servers.\"{SRV}\"]\nusername = \"ann\"\ntoken_id = 1\ntoken_storage = \"keychain\"\ntls_fingerprint = \"{pin}\"\n"
+    );
+    let mut w = SettingsWindow::new(
+        &doc,
+        Platform {
+            admin_servers: vec![SRV.into()],
+            viewer: Viewer::User,
+            ..Platform::default()
+        },
+    )
+    .unwrap();
+    open(&mut w);
+    assert!(w.drain_commands().contains(&Cmd::BrowseFolder {
+        server: SRV.into(),
+        path: "/".into(),
+        storage: TokenStorage::Keychain,
+        pin: Some(Fingerprint::parse(&pin).unwrap()),
+    }));
+}
+
+mod from_cold {
+    use super::*;
+    use locate64_core::settings_window::ConnectionInfo;
+
+    const DOC: &str = "[servers.\"https://srv.test\"]\nusername = \"ann\"\ntoken_id = 1\ntoken_storage = \"file\"\n";
+
+    fn cold() -> SettingsWindow {
+        SettingsWindow::new(DOC, Platform::default()).unwrap()
+    }
+
+    fn tested(w: &mut SettingsWindow, is_admin: bool) {
+        w.send(Ev::ConnectionTested {
+            url: SRV.into(),
+            result: Ok(ConnectionInfo {
+                version: None,
+                username: "ann".into(),
+                is_admin,
+            }),
+        });
+    }
+
+    #[test]
+    fn a_request_before_the_admin_answer_opens_once_the_server_is_known_to_be_admin() {
+        let mut w = cold();
+        w.drain_commands();
+        open(&mut w);
+        assert!(w.view().folder_wizard.is_none());
+        assert!(browses(&w.drain_commands()).is_empty());
+        tested(&mut w, true);
+        assert!(w.view().folder_wizard.is_some());
+        assert_eq!(w.view().category, Cat::IndexedFolders);
+        assert_eq!(browses(&w.drain_commands()), ["/"]);
+    }
+
+    #[test]
+    fn a_server_that_is_not_an_admin_drops_the_request() {
+        let mut w = cold();
+        w.drain_commands();
+        open(&mut w);
+        tested(&mut w, false);
+        assert!(w.view().folder_wizard.is_none());
+        tested(&mut w, true);
+        assert!(w.view().folder_wizard.is_none(), "the request is gone");
+    }
+
+    #[test]
+    fn a_failed_test_drops_the_request() {
+        use locate64_core::settings_window::ConnectionFailure;
+        let mut w = cold();
+        w.drain_commands();
+        open(&mut w);
+        w.send(Ev::ConnectionTested {
+            url: SRV.into(),
+            result: Err(ConnectionFailure::Unreachable),
+        });
+        tested(&mut w, true);
+        assert!(w.view().folder_wizard.is_none());
+    }
+
+    #[test]
+    fn signing_out_and_in_again_does_not_open_it() {
+        use locate64_core::settings_window::Secret;
+        let mut w = cold();
+        w.drain_commands();
+        open(&mut w);
+        w.send(Ev::SignOutRequested { url: SRV.into() });
+        w.send(Ev::TokenRevoked {
+            url: SRV.into(),
+            token_id: 1,
+            result: Ok(()),
+        });
+        w.send(Ev::SignInSubmitted {
+            url: SRV.into(),
+            username: "ann".into(),
+            password: Secret::new("pw"),
+        });
+        w.send(Ev::SignInSucceeded {
+            url: SRV.into(),
+            username: "ann".into(),
+            token_id: 2,
+            token: Secret::new("t"),
+        });
+        assert!(w.view().servers[0].signed_in, "signed in again");
+        tested(&mut w, true);
+        assert!(w.view().folder_wizard.is_none());
+    }
+
+    #[test]
+    fn choosing_a_category_while_it_waits_drops_it() {
+        let mut w = cold();
+        w.drain_commands();
+        open(&mut w);
+        w.send(Ev::CategoryChosen(Cat::General));
+        tested(&mut w, true);
+        assert!(w.view().folder_wizard.is_none());
+        assert_eq!(w.view().category, Cat::General);
+    }
+
+    #[test]
+    fn a_waiting_request_already_shows_where_it_goes() {
+        let mut w = cold();
+        w.drain_commands();
+        open(&mut w);
+        assert_eq!(w.view().category, Cat::IndexedFolders);
+    }
+}
+
+#[test]
+fn opening_it_again_while_it_is_open_keeps_what_was_typed() {
+    let mut w = window(true);
+    w.drain_commands();
+    open(&mut w);
+    browsed(&mut w, "/", None, &["data"]);
+    w.send(Ev::FolderWizardEntered {
+        name: "data".into(),
+    });
+    browsed(&mut w, "/data", Some("/"), &[]);
+    w.drain_commands();
+    open(&mut w);
+    assert_eq!(wizard(&w).folder.path.as_deref(), Some("/data"));
+    assert!(w.drain_commands().is_empty());
 }

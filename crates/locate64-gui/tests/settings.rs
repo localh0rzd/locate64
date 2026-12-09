@@ -3670,3 +3670,145 @@ mod web_links {
         assert_eq!(f.server.seen()[0].pin, Some(pin));
     }
 }
+
+mod browse_folder {
+    use super::*;
+    use locate64_core::settings_window::{BrowseFailure, FolderEntry, FolderListing};
+
+    fn browse(path: &str) -> Cmd {
+        Cmd::BrowseFolder {
+            server: URL.into(),
+            path: path.into(),
+            storage: TokenStorage::Keychain,
+            pin: None,
+        }
+    }
+
+    fn signed_in() -> Fixture {
+        let f = fixture();
+        f.keychain.set(URL, "tok").unwrap();
+        f
+    }
+
+    fn answered(path: &str, result: Result<FolderListing, BrowseFailure>) -> Vec<Ev> {
+        vec![Ev::FolderWizardBrowsed {
+            path: path.into(),
+            result,
+        }]
+    }
+
+    const SRV: &str = "/api/v1/admin/browse?path=%2Fsrv%2Fmy%20files";
+
+    #[test]
+    fn a_listing_is_read_with_the_token_and_the_path_escaped() {
+        let f = signed_in();
+        f.server.reply(
+            Method::Get,
+            SRV,
+            200,
+            json!({
+                "path": "/srv/my files",
+                "parent": "/srv",
+                "entries": [
+                    {"name": "a", "is_dir": true, "symlink": false, "hidden": false},
+                    {"name": ".b", "is_dir": true, "symlink": true, "hidden": true},
+                ],
+                "truncated": true,
+            }),
+        );
+        assert_eq!(
+            f.host.execute(browse("/srv/my files")),
+            answered(
+                "/srv/my files",
+                Ok(FolderListing {
+                    path: "/srv/my files".into(),
+                    parent: Some("/srv".into()),
+                    entries: vec![
+                        FolderEntry {
+                            name: "a".into(),
+                            symlink: false,
+                            hidden: false
+                        },
+                        FolderEntry {
+                            name: ".b".into(),
+                            symlink: true,
+                            hidden: true
+                        },
+                    ],
+                    truncated: true,
+                })
+            )
+        );
+        let seen = f.server.seen();
+        assert_eq!(seen[0].token, "tok");
+        assert_eq!(seen[0].url, format!("{URL}{SRV}"));
+    }
+
+    #[test]
+    fn the_top_has_no_parent() {
+        let f = signed_in();
+        f.server.reply(
+            Method::Get,
+            "/api/v1/admin/browse?path=%2F",
+            200,
+            json!({"path": "/", "parent": null, "entries": [], "truncated": false}),
+        );
+        assert_eq!(
+            f.host.execute(browse("/")),
+            answered(
+                "/",
+                Ok(FolderListing {
+                    path: "/".into(),
+                    parent: None,
+                    entries: vec![],
+                    truncated: false,
+                })
+            )
+        );
+    }
+
+    #[test]
+    fn the_servers_refusals_are_told_apart() {
+        for (status, code, failure) in [
+            (404, "not_found", BrowseFailure::NotFound),
+            (400, "not_a_directory", BrowseFailure::NotADirectory),
+            (403, "permission_denied", BrowseFailure::PermissionDenied),
+            (400, "invalid_request", BrowseFailure::InvalidPath),
+            (401, "unauthorized", BrowseFailure::Failed),
+            (500, "internal", BrowseFailure::Failed),
+        ] {
+            let f = signed_in();
+            f.server.reply(
+                Method::Get,
+                "/api/v1/admin/browse?path=%2Fx",
+                status,
+                json!({"code": code}),
+            );
+            assert_eq!(
+                f.host.execute(browse("/x")),
+                answered("/x", Err(failure)),
+                "{status} {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn not_signed_in_or_unreachable_fails() {
+        let failed = answered("/x", Err(BrowseFailure::Failed));
+        assert_eq!(fixture().host.execute(browse("/x")), failed);
+        assert_eq!(signed_in().host.execute(browse("/x")), failed);
+    }
+
+    #[test]
+    fn the_pin_of_the_command_is_used() {
+        let f = signed_in();
+        let pin = Fingerprint::parse(&"ab".repeat(32)).unwrap();
+        f.host.execute(Cmd::BrowseFolder {
+            server: URL.into(),
+            path: "/x".into(),
+            storage: TokenStorage::Keychain,
+            pin: Some(pin.clone()),
+        });
+        assert_eq!(f.server.seen()[0].pin, Some(pin));
+    }
+}

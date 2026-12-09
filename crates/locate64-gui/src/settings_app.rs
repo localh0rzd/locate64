@@ -3,15 +3,16 @@
 
 use crate::{
     AccessAct as UiAccessAct, AccessKind as UiAccessKind, AccessLineData, AdminAct,
-    AdminKind as UiAdminKind, AdminLineData, CredAct as UiCredAct, CredKind as UiCredKind,
-    CredLineData, HistoryEntryData, LineKind as UiKind, MountLimitData, Preset, ServerRowData,
+    AdminKind as UiAdminKind, AdminLineData, CategoryRowData, CredAct as UiCredAct,
+    CredKind as UiCredKind, CredLineData, CrumbData, FolderRowData, FolderWizardDialog,
+    HistoryEntryData, LineKind as UiKind, MountLimitData, Preset, PresetData, ServerRowData,
     SettingsLine, SettingsWindow, SignInLinkDialog, SyncAct as UiSyncAct, SyncKind as UiSyncKind,
     SyncLineData, UpdateFieldData, UserAct as UiUserAct, UserKind as UiUserKind, UserLineData,
     WebLinkAct as UiWebLinkAct, WebLinkKind as UiWebLinkKind, WebLinkLineData,
 };
 use locate64_core::settings_window::{
-    self as model, ExcludePreset, Platform, Secret, SettingsWindowCommand,
-    SettingsWindowEvent as Ev,
+    self as model, ExcludePreset, Platform, Secret, SettingsCategory, SettingsSection as Sec,
+    SettingsWindowCommand, SettingsWindowEvent as Ev,
 };
 use locate64_gui::config_watch::{ConfigPoller, watch};
 use locate64_gui::desktop::{DesktopPlatform, NativePlatform, native_locale};
@@ -20,7 +21,7 @@ use locate64_gui::format::{
     remove_prompt, server_title, sign_in_button_text, stop_prompt,
 };
 use locate64_gui::history::{HistoryFile, clear_history};
-use locate64_gui::rows::{strings, sync_rows};
+use locate64_gui::rows::{strings, sync_model, sync_rows};
 use locate64_gui::secrets::SecretStore;
 use locate64_gui::server::HttpTransport;
 use locate64_gui::settings::{NativeFolderDialog, SettingsHost, device_name, read_config_text};
@@ -29,6 +30,7 @@ use locate64_gui::settings_admin_rows::{Act, AdminKind, AdminLine, AdminRef, Adm
 use locate64_gui::settings_credentials_rows::{
     CredAct, CredKind, CredLine, CredRef, CredentialsUi,
 };
+use locate64_gui::settings_page as page;
 use locate64_gui::settings_prefs_rows::{
     block as prefs_block, clear_confirmed_event, language_chosen, language_labels,
     sso_cancel_event, sso_start_event, sso_waiting_text, theme_chosen, theme_labels,
@@ -49,6 +51,7 @@ use locate64_gui::settings_web_links_rows::{
     WebLinkAct, WebLinkKind, WebLinkLine, WebLinkRef, event as web_link_event,
     lines as web_link_lines_of,
 };
+use locate64_gui::settings_wizard_page as wizard_page;
 use locate64_gui::update_host::ExeRunner;
 use locate64_gui::views::StopStep;
 use slint::{ComponentHandle, VecModel};
@@ -116,6 +119,10 @@ struct Open {
     web_link_lines: Rc<VecModel<WebLinkLineData>>,
     /// What each line of the Web links section stands for.
     web_link_shown: Vec<(WebLinkRef, WebLinkLine)>,
+    categories: Rc<VecModel<CategoryRowData>>,
+    /// The add-folder wizard's own window, owned by this one.
+    wizard: FolderWizardDialog,
+    wizard_open: bool,
     /// The installed schedule the controls were last set from.
     schedule_prefilled: Option<model::ScheduleStatus>,
     /// What each line of the Users part stands for.
@@ -327,7 +334,14 @@ pub fn open(env: &Environment) {
     ui.set_web_link_lines(web_link_lines.clone().into());
     let access_lines = Rc::new(VecModel::default());
     ui.set_access_lines(access_lines.clone().into());
+    let categories = Rc::new(VecModel::default());
+    ui.set_categories(categories.clone().into());
     wire(&ui);
+    let wizard = match FolderWizardDialog::new() {
+        Ok(d) => d,
+        Err(e) => return refuse(e.to_string()),
+    };
+    wire_wizard(&wizard);
     let link_dialog = match SignInLinkDialog::new() {
         Ok(d) => d,
         Err(e) => return refuse(e.to_string()),
@@ -383,6 +397,9 @@ pub fn open(env: &Environment) {
             sync_prompt: None,
             web_link_lines,
             web_link_shown: Vec::new(),
+            categories,
+            wizard,
+            wizard_open: false,
             schedule_prefilled: None,
             users_shown: Vec::new(),
             users: UsersUi::default(),
@@ -458,6 +475,7 @@ fn close_window() {
             // a browser sign-in nobody waits for any more
             open.host.cancel_sso_sign_ins();
             let _ = open.link_dialog.hide();
+            let _ = open.wizard.hide();
             let _ = open.ui.hide();
         }
     });
@@ -547,6 +565,8 @@ fn wire(ui: &SettingsWindow) {
         admin_act(
             i,
             match act {
+                AdminAct::AddFolder => Act::AddFolder,
+                AdminAct::EditFolder => Act::EditFolder,
                 AdminAct::Remove => Act::Remove,
                 AdminAct::Add => Act::Add(text),
                 AdminAct::Preset => Act::Preset,
@@ -566,6 +586,7 @@ fn wire(ui: &SettingsWindow) {
             },
         )
     });
+    ui.on_category_chosen(|i| dispatch_page_event(i, page::category_event));
     ui.on_admin_edited(|i, text| admin_act(i, Act::Edited(text.into())));
     ui.on_admin_selected(|i, choice| admin_act(i, Act::Chosen(choice.max(0) as usize)));
     ui.on_admin_toggled(|i, value| admin_act(i, Act::Toggled(value)));
@@ -605,7 +626,6 @@ fn wire(ui: &SettingsWindow) {
         web_link_act(
             i,
             match act {
-                UiWebLinkAct::Show => WebLinkAct::Show,
                 UiWebLinkAct::Remove => WebLinkAct::Remove,
                 UiWebLinkAct::Save => WebLinkAct::Save,
                 UiWebLinkAct::Retry => WebLinkAct::Retry,
@@ -872,6 +892,7 @@ fn dispatch(event: Option<Ev>) {
             view = open.model.view();
         }
         render(open, &view);
+        render_wizard(open, &view);
         for command in open.model.drain_commands() {
             match command {
                 SettingsWindowCommand::CloseWindow => close = true,
@@ -910,7 +931,9 @@ fn dispatch(event: Option<Ev>) {
                 | SettingsWindowCommand::TestGuestConnection { .. }
                 | SettingsWindowCommand::ConnectAsGuest { .. }
                 // the same for listing a Server's Databases
-                | SettingsWindowCommand::FetchSyncDatabases { .. }) => {
+                | SettingsWindowCommand::FetchSyncDatabases { .. }
+                // a Server folder may take a while to list
+                | SettingsWindowCommand::BrowseFolder { .. }) => {
                     let _ = worker().send(Job::Spawn {
                         generation: open.generation,
                         host: open.host.clone(),
@@ -939,7 +962,11 @@ fn render(open: &mut Open, view: &model::ViewState) {
     let text = |m: &Option<model::Message>| -> slint::SharedString {
         m.as_ref().map(message_text).unwrap_or_default().into()
     };
-    let shown = lines(view);
+    let shown = if page::shows(view, Sec::Databases) {
+        lines(view)
+    } else {
+        Vec::new()
+    };
     sync_rows(
         &open.lines,
         shown
@@ -998,7 +1025,12 @@ fn render(open: &mut Open, view: &model::ViewState) {
             .into(),
     );
     open.shown = shown;
-    let admin_shown = open.admin.lines(view);
+    let admin_shown: Vec<_> = open
+        .admin
+        .lines(view)
+        .into_iter()
+        .filter(|(r, l)| page::admin_line_shown(view, r, l))
+        .collect();
     sync_rows(
         &open.admin_lines,
         admin_shown
@@ -1007,13 +1039,22 @@ fn render(open: &mut Open, view: &model::ViewState) {
             .collect(),
     );
     open.admin_shown = admin_shown;
-    let users_shown = open.users.lines(view);
+    let users_shown: Vec<_> = open
+        .users
+        .lines(view)
+        .into_iter()
+        .filter(|(r, _)| page::server_section_shown(view, Sec::Admin, &r.server))
+        .collect();
     sync_rows(
         &open.user_lines,
         users_shown.iter().map(|(_, l)| user_line_data(l)).collect(),
     );
     open.users_shown = users_shown;
-    let sync_shown = sync_lines_of(view);
+    let sync_shown = if page::shows(view, Sec::Servers) {
+        sync_lines_of(view)
+    } else {
+        Vec::new()
+    };
     sync_rows(
         &open.sync_lines,
         sync_shown.iter().map(|(_, l)| sync_line_data(l)).collect(),
@@ -1027,7 +1068,11 @@ fn render(open: &mut Open, view: &model::ViewState) {
             .unwrap_or_default()
             .into(),
     );
-    let web_link_shown = web_link_lines_of(view);
+    let web_link_shown = if page::shows(view, Sec::WebLinks) {
+        web_link_lines_of(view)
+    } else {
+        Vec::new()
+    };
     sync_rows(
         &open.web_link_lines,
         web_link_shown
@@ -1036,7 +1081,12 @@ fn render(open: &mut Open, view: &model::ViewState) {
             .collect(),
     );
     open.web_link_shown = web_link_shown;
-    let cred_shown = open.cred.lines(view);
+    let cred_shown: Vec<_> = open
+        .cred
+        .lines(view)
+        .into_iter()
+        .filter(|(r, _)| page::server_section_shown(view, Sec::Admin, &r.server))
+        .collect();
     sync_rows(
         &open.cred_lines,
         cred_shown.iter().map(|(_, l)| cred_line_data(l)).collect(),
@@ -1066,8 +1116,14 @@ fn render(open: &mut Open, view: &model::ViewState) {
         }
     }
     render_schedule(ui, &mut open.schedule_prefilled, view);
+    render_page(open, view);
     render_prefs(ui, view);
-    let access_shown = open.access.lines(view);
+    let access_shown: Vec<_> = open
+        .access
+        .lines(view)
+        .into_iter()
+        .filter(|(r, _)| page::server_section_shown(view, Sec::Admin, &r.server))
+        .collect();
     sync_rows(
         &open.access_lines,
         access_shown
@@ -1286,6 +1342,7 @@ fn admin_line_data(l: &AdminLine) -> AdminLineData {
     let update = update_props(l.update.as_ref());
     AdminLineData {
         kind: match l.kind {
+            AdminKind::Root => UiAdminKind::Root,
             AdminKind::Server => UiAdminKind::Server,
             AdminKind::GlobalHeader => UiAdminKind::GlobalHeader,
             AdminKind::GlobalPattern => UiAdminKind::GlobalPattern,
@@ -1390,7 +1447,7 @@ fn render_prefs(ui: &SettingsWindow, view: &model::ViewState) {
     ui.set_history_limit(b.history_limit.into());
     ui.set_history_error(b.history_error.into());
     ui.set_clear_prompt(b.clear_prompt.into());
-    ui.set_thumbnails_shown(b.thumbnails.is_some());
+    ui.set_thumbnails_shown(b.thumbnails.is_some() && page::shows(view, Sec::Thumbnails));
     let t = b.thumbnails.unwrap_or_default();
     ui.set_slow_link(t.slow_link);
     ui.set_network_limit(t.network_limit.into());
@@ -1411,7 +1468,6 @@ fn render_prefs(ui: &SettingsWindow, view: &model::ViewState) {
 fn web_link_line_data(l: &WebLinkLine) -> WebLinkLineData {
     WebLinkLineData {
         kind: match l.kind {
-            WebLinkKind::Show => UiWebLinkKind::Show,
             WebLinkKind::Server => UiWebLinkKind::Server,
             WebLinkKind::Loading => UiWebLinkKind::Loading,
             WebLinkKind::LoadError => UiWebLinkKind::LoadError,
@@ -1444,4 +1500,191 @@ fn web_link_act(i: i32, act: WebLinkAct) {
         web_link_event(target, act)
     });
     dispatch(event);
+}
+
+/// The category list and which sections the open category puts on the page.
+fn render_page(open: &Open, view: &model::ViewState) {
+    sync_rows(
+        &open.categories,
+        page::category_rows(view)
+            .into_iter()
+            .map(|r| CategoryRowData {
+                label: r.label.into(),
+                note: r.note.into(),
+                selected: r.selected,
+            })
+            .collect(),
+    );
+    let ui = &open.ui;
+    ui.set_show_databases(page::shows(view, Sec::Databases));
+    ui.set_show_schedule(page::shows(view, Sec::Schedule));
+    ui.set_show_servers(page::shows(view, Sec::Servers));
+    ui.set_show_appearance(page::shows(view, Sec::Appearance));
+    ui.set_show_history(page::shows(view, Sec::History));
+}
+
+/// Shows the wizard's window while the model has it open, and hides it after.
+/// Lists are updated in place, so that a field being typed in keeps its focus.
+fn render_wizard(open: &mut Open, view: &model::ViewState) {
+    let Some(p) = wizard_page::page(view) else {
+        if std::mem::take(&mut open.wizard_open) {
+            let _ = open.wizard.hide();
+        }
+        return;
+    };
+    let d = &open.wizard;
+    let strs = |current: slint::ModelRc<slint::SharedString>, v: &[String]| {
+        sync_model(&current, v.iter().map(|s| s.as_str().into()).collect())
+    };
+    d.set_dark(open.ui.get_dark());
+    d.set_title_text(p.title.into());
+    d.set_server(p.server.into());
+    d.set_step(p.step as i32);
+    d.set_steps(strs(d.get_steps(), &p.steps));
+    d.set_can_back(p.can_back);
+    d.set_can_next(p.can_next);
+    d.set_can_finish(p.can_finish);
+    d.set_finishing(p.finishing);
+    d.set_reason(p.reason.into());
+    d.set_error(p.error.into());
+    let f = p.folder;
+    d.set_folder_path(f.path.into());
+    d.set_folder_loading(f.loading);
+    d.set_folder_error(f.error.into());
+    d.set_crumbs(sync_model(
+        &d.get_crumbs(),
+        f.crumbs
+            .into_iter()
+            .map(|c| CrumbData {
+                name: c.name.into(),
+                path: c.path.into(),
+            })
+            .collect(),
+    ));
+    d.set_can_up(f.can_up);
+    d.set_entries(sync_model(
+        &d.get_entries(),
+        f.entries
+            .into_iter()
+            .map(|e| FolderRowData {
+                name: e.name.into(),
+                note: e.note.into(),
+            })
+            .collect(),
+    ));
+    d.set_truncated(f.truncated.into());
+    d.set_folder_server_error(f.server_error.into());
+    let w = p.where_it_shows;
+    d.set_source_choices(strs(d.get_source_choices(), &w.choices));
+    d.set_source_choice(w.choice as i32);
+    d.set_source_locked(w.locked);
+    d.set_new_name(w.new_name.into());
+    d.set_new_name_error(w.new_name_error.into());
+    d.set_published(w.published.into());
+    d.set_published_error(w.published_error.into());
+    d.set_example(w.example.into());
+    d.set_where_server_error(w.server_error.into());
+    let k = p.skip;
+    d.set_presets(sync_model(
+        &d.get_presets(),
+        k.presets
+            .into_iter()
+            .map(|(name, on)| PresetData {
+                name: name.into(),
+                on,
+            })
+            .collect(),
+    ));
+    d.set_patterns(strs(d.get_patterns(), &k.patterns));
+    d.set_add_text(k.add_text.into());
+    d.set_add_error(k.add_error.into());
+    d.set_sample(strs(d.get_sample(), &k.sample));
+    d.set_sample_note(k.sample_note.into());
+    d.set_skip_server_error(k.server_error.into());
+    let l = p.link;
+    d.set_link_prefix(l.prefix.into());
+    d.set_link_url(l.url.into());
+    d.set_link_prefix_error(l.prefix_error.into());
+    d.set_link_url_error(l.url_error.into());
+    d.set_link_note(l.note.into());
+    d.set_link_server_error(l.server_error.into());
+    if !open.wizard_open {
+        open.wizard_open = true;
+        let _ = d.show();
+    }
+}
+
+/// Every control of the wizard is a model event; the model decides what it means.
+fn wire_wizard(d: &FolderWizardDialog) {
+    let send = |e: Ev| dispatch(Some(e));
+    d.on_browse(move |path| send(Ev::FolderWizardBrowseRequested { path: path.into() }));
+    d.on_entered(move |name| send(Ev::FolderWizardEntered { name: name.into() }));
+    d.on_up(move || send(Ev::FolderWizardUpRequested));
+    d.on_source_chosen(|i| dispatch_page_event(i, wizard_page::source_event));
+    d.on_new_name_edited(move |name| send(Ev::FolderWizardNewDatabaseNamed { name: name.into() }));
+    d.on_published_edited(move |path| send(Ev::FolderWizardPublishedEdited { path: path.into() }));
+    d.on_preset_toggled(|i| dispatch_page_event(i, wizard_page::preset_event));
+    d.on_pattern_text_edited(move |text| {
+        send(Ev::FolderWizardPatternTextEdited { text: text.into() })
+    });
+    d.on_pattern_added(move |pattern| {
+        send(Ev::FolderWizardPatternAdded {
+            pattern: pattern.into(),
+        })
+    });
+    d.on_pattern_removed(move |i| {
+        if let Ok(index) = usize::try_from(i) {
+            send(Ev::FolderWizardPatternRemoved { index });
+        }
+    });
+    d.on_link_prefix_edited(move |prefix| {
+        send(Ev::FolderWizardWebLinkPrefixEdited {
+            prefix: prefix.into(),
+        })
+    });
+    d.on_link_url_edited(move |url| send(Ev::FolderWizardWebLinkUrlEdited { url: url.into() }));
+    d.on_back(move || send(Ev::FolderWizardBack));
+    d.on_next(move || send(Ev::FolderWizardNext));
+    d.on_finish(move || send(Ev::FolderWizardFinish));
+    d.on_cancel(move || send(Ev::FolderWizardClosed));
+    // The model closes it (and the window with it) unless a Finish is under way.
+    d.window().on_close_requested(move || {
+        send(Ev::FolderWizardClosed);
+        slint::CloseRequestResponse::KeepWindowShown
+    });
+}
+
+/// Sends the model event the control at list position `index` stands for,
+/// as `map` reads it from the model's view.
+fn dispatch_page_event(index: i32, map: fn(&model::ViewState, usize) -> Option<Ev>) {
+    let event = OPEN.with(|o| {
+        let o = o.borrow();
+        map(&o.as_ref()?.model.view(), usize::try_from(index).ok()?)
+    });
+    dispatch(event);
+}
+
+/// Shows the Settings window on `category` (the first when `None`). An open
+/// window asked for no category is only raised, as it is.
+pub fn open_at(env: &Environment, category: Option<SettingsCategory>) {
+    let was_open = OPEN.with(|o| o.borrow().is_some());
+    open(env);
+    if category.is_some() || !was_open {
+        dispatch(Some(Ev::SettingsOpened { category }));
+    }
+}
+
+/// Shows the Settings window on Indexed folders with the add-folder wizard
+/// of `server` open. A wizard that is open for it already (the model keeps
+/// it as it is) is raised.
+pub fn open_add_folder(env: &Environment, server: String) {
+    open(env);
+    dispatch(Some(Ev::FolderWizardOpened { server, edit: None }));
+    OPEN.with(|o| {
+        if let Some(open) = o.borrow().as_ref()
+            && open.wizard_open
+        {
+            let _ = open.wizard.show();
+        }
+    });
 }

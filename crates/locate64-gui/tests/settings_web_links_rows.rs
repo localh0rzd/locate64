@@ -67,14 +67,9 @@ fn of_kind(w: &SettingsWindow, kind: WebLinkKind, nth: usize) -> (WebLinkRef, We
 }
 
 #[test]
-fn the_section_is_one_button_until_its_category_is_open() {
+fn there_are_no_lines_until_its_category_is_open() {
     let w = window(false);
-    assert_eq!(kinds(&w), [WebLinkKind::Show]);
-    let target = of_kind(&w, WebLinkKind::Show, 0);
-    assert_eq!(
-        event(&target, WebLinkAct::Show),
-        Some(Ev::CategoryChosen(SettingsCategory::WebLinks))
-    );
+    assert!(kinds(&w).is_empty());
 }
 
 #[test]
