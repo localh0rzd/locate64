@@ -509,6 +509,24 @@ pub fn server_database_delete_prompt(name: &str) -> String {
     format!("Delete the Database {name} and its Index from the Server?")
 }
 
+/// The explanation above the fingerprint a Server with an untrusted certificate presented.
+// TODO(fluent)
+pub fn certificate_prompt_text(url: &str) -> String {
+    format!(
+        "{url} presented a certificate that is not publicly trusted. Compare this SHA-256 \n         fingerprint with the one the Server printed, and trust it only if they match."
+    )
+}
+
+/// The warning on a pinned Server that presents another certificate.
+// TODO(fluent)
+pub fn certificate_changed_text(pinned: &str, presented: &str) -> String {
+    format!(
+        "Warning: this Server's certificate changed. Nothing is sent to it until you act. \n         Check the new fingerprint against the one the Server printed before you trust it.
+\n         Pinned: {pinned}
+Presented now: {presented}"
+    )
+}
+
 /// The markers beside a User's name: "Admin", "disabled".
 // TODO(fluent)
 pub fn user_detail(is_admin: bool, disabled: bool) -> String {

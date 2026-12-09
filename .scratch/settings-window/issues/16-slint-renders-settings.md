@@ -4,7 +4,7 @@
 
 **Blocked by:** 01–11, 13–15 (can start on 01 and grow alongside)
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
 - [ ] Every native section is reachable and editable
 - [ ] Manual checklist per OS: keychain storage, folder picker, schedule install, certificate confirmation
@@ -150,3 +150,10 @@ Deferred from settings-window/11: wiring `opens_settings(key, modifiers, macos)`
   - Not done: the certificate confirmation prompt (and the "certificate changed" error with its "trust new certificate" action) is still not rendered in `ui/settings.slint` (nothing there mentions certificates): the model view carries `pending_certificate` and `certificate_changed`, and the host now sends the events, but the window shows nothing yet; the add-Server form just stays unsigned-in. That is the next slice, followed by the per-OS checklist (Linux; certificate confirmation by eye) and the Fluent catalogs.
   - Review fixes (same pass): ring is installed as the process default provider (`locate64_client::install_default_crypto_provider`, called by the GUI's `main` and the tests that use a plain `reqwest` client). The verifier carries the refused certificate inside the handshake error itself (`CertificateError::Other(Refused)`), so concurrent requests, also to the same Server or to two ports of one host, each get their own fingerprint (client-crate tests). Streamed requests report `Changed` too; `TransportError::TooLarge` replaces the string match; only certificate failures say "TLS". `discard_token` forgets a Server's pin when a command for it carries none. Pins are read from the config when the search window, sync and Update host start (`HttpTransport::for_config`): **a newly trusted or changed certificate applies to them after a restart**; the Settings window itself pins per command, so it sees the change at once. The CLI uses `locate64_client` directly (no alias); `docs/design.md` lists the crate. `HttpTransport` keeps one client pair per distinct pin and never drops them (a few per session; accepted).
   - Known gap: for an unpinned https Server whose certificate stops chaining to the roots, `TestConnection`, `RevokeToken`, `AdminRequest`, `FetchSyncDatabases` and `FetchRemapSuggestions` still answer "unreachable": only the prompting commands (`SignIn`, `SsoSignIn`, `LookUpServerInfo`, `ConnectAsGuest`) turn `Untrusted` into an event. A Server added through the prompt is pinned, so this concerns a Server trusted through the roots whose certificate later breaks.
+
+- 2026-12-09, orchestrator: certificate prompts rendered (reviewed once, fixes checked).
+  - `settings_certificates.rs` maps the view to the window. While `pending_certificate` is set, the Servers section shows a prompt above "Add a Server" with the URL, an explanation and the SHA-256 fingerprint, plus "Trust this certificate" and "Cancel". This covers both sign-in and the Add-Server lookup.
+  - "Trust" builds `TrustCertificateConfirmed` from the model's own pending fingerprint; nothing is parsed back from the window.
+  - A Server with `certificate_changed` shows a red warning in its row, with both fingerprints and the instruction to compare them first, and a "Trust new certificate" button that sends `TrustNewCertificateRequested`.
+  - The English is in `format.rs`. Tests are in `tests/settings_certificates.rs` and `tests/format.rs`.
+  - **Not seen by eye:** the VM had no screen tools for the agent. The last box needs a person to Add a Server at `https://` against `locate64 serve` (self-signed), compare the prompt's fingerprint with the one the server logged, confirm, and see it sign in and pin. Also still open: the Fluent catalogs (no ticket yet). No code work is left on this umbrella apart from those.

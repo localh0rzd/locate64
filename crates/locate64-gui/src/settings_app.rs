@@ -27,6 +27,9 @@ use locate64_gui::server::HttpTransport;
 use locate64_gui::settings::{NativeFolderDialog, SettingsHost, device_name, read_config_text};
 use locate64_gui::settings_access_rows::{AccessAct, AccessKind, AccessLine, AccessRef, AccessUi};
 use locate64_gui::settings_admin_rows::{Act, AdminKind, AdminLine, AdminRef, AdminUi};
+use locate64_gui::settings_certificates::{
+    certificate_prompt, changed_notice, confirmed_event, declined_event, trust_new_event,
+};
 use locate64_gui::settings_credentials_rows::{
     CredAct, CredKind, CredLine, CredRef, CredentialsUi,
 };
@@ -708,6 +711,15 @@ fn wire(ui: &SettingsWindow) {
         }))
     });
     ui.on_remove_cancelled(|| dispatch(Some(Ev::RemoveServerCancelled)));
+    ui.on_certificate_confirmed(|| {
+        let event = OPEN.with(|o| {
+            let o = o.borrow();
+            confirmed_event(&o.as_ref()?.model.view())
+        });
+        dispatch(event)
+    });
+    ui.on_certificate_declined(|| dispatch(Some(declined_event())));
+    ui.on_trust_new_certificate(|url| dispatch(Some(trust_new_event(&url))));
     ui.on_proceed_without_revoking(|| dispatch(Some(Ev::ProceedWithoutRevoking)));
 }
 
@@ -1146,6 +1158,7 @@ fn render(open: &mut Open, view: &model::ViewState) {
                 sign_out_enabled: s.sign_out_enabled,
                 remove_enabled: s.remove_enabled,
                 guest: s.guest,
+                certificate_changed: changed_notice(s.certificate_changed.as_ref()).into(),
             })
             .collect(),
     );
@@ -1162,6 +1175,10 @@ fn render(open: &mut Open, view: &model::ViewState) {
     ui.set_sign_in_enabled(view.sign_in_enabled);
     ui.set_sign_in_label(sign_in_button_text(view.server_sign_in_pending).into());
     ui.set_sign_in_error(text(&view.server_sign_in_error));
+    let certificate = certificate_prompt(view);
+    ui.set_certificate_pending(certificate.is_some());
+    ui.set_certificate_text(certificate.as_ref().map_or("", |p| &p.text).into());
+    ui.set_certificate_fingerprint(certificate.as_ref().map_or("", |p| &p.fingerprint).into());
     ui.set_guest_offer(view.guest_offer.clone().unwrap_or_default().into());
     ui.set_url_error(text(&view.server_url_error));
     ui.set_token_note(text(&view.token_storage_note));

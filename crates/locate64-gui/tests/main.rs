@@ -30,6 +30,7 @@ mod server;
 mod settings;
 mod settings_access_rows;
 mod settings_admin_rows;
+mod settings_certificates;
 mod settings_credentials_rows;
 mod settings_page;
 mod settings_prefs_rows;

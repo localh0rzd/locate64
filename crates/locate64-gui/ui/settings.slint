@@ -338,6 +338,8 @@ export struct ServerRowData {
     remove-enabled: bool,
     // a guest Server (no token): offers "Sign in" instead of "Sign out"
     guest: bool,
+    // the "certificate changed" warning of a pinned Server; empty: none
+    certificate-changed: string,
 }
 
 // The one-time sign-in link an Admin made for a User: a small window owned
@@ -622,6 +624,10 @@ export component SettingsWindow inherits Window {
     in property <bool> apply-enabled;
     in property <[ServerRowData]> servers;
     in property <string> sign-in-error;
+    // a certificate awaits the user's confirmation
+    in property <bool> certificate-pending;
+    in property <string> certificate-text;
+    in property <string> certificate-fingerprint;
     in property <string> url-error;
     in property <string> token-note;
     in property <string> pending-removal;
@@ -669,6 +675,9 @@ export component SettingsWindow inherits Window {
     in property <string> sso-waiting-text;
 
     callback line-edited(int, string);
+    callback certificate-confirmed();
+    callback certificate-declined();
+    callback trust-new-certificate(string);
     callback browse(int);
     callback remove-root(int);
     callback remove-exclude(int);
@@ -750,7 +759,7 @@ export component SettingsWindow inherits Window {
             spacing: 8px;
             if root.close-pending : VerticalLayout {
                 spacing: 4px;
-                Text { text: "You have changes that are not applied. Close anyway?"; wrap: word-wrap; font-weight: 700; }
+                Text { text: "You have changes that are not applied. Close anyway?"; wrap: word-wrap; }
                 HorizontalLayout {
                     spacing: 6px;
                     Button { text: "Discard changes"; clicked => { root.close-confirmed(); } }
@@ -771,7 +780,7 @@ export component SettingsWindow inherits Window {
             }
             if root.stop-prompt != "" : VerticalLayout {
                 spacing: 4px;
-                Text { text: root.stop-prompt; wrap: word-wrap; font-weight: 700; }
+                Text { text: root.stop-prompt; wrap: word-wrap; }
                 HorizontalLayout {
                     spacing: 6px;
                     Button { text: root.stop-confirm-text; clicked => { root.stop-confirmed(); } }
@@ -1035,6 +1044,11 @@ export component SettingsWindow inherits Window {
                         }
                     }
                     if server.status != "" : Text { text: server.status; font-size: 11px; }
+                    if server.certificate-changed != "" : VerticalLayout {
+                        spacing: 4px;
+                        Text { text: server.certificate-changed; color: Pal.error; wrap: word-wrap; }
+                        Button { text: "Trust new certificate"; clicked => { root.trust-new-certificate(server.url); } }
+                    }
                 }
             }
 
@@ -1183,6 +1197,17 @@ export component SettingsWindow inherits Window {
                     }
                 }
 
+                if root.certificate-pending : VerticalLayout {
+                    spacing: 4px;
+                    Text { text: root.certificate-text; wrap: word-wrap; }
+                    Text { text: root.certificate-fingerprint; font-weight: 700; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Button { text: "Trust this certificate"; clicked => { root.certificate-confirmed(); } }
+                        Button { text: "Cancel"; clicked => { root.certificate-declined(); } }
+                    }
+                }
+
                 Text { text: "Add a Server"; font-weight: 700; }
                 // Return in URL / User name moves focus to the next field (it does not
                 // submit); Return in Password signs in, like the button, unless disabled.
@@ -1283,7 +1308,7 @@ export component SettingsWindow inherits Window {
                 }
                 if line.kind == AdminKind.delete-confirm : VerticalLayout {
                     spacing: 4px;
-                    Text { text: line.prompt; wrap: word-wrap; font-weight: 700; }
+                    Text { text: line.prompt; wrap: word-wrap; }
                     HorizontalLayout {
                         spacing: 6px;
                         Button { text: "Delete"; clicked => { root.admin-press(i, AdminAct.confirm, ""); } }
@@ -1305,7 +1330,7 @@ export component SettingsWindow inherits Window {
                     }
                     if line.asking : VerticalLayout {
                         spacing: 4px;
-                        Text { text: line.prompt; wrap: word-wrap; font-weight: 700; }
+                        Text { text: line.prompt; wrap: word-wrap; }
                         HorizontalLayout {
                             spacing: 6px;
                             Button { text: root.stop-confirm-text; clicked => { root.admin-press(i, AdminAct.confirm, ""); } }
@@ -1473,7 +1498,7 @@ export component SettingsWindow inherits Window {
                 }
                 if line.kind == UserKind.delete-confirm : VerticalLayout {
                     spacing: 4px;
-                    Text { text: line.prompt; wrap: word-wrap; font-weight: 700; }
+                    Text { text: line.prompt; wrap: word-wrap; }
                     HorizontalLayout {
                         spacing: 6px;
                         Button { text: "Delete"; clicked => { root.user-press(i, UserAct.confirm); } }
@@ -1654,7 +1679,7 @@ export component SettingsWindow inherits Window {
                 if root.history-error != "" : Text { text: root.history-error; color: Pal.error; wrap: word-wrap; }
                 if root.clear-prompt != "" : VerticalLayout {
                     spacing: 4px;
-                    Text { text: root.clear-prompt; wrap: word-wrap; font-weight: 700; }
+                    Text { text: root.clear-prompt; wrap: word-wrap; }
                     HorizontalLayout {
                         spacing: 6px;
                         Button { text: "Clear History"; clicked => { root.history-clear-answered(true); } }

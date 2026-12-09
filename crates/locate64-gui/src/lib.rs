@@ -37,6 +37,7 @@ pub mod server;
 pub mod settings;
 pub mod settings_access_rows;
 pub mod settings_admin_rows;
+pub mod settings_certificates;
 pub mod settings_credentials_rows;
 pub mod settings_page;
 pub mod settings_prefs_rows;
