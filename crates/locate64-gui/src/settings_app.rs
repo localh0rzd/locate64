@@ -266,7 +266,7 @@ pub fn open(env: &Environment) {
         return;
     }
     let refuse = |message: String| {
-        tracing::error!("locate64-gui: cannot open Settings: {message}");
+        tracing::error!("cannot open Settings: {message}");
         (env.notify)(format!("Cannot open Settings: {message}"));
     };
     let text = match read_config_text(&env.config_path) {
@@ -921,7 +921,7 @@ fn dispatch(event: Option<Ev>) {
                 // A small file removal, done here so the search window is told only if it worked.
                 SettingsWindowCommand::ClearHistory => {
                     if let Err(message) = clear_history(&open.history, || (open.history_cleared)()) {
-                        tracing::error!("locate64-gui: {message}");
+                        tracing::error!("{message}");
                         (open.notify)(message);
                     }
                 }

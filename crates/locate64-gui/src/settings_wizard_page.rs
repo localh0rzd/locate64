@@ -117,7 +117,7 @@ pub fn page(view: &ViewState) -> Option<WizardPage> {
     let k = &w.what_to_skip;
     let l = &w.web_link;
     let mut choices = s.databases.clone();
-    choices.push(word("settings-wizard-new-database"));
+    choices.push(word("ui-wizard-new-database"));
     let choice = match &s.source {
         SourceChoice::Existing(name) => s
             .databases
@@ -128,17 +128,17 @@ pub fn page(view: &ViewState) -> Option<WizardPage> {
     };
     Some(WizardPage {
         title: word(if w.editing.is_some() {
-            "settings-wizard-title-edit"
+            "ui-wizard-title-edit"
         } else {
-            "settings-wizard-title-add"
+            "ui-wizard-title-add"
         }),
         server: w.server.clone(),
         step,
         steps: [
-            "settings-wizard-step-folder",
-            "settings-wizard-step-where",
-            "settings-wizard-step-skip",
-            "settings-wizard-step-web-link",
+            "ui-wizard-step-folder",
+            "ui-wizard-step-where",
+            "ui-wizard-step-skip",
+            "ui-wizard-step-web-link",
         ]
         .map(word)
         .to_vec(),
@@ -167,8 +167,8 @@ pub fn page(view: &ViewState) -> Option<WizardPage> {
                 .map(|e| FolderRow {
                     name: e.name.clone(),
                     note: [
-                        (e.symlink, "settings-wizard-entry-symlink"),
-                        (e.hidden, "settings-wizard-entry-hidden"),
+                        (e.symlink, "ui-wizard-entry-symlink"),
+                        (e.hidden, "ui-wizard-entry-hidden"),
                     ]
                     .iter()
                     .filter(|(on, _)| *on)
@@ -178,7 +178,7 @@ pub fn page(view: &ViewState) -> Option<WizardPage> {
                 })
                 .collect(),
             truncated: if f.truncated {
-                word("settings-wizard-truncated")
+                word("ui-wizard-truncated")
             } else {
                 String::new()
             },
@@ -208,7 +208,7 @@ pub fn page(view: &ViewState) -> Option<WizardPage> {
             sample_note: match k.sample_total {
                 0 => String::new(),
                 n => message_text(&Message {
-                    id: "settings-wizard-sample-skipped",
+                    id: "ui-wizard-sample-skipped",
                     args: vec![("count", MessageArg::Number(n as u64))],
                 }),
             },
@@ -220,7 +220,7 @@ pub fn page(view: &ViewState) -> Option<WizardPage> {
             prefix_error: text(&l.prefix_error),
             url_error: text(&l.url_error),
             note: if l.replaces {
-                word("settings-wizard-link-replaces")
+                word("ui-wizard-link-replaces")
             } else {
                 String::new()
             },
@@ -231,10 +231,10 @@ pub fn page(view: &ViewState) -> Option<WizardPage> {
 
 fn preset_id(p: SkipPreset) -> &'static str {
     match p {
-        SkipPreset::Git => "settings-wizard-preset-git",
-        SkipPreset::NodeModules => "settings-wizard-preset-node-modules",
-        SkipPreset::Caches => "settings-wizard-preset-caches",
-        SkipPreset::Thumbnails => "settings-wizard-preset-thumbnails",
+        SkipPreset::Git => "ui-wizard-preset-git",
+        SkipPreset::NodeModules => "ui-wizard-preset-node-modules",
+        SkipPreset::Caches => "ui-wizard-preset-caches",
+        SkipPreset::Thumbnails => "ui-wizard-preset-thumbnails",
     }
 }
 

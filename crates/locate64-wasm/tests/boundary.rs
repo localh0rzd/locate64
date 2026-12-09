@@ -480,6 +480,7 @@ fn the_web_settings_view_lists_the_non_native_sections() {
             "Appearance",
             "History",
             "OwnRules",
+            "WebLinks",
             "Remap",
             "ApiTokens",
             "SavedSearches"

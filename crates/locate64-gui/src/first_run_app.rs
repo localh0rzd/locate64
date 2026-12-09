@@ -57,7 +57,7 @@ pub fn start(profile: Profile, ui: &MainWindow) {
         };
         let _ = slint::invoke_from_event_loop(move || {
             if let Err(e) = show(profile, offer, weak) {
-                tracing::error!("locate64-gui: cannot show the first-run window: {e}");
+                tracing::error!("cannot show the first-run window: {e}");
             }
         });
     });

@@ -256,10 +256,10 @@ mod tests {
             .sources
             .layers
             .iter()
-            .find(|l| l.starts_with("tls: "))
+            .find(|l| l.key == "tls")
             .unwrap();
         assert_eq!(
-            line,
+            line.to_string(),
             "tls: default self-signed, seed file unset, LOCATE64_TLS unset, --insecure-http → off"
         );
     }

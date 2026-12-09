@@ -119,9 +119,10 @@ fn take_string(
     table: &mut toml::Table,
     key: &str,
     env_name: &str,
-    env: Env,
+    default: impl std::fmt::Display,
+    rd: &mut Reader,
 ) -> Result<Option<String>, StartError> {
-    take_string_as(table, key, env_name, env, false)
+    take_string_as(table, key, env_name, Some(default.to_string()), rd, false)
 }
 
 /// Like [`take_string`], for a secret: the debug lines that show how a
@@ -130,25 +131,26 @@ fn take_secret_string(
     table: &mut toml::Table,
     key: &str,
     env_name: &str,
-    env: Env,
+    rd: &mut Reader,
 ) -> Result<Option<String>, StartError> {
-    take_string_as(table, key, env_name, env, true)
+    take_string_as(table, key, env_name, Some("unset".to_string()), rd, true)
 }
 
 fn take_string_as(
     table: &mut toml::Table,
     key: &str,
     env_name: &str,
-    env: Env,
+    default: Option<String>,
+    rd: &mut Reader,
     secret: bool,
 ) -> Result<Option<String>, StartError> {
-    note_taken(table, key, env_name, env, secret);
+    rd.note_taken(table, key, env_name, default, secret);
     let from_file = match table.remove(key) {
         None => None,
         Some(toml::Value::String(s)) => Some(s),
         Some(_) => return Err(seed_error("seed file", format!("`{key}` must be a string"))),
     };
-    Ok(env(env_name).or(from_file))
+    Ok(rd.var(env_name).or(from_file))
 }
 
 /// Where `key`/`env_name` would take their value from: the variable, else the
@@ -349,9 +351,10 @@ fn take_count(
     table: &mut toml::Table,
     key: &str,
     env_name: &str,
-    env: Env,
+    default: impl std::fmt::Display,
+    rd: &mut Reader,
 ) -> Result<Option<u64>, StartError> {
-    take_whole(table, key, env_name, env, false)
+    take_whole(table, key, env_name, default.to_string(), rd, false)
 }
 
 /// A positive whole number of at most `max`; `unit` names what it counts in
@@ -360,12 +363,13 @@ fn take_capped_count(
     table: &mut toml::Table,
     key: &str,
     env_name: &str,
-    env: Env,
+    default: impl std::fmt::Display,
+    rd: &mut Reader,
     max: u64,
     unit: &str,
 ) -> Result<Option<u64>, StartError> {
-    let from_env = env(env_name).is_some();
-    let n = take_count(table, key, env_name, env)?;
+    let from_env = rd.var(env_name).is_some();
+    let n = take_count(table, key, env_name, default, rd)?;
     match n {
         Some(n) if n > max => Err(seed_error(
             if from_env { env_name } else { key },
@@ -380,20 +384,22 @@ fn take_count_or_zero(
     table: &mut toml::Table,
     key: &str,
     env_name: &str,
-    env: Env,
+    default: impl std::fmt::Display,
+    rd: &mut Reader,
 ) -> Result<Option<u64>, StartError> {
-    take_whole(table, key, env_name, env, true)
+    take_whole(table, key, env_name, default.to_string(), rd, true)
 }
 
 fn take_whole(
     table: &mut toml::Table,
     key: &str,
     env_name: &str,
-    env: Env,
+    default: String,
+    rd: &mut Reader,
     allow_zero: bool,
 ) -> Result<Option<u64>, StartError> {
-    note_taken(table, key, env_name, env, false);
-    let (entity, text) = match (env(env_name), table.remove(key)) {
+    rd.note_taken(table, key, env_name, Some(default), false);
+    let (entity, text) = match (rd.var(env_name), table.remove(key)) {
         (Some(v), _) => (env_name.to_string(), v),
         (None, Some(toml::Value::Integer(n))) => (format!("seed file `{key}`"), n.to_string()),
         (None, Some(_)) => {
@@ -416,10 +422,17 @@ fn take_bool(
     table: &mut toml::Table,
     key: &str,
     env_name: &str,
-    env: Env,
+    default: bool,
+    rd: &mut Reader,
 ) -> Result<Option<bool>, StartError> {
-    note_taken(table, key, env_name, env, false);
-    match (env(env_name), table.remove(key)) {
+    rd.note_taken(
+        table,
+        key,
+        env_name,
+        Some(if default { "on" } else { "off" }.to_string()),
+        false,
+    );
+    match (rd.var(env_name), table.remove(key)) {
         (Some(v), _) => parse_bool(env_name, &v).map(Some),
         (None, Some(toml::Value::Boolean(b))) => Ok(Some(b)),
         (None, Some(_)) => Err(seed_error(
@@ -435,17 +448,30 @@ fn take_bool(
 /// `trusted_header_auto_create`.
 fn take_header_auth(
     table: &mut toml::Table,
-    env: Env,
+    rd: &mut Reader,
 ) -> Result<(crate::HeaderAuth, crate::TrustedProxies), StartError> {
-    let header = take_string(table, "trusted_header", "LOCATE64_TRUSTED_HEADER", env)?
-        .map(|h| h.trim().to_string())
-        .filter(|h| !h.is_empty());
-    let proxies = take_string(table, "trusted_proxies", "LOCATE64_TRUSTED_PROXIES", env)?;
+    let header = take_string(
+        table,
+        "trusted_header",
+        "LOCATE64_TRUSTED_HEADER",
+        "none",
+        rd,
+    )?
+    .map(|h| h.trim().to_string())
+    .filter(|h| !h.is_empty());
+    let proxies = take_string(
+        table,
+        "trusted_proxies",
+        "LOCATE64_TRUSTED_PROXIES",
+        "none",
+        rd,
+    )?;
     let auto_create = take_bool(
         table,
         "trusted_header_auto_create",
         "LOCATE64_TRUSTED_HEADER_AUTO_CREATE",
-        env,
+        false,
+        rd,
     )?;
     let trusted = match proxies {
         None => crate::TrustedProxies::default(),
@@ -463,9 +489,10 @@ fn trimmed(
     table: &mut toml::Table,
     key: &str,
     var: &str,
-    env: Env,
+    default: &str,
+    rd: &mut Reader,
 ) -> Result<Option<String>, StartError> {
-    Ok(take_string(table, key, var, env)?
+    Ok(take_string(table, key, var, default, rd)?
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty()))
 }
@@ -475,34 +502,60 @@ fn trimmed(
 /// `oidc_redirect_url`); the rest is optional. `None` when no issuer is set.
 fn take_oidc(
     table: &mut toml::Table,
-    env: Env,
+    rd: &mut Reader,
     base_path: &crate::BasePath,
 ) -> Result<Option<crate::OidcSettings>, StartError> {
-    let issuer = trimmed(table, "oidc_issuer", "LOCATE64_OIDC_ISSUER", env)?;
-    let client_id = trimmed(table, "oidc_client_id", "LOCATE64_OIDC_CLIENT_ID", env)?;
+    let issuer = trimmed(table, "oidc_issuer", "LOCATE64_OIDC_ISSUER", "none", rd)?;
+    let client_id = trimmed(
+        table,
+        "oidc_client_id",
+        "LOCATE64_OIDC_CLIENT_ID",
+        "none",
+        rd,
+    )?;
     let client_secret = take_secret_string(
         table,
         "oidc_client_secret",
         "LOCATE64_OIDC_CLIENT_SECRET",
-        env,
+        rd,
     )?;
     let external_url = trimmed(
         table,
         "oidc_external_url",
         "LOCATE64_OIDC_EXTERNAL_URL",
-        env,
+        "none",
+        rd,
     )?;
     let redirect_url = trimmed(
         table,
         "oidc_redirect_url",
         "LOCATE64_OIDC_REDIRECT_URL",
-        env,
+        "none",
+        rd,
     )?;
-    let scopes = trimmed(table, "oidc_scopes", "LOCATE64_OIDC_SCOPES", env)?;
-    let user_claim = trimmed(table, "oidc_user_claim", "LOCATE64_OIDC_USER_CLAIM", env)?;
-    let auto_create = take_bool(table, "oidc_auto_create", "LOCATE64_OIDC_AUTO_CREATE", env)?;
-    let ca_file = trimmed(table, "oidc_ca_file", "LOCATE64_OIDC_CA_FILE", env)?;
-    let allow_http = take_bool(table, "oidc_allow_http", "LOCATE64_OIDC_ALLOW_HTTP", env)?;
+    let scopes = trimmed(table, "oidc_scopes", "LOCATE64_OIDC_SCOPES", "none", rd)?;
+    let user_claim = trimmed(
+        table,
+        "oidc_user_claim",
+        "LOCATE64_OIDC_USER_CLAIM",
+        "none",
+        rd,
+    )?;
+    let auto_create = take_bool(
+        table,
+        "oidc_auto_create",
+        "LOCATE64_OIDC_AUTO_CREATE",
+        false,
+        rd,
+    )?;
+    let ca_file = trimmed(table, "oidc_ca_file", "LOCATE64_OIDC_CA_FILE", "none", rd)?;
+    let allow_http = take_bool(
+        table,
+        "oidc_allow_http",
+        "LOCATE64_OIDC_ALLOW_HTTP",
+        false,
+        rd,
+    )?;
     let Some(issuer) = issuer else {
         let stray = client_id.is_some()
             || client_secret.is_some()
@@ -550,10 +603,10 @@ fn take_oidc(
 /// The TLS setting: `off` serves plain HTTP; `tls_cert` and `tls_key` name
 /// the PEM files to use; with neither, a self-signed certificate is kept in
 /// the data directory.
-fn take_tls(table: &mut toml::Table, env: Env) -> Result<crate::Tls, StartError> {
-    let mode = take_string(table, "tls", "LOCATE64_TLS", env)?;
-    let cert = take_string(table, "tls_cert", "LOCATE64_TLS_CERT", env)?;
-    let key = take_string(table, "tls_key", "LOCATE64_TLS_KEY", env)?;
+fn take_tls(table: &mut toml::Table, rd: &mut Reader) -> Result<crate::Tls, StartError> {
+    let mode = take_string(table, "tls", "LOCATE64_TLS", "self-signed", rd)?;
+    let cert = take_string(table, "tls_cert", "LOCATE64_TLS_CERT", "none", rd)?;
+    let key = take_string(table, "tls_key", "LOCATE64_TLS_KEY", "none", rd)?;
     if let Some(mode) = &mode {
         if mode.trim().eq_ignore_ascii_case("off") {
             if cert.is_some() || key.is_some() {
@@ -757,7 +810,7 @@ pub fn resolve(
             .map_err(|e: toml::de::Error| seed_error("seed file", e.message()))?,
         None => toml::Table::new(),
     };
-    TAKEN.with(|t| t.borrow_mut().clear());
+    let mut rd = Reader::new(env);
     let mut sources = crate::SettingSources {
         data_dir: source_of(&table, "data_dir", "LOCATE64_DATA_DIR", env),
         bind: source_of(&table, "bind", "LOCATE64_BIND", env),
@@ -768,21 +821,39 @@ pub fn resolve(
         seed_file: None,
         layers: Vec::new(),
     };
-    let data_dir = take_string(&mut table, "data_dir", "LOCATE64_DATA_DIR", env)?;
-    let bind = take_string(&mut table, "bind", "LOCATE64_BIND", env)?;
-    let admin_password =
-        take_secret_string(&mut table, "admin_password", "LOCATE64_ADMIN_PASSWORD", env)?;
-    let admin_password_from_env = env("LOCATE64_ADMIN_PASSWORD").is_some();
+    let data_dir = take_string_as(
+        &mut table,
+        "data_dir",
+        "LOCATE64_DATA_DIR",
+        default_server_data_dir().map(|d| d.display().to_string()),
+        &mut rd,
+        false,
+    )?;
+    let bind = take_string(&mut table, "bind", "LOCATE64_BIND", DEFAULT_BIND, &mut rd)?;
+    let admin_password = take_secret_string(
+        &mut table,
+        "admin_password",
+        "LOCATE64_ADMIN_PASSWORD",
+        &mut rd,
+    )?;
+    let admin_password_from_env = rd.var("LOCATE64_ADMIN_PASSWORD").is_some();
 
     let mut search = crate::SearchSettings::default();
-    if let Some(n) = take_count(&mut table, "max_hits", "LOCATE64_MAX_HITS", env)? {
+    if let Some(n) = take_count(
+        &mut table,
+        "max_hits",
+        "LOCATE64_MAX_HITS",
+        search.max_hits,
+        &mut rd,
+    )? {
         search.max_hits = usize::try_from(n).unwrap_or(usize::MAX);
     }
     if let Some(n) = take_count(
         &mut table,
         "result_ttl_seconds",
         "LOCATE64_RESULT_TTL_SECONDS",
-        env,
+        search.result_ttl.as_secs(),
+        &mut rd,
     )? {
         search.result_ttl = std::time::Duration::from_secs(n);
     }
@@ -791,7 +862,8 @@ pub fn resolve(
         &mut table,
         "max_stored_hits",
         "LOCATE64_MAX_STORED_HITS",
-        env,
+        search.max_stored_hits,
+        &mut rd,
     )? {
         search.max_stored_hits = usize::try_from(n).unwrap_or(usize::MAX);
     }
@@ -799,7 +871,8 @@ pub fn resolve(
         &mut table,
         "stream_threshold_ms",
         "LOCATE64_STREAM_THRESHOLD_MS",
-        env,
+        search.stream_threshold.as_millis(),
+        &mut rd,
     )? {
         search.stream_threshold = std::time::Duration::from_millis(n);
     }
@@ -807,7 +880,8 @@ pub fn resolve(
         &mut table,
         "max_concurrent_searches_per_user",
         "LOCATE64_MAX_CONCURRENT_SEARCHES_PER_USER",
-        env,
+        search.max_concurrent_searches_per_user,
+        &mut rd,
     )? {
         search.max_concurrent_searches_per_user = usize::try_from(n).unwrap_or(usize::MAX);
     }
@@ -815,19 +889,26 @@ pub fn resolve(
         &mut table,
         "guest_searches_per_minute",
         "LOCATE64_GUEST_SEARCHES_PER_MINUTE",
-        env,
+        search.guest_searches_per_minute,
+        &mut rd,
     )? {
         search.guest_searches_per_minute = n;
     }
-    if let Some(n) = take_count_or_zero(&mut table, "guest_streams", "LOCATE64_GUEST_STREAMS", env)?
-    {
+    if let Some(n) = take_count_or_zero(
+        &mut table,
+        "guest_streams",
+        "LOCATE64_GUEST_STREAMS",
+        search.guest_streams,
+        &mut rd,
+    )? {
         search.guest_streams = usize::try_from(n).unwrap_or(usize::MAX);
     }
     if let Some(n) = take_count_or_zero(
         &mut table,
         "guest_content_bytes_per_minute",
         "LOCATE64_GUEST_CONTENT_BYTES_PER_MINUTE",
-        env,
+        search.guest_content_bytes_per_minute,
+        &mut rd,
     )? {
         search.guest_content_bytes_per_minute = n;
     }
@@ -835,7 +916,8 @@ pub fn resolve(
         &mut table,
         "view_cache_views",
         "LOCATE64_VIEW_CACHE_VIEWS",
-        env,
+        search.view_cache_views,
+        &mut rd,
     )? {
         search.view_cache_views = usize::try_from(n).unwrap_or(usize::MAX);
     }
@@ -843,7 +925,8 @@ pub fn resolve(
         &mut table,
         "export_cache_bytes",
         "LOCATE64_EXPORT_CACHE_BYTES",
-        env,
+        search.export_cache_bytes,
+        &mut rd,
     )? {
         search.export_cache_bytes = n;
     }
@@ -851,7 +934,8 @@ pub fn resolve(
         &mut table,
         "export_retained_versions",
         "LOCATE64_EXPORT_RETAINED_VERSIONS",
-        env,
+        search.export_retained_versions,
+        &mut rd,
     )? {
         search.export_retained_versions = usize::try_from(n).unwrap_or(usize::MAX);
     }
@@ -859,7 +943,8 @@ pub fn resolve(
         &mut table,
         "export_gc_grace_seconds",
         "LOCATE64_EXPORT_GC_GRACE_SECONDS",
-        env,
+        search.export_gc_grace.as_secs(),
+        &mut rd,
     )? {
         search.export_gc_grace = std::time::Duration::from_secs(n);
     }
@@ -868,7 +953,8 @@ pub fn resolve(
         &mut table,
         "text_preview_bytes",
         "LOCATE64_TEXT_PREVIEW_BYTES",
-        env,
+        content.text_preview_bytes,
+        &mut rd,
         MAX_TEXT_PREVIEW_BYTES,
         "bytes",
     )? {
@@ -878,7 +964,8 @@ pub fn resolve(
         &mut table,
         "archive_listing_entries",
         "LOCATE64_ARCHIVE_LISTING_ENTRIES",
-        env,
+        content.archive_listing_entries,
+        &mut rd,
         MAX_ARCHIVE_LISTING_ENTRIES,
         "entries",
     )? {
@@ -888,7 +975,8 @@ pub fn resolve(
         &mut table,
         "thumbnail_cache_bytes",
         "LOCATE64_THUMBNAIL_CACHE_BYTES",
-        env,
+        content.thumbnail_cache_bytes,
+        &mut rd,
         MAX_THUMBNAIL_CACHE_BYTES,
         "bytes",
     )? {
@@ -898,7 +986,8 @@ pub fn resolve(
         &mut table,
         "thumbnail_max_source_bytes",
         "LOCATE64_THUMBNAIL_MAX_SOURCE_BYTES",
-        env,
+        content.thumbnail_max_source_bytes,
+        &mut rd,
         MAX_THUMBNAIL_SOURCE_BYTES,
         "bytes",
     )? {
@@ -908,7 +997,8 @@ pub fn resolve(
         &mut table,
         "thumbnail_concurrency",
         "LOCATE64_THUMBNAIL_CONCURRENCY",
-        env,
+        content.thumbnail_concurrency,
+        &mut rd,
         MAX_THUMBNAIL_CONCURRENCY,
         "thumbnails",
     )? {
@@ -918,7 +1008,8 @@ pub fn resolve(
         &mut table,
         "thumbnail_timeout_seconds",
         "LOCATE64_THUMBNAIL_TIMEOUT_SECONDS",
-        env,
+        content.thumbnail_timeout.as_secs(),
+        &mut rd,
         MAX_THUMBNAIL_TIMEOUT_SECONDS,
         "seconds",
     )? {
@@ -928,23 +1019,31 @@ pub fn resolve(
         &mut table,
         "thumbnail_negative_ttl_seconds",
         "LOCATE64_THUMBNAIL_NEGATIVE_TTL_SECONDS",
-        env,
+        content.thumbnail_negative_ttl.as_secs(),
+        &mut rd,
         MAX_THUMBNAIL_NEGATIVE_TTL_SECONDS,
         "seconds",
     )? {
         content.thumbnail_negative_ttl = std::time::Duration::from_secs(n);
     }
-    let log_level = take_string(&mut table, "log_level", "LOCATE64_LOG", env)?
+    let log_level = take_string(&mut table, "log_level", "LOCATE64_LOG", "info", &mut rd)?
         .map(|level| level.trim().to_string())
         .filter(|level| !level.is_empty());
-    if let Some(path) = take_string(&mut table, "ffmpeg_path", "LOCATE64_FFMPEG_PATH", env)? {
+    if let Some(path) = take_string(
+        &mut table,
+        "ffmpeg_path",
+        "LOCATE64_FFMPEG_PATH",
+        &content.ffmpeg_path,
+        &mut rd,
+    )? {
         content.ffmpeg_path = path;
     }
     if let Some(path) = take_string(
         &mut table,
         "svg_renderer_path",
         "LOCATE64_SVG_RENDERER_PATH",
-        env,
+        "none",
+        &mut rd,
     )? {
         content.svg_renderer_path = path;
     }
@@ -953,7 +1052,8 @@ pub fn resolve(
         &mut table,
         "sse_keepalive_seconds",
         "LOCATE64_SSE_KEEPALIVE_SECONDS",
-        env,
+        events.keepalive.as_secs(),
+        &mut rd,
     )? {
         events.keepalive = std::time::Duration::from_secs(n);
     }
@@ -961,7 +1061,8 @@ pub fn resolve(
         &mut table,
         "sse_max_streams_per_user",
         "LOCATE64_SSE_MAX_STREAMS_PER_USER",
-        env,
+        events.max_streams_per_user,
+        &mut rd,
     )? {
         events.max_streams_per_user = usize::try_from(n).unwrap_or(usize::MAX);
     }
@@ -980,10 +1081,11 @@ pub fn resolve(
         &mut table,
         "max_concurrent_updates",
         "LOCATE64_MAX_CONCURRENT_UPDATES",
-        env,
+        updates.max_concurrent,
+        &mut rd,
     )? {
         if n > MAX_CONCURRENT_UPDATES_LIMIT {
-            let setting = if env("LOCATE64_MAX_CONCURRENT_UPDATES").is_some() {
+            let setting = if rd.var("LOCATE64_MAX_CONCURRENT_UPDATES").is_some() {
                 "LOCATE64_MAX_CONCURRENT_UPDATES"
             } else {
                 "max_concurrent_updates"
@@ -998,30 +1100,49 @@ pub fn resolve(
         updates.max_concurrent = n as usize;
     }
 
-    let tls = take_tls(&mut table, env)?;
-    let (header_auth, trusted_proxies) = take_header_auth(&mut table, env)?;
-    let guest_access = take_bool(&mut table, "guest_access", "LOCATE64_GUEST_ACCESS", env)?;
+    let tls = take_tls(&mut table, &mut rd)?;
+    let (header_auth, trusted_proxies) = take_header_auth(&mut table, &mut rd)?;
+    let guest_access = take_bool(
+        &mut table,
+        "guest_access",
+        "LOCATE64_GUEST_ACCESS",
+        false,
+        &mut rd,
+    )?;
     let web_links = take_web_links(&mut table)?;
-    let server_name = take_string(&mut table, "server_name", "LOCATE64_SERVER_NAME", env)?
-        .map(|n| n.trim().to_string())
-        .filter(|n| !n.is_empty());
-    let base_path = take_string(&mut table, "base_path", "LOCATE64_BASE_PATH", env)?
-        .map(|p| crate::BasePath::parse(&p).map_err(|e| seed_error("base_path", e)))
-        .transpose()?
-        .unwrap_or_default();
-    let oidc = take_oidc(&mut table, env, &base_path)?;
+    let server_name = take_string(
+        &mut table,
+        "server_name",
+        "LOCATE64_SERVER_NAME",
+        "none",
+        &mut rd,
+    )?
+    .map(|n| n.trim().to_string())
+    .filter(|n| !n.is_empty());
+    let base_path = take_string(
+        &mut table,
+        "base_path",
+        "LOCATE64_BASE_PATH",
+        "none",
+        &mut rd,
+    )?
+    .map(|p| crate::BasePath::parse(&p).map_err(|e| seed_error("base_path", e)))
+    .transpose()?
+    .unwrap_or_default();
+    let oidc = take_oidc(&mut table, &mut rd, &base_path)?;
     let mut shutdown_grace = std::time::Duration::from_secs(DEFAULT_SHUTDOWN_GRACE_SECS);
     if let Some(n) = take_count_or_zero(
         &mut table,
         "shutdown_grace_seconds",
         "LOCATE64_SHUTDOWN_GRACE_SECONDS",
-        env,
+        DEFAULT_SHUTDOWN_GRACE_SECS,
+        &mut rd,
     )? {
         shutdown_grace = std::time::Duration::from_secs(n);
     }
 
-    sources.layers = layer_lines(
-        TAKEN.with(|t| std::mem::take(&mut *t.borrow_mut())),
+    sources.layers = setting_layers(
+        std::mem::take(&mut rd.taken),
         match &data_dir_override {
             Some((dir, crate::SettingSource::Flag(name))) => Some((name.as_str(), dir.as_path())),
             _ => None,
@@ -1044,7 +1165,7 @@ pub fn resolve(
             )
         })?,
     };
-    let bind_source = if env("LOCATE64_BIND").is_some() {
+    let bind_source = if rd.var("LOCATE64_BIND").is_some() {
         "LOCATE64_BIND"
     } else {
         "seed file `bind`"
@@ -1066,7 +1187,8 @@ pub fn resolve(
     let mut names: Vec<String> = databases.keys().cloned().collect();
     let mut from_env: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut schedule_from_env: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for extra in env("LOCATE64_DATABASES")
+    for extra in rd
+        .var("LOCATE64_DATABASES")
         .iter()
         .flat_map(|l| l.split(','))
         .map(str::trim)
@@ -1116,7 +1238,8 @@ pub fn resolve(
     table.insert("databases".into(), toml::Value::Table(databases));
     // `LOCATE64_EXCLUDE` (comma-separated; empty means unset) replaces the
     // file's global list; core parses and validates it with the rest.
-    let env_exclude: Vec<toml::Value> = env("LOCATE64_EXCLUDE")
+    let env_exclude: Vec<toml::Value> = rd
+        .var("LOCATE64_EXCLUDE")
         .iter()
         .flat_map(|t| t.split(','))
         .map(str::trim)
@@ -1249,108 +1372,90 @@ pub(crate) fn check_seed_web_links(
     })
 }
 
-/// One setting `resolve` read: its seed file key, its variable and what each
-/// held. Recorded by the `take_*` functions, so the debug lines that show how
-/// each setting was resolved cannot drift from the settings read.
+/// One setting `resolve` read: its seed file key, its variable, the default
+/// the `take_*` call passed and what each layer held. Recorded by the
+/// `take_*` functions, so the debug lines that show how each setting was
+/// resolved, and the default shown, cannot drift from the settings read.
 struct Taken {
     key: String,
     var: String,
+    /// What the setting is when no layer sets it (`unset` for a secret).
+    default: Option<String>,
     file: Option<String>,
     env: Option<String>,
     /// Read by `take_secret_string`: shown only as `set` or `unset`.
     secret: bool,
 }
 
-thread_local! {
-    /// The settings read by the `resolve` running on this thread.
-    static TAKEN: std::cell::RefCell<Vec<Taken>> = const { std::cell::RefCell::new(Vec::new()) };
+/// What the `take_*` functions read the environment through, and where they
+/// record the settings they took.
+struct Reader<'a> {
+    env: Env<'a>,
+    taken: Vec<Taken>,
 }
 
-/// Notes that `key` / `var` are about to be read. Call before the value is
-/// removed from `table`.
-fn note_taken(table: &toml::Table, key: &str, var: &str, env: Env, secret: bool) {
-    // a setting that looks like a secret must be read as one
-    debug_assert!(
-        secret
-            || !["password", "secret", "token"]
-                .iter()
-                .any(|word| key.contains(word)),
-        "`{key}` looks like a secret: read it with `take_secret_string`"
-    );
-    let trimmed = |text: String| text.trim().to_string();
-    let file = table.get(key).map(|v| match v {
-        toml::Value::String(s) => trimmed(s.clone()),
-        other => other.to_string(),
-    });
-    TAKEN.with(|t| {
-        t.borrow_mut().push(Taken {
+impl<'a> Reader<'a> {
+    fn new(env: Env<'a>) -> Self {
+        Reader {
+            env,
+            taken: Vec::new(),
+        }
+    }
+
+    /// The environment variable `name` (an empty one counts as unset).
+    fn var(&self, name: &str) -> Option<String> {
+        (self.env)(name)
+    }
+
+    /// Notes that `key` / `var` are about to be read, with their `default`.
+    /// Call before the value is removed from `table`.
+    fn note_taken(
+        &mut self,
+        table: &toml::Table,
+        key: &str,
+        var: &str,
+        default: Option<String>,
+        secret: bool,
+    ) {
+        // a setting that looks like a secret must be read as one
+        debug_assert!(
+            secret
+                || !["password", "secret", "token"]
+                    .iter()
+                    .any(|word| key.contains(word)),
+            "`{key}` looks like a secret: read it with `take_secret_string`"
+        );
+        let trimmed = |text: String| text.trim().to_string();
+        let file = table.get(key).map(|v| match v {
+            toml::Value::String(s) => trimmed(s.clone()),
+            other => other.to_string(),
+        });
+        self.taken.push(Taken {
             key: key.to_string(),
             var: var.to_string(),
+            default,
             file,
-            env: env(var).map(trimmed),
+            env: self.var(var).map(trimmed),
             secret,
-        })
-    });
+        });
+    }
 }
 
-/// What a setting is when no layer sets it.
-fn default_of(key: &str) -> Option<String> {
-    let search = crate::SearchSettings::default();
-    let content = crate::ContentSettings::default();
-    let events = crate::EventSettings::default();
-    let updates = crate::UpdateSettings::default();
-    Some(match key {
-        "bind" => DEFAULT_BIND.to_string(),
-        "data_dir" => default_server_data_dir()?.display().to_string(),
-        "base_path" => "none".into(),
-        "tls" => "self-signed".into(),
-        "admin_password" | "oidc_client_secret" => "unset".into(),
-        "log_level" => "info".into(),
-        "tls_cert" | "tls_key" | "server_name" | "trusted_header" | "trusted_proxies"
-        | "oidc_issuer" | "oidc_client_id" | "oidc_external_url" | "oidc_redirect_url"
-        | "oidc_scopes" | "oidc_user_claim" | "oidc_ca_file" | "svg_renderer_path" => "none".into(),
-        "guest_access" | "trusted_header_auto_create" | "oidc_auto_create" | "oidc_allow_http" => {
-            "off".into()
-        }
-        "max_hits" => search.max_hits.to_string(),
-        "result_ttl_seconds" => search.result_ttl.as_secs().to_string(),
-        "max_stored_hits" => search.max_stored_hits.to_string(),
-        "stream_threshold_ms" => search.stream_threshold.as_millis().to_string(),
-        "max_concurrent_searches_per_user" => search.max_concurrent_searches_per_user.to_string(),
-        "guest_searches_per_minute" => search.guest_searches_per_minute.to_string(),
-        "guest_streams" => search.guest_streams.to_string(),
-        "guest_content_bytes_per_minute" => search.guest_content_bytes_per_minute.to_string(),
-        "view_cache_views" => search.view_cache_views.to_string(),
-        "export_cache_bytes" => search.export_cache_bytes.to_string(),
-        "export_retained_versions" => search.export_retained_versions.to_string(),
-        "export_gc_grace_seconds" => search.export_gc_grace.as_secs().to_string(),
-        "text_preview_bytes" => content.text_preview_bytes.to_string(),
-        "archive_listing_entries" => content.archive_listing_entries.to_string(),
-        "thumbnail_cache_bytes" => content.thumbnail_cache_bytes.to_string(),
-        "thumbnail_max_source_bytes" => content.thumbnail_max_source_bytes.to_string(),
-        "thumbnail_concurrency" => content.thumbnail_concurrency.to_string(),
-        "thumbnail_timeout_seconds" => content.thumbnail_timeout.as_secs().to_string(),
-        "thumbnail_negative_ttl_seconds" => content.thumbnail_negative_ttl.as_secs().to_string(),
-        "ffmpeg_path" => content.ffmpeg_path,
-        "sse_keepalive_seconds" => events.keepalive.as_secs().to_string(),
-        "sse_max_streams_per_user" => events.max_streams_per_user.to_string(),
-        "max_concurrent_updates" => updates.max_concurrent.to_string(),
-        "shutdown_grace_seconds" => DEFAULT_SHUTDOWN_GRACE_SECS.to_string(),
-        _ => return None,
-    })
-}
-
-/// One line per setting `resolve` read, saying what each layer (the default,
-/// the seed file, the variable, a flag) gave and what won, for the debug
-/// level. Values are trimmed, and the one in force (after the arrow) is as the
-/// Server uses it; secrets show as `set` or `unset`.
-fn layer_lines(taken: Vec<Taken>, data_dir_flag: Option<(&str, &std::path::Path)>) -> Vec<String> {
+/// What each layer (the default, the seed file, the variable, a flag) gave
+/// for each setting `resolve` read, and what won, for the debug level.
+/// Values are trimmed, and the one in force is as the Server uses it;
+/// secrets show as `set` or `unset`.
+fn setting_layers(
+    taken: Vec<Taken>,
+    data_dir_flag: Option<(&str, &std::path::Path)>,
+) -> Vec<crate::SettingLayers> {
     taken
         .into_iter()
         .map(
             |Taken {
                  key,
                  var,
+                 default,
                  file,
                  env,
                  secret,
@@ -1360,24 +1465,23 @@ fn layer_lines(taken: Vec<Taken>, data_dir_flag: Option<(&str, &std::path::Path)
                     Some(text) => text.clone(),
                     None => "unset".to_string(),
                 };
-                let default = default_of(&key);
-                let mut line = format!("{key}: ");
+                let mut layers = Vec::new();
                 if let Some(default) = default.as_ref().filter(|_| !secret) {
-                    line.push_str(&format!("default {default}, "));
+                    layers.push(crate::SettingLayer::given("default", default));
                 }
-                line.push_str(&format!(
-                    "seed file {}, {var} {}",
-                    shown(&file),
-                    shown(&env)
-                ));
+                layers.push(crate::SettingLayer::given("seed file", shown(&file)));
+                layers.push(crate::SettingLayer::given(&var, shown(&env)));
                 let mut winner = env.or(file).filter(|text| !text.is_empty());
                 if key == "data_dir"
                     && let Some((flag, dir)) = data_dir_flag
                 {
-                    line.push_str(&format!(", {flag} {}", dir.display()));
+                    layers.push(crate::SettingLayer::flag(&format!(
+                        "{flag} {}",
+                        dir.display()
+                    )));
                     winner = Some(dir.display().to_string());
                 }
-                let result = match winner {
+                let value = match winner {
                     Some(_) if secret => "set".to_string(),
                     // the base path as the Server normalises it
                     Some(text) if key == "base_path" => {
@@ -1389,8 +1493,7 @@ fn layer_lines(taken: Vec<Taken>, data_dir_flag: Option<(&str, &std::path::Path)
                     Some(text) => text,
                     None => default.unwrap_or_else(|| "default".to_string()),
                 };
-                line.push_str(&format!(" → {result}"));
-                line
+                crate::SettingLayers { key, layers, value }
             },
         )
         .collect()
@@ -1407,7 +1510,7 @@ fn default_server_data_dir() -> Option<std::path::PathBuf> {
 mod layer_tests {
     use super::*;
 
-    fn lines(seed: Option<&str>, vars: &'static [(&str, &str)]) -> Vec<String> {
+    fn settings(seed: Option<&str>, vars: &'static [(&str, &str)]) -> Vec<crate::SettingLayers> {
         let env = move |k: &str| {
             vars.iter()
                 .find(|(n, _)| *n == k)
@@ -1416,18 +1519,25 @@ mod layer_tests {
         resolve(seed, &env, None, None).unwrap().sources.layers
     }
 
+    fn setting<'a>(all: &'a [crate::SettingLayers], key: &str) -> &'a crate::SettingLayers {
+        all.iter().find(|s| s.key == key).unwrap()
+    }
+
     #[test]
     fn every_setting_read_shows_its_default_when_no_layer_sets_it() {
-        let lines = lines(None, &[("LOCATE64_DATA_DIR", "/d")]);
-        assert!(lines.len() > 40, "{lines:#?}");
-        let bare: Vec<_> = lines.iter().filter(|l| l.ends_with("→ default")).collect();
+        let all = settings(None, &[("LOCATE64_DATA_DIR", "/d")]);
+        assert!(all.len() > 40, "{all:#?}");
+        let bare: Vec<_> = all.iter().filter(|s| s.value == "default").collect();
         assert!(bare.is_empty(), "no default known for {bare:#?}");
+        let max_hits = setting(&all, "max_hits");
+        assert_eq!(max_hits.layers[0].source, "default");
+        assert_eq!(max_hits.layers[0].held.as_deref(), Some("1000000"));
     }
 
     #[test]
     fn a_secret_shows_only_whether_it_is_set() {
         let seed = "admin_password = \"file-secret\"\n";
-        let lines = lines(
+        let all = settings(
             Some(seed),
             &[
                 ("LOCATE64_OIDC_ISSUER", "https://idp.example/"),
@@ -1436,27 +1546,64 @@ mod layer_tests {
                 ("LOCATE64_OIDC_CLIENT_SECRET", "env-secret"),
             ],
         );
-        let all = lines.join("\n");
+        let text = all
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
-            !all.contains("file-secret") && !all.contains("env-secret"),
-            "{all}"
+            !text.contains("file-secret") && !text.contains("env-secret"),
+            "{text}"
         );
-        assert!(all.contains("admin_password: seed file set, LOCATE64_ADMIN_PASSWORD unset → set"));
+        let password = setting(&all, "admin_password");
+        assert_eq!(password.value, "set");
+        assert_eq!(
+            password.to_string(),
+            "admin_password: seed file set, LOCATE64_ADMIN_PASSWORD unset → set"
+        );
+        assert_eq!(password.layers[0].held.as_deref(), Some("set"));
     }
 
     #[test]
     fn the_value_in_force_is_trimmed_and_a_base_path_is_normalised() {
-        let lines = lines(
+        let all = settings(
             Some("server_name = \"  files  \"\n"),
             &[("LOCATE64_BASE_PATH", "locate64/")],
         );
-        assert!(
-            lines.contains(
-                &"server_name: default none, seed file files, LOCATE64_SERVER_NAME unset → files"
-                    .to_string()
-            ),
-            "{lines:#?}"
+        assert_eq!(setting(&all, "server_name").value, "files");
+        assert_eq!(setting(&all, "base_path").value, "/locate64");
+    }
+
+    #[test]
+    fn a_setting_prints_as_one_line_naming_each_layer() {
+        let all = settings(
+            Some("server_name = \"  files  \"\n"),
+            &[("LOCATE64_BASE_PATH", "locate64/")],
         );
-        assert!(lines.contains(&"base_path: default none, seed file unset, LOCATE64_BASE_PATH locate64/ → /locate64".to_string()), "{lines:#?}");
+        assert_eq!(
+            setting(&all, "server_name").to_string(),
+            "server_name: default none, seed file files, LOCATE64_SERVER_NAME unset → files"
+        );
+        assert_eq!(
+            setting(&all, "base_path").to_string(),
+            "base_path: default none, seed file unset, LOCATE64_BASE_PATH locate64/ → /locate64"
+        );
+        assert_eq!(
+            setting(&all, "admin_password").to_string(),
+            "admin_password: seed file unset, LOCATE64_ADMIN_PASSWORD unset → unset"
+        );
+    }
+
+    #[test]
+    fn a_flag_layer_is_added_last_and_wins() {
+        let mut sources = crate::SettingSources {
+            layers: settings(None, &[("LOCATE64_DATA_DIR", "/d")]),
+            ..Default::default()
+        };
+        sources.add_flag_layer("tls", "--insecure-http", "off");
+        assert_eq!(
+            setting(&sources.layers, "tls").to_string(),
+            "tls: default self-signed, seed file unset, LOCATE64_TLS unset, --insecure-http → off"
+        );
     }
 }

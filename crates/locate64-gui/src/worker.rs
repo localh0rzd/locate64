@@ -311,9 +311,7 @@ fn place_over_attempt<C: ComponentHandle + 'static>(
         if attempts_left > 1 {
             place_over_attempt(dialog, ui, attempts_left - 1);
         } else {
-            tracing::warn!(
-                "locate64-gui: the dialog's window never appeared; it stays where the OS put it"
-            );
+            tracing::warn!("the dialog's window never appeared; it stays where the OS put it");
         }
     });
 }

@@ -147,21 +147,72 @@ pub struct SettingSources {
     pub tls: SettingSource,
     pub tls_cert: SettingSource,
     pub tls_key: SettingSource,
-    /// How each setting was resolved, layer by layer, one line each, for the
-    /// debug level. Secrets show as `set` or `unset`.
-    pub layers: Vec<String>,
+    /// How each setting was resolved, layer by layer, for the debug level
+    /// (one line each when displayed). Secrets show as `set` or `unset`.
+    pub layers: Vec<SettingLayers>,
 }
 
 impl SettingSources {
     /// Adds a flag's layer to the line of `key`: it came after the others
     /// and gave `result`. `flag` is the flag with its value, if it has one.
     pub fn add_flag_layer(&mut self, key: &str, flag: &str, result: &str) {
-        let start = format!("{key}: ");
-        if let Some(line) = self.layers.iter_mut().find(|l| l.starts_with(&start))
-            && let Some((head, _)) = line.rsplit_once(" → ")
-        {
-            *line = format!("{head}, {flag} → {result}");
+        if let Some(setting) = self.layers.iter_mut().find(|l| l.key == key) {
+            setting.layers.push(SettingLayer::flag(flag));
+            setting.value = result.to_string();
         }
+    }
+}
+
+/// One layer of a setting: where a value could come from and what it held.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingLayer {
+    /// `default`, `seed file`, a variable's name or a flag.
+    pub source: String,
+    /// What the source held (`unset` when nothing); `None` for a flag, which
+    /// is named with its value in `source`.
+    pub held: Option<String>,
+}
+
+impl SettingLayer {
+    fn given(source: &str, held: impl Into<String>) -> Self {
+        SettingLayer {
+            source: source.to_string(),
+            held: Some(held.into()),
+        }
+    }
+
+    fn flag(flag: &str) -> Self {
+        SettingLayer {
+            source: flag.to_string(),
+            held: None,
+        }
+    }
+}
+
+/// How one setting was resolved: what each layer gave, in order, and the
+/// value in force. Displays as the debug line of the startup summary,
+/// `key: default 1, seed file unset, VAR unset → 1`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingLayers {
+    pub key: String,
+    pub layers: Vec<SettingLayer>,
+    /// The value in force, as the Server uses it.
+    pub value: String,
+}
+
+impl std::fmt::Display for SettingLayers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: ", self.key)?;
+        for (i, layer) in self.layers.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            match &layer.held {
+                Some(held) => write!(f, "{} {held}", layer.source)?,
+                None => f.write_str(&layer.source)?,
+            }
+        }
+        write!(f, " → {}", self.value)
     }
 }
 

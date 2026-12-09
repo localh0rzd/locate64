@@ -187,7 +187,7 @@ fn drag(paths: &[PathBuf]) -> Result<(), PlatformError> {
     // DRAGDROP_S_DROP is a drop; DRAGDROP_S_CANCEL (the button already up, or Esc)
     // is no error, but it is logged so a drag that never started is not silent.
     if hr == DRAGDROP_S_CANCEL {
-        tracing::info!("locate64-gui: the drag out ended without a drop (cancelled)");
+        tracing::info!("the drag out ended without a drop (cancelled)");
     }
     if hr >= 0 {
         Ok(())

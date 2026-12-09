@@ -301,7 +301,7 @@ impl SyncService {
         // the searcher lets go first: a mapped file cannot be deleted on Windows
         self.detach(database);
         if let Err(e) = self.storage.forget(&self.username, database) {
-            tracing::error!("locate64-gui: deleting the Synced index of {database} failed: {e}");
+            tracing::error!("deleting the Synced index of {database} failed: {e}");
         }
         (self.sink)(SearchWindowEvent::LastSyncedChanged {
             source: server_source_id(&self.link.url, database),

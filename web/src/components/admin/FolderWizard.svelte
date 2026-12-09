@@ -10,10 +10,10 @@
   let { wizard, send }: { wizard: FolderWizardView; send: (e: ModelEvent) => void } = $props();
 
   const STEPS: { step: FolderWizardStep; label: string }[] = [
-    { step: "Folder", label: "settings-wizard-step-folder" },
-    { step: "WhereItShows", label: "settings-wizard-step-where" },
-    { step: "WhatToSkip", label: "settings-wizard-step-skip" },
-    { step: "WebLink", label: "settings-wizard-step-web-link" },
+    { step: "Folder", label: "ui-wizard-step-folder" },
+    { step: "WhereItShows", label: "ui-wizard-step-where" },
+    { step: "WhatToSkip", label: "ui-wizard-step-skip" },
+    { step: "WebLink", label: "ui-wizard-step-web-link" },
   ];
   const last = STEPS.length - 1;
   const index = $derived(STEPS.findIndex((s) => s.step === wizard.step));
@@ -49,7 +49,7 @@
   }
 
   const notes = (e: { symlink: boolean; hidden: boolean }) =>
-    [e.symlink ? t("settings-wizard-entry-symlink") : "", e.hidden ? t("settings-wizard-entry-hidden") : ""].filter(Boolean).join(", ");
+    [e.symlink ? t("ui-wizard-entry-symlink") : "", e.hidden ? t("ui-wizard-entry-hidden") : ""].filter(Boolean).join(", ");
 
   let pathField: HTMLInputElement | undefined = $state();
   let patternField: HTMLInputElement | undefined = $state();
@@ -58,7 +58,7 @@
 <div class="modal-backdrop" role="presentation">
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions: Escape closes the wizard, as in any dialog -->
   <div class="modal wizard" role="dialog" aria-modal="true" aria-labelledby={titleId} tabindex="-1" bind:this={box} onkeydown={key}>
-    <h3 id={titleId}>{t(wizard.editing ? "settings-wizard-title-edit" : "settings-wizard-title-add")}</h3>
+    <h3 id={titleId}>{t(wizard.editing ? "ui-wizard-title-edit" : "ui-wizard-title-add")}</h3>
     <small class="muted">{wizard.server}</small>
     <ol class="wizard-steps" aria-label={t("ui-wizard-steps")}>
       {#each STEPS as s, i (s.step)}
@@ -97,7 +97,7 @@
             </li>
           {/each}
         </ul>
-        {#if folder.truncated}<p class="warn">{t("settings-wizard-truncated")}</p>{/if}
+        {#if folder.truncated}<p class="warn">{t("ui-wizard-truncated")}</p>{/if}
         {#if folder.server_error}<p class="query-error" role="alert">{m(folder.server_error)}</p>{/if}
       {:else if wizard.step === "WhereItShows"}
         <label>
@@ -106,7 +106,7 @@
             {#each where.databases as name (name)}
               <option value={name} selected={name === source}>{name}</option>
             {/each}
-            <option value={NEW} selected={source === NEW}>{t("settings-wizard-new-database")}</option>
+            <option value={NEW} selected={source === NEW}>{t("ui-wizard-new-database")}</option>
           </select>
         </label>
         {#if source === NEW && !where.source_locked}
@@ -126,7 +126,7 @@
       {:else if wizard.step === "WhatToSkip"}
         <div class="presets">
           {#each skip.presets as p (p.preset)}
-            {@const id = `settings-wizard-preset-${p.preset === "NodeModules" ? "node-modules" : p.preset.toLowerCase()}`}
+            {@const id = `ui-wizard-preset-${p.preset === "NodeModules" ? "node-modules" : p.preset.toLowerCase()}`}
             <label class="check"><input type="checkbox" checked={p.on} onchange={() => send({ FolderWizardPresetToggled: { preset: p.preset } })} />{t(id)}</label>
           {/each}
         </div>
@@ -155,7 +155,7 @@
           <button type="submit">{t("ui-wizard-add-pattern")}</button>
         </form>
         {#if skip.add_error}<p class="query-error" role="alert">{m(skip.add_error)}</p>{/if}
-        {#if skip.sample_total > 0}<p class="muted">{t("settings-wizard-sample-skipped", { count: skip.sample_total })}</p>{/if}
+        {#if skip.sample_total > 0}<p class="muted">{t("ui-wizard-sample-skipped", { count: skip.sample_total })}</p>{/if}
         <ul class="folder-list muted">
           {#each skip.sample as name (name)}<li>{name}</li>{/each}
         </ul>
@@ -171,7 +171,7 @@
           <input value={link.url} placeholder="https://files.example/" oninput={(e) => send({ FolderWizardWebLinkUrlEdited: { url: e.currentTarget.value } })} />
         </label>
         {#if link.url_error}<p class="query-error" role="alert">{m(link.url_error)}</p>{/if}
-        {#if link.replaces}<p class="muted">{t("settings-wizard-link-replaces")}</p>{/if}
+        {#if link.replaces}<p class="muted">{t("ui-wizard-link-replaces")}</p>{/if}
         {#if link.server_error}<p class="query-error" role="alert">{m(link.server_error)}</p>{/if}
       {/if}
     </div>

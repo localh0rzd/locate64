@@ -6,7 +6,9 @@
 //! file's `log_level` and `LOCATE64_LOG` (both arrive as
 //! `ServerOptions::log_level`), then the flags `-q`, `-v` and `-vv`.
 use crate::Failure;
-pub use locate64_client::logging::{Verbosity, stderr_timestamps, subscriber};
+pub use locate64_client::logging::{
+    Origin, Verbosity, location_lines, stderr_timestamps, subscriber,
+};
 use std::io::Write;
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
@@ -332,8 +334,9 @@ from us
                 .sources
                 .layers
                 .into_iter()
-                .find(|l| l.starts_with("log_level: "))
+                .find(|l| l.key == "log_level")
                 .unwrap()
+                .to_string()
         };
         let verbose = |verbose| Verbosity {
             verbose,

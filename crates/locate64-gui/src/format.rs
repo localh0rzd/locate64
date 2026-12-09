@@ -518,12 +518,18 @@ pub fn certificate_prompt_text(url: &str) -> String {
     )
 }
 
+/// What is wrong when a pinned Server presents another certificate; the error
+/// text and the per-Server warning both start with it.
+// TODO(fluent)
+const CERTIFICATE_CHANGED: &str = "The Server's certificate is not the pinned one. \
+     Nothing is sent to it until you trust the new certificate.";
+
 /// The warning on a pinned Server that presents another certificate.
 // TODO(fluent)
 pub fn certificate_changed_text(pinned: &str, presented: &str) -> String {
     format!(
-        "Warning: this Server's certificate changed. Nothing is sent to it until you act. \
-         Check the new fingerprint against the one the Server printed before you trust it.\n\
+        "{CERTIFICATE_CHANGED} \
+         Check the new fingerprint against the one the Server printed first.\n\
          Pinned: {pinned}\nPresented now: {presented}"
     )
 }
@@ -924,9 +930,7 @@ pub fn message_text(message: &Message) -> String {
             arg_text(&message.args, "retry_after")
         ),
         "settings-servers-error-unreachable" => "Server unreachable.".into(),
-        "settings-servers-error-certificate-changed" => "The Server's certificate is not the \
-             pinned one. Nothing is sent to it until you trust the new certificate."
-            .into(),
+        "settings-servers-error-certificate-changed" => CERTIFICATE_CHANGED.into(),
         "settings-servers-error-sso-cancelled" => "SSO sign-in was cancelled.".into(),
         "settings-servers-error-sso-timed-out" => {
             "SSO sign-in timed out: the browser did not finish in time.".into()
@@ -982,25 +986,25 @@ pub fn message_text(message: &Message) -> String {
         }
         "settings-web-links-error-store" => "The links could not be saved".into(),
         "settings-web-links-error-load" => "The links could not be loaded".into(),
-        "settings-wizard-title-add" => "Add a folder".into(),
-        "settings-wizard-title-edit" => "Edit a folder".into(),
-        "settings-wizard-step-folder" => "Folder".into(),
-        "settings-wizard-step-where" => "Where it shows".into(),
-        "settings-wizard-step-skip" => "What to skip".into(),
-        "settings-wizard-step-web-link" => "Web link".into(),
-        "settings-wizard-new-database" => "New Database".into(),
-        "settings-wizard-truncated" => "The list is cut off. Type the path to go further.".into(),
-        "settings-wizard-entry-symlink" => "symlink".into(),
-        "settings-wizard-entry-hidden" => "hidden".into(),
-        "settings-wizard-preset-git" => ".git".into(),
-        "settings-wizard-preset-node-modules" => "node_modules".into(),
-        "settings-wizard-preset-caches" => "caches".into(),
-        "settings-wizard-preset-thumbnails" => "thumbnails".into(),
-        "settings-wizard-sample-skipped" => format!(
+        "ui-wizard-title-add" => "Add a folder".into(),
+        "ui-wizard-title-edit" => "Edit a folder".into(),
+        "ui-wizard-step-folder" => "Folder".into(),
+        "ui-wizard-step-where" => "Where it shows".into(),
+        "ui-wizard-step-skip" => "What to skip".into(),
+        "ui-wizard-step-web-link" => "Web link".into(),
+        "ui-wizard-new-database" => "New Database".into(),
+        "ui-wizard-truncated" => "The list is cut off. Type the path to go further.".into(),
+        "ui-wizard-entry-symlink" => "symlink".into(),
+        "ui-wizard-entry-hidden" => "hidden".into(),
+        "ui-wizard-preset-git" => ".git".into(),
+        "ui-wizard-preset-node-modules" => "node_modules".into(),
+        "ui-wizard-preset-caches" => "caches".into(),
+        "ui-wizard-preset-thumbnails" => "thumbnails".into(),
+        "ui-wizard-sample-skipped" => format!(
             "{} of the listed folders would be skipped.",
             arg_text(&message.args, "count")
         ),
-        "settings-wizard-link-replaces" => {
+        "ui-wizard-link-replaces" => {
             "The list already has a link for this path: Finish replaces its address.".into()
         }
         "settings-wizard-browse-not-found" => "That folder does not exist on the Server.".into(),

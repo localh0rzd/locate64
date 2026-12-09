@@ -264,8 +264,7 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
                     }
                 }
                 if let Some(user) = &found
-                    && tracing::enabled!(tracing::Level::DEBUG)
-                    && app.first_seen(crate::api::Seen::Header(user.name.clone()))
+                    && app.debug_first_seen(crate::api::Seen::Header(user.name.clone()))
                 {
                     app.log_sign_in(&user.name, "auth header");
                 }
@@ -391,9 +390,7 @@ impl FromRequestParts<Arc<AppState>> for Viewer {
             };
             // the Access line is once per Server process (the Guest is one
             // principal); the request line is once per visitor
-            if tracing::enabled!(tracing::Level::DEBUG)
-                && app.first_seen(crate::api::Seen::Guest(viewer.pool_key()))
-            {
+            if app.debug_first_seen(crate::api::Seen::Guest(viewer.pool_key())) {
                 tracing::debug!(
                     "Guest request from {}",
                     client_ip.map_or("an unknown address".to_string(), |ip| ip.to_string())

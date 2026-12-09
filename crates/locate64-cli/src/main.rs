@@ -21,6 +21,7 @@ mod update_cmd;
 use clap::Parser;
 use cli::{Cli, Command};
 use locate64_core::Config;
+use logging::Origin;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -88,30 +89,20 @@ pub(crate) fn resolve_config_path(cli: &Cli) -> Result<PathBuf, Failure> {
 
 /// The two lines naming the config file and the Local data directory in use, each
 /// with where it came from.
-pub(crate) fn location_lines(cli: &Cli) -> Result<[String; 2], Failure> {
-    let source = |flag: &Option<PathBuf>, name: &str| match flag {
-        Some(_) => format!("from {name}"),
-        None => "default".to_string(),
-    };
-    Ok([
-        format!(
-            "Config file: {} ({})",
-            resolve_config_path(cli)?.display(),
-            source(&cli.config, "--config")
-        ),
-        format!(
-            "Local data directory: {} ({})",
-            resolve_data_dir(cli)?.display(),
-            source(&cli.data_dir, "--data-dir")
-        ),
-    ])
+pub(crate) fn cli_location_lines(cli: &Cli) -> Result<[String; 2], Failure> {
+    Ok(logging::location_lines(
+        &resolve_config_path(cli)?,
+        Origin::of(cli.config.is_some(), "--config"),
+        &resolve_data_dir(cli)?,
+        Origin::of(cli.data_dir.is_some(), "--data-dir"),
+    ))
 }
 
-/// Logs the lines of [`location_lines`] at `level` (info for `update`, debug for
+/// Logs the lines of [`cli_location_lines`] at `level` (info for `update`, debug for
 /// `search`, whose stdout carries Hits) and returns them; none when a path
 /// cannot be determined (the command then fails with that error itself).
 pub(crate) fn log_locations(cli: &Cli, level: tracing::Level) -> Option<[String; 2]> {
-    let lines = location_lines(cli).ok()?;
+    let lines = cli_location_lines(cli).ok()?;
     for l in &lines {
         match level {
             tracing::Level::DEBUG => tracing::debug!("{l}"),
@@ -182,7 +173,7 @@ mod tests {
 
     #[test]
     fn location_lines_say_default_unless_a_flag_gave_the_path() {
-        let default = location_lines(&Cli::parse_from(["locate64", "update"]))
+        let default = cli_location_lines(&Cli::parse_from(["locate64", "update"]))
             .map_err(|f| f.0)
             .unwrap();
         assert!(
@@ -193,7 +184,7 @@ mod tests {
             default[1].starts_with("Local data directory: ") && default[1].ends_with(" (default)"),
             "{default:?}"
         );
-        let given = location_lines(&Cli::parse_from([
+        let given = cli_location_lines(&Cli::parse_from([
             "locate64",
             "--config",
             "c.toml",

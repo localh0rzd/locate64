@@ -787,7 +787,7 @@ fn change_protocol_registration(register: bool) -> std::process::ExitCode {
             std::process::ExitCode::SUCCESS
         }
         Err(e) => {
-            tracing::error!("locate64-gui: could not change the locate64:// registration: {e:?}");
+            tracing::error!("could not change the locate64:// registration: {e:?}");
             std::process::ExitCode::FAILURE
         }
     }
@@ -943,7 +943,7 @@ fn single_instance(link: &str, received: mpsc::Sender<String>) -> Instance {
     let dir = match runtime_dir() {
         Ok(dir) => dir,
         Err(e) => {
-            tracing::error!("locate64-gui: no single-instance guard: {e}");
+            tracing::error!("no single-instance guard: {e}");
             return Instance::Unguarded;
         }
     };
@@ -956,7 +956,7 @@ fn single_instance(link: &str, received: mpsc::Sender<String>) -> Instance {
         }
         Ok(Launch::Forwarded) => Instance::Forwarded,
         Err(AcquireError::Setup(e)) => {
-            tracing::error!("locate64-gui: no single-instance guard: {e}");
+            tracing::error!("no single-instance guard: {e}");
             Instance::Unguarded
         }
         Err(e @ AcquireError::Forward(_)) => Instance::Refused(e.to_string()),
@@ -1029,7 +1029,7 @@ fn show_unloaded(
     message: String,
     settings_can_open: bool,
 ) {
-    tracing::error!("locate64-gui: {message}");
+    tracing::error!("{message}");
     let config_text = std::fs::read_to_string(&paths.config_path).unwrap_or_default();
     appearance_app::start(ui, paths.config_path.clone(), config_text);
     install_settings(ui, paths, secrets);
@@ -1037,7 +1037,7 @@ fn show_unloaded(
     ui.on_open_config_file(move || {
         let platform = NativePlatform::default();
         if let Err(e) = platform.open(std::slice::from_ref(&config_path)) {
-            tracing::error!("locate64-gui: cannot open {}: {e:?}", config_path.display());
+            tracing::error!("cannot open {}: {e:?}", config_path.display());
         }
     });
     ui.set_show_open_config(!settings_can_open);
@@ -1070,7 +1070,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
         Instance::Primary | Instance::Unguarded => {}
         Instance::Forwarded => return Ok(std::process::ExitCode::SUCCESS),
         Instance::Refused(why) => {
-            tracing::error!("locate64-gui: {why}");
+            tracing::error!("{why}");
             return Ok(std::process::ExitCode::FAILURE);
         }
     }
@@ -1488,7 +1488,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                             let event = shown(|s| confirmed_stop_event(&s.sidebar, &source));
                             event.into_iter().for_each(dispatch);
                         }) {
-                            tracing::error!("locate64-gui: cannot ask to stop: {e}");
+                            tracing::error!("cannot ask to stop: {e}");
                         }
                     }
                     Some(StopStep::Nothing) | None => {}
@@ -1542,7 +1542,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
             }
         }
         Err(message) => {
-            tracing::error!("locate64-gui: {message}");
+            tracing::error!("{message}");
             ui.set_show_message(true);
             ui.set_message(message.into());
         }

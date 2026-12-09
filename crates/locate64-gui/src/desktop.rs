@@ -189,7 +189,7 @@ pub fn open_folder<P: DesktopPlatform + ?Sized>(
     if !dir.exists()
         && let Err(e) = std::fs::create_dir_all(dir)
     {
-        tracing::error!("locate64-gui: cannot create {}: {e}", dir.display());
+        tracing::error!("cannot create {}: {e}", dir.display());
         return Err(match e.kind() {
             std::io::ErrorKind::PermissionDenied => PlatformError::PermissionDenied,
             _ => PlatformError::Failed,
@@ -198,7 +198,7 @@ pub fn open_folder<P: DesktopPlatform + ?Sized>(
     platform
         .open(std::slice::from_ref(&dir.to_path_buf()))
         .inspect_err(|e| {
-            tracing::error!("locate64-gui: cannot open {}: {e:?}", dir.display());
+            tracing::error!("cannot open {}: {e:?}", dir.display());
         })
 }
 

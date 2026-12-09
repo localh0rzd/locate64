@@ -123,3 +123,70 @@ where
         .event_format(Line { timestamps })
         .finish()
 }
+
+/// Where a path came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Default,
+    /// The command-line flag that gave it, such as `--config`.
+    Flag(&'static str),
+}
+
+impl Origin {
+    /// `Flag(flag)` when the flag was `given`, else `Default`.
+    pub fn of(given: bool, flag: &'static str) -> Origin {
+        if given {
+            Origin::Flag(flag)
+        } else {
+            Origin::Default
+        }
+    }
+}
+
+impl std::fmt::Display for Origin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Origin::Default => write!(f, "default"),
+            Origin::Flag(flag) => write!(f, "from {flag}"),
+        }
+    }
+}
+
+/// The two lines naming the config file and the Local data directory in use,
+/// each with where it came from. The CLI and the GUI both start with them.
+pub fn location_lines(
+    config_path: &std::path::Path,
+    config_origin: Origin,
+    data_dir: &std::path::Path,
+    data_dir_origin: Origin,
+) -> [String; 2] {
+    [
+        format!("Config file: {} ({config_origin})", config_path.display()),
+        format!(
+            "Local data directory: {} ({data_dir_origin})",
+            data_dir.display()
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn location_lines_name_each_path_with_its_origin() {
+        assert_eq!(
+            location_lines(
+                Path::new("c.toml"),
+                Origin::of(true, "--config"),
+                Path::new("d"),
+                Origin::of(false, "--data-dir"),
+            ),
+            [
+                "Config file: c.toml (from --config)",
+                "Local data directory: d (default)"
+            ]
+        );
+    }
+}

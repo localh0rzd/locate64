@@ -95,9 +95,9 @@ fn quiet_keeps_errors() {
     };
     let lines = logged(
         q,
-        || tracing::error!(target: "locate64_gui::main", "locate64-gui: it broke"),
+        || tracing::error!(target: "locate64_gui::main", "it broke"),
     );
-    assert_eq!(lines, ["locate64-gui: it broke"]);
+    assert_eq!(lines, ["it broke"]);
 }
 
 fn every_level() {
@@ -148,7 +148,7 @@ fn a_locate64_log_that_does_not_parse_is_ignored_with_a_warning() {
     let (filter, ignored) = logging::filter_or_default(NONE, Some("debug,=="));
     let warning = ignored.expect("a warning");
     assert!(
-        warning.starts_with("locate64-gui: ignoring LOCATE64_LOG: invalid log level or filter"),
+        warning.starts_with("ignoring LOCATE64_LOG: invalid log level or filter"),
         "{warning}"
     );
     // the default filter stands in: info shows, debug does not

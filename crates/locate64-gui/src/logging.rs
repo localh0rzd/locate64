@@ -6,7 +6,7 @@
 use std::path::Path;
 use tracing_subscriber::EnvFilter;
 
-pub use locate64_client::logging::{Verbosity, filter, subscriber};
+pub use locate64_client::logging::{Origin, Verbosity, filter, location_lines, subscriber};
 
 /// The filter for `verbosity` and `configured` (`LOCATE64_LOG`); a value that
 /// does not parse never stops the GUI (the installer runs it hidden): the
@@ -19,10 +19,7 @@ pub fn filter_or_default(
         Ok(filter) => (filter, None),
         Err(why) => {
             let fallback = filter(verbosity, None).expect("the default filter parses");
-            (
-                fallback,
-                Some(format!("locate64-gui: ignoring LOCATE64_LOG: {why}")),
-            )
+            (fallback, Some(format!("ignoring LOCATE64_LOG: {why}")))
         }
     }
 }
@@ -51,34 +48,6 @@ pub fn init(verbosity: Verbosity, configured: Option<&str>) {
     }
 }
 
-/// Where a path came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Origin {
-    Default,
-    /// The command-line flag that gave it, such as `--config`.
-    Flag(&'static str),
-}
-
-impl Origin {
-    /// `Flag(flag)` when the flag was `given`, else `Default`.
-    pub fn of(given: bool, flag: &'static str) -> Origin {
-        if given {
-            Origin::Flag(flag)
-        } else {
-            Origin::Default
-        }
-    }
-}
-
-impl std::fmt::Display for Origin {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Origin::Default => write!(f, "default"),
-            Origin::Flag(flag) => write!(f, "from {flag}"),
-        }
-    }
-}
-
 /// The startup summary at info level, in the CLI's wording: the config file,
 /// the Local data directory (each with its source) and, when the config
 /// loaded, each configured Server's address.
@@ -89,11 +58,9 @@ pub fn log_startup(
     data_dir_origin: Origin,
     config: Option<&locate64_core::Config>,
 ) {
-    tracing::info!("Config file: {} ({config_origin})", config_path.display());
-    tracing::info!(
-        "Local data directory: {} ({data_dir_origin})",
-        data_dir.display()
-    );
+    for line in location_lines(config_path, config_origin, data_dir, data_dir_origin) {
+        tracing::info!("{line}");
+    }
     for server in config.map_or(&[][..], |c| c.servers()) {
         tracing::info!("Server: {}", server.url);
     }

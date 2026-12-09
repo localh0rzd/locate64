@@ -327,7 +327,7 @@ impl SettingsHost {
                         vec![SettingsWindowEvent::ConfigWritten { id }]
                     }
                     Err(e) => {
-                        tracing::error!("locate64-gui: writing the config failed: {e}");
+                        tracing::error!("writing the config failed: {e}");
                         vec![SettingsWindowEvent::ConfigWriteFailed { id }]
                     }
                 }
@@ -360,7 +360,7 @@ impl SettingsHost {
                 match self.secrets.write(&url, secret.expose(), storage) {
                     Ok(()) => Vec::new(),
                     Err(e) => {
-                        tracing::error!("locate64-gui: storing the API token failed: {e}");
+                        tracing::error!("storing the API token failed: {e}");
                         // the token is useless unstored: take it back
                         let minted = self.minted.lock().unwrap().take();
                         if let Some(m) = minted.filter(|m| m.url == url) {
@@ -372,7 +372,7 @@ impl SettingsHost {
             }
             SettingsWindowCommand::DeleteSecret { url, storage } => {
                 if let Err(e) = self.secrets.delete(&url, storage) {
-                    tracing::error!("locate64-gui: deleting the API token failed: {e}");
+                    tracing::error!("deleting the API token failed: {e}");
                 }
                 Vec::new()
             }
@@ -415,10 +415,7 @@ impl SettingsHost {
                             Ok(()) => {}
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                             Err(e) => {
-                                tracing::error!(
-                                    "locate64-gui: deleting {} failed: {e}",
-                                    file.display()
-                                )
+                                tracing::error!("deleting {} failed: {e}", file.display())
                             }
                         }
                     }
@@ -439,7 +436,7 @@ impl SettingsHost {
                 if let Some(platform) = &self.platform
                     && let Err(e) = platform.open(std::slice::from_ref(&path))
                 {
-                    tracing::error!("locate64-gui: cannot open {}: {e:?}", path.display());
+                    tracing::error!("cannot open {}: {e:?}", path.display());
                 }
                 Vec::new()
             }
@@ -579,9 +576,7 @@ impl SettingsHost {
             } => match self.delete_synced_index(&url, &username, pin.as_ref(), &database) {
                 Ok(()) => Vec::new(),
                 Err(e) => {
-                    tracing::error!(
-                        "locate64-gui: deleting the Synced index of {database} on {url} failed: {e}"
-                    );
+                    tracing::error!("deleting the Synced index of {database} on {url} failed: {e}");
                     vec![SettingsWindowEvent::SyncIndexDeletionFailed {
                         server: url,
                         database,
@@ -593,7 +588,7 @@ impl SettingsHost {
             SettingsWindowCommand::DeleteSyncedIndexes { url, username, pin } => {
                 for (database, e) in self.delete_synced_indexes(&url, &username, pin.as_ref()) {
                     tracing::error!(
-                        "locate64-gui: deleting the Synced index of {database:?} on {url} failed: {e}"
+                        "deleting the Synced index of {database:?} on {url} failed: {e}"
                     );
                 }
                 Vec::new()
@@ -769,7 +764,7 @@ impl SettingsHost {
             .bearer(token.expose());
         request.pin = self.pins.lock().unwrap().get(url).cloned();
         if self.transport.send(&request).is_err() {
-            tracing::error!("locate64-gui: could not revoke an unused API token on {url}");
+            tracing::error!("could not revoke an unused API token on {url}");
         }
     }
 

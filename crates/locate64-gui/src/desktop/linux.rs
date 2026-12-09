@@ -124,7 +124,7 @@ impl DesktopPlatform for LinuxPlatform {
             // No portal (no session bus, or no Settings interface): say so once;
             // the scheme stays light.
             if let Err(e) = watch_portal_color_scheme(&*on_change) {
-                tracing::warn!("locate64-gui: not following the OS theme: {e}");
+                tracing::warn!("not following the OS theme: {e}");
             }
         });
     }
@@ -295,7 +295,7 @@ fn watch_portal_color_scheme(on_change: &dyn Fn(ColorScheme)) -> zbus::Result<()
             }
         }
         // No appearance key: later changes may still come.
-        Err(e) => tracing::warn!("locate64-gui: not following the OS theme: {e}"),
+        Err(e) => tracing::warn!("not following the OS theme: {e}"),
     }
     for signal in signals {
         let body = signal.body();
@@ -351,7 +351,7 @@ fn with_profile(
     crate::protocol::freedesktop::Profile::from_env()
         .and_then(|p| f(&p))
         .map_err(|e| {
-            tracing::error!("locate64-gui: {what} locate64:// failed: {e}");
+            tracing::error!("{what} locate64:// failed: {e}");
             PlatformError::Failed
         })
 }

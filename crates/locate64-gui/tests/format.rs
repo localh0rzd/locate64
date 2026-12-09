@@ -572,8 +572,9 @@ fn certificate_texts_tell_what_to_check() {
     );
     assert_eq!(
         certificate_changed_text("AA:AA", "BB:BB"),
-        "Warning: this Server's certificate changed. Nothing is sent to it until you act. \
-         Check the new fingerprint against the one the Server printed before you trust it.\n\
+        "The Server's certificate is not the pinned one. \
+         Nothing is sent to it until you trust the new certificate. \
+         Check the new fingerprint against the one the Server printed first.\n\
          Pinned: AA:AA\nPresented now: BB:BB"
     );
 }

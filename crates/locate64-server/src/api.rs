@@ -589,11 +589,17 @@ impl AppState {
         seen.insert(key)
     }
 
+    /// `first_seen` for debug events: false at once when debug logging is
+    /// off, so no key is recorded for a line that would not be printed.
+    pub(crate) fn debug_first_seen(&self, key: Seen) -> bool {
+        tracing::enabled!(tracing::Level::DEBUG) && self.first_seen(key)
+    }
+
     /// Logs a successful sign-in at debug level, and starts the User's
     /// access report over: the next request of the new session says which
     /// Access rules applied (see `visibility_of`).
     pub(crate) fn log_sign_in(&self, user: &str, method: &str) {
-        tracing::debug!("sign-in: `{user}` signed in with {method}");
+        tracing::debug!("Sign-in: `{user}` signed in with {method}");
         self.seen
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -700,9 +706,7 @@ impl AppState {
     /// per Server process; the `Guest request from` line appears once per
     /// visitor (see `Viewer`).
     pub(crate) fn log_access(&self, username: &str) {
-        if !tracing::enabled!(tracing::Level::DEBUG)
-            || !self.first_seen(Seen::Access(username.to_string()))
-        {
+        if !self.debug_first_seen(Seen::Access(username.to_string())) {
             return;
         }
         let Ok(names) = self.store.database_names() else {
