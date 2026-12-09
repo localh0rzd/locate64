@@ -394,6 +394,30 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
     expect(JSON.parse(localStorage.getItem("locate64:/:history") ?? "[]")).toEqual([]);
   });
 
+  it("opens Settings at the Web links with an own row for the folder 'Add a web link for me…' was used on", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const folder = { database: "media", path: "/media/pics", name: "pics", type: "dir", flags: {}, size: null, mtime: 1_700_000_000, name_match_ranges: [], rank_class: "exact" };
+    vi.stubGlobal("fetch", async (url: string) => {
+      if (url.endsWith("api/v1/search")) return new Response(JSON.stringify({ result_id: null, offset: 0, hits: [folder], total: 1, capped: false }), { status: 200 });
+      if (url.endsWith("api/v1/web-links")) return new Response(JSON.stringify({ admin: [], own: [] }), { status: 200 });
+      return api(url);
+    });
+    const { default: App } = await import("../src/App.svelte");
+    render(App);
+    await fireEvent.input(await screen.findByLabelText("Search files…"), { target: { value: "pics" } });
+    const row = await waitFor(() => {
+      const r = document.querySelector<HTMLElement>(".scroller [role=option]");
+      if (!r) throw new Error("no row yet");
+      return r;
+    });
+    await fireEvent.contextMenu(row);
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "Add a web link for me…" }));
+    const settings = within(await screen.findByRole("dialog", { name: "Settings" }));
+    const own = await waitFor(() => settings.getByRole("group", { name: "Your own links, which win over the Admin's" }));
+    expect((within(own).getByLabelText("Path prefix") as HTMLInputElement).value).toBe("/media/pics");
+    expect(document.activeElement).toBe(within(own).getByLabelText("Web address"));
+  });
+
   describe("Update control", () => {
     const nowSecs = () => Math.floor(Date.now() / 1000);
     const DOCS = {

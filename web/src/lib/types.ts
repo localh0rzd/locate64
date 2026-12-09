@@ -54,6 +54,8 @@ export interface Hit {
   matched_via_folded_name: boolean;
   folded_name: string | null;
   rank_class: "exact" | "prefix" | "substring";
+  /** The address the Server worked out for this Hit (a Web link); absent without one. */
+  web_link?: string | null;
 }
 
 /** What a Hit's cells show, worked out by the model's wasm boundary (as native shows them). */
@@ -73,6 +75,8 @@ export interface Row {
   remapped: boolean;
   path_ranges: [number, number][];
   source_name: string;
+  /** The Hit has a Web link (the globe, Open in browser, Copy web link). */
+  has_web_link: boolean;
   selected: boolean;
 }
 
@@ -246,6 +250,8 @@ export type ModelCommand =
   | { SaveSearch: { search: SavedSearch } }
   | { CopyToClipboard: { text: string } }
   | { CopyLink: { targets: ActionTarget[] } }
+  | { OpenUrl: { url: string } }
+  | { AddWebLink: { server: string; published_path: string } }
   | { Download: { targets: ActionTarget[] } }
   | { StartUpdate: { source: string } }
   | { StopUpdate: { source: string } }
@@ -331,6 +337,7 @@ export type SettingsSection =
   | "OwnRules"
   | "SavedSearches"
   | "SearchLocally"
+  | "WebLinks"
   | "ServerDatabases"
   | "Admin";
 
@@ -362,6 +369,8 @@ export interface SettingsViewState {
   history: { limit: number; limit_text: string; limit_error: Message | null; clear_pending: boolean };
   own_rules: { title: Message; rows: { database: string; path: string; permission: "Metadata" | "Content"; label: Message }[]; loading: boolean; error: Message | null; admin_note: Message; sign_in: boolean } | null;
   own_tokens: { tokens: ListedToken[]; loading: boolean; error: Message | null; revoking: number[] } | null;
+  /** The Web links of each Server the viewer is in; `null` for the Guest. */
+  web_links: { servers: WebLinksServerView[] } | null;
   /** Server administration; `null` unless the User is an Admin. */
   admin: AdminView | null;
 }
@@ -381,6 +390,9 @@ export type SettingsCommand =
   | { ColorSchemeChanged: { scheme: "Light" | "Dark" } }
   | { LanguageChanged: { language: Language } }
   | { FetchRemapSuggestions: { server: string } }
+  | { LoadWebLinks: { server: string } }
+  | { StoreAdminWebLinks: { server: string; links: WebLinkText[] } }
+  | { StoreOwnWebLinks: { server: string; links: WebLinkText[] } }
   | { AdminRequest: { server: string; action: AdminAction } }
   | { NotifyUpdate: { server: string | null; database: string; outcome: "Succeeded" | "Failed" | "Cancelled" } };
 // The model emits others too (native-only ones); the host leaves those alone.
@@ -399,6 +411,48 @@ export interface SettingsPlatformJson {
   admin_servers: string[];
   viewer?: Viewer;
 }
+
+// ---- Web links (the Web links section of the settings model) ----
+
+export type WebLinkScope = "Admin" | "Own";
+export interface WebLinkText {
+  prefix: string;
+  url: string;
+}
+export interface WebLinkRowView {
+  prefix: string;
+  url: string;
+  prefix_error: Message | null;
+  url_error: Message | null;
+}
+export interface WebLinkListView {
+  /** The viewer may edit the list; otherwise it is read-only. */
+  editable: boolean;
+  rows: WebLinkRowView[];
+  dirty: boolean;
+  saving: boolean;
+  can_save: boolean;
+  error: Message | null;
+}
+export interface WebLinksServerView {
+  url: string;
+  loading: boolean;
+  load_error: Message | null;
+  admin: WebLinkListView;
+  own: WebLinkListView;
+  test_path: string;
+  /** What "try a path" found; `null` while the box is empty. */
+  test: { url: string | null; matched: { scope: WebLinkScope; index: number } | null } | null;
+  /** The own row "Add a web link for me…" added, for the page to focus. */
+  focused_own_row: number | null;
+}
+/** What the Server's 400 `invalid_web_links` names (`links[i].prefix` or `.url`). */
+export interface WebLinkFieldError {
+  index: number;
+  field: "Prefix" | "Url";
+  problem: "InvalidPrefix" | "InvalidUrl" | "DuplicatePrefix";
+}
+export type WebLinksFailure = { Rejected: WebLinkFieldError[] } | "Failed";
 
 // ---- Server administration (the Admin section of the settings model) ----
 

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tick } from "svelte";
@@ -27,7 +27,7 @@ const HIT = {
   rank_class: "prefix",
 };
 
-async function open(contentPermission = true, phone = false, hits: object[] = [HIT]) {
+async function open(contentPermission = true, phone = false, hits: object[] = [HIT], written: string[] = []) {
   const wasm: any = await import("../src/lib/wasm/locate64_wasm.js");
   wasm.initSync({ module: readFileSync(wasmFile) });
   const platform = buildPlatform({ navigator: { language: "en-US" }, timeZone: "Europe/Berlin", serverName: "Home", contentPermission, phone });
@@ -51,7 +51,7 @@ async function open(contentPermission = true, phone = false, hits: object[] = [H
     }) as unknown as typeof fetch,
     base: BASE,
     state: new LocalState({ getItem: (k) => store.get(k) ?? null, setItem: (k, v) => void store.set(k, v), removeItem: (k) => void store.delete(k) }, "/"),
-    clipboard: { writeText: async () => {} },
+    clipboard: { writeText: async (text: string) => void written.push(text) },
     download: () => {},
     setTimeout: (fn) => (timers.push(fn), timers.length),
     clearTimeout: () => {},
@@ -563,5 +563,52 @@ describe.skipIf(!built)("the phone layout renders the model's sheets and two-lin
     await open(true, false);
     expect(document.querySelector(".window-layout.phone")).toBeNull();
     expect(document.querySelector(".sidebar")).not.toBeNull();
+  });
+});
+
+describe.skipIf(!built)("Web links in the search window", () => {
+  const LINKED = { ...HIT, web_link: "https://files.example/media/pics/Beach.jpg" };
+  const PLAIN = { ...HIT, path: "/pics/Plain.jpg", name: "Plain.jpg" };
+
+  async function search(hits: object[], written: string[] = []) {
+    const { runTimers } = await open(true, false, hits, written);
+    await fireEvent.input(screen.getByLabelText("Search files…"), { target: { value: "jpg" } });
+    await runTimers();
+    await waitFor(() => screen.getByText(hits.length > 1 ? "2 Hits" : "1 Hit"));
+  }
+  const rowOf = (name: string) =>
+    [...document.querySelectorAll<HTMLElement>(".scroller [role=option]")].find((r) => r.querySelector(".name")?.textContent === name)!;
+
+  it("marks only the Hit that has a Web link with a globe", async () => {
+    await search([LINKED, PLAIN]);
+    expect(within(rowOf("Beach.jpg")).getByRole("img", { name: "Web link" })).toBeTruthy();
+    expect(within(rowOf("Plain.jpg")).queryByRole("img", { name: "Web link" })).toBeNull();
+  });
+
+  it("opens the address in a new window without an opener from Open in browser", async () => {
+    const opened = vi.spyOn(window, "open").mockReturnValue(null);
+    try {
+      await search([LINKED]);
+      await fireEvent.click(rowOf("Beach.jpg"));
+      await fireEvent.click(screen.getByRole("button", { name: "Open in browser" }));
+      expect(opened).toHaveBeenCalledExactlyOnceWith("https://files.example/media/pics/Beach.jpg", "_blank", "noopener");
+    } finally {
+      opened.mockRestore();
+    }
+  });
+
+  it("writes the address to the clipboard from Copy web link", async () => {
+    const written: string[] = [];
+    await search([LINKED], written);
+    await fireEvent.click(rowOf("Beach.jpg"));
+    await fireEvent.click(screen.getByRole("button", { name: "Copy web link" }));
+    await waitFor(() => expect(written).toEqual(["https://files.example/media/pics/Beach.jpg"]));
+  });
+
+  it("offers neither action for a Hit without a Web link", async () => {
+    await search([PLAIN]);
+    await fireEvent.click(rowOf("Plain.jpg"));
+    expect(screen.queryByRole("button", { name: "Open in browser" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Copy web link" })).toBeNull();
   });
 });

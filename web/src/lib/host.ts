@@ -46,6 +46,8 @@ export interface HostDeps {
   onSignIn?(): void;
   /** Settings were asked for (Tools, the gear, Ctrl+, or the User menu): the dialog opens on `category`, or the first one. */
   onOpenSettings?(category: SettingsCategory | null): void;
+  /** "Add a web link for me…" on a folder: the page opens Settings at the Web links with a row for `publishedPath` on `server`. */
+  onAddWebLink?(server: string, publishedPath: string): void;
   /**
    * The session is not the one the window was opened for (another tab signed out, in, or as someone else): the page boots
    * again, without the Query. Without it, `onSignedOut` runs.
@@ -418,6 +420,8 @@ export class Host extends ModelRunner<ModelCommand> {
       const links = command.CopyLink.targets.map((t) => locateLink(server, t.source, t.published_path));
       return void this.deps.clipboard.writeText(links.join("\n")).catch(() => {});
     }
+    if ("OpenUrl" in command) return this.openUrl(command.OpenUrl.url);
+    if ("AddWebLink" in command) return this.deps.onAddWebLink?.(command.AddWebLink.server, command.AddWebLink.published_path);
     if ("Download" in command) {
       for (const t of command.Download.targets) this.download(t);
       return;
@@ -450,6 +454,12 @@ export class Host extends ModelRunner<ModelCommand> {
     // Sync and local search go to the Worker. File
     // actions and path checks are native: the model does not emit them for this platform.
     this.local?.handle(command);
+  }
+
+  /** A Web link opens in a new window the page cannot reach back into; the Server vouches for http(s) addresses only. */
+  private openUrl(url: string): void {
+    if (!/^https?:\/\//i.test(url)) return;
+    window.open(url, "_blank", "noopener");
   }
 
   private download(t: ActionTarget): void {

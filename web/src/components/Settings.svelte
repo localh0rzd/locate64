@@ -6,6 +6,7 @@
   import AdminServer from "./admin/AdminServer.svelte";
   import InlineConfirm from "./InlineConfirm.svelte";
   import SearchLocallySettings from "./SearchLocallySettings.svelte";
+  import WebLinks from "./WebLinks.svelte";
   import { m, page, t } from "../lib/i18n.svelte";
   import type { Language, ModelEvent, SettingsSection, SettingsViewState, ViewState, Theme, TransformPresetChoice } from "../lib/types";
 
@@ -150,6 +151,9 @@
         <p class="muted">{m(open.note)}</p>
         <button type="button" onclick={() => send("SignInRequested")}>{t("ui-SignIn")}</button>
       </section>
+    {/if}
+    {#if has("WebLinks") && view.web_links && open}
+      <WebLinks servers={view.web_links.servers} {send} title={m(open.label)} />
     {/if}
     {#if has("Remap")}
       <section id="remap" aria-labelledby="remap-title">

@@ -165,11 +165,16 @@
   {#each highlight(text, ranges) as run, i (i)}{#if run.match}<mark>{run.text}</mark>{:else}{run.text}{/if}{/each}
 {/snippet}
 
+{#snippet globe()}<span class="globe" role="img" aria-label={t("ui-web-link")}>🌐</span>{/snippet}
+
 {#snippet nameCell(row: Row)}
   <span class="icon" aria-hidden="true">{icon(row)}</span>
   <span class="name">{@render marked(row.hit.name, row.hit.name_match_ranges)}</span>
   {#if row.hit.matched_via_folded_name}
     <span class="folded" title={t("ui-folded-match", { name: row.hit.folded_name ?? "" })}>≈</span>
+  {/if}
+  {#if row.has_web_link}
+    {@render globe()}
   {/if}
 {/snippet}
 
@@ -242,6 +247,7 @@
                 {/if}
               </span>
               <span class="name">{@render marked(row.hit.name, row.hit.name_match_ranges)}</span>
+              {#if row.has_web_link}{@render globe()}{/if}
             </div>
           {:else}
             <div

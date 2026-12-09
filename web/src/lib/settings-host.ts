@@ -2,6 +2,7 @@ import { apiUrl } from "./base";
 import type { AdminResponses } from "./admin-responses";
 import { callOf, fetchRemapSuggestions, previewsOf, runAdminAction } from "./admin-api";
 import { WRITE_HEADERS } from "./http";
+import { loadWebLinks, storeWebLinks } from "./web-links-api";
 import type { UpdateEnds } from "./update-ends";
 import { ModelRunner } from "./model-runner";
 import type { LocalState } from "./storage";
@@ -12,6 +13,8 @@ import type {
   Language,
   ModelEvent,
   RemapRuleText,
+  WebLinkScope,
+  WebLinkText,
   SettingsCommand,
   SettingsModel,
   SettingsViewState,
@@ -163,8 +166,26 @@ export class SettingsHost extends ModelRunner<SettingsCommand> {
     }
     if ("FetchRemapSuggestions" in command) return void this.suggestions(command.FetchRemapSuggestions.server);
     if ("AdminRequest" in command) return void this.admin(command.AdminRequest.server, command.AdminRequest.action);
+    if ("LoadWebLinks" in command) return void this.loadLinks(command.LoadWebLinks.server);
+    if ("StoreAdminWebLinks" in command) return void this.storeLinks(command.StoreAdminWebLinks.server, "Admin", command.StoreAdminWebLinks.links);
+    if ("StoreOwnWebLinks" in command) return void this.storeLinks(command.StoreOwnWebLinks.server, "Own", command.StoreOwnWebLinks.links);
     // ThemeChanged and ColorSchemeChanged: the page reads the scheme from the view.
     // Native-only commands are not executed here.
+  }
+
+  private async loadLinks(server: string): Promise<void> {
+    const result = await loadWebLinks({ fetch: this.deps.fetch, base: this.deps.base });
+    if ("Err" in result) {
+      if (result.Err === "NotSignedIn") return this.signedOut();
+      return this.send({ WebLinksLoadFailed: { server } });
+    }
+    this.send({ WebLinksLoaded: { server, ...result.Ok } });
+  }
+
+  private async storeLinks(server: string, scope: WebLinkScope, links: WebLinkText[]): Promise<void> {
+    const result = await storeWebLinks({ fetch: this.deps.fetch, base: this.deps.base }, scope, links);
+    if (result === "NotSignedIn") return this.signedOut();
+    this.send({ WebLinksStored: { server, scope, result } });
   }
 
   private async suggestions(server: string): Promise<void> {

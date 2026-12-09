@@ -34,7 +34,7 @@ function browserStorage() {
 
 type Answer = (url: string, init?: RequestInit) => Response | Promise<Response>;
 
-async function open(storage = browserStorage(), answer: Answer = () => new Response(JSON.stringify(TOKENS), { status: 200 }), category?: SettingsCategory) {
+async function open(storage = browserStorage(), answer: Answer = (url) => new Response(JSON.stringify(url.endsWith("api/v1/web-links") ? { admin: [], own: [] } : TOKENS), { status: 200 }), category?: SettingsCategory) {
   const wasm: any = await import("../src/lib/wasm/locate64_wasm.js");
   wasm.initSync({ module: readFileSync(wasmFile) });
   const model: SettingsModel = new wasm.SettingsWindowModel(
@@ -88,7 +88,7 @@ describe.skipIf(!built)("the settings page renders the model's non-Admin web sec
     await open();
     expect(headings()).toEqual(["Appearance", "History"]);
     await fireEvent.click(screen.getByRole("button", { name: "Web links" }));
-    expect(headings()).toEqual(["Remap rules"]);
+    expect(headings()).toEqual(["Web links", "Remap rules"]);
     await fireEvent.click(screen.getByRole("button", { name: "Account" }));
     expect(headings()).toEqual(["API tokens", "Saved searches"]);
   });

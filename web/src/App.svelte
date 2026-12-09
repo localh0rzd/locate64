@@ -177,6 +177,11 @@
           if (!fromSettings) settingsHost?.send({ LanguageChosen: language });
         },
         onOpenSettings: (category) => goTo(true, category),
+        onAddWebLink(linkServer, prefix) {
+          // the dialog opens at the Web links, then the model adds the own row for the folder
+          goTo(true, "WebLinks");
+          settingsHost?.send({ OwnWebLinkRequested: { server: linkServer, prefix } });
+        },
         onSignedOut: signedOut,
         onSignIn: signInRequested,
         onSessionChanged() {

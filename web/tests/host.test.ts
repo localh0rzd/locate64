@@ -123,6 +123,28 @@ describe("Host commands", () => {
     ]);
   });
 
+  it("opens a Web link in a new window with no opener, and only http(s) addresses", () => {
+    const opened = vi.spyOn(window, "open").mockReturnValue(null);
+    try {
+      const t = setup((e) =>
+        e === "Opened"
+          ? [{ OpenUrl: { url: "https://files.example/a%20b.txt" } }, { OpenUrl: { url: "javascript:alert(1)" } }, { OpenUrl: { url: "not a url" } }]
+          : [],
+      );
+      t.host.send("Opened");
+      expect(opened.mock.calls).toEqual([["https://files.example/a%20b.txt", "_blank", "noopener"]]);
+    } finally {
+      opened.mockRestore();
+    }
+  });
+
+  it("tells the page which folder to add an own Web link for", () => {
+    const onAddWebLink = vi.fn();
+    const t = setup((e) => (e === "Opened" ? [{ AddWebLink: { server: "https://h.example/locate64", published_path: "/media/pics" } }] : []), { onAddWebLink });
+    t.host.send("Opened");
+    expect(onAddWebLink).toHaveBeenCalledExactlyOnceWith("https://h.example/locate64", "/media/pics");
+  });
+
   it("downloads each target from the content endpoint below the base", () => {
     const targets = [{ source: "my media", published_path: "/a/b c.txt", server: null, path: "/a/b c.txt" }];
     const t = setup((e) => (e === "Opened" ? [{ Download: { targets } }] : []));
