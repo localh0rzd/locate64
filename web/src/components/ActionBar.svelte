@@ -5,8 +5,10 @@
   let { view, send }: { view: ViewState; send: (e: ModelEvent) => void } = $props();
 </script>
 
-{#if view.actions.length > 0}
+<!-- The band stays while nothing is selected (Results mode), so a selection moves nothing below it. -->
+{#if view.actions.length > 0 || view.mode !== "StartPanel"}
   <div class="action-bar" role="toolbar" aria-label={t("ui-actions")}>
+    {#if view.actions.length === 0}<span class="hint">{t("ui-actions-hint")}</span>{/if}
     {#each view.actions as item (item.action)}
       <button
         type="button"

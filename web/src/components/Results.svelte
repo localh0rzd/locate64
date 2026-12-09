@@ -9,8 +9,10 @@
 
   let { view, send, base }: { view: ViewState; send: (e: ModelEvent) => void; base: string } = $props();
 
-  const ROW_H = 28;
-  const PHONE_ROW_H = 56;
+  // A finger needs taller rows than a mouse pointer (a tablet, a touch laptop).
+  const coarse = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
+  const ROW_H = coarse ? 40 : 30;
+  const PHONE_ROW_H = 60;
   const OVERSCAN = 6;
   const OPTIONAL: Column[] = ["created", "ext", "type", "flags"];
 
@@ -40,8 +42,18 @@
     [
       // every column may shrink: the header does not scroll sideways with the rows
       // and all of them give way together, each down to a floor
-      "minmax(80px, 4fr)",
-      ...view.columns.slice(1).map((c) => (c === "path" ? "minmax(60px, 6fr)" : c === "size" ? "minmax(72px, 1fr)" : c === "modified" ? "minmax(60px, 1.7fr)" : "minmax(40px, 1fr)")),
+      // (in a wide list the dates take their full width first and the name and path share the rest;
+      // in a narrow one the name comes first and the dates give way with the others)
+      "minmax(96px, 4fr)",
+      ...view.columns.slice(1).map((c) =>
+        c === "path"
+          ? "minmax(72px, 5fr)"
+          : c === "size"
+            ? "minmax(64px, 88px)"
+            : c === "modified" || c === "created"
+              ? viewportW >= 900 ? "minmax(88px, 176px)" : "minmax(72px, 1.6fr)"
+              : "minmax(40px, 1fr)",
+      ),
       ...(view.show_source_column ? ["minmax(40px, 1.7fr)"] : []),
     ].join(" "),
   );
@@ -189,10 +201,16 @@
       {/each}
       {#if view.show_source_column}<span role="columnheader" class="column-header">{t("ui-col-source")}</span>{/if}
       <span class="header-tools" bind:offsetWidth={headerToolsWidth}>
-        <button type="button" class="small" style:visibility={view.sort === "ranked" ? "hidden" : "visible"} onclick={() => send("SortReset")}>{t("ui-ranked")}</button>
-        <button type="button" class="small" aria-haspopup="menu" aria-expanded={columnMenu} onclick={() => (columnMenu = !columnMenu)}>{t("ui-add-column")}</button>
+        <!-- one small button, so the columns keep the width: Ranked order and the optional columns are in its menu -->
+        <button type="button" class="small" aria-haspopup="menu" aria-expanded={columnMenu} aria-label={t("ui-add-column")} title={t("ui-add-column")} onclick={() => (columnMenu = !columnMenu)}>⋮</button>
         {#if columnMenu}
           <ul class="menu popover" role="menu" use:clamp>
+            {#if view.sort !== "ranked"}
+              <li role="none">
+                <button type="button" role="menuitem" onclick={() => { columnMenu = false; send("SortReset"); }}>{t("ui-ranked")}</button>
+              </li>
+              <li role="separator" class="separator"></li>
+            {/if}
             {#each OPTIONAL as column (column)}
               <li role="none">
                 <label>

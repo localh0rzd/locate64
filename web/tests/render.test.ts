@@ -277,7 +277,7 @@ describe.skipIf(!built)("the search window renders the model's view", () => {
     await fireEvent.keyDown(field, { key: "ArrowDown" });
     const scroller = document.querySelector(".scroller")!;
     await waitFor(() => expect(document.activeElement).toBe(scroller));
-    await fireEvent.click(screen.getByRole("button", { name: "+ column" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Columns and sort" }));
     const created = screen.getByRole("checkbox", { name: "Created" }) as HTMLInputElement;
     created.focus();
     // Space would toggle the Preview pane in the results; on a checkbox it is the checkbox's
