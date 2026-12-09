@@ -15,6 +15,8 @@
   const PHONE_ROW_H = 60;
   const OVERSCAN = 6;
   const OPTIONAL: Column[] = ["created", "ext", "type", "flags"];
+  // List: the name, then its folder (without the columns, a grid would stack them).
+  const LIST_COLUMNS = "minmax(96px, 2fr) minmax(72px, 3fr)";
 
   let scroller: HTMLDivElement | undefined = $state();
   let viewportH = $state(600);
@@ -33,10 +35,15 @@
   const twoLine = $derived(view.phone && view.view_mode === "list");
   const rowH = $derived(twoLine ? PHONE_ROW_H : ROW_H);
   const lineH = $derived(thumbs ? cell : rowH);
-  const lines = $derived(Math.ceil(view.rows.length / perRow));
+  const lines = $derived(Math.ceil(view.row_count / perRow));
   const firstLine = $derived(Math.max(0, Math.floor(scrollTop / lineH) - OVERSCAN));
   const lastLine = $derived(Math.min(lines, Math.ceil((scrollTop + viewportH) / lineH) + OVERSCAN));
-  const visible = $derived(view.rows.slice(firstLine * perRow, lastLine * perRow));
+  // The model sends only the rows around the scroll position it was last told (`rows_start` on):
+  // until it hears of a jump past them, nothing is drawn rather than rows in the wrong place.
+  const visible = $derived.by(() => {
+    const from = firstLine * perRow - view.rows_start;
+    return from < 0 ? [] : view.rows.slice(from, lastLine * perRow - view.rows_start);
+  });
   const topRow = $derived(Math.floor(scrollTop / lineH) * perRow);
   const gridColumns = $derived(
     [
@@ -278,7 +285,7 @@
               class:selected={row.selected}
               class:focused={sameHit(row, view.focused_hit)}
               style:height="{rowH}px"
-              style:grid-template-columns={view.view_mode === "details" ? gridColumns : undefined}
+              style:grid-template-columns={view.view_mode === "details" ? gridColumns : twoLine ? undefined : LIST_COLUMNS}
               style:padding-right={view.view_mode === "details" ? columnsPadding : undefined}
               onclick={(e) => click(e, row)}
               onkeydown={() => {}}
@@ -314,7 +321,7 @@
       </div>
     </div>
   </div>
-  {#if view.rows.length === 0 && view.notice}<p class="notice empty" role="status">{m(view.notice)}</p>{/if}
+  {#if view.row_count === 0 && view.notice}<p class="notice empty" role="status">{m(view.notice)}</p>{/if}
   </div>
   {#if view.new_above > 0}
     <button type="button" class="new-above" onclick={() => send("NewAboveActivated")}>{t("ui-new-above", { count: view.new_above })}</button>

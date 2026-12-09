@@ -460,3 +460,41 @@ fn size_sort_mixes_folders_and_files_of_a_server_source() {
     w.send(Ev::ColumnClicked(Column::Size));
     assert_eq!(names(&w), ["r-big", "r-dir", "r-small"]);
 }
+
+#[test]
+fn the_windowed_view_holds_the_rows_around_the_scroll_position_in_sorted_order() {
+    let mut entries = vec![dir("/d", 1)];
+    for i in 0..1000u64 {
+        entries.push(file(&format!("/d/f{i:04}.txt"), 1000 - i, 10));
+    }
+    let mut w = window_with(&index_of(entries), "f", false);
+    w.send(Ev::ColumnClicked(Column::Size));
+    w.send(Ev::ScrollPositionChanged {
+        top_row: 500,
+        visible_rows: 10,
+    });
+    let all = w.view();
+    let part = w.view_window();
+    assert_eq!(
+        (all.rows_start, all.row_count, all.rows.len()),
+        (0, 1000, 1000)
+    );
+    assert_eq!(part.row_count, 1000);
+    assert!(part.rows_start > 0 && part.rows_start <= 500);
+    let end = part.rows_start + part.rows.len();
+    assert!((510..1000).contains(&end));
+    assert_eq!(part.rows, all.rows[part.rows_start..end]);
+    // the cached order follows a new sort
+    w.send(Ev::ColumnClicked(Column::Size));
+    let resorted = w.view();
+    let mut reversed = all.rows.clone();
+    reversed.reverse();
+    assert_eq!(
+        resorted
+            .rows
+            .iter()
+            .map(|r| r.hit.name())
+            .collect::<Vec<_>>(),
+        reversed.iter().map(|r| r.hit.name()).collect::<Vec<_>>()
+    );
+}

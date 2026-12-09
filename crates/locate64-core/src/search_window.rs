@@ -501,6 +501,29 @@ struct RowData {
     reachable: bool,
 }
 
+/// How many screens of rows [`SearchWindow::view_window`] adds on either side of the visible ones.
+pub const VIEW_WINDOW_MARGIN: usize = 2;
+/// How many rows [`SearchWindow::view_window`] adds on either side besides those screens.
+pub const VIEW_WINDOW_MIN_MARGIN: usize = 100;
+
+/// What the display order depends on.
+#[derive(Debug, PartialEq, Eq)]
+struct RowOrderKey {
+    revision: u64,
+    sort: Order,
+    /// Each Source's checked state and Hit count.
+    sources: Vec<(bool, usize)>,
+}
+
+/// The display order: (Source position, Hit index) per row.
+#[derive(Debug)]
+struct RowOrder {
+    key: RowOrderKey,
+    rows: Vec<(u32, u32)>,
+    /// Each shown Hit's row, built when first asked for.
+    positions: std::sync::OnceLock<HashMap<HitKey, usize>>,
+}
+
 /// Something that happened, reported by the host.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub enum SearchWindowEvent {
@@ -1424,11 +1447,6 @@ fn ranges_as_pairs<S: serde::Serializer>(
     serializer.collect_seq(ranges.iter().map(|r| [r.start, r.end]))
 }
 
-/// Position of the row of the Hit `key` among `rows`.
-fn row_index(rows: &[RowData], key: &HitKey) -> Option<usize> {
-    rows.iter().position(|d| &d.row.key() == key)
-}
-
 /// The key Remap rules are stored under: the Server URL, normalised.
 fn server_key(server: &str) -> String {
     normalise_server_url(server).unwrap_or_else(|| server.to_string())
@@ -1694,8 +1712,13 @@ pub struct ViewState {
     pub query: String,
     /// Start panel or results.
     pub mode: Mode,
-    /// Visible rows, in display order.
+    /// Visible rows, in display order: all of them from [`SearchWindow::view`],
+    /// the ones around the scroll position from [`SearchWindow::view_window`].
     pub rows: Vec<Row>,
+    /// Index of `rows[0]` among all the rows.
+    pub rows_start: usize,
+    /// How many rows there are in all (`rows` may hold only some of them).
+    pub row_count: usize,
     /// How the rows are ordered.
     pub sort: Order,
     /// The Details columns, in display order (the Source column is separate).
@@ -2065,6 +2088,8 @@ pub struct SearchWindow {
     next_check_batch: u64,
     /// Bumped wherever the held Hits change.
     hits_revision: u64,
+    /// The display order, sorted once per change of what it depends on.
+    row_order: std::sync::Mutex<Option<Arc<RowOrder>>>,
     /// Used Queries, most recent first.
     history: Vec<String>,
     /// How many entries `history` keeps.
@@ -2326,6 +2351,7 @@ impl SearchWindow {
             existence: HashMap::new(),
             next_check_batch: 0,
             hits_revision: 0,
+            row_order: std::sync::Mutex::new(None),
             history: Vec::new(),
             history_limit,
             history_open: false,
@@ -2622,10 +2648,13 @@ impl SearchWindow {
             SearchWindowEvent::SelectAll => {
                 self.context_menu_open = false;
                 self.selection_touched = true;
-                self.selection = self.ordered_rows().iter().map(|d| d.row.key()).collect();
+                let order = self.row_order();
+                self.selection = (0..order.rows.len())
+                    .map(|at| self.row_key(&order, at))
+                    .collect();
             }
             SearchWindowEvent::ContextMenuRequested { hit } => {
-                if row_index(&self.ordered_rows(), &hit).is_none() {
+                if self.row_position(&self.row_order(), &hit).is_none() {
                     return;
                 }
                 if !self.selection.contains(&hit) {
@@ -2635,7 +2664,7 @@ impl SearchWindow {
                 self.context_menu_open = true;
             }
             SearchWindowEvent::ExplorerMenuRequested { hit } => {
-                if row_index(&self.ordered_rows(), &hit).is_none() {
+                if self.row_position(&self.row_order(), &hit).is_none() {
                     return;
                 }
                 if !self.selection.contains(&hit) {
@@ -3269,61 +3298,141 @@ impl SearchWindow {
         std::mem::take(&mut self.commands)
     }
 
-    /// The rows of the checked Sources, in display order.
-    fn ordered_rows(&self) -> Vec<RowData> {
-        let order = self.settings.sort;
-        let mut rows: Vec<(usize, String, RowData)> = self
+    /// The display order of the checked Sources' Hits. Sorting tens of
+    /// thousands of Hits is slow, so the order is kept until the Hits, the
+    /// Sort or the checked Sources change.
+    fn row_order(&self) -> Arc<RowOrder> {
+        let key = RowOrderKey {
+            revision: self.hits_revision,
+            sort: self.settings.sort,
+            sources: self
+                .sources
+                .iter()
+                .map(|s| (s.checked, s.hits.len()))
+                .collect(),
+        };
+        let mut cache = self.row_order.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(order) = cache.as_ref().filter(|o| o.key == key) {
+            return order.clone();
+        }
+        let sort = self.settings.sort;
+        let mut keyed: Vec<(String, u32, u32)> = self
             .sources
             .iter()
             .enumerate()
             .filter(|(_, state)| state.checked)
             .flat_map(|(pos, state)| {
-                state.hits.iter().map(move |hit| {
-                    let (path, prefix) = self.remapped(state, hit);
-                    let path_ranges = hit
-                        .path_match_ranges()
-                        .iter()
-                        .filter_map(|r| match prefix {
-                            None => Some(r.clone()),
-                            Some(p) => {
-                                // Text the rule replaced is no longer shown.
-                                let start = r.start.max(p.published_len);
-                                (start < r.end).then(|| {
-                                    start - p.published_len + p.target_len
-                                        ..r.end - p.published_len + p.target_len
-                                })
-                            }
-                        })
-                        .collect();
-                    (
-                        pos,
-                        hit_fold_key(order, hit),
-                        RowData {
-                            reachable: state.source.kind == SourceKind::Local || prefix.is_some(),
-                            row: Row {
-                                source: state.source.id.clone(),
-                                hit: hit.clone(),
-                                path,
-                                source_kind: state.source.kind,
-                                remapped: prefix.is_some(),
-                                path_ranges,
-                                source_name: state.column_name.clone(),
-                                has_web_link: hit.web_link().is_some(),
-                                content_allowed: self.content_allowed(&state.source, hit),
-                                selected: self.selection.contains(&HitKey::new(
-                                    state.source.id.clone(),
-                                    hit.published_path(),
-                                )),
-                            },
-                        },
-                    )
-                })
+                state
+                    .hits
+                    .iter()
+                    .enumerate()
+                    .map(move |(i, hit)| (hit_fold_key(sort, hit), pos as u32, i as u32))
             })
             .collect();
-        rows.sort_by(|(pa, fa, a), (pb, fb, b)| {
-            compare_hits(order, &a.row.hit, fa, &b.row.hit, fb).then(pa.cmp(pb))
+        // Stable: equal Hits keep their Source's order, then the order they arrived in.
+        keyed.sort_by(|(fa, pa, ia), (fb, pb, ib)| {
+            let a = &self.sources[*pa as usize].hits[*ia as usize];
+            let b = &self.sources[*pb as usize].hits[*ib as usize];
+            compare_hits(sort, a, fa, b, fb).then(pa.cmp(pb))
         });
-        rows.into_iter().map(|(_, _, r)| r).collect()
+        let order = Arc::new(RowOrder {
+            key,
+            rows: keyed.into_iter().map(|(_, pos, i)| (pos, i)).collect(),
+            positions: std::sync::OnceLock::new(),
+        });
+        *cache = Some(order.clone());
+        order
+    }
+
+    /// Where the Hit `key` is in `order`, if it is shown.
+    fn row_position(&self, order: &RowOrder, key: &HitKey) -> Option<usize> {
+        order
+            .positions
+            .get_or_init(|| {
+                order
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .map(|(at, &(pos, i))| {
+                        let state = &self.sources[pos as usize];
+                        let hit = &state.hits[i as usize];
+                        (
+                            HitKey::new(state.source.id.clone(), hit.published_path()),
+                            at,
+                        )
+                    })
+                    .collect()
+            })
+            .get(key)
+            .copied()
+    }
+
+    /// The key of the Hit at row `at` of `order`.
+    fn row_key(&self, order: &RowOrder, at: usize) -> HitKey {
+        let (pos, i) = order.rows[at];
+        let state = &self.sources[pos as usize];
+        HitKey::new(
+            state.source.id.clone(),
+            state.hits[i as usize].published_path(),
+        )
+    }
+
+    /// The selected rows, in display order.
+    fn selected_row_data(&self, order: &RowOrder) -> Vec<RowData> {
+        if self.selection.is_empty() {
+            return Vec::new();
+        }
+        let mut at: Vec<usize> = self
+            .selection
+            .iter()
+            .filter_map(|k| self.row_position(order, k))
+            .collect();
+        at.sort_unstable();
+        at.into_iter()
+            .map(|at| {
+                let (pos, i) = order.rows[at];
+                self.row_data(pos as usize, i as usize)
+            })
+            .collect()
+    }
+
+    /// The row of Hit `i` of the Source at `pos`.
+    fn row_data(&self, pos: usize, i: usize) -> RowData {
+        let state = &self.sources[pos];
+        let hit = &state.hits[i];
+        let (path, prefix) = self.remapped(state, hit);
+        let path_ranges = hit
+            .path_match_ranges()
+            .iter()
+            .filter_map(|r| match prefix {
+                None => Some(r.clone()),
+                Some(p) => {
+                    // Text the rule replaced is no longer shown.
+                    let start = r.start.max(p.published_len);
+                    (start < r.end).then(|| {
+                        start - p.published_len + p.target_len
+                            ..r.end - p.published_len + p.target_len
+                    })
+                }
+            })
+            .collect();
+        RowData {
+            reachable: state.source.kind == SourceKind::Local || prefix.is_some(),
+            row: Row {
+                source: state.source.id.clone(),
+                hit: hit.clone(),
+                path,
+                source_kind: state.source.kind,
+                remapped: prefix.is_some(),
+                path_ranges,
+                source_name: state.column_name.clone(),
+                has_web_link: hit.web_link().is_some(),
+                content_allowed: self.content_allowed(&state.source, hit),
+                selected: self
+                    .selection
+                    .contains(&HitKey::new(state.source.id.clone(), hit.published_path())),
+            },
+        }
     }
 
     /// The path shown for a Hit and the Remap prefix that produced it.
@@ -3379,10 +3488,11 @@ impl SearchWindow {
         let Some(focused) = self.focused_hit.clone() else {
             return;
         };
-        let rows = self.ordered_rows();
-        let Some(d) = rows.iter().find(|d| d.row.key() == focused) else {
+        let order = self.row_order();
+        let Some((pos, i)) = self.row_position(&order, &focused).map(|at| order.rows[at]) else {
             return;
         };
+        let d = &self.row_data(pos as usize, i as usize);
         if !d.reachable {
             return;
         }
@@ -3399,8 +3509,8 @@ impl SearchWindow {
 
     /// Applies a click's effect on selection and focus; `false` if the Hit is not shown.
     fn select(&mut self, hit: HitKey, modifier: ClickModifier) -> bool {
-        let rows = self.ordered_rows();
-        let Some(clicked) = row_index(&rows, &hit) else {
+        let order = self.row_order();
+        let Some(clicked) = self.row_position(&order, &hit) else {
             return false;
         };
         self.selection_touched = true;
@@ -3414,11 +3524,14 @@ impl SearchWindow {
                 self.range_anchor = Some(hit);
             }
             ClickModifier::Range => {
-                let anchor = self.range_anchor.as_ref().and_then(|a| row_index(&rows, a));
+                let anchor = self
+                    .range_anchor
+                    .as_ref()
+                    .and_then(|a| self.row_position(&order, a));
                 match anchor {
                     Some(anchor) => {
                         let (lo, hi) = (anchor.min(clicked), anchor.max(clicked));
-                        self.selection = rows[lo..=hi].iter().map(|d| d.row.key()).collect();
+                        self.selection = (lo..=hi).map(|at| self.row_key(&order, at)).collect();
                     }
                     None => {
                         self.selection = HashSet::from([hit.clone()]);
@@ -3440,22 +3553,17 @@ impl SearchWindow {
         if self.selection.is_empty() && self.range_anchor.is_none() {
             return;
         }
-        let shown: HashSet<HitKey> = self
-            .sources
+        let order = self.row_order();
+        let shown = |k: &HitKey| self.row_position(&order, k).is_some();
+        let selection: HashSet<HitKey> = self
+            .selection
             .iter()
-            .filter(|s| s.checked)
-            .flat_map(|s| {
-                s.hits
-                    .iter()
-                    .map(|h| HitKey::new(s.source.id.clone(), h.published_path()))
-            })
+            .filter(|k| shown(k))
+            .cloned()
             .collect();
-        self.selection.retain(|k| shown.contains(k));
-        if self
-            .range_anchor
-            .as_ref()
-            .is_some_and(|a| !shown.contains(a))
-        {
+        let anchor_gone = self.range_anchor.as_ref().is_some_and(|a| !shown(a));
+        self.selection = selection;
+        if anchor_gone {
             self.range_anchor = None;
         }
     }
@@ -3480,7 +3588,7 @@ impl SearchWindow {
         if self.platform.web {
             return;
         }
-        let rows = self.ordered_rows();
+        let rows = self.selected_row_data(&self.row_order());
         let selected: Vec<(ActionTarget, bool)> = self.selected_targets(&rows).collect();
         let paths: HashSet<&str> = selected.iter().map(|(t, _)| t.path.as_str()).collect();
         self.existence.retain(|p, _| paths.contains(p.as_str()));
@@ -3622,7 +3730,7 @@ impl SearchWindow {
     /// known to exist; later (`pending_shell_menu`) while they are being
     /// checked; otherwise our own menu, which says why it cannot.
     fn show_shell_menu_or_ours(&mut self) {
-        let rows = self.ordered_rows();
+        let rows = self.selected_row_data(&self.row_order());
         let item = self
             .action_items(&rows)
             .into_iter()
@@ -3663,7 +3771,7 @@ impl SearchWindow {
         if self.platform.web || !self.platform.can_drag_out {
             return;
         }
-        let rows = self.ordered_rows();
+        let rows = self.selected_row_data(&self.row_order());
         let selected: Vec<(ActionTarget, bool)> = self.selected_targets(&rows).collect();
         if selected.is_empty() || self.file_reason(&selected).is_some() {
             return;
@@ -3673,7 +3781,7 @@ impl SearchWindow {
     }
 
     fn invoke(&mut self, action: Action) {
-        let rows = self.ordered_rows();
+        let rows = self.selected_row_data(&self.row_order());
         if !self.action_enabled(&rows, action) {
             return;
         }
@@ -3712,21 +3820,49 @@ impl SearchWindow {
         });
     }
 
-    /// The current view state.
+    /// The current view state, with every row.
     pub fn view(&self) -> ViewState {
+        self.view_rows(None)
+    }
+
+    /// The current view state with only the rows around the scroll position
+    /// (the visible ones and [`VIEW_WINDOW_MARGIN`] screens' worth plus
+    /// [`VIEW_WINDOW_MIN_MARGIN`] rows on either side): for a host that has
+    /// to copy the view, such as the web page. `rows_start` and `row_count`
+    /// say where they are.
+    pub fn view_window(&self) -> ViewState {
+        self.view_rows(Some(
+            self.visible_rows * VIEW_WINDOW_MARGIN + VIEW_WINDOW_MIN_MARGIN,
+        ))
+    }
+
+    /// The view state with the rows within `margin` of the visible ones, or all of them.
+    fn view_rows(&self, margin: Option<usize>) -> ViewState {
         let start = self.is_start_panel();
-        let data = self.ordered_rows();
-        let shown_keys: HashSet<HitKey> = data.iter().map(|d| d.row.key()).collect();
-        let selected: Vec<&Row> = data.iter().map(|d| &d.row).filter(|r| r.selected).collect();
+        let order = self.row_order();
+        let rows_len = order.rows.len();
+        let selected = self.selected_row_data(&order);
         let selection = Selection {
             count: selected.len() as u64,
             total_size: selected
                 .iter()
-                .map(|r| r.hit.display_size().unwrap_or(0))
+                .map(|d| d.row.hit.display_size().unwrap_or(0))
                 .sum(),
         };
-        let actions = self.action_items(&data);
-        let rows: Vec<Row> = data.into_iter().map(|d| d.row).collect();
+        let actions = self.action_items(&selected);
+        let scroll_top = self.scroll_top.min(rows_len.saturating_sub(1));
+        let window = match margin {
+            None => 0..rows_len,
+            Some(margin) => {
+                scroll_top.saturating_sub(margin)
+                    ..(scroll_top + self.visible_rows + margin).min(rows_len)
+            }
+        };
+        let rows_start = window.start;
+        let rows: Vec<Row> = order.rows[window]
+            .iter()
+            .map(|&(pos, i)| self.row_data(pos as usize, i as usize).row)
+            .collect();
         let checked = || self.sources.iter().filter(|s| s.checked);
         let capped = checked().any(|s| s.capped);
         // The largest cap among capped Sources: the local limit, or the Server's total.
@@ -3763,11 +3899,11 @@ impl SearchWindow {
             .preview_shown()
             .then(|| {
                 let focused = self.focused_hit.as_ref()?;
-                rows.iter().find(|r| &r.key() == focused).cloned()
+                let (pos, i) = order.rows[self.row_position(&order, focused)?];
+                Some(self.row_data(pos as usize, i as usize).row)
             })
             .flatten();
-        let rows_empty = rows.is_empty();
-        let rows_len = rows.len();
+        let rows_empty = rows_len == 0;
         let streaming = (self.hits_generation == Some(self.generation))
             .then(|| {
                 let streams: Vec<&SourceState> = checked().filter(|s| s.streaming).collect();
@@ -3784,7 +3920,7 @@ impl SearchWindow {
             .flatten();
         ViewState {
             streaming,
-            scroll_top: self.scroll_top.min(rows_len.saturating_sub(1)),
+            scroll_top,
             new_above: self.new_above,
             selection_status: (selection.count > 0).then(|| Message {
                 id: "status-selection",
@@ -3809,6 +3945,8 @@ impl SearchWindow {
             columns: self.shown_columns(),
             show_source_column: checked().count() > 1,
             rows,
+            rows_start,
+            row_count: rows_len,
             notice: self.notice(start, rows_empty, status.is_some()),
             complete: status.is_some() && !capped && !incomplete,
             elapsed_ms: if status.is_some() {
@@ -3838,7 +3976,10 @@ impl SearchWindow {
             history_requestable: self.history_requestable(),
             context_menu_open: self.context_menu_open,
             focus: self.focus,
-            focused_hit: self.focused_hit.clone().filter(|k| shown_keys.contains(k)),
+            focused_hit: self
+                .focused_hit
+                .clone()
+                .filter(|k| self.row_position(&order, k).is_some()),
             view_mode: self.shown_view_mode(),
             preview_open: self.preview_shown(),
             preview_width: self.settings.preview_width,
@@ -4012,7 +4153,7 @@ impl SearchWindow {
                 }
                 if self.typed.trim().is_empty() {
                     self.handle(SearchWindowEvent::HistoryRequested);
-                } else if !self.is_start_panel() && !self.ordered_rows().is_empty() {
+                } else if !self.is_start_panel() && !self.row_order().rows.is_empty() {
                     self.focus = Focus::Results;
                     self.move_focus_hit(0, false);
                 }
@@ -4155,7 +4296,7 @@ impl SearchWindow {
     }
 
     fn web_link_key_ready(&self, action: Action) -> bool {
-        self.action_enabled(&self.ordered_rows(), action)
+        self.action_enabled(&self.selected_row_data(&self.row_order()), action)
     }
 
     /// A Ctrl+letter/digit shortcut (Cmd on macOS).
@@ -4183,17 +4324,19 @@ impl SearchWindow {
     /// Moves the focused Hit by `step` rows (0 picks the first when there is
     /// none) and selects it, or extends the selection from the range anchor.
     fn move_focus_hit(&mut self, step: isize, extend: bool) {
-        let rows = self.ordered_rows();
-        if rows.is_empty() {
+        let order = self.row_order();
+        if order.rows.is_empty() {
             return;
         }
-        let current = self.focused_hit.as_ref().and_then(|k| row_index(&rows, k));
+        let current = self
+            .focused_hit
+            .as_ref()
+            .and_then(|k| self.row_position(&order, k));
         let target = match current {
-            Some(i) => i.saturating_add_signed(step).min(rows.len() - 1),
+            Some(i) => i.saturating_add_signed(step).min(order.rows.len() - 1),
             None => 0,
         };
-        let key = rows[target].row.key();
-        drop(rows);
+        let key = self.row_key(&order, target);
         let modifier = if extend {
             ClickModifier::Range
         } else {
@@ -4743,24 +4886,27 @@ impl SearchWindow {
     /// its Source's position: the selected row (the one last clicked, else
     /// the topmost) if it is visible, otherwise the top visible row.
     fn anchor(&self) -> Option<Anchor> {
-        let rows = self.ordered_rows();
+        let order = self.row_order();
         let visible = self.scroll_top..self.scroll_top + self.visible_rows;
         let selected = self
             .range_anchor
             .as_ref()
             .filter(|k| self.selection.contains(k))
-            .and_then(|k| row_index(&rows, k))
+            .and_then(|k| self.row_position(&order, k))
             .filter(|i| visible.contains(i))
             .or_else(|| {
-                rows.iter()
-                    .position(|d| d.row.selected)
+                self.selection
+                    .iter()
+                    .filter_map(|k| self.row_position(&order, k))
+                    .min()
                     .filter(|i| visible.contains(i))
             });
-        let at = selected.or_else(|| (self.scroll_top < rows.len()).then_some(self.scroll_top))?;
-        let row = &rows[at].row;
+        let at =
+            selected.or_else(|| (self.scroll_top < order.rows.len()).then_some(self.scroll_top))?;
+        let (pos, i) = order.rows[at];
         Some(Anchor {
-            hit: row.hit.clone(),
-            source_pos: self.position_of(&row.source)?,
+            hit: self.sources[pos as usize].hits[i as usize].clone(),
+            source_pos: pos as usize,
         })
     }
 

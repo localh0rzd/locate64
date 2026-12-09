@@ -162,7 +162,10 @@ export interface Header {
 export interface ViewState {
   query: string;
   mode: "StartPanel" | "Results";
+  /** The rows around the scroll position: `rows[0]` is row `rows_start` of `row_count`. */
   rows: Row[];
+  rows_start: number;
+  row_count: number;
   sort: Order;
   columns: Column[];
   show_source_column: boolean;

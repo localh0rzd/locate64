@@ -85,8 +85,13 @@ impl Model {
     /// otherwise have to work out: each row's `display` (Size, Ext, Type and
     /// Flags cells, as native shows them), `elapsed_text`, and the
     /// Server's `thumbnail_bucket` for the Thumbnails size.
+    ///
+    /// `rows` holds only the rows around the scroll position the host last
+    /// reported (`SearchWindow::view_window`): copying tens of thousands of
+    /// rows on every event made the page stall. `rows_start` and `row_count`
+    /// say where they are among all the rows.
     pub fn view(&self) -> Result<String, String> {
-        let view = self.window.view();
+        let view = self.window.view_window();
         let mut value = serde_json::to_value(&view).map_err(|e| format!("view: {e}"))?;
         if let Some(rows) = value["rows"].as_array_mut() {
             for (json, row) in rows.iter_mut().zip(&view.rows) {
