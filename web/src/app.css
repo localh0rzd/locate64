@@ -94,7 +94,7 @@ input[type="search"], input:not([type]), input[type="password"] { border: 1px so
 .chip-editor { display: flex; gap: 4px; padding: 6px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; z-index: 20; }
 .chip-notice { color: var(--warn); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .toolbar { display: flex; gap: 8px; align-items: center; height: var(--toolbar-h); flex: none; padding: 0 16px; }
-.pane-toggle { flex: none; white-space: nowrap; min-height: 36px; }
+.pane-toggle { flex: none; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; min-height: 36px; }
 .segmented { display: inline-flex; flex: none; }
 .segmented button { border-radius: 0; min-height: 36px; }
 .segmented button:first-child { border-radius: 6px 0 0 6px; }
@@ -155,7 +155,7 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 /* the Guest's note above the results: one fixed band */
 .guest-note { display: flex; align-items: center; gap: 8px; height: 32px; flex: none; margin: 0; padding: 0 16px; background: var(--select); border-bottom: 1px solid var(--line); font-size: 12px; overflow: hidden; white-space: nowrap; }
 .guest-note span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.guest-note button { flex: none; white-space: nowrap; }
+.guest-note button { flex: none; white-space: nowrap; min-height: 26px; padding: 0 8px; }
 /* The Action bar is a band of its own: present (empty) while nothing is selected, so selecting a Hit moves nothing. */
 .action-bar { display: flex; flex: none; align-items: center; gap: 8px; height: var(--actions-h, 44px); box-sizing: border-box; padding: 0 16px; border-top: 1px solid var(--line); background: var(--panel); overflow-x: auto; scrollbar-width: none; }
 .action-bar button { flex: none; white-space: nowrap; }
@@ -338,6 +338,7 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
   .save-wrap { right: 44px; }
   .window-layout { --toolbar-h: 56px; --chips-h: 52px; --actions-h: 52px; }
   .guest-note { height: 44px; }
+  .guest-note button { min-height: 36px; }
   .status-bar button.small { min-height: 0; }
 }
 /* Motion only where the User has not asked for less. */
