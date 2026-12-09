@@ -175,4 +175,22 @@ describe("the Preview's actions", () => {
     await waitFor(() => expect(container.querySelector("a[download]")).not.toBeNull());
     expect(container.querySelector(".preview-web-link")).toBeNull();
   });
+
+  it("offers Copy web link beside Open in browser, as the model's CopyWebLink action", async () => {
+    const actions = [{ action: "OpenWebLink", enabled: true }, { action: "CopyWebLink", enabled: true }];
+    const view = { preview_target: withLink, preview_lock: null, actions, preview_width: 360, phone: false } as unknown as ViewState;
+    const sent: unknown[] = [];
+    const { container } = render(Preview, { view, send: (e: unknown) => void sent.push(e), load: async () => ({ kind: "text", text: "x" }), resolve: (u: string) => u });
+    await waitFor(() => expect(container.querySelector(".preview-web-link")).not.toBeNull());
+    screen.getByRole("button", { name: /Copy web link/ }).click();
+    expect(sent).toEqual([{ ActionInvoked: "CopyWebLink" }]);
+  });
+
+  it("offers Copy web link only while the model offers it", async () => {
+    const actions = [{ action: "OpenWebLink", enabled: true }];
+    const view = { preview_target: withLink, preview_lock: null, actions, preview_width: 360, phone: false } as unknown as ViewState;
+    const { container } = render(Preview, { view, send: () => {}, load: async () => ({ kind: "text", text: "x" }), resolve: (u: string) => u });
+    await waitFor(() => expect(container.querySelector(".preview-web-link")).not.toBeNull());
+    expect(screen.queryByRole("button", { name: /Copy web link/ })).toBeNull();
+  });
 });

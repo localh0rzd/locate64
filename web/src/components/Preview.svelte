@@ -24,6 +24,7 @@
   const locked = $derived(view.preview_lock !== null);
   // The model offers Open in browser for the one selected Hit that has a Web link; the host's `openUrl` is the only gate on the address.
   const webLink = $derived(!!row?.has_web_link && view.actions.some((a) => a.action === "OpenWebLink" && a.enabled));
+  const copyWebLink = $derived(!!row?.has_web_link && view.actions.some((a) => a.action === "CopyWebLink" && a.enabled));
   // A Hit that carries a Folder size says its own summary: no fetch (the Server may be unreachable, and the Hit already has the figures of the viewer's own view).
   const folderHit = $derived(row !== null && row.hit.type === "dir" && row.hit.folder_size !== null && row.hit.entry_count !== null);
   let descriptor = $state<PreviewDescriptor | null>(null);
@@ -134,6 +135,9 @@
       {/if}
       {#if webLink}
         <button type="button" class="preview-web-link" onclick={() => send({ ActionInvoked: "OpenWebLink" })}><span class="icon" aria-hidden="true">↗</span>{t("ui-OpenWebLink")}</button>
+      {/if}
+      {#if copyWebLink}
+        <button type="button" class="preview-copy-web-link" onclick={() => send({ ActionInvoked: "CopyWebLink" })}><span class="icon" aria-hidden="true">⧉</span>{t("ui-CopyWebLink")}</button>
       {/if}
     </div>
   {:else}

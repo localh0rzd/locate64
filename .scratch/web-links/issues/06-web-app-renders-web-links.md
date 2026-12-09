@@ -13,3 +13,5 @@
 ## Comments
 
 - 2026-12-09: implemented, reviewed and committed; only the hand check against a running Server is left (ready-for-human). Globe on linked Hits (list and thumbnails), Open in browser (`window.open(url, "_blank", "noopener")`, http(s) only), Copy web link, and the Web links category in the Settings dialog (Admin list, own list, "Try a path"), with `invalid_web_links` field errors mapped onto rows. Also executes the model's `AddWebLink` ("Add a web link for me…" on a folder): the dialog opens at Web links with a focused own row for the folder. As with Open and Download, the web Preview has no action buttons; Open in browser and Copy web link sit in the Action bar and the row menu.
+
+- 2026-12-09, orchestrator (cross-ticket review): the web Preview now has "Copy web link" beside "Open in browser" (`ActionInvoked: CopyWebLink`, same gating), per story 7. The earlier note that "the web Preview has no action buttons" no longer applies since web-ui-redesign/08.

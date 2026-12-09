@@ -9,7 +9,7 @@ Found by the logging/05 review (2026-12-09). It is not verified on Windows by a 
 **Status:** done
 
 - [x] `end_blocked` detaches the searcher before deleting the Synced index's files
-- [x] A test shows that after a sync running during the deletion ends, no file of that Synced index remains (on Windows too)
+- [x] A test shows that after a sync running during the deletion ends, no file of that Synced index remains (on Windows too) — it guards the outcome only; the old order passed it too on this VM, so the ordering itself is untested
 
 ## Comments
 
