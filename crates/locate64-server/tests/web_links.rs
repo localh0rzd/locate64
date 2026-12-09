@@ -773,7 +773,8 @@ async fn a_users_own_change_is_audited_apart_from_the_admins() {
 /// the seed line, a Root published at `/media`.
 #[tokio::test]
 async fn the_documented_copyparty_example_links_a_hit() {
-    let documented = r#"web_links = [{ prefix = "/media", url = "https://files.example.net/media" }]"#;
+    let documented =
+        r#"web_links = [{ prefix = "/media", url = "https://files.example.net/media" }]"#;
     let docs = include_str!("../../../docs/deployment.md");
     assert!(
         docs.lines().any(|l| l == documented),

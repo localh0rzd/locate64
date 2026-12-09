@@ -745,7 +745,10 @@ impl AccessState {
                                 };
                                 let name = rest.split('/').next()?;
                                 (!name.is_empty()).then(|| PickerEntry {
-                                    name: format!("{}{name}", if lead.is_empty() { "" } else { "//" }),
+                                    name: format!(
+                                        "{}{name}",
+                                        if lead.is_empty() { "" } else { "//" }
+                                    ),
                                     path: format!("{prefix}{lead}{name}"),
                                 })
                             })

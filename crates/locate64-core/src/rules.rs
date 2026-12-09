@@ -18,7 +18,6 @@ impl std::fmt::Display for InvalidRulePath {
 }
 impl std::error::Error for InvalidRulePath {}
 
-
 /// A subtree named by an Access rule: an absolute Published path, normalised
 /// once (trailing slashes trimmed, NFC like the paths in an Index).
 #[derive(Debug, Clone)]

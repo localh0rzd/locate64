@@ -760,7 +760,12 @@ fn a_unc_root_shows_its_host_at_the_top_and_can_be_browsed_into() {
     w.drain_commands();
     directories(
         &mut w,
-        &["//host/share", "//host/share/x", "//host/share/x/y", "/srv/a"],
+        &[
+            "//host/share",
+            "//host/share/x",
+            "//host/share/x/y",
+            "/srv/a",
+        ],
         "main",
         "type:dir",
     );

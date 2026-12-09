@@ -244,11 +244,17 @@ fn published_segments_allow_one_leading_double_slash() {
     use locate64_core::{PublishedSegments, published_segments};
     assert_eq!(
         published_segments("/a/b"),
-        Some(PublishedSegments { unc: false, segments: vec!["a", "b"] })
+        Some(PublishedSegments {
+            unc: false,
+            segments: vec!["a", "b"]
+        })
     );
     assert_eq!(
         published_segments("//host/share"),
-        Some(PublishedSegments { unc: true, segments: vec!["host", "share"] })
+        Some(PublishedSegments {
+            unc: true,
+            segments: vec!["host", "share"]
+        })
     );
     for bad in [
         "///x",
