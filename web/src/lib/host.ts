@@ -45,6 +45,8 @@ export interface HostDeps {
   onSignedOut(): void;
   /** The Guest chose Sign in: the page shows the sign-in form. */
   onSignIn?(): void;
+  /** A followed Hit link settled for the Guest without the Hit: the page shows the sign-in form, and signing in leads on to the Hit. */
+  onSignInForHitLink?(): void;
   /** Settings were asked for (Tools, the gear, Ctrl+, or the User menu): the dialog opens on `category`, or the first one. */
   onOpenSettings?(category: SettingsCategory | null): void;
   /** "Add a folder…" (Tools): Settings opens on Indexed folders with the add-folder wizard open for `server`. */
@@ -471,6 +473,10 @@ export class Host extends ModelRunner<ModelCommand> {
       if (category === "SignIn" && this.deps.onSignIn) return this.deps.onSignIn();
       if (this.deps.onOpenSettings) return this.deps.onOpenSettings(category);
       return this.deps.onNotice({ id: "user-menu-unavailable", args: {} });
+    }
+    if ("SignInForHitLink" in command) {
+      if (this.deps.onSignInForHitLink) this.deps.onSignInForHitLink();
+      return;
     }
     if ("OpenAddFolder" in command) {
       if (this.deps.onOpenAddFolder) return this.deps.onOpenAddFolder(command.OpenAddFolder.server);

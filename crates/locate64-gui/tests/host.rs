@@ -83,6 +83,7 @@ fn settle(w: &mut SearchWindow, searcher: &LocalSearcher) {
             | Cmd::DiscardSyncedIndex { .. }
             | Cmd::SetLanguage { .. }
             | Cmd::UserMenuAction { .. }
+            | Cmd::SignInForHitLink { .. }
             | Cmd::OpenSettings { .. } => None,
             // Syncs run in the host service (sync_host.rs), not in this test host.
             Cmd::SyncNow { .. } => None,

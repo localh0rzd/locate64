@@ -1253,3 +1253,76 @@ async fn a_user_who_sees_no_database_still_gets_an_access_line() {
     let line = h.log.line_containing("Access: `nobody`").await;
     assert!(line.contains("no Database visible"), "{line}");
 }
+
+#[tokio::test]
+async fn a_hit_link_to_a_hidden_database_is_answered_as_one_to_a_database_that_does_not_exist() {
+    let h = harness_seeded(|_| seeded_kid()).await;
+    let kid = support::api_token_for(&h.http, &h.base, "kid", "kid-pw", "t").await;
+    // what the web UI asks for when it follows a Hit link: a search in the
+    // link's Database, and the Hit's content
+    let search = |database: &'static str| {
+        h.send(
+            Method::POST,
+            "/api/v1/search",
+            &kid,
+            Some(json!({"query": "^/r/pub/a$", "databases": [database]})),
+        )
+    };
+    let (hidden_status, hidden) = search("other").await;
+    let (unknown_status, unknown) = search("nope").await;
+    assert_eq!(hidden_status, unknown_status);
+    assert_eq!(hidden["code"], "unknown_database");
+    assert_eq!(hidden["code"], unknown["code"]);
+    let content =
+        |database: &str| format!("/api/v1/databases/{database}/content?path=%2Fr%2Fpub%2Fa");
+    let (hidden_status, _) = h.send(Method::GET, &content("other"), &kid, None).await;
+    let (unknown_status, _) = h.send(Method::GET, &content("nope"), &kid, None).await;
+    assert_eq!(hidden_status, unknown_status);
+}
+
+#[tokio::test]
+async fn a_hit_link_to_a_denied_path_is_answered_as_one_to_a_path_that_is_not_there() {
+    let h = harness_seeded(|_| seeded_kid()).await;
+    let kid = support::api_token_for(&h.http, &h.base, "kid", "kid-pw", "t").await;
+    // /r/pub/secret/s.bin is in the Index but denied to kid; /r/pub/nothere.bin is not
+    let search =
+        |path: &str| json!({"query": format!("case: regex:\"^{path}$\""), "databases": ["main"]});
+    let (denied_status, denied) = h
+        .send(
+            Method::POST,
+            "/api/v1/search",
+            &kid,
+            Some(search("/r/pub/secret/s\\.bin")),
+        )
+        .await;
+    let (missing_status, missing) = h
+        .send(
+            Method::POST,
+            "/api/v1/search",
+            &kid,
+            Some(search("/r/pub/nothere\\.bin")),
+        )
+        .await;
+    assert_eq!(denied_status, missing_status);
+    assert_eq!(denied["total"], 0);
+    assert_eq!(denied["hits"], missing["hits"]);
+    let content = |path: &str| format!("/api/v1/databases/main/content?path={path}");
+    let (denied_status, denied) = h
+        .send(
+            Method::GET,
+            &content("%2Fr%2Fpub%2Fsecret%2Fs.bin"),
+            &kid,
+            None,
+        )
+        .await;
+    let (missing_status, missing) = h
+        .send(
+            Method::GET,
+            &content("%2Fr%2Fpub%2Fnothere.bin"),
+            &kid,
+            None,
+        )
+        .await;
+    assert_eq!(denied_status, missing_status);
+    assert_eq!(denied["code"], missing["code"]);
+}

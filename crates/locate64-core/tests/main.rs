@@ -16,6 +16,7 @@ mod folder_size;
 mod folder_size_cache;
 mod folder_size_derived;
 mod hit_json_roundtrip;
+mod hit_link;
 mod hit_shape;
 mod locate64_link;
 mod multi_database;

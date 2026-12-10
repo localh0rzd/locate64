@@ -184,6 +184,8 @@ export interface ViewState {
   suggestions: string[];
   history: string[] | null;
   history_requestable: boolean;
+  /** A followed Hit link leads nowhere the viewer can see (`HitLinkGoneDismissed` takes the message down). */
+  hit_link_gone: boolean;
   warning: Message | null;
   /** A checked Source's last search was refused with 429 (`status-rate-limited`). */
   rate_limited: Message | null;
@@ -269,6 +271,7 @@ export type ModelCommand =
   | { UserMenuAction: { item: string; server: string | null } }
   | { OpenSettings: { category: SettingsCategory | null } }
   | { OpenAddFolder: { server: string } }
+  | { SignInForHitLink: Record<string, never> }
   // Native-only or local-search commands: nothing to do here.
   | { Open: unknown }
   | { OpenFolder: unknown }
@@ -873,4 +876,10 @@ export interface FolderWizardView {
     replaces: boolean;
     server_error: Message | null;
   };
+}
+
+/** What following a Hit link's address gives, as the model decides it (`hitLinkRoute`): the link and where it leads. */
+export interface FollowedHitLink {
+  link: { database: string; published_path: string } | null;
+  route: "open" | "sign_in" | "gone";
 }

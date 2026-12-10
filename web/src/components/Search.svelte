@@ -158,6 +158,7 @@
   <MenuBar {send} guest={view.header?.guest === true} {admin} viewModes={view.view_modes} viewMode={view.view_mode} />
   {#if view.header}<Header header={view.header} {send} />{/if}
   {#if notice}<p class="notice banner" role="alert">{notice} <button type="button" class="small" aria-label={t("ui-dismiss")} onclick={ondismiss}>×</button></p>{/if}
+  {#if view.hit_link_gone}<p class="notice banner" role="alert">{t("ui-hit-link-gone")} <button type="button" class="small" onclick={() => send("HitLinkGoneDismissed")}>{t("ui-hit-link-back")}</button></p>{/if}
   <Toolbar {view} {send}>
     {#snippet query()}<QueryBar bind:this={queryBar} {view} send={sendFromQuery} />{/snippet}
   </Toolbar>

@@ -208,27 +208,51 @@ pub fn percent_encode_component(s: &str) -> String {
     encode_except(s, b"-._~")
 }
 
-fn decode(s: &str) -> Result<String, LinkError> {
+/// How [`percent_decode`] reads text it is given.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Decoding {
+    /// Only what [`percent_encode_component`] writes: any other byte is refused.
+    Strict,
+    /// A query-string value as a browser writes it: any other byte stands for
+    /// itself and `+` is a space.
+    QueryValue,
+}
+
+/// The text `s` percent-encodes (UTF-8); `None` for a bad escape, bytes that
+/// are no UTF-8, or (`Strict`) a byte that should have been escaped.
+pub(crate) fn percent_decode(s: &str, mode: Decoding) -> Option<String> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' {
-            let hex = b.get(i + 1..i + 3).ok_or(LinkError::BadEncoding)?;
-            let hex = std::str::from_utf8(hex).map_err(|_| LinkError::BadEncoding)?;
-            if !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
-                return Err(LinkError::BadEncoding);
+        match b[i] {
+            b'%' => {
+                let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+                if !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    return None;
+                }
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
             }
-            out.push(u8::from_str_radix(hex, 16).map_err(|_| LinkError::BadEncoding)?);
-            i += 3;
-        } else if b[i].is_ascii_alphanumeric() || matches!(b[i], b'-' | b'.' | b'_' | b'~') {
-            out.push(b[i]);
-            i += 1;
-        } else {
-            return Err(LinkError::BadEncoding);
+            b'+' if mode == Decoding::QueryValue => {
+                out.push(b' ');
+                i += 1;
+            }
+            c if mode == Decoding::QueryValue
+                || c.is_ascii_alphanumeric()
+                || matches!(c, b'-' | b'.' | b'_' | b'~') =>
+            {
+                out.push(c);
+                i += 1;
+            }
+            _ => return None,
         }
     }
-    String::from_utf8(out).map_err(|_| LinkError::BadEncoding)
+    String::from_utf8(out).ok()
+}
+
+fn decode(s: &str) -> Result<String, LinkError> {
+    percent_decode(s, Decoding::Strict).ok_or(LinkError::BadEncoding)
 }
 
 /// Whether a link may ever open the file.

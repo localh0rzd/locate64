@@ -61,7 +61,12 @@ impl Harness {
 #[tokio::test]
 async fn the_root_and_unknown_paths_serve_index_html_but_unknown_api_paths_stay_json_404s() {
     let h = start("", Some(bundle())).await;
-    for path in ["/", "/settings", "/some/deep/route"] {
+    for path in [
+        "/",
+        "/settings",
+        "/some/deep/route",
+        "/open?db=media&path=%2Fa%20b%2F%231",
+    ] {
         let r = h.get(path).await;
         assert_eq!(r.status(), 200, "{path}");
         assert_eq!(r.headers()["content-type"], "text/html; charset=utf-8");

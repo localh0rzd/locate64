@@ -631,3 +631,35 @@ fn local_hits_of_a_synced_index_reach_the_rows_with_folder_size_and_entry_count(
     assert_eq!(sub["hit"]["folder_size"], 30);
     assert_eq!(sub["hit"]["entry_count"], 2);
 }
+
+#[test]
+fn a_hit_link_is_routed_and_its_event_drives_the_window() {
+    let routed: Value = serde_json::from_str(
+        &locate64_wasm::hit_link_route("?db=media&path=%2Fa%20b%2F%231", "user", r#"["media"]"#)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(routed["route"], "open");
+    assert_eq!(
+        routed["link"],
+        json!({"database": "media", "published_path": "/a b/#1"})
+    );
+    let mut m = web_model();
+    dispatch(&mut m, json!({"HitLinkFollowed": {"link": routed["link"]}}));
+    let v = view(&m);
+    assert!(v["query"].as_str().unwrap().contains("regex:"));
+    assert_eq!(v["hit_link_gone"], false);
+
+    let gone: Value = serde_json::from_str(
+        &locate64_wasm::hit_link_route("db=media&path=%2Fa", "user", "[]").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(gone["route"], "gone");
+    let sign_in: Value = serde_json::from_str(
+        &locate64_wasm::hit_link_route("db=media&path=%2Fa", "signed_out", "[]").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sign_in["route"], "sign_in");
+    dispatch(&mut m, json!("HitLinkGone"));
+    assert_eq!(view(&m)["hit_link_gone"], true);
+}

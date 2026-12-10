@@ -1,5 +1,5 @@
-import init, { SearchWindowModel, SettingsWindowModel, transformPresets } from "./wasm/locate64_wasm.js";
-import type { Model, SettingsModel, TransformPresetChoice } from "./types";
+import init, { SearchWindowModel, SettingsWindowModel, hitLinkRoute as routeOfHitLink, transformPresets } from "./wasm/locate64_wasm.js";
+import type { FollowedHitLink, Model, SettingsModel, TransformPresetChoice } from "./types";
 
 /** Loads the model's module (the .wasm is fetched next to it, hashed by the build) and builds the model. */
 export async function createModel(sources: unknown, platform: unknown): Promise<Model> {
@@ -17,4 +17,10 @@ export async function loadTransformPresets(): Promise<TransformPresetChoice[]> {
 export async function createSettingsModel(platform: unknown): Promise<SettingsModel> {
   await init();
   return new SettingsWindowModel(JSON.stringify(platform));
+}
+
+/** Where following a Hit link leads (decided by the model): `query` is the address's `location.search`. */
+export async function hitLinkRoute(query: string, access: "signed_out" | "guest" | "user", databases: string[]): Promise<FollowedHitLink> {
+  await init();
+  return JSON.parse(routeOfHitLink(query, access, JSON.stringify(databases))) as FollowedHitLink;
 }

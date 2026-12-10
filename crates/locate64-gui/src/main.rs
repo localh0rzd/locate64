@@ -695,6 +695,7 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
             | SearchWindowCommand::CancelSync { .. }
             | SearchWindowCommand::DiscardSyncedIndex { .. }
             | SearchWindowCommand::PersistSearchLocally { .. }
+            | SearchWindowCommand::SignInForHitLink {}
             | SearchWindowCommand::SetLanguage { .. } => {}
             SearchWindowCommand::OpenSettings { category } => open_settings_at(category),
             SearchWindowCommand::UserMenuAction { item, server } => {

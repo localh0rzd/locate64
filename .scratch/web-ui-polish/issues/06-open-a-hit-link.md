@@ -4,9 +4,13 @@
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Model tests for each case above, including a path with spaces, `#`, `%` and non-ASCII
-- [ ] The sign-in round trip lands on the Hit
-- [ ] The Server answers the same way for "no Permission" and "not found"
-- [ ] wasm rebuilt after the model change
+- [x] Model tests for each case above, including a path with spaces, `#`, `%` and non-ASCII
+- [x] The sign-in round trip lands on the Hit
+- [x] The Server answers the same way for "no Permission" and "not found"
+- [x] wasm rebuilt after the model change
+
+## Comments
+
+- 2026-12-10, orchestrator: done. Route decision in `HitLink::route`/`follow`; a failed, 429 or 401 search is never "gone"; a Guest who sees the Database but not the Hit is sent to sign-in (`SignInForHitLink`); "Back to search" restores the Sources checked before the link; the link-opened Preview is session-only. Web hand check of the Preview opening on a real Hit not done.

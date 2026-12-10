@@ -633,6 +633,24 @@ pub enum SearchWindowEvent {
         /// Which modifier was held.
         modifier: ClickModifier,
     },
+    /// A Hit link was followed and the route said `Open` (see
+    /// [`crate::HitLink::route`]): only the link's Database is checked, the
+    /// Query becomes the one that matches exactly that Hit and runs at once,
+    /// and when the Hit arrives it is selected and its Preview opens. When
+    /// the search settles without it, `ViewState::hit_link_gone` is set.
+    /// Ignored in effect when the Database is not a Source (the same
+    /// message). The next Query or Source change by the user ends the wait.
+    HitLinkFollowed {
+        /// The Hit.
+        link: crate::HitLink,
+    },
+    /// A Hit link was followed and the route said `Gone`: the window opens
+    /// as usual with `ViewState::hit_link_gone` set.
+    HitLinkGone,
+    /// The "This Hit no longer exists or you can't see it" message was
+    /// dismissed ("Back to search"): it goes, and so does the exact
+    /// Query a followed link left in the field.
+    HitLinkGoneDismissed,
     /// Ctrl+A: select every shown Hit.
     SelectAll,
     /// A context menu was requested on a Hit (right-click, Shift+F10 or the
@@ -1259,6 +1277,10 @@ pub enum SearchWindowCommand {
         /// The language.
         language: Language,
     },
+    /// A followed Hit link settled, for the Guest, without the Hit: the host
+    /// shows the sign-in page, and the link leads on to the Hit once signed
+    /// in. (The Guest's own "Sign in" is `OpenSettings`.)
+    SignInForHitLink {},
     /// Open Settings, on `category` or, with `None`, the first. Emitted by
     /// `MenuAction::Settings`, the User menu's Account and the Guest's Sign in.
     OpenSettings {
@@ -1774,6 +1796,11 @@ pub struct ViewState {
     /// Whether a History request would open the dropdown: the Query is empty
     /// and there are entries.
     pub history_requestable: bool,
+    /// A followed Hit link leads nowhere the viewer can see: the window says
+    /// "This Hit no longer exists or you can't see it", with a way into the
+    /// normal search window (`HitLinkGoneDismissed`). The same for a missing
+    /// Permission and a Hit that is not there.
+    pub hit_link_gone: bool,
     /// Source-health warnings for the status bar, mirrored by the sidebar rows.
     pub warning: Option<Message>,
     /// Set while a checked Source's last search was refused with 429, either
@@ -2206,6 +2233,20 @@ pub struct SearchWindow {
     /// `PanesStartClosed`: the Preview is hidden although the stored setting
     /// says open, until the user toggles it.
     preview_start_closed: bool,
+    /// A followed Hit link: the Hit to select and preview once it arrives.
+    link_target: Option<HitKey>,
+    /// The `hits_revision` the shown rows were last searched for `link_target` at.
+    link_checked_revision: Option<u64>,
+    /// The Query a followed link put in the field, until it is changed or the message dismissed.
+    link_query: Option<String>,
+    /// The Sources that were checked before a followed link narrowed them to
+    /// its Database: "Back to search" checks them again.
+    link_unchecked: Vec<SourceId>,
+    /// See `ViewState::hit_link_gone`.
+    hit_link_gone: bool,
+    /// The Preview a followed link opened: for this session only, the stored
+    /// `preview_open` stays as it was.
+    link_preview: bool,
     /// Why the last Saved-search action did nothing or was rolled back.
     saved_search_notice: Option<Message>,
     /// Saves the host has not answered yet.
@@ -2406,6 +2447,12 @@ impl SearchWindow {
             in_use: None,
             change_is_not_an_edit: false,
             preview_start_closed: false,
+            link_target: None,
+            link_query: None,
+            link_checked_revision: None,
+            link_unchecked: Vec::new(),
+            hit_link_gone: false,
+            link_preview: false,
             saved_search_notice: None,
             pending_saves: Vec::new(),
             edits_during_load: LoadEdits::default(),
@@ -2456,6 +2503,7 @@ impl SearchWindow {
         let revision = self.hits_revision;
         let adopted = self.hits_generation;
         self.handle(event);
+        self.settle_hit_link();
         self.persist_search_locally();
         if self.pending_load.is_some()
             && !answers_load
@@ -2631,6 +2679,7 @@ impl SearchWindow {
             SearchWindowEvent::PreviewToggled if self.platform.phone => {
                 self.toggle_sheet(Sheet::Preview)
             }
+            SearchWindowEvent::PreviewToggled if self.link_preview => self.link_preview = false,
             SearchWindowEvent::PreviewToggled if self.preview_start_closed => {
                 self.preview_start_closed = false;
                 self.settings.preview_open = true;
@@ -2675,6 +2724,25 @@ impl SearchWindow {
             SearchWindowEvent::HitClicked { hit, modifier } => {
                 self.context_menu_open = false;
                 self.click(hit, modifier);
+            }
+            SearchWindowEvent::HitLinkFollowed { link } => self.follow_hit_link(link),
+            SearchWindowEvent::HitLinkGone => self.hit_link_gone = true,
+            SearchWindowEvent::HitLinkGoneDismissed => {
+                let restore = std::mem::take(&mut self.link_unchecked);
+                let query = self.link_query.take();
+                self.hit_link_gone = false;
+                self.link_target = None;
+                if let Some(query) = query
+                    && self.typed == query
+                {
+                    self.handle(SearchWindowEvent::QueryChanged(String::new()));
+                }
+                for source in restore {
+                    self.handle(SearchWindowEvent::SourceToggled {
+                        source,
+                        checked: true,
+                    });
+                }
             }
             SearchWindowEvent::SelectAll => {
                 self.context_menu_open = false;
@@ -2784,6 +2852,7 @@ impl SearchWindow {
             | SearchWindowEvent::SyncProgressChanged { .. }
             | SearchWindowEvent::SyncFailed { .. }) => self.handle_web(event),
             SearchWindowEvent::QueryChanged(text) => {
+                self.forget_hit_link();
                 self.history_open = false;
                 self.context_menu_open = false;
                 self.focus = Focus::Query;
@@ -2990,6 +3059,7 @@ impl SearchWindow {
                 }
             }
             SearchWindowEvent::SourceToggled { source, checked } => {
+                self.forget_hit_link();
                 if let Some(pos) = self.position_of(&source) {
                     let was_checked = self.sources[pos].checked;
                     self.sources[pos].checked = checked;
@@ -3535,6 +3605,97 @@ impl SearchWindow {
         self.commands.push(SearchWindowCommand::Open { targets });
     }
 
+    /// A user's own change of Query or Sources ends what a followed Hit link
+    /// was waiting for, and takes its message down.
+    fn forget_hit_link(&mut self) {
+        self.link_target = None;
+        self.link_query = None;
+        self.link_unchecked.clear();
+        self.hit_link_gone = false;
+    }
+
+    /// Opens on a Hit link: only its Database, its exact Query, searched at once.
+    fn follow_hit_link(&mut self, link: crate::HitLink) {
+        let database = SourceId::new(link.database());
+        if self.position_of(&database).is_none() {
+            self.hit_link_gone = true;
+            return;
+        }
+        let ids: Vec<SourceId> = self.sources.iter().map(|s| s.source.id.clone()).collect();
+        let was_checked: Vec<SourceId> = self
+            .sources
+            .iter()
+            .filter(|s| s.checked && s.source.id != database)
+            .map(|s| s.source.id.clone())
+            .collect();
+        // unchecking first, so the Sources that go are not searched
+        for id in ids.iter().filter(|id| **id != database) {
+            self.handle(SearchWindowEvent::SourceToggled {
+                source: id.clone(),
+                checked: false,
+            });
+        }
+        self.handle(SearchWindowEvent::SourceToggled {
+            source: database.clone(),
+            checked: true,
+        });
+        let query = link.exact_query();
+        self.handle(SearchWindowEvent::QueryChanged(query.clone()));
+        // not Enter: the History is for what people typed
+        self.start_local();
+        self.start_server();
+        self.link_target = Some(HitKey::new(database, link.published_path()));
+        self.link_checked_revision = None;
+        self.link_query = Some(query);
+        // after the toggles above: they end what a link was waiting for
+        self.link_unchecked = was_checked;
+    }
+
+    /// Once the Hit of a followed link is shown it is selected and previewed;
+    /// once the search has settled without it, the link leads nowhere.
+    fn settle_hit_link(&mut self) {
+        let Some(key) = self.link_target.clone() else {
+            return;
+        };
+        // the rows only change with the Hits: look again only then
+        let shown = if self.link_checked_revision == Some(self.hits_revision) {
+            false
+        } else {
+            self.link_checked_revision = Some(self.hits_revision);
+            let order = self.row_order();
+            self.row_position(&order, &key).is_some()
+        };
+        if shown {
+            self.link_target = None;
+            self.select(key, ClickModifier::Plain);
+            if self.platform.phone {
+                if self.sheet != Some(Sheet::Preview) {
+                    self.toggle_sheet(Sheet::Preview);
+                }
+            } else if !self.preview_shown() {
+                self.link_preview = true;
+            }
+        } else if self.hits_generation == Some(self.generation)
+            && !self.pending()
+            && self.position_of(&key.source).is_some_and(|pos| {
+                // only an answer that came back counts: a failed or refused
+                // search says nothing about the Hit
+                let state = &self.sources[pos];
+                state.health == SourceHealth::Reachable
+                    && state.rate_limited.is_none()
+                    && !state.unauthorized
+            })
+        {
+            self.link_target = None;
+            if self.platform.viewer.is_guest() {
+                // what the Guest cannot see may be seen after signing in
+                self.commands.push(SearchWindowCommand::SignInForHitLink {});
+            } else {
+                self.hit_link_gone = true;
+            }
+        }
+    }
+
     fn click(&mut self, hit: HitKey, modifier: ClickModifier) {
         if self.select(hit, modifier) {
             self.record_history();
@@ -4010,6 +4171,7 @@ impl SearchWindow {
             history: self.history_open.then(|| self.history.clone()),
             history_highlight: self.history_highlight(),
             history_requestable: self.history_requestable(),
+            hit_link_gone: self.hit_link_gone,
             context_menu_open: self.context_menu_open,
             focus: self.focus,
             focused_hit: self
@@ -4090,7 +4252,7 @@ impl SearchWindow {
         if self.platform.phone {
             self.sheet == Some(Sheet::Preview)
         } else {
-            self.settings.preview_open && !self.preview_start_closed
+            (self.settings.preview_open && !self.preview_start_closed) || self.link_preview
         }
     }
 

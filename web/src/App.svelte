@@ -15,8 +15,8 @@
   import { PHONE_QUERY, buildPlatform, buildSettingsPlatform, canSearchLocally, isMetered } from "./lib/platform";
   import { localFor } from "./lib/local/browser";
   import { LocalState } from "./lib/storage";
-  import type { Message, SettingsCategory, SettingsViewState, TransformPresetChoice, ViewState } from "./lib/types";
-  import { createModel, createSettingsModel, loadTransformPresets } from "./lib/wasm";
+  import type { FollowedHitLink, Message, SettingsCategory, SettingsViewState, TransformPresetChoice, ViewState } from "./lib/types";
+  import { createModel, createSettingsModel, hitLinkRoute, loadTransformPresets } from "./lib/wasm";
   import LinkInvalid from "./components/LinkInvalid.svelte";
   import Search from "./components/Search.svelte";
   import Settings from "./components/Settings.svelte";
@@ -27,6 +27,8 @@
   // Theme, language, view settings and Remap rules are one set for every viewer; History and local Saved searches are the viewer's own (`own`).
   const local = new LocalState(localStorage, new URL(base).pathname);
   let own = local;
+  // The Hit link a Guest followed: back in the address when the Guest is sent to sign in, so that signing in lands on the Hit.
+  let heldLink: string | null = null;
   const doFetch: typeof fetch = (...args) => fetch(...args);
 
   let screen = $state<"loading" | "sign-in" | "error" | "link-invalid" | "ready">("loading");
@@ -72,16 +74,35 @@
       return;
     }
     screen = "loading";
+    // A Hit link (`open?db=..&path=..`) stays in the address until the window has followed it, so that a sign-in lands on the Hit.
+    const linkQuery = routeOf(base, location) === "open" ? location.search : null;
     const result = await loadSession(doFetch, base);
     if (id !== bootId) return;
     if (result.state !== "ready") {
       dropWindow(); // a resync can end here: the old window must not keep running behind the screen
       // a failed load keeps the Query for the Retry; open() still checks the principal
       if (result.state !== "error") resume = null;
+      // Signed out, the model's route for a Hit link is the sign-in page; the address is left alone, so signing in lands on the Hit.
       screen = result.state;
       return;
     }
-    await open(result.session, id);
+    let followed: FollowedHitLink | null = null;
+    const access = result.session.viewer === "guest" ? "guest" : "user";
+    // a Guest's link is kept for the sign-in the model may ask for when the search settles without the Hit
+    heldLink = linkQuery !== null && access === "guest" ? linkQuery : null;
+    if (linkQuery !== null) {
+      followed = await hitLinkRoute(linkQuery, access, result.session.sources.map((s) => s.id));
+      if (id !== bootId) return;
+      if (followed.route === "sign_in") {
+        // the Guest cannot see the Hit: signing in comes first
+        resume = null;
+        dropWindow();
+        signInFailure = null;
+        screen = "sign-in";
+        return;
+      }
+    }
+    await open(result.session, id, followed);
   }
 
   function dropWindow() {
@@ -120,7 +141,7 @@
     settingsHost?.close();
   }
 
-  async function open(session: Session, id: number) {
+  async function open(session: Session, id: number, followed: FollowedHitLink | null = null) {
     // nothing of the window before (another principal's Hits, Saved searches, History) stays on screen
     view = null;
     settingsView = null;
@@ -195,7 +216,8 @@
           settingsHost?.send({ OwnWebLinkRequested: { server: linkServer, prefix } });
         },
         onSignedOut: signedOut,
-        onSignIn: signInRequested,
+        onSignIn: () => signInRequested(),
+        onSignInForHitLink: () => signInRequested(true),
         onSessionChanged() {
           resume = null; // another principal's Query is not run
           void boot();
@@ -251,7 +273,7 @@
       updateEnds,
       onRemapRules: (remapServer, rules) => host?.send({ RemapRulesChanged: { server: remapServer, rules } }),
       onSignedOut: signedOut,
-      onSignIn: signInRequested,
+      onSignIn: () => signInRequested(),
       guest: session.viewer === "guest",
       responses: adminResponses,
     });
@@ -263,9 +285,14 @@
     colors?.addEventListener?.("change", colorsChanged);
     stopColors = () => colors?.removeEventListener?.("change", colorsChanged);
     screen = "ready";
-    const same = resume?.viewer === session.viewer && resume.username === session.username;
+    const same = followed === null && resume?.viewer === session.viewer && resume.username === session.username;
     host.start({ admin: session.admin, guest: session.viewer === "guest", username: session.username, query: same ? resume!.query : "" });
     resume = null;
+    if (followed) {
+      host.send(followed.route === "open" && followed.link ? { HitLinkFollowed: { link: followed.link } } : "HitLinkGone");
+      // followed: a later boot (a resync, a sign-out and in) must not follow it again
+      history.replaceState({}, "", new URL("", base));
+    }
     // a small screen starts on the results; the model keeps that to this session and ignores it on a phone (sheets)
     if (window.matchMedia?.(SMALL_SCREEN_QUERY).matches) host.send("PanesStartClosed");
     const connection = (navigator as any).connection;
@@ -280,11 +307,14 @@
   }
 
   /** The Guest asked to sign in: the window goes, so nothing of it stays visible to the User who signs in. */
-  function signInRequested() {
+  function signInRequested(forHitLink = false) {
     bootId++;
     resume = null;
     dropWindow();
     signInFailure = null;
+    // only the sign-in the link asked for leads back to it; the Guest's own "Sign in" does not
+    if (forHitLink && heldLink !== null) history.replaceState({}, "", new URL("open" + heldLink, base));
+    heldLink = null;
     screen = "sign-in";
   }
 

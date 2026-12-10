@@ -24,6 +24,7 @@ pub mod first_run;
 mod fsutil;
 mod hit;
 mod hit_json;
+mod hit_link;
 mod index;
 mod link;
 mod message;
@@ -89,6 +90,7 @@ pub use fingerprint::Fingerprint;
 pub use fsutil::{WriteMode, atomic_write, replace_user_file};
 pub use hit::{Hit, RankClass};
 pub use hit_json::{HitJson, WireHit};
+pub use hit_link::{FollowedHitLink, HitLink, HitLinkAccess, HitLinkRoute};
 pub use index::{
     BuildError, BuiltIndex, Entry, EntryFlags, EntryKind, FolderSizePass, FolderTotals, Index,
     IndexBuilder, LoadError, PublishedSegments, canonical_published_path, published_segments,

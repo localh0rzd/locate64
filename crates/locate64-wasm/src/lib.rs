@@ -221,6 +221,32 @@ impl SearchWindowModel {
     }
 }
 
+/// Following a Hit link: `query` is the address's query string, `access` is
+/// `"signed_out"`, `"guest"` or `"user"`, `databases_json` the names of the
+/// Databases the viewer sees. Returns `{"link": {"database", "published_path"} | null,
+/// "route": "open" | "sign_in" | "gone"}`; an `open` link goes to the model as
+/// `{"HitLinkFollowed": {"link": <link>}}`.
+pub fn hit_link_route(query: &str, access: &str, databases_json: &str) -> Result<String, String> {
+    let access: locate64_core::HitLinkAccess =
+        serde_json::from_value(Value::String(access.to_string()))
+            .map_err(|e| format!("access: {e}"))?;
+    let databases: Vec<String> =
+        serde_json::from_str(databases_json).map_err(|e| format!("databases: {e}"))?;
+    let names: Vec<&str> = databases.iter().map(String::as_str).collect();
+    serde_json::to_string(&locate64_core::HitLink::follow(query, access, &names))
+        .map_err(|e| format!("route: {e}"))
+}
+
+/// `hit_link_route()` for JavaScript.
+#[wasm_bindgen(js_name = hitLinkRoute)]
+pub fn hit_link_route_js(
+    query: &str,
+    access: &str,
+    databases_json: &str,
+) -> Result<String, JsError> {
+    hit_link_route(query, access, databases_json).map_err(|e| JsError::new(&e))
+}
+
 /// The Transforms a Database can have, as a JSON array of
 /// `{"preset": "None" | "AccentFolding" | "Custom", "id": <Transform ID or null>}`
 /// in the order the settings form offers them. A Custom Transform's ID is the
