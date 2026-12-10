@@ -26,6 +26,7 @@ pub fn ask_stop(
         let _ = old.hide();
     }
     let window = ConfirmWindow::new()?;
+    locate64_gui::app_icon::set_app_id();
     window.set_dark(crate::appearance_app::is_dark());
     window.set_question(stop_prompt(database).into());
     window.set_confirm_text(STOP_CONFIRM_TEXT.into());

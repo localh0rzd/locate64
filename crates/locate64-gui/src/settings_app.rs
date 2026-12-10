@@ -323,6 +323,7 @@ pub fn open(env: &Environment) {
         Ok(ui) => ui,
         Err(e) => return refuse(e.to_string()),
     };
+    locate64_gui::app_icon::set_app_id();
     // the fixed choosers of Appearance, set once
     ui.set_theme_choices(strings(theme_labels()));
     ui.set_language_choices(strings(language_labels()));

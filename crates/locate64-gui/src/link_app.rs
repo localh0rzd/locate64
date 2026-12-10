@@ -115,6 +115,7 @@ fn close_dialog() {
 fn ask_open(id: u64, path: &str, answers: mpsc::Sender<Msg>) -> Result<(), slint::PlatformError> {
     close_dialog();
     let window = ConfirmWindow::new()?;
+    locate64_gui::app_icon::set_app_id();
     window.set_dark(crate::appearance_app::is_dark());
     window.set_question(open_link_prompt(path).into());
     let done = Rc::new(Cell::new(false));

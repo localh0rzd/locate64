@@ -2,6 +2,7 @@
 //! model asks for and formats what it shows. No window code lives here, so it
 //! is testable headless.
 
+pub mod app_icon;
 pub mod appearance;
 pub mod clock;
 pub mod config_watch;

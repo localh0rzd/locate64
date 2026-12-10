@@ -532,6 +532,7 @@ component Check inherits Rectangle {
 }
 
 export component ConfirmWindow inherits Window {
+    icon: @image-url("../../../packaging/linux/locate64.svg");
     title: "locate64";
     background: Pal.bg;
     default-font-size: Type.body;
@@ -560,6 +561,7 @@ export component ConfirmWindow inherits Window {
 /// Linux first run (no installer): asks, per item, what to set up. Nothing is
 /// set up until "Set up" is pressed.
 export component FirstRunWindow inherits Window {
+    icon: @image-url("../../../packaging/linux/locate64.svg");
     title: "Welcome to locate64";
     background: Pal.bg;
     default-font-size: Type.body;
@@ -601,6 +603,7 @@ export struct HandlerLine {
 }
 
 export component OpenWithWindow inherits Window {
+    icon: @image-url("../../../packaging/linux/locate64.svg");
     title: "Open with";
     background: Pal.bg;
     default-font-size: Type.body;
@@ -635,6 +638,7 @@ export component OpenWithWindow inherits Window {
 
 
 export component MainWindow inherits Window {
+    icon: @image-url("../../../packaging/linux/locate64.svg");
     title: "locate64";
     background: Pal.bg;
     in-out property <bool> dark;

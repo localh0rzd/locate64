@@ -168,6 +168,7 @@ fn ask_open_many(
 ) -> Result<(), slint::PlatformError> {
     close_dialog();
     let window = ConfirmWindow::new()?;
+    locate64_gui::app_icon::set_app_id();
     window.set_dark(crate::appearance_app::is_dark());
     window.set_question(open_many_prompt(count).into());
     let done = Rc::new(Cell::new(false));
@@ -215,6 +216,7 @@ fn ask_handler(
 ) -> Result<(), slint::PlatformError> {
     close_dialog();
     let window = OpenWithWindow::new()?;
+    locate64_gui::app_icon::set_app_id();
     window.set_dark(crate::appearance_app::is_dark());
     let lines: Vec<HandlerLine> = handlers
         .iter()

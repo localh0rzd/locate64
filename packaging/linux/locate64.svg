@@ -1,5 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
-  <rect width="256" height="256" rx="48" fill="#2b4c7e"/>
-  <circle cx="110" cy="110" r="58" fill="none" stroke="#ffffff" stroke-width="20"/>
-  <line x1="153" y1="153" x2="212" y2="212" stroke="#ffffff" stroke-width="24" stroke-linecap="round"/>
+  <title>locate64</title>
+  <!-- A document (folded corner, text lines) with a magnifying glass over its lower right. Accent blue #2563eb. -->
+  <path d="M42 18 H138 L190 70 V190 a12 12 0 0 1 -12 12 H54 a12 12 0 0 1 -12 -12 Z" fill="#ffffff" stroke="#2563eb" stroke-width="14" stroke-linejoin="round"/>
+  <path d="M138 18 V70 H190" fill="#dbe7fd" stroke="#2563eb" stroke-width="14" stroke-linejoin="round"/>
+  <path d="M68 98 H116 M68 130 H112 M68 162 H92" stroke="#93b4f5" stroke-width="14" stroke-linecap="round" fill="none"/>
+  <circle cx="156" cy="158" r="50" fill="#ffffff" fill-opacity="0.9" stroke="#2563eb" stroke-width="20"/>
+  <line x1="193" y1="195" x2="234" y2="236" stroke="#2563eb" stroke-width="28" stroke-linecap="round"/>
 </svg>

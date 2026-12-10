@@ -8,3 +8,7 @@
 
 - [ ] Hand check: the GNOME dock / Alt-Tab and the window title bar show the icon; the web tab shows the favicon
 - [ ] Windows build embeds the icon (checked in 16)
+
+## Comments
+
+- Close-out (orchestrator): icon, generator script, window icons, app id, Windows .res (msvc only), installer, hicolor PNGs and favicon landed after one review round. Off-screen xprop showed WM_CLASS locate64-gui and a 64x64 _NET_WM_ICON; dock / Alt-Tab / title bar / browser tab hand check pending, Windows embedding checked in 16.

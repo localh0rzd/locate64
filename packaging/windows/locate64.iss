@@ -36,6 +36,7 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayIcon={app}\locate64-gui.exe
+SetupIconFile=..\icons\locate64.ico
 
 [Files]
 ; The GUI starts Updates with the locate64 CLI found next to it (ADR-0012).

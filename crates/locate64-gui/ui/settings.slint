@@ -370,6 +370,7 @@ export struct ServerRowData {
 // The one-time sign-in link an Admin made for a User: a small window owned
 // by the Settings window, shown while the model has the link.
 export component SignInLinkDialog inherits Window {
+    icon: @image-url("../../../packaging/linux/locate64.svg");
     default-font-size: Type.body;
     title: "Sign-in link";
     background: Pal.window;
@@ -423,6 +424,7 @@ export struct PresetData {
 // The add-folder wizard of a Server (see settings_wizard_page.rs): the window
 // shows what the model's view says and sends every control to the model.
 export component FolderWizardDialog inherits Window {
+    icon: @image-url("../../../packaging/linux/locate64.svg");
     default-font-size: Type.body;
     title: root.title-text;
     background: Pal.window;
@@ -623,6 +625,7 @@ export component FolderWizardDialog inherits Window {
 }
 
 export component SettingsWindow inherits Window {
+    icon: @image-url("../../../packaging/linux/locate64.svg");
     default-font-size: Type.body;
     title: "locate64 Settings";
     background: Pal.window;

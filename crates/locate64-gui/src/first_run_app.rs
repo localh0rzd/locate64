@@ -73,6 +73,7 @@ fn show(
     main: slint::Weak<MainWindow>,
 ) -> Result<(), slint::PlatformError> {
     let window = FirstRunWindow::new()?;
+    locate64_gui::app_icon::set_app_id();
     window.set_dark(crate::appearance_app::is_dark());
     window.set_intro("Set up locate64 for this account? Each item is optional.".into());
     window.set_offer_protocol(offer.protocol);

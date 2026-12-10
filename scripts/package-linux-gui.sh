@@ -16,6 +16,14 @@ for f in locate64-gui locate64; do
 done
 work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
 
+# The generated PNG sizes of the app icon, into <share dir>/icons/hicolor/<n>x<n>/apps.
+install_hicolor_pngs() {
+  local s
+  for s in 16 32 48 64 128 256; do
+    install -Dm644 "$pk/../icons/locate64-$s.png" "$1/icons/hicolor/${s}x${s}/apps/locate64.png"
+  done
+}
+
 # ---- tarball: a prefix layout, unpack under ~/.local or /opt ----
 name="locate64-gui-$tag-x86_64-linux"
 root="$work/$name"
@@ -23,6 +31,7 @@ install -Dm755 "$bin_dir/locate64-gui" "$root/bin/locate64-gui"
 install -Dm755 "$bin_dir/locate64" "$root/bin/locate64"
 install -Dm644 "$pk/locate64-gui.desktop" "$root/share/applications/locate64-gui.desktop"
 install -Dm644 "$pk/locate64.svg" "$root/share/icons/hicolor/scalable/apps/locate64.svg"
+install_hicolor_pngs "$root/share"
 cat > "$root/README.txt" <<TXT
 locate64 GUI $tag (Linux x86-64)
 
@@ -40,6 +49,7 @@ install -Dm755 "$bin_dir/locate64" "$appdir/usr/bin/locate64"
 install -Dm755 "$pk/AppRun" "$appdir/AppRun"
 install -Dm644 "$pk/locate64-gui.desktop" "$appdir/locate64-gui.desktop"
 install -Dm644 "$pk/locate64.svg" "$appdir/locate64.svg"
+install_hicolor_pngs "$appdir/usr/share"
 ln -s locate64.svg "$appdir/.DirIcon"
 # The runtime comes from the pinned file (--runtime-file); extract-and-run needs no FUSE here.
 ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "${APPIMAGETOOL:?APPIMAGETOOL}" --no-appstream \
