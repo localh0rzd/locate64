@@ -1160,6 +1160,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(feature = "native")]
     fn folded_stream_of(header: &ExportHeader, names: &[Option<&str>]) -> Vec<u8> {
         let mut out = Vec::new();
         header.write(&mut out, FOLDED_MAGIC);
@@ -1175,6 +1176,7 @@ mod tests {
         out
     }
 
+    #[cfg(feature = "native")]
     fn with_transform(records: &[Vec<u8>]) -> (Vec<u8>, ExportHeader) {
         let (_, mut header) = stream(records);
         header.transform_id = Some("und-t-und-latn-d0-ascii".into());
@@ -1185,6 +1187,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "native")] // `Index::search` is native-only
     fn received_folded_names_are_used_as_given_not_recomputed() {
         let (main, header) = with_transform(&[record(0, "/r"), record(1, "plain.txt")]);
         let folded = folded_stream_of(&header, &[None, Some("zzz")]);
@@ -1196,6 +1199,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "native")] // `Index::search` is native-only
     fn supplied_folded_names_stay_with_their_entry_when_the_builder_drops_a_collision() {
         // the NFC and NFD spellings of one path: the first added is kept
         let (main, header) = with_transform(&[
