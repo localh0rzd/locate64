@@ -96,7 +96,9 @@ pub struct Source {
     kind: SourceKind,
     /// The Server's name, for grouping its Databases; `None` for local Sources.
     server: Option<String>,
-    /// The Database's own name, as the sidebar shows it.
+    /// The Database's own name, as the sidebar shows it. For a Server Source
+    /// this is the Server's Database name: Hit links (`db=`, and so `/open`)
+    /// are built from it, so it must stay that name.
     display_name: String,
     /// The viewer of this Server is the Guest (a native window can hold a
     /// guest Server next to a User's). Always `false` for local Sources.
@@ -438,7 +440,8 @@ pub enum Action {
     ExplorerMenu,
     /// Download from the Server (web).
     Download,
-    /// Copy a `locate64://` link (web).
+    /// Copy Hit links (web: every Hit; native: offered only when every
+    /// selected Hit comes from a Server).
     CopyLink,
     /// Open the Hit's Web link in the browser. Present only when the one
     /// selected Hit has a Web link.
@@ -473,6 +476,15 @@ pub struct ActionTarget {
     pub server: Option<String>,
     /// The path on this machine: remapped for a Server Hit a rule matches, otherwise as shown.
     pub path: String,
+}
+
+/// A Server Hit to link to, with the Server it is on.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ServerHitLink {
+    /// The Server, as given to [`Source::server`].
+    pub server: String,
+    /// The Hit.
+    pub link: crate::HitLink,
 }
 
 /// The selection as shown in the status bar.
@@ -1379,6 +1391,13 @@ pub enum SearchWindowCommand {
     CopyLink {
         /// The selected Hits.
         targets: Vec<ActionTarget>,
+    },
+    /// Put Hit links to Server Hits on the clipboard, one per line (native):
+    /// the host builds each with [`crate::HitLink::to_url`] from its Server's
+    /// Public URL, else the address it reached the Server at.
+    CopyHitLinks {
+        /// The selected Hits, in display order.
+        links: Vec<ServerHitLink>,
     },
     /// Open `url` (a Web link) in the default browser.
     OpenUrl {
@@ -3860,6 +3879,11 @@ impl SearchWindow {
         let shell_menu =
             (!self.platform.web && self.platform.can_shell_menu).then_some(Action::ExplorerMenu);
         let selected: Vec<&RowData> = Self::selected_rows(rows).collect();
+        let copy_hit_link = (!self.platform.web
+            && selected
+                .iter()
+                .all(|d| self.source_of(d).kind == SourceKind::Server))
+        .then_some(Action::CopyLink);
         let open_web_link =
             (selected.len() == 1 && selected[0].row.has_web_link).then_some(Action::OpenWebLink);
         let copy_web_link = selected
@@ -3876,6 +3900,7 @@ impl SearchWindow {
         kinds
             .iter()
             .copied()
+            .chain(copy_hit_link)
             .chain(open_web_link)
             .chain(copy_web_link)
             .chain(add_web_link)
@@ -3995,7 +4020,18 @@ impl SearchWindow {
                 extended: false,
             },
             Action::Download => SearchWindowCommand::Download { targets },
-            Action::CopyLink => SearchWindowCommand::CopyLink { targets },
+            Action::CopyLink if self.platform.web => SearchWindowCommand::CopyLink { targets },
+            Action::CopyLink => SearchWindowCommand::CopyHitLinks {
+                links: Self::selected_rows(&rows)
+                    .map(|d| ServerHitLink {
+                        server: self.source_of(d).server.clone().expect("a Server Hit"),
+                        link: crate::HitLink::new(
+                            self.source_of(d).display_name.clone(),
+                            d.row.hit.published_path(),
+                        ),
+                    })
+                    .collect(),
+            },
             Action::OpenWebLink => SearchWindowCommand::OpenUrl {
                 url: Self::web_links_of(&rows).remove(0),
             },

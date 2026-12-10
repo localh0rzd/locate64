@@ -1503,3 +1503,95 @@ fn missing_and_unreachable_paths_are_asked_again_on_the_next_selection_event() {
         assert_eq!(asked_paths, ["/data/a.txt", "/data/b.txt"], "{state:?}");
     }
 }
+
+// ---- Copy link in the native window (web-ui-polish/08) ----
+
+fn has_copy_link(w: &SearchWindow) -> bool {
+    w.view()
+        .actions
+        .iter()
+        .any(|i| i.action == Action::CopyLink && i.enabled)
+}
+
+#[test]
+fn native_copy_link_is_offered_only_when_every_selected_hit_comes_from_a_server() {
+    let mut w = window();
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    assert!(!has_copy_link(&w), "a local Hit");
+    click(&mut w, "m@a", "/data/a.txt", ClickModifier::Plain);
+    assert!(has_copy_link(&w), "a Server Hit");
+    click(&mut w, "home", "/data/b.txt", ClickModifier::Toggle);
+    assert_eq!(w.view().selection.count, 2);
+    assert!(!has_copy_link(&w), "a Server Hit and a local one");
+    click(&mut w, "m@a", "/data/c.txt", ClickModifier::Plain);
+    click(&mut w, "m@a", "/data/b.txt", ClickModifier::Toggle);
+    assert!(has_copy_link(&w), "Server Hits only");
+}
+
+#[test]
+fn native_copy_link_names_each_hit_by_its_server_database_and_published_path() {
+    let mut w = window();
+    click(&mut w, "m@a", "/data/a.txt", ClickModifier::Plain);
+    click(&mut w, "m@a", "/data/b.txt", ClickModifier::Toggle);
+    w.drain_commands();
+    w.send(Ev::ActionInvoked(Action::CopyLink));
+    let cmds = w.drain_commands();
+    let [Cmd::CopyHitLinks { links }] = &cmds[..] else {
+        panic!("{cmds:?}")
+    };
+    let seen: Vec<(&str, &str, &str)> = links
+        .iter()
+        .map(|l| {
+            (
+                l.server.as_str(),
+                l.link.database(),
+                l.link.published_path(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("a.test", "media", "/data/a.txt"),
+            ("a.test", "media", "/data/b.txt")
+        ]
+    );
+}
+
+#[test]
+fn native_copy_link_does_nothing_with_a_local_hit_selected() {
+    let mut w = window();
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    w.drain_commands();
+    w.send(Ev::ActionInvoked(Action::CopyLink));
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn a_server_sources_display_name_is_the_database_in_the_hit_link() {
+    let mut w = SearchWindow::new(
+        vec![Source::server("media@a.test", "a.test", "My Media")],
+        native_platform(),
+    );
+    w.send(Ev::QueryChanged("txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 1 });
+    w.send(Ev::ServerPauseElapsed { generation: 1 });
+    let hits = tree().search(&Query::parse("txt").unwrap());
+    let total = hits.len() as u64;
+    w.send(Ev::ServerPageReceived {
+        generation: 1,
+        source: SourceId::new("media@a.test"),
+        offset: 0,
+        hits,
+        total,
+        capped: false,
+    });
+    click(&mut w, "media@a.test", "/data/a.txt", ClickModifier::Plain);
+    w.drain_commands();
+    w.send(Ev::ActionInvoked(Action::CopyLink));
+    let cmds = w.drain_commands();
+    let [Cmd::CopyHitLinks { links }] = &cmds[..] else {
+        panic!("{cmds:?}")
+    };
+    assert_eq!(links[0].link.database(), "My Media");
+}

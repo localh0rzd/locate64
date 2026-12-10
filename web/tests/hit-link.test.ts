@@ -165,3 +165,14 @@ describe.skipIf(!existsSync(wasmFile))("a copied Hit link", () => {
     }
   });
 });
+
+describe("a copied Hit link matches core's vectors", () => {
+  it("is the very text core's HitLink::to_url builds (the desktop GUI's link), vector by vector", () => {
+    // The same vectors crates/locate64-core/tests/hit_link.rs holds core to.
+    const vectors = JSON.parse(
+      readFileSync(join(process.cwd(), "../crates/locate64-core/tests/hit_link_vectors.json"), "utf8"),
+    );
+    expect(vectors.length).toBeGreaterThan(0);
+    for (const v of vectors) expect(hitLink(v.origin, v.database, v.path)).toBe(v.url);
+  });
+});

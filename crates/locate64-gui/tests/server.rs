@@ -1,15 +1,16 @@
 //! Server search through the host glue, against a scripted fake Server.
 
+use locate64_core::search_window::ServerHitLink;
 use locate64_core::search_window::{
     Platform, SearchWindow, SearchWindowCommand as Cmd, SearchWindowEvent as Ev, Source,
     SourceHealth, SourceKind,
 };
-use locate64_core::{Config, Direction, Order, SortKey, TokenStorage, server_source_id};
+use locate64_core::{Config, Direction, HitLink, Order, SortKey, TokenStorage, server_source_id};
 use locate64_gui::secrets::SecretStore;
-use locate64_gui::server::TransportError;
 use locate64_gui::server::{
     CancelSignal, Method, Request, Response, ServerSearcher, StreamReply, TokenStore, Transport,
 };
+use locate64_gui::server::{CopyOrder, TransportError};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
@@ -190,6 +191,7 @@ fn settle(w: &mut SearchWindow, s: &ServerSearcher) {
             | Cmd::ShellMenu { .. }
             | Cmd::Download { .. }
             | Cmd::CopyLink { .. }
+            | Cmd::CopyHitLinks { .. }
             | Cmd::OpenUrl { .. }
             | Cmd::AddWebLink { .. }
             | Cmd::OpenAddFolder { .. }
@@ -1405,4 +1407,62 @@ fn a_down_guest_server_keeps_no_synced_databases_even_if_the_config_names_some()
     .unwrap();
     let s = ServerSearcher::discover(&config, &Tokens, Box::new(FakeServer::default()));
     assert!(s.sources().is_empty() && s.server_urls().is_empty());
+}
+
+// ---- Copy link (web-ui-polish/08) ----
+
+fn server_link(server: &str, database: &str, path: &str) -> ServerHitLink {
+    ServerHitLink {
+        server: server.into(),
+        link: HitLink::new(database, path),
+    }
+}
+
+#[test]
+fn hit_links_use_each_servers_public_url_else_the_address_it_is_reached_at() {
+    let fake = FakeServer::default();
+    fake.on(Method::Get, "/api/v1/databases", databases(&["media"]));
+    fake.on(
+        Method::Get,
+        "/api/v1/version",
+        json!({"version": "1.0", "public_url": "https://files.example/l64/"}),
+    );
+    fake.on(
+        Method::Get,
+        "http://plain.test/api/v1/version",
+        json!({"version": "1.0", "public_url": null}),
+    );
+    // "http://old.test" does not answer: its address stands in.
+    let s = searcher(&fake);
+    let text = s.hit_links_text(&[
+        server_link(URL, "media", "/a b.txt"),
+        server_link("http://plain.test", "docs", "/x.txt"),
+        server_link("http://old.test/", "m", "/y"),
+        server_link(URL, "media", "/c"),
+    ]);
+    assert_eq!(
+        text,
+        "https://files.example/l64/open?db=media&path=%2Fa%20b.txt\n\
+         http://plain.test/open?db=docs&path=%2Fx.txt\n\
+         http://old.test/open?db=m&path=%2Fy\n\
+         https://files.example/l64/open?db=media&path=%2Fc"
+    );
+    let asked = fake
+        .seen()
+        .iter()
+        .filter(|r| r.url == format!("{URL}/api/v1/version"))
+        .count();
+    assert_eq!(asked, 1, "one version call per Server");
+}
+
+#[test]
+fn a_copy_overtaken_by_a_newer_one_is_dropped() {
+    let order = CopyOrder::default();
+    let older = order.run(|| {
+        // while the older copy still waits for its Servers, a newer one runs
+        assert_eq!(order.run(|| "new"), Some("new"));
+        "old"
+    });
+    assert_eq!(older, None);
+    assert_eq!(order.run(|| "later"), Some("later"));
 }

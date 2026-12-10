@@ -1,0 +1,8 @@
+[
+  {"origin": "http://h.test:8080", "database": "media", "path": "/srv/a.txt",
+   "url": "http://h.test:8080/open?db=media&path=%2Fsrv%2Fa.txt"},
+  {"origin": "https://h.example/locate64/", "database": "My DB&x=1", "path": "/a&b=c?#%/ü +.txt",
+   "url": "https://h.example/locate64/open?db=My%20DB%26x%3D1&path=%2Fa%26b%3Dc%3F%23%25%2F%C3%BC%20%2B.txt"},
+  {"origin": "https://h.example", "database": "d", "path": "/日本語/\"q\" 'r'.txt",
+   "url": "https://h.example/open?db=d&path=%2F%E6%97%A5%E6%9C%AC%E8%AA%9E%2F%22q%22%20%27r%27.txt"}
+]

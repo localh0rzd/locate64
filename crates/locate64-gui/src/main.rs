@@ -652,6 +652,21 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
             } => {
                 open_settings_at_web_links(server, published_path);
             }
+            SearchWindowCommand::CopyHitLinks { links } => {
+                // Asking each Server for its Public URL is a network call: off
+                // the UI thread; the copy then goes through the action worker.
+                let servers = servers.clone();
+                let actions = actions.clone();
+                std::thread::spawn(move || {
+                    // A copy a newer one overtook is dropped, not copied late.
+                    static ORDER: locate64_gui::server::CopyOrder =
+                        locate64_gui::server::CopyOrder::new();
+                    if let Some(text) = ORDER.run(|| servers.hit_links_text(&links)) {
+                        let command = SearchWindowCommand::CopyToClipboard { text };
+                        let _ = actions.send(WorkerMsg::Command(Box::new(command)));
+                    }
+                });
+            }
             SearchWindowCommand::Download { .. } | SearchWindowCommand::CopyLink { .. } => {}
             SearchWindowCommand::OpenAddFolder { server } => open_settings_add_folder(server),
             SearchWindowCommand::StartUpdate { source } => {

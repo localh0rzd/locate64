@@ -409,3 +409,21 @@ fn a_preview_the_stored_setting_already_opens_closes_with_one_toggle() {
     w.send(Ev::PreviewToggled);
     assert!(!w.view().preview_open);
 }
+
+// ---- building the link ----
+
+/// Vectors the web UI's `hitLink` is held to as well (web/tests/hit-link.test.ts).
+const VECTORS: &str = include_str!("hit_link_vectors.json");
+
+#[test]
+fn the_link_to_a_hit_is_the_origin_with_open_and_the_encoded_names() {
+    let vectors: Vec<serde_json::Value> = serde_json::from_str(VECTORS).unwrap();
+    assert!(!vectors.is_empty());
+    for v in vectors {
+        let text = |k: &str| v[k].as_str().unwrap().to_string();
+        let link = HitLink::new(text("database"), text("path"));
+        assert_eq!(link.to_url(&text("origin")), text("url"));
+        let query = text("url").split_once('?').unwrap().1.to_string();
+        assert_eq!(HitLink::parse(&query), Some(link));
+    }
+}

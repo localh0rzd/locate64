@@ -82,6 +82,19 @@ impl HitLink {
         (!database.is_empty() && !path.is_empty()).then_some(HitLink::new(database, path))
     }
 
+    /// The address that opens this Hit: `<origin>/open?db=..&path=..`, both
+    /// names percent-encoded. `origin` is the Public URL, or the address the
+    /// Server is reached at, with its base path; trailing slashes are dropped.
+    pub fn to_url(&self, origin: &str) -> String {
+        use crate::link::percent_encode_component as enc;
+        format!(
+            "{}/open?db={}&path={}",
+            origin.trim_end_matches('/'),
+            enc(&self.database),
+            enc(&self.published_path)
+        )
+    }
+
     /// The Database's name.
     pub fn database(&self) -> &str {
         &self.database

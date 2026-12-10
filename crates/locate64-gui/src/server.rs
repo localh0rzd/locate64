@@ -6,8 +6,8 @@
 
 use locate64_client::{ClientError, Tls, Trust};
 use locate64_core::search_window::{
-    ListedDatabase, SavedSearch, SavedSearchStore, SearchWindowEvent, Source, SourceHealth,
-    SourceId, saved_search_from_json, saved_search_to_json,
+    ListedDatabase, SavedSearch, SavedSearchStore, SearchWindowEvent, ServerHitLink, Source,
+    SourceHealth, SourceId, saved_search_from_json, saved_search_to_json,
 };
 use locate64_core::{
     Config, Fingerprint, Hit, Order, TokenStorage, WireHit, normal_url, server_source_id,
@@ -1124,6 +1124,49 @@ impl ServerSearcher {
         }
     }
 
+    /// The Server's Public URL (`GET /api/v1/version`, a public call); `None`
+    /// when it has none, does not answer or answers something else.
+    fn public_url(&self, server: &str) -> Option<String> {
+        let request = Request::new(
+            Method::Get,
+            endpoint(server, "/api/v1/version"),
+            DISCOVERY_TIMEOUT,
+        );
+        let response = self.transport.send(&request).ok()?;
+        (response.status == 200)
+            .then(|| response.body["public_url"].as_str().map(str::to_string))
+            .flatten()
+            .filter(|url| !url.is_empty())
+    }
+
+    /// The text "Copy link" puts on the clipboard: one Hit link per line,
+    /// each on its own Server's Public URL, else the address the Server is
+    /// reached at. Each Server is asked once.
+    pub fn hit_links_text(&self, links: &[ServerHitLink]) -> String {
+        let mut servers: Vec<&str> = links.iter().map(|l| l.server.as_str()).collect();
+        servers.sort_unstable();
+        servers.dedup();
+        // The Servers are asked at the same time: a slow one costs one timeout, not one each.
+        let origins: HashMap<&str, String> = std::thread::scope(|scope| {
+            let asked: Vec<_> = servers
+                .iter()
+                .map(|&server| (server, scope.spawn(move || self.public_url(server))))
+                .collect();
+            asked
+                .into_iter()
+                .map(|(server, answer)| {
+                    let url = answer.join().ok().flatten();
+                    (server, url.unwrap_or_else(|| server.to_string()))
+                })
+                .collect()
+        });
+        links
+            .iter()
+            .map(|l| l.link.to_url(&origins[l.server.as_str()]))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// Records that the model abandoned the search `generation` of `source`.
     pub fn cancel(&self, generation: u64, source: &SourceId) {
         let mut cancelled = self.cancelled.lock().unwrap();
@@ -1435,4 +1478,28 @@ fn search_body(query: &str, database: &str, order: Order, time_zone: Option<&str
         }
     }
     body
+}
+
+/// Numbers the Copy link requests so that a result overtaken by a newer
+/// request is dropped instead of landing on the clipboard last.
+#[derive(Debug, Default)]
+pub struct CopyOrder {
+    latest: std::sync::atomic::AtomicU64,
+}
+
+impl CopyOrder {
+    /// No request yet.
+    pub const fn new() -> CopyOrder {
+        CopyOrder {
+            latest: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Runs `work` as the newest request; `None` when a newer one began meanwhile.
+    pub fn run<T>(&self, work: impl FnOnce() -> T) -> Option<T> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mine = self.latest.fetch_add(1, SeqCst) + 1;
+        let result = work();
+        (self.latest.load(SeqCst) == mine).then_some(result)
+    }
 }
