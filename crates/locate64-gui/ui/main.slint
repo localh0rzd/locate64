@@ -1,4 +1,4 @@
-import { Pal, Fonts } from "pal.slint";
+import { Pal, Fonts, Spacing, Type } from "pal.slint";
 export { Fonts } from "pal.slint";
 import { ListView, Palette, CheckBox, Button, Slider, ScrollView } from "std-widgets.slint";
 export { SettingsWindow, SignInLinkDialog, FolderWizardDialog, CategoryRowData, CrumbData, FolderRowData, PresetData, SettingsLine, LineKind, Preset, ServerRowData, AdminLineData, AdminKind, AdminAct, UserLineData, UserKind, UserAct } from "settings.slint";
@@ -201,7 +201,7 @@ component Segments inherits Rectangle {
     /// The colour behind the text, which the ellipsis is painted in.
     in property <color> bg: transparent;
     in property <bool> centered;
-    in property <length> font-size: 13px;
+    in property <length> font-size: Type.hit-list;
     clip: true;
     lay := HorizontalLayout {
         alignment: root.centered ? center : start;
@@ -234,7 +234,7 @@ component Segments inherits Rectangle {
 component Cell inherits Text {
     overflow: elide;
     vertical-alignment: center;
-    font-size: 13px;
+    font-size: Type.hit-list;
     color: Pal.text;
 }
 
@@ -244,7 +244,7 @@ component FoldBadge inherits Rectangle {
     height: 16px;
     border-radius: 4px;
     background: Pal.accent-weak;
-    Text { text: "\u{2248}"; font-size: 11px; font-weight: 600; color: Pal.accent; horizontal-alignment: center; vertical-alignment: center; }
+    Text { text: "\u{2248}"; font-size: Type.caption; font-weight: Type.strong-weight; color: Pal.accent; horizontal-alignment: center; vertical-alignment: center; }
 }
 
 /// The globe of a Hit that has a Web link.
@@ -289,12 +289,12 @@ component Chip inherits Rectangle {
         }
     ]
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: root.data.kind != ChipKind.unset && !root.data.toggle && !root.editing ? 4px : 8px;
-        spacing: 4px;
+        padding-left: Spacing.m;
+        padding-right: root.data.kind != ChipKind.unset && !root.data.toggle && !root.editing ? Spacing.xs : Spacing.s;
+        spacing: Spacing.xs;
         if !root.editing : Text {
             text: root.data.text;
-            font-size: 12.5px;
+            font-size: Type.caption;
             font-weight: root.weight;
             color: root.ink;
             vertical-alignment: center;
@@ -306,7 +306,7 @@ component Chip inherits Rectangle {
         // The key being edited, so the bare input says what it sets.
         if root.editing : Text {
             text: root.data.name + ":";
-            font-size: 12.5px;
+            font-size: Type.caption;
             font-family: Fonts.mono;
             color: Pal.muted;
             vertical-alignment: center;
@@ -314,7 +314,7 @@ component Chip inherits Rectangle {
         if root.editing : TextInput {
             text: root.data.value;
             width: 120px;
-            font-size: 12.5px;
+            font-size: Type.caption;
             color: Pal.text;
             vertical-alignment: center;
             single-line: true;
@@ -354,13 +354,13 @@ component Segment inherits Rectangle {
     callback clicked();
     background: root.active ? Pal.accent-weak : transparent;
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
+        padding-left: Spacing.m;
+        padding-right: Spacing.m;
         // TODO(fluent)
         Text {
             text: root.label;
-            font-size: 13px;
-            font-weight: root.active ? 600 : 400;
+            font-size: Type.body;
+            font-weight: root.active ? Type.strong-weight : 400;
             color: root.active ? Pal.accent : Pal.muted;
             vertical-alignment: center;
         }
@@ -382,11 +382,11 @@ component PushButton inherits Rectangle {
     border-color: ta.has-hover && root.enabled ? Pal.accent : Pal.border;
     background: Pal.panel;
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
+        padding-left: Spacing.m;
+        padding-right: Spacing.m;
         Text {
             text: root.label;
-            font-size: 13px;
+            font-size: Type.body;
             color: root.enabled ? Pal.text : Pal.muted;
             opacity: root.enabled ? 1 : 0.55;
             vertical-alignment: center;
@@ -417,13 +417,13 @@ component Header inherits Rectangle {
     callback removed();
     lay := HorizontalLayout {
         alignment: root.right ? end : start;
-        padding-left: 8px;
-        padding-right: 8px;
-        spacing: 4px;
+        padding-left: Spacing.s;
+        padding-right: Spacing.s;
+        spacing: Spacing.xs;
         Text {
             text: root.data.label + (root.data.mark == SortMark.ascending ? " \u{25b2}" : root.data.mark == SortMark.descending ? " \u{25bc}" : "");
-            font-weight: 600;
-            font-size: 12px;
+            font-weight: Type.strong-weight;
+            font-size: Type.caption;
             color: ta.has-hover ? Pal.text : Pal.muted;
             overflow: elide;
             vertical-alignment: center;
@@ -457,10 +457,10 @@ component MenuItem inherits Rectangle {
     background: ta.has-hover && root.enabled ? Pal.accent-weak : transparent;
     // A fixed check column, so checked and unchecked labels line up.
     if root.checkable : Text {
-        x: 8px;
+        x: Spacing.s;
         width: 16px;
         text: root.checked ? "\u{2713}" : "";
-        font-size: 13px;
+        font-size: Type.body;
         vertical-alignment: center;
         color: Pal.accent;
     }
@@ -468,7 +468,7 @@ component MenuItem inherits Rectangle {
         x: root.checkable ? 26px : 10px;
         width: parent.width - self.x - 10px;
         text: root.label;
-        font-size: 13px;
+        font-size: Type.body;
         overflow: elide;
         vertical-alignment: center;
         color: root.enabled ? Pal.text : Pal.muted;
@@ -494,10 +494,10 @@ component MenuPanel inherits Rectangle {
 component MenuTitle inherits Rectangle {
     in property <string> title;
     in property <length> menu-width: 200px;
-    width: t.preferred-width + 18px;
+    width: t.preferred-width + 2 * Spacing.s;
     border-radius: 4px;
     background: ta.has-hover ? Pal.accent-weak : transparent;
-    t := Text { x: 9px; text: root.title; font-size: 13px; vertical-alignment: center; }
+    t := Text { x: Spacing.s; text: root.title; font-size: Type.body; vertical-alignment: center; }
     ta := TouchArea { clicked => { popup.show(); } }
     popup := PopupWindow {
         y: parent.height + 1px;
@@ -505,17 +505,17 @@ component MenuTitle inherits Rectangle {
         close-policy: close-on-click-outside;
         MenuPanel {}
         VerticalLayout {
-            padding: 4px;
+            padding: Spacing.xs;
             @children
         }
     }
     public function close() { popup.close(); }
 }
 
-/// An uppercase small section header.
+/// A section header (Body strong), muted: the sidebar's SOURCES, SAVED SEARCHES, RECENT HISTORY.
 component SectionHeader inherits Text {
-    font-size: 11px;
-    font-weight: 600;
+    font-size: Type.body;
+    font-weight: Type.strong-weight;
     color: Pal.muted;
 }
 
@@ -538,6 +538,7 @@ component Check inherits Rectangle {
 export component ConfirmWindow inherits Window {
     title: "locate64";
     background: Pal.bg;
+    default-font-size: Type.body;
     in property <bool> dark;
     init => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     changed dark => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
@@ -548,12 +549,12 @@ export component ConfirmWindow inherits Window {
     callback cancelled();
     preferred-width: 320px;
     VerticalLayout {
-        padding: 16px;
-        spacing: 16px;
+        padding: Spacing.l;
+        spacing: Spacing.m;
         Text { text: root.question; wrap: word-wrap; }
         HorizontalLayout {
             alignment: end;
-            spacing: 8px;
+            spacing: Spacing.s;
             Button { text: root.cancel-text; clicked => { root.cancelled(); } }
             Button { text: root.confirm-text; primary: true; clicked => { root.confirmed(); } }
         }
@@ -565,6 +566,7 @@ export component ConfirmWindow inherits Window {
 export component FirstRunWindow inherits Window {
     title: "Welcome to locate64";
     background: Pal.bg;
+    default-font-size: Type.body;
     in property <bool> dark;
     init => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     changed dark => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
@@ -581,14 +583,14 @@ export component FirstRunWindow inherits Window {
     callback cancelled();
     preferred-width: 420px;
     VerticalLayout {
-        padding: 16px;
-        spacing: 12px;
+        padding: Spacing.l;
+        spacing: Spacing.m;
         Text { text: root.intro; wrap: word-wrap; }
         if root.offer-protocol : CheckBox { text: root.protocol-text; checked <=> root.protocol-checked; }
         if root.offer-schedule : CheckBox { text: root.schedule-text; checked <=> root.schedule-checked; }
         HorizontalLayout {
             alignment: end;
-            spacing: 8px;
+            spacing: Spacing.s;
             Button { text: root.cancel-text; clicked => { root.cancelled(); } }
             Button { text: root.confirm-text; primary: true; clicked => { root.confirmed(root.offer-protocol && root.protocol-checked, root.offer-schedule && root.schedule-checked); } }
         }
@@ -605,6 +607,7 @@ export struct HandlerLine {
 export component OpenWithWindow inherits Window {
     title: "Open with";
     background: Pal.bg;
+    default-font-size: Type.body;
     in property <bool> dark;
     init => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     changed dark => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
@@ -618,8 +621,8 @@ export component OpenWithWindow inherits Window {
     callback cancelled();
     preferred-width: 320px;
     VerticalLayout {
-        padding: 16px;
-        spacing: 8px;
+        padding: Spacing.l;
+        spacing: Spacing.s;
         if root.handlers.length == 0 : Text { text: root.none-text; wrap: word-wrap; }
         for h[i] in root.handlers : Button {
             text: h.label;
@@ -627,7 +630,7 @@ export component OpenWithWindow inherits Window {
         }
         HorizontalLayout {
             alignment: end;
-            spacing: 8px;
+            spacing: Spacing.s;
             if root.can-choose-other : Button { text: root.other-text; clicked => { root.other(); } }
             Button { text: root.cancel-text; clicked => { root.cancelled(); } }
         }
@@ -642,7 +645,7 @@ export component MainWindow inherits Window {
     changed dark => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     preferred-width: 1200px;
     preferred-height: 750px;
-    default-font-size: 13px;
+    default-font-size: Type.body;
 
     in property <[RowData]> rows;
     in property <string> message;
@@ -794,7 +797,7 @@ export component MainWindow inherits Window {
     in-out property <length> ctx-y;
     // The context popup's layout, read by the host to place the OS menu beside an item.
     out property <length> ctx-width: 200px;
-    out property <length> ctx-padding: 4px;
+    out property <length> ctx-padding: Spacing.xs;
     out property <length> ctx-item-height: 28px;
     callback query-edited(string);
     callback query-cursor-moved(int);
@@ -913,11 +916,11 @@ export component MainWindow inherits Window {
             height: 29px;
             background: Pal.panel2;
             HorizontalLayout {
-                padding-left: 6px;
-                padding-right: 6px;
-                padding-top: 2px;
-                padding-bottom: 3px;
-                spacing: 2px;
+                padding-left: Spacing.s;
+                padding-right: Spacing.s;
+                padding-top: Spacing.xs;
+                padding-bottom: Spacing.xs;
+                spacing: Spacing.xs;
                 alignment: start;
                 // TODO(fluent)
                 view-menu := MenuTitle {
@@ -944,11 +947,12 @@ export component MainWindow inherits Window {
 
         // Toolbar.
         HorizontalLayout {
-            padding-left: 10px;
-            padding-right: 10px;
-            padding-top: 8px;
-            padding-bottom: 4px;
-            spacing: 6px;
+            // Declared exception: dense full-width bands (toolbar, chips, notices, Action bar, status bar) keep 12 px side margins, not the 24 px page margin.
+            padding-left: Spacing.m;
+            padding-right: Spacing.m;
+            padding-top: Spacing.s;
+            padding-bottom: Spacing.xs;
+            spacing: Spacing.s;
             IconButton {
                 icon: @image-url("icons/sidebar.svg");
                 on: !root.sidebar-collapsed;
@@ -965,9 +969,9 @@ export component MainWindow inherits Window {
                 background: Pal.bg;
                 clip: true;
                 HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 2px;
-                    spacing: 6px;
+                    padding-left: Spacing.s;
+                    padding-right: Spacing.xs;
+                    spacing: Spacing.s;
                     Rectangle {
                         width: 15px;
                         Icon { source: @image-url("icons/search.svg"); size: 15px; }
@@ -983,7 +987,7 @@ export component MainWindow inherits Window {
                             single-line: true;
                             vertical-alignment: center;
                             font-family: Fonts.mono;
-                            font-size: 13.5px;
+                            font-size: Type.body;
                             color: Pal.text;
                             text <=> root.query-text;
                             edited => { root.query-edited(self.text); }
@@ -998,7 +1002,7 @@ export component MainWindow inherits Window {
                             width: parent.width;
                             text: "Search names, e.g. *.mkv size:>1G -sample";
                             color: Pal.muted;
-                            font-size: 13.5px;
+                            font-size: Type.body;
                             overflow: elide;
                             vertical-alignment: center;
                         }
@@ -1027,10 +1031,10 @@ export component MainWindow inherits Window {
                             close-policy: close-on-click-outside;
                             MenuPanel {}
                             VerticalLayout {
-                                padding: 8px;
-                                spacing: 4px;
+                                padding: Spacing.s;
+                                spacing: Spacing.xs;
                                 // TODO(fluent)
-                                Text { text: "Name (optional)"; font-size: 12px; color: Pal.muted; }
+                                Text { text: "Name (optional)"; font-size: Type.caption; color: Pal.muted; }
                                 Rectangle {
                                     height: 28px;
                                     border-width: 1px;
@@ -1074,9 +1078,9 @@ export component MainWindow inherits Window {
             if root.show-thumb-slider : HorizontalLayout {
                 width: 150px;
                 horizontal-stretch: 0;
-                spacing: 6px;
+                spacing: Spacing.s;
                 // TODO(fluent)
-                Text { text: "Size"; font-size: 12px; color: Pal.muted; vertical-alignment: center; horizontal-stretch: 0; }
+                Text { text: "Size"; font-size: Type.caption; color: Pal.muted; vertical-alignment: center; horizontal-stretch: 0; }
                 Slider {
                     horizontal-stretch: 1;
                     minimum: root.thumb-min;
@@ -1109,11 +1113,12 @@ export component MainWindow inherits Window {
         Rectangle {
             height: 37px;
             HorizontalLayout {
-                padding-left: 10px;
-                padding-right: 10px;
-                padding-top: 4px;
-                padding-bottom: 8px;
-                spacing: 6px;
+                // Declared exception: dense full-width bands (toolbar, chips, notices, Action bar, status bar) keep 12 px side margins, not the 24 px page margin.
+                padding-left: Spacing.m;
+                padding-right: Spacing.m;
+                padding-top: Spacing.xs;
+                padding-bottom: Spacing.s;
+                spacing: Spacing.s;
                 for chip in root.chips : Chip {
                     data: chip;
                     editing: root.editing-chip == chip.name;
@@ -1136,14 +1141,14 @@ export component MainWindow inherits Window {
                     border-width: 1px;
                     border-color: filter-ta.has-hover ? Pal.muted : Pal.border;
                     // TODO(fluent)
-                    Text { text: "+ filter"; font-size: 12.5px; color: Pal.muted; vertical-alignment: center; horizontal-alignment: center; }
+                    Text { text: "+ filter"; font-size: Type.caption; color: Pal.muted; vertical-alignment: center; horizontal-alignment: center; }
                     filter-ta := TouchArea { clicked => { filter-popup.show(); } }
                     filter-popup := PopupWindow {
                         y: parent.height + 2px;
                         width: 140px;
                         MenuPanel {}
                         VerticalLayout {
-                            padding: 4px;
+                            padding: Spacing.xs;
                             for name in root.filter-menu : MenuItem {
                                 label: name;
                                 activated => { root.filter-added(name); filter-popup.close(); }
@@ -1157,14 +1162,15 @@ export component MainWindow inherits Window {
         }
 
         if root.chip-notice != "" || root.query-error != "" || root.notice != "" || root.saved-notice != "" : VerticalLayout {
-            padding-left: 10px;
-            padding-right: 10px;
-            padding-top: 3px;
-            padding-bottom: 3px;
-            if root.query-error != "" : Text { text: root.query-error; color: Pal.err; font-size: 12px; overflow: elide; }
-            if root.chip-notice != "" : Text { text: root.chip-notice; color: Pal.err; font-size: 12px; overflow: elide; }
-            if root.notice != "" : Text { text: root.notice; color: Pal.err; font-size: 12px; overflow: elide; }
-            if root.saved-notice != "" : Text { text: root.saved-notice; color: Pal.err; font-size: 12px; overflow: elide; }
+            // Declared exception: dense full-width bands (toolbar, chips, notices, Action bar, status bar) keep 12 px side margins, not the 24 px page margin.
+            padding-left: Spacing.m;
+            padding-right: Spacing.m;
+            padding-top: Spacing.xs;
+            padding-bottom: Spacing.xs;
+            if root.query-error != "" : Text { text: root.query-error; color: Pal.err; font-size: Type.caption; overflow: elide; }
+            if root.chip-notice != "" : Text { text: root.chip-notice; color: Pal.err; font-size: Type.caption; overflow: elide; }
+            if root.notice != "" : Text { text: root.notice; color: Pal.err; font-size: Type.caption; overflow: elide; }
+            if root.saved-notice != "" : Text { text: root.saved-notice; color: Pal.err; font-size: Type.caption; overflow: elide; }
         }
 
         // Sidebar | results | Preview.
@@ -1189,8 +1195,8 @@ export component MainWindow inherits Window {
                     width: parent.width - 1px;
                     height: parent.height;
                     VerticalLayout {
-                        padding-top: 4px;
-                        padding-bottom: 12px;
+                        padding-top: Spacing.xs;
+                        padding-bottom: Spacing.m;
                         // Rows keep their own height: the spare height of the
                         // panel goes below the last row, not into a row that
                         // has a wrapping line of text.
@@ -1198,14 +1204,14 @@ export component MainWindow inherits Window {
                         Rectangle {
                             height: 28px;
                             // TODO(fluent)
-                            SectionHeader { x: 12px; y: 10px; text: "SOURCES"; }
+                            SectionHeader { x: Spacing.m; y: parent.height - self.height - Spacing.xs; text: "SOURCES"; }
                         }
                         for line[i] in root.sidebar : VerticalLayout {
                             vertical-stretch: 0;
                             if line.is-header : Rectangle {
                                 height: 28px;
                                 Rectangle {
-                                    x: 12px;
+                                    x: Spacing.m;
                                     y: (parent.height - self.height) / 2;
                                     width: 8px;
                                     height: 8px;
@@ -1213,11 +1219,12 @@ export component MainWindow inherits Window {
                                     background: !line.is-server ? Pal.muted : line.unreachable ? Pal.err : Pal.ok;
                                 }
                                 Text {
+                                    // Fixed control geometry: clears the 14 px check box at x = 12 px.
                                     x: 26px;
                                     width: parent.width - 26px - (line.has-menu || line.has-update-all ? 34px : 8px);
                                     text: line.text;
-                                    font-weight: 600;
-                                    font-size: 13px;
+                                    font-weight: Type.strong-weight;
+                                    font-size: Type.body;
                                     overflow: elide;
                                     vertical-alignment: center;
                                 }
@@ -1229,7 +1236,7 @@ export component MainWindow inherits Window {
                                     border-radius: 6px;
                                     background: menu-ta.has-hover ? Pal.accent-weak : transparent;
                                     // The User menu of this Server.
-                                    Text { text: "\u{22ef}"; font-size: 13px; color: Pal.muted; horizontal-alignment: center; vertical-alignment: center; }
+                                    Text { text: "\u{22ef}"; font-size: Type.body; color: Pal.muted; horizontal-alignment: center; vertical-alignment: center; }
                                     menu-ta := TouchArea { clicked => { user-popup.show(); } }
                                     user-popup := PopupWindow {
                                         x: parent.width - 190px;
@@ -1237,7 +1244,7 @@ export component MainWindow inherits Window {
                                         width: 190px;
                                         MenuPanel {}
                                         VerticalLayout {
-                                            padding: 4px;
+                                            padding: Spacing.xs;
                                             for item[j] in line.menu-labels : MenuItem {
                                                 label: item;
                                                 activated => { root.user-menu-chosen(i, j); user-popup.close(); }
@@ -1253,7 +1260,7 @@ export component MainWindow inherits Window {
                                     height: 24px;
                                     border-radius: 6px;
                                     background: all-ta.has-hover ? Pal.accent-weak : transparent;
-                                    Text { text: "\u{22ef}"; font-size: 13px; color: Pal.muted; horizontal-alignment: center; vertical-alignment: center; }
+                                    Text { text: "\u{22ef}"; font-size: Type.body; color: Pal.muted; horizontal-alignment: center; vertical-alignment: center; }
                                     all-ta := TouchArea { clicked => { all-popup.show(); } }
                                     all-popup := PopupWindow {
                                         x: parent.width - 170px;
@@ -1261,7 +1268,7 @@ export component MainWindow inherits Window {
                                         width: 170px;
                                         MenuPanel {}
                                         VerticalLayout {
-                                            padding: 4px;
+                                            padding: Spacing.xs;
                                             MenuItem {
                                                 label: "Update all";
                                                 enabled: line.can-update-all;
@@ -1274,12 +1281,13 @@ export component MainWindow inherits Window {
                             if !line.is-header : Rectangle {
                                 background: src-ta.has-hover ? Pal.accent-weak : transparent;
                                 VerticalLayout {
-                                    padding-left: 24px;
-                                    padding-right: line.has-row-menu ? 32px : 10px;
-                                    padding-top: 3px;
-                                    padding-bottom: 4px;
+                                    padding-left: Spacing.l;
+                                    // Clears the row's menu button (24 px wide, 6 px from the edge).
+                                    padding-right: line.has-row-menu ? Spacing.l + Spacing.s : Spacing.m;
+                                    padding-top: Spacing.xs;
+                                    padding-bottom: Spacing.xs;
                                     HorizontalLayout {
-                                        spacing: 8px;
+                                        spacing: Spacing.s;
                                         height: 20px;
                                         Rectangle {
                                             width: 14px;
@@ -1287,16 +1295,18 @@ export component MainWindow inherits Window {
                                         }
                                         Text {
                                             text: line.text + (line.unreachable ? " \u{26a0}" : "");
-                                            font-size: 13px;
+                                            font-size: Type.body;
                                             overflow: elide;
                                             vertical-alignment: center;
                                         }
                                     }
                                     if line.detail != "" : HorizontalLayout {
-                                        padding-left: 22px;
+                                        // Lines up under the name, past the 14 px check box.
+                                        spacing: Spacing.s;
+                                        Rectangle { width: 14px; }
                                         Text {
                                             text: line.detail;
-                                            font-size: 11.5px;
+                                            font-size: Type.caption;
                                             color: line.unreachable ? Pal.warn : Pal.muted;
                                             wrap: word-wrap;
                                         }
@@ -1334,7 +1344,7 @@ export component MainWindow inherits Window {
                                     height: 22px;
                                     border-radius: 6px;
                                     background: row-menu-ta.has-hover ? Pal.accent-weak : transparent;
-                                    Text { text: "\u{22ef}"; font-size: 13px; color: Pal.muted; horizontal-alignment: center; vertical-alignment: center; }
+                                    Text { text: "\u{22ef}"; font-size: Type.body; color: Pal.muted; horizontal-alignment: center; vertical-alignment: center; }
                                     row-menu-ta := TouchArea { clicked => { row-popup.show(); } }
                                     row-popup := PopupWindow {
                                         x: parent.width - 150px;
@@ -1342,7 +1352,7 @@ export component MainWindow inherits Window {
                                         width: 150px;
                                         MenuPanel {}
                                         VerticalLayout {
-                                            padding: 4px;
+                                            padding: Spacing.xs;
                                             if line.has-update-items : MenuItem {
                                                 label: "Update now";
                                                 enabled: line.can-start;
@@ -1365,7 +1375,7 @@ export component MainWindow inherits Window {
                         if root.saved-lines.length > 0 : Rectangle {
                             height: 32px;
                             // TODO(fluent)
-                            SectionHeader { x: 12px; y: 14px; text: "SAVED SEARCHES"; }
+                            SectionHeader { x: Spacing.m; y: parent.height - self.height - Spacing.xs; text: "SAVED SEARCHES"; }
                         }
                         for saved[i] in root.saved-lines : Rectangle {
                             // The list is updated in place: the tooltip can change under a resting pointer.
@@ -1373,20 +1383,20 @@ export component MainWindow inherits Window {
                             changed tip => { if saved-ta.has-hover { root.hint = self.tip; } }
                             background: saved-ta.has-hover ? Pal.accent-weak : transparent;
                             VerticalLayout {
-                                padding-left: 24px;
-                                padding-right: 12px;
-                                padding-top: 4px;
-                                padding-bottom: 4px;
+                                padding-left: Spacing.l;
+                                padding-right: Spacing.m;
+                                padding-top: Spacing.xs;
+                                padding-bottom: Spacing.xs;
                                 Text {
                                     text: (saved.active ? "\u{2605} " : "") + saved.text + (saved.store != "" ? " (" + saved.store + ")" : "");
-                                    font-size: 13px;
-                                    font-weight: saved.active ? 600 : 400;
+                                    font-size: Type.body;
+                                    font-weight: saved.active ? Type.strong-weight : 400;
                                     overflow: elide;
                                 }
                                 Text {
                                     text: saved.tooltip;
                                     font-family: Fonts.mono;
-                                    font-size: 12px;
+                                    font-size: Type.caption;
                                     color: Pal.muted;
                                     overflow: elide;
                                 }
@@ -1429,12 +1439,12 @@ export component MainWindow inherits Window {
                                         removed => { root.column-removed(i); }
                                     }
                                     Rectangle {
-                                        width: badge.preferred-width + 8px;
+                                        width: badge.preferred-width + 2 * Spacing.xs;
                                         badge := Text {
-                                            x: 4px;
+                                            x: Spacing.xs;
                                             // TODO(fluent)
                                             text: root.ranked ? "Ranked order" : "Back to Ranked order";
-                                            font-size: 10.5px;
+                                            font-size: Type.caption;
                                             font-weight: 500;
                                             color: Pal.accent;
                                             vertical-alignment: center;
@@ -1452,7 +1462,7 @@ export component MainWindow inherits Window {
                             if i == 3 && root.show-source-column : Rectangle {
                                 width: root.col-widths.source;
                                 // TODO(fluent)
-                                Text { x: 8px; text: "Source"; font-size: 12px; font-weight: 600; color: Pal.muted; vertical-alignment: center; }
+                                Text { x: Spacing.s; text: "Source"; font-size: Type.caption; font-weight: Type.strong-weight; color: Pal.muted; vertical-alignment: center; }
                             }
                         }
                     }
@@ -1460,7 +1470,7 @@ export component MainWindow inherits Window {
                         x: parent.width - 24px;
                         width: 24px;
                         background: Pal.panel;
-                        Text { text: "+"; font-size: 15px; color: add-ta.has-hover ? Pal.text : Pal.muted; horizontal-alignment: center; vertical-alignment: center; }
+                        Text { text: "+"; font-size: Type.body; color: add-ta.has-hover ? Pal.text : Pal.muted; horizontal-alignment: center; vertical-alignment: center; }
                         add-ta := TouchArea { clicked => { column-popup.show(); } }
                         column-popup := PopupWindow {
                             y: parent.height;
@@ -1468,7 +1478,7 @@ export component MainWindow inherits Window {
                             width: 140px;
                             MenuPanel {}
                             VerticalLayout {
-                                padding: 4px;
+                                padding: Spacing.xs;
                                 for name[i] in root.addable-columns : MenuItem {
                                     label: name;
                                     activated => { root.column-added(i); column-popup.close(); }
@@ -1485,8 +1495,8 @@ export component MainWindow inherits Window {
                     changed has-focus => { if self.has-focus { root.focus-moved(FocusArea.results); } }
                     if root.show-message : VerticalLayout {
                         alignment: center;
-                        spacing: 12px;
-                        padding: 18px;
+                        spacing: Spacing.m;
+                        padding: Spacing.l;
                         Text {
                             text: root.message;
                             color: Pal.muted;
@@ -1502,12 +1512,12 @@ export component MainWindow inherits Window {
                     // Start panel: what to do before there is a Query.
                     if root.show-start && !root.show-message : ScrollView {
                         HorizontalLayout {
-                            padding: 18px;
-                            spacing: 22px;
+                            padding: Spacing.l;
+                            spacing: Spacing.l;
                             VerticalLayout {
                                 horizontal-stretch: 3;
                                 alignment: start;
-                                spacing: 18px;
+                                spacing: Spacing.l;
                                 if root.start-history.length > 0 : VerticalLayout {
                                     spacing: 0px;
                                     // TODO(fluent)
@@ -1519,7 +1529,7 @@ export component MainWindow inherits Window {
                                             width: parent.width;
                                             text: h;
                                             font-family: Fonts.mono;
-                                            font-size: 12px;
+                                            font-size: Type.caption;
                                             color: Pal.accent;
                                             overflow: elide;
                                             vertical-alignment: center;
@@ -1534,9 +1544,9 @@ export component MainWindow inherits Window {
                                         height: 22px;
                                         background: Math.mod(i, 2) == 1 ? Pal.zebra : transparent;
                                         HorizontalLayout {
-                                            spacing: 12px;
-                                            Text { text: c.syntax; width: 150px; font-family: Fonts.mono; font-size: 12px; color: Pal.text; overflow: elide; vertical-alignment: center; }
-                                            Text { text: c.text; horizontal-stretch: 1; font-size: 13px; color: Pal.muted; overflow: elide; vertical-alignment: center; }
+                                            spacing: Spacing.m;
+                                            Text { text: c.syntax; width: 150px; font-family: Fonts.mono; font-size: Type.caption; color: Pal.text; overflow: elide; vertical-alignment: center; }
+                                            Text { text: c.text; horizontal-stretch: 1; font-size: Type.body; color: Pal.muted; overflow: elide; vertical-alignment: center; }
                                         }
                                     }
                                 }
@@ -1544,7 +1554,7 @@ export component MainWindow inherits Window {
                             VerticalLayout {
                                 horizontal-stretch: 2;
                                 alignment: start;
-                                spacing: 18px;
+                                spacing: Spacing.l;
                                 if root.start-saved.length > 0 : VerticalLayout {
                                     spacing: 0px;
                                     SectionHeader { text: "SAVED SEARCHES"; height: 22px; }
@@ -1571,11 +1581,11 @@ export component MainWindow inherits Window {
                                     SectionHeader { text: "SOURCES"; height: 22px; }
                                     for l in root.start-sources : HorizontalLayout {
                                         height: 22px;
-                                        spacing: 6px;
+                                        spacing: Spacing.s;
                                         Text {
                                             text: l.is-header ? l.text : (l.checked ? "\u{2611} " : "\u{2610} ") + l.text + (l.unreachable ? " \u{26a0}" : "") + (l.detail != "" ? " \u{00b7} " + l.detail : "");
-                                            font-size: l.is-header ? 12px : 13px;
-                                            font-weight: l.is-header ? 600 : 400;
+                                            font-size: Type.body;
+                                            font-weight: l.is-header ? Type.strong-weight : 400;
                                             color: l.is-header ? Pal.muted : l.unreachable ? Pal.warn : Pal.text;
                                             overflow: elide;
                                             vertical-alignment: center;
@@ -1617,11 +1627,12 @@ export component MainWindow inherits Window {
                         }
                         for trow in root.tile-rows : HorizontalLayout {
                             height: root.tile-row-height;
-                            padding-left: 10px;
+                            padding-left: Spacing.m;
                             // The row's gap, split so the first row clears the header.
-                            padding-top: 6px;
-                            padding-bottom: 6px;
-                            spacing: 12px;
+                            // `Spacing.m` here is `views::TILE_GAP_PX`: keep the two in step.
+                            padding-top: Spacing.m / 2;
+                            padding-bottom: Spacing.m / 2;
+                            spacing: Spacing.m;
                             alignment: start;
                             for tile in trow.tiles : Rectangle {
                                 width: root.thumb-size * 1px;
@@ -1646,7 +1657,7 @@ export component MainWindow inherits Window {
                                     }
                                 }
                                 VerticalLayout {
-                                    spacing: 4px;
+                                    spacing: Spacing.xs;
                                     Rectangle {
                                         height: root.thumb-size * 1px;
                                         background: Pal.panel2;
@@ -1674,7 +1685,7 @@ export component MainWindow inherits Window {
                                             horizontal-stretch: 1;
                                             min-width: 0px;
                                             centered: true;
-                                            font-size: 12px;
+                                            font-size: Type.caption;
                                             bg: tile.selected ? Pal.sel : Pal.panel;
                                         }
                                         tile-web := Rectangle {
@@ -1732,9 +1743,9 @@ export component MainWindow inherits Window {
                             // List view: a compact line, the name then its path.
                             HorizontalLayout {
                                 visible: root.view-mode == ViewKind.list;
-                                padding-left: 10px;
-                                padding-right: 10px;
-                                spacing: 8px;
+                                padding-left: Spacing.m;
+                                padding-right: Spacing.m;
+                                spacing: Spacing.s;
                                 RowIcon { icon: row.icon; has-icon: row.has-icon; folder: row.folder; }
                                 Segments { segments: row.name-segments; bg: row-bg; horizontal-stretch: 0; }
                                 list-web-cell := Rectangle {
@@ -1754,9 +1765,9 @@ export component MainWindow inherits Window {
                                 Rectangle {
                                     width: root.col-widths.name;
                                     HorizontalLayout {
-                                        padding-left: 8px;
-                                        padding-right: 8px;
-                                        spacing: 6px;
+                                        padding-left: Spacing.s;
+                                        padding-right: Spacing.s;
+                                        spacing: Spacing.s;
                                         RowIcon { icon: row.icon; has-icon: row.has-icon; folder: row.folder; }
                                         Segments { segments: row.name-segments; bg: row-bg; horizontal-stretch: 1; min-width: 0px; }
                                         web-cell := Rectangle {
@@ -1771,25 +1782,25 @@ export component MainWindow inherits Window {
                                 }
                                 path-cell := Rectangle {
                                     width: root.col-widths.path;
-                                    Segments { x: 8px; width: parent.width - 16px; segments: row.path-segments; bg: row-bg; fg: Pal.muted; }
+                                    Segments { x: Spacing.s; width: parent.width - 2 * Spacing.s; segments: row.path-segments; bg: row-bg; fg: Pal.muted; }
                                 }
                                 size-cell := Rectangle {
                                     width: root.col-widths.size;
                                     accessible-role: text;
                                     accessible-label: row.size-label;
-                                    Cell { x: 8px; width: parent.width - 16px; text: row.size; horizontal-alignment: right; }
+                                    Cell { x: Spacing.s; width: parent.width - 2 * Spacing.s; text: row.size; horizontal-alignment: right; }
                                 }
                                 Rectangle {
                                     width: root.col-widths.modified;
-                                    Cell { x: 8px; width: parent.width - 16px; text: row.modified; }
+                                    Cell { x: Spacing.s; width: parent.width - 2 * Spacing.s; text: row.modified; }
                                 }
                                 if root.show-source-column : Rectangle {
                                     width: root.col-widths.source;
-                                    Cell { x: 8px; width: parent.width - 16px; text: row.source; color: Pal.muted; }
+                                    Cell { x: Spacing.s; width: parent.width - 2 * Spacing.s; text: row.source; color: Pal.muted; }
                                 }
                                 for e in row.extras : Rectangle {
                                     width: root.col-widths.extra;
-                                    Cell { x: 8px; width: parent.width - 16px; text: e; }
+                                    Cell { x: Spacing.s; width: parent.width - 2 * Spacing.s; text: e; }
                                 }
                             }
                             // The cursor outline, drawn over the cells (an ellipsis box would hide it).
@@ -1808,7 +1819,7 @@ export component MainWindow inherits Window {
                         height: 24px;
                         border-radius: 12px;
                         background: Pal.accent;
-                        Text { text: root.new-above-text; font-size: 12px; color: white; vertical-alignment: center; horizontal-alignment: center; }
+                        Text { text: root.new-above-text; font-size: Type.caption; color: white; vertical-alignment: center; horizontal-alignment: center; }
                         TouchArea { clicked => { root.new-above-clicked(); } }
                     }
                     // The focus ring, drawn over the rows; it takes no mouse input.
@@ -1855,9 +1866,9 @@ export component MainWindow inherits Window {
                 background: Pal.panel;
                 clip: true;
                 VerticalLayout {
-                    padding: 12px;
-                    padding-left: 6px;
-                    spacing: 8px;
+                    padding: Spacing.m;
+                    padding-left: Spacing.s;
+                    spacing: Spacing.s;
                     // The file-type art; a text preview shows only its text.
                     if root.preview-has-target && !root.preview-has-image && root.preview-text == "" : Rectangle {
                         height: 150px;
@@ -1878,9 +1889,9 @@ export component MainWindow inherits Window {
                         max-height: 320px;
                         min-height: 120px;
                     }
-                    if root.preview-has-target : Text { text: root.preview-name; font-weight: 600; font-size: 14px; wrap: word-wrap; }
-                    if root.preview-has-target : Text { text: root.preview-details; font-size: 12px; color: Pal.muted; wrap: word-wrap; }
-                    if root.preview-has-target && root.preview-meta != "" : Text { text: root.preview-meta; font-size: 12px; wrap: word-wrap; color: Pal.muted; }
+                    if root.preview-has-target : Text { text: root.preview-name; font-weight: Type.strong-weight; font-size: Type.body; wrap: word-wrap; }
+                    if root.preview-has-target : Text { text: root.preview-details; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
+                    if root.preview-has-target && root.preview-meta != "" : Text { text: root.preview-meta; font-size: Type.caption; wrap: word-wrap; color: Pal.muted; }
                     if root.preview-has-target && root.preview-can-open : HorizontalLayout {
                         alignment: start;
                         PushButton {
@@ -1889,7 +1900,7 @@ export component MainWindow inherits Window {
                             clicked => { root.preview-open-clicked(); }
                         }
                     }
-                    if root.preview-has-target : Text { text: root.preview-path; font-size: 11px; color: Pal.muted; wrap: word-wrap; }
+                    if root.preview-has-target : Text { text: root.preview-path; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
                     if root.preview-has-target && root.preview-text != "" : Rectangle {
                         vertical-stretch: 1;
                         background: Pal.bg;
@@ -1911,12 +1922,12 @@ export component MainWindow inherits Window {
                                 width: parent.content-width - 16px;
                                 text: root.preview-text;
                                 font-family: Fonts.mono;
-                                font-size: 11.5px;
+                                font-size: Type.caption;
                                 wrap: word-wrap;
                             }
                         }
                     }
-                    if root.preview-has-target && root.preview-note != "" : Text { text: root.preview-note; font-size: 11px; color: Pal.muted; wrap: word-wrap; }
+                    if root.preview-has-target && root.preview-note != "" : Text { text: root.preview-note; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
                     // TODO(fluent)
                     if !root.preview-has-target : Text { text: "Select a Hit to preview it"; color: Pal.muted; wrap: word-wrap; }
                     Rectangle { vertical-stretch: 1; }
@@ -1930,16 +1941,17 @@ export component MainWindow inherits Window {
             height: 44px;
             Rectangle { y: 0px; width: parent.width; height: 1px; background: Pal.border; }
             HorizontalLayout {
-                padding-left: 10px;
-                padding-right: 10px;
-                padding-top: 8px;
-                padding-bottom: 8px;
-                spacing: 6px;
+                // Declared exception: dense full-width bands (toolbar, chips, notices, Action bar, status bar) keep 12 px side margins, not the 24 px page margin.
+                padding-left: Spacing.m;
+                padding-right: Spacing.m;
+                padding-top: Spacing.s;
+                padding-bottom: Spacing.s;
+                spacing: Spacing.s;
                 alignment: start;
                 Text {
                     text: root.status-selection;
-                    font-size: 13px;
-                    font-weight: 600;
+                    font-size: Type.body;
+                    font-weight: Type.strong-weight;
                     vertical-alignment: center;
                 }
                 for a[i] in root.actions : PushButton {
@@ -1958,13 +1970,14 @@ export component MainWindow inherits Window {
             background: Pal.panel2;
             Rectangle { y: 0px; width: parent.width; height: 1px; background: Pal.border; }
             HorizontalLayout {
-                padding-left: 10px;
-                padding-right: 10px;
-                padding-top: 1px;
-                spacing: 16px;
+                // Declared exception: dense full-width bands (toolbar, chips, notices, Action bar, status bar) keep 12 px side margins, not the 24 px page margin.
+                padding-left: Spacing.m;
+                padding-right: Spacing.m;
+                padding-top: Spacing.xs;
+                spacing: Spacing.m;
                 if root.status-summary != "" : Text {
                     text: root.status-summary;
-                    font-size: 12px;
+                    font-size: Type.caption;
                     color: Pal.muted;
                     vertical-alignment: center;
                 }
@@ -1987,7 +2000,7 @@ export component MainWindow inherits Window {
                         sweep: true;
                     }
                 }
-                if root.streaming : Text { text: root.status-streaming; font-size: 12px; color: Pal.muted; vertical-alignment: center; }
+                if root.streaming : Text { text: root.status-streaming; font-size: Type.caption; color: Pal.muted; vertical-alignment: center; }
                 if root.streaming : Rectangle {
                     width: 56px;
                     Rectangle {
@@ -1998,14 +2011,14 @@ export component MainWindow inherits Window {
                         border-radius: 5px;
                         background: Pal.panel;
                         // TODO(fluent)
-                        Text { text: "Cancel"; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                        Text { text: "Cancel"; font-size: Type.caption; horizontal-alignment: center; vertical-alignment: center; }
                         TouchArea { clicked => { root.stream-cancelled(); } }
                     }
                 }
                 Rectangle { horizontal-stretch: 1; }
                 if root.warning != "" : Text {
                     text: "\u{26a0} " + root.warning;
-                    font-size: 12px;
+                    font-size: Type.caption;
                     color: Pal.warn;
                     overflow: elide;
                     vertical-alignment: center;
@@ -2027,10 +2040,10 @@ export component MainWindow inherits Window {
         border-color: Pal.border;
         border-radius: 6px;
         hint-text := Text {
-            x: 8px;
-            width: parent.width - 16px;
+            x: Spacing.s;
+            width: parent.width - 2 * Spacing.s;
             text: root.shown-hint;
-            font-size: 12px;
+            font-size: Type.caption;
             color: Pal.muted;
             overflow: elide;
             vertical-alignment: center;
@@ -2055,12 +2068,12 @@ export component MainWindow inherits Window {
         // Takes presses on the padding and the wheel, so neither falls through.
         TouchArea { scroll-event(e) => { accept } }
         VerticalLayout {
-            padding: 4px;
+            padding: Spacing.xs;
             for text[i] in root.suggestions : Rectangle {
                 height: root.row-height;
                 border-radius: 4px;
                 background: i == 0 ? Pal.accent-weak : transparent;
-                Text { x: 8px; width: parent.width - 16px; text: text; font-size: 13px; vertical-alignment: center; overflow: elide; }
+                Text { x: Spacing.s; width: parent.width - 2 * Spacing.s; text: text; font-size: Type.body; vertical-alignment: center; overflow: elide; }
                 TouchArea {
                     scroll-event(e) => { accept }
                     // Pressing, not clicking: focus must not leave the field first.
@@ -2091,7 +2104,7 @@ export component MainWindow inherits Window {
             for text[i] in root.history-entries : Rectangle {
                 height: root.row-height;
                 background: i == root.history-highlight ? Pal.accent-weak : transparent;
-                Text { x: 8px; width: parent.width - 16px; text: text; font-family: Fonts.mono; font-size: 12.5px; vertical-alignment: center; overflow: elide; }
+                Text { x: Spacing.s; width: parent.width - 2 * Spacing.s; text: text; font-family: Fonts.mono; font-size: Type.caption; vertical-alignment: center; overflow: elide; }
                 TouchArea {
                     // Pressing, not clicking: focus must not leave the field first.
                     pointer-event(e) => {

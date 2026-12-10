@@ -185,6 +185,9 @@ pub fn preview_content(name: &str, body: &Body, can_open: bool) -> PreviewConten
 }
 
 /// Width of a tile beyond the thumbnail itself (gap between tiles), pixels.
+/// This is the `Spacing.m` token of `ui/pal.slint`, which the tile rows in
+/// `ui/main.slint` use for their gap, left padding and (halved) top and
+/// bottom padding; keep them in step.
 const TILE_GAP_PX: f32 = 12.0;
 /// Height of a tile's name label, pixels.
 const TILE_LABEL_PX: f32 = 36.0;

@@ -6,6 +6,7 @@ mod appearance;
 #[allow(unexpected_cfgs)]
 mod common;
 mod config_watch;
+mod design_tokens;
 mod desktop;
 mod exists;
 mod first_run;

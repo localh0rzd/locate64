@@ -6,6 +6,11 @@
 
 **Status:** ready-for-agent
 
-- [ ] A test (or build-time check) fails on raw px in `spacing`, `padding*` or `font-size` outside `pal.slint`
-- [ ] Main, Settings, First run, Open with, Confirm, Sign-in link and Folder wizard windows all use the tokens
+- [x] A test (or build-time check) fails on raw px in `spacing`, `padding*` or `font-size` outside `pal.slint`
+- [x] Main, Settings, First run, Open with, Confirm, Sign-in link and Folder wizard windows all use the tokens
 - [ ] Hand check (headless gnome-shell): screenshots light and dark, default and minimum size of every touched window; nothing clipped or overlapping
+
+## Comments
+
+- Declared exceptions to the 24 px margin: the Settings banner strip (24 px at the sides, 16 px vertical, because it is empty most of the time) and the Main window's dense full-width bands (toolbar, chips row, notice strip, Action bar, status bar), which keep 12 px side margins.
+- Close-out (orchestrator): tokens applied and the raw-px check in `tests/design_tokens.rs`; two review rounds. The Add a Server fields now sit inside the Servers section, so typed URL / user name / password are rebuilt when leaving and re-entering the Servers category (model state such as the sign-in error survives). Screenshot hand check still pending.

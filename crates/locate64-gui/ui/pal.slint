@@ -28,3 +28,23 @@ export global Pal {
 export global Fonts {
     in-out property <string> mono: "monospace";
 }
+
+// Spacing on a 4 px base: `xs` between tight neighbours, `s` inside a group,
+// `m` from a label to its control, `l` between sections and for window and
+// page margins.
+export global Spacing {
+    out property <length> xs: 4px;
+    out property <length> s: 8px;
+    out property <length> m: 12px;
+    out property <length> l: 24px;
+}
+
+// The type ramp: Caption, Body, Body strong (section headers, semibold),
+// Subtitle (page titles). The Hit list stays a little smaller for density.
+export global Type {
+    out property <length> caption: 12px;
+    out property <length> body: 14px;
+    out property <int> strong-weight: 600;
+    out property <length> subtitle: 20px;
+    out property <length> hit-list: 13px;
+}
