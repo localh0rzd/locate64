@@ -14,6 +14,7 @@ use locate64_core::{
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
@@ -329,6 +330,27 @@ pub trait Transport: Send + Sync {
     }
 }
 
+/// A shared transport: the searcher, the sync services and the update
+/// watchers use one, so a pin set once reaches all of them.
+impl<T: Transport + ?Sized> Transport for Arc<T> {
+    fn send(&self, request: &Request) -> Result<Response, TransportError> {
+        (**self).send(request)
+    }
+
+    fn send_bytes(&self, request: &Request) -> Result<BytesResponse, TransportError> {
+        (**self).send_bytes(request)
+    }
+
+    fn send_streaming(
+        &self,
+        request: &Request,
+        cancel: &CancelSignal,
+        on_line: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<StreamReply, TransportError> {
+        (**self).send_streaming(request, cancel, on_line)
+    }
+}
+
 /// HTTP and HTTPS transport over `reqwest`: blocking for ordinary requests,
 /// async (on a runtime of its own per call) for streams, so that they can be
 /// aborted.
@@ -341,7 +363,7 @@ pub trait Transport: Send + Sync {
 pub struct HttpTransport {
     /// The pin of each Server's origin (`https://host:port`), for requests
     /// that carry none of their own.
-    pins: HashMap<String, Fingerprint>,
+    pins: RwLock<HashMap<String, Fingerprint>>,
     /// One pair of clients per trust (no pin, or one pin).
     clients: Mutex<HashMap<Option<Fingerprint>, Arc<Clients>>>,
 }
@@ -356,7 +378,7 @@ struct Clients {
 impl HttpTransport {
     pub fn new() -> HttpTransport {
         HttpTransport {
-            pins: HashMap::new(),
+            pins: RwLock::new(HashMap::new()),
             clients: Mutex::new(HashMap::new()),
         }
     }
@@ -373,24 +395,30 @@ impl HttpTransport {
 
     /// Pins the Servers at these URLs: their requests that carry no pin of
     /// their own are sent trusting exactly that certificate.
-    pub fn with_pins(
-        mut self,
-        pins: impl IntoIterator<Item = (String, Fingerprint)>,
-    ) -> HttpTransport {
-        for (url, pin) in pins {
-            if let Some(origin) = origin_of(&url) {
-                self.pins.insert(origin, pin);
-            }
-        }
+    pub fn with_pins(self, pins: impl IntoIterator<Item = (String, Fingerprint)>) -> HttpTransport {
+        self.set_pins(pins);
         self
+    }
+
+    /// The pins are exactly these from the next request on (a Server signed
+    /// in to, removed, or pinned to another certificate).
+    pub fn set_pins(&self, pins: impl IntoIterator<Item = (String, Fingerprint)>) {
+        let pins: HashMap<String, Fingerprint> = pins
+            .into_iter()
+            .filter_map(|(url, pin)| Some((origin_of(&url)?, pin)))
+            .collect();
+        *self.pins.write().unwrap() = pins;
     }
 
     /// The pin to trust for `request`: its own, else its origin's.
     fn pin_for(&self, request: &Request) -> Option<Fingerprint> {
-        request
-            .pin
-            .clone()
-            .or_else(|| self.pins.get(&origin_of(&request.url)?).cloned())
+        request.pin.clone().or_else(|| {
+            self.pins
+                .read()
+                .unwrap()
+                .get(&origin_of(&request.url)?)
+                .cloned()
+        })
     }
 
     fn clients_for(&self, request: &Request) -> Result<Arc<Clients>, TransportError> {
@@ -659,16 +687,41 @@ pub trait TokenStore {
     fn token(&self, url: &str, storage: TokenStorage) -> Option<String>;
 }
 
+/// One kept connection: the Server, the token it is reached with and the User.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptConnection {
+    pub url: String,
+    pub token: String,
+    pub username: String,
+}
+
+/// Which connection answered: a new sign-in is another one.
+#[derive(Clone)]
+pub struct ConnId(Arc<Conn>);
+
+impl std::fmt::Debug for ConnId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ConnId({})", self.0.url)
+    }
+}
+
 struct Conn {
     url: String,
+    /// The User signed in (the config's `username`).
+    username: String,
     /// The API token; `None` for a guest Server (no token, no account).
     token: Option<String>,
     /// The Server did not answer (or failed with a 5xx) when it was
-    /// discovered: only its Synced Databases are known.
-    unreachable: bool,
+    /// discovered: only its Synced Databases are known, until a read of its
+    /// Databases succeeds.
+    unreachable: AtomicBool,
 }
 
 impl Conn {
+    fn is_unreachable(&self) -> bool {
+        self.unreachable.load(Ordering::SeqCst)
+    }
+
     fn is_guest(&self) -> bool {
         self.token.is_none()
     }
@@ -682,7 +735,7 @@ impl Conn {
 #[derive(Clone)]
 struct ServerSource {
     id: SourceId,
-    conn: usize,
+    conn: Arc<Conn>,
     database: String,
     /// Marked for syncing in the config, and the Server is not the Guest's.
     synced: bool,
@@ -804,10 +857,104 @@ pub enum ThumbnailAnswer {
     Unreachable,
 }
 
+/// What `ServerSearcher::apply_config` changed.
+#[derive(Debug, Default)]
+pub struct ServersChange {
+    /// The normal URLs of the Servers that are kept no more.
+    pub removed: Vec<String>,
+    /// The Servers asked again (new, or signed in with another token), with
+    /// their Databases.
+    pub listed: Vec<ListedServer>,
+    /// Which Sources of those are unreachable.
+    pub unreachable: Vec<SearchWindowEvent>,
+}
+
+/// One Server's Databases, as listed.
+#[derive(Debug)]
+pub struct ListedServer {
+    /// The Server's normal URL.
+    pub server: String,
+    /// The connection is the Guest's.
+    pub guest: bool,
+    pub databases: Vec<ListedDatabase>,
+}
+
+/// The token to send for `def`: `Some(None)` for a guest Server, `None` when
+/// a signed-in Server's token is not found.
+fn token_of(def: &locate64_core::ServerDef, tokens: &dyn TokenStore) -> Option<Option<String>> {
+    // A guest Server has no token, and none is looked up: one left over from
+    // an earlier sign-in is not the Guest's.
+    if def.guest {
+        return Some(None);
+    }
+    def.token_id
+        .and_then(|_| tokens.token(&def.url, def.token_storage))
+        .map(Some)
+}
+
+/// Asks the Server of `def` which Databases its User sees. `None` for a
+/// Server that is not kept: no token or a refusal.
+fn connect(
+    def: &locate64_core::ServerDef,
+    tokens: &dyn TokenStore,
+    transport: &dyn Transport,
+) -> Option<(Arc<Conn>, Vec<ServerSource>)> {
+    let token = token_of(def, tokens)?;
+    let request = Request::new(
+        Method::Get,
+        endpoint(&def.url, "/api/v1/databases"),
+        DISCOVERY_TIMEOUT,
+    )
+    .bearer(token.as_deref().unwrap_or(""));
+    let listed = match transport.send(&request) {
+        // a 200 that is no list (a captive portal) is no answer
+        Ok(Response {
+            status: 200, body, ..
+        }) if body.is_array() => Some(body),
+        Ok(Response { status, .. }) if status < 500 && status != 200 => return None,
+        // No answer, a 5xx or a broken body: the Server is down for now.
+        _ => None,
+    };
+    let unreachable = listed.is_none();
+    // a guest Server has no account, so no Synced indexes either
+    let synced: &[_] = if def.guest { &[] } else { &def.synced };
+    // down with nothing marked: kept with no Sources, so it is asked again
+    // (`refresh_databases`) and lists its Databases once it answers
+    let conn = Arc::new(Conn {
+        url: def.url.clone(),
+        username: def.username.clone(),
+        token,
+        unreachable: AtomicBool::new(unreachable),
+    });
+    let names = match &listed {
+        None => synced.iter().map(|d| d.database.as_str()).collect(),
+        Some(body) => body
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|db| db["name"].as_str())
+            .collect::<Vec<_>>(),
+    };
+    let sources = names
+        .into_iter()
+        .map(|name| ServerSource {
+            id: server_source_id(&def.url, name),
+            conn: conn.clone(),
+            database: name.to_string(),
+            synced: synced.iter().any(|d| d.database == name),
+        })
+        .collect();
+    Some((conn, sources))
+}
+
 /// Searches the Databases of the configured Servers.
 pub struct ServerSearcher {
     transport: Box<dyn Transport>,
-    conns: Vec<Conn>,
+    /// The kept Servers in config order; changes with the config
+    /// ([`ServerSearcher::apply_config`]).
+    conns: RwLock<Vec<Arc<Conn>>>,
+    /// One `apply_config` at a time.
+    applying: Mutex<()>,
     /// Changes when the Server says its Databases changed.
     sources: RwLock<Vec<ServerSource>>,
     /// The highest cancelled search counter per Source: counters only grow,
@@ -842,69 +989,101 @@ impl ServerSearcher {
         let mut conns = Vec::new();
         let mut sources = Vec::new();
         for def in config.servers() {
-            // A guest Server has no token, and none is looked up: one left
-            // over from an earlier sign-in is not the Guest's.
-            let token = if def.guest {
-                None
-            } else if let Some(token) = def
-                .token_id
-                .and_then(|_| tokens.token(&def.url, def.token_storage))
-            {
-                Some(token)
-            } else {
-                continue;
-            };
-            let request = Request::new(
-                Method::Get,
-                endpoint(&def.url, "/api/v1/databases"),
-                DISCOVERY_TIMEOUT,
-            )
-            .bearer(token.as_deref().unwrap_or(""));
-            let listed = match transport.send(&request) {
-                // a 200 that is no list (a captive portal) is no answer
-                Ok(Response {
-                    status: 200, body, ..
-                }) if body.is_array() => Some(body),
-                Ok(Response { status, .. }) if status < 500 && status != 200 => continue,
-                // No answer, a 5xx or a broken body: the Server is down for now.
-                _ => None,
-            };
-            let unreachable = listed.is_none();
-            // a guest Server has no account, so no Synced indexes either
-            let synced: &[_] = if def.guest { &[] } else { &def.synced };
-            if unreachable && synced.is_empty() {
-                continue;
-            }
-            let conn = conns.len();
-            conns.push(Conn {
-                url: def.url.clone(),
-                token,
-                unreachable,
-            });
-            let names = match &listed {
-                None => synced.iter().map(|d| d.database.as_str()).collect(),
-                Some(body) => body
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|db| db["name"].as_str())
-                    .collect::<Vec<_>>(),
-            };
-            for name in names {
-                sources.push(ServerSource {
-                    id: server_source_id(&def.url, name),
-                    conn,
-                    database: name.to_string(),
-                    synced: synced.iter().any(|d| d.database == name),
-                });
+            if let Some((conn, found)) = connect(def, tokens, transport.as_ref()) {
+                conns.push(conn);
+                sources.extend(found);
             }
         }
         ServerSearcher {
             transport,
-            conns,
+            conns: RwLock::new(conns),
+            applying: Mutex::new(()),
             sources: RwLock::new(sources),
             cancelled: Mutex::new(HashMap::new()),
             running: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The Servers of `config` are the ones kept now (a Server signed in to or
+    /// removed, a new token): a Server already kept with the same token stays
+    /// as it is, a new or re-signed-in one is asked for its Databases (this
+    /// blocks for the answer), a gone one is dropped with its Sources.
+    pub fn apply_config(&self, config: &Config, tokens: &dyn TokenStore) -> ServersChange {
+        let _one_at_a_time = self.applying.lock().unwrap();
+        let before: Vec<Arc<Conn>> = self.conns.read().unwrap().clone();
+        let mut conns: Vec<Arc<Conn>> = Vec::new();
+        let mut found: Vec<ServerSource> = Vec::new();
+        let mut listed = Vec::new();
+        let mut unreachable = Vec::new();
+        for def in config.servers() {
+            let wanted = normal_url(&def.url);
+            let kept = before.iter().find(|c| normal_url(&c.url) == wanted);
+            if let Some(kept) = kept
+                && let Some(token) = token_of(def, tokens)
+                && token == kept.token
+                // another User with the same token is another account
+                && def.username == kept.username
+            {
+                conns.push(kept.clone());
+                continue;
+            }
+            let Some((conn, sources)) = connect(def, tokens, self.transport.as_ref()) else {
+                continue;
+            };
+            if conn.is_unreachable() {
+                unreachable.extend(sources.iter().map(|s| {
+                    SearchWindowEvent::SourceHealthChanged {
+                        source: s.id.clone(),
+                        health: SourceHealth::Unreachable,
+                    }
+                }));
+            }
+            listed.push(ListedServer {
+                server: wanted,
+                guest: conn.is_guest(),
+                databases: sources
+                    .iter()
+                    .map(|s| ListedDatabase {
+                        id: s.id.clone(),
+                        display_name: s.database.clone(),
+                    })
+                    .collect(),
+            });
+            found.extend(sources);
+            conns.push(conn);
+        }
+        let removed: Vec<String> = before
+            .iter()
+            .map(|c| normal_url(&c.url))
+            .filter(|url| !conns.iter().any(|c| normal_url(&c.url) == *url))
+            .collect();
+        // swap both lists together: readers take `conns` first, then `sources`
+        let mut conns_now = self.conns.write().unwrap();
+        let mut sources = self.sources.write().unwrap();
+        let mut ordered = Vec::new();
+        for conn in &conns {
+            let fresh: Vec<ServerSource> = found
+                .iter()
+                .filter(|s| Arc::ptr_eq(&s.conn, conn))
+                .cloned()
+                .collect();
+            if fresh.is_empty() {
+                ordered.extend(
+                    sources
+                        .iter()
+                        .filter(|s| Arc::ptr_eq(&s.conn, conn))
+                        .cloned(),
+                );
+            } else {
+                ordered.extend(fresh);
+            }
+        }
+        *sources = ordered;
+        *conns_now = conns;
+        ServersChange {
+            removed,
+            listed,
+            unreachable,
         }
     }
 
@@ -914,11 +1093,13 @@ impl ServerSearcher {
     /// not kept or does not give a list; the Sources stay as they were then.
     pub fn refresh_databases(&self, server: &str) -> Option<(bool, Vec<ListedDatabase>)> {
         let wanted = normal_url(server);
-        let idx = self
+        let conn = self
             .conns
+            .read()
+            .unwrap()
             .iter()
-            .position(|c| normal_url(&c.url) == wanted)?;
-        let conn = &self.conns[idx];
+            .find(|c| normal_url(&c.url) == wanted)?
+            .clone();
         let request = Request::new(
             Method::Get,
             endpoint(&conn.url, "/api/v1/databases"),
@@ -935,13 +1116,24 @@ impl ServerSearcher {
             .iter()
             .filter_map(|db| db["name"].as_str().map(str::to_string))
             .collect();
+        // `conns` before `sources`, as `apply_config` takes them
+        let conns = self.conns.read().unwrap();
+        // a Server that was removed while this asked is not listed again
+        if !conns.iter().any(|c| Arc::ptr_eq(c, &conn)) {
+            return None;
+        }
         let mut sources = self.sources.write().unwrap();
         let synced: HashSet<String> = sources
             .iter()
-            .filter(|s| s.conn == idx && s.synced)
+            .filter(|s| Arc::ptr_eq(&s.conn, &conn) && s.synced)
             .map(|s| s.database.clone())
             .collect();
-        sources.retain(|s| s.conn != idx);
+        let at = sources
+            .iter()
+            .position(|s| Arc::ptr_eq(&s.conn, &conn))
+            .unwrap_or(sources.len());
+        sources.retain(|s| !Arc::ptr_eq(&s.conn, &conn));
+        let mut fresh = Vec::new();
         let mut listed = Vec::new();
         for name in names {
             let id = server_source_id(&conn.url, &name);
@@ -949,13 +1141,16 @@ impl ServerSearcher {
                 id: id.clone(),
                 display_name: name.clone(),
             });
-            sources.push(ServerSource {
+            fresh.push(ServerSource {
                 id,
-                conn: idx,
+                conn: conn.clone(),
                 synced: synced.contains(&name),
                 database: name,
             });
         }
+        sources.splice(at..at, fresh);
+        // it answered: no longer only its Synced Databases are known
+        conn.unreachable.store(false, Ordering::SeqCst);
         Some((conn.is_guest(), listed))
     }
 
@@ -963,8 +1158,10 @@ impl ServerSearcher {
     pub fn is_unreachable(&self, url: &str) -> bool {
         let wanted = normal_url(url);
         self.conns
+            .read()
+            .unwrap()
             .iter()
-            .any(|c| c.unreachable && normal_url(&c.url) == wanted)
+            .any(|c| c.is_unreachable() && normal_url(&c.url) == wanted)
     }
 
     /// Tells the model which Sources are unreachable, before any search.
@@ -973,7 +1170,7 @@ impl ServerSearcher {
             .read()
             .unwrap()
             .iter()
-            .filter(|s| self.conns[s.conn].unreachable)
+            .filter(|s| s.conn.is_unreachable())
             .map(|s| SearchWindowEvent::SourceHealthChanged {
                 source: s.id.clone(),
                 health: SourceHealth::Unreachable,
@@ -988,7 +1185,7 @@ impl ServerSearcher {
             .unwrap()
             .iter()
             .map(|s| {
-                let conn = &self.conns[s.conn];
+                let conn = &s.conn;
                 let source =
                     Source::server(s.id.as_str(), normal_url(&conn.url), s.database.as_str());
                 let source = if s.synced {
@@ -1010,7 +1207,7 @@ impl ServerSearcher {
     pub fn content(&self, source: &SourceId) -> Option<ServerContent<'_>> {
         let sources = self.sources.read().unwrap();
         let s = sources.iter().find(|s| &s.id == source)?;
-        let conn = &self.conns[s.conn];
+        let conn = &s.conn;
         Some(ServerContent::new(
             self.transport.as_ref(),
             &conn.url,
@@ -1022,11 +1219,29 @@ impl ServerSearcher {
     /// Every kept Server with the token to send (empty for a guest Server: no
     /// `Authorization` header), for the Update watchers. The event stream
     /// takes the Guest too; Export sync leaves guest Servers out itself.
-    pub fn connections(&self) -> Vec<(String, String)> {
+    pub fn connections(&self) -> Vec<KeptConnection> {
         self.conns
+            .read()
+            .unwrap()
             .iter()
-            .map(|c| (c.url.clone(), c.bearer().to_string()))
+            .map(|c| KeptConnection {
+                url: c.url.clone(),
+                token: c.bearer().to_string(),
+                username: c.username.clone(),
+            })
             .collect()
+    }
+
+    /// Whether `id` is still a kept, signed-in (not Guest) connection: an
+    /// answer got through it is of the account that is signed in now.
+    pub fn keeps_account(&self, id: &ConnId) -> bool {
+        !id.0.is_guest()
+            && self
+                .conns
+                .read()
+                .unwrap()
+                .iter()
+                .any(|c| Arc::ptr_eq(c, &id.0))
     }
 
     /// Each Server Source's Server (normal URL) and Database name.
@@ -1035,12 +1250,7 @@ impl ServerSearcher {
             .read()
             .unwrap()
             .iter()
-            .map(|s| {
-                (
-                    s.id.clone(),
-                    (normal_url(&self.conns[s.conn].url), s.database.clone()),
-                )
-            })
+            .map(|s| (s.id.clone(), (normal_url(&s.conn.url), s.database.clone())))
             .collect()
     }
 
@@ -1049,6 +1259,8 @@ impl ServerSearcher {
     /// is not among them.
     pub fn server_urls(&self) -> Vec<String> {
         self.conns
+            .read()
+            .unwrap()
             .iter()
             .filter(|c| !c.is_guest())
             .map(|c| normal_url(&c.url))
@@ -1057,17 +1269,29 @@ impl ServerSearcher {
 
     /// The signed-in Server at `server`; a guest Server has no account and is
     /// not one.
-    fn conn_for(&self, server: &str) -> Result<&Conn, String> {
+    fn conn_for(&self, server: &str) -> Result<Arc<Conn>, String> {
         let wanted = normal_url(server);
         self.conns
+            .read()
+            .unwrap()
             .iter()
             .find(|c| !c.is_guest() && normal_url(&c.url) == wanted)
+            .cloned()
             .ok_or_else(|| format!("not signed in to {server}"))
     }
 
     /// The Saved searches of the User's account on `server`, and how many
     /// entries were skipped for lacking an id or a name.
     pub fn saved_searches(&self, server: &str) -> Result<(Vec<SavedSearch>, u64), String> {
+        self.saved_searches_of(server)
+            .map(|(found, skipped, _)| (found, skipped))
+    }
+
+    /// `saved_searches`, with the connection that answered.
+    pub fn saved_searches_of(
+        &self,
+        server: &str,
+    ) -> Result<(Vec<SavedSearch>, u64, ConnId), String> {
         let conn = self.conn_for(server)?;
         let request = Request::new(
             Method::Get,
@@ -1095,7 +1319,7 @@ impl ServerSearcher {
             })
             .collect();
         let skipped = (items.len() - found.len()) as u64;
-        Ok((found, skipped))
+        Ok((found, skipped, ConnId(conn)))
     }
 
     /// Stores an account Saved search: created (`POST`) when it has no id,
@@ -1252,7 +1476,7 @@ impl ServerSearcher {
         else {
             return;
         };
-        let conn = &self.conns[s.conn];
+        let conn = &s.conn;
         let page_event = |offset: u64, hits: Vec<Hit>, total: u64, capped: bool| {
             SearchWindowEvent::ServerPageReceived {
                 generation,

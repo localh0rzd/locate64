@@ -560,3 +560,21 @@ fn a_query_with_a_line_break_is_not_written_as_several_entries() {
     settle(&mut w, &s);
     assert_eq!(history.load(), ["three"]);
 }
+
+#[test]
+fn an_account_load_names_its_connection_and_a_local_one_or_a_failure_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = storage(dir.path(), true);
+    let account = StorageJob::LoadSavedSearches(SavedSearchStore::Account { server: URL.into() });
+    let (events, origin) = s.execute_with_origin(account);
+    assert_eq!(events.len(), 1);
+    assert!(origin.is_some());
+    let (_, origin) = s.execute_with_origin(StorageJob::LoadSavedSearches(SavedSearchStore::Local));
+    assert!(origin.is_none());
+    let gone = StorageJob::LoadSavedSearches(SavedSearchStore::Account {
+        server: "http://gone.test".into(),
+    });
+    let (events, origin) = s.execute_with_origin(gone);
+    assert!(events.is_empty());
+    assert!(origin.is_none());
+}

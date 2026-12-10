@@ -1404,6 +1404,37 @@ mod coordinator {
     }
 
     #[test]
+    fn a_retired_coordinators_sync_in_flight_leaves_its_replacement_alone() {
+        let mut f = Fixture::new();
+        f.service(true, true).start_up();
+        f.w.update_to(tree(&["/r/pub/file-new.dat"]), 2);
+        let old = f.service(true, false);
+        f.spy.close_gate();
+        let held = f.spy.held.load(Ordering::SeqCst);
+        old.index_updated("main");
+        crate::support::until("the sync holds a Chunk request", || {
+            f.spy.held.load(Ordering::SeqCst) > held
+        });
+        // signed in again: the old one is retired, a new one takes over
+        old.retire();
+        let new = f.service(true, true);
+        new.load_stored_indexes();
+        assert!(!f.fallback_hits("file-00042").is_empty());
+        f.events.lock().unwrap().clear();
+        f.spy.open_gate();
+        crate::support::until("the old sync ended", || !old.is_running("main"));
+        assert!(
+            !f.fallback_hits("file-00042").is_empty(),
+            "the replacement keeps its index"
+        );
+        assert!(
+            f.fallback_hits("file-new").is_empty(),
+            "nothing was swapped in"
+        );
+        assert_eq!(f.events(), [], "the retired one announces nothing");
+    }
+
+    #[test]
     fn withdrawn_access_also_removes_the_fallback_index() {
         let f = Fixture::new();
         f.service(true, true).start_up();
@@ -1453,7 +1484,7 @@ mod coordinator {
     };
     use locate64_core::{Config, TokenStorage};
     use locate64_gui::server::ServerSearcher;
-    use locate64_gui::sync_host::{SyncStart, start_sync_services};
+    use locate64_gui::sync_host::{SyncStart, follow_servers, start_sync_services};
 
     struct AliceToken(String);
     impl locate64_gui::server::TokenStore for AliceToken {
@@ -1596,6 +1627,160 @@ mod coordinator {
             .iter()
             .map(|r| r.hit.published_path().to_string())
             .collect()
+    }
+
+    /// `follow_servers` for `config` against what `start` kept.
+    fn follow(
+        f: &Fixture,
+        start: &Start,
+        config: &Config,
+        servers: &ServerSearcher,
+        current: &[Arc<SyncService>],
+    ) -> Vec<Arc<SyncService>> {
+        let sink = start.events.clone();
+        follow_servers(
+            &SyncStart {
+                config,
+                servers,
+                searcher: &start.searcher,
+                storage: &SyncedStorage::new(f._cache.path()),
+                transport: f.spy.clone(),
+                sink: Arc::new(move |event| sink.lock().unwrap().push(event)),
+                clock: Some(Arc::new(|| 1_000)),
+                runner: Some(Arc::new(|job| job())),
+            },
+            current,
+        )
+    }
+
+    #[test]
+    fn a_server_signed_in_with_nothing_marked_gets_its_sync_service_at_the_first_mark() {
+        let f = Fixture::new();
+        let base = f.w.base();
+        let unmarked = Config::parse(&format!(
+            "[servers.'{base}']\nusername = 'alice'\ntoken_id = 1\ntoken_storage = 'file'\n"
+        ))
+        .unwrap();
+        let start = start_with(&f, unmarked, 1_000);
+        assert!(start.services.is_empty());
+        assert_eq!(f.stored_version(), None);
+
+        let marked = Config::parse(&config_text(&[&base])).unwrap();
+        let services = follow(&f, &start, &marked, &start.servers, &start.services);
+        assert_eq!(services.len(), 1);
+        // marked "sync automatically": it synced at once
+        assert_eq!(f.stored_version(), Some(1));
+        // asked again with the same config, the service stays
+        let again = follow(&f, &start, &marked, &start.servers, &services);
+        assert_eq!(again.len(), 1);
+        assert!(Arc::ptr_eq(&again[0], &services[0]));
+    }
+
+    #[test]
+    fn a_sync_in_flight_across_a_sign_in_again_leaves_the_replacements_index_and_events_alone() {
+        let mut f = Fixture::new();
+        let base = f.w.base();
+        let start = fresh_start(&f, &[&base], 1_000);
+        assert_eq!(f.stored_version(), Some(1));
+        let source = id(&f);
+        let hits = |start: &Start, query: &str| -> usize {
+            start
+                .searcher
+                .run(1, &source, &Query::parse(query).unwrap(), Order::Ranked)
+                .into_iter()
+                .map(|e| match e {
+                    Ev::LocalHitsReceived { hits, .. } => hits.len(),
+                    _ => 0,
+                })
+                .sum()
+        };
+        assert!(hits(&start, "file-00042") > 0);
+        f.w.update_to(tree(&["/r/pub/file-new.dat"]), 2);
+        let old = start.services[0].clone();
+        f.spy.close_gate();
+        let held = f.spy.held.load(Ordering::SeqCst);
+        let running = {
+            let old = old.clone();
+            std::thread::spawn(move || old.index_updated("main"))
+        };
+        crate::support::until("the sync holds a Chunk request", || {
+            f.spy.held.load(Ordering::SeqCst) > held
+        });
+        // signed in again with another token; not synced automatically now
+        let token = crate::support::sign_in_token(&base, "alice", "apw");
+        let config =
+            Config::parse(&config_text(&[&base]).replace("automatic = true", "automatic = false"))
+                .unwrap();
+        let servers =
+            ServerSearcher::discover(&config, &AliceToken(token), Box::new(HttpTransport::new()));
+        let services = follow(&f, &start, &config, &servers, &start.services);
+        assert_eq!(services.len(), 1);
+        assert!(!Arc::ptr_eq(&services[0], &old));
+        assert!(
+            hits(&start, "file-00042") > 0,
+            "the replacement attached the index"
+        );
+        start.events.lock().unwrap().clear();
+        f.spy.open_gate();
+        running.join().unwrap();
+        assert!(
+            hits(&start, "file-00042") > 0,
+            "the replacement keeps its index"
+        );
+        assert_eq!(hits(&start, "file-new"), 0, "nothing was swapped in");
+        assert_eq!(f.stored_version(), Some(1), "the retired one wrote nothing");
+        assert_eq!(*start.events.lock().unwrap(), []);
+    }
+
+    #[test]
+    fn a_server_signed_in_as_another_user_waits_for_its_probe_before_it_gets_a_coordinator() {
+        let f = Fixture::new();
+        let base = f.w.base();
+        let unmarked = Config::parse(&format!(
+            "[servers.'{base}']\nusername = 'alice'\ntoken_id = 1\ntoken_storage = 'file'\n"
+        ))
+        .unwrap();
+        let start = start_with(&f, unmarked, 1_000);
+        // the config now says bob, marked; the kept connection is still alice's
+        let bob =
+            Config::parse(&config_text(&[&base]).replace("username = 'alice'", "username = 'bob'"))
+                .unwrap();
+        let services = follow(&f, &start, &bob, &start.servers, &start.services);
+        assert!(
+            services.is_empty(),
+            "no coordinator with alice's token for bob"
+        );
+        assert_eq!(f.stored_version(), None);
+    }
+
+    #[test]
+    fn a_server_removed_after_start_up_loses_its_sync_service() {
+        let f = Fixture::new();
+        let base = f.w.base();
+        let config = Config::parse(&config_text(&[&base])).unwrap();
+        let start = start_with(&f, config, 1_000);
+        assert_eq!(start.services.len(), 1);
+        start.events.lock().unwrap().clear();
+        // the Server is signed out: none is kept, no service stays
+        let none = Config::parse("").unwrap();
+        let servers = ServerSearcher::discover(
+            &none,
+            &AliceToken(f.w.alice.clone()),
+            Box::new(HttpTransport::new()),
+        );
+        let services = follow(&f, &start, &none, &servers, &start.services);
+        assert!(services.is_empty());
+        // its Databases are no longer marked: it let go of them
+        assert!(
+            start
+                .events
+                .lock()
+                .unwrap()
+                .contains(&Ev::LastSyncedChanged {
+                    source: server_source_id(&base, "main"),
+                    age_secs: None,
+                })
+        );
     }
 
     #[test]

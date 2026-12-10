@@ -22,6 +22,7 @@ use locate64_core::{
 };
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Where the search windows' models hear about syncs.
@@ -29,6 +30,58 @@ pub type EventSink = Box<dyn Fn(SearchWindowEvent) + Send + Sync>;
 
 /// Starts a job on a thread of its own.
 pub type Runner = Arc<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
+
+/// The transport of a sync coordinator that can be retired: once it is, every
+/// request fails, so a transfer that is still running stops before it writes.
+struct Retirable {
+    inner: Arc<dyn Transport>,
+    retired: Arc<AtomicBool>,
+}
+
+impl Retirable {
+    fn check(&self) -> Result<(), crate::server::TransportError> {
+        if self.retired.load(Ordering::SeqCst) {
+            Err("retired".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Transport for Retirable {
+    fn send(
+        &self,
+        request: &crate::server::Request,
+    ) -> Result<crate::server::Response, crate::server::TransportError> {
+        self.check()?;
+        let reply = self.inner.send(request);
+        self.check()?;
+        reply
+    }
+
+    fn send_bytes(
+        &self,
+        request: &crate::server::Request,
+    ) -> Result<crate::server::BytesResponse, crate::server::TransportError> {
+        self.check()?;
+        let reply = self.inner.send_bytes(request);
+        // retired while it was answered: the sync ends before it writes
+        self.check()?;
+        reply
+    }
+
+    fn send_streaming(
+        &self,
+        request: &crate::server::Request,
+        cancel: &crate::server::CancelSignal,
+        on_line: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<crate::server::StreamReply, crate::server::TransportError> {
+        self.check()?;
+        let reply = self.inner.send_streaming(request, cancel, on_line);
+        self.check()?;
+        reply
+    }
+}
 
 /// What is stored of one Database's Synced index.
 struct Stored {
@@ -53,6 +106,10 @@ pub struct SyncService {
     /// them (and nothing of theirs is searched) until the config marks them
     /// again.
     blocked: Mutex<BTreeSet<String>>,
+    /// The Server was removed or signed in again: another sync coordinator
+    /// took over its Synced indexes. A retired one never installs, detaches,
+    /// writes or announces anything.
+    retired: Arc<AtomicBool>,
 }
 
 impl SyncService {
@@ -66,6 +123,11 @@ impl SyncService {
         transport: Arc<dyn Transport>,
         sink: EventSink,
     ) -> Arc<SyncService> {
+        let retired = Arc::new(AtomicBool::new(false));
+        let transport: Arc<dyn Transport> = Arc::new(Retirable {
+            inner: transport,
+            retired: retired.clone(),
+        });
         Arc::new(SyncService {
             coordinator: Mutex::new(SyncCoordinator::new(
                 databases.iter().map(|d| (d.database.clone(), d.automatic)),
@@ -82,6 +144,7 @@ impl SyncService {
             clock: Arc::new(unix_now),
             searcher: None,
             blocked: Mutex::default(),
+            retired,
         })
     }
 
@@ -111,6 +174,19 @@ impl SyncService {
             .unwrap_or_else(|_| panic!("a service is configured before it is shared"));
         change(&mut service);
         Arc::new(service)
+    }
+
+    /// Lets go of the Synced indexes and ends for good: a sync still running
+    /// stops at its next request, and whatever it ends with is dropped.
+    pub fn retire(self: &Arc<Self>) {
+        // first: a settle that checks after this never touches the indexes
+        // the replacement attaches
+        self.retired.store(true, Ordering::SeqCst);
+        self.set_synced(Vec::new());
+    }
+
+    fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
     }
 
     /// Whether a sync of `database` runs.
@@ -156,8 +232,14 @@ impl SyncService {
     /// lock, so `set_synced` cannot land between them. The index is read
     /// before the lock is taken.
     fn settle_attachment(&self, database: &str, announce: impl FnOnce(bool)) -> bool {
+        if self.is_retired() {
+            return false;
+        }
         let stored = self.load_stored(database);
         let databases = self.databases.lock().unwrap();
+        if self.is_retired() {
+            return false;
+        }
         let marked = databases.iter().any(|d| d.database == database);
         if marked {
             self.install(database, &stored);
@@ -181,6 +263,11 @@ impl SyncService {
     /// Whether this serves `username`'s Synced indexes.
     pub fn is_user(&self, username: &str) -> bool {
         self.username == username
+    }
+
+    /// Whether this reaches its Server with `token`.
+    fn has_token(&self, token: &str) -> bool {
+        self.link.token == token
     }
 
     /// Whether this serves the Server at `url` (any spelling).
@@ -381,6 +468,10 @@ impl SyncService {
     /// during the sync. Blocks.
     fn run(&self, database: &str) {
         loop {
+            if self.is_retired() {
+                self.coordinator.lock().unwrap().failed(database);
+                return;
+            }
             // deleted while this waited to run (or to run once more)
             if self.is_blocked(database) {
                 self.end_blocked(database);
@@ -397,9 +488,11 @@ impl SyncService {
             // a panic ends the sync as a failure, not as one that never ends
             let ok =
                 catch_unwind(AssertUnwindSafe(|| self.sync_once(database))).unwrap_or_else(|_| {
-                    (self.sink)(SearchWindowEvent::SyncFailed {
-                        source: server_source_id(&self.link.url, database),
-                    });
+                    if !self.is_retired() {
+                        (self.sink)(SearchWindowEvent::SyncFailed {
+                            source: server_source_id(&self.link.url, database),
+                        });
+                    }
                     false
                 });
             if self.is_blocked(database) {
@@ -422,6 +515,10 @@ impl SyncService {
     /// The Synced index of `database` was deleted: nothing of it stays, and
     /// the run ends as a failure of the coordinator's.
     fn end_blocked(&self, database: &str) {
+        if self.is_retired() {
+            self.coordinator.lock().unwrap().failed(database);
+            return;
+        }
         // the searcher lets go first: a mapped file cannot be deleted on Windows
         self.detach(database);
         if let Err(e) = self.storage.forget(&self.username, database) {
@@ -436,7 +533,11 @@ impl SyncService {
 
     fn sync_once(&self, database: &str) -> bool {
         let source = server_source_id(&self.link.url, database);
-        let say = |event| (self.sink)(event);
+        let say = |event| {
+            if !self.is_retired() {
+                (self.sink)(event)
+            }
+        };
         let progress_event = |percent| SearchWindowEvent::SyncProgressChanged {
             source: source.clone(),
             percent,
@@ -452,6 +553,9 @@ impl SyncService {
             .iter()
             .find(|d| d.database == database)
             .cloned();
+        if self.is_retired() {
+            return false;
+        }
         say(progress_event(Some(0)));
         let mut percent = SyncProgress::new();
         // the row already shows 0 %
@@ -492,17 +596,17 @@ impl SyncService {
     }
 }
 
-static SERVICES: std::sync::OnceLock<Arc<Vec<Arc<SyncService>>>> = std::sync::OnceLock::new();
+static SERVICES: Mutex<Option<Arc<Vec<Arc<SyncService>>>>> = Mutex::new(None);
 
 /// Makes `services` the ones the settings window's host tells about deleted
-/// Synced indexes.
+/// Synced indexes; the next call replaces them (Servers come and go).
 pub fn install(services: Arc<Vec<Arc<SyncService>>>) {
-    let _ = SERVICES.set(services);
+    *SERVICES.lock().unwrap() = Some(services);
 }
 
 /// The installed services (none before `install`).
 pub fn services() -> Arc<Vec<Arc<SyncService>>> {
-    SERVICES.get().cloned().unwrap_or_default()
+    SERVICES.lock().unwrap().clone().unwrap_or_default()
 }
 
 /// "Sync now" on the row of `source`: the service of its Server syncs the
@@ -549,18 +653,57 @@ pub struct SyncStart<'a> {
 /// a Server that answered sync now (export-sync/09, 13); an unreachable one
 /// syncs when it announces "Index updated" or on demand.
 pub fn start_sync_services(start: SyncStart<'_>) -> Vec<Arc<SyncService>> {
-    let mut services = Vec::new();
-    for (url, token) in start.servers.connections() {
+    follow_servers(&start, &[])
+}
+
+/// The services there should be now (the config or the kept Servers changed):
+/// a service whose Server is still kept with the same account and token stays
+/// as it is, one whose Server is gone or signed in again lets go of its
+/// Synced indexes, and a Server with Databases marked for syncing and no
+/// service gets one (as at start-up). The marks of the staying ones are
+/// `SyncService::set_synced`'s.
+pub fn follow_servers(
+    start: &SyncStart<'_>,
+    current: &[Arc<SyncService>],
+) -> Vec<Arc<SyncService>> {
+    let mut kept: Vec<Arc<SyncService>> = Vec::new();
+    let mut wanted = Vec::new();
+    for kept_conn in start.servers.connections() {
+        let (url, token) = (kept_conn.url, kept_conn.token);
         let Some(def) = start
             .config
             .servers()
             .iter()
             .find(|d| normal_url(&d.url) == normal_url(&url))
             // the Guest has no account, so no Export sync even for a hand-edited entry
-            .filter(|d| !d.guest && !d.synced.is_empty())
+            .filter(|d| !d.guest)
         else {
             continue;
         };
+        // signed in as another User while that probe is still to land: the
+        // kept connection (and its token) is the old User's, so wait for it
+        if def.username != kept_conn.username {
+            continue;
+        }
+        match current
+            .iter()
+            .find(|s| s.serves(&url) && s.is_user(&def.username) && s.has_token(&token))
+        {
+            Some(service) => kept.push(service.clone()),
+            None if !def.synced.is_empty() => wanted.push((url, token, def)),
+            None => {}
+        }
+    }
+    // the old ones go first: a new service of the same Server attaches the
+    // indexes they let go of
+    for service in current
+        .iter()
+        .filter(|c| !kept.iter().any(|k| Arc::ptr_eq(k, c)))
+    {
+        service.retire();
+    }
+    let mut services = kept;
+    for (url, token, def) in wanted {
         let sink = start.sink.clone();
         let mut service = SyncService::new(
             ServerLink { url, token },

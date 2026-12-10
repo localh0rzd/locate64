@@ -342,3 +342,103 @@ fn databases_newly_marked_synced_are_reported_by_server() {
     assert!(live.changed(&text(&marked), None).synced.is_empty());
     assert!(live.changed(&text(""), None).synced[0].marked.is_empty());
 }
+
+fn signed_in(url: &str, token_id: i64) -> String {
+    format!(
+        "[servers.\"{url}\"]\nusername = \"u\"\ntoken_id = {token_id}\ntoken_storage = \"file\"\n"
+    )
+}
+
+#[test]
+fn servers_signed_in_removed_or_signed_in_again_are_reported() {
+    let (mut live, _) = LiveConfig::start(&signed_in(SERVER, 1), None);
+    // nothing to do with the connection: Remap rules, an unrelated edit
+    assert!(
+        !live
+            .changed(&format!("{}[ui]\n", signed_in(SERVER, 1)), None)
+            .servers
+    );
+    let other = "https://other.example/";
+    let both = format!("{}{}", signed_in(SERVER, 1), signed_in(other, 2));
+    assert!(live.changed(&both, None).servers, "signed in");
+    assert!(!live.changed(&both, None).servers);
+    assert!(live.changed(&signed_in(SERVER, 1), None).servers, "removed");
+    assert!(
+        live.changed(&signed_in(SERVER, 5), None).servers,
+        "new token"
+    );
+    let guest = format!("[servers.\"{SERVER}\"]\nguest = true\n");
+    assert!(live.changed(&guest, None).servers, "continue as guest");
+    assert!(live.changed("", None).servers, "signed out");
+}
+
+#[test]
+fn a_changed_tls_pin_is_reported_with_every_pin() {
+    let pin = "ab".repeat(32);
+    let other = "cd".repeat(32);
+    let with = |pin: &str| format!("{}tls_fingerprint = \"{pin}\"\n", signed_in(SERVER, 1));
+    let (mut live, _) = LiveConfig::start(&with(&pin), None);
+    assert!(live.changed(&with(&pin), None).pins.is_none());
+    let pins = live.changed(&with(&other), None).pins.unwrap();
+    assert_eq!(pins.len(), 1);
+    assert_eq!(pins[0].0, SERVER);
+    assert!(
+        live.changed(&signed_in(SERVER, 1), None)
+            .pins
+            .unwrap()
+            .is_empty()
+    );
+}
+
+fn marked(url: &str) -> String {
+    format!(
+        "{}[servers.\"{url}\".synced.main]\nautomatic = true\n",
+        signed_in(url, 1)
+    )
+}
+
+#[test]
+fn a_sign_in_and_a_first_mark_before_the_probe_returns_are_followed_with_the_marks() {
+    use locate64_gui::live_config::{Follow, Probes};
+    let (mut live, _) = LiveConfig::start("", None);
+    let probes = Probes::default();
+    // signed in: the Servers are asked
+    let Follow::Servers(config) = live.changed(&signed_in(SERVER, 1), None).follow else {
+        panic!("a sign-in is followed by asking the Servers");
+    };
+    probes.set_latest(config);
+    // marked before that probe ran: only the marks differ
+    let Follow::Syncs(config) = live.changed(&marked(SERVER), None).follow else {
+        panic!("a first mark is followed by the sync coordinators");
+    };
+    probes.set_latest(config);
+    // the probe applies the newest config, with the mark
+    let seen = probes.run(|c| c.servers()[0].synced.len());
+    assert_eq!(seen, Some(1));
+}
+
+#[test]
+fn nothing_is_followed_without_a_change_and_a_half_made_edit_is_followed_later() {
+    use locate64_gui::live_config::Follow;
+    let (mut live, _) = LiveConfig::start("", None);
+    assert!(matches!(live.changed("", None).follow, Follow::Nothing));
+    // a malformed Remap rule: the Servers read, the whole config does not parse
+    let broken = format!(
+        "{}[[servers.\"{SERVER}\".remap]]\nfrom = \"\"\nto = \"\"\n",
+        signed_in(SERVER, 1)
+    );
+    assert!(locate64_core::Config::parse(&broken).is_err());
+    assert!(matches!(
+        live.changed(&broken, None).follow,
+        Follow::Nothing
+    ));
+    // fixed: the sign-in that was seen before is followed now
+    assert!(matches!(
+        live.changed(&signed_in(SERVER, 1), None).follow,
+        Follow::Servers(_)
+    ));
+    assert!(matches!(
+        live.changed(&signed_in(SERVER, 1), None).follow,
+        Follow::Nothing
+    ));
+}

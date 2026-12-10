@@ -1239,3 +1239,14 @@ fn the_skipped_notice_comes_again_only_when_the_count_changes() {
     assert_eq!(load(&mut w, 1), None);
     assert_eq!(load(&mut w, 2), Some("saved-search-skipped"));
 }
+
+#[test]
+fn a_user_with_no_databases_on_a_server_keeps_their_account_saved_searches() {
+    let mut w = SearchWindow::new(Vec::new(), Platform::default());
+    w.send(Ev::SavedSearchesLoaded {
+        store: srv(),
+        searches: vec![account(7, "mine", "txt")],
+        skipped: 0,
+    });
+    assert_eq!(w.view().sidebar.saved_searches.len(), 1);
+}

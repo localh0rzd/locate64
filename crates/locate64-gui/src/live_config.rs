@@ -10,7 +10,7 @@ use locate64_core::search_window::{Language, RemapRule, SearchWindowEvent};
 use locate64_core::settings_window::{
     ThumbnailSettings, language_from_text, thumbnail_settings_from_text,
 };
-use locate64_core::{Config, SyncedDatabaseDef, normal_url};
+use locate64_core::{Config, Fingerprint, SyncedDatabaseDef, normal_url};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -24,6 +24,22 @@ pub struct LiveConfig {
     databases: Vec<String>,
     /// The Databases marked for syncing under each Server (by normalised URL).
     synced: BTreeMap<String, SyncedMarks>,
+    /// What decides a Server's connection: its sign-in, as the config says.
+    connections: BTreeMap<String, Connection>,
+    /// The pinned certificate of each Server, by the URL as written.
+    pins: BTreeMap<String, Fingerprint>,
+    /// A change of the Servers or the marks was seen while the config did not
+    /// parse as a whole: the next text that parses follows it.
+    pending: bool,
+}
+
+/// What makes a Server's connection (a new token or account is a new one).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Connection {
+    username: String,
+    guest: bool,
+    token_id: Option<i64>,
+    token_storage: locate64_core::TokenStorage,
 }
 
 /// What a new config text changes.
@@ -39,6 +55,55 @@ pub struct Changes {
     /// The Servers whose Databases marked for syncing differ now, with every
     /// marked Database.
     pub synced: Vec<SyncedMarks>,
+    /// A Server was signed in to, removed, signed out or signed in again, or
+    /// continued as guest: the host reads the Servers' Databases again.
+    pub servers: bool,
+    /// Every pinned certificate (by the Server's URL as written) when they
+    /// differ now, for the transport.
+    pub pins: Option<Vec<(String, Fingerprint)>>,
+    /// What the Servers and the sync coordinators have to follow, with the
+    /// parsed config to follow it with.
+    pub follow: Follow,
+}
+
+/// How the running Servers follow a changed config.
+#[derive(Debug, Default)]
+pub enum Follow {
+    #[default]
+    Nothing,
+    /// A Server came, went or changed its sign-in (or an earlier such change
+    /// is still waiting for a config that parses): ask the Servers again.
+    Servers(Config),
+    /// Only the Databases marked synced changed.
+    Syncs(Config),
+}
+
+/// The Server probes of a running app: each one applies the newest config
+/// that was followed, and they run one at a time, so a probe started by an
+/// older change never applies an older config over a newer one.
+#[derive(Default)]
+pub struct Probes {
+    latest: std::sync::Mutex<Option<Config>>,
+    one_at_a_time: std::sync::Mutex<()>,
+}
+
+impl Probes {
+    /// `config` is the newest to follow.
+    pub fn set_latest(&self, config: Config) {
+        *self.latest.lock().unwrap() = Some(config);
+    }
+
+    pub fn latest(&self) -> Option<Config> {
+        self.latest.lock().unwrap().clone()
+    }
+
+    /// Runs `probe` with the newest config, after every earlier probe ended
+    /// (what `probe` hands on is queued before the next one starts).
+    pub fn run<R>(&self, probe: impl FnOnce(&Config) -> R) -> Option<R> {
+        let _in_order = self.one_at_a_time.lock().unwrap();
+        let config = self.latest()?;
+        Some(probe(&config))
+    }
 }
 
 /// The Databases marked for syncing under one Server's account.
@@ -95,6 +160,32 @@ fn synced_of(text: &str) -> Option<BTreeMap<String, SyncedMarks>> {
     )
 }
 
+/// Each Server's connection by normal URL, and the pins by URL as written.
+type Connections = (BTreeMap<String, Connection>, BTreeMap<String, Fingerprint>);
+
+fn connections_of(text: &str) -> Option<Connections> {
+    let (defs, _) = Config::parse_servers_lenient(text).ok()?;
+    let connections = defs
+        .iter()
+        .map(|d| {
+            (
+                normal_url(&d.url),
+                Connection {
+                    username: d.username.clone(),
+                    guest: d.guest,
+                    token_id: d.token_id,
+                    token_storage: d.token_storage,
+                },
+            )
+        })
+        .collect();
+    let pins = defs
+        .iter()
+        .filter_map(|d| Some((d.url.clone(), d.tls_fingerprint.clone()?)))
+        .collect();
+    Some((connections, pins))
+}
+
 fn databases_of(text: &str) -> Option<Vec<String>> {
     let config = Config::parse(text).ok()?;
     Some(
@@ -132,12 +223,16 @@ impl LiveConfig {
                 rules: rules.clone(),
             })
             .collect();
+        let (connections, pins) = connections_of(text).unwrap_or_default();
         let live = LiveConfig {
             remap,
             language: language_from_text(text, os_language),
             thumbnails: thumbnail_settings_from_text(text),
             databases: databases_of(text).unwrap_or_default(),
             synced: synced_of(text).unwrap_or_default(),
+            connections,
+            pins,
+            pending: false,
         };
         (live, events)
     }
@@ -155,6 +250,26 @@ impl LiveConfig {
     /// The config is now `text`: what differs from before. Text that does not
     /// parse (a half-made edit) changes nothing.
     pub fn changed(&mut self, text: &str, os_language: Option<&str>) -> Changes {
+        let mut changes = self.read(text, os_language);
+        let wanted = changes.servers || self.pending;
+        if wanted || !changes.synced.is_empty() {
+            match Config::parse(text) {
+                Ok(config) => {
+                    self.pending = false;
+                    changes.follow = if wanted {
+                        Follow::Servers(config)
+                    } else {
+                        Follow::Syncs(config)
+                    };
+                }
+                // a half-made edit: followed with the next text that parses
+                Err(_) => self.pending = true,
+            }
+        }
+        changes
+    }
+
+    fn read(&mut self, text: &str, os_language: Option<&str>) -> Changes {
         let mut changes = Changes::default();
         if let Some(now) = databases_of(text) {
             if now != self.databases {
@@ -176,6 +291,14 @@ impl LiveConfig {
                 }
             }
             self.synced = now;
+        }
+        if let Some((now, pins)) = connections_of(text) {
+            changes.servers = now != self.connections;
+            self.connections = now;
+            if pins != self.pins {
+                changes.pins = Some(pins.clone().into_iter().collect());
+                self.pins = pins;
+            }
         }
         if let Some(now) = remap_of(text) {
             // a Server gone from the config loses its rules

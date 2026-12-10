@@ -926,7 +926,7 @@ pub fn settings_event(news: &UpdateNews) -> Option<SettingsWindowEvent> {
 
 /// A Server the host can control and watch: one signed in to, or a Guest
 /// Server (empty token).
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerLink {
     pub url: String,
     pub token: String,
@@ -1134,7 +1134,11 @@ pub struct UpdateService {
     host: Mutex<UpdateHost>,
     notices: Mutex<Notices>,
     transport: Arc<dyn Transport>,
-    servers: Vec<ServerLink>,
+    /// The Servers followed, each with the signal that ends its watcher.
+    servers: Mutex<Vec<(ServerLink, CancelSignal)>>,
+    /// The watchers are running (`spawn_watchers` was called): a Server
+    /// added later gets one at once.
+    watching: std::sync::atomic::AtomicBool,
     /// Each Server Source's Server and Database name.
     server_sources: Mutex<HashMap<SourceId, (String, String)>>,
     sink: NewsSink,
@@ -1171,7 +1175,13 @@ impl UpdateService {
             host: Mutex::new(host),
             notices: Mutex::new(Notices::new(notifier)),
             transport,
-            servers,
+            servers: Mutex::new(
+                servers
+                    .into_iter()
+                    .map(|link| (link, CancelSignal::default()))
+                    .collect(),
+            ),
+            watching: std::sync::atomic::AtomicBool::new(false),
             server_sources: Mutex::new(server_sources),
             sink,
             cancel: CancelSignal::default(),
@@ -1226,9 +1236,58 @@ impl UpdateService {
         self.deliver(news.into_iter().map(Announcement::Update).collect());
     }
 
-    fn link(&self, server: &str) -> Option<&ServerLink> {
+    fn link(&self, server: &str) -> Option<ServerLink> {
         let wanted = normal_url(server);
-        self.servers.iter().find(|l| normal_url(&l.url) == wanted)
+        self.servers
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(l, _)| normal_url(&l.url) == wanted)
+            .map(|(l, _)| l.clone())
+    }
+
+    /// The Servers followed are `links` now, with these Server Sources (a
+    /// Server signed in to, removed or signed in again): a Server that stays
+    /// with the same token keeps its watcher, a gone one's watcher ends, a
+    /// new one's starts at once when the watchers run.
+    pub fn set_servers(
+        self: &Arc<Self>,
+        links: Vec<ServerLink>,
+        sources: HashMap<SourceId, (String, String)>,
+    ) {
+        let mut started = Vec::new();
+        {
+            let mut servers = self.servers.lock().unwrap();
+            let before = std::mem::take(&mut *servers);
+            let mut stale = Vec::new();
+            for (link, cancel) in before {
+                if links.contains(&link) {
+                    servers.push((link, cancel));
+                } else {
+                    stale.push(cancel);
+                }
+            }
+            for link in links {
+                if !servers.iter().any(|(l, _)| *l == link) {
+                    let cancel = CancelSignal::default();
+                    // after `shutdown` nothing may start that nothing ends
+                    if self.cancel.is_cancelled() {
+                        cancel.cancel();
+                    }
+                    started.push((link.clone(), cancel.clone()));
+                    servers.push((link, cancel));
+                }
+            }
+            for cancel in stale {
+                cancel.cancel();
+            }
+        }
+        self.set_server_sources(sources);
+        if self.watching.load(std::sync::atomic::Ordering::SeqCst) {
+            for (link, cancel) in started.into_iter().filter(|(_, c)| !c.is_cancelled()) {
+                self.watch(link, cancel);
+            }
+        }
     }
 
     /// Starts the Update of a local Database.
@@ -1270,7 +1329,7 @@ impl UpdateService {
         let Some(link) = self.link(&server) else {
             return;
         };
-        if let Err(problem) = server_update_call(self.transport.as_ref(), link, &database, start)
+        if let Err(problem) = server_update_call(self.transport.as_ref(), &link, &database, start)
             && start
         {
             let now = self.host.lock().unwrap().now();
@@ -1310,6 +1369,9 @@ impl UpdateService {
     /// Ends the watchers: their sleep stops at once.
     pub fn shutdown(&self) {
         self.cancel.cancel();
+        for (_, cancel) in self.servers.lock().unwrap().iter() {
+            cancel.cancel();
+        }
         *self.wake.lock().unwrap() = true;
         self.woken.notify_all();
     }
@@ -1350,20 +1412,29 @@ impl UpdateService {
                 }
             }
         });
-        for link in self.servers.clone() {
-            let me = self.clone();
-            std::thread::spawn(move || {
-                let mut sink = |n: Announcement| me.deliver(vec![n]);
-                let clock = || me.host.lock().unwrap().now();
-                watch_server_events(
-                    me.transport.as_ref(),
-                    &link,
-                    &me.cancel,
-                    &clock,
-                    RECONNECT_PAUSE,
-                    &mut sink,
-                );
-            });
+        self.watching
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let servers = self.servers.lock().unwrap().clone();
+        for (link, cancel) in servers {
+            self.watch(link, cancel);
         }
+    }
+
+    /// Follows `link`'s event stream on a thread of its own until `cancel`
+    /// (or the service) ends it.
+    fn watch(self: &Arc<Self>, link: ServerLink, cancel: CancelSignal) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let mut sink = |n: Announcement| me.deliver(vec![n]);
+            let clock = || me.host.lock().unwrap().now();
+            watch_server_events(
+                me.transport.as_ref(),
+                &link,
+                &cancel,
+                &clock,
+                RECONNECT_PAUSE,
+                &mut sink,
+            );
+        });
     }
 }

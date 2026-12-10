@@ -4,7 +4,7 @@
 
 use crate::history::HistoryFile;
 use crate::saved_searches::LocalSavedSearches;
-use crate::server::ServerSearcher;
+use crate::server::{ConnId, ServerSearcher};
 use crate::view_settings::ViewSettingsStore;
 use locate64_core::search_window::{
     SavedSearch, SavedSearchStore, SearchWindowCommand, SearchWindowEvent, SourceId, UserMenuItem,
@@ -80,9 +80,20 @@ pub struct StorageQueue {
 
 impl StorageQueue {
     /// Starts the two worker threads.
+    /// For tests, which have no connection to check an answer against; the
+    /// app uses `spawn_with_origin`.
     pub fn spawn(
         storage: Storage,
         deliver: impl Fn(Vec<SearchWindowEvent>) + Send + Sync + 'static,
+    ) -> StorageQueue {
+        Self::spawn_with_origin(storage, move |events, _| deliver(events))
+    }
+
+    /// Like `spawn`; an answer got through a Server connection also names it,
+    /// so the host can drop it on arrival if that sign-in is gone.
+    pub fn spawn_with_origin(
+        storage: Storage,
+        deliver: impl Fn(Vec<SearchWindowEvent>, Option<ConnId>) + Send + Sync + 'static,
     ) -> StorageQueue {
         let storage = Arc::new(storage);
         let deliver = Arc::new(deliver);
@@ -94,11 +105,12 @@ impl StorageQueue {
                 .spawn(move || {
                     for job in rx {
                         let fallback = job.fallback_events();
-                        let events = catch_unwind(AssertUnwindSafe(|| storage.execute(job)))
-                            .unwrap_or(fallback);
+                        let (events, origin) =
+                            catch_unwind(AssertUnwindSafe(|| storage.execute_with_origin(job)))
+                                .unwrap_or((fallback, None));
                         if !events.is_empty() {
                             // A failing `deliver` must not end the worker.
-                            let _ = catch_unwind(AssertUnwindSafe(|| deliver(events)));
+                            let _ = catch_unwind(AssertUnwindSafe(|| deliver(events, origin)));
                         }
                     }
                 });
@@ -191,6 +203,17 @@ impl Storage {
 
     /// Runs `job` and returns the events to feed the model.
     pub fn execute(&self, job: StorageJob) -> Vec<SearchWindowEvent> {
+        self.execute_with_origin(job).0
+    }
+
+    /// `execute`, with the Server connection an account's answer came through.
+    pub fn execute_with_origin(&self, job: StorageJob) -> (Vec<SearchWindowEvent>, Option<ConnId>) {
+        let mut origin = None;
+        let events = self.run(job, &mut origin);
+        (events, origin)
+    }
+
+    fn run(&self, job: StorageJob, origin: &mut Option<ConnId>) -> Vec<SearchWindowEvent> {
         match job {
             StorageJob::LoadViewSettings(database) => {
                 let settings = self.view_settings.load(&database);
@@ -228,7 +251,12 @@ impl Storage {
             StorageJob::LoadSavedSearches(store) => {
                 let searches = match &store {
                     SavedSearchStore::Local => Ok(self.local.load()),
-                    SavedSearchStore::Account { server } => self.servers.saved_searches(server),
+                    SavedSearchStore::Account { server } => {
+                        self.servers.saved_searches_of(server).map(|(s, n, id)| {
+                            *origin = Some(id);
+                            (s, n)
+                        })
+                    }
                 };
                 match searches {
                     Ok((searches, skipped)) => {

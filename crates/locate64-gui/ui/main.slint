@@ -887,6 +887,12 @@ export component MainWindow inherits Window {
     pure public function window-focused() -> bool {
         input.has-focus || fs.has-focus || side-fs.has-focus
     }
+    /// One of the window's focus holders got the keyboard: the host reads the
+    /// Servers' Databases again (it ignores moves inside the window by waiting
+    /// between reads).
+    callback window-focus-gained();
+    property <bool> keyboard-here: root.window-focused();
+    changed keyboard-here => { if self.keyboard-here { root.window-focus-gained(); } }
     public function close-popups() { root.popups-closed += 1; }
     property <int> popups-closed;
     changed popups-closed => { ctx.close(); }

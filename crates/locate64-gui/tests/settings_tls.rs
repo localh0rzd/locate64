@@ -554,3 +554,18 @@ fn a_changed_certificate_on_a_web_links_call_is_reported_not_swallowed() {
     }
     drop(world.runtime);
 }
+
+#[test]
+fn a_pin_changed_while_running_is_used_by_the_next_request() {
+    let world = world();
+    let transport = HttpTransport::new();
+    assert!(transport.send(&version_request(&world.url)).is_err());
+    transport.set_pins([(world.url.clone(), world.fingerprint.clone())]);
+    assert_eq!(
+        transport.send(&version_request(&world.url)).unwrap().status,
+        200
+    );
+    // a pin taken away (the Server signed out) trusts the system roots again
+    transport.set_pins([]);
+    assert!(transport.send(&version_request(&world.url)).is_err());
+}

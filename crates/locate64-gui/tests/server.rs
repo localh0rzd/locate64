@@ -345,7 +345,7 @@ fn a_server_with_no_answer_keeps_its_synced_databases_as_unreachable_sources() {
     );
     assert_eq!(unreachable_ids(&s), expected);
     assert_eq!(s.server_urls(), [URL]);
-    assert_eq!(s.connections(), [(URL.to_string(), "tok123".to_string())]);
+    assert_eq!(pairs(&s), [(URL.to_string(), "tok123".to_string())]);
     assert!(s.is_unreachable(URL));
 }
 
@@ -395,11 +395,11 @@ fn a_200_that_is_not_a_list_of_databases_counts_as_no_answer() {
 }
 
 #[test]
-fn an_unreachable_server_with_nothing_marked_adds_nothing() {
+fn an_unreachable_server_with_nothing_marked_adds_no_sources_but_is_kept_to_be_asked_again() {
     let fake = FakeServer::default();
     let s = discover_text(&config_with_synced(URL, &[]), &fake);
     assert!(s.sources().is_empty());
-    assert!(s.connections().is_empty());
+    assert_eq!(s.connections().len(), 1);
 }
 
 #[test]
@@ -822,7 +822,7 @@ fn a_guest_server_never_looks_up_a_token_and_asks_for_no_account_saved_searches(
     let s = ServerSearcher::discover(&guest_config(), &NoTokens, Box::new(fake.clone()));
     // the Guest's Server is watched for Updates (the event stream takes the
     // Guest) with no token to send
-    assert_eq!(s.connections(), [(URL.to_string(), String::new())]);
+    assert_eq!(pairs(&s), [(URL.to_string(), String::new())]);
     assert_eq!(s.sources().len(), 1);
     // the Guest has no account: no account Saved searches are loaded or stored
     assert!(s.server_urls().is_empty());
@@ -1466,4 +1466,223 @@ fn a_copy_overtaken_by_a_newer_one_is_dropped() {
     });
     assert_eq!(older, None);
     assert_eq!(order.run(|| "later"), Some("later"));
+}
+
+const OTHER: &str = "http://other.test";
+
+fn two_servers() -> Config {
+    Config::parse(&format!(
+        "[servers.'{URL}']\nusername = 'ann'\ntoken_id = 7\ntoken_storage = 'file'\n\
+         [servers.'{OTHER}']\nusername = 'ann'\ntoken_id = 8\ntoken_storage = 'file'\n"
+    ))
+    .unwrap()
+}
+
+fn live_fake() -> FakeServer {
+    let fake = FakeServer::default();
+    fake.on(Method::Get, "/api/v1/databases", json!([{"name": "media"}]));
+    fake.on(
+        Method::Get,
+        &format!("{OTHER}/api/v1/databases"),
+        json!([{"name": "docs"}, {"name": "notes"}]),
+    );
+    fake.on(
+        Method::Get,
+        &format!("{OTHER}/api/v1/saved-searches"),
+        json!([]),
+    );
+    fake
+}
+
+fn source_ids(s: &ServerSearcher) -> Vec<String> {
+    let mut ids: Vec<String> = s
+        .update_targets()
+        .keys()
+        .map(|id| id.as_str().to_string())
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn a_server_signed_in_after_start_lists_and_searches_its_databases() {
+    let fake = live_fake();
+    let s = ServerSearcher::discover(&config(), &Tokens, Box::new(fake.clone()));
+    assert_eq!(s.sources().len(), 1);
+    let change = s.apply_config(&two_servers(), &Tokens);
+    assert_eq!(s.sources().len(), 3);
+    assert!(change.removed.is_empty());
+    assert_eq!(change.listed.len(), 1);
+    assert_eq!(change.listed[0].server, OTHER);
+    assert_eq!(change.listed[0].databases.len(), 2);
+    assert!(s.content(&server_source_id(OTHER, "docs")).is_some());
+    assert_eq!(s.connections().len(), 2);
+    assert!(
+        s.saved_searches(OTHER).is_ok(),
+        "its account Saved searches load"
+    );
+    assert_eq!(s.server_urls(), [OTHER, URL]);
+    assert!(
+        s.update_targets()
+            .contains_key(&server_source_id(OTHER, "notes"))
+    );
+    // the Server that stayed was not asked again
+    let asked = fake
+        .seen()
+        .iter()
+        .filter(|r| r.url == format!("{URL}/api/v1/databases"))
+        .count();
+    assert_eq!(asked, 1);
+}
+
+#[test]
+fn a_server_removed_after_start_takes_its_databases_along() {
+    let fake = live_fake();
+    let s = ServerSearcher::discover(&two_servers(), &Tokens, Box::new(fake));
+    assert_eq!(s.sources().len(), 3);
+    let change = s.apply_config(&config(), &Tokens);
+    assert_eq!(change.removed, [OTHER]);
+    assert!(change.listed.is_empty());
+    assert_eq!(source_ids(&s), [server_source_id(URL, "media").as_str()]);
+    assert!(s.content(&server_source_id(OTHER, "docs")).is_none());
+    assert_eq!(s.connections().len(), 1);
+    assert!(s.saved_searches(OTHER).is_err());
+}
+
+#[test]
+fn a_server_down_at_start_lists_all_its_databases_once_it_answers() {
+    let fake = FakeServer::default();
+    let text = config_with_synced(URL, &["media"]);
+    let s = discover_text(&text, &fake);
+    assert!(s.is_unreachable(URL));
+    assert_eq!(source_ids(&s).len(), 1);
+    fake.on(
+        Method::Get,
+        "/api/v1/databases",
+        json!([{"name": "media"}, {"name": "extra"}]),
+    );
+    let (_, listed) = s.refresh_databases(URL).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(!s.is_unreachable(URL));
+    assert!(unreachable_ids(&s).is_empty());
+}
+
+#[test]
+fn a_server_signed_in_again_with_another_token_is_asked_again() {
+    struct Rotating(Mutex<String>);
+    impl TokenStore for Rotating {
+        fn token(&self, _: &str, _: TokenStorage) -> Option<String> {
+            Some(self.0.lock().unwrap().clone())
+        }
+    }
+    let fake = live_fake();
+    let tokens = Rotating(Mutex::new("old".into()));
+    let s = ServerSearcher::discover(&config(), &tokens, Box::new(fake.clone()));
+    *tokens.0.lock().unwrap() = "new".into();
+    let change = s.apply_config(&config(), &tokens);
+    assert_eq!(change.listed.len(), 1);
+    assert_eq!(pairs(&s), [(URL.to_string(), "new".to_string())]);
+}
+
+#[test]
+fn a_server_down_at_start_with_nothing_marked_lists_its_databases_once_it_answers() {
+    let fake = FakeServer::default();
+    let s = ServerSearcher::discover(&config(), &Tokens, Box::new(fake.clone()));
+    assert!(s.sources().is_empty());
+    // kept, so that it is asked again
+    assert!(s.is_unreachable(URL));
+    assert_eq!(s.connections().len(), 1);
+    fake.on(Method::Get, "/api/v1/databases", json!([{"name": "media"}]));
+    let (_, listed) = s.refresh_databases(URL).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(!s.is_unreachable(URL));
+    assert_eq!(s.sources().len(), 1);
+}
+
+#[test]
+fn refreshing_while_the_config_is_applied_never_deadlocks() {
+    let fake = live_fake();
+    let s = Arc::new(ServerSearcher::discover(
+        &two_servers(),
+        &Tokens,
+        Box::new(fake),
+    ));
+    let refresher = {
+        let s = s.clone();
+        std::thread::spawn(move || {
+            for _ in 0..300 {
+                s.refresh_databases(OTHER);
+            }
+        })
+    };
+    for i in 0..300 {
+        let config = if i % 2 == 0 { config() } else { two_servers() };
+        s.apply_config(&config, &Tokens);
+    }
+    refresher.join().unwrap();
+}
+
+/// The kept connections' URL and token.
+fn pairs(s: &ServerSearcher) -> Vec<(String, String)> {
+    s.connections()
+        .into_iter()
+        .map(|c| (c.url, c.token))
+        .collect()
+}
+
+#[test]
+fn an_account_answer_through_a_replaced_or_removed_connection_is_not_kept() {
+    struct Rotating(Mutex<String>);
+    impl TokenStore for Rotating {
+        fn token(&self, _: &str, _: TokenStorage) -> Option<String> {
+            Some(self.0.lock().unwrap().clone())
+        }
+    }
+    let fake = live_fake();
+    fake.on(Method::Get, "/api/v1/saved-searches", json!([]));
+    let tokens = Rotating(Mutex::new("old".into()));
+    let s = ServerSearcher::discover(&config(), &tokens, Box::new(fake.clone()));
+    let (_, _, answered) = s.saved_searches_of(URL).unwrap();
+    assert!(s.keeps_account(&answered));
+    // signed in again: another connection, the old answer is of the old one
+    *tokens.0.lock().unwrap() = "new".into();
+    s.apply_config(&config(), &tokens);
+    assert!(!s.keeps_account(&answered));
+    let (_, _, fresh) = s.saved_searches_of(URL).unwrap();
+    assert!(s.keeps_account(&fresh));
+    // removed
+    s.apply_config(&locate64_core::Config::parse("").unwrap(), &tokens);
+    assert!(!s.keeps_account(&fresh));
+}
+
+#[test]
+fn a_user_with_no_databases_on_the_server_still_has_an_account() {
+    let fake = FakeServer::default();
+    fake.on(Method::Get, "/api/v1/databases", json!([]));
+    fake.on(Method::Get, "/api/v1/saved-searches", json!([]));
+    let s = ServerSearcher::discover(&config(), &Tokens, Box::new(fake));
+    assert!(s.sources().is_empty());
+    let (_, _, id) = s.saved_searches_of(URL).unwrap();
+    assert!(s.keeps_account(&id));
+}
+
+#[test]
+fn the_connections_name_the_user_signed_in() {
+    let s = ServerSearcher::discover(&config(), &Tokens, Box::new(live_fake()));
+    let users: Vec<String> = s.connections().into_iter().map(|c| c.username).collect();
+    assert_eq!(users, [config().servers()[0].username.clone()]);
+}
+
+#[test]
+fn a_server_signed_in_again_as_another_user_with_the_same_token_is_connected_again() {
+    let fake = live_fake();
+    let s = ServerSearcher::discover(&config(), &Tokens, Box::new(fake));
+    let other = Config::parse(&format!(
+        "[servers.'{URL}']\nusername = 'bob'\ntoken_id = 7\ntoken_storage = 'file'\n"
+    ))
+    .unwrap();
+    let change = s.apply_config(&other, &Tokens);
+    assert_eq!(change.listed.len(), 1);
+    let users: Vec<String> = s.connections().into_iter().map(|c| c.username).collect();
+    assert_eq!(users, ["bob"]);
 }

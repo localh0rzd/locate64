@@ -299,11 +299,19 @@ fn config_file_changed(path: &std::path::Path) {
         appearance_app::theme_changed(theme);
     }
     let searcher = APP.with(|app| app.borrow().as_ref().map(|app| app.searcher.clone()));
-    let events = LIVE.with(|live| {
+    let followed = LIVE.with(|live| {
         live.borrow_mut().as_mut().map(|(live, media)| {
             let changes = live.changed(&text, native_locale().as_deref());
             if let Some(settings) = changes.thumbnails.clone() {
                 media.set_settings(settings);
+            }
+            // the next request, of any service, trusts the new pins
+            if let Some(pins) = changes.pins.clone() {
+                FOLLOW.with(|f| {
+                    if let Some(follow) = f.borrow().as_ref() {
+                        follow.transport.set_pins(pins);
+                    }
+                });
             }
             // the searcher, the sync services and the icon lookups know the new
             // Databases before the window asks them to search one
@@ -313,11 +321,276 @@ fn config_file_changed(path: &std::path::Path) {
                     present::set_local_sources(searcher.source_ids());
                 }
             }
-            changes.events
+            (changes.events, changes.follow)
         })
     });
-    for event in events.into_iter().flatten() {
+    let Some((events, follow)) = followed else {
+        return;
+    };
+    for event in events {
         dispatch(event);
+    }
+    follow_changes(follow);
+}
+
+/// The Servers, update host and sync coordinators follow a changed config.
+fn follow_changes(follow: locate64_gui::live_config::Follow) {
+    use locate64_gui::live_config::Follow;
+    match follow {
+        Follow::Nothing => {}
+        Follow::Servers(config) => follow_servers(config),
+        Follow::Syncs(config) => {
+            // a probe that is still running applies this config as well
+            PROBES.set_latest(config.clone());
+            // a first mark under a Server that has no sync coordinator yet
+            follow_syncs(&config);
+        }
+    }
+}
+
+/// What following the Servers of the config needs.
+struct ServerFollow {
+    secrets: Arc<SecretStore>,
+    /// The one transport of the searcher, the sync services and the update
+    /// watchers: a changed TLS pin reaches all of them.
+    transport: Arc<HttpTransport>,
+    /// Where the Synced indexes live; none when there is no sync directory.
+    sync_storage: Option<locate64_core::SyncedStorage>,
+}
+
+thread_local! {
+    /// Keeps the timer that reads the Servers' Databases again alive.
+    static SERVERS_TICK: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
+    static FOLLOW: RefCell<Option<ServerFollow>> = const { RefCell::new(None) };
+}
+
+/// The probes of the Servers: each applies the newest config, one at a time.
+static PROBES: std::sync::LazyLock<locate64_gui::live_config::Probes> =
+    std::sync::LazyLock::new(Default::default);
+
+/// What the following of the Servers reaches: the searcher, the storage
+/// queue and the one-time setup of the host. UI thread; none before the app
+/// runs.
+struct Host {
+    servers: Arc<ServerSearcher>,
+    searcher: Arc<LocalSearcher>,
+    storage: Arc<StorageQueue>,
+    secrets: Arc<SecretStore>,
+    transport: Arc<HttpTransport>,
+    sync_storage: Option<locate64_core::SyncedStorage>,
+}
+
+fn host() -> Option<Host> {
+    let (servers, searcher, storage) = APP.with(|app| {
+        let app = app.borrow();
+        let app = app.as_ref()?;
+        Some((
+            app.servers.clone(),
+            app.searcher.clone(),
+            app.storage.clone(),
+        ))
+    })?;
+    FOLLOW.with(|f| {
+        let f = f.borrow();
+        let f = f.as_ref()?;
+        Some(Host {
+            servers,
+            searcher,
+            storage,
+            secrets: f.secrets.clone(),
+            transport: f.transport.clone(),
+            sync_storage: f.sync_storage.clone(),
+        })
+    })
+}
+
+/// A Server was signed in to, removed, signed out or signed in again: it is
+/// asked for its Databases (off the UI thread), then its Sources, update
+/// host, sync coordinator and account Saved searches follow. Each probe
+/// applies the newest config, and its result reaches the window in the order
+/// the probes ran.
+fn follow_servers(config: Config) {
+    PROBES.set_latest(config);
+    let Some(Host {
+        servers, secrets, ..
+    }) = host()
+    else {
+        return;
+    };
+    std::thread::spawn(move || {
+        PROBES.run(|config| {
+            let change = servers.apply_config(config, &*secrets);
+            // queued while the probes' lock is held: the queue keeps their order
+            let _ = slint::invoke_from_event_loop(move || servers_followed(change));
+        });
+    });
+}
+
+/// The window's account Saved searches of `server` are read again (the
+/// answer is dropped on arrival if that sign-in is gone), or, with `None`,
+/// emptied: the Server is gone or continued as guest.
+fn reload_account_searches(storage: &StorageQueue, server: &str, signed_in: bool) {
+    let store = locate64_core::search_window::SavedSearchStore::Account {
+        server: server.to_string(),
+    };
+    if signed_in {
+        submit(storage, StorageJob::LoadSavedSearches(store));
+    } else {
+        dispatch(SearchWindowEvent::SavedSearchesLoaded {
+            store,
+            searches: Vec::new(),
+            skipped: 0,
+        });
+    }
+}
+
+fn servers_followed(change: locate64_gui::server::ServersChange) {
+    let Some(Host {
+        servers, storage, ..
+    }) = host()
+    else {
+        return;
+    };
+    if let Some(config) = PROBES.latest() {
+        follow_syncs(&config);
+    }
+    if let Some(service) = locate64_gui::update_host::service() {
+        service.set_servers(update_links(&servers), servers.update_targets());
+    }
+    for server in change.removed {
+        reload_account_searches(&storage, &server, false);
+        dispatch(SearchWindowEvent::ServerDatabasesChanged {
+            server,
+            guest: false,
+            databases: Vec::new(),
+        });
+    }
+    for listed in change.listed {
+        // the previous account's list goes first (the Guest has none), so a
+        // failed load leaves no one else's searches showing
+        reload_account_searches(&storage, &listed.server, false);
+        if !listed.guest {
+            reload_account_searches(&storage, &listed.server, true);
+        }
+        dispatch(SearchWindowEvent::ServerDatabasesChanged {
+            server: listed.server,
+            guest: listed.guest,
+            databases: listed.databases,
+        });
+    }
+    for event in change.unreachable {
+        dispatch(event);
+    }
+}
+
+fn update_links(servers: &ServerSearcher) -> Vec<locate64_gui::update_host::ServerLink> {
+    servers
+        .connections()
+        .into_iter()
+        .map(|c| locate64_gui::update_host::ServerLink {
+            url: c.url,
+            token: c.token,
+        })
+        .collect()
+}
+
+/// The sync coordinators follow the config and the kept Servers: a Server
+/// with a first mark gets one, a gone one's is retired.
+fn follow_syncs(config: &Config) {
+    let Some(Host {
+        servers,
+        searcher,
+        sync_storage: Some(storage),
+        transport,
+        ..
+    }) = host()
+    else {
+        return;
+    };
+    let current = locate64_gui::sync_host::services();
+    let next = locate64_gui::sync_host::follow_servers(
+        &locate64_gui::sync_host::SyncStart {
+            config,
+            servers: &servers,
+            searcher: &searcher,
+            storage: &storage,
+            transport,
+            sink: Arc::new(|event| {
+                let _ = slint::invoke_from_event_loop(move || dispatch(event));
+            }),
+            clock: None,
+            runner: None,
+        },
+        &current,
+    );
+    locate64_gui::sync_host::install(Arc::new(next));
+}
+
+/// Reads `server`'s Databases again, off the UI thread: the sidebar gets the
+/// list as it is now, and a Server that was down comes back with all of them
+/// and its sync services start. One read at a time, so an older list never
+/// lands after a newer one.
+fn refresh_server_databases(servers: Arc<ServerSearcher>, server: String) {
+    static REFRESHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // the Servers waiting for or in a read: another request for one is dropped
+    static QUEUED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let wanted = locate64_core::normal_url(&server);
+    {
+        let mut queued = QUEUED.lock().unwrap();
+        if queued.contains(&wanted) {
+            return;
+        }
+        queued.push(wanted.clone());
+    }
+    std::thread::spawn(move || {
+        // held across the read, the Sources' change and the hand-over
+        let _one_at_a_time = REFRESHING.lock().unwrap();
+        let was_down = servers.is_unreachable(&server);
+        let read = servers.refresh_databases(&server);
+        QUEUED.lock().unwrap().retain(|s| *s != wanted);
+        if let Some((guest, databases)) = read {
+            if let Some(service) = locate64_gui::update_host::service() {
+                service.set_server_sources(servers.update_targets());
+            }
+            if was_down {
+                for sync in locate64_gui::sync_host::services()
+                    .iter()
+                    .filter(|s| s.serves(&server))
+                {
+                    sync.start_up();
+                }
+            }
+            let _ = slint::invoke_from_event_loop(move || {
+                // signed out or removed since the read: nothing to list again
+                let kept = servers
+                    .connections()
+                    .iter()
+                    .any(|c| locate64_core::normal_url(&c.url) == wanted);
+                if !kept {
+                    return;
+                }
+                dispatch(SearchWindowEvent::ServerDatabasesChanged {
+                    server: wanted.clone(),
+                    guest,
+                    databases,
+                });
+                // the Server was down: its account's Saved searches are read now
+                if was_down && let Some(Host { storage, .. }) = host() {
+                    reload_account_searches(&storage, &wanted, !guest);
+                }
+            });
+        }
+    });
+}
+
+/// Every Server's Databases are read again: on window focus and every 60 s,
+/// for a change the Server's event stream did not report.
+fn refresh_all_servers() {
+    let Some(servers) = APP.with(|app| app.borrow().as_ref().map(|app| app.servers.clone())) else {
+        return;
+    };
+    for kept in servers.connections() {
+        refresh_server_databases(servers.clone(), kept.url);
     }
 }
 
@@ -373,9 +646,26 @@ fn open_settings_at_web_links(server: String, prefix: String) {
 
 /// Starts the storage threads; the answers are fed to the model on the UI thread.
 fn spawn_storage(storage: Storage) -> Arc<StorageQueue> {
-    Arc::new(StorageQueue::spawn(storage, |events| {
-        deliver_later(events);
-    }))
+    Arc::new(StorageQueue::spawn_with_origin(
+        storage,
+        |events, origin| {
+            let _ = slint::invoke_from_event_loop(move || {
+                // an account's answer through a connection that was replaced,
+                // removed or made a Guest meanwhile is of an account no longer there
+                if let Some(origin) = origin {
+                    let kept = APP.with(|app| {
+                        app.borrow()
+                            .as_ref()
+                            .is_none_or(|app| app.servers.keeps_account(&origin))
+                    });
+                    if !kept {
+                        return;
+                    }
+                }
+                events.into_iter().for_each(dispatch);
+            });
+        },
+    ))
 }
 
 /// Feeds `events` to the model on the UI thread, later.
@@ -905,18 +1195,19 @@ fn start_sync_hosts(
     config: &Config,
     servers: &ServerSearcher,
     searcher: &Arc<LocalSearcher>,
-) -> Arc<Vec<Arc<locate64_gui::sync_host::SyncService>>> {
+    storage: Option<&locate64_core::SyncedStorage>,
+    transport: Arc<HttpTransport>,
+) {
     use locate64_gui::sync_host::{SyncStart, start_sync_services};
-    let Some(root) = locate64_core::default_sync_dir() else {
-        return Arc::default();
+    let Some(storage) = storage else {
+        return;
     };
-    let storage = locate64_core::SyncedStorage::new(root);
     let services = start_sync_services(SyncStart {
         config,
         servers,
         searcher,
-        storage: &storage,
-        transport: Arc::new(HttpTransport::for_config(config)),
+        storage,
+        transport,
         sink: Arc::new(|event| {
             let _ = slint::invoke_from_event_loop(move || dispatch(event));
         }),
@@ -924,35 +1215,31 @@ fn start_sync_hosts(
         runner: None,
     });
     // "last synced" ages grow while the window stays open
-    let ticking = services.clone();
     let timer = slint::Timer::default();
     timer.start(
         slint::TimerMode::Repeated,
         Duration::from_secs(60),
         move || {
-            for service in &ticking {
+            for service in locate64_gui::sync_host::services().iter() {
                 service.restored_events().into_iter().for_each(dispatch);
             }
         },
     );
     SYNC_TICK.with(|t| *t.borrow_mut() = Some(timer));
-    let services = Arc::new(services);
-    locate64_gui::sync_host::install(services.clone());
-    services
+    locate64_gui::sync_host::install(Arc::new(services));
 }
 
 /// Starts the host that runs local Updates as `locate64 update` processes,
 /// watches them and the Servers' event streams, and feeds both windows.
 fn start_update_service(
-    config: &Config,
     config_path: &std::path::Path,
     data_dir: &std::path::Path,
     servers: &Arc<ServerSearcher>,
     searcher: Arc<LocalSearcher>,
-    syncs: Arc<Vec<Arc<locate64_gui::sync_host::SyncService>>>,
+    transport: Arc<HttpTransport>,
 ) {
     use locate64_gui::update_host::{
-        Announcement, DesktopNotifier, ExeRunner, ServerLink, UpdateHost, UpdateService, install,
+        Announcement, DesktopNotifier, ExeRunner, UpdateHost, UpdateService, install,
     };
     let Ok(gui_exe) = std::env::current_exe() else {
         return;
@@ -968,19 +1255,16 @@ fn start_update_service(
         data_dir.to_path_buf(),
         Box::new(std::time::SystemTime::now),
     );
-    let links = servers
-        .connections()
-        .into_iter()
-        .map(|(url, token)| ServerLink { url, token })
-        .collect();
+    let links = update_links(&servers);
     let for_sink = servers.clone();
-    // one refresh of the Databases at a time, so an older list never lands after a newer
-    let refreshing = Arc::new(std::sync::Mutex::new(()));
     let sink = Box::new(move |news: Vec<Announcement>| {
         // "Index updated" starts the sync of a Database marked to sync by itself
         for n in &news {
             if let Announcement::IndexUpdated { server, database } = n {
-                for sync in syncs.iter().filter(|s| s.serves(server)) {
+                for sync in locate64_gui::sync_host::services()
+                    .iter()
+                    .filter(|s| s.serves(server))
+                {
                     sync.index_updated(database);
                 }
             }
@@ -991,9 +1275,9 @@ fn start_update_service(
                 searcher.reopen(&SourceId::new(database));
             }
         }
-        // A Server's Databases changed, or events were missed: its Sources
-        // are read again, off the stream's thread, and the sidebar gets the
-        // list as it is now.
+        // A Server's Databases changed, events were missed, or a Server that
+        // was down at start-up answers: its Sources are read again, off the
+        // stream's thread, and the sidebar gets the list as it is now.
         for n in &news {
             let server = match n {
                 Announcement::ConfigChanged {
@@ -1002,26 +1286,12 @@ fn start_update_service(
                     ..
                 }
                 | Announcement::Resync { server, .. } => server.clone(),
+                Announcement::Answered { server } if for_sink.is_unreachable(server) => {
+                    server.clone()
+                }
                 _ => continue,
             };
-            let (servers, refreshing) = (for_sink.clone(), refreshing.clone());
-            std::thread::spawn(move || {
-                // held across the read, the Sources' change and the hand-over
-                let _one_at_a_time = refreshing.lock().unwrap();
-                if let Some((guest, databases)) = servers.refresh_databases(&server) {
-                    if let Some(service) = locate64_gui::update_host::service() {
-                        service.set_server_sources(servers.update_targets());
-                    }
-                    let server = locate64_core::normal_url(&server);
-                    let _ = slint::invoke_from_event_loop(move || {
-                        dispatch(SearchWindowEvent::ServerDatabasesChanged {
-                            server,
-                            guest,
-                            databases,
-                        });
-                    });
-                }
-            });
+            refresh_server_databases(for_sink.clone(), server);
         }
         // a Server that answered: its Sources are reachable again
         let targets = for_sink.update_targets();
@@ -1045,7 +1315,7 @@ fn start_update_service(
     let service = Arc::new(UpdateService::new(
         host,
         Box::new(DesktopNotifier),
-        Arc::new(HttpTransport::for_config(config)),
+        transport,
         links,
         servers.update_targets(),
         sink,
@@ -1278,11 +1548,16 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                 .and_then(locate64_core::QueryZone::from_name)
                 .unwrap_or(locate64_core::QueryZone::UTC);
             let searcher = Arc::new(LocalSearcher::open(&data_dir, &config).in_zone(query_zone));
+            // one transport for the searcher, the sync services and the update
+            // watchers: a TLS pin changed in the config reaches all of them
+            let transport = Arc::new(HttpTransport::for_config(&config));
             let servers = Arc::new(ServerSearcher::discover(
                 &config,
                 &*secrets,
-                Box::new(HttpTransport::for_config(&config)),
+                Box::new(transport.clone()),
             ));
+            let sync_storage =
+                locate64_core::default_sync_dir().map(locate64_core::SyncedStorage::new);
             let sources: Vec<Source> = searcher
                 .sources()
                 .into_iter()
@@ -1316,14 +1591,26 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                 window.send(event);
             }
             install_icons(searcher.source_ids());
-            let syncs = start_sync_hosts(&config, &servers, &searcher);
-            start_update_service(
+            start_sync_hosts(
                 &config,
+                &servers,
+                &searcher,
+                sync_storage.as_ref(),
+                transport.clone(),
+            );
+            FOLLOW.with(|f| {
+                *f.borrow_mut() = Some(ServerFollow {
+                    secrets: secrets.clone(),
+                    transport: transport.clone(),
+                    sync_storage,
+                });
+            });
+            start_update_service(
                 &config_path,
                 &data_dir,
                 &servers,
                 searcher.clone(),
-                syncs,
+                transport,
             );
             let history = HistoryFile::in_dir(&config_dir);
             let stored_history = history.load();
@@ -1710,6 +1997,23 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
             // The window is open: the model asks for the Database's view
             // settings; Saved searches load meanwhile.
             dispatch(SearchWindowEvent::Opened);
+            // a change the Servers' event streams did not report: on window
+            // focus and every 60 s the Databases are read again
+            let last_focus_refresh = std::cell::Cell::new(std::time::Instant::now());
+            ui.on_window_focus_gained(move || {
+                // the keyboard moving inside the window is not a return to it
+                if last_focus_refresh.get().elapsed() >= Duration::from_secs(10) {
+                    last_focus_refresh.set(std::time::Instant::now());
+                    refresh_all_servers();
+                }
+            });
+            let timer = slint::Timer::default();
+            timer.start(
+                slint::TimerMode::Repeated,
+                Duration::from_secs(60),
+                refresh_all_servers,
+            );
+            SERVERS_TICK.with(|t| *t.borrow_mut() = Some(timer));
             for job in startup_jobs {
                 submit(&storage_tx, job);
             }

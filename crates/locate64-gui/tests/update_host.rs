@@ -509,6 +509,8 @@ struct FakeServer {
     /// The headers of each stream request.
     stream_headers: Mutex<Vec<Vec<(String, String)>>>,
     cancel: CancelSignal,
+    /// The signal each stream request was given.
+    signals: Mutex<Vec<CancelSignal>>,
 }
 
 impl Transport for FakeServer {
@@ -534,9 +536,10 @@ impl Transport for FakeServer {
     fn send_streaming(
         &self,
         request: &Request,
-        _cancel: &CancelSignal,
+        cancel: &CancelSignal,
         on_line: &mut dyn FnMut(&str) -> bool,
     ) -> Result<StreamReply, TransportError> {
+        self.signals.lock().unwrap().push(cancel.clone());
         self.requests
             .lock()
             .unwrap()
@@ -1314,4 +1317,86 @@ fn an_external_update_stopped_too_late_is_done_if_it_left_a_newer_index() {
         finished(&f.host.poll()),
         [("home".into(), UpdateOutcome::Succeeded)]
     );
+}
+
+fn service_with(
+    links: Vec<ServerLink>,
+    server: Arc<FakeServer>,
+) -> (locate64_gui::update_host::UpdateService, Fixture) {
+    let f = fixture();
+    let host = UpdateHost::new(
+        Box::new(FakeRunner(f.spawns.clone())),
+        f.runtime.path().to_path_buf(),
+        f.data.path().to_path_buf(),
+        Box::new(|| t(1_000)),
+    );
+    let service = locate64_gui::update_host::UpdateService::new(
+        host,
+        Box::new(FakeNotifier::default()),
+        server,
+        links,
+        Default::default(),
+        Box::new(|_| {}),
+    );
+    (service, f)
+}
+
+fn photos_of(url: &str) -> (locate64_core::search_window::SourceId, (String, String)) {
+    (
+        server_source_id(url, "photos"),
+        (url.to_string(), "photos".to_string()),
+    )
+}
+
+#[test]
+fn a_server_signed_in_later_is_called_for_its_updates_and_one_removed_is_not() {
+    let server = Arc::new(FakeServer::default());
+    let (s, _fixture) = service_with(Vec::new(), server.clone());
+    let s = Arc::new(s);
+    let (photos, target) = photos_of("http://s");
+    s.set_servers(vec![link()], [(photos.clone(), target)].into());
+    s.start_source(&photos);
+    let calls = |server: &FakeServer| server.requests.lock().unwrap().len();
+    assert_eq!(calls(&server), 1);
+    // signed out: its Source is gone, and no call goes to the Server
+    s.set_servers(Vec::new(), Default::default());
+    s.stop_source(&photos);
+    assert_eq!(calls(&server), 1);
+}
+
+#[test]
+fn a_server_signed_in_after_the_watchers_started_is_followed_and_a_removed_one_is_let_go() {
+    let server = Arc::new(FakeServer::default());
+    let (s, _fixture) = service_with(Vec::new(), server.clone());
+    let s = Arc::new(s);
+    s.spawn_watchers();
+    let streams = |server: &FakeServer| {
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, u)| u == "http://s/api/v1/events")
+            .count()
+    };
+    assert_eq!(streams(&server), 0);
+    s.set_servers(vec![link()], Default::default());
+    crate::support::until("the new Server's stream is opened", || streams(&server) > 0);
+    let signal = server.signals.lock().unwrap()[0].clone();
+    assert!(!signal.is_cancelled());
+    s.set_servers(Vec::new(), Default::default());
+    assert!(signal.is_cancelled(), "its stream is closed");
+    s.shutdown();
+}
+
+#[test]
+fn a_server_added_after_shutdown_gets_no_watcher() {
+    let server = Arc::new(FakeServer::default());
+    let (s, _fixture) = service_with(Vec::new(), server.clone());
+    let s = Arc::new(s);
+    s.spawn_watchers();
+    s.shutdown();
+    s.set_servers(vec![link()], Default::default());
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(server.signals.lock().unwrap().is_empty());
 }
