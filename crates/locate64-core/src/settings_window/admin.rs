@@ -69,6 +69,24 @@ pub enum GuestAccessAction {
     },
 }
 
+/// A call to the Public URL setting (ADR 0017).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
+pub enum PublicUrlAction {
+    /// `GET /api/v1/admin/settings/public-url`. Answered with
+    /// `AdminOutcome::PublicUrl`.
+    Get,
+    /// `PUT /api/v1/admin/settings/public-url` with `{public_url}` (`null`
+    /// for an empty `url`). Answered with `AdminOutcome::PublicUrl`; 409
+    /// `locked` is `AdminFailure::PublicUrlLocked`, 400 `invalid_public_url`
+    /// is `PublicUrlNotAUrl`, `PublicUrlScheme` or `PublicUrlQueryOrFragment`
+    /// by `args.reason`.
+    Set {
+        /// The address as typed (trimmed); empty clears it.
+        url: String,
+    },
+}
+
 /// Whose Access rules: the Guest's or a User's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
@@ -119,6 +137,8 @@ pub enum AdminAction {
     Credentials(CredentialAction),
     /// A Guest access switch call.
     GuestAccess(GuestAccessAction),
+    /// A Public URL call.
+    PublicUrl(PublicUrlAction),
 }
 
 impl AdminAction {
@@ -139,6 +159,7 @@ impl AdminAction {
             AdminAction::Databases(a) => AdminCall::Databases(a.clone()),
             AdminAction::Credentials(a) => AdminCall::Credentials(a.clone()),
             AdminAction::GuestAccess(a) => AdminCall::GuestAccess(a.clone()),
+            AdminAction::PublicUrl(a) => AdminCall::PublicUrl(a.clone()),
         }
     }
 }
@@ -180,6 +201,8 @@ pub enum AdminCall {
     Credentials(CredentialAction),
     /// `AdminAction::GuestAccess`.
     GuestAccess(GuestAccessAction),
+    /// `AdminAction::PublicUrl`.
+    PublicUrl(PublicUrlAction),
 }
 
 /// What a successful Admin call returned.
@@ -196,10 +219,14 @@ pub enum AdminOutcome {
     Sessions(Vec<ListedSession>),
     /// The Server made a sign-in link, for `CredentialAction::CreateSignInLink`:
     /// `path` as the Server returned it (it starts with the Server's base
-    /// path), `expires` in seconds since the Unix epoch.
+    /// path), `url` the complete link when the Server has a Public URL (it
+    /// is shown as it is), `expires` in seconds since the Unix epoch.
     SignInLink {
         /// Where the link is, on the Server's origin.
         path: String,
+        /// The complete link, when the Server could make one.
+        #[cfg_attr(feature = "json", serde(default))]
+        url: Option<String>,
         /// When it stops working.
         expires: u64,
     },
@@ -245,6 +272,15 @@ pub enum AdminOutcome {
         /// `guest_has_access`); `None` when the host does not know.
         has_access: Option<bool>,
     },
+    /// The Public URL, for `PublicUrlAction::Get` and `Set`.
+    PublicUrl {
+        /// The address, `None` when unset.
+        url: Option<String>,
+        /// The seed file or an environment variable fixes it.
+        locked: bool,
+        /// The Server warns: the address is `http`.
+        warning_http: bool,
+    },
     /// The Server refused a Database definition with these field problems
     /// (400 `invalid_database` or `invalid_remap_suggestions`).
     Rejected(Vec<ServerFieldProblem>),
@@ -278,6 +314,16 @@ pub enum AdminFailure {
     /// The Guest access switch is fixed by the Server's environment or seed
     /// file (409 `locked`).
     GuestAccessLocked,
+    /// The Public URL is fixed by the Server's environment or seed file (409
+    /// `locked`).
+    PublicUrlLocked,
+    /// The Server refused the Public URL: not an address (400
+    /// `invalid_public_url`, reason `not_a_url`).
+    PublicUrlNotAUrl,
+    /// The Public URL is not `http` or `https` (reason `scheme`).
+    PublicUrlScheme,
+    /// The Public URL has a query or fragment (reason `query_or_fragment`).
+    PublicUrlQueryOrFragment,
     /// There is no such User (404 on a change).
     NotFound,
     /// The Server did not accept the name or password (400).
@@ -299,6 +345,12 @@ impl AdminFailure {
             AdminFailure::DatabaseBusy => "settings-admin-error-database-busy",
             AdminFailure::AdminProtected => "settings-admin-error-admin-protected",
             AdminFailure::GuestAccessLocked => "settings-admin-error-guest-access-locked",
+            AdminFailure::PublicUrlLocked => "settings-admin-error-public-url-locked",
+            AdminFailure::PublicUrlNotAUrl => "settings-admin-error-public-url-not-a-url",
+            AdminFailure::PublicUrlScheme => "settings-admin-error-public-url-scheme",
+            AdminFailure::PublicUrlQueryOrFragment => {
+                "settings-admin-error-public-url-query-or-fragment"
+            }
             AdminFailure::NotFound => "settings-admin-error-not-found",
             AdminFailure::Invalid => "settings-admin-error-invalid",
             AdminFailure::ServerError => "settings-admin-error-server",
@@ -354,6 +406,8 @@ pub struct AdminServerView {
     pub access_principals: Vec<AccessPrincipal>,
     /// The Guest access switch.
     pub guest_access: GuestAccessView,
+    /// The Public URL field.
+    pub public_url: PublicUrlView,
     /// The Access rules part.
     pub access: AccessView,
     /// The Databases part.
@@ -383,6 +437,30 @@ pub struct GuestAccessView {
     pub error: Option<Message>,
 }
 
+/// The Admin's "Public URL" field (ADR 0017).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
+pub struct PublicUrlView {
+    /// The address as the Server holds it; empty when unset.
+    pub url: String,
+    /// The field cannot be changed here.
+    pub locked: bool,
+    /// Why (`settings-public-url-locked`).
+    pub locked_reason: Option<Message>,
+    /// "Used in links you copy. Leave empty to use the address in your
+    /// browser." (`settings-public-url-hint`), always shown under the field.
+    pub hint: Message,
+    /// "Links over http can't be copied with one click on other machines"
+    /// (`settings-public-url-warning-http`), while the address is `http`.
+    pub warning: Option<Message>,
+    /// The state has been read from the Server.
+    pub loaded: bool,
+    /// A call is under way.
+    pub loading: bool,
+    /// Why the last call failed (`settings-admin-error-*`).
+    pub error: Option<Message>,
+}
+
 /// The Server administration section; present only for an Admin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "json", derive(serde::Serialize))]
@@ -401,6 +479,131 @@ struct ServerState {
     databases: DatabasesState,
     credentials: CredentialsState,
     guest_access: GuestAccessState,
+    public_url: PublicUrlState,
+}
+
+/// The Public URL field: one Get and one Set at most are open, and a Get that
+/// is wanted while a call is open goes out after it.
+#[derive(Default)]
+struct PublicUrlState {
+    url: String,
+    locked: bool,
+    warning_http: bool,
+    loaded: bool,
+    error: Option<Message>,
+    get_open: bool,
+    set_open: bool,
+    reread: bool,
+    /// The error of a failed Set stays through the Get that follows it.
+    keep_error: bool,
+}
+
+impl PublicUrlState {
+    fn forget_open_calls(&mut self) {
+        self.get_open = false;
+        self.set_open = false;
+        self.reread = false;
+    }
+
+    fn loading(&self) -> bool {
+        self.get_open || self.set_open
+    }
+
+    fn ask_get(&mut self) -> Option<AdminAction> {
+        if self.loading() {
+            self.reread = true;
+            return None;
+        }
+        self.get_open = true;
+        Some(AdminAction::PublicUrl(PublicUrlAction::Get))
+    }
+
+    fn ask_set(&mut self, url: &str) -> Option<AdminAction> {
+        if self.locked {
+            self.error = Some(AdminFailure::PublicUrlLocked.message());
+            return None;
+        }
+        if self.set_open {
+            return None;
+        }
+        self.set_open = true;
+        self.error = None;
+        self.keep_error = false;
+        Some(AdminAction::PublicUrl(PublicUrlAction::Set {
+            url: url.trim().to_string(),
+        }))
+    }
+
+    fn responded(
+        &mut self,
+        action: &PublicUrlAction,
+        result: Result<AdminOutcome, AdminFailure>,
+    ) -> Option<AdminAction> {
+        let is_set = matches!(action, PublicUrlAction::Set { .. });
+        if is_set {
+            if !self.set_open {
+                return None;
+            }
+            self.set_open = false;
+        } else {
+            if !self.get_open {
+                return None;
+            }
+            self.get_open = false;
+        }
+        match result {
+            Ok(AdminOutcome::PublicUrl {
+                url,
+                locked,
+                warning_http,
+            }) => {
+                self.url = url.unwrap_or_default();
+                self.locked = locked;
+                self.warning_http = warning_http;
+                self.loaded = true;
+                if !self.keep_error {
+                    self.error = None;
+                }
+            }
+            Err(failure) => {
+                self.error = Some(failure.message());
+                if is_set {
+                    if failure == AdminFailure::PublicUrlLocked {
+                        self.locked = true;
+                    }
+                    // what the Server holds, since the Set did not change it
+                    self.reread = true;
+                    self.keep_error = true;
+                }
+            }
+            Ok(_) => self.error = Some(AdminFailure::ServerError.message()),
+        }
+        if !is_set {
+            self.keep_error = false;
+        }
+        if self.reread && !self.loading() {
+            self.reread = false;
+            return self.ask_get();
+        }
+        None
+    }
+
+    fn view(&self) -> PublicUrlView {
+        PublicUrlView {
+            url: self.url.clone(),
+            locked: self.locked,
+            locked_reason: self
+                .locked
+                .then(|| Message::plain("settings-public-url-locked")),
+            hint: Message::plain("settings-public-url-hint"),
+            warning: self
+                .warning_http
+                .then(|| Message::plain("settings-public-url-warning-http")),
+            loaded: self.loaded,
+            loading: self.loading(),
+            error: self.error.clone(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -602,6 +805,7 @@ impl AdminSection {
                         )
                         .collect(),
                     guest_access: s.guest_access.view(),
+                    public_url: s.public_url.view(),
                     access: s.access.view(),
                     databases: s.databases.view(),
                     credentials: s.credentials.view(),
@@ -623,7 +827,26 @@ impl AdminSection {
     pub(super) fn calls_lost(&mut self, server: &str) {
         if let Some(state) = self.servers.get_mut(server) {
             state.guest_access.forget_open_calls();
+            state.public_url.forget_open_calls();
         }
+    }
+
+    /// Reads the Public URL.
+    pub(super) fn public_url_get(&mut self, server: &str) -> Option<AdminAction> {
+        let p = &mut self.servers.get_mut(server)?.public_url;
+        p.keep_error = false;
+        p.ask_get()
+    }
+
+    /// Reads it again, when it was read before (the Server's settings changed).
+    pub(super) fn public_url_refresh(&mut self, server: &str) -> Option<AdminAction> {
+        let p = &mut self.servers.get_mut(server)?.public_url;
+        if p.loaded { p.ask_get() } else { None }
+    }
+
+    /// Sets the Public URL; refused while it is locked.
+    pub(super) fn public_url_set(&mut self, server: &str, url: &str) -> Option<AdminAction> {
+        self.servers.get_mut(server)?.public_url.ask_set(url)
     }
 
     /// Reads the Guest access switch.
@@ -766,6 +989,13 @@ impl AdminSection {
         if let AdminCall::GuestAccess(action) = call {
             return state
                 .guest_access
+                .responded(action, result)
+                .into_iter()
+                .collect();
+        }
+        if let AdminCall::PublicUrl(action) = call {
+            return state
+                .public_url
                 .responded(action, result)
                 .into_iter()
                 .collect();

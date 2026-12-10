@@ -883,6 +883,14 @@ async fn each_kind_of_change_sends_one_config_changed_with_its_part() {
         ),
         (
             M::PUT,
+            "/api/v1/admin/settings/public-url",
+            Some(serde_json::json!({"public_url": "https://example.com"})),
+            200,
+            "settings",
+            None,
+        ),
+        (
+            M::PUT,
             "/api/v1/admin/exclude",
             Some(serde_json::json!({"patterns": ["*.tmp"]})),
             200,
@@ -928,6 +936,22 @@ impl Harness {
         let status = r.status().as_u16();
         (status, r.json().await.unwrap_or(Value::Null))
     }
+}
+
+#[tokio::test]
+async fn a_changed_public_url_reaches_every_signed_in_client() {
+    use reqwest::Method as M;
+    let h = harness(EventSettings::default()).await;
+    let mut kid = h.subscribe(&h.kid, None).await;
+    let body = serde_json::json!({"public_url": "https://example.com"});
+    assert_eq!(
+        h.admin_call(M::PUT, "/api/v1/admin/settings/public-url", Some(body))
+            .await,
+        200
+    );
+    let got = kid.until("config_changed").await;
+    let event = got.last().unwrap();
+    assert_eq!(event.data["part"], "settings", "a non-admin sees it");
 }
 
 #[tokio::test]

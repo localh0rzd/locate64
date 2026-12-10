@@ -559,6 +559,10 @@ pub struct Seed {
     /// Guest access: `None` leaves the stored switch alone; a stated value
     /// is made the stored one on every start.
     pub guest_access: Option<bool>,
+    /// The Public URL (ADR 0017), a complete address. `None` leaves the
+    /// stored one alone and editable; a stated one is made the stored one on
+    /// every start and locks the Admin's field. Checked when applied.
+    pub public_url: Option<String>,
     /// The Admin's Web links (ADR-0016). `None` leaves the stored list
     /// alone. A stated list (even an empty one) is stored when it differs
     /// from the one last applied, so an Admin's later edit survives a restart

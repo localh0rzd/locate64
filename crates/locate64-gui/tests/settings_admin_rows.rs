@@ -3,9 +3,9 @@
 
 use locate64_core::TransformPreset;
 use locate64_core::settings_window::{
-    AdminCall, AdminFailure, AdminOutcome, ManagedBy, Platform, ServerDatabase,
-    ServerDatabaseAction as Action, ServerDatabaseSpec, ServerDatabaseStatus, ServerFieldProblem,
-    ServerGlobalExclusions, ServerRootSpec, ServerUpdateState, SettingsWindow,
+    AdminAction, AdminCall, AdminFailure, AdminOutcome, ManagedBy, Platform, PublicUrlAction,
+    ServerDatabase, ServerDatabaseAction as Action, ServerDatabaseSpec, ServerDatabaseStatus,
+    ServerFieldProblem, ServerGlobalExclusions, ServerRootSpec, ServerUpdateState, SettingsWindow,
     SettingsWindowEvent as Ev, TRANSFORM_CHOICES,
 };
 use locate64_gui::settings_admin_rows::{Act, AdminKind, AdminRef, AdminRow, AdminUi};
@@ -123,6 +123,7 @@ fn a_server_is_flattened_into_lines_in_display_order() {
         kinds,
         [
             AdminKind::Server,
+            AdminKind::PublicUrl,
             AdminKind::GlobalHeader,
             AdminKind::GlobalPattern,
             AdminKind::GlobalPattern,
@@ -139,7 +140,7 @@ fn a_server_is_flattened_into_lines_in_display_order() {
         ]
     );
     assert_eq!(lines[0].1.text, SRV);
-    assert_eq!(lines[2].1.text, "node_modules/");
+    assert_eq!(lines[3].1.text, "node_modules/");
     let notes = &lines[find(&lines, AdminRow::Database("notes".into()))].1;
     assert_eq!(notes.text, "notes");
     assert!(notes.note.starts_with("Idle"), "{}", notes.note);
@@ -807,9 +808,116 @@ fn each_administered_server_is_opened_once() {
     let mut ui = AdminUi::default();
     assert_eq!(
         ui.sections_to_open(&w.view()),
-        vec![Ev::ServerDatabasesRequested { server: SRV.into() }]
+        vec![
+            Ev::ServerDatabasesRequested { server: SRV.into() },
+            Ev::AdminPublicUrlRequested { server: SRV.into() },
+        ]
     );
     assert!(ui.sections_to_open(&w.view()).is_empty());
+}
+
+fn public_url_answer(w: &mut SettingsWindow, outcome: Result<AdminOutcome, AdminFailure>) {
+    w.send(Ev::AdminResponded {
+        server: SRV.into(),
+        call: AdminAction::PublicUrl(PublicUrlAction::Get).call(),
+        result: outcome,
+    });
+}
+
+fn public_url_line(w: &SettingsWindow) -> locate64_gui::settings_admin_rows::AdminLine {
+    let mut ui = AdminUi::default();
+    let lines = ui.lines(&w.view());
+    lines[find(&lines, AdminRow::PublicUrl)].1.clone()
+}
+
+#[test]
+fn the_public_url_line_shows_the_servers_address_with_hint_and_warning() {
+    let mut w = window();
+    w.send(Ev::AdminPublicUrlRequested { server: SRV.into() });
+    w.drain_commands();
+    // not read yet: the field waits
+    assert!(!public_url_line(&w).enabled);
+    public_url_answer(
+        &mut w,
+        Ok(AdminOutcome::PublicUrl {
+            url: Some("http://nas.lan:26464".into()),
+            locked: false,
+            warning_http: true,
+        }),
+    );
+    let line = public_url_line(&w);
+    assert_eq!(line.text, "http://nas.lan:26464");
+    assert!(line.enabled);
+    assert_eq!(
+        line.note,
+        "Used in links you copy. Leave empty to use the address in your browser."
+    );
+    assert!(line.reason.contains("http"), "{}", line.reason);
+    assert_eq!(line.error, "");
+}
+
+#[test]
+fn a_locked_public_url_is_read_only_with_its_reason_and_a_refusal_shows_under_it() {
+    let mut w = window();
+    w.send(Ev::AdminPublicUrlRequested { server: SRV.into() });
+    w.drain_commands();
+    public_url_answer(
+        &mut w,
+        Ok(AdminOutcome::PublicUrl {
+            url: Some("https://example.com".into()),
+            locked: true,
+            warning_http: false,
+        }),
+    );
+    let line = public_url_line(&w);
+    assert!(!line.enabled);
+    assert!(!line.reason.is_empty());
+    // an Admin's edit that the Server refuses
+    let mut w = window();
+    w.send(Ev::AdminPublicUrlRequested { server: SRV.into() });
+    w.drain_commands();
+    public_url_answer(
+        &mut w,
+        Ok(AdminOutcome::PublicUrl {
+            url: None,
+            locked: false,
+            warning_http: false,
+        }),
+    );
+    w.send(Ev::AdminPublicUrlSet {
+        server: SRV.into(),
+        url: "ftp://x".into(),
+    });
+    w.drain_commands();
+    w.send(Ev::AdminResponded {
+        server: SRV.into(),
+        call: AdminAction::PublicUrl(PublicUrlAction::Set {
+            url: "ftp://x".into(),
+        })
+        .call(),
+        result: Err(AdminFailure::PublicUrlScheme),
+    });
+    assert_eq!(
+        public_url_line(&w).error,
+        "The address must start with http:// or https://."
+    );
+}
+
+#[test]
+fn accepting_the_public_url_field_sends_the_address() {
+    let w = window();
+    let mut ui = AdminUi::default();
+    assert_eq!(
+        ui.act(
+            &target(AdminRow::PublicUrl),
+            Act::Add("https://example.com/files".into()),
+            &w.view()
+        ),
+        Some(Ev::AdminPublicUrlSet {
+            server: SRV.into(),
+            url: "https://example.com/files".into()
+        })
+    );
 }
 
 #[test]

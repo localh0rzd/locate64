@@ -8,7 +8,7 @@ export enum Preset { node-modules, git, caches }
 
 // Which controls a line of the Server administration section has (see
 // settings_admin_rows.rs).
-export enum AdminKind { server, global-header, global-pattern, global-tools, database, delete-confirm, update, new-database, form-header, form-name, form-schedule, form-one-filesystem, form-scan, form-published, form-global, form-exclude, form-root-tools, form-tools, form-transform, history, root }
+export enum AdminKind { server, global-header, global-pattern, global-tools, database, delete-confirm, update, new-database, form-header, form-name, form-schedule, form-one-filesystem, form-scan, form-published, form-global, form-exclude, form-root-tools, form-tools, form-transform, history, root, public-url }
 
 // Which controls a line of the Server administration Users part has (see
 // settings_users_rows.rs).
@@ -322,6 +322,31 @@ component GlobalToolsView inherits VerticalLayout {
         Button { text: "Add common development folders"; enabled: root.editable; clicked => { root.preset(); } }
         Button { text: "Update all now"; enabled: root.update-all-enabled; clicked => { root.update-all(); } }
     }
+}
+
+// The Server's Public URL: a field, "Set", the hint and what is wrong or notable.
+component PublicUrlView inherits VerticalLayout {
+    in property <string> value;
+    in property <string> hint;
+    in property <string> reason;
+    in property <string> error;
+    in property <bool> editable: true;
+    callback accepted(string);
+    spacing: 2px;
+    Text { text: "Public URL"; font-weight: 700; }
+    HorizontalLayout {
+        spacing: 6px;
+        field := SyncedEdit {
+            placeholder-text: "https://example.com/files";
+            enabled: root.editable;
+            value: root.value;
+            accepted => { root.accepted(self.text); }
+        }
+        Button { text: "Set"; enabled: root.editable; clicked => { root.accepted(field.text); } }
+    }
+    Text { text: root.hint; font-size: 11px; color: Pal.muted; wrap: word-wrap; }
+    if root.reason != "" : Text { text: root.reason; font-size: 11px; color: Pal.warn; wrap: word-wrap; }
+    if root.error != "" : Text { text: root.error; font-size: 11px; color: Pal.error; wrap: word-wrap; }
 }
 
 export struct MountLimitData {
@@ -1269,7 +1294,6 @@ export component SettingsWindow inherits Window {
                         Button { text: "Add a folder\u{2026}"; enabled: line.enabled; clicked => { root.admin-press(i, AdminAct.add-folder, ""); } }
                         Button { text: "Refresh"; enabled: !line.busy; clicked => { root.admin-press(i, AdminAct.refresh, ""); } }
                     }
-                    Text { text: "Databases"; font-weight: 700; }
                     if line.error != "" : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
                 }
                 if line.kind == AdminKind.global-header : GlobalHeaderView { note: line.note; reason: line.reason; }
@@ -1288,6 +1312,19 @@ export component SettingsWindow inherits Window {
                     add(t) => { root.admin-press(i, AdminAct.add, t); }
                     preset => { root.admin-press(i, AdminAct.preset, ""); }
                     update-all => { root.admin-press(i, AdminAct.update-all, ""); }
+                }
+                // the Server-wide Public URL comes first; the Databases heading follows it
+                if line.kind == AdminKind.public-url : VerticalLayout {
+                    spacing: 2px;
+                    PublicUrlView {
+                        value: line.text;
+                        hint: line.note;
+                        reason: line.reason;
+                        error: line.error;
+                        editable: line.enabled;
+                        accepted(t) => { root.admin-press(i, AdminAct.add, t); }
+                    }
+                    Text { text: "Databases"; font-weight: 700; }
                 }
                 if line.kind == AdminKind.database : VerticalLayout {
                     spacing: 2px;

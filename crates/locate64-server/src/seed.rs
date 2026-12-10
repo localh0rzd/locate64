@@ -497,9 +497,17 @@ fn trimmed(
         .filter(|v| !v.is_empty()))
 }
 
+pub(crate) fn public_url_reason(reason: &str) -> &'static str {
+    match reason {
+        "scheme" => "it must start with http:// or https://",
+        "query_or_fragment" => "it must have no query or fragment",
+        _ => "it must be a complete address such as https://example.com/files",
+    }
+}
+
 /// The OIDC settings: `oidc_issuer` switches OIDC on and needs
-/// `oidc_client_id` and a redirect (`oidc_external_url` or
-/// `oidc_redirect_url`); the rest is optional. `None` when no issuer is set.
+/// `oidc_client_id`; the callback address comes from `oidc_redirect_url`, the
+/// Public URL or the request; the rest is optional. `None` when no issuer is set.
 fn take_oidc(
     table: &mut toml::Table,
     rd: &mut Reader,
@@ -653,6 +661,10 @@ const MAX_THUMBNAIL_NEGATIVE_TTL_SECONDS: u64 = 30 * 24 * 3600;
 ///   either sets is stored on every start and read-only in the Admin API;
 ///   when it is later removed, the last stored list stays and becomes
 ///   editable;
+/// - `LOCATE64_PUBLIC_URL` / `public_url` (the complete address people use
+///   to reach the web UI, ADR 0017; `oidc_external_url` plus the base path
+///   is read as an alias when it is not set; stated, it locks the Admin's
+///   field);
 /// - `LOCATE64_GUEST_ACCESS` / `guest_access` (whether a request without
 ///   credentials is served as the Guest, default off; stated, it wins on
 ///   every start);
@@ -760,11 +772,11 @@ const MAX_THUMBNAIL_NEGATIVE_TTL_SECONDS: u64 = 30 * 24 * 3600;
 /// - OIDC sign-in, off unless `LOCATE64_OIDC_ISSUER` / `oidc_issuer` (the
 ///   provider's issuer URL; discovery reads its
 ///   `/.well-known/openid-configuration`) is set, which then also needs
-///   `LOCATE64_OIDC_CLIENT_ID` / `oidc_client_id` and the public address of
-///   the Server for the redirect: `LOCATE64_OIDC_EXTERNAL_URL` /
-///   `oidc_external_url` (e.g. `https://files.example.com`; the base path and
-///   `/api/v1/oidc/callback` are appended), or the whole URL in
-///   `LOCATE64_OIDC_REDIRECT_URL` / `oidc_redirect_url`, which wins. Register
+///   `LOCATE64_OIDC_CLIENT_ID` / `oidc_client_id`. The redirect is the
+///   Public URL plus `/api/v1/oidc/callback` (the old
+///   `LOCATE64_OIDC_EXTERNAL_URL` / `oidc_external_url` is its alias), or the
+///   whole URL in `LOCATE64_OIDC_REDIRECT_URL` / `oidc_redirect_url`, which
+///   wins. Register
 ///   that redirect URL with the provider. Optional:
 ///   `LOCATE64_OIDC_CLIENT_SECRET` / `oidc_client_secret` (none for a public
 ///   client; never logged), `LOCATE64_OIDC_SCOPES` / `oidc_scopes` (space or
@@ -1129,7 +1141,39 @@ pub fn resolve(
     .map(|p| crate::BasePath::parse(&p).map_err(|e| seed_error("base_path", e)))
     .transpose()?
     .unwrap_or_default();
+    let explicit_public_url = trimmed(
+        &mut table,
+        "public_url",
+        "LOCATE64_PUBLIC_URL",
+        "none",
+        &mut rd,
+    )?;
     let oidc = take_oidc(&mut table, &mut rd, &base_path)?;
+    // ADR 0017: the old external URL, plus the base path, is the Public URL
+    // when none is stated
+    let public_url = match (
+        explicit_public_url,
+        oidc.as_ref().and_then(|o| o.external_url.as_ref()),
+    ) {
+        (Some(url), _) => Some(url),
+        (None, Some(external)) => Some(format!(
+            "{}{}",
+            external.trim_end_matches('/'),
+            base_path.as_str()
+        )),
+        (None, None) => None,
+    }
+    .map(|url| {
+        crate::definitions::check_public_url(&url)
+            .map(|checked| checked.url)
+            .map_err(|reason| {
+                seed_error(
+                    "public_url",
+                    format!("`{url}` is not usable ({})", public_url_reason(reason)),
+                )
+            })
+    })
+    .transpose()?;
     let mut shutdown_grace = std::time::Duration::from_secs(DEFAULT_SHUTDOWN_GRACE_SECS);
     if let Some(n) = take_count_or_zero(
         &mut table,
@@ -1295,6 +1339,7 @@ pub fn resolve(
             exclude: exclude_set.then(|| config.exclude().to_vec()),
             exclude_from_env,
             guest_access,
+            public_url,
             web_links,
         },
         admin_password_from_env,

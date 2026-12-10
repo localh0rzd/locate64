@@ -290,6 +290,7 @@ fn with_link() -> SettingsWindow {
         &mut w,
         CredentialAction::CreateSignInLink { user: "ann".into() },
         Ok(AdminOutcome::SignInLink {
+            url: None,
             path: "/sign-in?t=abc".into(),
             expires: 1_800_000_600,
         }),
@@ -435,6 +436,7 @@ fn make_link(w: &mut SettingsWindow, server: &str, who: &str, token: &str, expir
         server: server.into(),
         call: action.call(),
         result: Ok(AdminOutcome::SignInLink {
+            url: None,
             path: format!("/sign-in?t={token}"),
             expires,
         }),

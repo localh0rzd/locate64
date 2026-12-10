@@ -66,6 +66,8 @@ pub enum AdminKind {
     History = 19,
     /// A Root of a Database: its Scan path, with Edit in the wizard.
     Root = 20,
+    /// The Server's Public URL field, its hint, warning and error.
+    PublicUrl = 21,
 }
 
 /// What a line stands for.
@@ -92,6 +94,7 @@ pub enum AdminRow {
     FormExclude(usize, usize),
     FormRootTools(usize),
     FormTools,
+    PublicUrl,
 }
 
 /// A line and the Server it belongs to.
@@ -538,8 +541,15 @@ impl AdminUi {
         servers
             .into_iter()
             .filter(|s| self.requested.insert(s.to_string()))
-            .map(|server| Ev::ServerDatabasesRequested {
-                server: server.to_string(),
+            .flat_map(|server| {
+                [
+                    Ev::ServerDatabasesRequested {
+                        server: server.to_string(),
+                    },
+                    Ev::AdminPublicUrlRequested {
+                        server: server.to_string(),
+                    },
+                ]
             })
             .collect()
     }
@@ -646,6 +656,24 @@ impl AdminUi {
                 busy: d.loading,
                 enabled: !d.loading,
                 ..line(AdminKind::Server)
+            },
+        );
+        let pu = &s.public_url;
+        let reasons: Vec<String> = [&pu.locked_reason, &pu.warning]
+            .into_iter()
+            .flatten()
+            .map(message_text)
+            .collect();
+        push(
+            AdminRow::PublicUrl,
+            AdminLine {
+                text: pu.url.clone(),
+                note: message_text(&pu.hint),
+                reason: reasons.join(" "),
+                error: text(&pu.error),
+                enabled: !pu.locked && pu.loaded && !pu.loading,
+                busy: pu.loading,
+                ..line(AdminKind::PublicUrl)
             },
         );
         let g = &d.global_exclusions;
@@ -799,6 +827,7 @@ impl AdminUi {
                 server,
                 index: *index,
             }),
+            (AdminRow::PublicUrl, Act::Add(url)) => Some(Ev::AdminPublicUrlSet { server, url }),
             (AdminRow::GlobalTools, Act::Edited(text)) => {
                 Some(Ev::ServerGlobalExcludeTextEdited { server, text })
             }

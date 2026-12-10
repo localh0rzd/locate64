@@ -104,7 +104,8 @@ async fn end_session(
 /// Makes a single-use link that signs `name` in with a cookie session. Its
 /// value is in this response only: the Server keeps a hash. The response's
 /// `path` is relative to the Server's base URL (it starts with the base
-/// path, if any): a client joins it with the Server URL it already uses.
+/// path, if any): a client joins it with the Server URL it already uses. With
+/// a Public URL set, `url` is the complete link on it (else `null`).
 async fn create_link(
     State(app): Shared,
     admin: AdminUser,
@@ -125,10 +126,17 @@ async fn create_link(
         return Err(ApiError::not_found());
     }
     app.audit_record(admin.record(&app, "user.sign_in_link.create", &name));
+    // the Public URL is the complete address of the web UI: nothing of the
+    // base path is added to it
+    let url = app
+        .store
+        .public_url()?
+        .map(|public| format!("{public}/api/v1/sign-in/{secret}"));
     Ok((
         StatusCode::CREATED,
         Json(json!({
             "path": format!("{}/api/v1/sign-in/{secret}", app.base_path()),
+            "url": url,
             "expires": expires,
         })),
     ))

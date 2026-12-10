@@ -109,7 +109,7 @@ async fn version_is_public_and_reports_the_server_version() {
     assert_eq!(r.status(), 200);
     assert_eq!(
         r.json::<Value>().await.unwrap(),
-        json!({"version": env!("CARGO_PKG_VERSION")})
+        json!({"version": env!("CARGO_PKG_VERSION"), "public_url": null})
     );
 }
 

@@ -19,6 +19,7 @@ file, see [Run as a Service](#run-as-a-service).
 - [Reverse proxy](#reverse-proxy)
 - [Trusted proxies and the trusted auth header](#trusted-proxies-and-the-trusted-auth-header)
 - [Guest access](#guest-access)
+- [Public URL](#public-url)
 - [OIDC sign-in](#oidc-sign-in)
 - [The self-signed certificate](#the-self-signed-certificate)
 - [Releases](#releases)
@@ -449,11 +450,37 @@ least recently used Rule sets are evicted first. A 10M-Entry Database costs
 about 0.75 GB per Rule set over three retained versions (72 MB at 1M); raise
 it with many restricted Rule sets.
 
+## Public URL
+
+The Public URL is the complete address people use to reach the web UI,
+nothing appended: scheme, host, port and any path, e.g.
+`https://example.com/files` (a proxy may publish the Server under a different
+path than its own base path). It is used for the links people copy (Hit
+links), for sign-in links and for the OIDC callback
+(`<Public URL>/api/v1/oidc/callback`; `LOCATE64_OIDC_REDIRECT_URL` still
+wins). Clients read it from the public `GET /api/v1/version` as `public_url`
+(`null` when unset). Without one, the web UI uses the address in the browser
+and the desktop app the Server address it is connected to; the OIDC callback
+then uses the address of the login request.
+
+Set `LOCATE64_PUBLIC_URL` or `public_url` in the seed file, or an Admin sets
+it in Settings, Server. Only `http` and `https` are accepted, without a query
+or fragment; a trailing slash is trimmed. An `http` address is accepted with a
+warning, since links over http can't be copied with one click on other
+machines. A seed value is stored on every start and **locks** the setting
+(`PUT /api/v1/admin/settings/public-url` answers 409 `locked`).
+
+The old `LOCATE64_OIDC_EXTERNAL_URL` / `oidc_external_url` is still read as
+an alias: its value plus the base path becomes the Public URL, so existing
+setups behave as before. When both are set, `public_url` wins.
+
 ## OIDC sign-in
 
 OIDC sign-in is off until `LOCATE64_OIDC_ISSUER` (the provider's issuer URL;
 the Server reads its `/.well-known/openid-configuration`) is set, which then
-also needs `LOCATE64_OIDC_CLIENT_ID` and the Server's public address.
+also needs `LOCATE64_OIDC_CLIENT_ID`; the callback is on the
+[Public URL](#public-url), or the address of the login request when none is
+set.
 Sign-in starts at `GET <base path>/api/v1/oidc/login`.
 
 | Variable | Meaning |
@@ -461,8 +488,8 @@ Sign-in starts at `GET <base path>/api/v1/oidc/login`.
 | `LOCATE64_OIDC_ISSUER` | The issuer URL; switches OIDC on. |
 | `LOCATE64_OIDC_CLIENT_ID` | The client id registered with the provider. |
 | `LOCATE64_OIDC_CLIENT_SECRET` | The client secret; leave unset for a public client. Never logged. |
-| `LOCATE64_OIDC_EXTERNAL_URL` | The Server's public URL, e.g. `https://files.example.com`. The base path and `/api/v1/oidc/callback` are appended. |
-| `LOCATE64_OIDC_REDIRECT_URL` | The whole redirect URL instead; wins over the external URL. |
+| `LOCATE64_OIDC_EXTERNAL_URL` | Old name of the [Public URL](#public-url), still read as an alias: its value plus the base path becomes the Public URL (`LOCATE64_PUBLIC_URL` wins when both are set). |
+| `LOCATE64_OIDC_REDIRECT_URL` | The whole redirect URL for the callback alone; wins over the Public URL. |
 | `LOCATE64_OIDC_SCOPES` | Extra scopes, space or comma separated; `openid` is always requested. |
 | `LOCATE64_OIDC_USER_CLAIM` | The ID token claim that names the User: `sub` (default), `email` (accepted only when the provider marks it verified) or `preferred_username`. |
 | `LOCATE64_OIDC_AUTO_CREATE` | Create a User on first sign-in instead of refusing (default false). |
@@ -470,7 +497,7 @@ Sign-in starts at `GET <base path>/api/v1/oidc/login`.
 | `LOCATE64_OIDC_ALLOW_HTTP` | Allow an `http` issuer and endpoints (default false). |
 
 Register this redirect URL with the provider:
-`<external URL><base path>/api/v1/oidc/callback`, for example
+`<Public URL>/api/v1/oidc/callback`, for example
 `https://files.example.com/locate64/api/v1/oidc/callback` (or exactly the
 `LOCATE64_OIDC_REDIRECT_URL` you set).
 

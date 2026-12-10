@@ -54,6 +54,7 @@ mod settings_window_folder_wizard;
 mod settings_window_guest;
 mod settings_window_preferences;
 mod settings_window_protocol;
+mod settings_window_public_url;
 mod settings_window_remap;
 mod settings_window_remap_draft;
 mod settings_window_schedule;

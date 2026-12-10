@@ -112,6 +112,11 @@ switch it on in the Administration settings) and give the Guest Access rules;
 until then the Guest sees nothing. See
 [Guest access](docs/deployment.md#guest-access).
 
+Behind a reverse proxy, set `LOCATE64_PUBLIC_URL` (seed key `public_url`; the
+old `oidc_external_url` is still read as an alias) to the address people open,
+so copied links and single sign-on use it. See
+[Public URL](docs/deployment.md#public-url).
+
 From the command line:
 
 ```sh

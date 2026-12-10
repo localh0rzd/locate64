@@ -155,9 +155,10 @@ fn provider_url(text: &str, what: &str, allow_http: bool) -> Result<Url, String>
 }
 
 impl OidcSettings {
-    /// The redirect URL the provider sends the browser back to, or what is
-    /// wrong with the settings.
-    pub fn validate(&self, base_path: &crate::BasePath) -> Result<Url, String> {
+    /// The redirect URL the provider sends the browser back to (`None` when
+    /// neither URL is set: the callback is then the Public URL's, or the
+    /// request's address), or what is wrong with the settings.
+    pub fn validate(&self, base_path: &crate::BasePath) -> Result<Option<Url>, String> {
         provider_url(&self.issuer, "the issuer", self.allow_http)?;
         if self.client_id.trim().is_empty() {
             return Err("a client id is needed".into());
@@ -169,7 +170,7 @@ impl OidcSettings {
             return Err("a scope is empty or contains a space".into());
         }
         match (&self.redirect_url, &self.external_url) {
-            (Some(url), _) => http_url(url, "the redirect URL"),
+            (Some(url), _) => http_url(url, "the redirect URL").map(Some),
             (None, Some(external)) => {
                 let url = http_url(external, "the external URL")?;
                 let full = format!(
@@ -177,9 +178,9 @@ impl OidcSettings {
                     url.as_str().trim_end_matches('/'),
                     base_path.as_str()
                 );
-                http_url(&full, "the external URL")
+                http_url(&full, "the external URL").map(Some)
             }
-            (None, None) => Err("an external URL (or a full redirect URL) is needed".into()),
+            (None, None) => Ok(None),
         }
     }
 
@@ -213,6 +214,8 @@ struct Pending {
     nonce: String,
     verifier: String,
     return_path: String,
+    /// The callback address the provider was given, sent again with the code.
+    redirect: String,
     /// Set when a native client began the login: no session is made, the
     /// browser goes back to the client.
     native: Option<Native>,
@@ -251,7 +254,10 @@ struct Discovery {
 
 pub struct Oidc {
     settings: OidcSettings,
-    redirect: Url,
+    /// The callback fixed by the settings (`redirect_url`, or the old
+    /// `external_url` with the base path); `None` leaves it to the Public
+    /// URL or the request.
+    redirect: Option<Url>,
     outbound: Outbound,
     pending: Mutex<HashMap<String, Pending>>,
     /// Keyed by the hash of the code, so a lookup never compares the code.
@@ -418,17 +424,50 @@ impl Oidc {
         Ok(keys)
     }
 
+    /// The callback address for a login that begins now: the settings'
+    /// `redirect_url`, else the Public URL, else the old `external_url`,
+    /// else the address the browser used for this request.
+    fn redirect_for(&self, app: &AppState, peer: IpAddr, headers: &HeaderMap) -> String {
+        if self.settings.redirect_url.is_some() {
+            if let Some(url) = &self.redirect {
+                return url.to_string();
+            }
+        }
+        match app.store.public_url() {
+            Ok(Some(public)) => return format!("{public}{CALLBACK_PATH}"),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!("the Public URL could not be read, using the request's address: {e}")
+            }
+        }
+        if let Some(url) = &self.redirect {
+            return url.to_string();
+        }
+        let https =
+            app.deployment.secure_cookies || crate::api::forwarded_https(app, Some(peer), headers);
+        let host = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("localhost");
+        format!(
+            "{}://{host}{}{CALLBACK_PATH}",
+            if https { "https" } else { "http" },
+            app.base_path()
+        )
+    }
+
     /// Trades the code for the ID token.
     async fn exchange(
         &self,
         discovery: &Discovery,
         code: &str,
         verifier: &str,
+        redirect: &str,
     ) -> Result<String, Failure> {
         let mut form = vec![
             ("grant_type", "authorization_code"),
             ("code", code),
-            ("redirect_uri", self.redirect.as_str()),
+            ("redirect_uri", redirect),
             ("code_verifier", verifier),
         ];
         let mut headers = Vec::new();
@@ -787,11 +826,12 @@ async fn login(
         random_token(),
     );
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let redirect = oidc.redirect_for(&app, peer.ip(), &headers);
     let mut url = discovery.authorization_endpoint.clone();
     url.query_pairs_mut()
         .append_pair("response_type", "code")
         .append_pair("client_id", &oidc.settings.client_id)
-        .append_pair("redirect_uri", oidc.redirect.as_str())
+        .append_pair("redirect_uri", &redirect)
         .append_pair("scope", &oidc.settings.scope())
         .append_pair("state", &state)
         .append_pair("nonce", &nonce)
@@ -806,6 +846,7 @@ async fn login(
         nonce,
         verifier,
         return_path,
+        redirect,
         native,
         expires: now + PENDING_TTL,
     };
@@ -963,7 +1004,9 @@ async fn identify(
         .filter(|c| !c.is_empty())
         .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "invalid_request", "no code").unaudited())?;
     let discovery = oidc.discover(now).await?;
-    let token = oidc.exchange(&discovery, &code, &pending.verifier).await?;
+    let token = oidc
+        .exchange(&discovery, &code, &pending.verifier, &pending.redirect)
+        .await?;
     let expect = Expect {
         issuer: &oidc.settings.issuer,
         client_id: &oidc.settings.client_id,

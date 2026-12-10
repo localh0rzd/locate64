@@ -248,11 +248,11 @@ impl CredentialsState {
                 other => self.error = Some(problem(other)),
             },
             CredentialAction::CreateSignInLink { user } => match result {
-                Ok(AdminOutcome::SignInLink { path, expires }) => {
+                Ok(AdminOutcome::SignInLink { path, url, expires }) => {
                     self.error = None;
                     self.link = Some(SignInLinkView {
                         user: user.clone(),
-                        url: join_url(server, &path),
+                        url: url.unwrap_or_else(|| join_url(server, &path)),
                         expires,
                     });
                 }

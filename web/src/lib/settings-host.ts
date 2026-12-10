@@ -109,6 +109,7 @@ export class SettingsHost extends ModelRunner<SettingsCommand> {
         this.send({ AdminUsersRequested: { server } });
         this.send({ ServerDatabasesRequested: { server } });
         this.send({ AdminGuestAccessRequested: { server } });
+        this.send({ AdminPublicUrlRequested: { server } });
       }
       return;
     }

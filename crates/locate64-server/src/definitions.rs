@@ -360,3 +360,34 @@ pub fn check_web_links(rows: &[StoredWebLink]) -> Result<Vec<StoredWebLink>, Vec
         Err(errors)
     }
 }
+
+/// A Public URL that passed [`check_public_url`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct CheckedPublicUrl {
+    /// The address with its trailing slashes trimmed.
+    pub url: String,
+    /// `http` can't be copied with one click on other machines; the client
+    /// says so.
+    pub warns_http: bool,
+}
+
+/// Checks the Public URL (ADR 0017): `http` or `https` with a host, no query
+/// or fragment; the trailing slash is trimmed. The error is the reason
+/// (`not_a_url`, `scheme` or `query_or_fragment`) a client localizes.
+pub fn check_public_url(text: &str) -> Result<CheckedPublicUrl, &'static str> {
+    let text = text.trim();
+    let url = url::Url::parse(text).map_err(|_| "not_a_url")?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("scheme");
+    }
+    if url.host_str().is_none() {
+        return Err("not_a_url");
+    }
+    if url.query().is_some() || url.fragment().is_some() || text.contains(['?', '#']) {
+        return Err("query_or_fragment");
+    }
+    Ok(CheckedPublicUrl {
+        url: text.trim_end_matches('/').to_string(),
+        warns_http: url.scheme() == "http",
+    })
+}

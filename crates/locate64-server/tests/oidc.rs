@@ -514,6 +514,7 @@ async fn an_explicit_redirect_url_wins_over_the_external_url() {
         settings
             .validate(&BasePath::parse("/x").unwrap())
             .unwrap()
+            .unwrap()
             .as_str(),
         "https://elsewhere.test/cb"
     );
@@ -522,7 +523,8 @@ async fn an_explicit_redirect_url_wins_over_the_external_url() {
         external_url: None,
         ..settings
     };
-    assert!(without.validate(&BasePath::default()).is_err());
+    // no URL at all is fine: the Public URL or the request supplies the callback
+    assert!(without.validate(&BasePath::default()).unwrap().is_none());
 }
 
 #[tokio::test]
@@ -1224,14 +1226,13 @@ fn incomplete_oidc_settings_are_refused_at_resolve() {
     ];
     assert!(resolve(None, &all).is_ok());
     // each of these, missing or malformed, is an error
-    for drop in [
-        "LOCATE64_OIDC_ISSUER",
-        "LOCATE64_OIDC_CLIENT_ID",
-        "LOCATE64_OIDC_EXTERNAL_URL",
-    ] {
+    for drop in ["LOCATE64_OIDC_ISSUER", "LOCATE64_OIDC_CLIENT_ID"] {
         let some: Vec<_> = all.iter().copied().filter(|(k, _)| *k != drop).collect();
         assert!(resolve(None, &some).is_err(), "without {drop}");
     }
+    // without an address the callback is the Public URL's, or the request's
+    let no_address: Vec<_> = all[..2].to_vec();
+    assert!(resolve(None, &no_address).is_ok());
     let bad_url = [
         ("LOCATE64_OIDC_ISSUER", "ftp://idp.example.test"),
         ("LOCATE64_OIDC_CLIENT_ID", "c"),
@@ -2048,4 +2049,29 @@ async fn with_debug_an_oidc_sign_in_logs_the_user_and_the_method_and_no_secret()
             "`{secret}` in {lines:#?}"
         );
     }
+}
+
+#[tokio::test]
+async fn the_callback_is_the_public_url_when_set_and_the_explicit_redirect_still_wins() {
+    let h = harness(Opts::default()).await;
+    // no Public URL: the old external URL (with the base path) as before
+    let q =
+        |l: &Login| -> HashMap<String, String> { l.authorize.query_pairs().into_owned().collect() };
+    assert_eq!(
+        q(&h.begin(None).await)["redirect_uri"],
+        "https://files.example.test/api/v1/oidc/callback"
+    );
+    let put = h
+        .http
+        .put(h.url("/api/v1/admin/settings/public-url"))
+        .bearer_auth(&h.admin)
+        .json(&json!({"public_url": "https://proxy.example.test/files/"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), 200);
+    assert_eq!(
+        q(&h.begin(None).await)["redirect_uri"],
+        "https://proxy.example.test/files/api/v1/oidc/callback"
+    );
 }

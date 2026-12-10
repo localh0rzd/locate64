@@ -1369,6 +1369,7 @@ fn admin_line_data(l: &AdminLine) -> AdminLineData {
     AdminLineData {
         kind: match l.kind {
             AdminKind::Root => UiAdminKind::Root,
+            AdminKind::PublicUrl => UiAdminKind::PublicUrl,
             AdminKind::Server => UiAdminKind::Server,
             AdminKind::GlobalHeader => UiAdminKind::GlobalHeader,
             AdminKind::GlobalPattern => UiAdminKind::GlobalPattern,

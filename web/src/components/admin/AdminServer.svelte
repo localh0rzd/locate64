@@ -2,6 +2,7 @@
   import { t } from "../../lib/i18n.svelte";
   import type { AdminView, ModelEvent } from "../../lib/types";
   import AdminGuestAccess from "./AdminGuestAccess.svelte";
+  import AdminPublicUrl from "./AdminPublicUrl.svelte";
   import AdminAccess from "./AdminAccess.svelte";
   import AdminCredentials from "./AdminCredentials.svelte";
   import AdminUpdateHistory from "./AdminUpdateHistory.svelte";
@@ -19,6 +20,7 @@
       <AdminUsers view={server} {send} />
       <AdminCredentials view={server} {send} />
       <AdminGuestAccess view={server} {send} />
+      <AdminPublicUrl view={server} {send} />
       <AdminAccess view={server} {send} />
       <AdminUpdateHistory view={server} {send} />
       {#if server.credentials.sign_in_link}

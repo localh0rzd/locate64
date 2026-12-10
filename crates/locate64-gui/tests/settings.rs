@@ -2127,6 +2127,7 @@ fn admin_makes_a_sign_in_link_and_maps_the_failures() {
             201,
             json!({"path": "/api/v1/sign-in/abc", "expires": 1800000900}),
             Ok(AdminOutcome::SignInLink {
+                url: None,
                 path: "/api/v1/sign-in/abc".into(),
                 expires: 1800000900,
             }),
@@ -2476,6 +2477,112 @@ fn a_locked_guest_access_switch_and_an_unknown_has_access() {
             enabled: true,
             locked: true,
             has_access: None,
+        })
+    );
+}
+
+#[test]
+fn the_public_url_is_read_set_cleared_and_its_refusals_mapped() {
+    use locate64_core::settings_window::PublicUrlAction;
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Get,
+        "/api/v1/admin/settings/public-url",
+        200,
+        json!({"public_url": "http://nas.lan", "locked": true, "warning": "http"}),
+    );
+    assert_eq!(
+        admin(&f, AdminAction::PublicUrl(PublicUrlAction::Get)),
+        Ok(AdminOutcome::PublicUrl {
+            url: Some("http://nas.lan".into()),
+            locked: true,
+            warning_http: true,
+        })
+    );
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Put,
+        "/api/v1/admin/settings/public-url",
+        200,
+        json!({"public_url": null, "locked": false, "warning": null}),
+    );
+    assert_eq!(
+        admin(
+            &f,
+            AdminAction::PublicUrl(PublicUrlAction::Set { url: "".into() })
+        ),
+        Ok(AdminOutcome::PublicUrl {
+            url: None,
+            locked: false,
+            warning_http: false,
+        })
+    );
+    let put = f
+        .server
+        .seen()
+        .into_iter()
+        .find(|r| r.method == Method::Put)
+        .unwrap();
+    assert_eq!(put.body, Some(json!({"public_url": null})));
+    let cases = [
+        (
+            400,
+            json!({"code": "invalid_public_url", "args": {"reason": "scheme"}}),
+            AdminFailure::PublicUrlScheme,
+        ),
+        (
+            400,
+            json!({"code": "invalid_public_url", "args": {"reason": "not_a_url"}}),
+            AdminFailure::PublicUrlNotAUrl,
+        ),
+        (
+            400,
+            json!({"code": "invalid_public_url", "args": {"reason": "query_or_fragment"}}),
+            AdminFailure::PublicUrlQueryOrFragment,
+        ),
+        (
+            409,
+            json!({"code": "locked"}),
+            AdminFailure::PublicUrlLocked,
+        ),
+    ];
+    for (status, body, expected) in cases {
+        let f = signed_in_fixture();
+        f.server.reply(
+            Method::Put,
+            "/api/v1/admin/settings/public-url",
+            status,
+            body,
+        );
+        assert_eq!(
+            admin(
+                &f,
+                AdminAction::PublicUrl(PublicUrlAction::Set { url: "x".into() })
+            ),
+            Err(expected)
+        );
+    }
+}
+
+#[test]
+fn a_sign_in_link_on_the_public_url_is_returned_complete() {
+    use locate64_core::settings_window::CredentialAction as C;
+    let f = signed_in_fixture();
+    f.server.reply(
+        Method::Post,
+        "/api/v1/users/ann/sign-in-link",
+        201,
+        json!({"path": "/api/v1/sign-in/abc", "url": "https://x.test/api/v1/sign-in/abc", "expires": 5}),
+    );
+    assert_eq!(
+        admin(
+            &f,
+            AdminAction::Credentials(C::CreateSignInLink { user: "ann".into() })
+        ),
+        Ok(AdminOutcome::SignInLink {
+            path: "/api/v1/sign-in/abc".into(),
+            url: Some("https://x.test/api/v1/sign-in/abc".into()),
+            expires: 5,
         })
     );
 }

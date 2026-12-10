@@ -16,10 +16,10 @@ use locate64_core::settings_window::{
     AccessAction, AccessEffect, AccessPermission, AccessPrincipal, AdminAction, AdminFailure,
     AdminOutcome, BrowseFailure, ConnectionFailure, ConnectionInfo, CredentialAction,
     DatabasePreview, FolderEntry, FolderListing, GuestAccessAction, ListedRule, ListedSession,
-    ListedToken, ListedUser, ManagedBy, ManagedUser, PreviewAccess, PreviewAllow, RemapRuleText,
-    RevokeFailure, RuleSpec, Secret, ServerDatabase, ServerDatabaseAction, ServerDatabaseSpec,
-    ServerDatabaseStatus, ServerFieldProblem, ServerGlobalExclusions, ServerInfo,
-    ServerListFailure, ServerPathProblem, ServerRemapSuggestion, ServerRootSpec,
+    ListedToken, ListedUser, ManagedBy, ManagedUser, PreviewAccess, PreviewAllow, PublicUrlAction,
+    RemapRuleText, RevokeFailure, RuleSpec, Secret, ServerDatabase, ServerDatabaseAction,
+    ServerDatabaseSpec, ServerDatabaseStatus, ServerFieldProblem, ServerGlobalExclusions,
+    ServerInfo, ServerListFailure, ServerPathProblem, ServerRemapSuggestion, ServerRootSpec,
     ServerUpdateOutcome, ServerUpdateRecord, ServerUpdateState, ServerUpdateTrigger,
     SettingsWindowCommand, SettingsWindowEvent, SignInFailure, SyncDatabaseInfo, WebLinkField,
     WebLinkFieldError, WebLinkProblem, WebLinkScope, WebLinkText, WebLinksFailure,
@@ -1217,6 +1217,14 @@ impl SettingsHost {
             AdminAction::GuestAccess(GuestAccessAction::Set { enabled }) => self
                 .request(Method::Put, url, "/api/v1/admin/settings/guest-access")
                 .json(json!({"enabled": enabled})),
+            AdminAction::PublicUrl(PublicUrlAction::Get) => {
+                self.request(Method::Get, url, "/api/v1/admin/settings/public-url")
+            }
+            AdminAction::PublicUrl(PublicUrlAction::Set { url: text }) => self
+                .request(Method::Put, url, "/api/v1/admin/settings/public-url")
+                .json(
+                    json!({"public_url": if text.is_empty() { Value::Null } else { json!(text) }}),
+                ),
             AdminAction::ListUsers => self.request(Method::Get, url, "/api/v1/users"),
             AdminAction::CreateUser { name, password } => self
                 .request(Method::Post, url, "/api/v1/users")
@@ -1346,6 +1354,14 @@ impl SettingsHost {
             .map_err(|_| AdminFailure::Unreachable)?;
         match response.status {
             200 | 201 | 202 | 204 => {}
+            400 if matches!(action, AdminAction::PublicUrl(_)) => {
+                return Err(match response.body["args"]["reason"].as_str() {
+                    Some("not_a_url") => AdminFailure::PublicUrlNotAUrl,
+                    Some("scheme") => AdminFailure::PublicUrlScheme,
+                    Some("query_or_fragment") => AdminFailure::PublicUrlQueryOrFragment,
+                    _ => AdminFailure::Invalid,
+                });
+            }
             400 => {
                 let problems = field_problems(&response.body);
                 return if matches!(action, AdminAction::Databases(_)) && !problems.is_empty() {
@@ -1358,6 +1374,12 @@ impl SettingsHost {
             403 => return Err(AdminFailure::NotAllowed),
             // listing a User that is not there makes no sense: the Server is odd
             404 if !is_list => return Err(AdminFailure::NotFound),
+            409 if matches!(action, AdminAction::PublicUrl(_)) => {
+                return Err(match response.body["code"].as_str() {
+                    Some("locked") => AdminFailure::PublicUrlLocked,
+                    _ => AdminFailure::ServerError,
+                });
+            }
             409 => {
                 return Err(match response.body["code"].as_str() {
                     Some("user_exists") => AdminFailure::UserExists,
@@ -1382,6 +1404,17 @@ impl SettingsHost {
         }
         if let AdminAction::GuestAccess(_) = action {
             return self.guest_access_outcome(url, &response.body);
+        }
+        if let AdminAction::PublicUrl(_) = action {
+            let body = &response.body;
+            if !body["public_url"].is_null() && !body["public_url"].is_string() {
+                return Err(AdminFailure::ServerError);
+            }
+            return Ok(AdminOutcome::PublicUrl {
+                url: body["public_url"].as_str().map(str::to_string),
+                locked: body["locked"].as_bool().unwrap_or(false),
+                warning_http: body["warning"].as_str() == Some("http"),
+            });
         }
         if let AdminAction::Databases(db) = action {
             return database_outcome(db, &response.body);
@@ -1814,6 +1847,8 @@ fn credential_outcome(
                 .as_str()
                 .ok_or(AdminFailure::ServerError)?
                 .to_string(),
+            // with a Public URL the Server also returns the complete link
+            url: body["url"].as_str().map(str::to_string),
             expires: body["expires"].as_u64().ok_or(AdminFailure::ServerError)?,
         }),
         CredentialAction::RevokeToken { .. } | CredentialAction::EndSession { .. } => {

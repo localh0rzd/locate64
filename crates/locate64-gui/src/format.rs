@@ -1156,6 +1156,29 @@ pub fn message_text(message: &Message) -> String {
         "settings-guest-access-no-rules" => {
             "Guest can see nothing yet. Add Access rules for the Guest below.".into()
         }
+        "settings-public-url-hint" => {
+            "Used in links you copy. Leave empty to use the address in your browser.".into()
+        }
+        "settings-public-url-locked" => "Set by the seed file or an environment variable, so \
+             it cannot be changed here."
+            .into(),
+        "settings-public-url-warning-http" => {
+            "Links over http can't be copied with one click on other machines.".into()
+        }
+        "settings-admin-error-public-url-locked" => {
+            "The Public URL is set by the seed file or an environment variable, so it cannot \
+             be changed here."
+                .into()
+        }
+        "settings-admin-error-public-url-not-a-url" => {
+            "That is not a complete address. Write it like https://example.com/files.".into()
+        }
+        "settings-admin-error-public-url-scheme" => {
+            "The address must start with http:// or https://.".into()
+        }
+        "settings-admin-error-public-url-query-or-fragment" => {
+            "The address must not have a query (?) or a fragment (#).".into()
+        }
         "settings-admin-error-not-found" => "The Server does not know that User.".into(),
         "settings-admin-error-invalid" => "The Server did not accept that.".into(),
         "settings-admin-error-server" => "The Server answered with an error.".into(),

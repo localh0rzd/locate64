@@ -550,10 +550,14 @@ export type AdminAction =
   | { Access: AccessAction }
   | { Databases: ServerDatabaseAction }
   | { Credentials: CredentialAction }
-  | { GuestAccess: GuestAccessAction };
+  | { GuestAccess: GuestAccessAction }
+  | { PublicUrl: PublicUrlAction };
 
 /** The Guest access switch's calls (`GuestAccessAction`). */
 export type GuestAccessAction = "Get" | { Set: { enabled: boolean } };
+
+/** The Public URL's calls (`PublicUrlAction`); an empty `url` clears it. */
+export type PublicUrlAction = "Get" | { Set: { url: string } };
 
 /** What an answer names it is for (`AdminCall`): the action without its passwords. */
 export type AdminCall =
@@ -565,7 +569,8 @@ export type AdminCall =
   | { Access: AccessAction }
   | { Databases: ServerDatabaseAction }
   | { Credentials: CredentialAction }
-  | { GuestAccess: GuestAccessAction };
+  | { GuestAccess: GuestAccessAction }
+  | { PublicUrl: PublicUrlAction };
 
 /** A Transform a Database can have, as the model offers it (`transformPresets()`): the Transform ID of a preset, `null` for none and for a custom one. */
 export interface TransformPresetChoice {
@@ -586,6 +591,10 @@ export type AdminFailure =
   | "DatabaseBusy"
   | "AdminProtected"
   | "GuestAccessLocked"
+  | "PublicUrlLocked"
+  | "PublicUrlNotAUrl"
+  | "PublicUrlScheme"
+  | "PublicUrlQueryOrFragment"
   | "NotFound"
   | "Invalid"
   | "ServerError";
@@ -594,10 +603,11 @@ export type AdminFailure =
 export type AdminOutcome =
   | "Done"
   | { GuestAccess: { enabled: boolean; locked: boolean; has_access: boolean | null } }
+  | { PublicUrl: { url: string | null; locked: boolean; warning_http: boolean } }
   | { Users: { name: string; is_admin: boolean; disabled: boolean; managed: ManagedUser }[] }
   | { Tokens: { id: number; name: string; created: number }[] }
   | { Sessions: { id: number; expires: number }[] }
-  | { SignInLink: { path: string; expires: number } }
+  | { SignInLink: { path: string; url: string | null; expires: number } }
   | { Databases: string[] }
   | { Rules: { id: number; rule: RuleSpec }[] }
   | {
@@ -757,6 +767,21 @@ export interface GuestAccessView {
   error: Message | null;
 }
 
+/** The Admin's "Public URL" field. */
+export interface PublicUrlView {
+  /** The address as the Server holds it; empty when unset. */
+  url: string;
+  locked: boolean;
+  locked_reason: Message | null;
+  /** Always shown under the field. */
+  hint: Message;
+  /** "Links over http can't be copied with one click on other machines", while the address is `http`. */
+  warning: Message | null;
+  loaded: boolean;
+  loading: boolean;
+  error: Message | null;
+}
+
 export interface AdminServerView {
   server: string;
   users: AdminUserView[];
@@ -766,6 +791,7 @@ export interface AdminServerView {
   /** Who the Access rules can be edited for: the Guest first, then the Users. */
   access_principals: AccessPrincipal[];
   guest_access: GuestAccessView;
+  public_url: PublicUrlView;
   access: AccessView;
   databases: ServerDatabasesView;
   credentials: CredentialsView;

@@ -42,6 +42,9 @@ pub const GUEST: &str = "\u{0}guest";
 /// The `server_settings` key of the guest access switch (`true` or `false`).
 const GUEST_ACCESS_KEY: &str = "guest_access";
 
+/// The `server_settings` key of the Public URL; absent when it is not set.
+const PUBLIC_URL_KEY: &str = "public_url";
+
 /// A User name: 1 to 200 characters, no surrounding spaces.
 pub fn valid_user_name(name: &str) -> bool {
     !name.is_empty()
@@ -799,6 +802,17 @@ impl Store {
         if let Some(on) = seed.guest_access {
             set_setting(&conn, GUEST_ACCESS_KEY, &on.to_string()).map_err(store_err)?;
         }
+        if let Some(url) = &seed.public_url {
+            let checked =
+                crate::definitions::check_public_url(url).map_err(|reason| StartError::Seed {
+                    entity: "public_url".into(),
+                    problem: format!(
+                        "`{url}` is not usable ({})",
+                        crate::seed::public_url_reason(reason)
+                    ),
+                })?;
+            set_setting(&conn, PUBLIC_URL_KEY, &checked.url).map_err(store_err)?;
+        }
         if let Some(list) = &seed.web_links {
             let checked = crate::seed::check_seed_web_links(list)?;
             // applied when the seed's list changed since it was last applied,
@@ -1002,6 +1016,35 @@ impl Store {
             GUEST_ACCESS_KEY,
             &on.to_string(),
         )?;
+        Ok(())
+    }
+
+    /// The Public URL (already checked), when one is set.
+    pub fn public_url(&self) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM server_settings WHERE key = ?1",
+                params![PUBLIC_URL_KEY],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Sets the Public URL, or clears it with `None`.
+    pub fn set_public_url(&self, url: Option<&str>) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        match url {
+            Some(url) => set_setting(&conn, PUBLIC_URL_KEY, url)?,
+            None => {
+                conn.execute(
+                    "DELETE FROM server_settings WHERE key = ?1",
+                    params![PUBLIC_URL_KEY],
+                )?;
+            }
+        }
         Ok(())
     }
 

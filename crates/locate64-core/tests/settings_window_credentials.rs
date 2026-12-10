@@ -278,6 +278,7 @@ fn a_sign_in_link_is_shown_after_the_server_returned_it_joined_with_the_server_u
         &mut w,
         make,
         Ok(AdminOutcome::SignInLink {
+            url: None,
             path: "/api/v1/sign-in/abc".into(),
             expires: 1_800_000_900,
         }),
@@ -316,6 +317,7 @@ fn the_link_path_joins_the_servers_origin_so_a_base_path_is_not_doubled() {
         server: server.into(),
         call: create_link_call(),
         result: Ok(AdminOutcome::SignInLink {
+            url: None,
             path: "/locate/api/v1/sign-in/abc".into(),
             expires: 1,
         }),
@@ -327,6 +329,26 @@ fn the_link_path_joins_the_servers_origin_so_a_base_path_is_not_doubled() {
         .unwrap()
         .url;
     assert_eq!(url, "https://h.test:8443/locate/api/v1/sign-in/abc");
+}
+
+#[test]
+fn a_complete_link_on_the_public_url_is_shown_as_it_is() {
+    let mut w = loaded();
+    w.send(Ev::AdminSignInLinkRequested {
+        server: SRV.into(),
+        user: ann(),
+    });
+    w.send(Ev::AdminResponded {
+        server: SRV.into(),
+        call: create_link_call(),
+        result: Ok(AdminOutcome::SignInLink {
+            path: "/files/api/v1/sign-in/abc".into(),
+            url: Some("https://example.com/files/api/v1/sign-in/abc".into()),
+            expires: 1,
+        }),
+    });
+    let url = creds(&w).sign_in_link.unwrap().url;
+    assert_eq!(url, "https://example.com/files/api/v1/sign-in/abc");
 }
 
 fn create_link_call() -> AdminCall {
@@ -384,6 +406,7 @@ fn choosing_another_user_forgets_the_link_and_a_new_request_replaces_it() {
     let make = CredentialAction::CreateSignInLink { user: ann() };
     let link = |path: &str| {
         Ok(AdminOutcome::SignInLink {
+            url: None,
             path: path.into(),
             expires: 1,
         })
@@ -454,6 +477,7 @@ fn a_late_link_answer_is_still_shown() {
         &mut w,
         make,
         Ok(AdminOutcome::SignInLink {
+            url: None,
             path: "/late".into(),
             expires: 5,
         }),

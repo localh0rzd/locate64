@@ -42,7 +42,8 @@ pub use access::{
 };
 pub use admin::{
     AccessPrincipal, AdminAction, AdminCall, AdminFailure, AdminOutcome, AdminServerView,
-    AdminUserView, AdminView, GuestAccessAction, GuestAccessView, ListedUser,
+    AdminUserView, AdminView, GuestAccessAction, GuestAccessView, ListedUser, PublicUrlAction,
+    PublicUrlView,
 };
 use admin::{AdminSection, problem};
 pub use credentials::{
@@ -1176,6 +1177,20 @@ pub enum SettingsWindowEvent {
         server: String,
         /// Whether guest access is to be on.
         enabled: bool,
+    },
+    /// Admin: the Public URL is wanted (the section opened, or refreshed).
+    /// Emits `AdminRequest { PublicUrl(Get) }`.
+    AdminPublicUrlRequested {
+        /// The Server's base URL.
+        server: String,
+    },
+    /// Admin: the Public URL was edited. Emits `AdminRequest {
+    /// PublicUrl(Set) }`, or nothing while it is locked; empty clears it.
+    AdminPublicUrlSet {
+        /// The Server's base URL.
+        server: String,
+        /// The address as typed.
+        url: String,
     },
     /// Access rules: the Guest was chosen for rule editing. Emits
     /// `AdminRequest { Access(ListRules { who: Guest }) }` (and `ListDatabases` the
@@ -3087,6 +3102,14 @@ impl SettingsWindow {
             }
             SettingsWindowEvent::AdminGuestAccessSet { server, enabled } => {
                 let action = self.admin.guest_access_set(&server, enabled);
+                self.admin_call(&server, action);
+            }
+            SettingsWindowEvent::AdminPublicUrlRequested { server } => {
+                let action = self.admin.public_url_get(&server);
+                self.admin_call(&server, action);
+            }
+            SettingsWindowEvent::AdminPublicUrlSet { server, url } => {
+                let action = self.admin.public_url_set(&server, &url);
                 self.admin_call(&server, action);
             }
             SettingsWindowEvent::AccessGuestSelected { server } => {
@@ -5380,6 +5403,8 @@ impl SettingsWindow {
             }
             ServerConfigPart::Settings => {
                 let action = self.admin.guest_access_get(server);
+                self.admin_call(server, action);
+                let action = self.admin.public_url_refresh(server);
                 self.admin_call(server, action);
                 if self.admin.listed_roots(server).is_some() {
                     let actions = self.admin.databases(server).map(|d| d.list());

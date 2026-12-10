@@ -125,6 +125,11 @@ export function callFor(action: AdminAction): Call {
     const path = "api/v1/admin/settings/guest-access";
     return a === "Get" ? { method: "GET", path } : { method: "PUT", path, body: { enabled: a.Set.enabled } };
   }
+  if ("PublicUrl" in action) {
+    const a = action.PublicUrl;
+    const path = "api/v1/admin/settings/public-url";
+    return a === "Get" ? { method: "GET", path } : { method: "PUT", path, body: { public_url: a.Set.url === "" ? null : a.Set.url } };
+  }
   return credentialCall(action.Credentials);
 }
 
@@ -178,7 +183,8 @@ function credentialOutcome(a: CredentialAction, json: Json): AdminOutcome {
   }
   if ("CreateSignInLink" in a) {
     if (!isStr(body.path) || !isNum(body.expires)) return serverError();
-    return { SignInLink: { path: body.path, expires: body.expires } };
+    // with a Public URL the Server also returns the complete link, which the model shows as it is
+    return { SignInLink: { path: body.path, url: isStr(body.url) ? body.url : null, expires: body.expires } };
   }
   return "Done";
 }
@@ -343,6 +349,13 @@ async function guestHasAccess(api: AdminApi): Promise<boolean | null> {
   return (await fetchServerInfo(api.fetch, api.base))?.guestHasAccess ?? null;
 }
 
+/** Why the Server refused a Public URL (400 `invalid_public_url`, `args.reason`). */
+const PUBLIC_URL_REASONS: Record<string, AdminFailure> = {
+  not_a_url: "PublicUrlNotAUrl",
+  scheme: "PublicUrlScheme",
+  query_or_fragment: "PublicUrlQueryOrFragment",
+};
+
 const CONFLICTS: Record<string, AdminFailure> = {
   user_exists: "UserExists",
   admin_protected: "AdminProtected",
@@ -365,6 +378,7 @@ export async function runAdminAction(api: AdminApi, action: AdminAction): Promis
       case 204:
         break;
       case 400: {
+        if (typeof action === "object" && "PublicUrl" in action) return { Err: PUBLIC_URL_REASONS[obj(obj(await json(response)).args).reason as string] ?? "Invalid" };
         const problems = fieldProblems(await json(response));
         if (typeof action === "object" && "Databases" in action && problems.length > 0) return { Ok: { Rejected: problems } };
         return { Err: "Invalid" };
@@ -377,6 +391,7 @@ export async function runAdminAction(api: AdminApi, action: AdminAction): Promis
         // listing a User that is not there makes no sense: the Server is odd
         return { Err: action === "ListUsers" ? "ServerError" : "NotFound" };
       case 409:
+        if (typeof action === "object" && "PublicUrl" in action) return { Err: (await errorCode(response)) === "locked" ? "PublicUrlLocked" : "ServerError" };
         return { Err: CONFLICTS[(await errorCode(response)) ?? ""] ?? "ServerError" };
       default:
         return { Err: "ServerError" };
@@ -412,6 +427,11 @@ export async function runAdminAction(api: AdminApi, action: AdminAction): Promis
       if (typeof body.enabled !== "boolean") return serverError();
       return { Ok: { GuestAccess: { enabled: body.enabled, locked: body.locked === true, has_access: await guestHasAccess(api) } } };
     }
+    if (typeof action === "object" && "PublicUrl" in action) {
+      const body = obj(await json(response));
+      if (body.public_url !== null && !isStr(body.public_url)) return serverError();
+      return { Ok: { PublicUrl: { url: body.public_url, locked: body.locked === true, warning_http: body.warning === "http" } } };
+    }
     return { Ok: "Done" };
   } catch (e) {
     return { Err: typeof e === "string" && e in FAILURES ? (e as AdminFailure) : "Unreachable" };
@@ -423,6 +443,10 @@ const FAILURES: Record<AdminFailure, true> = {
   NotSignedIn: true,
   NotAllowed: true,
   GuestAccessLocked: true,
+  PublicUrlLocked: true,
+  PublicUrlNotAUrl: true,
+  PublicUrlScheme: true,
+  PublicUrlQueryOrFragment: true,
   UserExists: true,
   DatabaseExists: true,
   UpdateRunning: true,

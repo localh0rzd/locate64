@@ -723,6 +723,84 @@ describe.skipIf(!built)("the Admin section: Guest access", () => {
   });
 });
 
+/** A Server whose Public URL is `state`: what the field reads and what a PUT does. */
+function publicUrlServer(state: { url: string | null; locked: boolean }): Route {
+  return server((r) => {
+    if (r.path !== "api/v1/admin/settings/public-url") return undefined;
+    const body = () => json({ public_url: state.url, locked: state.locked, warning: state.url?.startsWith("http://") ? "http" : null });
+    if (r.method === "GET") return body();
+    if (state.locked) return json({ code: "locked" }, 409);
+    const text = (r.body.public_url ?? "") as string;
+    if (text.startsWith("ftp://")) return json({ code: "invalid_public_url", args: { reason: "scheme" } }, 400);
+    state.url = text === "" ? null : text.replace(/\/$/, "");
+    return body();
+  });
+}
+
+describe.skipIf(!built)("the Admin section: Public URL", () => {
+  const field = () => within(screen.getByRole("region", { name: "Public URL" })).getByRole("textbox", { name: "Public URL" }) as HTMLInputElement;
+
+  it("shows the address as the Server has it, with the hint, and sets it with a PUT", async () => {
+    const state = { url: "https://example.com/files", locked: false };
+    const { requests } = await openSettings({ admin: true, category: "Server", route: publicUrlServer(state) });
+    await waitFor(() => expect(field().value).toBe("https://example.com/files"));
+    expect(screen.getByRole("region", { name: "Public URL" }).textContent).toContain("Used in links you copy. Leave empty to use the address in your browser.");
+    await fireEvent.input(field(), { target: { value: "https://other.test/x/" } });
+    await fireEvent.change(field());
+    await waitFor(() => expect(field().value).toBe("https://other.test/x"));
+    const put = requests.find((r) => r.method === "PUT" && r.path === "api/v1/admin/settings/public-url")!;
+    expect(put.body).toEqual({ public_url: "https://other.test/x/" });
+    expect(put.headers["x-locate64-csrf"]).toBe("1");
+  });
+
+  it("keeps what is typed when the view is rebuilt for another reason", async () => {
+    await openSettings({ admin: true, category: "Server", route: publicUrlServer({ url: "https://example.com", locked: false }) });
+    await waitFor(() => expect(field().value).toBe("https://example.com"));
+    await fireEvent.input(field(), { target: { value: "https://typing.test" } });
+    setLanguage("de");
+    await settle();
+    expect((within(screen.getByRole("region", { name: "Öffentliche URL" })).getByRole("textbox") as HTMLInputElement).value).toBe("https://typing.test");
+  });
+
+  it("clears it when the field is emptied", async () => {
+    const state = { url: "https://example.com", locked: false };
+    const { requests } = await openSettings({ admin: true, category: "Server", route: publicUrlServer(state) });
+    await waitFor(() => expect(field().value).toBe("https://example.com"));
+    await fireEvent.input(field(), { target: { value: "" } });
+    await fireEvent.change(field());
+    await waitFor(() => expect(requests.find((r) => r.method === "PUT")?.body).toEqual({ public_url: null }));
+  });
+
+  it("warns that links over http can't be copied with one click on other machines", async () => {
+    await openSettings({ admin: true, category: "Server", route: publicUrlServer({ url: "http://nas.lan:26464", locked: false }) });
+    await waitFor(() => expect(screen.getByRole("region", { name: "Public URL" }).textContent).toContain("Links over http can't be copied with one click on other machines."));
+  });
+
+  it("says why the Server refused an address", async () => {
+    await openSettings({ admin: true, category: "Server", route: publicUrlServer({ url: null, locked: false }) });
+    await waitFor(() => expect(field().disabled).toBe(false));
+    await fireEvent.input(field(), { target: { value: "ftp://example.com" } });
+    await fireEvent.change(field());
+    expect((await within(screen.getByRole("region", { name: "Public URL" })).findByRole("alert")).textContent).toBe("The address must start with http:// or https://.");
+  });
+
+  it("locks the field with the reason when the seed file or environment sets it", async () => {
+    const { requests } = await openSettings({ admin: true, category: "Server", route: publicUrlServer({ url: "https://example.com", locked: true }) });
+    await waitFor(() => expect(field().value).toBe("https://example.com"));
+    expect(field().disabled).toBe(true);
+    expect(screen.getByRole("region", { name: "Public URL" }).textContent).toContain("Set by the seed file or an environment variable");
+    expect(requests.some((r) => r.method === "PUT")).toBe(false);
+  });
+
+  it("is labelled and explained in German", async () => {
+    await openSettings({ admin: true, category: "Server", route: publicUrlServer({ url: null, locked: false }) });
+    setLanguage("de");
+    await settle();
+    const region = screen.getByRole("region", { name: "Öffentliche URL" });
+    expect(region.textContent).toContain("Wird in kopierten Links verwendet. Leer lassen, um die Adresse in deinem Browser zu verwenden.");
+  });
+});
+
 describe.skipIf(!built)("the Access rules picker when the User list reloads", () => {
   const picked = (access: HTMLElement) => {
     const select = within(access).getByLabelText("User") as HTMLSelectElement;

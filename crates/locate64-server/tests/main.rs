@@ -27,6 +27,7 @@ mod header_auth;
 mod oidc;
 mod paged_search;
 mod preview;
+mod public_url;
 mod saved_searches;
 mod startup_summary;
 mod streaming;

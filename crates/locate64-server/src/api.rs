@@ -179,6 +179,10 @@ pub struct Managed {
     /// The seed file or `LOCATE64_GUEST_ACCESS` states guest access, so the
     /// Admin's switch is locked.
     guest_access_locked: bool,
+    /// The seed file or `LOCATE64_PUBLIC_URL` (or the old
+    /// `oidc_external_url`) states the Public URL, so the Admin's field is
+    /// locked.
+    public_url_locked: bool,
 }
 
 impl Managed {
@@ -189,6 +193,7 @@ impl Managed {
         let mut m = Managed {
             exclude: seed.exclude.as_ref().map(|_| by(seed.exclude_from_env)),
             guest_access_locked: seed.guest_access.is_some(),
+            public_url_locked: seed.public_url.is_some(),
             ..Managed::default()
         };
         for db in &seed.databases {
@@ -232,6 +237,11 @@ impl Managed {
     /// Admin's switch.
     pub fn guest_access_locked(&self) -> bool {
         self.guest_access_locked
+    }
+
+    /// Whether the seed or environment fixes the Public URL.
+    pub fn public_url_locked(&self) -> bool {
+        self.public_url_locked
     }
 
     /// What manages the Database; nothing for one the seed does not define.
@@ -851,10 +861,7 @@ pub(crate) async fn web_root(State(app): Shared, headers: axum::http::HeaderMap)
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
-        .route(
-            "/api/v1/version",
-            get(|| async { Json(json!({"version": env!("CARGO_PKG_VERSION")})) }),
-        )
+        .route("/api/v1/version", get(version))
         .route("/api/v1/session", post(sign_in).delete(sign_out))
         .route("/api/v1/user", get(current_user))
         .route("/api/v1/tokens", get(list_tokens).post(create_token))
@@ -888,6 +895,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/admin/settings/guest-access",
             get(get_guest_access).put(put_guest_access),
         )
+        .route(
+            "/api/v1/admin/settings/public-url",
+            get(get_public_url).put(put_public_url),
+        )
         .route("/api/v1/server-info", get(server_info))
         .route("/api/v1/admin/metrics", get(metrics))
         .fallback(web_app_or_not_found)
@@ -910,14 +921,13 @@ pub fn router(state: Arc<AppState>) -> Router {
 /// Whether the request came through a trusted proxy that says the client
 /// used HTTPS: the first `X-Forwarded-Proto` value, set by the proxy nearest
 /// the client. From any other peer the header is ignored.
-fn forwarded_https(app: &AppState, request: &Request) -> bool {
-    let trusted = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .is_some_and(|c| app.trusted_proxies().is_trusted(c.0.ip()));
-    trusted
-        && request
-            .headers()
+pub(crate) fn forwarded_https(
+    app: &AppState,
+    peer: Option<std::net::IpAddr>,
+    headers: &axum::http::HeaderMap,
+) -> bool {
+    peer.is_some_and(|ip| app.trusted_proxies().is_trusted(ip))
+        && headers
             .get("x-forwarded-proto")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.split(',').next())
@@ -933,7 +943,12 @@ async fn secure_cookies_behind_https_proxy(
     request: Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let add_secure = !app.deployment.secure_cookies && forwarded_https(&app, &request);
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip());
+    let add_secure =
+        !app.deployment.secure_cookies && forwarded_https(&app, peer, request.headers());
     let mut response = next.run(request).await;
     if add_secure {
         let headers = response.headers_mut();
@@ -1660,6 +1675,72 @@ async fn put_guest_access(
             .detail(if body.enabled { "on" } else { "off" }),
     );
     Ok(Json(guest_access_json(&app)?))
+}
+
+/// `GET /api/v1/version`: the Server's version and its Public URL (`null`
+/// when unset), so a client builds the same Hit link as the web UI.
+async fn version(State(app): Shared) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "public_url": app.store.public_url()?,
+    })))
+}
+
+fn public_url_json(app: &AppState) -> Result<Value, ApiError> {
+    let url = app.store.public_url()?;
+    let warning = url
+        .as_deref()
+        .and_then(|u| crate::definitions::check_public_url(u).ok())
+        .and_then(|c| c.warns_http.then_some("http"));
+    Ok(json!({
+        "public_url": url,
+        "warning": warning,
+        "locked": app.deployment.managed.public_url_locked(),
+    }))
+}
+
+async fn get_public_url(State(app): Shared, _admin: AdminUser) -> Result<Json<Value>, ApiError> {
+    Ok(Json(public_url_json(&app)?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicUrlBody {
+    public_url: Option<String>,
+}
+
+/// Sets (or, with `null` or a blank text, clears) the Public URL; refused
+/// (409 `locked`) while the seed or environment states it, and a 400
+/// `invalid_public_url` with `args.reason` when the address is unusable.
+async fn put_public_url(
+    State(app): Shared,
+    admin: AdminUser,
+    ApiJson(body): ApiJson<PublicUrlBody>,
+) -> Result<Json<Value>, ApiError> {
+    if app.deployment.managed.public_url_locked() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "locked"));
+    }
+    let text = body.public_url.as_deref().map(str::trim).unwrap_or("");
+    let checked = if text.is_empty() {
+        None
+    } else {
+        Some(
+            crate::definitions::check_public_url(text).map_err(|reason| {
+                ApiError::new(StatusCode::BAD_REQUEST, "invalid_public_url")
+                    .with_args(json!({"reason": reason}))
+            })?,
+        )
+    };
+    app.store
+        .set_public_url(checked.as_ref().map(|c| c.url.as_str()))?;
+    // every client reads it from /api/v1/version
+    app.config_changed(ConfigPart::Settings, None, Audience::Everyone);
+    app.audit_record(
+        admin
+            .record(&app, "public_url.change", "public_url")
+            .detail(checked.as_ref().map_or("cleared", |c| c.url.as_str())),
+    );
+    Ok(Json(public_url_json(&app)?))
 }
 
 /// `GET /api/v1/server-info`: what a client may learn before signing in.
