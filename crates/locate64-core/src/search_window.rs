@@ -1374,7 +1374,8 @@ pub enum SearchWindowCommand {
         /// The selected Hits.
         targets: Vec<ActionTarget>,
     },
-    /// Put `locate64://` links to the Hits on the clipboard.
+    /// Put Hit links (`<origin>/open?db=..&path=..`, one per line) to the Hits on the
+    /// clipboard: the host knows the origin and formats them.
     CopyLink {
         /// The selected Hits.
         targets: Vec<ActionTarget>,

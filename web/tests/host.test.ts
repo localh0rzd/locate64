@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { Host, type HostDeps } from "../src/lib/host";
 import { LocalState } from "../src/lib/storage";
-import { locateLink, percentEncode } from "../src/lib/links";
+import { hitLink, percentEncode } from "../src/lib/links";
 import { modelEventFor, settingsEventFor } from "../src/lib/server-events";
 import { serverKey } from "../src/lib/base";
 
@@ -113,15 +113,42 @@ describe("Host commands", () => {
     expect(t.model.events[1]).toEqual({ SaveSearchFailed: { key: { store, name: "Pics", id: 5 } } });
   });
 
-  it("copies paths as text and as locate64:// links", async () => {
-    const targets = [{ source: "media", published_path: "/a b/é.txt", server: null, path: "/a b/é.txt" }];
-    const t = setup((e) => (e === "Opened" ? [{ CopyToClipboard: { text: "/a b/é.txt" } }, { CopyLink: { targets } }] : []));
+  const target = (source: string, published_path: string) => ({ source, published_path, server: null, path: published_path });
+  const copyLinks = async (targets: any[], overrides: Partial<HostDeps> = {}) => {
+    const t = setup((e) => (e === "Opened" ? [{ CopyLink: { targets } }] : []), overrides);
     t.host.send("Opened");
     await flush();
-    expect(t.written).toEqual([
-      "/a b/é.txt",
-      "locate64://open?server=https%3A%2F%2Fh.example%2Flocate64&db=media&path=%2Fa%20b%2F%C3%A9.txt",
+    return t.written;
+  };
+
+  it("copies a Hit link on the browser's address and base path when there is no Public URL", async () => {
+    expect(await copyLinks([target("media", "/a b/é.txt")])).toEqual([
+      "https://h.example/locate64/open?db=media&path=%2Fa%20b%2F%C3%A9.txt",
     ]);
+    expect(await copyLinks([target("media", "/a.txt")], { publicUrl: () => null })).toEqual([
+      "https://h.example/locate64/open?db=media&path=%2Fa.txt",
+    ]);
+  });
+
+  it("copies a Hit link on the Public URL, whatever the browser's address is", async () => {
+    expect(await copyLinks([target("media", "/a.txt")], { publicUrl: () => "https://files.example/nas" })).toEqual([
+      "https://files.example/nas/open?db=media&path=%2Fa.txt",
+    ]);
+  });
+
+  it("copies several Hit links one per line, with awkward characters encoded", async () => {
+    const written = await copyLinks([target("My DB&x", "/a&b=c?#%/ü +.txt"), target("media", "/b.txt")]);
+    expect(written).toEqual([
+      "https://h.example/locate64/open?db=My%20DB%26x&path=%2Fa%26b%3Dc%3F%23%25%2F%C3%BC%20%2B.txt\n" +
+        "https://h.example/locate64/open?db=media&path=%2Fb.txt",
+    ]);
+  });
+
+  it("copies paths as text", async () => {
+    const t = setup((e) => (e === "Opened" ? [{ CopyToClipboard: { text: "/a b/é.txt" } }] : []));
+    t.host.send("Opened");
+    await flush();
+    expect(t.written).toEqual(["/a b/é.txt"]);
   });
 
   it("hands every copy to the clipboard dependency and leaves notices alone", async () => {
@@ -440,6 +467,20 @@ describe("Host robustness", () => {
     t.host.start({ admin: false });
     listeners.get("resync")!({ data: "{}" });
     expect(onResync).toHaveBeenCalledWith("");
+  });
+
+  it("tells the page when the event stream opens again, not at the first open", () => {
+    const listeners = new Map<string, (e: { data: string }) => void>();
+    const onEventsReopened = vi.fn();
+    const t = setup(undefined, {
+      onEventsReopened,
+      eventSource: () => ({ addEventListener: (n, l) => void listeners.set(n, l), close: () => {} }),
+    });
+    t.host.start({ admin: false });
+    listeners.get("open")!({ data: "" });
+    expect(onEventsReopened).not.toHaveBeenCalled();
+    listeners.get("open")!({ data: "" });
+    expect(onEventsReopened).toHaveBeenCalledTimes(1);
   });
 
   describe("config_changed", () => {
@@ -852,7 +893,8 @@ describe("modelEventFor", () => {
 describe("links", () => {
   it("encodes like the core's link builder", () => {
     expect(percentEncode("a b/ü!'()*~-._")).toBe("a%20b%2F%C3%BC%21%27%28%29%2A~-._");
-    expect(locateLink("https://s", "db", "/p")).toBe("locate64://open?server=https%3A%2F%2Fs&db=db&path=%2Fp");
+    expect(hitLink("https://s", "db", "/p")).toBe("https://s/open?db=db&path=%2Fp");
+    expect(hitLink("https://s/", "db", "/p")).toBe("https://s/open?db=db&path=%2Fp");
   });
 });
 

@@ -16,7 +16,7 @@ export function apiUrl(base: string, path: string): string {
   return new URL(path, base).toString();
 }
 
-/** The Server's own URL for the model's Source `server` field and `locate64://` links: origin plus base path, no trailing slash. */
+/** The Server's own URL for the model's Source `server` field and the origin of Hit links when no Public URL is set: origin plus base path, no trailing slash. */
 export function serverKey(base: string): string {
   return base.replace(/\/+$/, "");
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { loadSession } from "../src/lib/bootstrap";
+import { loadPublicUrl, loadSession, PublicUrlCache } from "../src/lib/bootstrap";
 
 const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
@@ -34,5 +34,56 @@ describe("the content Permission input of the session", () => {
 
   it("is left to the Server's 403 when the list does not say (an older Server)", async () => {
     expect(await permission([{ name: "a" }])).toBe(true);
+  });
+});
+
+describe("loadPublicUrl", () => {
+  const answer = (body: unknown, status = 200) => (async () => new Response(JSON.stringify(body), { status })) as unknown as typeof fetch;
+  it("reads the Public URL from the version endpoint, null when unset, undefined when it can't be read", async () => {
+    expect(await loadPublicUrl(answer({ version: "1", public_url: "https://x.example/nas" }), "http://h.example/")).toBe("https://x.example/nas");
+    expect(await loadPublicUrl(answer({ version: "1", public_url: null }), "http://h.example/")).toBeNull();
+    expect(await loadPublicUrl(answer({}, 500), "http://h.example/")).toBeUndefined();
+    expect(await loadPublicUrl((async () => Promise.reject(new Error("down"))) as unknown as typeof fetch, "http://h.example/")).toBeUndefined();
+  });
+
+  it("keeps a failed read apart from unset, reads again while unknown, and drops a read that was overtaken", async () => {
+    let calls = 0;
+    let reply: () => Promise<Response> = async () => new Response("{}", { status: 500 });
+    const cache = new PublicUrlCache((async () => (calls++, reply())) as unknown as typeof fetch, "http://h.example/");
+    await cache.refresh(); // the boot's read fails: unknown
+    expect(calls).toBe(1);
+    expect(cache.current()).toBeNull(); // answers at once, reads in the background
+    await new Promise((r) => setTimeout(r, 0));
+    expect(calls).toBe(2);
+    reply = async () => new Response(JSON.stringify({ public_url: "https://x.example" }));
+    expect(cache.current()).toBeNull();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(cache.current()).toBe("https://x.example");
+    expect(calls).toBe(3); // known: no more reads
+    cache.current();
+    expect(calls).toBe(3);
+    // an unset answer is known too
+    reply = async () => new Response(JSON.stringify({ public_url: null }));
+    await cache.refresh();
+    cache.current();
+    expect(calls).toBe(4);
+    // a slow read overtaken by a newer one does not win
+    let release!: () => void;
+    reply = () => new Promise((r) => (release = () => r(new Response(JSON.stringify({ public_url: "https://old.example" })))));
+    const slow = cache.refresh();
+    reply = async () => new Response(JSON.stringify({ public_url: "https://new.example" }));
+    await cache.refresh();
+    release();
+    await slow;
+    expect(cache.current()).toBe("https://new.example");
+  });
+
+  it("keeps a known value when a later read (a re-boot) fails", async () => {
+    let reply: () => Promise<Response> = async () => new Response(JSON.stringify({ public_url: "https://x.example" }));
+    const cache = new PublicUrlCache((async () => reply()) as unknown as typeof fetch, "http://h.example/");
+    await cache.refresh();
+    reply = async () => new Response("{}", { status: 500 });
+    await cache.refresh();
+    expect(cache.current()).toBe("https://x.example");
   });
 });

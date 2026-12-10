@@ -1,12 +1,12 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { baseUrl, routeOf, serverKey } from "./lib/base";
-  import { loadSession, signIn, type Session } from "./lib/bootstrap";
+  import { loadSession, PublicUrlCache, signIn, type Session } from "./lib/bootstrap";
   import { copyText } from "./lib/clipboard";
   import { Host } from "./lib/host";
   import { page, setLanguage, t } from "./lib/i18n.svelte";
   import { render } from "./lib/messages";
-  import { settingsEventFor } from "./lib/server-events";
+  import { configChangedPart, settingsEventFor } from "./lib/server-events";
   import { showCopyToast } from "./lib/toast.svelte";
   import { UpdateEnds } from "./lib/update-ends";
   import { AdminResponses } from "./lib/admin-responses";
@@ -43,6 +43,8 @@
     notice = { id: message.id, text: render(page.language, message) };
   }
   let host = $state.raw<Host | null>(null);
+  // The Server's Public URL for the Hit links Copy link copies; read at boot and again when the Server says settings changed.
+  const publicUrl = new PublicUrlCache(doFetch, base);
   let settingsHost = $state.raw<SettingsHost | null>(null);
   const adminResponses = new AdminResponses();
   let settingsView = $state.raw<SettingsViewState | null>(null);
@@ -76,7 +78,7 @@
     screen = "loading";
     // A Hit link (`open?db=..&path=..`) stays in the address until the window has followed it, so that a sign-in lands on the Hit.
     const linkQuery = routeOf(base, location) === "open" ? location.search : null;
-    const result = await loadSession(doFetch, base);
+    const [result] = await Promise.all([loadSession(doFetch, base), publicUrl.refresh()]);
     if (id !== bootId) return;
     if (result.state !== "ready") {
       dropWindow(); // a resync can end here: the old window must not keep running behind the screen
@@ -181,6 +183,8 @@
         state: own,
         contentPermission: platform.content_permission,
         databases: session.sources.map((s) => s.id),
+        publicUrl: () => publicUrl.current(),
+        onEventsReopened: () => void publicUrl.refresh(),
         clipboard: { copy: (text) => copyText(text).then((ok) => (showCopyToast(ok), ok)) },
         download(url, filename) {
           const a = document.createElement("a");
@@ -236,6 +240,7 @@
         updateEnds,
         local: localFor(base, session.username, platform.time_zone, doFetch),
         onServerEvent(name, data, now) {
+          if (configChangedPart(name, data) === "settings") void publicUrl.refresh();
           const event = settingsEventFor(name, data, server, now);
           if (event) settingsHost?.send(event);
         },

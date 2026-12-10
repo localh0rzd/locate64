@@ -90,3 +90,10 @@ export function settingsEventFor(name: string, data: any, server: string, nowSec
       return null;
   }
 }
+
+/** The part of the Server's state a `config_changed` event names (`databases`, `settings`, ...); `null` for any other event. */
+export function configChangedPart(name: string, data: unknown): string | null {
+  if (name !== "config_changed") return null;
+  const part = (data as { part?: unknown } | null)?.part;
+  return typeof part === "string" ? part : null;
+}

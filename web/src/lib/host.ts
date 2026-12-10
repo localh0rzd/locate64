@@ -4,9 +4,9 @@ import { JSON_WRITE_HEADERS, WRITE_HEADERS, retryAfterSeconds } from "./http";
 import { hitKey, savedKey } from "./ids";
 import { ModelRunner } from "./model-runner";
 import { keyEvent, type KeyLike } from "./keys";
-import { locateLink } from "./links";
+import { hitLink } from "./links";
 import { runServerSearch } from "./search";
-import { SERVER_EVENT_NAMES, modelEventFor } from "./server-events";
+import { configChangedPart, SERVER_EVENT_NAMES, modelEventFor } from "./server-events";
 import { isSavedSearch, type LocalState } from "./storage";
 import type { UpdateEnds } from "./update-ends";
 import type { ActionTarget, Language, Message, Model, ModelCommand, ModelEvent, Row, SavedSearch, SettingsCategory, ViewState } from "./types";
@@ -28,6 +28,10 @@ export interface HostDeps {
   contentPermission?: boolean;
   /** The Databases the window has as Sources; a grant elsewhere in the list does not count. Unset: every listed Database. */
   databases?: string[];
+  /** The Server's Public URL (`null`: unset), where Hit links point; unset or absent: the browser's address with the base path. */
+  publicUrl?(): string | null;
+  /** The event stream opened again after a break: state read earlier (the Public URL) may be unknown or stale. */
+  onEventsReopened?(): void;
   /** Starts a browser download of `url`. */
   download(url: string, filename: string): void;
   setTimeout(handler: () => void, ms: number): unknown;
@@ -278,7 +282,7 @@ export class Host extends ModelRunner<ModelCommand> {
         }
         const now = this.deps.now();
         this.oneEnd(() => {
-          if (name === "config_changed" && (data as { part?: unknown } | null)?.part === "databases") void this.refreshDatabaseList(true);
+          if (configChangedPart(name, data) === "databases") void this.refreshDatabaseList(true);
           this.deps.onServerEvent?.(name, data, now);
           const event = modelEventFor(name, data, now);
           if (event) this.send(event);
@@ -287,7 +291,10 @@ export class Host extends ModelRunner<ModelCommand> {
     }
     source.addEventListener("open", () => {
       // a stream that opens again after a break: the session may have changed meanwhile
-      if (++this.opens > 1) void this.checkSession();
+      if (++this.opens > 1) {
+        void this.checkSession();
+        this.deps.onEventsReopened?.();
+      }
       this.eventAttempts = 0;
       if (this.eventsFailedShown) {
         this.eventsFailedShown = false;
@@ -439,8 +446,8 @@ export class Host extends ModelRunner<ModelCommand> {
     if ("SaveSearch" in command) return void this.saveSearch(command.SaveSearch.search);
     if ("CopyToClipboard" in command) return this.copy(command.CopyToClipboard.text);
     if ("CopyLink" in command) {
-      const server = serverKey(this.deps.base);
-      const links = command.CopyLink.targets.map((t) => locateLink(server, t.source, t.published_path));
+      const origin = this.deps.publicUrl?.() || serverKey(this.deps.base);
+      const links = command.CopyLink.targets.map((t) => hitLink(origin, t.source, t.published_path));
       return this.copy(links.join("\n"));
     }
     if ("OpenUrl" in command) return this.openUrl(command.OpenUrl.url);

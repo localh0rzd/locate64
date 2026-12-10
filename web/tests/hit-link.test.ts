@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { hitLink } from "../src/lib/links";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const wasmFile = join(process.cwd(), "src/lib/wasm/locate64_wasm_bg.wasm");
@@ -144,5 +145,23 @@ describe.skipIf(!existsSync(wasmFile))("Following a Hit link", () => {
     await fireEvent.click(within(await screen.findByRole("navigation", { name: "Menu" })).getByRole("button", { name: "Sign in" }));
     expect(await screen.findByLabelText(/Username|Benutzername/)).toBeTruthy();
     expect(location.search).toBe("");
+  });
+});
+
+describe.skipIf(!existsSync(wasmFile))("a copied Hit link", () => {
+  it("is read back by the core's HitLink to the same Database and path", async () => {
+    const wasm: any = await import("../src/lib/wasm/locate64_wasm.js");
+    wasm.initSync({ module: readFileSync(wasmFile) });
+    for (const [db, path] of [
+      ["media", "/a.txt"],
+      ["My DB&x=1", "/a&b=c?#%/ü +.txt"],
+      ["d", "/日本語/\"q\" 'r'.txt"],
+    ] as const) {
+      const url = new URL(hitLink("https://h.example/locate64", db, path));
+      expect(url.pathname).toBe("/locate64/open");
+      const followed = JSON.parse(wasm.hitLinkRoute(url.search, "user", JSON.stringify([db])));
+      expect(followed.link).toEqual({ database: db, published_path: path });
+      expect(followed.route).toBe("open");
+    }
   });
 });

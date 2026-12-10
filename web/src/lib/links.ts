@@ -8,7 +8,10 @@ export function percentEncode(text: string): string {
   return out;
 }
 
-/** The `locate64://open` link of a Hit (`Link` in core's link.rs). */
-export function locateLink(server: string, database: string, publishedPath: string): string {
-  return `locate64://open?server=${percentEncode(server)}&db=${percentEncode(database)}&path=${percentEncode(publishedPath)}`;
+/**
+ * The Hit link of a Hit (the link core's `HitLink::parse` reads back): `<origin>/open?db=<Database>&path=<Published path>`, both
+ * percent-encoded. `origin` is the Public URL, or the browser's address with the base path.
+ */
+export function hitLink(origin: string, database: string, publishedPath: string): string {
+  return `${origin.replace(/\/+$/, "")}/open?db=${percentEncode(database)}&path=${percentEncode(publishedPath)}`;
 }

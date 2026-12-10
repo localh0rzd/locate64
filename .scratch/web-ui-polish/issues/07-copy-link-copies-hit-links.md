@@ -6,6 +6,10 @@
 
 **Status:** ready-for-agent
 
-- [ ] Tests: with and without a Public URL, behind a base path, several Hits, awkward characters in the path
+- [x] Tests: with and without a Public URL, behind a base path, several Hits, awkward characters in the path
 - [ ] A copied link opened in another browser lands on the Hit (06)
-- [ ] Works from the context menu, the Action bar and the Preview
+- [x] Works from the context menu, the Action bar and the Preview
+
+## Comments
+
+- 2026-12-10, orchestrator: built. Web Copy link copies `<origin>/open?db=..&path=..` per selected Hit (Public URL from `/api/v1/version`, cached in `PublicUrlCache`, refreshed on `config_changed`/settings and on event-stream reopen; else the base address). Wasm round-trip test pins that core `HitLink::parse` reads the links back. Hand check pending: paste a copied link into another browser and land on the Hit.

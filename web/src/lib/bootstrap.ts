@@ -79,3 +79,39 @@ export async function signIn(fetcher: typeof fetch, base: string, username: stri
     return { ok: false, retryAfter: null };
   }
 }
+
+/** The Server's Public URL from `GET /api/v1/version`: `null` when unset, `undefined` when it could not be read. */
+export async function loadPublicUrl(fetcher: typeof fetch, base: string): Promise<string | null | undefined> {
+  try {
+    const response = await fetcher(apiUrl(base, "api/v1/version"), { credentials: "same-origin" });
+    if (!response.ok) return undefined;
+    const url = ((await response.json()) as { public_url?: unknown }).public_url;
+    return typeof url === "string" && url !== "" ? url : null;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The Public URL as the page knows it. Unknown (a failed read) is kept apart from unset: `current()` answers at once
+ * (the copy must stay inside the click) and, while unknown, reads it again in the background.
+ */
+export class PublicUrlCache {
+  private value: string | null | undefined;
+  private reads = 0;
+  constructor(
+    private fetcher: typeof fetch,
+    private base: string,
+  ) {}
+  /** Reads it again; a read that a later one overtook is dropped. */
+  async refresh(): Promise<void> {
+    const read = ++this.reads;
+    const value = await loadPublicUrl(this.fetcher, this.base);
+    // a failed refresh keeps what was known
+    if (read === this.reads && value !== undefined) this.value = value;
+  }
+  current(): string | null {
+    if (this.value === undefined) void this.refresh();
+    return this.value ?? null;
+  }
+}
