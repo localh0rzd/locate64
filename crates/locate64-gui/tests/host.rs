@@ -74,6 +74,7 @@ fn settle(w: &mut SearchWindow, searcher: &LocalSearcher) {
             | Cmd::ScheduleHistoryPause { .. }
             | Cmd::SaveSearch { .. }
             | Cmd::LoadViewSettings { .. }
+            | Cmd::LoadAccountSavedSearches { .. }
             | Cmd::PersistViewSettings { .. }
             // TODO(search-window/16): web-only commands, never sent to the native GUI.
             | Cmd::EstimateStorage { .. }

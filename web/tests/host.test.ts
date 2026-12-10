@@ -531,11 +531,11 @@ describe("Host robustness", () => {
     it("leaves the Databases alone for the other parts, and passes every change on", async () => {
       const { t, listeners, urls, onServerEvent } = listing(["media"]);
       urls.length = 0;
-      listeners.get("config_changed")!({ data: JSON.stringify({ part: "users" }) });
+      listeners.get("config_changed")!({ data: JSON.stringify({ part: "web_links" }) });
       await flush();
       expect(urls).toEqual([]);
       expect(t.model.events.some((e) => typeof e === "object" && "ServerDatabasesChanged" in e)).toBe(false);
-      expect(onServerEvent).toHaveBeenCalledWith("config_changed", { part: "users" }, 1_700_000_000);
+      expect(onServerEvent).toHaveBeenCalledWith("config_changed", { part: "web_links" }, 1_700_000_000);
     });
 
     it("keeps the list it has when the read fails", async () => {
@@ -548,6 +548,147 @@ describe("Host robustness", () => {
       listeners.get("config_changed")!({ data: JSON.stringify({ part: "databases" }) });
       await flush();
       expect(t.model.events.some((e) => typeof e === "object" && "ServerDatabasesChanged" in e)).toBe(false);
+    });
+  });
+
+  describe("Admin rights and account Saved searches follow changes", () => {
+    const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+    function live(opts: {
+      admin: boolean;
+      guest?: boolean;
+      isAdmin: () => boolean;
+      searches?: () => unknown[] | Promise<Response>;
+      searchesStatus?: () => number;
+      script?: (e: any) => any[];
+    }) {
+      const listeners = new Map<string, (e: { data: string }) => void>();
+      const urls: string[] = [];
+      let again = () => {};
+      const onAdminChanged = vi.fn();
+      const t = setup(opts.script, {
+        onAdminChanged,
+        watchVisible: (cb: () => void) => ((again = cb), () => {}),
+        eventSource: () => ({ addEventListener: (n, l) => void listeners.set(n, l), close: () => {} }),
+        fetch: (async (url: string) => {
+          urls.push(url);
+          if (url.endsWith("api/v1/user")) return json({ username: "a", is_admin: opts.isAdmin(), guest: false });
+          if (url.endsWith("api/v1/saved-searches")) {
+            const status = opts.searchesStatus?.() ?? 200;
+            if (status !== 200) return new Response("", { status });
+            const answer = opts.searches?.() ?? [];
+            return answer instanceof Promise ? answer : json(answer);
+          }
+          return json([]);
+        }) as unknown as typeof fetch,
+      });
+      t.host.start({ admin: opts.admin, guest: opts.guest, username: opts.guest ? null : "a" });
+      const adminEvents = () => t.model.events.filter((e) => e.ServerAdminChanged !== undefined);
+      return { t, listeners, urls, onAdminChanged, adminEvents, visible: async () => (again(), await flush(), await flush()) };
+    }
+    const settle = async () => (await flush(), await flush());
+
+    it("an Admin granted elsewhere is told to both models when the page is seen again", async () => {
+      let isAdmin = false;
+      const l = live({ admin: false, isAdmin: () => isAdmin });
+      expect(l.adminEvents()).toHaveLength(1); // the one at the start
+      await l.visible();
+      expect(l.adminEvents()).toHaveLength(1); // unchanged: nothing new
+      expect(l.onAdminChanged).not.toHaveBeenCalled();
+      isAdmin = true;
+      await l.visible();
+      expect(l.adminEvents().at(-1)).toEqual({ ServerAdminChanged: { server: serverKey(BASE), admin: true } });
+      expect(l.onAdminChanged).toHaveBeenCalledWith(true);
+    });
+
+    it("an Admin revoked elsewhere is told, once", async () => {
+      let isAdmin = true;
+      const l = live({ admin: true, isAdmin: () => isAdmin });
+      isAdmin = false;
+      await l.visible();
+      await l.visible();
+      expect(l.adminEvents().at(-1)).toEqual({ ServerAdminChanged: { server: serverKey(BASE), admin: false } });
+      expect(l.onAdminChanged).toHaveBeenCalledTimes(1);
+      expect(l.onAdminChanged).toHaveBeenCalledWith(false);
+    });
+
+    it("a change of the Users asks who the Server sees now", async () => {
+      let isAdmin = true;
+      const l = live({ admin: true, isAdmin: () => isAdmin });
+      l.urls.length = 0;
+      isAdmin = false;
+      l.listeners.get("config_changed")!({ data: JSON.stringify({ part: "users" }) });
+      await settle();
+      expect(l.urls).toContain(`${BASE}api/v1/user`);
+      expect(l.onAdminChanged).toHaveBeenCalledWith(false);
+    });
+
+    /** The search-window model as the real one answers `ServerSavedSearchesChanged`: the load command. */
+    const asksAgain = (e: any) => (e.ServerSavedSearchesChanged ? [{ LoadAccountSavedSearches: { server: e.ServerSavedSearchesChanged.server } }] : []);
+    const accountLoads = (l: ReturnType<typeof live>) => l.t.model.events.filter((e) => e.SavedSearchesLoaded?.store?.Account !== undefined);
+
+    it("an account Saved search added elsewhere shows without a reload", async () => {
+      const saved = { id: 3, name: "new", query: "x", view_settings: {}, created: 1, updated: 1 };
+      let list: unknown[] = [];
+      const l = live({ admin: false, isAdmin: () => false, searches: () => list, script: asksAgain });
+      await settle();
+      list = [saved];
+      l.listeners.get("config_changed")!({ data: JSON.stringify({ part: "saved_searches" }) });
+      await settle();
+      expect(l.t.model.events).toContainEqual({ ServerSavedSearchesChanged: { server: serverKey(BASE) } });
+      const loaded = accountLoads(l);
+      expect(loaded).toHaveLength(2);
+      expect(loaded.at(-1).SavedSearchesLoaded.searches.map((s: { id: number }) => s.id)).toEqual([3]);
+    });
+
+    it("does nothing the model does not ask for (the Guest)", async () => {
+      const l = live({ admin: false, guest: true, isAdmin: () => false });
+      l.urls.length = 0;
+      l.listeners.get("config_changed")!({ data: JSON.stringify({ part: "saved_searches" }) });
+      await settle();
+      expect(l.urls).toEqual([]);
+    });
+
+    it("keeps the list it has when a re-read fails", async () => {
+      let fail = false;
+      const l = live({ admin: false, isAdmin: () => false, script: asksAgain, searchesStatus: () => (fail ? 500 : 200) });
+      await settle();
+      fail = true;
+      l.listeners.get("config_changed")!({ data: JSON.stringify({ part: "saved_searches" }) });
+      await settle();
+      expect(accountLoads(l)).toHaveLength(1); // the start's; the failed re-read says nothing
+    });
+
+    it("delivers the start's answer when the re-read that overtook it fails", async () => {
+      const waiting: ((r: Response) => void)[] = [];
+      const l = live({ admin: false, isAdmin: () => false, script: asksAgain, searches: () => new Promise<Response>((r) => waiting.push(r)) as any });
+      await settle();
+      l.listeners.get("config_changed")!({ data: JSON.stringify({ part: "saved_searches" }) });
+      await settle();
+      waiting[1]!(new Response("", { status: 500 })); // the newer read fails first
+      await settle();
+      waiting[0]!(new Response(JSON.stringify([{ id: 1, name: "s1", query: "x", view_settings: {} }]), { status: 200 }));
+      await settle();
+      const loaded = accountLoads(l);
+      expect(loaded).toHaveLength(1);
+      expect(loaded[0].SavedSearchesLoaded.searches.map((s: { id: number }) => s.id)).toEqual([1]);
+    });
+
+    it("drops an older answer that lands after a newer one", async () => {
+      const waiting: ((r: Response) => void)[] = [];
+      const l = live({ admin: false, isAdmin: () => false, script: asksAgain, searches: () => new Promise<Response>((r) => waiting.push(r)) as any });
+      await settle();
+      expect(waiting).toHaveLength(1); // the start's read
+      const named = (id: number) => json([{ id, name: `s${id}`, query: "x", view_settings: {} }]);
+      l.listeners.get("config_changed")!({ data: JSON.stringify({ part: "saved_searches" }) });
+      await settle();
+      expect(waiting).toHaveLength(2);
+      waiting[1]!(named(2)); // the newer read answers first
+      await settle();
+      waiting[0]!(named(1)); // the older lands last
+      await settle();
+      const loaded = accountLoads(l);
+      expect(loaded).toHaveLength(1);
+      expect(loaded[0].SavedSearchesLoaded.searches.map((s: { id: number }) => s.id)).toEqual([2]);
     });
   });
 
@@ -866,7 +1007,7 @@ describe("modelEventFor", () => {
 
   it("maps config_changed to the Settings model, for each part", () => {
     const S = "https://h.example/locate64";
-    const parts = { databases: "Databases", users: "Users", access: "Access", web_links: "WebLinks", settings: "Settings" };
+    const parts = { databases: "Databases", users: "Users", access: "Access", web_links: "WebLinks", settings: "Settings", saved_searches: "SavedSearches" };
     for (const [wire, part] of Object.entries(parts)) {
       expect(settingsEventFor("config_changed", { part: wire }, S, 7)).toEqual({ ServerConfigChanged: { server: S, part, database: null } });
     }

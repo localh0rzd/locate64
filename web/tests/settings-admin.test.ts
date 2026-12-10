@@ -957,3 +957,27 @@ describe.skipIf(!built)("the add-folder wizard", () => {
     expect(screen.queryByRole("dialog", { name: "Add a folder" })).toBeNull();
   });
 });
+
+describe.skipIf(!built)("the Admin flag follows the Server while Settings is open", () => {
+  it("shows the Server administration once the User is made the Admin, and drops it when they lose it", async () => {
+    const { host, notices } = await openSettings({ admin: false, route: server() });
+    expect(host.view().categories.map((c) => c.category)).not.toContain("Server");
+    host.send({ ServerAdminChanged: { server: SERVER, admin: true } });
+    await settle();
+    expect(host.view().categories.map((c) => c.category)).toContain("Server");
+    // a page the User did not have open goes without a word
+    host.send({ ServerAdminChanged: { server: SERVER, admin: false } });
+    await settle();
+    expect(host.view().categories.map((c) => c.category)).not.toContain("Server");
+    expect(notices).not.toContain("admin-lost");
+  });
+
+  it("closes an open administration page with a note", async () => {
+    const { host, notices } = await openSettings({ admin: true, category: "Server", route: server() });
+    expect(host.view().category).toBe("Server");
+    host.send({ ServerAdminChanged: { server: SERVER, admin: false } });
+    await settle();
+    expect(host.view().category).not.toBe("Server");
+    expect(notices).toContain("admin-lost");
+  });
+});

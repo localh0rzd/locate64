@@ -138,6 +138,13 @@ impl Announcement {
                 server: normal_url(server),
                 admin: *admin,
             }],
+            Announcement::ConfigChanged {
+                server,
+                part: ServerConfigPart::SavedSearches,
+                ..
+            } => vec![SearchWindowEvent::ServerSavedSearchesChanged {
+                server: normal_url(server),
+            }],
             Announcement::Answered { .. } | Announcement::ConfigChanged { .. } => Vec::new(),
             Announcement::IndexUpdated { server, database } => {
                 vec![SearchWindowEvent::IndexUpdated {
@@ -1007,6 +1014,7 @@ fn config_changed_data(data: &str) -> Option<(ServerConfigPart, Option<String>)>
         "access" => ServerConfigPart::Access,
         "web_links" => ServerConfigPart::WebLinks,
         "settings" => ServerConfigPart::Settings,
+        "saved_searches" => ServerConfigPart::SavedSearches,
         _ => return None,
     };
     Some((part, json["database"].as_str().map(str::to_string)))

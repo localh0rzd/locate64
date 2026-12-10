@@ -663,3 +663,23 @@ fn a_local_hit_is_never_locked() {
     });
     assert!(w.view().rows.iter().all(|r| r.content_allowed));
 }
+
+#[test]
+fn a_change_of_the_account_saved_searches_asks_for_them_again_but_not_for_the_guest() {
+    let account = |server: &str| Cmd::LoadAccountSavedSearches {
+        server: server.into(),
+    };
+    let mut user = window(Viewer::User);
+    user.drain_commands();
+    user.send(Ev::ServerSavedSearchesChanged {
+        server: "srv".into(),
+    });
+    assert_eq!(user.drain_commands(), vec![account("srv")]);
+
+    let mut guest = window(Viewer::Guest);
+    guest.drain_commands();
+    guest.send(Ev::ServerSavedSearchesChanged {
+        server: "srv".into(),
+    });
+    assert_eq!(guest.drain_commands(), vec![]);
+}

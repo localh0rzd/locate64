@@ -608,6 +608,8 @@ impl SettingsHost {
                 }
                 Vec::new()
             }
+            // only the web page learns of a change of the Admin flag live (native: web-ui-polish/09 is web only)
+            SettingsWindowCommand::NotifyAdminLost { .. } => Vec::new(),
             SettingsWindowCommand::NotifyUpdate {
                 server,
                 database,

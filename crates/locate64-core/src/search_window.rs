@@ -1139,6 +1139,13 @@ pub enum SearchWindowEvent {
         /// Whether the User is its Admin.
         admin: bool,
     },
+    /// The account Saved searches of a Server changed (SSE `config_changed`,
+    /// part `saved_searches`, from another tab or client). Emits
+    /// `LoadAccountSavedSearches`; the Guest has no account and gets nothing.
+    ServerSavedSearchesChanged {
+        /// The Server's name, as in [`Source::server`].
+        server: String,
+    },
     /// The Databases the viewer sees on a Server changed (SSE `config_changed`,
     /// part `databases`, then the host read the list again): `databases` is
     /// the whole list now, in the Server's order. A Database that is gone
@@ -1314,6 +1321,12 @@ pub enum SearchWindowCommand {
         /// The Server it is for: `None` on web (the one Server), the Server's
         /// name on native.
         server: Option<String>,
+    },
+    /// Read the account Saved searches of `server` again and answer with
+    /// `SavedSearchesLoaded` (nothing when the read fails: the list stays).
+    LoadAccountSavedSearches {
+        /// The Server's name.
+        server: String,
     },
     /// Read the stored view settings of `database` and answer with
     /// `ViewSettingsLoaded`. Emitted on `Opened` and whenever `database`
@@ -2269,6 +2282,9 @@ pub struct SearchWindow {
     link_preview: bool,
     /// Why the last Saved-search action did nothing or was rolled back.
     saved_search_notice: Option<Message>,
+    /// How many entries of each store the last load skipped: the notice is
+    /// told again only when the count changes.
+    skipped_seen: Vec<(SavedSearchStore, u64)>,
     /// Saves the host has not answered yet.
     pending_saves: Vec<saved::PendingSave>,
 }
@@ -2474,6 +2490,7 @@ impl SearchWindow {
             hit_link_gone: false,
             link_preview: false,
             saved_search_notice: None,
+            skipped_seen: Vec::new(),
             pending_saves: Vec::new(),
             edits_during_load: LoadEdits::default(),
         };
@@ -3304,6 +3321,12 @@ impl SearchWindow {
                     if s.source.server.as_deref() == Some(server.as_str()) {
                         s.update.set_access(access);
                     }
+                }
+            }
+            SearchWindowEvent::ServerSavedSearchesChanged { server } => {
+                if !self.is_guest_server(Some(&server)) {
+                    self.commands
+                        .push(SearchWindowCommand::LoadAccountSavedSearches { server });
                 }
             }
             SearchWindowEvent::ServerDatabasesChanged {

@@ -1099,3 +1099,37 @@ async fn deleting_a_database_tells_those_who_could_see_it_and_nobody_else() {
     assert_eq!(seen.last().unwrap().data["database"], "main");
     assert!(kid.event(Duration::from_millis(300)).await.is_none());
 }
+
+#[tokio::test]
+async fn account_saved_searches_changes_reach_only_their_owner() {
+    use reqwest::Method as M;
+    let h = harness(EventSettings::default()).await;
+    let mut kid = h.subscribe(&h.kid, None).await;
+    let mut admin = h.subscribe(&h.admin, None).await;
+    let body = serde_json::json!({"name": "mine", "query": "a"});
+    let (status, created) = h
+        .call_json(
+            &h.kid,
+            M::POST,
+            "/api/v1/saved-searches",
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(status, 201);
+    let id = created["id"].as_i64().expect("id");
+    let path = format!("/api/v1/saved-searches/{id}");
+    assert_eq!(h.call_json(&h.kid, M::PUT, &path, Some(body)).await.0, 200);
+    assert_eq!(h.call_json(&h.kid, M::DELETE, &path, None).await.0, 204);
+    // create, update and delete each send one; a later event of a Database kid sees ends the wait
+    h.update("main").await;
+    let got = kid.until("index_updated").await;
+    let mine = got
+        .iter()
+        .filter(|e| e.name == "config_changed" && e.data["part"] == "saved_searches");
+    assert_eq!(mine.count(), 3, "{got:?}");
+    let got = h.config_events(&mut admin).await;
+    assert!(
+        got.iter().all(|d| d["part"] != "saved_searches"),
+        "another User's Saved searches are private: {got:?}"
+    );
+}

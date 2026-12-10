@@ -248,6 +248,30 @@ describe.skipIf(!existsSync(wasmFile))("App boot", () => {
       expect(query().value).toBe("");
     });
 
+    it("shows the Server administration once the Server says the User is its Admin, and takes it away with a note when they lose it", async () => {
+      let isAdmin = false;
+      vi.stubGlobal("EventSource", FakeEventSource);
+      vi.stubGlobal("fetch", async (url: string) =>
+        url.endsWith("api/v1/user") ? new Response(JSON.stringify({ username: "u", is_admin: isAdmin }), { status: 200 }) : api(url),
+      );
+      const { default: App } = await import("../src/App.svelte");
+      render(App);
+      await screen.findByRole("button", { name: "Tools" });
+      await fireEvent.click(screen.getByRole("button", { name: /Account/ }));
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Account\u2026" }));
+      const nav = async () => within(await screen.findByRole("navigation", { name: "Settings categories" }));
+      expect((await nav()).queryByRole("button", { name: "Server" })).toBeNull();
+      // another tab made them the Admin: the page sees it when it is looked at again
+      isAdmin = true;
+      window.dispatchEvent(new Event("focus"));
+      await waitFor(async () => expect((await nav()).getByRole("button", { name: "Server" })).toBeTruthy());
+      await fireEvent.click((await nav()).getByRole("button", { name: "Server" }));
+      isAdmin = false;
+      window.dispatchEvent(new Event("focus"));
+      await waitFor(async () => expect((await nav()).queryByRole("button", { name: "Server" })).toBeNull());
+      expect(notices).toContain("admin-lost");
+    });
+
     it("opens Account from the User menu on the Account category", async () => {
       await boot();
       await fireEvent.click(screen.getByRole("button", { name: /Account/ }));

@@ -249,6 +249,7 @@ export type ModelEvent = string | Record<string, unknown>;
 
 /** The commands the host executes (`SearchWindowCommand`); the model emits others only on platforms this app is not. */
 export type ModelCommand =
+  | { LoadAccountSavedSearches: { server: string } }
   | { ScheduleDebounce: { generation: number; delay_ms: number } }
   | { ScheduleServerPause: { generation: number; delay_ms: number } }
   | { ScheduleHistoryPause: { generation: number; delay_ms: number } }
@@ -410,7 +411,8 @@ export type SettingsCommand =
   | { StoreOwnWebLinks: { server: string; links: WebLinkText[] } }
   | { AdminRequest: { server: string; action: AdminAction } }
   | { BrowseFolder: { server: string; path: string } }
-  | { NotifyUpdate: { server: string | null; database: string; outcome: "Succeeded" | "Failed" | "Cancelled" } };
+  | { NotifyUpdate: { server: string | null; database: string; outcome: "Succeeded" | "Failed" | "Cancelled" } }
+  | { NotifyAdminLost: { server: string } };
 // The model emits others too (native-only ones); the host leaves those alone.
 
 export interface SettingsModel {

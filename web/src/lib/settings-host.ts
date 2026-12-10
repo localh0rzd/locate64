@@ -165,6 +165,8 @@ export class SettingsHost extends ModelRunner<SettingsCommand> {
       if (this.deps.updateEnds && !this.deps.updateEnds.first(server, database, outcome)) return;
       return this.deps.onNotice({ id: `update-notify-${outcome.toLowerCase()}`, args: { database } });
     }
+    // the page of Server administration the User had open is gone: say why
+    if ("NotifyAdminLost" in command) return this.deps.onNotice({ id: "admin-lost", args: {} });
     if ("FetchRemapSuggestions" in command) return void this.suggestions(command.FetchRemapSuggestions.server);
     if ("AdminRequest" in command) return void this.admin(command.AdminRequest.server, command.AdminRequest.action);
     if ("BrowseFolder" in command) return void this.browse(command.BrowseFolder.path);

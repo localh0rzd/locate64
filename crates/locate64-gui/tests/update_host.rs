@@ -708,6 +708,43 @@ fn config_changed_reaches_the_settings_model_as_the_part_to_refetch() {
 }
 
 #[test]
+fn a_change_of_the_account_saved_searches_reaches_the_search_window_only() {
+    use locate64_core::settings_window::ServerConfigPart;
+    let server = FakeServer::default();
+    server.streams.lock().unwrap().push_back(vec![
+        "event: config_changed",
+        r#"data: {"part":"saved_searches"}"#,
+    ]);
+    let mut all = Vec::new();
+    watch_server_events(
+        &server,
+        &link(),
+        &server.cancel,
+        &|| t(1_000),
+        Duration::ZERO,
+        &mut |n| all.push(n),
+    );
+    let changed = all
+        .iter()
+        .find(|a| matches!(a, Announcement::ConfigChanged { .. }))
+        .expect("the part is known");
+    assert_eq!(
+        changed.search_events(),
+        vec![Ev::ServerSavedSearchesChanged {
+            server: "http://s".into()
+        }]
+    );
+    // Settings is told the part too, and ignores it
+    assert!(matches!(
+        changed.settings_events().as_slice(),
+        [SEv::ServerConfigChanged {
+            part: ServerConfigPart::SavedSearches,
+            ..
+        }]
+    ));
+}
+
+#[test]
 fn a_lost_stream_is_reopened_with_the_last_event_id() {
     let server = FakeServer::default();
     {

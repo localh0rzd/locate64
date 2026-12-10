@@ -482,7 +482,13 @@ impl SearchWindow {
                 }
             };
         }
-        if skipped > 0 {
+        let seen = self.skipped_seen.iter().position(|(s, _)| *s == store);
+        let before = seen.map_or(0, |i| self.skipped_seen[i].1);
+        match seen {
+            Some(i) => self.skipped_seen[i].1 = skipped,
+            None => self.skipped_seen.push((store.clone(), skipped)),
+        }
+        if skipped > 0 && skipped != before {
             self.saved_search_notice = Some(Message {
                 id: "saved-search-skipped",
                 args: vec![("count", MessageArg::Number(skipped))],

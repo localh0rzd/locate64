@@ -25,15 +25,16 @@
 //!   event of a successful Update. All events of an Update are published
 //!   while the Database is still reserved, so those of two Updates of one
 //!   Database never interleave;
-//! - `config_changed` (`part`: `databases`, `users`, `access`, `web_links` or
-//!   `settings`; `database` when the change concerns one), after any change
-//!   to the Server's definitions, whoever made it. The client refetches only
-//!   that part. Who gets it depends on the part: `databases` goes to those
-//!   who can see the Database (for a deleted one, those who could when it was
-//!   deleted); `users` and `settings` to Admins; `access` to Admins and to
-//!   the User (or Guest) whose rules changed, who also gets `databases`
-//!   since what they see changed; `web_links` to everyone, or to the owner
-//!   of an own list;
+//! - `config_changed` (`part`: `databases`, `users`, `access`, `web_links`,
+//!   `settings` or `saved_searches`; `database` when the change concerns
+//!   one), after any change to the Server's definitions, whoever made it.
+//!   The client refetches only that part. Who gets it depends on the part:
+//!   `databases` goes to those who can see the Database (for a deleted one,
+//!   those who could when it was deleted); `users` and `settings` to Admins;
+//!   `access` to Admins and to the User (or Guest) whose rules changed, who
+//!   also gets `databases` since what they see changed; `web_links` to
+//!   everyone, or to the owner of an own list; `saved_searches` only to the
+//!   User whose account Saved searches changed;
 //! - `resync`, with no Database: events were missed and cannot be replayed,
 //!   so the client reloads its state (Database list, results).
 //!
@@ -110,6 +111,7 @@ pub enum ConfigPart {
     Access,
     WebLinks,
     Settings,
+    SavedSearches,
 }
 
 impl ConfigPart {
@@ -120,6 +122,7 @@ impl ConfigPart {
             ConfigPart::Access => "access",
             ConfigPart::WebLinks => "web_links",
             ConfigPart::Settings => "settings",
+            ConfigPart::SavedSearches => "saved_searches",
         }
     }
 }

@@ -464,3 +464,81 @@ fn the_guests_sign_in_category_carries_the_sign_in_section() {
             .contains(&locate64_core::settings_window::SettingsSection::SignIn)
     );
 }
+
+#[test]
+fn a_web_user_made_the_admin_gets_the_server_category_and_the_admin_loses_it() {
+    let mut w = web(Viewer::User, false);
+    w.send(Ev::ServerAdminChanged {
+        server: "https://srv".into(),
+        admin: true,
+    });
+    assert!(kinds(&w.view()).contains(&Cat::Server));
+    assert!(kinds(&w.view()).contains(&Cat::IndexedFolders));
+    w.drain_commands();
+    w.send(Ev::ServerAdminChanged {
+        server: "https://srv".into(),
+        admin: false,
+    });
+    assert_eq!(
+        kinds(&w.view()),
+        [
+            Cat::General,
+            Cat::WhatYouCanSearch,
+            Cat::WebLinks,
+            Cat::Account
+        ]
+    );
+    // no page of Server administration was open: no note
+    assert!(
+        !w.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Cmd::NotifyAdminLost { .. }))
+    );
+}
+
+#[test]
+fn losing_the_admin_rights_with_an_admin_page_open_closes_it_with_a_note() {
+    for open in [Cat::Server, Cat::IndexedFolders] {
+        let mut w = web(Viewer::User, true);
+        w.send(Ev::CategoryChosen(open));
+        assert_eq!(w.view().category, open);
+        w.send(Ev::FolderWizardOpened {
+            server: "https://srv".into(),
+            edit: None,
+        });
+        assert!(
+            w.view().folder_wizard.is_some(),
+            "the Admin's wizard is open"
+        );
+        w.drain_commands();
+        w.send(Ev::ServerAdminChanged {
+            server: "https://srv".into(),
+            admin: false,
+        });
+        assert_ne!(w.view().category, open, "{open:?} is gone");
+        assert!(w.view().folder_wizard.is_none(), "the Admin's wizard goes");
+        assert!(
+            w.drain_commands().contains(&Cmd::NotifyAdminLost {
+                server: "https://srv".into()
+            }),
+            "{open:?}"
+        );
+    }
+}
+
+#[test]
+fn losing_the_admin_rights_with_the_dialog_closed_says_nothing() {
+    let mut w = web(Viewer::User, true);
+    w.send(Ev::CategoryChosen(Cat::Server));
+    w.send(Ev::SettingsClosed);
+    w.drain_commands();
+    w.send(Ev::ServerAdminChanged {
+        server: "https://srv".into(),
+        admin: false,
+    });
+    assert!(
+        !w.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Cmd::NotifyAdminLost { .. }))
+    );
+}

@@ -743,6 +743,7 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
             // Every SaveSearch is answered with SaveSearchStored or SaveSearchFailed.
             command @ (SearchWindowCommand::SaveSearch { .. }
             | SearchWindowCommand::LoadViewSettings { .. }
+            | SearchWindowCommand::LoadAccountSavedSearches { .. }
             | SearchWindowCommand::PersistViewSettings { .. }) => {
                 if let Some(job) = job_for(&command) {
                     submit(&storage, job);

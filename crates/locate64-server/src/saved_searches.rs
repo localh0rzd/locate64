@@ -5,6 +5,7 @@
 use crate::api::{ApiJson, AppState, Shared};
 use crate::auth::{AuthUser, checked_name};
 use crate::error::ApiError;
+use crate::events::{Audience, ConfigPart};
 use crate::store::SavedSearch;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -85,6 +86,15 @@ fn render(s: SavedSearch) -> Result<Rendered, ApiError> {
     })
 }
 
+/// Tells the User's other clients that their account Saved searches changed.
+fn changed(app: &AppState, owner: &str) {
+    app.config_changed(
+        ConfigPart::SavedSearches,
+        None,
+        Audience::Owners(std::iter::once(owner.to_string()).collect()),
+    );
+}
+
 async fn list(State(app): Shared, user: AuthUser) -> Result<Json<Vec<Rendered>>, ApiError> {
     let all = app.store.list_saved_searches(&user.username)?;
     Ok(Json(all.into_iter().map(render).collect::<Result<_, _>>()?))
@@ -103,6 +113,7 @@ async fn create(
         &c.view_settings,
         app.clock.now(),
     )?;
+    changed(&app, &user.username);
     Ok((StatusCode::CREATED, Json(render(saved)?)))
 }
 
@@ -124,7 +135,8 @@ async fn update(
     ApiJson(body): ApiJson<Body>,
 ) -> Result<Json<Rendered>, ApiError> {
     let c = check(body)?;
-    app.store
+    let saved = app
+        .store
         .update_saved_search(
             &user.username,
             id,
@@ -133,8 +145,9 @@ async fn update(
             &c.view_settings,
             app.clock.now(),
         )?
-        .ok_or_else(ApiError::not_found)
-        .and_then(|s| Ok(Json(render(s)?)))
+        .ok_or_else(ApiError::not_found)?;
+    changed(&app, &user.username);
+    Ok(Json(render(saved)?))
 }
 
 async fn remove(
@@ -143,6 +156,7 @@ async fn remove(
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
     if app.store.delete_saved_search(&user.username, id)? {
+        changed(&app, &user.username);
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::not_found())

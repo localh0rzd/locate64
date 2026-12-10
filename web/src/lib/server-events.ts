@@ -20,6 +20,7 @@ const CONFIG_PARTS: Record<string, string> = {
   access: "Access",
   web_links: "WebLinks",
   settings: "Settings",
+  saved_searches: "SavedSearches",
 };
 
 /** The full progress of an `update_detail` event, as the models take it; `nowSecs` is the event clock. */

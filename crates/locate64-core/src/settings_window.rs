@@ -491,6 +491,9 @@ pub enum ServerConfigPart {
     WebLinks,
     /// Server settings (Guest access, Global exclusions).
     Settings,
+    /// The User's account Saved searches: the search window's, not
+    /// Settings' (ignored here).
+    SavedSearches,
 }
 
 /// Something that happened, reported by the host.
@@ -917,6 +920,9 @@ pub enum SettingsWindowEvent {
         /// The category asked for.
         category: Option<SettingsCategory>,
     },
+    /// The web page closed the Settings dialog (the model stays): no category
+    /// is open any more, so losing Admin rights says nothing about a page.
+    SettingsClosed,
     /// A category was chosen from the list (the first Server category, when
     /// there are several). One this viewer does not have opens the first.
     CategoryChosen(SettingsCategory),
@@ -1336,6 +1342,17 @@ pub enum SettingsWindowEvent {
         part: ServerConfigPart,
         /// The Database it concerns, if one.
         database: Option<String>,
+    },
+    /// The signed-in User is now (or no longer) the Admin of `server`, as
+    /// `GET /api/v1/user` says (the web page asks again when the Server says
+    /// its Users changed and when the session is checked). The Server
+    /// administration pages appear or go; one that was open closes and
+    /// `NotifyAdminLost` asks for a note. The Guest is never the Admin.
+    ServerAdminChanged {
+        /// The Server's base URL.
+        server: String,
+        /// Whether the User administers it.
+        admin: bool,
     },
     /// Databases: an Update ended (SSE `update_finished`, `update_failed`,
     /// `update_cancelled`). Asks the Server for the status and the
@@ -1853,6 +1870,12 @@ pub enum SettingsWindowCommand {
     StopUpdate {
         /// The Database's name.
         database: String,
+    },
+    /// Tell the user they are no longer the Admin of the Server, and the page
+    /// of its administration they had open is gone.
+    NotifyAdminLost {
+        /// The Server's base URL.
+        server: String,
     },
     /// Tell the user how an Update ended (a desktop notification).
     NotifyUpdate {
@@ -2805,6 +2828,7 @@ impl SettingsWindow {
                 self.wizard_dismissed.clear();
                 self.load_own_rules_if_open();
             }
+            SettingsWindowEvent::SettingsClosed => self.wanted_category = None,
             SettingsWindowEvent::CategoryChosen(category) => {
                 self.wanted_category = Some((category, None));
                 self.pending_wizard = None;
@@ -3257,6 +3281,23 @@ impl SettingsWindow {
             } => {
                 if let Some(d) = self.admin.databases(&server) {
                     d.detail(&database, report);
+                }
+            }
+            SettingsWindowEvent::ServerAdminChanged { server, admin } => {
+                let admin = admin && !self.viewer.is_guest();
+                let was = self.admin.is_admin_of(&server);
+                let open = self.open_category(&self.categories());
+                self.admin.set_admin(&server, admin);
+                if was && !admin {
+                    // the folder wizard is the Admin's alone
+                    if self.wizard.as_ref().is_some_and(|w| w.server() == server) {
+                        self.wizard = None;
+                    }
+                    self.pending_wizard.take_if(|(s, _)| *s == server);
+                    if self.open_category(&self.categories()) != open {
+                        self.commands
+                            .push(SettingsWindowCommand::NotifyAdminLost { server });
+                    }
                 }
             }
             SettingsWindowEvent::ServerConfigChanged { server, part, .. } => {
@@ -5401,6 +5442,7 @@ impl SettingsWindow {
                     self.commands.extend(command);
                 }
             }
+            ServerConfigPart::SavedSearches => {}
             ServerConfigPart::Settings => {
                 let action = self.admin.guest_access_get(server);
                 self.admin_call(server, action);

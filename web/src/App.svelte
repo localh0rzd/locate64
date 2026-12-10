@@ -129,6 +129,7 @@
     }
     // a dialog opened again starts at the category asked for, or the first
     if (settings) settingsHost?.send({ SettingsOpened: { category } });
+    else if (onSettings) settingsHost?.send("SettingsClosed");
     onSettings = settings;
   }
 
@@ -218,6 +219,10 @@
           // the dialog opens at the Web links, then the model adds the own row for the folder
           goTo(true, "WebLinks");
           settingsHost?.send({ OwnWebLinkRequested: { server: linkServer, prefix } });
+        },
+        onAdminChanged(now) {
+          admin = now;
+          settingsHost?.send({ ServerAdminChanged: { server, admin: now } });
         },
         onSignedOut: signedOut,
         onSignIn: () => signInRequested(),
@@ -343,7 +348,10 @@
         settingsHost?.send({ SettingsOpened: { category: null } });
       }
       if (!entering) {
-        if (onSettings) host?.send({ HistoryLoaded: own.history() });
+        if (onSettings) {
+          host?.send({ HistoryLoaded: own.history() });
+          settingsHost?.send("SettingsClosed");
+        }
       }
       onSettings = entering;
     };

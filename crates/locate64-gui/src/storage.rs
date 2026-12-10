@@ -143,6 +143,11 @@ pub fn job_for(command: &SearchWindowCommand) -> Option<StorageJob> {
         SearchWindowCommand::PersistViewSettings { database, settings } => Some(
             StorageJob::PersistViewSettings(database.clone(), settings.clone()),
         ),
+        SearchWindowCommand::LoadAccountSavedSearches { server } => {
+            Some(StorageJob::LoadSavedSearches(SavedSearchStore::Account {
+                server: server.clone(),
+            }))
+        }
         SearchWindowCommand::SaveSearch { search } => Some(StorageJob::SaveSearch(search.clone())),
         SearchWindowCommand::StoreHistory { entries } => {
             Some(StorageJob::StoreHistory(entries.clone()))

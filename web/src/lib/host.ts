@@ -45,6 +45,8 @@ export interface HostDeps {
   /** The condition a notice told about is over (the event stream is back): take that notice down. */
   onNoticeEnd?(id: string): void;
   onLanguage(language: Language): void;
+  /** The signed-in User became (or stopped being) the Server's Admin while the window was open: the page shows or drops what only an Admin has. */
+  onAdminChanged?(admin: boolean): void;
   /** The session is over: signed out, or the Server answered 401. */
   onSignedOut(): void;
   /** The Guest chose Sign in: the page shows the sign-in form. */
@@ -104,6 +106,9 @@ export interface PreviewDescriptor {
   folder_size?: number;
 }
 
+/** What `GET /api/v1/user` answers: the Guest has `guest`, a User has a name and the Admin flag. */
+type WhoAmI = { guest?: boolean; username?: string; is_admin?: boolean };
+
 const EVENT_RETRY_FIRST_MS = 2_000;
 const EVENT_RETRY_CAP_MS = 60_000;
 const EVENT_SOURCE_CLOSED = 2;
@@ -124,6 +129,10 @@ export class Host extends ModelRunner<ModelCommand> {
   private announceAgain = false;
   private opened: { guest: boolean; username: string | null | undefined } = { guest: false, username: undefined };
   private opens = 0;
+  private savedReads = 0;
+  private savedApplied = 0;
+  // Whether the signed-in User is the Admin, as last told to the models.
+  private admin = false;
   // An explicit sign-out is under way: a session check answered as the Guest must not boot the Guest over the sign-in page.
   private signingOut = false;
   private stopWatching: (() => void) | null = null;
@@ -186,6 +195,7 @@ export class Host extends ModelRunner<ModelCommand> {
     this.send({ HistoryLoaded: this.deps.state.history() });
     this.send({ SavedSearchesLoaded: { store: "Local", ...this.deps.state.localSavedSearches() } });
     this.send({ RemapRulesChanged: { server, rules: this.deps.state.remapRules(server) } });
+    this.admin = options.admin;
     this.send({ ServerAdminChanged: { server, admin: options.admin } });
     // the Guest has no account: its Saved searches are the browser's
     this.opened = { guest: options.guest === true, username: options.guest === true ? null : options.username };
@@ -245,20 +255,30 @@ export class Host extends ModelRunner<ModelCommand> {
     this.deps.onSignedOut();
   }
 
-  private async loadAccountSearches(server: string): Promise<void> {
+  /**
+   * Reads the account's Saved searches. At start a failed read leaves the list empty; a re-read (`again`) keeps the list it
+   * has. Only the newest read counts: an answer older than one already applied is dropped.
+   */
+  private async loadAccountSearches(server: string, again = false): Promise<void> {
     const store = { Account: { server } };
+    const read = ++this.savedReads;
     try {
       const response = await this.deps.fetch(apiUrl(this.deps.base, "api/v1/saved-searches"), { credentials: "same-origin" });
       if (response.status === 401) return this.signedOut();
       if (!response.ok) throw new Error(String(response.status));
       const list = (await response.json()) as unknown[];
+      if (read <= this.savedApplied || this.closed) return;
+      this.savedApplied = read;
       // an account entry always has the Server's numeric id
       const searches = list
         .filter((s): s is SavedSearch => isSavedSearch(s) && typeof (s as { id?: unknown }).id === "number")
         .map((s) => ({ ...s, store }));
       this.send({ SavedSearchesLoaded: { store, searches, skipped: list.length - searches.length } });
     } catch {
-      this.send({ SavedSearchesLoaded: { store, searches: [], skipped: 0 } });
+      if (!again && read > this.savedApplied && !this.closed) {
+        this.savedApplied = read;
+        this.send({ SavedSearchesLoaded: { store, searches: [], skipped: 0 } });
+      }
     }
   }
 
@@ -282,7 +302,12 @@ export class Host extends ModelRunner<ModelCommand> {
         }
         const now = this.deps.now();
         this.oneEnd(() => {
-          if (configChangedPart(name, data) === "databases") void this.refreshDatabaseList(true);
+          const part = configChangedPart(name, data);
+          if (part === "databases") void this.refreshDatabaseList(true);
+          // the Users changed: the Admin flag may be among it; who the Server sees now says
+          if (part === "users") void this.checkSession();
+          // the model decides whether the account's Saved searches are read again (the Guest has none)
+          if (part === "saved_searches") this.send({ ServerSavedSearchesChanged: { server: serverKey(this.deps.base) } });
           this.deps.onServerEvent?.(name, data, now);
           const event = modelEventFor(name, data, now);
           if (event) this.send(event);
@@ -337,7 +362,7 @@ export class Host extends ModelRunner<ModelCommand> {
   private async checkSession(): Promise<boolean> {
     if (this.closed) return false;
     if (this.signingOut) return true;
-    let who: { guest?: boolean; username?: string } | null;
+    let who: WhoAmI | null;
     try {
       const response = await this.deps.fetch(apiUrl(this.deps.base, "api/v1/user"), { credentials: "same-origin" });
       if (this.closed) return false;
@@ -345,7 +370,7 @@ export class Host extends ModelRunner<ModelCommand> {
         this.signedOut();
         return false;
       }
-      who = response.ok ? ((await response.json()) as { guest?: boolean; username?: string } | null) : null;
+      who = response.ok ? ((await response.json()) as WhoAmI | null) : null;
     } catch {
       return !this.closed;
     }
@@ -354,11 +379,22 @@ export class Host extends ModelRunner<ModelCommand> {
     const guest = who.guest === true;
     const username = guest ? null : (who.username ?? null);
     const same = guest === this.opened.guest && (this.opened.username === undefined || username === this.opened.username);
-    if (same && !this.signingOut) void this.refreshDatabaseList();
+    if (same && !this.signingOut) {
+      void this.refreshDatabaseList();
+      if (!guest && typeof who.is_admin === "boolean") this.adminNow(who.is_admin);
+    }
     if (same || this.signingOut) return true; // the sign-out may have begun while the answer was under way
     this.close();
     (this.deps.onSessionChanged ?? this.deps.onSignedOut)();
     return false;
+  }
+
+  /** The Server says whether the User is its Admin: both models and the page follow a change. */
+  private adminNow(admin: boolean): void {
+    if (admin === this.admin || this.closed) return;
+    this.admin = admin;
+    this.send({ ServerAdminChanged: { server: serverKey(this.deps.base), admin } });
+    this.deps.onAdminChanged?.(admin);
   }
 
   /**
@@ -443,6 +479,7 @@ export class Host extends ModelRunner<ModelCommand> {
     }
     // History is kept whole: what StoreHistory says (the native host does the same; AppendHistory is ignored by both).
     if ("StoreHistory" in command) return this.deps.state.saveHistory(command.StoreHistory.entries);
+    if ("LoadAccountSavedSearches" in command) return void this.loadAccountSearches(command.LoadAccountSavedSearches.server, true);
     if ("SaveSearch" in command) return void this.saveSearch(command.SaveSearch.search);
     if ("CopyToClipboard" in command) return this.copy(command.CopyToClipboard.text);
     if ("CopyLink" in command) {

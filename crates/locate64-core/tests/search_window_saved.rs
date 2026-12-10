@@ -1217,3 +1217,25 @@ fn the_star_is_enabled_only_for_a_runnable_query_with_a_place_to_store_it() {
     none.send(Ev::QueryChanged("txt".into()));
     assert!(none.view().can_save, "local is always a target");
 }
+
+#[test]
+fn the_skipped_notice_comes_again_only_when_the_count_changes() {
+    let mut w = window();
+    let blank = SavedSearch {
+        name: "blank".into(),
+        query: " ".into(),
+        ..photos()
+    };
+    let load = |w: &mut SearchWindow, skipped: u64| {
+        w.send(Ev::SavedSearchesLoaded {
+            store: SavedSearchStore::Local,
+            searches: vec![blank.clone(), photos()],
+            skipped,
+        });
+        w.view().saved_search_notice.map(|n| n.id)
+    };
+    assert_eq!(load(&mut w, 1), Some("saved-search-skipped"));
+    // the same list read again (a refetch): nothing new to tell
+    assert_eq!(load(&mut w, 1), None);
+    assert_eq!(load(&mut w, 2), Some("saved-search-skipped"));
+}
