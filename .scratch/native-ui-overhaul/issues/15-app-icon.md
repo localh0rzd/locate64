@@ -1,0 +1,10 @@
+# 15: An app icon: a document with a magnifying glass
+
+**What to build:** Draw a new icon (a document with a magnifying glass over it, accent blue `#2563eb` on light, legible at 16 px) as one SVG replacing `packaging/linux/locate64.svg`; generate PNG sizes (16–256) and a Windows `.ico` from it with a script under `scripts/`. Set it as `icon` on every Slint window; give the Linux window the app id / WM class that matches `locate64-gui.desktop` (`StartupWMClass` if needed); embed the `.ico` in the Windows `.exe` (build script resource) and the installer; use it as the web UI's favicon. See spec, App icon.
+
+**Blocked by:** none
+
+**Status:** ready-for-agent
+
+- [ ] Hand check: the GNOME dock / Alt-Tab and the window title bar show the icon; the web tab shows the favicon
+- [ ] Windows build embeds the icon (checked in 16)
