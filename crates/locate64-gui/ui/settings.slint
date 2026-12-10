@@ -432,8 +432,13 @@ export component FolderWizardDialog inherits Window {
     in property <bool> dark;
     init => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     changed dark => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    // The height follows the content; the page scrolls when the window is shorter.
     preferred-width: 560px;
-    preferred-height: 460px;
+    out property <length> smallest-width: root.min-width;
+    out property <length> smallest-height: root.min-height;
+    // Where the window opens when no size is remembered: the width above, the height of the content.
+    out property <length> default-width: root.preferred-width;
+    out property <length> default-height: root.preferred-height;
     in property <string> title-text;
     in property <string> server;
     in property <int> step;
@@ -631,10 +636,28 @@ export component SettingsWindow inherits Window {
     title: "locate64 Settings";
     background: Pal.window;
     in property <bool> dark;
-    init => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    init => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; root.narrow = root.width < 750px; }
     changed dark => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
-    preferred-width: 640px;
-    preferred-height: 560px;
+    // Opens at 960x680 (capped to the work area, or the remembered size: window_size.rs);
+    // never smaller than the minimum, which fits every page by scrolling vertically only.
+    preferred-width: 960px;
+    preferred-height: 680px;
+    // The window's minimum is the layout's, but never below 640x420 (the floor rectangles below).
+    out property <length> smallest-width: root.min-width;
+    out property <length> smallest-height: root.min-height;
+    // Where the window opens when no size is remembered (window_size.rs).
+    out property <length> default-width: root.preferred-width;
+    out property <length> default-height: root.preferred-height;
+    // The window is narrower than the category column plus 560 px of page: rows with several
+    // buttons put them on a second line. Set from `changed width`, not bound: a binding on the
+    // window's width would loop through the layout's minimum.
+    in-out property <bool> narrow: false;
+    changed width => { root.narrow = root.width < 750px; }
+    // Test hooks (tests/popups.rs, settings_minimum): what the page scrolls, and whether its
+    // content is wider than the page, which would scroll sideways.
+    out property <length> page-width: page.width;
+    out property <length> page-content-width: page.content-width;
+    out property <length> page-height: page.height;
 
     in property <[SettingsLine]> lines;
     in property <[AdminLineData]> admin-lines;
@@ -785,7 +808,12 @@ export component SettingsWindow inherits Window {
     callback remove-cancelled();
     callback proceed-without-revoking();
 
+    HorizontalLayout {
+    // height floor: a horizontal layout takes the tallest minimum of its children
+    Rectangle { width: 0px; min-height: 420px; }
     VerticalLayout {
+        // width floor: a vertical layout takes the widest minimum of its children
+        Rectangle { height: 0px; min-width: 640px; }
         VerticalLayout {
             // The banner strip: it is empty most of the time, so only the
             // sides take the 24 px page margin.
@@ -827,17 +855,33 @@ export component SettingsWindow inherits Window {
             if root.database-removal-prompt != "" : VerticalLayout {
                 spacing: Spacing.xs;
                 Text { text: root.database-removal-prompt; wrap: word-wrap; }
-                HorizontalLayout {
+                if !root.narrow : HorizontalLayout {
                     spacing: Spacing.s;
                     Button { text: "Remove"; clicked => { root.database-removal-confirmed(false); } }
                     Button { text: "Remove and delete its Index"; clicked => { root.database-removal-confirmed(true); } }
                     Button { text: "Keep"; clicked => { root.database-removal-cancelled(); } }
                 }
+                // narrow: the three buttons on two lines
+                if root.narrow : VerticalLayout {
+                    spacing: Spacing.xs;
+                    HorizontalLayout {
+                        spacing: Spacing.s;
+                        Button { text: "Remove"; clicked => { root.database-removal-confirmed(false); } }
+                        Button { text: "Keep"; clicked => { root.database-removal-cancelled(); } }
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        Button { text: "Remove and delete its Index"; clicked => { root.database-removal-confirmed(true); } }
+                    }
+                }
             }
         }
     HorizontalLayout {
+    // Scrolls when there are more categories than the window is tall.
+    ScrollView {
+    width: 190px;
+    horizontal-scrollbar-policy: always-off;
     VerticalLayout {
-        width: 190px;
         padding: Spacing.s;
         spacing: Spacing.xs;
         alignment: start;
@@ -860,8 +904,10 @@ export component SettingsWindow inherits Window {
             }
         }
     }
-    ScrollView {
+    }
+    page := ScrollView {
         horizontal-stretch: 1;
+        horizontal-scrollbar-policy: always-off;
         VerticalLayout {
             padding: Spacing.l;
             spacing: Spacing.l;
@@ -943,16 +989,27 @@ export component SettingsWindow inherits Window {
                         }
                         Button { text: "Remove"; clicked => { root.remove-exclude(i); } }
                     }
-                    if line.kind == LineKind.root-tools : HorizontalLayout {
-                        spacing: Spacing.s;
-                        exclude-field := LineEdit { placeholder-text: "pattern to exclude, e.g. build/"; }
-                        Button {
-                            text: "Add exclusion";
-                            clicked => { root.add-exclude(i, exclude-field.text); exclude-field.text = ""; }
+                    if line.kind == LineKind.root-tools : VerticalLayout {
+                        spacing: Spacing.xs;
+                        // narrow: the field and its button, then the presets on a second line
+                        HorizontalLayout {
+                            spacing: Spacing.s;
+                            exclude-field := LineEdit { placeholder-text: "pattern to exclude, e.g. build/"; }
+                            Button {
+                                text: "Add exclusion";
+                                clicked => { root.add-exclude(i, exclude-field.text); exclude-field.text = ""; }
+                            }
+                            if !root.narrow : Button { text: "node_modules"; clicked => { root.add-preset(i, Preset.node-modules); } }
+                            if !root.narrow : Button { text: ".git"; clicked => { root.add-preset(i, Preset.git); } }
+                            if !root.narrow : Button { text: "caches"; clicked => { root.add-preset(i, Preset.caches); } }
                         }
-                        Button { text: "node_modules"; clicked => { root.add-preset(i, Preset.node-modules); } }
-                        Button { text: ".git"; clicked => { root.add-preset(i, Preset.git); } }
-                        Button { text: "caches"; clicked => { root.add-preset(i, Preset.caches); } }
+                        if root.narrow : HorizontalLayout {
+                            spacing: Spacing.s;
+                            alignment: start;
+                            Button { text: "node_modules"; clicked => { root.add-preset(i, Preset.node-modules); } }
+                            Button { text: ".git"; clicked => { root.add-preset(i, Preset.git); } }
+                            Button { text: "caches"; clicked => { root.add-preset(i, Preset.caches); } }
+                        }
                     }
                     if line.kind == LineKind.transform : VerticalLayout {
                         spacing: Spacing.xs;
@@ -980,11 +1037,25 @@ export component SettingsWindow inherits Window {
                             toggled => { root.one-filesystem(i, self.checked); }
                         }
                         if line.note != "" : Text { text: line.note; font-size: Type.caption; wrap: word-wrap; }
-                        HorizontalLayout {
+                        if !root.narrow : HorizontalLayout {
                             spacing: Spacing.s;
                             Button { text: "Add Root"; clicked => { root.add-root(i, false); } }
                             Button { text: "Add Root\u{2026}"; clicked => { root.add-root(i, true); } }
                             Button { text: "Remove Database"; clicked => { root.remove-database(i); } }
+                        }
+                        // narrow: Remove Database on a second line
+                        if root.narrow : VerticalLayout {
+                            spacing: Spacing.xs;
+                            HorizontalLayout {
+                                spacing: Spacing.s;
+                                alignment: start;
+                                Button { text: "Add Root"; clicked => { root.add-root(i, false); } }
+                                Button { text: "Add Root\u{2026}"; clicked => { root.add-root(i, true); } }
+                            }
+                            HorizontalLayout {
+                                alignment: start;
+                                Button { text: "Remove Database"; clicked => { root.remove-database(i); } }
+                            }
                         }
                     }
                     if line.kind == LineKind.update-tools : UpdateControls {
@@ -1054,9 +1125,15 @@ export component SettingsWindow inherits Window {
                 Text { text: "Servers"; font-size: Type.body; font-weight: Type.strong-weight; }
                 for server in root.servers : VerticalLayout {
                     spacing: Spacing.xs;
+                    // narrow: the title on its own line, the buttons below it
+                    if root.narrow : Text {
+                        text: server.title;
+                        overflow: elide;
+                    }
                     HorizontalLayout {
                         spacing: Spacing.s;
-                        Text {
+                        alignment: root.narrow ? start : stretch;
+                        if !root.narrow : Text {
                             text: server.title;
                             horizontal-stretch: 1;
                             overflow: elide;
@@ -1807,6 +1884,7 @@ export component SettingsWindow inherits Window {
                 }
             }
         }
+    }
     }
     }
     }

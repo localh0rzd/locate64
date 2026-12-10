@@ -57,6 +57,8 @@ use locate64_gui::settings_web_links_rows::{
 use locate64_gui::settings_wizard_page as wizard_page;
 use locate64_gui::update_host::ExeRunner;
 use locate64_gui::views::StopStep;
+use locate64_gui::window_bounds;
+use locate64_gui::window_size::{SETTINGS_WINDOW, WIZARD_WINDOW};
 use slint::{ComponentHandle, VecModel};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -96,6 +98,8 @@ struct Open {
     model: model::SettingsWindow,
     host: Arc<SettingsHost>,
     ui: SettingsWindow,
+    /// Where the window's size is remembered.
+    config_dir: PathBuf,
     lines: Rc<VecModel<SettingsLine>>,
     servers: Rc<VecModel<ServerRowData>>,
     admin_lines: Rc<VecModel<AdminLineData>>,
@@ -368,6 +372,7 @@ pub fn open(env: &Environment) {
     });
     let generation = NEXT.fetch_add(1, Ordering::SeqCst);
     CURRENT.store(generation, Ordering::SeqCst);
+    SETTINGS_WINDOW.place(&ui, window_bounds!(ui), &env.config_dir);
     let _ = ui.show();
     // a mark may have come back by hand while the window was closed
     let _ = worker().send(Job::ConfigChanged { host: host.clone() });
@@ -388,6 +393,7 @@ pub fn open(env: &Environment) {
             model,
             host,
             ui,
+            config_dir: env.config_dir.clone(),
             lines,
             servers,
             admin_lines,
@@ -477,6 +483,19 @@ pub fn os_scheme_changed(scheme: model::ColorScheme) {
     dispatch(Some(Ev::OsColorSchemeChanged(scheme)));
 }
 
+/// Remembers the size of the Settings window and of the wizard, if Settings is open (the app is
+/// quitting).
+pub fn remember_sizes() {
+    OPEN.with(|o| {
+        if let Some(open) = o.borrow().as_ref() {
+            if open.wizard_open {
+                WIZARD_WINDOW.remember(open.wizard.window(), &open.config_dir);
+            }
+            SETTINGS_WINDOW.remember(open.ui.window(), &open.config_dir);
+        }
+    });
+}
+
 /// Hides the window and forgets it; answers still on their way are dropped.
 fn close_window() {
     CURRENT.store(0, Ordering::SeqCst);
@@ -485,7 +504,11 @@ fn close_window() {
             // a browser sign-in nobody waits for any more
             open.host.cancel_sso_sign_ins();
             let _ = open.link_dialog.hide();
+            if open.wizard_open {
+                WIZARD_WINDOW.remember(open.wizard.window(), &open.config_dir);
+            }
             let _ = open.wizard.hide();
+            SETTINGS_WINDOW.remember(open.ui.window(), &open.config_dir);
             let _ = open.ui.hide();
         }
     });
@@ -1569,6 +1592,7 @@ fn render_page(open: &Open, view: &model::ViewState) {
 fn render_wizard(open: &mut Open, view: &model::ViewState) {
     let Some(p) = wizard_page::page(view) else {
         if std::mem::take(&mut open.wizard_open) {
+            WIZARD_WINDOW.remember(open.wizard.window(), &open.config_dir);
             let _ = open.wizard.hide();
         }
         return;
@@ -1651,6 +1675,7 @@ fn render_wizard(open: &mut Open, view: &model::ViewState) {
     d.set_link_server_error(l.server_error.into());
     if !open.wizard_open {
         open.wizard_open = true;
+        WIZARD_WINDOW.place(d, window_bounds!(d), &open.config_dir);
         let _ = d.show();
     }
 }

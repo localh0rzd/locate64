@@ -1793,3 +1793,388 @@ mod vanishing_buttons {
         );
     }
 }
+
+/// The Settings window at its minimum size: every page shows all its controls by scrolling
+/// vertically only (native-ui-overhaul/05). The window is filled with one line of every kind of
+/// every list the pages are made of, each with text as long as a real path or note.
+mod settings_minimum {
+    use super::*;
+    use ui::*;
+
+    const LONG: &str = "/srv/data/shared/projects/2026/quarterly-reports/archive/final";
+
+    fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
+        ModelRc::new(VecModel::from(items))
+    }
+
+    fn settings_window() -> SettingsWindow {
+        match slint::platform::set_platform(Box::new(Headless)) {
+            Ok(()) | Err(slint::platform::SetPlatformError::AlreadySet) => {}
+            Err(e) => panic!("platform: {e}"),
+        }
+        let ui = SettingsWindow::new().unwrap();
+        ui.show().unwrap();
+        ui
+    }
+
+    fn fill(ui: &SettingsWindow) {
+        let text = SharedString::from(LONG);
+        let choices = model(vec![
+            SharedString::from("None"),
+            SharedString::from("Custom"),
+        ]);
+        use LineKind as L;
+        ui.set_lines(model(
+            [
+                L::DatabaseName,
+                L::ScanPath,
+                L::PublishedPath,
+                L::Exclude,
+                L::RootTools,
+                L::DatabaseTools,
+                L::GlobalHeader,
+                L::GlobalPattern,
+                L::GlobalTools,
+                L::RootGlobal,
+                L::UpdateTools,
+                L::Transform,
+            ]
+            .map(|kind| SettingsLine {
+                kind,
+                text: text.clone(),
+                note: text.clone(),
+                error: text.clone(),
+                choices: choices.clone(),
+                custom_id_shown: true,
+                can_start: true,
+                can_stop: true,
+                update_line: text.clone(),
+                ..Default::default()
+            })
+            .to_vec(),
+        ));
+        use AdminKind as A;
+        ui.set_admin_lines(model(
+            [
+                A::Server,
+                A::GlobalHeader,
+                A::GlobalPattern,
+                A::GlobalTools,
+                A::Database,
+                A::DeleteConfirm,
+                A::Update,
+                A::NewDatabase,
+                A::FormHeader,
+                A::FormName,
+                A::FormSchedule,
+                A::FormOneFilesystem,
+                A::FormScan,
+                A::FormPublished,
+                A::FormGlobal,
+                A::FormExclude,
+                A::FormRootTools,
+                A::FormTools,
+                A::FormTransform,
+                A::History,
+                A::Root,
+                A::PublicUrl,
+            ]
+            .map(|kind| AdminLineData {
+                kind,
+                text: text.clone(),
+                note: text.clone(),
+                error: text.clone(),
+                prompt: text.clone(),
+                choices: choices.clone(),
+                custom_id_shown: true,
+                enabled: true,
+                can_start: true,
+                can_stop: true,
+                ..Default::default()
+            })
+            .to_vec(),
+        ));
+        use UserKind as U;
+        ui.set_user_lines(model(
+            [
+                U::Server,
+                U::User,
+                U::DeleteConfirm,
+                U::Reset,
+                U::AddName,
+                U::AddPassword,
+            ]
+            .map(|kind| UserLineData {
+                kind,
+                text: text.clone(),
+                note: text.clone(),
+                reason: text.clone(),
+                error: text.clone(),
+                prompt: text.clone(),
+                show_disable: true,
+                show_delete: true,
+                can_disable: true,
+                can_delete: true,
+                can_reset: true,
+                ..Default::default()
+            })
+            .to_vec(),
+        ));
+        use AccessKind as K;
+        ui.set_access_lines(model(
+            [
+                K::Server,
+                K::UserChoice,
+                K::DatabaseFilter,
+                K::Error,
+                K::Managed,
+                K::Explain,
+                K::Rule,
+                K::FormHeader,
+                K::FormDatabase,
+                K::FormPath,
+                K::FormEffect,
+                K::FormPermission,
+                K::FormTools,
+                K::PreviewTools,
+                K::PreviewDatabase,
+                K::PreviewNode,
+                K::PickerHeader,
+                K::PickerChild,
+                K::PickerNote,
+            ]
+            .map(|kind| AccessLineData {
+                kind,
+                text: text.clone(),
+                note: text.clone(),
+                error: text.clone(),
+                choices: choices.clone(),
+                enabled: true,
+                can_browse: true,
+                can_go_up: true,
+                editing: true,
+                saves: true,
+                picker_open: true,
+                database: text.clone(),
+                status: text.clone(),
+                ..Default::default()
+            })
+            .to_vec(),
+        ));
+        use CredKind as C;
+        ui.set_cred_lines(model(
+            [
+                C::Server,
+                C::User,
+                C::Error,
+                C::Heading,
+                C::Note,
+                C::Token,
+                C::Session,
+            ]
+            .map(|kind| CredLineData {
+                kind,
+                text: text.clone(),
+                note: text.clone(),
+                error: text.clone(),
+                can_link: true,
+                open_label: SharedString::from("Open"),
+                ..Default::default()
+            })
+            .to_vec(),
+        ));
+        use SyncKind as Y;
+        ui.set_sync_lines(model(
+            [Y::Server, Y::Database, Y::Error, Y::Loading]
+                .map(|kind| SyncLineData {
+                    kind,
+                    text: text.clone(),
+                    size: SharedString::from("1.2 GB"),
+                    error: text.clone(),
+                    show_folded: true,
+                    options_enabled: true,
+                    ..Default::default()
+                })
+                .to_vec(),
+        ));
+        use WebLinkKind as W;
+        ui.set_web_link_lines(model(
+            [
+                W::Server,
+                W::Loading,
+                W::LoadError,
+                W::Heading,
+                W::Row,
+                W::AddForm,
+                W::Tools,
+                W::TestPath,
+                W::TestResult,
+            ]
+            .map(|kind| WebLinkLineData {
+                kind,
+                text: text.clone(),
+                prefix: text.clone(),
+                url: text.clone(),
+                prefix_error: text.clone(),
+                url_error: text.clone(),
+                note: text.clone(),
+                editable: true,
+                can_save: true,
+                ..Default::default()
+            })
+            .to_vec(),
+        ));
+        ui.set_servers(model(vec![ServerRowData {
+            title: text.clone(),
+            status: text.clone(),
+            certificate_changed: text.clone(),
+            ..Default::default()
+        }]));
+        ui.set_categories(model(
+            ["General", "Indexed folders", "Web links", "Account"]
+                .map(|label| CategoryRowData {
+                    label: label.into(),
+                    note: text.clone(),
+                    ..Default::default()
+                })
+                .to_vec(),
+        ));
+        ui.set_show_databases(true);
+        ui.set_show_schedule(true);
+        ui.set_schedule_controls(true);
+        ui.set_schedule_status(text.clone());
+        ui.set_schedule_error(text.clone());
+        ui.set_show_servers(true);
+        ui.set_show_appearance(true);
+        ui.set_show_history(true);
+        ui.set_thumbnails_shown(true);
+        ui.set_local_data_dir(text.clone());
+        ui.set_external_error(text.clone());
+        ui.set_network_error(text.clone());
+        ui.set_mount_error(text.clone());
+        ui.set_form_errors(text.clone());
+        ui.set_config_error(text.clone());
+        ui.set_mounts(model(vec![MountLimitData {
+            mount: text.clone(),
+            limit: SharedString::from("100"),
+        }]));
+        ui.set_pending_removal(text.clone());
+        ui.set_revoke_error(text.clone());
+        ui.set_certificate_pending(true);
+        ui.set_certificate_text(text.clone());
+        ui.set_certificate_fingerprint(text.clone());
+        ui.set_guest_offer(text.clone());
+        ui.set_token_note(text.clone());
+        ui.set_sign_in_error(text.clone());
+        ui.set_sso_waiting_text(text.clone());
+        ui.set_sync_deletion_prompt(text.clone());
+        ui.set_history_error(text.clone());
+        ui.set_clear_prompt(text);
+    }
+
+    #[test]
+    fn every_page_fits_the_minimum_width_so_it_only_scrolls_vertically() {
+        let ui = settings_window();
+        fill(&ui);
+        let minimum = PhysicalSize::new(
+            ui.get_smallest_width() as u32,
+            ui.get_smallest_height() as u32,
+        );
+        ui.window().set_size(minimum);
+        slint::platform::update_timers_and_animations();
+        assert!(ui.get_page_width() > 0.0, "the page has a width");
+        assert!(
+            ui.get_page_content_width() <= ui.get_page_width() + 0.5,
+            "the page content is {} px wide in a page of {} px",
+            ui.get_page_content_width(),
+            ui.get_page_width()
+        );
+    }
+
+    #[test]
+    fn the_minimum_is_the_layouts_but_never_below_640_by_420() {
+        let ui = settings_window();
+        // nothing in the layout asks for more
+        assert_eq!(ui.get_smallest_width(), 640.0);
+        assert_eq!(ui.get_smallest_height(), 420.0);
+    }
+
+    /// Many Server categories and each banner at the minimum size: the category column scrolls
+    /// instead of growing the window's minimum, and the page still fits.
+    #[test]
+    fn many_categories_and_a_banner_do_not_grow_the_minimum_or_overflow() {
+        let banners: [fn(&SettingsWindow); 3] = [
+            |ui| ui.set_close_pending(true),
+            |ui| ui.set_database_removal_prompt(SharedString::from(LONG)),
+            |ui| ui.set_stop_prompt(SharedString::from(LONG)),
+        ];
+        for banner in banners {
+            let ui = settings_window();
+            fill(&ui);
+            ui.set_categories(model(
+                (0..40)
+                    .map(|n| CategoryRowData {
+                        label: SharedString::from(format!("Server {n}")),
+                        note: SharedString::from(LONG),
+                        selected: n == 0,
+                    })
+                    .collect(),
+            ));
+            banner(&ui);
+            slint::platform::update_timers_and_animations();
+            assert_eq!(ui.get_smallest_width(), 640.0, "forty categories");
+            // the banner takes height from the page, which still has some left
+            ui.window().set_size(PhysicalSize::new(
+                ui.get_smallest_width() as u32,
+                ui.get_smallest_height() as u32,
+            ));
+            slint::platform::update_timers_and_animations();
+            assert!(ui.get_page_height() >= 100.0, "page height {}", ui.get_page_height());
+            assert!(
+                ui.get_page_content_width() <= ui.get_page_width() + 0.5,
+                "content {} in a page of {}",
+                ui.get_page_content_width(),
+                ui.get_page_width()
+            );
+        }
+    }
+
+    /// The one-line rows must not hold the window above the narrow threshold, or the user
+    /// could never shrink it far enough for the two-line rows to switch on.
+    #[test]
+    fn the_wide_layout_does_not_keep_the_window_above_the_narrow_threshold() {
+        let ui = settings_window();
+        fill(&ui);
+        ui.set_narrow(false);
+        slint::platform::update_timers_and_animations();
+        assert!(
+            ui.get_smallest_width() < 750.0,
+            "minimum width with one-line rows: {}",
+            ui.get_smallest_width()
+        );
+    }
+
+    /// The rows with three or more buttons (the removal banner, a Server's and a Database's
+    /// tool rows) switch to their two-line form when the window is narrow; at the minimum width
+    /// the page, with those rows in that form, still fits.
+    #[test]
+    fn rows_with_several_buttons_take_two_lines_at_the_minimum_width() {
+        let ui = settings_window();
+        fill(&ui);
+        ui.set_database_removal_prompt(SharedString::from(LONG));
+        ui.window().set_size(PhysicalSize::new(640, 420));
+        slint::platform::update_timers_and_animations();
+        assert!(ui.get_narrow(), "narrow at the minimum width");
+        assert!(ui.get_page_content_width() <= ui.get_page_width() + 0.5);
+        ui.window().set_size(PhysicalSize::new(1400, 420));
+        slint::platform::update_timers_and_animations();
+        assert!(!ui.get_narrow(), "not narrow at 1400 px");
+    }
+}
+
+#[test]
+fn the_main_windows_minimum_comes_from_its_layout_and_is_below_its_default() {
+    let ui = main_window();
+    assert!(ui.get_smallest_width() > 0.0 && ui.get_smallest_width() < 1200.0);
+    assert!(ui.get_smallest_height() > 0.0 && ui.get_smallest_height() < 750.0);
+}

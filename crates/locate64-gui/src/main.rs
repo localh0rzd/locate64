@@ -1499,6 +1499,8 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
             let _ = slint::invoke_from_event_loop(move || link_app::handle(text, &link_ui));
         }
     });
+    // where the main window's size is remembered, once the config directory is known
+    let mut remembered_in: Option<PathBuf> = None;
     let config_origin = Origin::of(args.config.is_some(), "--config");
     let data_dir_origin = Origin::of(args.data_dir.is_some(), "--data-dir");
     match load(args) {
@@ -1539,6 +1541,13 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                 config_dir,
                 config_path,
             } = paths;
+            // the size before the window shows; the cap to the monitor once the loop runs
+            locate64_gui::window_size::MAIN_WINDOW.place(
+                &ui,
+                locate64_gui::window_bounds!(ui),
+                &config_dir,
+            );
+            remembered_in = Some(config_dir.clone());
             // Linux has no installer: offer the link registration and a schedule once.
             if link.is_empty() {
                 first_run_app::start(
@@ -2040,6 +2049,10 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
     }
     leave_terminal();
     ui.run()?;
+    if let Some(dir) = remembered_in {
+        locate64_gui::window_size::MAIN_WINDOW.remember(ui.window(), &dir);
+        settings_app::remember_sizes();
+    }
     Ok(std::process::ExitCode::SUCCESS)
 }
 

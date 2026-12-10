@@ -106,7 +106,7 @@ fn outer_rect(window: &slint::Window) -> Option<Rect> {
 
 /// The work area of the monitor nearest `window` (Windows).
 #[cfg(windows)]
-fn work_area(window: &slint::Window) -> Option<Rect> {
+pub(crate) fn work_area(window: &slint::Window) -> Option<Rect> {
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };

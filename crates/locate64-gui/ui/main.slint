@@ -528,6 +528,13 @@ export component MainWindow inherits Window {
     preferred-width: 1200px;
     preferred-height: 750px;
     default-font-size: Type.body;
+    // What the layout needs at least: the window cannot be resized below it, and a stored size
+    // below it is ignored (window_size.rs).
+    out property <length> smallest-width: root.min-width;
+    out property <length> smallest-height: root.min-height;
+    // Where the window opens when no size is remembered: the one place it is written down.
+    out property <length> default-width: root.preferred-width;
+    out property <length> default-height: root.preferred-height;
 
     in property <[RowData]> rows;
     in property <string> message;
