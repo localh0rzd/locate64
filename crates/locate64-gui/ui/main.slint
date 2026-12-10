@@ -170,13 +170,25 @@ component Icon inherits Image {
     image-fit: contain;
 }
 
+/// A TouchArea that reports its tooltip to the hint line while the pointer is over it. The
+/// tooltip can change under a resting pointer: the lists are updated in place.
+component HintTouchArea inherits TouchArea {
+    in property <string> tooltip;
+    callback hint(string);
+    changed tooltip => { if self.has-hover { root.hint(root.tooltip); } }
+    changed has-hover => { root.hint(self.has-hover ? root.tooltip : ""); }
+}
+
 /// A square icon button: transparent until hovered; accent-tinted when `on`.
 component IconButton inherits Rectangle {
     in property <image> icon;
     in property <bool> on;
     in property <bool> enabled: true;
     in property <length> side: 30px;
+    /// Shown in the hint line under the pointer; names the shortcut ("Settings (Ctrl+,)").
+    in property <string> tooltip;
     callback clicked();
+    callback hint(string);
     width: root.side;
     height: root.side;
     border-radius: 6px;
@@ -187,9 +199,11 @@ component IconButton inherits Rectangle {
         source: root.icon;
         colorize: !root.enabled ? Pal.border : root.on ? Pal.accent : ta.has-hover ? Pal.text : Pal.muted;
     }
-    ta := TouchArea {
+    ta := HintTouchArea {
         enabled: root.enabled;
+        tooltip: root.tooltip;
         clicked => { root.clicked(); }
+        hint(t) => { root.hint(t); }
     }
 }
 
@@ -351,7 +365,9 @@ component Segment inherits Rectangle {
     in property <string> label;
     in property <bool> active;
     in property <bool> first;
+    in property <string> tooltip;
     callback clicked();
+    callback hint(string);
     background: root.active ? Pal.accent-weak : transparent;
     HorizontalLayout {
         padding-left: Spacing.m;
@@ -366,7 +382,11 @@ component Segment inherits Rectangle {
         }
     }
     if !root.first : Rectangle { x: 0px; width: 1px; background: Pal.border; }
-    TouchArea { clicked => { root.clicked(); } }
+    HintTouchArea {
+        tooltip: root.tooltip;
+        clicked => { root.clicked(); }
+        hint(t) => { root.hint(t); }
+    }
 }
 
 /// A push button in the Preview pane and the Action bar.
@@ -392,11 +412,10 @@ component PushButton inherits Rectangle {
             vertical-alignment: center;
         }
     }
-    // The tooltip can change under a resting pointer: the list is updated in place.
-    changed tooltip => { if ta.has-hover { root.hint(root.tooltip); } }
-    ta := TouchArea {
+    ta := HintTouchArea {
+        tooltip: root.tooltip;
         clicked => { if root.enabled { root.clicked(); } }
-        changed has-hover => { root.hint(self.has-hover ? root.tooltip : ""); }
+        hint(t) => { root.hint(t); }
     }
 }
 
@@ -441,9 +460,9 @@ component Header inherits Rectangle {
     }
 }
 
-// A MenuItem made by a `for` inside a PopupWindow: forward its event first and close the popup
+// A PopupItem made by a `for` inside a PopupWindow: forward its event first and close the popup
 // last. Closing drops the popup, and the rest of the handler is skipped (search-window/22).
-component MenuItem inherits Rectangle {
+component PopupItem inherits Rectangle {
     in property <string> label;
     in property <bool> enabled: true;
     in property <string> tooltip;
@@ -474,11 +493,10 @@ component MenuItem inherits Rectangle {
         color: root.enabled ? Pal.text : Pal.muted;
         opacity: root.enabled ? 1 : 0.55;
     }
-    // The tooltip can change under a resting pointer: the list is updated in place.
-    changed tooltip => { if ta.has-hover { root.hint(root.tooltip); } }
-    ta := TouchArea {
+    ta := HintTouchArea {
+        tooltip: root.tooltip;
         clicked => { if root.enabled { root.activated(); } }
-        changed has-hover => { root.hint(self.has-hover ? root.tooltip : ""); }
+        hint(t) => { root.hint(t); }
     }
 }
 
@@ -488,28 +506,6 @@ component MenuPanel inherits Rectangle {
     border-width: 1px;
     border-color: Pal.border;
     border-radius: 8px;
-}
-
-/// A menu-bar title; its menu is the children.
-component MenuTitle inherits Rectangle {
-    in property <string> title;
-    in property <length> menu-width: 200px;
-    width: t.preferred-width + 2 * Spacing.s;
-    border-radius: 4px;
-    background: ta.has-hover ? Pal.accent-weak : transparent;
-    t := Text { x: Spacing.s; text: root.title; font-size: Type.body; vertical-alignment: center; }
-    ta := TouchArea { clicked => { popup.show(); } }
-    popup := PopupWindow {
-        y: parent.height + 1px;
-        width: root.menu-width;
-        close-policy: close-on-click-outside;
-        MenuPanel {}
-        VerticalLayout {
-            padding: Spacing.xs;
-            @children
-        }
-    }
-    public function close() { popup.close(); }
 }
 
 /// A section header (Body strong), muted: the sidebar's SOURCES, SAVED SEARCHES, RECENT HISTORY.
@@ -817,6 +813,8 @@ export component MainWindow inherits Window {
     callback context-action-invoked(int);
     /// A key press, before any widget sees it; true when it was used.
     callback key-input(string, bool, bool, bool, bool) -> bool;
+    /// A key release (a lone Alt opens the menu bar); true when it was used.
+    callback key-released(string) -> bool;
     /// Focus moved to an area.
     callback focus-moved(FocusArea);
     callback query-blurred();
@@ -880,9 +878,17 @@ export component MainWindow inherits Window {
     }
     public function show-context() { ctx.show(); }
     public function close-context() { ctx.close(); }
+    /// Closes every open popup menu, so one F10 or Alt press opens the menu bar.
+    /// True while this window has the keyboard: one of its focus holders is focused.
+    pure public function window-focused() -> bool {
+        input.has-focus || fs.has-focus || side-fs.has-focus
+    }
+    public function close-popups() { root.popups-closed += 1; }
+    property <int> popups-closed;
+    changed popups-closed => { ctx.close(); }
     callback row-context(string, string, length, length, bool);
 
-    init => { input.focus(); Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    init => { root.sync-checks(); input.focus(); Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
 
 
     // Details column widths (pixels from `column_widths` in render.rs), shared by the header and every row.
@@ -899,6 +905,48 @@ export component MainWindow inherits Window {
         return i == 0 ? root.col-widths.name : i == 1 ? root.col-widths.path : i == 2 ? root.col-widths.size : i == 3 ? root.col-widths.modified : root.col-widths.extra;
     }
 
+    // Menu bar: every item forwards an event the window already has. Slint's MenuBar is native on
+    // Windows and macOS and drawn by Slint on Linux (hover switches menus there). A checkable item
+    // is toggled by Slint itself, which would break a binding, so `checked` is two-way bound to
+    // a plain property that `sync-checks` sets from the model after every click and change.
+    MenuBar {
+        Menu {
+            title: "View";
+            MenuItem { title: "Details"; checkable: true; checked <=> root.check-details; shortcut: @keys(Control + Digit1); activated => { root.view-switched(ViewKind.details); root.sync-checks(); } }
+            MenuItem { title: "List"; checkable: true; checked <=> root.check-list; shortcut: @keys(Control + Digit2); activated => { root.view-switched(ViewKind.list); root.sync-checks(); } }
+            MenuItem { title: "Thumbnails"; checkable: true; checked <=> root.check-thumbnails; shortcut: @keys(Control + Digit3); activated => { root.view-switched(ViewKind.thumbnails); root.sync-checks(); } }
+            MenuSeparator {}
+            MenuItem { title: "Sources sidebar"; checkable: true; checked <=> root.check-sidebar; shortcut: @keys(Control + B); activated => { root.sidebar-toggled(); root.sync-checks(); } }
+            MenuItem { title: "Preview pane"; checkable: true; checked <=> root.check-preview; activated => { root.preview-toggled(); root.sync-checks(); } }
+        }
+        Menu {
+            title: "Search";
+            MenuItem { title: "Save search\u{2026}"; enabled: root.can-save; shortcut: @keys(Control + S); activated => { root.open-save-popup(); } }
+            MenuItem { title: "Back to Ranked order"; enabled: !root.ranked; activated => { root.sort-reset(); } }
+            MenuItem { title: "Cancel streaming"; enabled: root.streaming; shortcut: @keys(Escape); activated => { root.stream-cancelled(); } }
+        }
+        Menu {
+            title: "Tools";
+            MenuItem { title: "Settings\u{2026}"; shortcut: @keys(Control + Comma); activated => { root.open-settings(); } }
+        }
+    }
+    property <bool> check-details;
+    property <bool> check-list;
+    property <bool> check-thumbnails;
+    property <bool> check-sidebar;
+    property <bool> check-preview;
+    function sync-checks() {
+        root.check-details = root.view-mode == ViewKind.details;
+        root.check-list = root.view-mode == ViewKind.list;
+        root.check-thumbnails = root.view-mode == ViewKind.thumbnails;
+        root.check-sidebar = !root.sidebar-collapsed;
+        root.check-preview = root.preview-open;
+    }
+    changed view-mode => { root.sync-checks(); }
+    changed sidebar-collapsed => { root.sync-checks(); }
+    changed preview-open => { root.sync-checks(); }
+    function open-save-popup() { save-popup.show(); }
+
     FocusScope {
       // Every key reaches the model first; widgets still get the ones it does not claim.
       focus-on-click: false;
@@ -909,42 +957,12 @@ export component MainWindow inherits Window {
         }
         return reject;
       }
+      capture-key-released(e) => {
+        if root.key-released(e.text) { return accept; }
+        return reject;
+      }
     Rectangle { background: Pal.panel; }
     VerticalLayout {
-        // Menu bar: every item forwards an event the window already has.
-        Rectangle {
-            height: 29px;
-            background: Pal.panel2;
-            HorizontalLayout {
-                padding-left: Spacing.s;
-                padding-right: Spacing.s;
-                padding-top: Spacing.xs;
-                padding-bottom: Spacing.xs;
-                spacing: Spacing.xs;
-                alignment: start;
-                // TODO(fluent)
-                view-menu := MenuTitle {
-                    title: "View";
-                    MenuItem { label: "Details"; checkable: true; checked: root.view-mode == ViewKind.details; activated => { view-menu.close(); root.view-switched(ViewKind.details); } }
-                    MenuItem { label: "List"; checkable: true; checked: root.view-mode == ViewKind.list; activated => { view-menu.close(); root.view-switched(ViewKind.list); } }
-                    MenuItem { label: "Thumbnails"; checkable: true; checked: root.view-mode == ViewKind.thumbnails; activated => { view-menu.close(); root.view-switched(ViewKind.thumbnails); } }
-                    MenuItem { label: "Sources sidebar"; checkable: true; checked: !root.sidebar-collapsed; activated => { view-menu.close(); root.sidebar-toggled(); } }
-                    MenuItem { label: "Preview pane"; checkable: true; checked: root.preview-open; activated => { view-menu.close(); root.preview-toggled(); } }
-                }
-                search-menu := MenuTitle {
-                    title: "Search";
-                    MenuItem { label: "Save search\u{2026}"; enabled: root.can-save; activated => { search-menu.close(); save-popup.show(); } }
-                    MenuItem { label: "Back to Ranked order"; enabled: !root.ranked; activated => { search-menu.close(); root.sort-reset(); } }
-                    MenuItem { label: "Cancel streaming"; enabled: root.streaming; activated => { search-menu.close(); root.stream-cancelled(); } }
-                }
-                tools-menu := MenuTitle {
-                    title: "Tools";
-                    MenuItem { label: "Settings\u{2026}"; activated => { tools-menu.close(); root.open-settings(); } }
-                }
-            }
-            Rectangle { y: parent.height - 1px; height: 1px; background: Pal.border; }
-        }
-
         // Toolbar.
         HorizontalLayout {
             // Declared exception: dense full-width bands (toolbar, chips, notices, Action bar, status bar) keep 12 px side margins, not the 24 px page margin.
@@ -957,6 +975,8 @@ export component MainWindow inherits Window {
                 icon: @image-url("icons/sidebar.svg");
                 on: !root.sidebar-collapsed;
                 side: 32px;
+                tooltip: "Sources sidebar (Ctrl+B)";
+                hint(t) => { root.hint = t; }
                 clicked => { root.sidebar-toggled(); }
             }
             query-box := Rectangle {
@@ -1022,9 +1042,13 @@ export component MainWindow inherits Window {
                             side: 26px;
                             y: (parent.height - self.height) / 2;
                             enabled: root.can-save;
+                            tooltip: "Save search (Ctrl+S)";
+                            hint(t) => { root.hint = t; }
                             clicked => { save-popup.show(); }
                         }
                         save-popup := PopupWindow {
+                            property <int> closed-tick: root.popups-closed;
+                            changed closed-tick => { save-popup.close(); }
                             x: parent.width - 240px;
                             y: parent.height + 6px;
                             width: 240px;
@@ -1049,7 +1073,7 @@ export component MainWindow inherits Window {
                                         color: Pal.text;
                                     }
                                 }
-                                for target[j] in root.save-targets : MenuItem {
+                                for target[j] in root.save-targets : PopupItem {
                                     label: "Save to " + target;
                                     activated => {
                                         root.save-requested(name-input.text, j);
@@ -1070,9 +1094,9 @@ export component MainWindow inherits Window {
                 border-radius: 7px;
                 clip: true;
                 HorizontalLayout {
-                    Segment { label: "Details"; first: true; active: root.view-mode == ViewKind.details; clicked => { root.view-switched(ViewKind.details); } }
-                    Segment { label: "List"; active: root.view-mode == ViewKind.list; clicked => { root.view-switched(ViewKind.list); } }
-                    Segment { label: "Thumbnails"; active: root.view-mode == ViewKind.thumbnails; clicked => { root.view-switched(ViewKind.thumbnails); } }
+                    Segment { label: "Details"; tooltip: "Details view (Ctrl+1)"; hint(t) => { root.hint = t; } first: true; active: root.view-mode == ViewKind.details; clicked => { root.view-switched(ViewKind.details); } }
+                    Segment { label: "List"; tooltip: "List view (Ctrl+2)"; hint(t) => { root.hint = t; } active: root.view-mode == ViewKind.list; clicked => { root.view-switched(ViewKind.list); } }
+                    Segment { label: "Thumbnails"; tooltip: "Thumbnails view (Ctrl+3)"; hint(t) => { root.hint = t; } active: root.view-mode == ViewKind.thumbnails; clicked => { root.view-switched(ViewKind.thumbnails); } }
                 }
             }
             if root.show-thumb-slider : HorizontalLayout {
@@ -1105,6 +1129,8 @@ export component MainWindow inherits Window {
             IconButton {
                 icon: @image-url("icons/gear.svg");
                 side: 32px;
+                tooltip: "Settings (Ctrl+,)";
+                hint(t) => { root.hint = t; }
                 clicked => { root.open-settings(); }
             }
         }
@@ -1144,12 +1170,14 @@ export component MainWindow inherits Window {
                     Text { text: "+ filter"; font-size: Type.caption; color: Pal.muted; vertical-alignment: center; horizontal-alignment: center; }
                     filter-ta := TouchArea { clicked => { filter-popup.show(); } }
                     filter-popup := PopupWindow {
+                        property <int> closed-tick: root.popups-closed;
+                        changed closed-tick => { filter-popup.close(); }
                         y: parent.height + 2px;
                         width: 140px;
                         MenuPanel {}
                         VerticalLayout {
                             padding: Spacing.xs;
-                            for name in root.filter-menu : MenuItem {
+                            for name in root.filter-menu : PopupItem {
                                 label: name;
                                 activated => { root.filter-added(name); filter-popup.close(); }
                             }
@@ -1239,13 +1267,15 @@ export component MainWindow inherits Window {
                                     Text { text: "\u{22ef}"; font-size: Type.body; color: Pal.muted; horizontal-alignment: center; vertical-alignment: center; }
                                     menu-ta := TouchArea { clicked => { user-popup.show(); } }
                                     user-popup := PopupWindow {
+                                        property <int> closed-tick: root.popups-closed;
+                                        changed closed-tick => { user-popup.close(); }
                                         x: parent.width - 190px;
                                         y: parent.height + 2px;
                                         width: 190px;
                                         MenuPanel {}
                                         VerticalLayout {
                                             padding: Spacing.xs;
-                                            for item[j] in line.menu-labels : MenuItem {
+                                            for item[j] in line.menu-labels : PopupItem {
                                                 label: item;
                                                 activated => { root.user-menu-chosen(i, j); user-popup.close(); }
                                             }
@@ -1263,13 +1293,15 @@ export component MainWindow inherits Window {
                                     Text { text: "\u{22ef}"; font-size: Type.body; color: Pal.muted; horizontal-alignment: center; vertical-alignment: center; }
                                     all-ta := TouchArea { clicked => { all-popup.show(); } }
                                     all-popup := PopupWindow {
+                                        property <int> closed-tick: root.popups-closed;
+                                        changed closed-tick => { all-popup.close(); }
                                         x: parent.width - 170px;
                                         y: parent.height + 2px;
                                         width: 170px;
                                         MenuPanel {}
                                         VerticalLayout {
                                             padding: Spacing.xs;
-                                            MenuItem {
+                                            PopupItem {
                                                 label: "Update all";
                                                 enabled: line.can-update-all;
                                                 activated => { root.update-all-chosen(); all-popup.close(); }
@@ -1347,23 +1379,25 @@ export component MainWindow inherits Window {
                                     Text { text: "\u{22ef}"; font-size: Type.body; color: Pal.muted; horizontal-alignment: center; vertical-alignment: center; }
                                     row-menu-ta := TouchArea { clicked => { row-popup.show(); } }
                                     row-popup := PopupWindow {
+                                        property <int> closed-tick: root.popups-closed;
+                                        changed closed-tick => { row-popup.close(); }
                                         x: parent.width - 150px;
                                         y: parent.height + 2px;
                                         width: 150px;
                                         MenuPanel {}
                                         VerticalLayout {
                                             padding: Spacing.xs;
-                                            if line.has-update-items : MenuItem {
+                                            if line.has-update-items : PopupItem {
                                                 label: "Update now";
                                                 enabled: line.can-start;
                                                 activated => { root.update-start-chosen(i); row-popup.close(); }
                                             }
-                                            if line.has-update-items : MenuItem {
+                                            if line.has-update-items : PopupItem {
                                                 label: "Stop";
                                                 enabled: line.can-stop;
                                                 activated => { root.update-stop-chosen(i); row-popup.close(); }
                                             }
-                                            if line.can-sync-now : MenuItem {
+                                            if line.can-sync-now : PopupItem {
                                                 label: "Sync now";
                                                 activated => { root.sync-now-chosen(i); row-popup.close(); }
                                             }
@@ -1473,13 +1507,15 @@ export component MainWindow inherits Window {
                         Text { text: "+"; font-size: Type.body; color: add-ta.has-hover ? Pal.text : Pal.muted; horizontal-alignment: center; vertical-alignment: center; }
                         add-ta := TouchArea { clicked => { column-popup.show(); } }
                         column-popup := PopupWindow {
+                            property <int> closed-tick: root.popups-closed;
+                            changed closed-tick => { column-popup.close(); }
                             y: parent.height;
                             x: parent.width - 140px;
                             width: 140px;
                             MenuPanel {}
                             VerticalLayout {
                                 padding: Spacing.xs;
-                                for name[i] in root.addable-columns : MenuItem {
+                                for name[i] in root.addable-columns : PopupItem {
                                     label: name;
                                     activated => { root.column-added(i); column-popup.close(); }
                                 }
@@ -2125,7 +2161,7 @@ export component MainWindow inherits Window {
         MenuPanel {}
         VerticalLayout {
             padding: root.ctx-padding;
-            for a[i] in root.context-actions : MenuItem {
+            for a[i] in root.context-actions : PopupItem {
                 height: root.ctx-item-height;
                 label: a.label;
                 enabled: a.enabled;

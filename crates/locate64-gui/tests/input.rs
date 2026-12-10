@@ -268,6 +268,103 @@ mod routing {
         assert_eq!(kb.highlight_to_reveal(w.view().history_highlight), Some(1));
     }
 
+    fn drawn() -> Keyboard {
+        Keyboard::new(false).with_drawn_menu_bar(true)
+    }
+
+    #[test]
+    fn plain_f10_opens_the_menu_bar_whatever_has_focus() {
+        let f10 = text(SKey::F10);
+        for focus in [Focus::Query, Focus::Results] {
+            let mut kb = drawn();
+            let mut w = window();
+            w.send(Ev::FocusChanged(focus));
+            let routed = kb.route(&input(&f10), &w, false);
+            assert!(routed.open_menu_bar, "{focus:?}");
+            assert!(
+                routed.accept,
+                "{focus:?}: the focused widget must not see it"
+            );
+            assert!(routed.events.is_empty(), "{focus:?}: it is not the model's");
+        }
+    }
+
+    #[test]
+    fn f10_with_a_modifier_or_in_a_chip_editor_does_not_open_the_menu_bar() {
+        let mut kb = drawn();
+        let w = window();
+        let f10 = text(SKey::F10);
+        let shifted = KeyInput {
+            shift: true,
+            ..input(&f10)
+        };
+        assert!(!kb.route(&shifted, &w, false).open_menu_bar);
+        assert!(!kb.route(&input(&f10), &w, true).open_menu_bar);
+        assert!(!kb.route(&input("a"), &w, false).open_menu_bar);
+    }
+
+    #[test]
+    fn a_native_menu_bar_is_not_opened_by_the_host() {
+        // The click on the first title would hit the toolbar (the Sources sidebar button).
+        let mut kb = Keyboard::new(false);
+        let w = window();
+        let routed = kb.route(&input(&text(SKey::F10)), &w, false);
+        assert!(!routed.open_menu_bar);
+        kb.route(&input(&text(SKey::Alt)), &w, false);
+        assert!(!kb.released(&text(SKey::Alt)));
+    }
+
+    #[test]
+    fn a_lone_alt_opens_the_menu_bar_on_release() {
+        let mut kb = drawn();
+        let w = window();
+        let alt = text(SKey::Alt);
+        kb.route(&input(&alt), &w, false);
+        kb.route(&input(&alt), &w, false); // key repeat
+        assert!(kb.released(&alt));
+        assert!(!kb.released(&alt), "once per press");
+    }
+
+    #[test]
+    fn alt_with_another_key_or_interrupted_does_not_open_the_menu_bar() {
+        let w = window();
+        let alt = text(SKey::Alt);
+        // Alt+F
+        let mut kb = drawn();
+        kb.route(&input(&alt), &w, false);
+        kb.route(
+            &KeyInput {
+                alt: true,
+                ..input("f")
+            },
+            &w,
+            false,
+        );
+        assert!(!kb.released(&alt));
+        // Alt+Tab: focus leaves the window, or a pointer press, between press and release
+        let mut kb = drawn();
+        kb.route(&input(&alt), &w, false);
+        kb.interrupted();
+        assert!(!kb.released(&alt));
+        // a release that was never preceded by a press
+        assert!(!kb.released(&alt));
+    }
+
+    /// The keys the menu items show (Ctrl+, Ctrl+1/2/3 Ctrl+S, Esc) are
+    /// the model's already: the menu bar only displays them, so no clash.
+    #[test]
+    fn the_shortcuts_the_menus_show_are_claimed_by_the_model() {
+        let w = window();
+        let mut kb = Keyboard::new(false);
+        for k in [",", "1", "2", "3", "s", "b"] {
+            assert!(kb.route(&ctrl(k), &w, false).accept, "Ctrl+{k}");
+        }
+        assert!(
+            kb.route(&input(&text(SKey::Escape)), &w, false).accept,
+            "Esc"
+        );
+    }
+
     #[test]
     fn typing_in_the_results_edits_the_query_and_moves_focus() {
         // A printable key with the results focused is turned into a Query edit by the model.

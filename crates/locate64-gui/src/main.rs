@@ -433,6 +433,31 @@ fn field_cursor_moved(ui: &MainWindow) {
     ui.set_chip_notice(notice.as_ref().map(message_text).unwrap_or_default().into());
 }
 
+/// Opens the menu bar once the key event in progress is done (a pointer event cannot nest in
+/// it), after closing any popup menu that is open. `if_focused`: not when the window has lost
+/// the keyboard by then (on X11 the Alt release of an Alt+Tab arrives before the focus loss).
+fn open_menu_bar_later(ui: &slint::Weak<MainWindow>, if_focused: bool) {
+    let ui = ui.clone();
+    slint::Timer::single_shot(Duration::ZERO, move || {
+        if let Some(ui) = ui.upgrade() {
+            if if_focused && !ui.invoke_window_focused() {
+                return;
+            }
+            ui.invoke_close_popups();
+            locate64_gui::input::open_menu_bar(ui.window());
+        }
+    });
+}
+
+/// Focus moved: a release of Alt no longer opens the menu bar.
+fn interrupt_alt() {
+    APP.with(|app| {
+        if let Some(app) = app.borrow_mut().as_mut() {
+            app.keyboard.interrupted();
+        }
+    });
+}
+
 /// Feeds one event to the model, renders, and executes the commands it emits.
 /// Must run on the UI thread.
 fn dispatch(event: SearchWindowEvent) {
@@ -1270,7 +1295,10 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                     shown: Shown::default(),
                     query_sync: QuerySync::default(),
                     storage: storage_tx.clone(),
-                    keyboard: Keyboard::new(MACOS),
+                    keyboard: Keyboard::new(MACOS).with_drawn_menu_bar(!cfg!(any(
+                        target_os = "windows",
+                        target_os = "macos"
+                    ))),
                     focus: FocusSync::default(),
                     scroll: ScrollSync::default(),
                     context_menu: ContextMenuSync::default(),
@@ -1408,9 +1436,27 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                     app.keyboard.route(&input, &app.window, editing)
                 });
                 routed.events.into_iter().for_each(dispatch);
+                if routed.open_menu_bar {
+                    open_menu_bar_later(&key_ui, false);
+                }
                 routed.accept
             });
+            let release_ui = ui.as_weak();
+            ui.on_key_released(move |text| {
+                let open = APP.with(|app| {
+                    let mut app = app.borrow_mut();
+                    app.as_mut()
+                        .expect("app is initialised")
+                        .keyboard
+                        .released(text.as_str())
+                });
+                if open {
+                    open_menu_bar_later(&release_ui, true);
+                }
+                open
+            });
             ui.on_focus_moved(|area| {
+                interrupt_alt();
                 let event = APP.with(|app| {
                     let mut app = app.borrow_mut();
                     app.as_mut()
@@ -1421,6 +1467,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                 event.into_iter().for_each(dispatch);
             });
             ui.on_query_blurred(|| {
+                interrupt_alt();
                 if shown(|s| s.keys.history.is_some()) {
                     dispatch(SearchWindowEvent::HistoryDismissed);
                 }

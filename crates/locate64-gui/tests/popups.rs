@@ -14,6 +14,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use ui::{ActionData, MainWindow};
 
+/// The height of the MenuBar, drawn inside the window: popup coordinates (`ctx-y`) are relative to
+/// the content below it, pointer events to the window.
+const MENU_BAR_HEIGHT: f32 = 44.0;
+
 struct Headless;
 
 impl Platform for Headless {
@@ -103,9 +107,9 @@ mod context_menu {
         ui.invoke_show_context();
     }
 
-    /// Items are 28px high inside 4px of padding: the second one spans y 132..160.
+    /// Items are 28px high inside 4px of padding: the second one spans y 132..160 in the popup, 176..204 in the window under the menu bar.
     fn click_second(ui: &MainWindow) {
-        click(ui, 150.0, 146.0);
+        click(ui, 150.0, 146.0 + MENU_BAR_HEIGHT);
     }
 
     #[test]
@@ -182,7 +186,7 @@ mod context_menu {
         menu(&ui, &["Open", "Copy path"]);
         click_second(&ui);
         // The new menu (x 600, y 100) is up: the trailing close did not take it down.
-        click(&ui, 650.0, 146.0);
+        click(&ui, 650.0, 146.0 + MENU_BAR_HEIGHT);
         assert_eq!(*chosen.borrow(), vec![1, 1]);
     }
 
@@ -747,7 +751,7 @@ mod across_renders {
         survives_renders(
             &ui,
             &|| ui.invoke_show_context(),
-            (150.0, 146.0),
+            (150.0, 146.0 + MENU_BAR_HEIGHT),
             &|| seen.borrow().len(),
             &|| seen.borrow_mut().clear(),
         );
@@ -812,7 +816,7 @@ mod hints {
         ui.set_ctx_x(100.0);
         ui.set_ctx_y(100.0);
         ui.invoke_show_context();
-        move_to(&ui, 150.0, 118.0);
+        move_to(&ui, 150.0, 118.0 + MENU_BAR_HEIGHT);
         assert_eq!(ui.get_hint(), "old");
         items("new");
         slint::platform::update_timers_and_animations();
@@ -966,5 +970,49 @@ mod busy {
         assert!(!ui.get_busy(), "the delay counts from the new search");
         advance(60);
         assert!(ui.get_busy());
+    }
+}
+
+mod menu_bar {
+    use super::*;
+    use locate64_gui::input::open_menu_bar;
+
+    #[test]
+    fn the_menu_bar_opens_and_its_items_switch_the_view() {
+        let ui = main_window();
+        let switched = Rc::new(RefCell::new(Vec::new()));
+        let seen = switched.clone();
+        ui.on_view_switched(move |mode| seen.borrow_mut().push(format!("{mode:?}")));
+        open_menu_bar(ui.window());
+        advance(10);
+        // The View menu opens under its title: Details at about y 56, List at about y 80.
+        click(&ui, 40.0, 80.0);
+        assert_eq!(switched.borrow().as_slice(), ["List"]);
+    }
+
+    #[test]
+    fn f10_over_an_open_popup_closes_it_and_opens_the_menu_bar() {
+        let ui = main_window();
+        let switched = Rc::new(RefCell::new(Vec::new()));
+        let seen = switched.clone();
+        ui.on_view_switched(move |mode| seen.borrow_mut().push(format!("{mode:?}")));
+        ui.invoke_show_context();
+        advance(10);
+        ui.invoke_close_popups();
+        open_menu_bar(ui.window());
+        advance(10);
+        click(&ui, 40.0, 80.0);
+        assert_eq!(switched.borrow().as_slice(), ["List"]);
+    }
+
+    #[test]
+    fn a_window_that_lost_the_keyboard_is_not_focused() {
+        // Alt+Tab on X11: the Alt release comes before the focus loss, and the host checks this.
+        let ui = main_window();
+        ui.invoke_focus_area(ui::FocusArea::Query);
+        assert!(ui.invoke_window_focused());
+        ui.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(false));
+        assert!(!ui.invoke_window_focused());
     }
 }

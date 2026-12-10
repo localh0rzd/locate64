@@ -87,6 +87,8 @@ pub struct Routed {
     /// The key was used here: the focused widget must not see it. Otherwise
     /// the text field edits with it as usual.
     pub accept: bool,
+    /// Plain F10: the host opens the menu bar (Slint's own bar has no key to open it).
+    pub open_menu_bar: bool,
 }
 
 /// What the window needs to know of the view outside key routing (the
@@ -110,11 +112,42 @@ impl KeyContext {
     }
 }
 
+fn is_alt(text: &str) -> bool {
+    text == char::from(SlintKey::Alt).to_string()
+}
+
+/// Where the first title of the menu bar sits (window coordinates, logical px).
+pub const FIRST_MENU_TITLE: (f32, f32) = (20.0, 14.0);
+
+/// Opens the first menu of the window's menu bar. Slint 1.19's bar drawn in the window has no key
+/// to open it, so this clicks its first title, then moves the pointer off it so the title does
+/// not stay highlighted.
+pub fn open_menu_bar(window: &slint::Window) {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    let position = slint::LogicalPosition::new(FIRST_MENU_TITLE.0, FIRST_MENU_TITLE.1);
+    window.dispatch_event(WindowEvent::PointerMoved { position });
+    window.dispatch_event(WindowEvent::PointerPressed {
+        position,
+        button: PointerEventButton::Left,
+    });
+    window.dispatch_event(WindowEvent::PointerReleased {
+        position,
+        button: PointerEventButton::Left,
+    });
+    window.dispatch_event(WindowEvent::PointerExited);
+}
+
 /// Routes key presses: every key goes to the model, which owns what it means
 /// (the History dropdown's highlight and Tab completion included); the
 /// toolkit's text field sees only the keys the model does not claim.
 pub struct Keyboard {
     macos: bool,
+    /// Slint draws the menu bar in the window (Linux): F10 and a lone Alt open it by clicking
+    /// its first title. A native bar (Windows, macOS) opens itself, and that click would hit
+    /// the toolbar instead.
+    drawn_menu_bar: bool,
+    /// Alt went down and nothing else happened since: its release opens the menu bar.
+    alt_alone: bool,
     /// The highlight the dropdown was last scrolled to.
     revealed: Option<usize>,
 }
@@ -123,8 +156,31 @@ impl Keyboard {
     pub fn new(macos: bool) -> Keyboard {
         Keyboard {
             macos,
+            drawn_menu_bar: false,
+            alt_alone: false,
             revealed: None,
         }
+    }
+
+    /// Says whether Slint draws the menu bar in the window, so the host has to open it.
+    pub fn with_drawn_menu_bar(mut self, drawn: bool) -> Keyboard {
+        self.drawn_menu_bar = drawn;
+        self
+    }
+
+    /// Something other than the Alt key happened (a pointer press, focus moved or left the
+    /// window: Alt+Tab): a release of Alt no longer opens the menu bar.
+    pub fn interrupted(&mut self) {
+        self.alt_alone = false;
+    }
+
+    /// Routes one key release; true when the host opens the menu bar: a lone Alt was released.
+    pub fn released(&mut self, text: &str) -> bool {
+        let lone = self.alt_alone && is_alt(text);
+        if is_alt(text) {
+            self.alt_alone = false;
+        }
+        lone
     }
 
     /// The model's highlighted History entry (`ViewState::history_highlight`),
@@ -150,16 +206,27 @@ impl Keyboard {
         let unclaimed = Routed {
             events: Vec::new(),
             accept: false,
+            open_menu_bar: false,
         };
+        // Alt pressed on its own (key repeat keeps it so); any other key spoils it.
+        self.alt_alone = self.drawn_menu_bar && is_alt(input.text);
         if text_editing {
             return unclaimed;
         }
         let Some((key, modifiers)) = model_key(input, self.macos) else {
             return unclaimed;
         };
+        if self.drawn_menu_bar && key == Key::F10 && modifiers == Modifiers::default() {
+            return Routed {
+                events: Vec::new(),
+                accept: true,
+                open_menu_bar: true,
+            };
+        }
         Routed {
             events: vec![SearchWindowEvent::KeyPressed { key, modifiers }],
             accept: window.claims_key(key, modifiers),
+            open_menu_bar: false,
         }
     }
 }
