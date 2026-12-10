@@ -166,3 +166,179 @@ fn thumbnail_settings_are_reported_only_when_they_change() {
     assert_eq!(got.unwrap().network_limit_mb, 7);
     assert_eq!(live.changed(text, None).thumbnails, None);
 }
+
+fn databases(names: &[&str]) -> String {
+    names
+        .iter()
+        .map(|n| format!("[databases.{n}]\n[[databases.{n}.roots]]\nscan_path = '/x'\n"))
+        .collect()
+}
+
+#[test]
+fn local_databases_added_removed_or_renamed_are_sent_as_the_whole_list() {
+    let (mut live, _) = LiveConfig::start(&databases(&["home"]), None);
+    let same = live.changed(&databases(&["home"]), None);
+    assert!(same.local_databases.is_none());
+    assert!(same.events.is_empty());
+    let added = live.changed(&databases(&["home", "extra"]), None);
+    assert_eq!(
+        added.local_databases,
+        Some(vec!["extra".to_string(), "home".to_string()])
+    );
+    assert!(matches!(
+        added.events.as_slice(),
+        [Ev::LocalDatabasesChanged { databases }] if databases == &["extra", "home"]
+    ));
+    let renamed = live.changed(&databases(&["home", "other"]), None);
+    assert_eq!(renamed.local_databases.unwrap(), ["home", "other"]);
+    let removed = live.changed(&databases(&[]), None);
+    assert_eq!(removed.local_databases, Some(Vec::new()));
+}
+
+#[test]
+fn a_half_edited_config_keeps_the_local_databases() {
+    let (mut live, _) = LiveConfig::start(&databases(&["home"]), None);
+    let broken = live.changed("[databases.home\n", None);
+    assert!(broken.local_databases.is_none());
+    assert!(broken.events.is_empty());
+}
+
+#[test]
+fn a_database_added_to_the_config_shows_in_the_window_and_a_removed_one_goes() {
+    let (mut live, _) = LiveConfig::start(&databases(&["home"]), None);
+    let mut window = SearchWindow::new(vec![Source::local("home")], Platform::default());
+    for event in live.changed(&databases(&["home", "extra"]), None).events {
+        window.send(event);
+    }
+    let ids = |w: &SearchWindow| -> Vec<String> {
+        w.view()
+            .sidebar
+            .rows
+            .iter()
+            .map(|r| r.source.as_str().to_string())
+            .collect()
+    };
+    assert_eq!(ids(&window), ["extra", "home"]);
+    for event in live.changed(&databases(&["home"]), None).events {
+        window.send(event);
+    }
+    assert_eq!(ids(&window), ["home"]);
+    assert_eq!(window.view().source_gone.unwrap().id, "status-source-gone");
+}
+
+#[test]
+fn a_database_added_updated_and_removed_in_the_config_goes_through_searcher_and_window() {
+    use locate64_core::search_window::SearchWindowCommand as Cmd;
+    use locate64_core::{Config, UpdateOutcome, update};
+    use locate64_gui::LocalSearcher;
+    use locate64_gui::update_host::{Announcement, NewsKind, UpdateNews};
+
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::write(tree.path().join("report.txt"), "x").unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let text = |names: &[&str]| -> String {
+        names
+            .iter()
+            .map(|n| {
+                format!(
+                    "[databases.{n}]\n[[databases.{n}.roots]]\nscan_path = '{}'\n",
+                    tree.path().display()
+                )
+            })
+            .collect()
+    };
+    let start = text(&["home"]);
+    update(
+        Config::parse(&start).unwrap().database("home").unwrap(),
+        data.path(),
+    )
+    .unwrap();
+    let searcher = LocalSearcher::open(data.path(), &Config::parse(&start).unwrap());
+    let (mut live, _) = LiveConfig::start(&start, None);
+    let mut window = SearchWindow::new(searcher.sources(), Platform::default());
+    window.send(Ev::QueryChanged("report".into()));
+    window.send(Ev::DebounceElapsed { generation: 1 });
+    let run = |w: &mut SearchWindow| {
+        for cmd in w.drain_commands() {
+            if let Cmd::RunLocalSearch {
+                generation,
+                source,
+                parsed,
+                order,
+                ..
+            } = cmd
+            {
+                for event in searcher.run(generation, &source, &parsed, order) {
+                    w.send(event);
+                }
+            }
+        }
+    };
+    run(&mut window);
+    let sources_of_rows = |w: &SearchWindow| -> Vec<String> {
+        w.view()
+            .rows
+            .iter()
+            .map(|r| r.source.as_str().to_string())
+            .collect()
+    };
+    assert_eq!(sources_of_rows(&window), ["home"]);
+    // added in the config: the Source shows, searched, empty before its first Update
+    let changes = live.changed(&text(&["extra", "home"]), None);
+    assert!(changes.apply_to_host(&searcher, &[]));
+    for event in changes.events {
+        window.send(event);
+    }
+    run(&mut window);
+    assert_eq!(window.view().sidebar.rows.len(), 2);
+    assert_eq!(sources_of_rows(&window), ["home"]);
+    // its first Update ends: the sink reopens the Index and the window refreshes
+    update(
+        Config::parse(&text(&["extra"]))
+            .unwrap()
+            .database("extra")
+            .unwrap(),
+        data.path(),
+    )
+    .unwrap();
+    let news = Announcement::Update(UpdateNews {
+        server: None,
+        database: "extra".into(),
+        kind: NewsKind::Finished {
+            outcome: UpdateOutcome::Succeeded,
+            problem: None,
+            result: None,
+            now: std::time::SystemTime::now(),
+        },
+    });
+    searcher.reopen(&SourceId::new(news.replaced_local_index().unwrap()));
+    for event in news.search_events() {
+        window.send(event);
+    }
+    run(&mut window);
+    assert!(sources_of_rows(&window).contains(&"extra".to_string()));
+    // removed: gone with its Hits
+    let changes = live.changed(&text(&["home"]), None);
+    changes.apply_to_host(&searcher, &[]);
+    for event in changes.events {
+        window.send(event);
+    }
+    assert_eq!(sources_of_rows(&window), ["home"]);
+    assert_eq!(searcher.source_ids(), [SourceId::new("home")]);
+}
+
+#[test]
+fn databases_newly_marked_synced_are_reported_by_server() {
+    let text = |synced: &str| format!("[servers.\"{SERVER}\"]\nusername = \"u\"\n{synced}");
+    let marked = format!("[servers.\"{SERVER}\".synced.docs]\nautomatic = true\n");
+    let (mut live, _) = LiveConfig::start(&text(""), None);
+    assert!(live.changed(&text(""), None).synced.is_empty());
+    let got = live.changed(&text(&marked), None).synced;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].server, locate64_core::normal_url(SERVER));
+    assert_eq!(got[0].username, "u");
+    assert_eq!(got[0].marked[0].database, "docs");
+    assert!(got[0].marked[0].automatic);
+    assert!(live.changed(&text(&marked), None).synced.is_empty());
+    assert!(live.changed(&text(""), None).synced[0].marked.is_empty());
+}

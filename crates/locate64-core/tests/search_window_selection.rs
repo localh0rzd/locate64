@@ -1595,3 +1595,116 @@ fn a_server_sources_display_name_is_the_database_in_the_hit_link() {
     };
     assert_eq!(links[0].link.database(), "My Media");
 }
+
+// ---- local Databases that come and go (native-ui-overhaul/12) ----
+
+#[test]
+fn a_removed_local_database_takes_its_hits_and_selection_and_says_so() {
+    let mut w = window();
+    w.send(Ev::PreviewToggled);
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    assert!(w.view().preview_target.is_some());
+    w.send(Ev::LocalDatabasesChanged {
+        databases: Vec::new(),
+    });
+    let v = w.view();
+    assert!(v.rows.iter().all(|r| r.source.as_str() != "home"));
+    assert_eq!(v.selection.count, 0);
+    assert!(v.preview_target.is_none());
+    assert!(v.sidebar.rows.iter().all(|r| r.source.as_str() != "home"));
+    let m = v.source_gone.expect("a status message");
+    assert_eq!(m.id, "status-source-gone");
+    assert_eq!(text_arg(&m, "name").as_deref(), Some("home"));
+}
+
+#[test]
+fn a_new_local_database_joins_checked_and_is_searched_for_the_current_query() {
+    let mut w = window();
+    w.drain_commands();
+    w.send(Ev::LocalDatabasesChanged {
+        databases: vec!["home".into(), "extra".into()],
+    });
+    let row = w
+        .view()
+        .sidebar
+        .rows
+        .iter()
+        .find(|r| r.source.as_str() == "extra")
+        .cloned()
+        .expect("in the sidebar");
+    assert!(row.checked);
+    assert!(
+        w.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Cmd::RunLocalSearch { source, .. } if source.as_str() == "extra"))
+    );
+    // its Hits merge in
+    let hits = tree().search(&Query::parse("txt").unwrap());
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: SourceId::new("extra"),
+        hits,
+        capped: false,
+    });
+    assert!(w.view().rows.iter().any(|r| r.source.as_str() == "extra"));
+}
+
+#[test]
+fn local_databases_keep_their_state_and_servers_stay() {
+    let mut w = window();
+    w.send(Ev::SourceToggled {
+        source: SourceId::new("home"),
+        checked: false,
+    });
+    w.send(Ev::LocalDatabasesChanged {
+        databases: vec!["docs".into(), "home".into()],
+    });
+    let ids: Vec<_> = w
+        .view()
+        .sidebar
+        .rows
+        .iter()
+        .map(|r| (r.source.as_str().to_string(), r.checked))
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            ("docs".into(), true),
+            ("home".into(), false),
+            ("m@a".into(), true)
+        ]
+    );
+}
+
+#[test]
+fn removing_a_local_database_keeps_selected_hits_of_other_sources() {
+    let mut w = window();
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Plain);
+    click(&mut w, "m@a", "/data/a.txt", ClickModifier::Toggle);
+    assert_eq!(selected_paths(&w).len(), 2);
+    w.send(Ev::LocalDatabasesChanged {
+        databases: Vec::new(),
+    });
+    let kept = selected_paths(&w);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].0, "m@a");
+    assert_eq!(w.view().selection.count, 1);
+}
+
+#[test]
+fn several_removed_local_databases_are_named_together_with_their_count() {
+    let mut w = window();
+    w.send(Ev::LocalDatabasesChanged {
+        databases: vec!["extra".into(), "home".into()],
+    });
+    w.send(Ev::LocalDatabasesChanged {
+        databases: Vec::new(),
+    });
+    let m = w.view().source_gone.expect("a status message");
+    assert_eq!(text_arg(&m, "name").as_deref(), Some("extra', 'home"));
+    assert!(
+        m.args
+            .iter()
+            .any(|(k, v)| *k == "count" && matches!(v, MessageArg::Number(2)))
+    );
+}

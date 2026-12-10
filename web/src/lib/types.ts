@@ -191,6 +191,8 @@ export interface ViewState {
   rate_limited: Message | null;
   /** A checked Source's last search was refused with 401 (the Guest's, or a token's). */
   sign_in_again: Message | null;
+  /** A Source went away since the last Query (`status-source-gone`, args `count` and `name`: the display names joined by `', '`). */
+  source_gone: Message | null;
   elapsed_ms: number | null;
   /** `elapsed_ms` as native's status bar words it. */
   elapsed_text: string | null;

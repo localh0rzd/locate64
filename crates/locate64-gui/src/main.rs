@@ -283,8 +283,9 @@ thread_local! {
 }
 
 /// The config file changed (Settings wrote it, or a hand edit settled): the
-/// theme, the window's Remap rules and language, and the next thumbnail's
-/// settings follow. Reads the file now, so a late report of an older text can
+/// theme, the window's Remap rules and language, the next thumbnail's
+/// settings, the local Databases (searcher, icons, sidebar) and the Databases
+/// marked synced follow. Reads the file now, so a late report of an older text can
 /// not undo a newer write. UI thread; the window part does nothing while the
 /// window is not running (an unloaded config).
 // TODO(fluent): re-localise the Slint texts here once the catalogs exist; the
@@ -297,11 +298,20 @@ fn config_file_changed(path: &std::path::Path) {
     if let Some(theme) = locate64_core::settings_window::try_theme_from_text(&text) {
         appearance_app::theme_changed(theme);
     }
+    let searcher = APP.with(|app| app.borrow().as_ref().map(|app| app.searcher.clone()));
     let events = LIVE.with(|live| {
         live.borrow_mut().as_mut().map(|(live, media)| {
             let changes = live.changed(&text, native_locale().as_deref());
-            if let Some(settings) = changes.thumbnails {
+            if let Some(settings) = changes.thumbnails.clone() {
                 media.set_settings(settings);
+            }
+            // the searcher, the sync services and the icon lookups know the new
+            // Databases before the window asks them to search one
+            if let Some(searcher) = &searcher {
+                let syncs = locate64_gui::sync_host::services();
+                if changes.apply_to_host(searcher, &syncs) {
+                    present::set_local_sources(searcher.source_ids());
+                }
             }
             changes.events
         })
@@ -1125,7 +1135,8 @@ fn install_settings(ui: &MainWindow, paths: &Paths, secrets: Arc<SecretStore>) {
         history_limit_changed: Rc::new(|limit| {
             dispatch(SearchWindowEvent::HistoryLimitChanged(limit))
         }),
-        // a config write: Remap rules, language and thumbnail settings are followed
+        // a config write: Remap rules, language, thumbnail settings, local Databases
+        // and Databases marked synced are followed
         config_written: {
             let path = paths.config_path.clone();
             Rc::new(move || config_file_changed(&path))

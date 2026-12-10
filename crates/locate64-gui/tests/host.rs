@@ -326,3 +326,63 @@ fn a_reopen_that_cannot_read_the_index_keeps_the_old_one() {
     settle(&mut w, &searcher);
     assert_eq!(w.view().rows.len(), 1);
 }
+
+fn names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|n| n.to_string()).collect()
+}
+
+/// A config with the Databases `names`, each over `tree`.
+fn config_of(names: &[&str], tree: &std::path::Path) -> Config {
+    let toml: String = names
+        .iter()
+        .map(|n| {
+            format!(
+                "[databases.{n}]\n[[databases.{n}.roots]]\nscan_path = '{}'\n",
+                tree.display()
+            )
+        })
+        .collect();
+    Config::parse(&toml).unwrap()
+}
+
+#[test]
+fn a_database_added_while_running_is_searchable_after_its_first_update() {
+    let s = setup(true);
+    let searcher = LocalSearcher::open(s.data.path(), &s.config);
+    let tree = s._tree.path();
+    let both = config_of(&["home", "extra"], tree);
+    searcher.set_databases(&names(&["extra", "home"]));
+    assert_eq!(
+        searcher.source_ids(),
+        [SourceId::new("extra"), SourceId::new("home")]
+    );
+    let extra = SourceId::new("extra");
+    let query = Query::parse("report").unwrap();
+    let hits = |g| match searcher.run(g, &extra, &query, Order::Ranked).pop() {
+        Some(Ev::LocalHitsReceived { hits, .. }) => hits.len(),
+        other => panic!("{other:?}"),
+    };
+    // never updated: nothing yet
+    assert_eq!(hits(1), 0);
+    update(both.database("extra").unwrap(), s.data.path()).unwrap();
+    searcher.reopen(&extra);
+    assert_eq!(hits(2), 1);
+}
+
+#[test]
+fn a_database_removed_while_running_is_gone_and_a_kept_one_keeps_its_index() {
+    let s = setup(true);
+    let searcher = LocalSearcher::open(s.data.path(), &s.config);
+    searcher.set_databases(&names(&["other"]));
+    assert_eq!(searcher.source_ids(), [SourceId::new("other")]);
+    searcher.set_databases(&names(&["home"]));
+    // "home" was dropped and opened again from its stored Index
+    let query = Query::parse("report").unwrap();
+    let events = searcher.run(1, &SourceId::new("home"), &query, Order::Ranked);
+    assert!(matches!(
+        events.last(),
+        Some(Ev::LocalHitsReceived { hits, .. }) if hits.len() == 1
+    ));
+    searcher.set_databases(&[]);
+    assert!(searcher.sources().is_empty());
+}

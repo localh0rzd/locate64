@@ -2849,6 +2849,72 @@ mod automatic_sync {
     }
 
     #[test]
+    fn marks_changed_in_the_config_add_and_drop_databases_and_keep_running_syncs() {
+        let mut c = coordinator();
+        assert!(c.index_updated("docs"));
+        let added = c.set_marked([("docs".to_string(), false), ("videos".to_string(), true)]);
+        assert_eq!(added, ["videos"]);
+        assert!(c.is_running("docs"), "a staying Database keeps its sync");
+        assert!(!c.requested("photos"), "no longer marked");
+        assert!(c.index_updated("videos"));
+        // docs is not automatic any more
+        c.finished("docs");
+        assert!(!c.index_updated("docs"));
+    }
+
+    #[test]
+    fn marking_again_while_an_unmarked_sync_runs_coalesces_into_one_follow_up() {
+        let mut c = coordinator();
+        assert!(c.requested("docs"));
+        c.set_marked([("photos".to_string(), true)]);
+        assert!(c.is_running("docs"), "its sync still runs");
+        assert!(!c.requested("docs"), "no longer marked: no new sync");
+        let added = c.set_marked([("docs".to_string(), true)]);
+        assert_eq!(added, ["docs"]);
+        assert!(!c.requested("docs"), "one sync at a time");
+        assert!(c.finished("docs"), "the trigger is one follow-up");
+        assert!(!c.finished("docs"));
+    }
+
+    #[test]
+    fn an_unmarked_database_is_forgotten_when_its_sync_ends() {
+        let mut c = coordinator();
+        assert!(c.requested("docs"));
+        c.set_marked([]);
+        assert!(!c.finished("docs"));
+        assert!(!c.is_running("docs"));
+        // a new mark after the end is a new Database: reported added, idle, startable
+        assert_eq!(c.set_marked([("docs".to_string(), false)]), ["docs"]);
+        assert!(!c.is_running("docs"));
+        assert!(c.requested("docs"));
+        c.set_marked([]);
+        c.failed("docs");
+        assert!(!c.requested("docs"), "gone, not an idle unmarked entry");
+        assert_eq!(c.set_marked([("docs".to_string(), true)]), ["docs"]);
+        assert!(c.requested("docs"));
+    }
+
+    #[test]
+    fn a_follow_up_pending_at_unmark_time_is_dropped() {
+        let mut c = coordinator();
+        assert!(c.requested("docs"));
+        assert!(!c.requested("docs"), "one follow-up is waiting");
+        c.set_marked([]);
+        assert!(!c.finished("docs"));
+    }
+
+    #[test]
+    fn an_old_sync_that_fails_after_a_re_mark_leaves_the_database_marked_and_idle() {
+        let mut c = coordinator();
+        assert!(c.requested("docs"));
+        c.set_marked([]);
+        assert_eq!(c.set_marked([("docs".to_string(), true)]), ["docs"]);
+        c.failed("docs");
+        assert!(!c.is_running("docs"));
+        assert!(c.requested("docs"), "still marked: the next trigger syncs");
+    }
+
+    #[test]
     fn index_updated_starts_one_sync_for_a_marked_database_and_none_for_others() {
         let mut c = coordinator();
         assert!(c.index_updated("docs"));

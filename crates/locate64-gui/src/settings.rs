@@ -1171,11 +1171,10 @@ impl SettingsHost {
             return;
         };
         let servers = Self::servers_of(text);
-        for service in services() {
-            for server in servers.iter().filter(|s| service.serves(&s.url)) {
-                if service.is_user(&server.username) {
-                    service.unblock_marked(&server.synced);
-                }
+        let services = services();
+        for server in &servers {
+            for service in crate::sync_host::services_of(&services, &server.url, &server.username) {
+                service.unblock_marked(&server.synced);
             }
         }
     }

@@ -30,13 +30,19 @@ pub type EventSink = Box<dyn Fn(SearchWindowEvent) + Send + Sync>;
 /// Starts a job on a thread of its own.
 pub type Runner = Arc<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
 
+/// What is stored of one Database's Synced index.
+struct Stored {
+    opened: Option<locate64_core::OpenedIndex>,
+    last_synced: Option<u64>,
+}
+
 /// The Synced indexes of one Server's Databases.
 pub struct SyncService {
     coordinator: Mutex<SyncCoordinator>,
     link: ServerLink,
     username: String,
     storage: ServerStorage,
-    databases: Vec<SyncedDatabaseDef>,
+    databases: Mutex<Vec<SyncedDatabaseDef>>,
     transport: Arc<dyn Transport>,
     sink: EventSink,
     runner: Runner,
@@ -67,7 +73,7 @@ impl SyncService {
             link,
             username: username.to_string(),
             storage,
-            databases,
+            databases: Mutex::new(databases),
             transport,
             sink,
             runner: Arc::new(|job| {
@@ -135,6 +141,33 @@ impl SyncService {
             .retain(|d| !marked.iter().any(|m| m.database == *d));
     }
 
+    /// Whether the config marks `database` now.
+    fn is_marked(&self, database: &str) -> bool {
+        self.databases
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|d| d.database == database)
+    }
+
+    /// A sync ended: a Database still marked searches its stored index, one
+    /// un-marked meanwhile lets go of it. `announce` is told which, in the
+    /// same step: the check, the effect and the event happen under the marks'
+    /// lock, so `set_synced` cannot land between them. The index is read
+    /// before the lock is taken.
+    fn settle_attachment(&self, database: &str, announce: impl FnOnce(bool)) -> bool {
+        let stored = self.load_stored(database);
+        let databases = self.databases.lock().unwrap();
+        let marked = databases.iter().any(|d| d.database == database);
+        if marked {
+            self.install(database, &stored);
+        } else {
+            self.detach(database);
+        }
+        announce(marked);
+        marked
+    }
+
     fn is_blocked(&self, database: &str) -> bool {
         self.blocked.lock().unwrap().contains(database)
     }
@@ -158,40 +191,59 @@ impl SyncService {
     /// Opens the stored Synced indexes for the searcher (once, at start-up).
     /// One that cannot be opened is left out: the next sync makes it again.
     pub fn load_stored_indexes(&self) {
-        for d in &self.databases {
+        for d in self.databases.lock().unwrap().clone() {
             self.attach(&d.database);
         }
     }
 
-    /// Makes the stored Synced index of `database` the one searched, or none
-    /// when there is none.
-    fn attach(&self, database: &str) {
+    /// Reads the stored Synced index of `database` and its state, if there
+    /// are any. Takes no lock of the service: the files are read outside the
+    /// marks' lock.
+    fn load_stored(&self, database: &str) -> Stored {
+        let file = self.storage.state(&self.username, database);
+        let state = file.load().ok().flatten();
+        let opened = state.as_ref().and_then(|state| {
+            file.open_index(
+                &self.storage,
+                state,
+                SyncedSource::new(&self.link.url, database),
+            )
+            .ok()
+        });
+        Stored {
+            opened,
+            last_synced: state.map(|s| s.last_synced),
+        }
+    }
+
+    /// Makes `stored` the index searched for `database`, or none when there
+    /// is none or the user deleted it. Cheap: call it under the marks' lock.
+    fn install(&self, database: &str, stored: &Stored) {
         let Some(searcher) = &self.searcher else {
             return;
         };
         if self.is_blocked(database) {
             return self.detach(database);
         }
-        let file = self.storage.state(&self.username, database);
-        let opened = file.load().ok().flatten().and_then(|state| {
-            file.open_index(
-                &self.storage,
-                &state,
-                SyncedSource::new(&self.link.url, database),
-            )
-            .ok()
-        });
         searcher.set_synced(
             server_source_id(&self.link.url, database),
-            opened.as_ref().map(|o| &o.index),
+            stored.opened.as_ref().map(|o| &o.index),
         );
+    }
+
+    /// Makes the stored Synced index of `database` the one searched, or none
+    /// when there is none.
+    fn attach(&self, database: &str) {
+        let stored = self.load_stored(database);
+        self.install(database, &stored);
     }
 
     /// The age of each stored Synced index, for the models to show before any
     /// sync has run. Needs no network.
     pub fn restored_events(&self) -> Vec<SearchWindowEvent> {
         let now = (self.clock)();
-        self.databases
+        let databases = self.databases.lock().unwrap().clone();
+        databases
             .iter()
             .filter_map(|d| {
                 let state = self
@@ -205,6 +257,68 @@ impl SyncService {
                 })
             })
             .collect()
+    }
+
+    /// The config now marks `marked` under this Server (Settings or a config
+    /// edit): a newly marked Database is blocked no more, its stored Synced
+    /// index is searched and shown, and one marked "sync automatically" syncs
+    /// now; a Database no longer marked is let go of. The ones that stay keep
+    /// their syncs.
+    pub fn set_synced(self: &Arc<Self>, marked: Vec<SyncedDatabaseDef>) {
+        // The marks and what is dropped change under the marks' lock, as at
+        // the end of a sync: no sync can attach what is just un-marked.
+        let new: Vec<SyncedDatabaseDef> = {
+            let mut databases = self.databases.lock().unwrap();
+            let dropped: Vec<String> = databases
+                .iter()
+                .filter(|d| !marked.iter().any(|m| m.database == d.database))
+                .map(|d| d.database.clone())
+                .collect();
+            *databases = marked.clone();
+            let added = self
+                .coordinator
+                .lock()
+                .unwrap()
+                .set_marked(marked.iter().map(|d| (d.database.clone(), d.automatic)));
+            for database in dropped {
+                self.detach(&database);
+                (self.sink)(SearchWindowEvent::LastSyncedChanged {
+                    source: server_source_id(&self.link.url, &database),
+                    age_secs: None,
+                });
+            }
+            let new: Vec<SyncedDatabaseDef> = marked
+                .into_iter()
+                .filter(|d| added.contains(&d.database))
+                .collect();
+            self.unblock_marked(&new);
+            new
+        };
+        // the stored indexes are read outside the lock, then installed if the
+        // Database is still marked
+        let now = (self.clock)();
+        let stored: Vec<Stored> = new.iter().map(|d| self.load_stored(&d.database)).collect();
+        {
+            let databases = self.databases.lock().unwrap();
+            for (d, stored) in new.iter().zip(&stored) {
+                if !databases.iter().any(|m| m.database == d.database) {
+                    continue;
+                }
+                self.install(&d.database, stored);
+                if let Some(last) = stored.last_synced {
+                    (self.sink)(SearchWindowEvent::LastSyncedChanged {
+                        source: server_source_id(&self.link.url, &d.database),
+                        age_secs: Some(now.saturating_sub(last)),
+                    });
+                }
+            }
+        }
+        for d in new {
+            let start = self.coordinator.lock().unwrap().index_updated(&d.database);
+            if start {
+                self.begin(d.database);
+            }
+        }
     }
 
     /// The GUI started and the Server is reachable.
@@ -235,6 +349,8 @@ impl SyncService {
     pub fn request_source(self: &Arc<Self>, source: &SourceId) -> bool {
         let Some(database) = self
             .databases
+            .lock()
+            .unwrap()
             .iter()
             .find(|d| &server_source_id(&self.link.url, &d.database) == source)
             .map(|d| d.database.clone())
@@ -269,6 +385,14 @@ impl SyncService {
             if self.is_blocked(database) {
                 self.end_blocked(database);
                 return;
+            }
+            // un-marked while it waited: nothing to download
+            if !self.is_marked(database) {
+                // a re-mark landing now leaves a follow-up: it is kept
+                if !self.coordinator.lock().unwrap().finished(database) {
+                    return;
+                }
+                continue;
             }
             // a panic ends the sync as a failure, not as one that never ends
             let ok =
@@ -321,7 +445,13 @@ impl SyncService {
             source: source.clone(),
             age_secs,
         };
-        let def = self.databases.iter().find(|d| d.database == database);
+        let def = self
+            .databases
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|d| d.database == database)
+            .cloned();
         say(progress_event(Some(0)));
         let mut percent = SyncProgress::new();
         // the row already shows 0 %
@@ -331,7 +461,7 @@ impl SyncService {
             username: &self.username,
             database,
             source: SyncedSource::new(&self.link.url, database),
-            folded_names: def.is_none_or(|d| d.folded_names).into(),
+            folded_names: def.as_ref().is_none_or(|d| d.folded_names).into(),
             now: (self.clock)(),
         };
         let transport = TransportGet::new(self.transport.clone(), &self.link.url, &self.link.token);
@@ -344,14 +474,15 @@ impl SyncService {
         });
         match result {
             Ok(_) => {
-                self.attach(database);
-                say(last_synced(Some(0)));
+                self.settle_attachment(database, |marked| {
+                    say(last_synced(marked.then_some(0)));
+                });
                 say(SearchWindowEvent::SyncFinished { source });
                 true
             }
             Err(error) => {
                 if matches!(error, StoredSyncError::Withdrawn { .. }) {
-                    self.attach(database);
+                    self.settle_attachment(database, |_| {});
                     say(last_synced(None));
                 }
                 say(SearchWindowEvent::SyncFailed { source });
@@ -456,4 +587,16 @@ pub fn start_sync_services(start: SyncStart<'_>) -> Vec<Arc<SyncService>> {
         services.push(service);
     }
     services
+}
+
+/// The sync services of the Server the config names by `url` and `username`
+/// (the services serve one User's Synced indexes each).
+pub fn services_of<'a>(
+    services: &'a [Arc<SyncService>],
+    url: &'a str,
+    username: &'a str,
+) -> impl Iterator<Item = &'a Arc<SyncService>> {
+    services
+        .iter()
+        .filter(move |s| s.serves(url) && s.is_user(username))
 }

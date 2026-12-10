@@ -12,8 +12,9 @@ use std::time::Instant;
 /// Searches the local Databases of a Config, one Source per Database.
 pub struct LocalSearcher {
     data_dir: PathBuf,
-    /// Each Database's open Index; swapped by [`LocalSearcher::reopen`].
-    databases: Vec<(SourceId, RwLock<Arc<Databases>>)>,
+    /// Each Database's open Index; swapped by [`LocalSearcher::reopen`], the list
+    /// by [`LocalSearcher::set_databases`].
+    databases: RwLock<Vec<(SourceId, Arc<RwLock<Arc<Databases>>>)>>,
     /// The Synced indexes of Server Sources, searched when the Server's own
     /// search is not (the model falls back to them while it is unreachable).
     synced: RwLock<HashMap<SourceId, Arc<Databases>>>,
@@ -32,13 +33,16 @@ impl LocalSearcher {
             .map(|d| {
                 (
                     SourceId::new(d.name()),
-                    RwLock::new(Arc::new(Databases::open_named(data_dir, [d.name()]))),
+                    Arc::new(RwLock::new(Arc::new(Databases::open_named(
+                        data_dir,
+                        [d.name()],
+                    )))),
                 )
             })
             .collect();
         LocalSearcher {
             data_dir: data_dir.to_path_buf(),
-            databases,
+            databases: RwLock::new(databases),
             synced: RwLock::default(),
             latest: AtomicU64::new(0),
             zone: QueryZone::system(),
@@ -69,10 +73,41 @@ impl LocalSearcher {
         }
     }
 
+    /// The local Databases are now `names`, in config order: a new one is opened
+    /// (empty until its first Update), a gone one is dropped, the others keep
+    /// their open Index. Searches already running keep what they started with.
+    pub fn set_databases(&self, names: &[String]) {
+        let mut databases = self.databases.write().unwrap_or_else(|e| e.into_inner());
+        let mut old = std::mem::take(&mut *databases);
+        *databases = names
+            .iter()
+            .map(|name| {
+                let id = SourceId::new(name);
+                match old.iter().position(|(o, _)| *o == id) {
+                    Some(i) => old.remove(i),
+                    None => (
+                        id,
+                        Arc::new(RwLock::new(Arc::new(Databases::open_named(
+                            &self.data_dir,
+                            [name.as_str()],
+                        )))),
+                    ),
+                }
+            })
+            .collect();
+    }
+
     /// Opens the stored Index of `source` again, after an Update replaced it.
     /// Searches already running keep the one they started with.
     pub fn reopen(&self, source: &SourceId) {
-        if let Some((id, slot)) = self.databases.iter().find(|(id, _)| id == source) {
+        let slot = self
+            .databases
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(id, _)| id == source)
+            .map(|(id, slot)| (id.clone(), slot.clone()));
+        if let Some((id, slot)) = slot {
             // An Index that cannot be read keeps the working one.
             match locate64_core::open_index(&self.data_dir, id.as_str()) {
                 Ok(index) => {
@@ -87,6 +122,8 @@ impl LocalSearcher {
     /// The model's Sources, in config order.
     pub fn sources(&self) -> Vec<Source> {
         self.databases
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .map(|(id, _)| Source::local(id.as_str()))
             .collect()
@@ -94,7 +131,12 @@ impl LocalSearcher {
 
     /// The ids of the local Sources: their Hits are files on this machine.
     pub fn source_ids(&self) -> Vec<SourceId> {
-        self.databases.iter().map(|(id, _)| id.clone()).collect()
+        self.databases
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     /// Records that the model has moved on to search counter `generation`:
@@ -157,6 +199,8 @@ impl LocalSearcher {
             .cloned();
         let local = self
             .databases
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .find(|(id, _)| id == source)
             .map(|(_, dbs)| dbs.read().unwrap_or_else(|e| e.into_inner()).clone());

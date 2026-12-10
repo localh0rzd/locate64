@@ -164,7 +164,7 @@ impl slint::Model for TilesModel {
 /// local (only their Hits get per-file icons).
 pub struct IconView {
     service: IconService,
-    local_sources: HashSet<SourceId>,
+    local_sources: RefCell<HashSet<SourceId>>,
     /// The Slint images made of the icons so far, by icon (the `Arc` is kept
     /// so that its address stays unique).
     images: RefCell<HashMap<*const IconImage, (Arc<IconImage>, slint::Image)>>,
@@ -184,10 +184,18 @@ thread_local! {
 pub fn install_icons(local_sources: Vec<SourceId>, wake: impl Fn() + Send + Sync + 'static) {
     let view = IconView {
         service: IconService::new(NativePlatform::default, wake),
-        local_sources: local_sources.into_iter().collect(),
+        local_sources: RefCell::new(local_sources.into_iter().collect()),
         images: RefCell::default(),
     };
     ICONS.with(|i| *i.borrow_mut() = Some(Rc::new(view)));
+}
+
+/// The local Databases are now `local_sources` (Settings or a config edit
+/// added or removed some). UI thread.
+pub fn set_local_sources(local_sources: Vec<SourceId>) {
+    if let Some(view) = ICONS.with(|i| i.borrow().clone()) {
+        *view.local_sources.borrow_mut() = local_sources.into_iter().collect();
+    }
 }
 
 /// The most bytes of thumbnail pixels the tiles keep.
@@ -276,7 +284,7 @@ fn row_icon(row: &Row, size: u32) -> Option<slint::Image> {
     let view = ICONS.with(|i| i.borrow().clone())?;
     let name = row.hit.name();
     let is_dir = row.hit.kind() == EntryKind::Dir;
-    let request = if view.local_sources.contains(&row.source) {
+    let request = if view.local_sources.borrow().contains(&row.source) {
         IconRequest::local(name, is_dir, PathBuf::from(&row.path), row.hit.mtime())
     } else {
         IconRequest::server(name, is_dir)

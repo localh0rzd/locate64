@@ -6,6 +6,13 @@
 
 **Status:** ready-for-agent
 
-- [ ] Core tests for the merge / removal behaviour (if not already in web-ui-polish/04)
-- [ ] GUI tests: add a Database in Settings → its Source shows; its first Update → it is searchable; remove it → it is gone
+- [x] Core tests for the merge / removal behaviour (if not already in web-ui-polish/04)
+- [x] GUI tests: add a Database in Settings → its Source shows; its first Update → it is searchable; remove it → it is gone
 - [ ] Hand check: a Database added with `locate64` CLI config edit shows within ~2 s
+
+## Comments
+
+- Update targets follow with no code: `UpdateService` keeps no list of local Databases (a local Update is started by Source id), and the sink's `replaced_local_index` reopen finds a Database added at runtime because `LocalSearcher::set_databases` already knows it. Server update targets are refreshed by the `config_changed` handler.
+- Databases newly marked synced: `LiveConfig` reports the marks per Server, `SyncService::set_synced` takes them (newly marked: unblocked, stored Synced index searched, "sync automatically" ones sync now; dropped ones let go). Only Servers that already have a sync service (one with nothing marked at startup has none): creating services, including that case, is in ticket 13.
+- Hand check pending: a Database added with a `locate64` CLI config edit shows within ~2 s.
+- Coordinator behaviour pinned by tests: an un-marked Database whose sync still runs keeps its entry until that sync ends; re-marking meanwhile coalesces into one follow-up in the same job. If that old sync then fails instead, the Database stays marked and idle (the failure also drops the follow-up); the next trigger syncs it.

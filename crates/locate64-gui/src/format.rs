@@ -791,6 +791,13 @@ pub fn message_text(message: &Message) -> String {
             "{count} {} this browser cannot store an index",
             if count == "1" { "Database:" } else { "Databases:" }
         ),
+        // TODO(fluent)
+        "status-source-gone" => format!(
+            "{} '{}' {} no longer available",
+            if count == "1" { "Database" } else { "Databases" },
+            arg_text(&message.args, "name"),
+            if count == "1" { "is" } else { "are" },
+        ),
         "notice-no-databases" => "No Databases configured".into(),
         "notice-no-source-selected" => "No Source selected".into(),
         "notice-no-hits" => format!("No Hits in {}", arg_text(&message.args, "sources")),
@@ -1266,15 +1273,21 @@ pub fn connection_text(status: &ConnectionStatus) -> String {
     }
 }
 
-/// The status area's notice: the unreachable-Sources warning, the 429 wait and
-/// the 401 "sign in again", whichever the model reports, side by side.
+/// The status area's notice: the unreachable-Sources warning, the 429 wait, the 401
+/// "sign in again" and the "Database is no longer available" notice,
+/// whichever the model reports, side by side.
 pub fn notice_text(view: &locate64_core::search_window::ViewState) -> String {
-    [&view.warning, &view.rate_limited, &view.sign_in_again]
-        .into_iter()
-        .flatten()
-        .map(message_text)
-        .collect::<Vec<_>>()
-        .join(" \u{b7} ")
+    [
+        &view.warning,
+        &view.rate_limited,
+        &view.sign_in_again,
+        &view.source_gone,
+    ]
+    .into_iter()
+    .flatten()
+    .map(message_text)
+    .collect::<Vec<_>>()
+    .join(" \u{b7} ")
 }
 
 /// The title of a Server row in Settings.

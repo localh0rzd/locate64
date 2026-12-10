@@ -592,6 +592,8 @@ mod coordinator {
         closed: Mutex<bool>,
         opened: Condvar,
         held: AtomicUsize,
+        /// Runs once, inside the first chunk request.
+        on_chunk: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl Spy {
@@ -627,6 +629,10 @@ mod coordinator {
             let path = request.url.split_once("/api/").map_or("", |(_, p)| p);
             self.paths.lock().unwrap().push(format!("/api/{path}"));
             if path.starts_with("v1/chunks/") {
+                let hook = self.on_chunk.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
                 self.held.fetch_add(1, Ordering::SeqCst);
                 let mut closed = self.closed.lock().unwrap();
                 while *closed {
@@ -741,6 +747,241 @@ mod coordinator {
 
     fn id(f: &Fixture) -> locate64_core::search_window::SourceId {
         server_source_id(&f.w.base(), "main")
+    }
+
+    /// A service with nothing marked yet, syncing inline.
+    fn unmarked_service(f: &Fixture) -> Arc<SyncService> {
+        let events = f.events.clone();
+        SyncService::new(
+            ServerLink {
+                url: f.w.base(),
+                token: f.w.alice.clone(),
+            },
+            "alice",
+            f.storage.clone(),
+            vec![],
+            f.spy.clone(),
+            Box::new(move |event| events.lock().unwrap().push(event)),
+        )
+        .with_clock(Arc::new(|| 1_000))
+        .with_searcher(f.searcher.clone())
+        .with_runner(Arc::new(|job| job()))
+    }
+
+    fn marked(automatic: bool) -> Vec<SyncedDatabaseDef> {
+        vec![SyncedDatabaseDef {
+            database: "main".into(),
+            folded_names: true,
+            automatic,
+        }]
+    }
+
+    #[test]
+    fn a_database_newly_marked_automatic_syncs_at_once_and_is_searchable() {
+        let f = Fixture::new();
+        let service = unmarked_service(&f);
+        service.set_synced(marked(true));
+        assert_eq!(f.stored_version(), Some(1));
+        assert!(f.events().contains(&Ev::SyncFinished { source: id(&f) }));
+        assert!(!f.fallback_hits("file-00042").is_empty());
+    }
+
+    #[test]
+    fn a_database_newly_marked_by_hand_waits_for_a_request_then_one_dropped_is_let_go() {
+        let f = Fixture::new();
+        let service = unmarked_service(&f);
+        service.set_synced(marked(false));
+        assert!(f.events().is_empty());
+        assert!(service.request_source(&id(&f)));
+        assert_eq!(f.stored_version(), Some(1));
+        assert!(!f.fallback_hits("file-00042").is_empty());
+        service.set_synced(vec![]);
+        assert!(f.fallback_hits("file-00042").is_empty());
+        assert!(!service.request_source(&id(&f)));
+        assert_eq!(
+            f.events().last(),
+            Some(&Ev::LastSyncedChanged {
+                source: id(&f),
+                age_secs: None
+            })
+        );
+    }
+
+    #[test]
+    fn a_database_marked_again_after_its_synced_index_was_deleted_syncs_again() {
+        let f = Fixture::new();
+        let service = unmarked_service(&f);
+        service.set_synced(marked(false));
+        service.forget_synced_index("main");
+        service.set_synced(vec![]);
+        service.set_synced(marked(true));
+        assert_eq!(f.stored_version(), Some(1));
+    }
+
+    #[test]
+    fn a_sync_still_running_when_its_database_is_unmarked_leaves_nothing_searched_or_shown() {
+        let f = Fixture::new();
+        let held: Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>> = Arc::default();
+        let queue = held.clone();
+        let events = f.events.clone();
+        let service = SyncService::new(
+            ServerLink {
+                url: f.w.base(),
+                token: f.w.alice.clone(),
+            },
+            "alice",
+            f.storage.clone(),
+            vec![],
+            f.spy.clone(),
+            Box::new(move |event| events.lock().unwrap().push(event)),
+        )
+        .with_clock(Arc::new(|| 1_000))
+        .with_searcher(f.searcher.clone())
+        .with_runner(Arc::new(move |job| queue.lock().unwrap().push(job)));
+        service.set_synced(marked(false));
+        assert!(service.request_source(&id(&f)));
+        service.set_synced(vec![]);
+        let jobs: Vec<_> = held.lock().unwrap().drain(..).collect();
+        assert_eq!(jobs.len(), 1);
+        for job in jobs {
+            job();
+        }
+        assert!(f.fallback_hits("file-00042").is_empty(), "not searched");
+        assert!(
+            !f.events().iter().any(|e| matches!(
+                e,
+                Ev::LastSyncedChanged {
+                    age_secs: Some(_),
+                    ..
+                }
+            )),
+            "no age shown"
+        );
+        assert!(
+            !f.events()
+                .iter()
+                .any(|e| matches!(e, Ev::SyncProgressChanged { .. } | Ev::SyncFinished { .. })),
+            "a job that finds its Database un-marked downloads nothing"
+        );
+        assert_eq!(f.spy.count("/api/v1/chunks/"), 0);
+    }
+
+    type Held = Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>;
+
+    /// A service with nothing marked whose sync jobs wait in `held`.
+    fn held_service(f: &Fixture) -> (Arc<SyncService>, Held) {
+        let held: Held = Arc::default();
+        let queue = held.clone();
+        let events = f.events.clone();
+        let service = SyncService::new(
+            ServerLink {
+                url: f.w.base(),
+                token: f.w.alice.clone(),
+            },
+            "alice",
+            f.storage.clone(),
+            vec![],
+            f.spy.clone(),
+            Box::new(move |event| events.lock().unwrap().push(event)),
+        )
+        .with_clock(Arc::new(|| 1_000))
+        .with_searcher(f.searcher.clone())
+        .with_runner(Arc::new(move |job| queue.lock().unwrap().push(job)));
+        (service, held)
+    }
+
+    #[test]
+    fn marking_again_while_an_unmarked_sync_waits_runs_once_more_in_the_same_job() {
+        let f = Fixture::new();
+        let (service, held) = held_service(&f);
+        service.set_synced(marked(true));
+        service.set_synced(vec![]);
+        service.set_synced(marked(true));
+        let jobs: Vec<_> = held.lock().unwrap().drain(..).collect();
+        assert_eq!(jobs.len(), 1, "no second concurrent sync");
+        for job in jobs {
+            job();
+        }
+        assert!(held.lock().unwrap().is_empty());
+        assert!(!f.fallback_hits("file-00042").is_empty());
+        let last = f
+            .events()
+            .into_iter()
+            .rev()
+            .find(|e| matches!(e, Ev::LastSyncedChanged { .. }));
+        assert_eq!(
+            last,
+            Some(Ev::LastSyncedChanged {
+                source: id(&f),
+                age_secs: Some(0)
+            })
+        );
+        // the follow-up ran in that job: two syncs finished
+        assert_eq!(f.finished(), 2);
+    }
+
+    #[test]
+    fn an_unmark_that_lands_in_the_middle_of_a_sync_leaves_nothing_searched_or_shown() {
+        let f = Fixture::new();
+        let service = unmarked_service(&f);
+        service.set_synced(marked(false));
+        let inner = service.clone();
+        *f.spy.on_chunk.lock().unwrap() = Some(Box::new(move || inner.set_synced(vec![])));
+        service.request_source(&id(&f));
+        assert!(f.fallback_hits("file-00042").is_empty(), "not searched");
+        assert!(!f.events().iter().any(|e| matches!(
+            e,
+            Ev::LastSyncedChanged {
+                age_secs: Some(_),
+                ..
+            }
+        )));
+        assert_eq!(
+            f.events().last(),
+            Some(&Ev::SyncFinished { source: id(&f) })
+        );
+    }
+
+    #[test]
+    fn a_re_mark_that_lands_in_the_middle_of_a_sync_searches_the_new_index_with_age_zero() {
+        let f = Fixture::new();
+        let service = unmarked_service(&f);
+        service.set_synced(marked(false));
+        let inner = service.clone();
+        *f.spy.on_chunk.lock().unwrap() = Some(Box::new(move || {
+            inner.set_synced(vec![]);
+            inner.set_synced(marked(false));
+        }));
+        service.request_source(&id(&f));
+        assert!(!f.fallback_hits("file-00042").is_empty());
+        let last = f
+            .events()
+            .into_iter()
+            .rev()
+            .find(|e| matches!(e, Ev::LastSyncedChanged { .. }));
+        assert_eq!(
+            last,
+            Some(Ev::LastSyncedChanged {
+                source: id(&f),
+                age_secs: Some(0)
+            })
+        );
+    }
+
+    #[test]
+    fn marks_go_to_the_service_of_the_signed_in_user_only() {
+        let f = Fixture::new();
+        let service = unmarked_service(&f);
+        let all = [service];
+        let url = f.w.base();
+        assert_eq!(
+            locate64_gui::sync_host::services_of(&all, &url, "alice").count(),
+            1
+        );
+        assert_eq!(
+            locate64_gui::sync_host::services_of(&all, &url, "bob").count(),
+            0
+        );
     }
 
     #[test]

@@ -1163,6 +1163,16 @@ pub enum SearchWindowEvent {
         /// Every Database the viewer sees on it.
         databases: Vec<ListedDatabase>,
     },
+    /// The local Databases of the config changed (Settings, the CLI, a hand
+    /// edit): `databases` is every name now, in config order. A gone one
+    /// leaves the sidebar with its Hits and selection and the status bar says
+    /// so (`status-source-gone`, arg `name`); a new one joins checked and is
+    /// searched at once while a search shows. Server Sources and the state of
+    /// the staying ones are untouched. A rename is a removal and an addition.
+    LocalDatabasesChanged {
+        /// The name (and id) of every local Database.
+        databases: Vec<String>,
+    },
     /// "Index updated" arrived for a Source's Database: refresh its Hits.
     IndexUpdated {
         /// The Source.
@@ -1848,6 +1858,9 @@ pub struct ViewState {
     /// Set while a checked Source's last search was refused with 401
     /// (`settings-admin-error-not-signed-in`); cleared when it is searched again.
     pub sign_in_again: Option<Message>,
+    /// A Source went away since the last Query (`status-source-gone`, args
+    /// `count` and `name`: the display names, joined by `', '`).
+    pub source_gone: Option<Message>,
     /// Search time of the current search: the slowest Source's own search,
     /// excluding the typing debounce and Server pause. Once reported.
     pub elapsed_ms: Option<u64>,
@@ -2269,6 +2282,8 @@ pub struct SearchWindow {
     /// `PanesStartClosed`: the Preview is hidden although the stored setting
     /// says open, until the user toggles it.
     preview_start_closed: bool,
+    /// The status bar's "Database is no longer available", until the next Query.
+    source_gone: Option<Message>,
     /// A followed Hit link: the Hit to select and preview once it arrives.
     link_target: Option<HitKey>,
     /// The `hits_revision` the shown rows were last searched for `link_target` at.
@@ -2486,6 +2501,7 @@ impl SearchWindow {
             in_use: None,
             change_is_not_an_edit: false,
             preview_start_closed: false,
+            source_gone: None,
             link_target: None,
             link_query: None,
             link_checked_revision: None,
@@ -2918,6 +2934,7 @@ impl SearchWindow {
                 };
                 self.parsed = parsed;
                 self.generation += 1;
+                self.source_gone = None;
                 self.content_refused.clear();
                 self.local_started = false;
                 self.server_started = false;
@@ -3341,6 +3358,9 @@ impl SearchWindow {
                 databases,
             } => {
                 self.server_databases_changed(&server, guest, databases);
+            }
+            SearchWindowEvent::LocalDatabasesChanged { databases } => {
+                self.local_databases_changed(databases);
             }
             SearchWindowEvent::IndexUpdated { source } => {
                 if let Some(pos) = self.position_of(&source) {
@@ -4237,6 +4257,7 @@ impl SearchWindow {
             warning: self.warning(),
             rate_limited: self.rate_limited(),
             sign_in_again: self.sign_in_again(),
+            source_gone: self.source_gone.clone(),
             sidebar: self.sidebar(),
             suggestions: self.suggestions(),
             history: self.history_open.then(|| self.history.clone()),
@@ -5084,6 +5105,18 @@ impl SearchWindow {
             .filter(move |(_, s)| s.search_path() == path && s.checked)
     }
 
+    /// The local Databases are now `databases` (names, config order).
+    fn local_databases_changed(&mut self, databases: Vec<String>) {
+        let wanted: Vec<SourceId> = databases.iter().map(SourceId::new).collect();
+        // the local Sources lead the sidebar
+        self.replace_sources(
+            |s| s.source.kind == SourceKind::Local,
+            wanted,
+            true,
+            |id| SourceState::new(Source::local(id.as_str())),
+        );
+    }
+
     /// The Databases of `server` are now `databases` (in the Server's order).
     fn server_databases_changed(
         &mut self,
@@ -5091,46 +5124,74 @@ impl SearchWindow {
         guest: bool,
         databases: Vec<ListedDatabase>,
     ) {
-        let of_server = |s: &SourceState| s.source.server.as_deref() == Some(server);
-        // gone ones: stop their searches, drop their Hits, remove them
+        let admin = self.admin_servers.contains(server);
+        let wanted: Vec<SourceId> = databases.iter().map(|d| d.id.clone()).collect();
+        self.replace_sources(
+            |s| s.source.server.as_deref() == Some(server),
+            wanted,
+            false,
+            |id| {
+                let name = databases
+                    .iter()
+                    .find(|d| d.id == *id)
+                    .map(|d| d.display_name.clone())
+                    .unwrap_or_default();
+                let mut source = Source::server(id.as_str(), server, name);
+                source.guest = guest;
+                let mut state = SourceState::new(source);
+                if admin && !guest {
+                    state.update.set_access(UpdateAccess::ServerAdmin);
+                }
+                state
+            },
+        );
+    }
+
+    /// The Sources that `belongs` picks are now `wanted`, in that order: gone
+    /// ones stop searching and are removed (the status bar says so), staying
+    /// ones keep their state, new ones (from `make`) join checked and are
+    /// searched at once while a search shows. The group takes the place of its
+    /// first Source, or the start (`first_if_none`) or end of the list when it
+    /// had none.
+    fn replace_sources(
+        &mut self,
+        belongs: impl Fn(&SourceState) -> bool,
+        wanted: Vec<SourceId>,
+        first_if_none: bool,
+        mut make: impl FnMut(&SourceId) -> SourceState,
+    ) {
         let gone: Vec<usize> = (0..self.sources.len())
             .rev()
             .filter(|&pos| {
-                of_server(&self.sources[pos])
-                    && !databases
-                        .iter()
-                        .any(|d| d.id == self.sources[pos].source.id)
+                belongs(&self.sources[pos]) && !wanted.contains(&self.sources[pos].source.id)
             })
             .collect();
+        let mut names = Vec::new();
         for pos in gone {
             self.abandon_search(pos, true);
+            names.insert(0, self.sources[pos].source.display_name.clone());
             self.sources.remove(pos);
-            self.hits_revision += 1;
         }
-        // the Server's Sources, in its order, take the place of its first one
-        let first = self.sources.iter().position(of_server);
+        if !names.is_empty() {
+            self.source_gone = Some(source_gone_message(names));
+        }
+        let first = self.sources.iter().position(&belongs);
         let (mut kept, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.sources)
             .into_iter()
-            .partition(|s| of_server(s));
-        let admin = self.admin_servers.contains(server);
+            .partition(|s| belongs(s));
         let mut ordered = Vec::new();
         let mut added = Vec::new();
-        for d in databases {
-            match kept.iter().position(|s| s.source.id == d.id) {
+        for id in wanted {
+            match kept.iter().position(|s| s.source.id == id) {
                 Some(i) => ordered.push(kept.remove(i)),
                 None => {
-                    let mut source = Source::server(d.id.as_str(), server, d.display_name);
-                    source.guest = guest;
-                    let mut state = SourceState::new(source);
-                    if admin && !guest {
-                        state.update.set_access(UpdateAccess::ServerAdmin);
-                    }
-                    added.push(state.source.id.clone());
-                    ordered.push(state);
+                    ordered.push(make(&id));
+                    added.push(id);
                 }
             }
         }
-        let at = first.unwrap_or(rest.len()).min(rest.len());
+        let none_at = if first_if_none { 0 } else { rest.len() };
+        let at = first.unwrap_or(none_at).min(rest.len());
         let mut sources = rest;
         sources.splice(at..at, ordered);
         self.sources = sources;
@@ -5140,7 +5201,7 @@ impl SearchWindow {
                 self.start_checked_source(pos);
             }
         }
-        // selected Hits of removed Databases are dropped
+        // selected Hits of removed Sources are dropped
         self.prune_selection();
     }
 
@@ -5433,5 +5494,18 @@ impl SearchWindow {
 
     fn is_start_panel(&self) -> bool {
         self.query.trim().is_empty()
+    }
+}
+
+/// "Database '<name>' is no longer available" for the removed Sources; with
+/// several, `name` holds them joined by `', '` so that "Databases '{name}' are
+/// no longer available" reads `'a', 'b'`.
+fn source_gone_message(names: Vec<String>) -> Message {
+    Message {
+        id: "status-source-gone",
+        args: vec![
+            ("count", MessageArg::Number(names.len() as u64)),
+            ("name", MessageArg::Text(names.join("', '"))),
+        ],
     }
 }

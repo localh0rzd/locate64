@@ -13,6 +13,9 @@ use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Marked {
+    /// The config marks it; `false` while its last sync still runs after the
+    /// mark was removed (the entry goes when that sync ends).
+    marked: bool,
     automatic: bool,
     running: bool,
     /// A trigger arrived while the sync ran: sync again after it.
@@ -25,23 +28,58 @@ pub struct SyncCoordinator {
     databases: BTreeMap<String, Marked>,
 }
 
+impl Marked {
+    fn new(automatic: bool) -> Marked {
+        Marked {
+            marked: true,
+            automatic,
+            running: false,
+            follow_up: false,
+        }
+    }
+}
+
 impl SyncCoordinator {
     /// The marked Databases, each with whether it syncs automatically.
     pub fn new(marked: impl IntoIterator<Item = (String, bool)>) -> SyncCoordinator {
         SyncCoordinator {
             databases: marked
                 .into_iter()
-                .map(|(name, automatic)| {
-                    (
-                        name,
-                        Marked {
-                            automatic,
-                            ..Marked::default()
-                        },
-                    )
-                })
+                .map(|(name, automatic)| (name, Marked::new(automatic)))
                 .collect(),
         }
+    }
+
+    /// The config now marks `marked`: a Database no longer marked is forgotten,
+    /// a newly marked one is known (idle), one that stays keeps its running
+    /// sync and takes its new "automatic" flag. Returns the newly marked names.
+    pub fn set_marked(&mut self, marked: impl IntoIterator<Item = (String, bool)>) -> Vec<String> {
+        let marked: BTreeMap<String, bool> = marked.into_iter().collect();
+        // a running sync is not forgotten: re-marking must not start a second one
+        self.databases.retain(|name, m| {
+            let stays = marked.contains_key(name);
+            if !stays {
+                m.marked = false;
+                m.follow_up = false;
+            }
+            stays || m.running
+        });
+        let mut added = Vec::new();
+        for (name, automatic) in marked {
+            match self.databases.get_mut(&name) {
+                Some(m) if m.marked => m.automatic = automatic,
+                Some(m) => {
+                    m.marked = true;
+                    m.automatic = automatic;
+                    added.push(name);
+                }
+                None => {
+                    self.databases.insert(name.clone(), Marked::new(automatic));
+                    added.push(name);
+                }
+            }
+        }
+        added
     }
 
     /// The GUI started and the Server is reachable: the Databases to sync
@@ -79,7 +117,11 @@ impl SyncCoordinator {
             return false;
         };
         m.running = std::mem::take(&mut m.follow_up);
-        m.running
+        let again = m.running;
+        if !m.marked {
+            self.databases.remove(database);
+        }
+        again
     }
 
     /// A sync failed. Triggers that arrived meanwhile are dropped with it,
@@ -87,9 +129,13 @@ impl SyncCoordinator {
     pub fn failed(&mut self, database: &str) {
         if let Some(m) = self.databases.get_mut(database) {
             *m = Marked {
-                automatic: m.automatic,
-                ..Marked::default()
+                running: false,
+                follow_up: false,
+                ..*m
             };
+            if !m.marked {
+                self.databases.remove(database);
+            }
         }
     }
 
@@ -99,7 +145,7 @@ impl SyncCoordinator {
     }
 
     fn trigger(&mut self, database: &str) -> bool {
-        let Some(m) = self.databases.get_mut(database) else {
+        let Some(m) = self.databases.get_mut(database).filter(|m| m.marked) else {
             return false;
         };
         if m.running {

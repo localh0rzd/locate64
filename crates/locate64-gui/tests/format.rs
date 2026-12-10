@@ -585,3 +585,36 @@ fn certificate_texts_tell_what_to_check() {
          Pinned: AA:AA\nPresented now: BB:BB"
     );
 }
+
+#[test]
+fn a_gone_database_is_named_in_the_status_notice() {
+    let mut w = mixed();
+    w.send(
+        locate64_core::search_window::SearchWindowEvent::LocalDatabasesChanged {
+            databases: Vec::new(),
+        },
+    );
+    assert_eq!(
+        locate64_gui::format::notice_text(&w.view()),
+        "Database 'home' is no longer available"
+    );
+}
+
+#[test]
+fn several_gone_databases_are_named_in_the_plural() {
+    let mut w = mixed();
+    w.send(
+        locate64_core::search_window::SearchWindowEvent::LocalDatabasesChanged {
+            databases: vec!["a".into(), "b".into()],
+        },
+    );
+    w.send(
+        locate64_core::search_window::SearchWindowEvent::LocalDatabasesChanged {
+            databases: Vec::new(),
+        },
+    );
+    assert_eq!(
+        locate64_gui::format::notice_text(&w.view()),
+        "Databases 'a', 'b' are no longer available"
+    );
+}
