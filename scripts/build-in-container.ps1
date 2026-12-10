@@ -20,10 +20,14 @@ $root = Split-Path -Parent $PSScriptRoot
 if (-not $Out) { $Out = Join-Path $root 'dist/container' }
 
 $commit = 'unknown'
-git -C $root rev-parse --git-dir *> $null
-if ($LASTEXITCODE -eq 0) {
-    $commit = (git -C $root rev-parse --short HEAD).Trim()
-    if (git -C $root status --porcelain) { $commit = "$commit-dirty" }
+if (Get-Command git -ErrorAction SilentlyContinue) {
+    $ErrorActionPreference = 'Continue'
+    git -C $root rev-parse --git-dir *> $null
+    if ($LASTEXITCODE -eq 0) {
+        $commit = (git -C $root rev-parse --short HEAD).Trim()
+        if (git -C $root status --porcelain) { $commit = "$commit-dirty" }
+    }
+    $ErrorActionPreference = 'Stop'
 }
 Write-Host "build-in-container: commit $commit"
 

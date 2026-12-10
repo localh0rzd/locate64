@@ -234,7 +234,7 @@ bind-mounted, so no `target/` appears in your checkout. The tool versions
 (Rust 1.100.0, Node 26, `wasm-bindgen`, zig) are pinned in the [Dockerfile](Dockerfile).
 
 ```sh
-scripts/build-in-container.sh [--test] [--out DIR]     # Linux, macOS
+scripts/build-in-container.sh [--test] [--out DIR]     # Linux (and WSL)
 scripts/build-in-container.ps1 [-Test] [-Out DIR]      # Windows PowerShell
 ```
 

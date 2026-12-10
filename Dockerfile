@@ -114,7 +114,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # locate64-gui against glibc 2.36 (bookworm). fontconfig, X11 and Wayland are
 # loaded at run time, so no -dev packages are needed.
 FROM rust:1.100.0-bookworm AS build-gui
-ARG LOCATE64_COMMIT
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
@@ -131,7 +130,6 @@ COPY --from=build-gui /out/locate64-gui /locate64-gui
 # node_modules). Not run here: the headless-browser web tests (no Chromium), fmt,
 # clippy and the Windows-only tests.
 FROM web AS test-run
-ARG LOCATE64_COMMIT
 RUN rustup target add wasm32-wasip1 \
  && apt-get update \
  && apt-get install -y --no-install-recommends xvfb xauth \
@@ -146,7 +144,7 @@ ENV CARGO_HOME=/home/tester/.cargo \
     LOCATE64_REQUIRE_CLIPBOARD=1
 RUN --mount=type=cache,target=/home/tester/.cargo/registry,uid=1000 \
     --mount=type=cache,id=locate64-target-test,target=/src/target,uid=1000 \
-    xvfb-run -a cargo test --workspace --locked -- --skip update_survives_its_stderr_reader_going_away \
+    xvfb-run -a cargo test --workspace --locked \
  && cargo test --locked -p locate64-core --no-default-features \
  && cargo test --locked -p locate64-core --no-default-features --target wasm32-wasip1
 USER root

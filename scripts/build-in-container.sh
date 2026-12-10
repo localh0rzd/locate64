@@ -14,6 +14,7 @@
 # `-dirty` appended when the working tree has uncommitted changes.
 set -euo pipefail
 
+caller="$(pwd)"
 cd "$(dirname "$0")/.."
 root="$(pwd)"
 out="$root/dist/container"
@@ -23,8 +24,8 @@ while [ $# -gt 0 ]; do
     --test) run_tests=1 ;;
     --out)
       [ $# -ge 2 ] || { echo "build-in-container: --out needs a folder" >&2; exit 2; }
-      out="$2"; shift ;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+      case "$2" in /*) out="$2" ;; *) out="$caller/$2" ;; esac; shift ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     *) echo "build-in-container: unknown option: $1" >&2; exit 2 ;;
   esac
   shift
