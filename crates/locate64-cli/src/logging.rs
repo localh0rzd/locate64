@@ -70,7 +70,24 @@ pub fn note_flags(sources: &mut locate64_server::SettingSources, verbosity: Verb
 
 /// Installs the subscriber of this process: events go to stderr.
 pub fn init(verbosity: Verbosity, configured: Option<&str>) -> Result<(), Failure> {
-    init_with(verbosity, configured, stderr_timestamps(), std::io::stderr)
+    init_with(verbosity, configured, stderr_timestamps(), || Stderr)
+}
+
+/// Stderr that never fails: a log line nobody reads (the reader closed the
+/// pipe, as the GUI does while an Update runs) is dropped. Without this the
+/// formatter reports the failed write with `eprintln!`, which panics when
+/// stderr itself is broken.
+struct Stderr;
+
+impl std::io::Write for Stderr {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stderr().write_all(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn init_with<W>(
