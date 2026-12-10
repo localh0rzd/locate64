@@ -23,7 +23,9 @@ struct Headless;
 
 impl Platform for Headless {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-        Ok(MinimalSoftwareWindow::new(Default::default()))
+        let window = MinimalSoftwareWindow::new(Default::default());
+        LAST_WINDOW.with(|w| *w.borrow_mut() = Some(window.clone()));
+        Ok(window)
     }
 
     /// Slint's timers read this: a test moves it with `advance`.
@@ -33,6 +35,8 @@ impl Platform for Headless {
 }
 
 thread_local! {
+    /// The window the platform made last, for a test that draws it.
+    static LAST_WINDOW: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
     static NOW_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -463,6 +467,20 @@ mod save_popup {
     }
 
     #[test]
+    fn typing_after_the_form_opens_goes_to_the_name_field() {
+        let ui = main_window();
+        let Form { star, field, saved } = form(&ui);
+        // The form's own click on the field is not made: the field has the keyboard already.
+        click(&ui, star.0, star.1);
+        type_text(&ui, "kept");
+        click(&ui, field.0, field.1 + 32.0);
+        key(&ui, Key::DownArrow);
+        key(&ui, Key::DownArrow);
+        key(&ui, Key::Return);
+        assert_eq!(*saved.borrow(), vec![("kept".to_string(), 1)]);
+    }
+
+    #[test]
     fn a_name_typed_and_abandoned_is_gone_when_the_form_opens_again() {
         let ui = main_window();
         let Form { star, field, saved } = form(&ui);
@@ -714,8 +732,9 @@ mod other_popups {
         let added = Rc::new(RefCell::new(Vec::new()));
         let sink = added.clone();
         ui.on_filter_added(move |n| sink.borrow_mut().push(n.to_string()));
-        // Tab to the button (the first one), open it with Enter, pick with Enter.
-        key(&ui, slint::platform::Key::Tab);
+        // Tab to the button (past the toolbar's), open it with Enter, pick with Enter.
+        assert!(open_by_keyboard(&ui, || !added.borrow().is_empty()));
+        added.borrow_mut().clear();
         keys.borrow_mut().clear();
         let enter = SharedString::from(slint::platform::Key::Return);
         let with_ctrl = |ui: &MainWindow| {
@@ -1236,46 +1255,11 @@ mod across_renders {
 mod hints {
     use super::*;
 
-    fn actions(tooltip: &str) -> Vec<ActionData> {
-        vec![ActionData {
-            tooltip: tooltip.into(),
-            ..action("Open")
-        }]
-    }
-
-    fn set_actions(ui: &MainWindow, rows: Vec<ActionData>) {
-        ui.set_actions(rows::sync_model(&ui.get_actions(), rows));
-        slint::platform::update_timers_and_animations();
-    }
-
     fn move_to(ui: &MainWindow, x: f32, y: f32) {
         ui.window().dispatch_event(WindowEvent::PointerMoved {
             position: LogicalPosition::new(x, y),
         });
         slint::platform::update_timers_and_animations();
-    }
-
-    #[test]
-    fn emptying_the_actions_in_place_clears_their_hint() {
-        let ui = main_window();
-        set_actions(&ui, actions("a"));
-        ui.set_hint("x".into());
-        slint::platform::update_timers_and_animations();
-        set_actions(&ui, Vec::new());
-        assert_eq!(ui.get_hint(), "");
-    }
-
-    #[test]
-    fn an_action_buttons_tooltip_that_changes_under_the_pointer_updates_the_hint() {
-        let ui = main_window();
-        set_actions(&ui, actions("old"));
-        let at = scan(&ui, 0..600, 600..750, (10, 10), |ui, (x, y)| {
-            move_to(ui, x, y);
-            ui.get_hint() == "old"
-        })
-        .expect("the pointer finds the button");
-        set_actions(&ui, actions("new"));
-        assert_eq!(ui.get_hint(), "new", "pointer at {at:?}");
     }
 
     fn line(text: &str, tooltip: &str) -> ui::SavedLineData {
@@ -1461,6 +1445,14 @@ mod menu_bar {
     }
 
     #[test]
+    fn a_window_with_a_focused_button_is_focused() {
+        // Alt opens the menu bar only while the window has the keyboard: a toolbar button has it too.
+        let ui = main_window();
+        key(&ui, slint::platform::Key::Tab);
+        assert!(ui.invoke_window_focused());
+    }
+
+    #[test]
     fn a_window_that_lost_the_keyboard_is_not_focused() {
         // Alt+Tab on X11: the Alt release comes before the focus loss, and the host checks this.
         let ui = main_window();
@@ -1469,5 +1461,335 @@ mod menu_bar {
         ui.window()
             .dispatch_event(WindowEvent::WindowActiveChanged(false));
         assert!(!ui.invoke_window_focused());
+    }
+}
+
+/// The toolbar, the view switcher and the Action bar are standard buttons: Tab reaches each, Space
+/// presses it.
+mod standard_buttons {
+    use super::*;
+    use slint::platform::Key;
+
+    #[test]
+    fn tab_reaches_every_toolbar_view_and_action_button_and_space_presses_it() {
+        let ui = main_window();
+        // The model as the app wires it: it claims every key but Tab (Space toggles the preview).
+        ui.on_key_input(|text, _, _, _, _| text.as_str() != "\t");
+        ui.set_can_history(true);
+        ui.set_can_save(true);
+        ui.set_actions(ModelRc::new(VecModel::from(vec![
+            action("Open"),
+            action("Copy path"),
+        ])));
+        let seen = Rc::new(RefCell::new(Vec::<String>::new()));
+        let sink = seen.clone();
+        ui.on_sidebar_toggled(move || sink.borrow_mut().push("sidebar".into()));
+        let sink = seen.clone();
+        ui.on_history_requested(move || sink.borrow_mut().push("history".into()));
+        let sink = seen.clone();
+        ui.on_view_switched(move |v| sink.borrow_mut().push(format!("view {v:?}")));
+        let sink = seen.clone();
+        ui.on_preview_toggled(move || sink.borrow_mut().push("preview".into()));
+        let sink = seen.clone();
+        ui.on_open_settings(move || sink.borrow_mut().push("settings".into()));
+        let sink = seen.clone();
+        ui.on_action_invoked(move |i| sink.borrow_mut().push(format!("action {i}")));
+        let want = [
+            "sidebar",
+            "history",
+            "view Details",
+            "view List",
+            "view Thumbnails",
+            "preview",
+            "settings",
+            "action 0",
+            "action 1",
+        ];
+        let mut save_form_opened = false;
+        for _ in 0..60 {
+            key(&ui, Key::Tab);
+            key(&ui, Key::Space);
+            save_form_opened |= ui.get_editing_save_name();
+            key(&ui, Key::Escape);
+        }
+        assert!(save_form_opened, "the Save search button was reached and pressed");
+        let seen = seen.borrow();
+        for w in want {
+            assert!(seen.iter().any(|s| s == w), "{w} not reached: {seen:?}");
+        }
+    }
+
+    #[test]
+    fn tab_reaches_a_source_check_box_and_space_and_enter_toggle_it() {
+        let ui = main_window();
+        ui.on_key_input(|text, _, _, _, _| text.as_str() != "\t");
+        render(&ui, 0);
+        let toggled = Rc::new(RefCell::new(Vec::<(String, bool)>::new()));
+        let sink = toggled.clone();
+        ui.on_source_toggled(move |s, on| sink.borrow_mut().push((s.to_string(), on)));
+        let by = |k: Key| {
+            toggled.borrow_mut().clear();
+            for _ in 0..60 {
+                key(&ui, Key::Tab);
+                key(&ui, k);
+                if !toggled.borrow().is_empty() {
+                    return true;
+                }
+                key(&ui, Key::Escape);
+            }
+            false
+        };
+        assert!(by(Key::Space), "Space on a Source's check box");
+        assert!(by(Key::Return), "Enter on a Source's check box");
+    }
+
+    #[test]
+    fn keys_reach_the_model_once_focus_is_given_back_after_a_focused_action_button_went_away() {
+        let ui = main_window();
+        let enters = Rc::new(RefCell::new(0));
+        let sink = enters.clone();
+        ui.on_key_input(move |text, _, _, _, _| {
+            if text.as_str() == "\n" {
+                *sink.borrow_mut() += 1;
+            }
+            text.as_str() != "\t"
+        });
+        ui.set_actions(ModelRc::new(VecModel::from(vec![action("Open")])));
+        let invoked = Rc::new(RefCell::new(0));
+        let sink = invoked.clone();
+        ui.on_action_invoked(move |_| *sink.borrow_mut() += 1);
+        for _ in 0..60 {
+            key(&ui, Key::Tab);
+            key(&ui, Key::Return);
+            if *invoked.borrow() > 0 {
+                break;
+            }
+        }
+        assert!(*invoked.borrow() > 0, "the Action button had the keyboard");
+        // The selection is cleared: the button goes away while it has focus.
+        ui.set_actions(ModelRc::new(VecModel::from(Vec::new())));
+        slint::platform::update_timers_and_animations();
+        // Slint drops the focus of a destroyed item: nothing gets keys until focus is given back.
+        ui.invoke_focus_area(ui::FocusArea::Results);
+        let before = *enters.borrow();
+        key(&ui, Key::Return);
+        assert_eq!(*enters.borrow(), before + 1, "Enter reaches the model again");
+    }
+}
+
+/// The Settings window's category list: reachable and choosable by keyboard.
+mod settings_categories {
+    use super::*;
+    use slint::platform::Key;
+
+    #[test]
+    fn tab_reaches_each_category_and_space_chooses_it() {
+        match slint::platform::set_platform(Box::new(Headless)) {
+            Ok(()) | Err(slint::platform::SetPlatformError::AlreadySet) => {}
+            Err(e) => panic!("platform: {e}"),
+        }
+        let ui = ui::SettingsWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(900, 700));
+        let rows: Vec<ui::CategoryRowData> = ["General", "Indexed folders", "Account"]
+            .iter()
+            .enumerate()
+            .map(|(i, l)| ui::CategoryRowData {
+                label: (*l).into(),
+                note: "".into(),
+                selected: i == 0,
+            })
+            .collect();
+        ui.set_categories(ModelRc::new(VecModel::from(rows)));
+        ui.show().unwrap();
+        let chosen = Rc::new(RefCell::new(Vec::<i32>::new()));
+        let sink = chosen.clone();
+        ui.on_category_chosen(move |i| sink.borrow_mut().push(i));
+        for _ in 0..40 {
+            key_in(&ui, Key::Tab);
+            key_in(&ui, Key::Space);
+        }
+        let chosen = chosen.borrow();
+        for i in 0..3 {
+            assert!(chosen.contains(&i), "category {i} not chosen: {chosen:?}");
+        }
+    }
+
+    /// The window drawn with the given category rows, as pixels.
+    fn drawn(rows: &[(&str, &str)]) -> Vec<slint::platform::software_renderer::Rgb565Pixel> {
+        use slint::platform::software_renderer::Rgb565Pixel;
+        let _ = slint::platform::set_platform(Box::new(Headless));
+        let ui = ui::SettingsWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(400, 300));
+        let rows: Vec<ui::CategoryRowData> = rows
+            .iter()
+            .map(|(l, n)| ui::CategoryRowData {
+                label: (*l).into(),
+                note: (*n).into(),
+                selected: false,
+            })
+            .collect();
+        ui.set_categories(ModelRc::new(VecModel::from(rows)));
+        ui.show().unwrap();
+        let window = LAST_WINDOW.with(|w| w.borrow().clone()).unwrap();
+        let mut buf = vec![Rgb565Pixel(0); 400 * 300];
+        window.draw_if_needed(|r| {
+            r.render(&mut buf, 400);
+        });
+        buf
+    }
+
+    #[test]
+    fn two_server_categories_are_told_apart_by_their_visible_note() {
+        let ab = drawn(&[("Server", "http://aaaa.test"), ("Server", "http://bbbb.test")]);
+        let ba = drawn(&[("Server", "http://bbbb.test"), ("Server", "http://aaaa.test")]);
+        let none = drawn(&[("Server", ""), ("Server", "")]);
+        assert_ne!(ab, ba, "the notes are drawn");
+        assert_ne!(ab, none);
+    }
+
+    fn key_in(ui: &ui::SettingsWindow, key: Key) {
+        let t = SharedString::from(key);
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: t.clone() });
+        ui.window().dispatch_event(WindowEvent::KeyReleased { text: t });
+    }
+}
+
+/// A button that goes away, or disables itself, under its own press: the keyboard must not stay
+/// claimed for it.
+mod vanishing_buttons {
+    use super::*;
+    use slint::platform::Key;
+
+    /// Tabs and presses Space until `fired` says the control it reached acted.
+    fn press_until(ui: &MainWindow, fired: impl Fn() -> bool) {
+        for _ in 0..300 {
+            key(ui, Key::Tab);
+            key(ui, Key::Space);
+            if fired() {
+                return;
+            }
+        }
+        panic!("the control was not reached");
+    }
+
+    fn claiming_model(ui: &MainWindow) -> Rc<RefCell<u32>> {
+        let spaces = Rc::new(RefCell::new(0));
+        let sink = spaces.clone();
+        ui.on_key_input(move |text, _, _, _, _| {
+            if text.as_str() == " " {
+                *sink.borrow_mut() += 1;
+            }
+            text.as_str() != "\t"
+        });
+        spaces
+    }
+
+    #[test]
+    fn an_action_bar_emptied_under_a_focused_button_leaves_no_claim() {
+        let ui = main_window();
+        claiming_model(&ui);
+        ui.set_actions(ModelRc::new(VecModel::from(vec![action("Open")])));
+        let done = Rc::new(RefCell::new(false));
+        let sink = done.clone();
+        ui.on_action_invoked(move |_| *sink.borrow_mut() = true);
+        press_until(&ui, || *done.borrow());
+        ui.set_actions(ModelRc::new(VecModel::from(Vec::new())));
+        slint::platform::update_timers_and_animations();
+        assert!(!ui.invoke_window_focused(), "nothing has the keyboard");
+    }
+
+    #[test]
+    fn the_preview_open_button_going_away_under_its_focus_leaves_no_claim() {
+        let ui = main_window();
+        claiming_model(&ui);
+        ui.set_preview_open(true);
+        ui.set_preview_has_target(true);
+        ui.set_preview_can_open(true);
+        let done = Rc::new(RefCell::new(false));
+        let (sink, weak) = (done.clone(), ui.as_weak());
+        ui.on_preview_open_clicked(move || {
+            *sink.borrow_mut() = true;
+            weak.unwrap().set_preview_can_open(false);
+        });
+        press_until(&ui, || *done.borrow());
+        slint::platform::update_timers_and_animations();
+        assert!(!ui.invoke_window_focused(), "nothing has the keyboard");
+    }
+
+    #[test]
+    fn open_config_file_going_away_under_its_focus_leaves_no_claim() {
+        let ui = main_window();
+        claiming_model(&ui);
+        ui.set_show_message(true);
+        ui.set_show_open_config(true);
+        let done = Rc::new(RefCell::new(false));
+        let (sink, weak) = (done.clone(), ui.as_weak());
+        ui.on_open_config_file(move || {
+            *sink.borrow_mut() = true;
+            weak.unwrap().set_show_open_config(false);
+        });
+        press_until(&ui, || *done.borrow());
+        slint::platform::update_timers_and_animations();
+        assert!(!ui.invoke_window_focused(), "nothing has the keyboard");
+    }
+
+    #[test]
+    fn cancel_destroyed_by_its_own_press_leaves_no_claim() {
+        let ui = main_window();
+        claiming_model(&ui);
+        ui.set_streaming(true);
+        let done = Rc::new(RefCell::new(false));
+        let (sink, weak) = (done.clone(), ui.as_weak());
+        ui.on_stream_cancelled(move || {
+            *sink.borrow_mut() = true;
+            weak.unwrap().set_streaming(false);
+        });
+        press_until(&ui, || *done.borrow());
+        slint::platform::update_timers_and_animations();
+        assert!(!ui.invoke_window_focused(), "nothing has the keyboard");
+    }
+
+    #[test]
+    fn the_new_above_pill_destroyed_by_its_own_press_leaves_no_claim() {
+        let ui = main_window();
+        claiming_model(&ui);
+        ui.set_new_above_text("3 new above".into());
+        let done = Rc::new(RefCell::new(false));
+        let (sink, weak) = (done.clone(), ui.as_weak());
+        ui.on_new_above_clicked(move || {
+            *sink.borrow_mut() = true;
+            weak.unwrap().set_new_above_text("".into());
+        });
+        press_until(&ui, || *done.borrow());
+        slint::platform::update_timers_and_animations();
+        assert!(!ui.invoke_window_focused(), "nothing has the keyboard");
+    }
+
+    #[test]
+    fn the_ranked_order_badge_disabled_by_its_own_press_does_not_swallow_keys() {
+        let ui = main_window();
+        let spaces = claiming_model(&ui);
+        ui.set_ranked(false);
+        ui.set_show_start(false);
+        ui.set_col_widths(ui::ColumnWidthsData {
+            name: 400.0,
+            ..Default::default()
+        });
+        ui.set_headers(ModelRc::new(VecModel::from(vec![ui::HeaderData::default()])));
+        slint::platform::update_timers_and_animations();
+        let done = Rc::new(RefCell::new(false));
+        let (sink, weak) = (done.clone(), ui.as_weak());
+        ui.on_sort_reset(move || {
+            *sink.borrow_mut() = true;
+            weak.unwrap().set_ranked(true);
+        });
+        press_until(&ui, || *done.borrow());
+        slint::platform::update_timers_and_animations();
+        let before = *spaces.borrow();
+        key(&ui, Key::Space);
+        assert!(
+            !ui.invoke_window_focused() || *spaces.borrow() == before + 1,
+            "the window claims the keyboard for a button that cannot use it"
+        );
     }
 }

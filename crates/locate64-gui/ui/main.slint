@@ -1,6 +1,7 @@
 import { Pal, Fonts, Spacing, Type } from "pal.slint";
 export { Fonts } from "pal.slint";
-import { ListView, Palette, CheckBox, Button, Slider, ScrollView } from "std-widgets.slint";
+import { KeyHolder, KeyButton, ToggleButton } from "widgets.slint";
+import { LineEdit, ListView, Palette, CheckBox, Button, Slider, ScrollView } from "std-widgets.slint";
 export { SettingsWindow, SignInLinkDialog, FolderWizardDialog, CategoryRowData, CrumbData, FolderRowData, PresetData, SettingsLine, LineKind, Preset, ServerRowData, AdminLineData, AdminKind, AdminAct, UserLineData, UserKind, UserAct } from "settings.slint";
 
 export struct SegmentData {
@@ -135,6 +136,7 @@ export struct ActionData {
 
 
 /// A file-type icon: the OS's when `has-icon`, else the bundled one.
+// Custom: no std widget shows the OS's icon for a file type.
 component FileIcon inherits Rectangle {
     in property <image> icon;
     in property <bool> has-icon;
@@ -170,45 +172,9 @@ component Icon inherits Image {
     image-fit: contain;
 }
 
-/// A TouchArea that reports its tooltip to the hint line while the pointer is over it. The
-/// tooltip can change under a resting pointer: the lists are updated in place.
-component HintTouchArea inherits TouchArea {
-    in property <string> tooltip;
-    callback hint(string);
-    changed tooltip => { if self.has-hover { root.hint(root.tooltip); } }
-    changed has-hover => { root.hint(self.has-hover ? root.tooltip : ""); }
-}
-
-/// A square icon button: transparent until hovered; accent-tinted when `on`.
-component IconButton inherits Rectangle {
-    in property <image> icon;
-    in property <bool> on;
-    in property <bool> enabled: true;
-    in property <length> side: 30px;
-    /// Shown in the hint line under the pointer; names the shortcut ("Settings (Ctrl+,)").
-    in property <string> tooltip;
-    callback clicked();
-    callback hint(string);
-    width: root.side;
-    height: root.side;
-    border-radius: 6px;
-    border-width: 1px;
-    border-color: ta.has-hover && root.enabled ? Pal.border : transparent;
-    background: root.on ? Pal.accent-weak : transparent;
-    Icon {
-        source: root.icon;
-        colorize: !root.enabled ? Pal.border : root.on ? Pal.accent : ta.has-hover ? Pal.text : Pal.muted;
-    }
-    ta := HintTouchArea {
-        enabled: root.enabled;
-        tooltip: root.tooltip;
-        clicked => { root.clicked(); }
-        hint(t) => { root.hint(t); }
-    }
-}
-
 /// A run of text with the matches marked by a background. When it does not
 /// fit, the end is cut off by an ellipsis over `bg`.
+// Custom: no std widget draws a Hit name with its matches highlighted and an ellipsis over the row colour.
 component Segments inherits Rectangle {
     in property <[SegmentData]> segments;
     in property <color> fg: Pal.text;
@@ -270,6 +236,7 @@ component WebBadge inherits Rectangle {
     Image { source: @image-url("icons/globe.svg"); width: 14px; height: 14px; colorize: Pal.accent; }
 }
 
+// Custom: a pill that toggles, opens a menu or becomes a text field in place; no std widget does all three.
 component Chip inherits Rectangle {
     in property <ChipData> data;
     in property <bool> editing;
@@ -360,65 +327,6 @@ component Chip inherits Rectangle {
     }
 }
 
-/// One of the Details | List | Thumbnails segments.
-component Segment inherits Rectangle {
-    in property <string> label;
-    in property <bool> active;
-    in property <bool> first;
-    in property <string> tooltip;
-    callback clicked();
-    callback hint(string);
-    background: root.active ? Pal.accent-weak : transparent;
-    HorizontalLayout {
-        padding-left: Spacing.m;
-        padding-right: Spacing.m;
-        // TODO(fluent)
-        Text {
-            text: root.label;
-            font-size: Type.body;
-            font-weight: root.active ? Type.strong-weight : 400;
-            color: root.active ? Pal.accent : Pal.muted;
-            vertical-alignment: center;
-        }
-    }
-    if !root.first : Rectangle { x: 0px; width: 1px; background: Pal.border; }
-    HintTouchArea {
-        tooltip: root.tooltip;
-        clicked => { root.clicked(); }
-        hint(t) => { root.hint(t); }
-    }
-}
-
-/// A push button in the Preview pane and the Action bar.
-component PushButton inherits Rectangle {
-    in property <string> label;
-    in property <bool> enabled: true;
-    in property <string> tooltip;
-    callback clicked();
-    callback hint(string);
-    height: 26px;
-    border-radius: 6px;
-    border-width: 1px;
-    border-color: ta.has-hover && root.enabled ? Pal.accent : Pal.border;
-    background: Pal.panel;
-    HorizontalLayout {
-        padding-left: Spacing.m;
-        padding-right: Spacing.m;
-        Text {
-            text: root.label;
-            font-size: Type.body;
-            color: root.enabled ? Pal.text : Pal.muted;
-            opacity: root.enabled ? 1 : 0.55;
-            vertical-alignment: center;
-        }
-    }
-    ta := HintTouchArea {
-        tooltip: root.tooltip;
-        clicked => { if root.enabled { root.clicked(); } }
-        hint(t) => { root.hint(t); }
-    }
-}
-
 /// A row's file icon, centred vertically in its layout cell.
 component RowIcon inherits Rectangle {
     in property <image> icon;
@@ -428,6 +336,7 @@ component RowIcon inherits Rectangle {
     FileIcon { y: (parent.height - self.height) / 2; icon: root.icon; has-icon: root.has-icon; folder: root.folder; }
 }
 
+// Custom: a sortable, removable column header; Slint has no table header that fits the Hit list.
 component Header inherits Rectangle {
     in property <HeaderData> data;
     in property <bool> right;
@@ -468,39 +377,33 @@ component FormPanel inherits Rectangle {
     border-radius: 8px;
 }
 
-/// The `MenuButton` that holds the keyboard (0 for none): Space and Enter then open its menu, and
-/// are not the model's (TogglePreview, Open, SubmitQuery). A button destroyed while focused (its
-/// row went away) cannot say so, so any other focus holder taking focus clears it (`moved`, the
-/// chip editor, the save form). Residual: a std widget inside the results scope that takes focus
-/// without one of those leaves it until the next such move.
-global MenuButtons {
-    in-out property <int> holder;
-    in-out property <int> serial;
+// A menu's trigger is a plain `KeyButton`; the menu stays at each use, a `ContextMenuArea` with a
+// `Menu` child: Slint 1.19 takes the `Menu` only as a direct child there, not through `@children`
+// ("ContextMenuArea should have a Menu"), so a component cannot hold it for its user.
+
+/// A `KeyButton` with only an icon, which `tooltip` also names for assistive technology.
+component IconButton inherits KeyButton {
+    colorize-icon: true;
+    accessible-label: root.tooltip;
 }
 
-/// A std Button that opens a menu: focusable, Space and Enter click it, and while it has focus the
-/// model leaves those keys alone. The menu itself stays at each use, a `ContextMenuArea` with a
-/// `Menu` child: Slint 1.19 takes the `Menu` only as a direct child there, not through `@children`
-/// ("ContextMenuArea should have a Menu"), so a component cannot hold it for its user.
-component MenuButton inherits Rectangle {
-    in property <string> text;
-    callback clicked();
+/// A `ToggleButton` with only an icon.
+component IconToggle inherits ToggleButton {
+    colorize-icon: true;
+    accessible-label: root.tooltip;
+}
+
+/// A std CheckBox that follows `value` even after a click flipped it (the click only asks the model);
+/// while it has focus Space and Enter are not the model's.
+component SourceCheck inherits CheckBox {
+    in property <bool> value;
     property <int> mine;
-    Button {
-        width: root.width;
-        height: root.height;
-        text: root.text;
-        clicked => { root.clicked(); }
-        changed has-focus => {
-            if self.has-focus {
-                MenuButtons.serial += 1;
-                root.mine = MenuButtons.serial;
-                MenuButtons.holder = root.mine;
-            } else if MenuButtons.holder == root.mine {
-                MenuButtons.holder = 0;
-            }
-        }
+    callback focus-gained();
+    changed has-focus => {
+        if self.has-focus { root.focus-gained(); root.mine = KeyHolder.gain(); } else { KeyHolder.lose(root.mine); }
     }
+    init => { self.checked = self.value; }
+    changed value => { self.checked = self.value; }
 }
 
 /// A section header (Body strong), muted: the sidebar's SOURCES, SAVED SEARCHES, RECENT HISTORY.
@@ -508,22 +411,6 @@ component SectionHeader inherits Text {
     font-size: Type.body;
     font-weight: Type.strong-weight;
     color: Pal.muted;
-}
-
-component Check inherits Rectangle {
-    in property <bool> checked;
-    width: 14px;
-    height: 14px;
-    border-radius: 3px;
-    border-width: 1px;
-    border-color: root.checked ? Pal.accent : Pal.muted;
-    background: root.checked ? Pal.accent : Pal.panel;
-    if root.checked : Image {
-        source: @image-url("icons/check.svg");
-        colorize: white;
-        width: 12px;
-        height: 12px;
-    }
 }
 
 export component ConfirmWindow inherits Window {
@@ -767,11 +654,8 @@ export component MainWindow inherits Window {
     }
     // A scroll puts other rows under the pointer; a hint set since is current.
     changed list-content-y => { if root.row-hint-y != root.list-content-y { root.row-hint = ""; } }
-    // A stale toolbar/sidebar hint can outlive the element that set it.
+    // A stale sidebar hint can outlive the element that set it.
     changed show-start => { root.hint = ""; }
-    // Tracks the length: `actions` is updated in place, so its model never changes.
-    property <int> action-count: root.actions.length;
-    changed action-count => { if root.action-count == 0 { root.hint = ""; } }
     // A Saved search row removed under the pointer never sees its hover end: the lists are updated
     // in place, so only a shorter list tells.
     property <int> saved-count: root.saved-lines.length;
@@ -817,8 +701,8 @@ export component MainWindow inherits Window {
     callback key-released(string) -> bool;
     /// Focus moved to an area.
     callback focus-moved(FocusArea);
-    /// Focus went to another holder: a destroyed `MenuButton` cannot say it lost it.
-    function moved(area: FocusArea) { MenuButtons.holder = 0; root.focus-moved(area); }
+    /// Focus went to another holder: a destroyed `KeyButton` cannot say it lost it.
+    function moved(area: FocusArea) { KeyHolder.holder = 0; root.focus-moved(area); }
     callback query-blurred();
     callback suggestion-chosen(int);
     callback history-chosen(int);
@@ -898,7 +782,7 @@ export component MainWindow inherits Window {
     /// Closes every open popup menu, so one F10 or Alt press opens the menu bar.
     /// True while this window has the keyboard: one of its focus holders is focused.
     pure public function window-focused() -> bool {
-        input.has-focus || fs.has-focus || side-fs.has-focus
+        input.has-focus || fs.has-focus || side-fs.has-focus || KeyHolder.holder != 0
     }
     /// One of the window's focus holders got the keyboard: the host reads the
     /// Servers' Databases again (it ignores moves inside the window by waiting
@@ -968,8 +852,19 @@ export component MainWindow inherits Window {
     changed view-mode => { root.sync-checks(); }
     changed sidebar-collapsed => { root.sync-checks(); }
     changed preview-open => { root.sync-checks(); }
-    changed editing-chip => { MenuButtons.holder = 0; }
-    function open-save-popup() { MenuButtons.holder = 0; root.save-name = ""; save-popup.show(); }
+    changed editing-chip => { KeyHolder.holder = 0; }
+    // A KeyButton destroyed while focused cannot say so: the Action buttons (fewer of them), the
+    // Preview's Open and "Open config file" going away give the keys back to the model.
+    // `actions` is updated in place, so its length is tracked.
+    property <int> action-count: root.actions.length;
+    changed action-count => { if root.action-count == 0 { KeyHolder.holder = 0; } }
+    property <bool> preview-open-shown: root.preview-has-target && root.preview-can-open;
+    changed preview-open-shown => { if !root.preview-open-shown { KeyHolder.holder = 0; } }
+    changed show-open-config => { if !root.show-open-config { KeyHolder.holder = 0; } }
+    changed streaming => { if !root.streaming { KeyHolder.holder = 0; } }
+    property <bool> new-above-shown: root.new-above-text != "";
+    changed new-above-shown => { if !root.new-above-shown { KeyHolder.holder = 0; } }
+    function open-save-popup() { KeyHolder.holder = 0; root.save-name = ""; save-popup.show(); }
     function close-save-popup() { save-popup.close(); }
     /// What the Save search form's name field holds.
     property <string> save-name;
@@ -980,8 +875,8 @@ export component MainWindow inherits Window {
       focus-on-tab-navigation: false;
       capture-key-pressed(e) => {
         root.note-ctx-closed();
-        // A menu button that has focus is opened by Space and Enter: not the model's.
-        if !(MenuButtons.holder != 0 && (e.text == " " || e.text == Key.Return) && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.meta) && root.key-input(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt, e.modifiers.meta) {
+        // A focused KeyButton/CheckBox is pressed by Space and Enter: not the model's.
+        if !(KeyHolder.holder != 0 && (e.text == " " || e.text == Key.Return) && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.meta) && root.key-input(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt, e.modifiers.meta) {
             return accept;
         }
         return reject;
@@ -1000,18 +895,17 @@ export component MainWindow inherits Window {
             padding-top: Spacing.s;
             padding-bottom: Spacing.xs;
             spacing: Spacing.s;
-            IconButton {
+            IconToggle {
                 icon: @image-url("icons/sidebar.svg");
                 on: !root.sidebar-collapsed;
-                side: 32px;
                 tooltip: "Sources sidebar (Ctrl+B)";
-                hint(t) => { root.hint = t; }
                 clicked => { root.sidebar-toggled(); }
             }
+            // Custom: the Query field is a TextInput with a search icon and an error border, in one box that the dropdowns anchor to; a LineEdit has neither.
             query-box := Rectangle {
                 horizontal-stretch: 1;
                 min-width: 40px;
-                height: 32px;
+                height: 36px;
                 border-width: 1px;
                 border-color: root.query-error != "" ? Pal.err : input.has-focus ? Pal.accent : Pal.border;
                 border-radius: 8px;
@@ -1058,21 +952,18 @@ export component MainWindow inherits Window {
                     }
                     IconButton {
                         icon: @image-url("icons/clock.svg");
-                        side: 26px;
+                        tooltip: "Search history (Ctrl+H)";
                         enabled: root.can-history;
-                        y: (parent.height - self.height) / 2;
                         clicked => { root.history-requested(); }
                     }
                     // Save the Query as a Saved search (Ctrl+S saves locally at once).
                     Rectangle {
-                        width: 26px;
+                        width: 32px;
                         IconButton {
                             icon: @image-url("icons/star.svg");
-                            side: 26px;
-                            y: (parent.height - self.height) / 2;
+                            width: parent.width;
                             enabled: root.can-save;
                             tooltip: "Save search (Ctrl+S)";
-                            hint(t) => { root.hint = t; }
                             clicked => { root.open-save-popup(); }
                         }
                         // The targets' menu is opened from the form's button: a menu cannot be declared
@@ -1107,20 +998,10 @@ export component MainWindow inherits Window {
                                 spacing: Spacing.xs;
                                 // TODO(fluent)
                                 Text { text: "Name (optional)"; font-size: Type.caption; color: Pal.muted; }
-                                Rectangle {
-                                    height: 28px;
-                                    border-width: 1px;
-                                    border-color: Pal.border;
-                                    border-radius: 6px;
-                                    background: Pal.bg;
-                                    name-input := TextInput {
-                                        text <=> root.save-name;
-                                        x: 6px;
-                                        width: parent.width - 12px;
-                                        single-line: true;
-                                        vertical-alignment: center;
-                                        color: Pal.text;
-                                    }
+                                name-input := LineEdit {
+                                    text <=> root.save-name;
+                                    // The form was just opened: typing goes to the name.
+                                    init => { self.focus(); }
                                 }
                                 // The target is a menu of its own under this button.
                                 // TODO(fluent)
@@ -1139,17 +1020,11 @@ export component MainWindow inherits Window {
                 }
             }
             // View switcher: shows the model's view; Ctrl+1/2/3 go through the model.
-            Rectangle {
-                height: 32px;
-                border-width: 1px;
-                border-color: Pal.border;
-                border-radius: 7px;
-                clip: true;
-                HorizontalLayout {
-                    Segment { label: "Details"; tooltip: "Details view (Ctrl+1)"; hint(t) => { root.hint = t; } first: true; active: root.view-mode == ViewKind.details; clicked => { root.view-switched(ViewKind.details); } }
-                    Segment { label: "List"; tooltip: "List view (Ctrl+2)"; hint(t) => { root.hint = t; } active: root.view-mode == ViewKind.list; clicked => { root.view-switched(ViewKind.list); } }
-                    Segment { label: "Thumbnails"; tooltip: "Thumbnails view (Ctrl+3)"; hint(t) => { root.hint = t; } active: root.view-mode == ViewKind.thumbnails; clicked => { root.view-switched(ViewKind.thumbnails); } }
-                }
+            HorizontalLayout {
+                spacing: Spacing.xs;
+                ToggleButton { text: "Details"; tooltip: "Details view (Ctrl+1)"; on: root.view-mode == ViewKind.details; clicked => { root.view-switched(ViewKind.details); } }
+                ToggleButton { text: "List"; tooltip: "List view (Ctrl+2)"; on: root.view-mode == ViewKind.list; clicked => { root.view-switched(ViewKind.list); } }
+                ToggleButton { text: "Thumbnails"; tooltip: "Thumbnails view (Ctrl+3)"; on: root.view-mode == ViewKind.thumbnails; clicked => { root.view-switched(ViewKind.thumbnails); } }
             }
             if root.show-thumb-slider : HorizontalLayout {
                 width: 150px;
@@ -1172,17 +1047,15 @@ export component MainWindow inherits Window {
                     changed(v) => { root.pending-thumb = v; thumb-timer.running = false; thumb-timer.running = true; }
                 }
             }
-            IconButton {
+            IconToggle {
                 icon: @image-url("icons/preview.svg");
                 on: root.preview-open;
-                side: 32px;
+                tooltip: "Preview pane";
                 clicked => { root.preview-toggled(); }
             }
             IconButton {
                 icon: @image-url("icons/gear.svg");
-                side: 32px;
                 tooltip: "Settings (Ctrl+,)";
-                hint(t) => { root.hint = t; }
                 clicked => { root.open-settings(); }
             }
         }
@@ -1216,7 +1089,7 @@ export component MainWindow inherits Window {
                     width: 68px;
                     height: 24px;
                     // TODO(fluent)
-                    MenuButton {
+                    KeyButton {
                         width: parent.width;
                         height: parent.height;
                         text: "+ filter";
@@ -1312,7 +1185,7 @@ export component MainWindow inherits Window {
                                     width: 24px;
                                     height: 24px;
                                     // The User menu of this Server.
-                                    MenuButton {
+                                    KeyButton {
                                         width: parent.width;
                                         height: parent.height;
                                         text: "\u{22ef}";
@@ -1336,7 +1209,7 @@ export component MainWindow inherits Window {
                                     y: (parent.height - self.height) / 2;
                                     width: 24px;
                                     height: 24px;
-                                    MenuButton {
+                                    KeyButton {
                                         width: parent.width;
                                         height: parent.height;
                                         text: "\u{22ef}";
@@ -1368,8 +1241,14 @@ export component MainWindow inherits Window {
                                         spacing: Spacing.s;
                                         height: 20px;
                                         Rectangle {
-                                            width: 14px;
-                                            Check { checked: line.checked; y: (parent.height - self.height) / 2; }
+                                            width: 18px;
+                                            src-check := SourceCheck {
+                                                value: line.checked;
+                                                y: (parent.height - self.height) / 2;
+                                                accessible-label: line.text;
+                                                toggled => { root.source-toggled(line.source, self.checked); self.checked = self.value; }
+                                                focus-gained => { root.moved(FocusArea.sidebar); }
+                                            }
                                         }
                                         Text {
                                             text: line.text + (line.unreachable ? " \u{26a0}" : "");
@@ -1379,9 +1258,9 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                     if line.detail != "" : HorizontalLayout {
-                                        // Lines up under the name, past the 14 px check box.
+                                        // Lines up under the name, past the 18 px check box.
                                         spacing: Spacing.s;
-                                        Rectangle { width: 14px; }
+                                        Rectangle { width: 18px; }
                                         Text {
                                             text: line.detail;
                                             font-size: Type.caption;
@@ -1390,28 +1269,10 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                 }
-                                src-fs := FocusScope {
-                                    accessible-role: checkbox;
-                                    accessible-checked: line.checked;
-                                    accessible-label: line.text;
-                                    accessible-action-default => { root.source-toggled(line.source, !line.checked); }
-                                    changed has-focus => { if self.has-focus { root.moved(FocusArea.sidebar); } }
-                                    key-pressed(e) => {
-                                        if (e.text == " " || e.text == Key.Return) && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.meta {
-                                            root.source-toggled(line.source, !line.checked);
-                                            return accept;
-                                        }
-                                        return reject;
-                                    }
-                                    Rectangle {
-                                        border-width: src-fs.has-focus ? 1px : 0px;
-                                        border-color: Pal.accent;
-                                    }
-                                }
                                 src-ta := TouchArea {
                                     clicked => {
                                         root.source-toggled(line.source, !line.checked);
-                                        src-fs.focus();
+                                        src-check.focus();
                                     }
                                 }
                                 // The row's menu: Update now / Stop, Sync now (above the row's own click).
@@ -1420,7 +1281,7 @@ export component MainWindow inherits Window {
                                     y: 2px;
                                     width: 24px;
                                     height: 22px;
-                                    MenuButton {
+                                    KeyButton {
                                         width: parent.width;
                                         height: parent.height;
                                         text: "\u{22ef}";
@@ -1517,17 +1378,15 @@ export component MainWindow inherits Window {
                                         removed => { root.column-removed(i); }
                                     }
                                     Rectangle {
-                                        width: badge.preferred-width + 2 * Spacing.xs;
-                                        badge := Text {
-                                            x: Spacing.xs;
+                                        width: badge.preferred-width;
+                                        badge := KeyButton {
                                             // TODO(fluent)
                                             text: root.ranked ? "Ranked order" : "Back to Ranked order";
-                                            font-size: Type.caption;
-                                            font-weight: 500;
-                                            color: Pal.accent;
-                                            vertical-alignment: center;
+                                            enabled: !root.ranked;
+                                            width: self.preferred-width;
+                                            height: parent.height;
+                                            clicked => { root.sort-reset(); }
                                         }
-                                        TouchArea { enabled: !root.ranked; clicked => { root.sort-reset(); } }
                                     }
                                 }
                                 if i != 0 : Header {
@@ -1549,7 +1408,7 @@ export component MainWindow inherits Window {
                         width: 24px;
                         background: Pal.panel;
                         // At the window's right edge: the menu is right-aligned under the button.
-                        MenuButton {
+                        KeyButton {
                             width: parent.width;
                             height: parent.height;
                             text: "+";
@@ -1587,7 +1446,7 @@ export component MainWindow inherits Window {
                         if root.show-open-config : HorizontalLayout {
                             alignment: center;
                             // TODO(fluent)
-                            PushButton { label: "Open config file"; clicked => { root.open-config-file(); } }
+                            KeyButton { text: "Open config file"; clicked => { root.open-config-file(); } }
                         }
                     }
                     // Start panel: what to do before there is a Query.
@@ -1892,16 +1751,14 @@ export component MainWindow inherits Window {
                         }
                     }
                     // "N new above" pill: jumps to the top.
-                    if root.new-above-text != "" : Rectangle {
-                        y: 4px;
+                    if root.new-above-text != "" : KeyButton {
+                        y: Spacing.xs;
                         x: (parent.width - self.width) / 2;
                         z: 10;
-                        width: 130px;
-                        height: 24px;
-                        border-radius: 12px;
-                        background: Pal.accent;
-                        Text { text: root.new-above-text; font-size: Type.caption; color: white; vertical-alignment: center; horizontal-alignment: center; }
-                        TouchArea { clicked => { root.new-above-clicked(); } }
+                        width: 160px;
+                        primary: true;
+                        text: root.new-above-text;
+                        clicked => { root.new-above-clicked(); }
                     }
                     // The focus ring, drawn over the rows; it takes no mouse input.
                     Rectangle {
@@ -1975,9 +1832,9 @@ export component MainWindow inherits Window {
                     if root.preview-has-target && root.preview-meta != "" : Text { text: root.preview-meta; font-size: Type.caption; wrap: word-wrap; color: Pal.muted; }
                     if root.preview-has-target && root.preview-can-open : HorizontalLayout {
                         alignment: start;
-                        PushButton {
+                        KeyButton {
                             // TODO(fluent)
-                            label: "Open";
+                            text: "Open";
                             clicked => { root.preview-open-clicked(); }
                         }
                     }
@@ -2019,7 +1876,7 @@ export component MainWindow inherits Window {
         // Action bar: empty while nothing is selected.
         if root.actions.length > 0 : Rectangle {
             background: Pal.panel2;
-            height: 44px;
+            height: 48px;
             Rectangle { y: 0px; width: parent.width; height: 1px; background: Pal.border; }
             HorizontalLayout {
                 // Declared exception: dense full-width bands (toolbar, chips, notices, Action bar, status bar) keep 12 px side margins, not the 24 px page margin.
@@ -2035,12 +1892,11 @@ export component MainWindow inherits Window {
                     font-weight: Type.strong-weight;
                     vertical-alignment: center;
                 }
-                for a[i] in root.actions : PushButton {
-                    label: a.label;
+                for a[i] in root.actions : KeyButton {
+                    text: a.label;
                     enabled: a.enabled;
                     tooltip: a.tooltip;
                     clicked => { root.action-invoked(i); }
-                    hint(t) => { root.hint = t; }
                 }
             }
         }
@@ -2083,17 +1939,14 @@ export component MainWindow inherits Window {
                 }
                 if root.streaming : Text { text: root.status-streaming; font-size: Type.caption; color: Pal.muted; vertical-alignment: center; }
                 if root.streaming : Rectangle {
-                    width: 56px;
-                    Rectangle {
+                    width: 64px;
+                    KeyButton {
                         y: (parent.height - self.height) / 2;
-                        height: 20px;
-                        border-width: 1px;
-                        border-color: Pal.border;
-                        border-radius: 5px;
-                        background: Pal.panel;
+                        width: parent.width;
+                        height: 24px;
                         // TODO(fluent)
-                        Text { text: "Cancel"; font-size: Type.caption; horizontal-alignment: center; vertical-alignment: center; }
-                        TouchArea { clicked => { root.stream-cancelled(); } }
+                        text: "Cancel";
+                        clicked => { root.stream-cancelled(); }
                     }
                 }
                 Rectangle { horizontal-stretch: 1; }
@@ -2133,6 +1986,7 @@ export component MainWindow inherits Window {
 
     // Autocomplete: a floating menu under the Query field (it moves nothing and
     // takes no focus). Tab takes the first, a click takes any.
+    // Custom: a floating list that takes no focus (the Query keeps it); no std widget is one.
     if root.suggestions.length > 0 && input.has-focus : Rectangle {
         x: query-box.absolute-position.x;
         y: query-box.absolute-position.y + query-box.height + 2px;
@@ -2169,6 +2023,7 @@ export component MainWindow inherits Window {
     }
 
     // History dropdown over the content, under the Query field.
+    // Custom: a floating list of past Queries driven from the Query field's keys; no std widget is one.
     if root.history-open : Rectangle {
         x: query-box.absolute-position.x;
         y: query-box.absolute-position.y + query-box.height + 2px;

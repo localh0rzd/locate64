@@ -1,4 +1,5 @@
 import { Pal, Spacing, Type } from "pal.slint";
+import { ToggleButton } from "widgets.slint";
 import { LineEdit, CheckBox, ComboBox, Button, ScrollView, Palette } from "std-widgets.slint";
 
 // Which controls a line of the Databases section has (see settings_rows.rs).
@@ -840,15 +841,22 @@ export component SettingsWindow inherits Window {
         padding: Spacing.s;
         spacing: Spacing.xs;
         alignment: start;
-        for c[i] in root.categories : Rectangle {
-            background: c.selected ? Pal.sel : transparent;
-            border-radius: 4px;
-            TouchArea { clicked => { root.category-chosen(i); } }
-            VerticalLayout {
-                padding: Spacing.s;
-                spacing: Spacing.xs;
-                Text { text: c.label; font-weight: c.selected ? Type.strong-weight : 400; overflow: elide; }
-                Text { text: c.note; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
+        // A std Button each (Tab reaches it, Space or Enter chooses it), the note under it:
+        // the Server categories differ only by it.
+        for c[i] in root.categories : VerticalLayout {
+            spacing: 0px;
+            ToggleButton {
+                text: c.label;
+                on: c.selected;
+                accessible-description: c.note;
+                clicked => { root.category-chosen(i); }
+            }
+            if c.note != "" : Text {
+                text: c.note;
+                font-size: Type.caption;
+                color: Pal.muted;
+                wrap: word-wrap;
+                accessible-role: none;
             }
         }
     }

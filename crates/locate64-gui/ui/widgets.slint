@@ -1,0 +1,49 @@
+// Std widgets with the behaviour this app adds to them, shared by its windows.
+import { Button } from "std-widgets.slint";
+
+/// The `KeyButton` or `SourceCheck` that holds the keyboard (0 for none): Space and Enter then press it, and
+/// are not the model's (TogglePreview, Open, SubmitQuery). A button destroyed while focused (its
+/// row went away) cannot say so, so any other focus holder taking focus clears it (`moved`, the
+/// chip editor, the save form). Residual: a std widget inside the results scope that takes focus
+/// without one of those leaves it until the next such move.
+export global KeyHolder {
+    in-out property <int> holder;
+    in-out property <int> serial;
+    /// A widget took the keyboard: its ticket.
+    public function gain() -> int {
+        KeyHolder.serial += 1;
+        KeyHolder.holder = KeyHolder.serial;
+        return KeyHolder.serial;
+    }
+    /// The widget with ticket `mine` lost it.
+    public function lose(mine: int) {
+        if KeyHolder.holder == mine { KeyHolder.holder = 0; }
+    }
+}
+
+/// A std Button that keeps Space and Enter from the model while it has focus: they press it.
+export component KeyButton inherits Button {
+    /// Shown on hover, after a delay; names the shortcut ("Settings (Ctrl+,)"). Plain text.
+    in property <string> tooltip;
+    property <int> mine;
+    if root.tooltip != "" : Tooltip { text: @markdown("\{root.tooltip}"); }
+    changed has-focus => {
+        if self.has-focus { root.mine = KeyHolder.gain(); } else { KeyHolder.lose(root.mine); }
+    }
+    // A disabled button that keeps the focus cannot be pressed: Space and Enter are the model's.
+    changed enabled => {
+        if self.has-focus && self.enabled { root.mine = KeyHolder.gain(); } else { KeyHolder.lose(root.mine); }
+    }
+}
+
+/// A `KeyButton` that is on or off, as one of the Details | List | Thumbnails buttons or a toolbar
+/// toggle. Slint flips `checked` itself, which would break a binding, so it follows `on`: a click
+/// is only a request to the model, which answers by changing `on`.
+export component ToggleButton inherits KeyButton {
+    in property <bool> on;
+    checkable: true;
+    init => { self.checked = self.on; }
+    changed on => { self.checked = self.on; }
+    changed checked => { if self.checked != self.on { self.checked = self.on; } }
+}
+
