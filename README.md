@@ -116,6 +116,7 @@ From the command line:
 
 ```sh
 locate64 remote login https://locate.example.com
+locate64 remote list                 # show the stored Servers
 locate64 remote search '*.mkv size:>1G'
 locate64 remote sync                 # keep Synced indexes for offline search
 ```

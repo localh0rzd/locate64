@@ -1829,3 +1829,167 @@ fn login_as_guest_pins_a_self_signed_certificate_only_after_the_fingerprint_is_c
     let search = w.run(&["remote", "search", "mkv"], None);
     assert_eq!(search.status.code(), Some(0), "{}", stderr(&search));
 }
+
+/// A client home for `remote list`: only a config directory; nothing
+/// listens at the stored URLs, so any request would show up as a failure.
+struct ListHome {
+    dir: TempDir,
+}
+
+/// Nothing listens on port 1.
+const REFUSING: &str = "http://127.0.0.1:1";
+
+impl ListHome {
+    fn with_servers(entries: &[(&str, &str)]) -> ListHome {
+        let home = ListHome {
+            dir: TempDir::new().unwrap(),
+        };
+        let text: String = entries
+            .iter()
+            .map(|(url, body)| format!("[servers.\"{url}\"]\n{body}\n\n"))
+            .collect();
+        std::fs::write(home.config_path(), text).unwrap();
+        home
+    }
+
+    fn config_path(&self) -> PathBuf {
+        self.dir.path().join("config.toml")
+    }
+
+    fn list(&self) -> Output {
+        let d = self.dir.path();
+        Command::new(env!("CARGO_BIN_EXE_locate64"))
+            .arg("--config")
+            .arg(self.config_path())
+            .arg("--data-dir")
+            .arg(d.join("data"))
+            .args(["remote", "list"])
+            .env("LOCATE64_DATA_DIR", d.join("data"))
+            .env("LOCATE64_RUNTIME_DIR", d.join("run"))
+            .env("LOCATE64_SYNC_DIR", d.join("sync"))
+            .env("XDG_DATA_HOME", d.join("xdg-data"))
+            .env("XDG_CONFIG_HOME", d.join("xdg-config"))
+            .env("XDG_CACHE_HOME", d.join("xdg-cache"))
+            .env("XDG_RUNTIME_DIR", d.join("xdg-run"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+}
+
+/// The cells of a `remote list` line, split on runs of two or more spaces,
+/// with the offset each starts at; a default marker is not a cell.
+fn cells(line: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut start = None;
+    let mut end = 0;
+    let mut spaces = 0;
+    for (i, ch) in line.char_indices() {
+        // the marker column counts as blank
+        let blank = ch == ' ' || (i == 0 && ch == '*');
+        if blank {
+            spaces += 1;
+            if let (2, Some(s)) = (spaces, start) {
+                start = None;
+                out.push((s, &line[s..end]));
+            }
+        } else {
+            spaces = 0;
+            start.get_or_insert(i);
+            end = i + ch.len_utf8();
+        }
+    }
+    if let Some(s) = start {
+        out.push((s, &line[s..end]));
+    }
+    out
+}
+
+fn values(line: &str) -> Vec<&str> {
+    cells(line).into_iter().map(|(_, c)| c).collect()
+}
+
+/// Every row's cells start where the header's do.
+fn assert_aligned(lines: &[&str]) {
+    let header: Vec<usize> = cells(lines[0]).iter().map(|(o, _)| *o).collect();
+    for line in &lines[1..] {
+        let row: Vec<usize> = cells(line).iter().map(|(o, _)| *o).collect();
+        assert_eq!(row, header, "{line:?} is not aligned with {:?}", lines[0]);
+    }
+}
+
+#[test]
+fn remote_list_prints_one_row_per_stored_server_in_url_order_and_marks_the_search_default() {
+    let (a, b, c) = (
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:2",
+        "http://127.0.0.1:3",
+    );
+    let pin = "AB:".repeat(31) + "AB";
+    let pinned = format!("username = \"carol\"\ntoken_id = 42\ntls_fingerprint = \"{pin}\"");
+    // written out of order on purpose
+    let home = ListHome::with_servers(&[(c, GUEST_BODY), (b, "username = \"bob\""), (a, &pinned)]);
+    let out = home.list();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "{text}");
+    assert_eq!(
+        values(lines[0]),
+        ["SERVER", "USER", "STATE", "CERT", "SYNCED"]
+    );
+    assert_eq!(values(lines[1]), [a, "carol", "signed in", "pinned", "-"]);
+    assert_eq!(values(lines[2]), [b, "bob", "signed out", "system", "-"]);
+    assert_eq!(values(lines[3]), [c, "-", "guest", "system", "-"]);
+    assert_aligned(&lines);
+    // several Servers, only `a` signed in: the one `remote search` picks
+    assert!(lines[1].starts_with('*'), "{text}");
+    assert!(!lines[2].starts_with('*') && !lines[3].starts_with('*'));
+    // no secret
+    assert!(!text.contains("AB:AB") && !text.contains("42"), "{text}");
+}
+
+#[test]
+fn remote_list_marks_nothing_when_search_would_refuse_to_pick_and_shows_synced_databases() {
+    let (a, b) = ("http://127.0.0.1:1", "http://127.0.0.1:2");
+    let synced =
+        format!("{USER_BODY}\n\n[servers.\"{a}\".synced.main]\n\n[servers.\"{a}\".synced.docs]");
+    let home = ListHome::with_servers(&[(a, &synced), (b, USER_BODY)]);
+    let out = home.list();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.lines().all(|l| !l.starts_with('*')), "{text}");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(values(lines[1]).last(), Some(&"docs,main"), "{text}");
+    assert_aligned(&lines);
+}
+
+#[test]
+fn remote_list_gives_a_single_stored_server_the_marker_whether_signed_out_or_guest() {
+    for body in ["username = \"bob\"", GUEST_BODY] {
+        let home = ListHome::with_servers(&[(REFUSING, body)]);
+        let out = home.list();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let text = stdout(&out);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[1].starts_with('*'), "{text}");
+        assert_aligned(&lines);
+    }
+}
+
+#[test]
+fn remote_list_with_nothing_stored_hints_on_stderr_and_a_bad_config_fails() {
+    let home = ListHome::with_servers(&[]);
+    let out = home.list();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    assert!(
+        err.contains("no Servers stored; run `locate64 remote login <url> --config"),
+        "{err}"
+    );
+    std::fs::write(home.config_path(), "[servers\n").unwrap();
+    let out = home.list();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+}

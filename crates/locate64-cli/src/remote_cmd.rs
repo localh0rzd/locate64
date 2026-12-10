@@ -18,6 +18,7 @@ use locate64_core::{
 use serde_json::{Value, json};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use unicode_width::UnicodeWidthStr;
 
 /// Exit status when the user must run `remote login` again (the token is
 /// missing or the Server no longer accepts it); 0, 1 and 2 are those of
@@ -31,6 +32,7 @@ pub fn run(cli: &Cli, args: &RemoteArgs) -> Result<u8, Failure> {
     match &args.action {
         RemoteAction::Login(login) => self::login(cli, login),
         RemoteAction::Search(search) => self::search(cli, search),
+        RemoteAction::List => self::list(cli),
         RemoteAction::Sync(sync) => crate::sync_cmd::run(cli, sync),
     }
 }
@@ -132,6 +134,95 @@ pub(crate) fn explain(cli: &Cli, url: &str, guest: bool, e: ClientError) -> Stri
     }
 }
 
+// ---- list ----
+
+/// The columns of `remote list`: the default marker, then the five named in
+/// the header.
+const LIST_COLUMNS: usize = 6;
+
+fn list(cli: &Cli) -> Result<u8, Failure> {
+    let (_, _, servers) = load_servers(cli)?;
+    if servers.is_empty() {
+        tracing::info!(
+            "no Servers stored; run `locate64 remote login <url>{}`",
+            config_hint(cli)
+        );
+        return Ok(0);
+    }
+    let default = pick_server(cli, &servers, None, Pick::Search)
+        .ok()
+        .map(|s| s.url);
+    let mut rows: Vec<[String; LIST_COLUMNS]> =
+        vec![["", "SERVER", "USER", "STATE", "CERT", "SYNCED"].map(String::from)];
+    for s in &servers {
+        let state = if s.guest {
+            "guest"
+        } else if s.token_id.is_some() {
+            "signed in"
+        } else {
+            "signed out"
+        };
+        let synced: Vec<&str> = s.synced.iter().map(|d| d.database.as_str()).collect();
+        rows.push([
+            if default.as_deref() == Some(s.url.as_str()) {
+                "*"
+            } else {
+                ""
+            }
+            .to_string(),
+            s.url.clone(),
+            if s.guest || s.username.is_empty() {
+                "-".to_string()
+            } else {
+                s.username.clone()
+            },
+            state.to_string(),
+            if s.tls_fingerprint.is_some() {
+                "pinned"
+            } else {
+                "system"
+            }
+            .to_string(),
+            if synced.is_empty() {
+                "-".to_string()
+            } else {
+                synced.join(",")
+            },
+        ]);
+    }
+    let mut widths = [0usize; LIST_COLUMNS];
+    for row in &rows {
+        for (w, cell) in widths.iter_mut().zip(row) {
+            *w = (*w).max(UnicodeWidthStr::width(cell.as_str()));
+        }
+    }
+    emit(|out| {
+        for row in &rows {
+            let mut line = String::new();
+            for (i, (cell, w)) in row.iter().zip(widths).enumerate() {
+                line.push_str(cell);
+                if i + 1 < LIST_COLUMNS {
+                    let pad = w - UnicodeWidthStr::width(cell.as_str());
+                    line.push_str(&" ".repeat(pad + 2));
+                }
+            }
+            writeln!(out, "{line}")?;
+        }
+        Ok(())
+    })?;
+    Ok(0)
+}
+
+/// The config's path and text and the Servers in it; a config that does not
+/// parse is an error.
+pub(crate) fn load_servers(cli: &Cli) -> Result<(PathBuf, String, Vec<ServerDef>), Failure> {
+    let config_path = resolve_config_path(cli)?;
+    let text = read_config_text(&config_path)?;
+    let servers = Config::parse_servers(&text)
+        .map_err(|e| Failure(format!("{}: {e}", config_path.display())))?;
+    Ok((config_path, text, servers))
+}
+
 // ---- login ----
 
 fn login(cli: &Cli, args: &LoginArgs) -> Result<u8, Failure> {
@@ -145,12 +236,8 @@ fn try_login(cli: &Cli, args: &LoginArgs) -> Result<u8, Stop> {
             args.url
         ))
     })?;
-    let config_path = resolve_config_path(cli)?;
-    let text = read_config_text(&config_path)?;
-    let known = Config::parse_servers(&text)
-        .map_err(|e| Failure(format!("{}: {e}", config_path.display())))?
-        .into_iter()
-        .find(|s| s.url == url);
+    let (config_path, text, servers) = load_servers(cli)?;
+    let known = servers.into_iter().find(|s| s.url == url);
     if args.guest {
         return login_as_guest(cli, args, &url, &config_path, &text, known.as_ref());
     }
@@ -636,10 +723,7 @@ fn search(cli: &Cli, args: &RemoteSearchArgs) -> Result<u8, Failure> {
 }
 
 fn try_search(cli: &Cli, args: &RemoteSearchArgs, query: &str) -> Result<u8, Stop> {
-    let config_path = resolve_config_path(cli)?;
-    let text = read_config_text(&config_path)?;
-    let servers = Config::parse_servers(&text)
-        .map_err(|e| Failure(format!("{}: {e}", config_path.display())))?;
+    let (config_path, _, servers) = load_servers(cli)?;
     let server = pick_server(cli, &servers, args.server.as_deref(), Pick::Search)?;
     let token = read_token(cli, &config_dir(&config_path), &server)?;
     let trust = match server.tls_fingerprint.clone() {

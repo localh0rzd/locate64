@@ -536,6 +536,9 @@ generated certificate. Browsers do check the name, so for a browser on another
 name use your own certificate (`LOCATE64_TLS_CERT`/`LOCATE64_TLS_KEY`) or
 terminate TLS at a proxy.
 
+`locate64 remote list` shows the stored Servers (user, signed in or out,
+whether the certificate is pinned, synced Databases) without contacting them.
+
 ## Releases
 
 Whoever tags a release copies the `## Unreleased` entries of `CHANGELOG.md` into that release's notes and moves them under the new version.

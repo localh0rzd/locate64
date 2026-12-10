@@ -1,12 +1,12 @@
 //! `locate64 remote sync`: keeps Synced indexes of a Server's Databases in
 //! the platform cache directory (see `locate64_core::SyncedStorage`), and
 //! the loading of those Synced indexes as Sources of `search`.
+use crate::Failure;
 use crate::cli::{Cli, SyncArgs};
 use crate::remote_cmd::{
-    Pick, Stop, bearer, config_dir, explain, finish, login_hint, pick_server, read_config_text,
+    Pick, Stop, bearer, config_dir, explain, finish, load_servers, login_hint, pick_server,
     read_token, remove_synced_mark, unauthorized_text,
 };
-use crate::{Failure, resolve_config_path};
 use hyper::Method;
 use locate64_client::{Client, Request, Trust};
 use locate64_core::{
@@ -43,10 +43,7 @@ fn try_run(cli: &Cli, args: &SyncArgs) -> Result<u8, Stop> {
     if let Some(bad) = args.databases.iter().find(|d| !valid_database_name(d)) {
         return Err(Stop::Error(format!("`{bad}` is not a Database name")));
     }
-    let config_path = resolve_config_path(cli)?;
-    let text = read_config_text(&config_path)?;
-    let servers = Config::parse_servers(&text)
-        .map_err(|e| Failure(format!("{}: {e}", config_path.display())))?;
+    let (config_path, text, servers) = load_servers(cli)?;
     let server = pick_server(cli, &servers, args.server.as_deref(), Pick::Sync)?;
     if server.guest {
         // Exports are for Users: no request is made for this

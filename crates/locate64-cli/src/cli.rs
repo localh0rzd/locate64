@@ -101,6 +101,13 @@ pub enum RemoteAction {
         after_help = "A Query that starts with `-` goes after `--`, e.g. `locate64 remote search -- -tmp`."
     )]
     Search(RemoteSearchArgs),
+    /// List the stored Servers (no network request)
+    ///
+    /// Prints one row per Server in the config's `[servers]` table: the
+    /// Server `remote search` uses without `--server` is marked `*`, then its
+    /// URL, the User (`-` for a Guest), whether you are signed in, whether its
+    /// certificate is pinned and the Databases marked for syncing.
+    List,
     /// Keep Synced indexes of a Server's Databases, searchable offline
     ///
     /// Fetches only the Chunks of the Index that are not in the local Chunk
