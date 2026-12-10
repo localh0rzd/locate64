@@ -1756,3 +1756,100 @@ fn a_scheduled_update_that_ends_with_the_row_idle_asks_for_status_and_history() 
         vec![notes_history(), Action::Status]
     );
 }
+
+// ---- The Server's state changed under the window (web-ui-polish/04) ----
+
+use locate64_core::settings_window::{
+    AccessAction, AccessPrincipal, GuestAccessAction, ServerConfigPart,
+};
+
+fn admin_requests(cmds: &[Cmd]) -> Vec<AdminAction> {
+    cmds.iter()
+        .filter_map(|c| match c {
+            Cmd::AdminRequest { action, .. } => Some(action.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn changed(w: &mut SettingsWindow, part: ServerConfigPart) -> Vec<Cmd> {
+    w.send(Ev::ServerConfigChanged {
+        server: SRV.into(),
+        part,
+        database: None,
+    });
+    w.drain_commands()
+}
+
+#[test]
+fn a_change_of_the_databases_lists_them_again_once_they_were_listed() {
+    let mut w = with_databases();
+    let cmds = changed(&mut w, ServerConfigPart::Databases);
+    assert_eq!(
+        requests(&cmds),
+        vec![Action::List, Action::Status, Action::GetExclude]
+    );
+    // the Admin never opened the section: it lists them when it opens
+    let mut fresh = window();
+    assert_eq!(
+        admin_requests(&changed(&mut fresh, ServerConfigPart::Databases)),
+        vec![]
+    );
+}
+
+#[test]
+fn a_change_of_the_users_lists_them_again() {
+    let mut w = window();
+    assert_eq!(
+        admin_requests(&changed(&mut w, ServerConfigPart::Users)),
+        vec![AdminAction::ListUsers]
+    );
+}
+
+#[test]
+fn a_change_of_the_settings_reads_the_guest_access_switch_again() {
+    let mut w = window();
+    assert_eq!(
+        admin_requests(&changed(&mut w, ServerConfigPart::Settings)),
+        vec![AdminAction::GuestAccess(GuestAccessAction::Get)]
+    );
+}
+
+#[test]
+fn a_change_of_the_access_rules_lists_the_selected_principals_rules_again() {
+    let mut w = window();
+    assert_eq!(
+        admin_requests(&changed(&mut w, ServerConfigPart::Access)),
+        vec![]
+    );
+    w.send(Ev::AccessUserSelected {
+        server: SRV.into(),
+        user: "ann".into(),
+    });
+    w.drain_commands();
+    let wanted = admin_requests(&changed(&mut w, ServerConfigPart::Access));
+    assert_eq!(
+        wanted,
+        vec![AdminAction::Access(AccessAction::ListRules {
+            who: AccessPrincipal::User("ann".into())
+        })]
+    );
+}
+
+#[test]
+fn a_change_of_the_databases_lists_the_access_pickers_databases_again() {
+    let mut w = window();
+    w.send(Ev::AccessUserSelected {
+        server: SRV.into(),
+        user: "ann".into(),
+    });
+    w.drain_commands();
+    w.send(Ev::AdminResponded {
+        server: SRV.into(),
+        call: AdminCall::Access(AccessAction::ListDatabases),
+        result: Ok(AdminOutcome::Databases(vec!["main".into()])),
+    });
+    w.drain_commands();
+    let wanted = admin_requests(&changed(&mut w, ServerConfigPart::Databases));
+    assert!(wanted.contains(&AdminAction::Access(AccessAction::ListDatabases)));
+}

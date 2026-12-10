@@ -9,8 +9,18 @@ export const SERVER_EVENT_NAMES = [
   "update_failed",
   "update_cancelled",
   "index_updated",
+  "config_changed",
   "resync",
 ] as const;
+
+/** The parts of the Server's state `config_changed` names, as the Settings model spells them. */
+const CONFIG_PARTS: Record<string, string> = {
+  databases: "Databases",
+  users: "Users",
+  access: "Access",
+  web_links: "WebLinks",
+  settings: "Settings",
+};
 
 /** The full progress of an `update_detail` event, as the models take it; `nowSecs` is the event clock. */
 function reportFrom(data: any, nowSecs: number) {
@@ -59,6 +69,11 @@ export function modelEventFor(name: string, data: any, nowSecs: number): ModelEv
  * Everything else is the search window's alone.
  */
 export function settingsEventFor(name: string, data: any, server: string, nowSecs: number): ModelEvent | null {
+  if (name === "config_changed") {
+    const part = typeof data?.part === "string" ? CONFIG_PARTS[data.part] : undefined;
+    if (part === undefined) return null;
+    return { ServerConfigChanged: { server, part, database: typeof data.database === "string" ? data.database : null } };
+  }
   const database = typeof data?.database === "string" ? data.database : null;
   if (database === null) return null;
   const now = { secs_since_epoch: nowSecs, nanos_since_epoch: 0 };

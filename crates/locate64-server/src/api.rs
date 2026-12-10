@@ -9,6 +9,7 @@ use crate::auth::{
 };
 use crate::clock::Clock;
 use crate::error::ApiError;
+use crate::events::{Audience, ConfigPart};
 use crate::guest_limits::{ContentGrant, Limit};
 use crate::ratelimit::SignInLimiter;
 use crate::results::{ResultStore, StoredResult, VisibleSet};
@@ -684,6 +685,35 @@ impl From<FilterError> for ApiError {
 }
 
 impl AppState {
+    /// Tells the connected clients that `part` of the state changed.
+    pub(crate) fn config_changed(
+        &self,
+        part: ConfigPart,
+        database: Option<&str>,
+        audience: Audience,
+    ) {
+        self.events.publish_config(part, database, audience);
+    }
+
+    /// Those (Users and the Guest) who can see `database` now; read before
+    /// a delete, so the event of the delete can still be addressed.
+    pub(crate) fn owners_seeing(&self, database: &str) -> std::collections::HashSet<String> {
+        let names = [database.to_string()];
+        let mut owners: Vec<String> = self
+            .store
+            .list_users()
+            .map(|u| u.into_iter().map(|u| u.name).collect())
+            .unwrap_or_default();
+        owners.push(crate::store::GUEST.to_string());
+        owners
+            .into_iter()
+            .filter(|o| {
+                self.visibility_of(o, &names)
+                    .is_ok_and(|v| v.contains_key(database))
+            })
+            .collect()
+    }
+
     /// What `username` may see of each Database; hidden ones are absent.
     pub(crate) fn visibility_of(
         &self,
@@ -1308,6 +1338,7 @@ async fn create_user(
         return Err(ApiError::new(StatusCode::CONFLICT, "user_exists"));
     }
     app.audit_record(admin.record(&app, "user.create", &body.name));
+    app.config_changed(ConfigPart::Users, None, Audience::Admins);
     Ok((
         StatusCode::CREATED,
         Json(json!({"name": body.name, "is_admin": false, "disabled": false})),
@@ -1366,6 +1397,7 @@ async fn change_user(
         UserChanged::NotFound => return Err(ApiError::not_found()),
         UserChanged::NameTaken => return Err(ApiError::new(StatusCode::CONFLICT, "user_exists")),
     }
+    app.config_changed(ConfigPart::Users, None, Audience::Admins);
     // one record, when something changed; never the values
     if !fields.is_empty() {
         let mut detail = format!("changed: {}", fields.join(", "));
@@ -1394,6 +1426,7 @@ async fn delete_user(
     }
     if app.store.delete_user(&name)? {
         app.audit_record(admin.record(&app, "user.delete", &name));
+        app.config_changed(ConfigPart::Users, None, Audience::Admins);
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::not_found())
@@ -1491,6 +1524,21 @@ fn rules_of_owner(app: &AppState, owner: &Principal) -> Result<Json<Value>, ApiE
     Ok(Json(Value::Array(rules)))
 }
 
+/// The rules of `owner` changed: Admins and the owner refetch the rules, and
+/// the owner the Databases they can see.
+fn rules_changed(app: &AppState, owner: &Principal) {
+    app.config_changed(
+        ConfigPart::Access,
+        None,
+        Audience::AdminsAnd(owner.owner().to_string()),
+    );
+    app.config_changed(
+        ConfigPart::Databases,
+        None,
+        Audience::Owners(std::iter::once(owner.owner().to_string()).collect()),
+    );
+}
+
 fn add_rule_of(
     app: &AppState,
     admin: &AdminUser,
@@ -1503,6 +1551,7 @@ fn add_rule_of(
         .add_rule(owner.owner(), &rule)?
         .ok_or_else(ApiError::not_found)?;
     audit_rule(app, admin, "rule.add", owner, id, &rule);
+    rules_changed(app, owner);
     Ok((StatusCode::CREATED, Json(rule_json(id, &rule))))
 }
 
@@ -1516,6 +1565,7 @@ fn replace_rule_of(
     let rule = checked_rule(app, owner, body)?;
     if app.store.replace_rule(owner.owner(), id, &rule)? {
         audit_rule(app, admin, "rule.replace", owner, id, &rule);
+        rules_changed(app, owner);
         Ok(Json(rule_json(id, &rule)))
     } else {
         Err(ApiError::not_found())
@@ -1530,6 +1580,7 @@ fn delete_rule_of(
 ) -> Result<StatusCode, ApiError> {
     if let Some(rule) = app.store.delete_rule(owner.owner(), id)? {
         audit_rule(app, admin, "rule.delete", owner, id, &rule);
+        rules_changed(app, owner);
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::not_found())
@@ -1599,6 +1650,7 @@ async fn put_guest_access(
         return Err(ApiError::new(StatusCode::CONFLICT, "locked"));
     }
     app.store.set_guest_access(body.enabled)?;
+    app.config_changed(ConfigPart::Settings, None, Audience::Admins);
     if !body.enabled {
         app.close_guest_connections();
     }

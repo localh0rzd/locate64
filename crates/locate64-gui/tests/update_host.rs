@@ -2,7 +2,7 @@
 //! no window, no desktop notification.
 
 use locate64_core::search_window::{SearchWindowEvent as Ev, SourceId};
-use locate64_core::settings_window::{SettingsWindowEvent as SEv, UpdateFailure};
+use locate64_core::settings_window::{ServerConfigPart, SettingsWindowEvent as SEv, UpdateFailure};
 use locate64_core::{UpdateOutcome, UpdatePhase, lock_path, server_source_id};
 use locate64_gui::server::TransportError;
 use locate64_gui::server::{CancelSignal, Method, Request, Response, StreamReply, Transport};
@@ -663,6 +663,51 @@ fn sse_events_reach_the_models_as_news() {
 }
 
 #[test]
+fn config_changed_reaches_the_settings_model_as_the_part_to_refetch() {
+    use locate64_core::settings_window::ServerConfigPart;
+    let server = FakeServer::default();
+    server.streams.lock().unwrap().push_back(vec![
+        "event: config_changed",
+        r#"data: {"part":"databases","database":"docs"}"#,
+        "event: config_changed",
+        r#"data: {"part":"web_links"}"#,
+        "event: config_changed",
+        r#"data: {"part":"nonsense"}"#,
+    ]);
+    let mut all = Vec::new();
+    watch_server_events(
+        &server,
+        &link(),
+        &server.cancel,
+        &|| t(1_000),
+        Duration::ZERO,
+        &mut |n| all.push(n),
+    );
+    let changed: Vec<&Announcement> = all
+        .iter()
+        .filter(|a| matches!(a, Announcement::ConfigChanged { .. }))
+        .collect();
+    assert_eq!(changed.len(), 2, "an unknown part is ignored");
+    assert_eq!(
+        changed[0].settings_events(),
+        vec![SEv::ServerConfigChanged {
+            server: "http://s".into(),
+            part: ServerConfigPart::Databases,
+            database: Some("docs".into()),
+        }]
+    );
+    assert!(matches!(
+        changed[1].settings_events().as_slice(),
+        [SEv::ServerConfigChanged {
+            part: ServerConfigPart::WebLinks,
+            database: None,
+            ..
+        }]
+    ));
+    assert!(changed[0].search_events().is_empty());
+}
+
+#[test]
 fn a_lost_stream_is_reopened_with_the_last_event_id() {
     let server = FakeServer::default();
     {
@@ -814,10 +859,78 @@ fn a_resync_settles_the_rows_the_host_thought_were_updating() {
     );
     assert_eq!(
         resync.settings_events(),
-        [SEv::ServerUpdateProgressRequested {
-            server: "http://s".into(),
-            now: t(2),
-        }]
+        [
+            SEv::ServerUpdateProgressRequested {
+                server: "http://s".into(),
+                now: t(2),
+            },
+            SEv::ServerConfigChanged {
+                server: "http://s".into(),
+                part: ServerConfigPart::Databases,
+                database: None,
+            },
+            SEv::ServerConfigChanged {
+                server: "http://s".into(),
+                part: ServerConfigPart::Users,
+                database: None,
+            },
+            SEv::ServerConfigChanged {
+                server: "http://s".into(),
+                part: ServerConfigPart::Access,
+                database: None,
+            },
+            SEv::ServerConfigChanged {
+                server: "http://s".into(),
+                part: ServerConfigPart::WebLinks,
+                database: None,
+            },
+            SEv::ServerConfigChanged {
+                server: "http://s".into(),
+                part: ServerConfigPart::Settings,
+                database: None,
+            },
+        ],
+        "after a resync every part of the Settings is read again"
+    );
+}
+
+#[test]
+fn a_database_added_later_is_updated_on_its_server_not_locally() {
+    use locate64_gui::update_host::UpdateService;
+    let f = fixture();
+    let host = UpdateHost::new(
+        Box::new(FakeRunner(f.spawns.clone())),
+        f.runtime.path().to_path_buf(),
+        f.data.path().to_path_buf(),
+        Box::new(|| t(1_000)),
+    );
+    let server = Arc::new(FakeServer::default());
+    let s = UpdateService::new(
+        host,
+        Box::new(FakeNotifier::default()),
+        server.clone(),
+        vec![link()],
+        Default::default(),
+        Box::new(|_| {}),
+    );
+    let photos = server_source_id("http://s", "photos");
+    // the Server's list changed: its Database is a Server Source now
+    s.set_server_sources(
+        [(
+            photos.clone(),
+            ("http://s".to_string(), "photos".to_string()),
+        )]
+        .into(),
+    );
+    s.start_source(&photos);
+    assert!(
+        server.requests.lock().unwrap().iter().any(
+            |(m, u)| *m == Method::Post && u == "http://s/api/v1/admin/databases/photos/update"
+        )
+    );
+    assert!(
+        f.spawns.lock().unwrap().started.is_empty(),
+        "no local Update"
     );
 }
 

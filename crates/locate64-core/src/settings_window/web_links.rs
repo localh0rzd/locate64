@@ -428,6 +428,18 @@ impl WebLinksSection {
         })
     }
 
+    /// Loads the lists again when they are loaded, saved and idle: edits
+    /// that wait are not thrown away.
+    pub(super) fn reload_if_clean(&mut self, server: &str) -> Option<SettingsWindowCommand> {
+        let state = self.servers.get(server)?;
+        let clean = state.phase == Phase::Loaded
+            && !state.admin.saving
+            && !state.own.saving
+            && state.admin.rows == state.admin.saved
+            && state.own.rows == state.own.saved;
+        if clean { self.reload(server) } else { None }
+    }
+
     pub(super) fn loaded(&mut self, server: &str, admin: Vec<WebLinkText>, own: Vec<WebLinkText>) {
         let Some(state) = self.servers.get_mut(server) else {
             return;

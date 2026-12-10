@@ -579,6 +579,19 @@ impl AccessState {
         calls
     }
 
+    /// The rules of the selected principal again (not cleared meanwhile).
+    pub(super) fn reload(&self) -> Vec<AccessAction> {
+        match self.selected.clone() {
+            Some(who) => vec![AccessAction::ListRules { who }],
+            None => Vec::new(),
+        }
+    }
+
+    /// The Databases of the picker again, once they were listed.
+    pub(super) fn list_databases(&self) -> Option<AccessAction> {
+        (!self.databases.is_empty()).then_some(AccessAction::ListDatabases)
+    }
+
     pub(super) fn select_database(&mut self, database: Option<String>) {
         self.database = database;
     }

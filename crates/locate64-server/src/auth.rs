@@ -3,6 +3,7 @@
 use crate::api::AppState;
 use crate::audit::{Actor, AuditRecord, Kind, Outcome, Requester};
 use crate::error::ApiError;
+use crate::events::{Audience, ConfigPart};
 use crate::store::{GUEST, hash_secret};
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts};
@@ -245,6 +246,7 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
                         .maybe_client_ip(client_ip)
                         .detail("created on first sign-in through the trusted header"),
                     );
+                    app.config_changed(ConfigPart::Users, None, Audience::Admins);
                 }
                 if found.is_none() {
                     // the proxy vouches for a name that may not sign in:

@@ -6,15 +6,15 @@
 
 use locate64_client::{ClientError, Tls, Trust};
 use locate64_core::search_window::{
-    SavedSearch, SavedSearchStore, SearchWindowEvent, Source, SourceHealth, SourceId,
-    saved_search_from_json, saved_search_to_json,
+    ListedDatabase, SavedSearch, SavedSearchStore, SearchWindowEvent, Source, SourceHealth,
+    SourceId, saved_search_from_json, saved_search_to_json,
 };
 use locate64_core::{
     Config, Fingerprint, Hit, Order, TokenStorage, WireHit, normal_url, server_source_id,
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
 /// An HTTP method the client uses.
@@ -679,6 +679,7 @@ impl Conn {
     }
 }
 
+#[derive(Clone)]
 struct ServerSource {
     id: SourceId,
     conn: usize,
@@ -807,7 +808,8 @@ pub enum ThumbnailAnswer {
 pub struct ServerSearcher {
     transport: Box<dyn Transport>,
     conns: Vec<Conn>,
-    sources: Vec<ServerSource>,
+    /// Changes when the Server says its Databases changed.
+    sources: RwLock<Vec<ServerSource>>,
     /// The highest cancelled search counter per Source: counters only grow,
     /// so that and every older search is abandoned.
     cancelled: Mutex<HashMap<SourceId, u64>>,
@@ -900,10 +902,61 @@ impl ServerSearcher {
         ServerSearcher {
             transport,
             conns,
-            sources,
+            sources: RwLock::new(sources),
             cancelled: Mutex::new(HashMap::new()),
             running: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Reads the Databases the User of the signed-in (or guest) Server at
+    /// `server` sees now, and makes them its Sources: a new one can be
+    /// searched, a removed one cannot. Also whether the connection is the Guest's. `None` when the Server is
+    /// not kept or does not give a list; the Sources stay as they were then.
+    pub fn refresh_databases(&self, server: &str) -> Option<(bool, Vec<ListedDatabase>)> {
+        let wanted = normal_url(server);
+        let idx = self
+            .conns
+            .iter()
+            .position(|c| normal_url(&c.url) == wanted)?;
+        let conn = &self.conns[idx];
+        let request = Request::new(
+            Method::Get,
+            endpoint(&conn.url, "/api/v1/databases"),
+            DISCOVERY_TIMEOUT,
+        )
+        .bearer(conn.bearer());
+        let response = self.transport.send(&request).ok()?;
+        if response.status != 200 || !response.body.is_array() {
+            return None;
+        }
+        let names: Vec<String> = response
+            .body
+            .as_array()?
+            .iter()
+            .filter_map(|db| db["name"].as_str().map(str::to_string))
+            .collect();
+        let mut sources = self.sources.write().unwrap();
+        let synced: HashSet<String> = sources
+            .iter()
+            .filter(|s| s.conn == idx && s.synced)
+            .map(|s| s.database.clone())
+            .collect();
+        sources.retain(|s| s.conn != idx);
+        let mut listed = Vec::new();
+        for name in names {
+            let id = server_source_id(&conn.url, &name);
+            listed.push(ListedDatabase {
+                id: id.clone(),
+                display_name: name.clone(),
+            });
+            sources.push(ServerSource {
+                id,
+                conn: idx,
+                synced: synced.contains(&name),
+                database: name,
+            });
+        }
+        Some((conn.is_guest(), listed))
     }
 
     /// Whether the Server at `url` (any spelling) did not answer at discovery.
@@ -917,6 +970,8 @@ impl ServerSearcher {
     /// Tells the model which Sources are unreachable, before any search.
     pub fn unreachable_events(&self) -> Vec<SearchWindowEvent> {
         self.sources
+            .read()
+            .unwrap()
             .iter()
             .filter(|s| self.conns[s.conn].unreachable)
             .map(|s| SearchWindowEvent::SourceHealthChanged {
@@ -929,6 +984,8 @@ impl ServerSearcher {
     /// The model's Server Sources, grouped by Server in config order.
     pub fn sources(&self) -> Vec<Source> {
         self.sources
+            .read()
+            .unwrap()
             .iter()
             .map(|s| {
                 let conn = &self.conns[s.conn];
@@ -951,7 +1008,8 @@ impl ServerSearcher {
     /// The content endpoints of the Database behind `source`; `None` for a
     /// Source that is not one of a signed-in Server's.
     pub fn content(&self, source: &SourceId) -> Option<ServerContent<'_>> {
-        let s = self.sources.iter().find(|s| &s.id == source)?;
+        let sources = self.sources.read().unwrap();
+        let s = sources.iter().find(|s| &s.id == source)?;
         let conn = &self.conns[s.conn];
         Some(ServerContent::new(
             self.transport.as_ref(),
@@ -974,6 +1032,8 @@ impl ServerSearcher {
     /// Each Server Source's Server (normal URL) and Database name.
     pub fn update_targets(&self) -> HashMap<SourceId, (String, String)> {
         self.sources
+            .read()
+            .unwrap()
             .iter()
             .map(|s| {
                 (
@@ -1139,7 +1199,14 @@ impl ServerSearcher {
             order,
             time_zone,
         } = *search;
-        let Some(s) = self.sources.iter().find(|s| &s.id == source) else {
+        let Some(s) = self
+            .sources
+            .read()
+            .unwrap()
+            .iter()
+            .find(|s| &s.id == source)
+            .cloned()
+        else {
             return;
         };
         let conn = &self.conns[s.conn];

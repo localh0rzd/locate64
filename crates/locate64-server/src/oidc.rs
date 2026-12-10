@@ -29,6 +29,7 @@ use crate::api::{ApiJson, AppState, Shared, mint_api_token};
 use crate::audit::{Actor, Outcome, Requester};
 use crate::auth::{SESSION_LIFETIME, SameSite, checked_name, cookie_value, random_token};
 use crate::error::ApiError;
+use crate::events::{Audience, ConfigPart};
 use crate::jwt::{self, Expect, Jwk, JwtError};
 use crate::outbound::Outbound;
 use crate::store::{ADMIN, hash_secret};
@@ -1007,6 +1008,7 @@ async fn identify(
             .client_ip(client)
             .detail("created on first sign-in through OIDC"),
         );
+        app.config_changed(ConfigPart::Users, None, Audience::Admins);
     }
     Ok(username)
 }

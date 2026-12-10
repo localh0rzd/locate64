@@ -2180,3 +2180,148 @@ fn streaming_window() -> (SearchWindow, u64) {
     });
     (w, 1)
 }
+
+// ---- The Server's Databases change while the window is open (web-ui-polish/04) ----
+
+fn listed(names: &[&str]) -> Vec<locate64_core::search_window::ListedDatabase> {
+    names
+        .iter()
+        .map(|n| locate64_core::search_window::ListedDatabase {
+            id: SourceId::new(*n),
+            display_name: n.to_string(),
+        })
+        .collect()
+}
+
+fn sidebar_ids(w: &SearchWindow) -> Vec<(String, bool)> {
+    w.view()
+        .sidebar
+        .rows
+        .iter()
+        .map(|r| (r.source.as_str().to_string(), r.checked))
+        .collect()
+}
+
+#[test]
+fn a_new_database_of_a_server_joins_the_sidebar_checked() {
+    let mut w = mixed();
+    w.send(Ev::ServerDatabasesChanged {
+        server: "Work".into(),
+        guest: false,
+        databases: listed(&["media", "photos"]),
+    });
+    assert_eq!(
+        sidebar_ids(&w),
+        [
+            ("home".into(), true),
+            ("media".into(), true),
+            ("photos".into(), true)
+        ]
+    );
+    let row = row_of(&w, &SourceId::new("photos"));
+    assert_eq!(row.server.as_deref(), Some("Work"));
+}
+
+#[test]
+fn a_new_database_is_searched_at_once_when_a_search_is_showing() {
+    let mut w = mixed();
+    let (g, _) = type_text(&mut w, "z");
+    w.send(Ev::DebounceElapsed { generation: g });
+    w.send(Ev::ServerPauseElapsed { generation: g });
+    w.drain_commands();
+    w.send(Ev::ServerDatabasesChanged {
+        server: "Work".into(),
+        guest: false,
+        databases: listed(&["media", "photos"]),
+    });
+    let cmds = w.drain_commands();
+    assert!(
+        cmds.iter().any(
+            |c| matches!(c, Cmd::StartServerSearch { source, .. } if source.as_str() == "photos")
+        ),
+        "{cmds:?}"
+    );
+}
+
+#[test]
+fn a_database_of_a_guest_server_with_no_kept_source_is_still_the_guests() {
+    let mut w = mixed();
+    w.send(Ev::ServerAdminChanged {
+        server: "Work".into(),
+        admin: true,
+    });
+    // the Guest's Server lists nothing, then one Database
+    w.send(Ev::ServerDatabasesChanged {
+        server: "Work".into(),
+        guest: true,
+        databases: vec![],
+    });
+    w.send(Ev::ServerDatabasesChanged {
+        server: "Work".into(),
+        guest: true,
+        databases: listed(&["photos"]),
+    });
+    assert!(!row_of(&w, &SourceId::new("photos")).update.can_start);
+    w.send(Ev::ServerDatabasesChanged {
+        server: "Work".into(),
+        guest: false,
+        databases: listed(&["photos", "docs"]),
+    });
+    assert!(row_of(&w, &SourceId::new("docs")).update.can_start);
+}
+
+#[test]
+fn a_removed_database_leaves_the_sidebar_and_its_hits_go() {
+    let index = fixture();
+    let mut w = mixed();
+    let (g, _) = type_text(&mut w, "z");
+    w.send(Ev::DebounceElapsed { generation: g });
+    w.send(Ev::ServerPauseElapsed { generation: g });
+    w.send(Ev::LocalHitsReceived {
+        generation: g,
+        capped: false,
+        source: home(),
+        hits: run(&index, "z"),
+    });
+    w.send(page(g, 0, run(&index, "z"), false));
+    assert_eq!(w.view().rows.len(), 2);
+    w.drain_commands();
+    w.send(Ev::ServerDatabasesChanged {
+        server: "Work".into(),
+        guest: false,
+        databases: vec![],
+    });
+    assert_eq!(sidebar_ids(&w), [("home".into(), true)]);
+    assert_eq!(w.view().rows.len(), 1);
+    assert_eq!(w.view().rows[0].source, home());
+    // the running search of the removed Database is cancelled
+    assert!(
+        w.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Cmd::CancelServerSearch { source, .. } if *source == srv()))
+    );
+}
+
+#[test]
+fn databases_of_other_servers_and_unchanged_ones_keep_their_state() {
+    let mut w = SearchWindow::new(
+        vec![
+            Source::server("a", "One", "a"),
+            Source::server("b", "Two", "b"),
+        ],
+        Platform::default(),
+    );
+    w.send(Ev::SourceToggled {
+        source: SourceId::new("a"),
+        checked: false,
+    });
+    w.send(Ev::ServerDatabasesChanged {
+        server: "One".into(),
+        guest: false,
+        databases: listed(&["a", "c"]),
+    });
+    assert_eq!(
+        sidebar_ids(&w),
+        [("a".into(), false), ("c".into(), true), ("b".into(), true)]
+    );
+}

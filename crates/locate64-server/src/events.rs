@@ -25,6 +25,15 @@
 //!   event of a successful Update. All events of an Update are published
 //!   while the Database is still reserved, so those of two Updates of one
 //!   Database never interleave;
+//! - `config_changed` (`part`: `databases`, `users`, `access`, `web_links` or
+//!   `settings`; `database` when the change concerns one), after any change
+//!   to the Server's definitions, whoever made it. The client refetches only
+//!   that part. Who gets it depends on the part: `databases` goes to those
+//!   who can see the Database (for a deleted one, those who could when it was
+//!   deleted); `users` and `settings` to Admins; `access` to Admins and to
+//!   the User (or Guest) whose rules changed, who also gets `databases`
+//!   since what they see changed; `web_links` to everyone, or to the owner
+//!   of an own list;
 //! - `resync`, with no Database: events were missed and cannot be replayed,
 //!   so the client reloads its state (Database list, results).
 //!
@@ -89,7 +98,43 @@ pub enum EventKind {
     IndexUpdated,
     UpdateFailed,
     UpdateCancelled,
+    ConfigChanged,
     Resync,
+}
+
+/// A part of the Server's state that a `config_changed` event names.
+#[derive(Clone, Copy, Debug)]
+pub enum ConfigPart {
+    Databases,
+    Users,
+    Access,
+    WebLinks,
+    Settings,
+}
+
+impl ConfigPart {
+    fn name(self) -> &'static str {
+        match self {
+            ConfigPart::Databases => "databases",
+            ConfigPart::Users => "users",
+            ConfigPart::Access => "access",
+            ConfigPart::WebLinks => "web_links",
+            ConfigPart::Settings => "settings",
+        }
+    }
+}
+
+/// Who an event goes to.
+#[derive(Clone, Debug)]
+pub enum Audience {
+    Everyone,
+    /// Those who can see the Database, judged at the moment of sending.
+    Database(String),
+    /// Exactly these owners (User names, or the Guest's id).
+    Owners(HashSet<String>),
+    Admins,
+    /// Admins, and this owner.
+    AdminsAnd(String),
 }
 
 impl EventKind {
@@ -102,6 +147,7 @@ impl EventKind {
             EventKind::IndexUpdated => "index_updated",
             EventKind::UpdateFailed => "update_failed",
             EventKind::UpdateCancelled => "update_cancelled",
+            EventKind::ConfigChanged => "config_changed",
             EventKind::Resync => "resync",
         }
     }
@@ -111,8 +157,7 @@ impl EventKind {
 struct Event {
     seq: u64,
     kind: EventKind,
-    /// The Database the event is about; `None` for everyone.
-    database: Option<String>,
+    audience: Audience,
     data: Value,
 }
 
@@ -165,13 +210,27 @@ impl EventBus {
     /// Records an event about `database`.
     pub fn publish(&self, kind: EventKind, database: &str, mut data: Value) {
         data["database"] = json!(database);
+        self.push(kind, Audience::Database(database.to_string()), data);
+    }
+
+    /// Records that `part` of the Server's state changed, for `audience`.
+    pub fn publish_config(&self, part: ConfigPart, database: Option<&str>, audience: Audience) {
+        let mut data = json!({"part": part.name()});
+        if let Some(database) = database {
+            data["database"] = json!(database);
+        }
+        self.push(EventKind::ConfigChanged, audience, data);
+    }
+
+    /// Puts an event in the replay buffer and wakes the subscribers.
+    fn push(&self, kind: EventKind, audience: Audience, data: Value) {
         let mut buffer = self.buffer.lock().unwrap();
         let seq = buffer.next_seq;
         buffer.next_seq += 1;
         buffer.events.push_back(Event {
             seq,
             kind,
-            database: Some(database.to_string()),
+            audience,
             data,
         });
         while buffer.events.len() > self.capacity {
@@ -391,14 +450,24 @@ async fn pump(
                 // the Rule set is read once per Database and event batch, but
                 // on every batch, so a revoked rule applies at once
                 let mut visible: HashMap<String, bool> = HashMap::new();
+                let mut is_admin: Option<bool> = None;
                 for e in events {
                     cursor = Some(e.seq);
-                    let shown = match &e.database {
-                        None => true,
-                        Some(db) => *visible.entry(db.clone()).or_insert_with(|| {
+                    let shown = match &e.audience {
+                        Audience::Everyone => true,
+                        Audience::Database(db) => *visible.entry(db.clone()).or_insert_with(|| {
                             app.visibility_of(&owner, std::slice::from_ref(db))
                                 .is_ok_and(|v| v.contains_key(db))
                         }),
+                        Audience::Owners(owners) => owners.contains(&owner),
+                        Audience::Admins => *is_admin
+                            .get_or_insert_with(|| app.store.is_admin(&owner).unwrap_or(false)),
+                        Audience::AdminsAnd(who) => {
+                            *who == owner
+                                || *is_admin.get_or_insert_with(|| {
+                                    app.store.is_admin(&owner).unwrap_or(false)
+                                })
+                        }
                     };
                     if shown {
                         out.push(bus.render(&e));
@@ -412,7 +481,7 @@ async fn pump(
                 out.push(bus.render(&Event {
                     seq: newest,
                     kind: EventKind::Resync,
-                    database: None,
+                    audience: Audience::Everyone,
                     data: json!({}),
                 }));
                 flush(u64::MAX, &mut out);

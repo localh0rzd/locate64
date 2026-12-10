@@ -476,6 +476,22 @@ pub enum PickTarget {
     Root(RootRowId),
 }
 
+/// A part of a Server's state, as the Server's `config_changed` event names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
+pub enum ServerConfigPart {
+    /// Databases and their Roots.
+    Databases,
+    /// Users.
+    Users,
+    /// Access rules.
+    Access,
+    /// The Admin's Web links (and everyone's own).
+    WebLinks,
+    /// Server settings (Guest access, Global exclusions).
+    Settings,
+}
+
 /// Something that happened, reported by the host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
@@ -1293,6 +1309,18 @@ pub enum SettingsWindowEvent {
         database: String,
         /// The snapshot, with the previous Entry count and the event clock.
         report: ProgressReport,
+    },
+    /// The Server told it changed (SSE `config_changed`): what the window
+    /// already shows of `part` is asked for again. A section the Admin has
+    /// not opened is not asked for (it loads when opened); unsaved edits of
+    /// Web links are kept.
+    ServerConfigChanged {
+        /// The Server's base URL.
+        server: String,
+        /// What changed.
+        part: ServerConfigPart,
+        /// The Database it concerns, if one.
+        database: Option<String>,
     },
     /// Databases: an Update ended (SSE `update_finished`, `update_failed`,
     /// `update_cancelled`). Asks the Server for the status and the
@@ -3207,6 +3235,9 @@ impl SettingsWindow {
                 if let Some(d) = self.admin.databases(&server) {
                     d.detail(&database, report);
                 }
+            }
+            SettingsWindowEvent::ServerConfigChanged { server, part, .. } => {
+                self.server_config_changed(&server, part);
             }
             SettingsWindowEvent::ServerUpdateFinished {
                 server,
@@ -5311,6 +5342,51 @@ impl SettingsWindow {
                 (url, admin)
             })
             .collect()
+    }
+
+    /// What the window shows of `part` of `server` is asked for again.
+    fn server_config_changed(&mut self, server: &str, part: ServerConfigPart) {
+        if !self.admin.is_admin_of(server) && part != ServerConfigPart::WebLinks {
+            return;
+        }
+        match part {
+            ServerConfigPart::Databases => {
+                if self.admin.listed_roots(server).is_some() {
+                    let actions = self.admin.databases(server).map(|d| d.list());
+                    self.database_calls(server, actions.into_iter().flatten());
+                }
+                let action = self.admin.access(server).and_then(|a| a.list_databases());
+                self.access_call(server, action);
+            }
+            ServerConfigPart::Users => {
+                let action = self.admin.list(server);
+                self.admin_call(server, action);
+            }
+            ServerConfigPart::Access => {
+                let actions = self
+                    .admin
+                    .access(server)
+                    .map(|a| a.reload())
+                    .unwrap_or_default();
+                for action in actions {
+                    self.access_call(server, Some(action));
+                }
+            }
+            ServerConfigPart::WebLinks => {
+                if self.web_links_listed(server) {
+                    let command = self.web_links.reload_if_clean(server);
+                    self.commands.extend(command);
+                }
+            }
+            ServerConfigPart::Settings => {
+                let action = self.admin.guest_access_get(server);
+                self.admin_call(server, action);
+                if self.admin.listed_roots(server).is_some() {
+                    let actions = self.admin.databases(server).map(|d| d.list());
+                    self.database_calls(server, actions.into_iter().flatten());
+                }
+            }
+        }
     }
 
     fn web_links_listed(&self, server: &str) -> bool {

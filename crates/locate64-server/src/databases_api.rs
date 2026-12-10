@@ -7,6 +7,7 @@ use crate::definitions::{
     DefinitionInput, FieldError, RemapInput, RootInput, check_definition, check_remap,
 };
 use crate::error::ApiError;
+use crate::events::{Audience, ConfigPart};
 use crate::store::{StoredDatabase, Trigger, UpdateOutcome};
 use crate::updates::{Phase, StopError, TriggerError};
 use axum::extract::{Path, State};
@@ -147,6 +148,7 @@ async fn put_exclude(
     crate::definitions::check_exclude(&body.patterns)
         .map_err(|e| ApiError::invalid_fields("invalid_exclude", e))?;
     app.store.set_global_exclude(&body.patterns)?;
+    app.config_changed(ConfigPart::Settings, None, Audience::Admins);
     app.audit_record(admin.record(&app, "exclude.change", "global"));
     Ok(Json(exclude_json(&app, &body.patterns)))
 }
@@ -343,6 +345,7 @@ async fn create_database(
         return Err(database_exists());
     }
     app.reconcile_schedules();
+    database_changed(&app, name);
     app.audit_record(admin.record(&app, "database.create", name));
     Ok((StatusCode::CREATED, Json(definition_json(&app, &db))))
 }
@@ -373,6 +376,7 @@ async fn replace_database(
         })?
         .ok_or_else(ApiError::not_found)??;
     app.reconcile_schedules();
+    database_changed(&app, &name);
     app.audit_record(admin.record(&app, "database.change", &name));
     Ok(Json(definition_json(&app, &db)))
 }
@@ -409,6 +413,7 @@ async fn delete_database(
             }
         }
     }
+    let seen_by = app.owners_seeing(&name);
     match app.store.delete_database(&name) {
         Ok(true) => {}
         Ok(false) => {
@@ -424,6 +429,13 @@ async fn delete_database(
     discard(&moved);
     app.exports.forget_database(&name).await;
     app.reconcile_schedules();
+    app.config_changed(
+        ConfigPart::Databases,
+        Some(&name),
+        Audience::Owners(seen_by),
+    );
+    // the Access rules that named it are gone too
+    app.config_changed(ConfigPart::Access, Some(&name), Audience::Admins);
     app.audit_record(admin.record(&app, "database.delete", &name));
     Ok(StatusCode::NO_CONTENT)
 }
@@ -471,7 +483,17 @@ fn change_roots(
             Ok::<_, ApiError>(())
         })?
         .ok_or_else(ApiError::not_found)??;
+    database_changed(app, name);
     Ok(Json(definition_json(app, &db)))
+}
+
+/// A Database was created or its definition changed.
+fn database_changed(app: &AppState, name: &str) {
+    app.config_changed(
+        ConfigPart::Databases,
+        Some(name),
+        Audience::Database(name.to_string()),
+    );
 }
 
 async fn add_root(
@@ -557,6 +579,7 @@ async fn set_remap_suggestions(
             Ok::<_, ApiError>(())
         })?
         .ok_or_else(ApiError::not_found)??;
+    database_changed(&app, &name);
     app.audit_record(
         admin
             .record(&app, "database.change", &name)

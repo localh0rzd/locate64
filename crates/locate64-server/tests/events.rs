@@ -745,3 +745,333 @@ async fn a_stopped_update_sends_update_cancelled_and_no_index_updated() {
     let seen = limited.until("update_cancelled").await;
     assert!(!names(&seen).contains(&"update_detail"), "{seen:?}");
 }
+
+impl Harness {
+    /// Sends one Admin request and returns its status.
+    async fn admin_call(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> u16 {
+        let mut r = self
+            .http
+            .request(method, format!("{}{path}", self.base))
+            .bearer_auth(&self.admin);
+        if let Some(body) = body {
+            r = r.json(&body);
+        }
+        r.send().await.unwrap().status().as_u16()
+    }
+
+    /// The `config_changed` events of `sse` up to the `index_updated` of an
+    /// Update of `secret` (a marker the Admin's stream always carries).
+    async fn config_events(&self, sse: &mut Sse) -> Vec<Value> {
+        self.marker(sse)
+            .await
+            .into_iter()
+            .filter(|e| e.name == "config_changed")
+            .map(|e| e.data)
+            .collect()
+    }
+}
+
+fn root_json() -> Value {
+    serde_json::json!({"scan_path": std::env::temp_dir(), "published_path": "/x"})
+}
+
+#[tokio::test]
+async fn each_kind_of_change_sends_one_config_changed_with_its_part() {
+    use reqwest::Method as M;
+    let h = harness(EventSettings::default()).await;
+    let mut sse = h.subscribe(&h.admin, None).await;
+    let db = serde_json::json!({"name": "extra", "roots": [root_json()]});
+    let rule = serde_json::json!({"database": "main", "effect": "allow", "permission": "metadata"});
+    let link = serde_json::json!({"links": [{"prefix": "/r", "url": "http://x/{path}"}]});
+    let cases: Vec<(M, &str, Option<Value>, u16, &str, Option<&str>)> = vec![
+        (
+            M::POST,
+            "/api/v1/admin/databases",
+            Some(db.clone()),
+            201,
+            "databases",
+            Some("extra"),
+        ),
+        (
+            M::PUT,
+            "/api/v1/admin/databases/extra",
+            Some(db.clone()),
+            200,
+            "databases",
+            Some("extra"),
+        ),
+        (
+            M::POST,
+            "/api/v1/admin/databases/extra/roots",
+            Some(serde_json::json!({"scan_path": "/usr", "published_path": "/y"})),
+            201,
+            "databases",
+            Some("extra"),
+        ),
+        (
+            M::DELETE,
+            "/api/v1/admin/databases/extra/roots/1",
+            None,
+            200,
+            "databases",
+            Some("extra"),
+        ),
+        (
+            M::PUT,
+            "/api/v1/admin/databases/extra/remap-suggestions",
+            Some(serde_json::json!({"rules": []})),
+            200,
+            "databases",
+            Some("extra"),
+        ),
+        (
+            M::DELETE,
+            "/api/v1/admin/databases/extra",
+            None,
+            204,
+            "databases",
+            Some("extra"),
+        ),
+        (
+            M::POST,
+            "/api/v1/users",
+            Some(serde_json::json!({"name": "new", "password": "pw"})),
+            201,
+            "users",
+            None,
+        ),
+        (
+            M::PATCH,
+            "/api/v1/users/new",
+            Some(serde_json::json!({"disabled": true})),
+            200,
+            "users",
+            None,
+        ),
+        (
+            M::POST,
+            "/api/v1/users/new/rules",
+            Some(rule.clone()),
+            201,
+            "access",
+            None,
+        ),
+        (
+            M::POST,
+            "/api/v1/guest/rules",
+            Some(rule.clone()),
+            201,
+            "access",
+            None,
+        ),
+        (M::DELETE, "/api/v1/users/new", None, 204, "users", None),
+        (
+            M::PUT,
+            "/api/v1/admin/web-links",
+            Some(link.clone()),
+            200,
+            "web_links",
+            None,
+        ),
+        (
+            M::PUT,
+            "/api/v1/admin/settings/guest-access",
+            Some(serde_json::json!({"enabled": true})),
+            200,
+            "settings",
+            None,
+        ),
+        (
+            M::PUT,
+            "/api/v1/admin/exclude",
+            Some(serde_json::json!({"patterns": ["*.tmp"]})),
+            200,
+            "settings",
+            None,
+        ),
+    ];
+    for (method, path, body, status, part, database) in cases {
+        assert_eq!(
+            h.admin_call(method.clone(), path, body).await,
+            status,
+            "{method} {path}"
+        );
+        let got = h.config_events(&mut sse).await;
+        let parts: Vec<&str> = got.iter().map(|d| d["part"].as_str().unwrap()).collect();
+        assert!(parts.contains(&part), "{method} {path}: {got:?}");
+        let mine: Vec<_> = got.iter().filter(|d| d["part"] == part).collect();
+        assert_eq!(mine.len(), 1, "{method} {path}: {got:?}");
+        assert_eq!(
+            mine[0].get("database").and_then(Value::as_str),
+            database,
+            "{method} {path}"
+        );
+    }
+}
+
+impl Harness {
+    async fn call_json(
+        &self,
+        token: &str,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let mut r = self
+            .http
+            .request(method, format!("{}{path}", self.base))
+            .bearer_auth(token);
+        if let Some(body) = body {
+            r = r.json(&body);
+        }
+        let r = r.send().await.unwrap();
+        let status = r.status().as_u16();
+        (status, r.json().await.unwrap_or(Value::Null))
+    }
+}
+
+#[tokio::test]
+async fn rule_and_root_replacements_and_own_web_links_send_their_part() {
+    use reqwest::Method as M;
+    let h = harness(EventSettings::default()).await;
+    let mut admin = h.subscribe(&h.admin, None).await;
+    let mut kid = h.subscribe(&h.kid, None).await;
+    let rule = serde_json::json!({"database": "main", "effect": "allow", "permission": "metadata"});
+    let (status, created) = h
+        .call_json(
+            &h.admin,
+            M::POST,
+            "/api/v1/users/limited/rules",
+            Some(rule.clone()),
+        )
+        .await;
+    assert_eq!(status, 201);
+    let id = created["id"].as_u64().expect("rule id");
+    h.config_events(&mut admin).await;
+    for (method, body, want) in [(M::PUT, Some(rule), 200), (M::DELETE, None, 204)] {
+        let path = format!("/api/v1/users/limited/rules/{id}");
+        assert_eq!(
+            h.call_json(&h.admin, method.clone(), &path, body).await.0,
+            want
+        );
+        let got = h.config_events(&mut admin).await;
+        let access: Vec<_> = got.iter().filter(|d| d["part"] == "access").collect();
+        assert_eq!(access.len(), 1, "{method}: {got:?}");
+    }
+    // a root of an existing Database is replaced
+    let root = serde_json::json!({"scan_path": "/usr", "published_path": "/y"});
+    assert_eq!(
+        h.admin_call(M::PUT, "/api/v1/admin/databases/main/roots/0", Some(root))
+            .await,
+        200
+    );
+    let got = h.config_events(&mut admin).await;
+    let dbs: Vec<_> = got.iter().filter(|d| d["part"] == "databases").collect();
+    assert_eq!(dbs.len(), 1, "{got:?}");
+    assert_eq!(dbs[0]["database"], "main");
+    // kid's own links reach kid's streams only
+    let link = serde_json::json!({"links": [{"prefix": "/r", "url": "http://x/{path}"}]});
+    assert_eq!(
+        h.call_json(&h.kid, M::PUT, "/api/v1/web-links/own", Some(link))
+            .await
+            .0,
+        200
+    );
+    // (kid saw the root change of `main` first)
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        if seen
+            .last()
+            .is_some_and(|d: &Value| d["part"] == "web_links")
+        {
+            break;
+        }
+        let events = kid.until("config_changed").await;
+        seen.push(events.last().expect("an event").data.clone());
+    }
+    assert_eq!(seen.last().unwrap()["part"], "web_links", "{seen:?}");
+    let got = h.config_events(&mut admin).await;
+    assert!(
+        got.iter().all(|d| d["part"] != "web_links"),
+        "another User's own links are private: {got:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_user_gets_config_changed_only_for_what_they_can_see() {
+    let h = harness(EventSettings::default()).await;
+    let mut kid = h.subscribe(&h.kid, None).await;
+    let new = |name: &str| serde_json::json!({"name": name, "roots": [root_json()]});
+    // kid has no rule on `extra`; the Admin's changes to users stay private
+    assert_eq!(
+        h.admin_call(
+            reqwest::Method::POST,
+            "/api/v1/admin/databases",
+            Some(new("extra"))
+        )
+        .await,
+        201
+    );
+    assert_eq!(
+        h.admin_call(
+            reqwest::Method::POST,
+            "/api/v1/users",
+            Some(serde_json::json!({"name": "n", "password": "pw"}))
+        )
+        .await,
+        201
+    );
+    // a rule on `extra` makes it visible to kid: databases + access reach kid
+    let rule =
+        serde_json::json!({"database": "extra", "effect": "allow", "permission": "metadata"});
+    assert_eq!(
+        h.admin_call(reqwest::Method::POST, "/api/v1/users/kid/rules", Some(rule))
+            .await,
+        201
+    );
+    h.update("main").await;
+    let seen: Vec<Value> = kid
+        .until("index_updated")
+        .await
+        .into_iter()
+        .filter(|e| e.name == "config_changed")
+        .map(|e| e.data)
+        .collect();
+    let parts: Vec<&str> = seen.iter().map(|d| d["part"].as_str().unwrap()).collect();
+    assert_eq!(parts, ["access", "databases"], "{seen:?}");
+    assert!(
+        seen.iter()
+            .all(|d| d.get("database").is_none_or(|v| v == "extra"))
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_database_tells_those_who_could_see_it_and_nobody_else() {
+    let h = harness(EventSettings::default()).await;
+    let mut kid = h.subscribe(&h.kid, None).await;
+    let mut limited = h.subscribe(&h.limited, None).await;
+    assert_eq!(
+        h.admin_call(
+            reqwest::Method::DELETE,
+            "/api/v1/admin/databases/secret",
+            None
+        )
+        .await,
+        204
+    );
+    assert_eq!(
+        h.admin_call(
+            reqwest::Method::DELETE,
+            "/api/v1/admin/databases/main",
+            None
+        )
+        .await,
+        204
+    );
+    // kid saw `main` only
+    let seen = kid.until("config_changed").await;
+    assert_eq!(seen.last().unwrap().data["database"], "main");
+    let seen = limited.until("config_changed").await;
+    assert_eq!(seen.last().unwrap().data["database"], "main");
+    assert!(kid.event(Duration::from_millis(300)).await.is_none());
+}

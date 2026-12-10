@@ -6,6 +6,7 @@ use crate::audit::AuditRecord;
 use crate::auth::{AuthUser, Principal, Viewer};
 use crate::definitions::check_web_links;
 use crate::error::ApiError;
+use crate::events::{Audience, ConfigPart};
 use crate::store::StoredWebLink;
 use axum::extract::State;
 use axum::routing::{get, put};
@@ -119,6 +120,14 @@ fn replace_list(
     let checked =
         check_web_links(links).map_err(|e| ApiError::invalid_fields("invalid_web_links", e))?;
     app.store.replace_web_links(owner, &checked)?;
+    app.config_changed(
+        ConfigPart::WebLinks,
+        None,
+        match owner {
+            Some(owner) => Audience::Owners(std::iter::once(owner.to_string()).collect()),
+            None => Audience::Everyone,
+        },
+    );
     app.audit_record(record.detail(format!("{} links", checked.len())));
     Ok(checked)
 }

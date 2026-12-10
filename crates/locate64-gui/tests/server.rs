@@ -233,14 +233,49 @@ fn discovery_makes_one_server_source_per_visible_database() {
     assert_eq!(sources.len(), 2);
     assert_eq!(
         sources[0],
-        locate64_core::search_window::Source::server(
-            server_source_id(URL, "media").as_str(),
-            URL,
-            "media"
-        )
+        Source::server(server_source_id(URL, "media").as_str(), URL, "media")
     );
     assert_eq!(fake.seen()[0].timeout, std::time::Duration::from_secs(5));
     assert_eq!(fake.seen()[0].token, "tok123");
+}
+
+#[test]
+fn refreshing_the_databases_adds_and_removes_sources() {
+    let fake = FakeServer::default();
+    fake.on(
+        Method::Get,
+        "/api/v1/databases",
+        databases(&["media", "docs"]),
+    );
+    let s = searcher(&fake);
+    fake.script.lock().unwrap().clear();
+    fake.on(
+        Method::Get,
+        "/api/v1/databases",
+        databases(&["docs", "new"]),
+    );
+
+    let (guest, listed) = s.refresh_databases(URL).expect("a list");
+    assert!(!guest);
+
+    let names: Vec<&str> = listed.iter().map(|d| d.display_name.as_str()).collect();
+    assert_eq!(names, ["docs", "new"]);
+    assert_eq!(listed[1].id, server_source_id(URL, "new"));
+    assert_eq!(
+        s.sources(),
+        [
+            Source::server(server_source_id(URL, "docs").as_str(), URL, "docs"),
+            Source::server(server_source_id(URL, "new").as_str(), URL, "new"),
+        ]
+    );
+    assert!(s.content(&server_source_id(URL, "new")).is_some());
+    assert!(s.content(&server_source_id(URL, "media")).is_none());
+
+    // a Server that does not answer leaves the Sources as they were
+    fake.script.lock().unwrap().clear();
+    assert!(s.refresh_databases(URL).is_none());
+    assert_eq!(s.sources().len(), 2);
+    assert!(s.refresh_databases("http://other").is_none());
 }
 
 #[test]

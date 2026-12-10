@@ -115,6 +115,7 @@ export class Host extends ModelRunner<ModelCommand> {
   private contentPermission: boolean;
   private refreshing = false;
   private refreshAgain = false;
+  private announceAgain = false;
   private opened: { guest: boolean; username: string | null | undefined } = { guest: false, username: undefined };
   private opens = 0;
   // An explicit sign-out is under way: a session check answered as the Guest must not boot the Guest over the sign-in page.
@@ -275,6 +276,7 @@ export class Host extends ModelRunner<ModelCommand> {
         }
         const now = this.deps.now();
         this.oneEnd(() => {
+          if (name === "config_changed" && (data as { part?: unknown } | null)?.part === "databases") void this.refreshDatabaseList(true);
           this.deps.onServerEvent?.(name, data, now);
           const event = modelEventFor(name, data, now);
           if (event) this.send(event);
@@ -343,7 +345,7 @@ export class Host extends ModelRunner<ModelCommand> {
     const guest = who.guest === true;
     const username = guest ? null : (who.username ?? null);
     const same = guest === this.opened.guest && (this.opened.username === undefined || username === this.opened.username);
-    if (same && !this.signingOut) void this.refreshContentPermission();
+    if (same && !this.signingOut) void this.refreshDatabaseList();
     if (same || this.signingOut) return true; // the sign-out may have begun while the answer was under way
     this.close();
     (this.deps.onSessionChanged ?? this.deps.onSignedOut)();
@@ -351,34 +353,48 @@ export class Host extends ModelRunner<ModelCommand> {
   }
 
   /**
-   * Re-reads the Databases list and tells the model when the `content` Permission differs, over the window's own Sources.
+   * Re-reads the Databases list: tells the model the whole list when `announce` (the Server said the Databases changed), and
+   * the `content` Permission when it differs, over the window's own Sources.
    * Overlapping checks share one read; a check that arrives during it brings exactly one more read after it, so the last
    * answer is the latest. A failed read or a late answer changes nothing.
    */
-  private async refreshContentPermission(): Promise<void> {
+  private async refreshDatabaseList(announce = false): Promise<void> {
     if (this.refreshing) {
       this.refreshAgain = true;
+      this.announceAgain ||= announce;
       return;
     }
     this.refreshing = true;
     try {
       do {
         this.refreshAgain = false;
-        await this.readContentPermission();
+        const say = announce || this.announceAgain;
+        announce = false;
+        this.announceAgain = false;
+        await this.readDatabaseList(say);
       } while (this.refreshAgain && !this.closed);
     } finally {
       this.refreshing = false;
     }
   }
 
-  private async readContentPermission(): Promise<void> {
+  private async readDatabaseList(announce = false): Promise<void> {
     try {
       const response = await this.deps.fetch(apiUrl(this.deps.base, "api/v1/databases"), { credentials: "same-origin" });
       if (!response.ok) return;
       const list = (await response.json()) as { name?: string; content?: boolean }[];
       if (this.closed || !Array.isArray(list)) return;
       const own = this.deps.databases;
-      const held = contentPermissionOf(own ? list.filter((d) => own.includes(d.name ?? "")) : list);
+      const mine = own ? list.filter((d) => own.includes(d.name ?? "")) : list;
+      if (announce) {
+        const databases = mine
+          .filter((d): d is { name: string; content?: boolean } => typeof d.name === "string")
+          .map((d) => ({ id: d.name, display_name: d.name }));
+        this.send({
+          ServerDatabasesChanged: { server: serverKey(this.deps.base), guest: this.opened.guest, databases },
+        });
+      }
+      const held = contentPermissionOf(mine);
       if (held === this.contentPermission) return;
       this.contentPermission = held;
       this.send({ ContentPermissionChanged: held });

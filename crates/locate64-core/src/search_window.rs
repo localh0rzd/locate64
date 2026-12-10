@@ -180,6 +180,16 @@ impl Source {
     }
 }
 
+/// A Database of a Server as the host lists it (see
+/// [`SearchWindowEvent::ServerDatabasesChanged`]).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ListedDatabase {
+    /// The Source's id.
+    pub id: SourceId,
+    /// The Database's name, as the sidebar shows it.
+    pub display_name: String,
+}
+
 /// Platform inputs.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(default)]
@@ -1099,6 +1109,20 @@ pub enum SearchWindowEvent {
         /// Whether the User is its Admin.
         admin: bool,
     },
+    /// The Databases the viewer sees on a Server changed (SSE `config_changed`,
+    /// part `databases`, then the host read the list again): `databases` is
+    /// the whole list now, in the Server's order. A Database that is gone
+    /// leaves the sidebar with its Hits and its running search; a new one
+    /// joins checked, and is searched at once while a search shows. Sources of
+    /// other Servers, and the state of the ones that stay, are untouched.
+    ServerDatabasesChanged {
+        /// The Server's name, as in [`Source::server`].
+        server: String,
+        /// Whether the connection is the Guest's (no account on the Server).
+        guest: bool,
+        /// Every Database the viewer sees on it.
+        databases: Vec<ListedDatabase>,
+    },
     /// "Index updated" arrived for a Source's Database: refresh its Hits.
     IndexUpdated {
         /// The Source.
@@ -1912,6 +1936,42 @@ struct SourceState {
 }
 
 impl SourceState {
+    /// A checked Source with nothing searched yet.
+    fn new(source: Source) -> SourceState {
+        SourceState {
+            column_name: source.column_name().into(),
+            update: UpdateControl::new(match source.kind {
+                SourceKind::Local => UpdateAccess::Local,
+                SourceKind::Server => UpdateAccess::ServerUser,
+            }),
+            source,
+            checked: true,
+            hits: Vec::new(),
+            total: 0,
+            capped: false,
+            elapsed: None,
+            in_flight_generation: None,
+            local_in_flight: false,
+            engine_busy_elsewhere: false,
+            held_path: SearchPath::Local,
+            searched_for_generation: None,
+            abandoned_local: None,
+            health: SourceHealth::Reachable,
+            storage_problem: None,
+            last_synced_age_secs: None,
+            sync_progress: None,
+            local_sync: web::LocalSync::default(),
+            export_size: None,
+            refresh_pending: false,
+            streaming: false,
+            streamed: false,
+            incomplete: false,
+            narrow: NarrowState::default(),
+            rate_limited: None,
+            unauthorized: false,
+        }
+    }
+
     fn clear_result(&mut self) {
         self.rate_limited = None;
         self.unauthorized = false;
@@ -2292,41 +2352,7 @@ impl SearchWindow {
         let phone = platform.phone;
         let history_limit = platform.history_limit.map_or(HISTORY_LIMIT, |n| n as usize);
         let mut window = SearchWindow {
-            sources: sources
-                .into_iter()
-                .map(|source| SourceState {
-                    column_name: source.column_name().into(),
-                    update: UpdateControl::new(match source.kind {
-                        SourceKind::Local => UpdateAccess::Local,
-                        SourceKind::Server => UpdateAccess::ServerUser,
-                    }),
-                    source,
-                    checked: true,
-                    hits: Vec::new(),
-                    total: 0,
-                    capped: false,
-                    elapsed: None,
-                    in_flight_generation: None,
-                    local_in_flight: false,
-                    engine_busy_elsewhere: false,
-                    held_path: SearchPath::Local,
-                    searched_for_generation: None,
-                    abandoned_local: None,
-                    health: SourceHealth::Reachable,
-                    storage_problem: None,
-                    last_synced_age_secs: None,
-                    sync_progress: None,
-                    local_sync: web::LocalSync::default(),
-                    export_size: None,
-                    refresh_pending: false,
-                    streaming: false,
-                    streamed: false,
-                    incomplete: false,
-                    narrow: NarrowState::default(),
-                    rate_limited: None,
-                    unauthorized: false,
-                })
-                .collect(),
+            sources: sources.into_iter().map(SourceState::new).collect(),
             query: String::new(),
             parsed: Query::parse("").expect("the empty Query parses"),
             typed: String::new(),
@@ -2973,11 +2999,7 @@ impl SearchWindow {
                         self.new_above = 0;
                         self.prune_selection();
                     } else if !was_checked {
-                        self.search_source_if_started(pos);
-                        let is_server = self.sources[pos].search_path() == SearchPath::Server;
-                        if is_server && !self.is_start_panel() && !self.server_started {
-                            self.schedule_server_pause();
-                        }
+                        self.start_checked_source(pos);
                     }
                 }
             }
@@ -3193,6 +3215,13 @@ impl SearchWindow {
                         s.update.set_access(access);
                     }
                 }
+            }
+            SearchWindowEvent::ServerDatabasesChanged {
+                server,
+                guest,
+                databases,
+            } => {
+                self.server_databases_changed(&server, guest, databases);
             }
             SearchWindowEvent::IndexUpdated { source } => {
                 if let Some(pos) = self.position_of(&source) {
@@ -4820,6 +4849,76 @@ impl SearchWindow {
             .iter()
             .enumerate()
             .filter(move |(_, s)| s.search_path() == path && s.checked)
+    }
+
+    /// The Databases of `server` are now `databases` (in the Server's order).
+    fn server_databases_changed(
+        &mut self,
+        server: &str,
+        guest: bool,
+        databases: Vec<ListedDatabase>,
+    ) {
+        let of_server = |s: &SourceState| s.source.server.as_deref() == Some(server);
+        // gone ones: stop their searches, drop their Hits, remove them
+        let gone: Vec<usize> = (0..self.sources.len())
+            .rev()
+            .filter(|&pos| {
+                of_server(&self.sources[pos])
+                    && !databases
+                        .iter()
+                        .any(|d| d.id == self.sources[pos].source.id)
+            })
+            .collect();
+        for pos in gone {
+            self.abandon_search(pos, true);
+            self.sources.remove(pos);
+            self.hits_revision += 1;
+        }
+        // the Server's Sources, in its order, take the place of its first one
+        let first = self.sources.iter().position(of_server);
+        let (mut kept, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.sources)
+            .into_iter()
+            .partition(|s| of_server(s));
+        let admin = self.admin_servers.contains(server);
+        let mut ordered = Vec::new();
+        let mut added = Vec::new();
+        for d in databases {
+            match kept.iter().position(|s| s.source.id == d.id) {
+                Some(i) => ordered.push(kept.remove(i)),
+                None => {
+                    let mut source = Source::server(d.id.as_str(), server, d.display_name);
+                    source.guest = guest;
+                    let mut state = SourceState::new(source);
+                    if admin && !guest {
+                        state.update.set_access(UpdateAccess::ServerAdmin);
+                    }
+                    added.push(state.source.id.clone());
+                    ordered.push(state);
+                }
+            }
+        }
+        let at = first.unwrap_or(rest.len()).min(rest.len());
+        let mut sources = rest;
+        sources.splice(at..at, ordered);
+        self.sources = sources;
+        self.hits_revision += 1;
+        for id in added {
+            if let Some(pos) = self.position_of(&id) {
+                self.start_checked_source(pos);
+            }
+        }
+        // selected Hits of removed Databases are dropped
+        self.prune_selection();
+    }
+
+    /// A Source that is checked now joins the search that shows, and a
+    /// Server one waits for the Server pause when none has elapsed yet.
+    fn start_checked_source(&mut self, pos: usize) {
+        self.search_source_if_started(pos);
+        let is_server = self.sources[pos].search_path() == SearchPath::Server;
+        if is_server && !self.is_start_panel() && !self.server_started {
+            self.schedule_server_pause();
+        }
     }
 
     fn position_of(&self, id: &SourceId) -> Option<usize> {

@@ -3,6 +3,7 @@ import { Host, type HostDeps } from "../src/lib/host";
 import { LocalState } from "../src/lib/storage";
 import { locateLink, percentEncode } from "../src/lib/links";
 import { modelEventFor, settingsEventFor } from "../src/lib/server-events";
+import { serverKey } from "../src/lib/base";
 
 const BASE = "https://h.example/locate64/";
 
@@ -441,6 +442,74 @@ describe("Host robustness", () => {
     expect(onResync).toHaveBeenCalledWith("");
   });
 
+  describe("config_changed", () => {
+    function listing(names: string[], guest = false) {
+      const listeners = new Map<string, (e: { data: string }) => void>();
+      const urls: string[] = [];
+      const onServerEvent = vi.fn();
+      const t = setup(undefined, {
+        onServerEvent,
+        fetch: (async (url: string) => {
+          urls.push(url);
+          const body = url.endsWith("api/v1/databases") ? names.map((name) => ({ name, content: true })) : [];
+          return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+        }) as unknown as typeof fetch,
+        eventSource: () => ({ addEventListener: (n, l) => void listeners.set(n, l), close: () => {} }),
+      });
+      t.host.start({ admin: false, guest });
+      return { t, listeners, urls, onServerEvent };
+    }
+
+    it("lists the Databases again and tells the model the new list", async () => {
+      const { t, listeners, urls } = listing(["media", "photos"]);
+      urls.length = 0;
+      listeners.get("config_changed")!({ data: JSON.stringify({ part: "databases", database: "photos" }) });
+      await flush();
+      expect(urls).toEqual([`${BASE}api/v1/databases`]);
+      expect(t.model.events).toContainEqual({
+        ServerDatabasesChanged: {
+          server: serverKey(BASE),
+          guest: false,
+          databases: [
+            { id: "media", display_name: "media" },
+            { id: "photos", display_name: "photos" },
+          ],
+        },
+      });
+    });
+
+    it("says the list is the Guest's when the window is", async () => {
+      const { t, listeners } = listing(["media"], true);
+      listeners.get("config_changed")!({ data: JSON.stringify({ part: "databases" }) });
+      await flush();
+      expect(t.model.events).toContainEqual({
+        ServerDatabasesChanged: { server: serverKey(BASE), guest: true, databases: [{ id: "media", display_name: "media" }] },
+      });
+    });
+
+    it("leaves the Databases alone for the other parts, and passes every change on", async () => {
+      const { t, listeners, urls, onServerEvent } = listing(["media"]);
+      urls.length = 0;
+      listeners.get("config_changed")!({ data: JSON.stringify({ part: "users" }) });
+      await flush();
+      expect(urls).toEqual([]);
+      expect(t.model.events.some((e) => typeof e === "object" && "ServerDatabasesChanged" in e)).toBe(false);
+      expect(onServerEvent).toHaveBeenCalledWith("config_changed", { part: "users" }, 1_700_000_000);
+    });
+
+    it("keeps the list it has when the read fails", async () => {
+      const listeners = new Map<string, (e: { data: string }) => void>();
+      const t = setup(undefined, {
+        fetch: (async () => new Response("", { status: 500 })) as unknown as typeof fetch,
+        eventSource: () => ({ addEventListener: (n, l) => void listeners.set(n, l), close: () => {} }),
+      });
+      t.host.start({ admin: false });
+      listeners.get("config_changed")!({ data: JSON.stringify({ part: "databases" }) });
+      await flush();
+      expect(t.model.events.some((e) => typeof e === "object" && "ServerDatabasesChanged" in e)).toBe(false);
+    });
+  });
+
   function refusedStream(overrides: Partial<HostDeps> = {}) {
     const streams: Map<string, (e: { data: string }) => void>[] = [];
     const t = setup(undefined, {
@@ -752,6 +821,19 @@ describe("modelEventFor", () => {
     });
     expect(settingsEventFor("update_progress", { database: "m", phase: "writing" }, S, 7)).toBeNull();
     expect(settingsEventFor("index_updated", { database: "m" }, S, 7)).toBeNull();
+  });
+
+  it("maps config_changed to the Settings model, for each part", () => {
+    const S = "https://h.example/locate64";
+    const parts = { databases: "Databases", users: "Users", access: "Access", web_links: "WebLinks", settings: "Settings" };
+    for (const [wire, part] of Object.entries(parts)) {
+      expect(settingsEventFor("config_changed", { part: wire }, S, 7)).toEqual({ ServerConfigChanged: { server: S, part, database: null } });
+    }
+    expect(settingsEventFor("config_changed", { part: "databases", database: "m" }, S, 7)).toEqual({
+      ServerConfigChanged: { server: S, part: "Databases", database: "m" },
+    });
+    expect(settingsEventFor("config_changed", { part: "nonsense" }, S, 7)).toBeNull();
+    expect(modelEventFor("config_changed", { part: "databases" }, 5)).toBeNull();
   });
 
   it("maps update progress and outcomes, and ignores resync", () => {

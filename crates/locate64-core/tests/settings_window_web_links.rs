@@ -584,3 +584,47 @@ fn the_commands_carry_the_servers_token_storage_and_pin() {
         links: vec![link("/a", "https://a.test/")],
     }));
 }
+
+#[test]
+fn a_change_of_the_web_links_loads_them_again_unless_edits_wait() {
+    let mut w = web(Viewer::User, false);
+    w.drain_commands();
+    w.send(Ev::WebLinksLoaded {
+        server: SRV.into(),
+        admin: vec![],
+        own: vec![link("/a", "https://f.test/a")],
+    });
+    w.send(Ev::ServerConfigChanged {
+        server: SRV.into(),
+        part: locate64_core::settings_window::ServerConfigPart::WebLinks,
+        database: None,
+    });
+    assert!(
+        w.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Cmd::LoadWebLinks { server, .. } if server == SRV))
+    );
+    w.send(Ev::WebLinksLoaded {
+        server: SRV.into(),
+        admin: vec![],
+        own: vec![link("/a", "https://f.test/a")],
+    });
+    // an unsaved edit is not thrown away
+    w.send(Ev::WebLinkAdded {
+        server: SRV.into(),
+        scope: locate64_core::settings_window::WebLinkScope::Own,
+        prefix: "/b".into(),
+        url: "https://f.test/b".into(),
+    });
+    w.drain_commands();
+    w.send(Ev::ServerConfigChanged {
+        server: SRV.into(),
+        part: locate64_core::settings_window::ServerConfigPart::WebLinks,
+        database: None,
+    });
+    assert!(
+        !w.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Cmd::LoadWebLinks { .. }))
+    );
+}

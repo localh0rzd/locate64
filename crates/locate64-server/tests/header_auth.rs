@@ -252,6 +252,31 @@ async fn unicode_user_names_work_including_auto_creation() {
 }
 
 #[tokio::test]
+async fn a_user_created_on_first_sign_in_tells_the_admin_their_users_changed() {
+    let h = harness(&["127.0.0.0/8"], true).await;
+    let mut stream = h
+        .get("/api/v1/events")
+        .bearer_auth(&h.admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream.status(), 200);
+    assert_eq!(h.whoami(Some("newbie")).await.status(), 200);
+    let mut seen = String::new();
+    let found = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(chunk) = stream.chunk().await.unwrap() {
+            seen.push_str(&String::from_utf8_lossy(&chunk));
+            if seen.contains("event: config_changed") && seen.contains(r#""part":"users""#) {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    assert_eq!(found, Ok(true), "{seen}");
+}
+
+#[tokio::test]
 async fn an_unknown_user_is_created_on_first_sign_in_when_allowed() {
     let h = harness(&["127.0.0.0/8"], true).await;
     assert_eq!(h.whoami(Some("newbie")).await.status(), 200);

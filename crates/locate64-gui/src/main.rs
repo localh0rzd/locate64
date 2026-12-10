@@ -862,7 +862,7 @@ fn start_update_service(
     config: &Config,
     config_path: &std::path::Path,
     data_dir: &std::path::Path,
-    servers: &ServerSearcher,
+    servers: &Arc<ServerSearcher>,
     searcher: Arc<LocalSearcher>,
     syncs: Arc<Vec<Arc<locate64_gui::sync_host::SyncService>>>,
 ) {
@@ -888,7 +888,9 @@ fn start_update_service(
         .into_iter()
         .map(|(url, token)| ServerLink { url, token })
         .collect();
-    let targets = servers.update_targets();
+    let for_sink = servers.clone();
+    // one refresh of the Databases at a time, so an older list never lands after a newer
+    let refreshing = Arc::new(std::sync::Mutex::new(()));
     let sink = Box::new(move |news: Vec<Announcement>| {
         // "Index updated" starts the sync of a Database marked to sync by itself
         for n in &news {
@@ -904,7 +906,40 @@ fn start_update_service(
                 searcher.reopen(&SourceId::new(database));
             }
         }
+        // A Server's Databases changed, or events were missed: its Sources
+        // are read again, off the stream's thread, and the sidebar gets the
+        // list as it is now.
+        for n in &news {
+            let server = match n {
+                Announcement::ConfigChanged {
+                    server,
+                    part: locate64_core::settings_window::ServerConfigPart::Databases,
+                    ..
+                }
+                | Announcement::Resync { server, .. } => server.clone(),
+                _ => continue,
+            };
+            let (servers, refreshing) = (for_sink.clone(), refreshing.clone());
+            std::thread::spawn(move || {
+                // held across the read, the Sources' change and the hand-over
+                let _one_at_a_time = refreshing.lock().unwrap();
+                if let Some((guest, databases)) = servers.refresh_databases(&server) {
+                    if let Some(service) = locate64_gui::update_host::service() {
+                        service.set_server_sources(servers.update_targets());
+                    }
+                    let server = locate64_core::normal_url(&server);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        dispatch(SearchWindowEvent::ServerDatabasesChanged {
+                            server,
+                            guest,
+                            databases,
+                        });
+                    });
+                }
+            });
+        }
         // a Server that answered: its Sources are reachable again
+        let targets = for_sink.update_targets();
         let health: Vec<_> = news.iter().map(|n| n.health_events(&targets)).collect();
         let _ = slint::invoke_from_event_loop(move || {
             // what the window shows now, before any of this renders it again

@@ -9,7 +9,8 @@ use crate::format::message_text;
 use crate::server::{CancelSignal, Method, Request, StreamReply, Transport, endpoint};
 use locate64_core::search_window::{SearchWindowEvent, SourceHealth, SourceId};
 use locate64_core::settings_window::{
-    PathError, SettingsWindowEvent, UpdateFailure, UpdateResult as SettingsUpdateResult,
+    PathError, ServerConfigPart, SettingsWindowEvent, UpdateFailure,
+    UpdateResult as SettingsUpdateResult,
 };
 use locate64_core::{
     ProgressReport, UPDATE_CANCELLED_EXIT, UpdateOutcome, UpdatePhase, UpdateProgress, open_index,
@@ -95,6 +96,13 @@ pub enum Announcement {
         server: String,
         database: String,
     },
+    /// The Server's configuration changed (SSE `config_changed`): `part` is
+    /// to be read again, whoever changed it.
+    ConfigChanged {
+        server: String,
+        part: ServerConfigPart,
+        database: Option<String>,
+    },
     /// The Server could not replay missed events: the Updates the host
     /// believed running are unknown now, and the status must be read again.
     Resync {
@@ -130,7 +138,7 @@ impl Announcement {
                 server: normal_url(server),
                 admin: *admin,
             }],
-            Announcement::Answered { .. } => Vec::new(),
+            Announcement::Answered { .. } | Announcement::ConfigChanged { .. } => Vec::new(),
             Announcement::IndexUpdated { server, database } => {
                 vec![SearchWindowEvent::IndexUpdated {
                     source: server_source_id(server, database),
@@ -188,11 +196,36 @@ impl Announcement {
             Announcement::Admin { .. }
             | Announcement::Answered { .. }
             | Announcement::IndexUpdated { .. } => Vec::new(),
+            Announcement::ConfigChanged {
+                server,
+                part,
+                database,
+            } => vec![SettingsWindowEvent::ServerConfigChanged {
+                server: normal_url(server),
+                part: *part,
+                database: database.clone(),
+            }],
+            // missed events may have changed anything: every part is read again
             Announcement::Resync { server, now, .. } => {
-                vec![SettingsWindowEvent::ServerUpdateProgressRequested {
+                let mut events = vec![SettingsWindowEvent::ServerUpdateProgressRequested {
                     server: server.clone(),
                     now: *now,
-                }]
+                }];
+                events.extend(
+                    [
+                        ServerConfigPart::Databases,
+                        ServerConfigPart::Users,
+                        ServerConfigPart::Access,
+                        ServerConfigPart::WebLinks,
+                        ServerConfigPart::Settings,
+                    ]
+                    .map(|part| SettingsWindowEvent::ServerConfigChanged {
+                        server: normal_url(server),
+                        part,
+                        database: None,
+                    }),
+                );
+                events
             }
         }
     }
@@ -965,6 +998,20 @@ fn index_updated_database(data: &str) -> Option<String> {
     Some(json["database"].as_str()?.to_string())
 }
 
+/// The part and Database named by the data of a `config_changed` event.
+fn config_changed_data(data: &str) -> Option<(ServerConfigPart, Option<String>)> {
+    let json: Value = serde_json::from_str(data).ok()?;
+    let part = match json["part"].as_str()? {
+        "databases" => ServerConfigPart::Databases,
+        "users" => ServerConfigPart::Users,
+        "access" => ServerConfigPart::Access,
+        "web_links" => ServerConfigPart::WebLinks,
+        "settings" => ServerConfigPart::Settings,
+        _ => return None,
+    };
+    Some((part, json["database"].as_str().map(str::to_string)))
+}
+
 /// Follows a Server's event stream, reconnecting after `pause` until
 /// `cancel` fires (with `Last-Event-ID`, so missed events are replayed), and
 /// hands everything the windows need to `sink`. Blocks.
@@ -1026,6 +1073,16 @@ pub fn watch_server_events(
                     });
                 }
             } else if let Some(data) = line.strip_prefix("data:")
+                && event == "config_changed"
+            {
+                if let Some((part, database)) = config_changed_data(data.trim()) {
+                    sink(Announcement::ConfigChanged {
+                        server: link.url.clone(),
+                        part,
+                        database,
+                    });
+                }
+            } else if let Some(data) = line.strip_prefix("data:")
                 && event == "index_updated"
             {
                 if let Some(database) = index_updated_database(data.trim()) {
@@ -1071,7 +1128,7 @@ pub struct UpdateService {
     transport: Arc<dyn Transport>,
     servers: Vec<ServerLink>,
     /// Each Server Source's Server and Database name.
-    server_sources: HashMap<SourceId, (String, String)>,
+    server_sources: Mutex<HashMap<SourceId, (String, String)>>,
     sink: NewsSink,
     cancel: CancelSignal,
     /// Set when the watcher should poll now, not when its sleep ends.
@@ -1107,7 +1164,7 @@ impl UpdateService {
             notices: Mutex::new(Notices::new(notifier)),
             transport,
             servers,
-            server_sources,
+            server_sources: Mutex::new(server_sources),
             sink,
             cancel: CancelSignal::default(),
             wake: Mutex::new(false),
@@ -1120,6 +1177,15 @@ impl UpdateService {
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> UpdateService {
         self.clock = clock;
         self
+    }
+
+    /// The Server Sources are these now (a Server's Databases changed).
+    pub fn set_server_sources(&self, sources: HashMap<SourceId, (String, String)>) {
+        *self.server_sources.lock().unwrap() = sources;
+    }
+
+    fn server_source(&self, source: &SourceId) -> Option<(String, String)> {
+        self.server_sources.lock().unwrap().get(source).cloned()
     }
 
     fn deliver(&self, news: Vec<Announcement>) {
@@ -1140,6 +1206,7 @@ impl UpdateService {
                     }
                     Announcement::Admin { .. }
                     | Announcement::Answered { .. }
+                    | Announcement::ConfigChanged { .. }
                     | Announcement::IndexUpdated { .. } => {}
                 }
             }
@@ -1184,7 +1251,7 @@ impl UpdateService {
     }
 
     fn source_call(&self, source: &SourceId, start: bool) {
-        let Some((server, database)) = self.server_sources.get(source) else {
+        let Some((server, database)) = self.server_source(source) else {
             if start {
                 self.start_local(source.as_str());
             } else {
@@ -1192,16 +1259,16 @@ impl UpdateService {
             }
             return;
         };
-        let Some(link) = self.link(server) else {
+        let Some(link) = self.link(&server) else {
             return;
         };
-        if let Err(problem) = server_update_call(self.transport.as_ref(), link, database, start)
+        if let Err(problem) = server_update_call(self.transport.as_ref(), link, &database, start)
             && start
         {
             let now = self.host.lock().unwrap().now();
             self.deliver_news(vec![UpdateNews {
-                server: Some(server.clone()),
-                database: database.clone(),
+                server: Some(server),
+                database,
                 kind: NewsKind::failed(Some(problem), now),
             }]);
         }
@@ -1210,10 +1277,9 @@ impl UpdateService {
     /// A model asked for a notification about `source`'s Update.
     pub fn notify_source(&self, source: &SourceId, server: Option<&str>, outcome: UpdateOutcome) {
         let database = self
-            .server_sources
-            .get(source)
-            .map_or(source.as_str(), |(_, d)| d.as_str());
-        self.notify(server, database, outcome);
+            .server_source(source)
+            .map_or_else(|| source.as_str().to_string(), |(_, d)| d);
+        self.notify(server, &database, outcome);
     }
 
     /// A model asked for a notification.
