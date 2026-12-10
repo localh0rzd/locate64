@@ -2,7 +2,8 @@
 //!
 //! The commit is `LOCATE64_COMMIT` when set (release builds and source trees
 //! without a `.git`), else `git rev-parse` of HEAD, else "unknown"; it is cut
-//! to 12 characters.
+//! to 12 characters, keeping a trailing `-dirty` (the container build wrapper
+//! adds it for an uncommitted tree).
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -62,7 +63,11 @@ fn main() {
             git(&dir, &["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".to_string())
         }
     };
-    let commit: String = commit.chars().take(12).collect();
+    let (sha, dirty) = match commit.strip_suffix("-dirty") {
+        Some(sha) => (sha, "-dirty"),
+        None => (commit.as_str(), ""),
+    };
+    let commit = format!("{}{dirty}", sha.chars().take(12).collect::<String>());
     let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
     println!(
         "cargo:rustc-env=LOCATE64_LONG_VERSION={} (commit {commit}, {target})",

@@ -1,7 +1,7 @@
 target/
 .git/
 .scratch/
-docs/
 web/node_modules/
 web/dist/
 web/src/lib/wasm/
+dist/

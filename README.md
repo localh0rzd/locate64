@@ -227,6 +227,43 @@ To build all three for release in the right order, run
 `scripts/build-release.sh`. `scripts/build-web.sh`, `scripts/build-server.sh`
 and `scripts/build-gui.sh` build one part each.
 
+### Building in a container
+
+If only Docker (or Podman) is installed, build in a container. Nothing is
+bind-mounted, so no `target/` appears in your checkout. The tool versions
+(Rust 1.100.0, Node 26, `wasm-bindgen`, zig) are pinned in the [Dockerfile](Dockerfile).
+
+```sh
+scripts/build-in-container.sh [--test] [--out DIR]     # Linux, macOS
+scripts/build-in-container.ps1 [-Test] [-Out DIR]      # Windows PowerShell
+```
+
+The binaries land in `dist/container/` (or the output folder): `locate64`, the
+CLI and Server for x86_64 Linux as a static musl binary with the web app
+embedded, and `locate64-gui`, the desktop app for x86_64 Linux linked against
+glibc 2.36 (Debian 12 / Ubuntu 24.04 or newer). `--test` / `-Test` first runs
+the tests, and exports nothing if one fails. The commit in `locate64 --version`
+is the short HEAD, with `-dirty` for uncommitted changes.
+
+The same builds by hand (`LOCATE64_COMMIT` is optional):
+
+```sh
+docker buildx build --platform linux/amd64 --build-arg LOCATE64_COMMIT=$(git rev-parse --short HEAD) \
+  --target artifacts --output type=local,dest=dist/container .
+docker buildx build --platform linux/amd64 --target test .   # fails if a test fails
+docker buildx build .                                        # the Server image (default target)
+```
+
+The `test` target runs `cargo test --workspace` under Xvfb (with
+`LOCATE64_REQUIRE_CLIPBOARD=1`), the core tests without default features and on
+`wasm32-wasip1`, and the web unit tests (vitest). It does not run the
+headless-browser web tests, fmt, clippy or the Windows-only tests. Not built:
+Windows binaries or the installer, the AppImage or tarball, aarch64.
+
+Cargo's target directories live in BuildKit cache mounts (`locate64-target-musl`,
+`locate64-target-gnu`, `locate64-target-test`), so a second build is incremental.
+To reclaim the space: `docker builder prune --filter type=exec.cachemount`.
+
 ### The web app
 
 The web app is not deployed on its own. It is a Svelte + WASM bundle that the

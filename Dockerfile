@@ -63,7 +63,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cd web && npm run build
 
-FROM --platform=$BUILDPLATFORM rust:1.100.0-bookworm AS build
+# build-base: the musl cross toolchain, the sources and the web bundle. `build`
+# compiles the Server image's binary on it; `build-musl` (the artifacts target)
+# compiles the exported one.
+FROM --platform=$BUILDPLATFORM rust:1.100.0-bookworm AS build-base
 ARG TARGETARCH
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3-pip \
@@ -76,6 +79,12 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 # web/dist (the built web app, see web/README.md) is embedded in the binary.
 COPY --from=web /src/web/dist ./web/dist
+
+FROM build-base AS build
+ARG TARGETARCH
+# The commit shown by `locate64 --version` (crates/locate64-cli/build.rs). The
+# build context has no .git, so pass it in; empty or absent behaves as before.
+ARG LOCATE64_COMMIT
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     case "$TARGETARCH" in \
@@ -86,6 +95,66 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && cargo zigbuild --release --locked -p locate64-cli --target "$triple" \
  && install -D "target/$triple/release/locate64" /out/locate64 \
  && mkdir /out-config
+
+# --- Container builds without a local toolchain (scripts/build-in-container.*) ---
+# Pick these only with --target; the last stage below stays the default.
+#   docker buildx build --platform linux/amd64 --target artifacts --output type=local,dest=dist/container .
+#   docker buildx build --platform linux/amd64 --target test .
+# Each has its own Cargo target cache, so the musl, glibc and test builds do not
+# overwrite one another (and the image build above keeps its own).
+
+# The static musl locate64 (x86_64), with its own target cache.
+FROM build-base AS build-musl
+ARG LOCATE64_COMMIT
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=locate64-target-musl,target=/src/target \
+    cargo zigbuild --release --locked -p locate64-cli --target x86_64-unknown-linux-musl \
+ && install -D target/x86_64-unknown-linux-musl/release/locate64 /out/locate64
+
+# locate64-gui against glibc 2.36 (bookworm). fontconfig, X11 and Wayland are
+# loaded at run time, so no -dev packages are needed.
+FROM rust:1.100.0-bookworm AS build-gui
+ARG LOCATE64_COMMIT
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=locate64-target-gnu,target=/src/target \
+    cargo build --release --locked -p locate64-gui \
+ && install -D target/release/locate64-gui /out/locate64-gui
+
+FROM scratch AS artifacts
+COPY --from=build-musl /out/locate64 /locate64
+COPY --from=build-gui /out/locate64-gui /locate64-gui
+
+# The test suites, on the `web` stage (Node, jq, wasm-bindgen, the built bundle,
+# node_modules). Not run here: the headless-browser web tests (no Chromium), fmt,
+# clippy and the Windows-only tests.
+FROM web AS test-run
+ARG LOCATE64_COMMIT
+RUN rustup target add wasm32-wasip1 \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends xvfb xauth \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --create-home --uid 1000 tester
+COPY . .
+RUN cd web && npm test
+# The cargo suites run as an ordinary user: `locate64 serve` as root drops to
+# `nobody`, which breaks the tests that start a Server on a temp directory.
+USER tester
+ENV CARGO_HOME=/home/tester/.cargo \
+    LOCATE64_REQUIRE_CLIPBOARD=1
+RUN --mount=type=cache,target=/home/tester/.cargo/registry,uid=1000 \
+    --mount=type=cache,id=locate64-target-test,target=/src/target,uid=1000 \
+    xvfb-run -a cargo test --workspace --locked -- --skip update_survives_its_stderr_reader_going_away \
+ && cargo test --locked -p locate64-core --no-default-features \
+ && cargo test --locked -p locate64-core --no-default-features --target wasm32-wasip1
+USER root
+RUN touch /passed
+
+# An empty image carrying a marker: building it proves the suites passed.
+FROM scratch AS test
+COPY --from=test-run /passed /passed
 
 # ffmpeg for the -ffmpeg variant (static codec libraries, dynamic glibc): one stage
 # per architecture, because a checksum is per file; the one for TARGETARCH is chosen below.

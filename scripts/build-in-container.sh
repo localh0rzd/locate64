@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Builds locate64 in a container, so the machine needs only Docker (or Podman
+# with buildx-compatible `docker`), no Rust, Node or C compiler. Writes, for
+# x86_64 Linux, the static musl `locate64` (CLI and Server, web app embedded)
+# and the glibc `locate64-gui` to the output folder.
+#
+#   scripts/build-in-container.sh [--test] [--out DIR]
+#
+#   --test     run the test suites first (the `test` target); export nothing
+#              if one fails
+#   --out DIR  output folder (default: dist/container/ at the repo root)
+#
+# The commit shown by `locate64 --version` is `git rev-parse --short HEAD`, with
+# `-dirty` appended when the working tree has uncommitted changes.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+root="$(pwd)"
+out="$root/dist/container"
+run_tests=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --test) run_tests=1 ;;
+    --out)
+      [ $# -ge 2 ] || { echo "build-in-container: --out needs a folder" >&2; exit 2; }
+      out="$2"; shift ;;
+    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    *) echo "build-in-container: unknown option: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+commit="unknown"
+if git rev-parse --git-dir >/dev/null 2>&1; then
+  commit="$(git rev-parse --short HEAD)"
+  if [ -n "$(git status --porcelain)" ]; then
+    commit="$commit-dirty"
+  fi
+fi
+echo "build-in-container: commit $commit"
+
+common=(--platform linux/amd64 --build-arg "LOCATE64_COMMIT=$commit")
+
+if [ "$run_tests" = 1 ]; then
+  docker buildx build "${common[@]}" --target test "$root"
+fi
+mkdir -p "$out"
+docker buildx build "${common[@]}" --target artifacts --output "type=local,dest=$out" "$root"
+echo "build-in-container: wrote $out"
