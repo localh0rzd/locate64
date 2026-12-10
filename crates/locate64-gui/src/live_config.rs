@@ -271,16 +271,16 @@ impl LiveConfig {
 
     fn read(&mut self, text: &str, os_language: Option<&str>) -> Changes {
         let mut changes = Changes::default();
-        if let Some(now) = databases_of(text) {
-            if now != self.databases {
-                self.databases = now.clone();
-                changes
-                    .events
-                    .push(SearchWindowEvent::LocalDatabasesChanged {
-                        databases: now.clone(),
-                    });
-                changes.local_databases = Some(now);
-            }
+        if let Some(now) = databases_of(text)
+            && now != self.databases
+        {
+            self.databases = now.clone();
+            changes
+                .events
+                .push(SearchWindowEvent::LocalDatabasesChanged {
+                    databases: now.clone(),
+                });
+            changes.local_databases = Some(now);
         }
         if let Some(now) = synced_of(text) {
             for (server, marks) in &now {

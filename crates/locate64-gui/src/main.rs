@@ -263,9 +263,21 @@ fn apply_effects(ui: &MainWindow, fx: Effects) {
                         ui.get_list_abs_y() + ui.get_list_content_y() + (row + 1.0) * ROW_HEIGHT_PX;
                     (ui.get_list_abs_x() + 24.0, y.max(ui.get_list_abs_y()))
                 });
-            ui.set_ctx_x(x);
-            ui.set_ctx_y(y);
-            ui.invoke_show_context();
+            // Not now: Slint closes a menu after its item's event, and this can be that event
+            // (an action that opens a menu again). Like `open_menu_bar_later`.
+            let ui = ui.as_weak();
+            locate64_gui::input::defer_to_next_turn(move || {
+                let wanted = APP.with(|app| {
+                    app.borrow()
+                        .as_ref()
+                        .is_some_and(|a| a.context_menu.is_open())
+                });
+                if let (Some(ui), true) = (ui.upgrade(), wanted) {
+                    ui.set_ctx_x(x);
+                    ui.set_ctx_y(y);
+                    ui.invoke_show_context();
+                }
+            });
         }
         MenuChange::Close => ui.invoke_close_context(),
         MenuChange::None => {}
@@ -736,8 +748,10 @@ fn shell_menu_position(ui: &MainWindow, extended: bool) -> (f32, f32) {
         })
         .unwrap_or(0);
         (
-            ui.get_ctx_x() + ui.get_ctx_width(),
-            ui.get_ctx_y() + ui.get_ctx_padding() + ui.get_ctx_item_height() * item as f32,
+            ui.get_ctx_x() + ui.get_ctx_estimate_width(),
+            ui.get_ctx_y()
+                + ui.get_ctx_estimate_padding()
+                + ui.get_ctx_estimate_item_height() * item as f32,
         )
     })
 }
@@ -1255,7 +1269,7 @@ fn start_update_service(
         data_dir.to_path_buf(),
         Box::new(std::time::SystemTime::now),
     );
-    let links = update_links(&servers);
+    let links = update_links(servers);
     let for_sink = servers.clone();
     let sink = Box::new(move |news: Vec<Announcement>| {
         // "Index updated" starts the sync of a Database marked to sync by itself

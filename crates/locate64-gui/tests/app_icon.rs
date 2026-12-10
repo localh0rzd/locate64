@@ -94,7 +94,7 @@ fn resources(res: &[u8]) -> Vec<(u16, u16, Vec<u8>)> {
         } else {
             assert_eq!((header, kind, name), (32, 0, 0), "the first entry is the empty one");
         }
-        at += (header + size + 3) / 4 * 4;
+        at += (header + size).div_ceil(4) * 4;
     }
     out
 }

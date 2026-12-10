@@ -821,7 +821,8 @@ mod coordinator {
     #[test]
     fn a_sync_still_running_when_its_database_is_unmarked_leaves_nothing_searched_or_shown() {
         let f = Fixture::new();
-        let held: Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>> = Arc::default();
+        type Held = Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>;
+        let held: Held = Arc::default();
         let queue = held.clone();
         let events = f.events.clone();
         let service = SyncService::new(

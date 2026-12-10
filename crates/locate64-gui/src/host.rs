@@ -9,12 +9,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
+/// One local Database: its Source and its open Index.
+type LocalDatabase = (SourceId, Arc<RwLock<Arc<Databases>>>);
+
 /// Searches the local Databases of a Config, one Source per Database.
 pub struct LocalSearcher {
     data_dir: PathBuf,
     /// Each Database's open Index; swapped by [`LocalSearcher::reopen`], the list
     /// by [`LocalSearcher::set_databases`].
-    databases: RwLock<Vec<(SourceId, Arc<RwLock<Arc<Databases>>>)>>,
+    databases: RwLock<Vec<LocalDatabase>>,
     /// The Synced indexes of Server Sources, searched when the Server's own
     /// search is not (the model falls back to them while it is unreachable).
     synced: RwLock<HashMap<SourceId, Arc<Databases>>>,

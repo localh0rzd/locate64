@@ -1,5 +1,6 @@
-//! The repeated items of the main window's popups forward their event, then close the popup
-//! (search-window/22). Runs the real `main.slint` on Slint's software renderer, without a display.
+//! The main window's menus: the Hit right-click menu and the button-opened menus are Slint `Menu`s
+//! (`ContextMenuArea`); an item forwards its event and Slint closes the menu. Runs the real
+//! `main.slint` on Slint's software renderer, without a display.
 
 #[allow(dead_code, clippy::all, unused_qualifications)]
 mod ui {
@@ -43,7 +44,11 @@ fn advance(ms: u64) {
 
 fn main_window() -> MainWindow {
     // The platform is per thread; every test runs on its own thread.
-    slint::platform::set_platform(Box::new(Headless)).unwrap();
+    // A test can build a second window (to measure a menu in).
+    match slint::platform::set_platform(Box::new(Headless)) {
+        Ok(()) | Err(slint::platform::SetPlatformError::AlreadySet) => {}
+        Err(e) => panic!("platform: {e}"),
+    }
     let ui = MainWindow::new().unwrap();
     ui.window().set_size(PhysicalSize::new(1200, 750));
     ui.show().unwrap();
@@ -56,6 +61,14 @@ fn click(ui: &MainWindow, x: f32, y: f32) {
     });
     press(ui, x, y);
     release(ui, x, y);
+}
+
+fn key(ui: &MainWindow, key: slint::platform::Key) {
+    let t = SharedString::from(key);
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: t.clone() });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: t });
 }
 
 fn action(label: &str) -> ActionData {
@@ -97,19 +110,51 @@ fn scan(
 
 mod context_menu {
     use super::*;
+    use slint::platform::Key;
 
-    fn menu(ui: &MainWindow, labels: &[&str]) {
+    fn menu_at(ui: &MainWindow, labels: &[&str], x: f32) {
         ui.set_context_actions(ModelRc::new(VecModel::from(
             labels.iter().map(|l| action(l)).collect::<Vec<_>>(),
         )));
-        ui.set_ctx_x(100.0);
+        ui.set_ctx_x(x);
         ui.set_ctx_y(100.0);
         ui.invoke_show_context();
     }
 
-    /// Items are 28px high inside 4px of padding: the second one spans y 132..160 in the popup, 176..204 in the window under the menu bar.
+    fn menu(ui: &MainWindow, labels: &[&str]) {
+        menu_at(ui, labels, 100.0);
+    }
+
+    /// Where, relative to the menu's anchor, a click activates item `n` of "Open", "Copy path":
+    /// found by clicking over a grid in a window of its own, so the item geometry is Slint's.
+    fn item_offset(n: i32) -> (f32, f32) {
+        // The geometry is the same in every test: found once for the whole process.
+        static FOUND: std::sync::OnceLock<[(f32, f32); 2]> = std::sync::OnceLock::new();
+        FOUND.get_or_init(|| [scan_item(0), scan_item(1)])[n as usize]
+    }
+
+    fn scan_item(n: i32) -> (f32, f32) {
+        let ui = main_window();
+        let chosen = Rc::new(RefCell::new(Vec::new()));
+        let sink = chosen.clone();
+        ui.on_context_action_invoked(move |i| sink.borrow_mut().push(i));
+        let at = scan(&ui, 100..320, 100..300, (6, 4), |ui, (x, y)| {
+            menu(ui, &["Open", "Copy path"]);
+            chosen.borrow_mut().clear();
+            click(ui, x, y + MENU_BAR_HEIGHT);
+            chosen.borrow().as_slice() == [n]
+        })
+        .expect("an item is found");
+        (at.0 - 100.0, at.1 - 100.0)
+    }
+
+    fn click_item(ui: &MainWindow, n: i32, x: f32) {
+        let (dx, dy) = item_offset(n);
+        click(ui, x + dx, 100.0 + dy + MENU_BAR_HEIGHT);
+    }
+
     fn click_second(ui: &MainWindow) {
-        click(ui, 150.0, 146.0 + MENU_BAR_HEIGHT);
+        click_item(ui, 1, 100.0);
     }
 
     #[test]
@@ -124,6 +169,157 @@ mod context_menu {
         // Closed: the same place is no longer an item.
         click_second(&ui);
         assert_eq!(*chosen.borrow(), vec![1]);
+    }
+
+    #[test]
+    fn the_keyboard_picks_an_item_and_escape_closes_the_menu() {
+        let ui = main_window();
+        let chosen = Rc::new(RefCell::new(Vec::new()));
+        let sink = chosen.clone();
+        ui.on_context_action_invoked(move |i| sink.borrow_mut().push(i));
+        menu(&ui, &["Open", "Copy path"]);
+        key(&ui, Key::DownArrow);
+        key(&ui, Key::Return);
+        assert_eq!(*chosen.borrow(), vec![0], "Enter chose an item");
+        chosen.borrow_mut().clear();
+        menu(&ui, &["Open", "Copy path"]);
+        key(&ui, Key::Escape);
+        click_second(&ui);
+        assert!(chosen.borrow().is_empty(), "Esc closed the menu");
+    }
+
+    #[test]
+    fn a_menu_closed_by_escape_is_reported_dismissed_at_the_next_key() {
+        let ui = main_window();
+        let dismissed = Rc::new(RefCell::new(0));
+        let sink = dismissed.clone();
+        ui.on_context_dismissed(move || *sink.borrow_mut() += 1);
+        menu(&ui, &["Open", "Copy path"]);
+        key(&ui, Key::Escape);
+        assert_eq!(*dismissed.borrow(), 0, "Slint does not say it closed");
+        type_text(&ui, "a");
+        assert_eq!(*dismissed.borrow(), 1);
+        type_text(&ui, "b");
+        assert_eq!(*dismissed.borrow(), 1, "reported once");
+    }
+
+    #[test]
+    fn a_chosen_item_is_not_reported_dismissed() {
+        let ui = main_window();
+        let dismissed = Rc::new(RefCell::new(0));
+        let sink = dismissed.clone();
+        ui.on_context_dismissed(move || *sink.borrow_mut() += 1);
+        menu(&ui, &["Open", "Copy path"]);
+        click_second(&ui);
+        type_text(&ui, "a");
+        assert_eq!(*dismissed.borrow(), 0);
+    }
+
+    #[test]
+    fn a_disabled_item_names_why_in_its_text() {
+        let ui = main_window();
+        let title = |tooltip: &str| {
+            ui.invoke_context_title(ActionData {
+                tooltip: tooltip.into(),
+                ..action("Copy path")
+            })
+        };
+        assert_eq!(title(""), "Copy path");
+        assert_eq!(title("Path not found"), "Copy path (Path not found)");
+    }
+
+    #[test]
+    fn a_disabled_item_is_not_forwarded() {
+        let ui = main_window();
+        let chosen = Rc::new(RefCell::new(Vec::new()));
+        let sink = chosen.clone();
+        ui.on_context_action_invoked(move |i| sink.borrow_mut().push(i));
+        ui.set_context_actions(ModelRc::new(VecModel::from(vec![
+            action("Open"),
+            ActionData {
+                enabled: false,
+                tooltip: "Path not found".into(),
+                ..action("Copy path")
+            },
+        ])));
+        ui.set_ctx_x(100.0);
+        ui.set_ctx_y(100.0);
+        ui.invoke_show_context();
+        click_second(&ui);
+        assert!(chosen.borrow().is_empty());
+    }
+
+    /// What `present::render` does when the Explorer menu check finishes: the items change in place.
+    fn items_change_under(ui: &MainWindow) {
+        ui.set_context_actions(rows::sync_model(
+            &ui.get_context_actions(),
+            vec![action("Open"), action("Copy path")],
+        ));
+        advance(10);
+    }
+
+    #[test]
+    fn a_menu_closed_by_escape_stays_closed_when_its_items_change() {
+        let ui = main_window();
+        let chosen = Rc::new(RefCell::new(Vec::new()));
+        let sink = chosen.clone();
+        ui.on_context_action_invoked(move |i| sink.borrow_mut().push(i));
+        let (dx, dy) = item_offset(1);
+        menu(&ui, &["Open", "Checking"]);
+        key(&ui, Key::Escape);
+        items_change_under(&ui);
+        click(&ui, 100.0 + dx, 100.0 + dy + MENU_BAR_HEIGHT);
+        assert!(chosen.borrow().is_empty(), "the menu did not come back");
+    }
+
+    #[test]
+    fn a_menu_closed_by_a_click_outside_stays_closed_when_its_items_change() {
+        let ui = main_window();
+        let chosen = Rc::new(RefCell::new(Vec::new()));
+        let sink = chosen.clone();
+        ui.on_context_action_invoked(move |i| sink.borrow_mut().push(i));
+        let (dx, dy) = item_offset(1);
+        menu(&ui, &["Open", "Checking"]);
+        click(&ui, 5.0, 700.0);
+        items_change_under(&ui);
+        click(&ui, 100.0 + dx, 100.0 + dy + MENU_BAR_HEIGHT);
+        assert!(chosen.borrow().is_empty(), "the menu did not come back");
+    }
+
+    #[test]
+    fn keys_inside_an_open_menu_stay_in_it() {
+        let ui = main_window();
+        let keys = Rc::new(RefCell::new(0));
+        let sink = keys.clone();
+        ui.on_key_input(move |_, _, _, _, _| {
+            *sink.borrow_mut() += 1;
+            false
+        });
+        let dismissed = Rc::new(RefCell::new(0));
+        let sink = dismissed.clone();
+        ui.on_context_dismissed(move || *sink.borrow_mut() += 1);
+        menu(&ui, &["Open", "Copy path"]);
+        key(&ui, Key::DownArrow);
+        key(&ui, Key::DownArrow);
+        key(&ui, Key::UpArrow);
+        key(&ui, Key::Return);
+        assert_eq!(*keys.borrow(), 0, "the model saw no key");
+        assert_eq!(*dismissed.borrow(), 0);
+    }
+
+    #[test]
+    fn closing_the_popups_tells_the_model_a_menu_that_was_open_is_gone() {
+        let ui = main_window();
+        let dismissed = Rc::new(RefCell::new(0));
+        let sink = dismissed.clone();
+        ui.on_context_dismissed(move || *sink.borrow_mut() += 1);
+        menu(&ui, &["Open", "Copy path"]);
+        ui.invoke_close_popups();
+        slint::platform::update_timers_and_animations();
+        assert_eq!(*dismissed.borrow(), 1);
+        ui.invoke_close_popups();
+        slint::platform::update_timers_and_animations();
+        assert_eq!(*dismissed.borrow(), 1, "once");
     }
 
     #[test]
@@ -171,9 +367,13 @@ mod context_menu {
         ui.on_context_action_invoked(move |i| {
             sink.borrow_mut().push(i);
             if sink.borrow().len() == 1 {
-                let ui = weak.upgrade().unwrap();
-                ui.set_ctx_x(600.0);
-                ui.invoke_show_context();
+                // As the host does: Slint closes a menu after its item's event.
+                let weak = weak.clone();
+                locate64_gui::input::defer_to_next_turn(move || {
+                    let ui = weak.upgrade().unwrap();
+                    ui.set_ctx_x(600.0);
+                    ui.invoke_show_context();
+                });
             }
         });
         chosen
@@ -181,12 +381,14 @@ mod context_menu {
 
     #[test]
     fn an_event_that_opens_another_menu_leaves_it_open() {
+        let (dx, dy) = item_offset(1);
         let ui = main_window();
         let chosen = reopening_menu(&ui);
         menu(&ui, &["Open", "Copy path"]);
         click_second(&ui);
+        advance(2);
         // The new menu (x 600, y 100) is up: the trailing close did not take it down.
-        click(&ui, 650.0, 146.0 + MENU_BAR_HEIGHT);
+        click(&ui, 600.0 + dx, 100.0 + dy + MENU_BAR_HEIGHT);
         assert_eq!(*chosen.borrow(), vec![1, 1]);
     }
 
@@ -196,6 +398,7 @@ mod context_menu {
         let chosen = reopening_menu(&ui);
         menu(&ui, &["Open", "Copy path"]);
         click_second(&ui);
+        advance(2);
         click_second(&ui);
         assert_eq!(*chosen.borrow(), vec![1]);
     }
@@ -203,6 +406,89 @@ mod context_menu {
 
 mod save_popup {
     use super::*;
+    use slint::platform::Key;
+
+    /// Opens the form, types `name` into the field at `field`, opens the targets' menu under it
+    /// (the "Save to..." button is 32px below the field's middle) and picks the second target
+    /// by the keyboard.
+    fn save_to_second(ui: &MainWindow, star: (f32, f32), field: (f32, f32), name: &str) {
+        if !ui.get_editing_save_name() {
+            click(ui, star.0, star.1);
+        }
+        click(ui, field.0, field.1);
+        type_text(ui, name);
+        click(ui, field.0, field.1 + 32.0);
+        key(ui, Key::DownArrow);
+        key(ui, Key::DownArrow);
+        key(ui, Key::Return);
+    }
+
+    /// The Save search form as found in the window.
+    struct Form {
+        /// The star button.
+        star: (f32, f32),
+        /// The name field, found by typing into it.
+        field: (f32, f32),
+        /// What was saved: name and target index.
+        saved: Rc<RefCell<Vec<(String, i32)>>>,
+    }
+
+    fn form(ui: &MainWindow) -> Form {
+        ui.set_can_save(true);
+        ui.set_save_targets(ModelRc::new(VecModel::from(vec![
+            SharedString::from("This computer"),
+            SharedString::from("Server"),
+        ])));
+        let saved = Rc::new(RefCell::new(Vec::new()));
+        let sink = saved.clone();
+        ui.on_save_requested(move |name, j| sink.borrow_mut().push((name.to_string(), j)));
+        let star = scan(ui, 0..1200, 32..80, (20, 20), |ui, (x, y)| {
+            click(ui, x, y);
+            ui.get_editing_save_name()
+        })
+        .expect("a button opens the save popup");
+        let field = scan(
+            ui,
+            (star.0 as u32).saturating_sub(260)..star.0 as u32 + 10,
+            star.1 as u32..star.1 as u32 + 96,
+            (12, 4),
+            |ui, p| {
+                save_to_second(ui, star, p, "mine");
+                saved.borrow().iter().any(|s| *s == ("mine".to_string(), 1))
+            },
+        )
+        .expect("the typed name and target were forwarded");
+        saved.borrow_mut().clear();
+        Form { star, field, saved }
+    }
+
+    #[test]
+    fn a_name_typed_and_abandoned_is_gone_when_the_form_opens_again() {
+        let ui = main_window();
+        let Form { star, field, saved } = form(&ui);
+        click(&ui, star.0, star.1);
+        click(&ui, field.0, field.1);
+        type_text(&ui, "abandoned");
+        // A click outside closes the form without saving.
+        click(&ui, 5.0, 700.0);
+        assert!(!ui.get_editing_save_name());
+        save_to_second(&ui, star, field, "");
+        assert_eq!(*saved.borrow(), vec![(String::new(), 1)]);
+    }
+
+    #[test]
+    fn the_targets_menu_opens_by_keyboard() {
+        let ui = main_window();
+        let Form { star, field, saved } = form(&ui);
+        click(&ui, star.0, star.1);
+        // The name field has the keyboard; Tab reaches the "Save to..." button.
+        click(&ui, field.0, field.1);
+        key(&ui, Key::Tab);
+        key(&ui, Key::Space);
+        key(&ui, Key::DownArrow);
+        key(&ui, Key::Return);
+        assert_eq!(*saved.borrow(), vec![(String::new(), 0)]);
+    }
 
     #[test]
     fn a_target_forwards_the_typed_name_and_index_then_closes_and_the_reopened_popup_starts_empty()
@@ -222,30 +508,22 @@ mod save_popup {
             ui.get_editing_save_name()
         })
         .expect("a button opens the save popup");
-        // Hunt for the name field (click it, type), whose second target lies 60px below its middle:
-        // the popup has 8px of padding, a 15px label, 4px gaps, the 28px field, then 28px items.
+        // Hunt for the name field: only a click in it makes the typed name arrive.
         let hit = scan(
             &ui,
             (star.0 as u32).saturating_sub(260)..star.0 as u32 + 10,
             star.1 as u32..star.1 as u32 + 96,
             (12, 4),
-            |ui, (x, y)| {
-                // A click beside the popup closes it: open it again.
-                if !ui.get_editing_save_name() {
-                    click(ui, star.0, star.1);
-                }
-                click(ui, x, y);
-                type_text(ui, "mine");
-                click(ui, x, y + 60.0);
+            |ui, p| {
+                save_to_second(ui, star, p, "mine");
                 saved.borrow().iter().any(|s| *s == ("mine".to_string(), 1))
             },
         );
         let (x, y) = hit.expect("the typed name and target were forwarded");
         assert!(!ui.get_editing_save_name(), "the popup is closed");
-        // The reopened popup starts with an empty name (a new popup is built on every show).
+        // The reopened popup starts with an empty name.
         saved.borrow_mut().clear();
-        click(&ui, star.0, star.1);
-        click(&ui, x, y + 60.0);
+        save_to_second(&ui, star, (x, y), "");
         assert_eq!(*saved.borrow(), vec![(String::new(), 1)]);
         assert!(!ui.get_editing_save_name(), "the popup is closed");
     }
@@ -277,6 +555,12 @@ fn open_and_pick(
     found
 }
 
+/// Points under a menu button's left part, where a menu opened at its left edge has its items:
+/// Slint draws the menu, so the item rows are found by trying every few pixels.
+fn below() -> Vec<(f32, f32)> {
+    (5..24).map(|k| (10.0, 6.0 * k as f32)).collect()
+}
+
 fn strings(names: &[&str]) -> ModelRc<SharedString> {
     ModelRc::new(VecModel::from(
         names
@@ -305,6 +589,191 @@ mod other_popups {
     }
 
     #[test]
+    fn escape_closes_a_button_menu_and_the_keyboard_picks_its_item() {
+        let ui = main_window();
+        ui.set_filter_menu(strings(&["size", "date"]));
+        let added = Rc::new(RefCell::new(Vec::new()));
+        let sink = added.clone();
+        ui.on_filter_added(move |n| sink.borrow_mut().push(n.to_string()));
+        // Find the button: the click that opens the menu is the one after which Enter picks.
+        let button = scan(&ui, 0..900, 40..240, (20, 12), |ui, (x, y)| {
+            click(ui, x, y);
+            key(ui, slint::platform::Key::DownArrow);
+            key(ui, slint::platform::Key::DownArrow);
+            key(ui, slint::platform::Key::Return);
+            !added.borrow().is_empty()
+        })
+        .expect("the button is found");
+        assert_eq!(*added.borrow(), vec!["date".to_string()]);
+        added.borrow_mut().clear();
+        click(&ui, button.0, button.1);
+        key(&ui, slint::platform::Key::Escape);
+        key(&ui, slint::platform::Key::Return);
+        assert!(added.borrow().is_empty(), "Esc closed the menu");
+    }
+
+    /// Tabs to each control in turn, presses Space, then Down and Enter: whichever control is a
+    /// menu button opens its menu and picks the first item.
+    fn open_by_keyboard(ui: &MainWindow, done: impl Fn() -> bool) -> bool {
+        for _ in 0..80 {
+            key(ui, slint::platform::Key::Tab);
+            key(ui, slint::platform::Key::Space);
+            key(ui, slint::platform::Key::DownArrow);
+            key(ui, slint::platform::Key::Return);
+            if done() {
+                return true;
+            }
+            key(ui, slint::platform::Key::Escape);
+        }
+        false
+    }
+
+    #[test]
+    fn the_filter_menu_opens_by_keyboard() {
+        let ui = main_window();
+        ui.set_filter_menu(strings(&["size", "date"]));
+        let added = Rc::new(RefCell::new(Vec::new()));
+        let sink = added.clone();
+        ui.on_filter_added(move |n| sink.borrow_mut().push(n.to_string()));
+        assert!(open_by_keyboard(&ui, || !added.borrow().is_empty()));
+        assert_eq!(*added.borrow(), vec!["size".to_string()]);
+    }
+
+    /// The model as the app wires it: it is offered every key first and claims all but Tab (Space
+    /// toggles the preview, Enter opens the Hit, in the app).
+    fn model_claims_every_key_but_tab(ui: &MainWindow) {
+        ui.on_key_input(|text, _, _, _, _| text.as_str() != "\t");
+    }
+
+    #[test]
+    fn a_focused_menu_button_keeps_space_and_enter_from_the_model() {
+        let ui = main_window();
+        model_claims_every_key_but_tab(&ui);
+        ui.set_filter_menu(strings(&["size", "date"]));
+        ui.set_addable_columns(strings(&["Created", "Size"]));
+        let added = Rc::new(RefCell::new(Vec::new()));
+        let sink = added.clone();
+        ui.on_filter_added(move |n| sink.borrow_mut().push(n.to_string()));
+        let sink = added.clone();
+        ui.on_column_added(move |i| sink.borrow_mut().push(i.to_string()));
+        assert!(open_by_keyboard(&ui, || added.borrow().len() >= 2));
+        assert!(added.borrow().contains(&"size".to_string()));
+        assert!(added.borrow().contains(&"0".to_string()));
+    }
+
+    #[test]
+    fn a_menu_button_removed_while_focused_gives_space_and_enter_back_to_the_model() {
+        let ui = main_window();
+        let spaces = Rc::new(RefCell::new(0));
+        let sink = spaces.clone();
+        ui.on_key_input(move |text, _, _, _, _| {
+            if text.as_str() == " " {
+                *sink.borrow_mut() += 1;
+            }
+            text.as_str() != "\t"
+        });
+        render(&ui, 0);
+        // No "+ filter" button: the first menu button in Tab order is a sidebar one.
+        ui.set_filter_menu(strings(&[]));
+        let chosen = Rc::new(RefCell::new(Vec::new()));
+        let sink = chosen.clone();
+        ui.on_user_menu_chosen(move |i, j| sink.borrow_mut().push((i, j)));
+        let mut focused = false;
+        for _ in 0..80 {
+            key(&ui, slint::platform::Key::Tab);
+            key(&ui, slint::platform::Key::Space);
+            key(&ui, slint::platform::Key::DownArrow);
+            key(&ui, slint::platform::Key::Return);
+            if !chosen.borrow().is_empty() {
+                focused = true;
+                break;
+            }
+            key(&ui, slint::platform::Key::Escape);
+        }
+        assert!(focused, "a sidebar menu button had the keyboard and opened its menu");
+        // Its row goes away (a Source removed live), and the results get the keyboard.
+        ui.set_sidebar(ModelRc::new(VecModel::from(Vec::new())));
+        ui.invoke_focus_area(ui::FocusArea::Results);
+        let before = *spaces.borrow();
+        key(&ui, slint::platform::Key::Space);
+        assert_eq!(*spaces.borrow(), before + 1, "Space reaches the model again");
+    }
+
+    #[test]
+    fn enter_opens_a_focused_menu_button_and_ctrl_enter_still_reaches_the_model() {
+        let ui = main_window();
+        let keys = Rc::new(RefCell::new(Vec::new()));
+        let sink = keys.clone();
+        ui.on_key_input(move |text, control, _, _, _| {
+            if text.as_str() != "\t" {
+                sink.borrow_mut().push((text.to_string(), control));
+            }
+            text.as_str() != "\t"
+        });
+        ui.set_filter_menu(strings(&["size", "date"]));
+        let added = Rc::new(RefCell::new(Vec::new()));
+        let sink = added.clone();
+        ui.on_filter_added(move |n| sink.borrow_mut().push(n.to_string()));
+        // Tab to the button (the first one), open it with Enter, pick with Enter.
+        key(&ui, slint::platform::Key::Tab);
+        keys.borrow_mut().clear();
+        let enter = SharedString::from(slint::platform::Key::Return);
+        let with_ctrl = |ui: &MainWindow| {
+            ui.window().dispatch_event(WindowEvent::KeyPressed {
+                text: SharedString::from(slint::platform::Key::Control),
+            });
+            key(ui, slint::platform::Key::Return);
+            ui.window().dispatch_event(WindowEvent::KeyReleased {
+                text: SharedString::from(slint::platform::Key::Control),
+            });
+        };
+        with_ctrl(&ui);
+        assert!(
+            keys.borrow().iter().any(|(t, ctrl)| *t == enter.as_str() && *ctrl),
+            "Ctrl+Enter reached the model: {:?}",
+            keys.borrow()
+        );
+        keys.borrow_mut().clear();
+        key(&ui, slint::platform::Key::Return);
+        key(&ui, slint::platform::Key::DownArrow);
+        key(&ui, slint::platform::Key::Return);
+        assert_eq!(*added.borrow(), vec!["size".to_string()]);
+        assert!(
+            keys.borrow().iter().all(|(t, _)| *t != enter.as_str()),
+            "plain Enter stayed out of the model: {:?}",
+            keys.borrow()
+        );
+    }
+
+    #[test]
+    fn the_column_menu_opens_by_keyboard() {
+        let ui = main_window();
+        ui.set_addable_columns(strings(&["Created", "Size"]));
+        let added = Rc::new(RefCell::new(Vec::new()));
+        let sink = added.clone();
+        ui.on_column_added(move |i| sink.borrow_mut().push(i));
+        assert!(open_by_keyboard(&ui, || !added.borrow().is_empty()));
+        assert_eq!(*added.borrow(), vec![0]);
+    }
+
+    #[test]
+    fn the_sidebar_menus_open_by_keyboard() {
+        let ui = main_window();
+        render(&ui, 0);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        ui.on_user_menu_chosen(move |i, j| sink.borrow_mut().push(format!("user {i} {j}")));
+        let sink = seen.clone();
+        ui.on_update_all_chosen(move || sink.borrow_mut().push("all".into()));
+        let sink = seen.clone();
+        ui.on_update_start_chosen(move |i| sink.borrow_mut().push(format!("start {i}")));
+        // Three kinds of button, each reached by Tab; keep going until every kind fired.
+        let kinds = ["user 0 0", "all", "start 2"];
+        let all = || kinds.iter().all(|k| seen.borrow().iter().any(|s| s == k));
+        assert!(open_by_keyboard(&ui, all), "{:?}", seen.borrow());
+    }
+
+    #[test]
     fn the_user_menu_forwards_line_and_item() {
         let ui = main_window();
         let line = SidebarLineData {
@@ -320,10 +789,10 @@ mod other_popups {
         let sink = chosen.clone();
         ui.on_user_menu_chosen(move |i, j| sink.borrow_mut().push((i, j)));
         // The 24x24 button; item 1 spans 58..86px under its top.
-        open_and_pick(&ui, 0..400, 40..200, (12, 12), &[(-60.0, 62.0)], || {
-            !chosen.borrow().is_empty()
+        open_and_pick(&ui, 0..400, 40..200, (12, 12), &below(), || {
+            chosen.borrow().last() == Some(&(0, 1))
         });
-        assert_eq!(*chosen.borrow(), vec![(0, 1)]);
+        assert_eq!(chosen.borrow().last(), Some(&(0, 1)));
     }
 
     #[test]
@@ -547,8 +1016,8 @@ mod across_renders {
         let seen = recorded();
         let sink = seen.clone();
         ui.on_user_menu_chosen(move |i, j| sink.borrow_mut().push(format!("{i} {j}")));
-        let (p1, p2) = open_and_pick(&ui, 0..400, 40..200, (12, 12), &[(-60.0, 62.0)], || {
-            !seen.borrow().is_empty()
+        let (p1, p2) = open_and_pick(&ui, 0..400, 40..200, (12, 12), &below(), || {
+            seen.borrow().iter().any(|s| s == "0 1")
         })
         .expect("the button is found");
         survives_renders(
@@ -570,7 +1039,7 @@ mod across_renders {
         let toggled = recorded();
         let sink = toggled.clone();
         ui.on_source_toggled(move |s, _| sink.borrow_mut().push(s.to_string()));
-        let (p1, p2) = open_and_pick(&ui, 0..400, 40..300, (12, 12), &[(-60.0, 34.0)], || {
+        let (p1, p2) = open_and_pick(&ui, 0..400, 40..300, (12, 12), &below(), || {
             !seen.borrow().is_empty()
         })
         .expect("the button is found");
@@ -592,7 +1061,7 @@ mod across_renders {
         let seen = recorded();
         let sink = seen.clone();
         ui.on_update_start_chosen(move |i| sink.borrow_mut().push(i.to_string()));
-        let (p1, p2) = open_and_pick(&ui, 0..400, 40..300, (10, 10), &[(-60.0, 34.0)], || {
+        let (p1, p2) = open_and_pick(&ui, 0..400, 40..300, (10, 10), &below(), || {
             !seen.borrow().is_empty()
         })
         .expect("the button is found");
@@ -618,7 +1087,7 @@ mod across_renders {
         // The lines are: server header, "This computer" header, db (2), db2 (3). The third item
         // of the menu is 28px under Stop, which is 28px under Update now. Find the first row's
         // button, then the second row's, which is under it.
-        let picks = [(-60.0, 80.0), (-60.0, 92.0), (-60.0, 102.0)];
+        let picks = below();
         let (first, _) = open_and_pick(&ui, 0..400, 40..300, (10, 10), &picks, || {
             !seen.borrow().is_empty()
         })
@@ -634,6 +1103,10 @@ mod across_renders {
             || seen.borrow().iter().any(|i| i == "3"),
         )
         .expect("the second row's button is found");
+        // p2 is not the first item of the menu either.
+        started.borrow_mut().clear();
+        click(&ui, p1.0, p1.1);
+        click(&ui, p2.0, p2.1);
         assert!(
             started.borrow().is_empty(),
             "the item is not Update now: {:?}",
@@ -675,7 +1148,7 @@ mod across_renders {
         ui.on_update_start_chosen(move |i| sink.borrow_mut().push(format!("start {i}")));
         let sink = others.clone();
         ui.on_update_stop_chosen(move |i| sink.borrow_mut().push(format!("stop {i}")));
-        let (p1, p2) = open_and_pick(&ui, 0..400, 0..300, (10, 10), &[(-60.0, 34.0)], || {
+        let (p1, p2) = open_and_pick(&ui, 0..400, 0..300, (10, 10), &below(), || {
             !seen.borrow().is_empty()
         })
         .expect("the button is found");
@@ -704,26 +1177,10 @@ mod across_renders {
             ui.get_editing_save_name()
         })
         .expect("a button opens the save popup");
-        // Target 0 is 73px under the popup's top, 32px under the name field's middle; the popup
-        // starts 6px under the button, whose top is somewhere above the click.
-        let item = open_and_pick_item(&ui, star, &seen);
-        survives_renders(
+        // The "Save to..." button is the form's last row; find it by picking the second target
+        // with the keyboard from each click.
+        let button = scan(
             &ui,
-            &|| click(&ui, star.0, star.1),
-            item,
-            &|| seen.borrow().len(),
-            &|| seen.borrow_mut().clear(),
-        );
-    }
-
-    /// The first (x, y) under the star that sends a save request.
-    fn open_and_pick_item(
-        ui: &MainWindow,
-        star: (f32, f32),
-        seen: &Rc<RefCell<Vec<String>>>,
-    ) -> (f32, f32) {
-        let hit = scan(
-            ui,
             (star.0 as u32).saturating_sub(260)..star.0 as u32 + 10,
             star.1 as u32 + 40..star.1 as u32 + 140,
             (12, 4),
@@ -732,11 +1189,29 @@ mod across_renders {
                     click(ui, star.0, star.1);
                 }
                 click(ui, x, y);
+                key(ui, slint::platform::Key::DownArrow);
+                key(ui, slint::platform::Key::DownArrow);
+                key(ui, slint::platform::Key::Return);
                 !seen.borrow().is_empty()
             },
-        );
-        seen.borrow_mut().clear();
-        hit.expect("a target is found")
+        )
+        .expect("the button opens the targets");
+        assert_eq!(*seen.borrow(), ["1"]);
+        // A render between opening the menu and choosing (the lists are rebuilt in place) must
+        // not lose the choice.
+        for between in [true, false] {
+            seen.borrow_mut().clear();
+            if !ui.get_editing_save_name() {
+                click(&ui, star.0, star.1);
+            }
+            click(&ui, button.0, button.1);
+            if between {
+                render(&ui, 1);
+            }
+            key(&ui, slint::platform::Key::DownArrow);
+            key(&ui, slint::platform::Key::Return);
+            assert_eq!(*seen.borrow(), ["0"], "render between: {between}");
+        }
     }
 
     #[test]
@@ -801,26 +1276,6 @@ mod hints {
         .expect("the pointer finds the button");
         set_actions(&ui, actions("new"));
         assert_eq!(ui.get_hint(), "new", "pointer at {at:?}");
-    }
-
-    #[test]
-    fn a_menu_items_tooltip_that_changes_under_the_pointer_updates_the_hint() {
-        let ui = main_window();
-        let items = |tooltip: &str| {
-            ui.set_context_actions(rows::sync_model(
-                &ui.get_context_actions(),
-                actions(tooltip),
-            ));
-        };
-        items("old");
-        ui.set_ctx_x(100.0);
-        ui.set_ctx_y(100.0);
-        ui.invoke_show_context();
-        move_to(&ui, 150.0, 118.0 + MENU_BAR_HEIGHT);
-        assert_eq!(ui.get_hint(), "old");
-        items("new");
-        slint::platform::update_timers_and_animations();
-        assert_eq!(ui.get_hint(), "new");
     }
 
     fn line(text: &str, tooltip: &str) -> ui::SavedLineData {

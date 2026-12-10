@@ -552,6 +552,16 @@ mod context_menu {
     }
 
     #[test]
+    fn the_menu_is_open_from_the_models_open_until_it_closes() {
+        let mut m = ContextMenuSync::default();
+        assert!(!m.is_open());
+        m.apply(true);
+        assert!(m.is_open());
+        m.dismissed();
+        assert!(!m.is_open());
+    }
+
+    #[test]
     fn a_menu_that_closes_by_itself_is_reported_to_the_model_once() {
         let mut m = ContextMenuSync::default();
         m.apply(true);

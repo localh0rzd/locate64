@@ -266,6 +266,13 @@ impl FocusSync {
     }
 }
 
+/// Runs `f` one event-loop turn later. Slint closes a menu after its item's event, so a menu that
+/// an item's action opens again is shown from here, and the same for the menu bar (like
+/// `open_menu_bar_later`).
+pub fn defer_to_next_turn(f: impl FnOnce() + 'static) {
+    slint::Timer::single_shot(std::time::Duration::ZERO, f);
+}
+
 /// Height of one row of the results list, in logical pixels.
 pub const ROW_HEIGHT_PX: f32 = 22.0;
 
@@ -387,6 +394,11 @@ impl ContextMenuSync {
         };
         self.open = model_open;
         change
+    }
+
+    /// The model has the menu open (and the popup is, or is about to be, shown).
+    pub fn is_open(&self) -> bool {
+        self.open
     }
 
     /// The popup closed by itself (a click outside, focus lost): the event to
