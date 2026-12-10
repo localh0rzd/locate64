@@ -6,5 +6,12 @@
 
 **Status:** ready-for-agent
 
-- [ ] GUI tests: a Remap rule applies to Server Hits at startup and after a change; a language change re-renders the search window; a thumbnail setting change takes effect on the next thumbnail
+- [x] GUI tests: a Remap rule applies to Server Hits at startup and after a change; a language change re-renders the search window; a thumbnail setting change takes effect on the next thumbnail
 - [ ] Hand check of the language switch
+
+## Comments
+
+- The language hand check is moot until the Fluent catalogs exist: the Slint texts are English only, so a switch shows nothing. The model follows (`SearchWindowEvent::LanguageChanged`, tested); `TODO(fluent)` in `main.rs` `config_file_changed` marks where the Slint texts get re-localised.
+- Thumbnail settings: the diff (`LiveConfig::changed`) is tested; the hand-over to the shared `MediaExecutor::set_settings` in `config_file_changed` has no cheap seam and is untested here (`set_settings` itself has a unit test in `thumbnails.rs`).
+- The one-second config poller now lives in `main.rs` (theme, Remap rules, language, thumbnails); the unloaded-config window (`show_unloaded`) no longer follows theme edits by hand.
+- Close-out (orchestrator): landed after one review round. Language hand check pending (moot until Fluent catalogs exist).

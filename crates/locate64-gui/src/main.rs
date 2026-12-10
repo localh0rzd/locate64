@@ -9,10 +9,9 @@ use locate64_core::search_window::{
     Focus, HitKey, Platform, SearchWindow, SearchWindowCommand, SearchWindowEvent,
 };
 use locate64_core::search_window::{Source, SourceId};
-use locate64_core::settings_window::{
-    SettingsCategory, history_limit_from_text, language_from_text,
-};
+use locate64_core::settings_window::{SettingsCategory, history_limit_from_text};
 use locate64_gui::LocalSearcher;
+use locate64_gui::config_watch::{ConfigPoller, watch};
 use locate64_gui::desktop::{
     ClientPoint, DesktopPlatform, HostEvent, NativePlatform, PlatformError, ShellMenuRequest,
     native_locale, native_window_handle, show_shell_menu,
@@ -25,6 +24,7 @@ use locate64_gui::input::{
     focused_row_index, reveal_offset,
 };
 use locate64_gui::latest::Latest;
+use locate64_gui::live_config::LiveConfig;
 use locate64_gui::logging::Origin;
 use locate64_gui::preview::{
     Limits, MediaExecutor, body_of, media_executor, media_thumbnail, target_of,
@@ -276,6 +276,39 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     /// What the Settings window needs; the User menu opens it too.
     static SETTINGS: RefCell<Option<Rc<settings_app::Environment>>> = const { RefCell::new(None) };
+    /// What the open window follows in the config file, and the thumbnail
+    /// Executor that takes its thumbnail settings.
+    static LIVE: RefCell<Option<(LiveConfig, Arc<MediaExecutor>)>> =
+        const { RefCell::new(None) };
+}
+
+/// The config file changed (Settings wrote it, or a hand edit settled): the
+/// theme, the window's Remap rules and language, and the next thumbnail's
+/// settings follow. Reads the file now, so a late report of an older text can
+/// not undo a newer write. UI thread; the window part does nothing while the
+/// window is not running (an unloaded config).
+// TODO(fluent): re-localise the Slint texts here once the catalogs exist; the
+// model already follows the language (`SearchWindowEvent::LanguageChanged`).
+fn config_file_changed(path: &std::path::Path) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    // half-edited text keeps the current theme
+    if let Some(theme) = locate64_core::settings_window::try_theme_from_text(&text) {
+        appearance_app::theme_changed(theme);
+    }
+    let events = LIVE.with(|live| {
+        live.borrow_mut().as_mut().map(|(live, media)| {
+            let changes = live.changed(&text, native_locale().as_deref());
+            if let Some(settings) = changes.thumbnails {
+                media.set_settings(settings);
+            }
+            changes.events
+        })
+    });
+    for event in events.into_iter().flatten() {
+        dispatch(event);
+    }
 }
 
 /// Starts the OS file-type icon lookups; rows and tiles show the bundled icon
@@ -1092,6 +1125,11 @@ fn install_settings(ui: &MainWindow, paths: &Paths, secrets: Arc<SecretStore>) {
         history_limit_changed: Rc::new(|limit| {
             dispatch(SearchWindowEvent::HistoryLimitChanged(limit))
         }),
+        // a config write: Remap rules, language and thumbnail settings are followed
+        config_written: {
+            let path = paths.config_path.clone();
+            Rc::new(move || config_file_changed(&path))
+        },
     });
     SETTINGS.with(|s| *s.borrow_mut() = Some(env));
     ui.on_open_settings(|| open_settings_at(None));
@@ -1108,7 +1146,7 @@ fn show_unloaded(
 ) {
     tracing::error!("{message}");
     let config_text = std::fs::read_to_string(&paths.config_path).unwrap_or_default();
-    appearance_app::start(ui, paths.config_path.clone(), config_text);
+    appearance_app::start(ui, config_text);
     install_settings(ui, paths, secrets);
     let config_path = paths.config_path.clone();
     ui.on_open_config_file(move || {
@@ -1241,6 +1279,8 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
             let config_text = std::fs::read_to_string(&config_path).unwrap_or_default();
             let native = NativePlatform::default();
             let history_limit = history_limit_from_text(&config_text);
+            let (live_config, remap_events) =
+                LiveConfig::start(&config_text, native_locale().as_deref());
             let mut window = SearchWindow::new(
                 sources,
                 Platform {
@@ -1250,7 +1290,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                     can_copy_files: native.can_copy_files(),
                     can_drag_out: native.can_drag_out(),
                     can_shell_menu: native.has_shell_context_menu(),
-                    language: language_from_text(&config_text, native_locale().as_deref()),
+                    language: live_config.language(),
                     time_zone,
                     history_limit: Some(history_limit),
                     ..Platform::default()
@@ -1258,6 +1298,9 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
             );
             // A Server that did not answer: its Synced Databases show as unreachable
             for event in servers.unreachable_events() {
+                window.send(event);
+            }
+            for event in remap_events {
                 window.send(event);
             }
             install_icons(searcher.source_ids());
@@ -1276,10 +1319,29 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
             let startup_jobs = storage.startup_jobs();
             let storage_tx = spawn_storage(storage);
             let media = Arc::new(media_executor(
-                locate64_core::settings_window::thumbnail_settings_from_text(&config_text),
+                live_config.thumbnails().clone(),
                 locate64_core::default_thumbnail_cache_dir()
                     .unwrap_or_else(|| std::env::temp_dir().join("locate64-thumbnails")),
             ));
+            LIVE.with(|live| *live.borrow_mut() = Some((live_config, media.clone())));
+            // a hand edit of the config file (Settings' own writes come through
+            // `config_written`)
+            std::thread::spawn({
+                let (path, text) = (config_path.clone(), config_text.clone());
+                move || {
+                    let file = path.clone();
+                    watch(
+                        ConfigPoller::new(path, text),
+                        Duration::from_secs(1),
+                        || true,
+                        |_| {
+                            let file = file.clone();
+                            let _ =
+                                slint::invoke_from_event_loop(move || config_file_changed(&file));
+                        },
+                    )
+                }
+            });
             let tile_thumbs = spawn_tile_thumbnails(servers.clone(), media.clone());
             let preview = spawn_preview_loader(servers.clone(), media);
             APP.with(|app| {
@@ -1315,7 +1377,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                     checked,
                 })
             });
-            appearance_app::start(&ui, config_path.clone(), config_text.clone());
+            appearance_app::start(&ui, config_text.clone());
             // Servers added in Settings appear in the sidebar after a restart.
             install_settings(
                 &ui,

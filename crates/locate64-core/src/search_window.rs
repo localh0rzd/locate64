@@ -638,6 +638,9 @@ pub enum SearchWindowEvent {
         /// The rules, replacing that Server's earlier ones.
         rules: Vec<RemapRule>,
     },
+    /// The language in use changed (Settings or the config file); native hosts
+    /// send it, the web header's picker sends `LanguageChosen`. Emits nothing.
+    LanguageChanged(Language),
     /// A row was clicked.
     HitClicked {
         /// The Hit.
@@ -2867,6 +2870,9 @@ impl SearchWindow {
             SearchWindowEvent::RemapRulesChanged { server, rules } => {
                 self.remap_rules.insert(server_key(&server), rules);
             }
+            SearchWindowEvent::LanguageChanged(language) => {
+                self.platform.language = language;
+            }
             event @ (SearchWindowEvent::LanguageChosen(_)
             | SearchWindowEvent::UserMenuItemChosen { .. }
             | SearchWindowEvent::SyncFinished { .. }
@@ -4073,6 +4079,11 @@ impl SearchWindow {
                     .join("\n"),
             },
         });
+    }
+
+    /// The language in use.
+    pub fn language(&self) -> Language {
+        self.platform.language
     }
 
     /// The current view state, with every row.

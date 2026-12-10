@@ -17,6 +17,7 @@ mod host;
 mod icons;
 mod input;
 mod link_handling;
+mod live_config;
 mod logging;
 mod popups;
 mod preview;

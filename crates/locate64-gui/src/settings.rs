@@ -529,10 +529,11 @@ impl SettingsHost {
             // The windows' colours follow in settings_app.rs.
             SettingsWindowCommand::ThemeChanged { .. }
             | SettingsWindowCommand::ColorSchemeChanged { .. } => Vec::new(),
-            // The model has already written `[appearance] language` (a
-            // `WriteConfig` of the same batch); the search window reads it when it
-            // starts. TODO(fluent): re-localise the open windows once the catalogs
-            // exist; until then every text is English.
+            // The model has already written `[appearance] language` (a `WriteConfig`
+            // of the same batch); the search window's model follows it when that write
+            // is confirmed (`Environment::config_written`), like the Remap rules and
+            // the thumbnail settings (live_config.rs). The Slint texts are English
+            // only until the Fluent catalogs exist (TODO(fluent) in main.rs).
             SettingsWindowCommand::LanguageChanged { .. } => Vec::new(),
             // Run by the window (settings_app.rs): the search window takes the new limit.
             SettingsWindowCommand::HistoryLimitChanged { .. } => Vec::new(),

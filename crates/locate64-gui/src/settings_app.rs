@@ -80,6 +80,9 @@ pub struct Environment {
     pub history_cleared: Rc<dyn Fn()>,
     /// A config write set a History limit: the search window takes it (and cuts its list).
     pub history_limit_changed: Rc<dyn Fn(u32)>,
+    /// The config file was written: the search window reads it for what it
+    /// follows live (Remap rules, language, thumbnail settings).
+    pub config_written: Rc<dyn Fn()>,
 }
 
 struct Open {
@@ -87,6 +90,7 @@ struct Open {
     history: HistoryFile,
     history_cleared: Rc<dyn Fn()>,
     history_limit_changed: Rc<dyn Fn(u32)>,
+    config_written: Rc<dyn Fn()>,
     notify: Rc<dyn Fn(String)>,
     generation: u64,
     model: model::SettingsWindow,
@@ -377,6 +381,7 @@ pub fn open(env: &Environment) {
             history: HistoryFile::in_dir(&env.config_dir),
             history_cleared: env.history_cleared.clone(),
             history_limit_changed: env.history_limit_changed.clone(),
+            config_written: env.config_written.clone(),
             notify: env.notify.clone(),
             generation,
             model,
@@ -883,6 +888,7 @@ pub fn deliver_update_event(event: Ev) {
 /// Feeds an event to the model (if any), renders, and queues the commands it
 /// emits. Must run on the UI thread.
 fn dispatch(event: Option<Ev>) {
+    let wrote = matches!(event, Some(Ev::ConfigWritten { .. }));
     let close = OPEN.with(|o| {
         let mut o = o.borrow_mut();
         let Some(open) = o.as_mut() else {
@@ -965,6 +971,13 @@ fn dispatch(event: Option<Ev>) {
         }
         close
     });
+    if wrote {
+        // after the borrow of the window: the callback may dispatch to others
+        let hook = OPEN.with(|o| o.borrow().as_ref().map(|open| open.config_written.clone()));
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
     if close {
         close_window();
     }

@@ -3,15 +3,12 @@
 //! The search-window model has no theme input, so this is GUI glue.
 
 use crate::{MainWindow, settings_app};
-use locate64_core::settings_window::{ColorScheme, Theme, theme_from_text, try_theme_from_text};
+use locate64_core::settings_window::{ColorScheme, Theme, theme_from_text};
 use locate64_gui::appearance::{Appearance, os_scheme_of};
-use locate64_gui::config_watch::{ConfigPoller, watch};
 use locate64_gui::desktop::{NativePlatform, forward_os_theme};
 use slint::{ComponentHandle, Weak};
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::Duration;
 
 /// The one store of the configured theme and the OS preference. Light until
 /// the platform's first read arrives.
@@ -37,9 +34,10 @@ pub fn is_dark() -> bool {
 }
 
 /// Colours `ui` for the configured theme (from the config text) and follows
-/// the OS preference and later edits of the config file. Reads nothing from
+/// the OS preference (later edits of the config file arrive through
+/// `theme_changed`, from the main window's one config poller). Reads nothing from
 /// the OS on the UI thread. UI thread.
-pub fn start(ui: &MainWindow, config_path: PathBuf, config_text: String) {
+pub fn start(ui: &MainWindow, config_text: String) {
     let _ = appearance().set_theme(theme_from_text(&config_text));
     UI.with(|u| *u.borrow_mut() = Some(ui.as_weak()));
     ui.set_dark(is_dark());
@@ -48,20 +46,6 @@ pub fn start(ui: &MainWindow, config_path: PathBuf, config_text: String) {
         if let Some(scheme) = os_scheme_of(&event) {
             let _ = slint::invoke_from_event_loop(move || os_changed(scheme));
         }
-    });
-    // A theme edited in the config file while Settings is closed.
-    std::thread::spawn(move || {
-        watch(
-            ConfigPoller::new(config_path, config_text),
-            Duration::from_secs(1),
-            || true,
-            |text| {
-                // Half-edited text keeps the current theme.
-                if let Some(theme) = try_theme_from_text(&text) {
-                    let _ = slint::invoke_from_event_loop(move || theme_changed(theme));
-                }
-            },
-        )
     });
 }
 
