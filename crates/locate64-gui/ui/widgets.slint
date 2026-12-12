@@ -1,5 +1,6 @@
 // Std widgets with the behaviour this app adds to them, shared by its windows.
 import { Button } from "std-widgets.slint";
+import { Pal } from "pal.slint";
 
 /// The `KeyButton` or `SourceCheck` that holds the keyboard (0 for none): Space and Enter then press it, and
 /// are not the model's (TogglePreview, Open, SubmitQuery). A button destroyed while focused (its
@@ -47,3 +48,11 @@ export component ToggleButton inherits KeyButton {
     changed checked => { if self.checked != self.on { self.checked = self.on; } }
 }
 
+
+/// A bordered panel on the panel colour: the Save search form, a boxed-list row in Settings.
+export component Panel inherits Rectangle {
+    background: Pal.panel;
+    border-width: 1px;
+    border-color: Pal.border;
+    border-radius: 8px;
+}

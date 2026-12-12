@@ -1,6 +1,6 @@
 import { Pal, Fonts, Spacing, Type } from "pal.slint";
 export { Fonts } from "pal.slint";
-import { KeyHolder, KeyButton, ToggleButton } from "widgets.slint";
+import { KeyHolder, KeyButton, ToggleButton, Panel } from "widgets.slint";
 import { LineEdit, ListView, Palette, CheckBox, Button, Slider, ScrollView } from "std-widgets.slint";
 export { SettingsWindow, SignInLinkDialog, FolderWizardDialog, CategoryRowData, CrumbData, FolderRowData, PresetData, SettingsLine, LineKind, Preset, ServerRowData, AdminLineData, AdminKind, AdminAct, UserLineData, UserKind, UserAct } from "settings.slint";
 
@@ -400,12 +400,7 @@ component ColumnGrip inherits Rectangle {
 }
 
 /// The background of the Save search form.
-component FormPanel inherits Rectangle {
-    background: Pal.panel;
-    border-width: 1px;
-    border-color: Pal.border;
-    border-radius: 8px;
-}
+component FormPanel inherits Panel {}
 
 // A menu's trigger is a plain `KeyButton`; the menu stays at each use, a `ContextMenuArea` with a
 // `Menu` child: Slint 1.19 takes the `Menu` only as a direct child there, not through `@children`
