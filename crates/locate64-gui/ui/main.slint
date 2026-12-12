@@ -101,15 +101,15 @@ export enum SortMark { none, ascending, descending }
 
 export enum ChipKind { unset, set, custom }
 
-/// The Details column widths in pixels, from `render::column_widths`.
+/// The Details column widths in pixels, from `render::fitted_widths`.
 export struct ColumnWidthsData {
     name: length,
     path: length,
     size: length,
     modified: length,
     source: length,
-    /// One extra column.
-    extra: length,
+    /// The extra columns, in their order.
+    extras: [length],
 }
 
 export struct HeaderData {
@@ -366,6 +366,36 @@ component Header inherits Rectangle {
         z: -1;
         enabled: root.data.sortable;
         clicked => { root.clicked(); }
+    }
+}
+
+// Custom: Slint has no table header with resizable columns.
+/// The grip at a Details column's right edge: dragging it asks for a new width, a
+/// double-click gives the column back its automatic width.
+component ColumnGrip inherits Rectangle {
+    in property <length> column-width;
+    callback dragged(length);
+    callback reset();
+    callback done();
+    width: 7px;
+    Rectangle {
+        x: parent.width - 1px;
+        y: parent.height * 0.25;
+        width: 1px;
+        height: parent.height * 0.5;
+        background: grip-ta.has-hover || grip-ta.pressed ? Pal.accent : Pal.border;
+    }
+    grip-ta := TouchArea {
+        mouse-cursor: col-resize;
+        // The grip moves with the column's edge, so the pointer's offset from where it was
+        // pressed is always the change still wanted.
+        moved => {
+            if self.pressed { root.dragged(root.column-width + self.mouse-x - self.pressed-x); }
+        }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.up && e.button == PointerEventButton.left { root.done(); }
+        }
+        double-clicked => { root.reset(); root.done(); }
     }
 }
 
@@ -692,6 +722,12 @@ export component MainWindow inherits Window {
     callback sidebar-toggled();
     callback open-settings();
     callback header-clicked(int);
+    /// Details header `int` (-1: Source) was dragged to `length` wide.
+    callback column-dragged(int, length);
+    /// Details header `int` (-1: Source) goes back to its automatic width.
+    callback column-width-reset(int);
+    /// A column drag ended: the widths are worth remembering.
+    callback column-drag-done();
     callback column-removed(int);
     callback column-added(int);
     callback sort-reset();
@@ -816,7 +852,7 @@ export component MainWindow inherits Window {
     property <length> sidebar-width: 240px;
     changed list-width => { root.list-width-changed(self.list-width); }
     pure function column-width(i: int) -> length {
-        return i == 0 ? root.col-widths.name : i == 1 ? root.col-widths.path : i == 2 ? root.col-widths.size : i == 3 ? root.col-widths.modified : root.col-widths.extra;
+        return i == 0 ? root.col-widths.name : i == 1 ? root.col-widths.path : i == 2 ? root.col-widths.size : i == 3 ? root.col-widths.modified : root.col-widths.extras[i - 4];
     }
 
     // Menu bar: every item forwards an event the window already has. Slint's MenuBar is native on
@@ -1402,11 +1438,26 @@ export component MainWindow inherits Window {
                                     clicked => { root.header-clicked(i); }
                                     removed => { root.column-removed(i); }
                                 }
+                                ColumnGrip {
+                                    x: parent.width - self.width;
+                                    column-width: parent.width;
+                                    dragged(w) => { root.column-dragged(i, w); }
+                                    reset => { root.column-width-reset(i); }
+                                    done => { root.column-drag-done(); }
+                                }
                             }
                             if i == 3 && root.show-source-column : Rectangle {
                                 width: root.col-widths.source;
+                                clip: true;
                                 // TODO(fluent)
                                 Text { x: Spacing.s; text: "Source"; font-size: Type.caption; font-weight: Type.strong-weight; color: Pal.muted; vertical-alignment: center; }
+                                ColumnGrip {
+                                    x: parent.width - self.width;
+                                    column-width: parent.width;
+                                    dragged(w) => { root.column-dragged(-1, w); }
+                                    reset => { root.column-width-reset(-1); }
+                                    done => { root.column-drag-done(); }
+                                }
                             }
                         }
                     }
@@ -1745,8 +1796,8 @@ export component MainWindow inherits Window {
                                     width: root.col-widths.source;
                                     Cell { x: Spacing.s; width: parent.width - 2 * Spacing.s; text: row.source; color: Pal.muted; }
                                 }
-                                for e in row.extras : Rectangle {
-                                    width: root.col-widths.extra;
+                                for e[j] in row.extras : Rectangle {
+                                    width: root.col-widths.extras[j];
                                     Cell { x: Spacing.s; width: parent.width - 2 * Spacing.s; text: e; }
                                 }
                             }

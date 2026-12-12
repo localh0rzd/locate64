@@ -728,3 +728,134 @@ mod column_widths {
         }
     }
 }
+
+mod dragged_column_widths {
+    use locate64_core::search_window::Column;
+    use locate64_gui::render::{
+        DraggedWidths, FittedWidths, MIN_DRAGGED, WidthKey, column_widths, dragged_width,
+        fitted_widths,
+    };
+
+    fn dragged(pairs: &[(WidthKey, f32)]) -> DraggedWidths {
+        pairs
+            .iter()
+            .map(|(k, w)| (k.as_str().to_owned(), *w))
+            .collect()
+    }
+
+    fn total(w: &FittedWidths) -> f32 {
+        w.name + w.path + w.size + w.modified + w.source + w.extras.iter().sum::<f32>()
+    }
+
+    #[test]
+    fn with_nothing_dragged_the_widths_are_the_automatic_ones() {
+        let auto = column_widths(1000.0, true, 1);
+        let w = fitted_widths(1000.0, true, &[Column::Ext], &DraggedWidths::new());
+        assert_eq!(
+            (w.name, w.path, w.size, w.modified, w.source, w.extras),
+            (
+                auto.name,
+                auto.path,
+                auto.size,
+                auto.modified,
+                auto.source,
+                vec![auto.extra]
+            )
+        );
+    }
+
+    #[test]
+    fn a_dragged_fixed_column_keeps_its_width_and_name_and_path_share_the_rest() {
+        let d = dragged(&[(WidthKey::Column(Column::Size), 200.0)]);
+        let w = fitted_widths(1000.0, false, &[], &d);
+        assert_eq!(w.size, 200.0);
+        assert!((total(&w) - 1000.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_dragged_name_gives_path_the_rest() {
+        let d = dragged(&[(WidthKey::Column(Column::Name), 500.0)]);
+        let w = fitted_widths(1000.0, false, &[], &d);
+        assert_eq!(w.name, 500.0);
+        assert!((w.path - (1000.0 - 500.0 - w.size - w.modified)).abs() < 0.01);
+    }
+
+    #[test]
+    fn each_extra_column_has_its_own_width() {
+        let d = dragged(&[(WidthKey::Column(Column::Type), 180.0)]);
+        let w = fitted_widths(1200.0, false, &[Column::Ext, Column::Type], &d);
+        assert_eq!(w.extras[1], 180.0);
+        assert_ne!(w.extras[0], 180.0);
+    }
+
+    #[test]
+    fn a_widths_dragged_for_a_hidden_column_change_nothing() {
+        let d = dragged(&[
+            (WidthKey::Source, 300.0),
+            (WidthKey::Column(Column::Flags), 300.0),
+        ]);
+        let w = fitted_widths(1000.0, false, &[], &d);
+        assert_eq!(w, fitted_widths(1000.0, false, &[], &DraggedWidths::new()));
+    }
+
+    #[test]
+    fn columns_that_no_longer_fit_shrink_in_proportion() {
+        let d = dragged(&[
+            (WidthKey::Column(Column::Name), 600.0),
+            (WidthKey::Column(Column::Path), 600.0),
+        ]);
+        let w = fitted_widths(800.0, true, &[], &d);
+        assert!((total(&w) - 800.0).abs() < 0.01);
+        assert!((w.name - w.path).abs() < 0.01);
+    }
+
+    #[test]
+    fn both_name_and_path_dragged_can_leave_room_at_the_right() {
+        let d = dragged(&[
+            (WidthKey::Column(Column::Name), 200.0),
+            (WidthKey::Column(Column::Path), 200.0),
+        ]);
+        let w = fitted_widths(1200.0, false, &[], &d);
+        assert_eq!((w.name, w.path), (200.0, 200.0));
+        assert!(total(&w) < 1200.0);
+    }
+
+    #[test]
+    fn a_drag_stops_at_the_minimum_and_where_name_and_path_reach_theirs() {
+        let none = DraggedWidths::new();
+        let size = WidthKey::Column(Column::Size);
+        assert_eq!(
+            dragged_width(1000.0, false, &[], &none, size, 3.0),
+            MIN_DRAGGED
+        );
+        let widest = dragged_width(1000.0, false, &[], &none, size, 5000.0);
+        let d = dragged(&[(size, widest)]);
+        let w = fitted_widths(1000.0, false, &[], &d);
+        assert!((total(&w) - 1000.0).abs() < 0.01);
+        assert!(w.name >= 79.9 && w.path >= 49.9, "{w:?}");
+    }
+
+    #[test]
+    fn a_drag_of_name_keeps_path_its_minimum() {
+        let none = DraggedWidths::new();
+        let name = WidthKey::Column(Column::Name);
+        let widest = dragged_width(1000.0, false, &[], &none, name, 5000.0);
+        let w = fitted_widths(1000.0, false, &[], &dragged(&[(name, widest)]));
+        assert!((total(&w) - 1000.0).abs() < 0.01);
+        assert!((w.path - 50.0).abs() < 0.01, "{w:?}");
+    }
+}
+
+mod column_width_file {
+    use locate64_gui::column_widths::{load, store};
+    use locate64_gui::render::DraggedWidths;
+
+    #[test]
+    fn stored_widths_load_back_and_a_missing_file_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load(dir.path()).is_empty());
+        let widths: DraggedWidths = [("size".to_owned(), 120.0)].into_iter().collect();
+        store(dir.path(), &widths).unwrap();
+        assert_eq!(load(dir.path()), widths);
+    }
+}

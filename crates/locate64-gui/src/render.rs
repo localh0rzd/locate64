@@ -194,6 +194,187 @@ pub fn column_widths(available: f32, show_source: bool, extras: usize) -> Column
     }
 }
 
+/// A Details column whose width can be dragged: one of the view's columns, or
+/// Source (which is not a `Column`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WidthKey {
+    Column(Column),
+    Source,
+}
+
+impl WidthKey {
+    /// The name the dragged width is stored under.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WidthKey::Column(Column::Name) => "name",
+            WidthKey::Column(Column::Path) => "path",
+            WidthKey::Column(Column::Size) => "size",
+            WidthKey::Column(Column::Modified) => "modified",
+            WidthKey::Column(Column::Created) => "created",
+            WidthKey::Column(Column::Ext) => "ext",
+            WidthKey::Column(Column::Type) => "type",
+            WidthKey::Column(Column::Flags) => "flags",
+            WidthKey::Source => "source",
+        }
+    }
+}
+
+/// The widths the user dragged columns to, by `WidthKey::as_str`; a column
+/// missing here has its automatic width.
+pub type DraggedWidths = std::collections::BTreeMap<String, f32>;
+
+/// The narrowest a column can be dragged to (Name and Path keep their own minimums).
+pub const MIN_DRAGGED: f32 = 40.0;
+
+/// The Details column widths with dragged ones: one width per extra column.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FittedWidths {
+    pub name: f32,
+    pub path: f32,
+    pub size: f32,
+    pub modified: f32,
+    pub source: f32,
+    /// The extra columns' widths, in the order of `extras`.
+    pub extras: Vec<f32>,
+}
+
+impl FittedWidths {
+    fn total(&self) -> f32 {
+        self.name
+            + self.path
+            + self.size
+            + self.modified
+            + self.source
+            + self.extras.iter().sum::<f32>()
+    }
+}
+
+fn min_width(key: WidthKey) -> f32 {
+    match key {
+        WidthKey::Column(Column::Name) => MIN_NAME,
+        WidthKey::Column(Column::Path) => MIN_PATH,
+        _ => MIN_DRAGGED,
+    }
+}
+
+/// The column widths for `available` pixels when the user dragged some of
+/// them, as in a file manager: a dragged column keeps its width, the others
+/// keep their automatic one, and Name and Path, unless dragged, share what is
+/// left. With nothing dragged this is `column_widths`. When the columns do not
+/// fit (the window shrank), every column shrinks in proportion.
+pub fn fitted_widths(
+    available: f32,
+    show_source: bool,
+    extras: &[Column],
+    dragged: &DraggedWidths,
+) -> FittedWidths {
+    let available = available.max(0.0);
+    let auto = column_widths(available, show_source, extras.len());
+    let pick =
+        |key: WidthKey, automatic: f32| dragged.get(key.as_str()).copied().unwrap_or(automatic);
+    let source = if show_source {
+        pick(WidthKey::Source, auto.source)
+    } else {
+        0.0
+    };
+    let mut w = FittedWidths {
+        name: auto.name,
+        path: auto.path,
+        size: pick(WidthKey::Column(Column::Size), auto.size),
+        modified: pick(WidthKey::Column(Column::Modified), auto.modified),
+        source,
+        extras: extras
+            .iter()
+            .map(|c| pick(WidthKey::Column(*c), auto.extra))
+            .collect(),
+    };
+    let relevant = [
+        WidthKey::Column(Column::Name),
+        WidthKey::Column(Column::Path),
+        WidthKey::Column(Column::Size),
+        WidthKey::Column(Column::Modified),
+    ]
+    .into_iter()
+    .chain(show_source.then_some(WidthKey::Source))
+    .chain(extras.iter().map(|c| WidthKey::Column(*c)))
+    .any(|k| dragged.contains_key(k.as_str()));
+    if !relevant {
+        return w;
+    }
+    let fixed = w.size + w.modified + w.source + w.extras.iter().sum::<f32>();
+    let name_dragged = dragged
+        .get(WidthKey::Column(Column::Name).as_str())
+        .copied();
+    let path_dragged = dragged
+        .get(WidthKey::Column(Column::Path).as_str())
+        .copied();
+    let flex = available - fixed;
+    (w.name, w.path) = match (name_dragged, path_dragged) {
+        (None, None) if flex >= MIN_NAME + MIN_PATH => {
+            let name = (flex * 0.42).max(NAME_COMFORT.min(flex - MIN_PATH));
+            (name, flex - name)
+        }
+        (None, None) => (MIN_NAME, MIN_PATH),
+        (Some(n), None) => (n, (flex - n).max(MIN_PATH)),
+        (None, Some(p)) => ((flex - p).max(MIN_NAME), p),
+        (Some(n), Some(p)) => (n, p),
+    };
+    let total = w.total();
+    if total > available && total > 0.0 {
+        let k = available / total;
+        for x in [
+            &mut w.name,
+            &mut w.path,
+            &mut w.size,
+            &mut w.modified,
+            &mut w.source,
+        ] {
+            *x *= k;
+        }
+        for x in &mut w.extras {
+            *x *= k;
+        }
+    }
+    w
+}
+
+/// The width a drag of `key` to `wanted` pixels gives it: at least its
+/// minimum, and no wider than leaves the other columns their room (Name and
+/// Path, unless dragged, their minimums).
+pub fn dragged_width(
+    available: f32,
+    show_source: bool,
+    extras: &[Column],
+    dragged: &DraggedWidths,
+    key: WidthKey,
+    wanted: f32,
+) -> f32 {
+    let min = min_width(key);
+    let auto = column_widths(available.max(0.0), show_source, extras.len());
+    let other = |k: WidthKey, automatic: f32| -> f32 {
+        if k == key {
+            return 0.0;
+        }
+        match (k, dragged.get(k.as_str())) {
+            (_, Some(w)) => *w,
+            (WidthKey::Column(Column::Name | Column::Path), None) => min_width(k),
+            (_, None) => automatic,
+        }
+    };
+    let mut others = other(WidthKey::Column(Column::Name), 0.0)
+        + other(WidthKey::Column(Column::Path), 0.0)
+        + other(WidthKey::Column(Column::Size), auto.size)
+        + other(WidthKey::Column(Column::Modified), auto.modified);
+    if show_source {
+        others += other(WidthKey::Source, auto.source);
+    }
+    for c in extras {
+        others += other(WidthKey::Column(*c), auto.extra);
+    }
+    let max = (available - others).max(min);
+    wanted.clamp(min, max)
+}
+
 /// The optional columns the picker can still add.
 pub fn addable_columns(shown: &[Column]) -> Vec<Column> {
     [Column::Created, Column::Ext, Column::Type, Column::Flags]

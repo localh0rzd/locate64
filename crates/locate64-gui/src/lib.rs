@@ -5,6 +5,7 @@
 pub mod app_icon;
 pub mod appearance;
 pub mod clock;
+pub mod column_widths;
 pub mod config_watch;
 #[cfg(windows)]
 pub mod console;

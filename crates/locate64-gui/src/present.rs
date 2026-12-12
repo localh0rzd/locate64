@@ -30,7 +30,7 @@ use locate64_gui::views::{
     saved_lines, start_cells, tile_cell, tile_columns, tile_row_height,
 };
 use slint::ComponentHandle as _;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -538,33 +538,88 @@ pub fn show_preview_content(ui: &MainWindow, cell: Option<PreviewContentCell>) {
 }
 
 thread_local! {
-    /// The number of extra Details columns of the view on show.
-    static EXTRA_COLUMNS: Cell<usize> = const { Cell::new(0) };
-    /// What the column widths were last computed from, and the result.
-    static COLUMN_INPUTS: Cell<Option<(f32, bool, usize)>> = const { Cell::new(None) };
+    /// The Details columns of the view on show.
+    static COLUMNS: RefCell<Vec<Column>> = const { RefCell::new(Vec::new()) };
+    /// The widths the user dragged columns to.
+    static DRAGGED: RefCell<render::DraggedWidths> = const { RefCell::new(render::DraggedWidths::new()) };
+    /// The widths last given to the window.
+    static LAST_WIDTHS: RefCell<Option<render::FittedWidths>> = const { RefCell::new(None) };
+}
+
+/// The extra (non-default) columns on show, the room for the columns and
+/// whether Source shows.
+fn width_inputs(ui: &MainWindow) -> (Vec<Column>, f32, bool) {
+    let extras = COLUMNS.with(|c| {
+        c.borrow()
+            .iter()
+            .copied()
+            .filter(|c| !c.is_default())
+            .collect()
+    });
+    (
+        extras,
+        ui.get_list_width() - render::LIST_GUTTER_PX,
+        ui.get_show_source_column(),
+    )
 }
 
 /// Gives the Details header and rows their column widths for the room the
-/// list has now; does nothing when nothing they depend on changed.
+/// list has now; does nothing when they did not change.
 pub fn set_column_widths(ui: &MainWindow) {
-    let inputs = (
-        ui.get_list_width() - render::LIST_GUTTER_PX,
-        ui.get_show_source_column(),
-        EXTRA_COLUMNS.with(Cell::get),
-    );
-    if COLUMN_INPUTS.with(Cell::get) == Some(inputs) {
+    let (extras, available, show_source) = width_inputs(ui);
+    let w = DRAGGED.with(|d| render::fitted_widths(available, show_source, &extras, &d.borrow()));
+    if LAST_WIDTHS.with(|l| l.borrow().as_ref() == Some(&w)) {
         return;
     }
-    COLUMN_INPUTS.with(|c| c.set(Some(inputs)));
-    let w = render::column_widths(inputs.0, inputs.1, inputs.2);
     ui.set_col_widths(ColumnWidthsData {
         name: w.name,
         path: w.path,
         size: w.size,
         modified: w.modified,
         source: w.source,
-        extra: w.extra,
+        extras: slint::ModelRc::new(slint::VecModel::from(w.extras.clone())),
     });
+    LAST_WIDTHS.with(|l| *l.borrow_mut() = Some(w));
+}
+
+/// The column of Details header `index`; -1 is Source.
+fn width_key(index: i32) -> Option<render::WidthKey> {
+    if index == -1 {
+        return Some(render::WidthKey::Source);
+    }
+    let index = usize::try_from(index).ok()?;
+    COLUMNS
+        .with(|c| c.borrow().get(index).copied())
+        .map(render::WidthKey::Column)
+}
+
+/// The column of Details header `index` (-1: Source) was dragged to `width` pixels.
+pub fn column_dragged(ui: &MainWindow, index: i32, width: f32) {
+    let Some(key) = width_key(index) else { return };
+    let (extras, available, show_source) = width_inputs(ui);
+    DRAGGED.with(|d| {
+        let mut d = d.borrow_mut();
+        let width = render::dragged_width(available, show_source, &extras, &d, key, width);
+        d.insert(key.as_str().to_owned(), width);
+    });
+    set_column_widths(ui);
+}
+
+/// The column of Details header `index` (-1: Source) goes back to its automatic width.
+pub fn column_width_reset(ui: &MainWindow, index: i32) {
+    let Some(key) = width_key(index) else { return };
+    DRAGGED.with(|d| d.borrow_mut().remove(key.as_str()));
+    set_column_widths(ui);
+}
+
+/// The widths the user dragged columns to.
+pub fn dragged_widths() -> render::DraggedWidths {
+    DRAGGED.with(|d| d.borrow().clone())
+}
+
+/// Starts from the widths remembered from an earlier run.
+pub fn set_dragged_widths(widths: render::DraggedWidths) {
+    DRAGGED.with(|d| *d.borrow_mut() = widths);
 }
 
 /// Shows `view`. `push` is the Query text and cursor to write into the field,
@@ -582,7 +637,7 @@ pub fn render(
     ui.set_show_message(message.is_some());
     ui.set_message(message.unwrap_or_default().into());
     ui.set_show_source_column(view.show_source_column);
-    EXTRA_COLUMNS.with(|c| c.set(view.columns.iter().filter(|c| !c.is_default()).count()));
+    COLUMNS.with(|c| c.borrow_mut().clone_from(&view.columns));
     ui.set_sidebar_collapsed(view.sidebar.collapsed);
     ui.set_sidebar(sidebar_data(&ui.get_sidebar(), shown.sidebar.clone()));
     ui.set_saved_lines(saved_data(

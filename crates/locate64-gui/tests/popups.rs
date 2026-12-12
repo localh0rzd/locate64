@@ -2178,3 +2178,52 @@ fn the_main_windows_minimum_comes_from_its_layout_and_is_below_its_default() {
     assert!(ui.get_smallest_width() > 0.0 && ui.get_smallest_width() < 1200.0);
     assert!(ui.get_smallest_height() > 0.0 && ui.get_smallest_height() < 750.0);
 }
+
+/// The grip at a Details column's right edge: a drag asks for the width the pointer is at, and the
+/// release says the drag is over.
+mod column_grips {
+    use super::*;
+
+    #[test]
+    fn dragging_the_name_columns_edge_asks_for_the_wider_width_and_ends_on_release() {
+        let ui = main_window();
+        ui.set_show_start(false);
+        ui.set_sidebar_collapsed(true);
+        ui.set_col_widths(ui::ColumnWidthsData {
+            name: 400.0,
+            path: 300.0,
+            size: 92.0,
+            modified: 136.0,
+            ..Default::default()
+        });
+        ui.set_headers(ModelRc::new(VecModel::from(vec![
+            ui::HeaderData::default();
+            4
+        ])));
+        slint::platform::update_timers_and_animations();
+        let asked = Rc::new(RefCell::new(Vec::<(i32, f32)>::new()));
+        let done = Rc::new(RefCell::new(0));
+        let sink = asked.clone();
+        ui.on_column_dragged(move |i, w| sink.borrow_mut().push((i, w)));
+        let sink = done.clone();
+        ui.on_column_drag_done(move || *sink.borrow_mut() += 1);
+        // With the sidebar collapsed the list starts at the window's left edge, so Name's grip
+        // ends at x = 400; the header row's height depends on the layout above it.
+        let x = 397.0;
+        let found = (0..240).step_by(2).find_map(|y| {
+            let y = y as f32;
+            press(&ui, x, y);
+            ui.window().dispatch_event(WindowEvent::PointerMoved {
+                position: LogicalPosition::new(x + 30.0, y),
+            });
+            release(&ui, x + 30.0, y);
+            let first = asked.borrow().first().copied();
+            asked.borrow_mut().clear();
+            first
+        });
+        let (index, width) = found.expect("no column grip answered a drag");
+        assert_eq!(index, 0);
+        assert!((width - 430.0).abs() < 0.5, "asked for {width}");
+        assert!(*done.borrow() >= 1, "the release did not end the drag");
+    }
+}

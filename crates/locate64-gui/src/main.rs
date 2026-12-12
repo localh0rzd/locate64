@@ -1733,6 +1733,24 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                     field_cursor_moved(&ui);
                 }
             });
+            present::set_dragged_widths(locate64_gui::column_widths::load(&config_dir));
+            ui.on_column_dragged(|i, width| {
+                if let Some(ui) = current_ui() {
+                    present::column_dragged(&ui, i, width);
+                }
+            });
+            ui.on_column_width_reset(|i| {
+                if let Some(ui) = current_ui() {
+                    present::column_width_reset(&ui, i);
+                }
+            });
+            let widths_dir = config_dir.clone();
+            ui.on_column_drag_done(move || {
+                let widths = present::dragged_widths();
+                if let Err(e) = locate64_gui::column_widths::store(&widths_dir, &widths) {
+                    tracing::warn!("cannot remember the column widths: {e}");
+                }
+            });
             ui.on_header_clicked(|i| {
                 if let Some(column) = shown(|s| at(&s.columns, i)) {
                     dispatch(SearchWindowEvent::ColumnClicked(column));
