@@ -13,3 +13,5 @@
 ## Comments
 
 - 2026-12-10, orchestrator: built. Native Copy link is offered only when every selected Hit is a Server Hit; `CopyHitLinks` carries each Hit's Server and `HitLink`; the GUI asks the Servers for their Public URL in parallel per copy (else the connected address) and drops a copy a newer one overtook. `HitLink::to_url` and the web `hitLink` share `tests/hit_link_vectors.json`. Hand check pending: a copied link opens the Hit in a browser.
+
+- 2026-12-13, status check: the code has landed; only the hand check is left. An agent can do it, so the status stays ready-for-agent.

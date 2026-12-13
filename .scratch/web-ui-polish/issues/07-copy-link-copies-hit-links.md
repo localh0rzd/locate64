@@ -13,3 +13,5 @@
 ## Comments
 
 - 2026-12-10, orchestrator: built. Web Copy link copies `<origin>/open?db=..&path=..` per selected Hit (Public URL from `/api/v1/version`, cached in `PublicUrlCache`, refreshed on `config_changed`/settings and on event-stream reopen; else the base address). Wasm round-trip test pins that core `HitLink::parse` reads the links back. Hand check pending: paste a copied link into another browser and land on the Hit.
+
+- 2026-12-13, status check: the code has landed; only the hand check is left. An agent can do it, so the status stays ready-for-agent.

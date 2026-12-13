@@ -4,7 +4,7 @@
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
 ## Decisions
 
@@ -35,13 +35,15 @@
 ## Acceptance
 
 - [ ] `docker buildx build .` (no `--target`) still produces the same Server image. The CI `docker` job and `scripts/docker-smoke*.sh` still pass.
-- [ ] `docker buildx build --target artifacts --output type=local,dest=dist/container .` writes `locate64` (static musl; `file` says "statically linked") and `locate64-gui` (dynamically linked against glibc), and nothing else unexpected.
-- [ ] The exported `locate64` serves the web app (not API-only) and reports the commit passed in `LOCATE64_COMMIT` in its version output.
-- [ ] `docker buildx build --target test .` runs the four suites above and fails the build when a test fails.
-- [ ] Wrapper: `-Test` with a failing test exports nothing and exits non-zero. A passing run exports to `dist/container/`. A dirty tree is stamped `<sha>-dirty`.
-- [ ] A second build after a one-line Rust change reuses the cache: it rebuilds incrementally, not from scratch.
+- [x] `docker buildx build --target artifacts --output type=local,dest=dist/container .` writes `locate64` (static musl; `file` says "statically linked") and `locate64-gui` (dynamically linked against glibc), and nothing else unexpected.
+- [x] The exported `locate64` serves the web app (not API-only) and reports the commit passed in `LOCATE64_COMMIT` in its version output.
+- [x] `docker buildx build --target test .` runs the four suites above and fails the build when a test fails.
+- [x] Wrapper: `-Test` with a failing test exports nothing and exits non-zero. A passing run exports to `dist/container/`. A dirty tree is stamped `<sha>-dirty`.
+- [x] A second build after a one-line Rust change reuses the cache: it rebuilds incrementally, not from scratch.
 - [ ] Hand check: on the Windows machine, `scripts/build-in-container.ps1 -Test` from a fresh clone, with only Docker Desktop installed, produces both binaries. The exported `locate64-gui` starts on a Linux desktop (Debian 12 / Ubuntu 24.04 or newer).
 
 ## Comments
 
 - 2026-12-10, orchestrator: built (8345f04, committed early by another session, plus the review follow-ups). New stages `build-base`, `build-musl`, `build-gui`, `artifacts`, `test-run` and `test`, all before `FROM runtime`; `scripts/docker-smoke.sh` still passes on the default target. `scripts/build-in-container.sh --test` passed end to end on Linux and exported only `locate64` (static musl, serves the web app, `--version` shows `<sha>-dirty`) and `locate64-gui` (glibc PIE). A one-line Rust change rebuilt only locate64-server and locate64-cli. A failing test exported nothing and exited 1. Two repo bugs blocked the test stage and are fixed in their own commits: core tests didn't build without default features, and the CLI panicked writing logs to a closed stderr. `.dockerignore` no longer excludes `docs/` (a Server test includes `docs/deployment.md`). The cargo suites run as an unprivileged `tester` user, because `serve` drops root. The ps1 is untested (no PowerShell here); the Windows hand check is still to do. Docker's build cache grew by about 26 GB (reclaim with `docker builder prune --filter type=exec.cachemount`).
+
+- 2026-12-13, status check: only the Windows hand check is left (ready-for-human). The boxes ticked are the ones the 2026-12-10 run covered on Linux, through the `.sh` wrapper. The first box stays open because the CI `docker` job has not been seen passing.

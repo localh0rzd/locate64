@@ -6,7 +6,7 @@
 
 **Status:** needs-info
 
-- [ ] Hover switching and pointer-following highlight verified on Linux before the swap (recorded under Comments)
+- [x] Hover switching and pointer-following highlight verified on Linux before the swap (recorded under Comments)
 - [ ] Every shortcut works and is visible in its menu item; toolbar tooltips name theirs
 - [ ] Keyboard: F10 opens the bar, arrows move, Esc closes
 - [ ] Hand check (headless gnome-shell): screenshots light and dark, default and minimum size of every touched window; nothing clipped or overlapping

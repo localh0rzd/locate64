@@ -16,3 +16,5 @@
 - Databases newly marked synced: `LiveConfig` reports the marks per Server, `SyncService::set_synced` takes them (newly marked: unblocked, stored Synced index searched, "sync automatically" ones sync now; dropped ones let go). Only Servers that already have a sync service (one with nothing marked at startup has none): creating services, including that case, is in ticket 13.
 - Hand check pending: a Database added with a `locate64` CLI config edit shows within ~2 s.
 - Coordinator behaviour pinned by tests: an un-marked Database whose sync still runs keeps its entry until that sync ends; re-marking meanwhile coalesces into one follow-up in the same job. If that old sync then fails instead, the Database stays marked and idle (the failure also drops the follow-up); the next trigger syncs it.
+
+- 2026-12-13, status check: the code has landed; only the hand check is left. An agent can do it, so the status stays ready-for-agent.

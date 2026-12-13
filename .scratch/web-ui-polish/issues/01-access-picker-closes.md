@@ -6,8 +6,12 @@
 
 **Status:** ready-for-agent
 
-- [ ] A core test: open, close → the next view has no picker
-- [ ] Use fills the path and closes the picker (web and desktop)
-- [ ] Reopening after a close starts at the Database root again
+- [x] A core test: open, close → the next view has no picker
+- [x] Use fills the path and closes the picker (web and desktop)
+- [x] Reopening after a close starts at the Database root again
 
 - 2026-12-10, orchestrator: not reproduced in code. The core drops the picker on `AccessPickerClosed`, and both hosts publish a new view after every event, commands or not (web `ModelRunner.send`, desktop `settings_app::dispatch`). Tests added that pin the behaviour: core `closing_a_loaded_picker_drops_it_and_reopening_starts_at_the_root`, web "closes the folder picker on Close, and reopening starts at the Database root again"; the existing GUI test `using_the_folder_fills_the_path_and_closes_the_picker` covers Use. No source change. A hand check in a real browser against a fresh build is still to do (the served `web/dist` was from 2026-12-05).
+
+## Comments
+
+- 2026-12-13, status check: all three boxes are covered by tests. What is left is confirming in a real browser, on a fresh build, that the reported bug is gone. An agent can do it, so the status stays ready-for-agent.

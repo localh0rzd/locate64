@@ -31,3 +31,5 @@ Left as plain fields, not SettingsRows (they are form fields of a Database card 
 Hand check to do: light/dark, default and minimum size of Settings; CardLine and ListRow sizing (a Rectangle holding a layout plus border rectangles), MoreSlot in wrapped rows, the Schedule rows at 640 px width.
 
 Open minor points from the second review (for the hand check or a later pass): the Databases page opens with the "Databases" header directly over the "Global exclusions" header; `external-error` is drawn above the page title; the Users server header is not bold like the other server headers; the Update now/Stop swap drops keyboard focus after the press; the repeated `width/height: parent.*` on every `MoreButton` could move into `MoreSlot`; the guest "Sign in" body is duplicated between Button and MenuItem.
+
+- 2026-12-13, status check: the code has landed; only the hand check is left. An agent can do it, so the status stays ready-for-agent.

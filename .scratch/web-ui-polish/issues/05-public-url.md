@@ -4,12 +4,16 @@
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Seed key, alias, and both set → `public_url` wins; the alias gets the base path appended
-- [ ] Validation errors and the http warning, localized (en, de)
-- [ ] The OIDC callback and sign-in links use it when set, the request's address when not
-- [ ] `GET /api/v1/version` returns it
-- [ ] Docs: README / config reference mention `public_url` and the alias
+- [x] Seed key, alias, and both set → `public_url` wins; the alias gets the base path appended
+- [x] Validation errors and the http warning, localized (en, de)
+- [x] The OIDC callback and sign-in links use it when set, the request's address when not
+- [x] `GET /api/v1/version` returns it
+- [x] Docs: README / config reference mention `public_url` and the alias
 
 - 2026-12-10, orchestrator: built. Server: Public URL setting (seed `public_url` / `LOCATE64_PUBLIC_URL`, locked when seeded; `oidc_external_url` + base path is its alias, `public_url` wins); admin `GET/PUT /api/v1/admin/settings/public-url` (400 `invalid_public_url` with reason, 409 `locked`, audited `public_url.change`, `config_changed settings` to every client); `/api/v1/version` returns `public_url`; OIDC callback `redirect_url` > Public URL > request address, so OIDC starts with issuer + client id alone; sign-in links carry the full `url`. Core: `PublicUrlView`, `AdminPublicUrlRequested/Set`, `AdminOutcome::SignInLink { url }`. Web: `AdminPublicUrl.svelte` in Settings → Server. Desktop: Public URL line right under the Server line (Databases heading below it). Docs: deployment.md "Public URL". Browser and desktop hand checks still to do.
+
+## Comments
+
+- 2026-12-13, status check: every box is met in the code, tests and docs, so this is done. The field has not been looked at in a browser or the desktop window; no box asks for that.
