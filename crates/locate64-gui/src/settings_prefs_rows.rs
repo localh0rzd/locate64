@@ -57,8 +57,6 @@ pub struct PrefsBlock {
     /// What the History limit field shows.
     pub history_limit: String,
     pub history_error: String,
-    /// The confirmation question while Clear History awaits one; empty otherwise.
-    pub clear_prompt: String,
     /// `None` where the platform has no native thumbnails.
     pub thumbnails: Option<ThumbnailsBlock>,
 }
@@ -84,11 +82,6 @@ pub fn block(view: &ViewState) -> PrefsBlock {
         language_choice,
         history_limit: view.history.limit_text.clone(),
         history_error: text(&view.history.limit_error),
-        clear_prompt: if view.history.clear_pending {
-            CLEAR_HISTORY_PROMPT.to_string()
-        } else {
-            String::new()
-        },
         thumbnails: view.thumbnails.as_ref().map(|t| ThumbnailsBlock {
             slow_link: t.slow_link,
             network_limit: t.network_limit_text.clone(),

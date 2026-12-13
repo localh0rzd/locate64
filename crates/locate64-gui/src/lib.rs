@@ -44,6 +44,7 @@ pub mod settings_certificates;
 pub mod settings_credentials_rows;
 pub mod settings_page;
 pub mod settings_prefs_rows;
+pub mod settings_prompt;
 pub mod settings_rows;
 pub mod settings_schedule;
 pub mod settings_sync_rows;

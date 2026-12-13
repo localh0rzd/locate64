@@ -588,3 +588,78 @@ fn the_admin_has_no_switch_or_delete_and_a_managed_user_has_them_read_only() {
     assert!(!meg.can_disable && !meg.can_delete);
     assert!(meg.disabled);
 }
+
+#[test]
+fn the_add_form_is_asked_for_by_the_server_line_and_closes_on_cancel() {
+    let w = window();
+    let mut ui = UsersUi::default();
+    let lines = ui.lines(&w.view());
+    assert!(!line(&lines, UserRow::AddName).open);
+    assert_eq!(act(&mut ui, &w, UserRow::Server, UserAct::OpenAdd), None);
+    act(&mut ui, &w, UserRow::AddName, UserAct::Edited("cy".into()));
+    let lines = ui.lines(&w.view());
+    assert!(line(&lines, UserRow::AddName).open);
+    // Cancel closes it and forgets what was typed
+    act(&mut ui, &w, UserRow::AddName, UserAct::Cancel);
+    let lines = ui.lines(&w.view());
+    assert!(!line(&lines, UserRow::AddName).open);
+    assert_eq!(line(&lines, UserRow::AddName).text, "");
+}
+
+#[test]
+fn a_created_user_closes_the_add_form_once_listed() {
+    let mut w = window();
+    let mut ui = UsersUi::default();
+    act(&mut ui, &w, UserRow::Server, UserAct::OpenAdd);
+    act(&mut ui, &w, UserRow::AddName, UserAct::Edited("cy".into()));
+    act(
+        &mut ui,
+        &w,
+        UserRow::AddPassword,
+        UserAct::Edited("pw".into()),
+    );
+    let event = act(&mut ui, &w, UserRow::AddPassword, UserAct::Submit).unwrap();
+    w.send(event);
+    // sent, not answered: still open
+    assert!(line(&ui.lines(&w.view()), UserRow::AddName).open);
+    respond(
+        &mut w,
+        AdminAction::ListUsers,
+        Ok(AdminOutcome::Users(vec![
+            user("admin", true, false),
+            user("cy", false, false),
+        ])),
+    );
+    assert!(!line(&ui.lines(&w.view()), UserRow::AddName).open);
+}
+
+#[test]
+fn a_form_opened_later_does_not_show_an_old_error_but_its_own() {
+    let mut w = window();
+    let mut ui = UsersUi::default();
+    // a refused add leaves the Server line's error
+    let event = act(&mut ui, &w, UserRow::AddPassword, UserAct::Submit).unwrap();
+    w.send(event);
+    let lines = ui.lines(&w.view());
+    assert_eq!(
+        line(&lines, UserRow::AddName).error,
+        "Give the new User a name."
+    );
+    act(&mut ui, &w, UserRow::AddName, UserAct::Cancel);
+    // the form opened again is free of it, though the Server line still has it
+    act(&mut ui, &w, UserRow::Server, UserAct::OpenAdd);
+    let lines = ui.lines(&w.view());
+    assert_eq!(line(&lines, UserRow::AddName).error, "");
+    assert_eq!(
+        line(&lines, UserRow::Server).error,
+        "Give the new User a name."
+    );
+    // its own refusal, even the same one, shows
+    let event = act(&mut ui, &w, UserRow::AddPassword, UserAct::Submit).unwrap();
+    w.send(event);
+    let lines = ui.lines(&w.view());
+    assert_eq!(
+        line(&lines, UserRow::AddName).error,
+        "Give the new User a name."
+    );
+}

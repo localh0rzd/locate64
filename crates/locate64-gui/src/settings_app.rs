@@ -3,12 +3,13 @@
 
 use crate::{
     AccessAct as UiAccessAct, AccessKind as UiAccessKind, AccessLineData, AdminAct,
-    AdminKind as UiAdminKind, AdminLineData, CategoryRowData, CredAct as UiCredAct,
-    CredKind as UiCredKind, CredLineData, CrumbData, FolderRowData, FolderWizardDialog,
-    HistoryEntryData, LineKind as UiKind, MountLimitData, Preset, PresetData, ServerRowData,
-    SettingsLine, SettingsWindow, SignInLinkDialog, SyncAct as UiSyncAct, SyncKind as UiSyncKind,
-    SyncLineData, UpdateFieldData, UserAct as UiUserAct, UserKind as UiUserKind, UserLineData,
-    WebLinkAct as UiWebLinkAct, WebLinkKind as UiWebLinkKind, WebLinkLineData,
+    AdminKind as UiAdminKind, AdminLineData, CategoryRowData, ChoicePromptDialog,
+    CredAct as UiCredAct, CredKind as UiCredKind, CredLineData, CrumbData, FolderRowData,
+    FolderWizardDialog, HistoryEntryData, LineKind as UiKind, MountLimitData, Preset, PresetData,
+    PromptData, PromptDialog, ServerRowData, SettingsLine, SettingsWindow, SignInLinkDialog,
+    SyncAct as UiSyncAct, SyncKind as UiSyncKind, SyncLineData, UpdateFieldData,
+    UserAct as UiUserAct, UserKind as UiUserKind, UserLineData, WebLinkAct as UiWebLinkAct,
+    WebLinkKind as UiWebLinkKind, WebLinkLineData,
 };
 use locate64_core::settings_window::{
     self as model, ExcludePreset, Platform, Secret, SettingsCategory, SettingsSection as Sec,
@@ -16,10 +17,7 @@ use locate64_core::settings_window::{
 };
 use locate64_gui::config_watch::{ConfigPoller, watch};
 use locate64_gui::desktop::{DesktopPlatform, NativePlatform, native_locale};
-use locate64_gui::format::{
-    STOP_CONFIRM_TEXT, STOP_KEEP_TEXT, connection_text, database_removal_prompt, message_text,
-    remove_prompt, server_title, sign_in_button_text, stop_prompt,
-};
+use locate64_gui::format::{connection_text, message_text, server_title, sign_in_button_text};
 use locate64_gui::history::{HistoryFile, clear_history};
 use locate64_gui::rows::{strings, sync_model, sync_rows};
 use locate64_gui::secrets::SecretStore;
@@ -28,15 +26,18 @@ use locate64_gui::settings::{NativeFolderDialog, SettingsHost, device_name, read
 use locate64_gui::settings_access_rows::{AccessAct, AccessKind, AccessLine, AccessRef, AccessUi};
 use locate64_gui::settings_admin_rows::{Act, AdminKind, AdminLine, AdminRef, AdminUi};
 use locate64_gui::settings_certificates::{
-    certificate_prompt, changed_notice, confirmed_event, declined_event, trust_new_event,
+    changed_notice, confirmed_event, declined_event, trust_new_event,
 };
 use locate64_gui::settings_credentials_rows::{
     CredAct, CredKind, CredLine, CredRef, CredentialsUi,
 };
 use locate64_gui::settings_page as page;
 use locate64_gui::settings_prefs_rows::{
-    block as prefs_block, clear_confirmed_event, language_chosen, language_labels,
-    sso_cancel_event, sso_start_event, sso_waiting_text, theme_chosen, theme_labels,
+    block as prefs_block, language_chosen, language_labels, sso_cancel_event, sso_start_event,
+    sso_waiting_text, theme_chosen, theme_labels,
+};
+use locate64_gui::settings_prompt::{
+    Answer, Outcome, Prompt, PromptKey, RowFocus, Sources, asked_by, external_gate, outcome, pick,
 };
 use locate64_gui::settings_rows::{
     Line, LineKind, RowRef, UpdateBlock, confirmed_stop, lines, stop_step,
@@ -119,6 +120,22 @@ struct Open {
     cred: CredentialsUi,
     /// The sign-in link's own window, owned by this one.
     link_dialog: SignInLinkDialog,
+    /// The dialog of the question or small form that is up.
+    prompt_dialog: PromptDialog,
+    /// The same with a second action, for a prompt that has one.
+    choice_dialog: ChoicePromptDialog,
+    /// What it shows now; `None` while it is hidden.
+    prompt_shown: Option<Prompt>,
+    /// The local Root whose removal is asked about, and its path.
+    pending_root: Option<(RowRef, String)>,
+    /// The control that asked the question now up: the keyboard goes back to it.
+    prompt_asker: Option<RowFocus>,
+    /// An answer ended the prompt (rather than the state moving on under it).
+    prompt_answered: bool,
+    /// The external config change question was answered with Cancel (see `external_gate`).
+    external_postponed: bool,
+    /// One more each time a prompt is shown anew; the dialogs reset their focus on it.
+    prompt_serial: i32,
     /// What its buttons act on while it is shown.
     link_shown: Option<CredRef>,
     cred_lines: Rc<VecModel<CredLineData>>,
@@ -360,6 +377,15 @@ pub fn open(env: &Environment) {
         Err(e) => return refuse(e.to_string()),
     };
     wire_link_dialog(&link_dialog);
+    let prompt_dialog = match PromptDialog::new() {
+        Ok(d) => d,
+        Err(e) => return refuse(e.to_string()),
+    };
+    let choice_dialog = match ChoicePromptDialog::new() {
+        Ok(d) => d,
+        Err(e) => return refuse(e.to_string()),
+    };
+    wire_prompt_dialogs(&prompt_dialog, &choice_dialog);
     // The model decides whether closing needs a confirmation; it answers with
     // `CloseWindow`, which hides the window.
     ui.window().on_close_requested(|| {
@@ -407,6 +433,14 @@ pub fn open(env: &Environment) {
             cred: CredentialsUi::default(),
             link_dialog,
             link_shown: None,
+            prompt_dialog,
+            choice_dialog,
+            prompt_shown: None,
+            pending_root: None,
+            prompt_asker: None,
+            prompt_answered: false,
+            external_postponed: false,
+            prompt_serial: 0,
             cred_lines,
             sync_lines,
             sync_shown: Vec::new(),
@@ -504,6 +538,8 @@ fn close_window() {
             // a browser sign-in nobody waits for any more
             open.host.cancel_sso_sign_ins();
             let _ = open.link_dialog.hide();
+            let _ = open.prompt_dialog.hide();
+            let _ = open.choice_dialog.hide();
             if open.wizard_open {
                 WIZARD_WINDOW.remember(open.wizard.window(), &open.config_dir);
             }
@@ -523,7 +559,7 @@ fn close_window() {
 fn wire(ui: &SettingsWindow) {
     ui.on_line_edited(|i, value| line_event(i, |r| r.edited(value.into())));
     ui.on_browse(|i| line_event(i, RowRef::browse));
-    ui.on_remove_root(|i| line_event(i, RowRef::remove_root));
+    ui.on_remove_root(ask_root_removal);
     ui.on_remove_exclude(|i| line_event(i, RowRef::exclude_removed));
     ui.on_add_exclude(|i, glob| line_event(i, |r| r.exclude_added(glob.into())));
     ui.on_add_preset(|i, preset| {
@@ -541,19 +577,6 @@ fn wire(ui: &SettingsWindow) {
     ui.on_update_all(|i| line_event(i, RowRef::global_update_all));
     ui.on_update_now(|i| line_event(i, RowRef::update_now));
     ui.on_update_stop(request_stop);
-    ui.on_stop_confirmed(|| {
-        let event = OPEN.with(|o| {
-            let mut o = o.borrow_mut();
-            let open = o.as_mut()?;
-            let (id, _) = open.pending_stop.take()?;
-            confirmed_stop(&open.shown, id)
-        });
-        dispatch(event);
-    });
-    ui.on_stop_cancelled(|| {
-        OPEN.with(|o| o.borrow_mut().as_mut().map(|o| o.pending_stop = None));
-        dispatch(None);
-    });
     ui.on_root_global(|i, value| line_event(i, |r| r.root_global(value)));
     ui.on_add_root(|i, by_picking| line_event(i, |r| r.add_root(by_picking)));
     ui.on_one_filesystem(|i, value| line_event(i, |r| r.one_filesystem(value)));
@@ -562,7 +585,6 @@ fn wire(ui: &SettingsWindow) {
     ui.on_history_limit_edited(|t| dispatch(Some(Ev::HistoryLimitEdited(t.into()))));
     ui.on_history_limit_committed(|| dispatch(Some(Ev::HistoryLimitCommitted)));
     ui.on_history_clear(|| dispatch(Some(Ev::HistoryClearRequested)));
-    ui.on_history_clear_answered(|yes| dispatch(Some(clear_confirmed_event(yes))));
     ui.on_slow_link_toggled(|on| dispatch(Some(Ev::ThumbnailSlowLinkToggled(on))));
     ui.on_network_limit_edited(|t| dispatch(Some(Ev::ThumbnailNetworkLimitEdited(t.into()))));
     ui.on_network_limit_committed(|| dispatch(Some(Ev::ThumbnailNetworkLimitCommitted)));
@@ -589,10 +611,6 @@ fn wire(ui: &SettingsWindow) {
     });
     ui.on_remove_database(|i| line_event(i, RowRef::remove_database));
     ui.on_add_database(|| dispatch(Some(Ev::AddDatabase)));
-    ui.on_database_removal_confirmed(|delete_index| {
-        dispatch(Some(Ev::RemoveDatabaseConfirmed { delete_index }))
-    });
-    ui.on_database_removal_cancelled(|| dispatch(Some(Ev::RemoveDatabaseCancelled)));
     ui.on_admin_press(|i, act, text| {
         let text: String = text.into();
         admin_act(
@@ -610,8 +628,6 @@ fn wire(ui: &SettingsWindow) {
                 AdminAct::NewDatabase => Act::New,
                 AdminAct::Edit => Act::Edit,
                 AdminAct::Delete => Act::Delete,
-                AdminAct::Confirm => Act::Confirm,
-                AdminAct::Keep => Act::Keep,
                 AdminAct::AddRoot => Act::AddRoot,
                 AdminAct::Save => Act::Save,
                 AdminAct::Cancel => Act::Cancel,
@@ -628,16 +644,12 @@ fn wire(ui: &SettingsWindow) {
             i,
             match act {
                 UiUserAct::Refresh => UserAct::Refresh,
-                UiUserAct::Submit => UserAct::Submit,
                 UiUserAct::Delete => UserAct::Delete,
-                UiUserAct::Confirm => UserAct::Confirm,
-                UiUserAct::Keep => UserAct::Keep,
                 UiUserAct::OpenReset => UserAct::OpenReset,
-                UiUserAct::Cancel => UserAct::Cancel,
+                UiUserAct::OpenAdd => UserAct::OpenAdd,
             },
         )
     });
-    ui.on_user_edited(|i, text| user_act(i, UserAct::Edited(text.into())));
     ui.on_user_toggled(|i, disabled| user_act(i, UserAct::SetDisabled(disabled)));
     ui.on_sync_press(|i, act, on| {
         let event = OPEN.with(|o| {
@@ -687,8 +699,6 @@ fn wire(ui: &SettingsWindow) {
             request: schedule_request(ScheduleMode::Off, ""),
         }));
     });
-    ui.on_sync_deletion_confirmed(|| sync_answer(true));
-    ui.on_sync_deletion_declined(|| sync_answer(false));
     ui.on_cred_press(|i, act| match act {
         UiCredAct::Open => cred_act(i, CredAct::Open),
         UiCredAct::Remove => cred_act(i, CredAct::Remove),
@@ -713,12 +723,9 @@ fn wire(ui: &SettingsWindow) {
     });
     ui.on_access_edited(|i, text| access_act(i, AccessAct::Edited(text.into())));
     ui.on_access_selected(|i, choice| access_act(i, AccessAct::Chosen(choice.max(0) as usize)));
-    ui.on_close_confirmed(|| dispatch(Some(Ev::CloseConfirmed)));
-    ui.on_close_cancelled(|| dispatch(Some(Ev::CloseCancelled)));
-    ui.on_external_reload(|| dispatch(Some(Ev::ExternalChangeReload)));
-    ui.on_external_overwrite(|| dispatch(Some(Ev::ExternalChangeOverwrite)));
     ui.on_open_config(|| dispatch(Some(Ev::OpenConfigFileRequested)));
     ui.on_open_data_dir(|| dispatch(Some(Ev::OpenLocalDataDirRequested)));
+    ui.on_prompt_raise(raise_prompt);
     ui.on_apply(|| dispatch(Some(Ev::Apply)));
     ui.on_cancel(|| dispatch(Some(Ev::Cancel)));
     ui.on_sign_in(|url, username, password| {
@@ -734,22 +741,7 @@ fn wire(ui: &SettingsWindow) {
     ui.on_test_connection(|url| dispatch(Some(Ev::TestConnectionRequested { url: url.into() })));
     ui.on_sign_out(|url| dispatch(Some(Ev::SignOutRequested { url: url.into() })));
     ui.on_remove_server(|url| dispatch(Some(Ev::RemoveServerRequested { url: url.into() })));
-    ui.on_remove_confirmed(|delete_synced_indexes| {
-        dispatch(Some(Ev::RemoveServerConfirmed {
-            delete_synced_indexes,
-        }))
-    });
-    ui.on_remove_cancelled(|| dispatch(Some(Ev::RemoveServerCancelled)));
-    ui.on_certificate_confirmed(|| {
-        let event = OPEN.with(|o| {
-            let o = o.borrow();
-            confirmed_event(&o.as_ref()?.model.view())
-        });
-        dispatch(event)
-    });
-    ui.on_certificate_declined(|| dispatch(Some(declined_event())));
     ui.on_trust_new_certificate(|url| dispatch(Some(trust_new_event(&url))));
-    ui.on_proceed_without_revoking(|| dispatch(Some(Ev::ProceedWithoutRevoking)));
 }
 
 /// "Stop" on Update line `index`: at once, or after asking when the Update
@@ -920,10 +912,18 @@ fn dispatch(event: Option<Ev>) {
         };
         let mut close = false;
         if let Some(event) = event {
-            open.admin.observe(&event);
-            open.users.observe(&event);
-            open.access.observe(&event);
-            open.model.send(event);
+            let gate = external_gate(
+                open.external_postponed,
+                open.model.view().pending_external_change,
+                &event,
+            );
+            open.external_postponed = gate.postponed;
+            if gate.send {
+                open.admin.observe(&event);
+                open.users.observe(&event);
+                open.access.observe(&event);
+                open.model.send(event);
+            }
         }
         let mut view = open.model.view();
         // the Admin section was shown: ask each administered Server for its Databases
@@ -937,6 +937,7 @@ fn dispatch(event: Option<Ev>) {
         }
         render(open, &view);
         render_wizard(open, &view);
+        render_prompt(open, &view);
         for command in open.model.drain_commands() {
             match command {
                 SettingsWindowCommand::CloseWindow => close = true,
@@ -1066,15 +1067,12 @@ fn render(open: &mut Open, view: &model::ViewState) {
     {
         open.pending_stop = None;
     }
-    ui.set_stop_confirm_text(STOP_CONFIRM_TEXT.into());
-    ui.set_stop_keep_text(STOP_KEEP_TEXT.into());
-    ui.set_stop_prompt(
-        open.pending_stop
-            .as_ref()
-            .map(|(_, name)| stop_prompt(name))
-            .unwrap_or_default()
-            .into(),
-    );
+    // so does the question of a Root's removal
+    if let Some((row, _)) = &open.pending_root
+        && !shown.iter().any(|(r, _)| r == row)
+    {
+        open.pending_root = None;
+    }
     open.shown = shown;
     let admin_shown: Vec<_> = open
         .admin
@@ -1112,13 +1110,6 @@ fn render(open: &mut Open, view: &model::ViewState) {
     );
     open.sync_shown = sync_shown;
     open.sync_prompt = deletion_prompt(view);
-    ui.set_sync_deletion_prompt(
-        open.sync_prompt
-            .as_ref()
-            .map(|p| p.text.clone())
-            .unwrap_or_default()
-            .into(),
-    );
     let web_link_shown = if page::shows(view, Sec::WebLinks) {
         web_link_lines_of(view)
     } else {
@@ -1212,42 +1203,15 @@ fn render(open: &mut Open, view: &model::ViewState) {
     ui.set_sign_in_enabled(view.sign_in_enabled);
     ui.set_sign_in_label(sign_in_button_text(view.server_sign_in_pending).into());
     ui.set_sign_in_error(text(&view.server_sign_in_error));
-    let certificate = certificate_prompt(view);
-    ui.set_certificate_pending(certificate.is_some());
-    ui.set_certificate_text(certificate.as_ref().map_or("", |p| &p.text).into());
-    ui.set_certificate_fingerprint(certificate.as_ref().map_or("", |p| &p.fingerprint).into());
     ui.set_guest_offer(view.guest_offer.clone().unwrap_or_default().into());
     ui.set_url_error(text(&view.server_url_error));
     ui.set_token_note(text(&view.token_storage_note));
-    ui.set_pending_removal(
-        view.pending_server_removal
-            .clone()
-            .unwrap_or_default()
-            .into(),
-    );
-    ui.set_remove_prompt(
-        view.pending_server_removal
-            .as_deref()
-            .map(remove_prompt)
-            .unwrap_or_default()
-            .into(),
-    );
-    ui.set_revoke_error(text(&view.server_revoke_error));
-    ui.set_close_pending(view.pending_close_confirmation);
-    ui.set_external_change_pending(view.pending_external_change);
     ui.set_external_error(text(&view.external_config_error));
     ui.set_open_config_enabled(view.open_config_enabled);
     ui.set_local_data_dir(
         view.local_data_dir
             .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_default()
-            .into(),
-    );
-    ui.set_database_removal_prompt(
-        view.pending_database_removal
-            .and_then(|id| view.databases.iter().find(|d| d.id == id))
-            .map(|d| database_removal_prompt(&d.name))
             .unwrap_or_default()
             .into(),
     );
@@ -1392,7 +1356,6 @@ fn user_line_data(l: &UserLine) -> UserLineData {
         error: l.error.clone().into(),
         busy: l.busy,
         disabled: l.disabled,
-        prompt: l.prompt.clone().into(),
         show_disable: l.show_disable,
         show_delete: l.show_delete,
         can_disable: l.can_disable,
@@ -1436,8 +1399,6 @@ fn admin_line_data(l: &AdminLine) -> AdminLineData {
         enabled: l.enabled,
         enabled_extra: l.enabled_extra,
         busy: l.busy,
-        asking: l.asking,
-        prompt: l.prompt.clone().into(),
         choice: l.choice as i32,
         choices: strings(l.choices.iter().map(String::as_str)),
         custom_id_shown: l.custom_id_shown,
@@ -1510,7 +1471,6 @@ fn render_prefs(ui: &SettingsWindow, view: &model::ViewState) {
     ui.set_language_choice(b.language_choice as i32);
     ui.set_history_limit(b.history_limit.into());
     ui.set_history_error(b.history_error.into());
-    ui.set_clear_prompt(b.clear_prompt.into());
     ui.set_thumbnails_shown(b.thumbnails.is_some() && page::shows(view, Sec::Thumbnails));
     let t = b.thumbnails.unwrap_or_default();
     ui.set_slow_link(t.slow_link);
@@ -1753,4 +1713,288 @@ pub fn open_add_folder(env: &Environment, server: String) {
             let _ = open.wizard.show();
         }
     });
+}
+
+/// Shows the question or form that is pending (the first by `pick`'s order),
+/// or hides the dialog when none is. A new one raises the dialog; a change of
+/// the same one (a typed field, a failure) only updates it. The window is
+/// blocked only while a dialog really is up; when the last one goes the
+/// keyboard goes back to the control that asked.
+fn render_prompt(open: &mut Open, view: &model::ViewState) {
+    if !view.pending_external_change {
+        open.external_postponed = false;
+    }
+    let src = Sources {
+        view,
+        stop: open.pending_stop.as_ref().map(|(_, name)| name.as_str()),
+        root: open.pending_root.as_ref().map(|(_, path)| path.as_str()),
+        sync: open.sync_prompt.as_ref(),
+        admin: &open.admin_shown,
+        access: &open.access_shown,
+        users: &open.users_shown,
+        creds: &open.cred_shown,
+        postponed: open.external_postponed && view.pending_external_change,
+    };
+    let prompt = pick(&src);
+    let fresh = prompt.as_ref().map(|p| &p.key) != open.prompt_shown.as_ref().map(|p| &p.key);
+    let asker = prompt
+        .as_ref()
+        .filter(|_| fresh)
+        .and_then(|p| asked_by(&p.key, &src).or_else(|| local_asker(open, &p.key, view)));
+    let dark = open.ui.get_dark();
+    let mut up = false;
+    // Both dialogs have the same setters but no common type: one macro shows either.
+    macro_rules! show {
+        ($shown:expr, $other:expr, $data:expr, $serial:expr) => {{
+            // a prompt without a second action never leaves the other dialog up
+            hide_dialog(&$other);
+            let d = &$shown;
+            d.set_dark(dark);
+            d.set_data($data);
+            if fresh {
+                d.set_opened($serial);
+                d.show()
+            } else {
+                Ok(())
+            }
+        }};
+    }
+    match &prompt {
+        Some(p) => {
+            if fresh {
+                open.prompt_serial += 1;
+                open.prompt_answered = false;
+            }
+            let data = prompt_data(p);
+            let serial = open.prompt_serial;
+            let shown = if p.alt.is_some() {
+                show!(open.choice_dialog, open.prompt_dialog, data, serial)
+            } else {
+                show!(open.prompt_dialog, open.choice_dialog, data, serial)
+            };
+            match shown {
+                Ok(()) => up = true,
+                Err(e) => tracing::error!("cannot show the question's dialog: {e}"),
+            }
+        }
+        None => {
+            hide_dialog(&open.prompt_dialog);
+            hide_dialog(&open.choice_dialog);
+        }
+    }
+    open.ui.set_prompt_open(up);
+    if up {
+        if asker.is_some() || open.prompt_shown.is_none() {
+            open.prompt_asker = asker;
+        }
+        open.prompt_shown = prompt;
+    } else {
+        let was_up = open.prompt_shown.take().is_some();
+        if was_up {
+            give_back_the_keyboard(open, view);
+        }
+    }
+}
+
+/// The question's dialog is gone: the Settings window comes forward and the
+/// control that asked, or its neighbour when its row is gone, takes the keyboard.
+fn give_back_the_keyboard(open: &mut Open, view: &model::ViewState) {
+    // Only an answer brings the window forward: a question that ended by itself (the Update it
+    // asked about finished) must not take the focus from what the user is doing elsewhere.
+    if std::mem::take(&mut open.prompt_answered) {
+        focus_window(open.ui.window());
+    }
+    let Some(asker) = open.prompt_asker.take() else {
+        return;
+    };
+    let len = match asker.list {
+        "lines" => open.shown.len(),
+        "servers" => view.servers.len(),
+        "admin" => open.admin_shown.len(),
+        "access" => open.access_shown.len(),
+        "users" => open.users_shown.len(),
+        "creds" => open.cred_shown.len(),
+        _ => 1,
+    };
+    if let Some(at) = asker.within(len) {
+        open.ui.invoke_focus_row(at.key().into());
+    }
+}
+
+/// Hides a prompt dialog and empties it, so a typed password is not kept in the hidden window.
+fn hide_dialog<D: PromptShell>(d: &D) {
+    d.hide_and_clear();
+}
+
+trait PromptShell {
+    fn hide_and_clear(&self);
+}
+
+impl PromptShell for PromptDialog {
+    fn hide_and_clear(&self) {
+        let _ = self.hide();
+        self.set_data(PromptData::default());
+    }
+}
+
+impl PromptShell for ChoicePromptDialog {
+    fn hide_and_clear(&self) {
+        let _ = self.hide();
+        self.set_data(PromptData::default());
+    }
+}
+
+/// The "⋯" of a local Database or Root that asked: its line among the Settings lines.
+fn local_asker(open: &Open, key: &PromptKey, view: &model::ViewState) -> Option<RowFocus> {
+    let row = match key {
+        PromptKey::DatabaseRemoval => RowRef::DatabaseTools(view.pending_database_removal?),
+        PromptKey::RootRemoval => open.pending_root.as_ref()?.0,
+        PromptKey::StopUpdate => RowRef::UpdateTools(open.pending_stop.as_ref()?.0),
+        _ => return None,
+    };
+    let line = open.shown.iter().position(|(r, _)| *r == row)?;
+    Some(RowFocus {
+        list: "lines",
+        line,
+    })
+}
+
+/// Brings `window` forward and gives it the OS focus, as far as the platform lets it.
+fn focus_window(window: &slint::Window) {
+    use slint::winit_030::WinitWindowAccessor;
+    window.set_minimized(false);
+    window.with_winit_window(|w| w.focus_window());
+}
+
+/// A click on the blocked Settings window: the dialog comes forward.
+fn raise_prompt() {
+    OPEN.with(|o| {
+        let o = o.borrow();
+        let Some(open) = o.as_ref() else { return };
+        let Some(p) = &open.prompt_shown else { return };
+        let window = if p.alt.is_some() {
+            open.choice_dialog.window()
+        } else {
+            open.prompt_dialog.window()
+        };
+        let _ = window.show();
+        focus_window(window);
+    });
+}
+
+fn prompt_data(p: &Prompt) -> PromptData {
+    let field = |i: usize| p.fields.get(i);
+    PromptData {
+        title_text: p.title.clone().into(),
+        text: p.text.clone().into(),
+        detail: p.detail.clone().into(),
+        error: p.error.clone().into(),
+        action_text: p.action.clone().into(),
+        alt_text: p.alt.clone().unwrap_or_default().into(),
+        cancel_text: p.cancel.clone().into(),
+        field1_label: field(0).map_or("", |f| &f.label).into(),
+        field1_value: field(0).map_or("", |f| &f.value).into(),
+        field1_secret: field(0).is_some_and(|f| f.secret),
+        field2_label: field(1).map_or("", |f| &f.label).into(),
+        field2_value: field(1).map_or("", |f| &f.value).into(),
+        field2_secret: field(1).is_some_and(|f| f.secret),
+    }
+}
+
+/// An edit of a form field of the prompt: it goes to the row's own form.
+fn prompt_field_edited(field: i32, text: slint::SharedString) {
+    let target = OPEN.with(|o| {
+        let o = o.borrow();
+        let p = o.as_ref()?.prompt_shown.as_ref()?;
+        let f = p.fields.get(usize::try_from(field).ok()?)?;
+        Some((i32::try_from(f.line).ok()?, p.key.clone()))
+    });
+    if let Some((line, PromptKey::UserReset(_) | PromptKey::UserAdd(_))) = target {
+        user_act(line, UserAct::Edited(text.into()));
+    }
+}
+
+/// The prompt dialogs' buttons, Esc and the title bar's close (which keeps).
+fn wire_prompt_dialogs(plain: &PromptDialog, choice: &ChoicePromptDialog) {
+    plain.on_confirmed(|| prompt_answer(Answer::Action));
+    plain.on_cancel(|| prompt_answer(Answer::Cancel));
+    plain.on_field_edited(prompt_field_edited);
+    plain.window().on_close_requested(|| {
+        prompt_answer(Answer::Cancel);
+        slint::CloseRequestResponse::KeepWindowShown
+    });
+    choice.on_confirmed(|| prompt_answer(Answer::Action));
+    choice.on_alternated(|| prompt_answer(Answer::Alt));
+    choice.on_cancel(|| prompt_answer(Answer::Cancel));
+    choice.on_field_edited(prompt_field_edited);
+    choice.window().on_close_requested(|| {
+        prompt_answer(Answer::Cancel);
+        slint::CloseRequestResponse::KeepWindowShown
+    });
+}
+
+/// "Remove Root" on line `index`: asks first.
+fn ask_root_removal(index: i32) {
+    OPEN.with(|o| {
+        let mut o = o.borrow_mut();
+        let Some(open) = o.as_mut() else { return };
+        let Some((row, line)) = usize::try_from(index).ok().and_then(|i| open.shown.get(i)) else {
+            return;
+        };
+        if row.remove_root().is_some() {
+            open.pending_root = Some((*row, line.text.clone()));
+        }
+    });
+    dispatch(None);
+}
+
+/// A button of the prompt dialog: carries out what [`outcome`] says.
+fn prompt_answer(answer: Answer) {
+    OPEN.with(|o| {
+        o.borrow_mut()
+            .as_mut()
+            .map(|open| open.prompt_answered = true)
+    });
+    let Some(key) = OPEN.with(|o| Some(o.borrow().as_ref()?.prompt_shown.as_ref()?.key.clone()))
+    else {
+        return;
+    };
+    let keep = |forget: &mut dyn FnMut(&mut Open)| {
+        OPEN.with(|o| o.borrow_mut().as_mut().map(forget));
+        dispatch(None);
+    };
+    match outcome(&key, answer) {
+        Outcome::Event(event) => dispatch(Some(event)),
+        Outcome::Certificate { trust: true } => {
+            let event = OPEN.with(|o| confirmed_event(&o.borrow().as_ref()?.model.view()));
+            dispatch(event);
+        }
+        Outcome::Certificate { trust: false } => dispatch(Some(declined_event())),
+        Outcome::StopUpdate { stop: true } => {
+            let event = OPEN.with(|o| {
+                let mut o = o.borrow_mut();
+                let open = o.as_mut()?;
+                let (id, _) = open.pending_stop.take()?;
+                confirmed_stop(&open.shown, id)
+            });
+            dispatch(event);
+        }
+        Outcome::StopUpdate { stop: false } => keep(&mut |open| open.pending_stop = None),
+        Outcome::RootRemoval { remove: true } => {
+            let event = OPEN.with(|o| {
+                let (row, _) = o.borrow_mut().as_mut()?.pending_root.take()?;
+                row.remove_root()
+            });
+            dispatch(event);
+        }
+        Outcome::RootRemoval { remove: false } => keep(&mut |open| open.pending_root = None),
+        Outcome::PostponeExternalChange => {
+            keep(&mut |open| open.external_postponed = true);
+        }
+        Outcome::SyncDeletion { delete } => sync_answer(delete),
+        Outcome::Admin(i, act) => admin_act(i as i32, act),
+        Outcome::Access(i, act) => access_act(i as i32, act),
+        Outcome::User(i, act) => user_act(i as i32, act),
+        Outcome::Cred(i, act) => cred_act(i as i32, act),
+    }
 }

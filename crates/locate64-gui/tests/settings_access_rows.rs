@@ -346,17 +346,34 @@ fn a_refused_rule_keeps_what_was_typed() {
 }
 
 #[test]
-fn delete_sends_the_rule_id() {
+fn delete_asks_first_and_confirming_sends_the_rule_id() {
     let w = window(Some("ann"));
     let mut ui = AccessUi::default();
     ui.lines(&w.view());
     assert_eq!(
         act(&mut ui, &w, AccessRow::Rule(3), AccessAct::Delete),
+        None
+    );
+    let lines = ui.lines(&w.view());
+    assert!(find(&lines, AccessRow::Rule(3)).asking);
+    assert_eq!(
+        act(&mut ui, &w, AccessRow::Rule(3), AccessAct::Confirm),
         Some(Ev::AccessRuleRemoved {
             server: SRV.into(),
             id: 3
         })
     );
+    assert!(!find(&ui.lines(&w.view()), AccessRow::Rule(3)).asking);
+}
+
+#[test]
+fn keeping_a_rule_ends_the_question_and_sends_nothing() {
+    let w = window(Some("ann"));
+    let mut ui = AccessUi::default();
+    ui.lines(&w.view());
+    act(&mut ui, &w, AccessRow::Rule(3), AccessAct::Delete);
+    assert_eq!(act(&mut ui, &w, AccessRow::Rule(3), AccessAct::Keep), None);
+    assert!(!find(&ui.lines(&w.view()), AccessRow::Rule(3)).asking);
 }
 
 #[test]
@@ -644,7 +661,8 @@ fn a_refused_delete_keeps_the_rule_being_edited() {
     let mut ui = AccessUi::default();
     ui.lines(&w.view());
     act(&mut ui, &w, AccessRow::Rule(2), AccessAct::Edit);
-    let del = act(&mut ui, &w, AccessRow::Rule(2), AccessAct::Delete).unwrap();
+    act(&mut ui, &w, AccessRow::Rule(2), AccessAct::Delete);
+    let del = act(&mut ui, &w, AccessRow::Rule(2), AccessAct::Confirm).unwrap();
     w.send(del);
     respond(
         &mut w,

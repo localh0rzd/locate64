@@ -77,6 +77,15 @@ pub struct CredLine {
     pub can_link: bool,
     /// The label of a User line's first button.
     pub open_label: String,
+    /// On a Token or Session line: its Revoke or End was pressed and the
+    /// question is up.
+    pub asking: bool,
+}
+
+fn is_asking(asking: &Option<CredRef>, server: &str, row: &CredRow) -> bool {
+    asking
+        .as_ref()
+        .is_some_and(|a| a.server == server && a.row == *row)
 }
 
 fn line(kind: CredKind) -> CredLine {
@@ -89,6 +98,7 @@ fn line(kind: CredKind) -> CredLine {
         busy: false,
         can_link: false,
         open_label: String::new(),
+        asking: false,
     }
 }
 
@@ -97,8 +107,12 @@ fn line(kind: CredKind) -> CredLine {
 pub enum CredAct {
     /// A User's "Tokens and sessions" (or its Refresh).
     Open,
-    /// A token's Revoke, or a session's End.
+    /// A token's Revoke, or a session's End: asks first.
     Remove,
+    /// The question of a Revoke or End was answered yes.
+    Confirm,
+    /// The question of a Revoke or End was answered no.
+    Keep,
     /// A User's "Sign-in link".
     SignInLink,
     /// The link's dialog was closed.
@@ -129,12 +143,15 @@ pub struct SignInLinkDialogData {
 #[derive(Debug, Default)]
 pub struct CredentialsUi {
     copied: BTreeMap<String, Copied>,
+    /// The token or session whose Revoke or End awaits the answer.
+    asking: Option<CredRef>,
 }
 
 impl CredentialsUi {
     /// The lines of every administered Server, in display order. The
     /// sign-in link is not one of them: see [`Self::link_dialog`].
     pub fn lines(&mut self, view: &ViewState) -> Vec<(CredRef, CredLine)> {
+        let asking = self.asking.clone();
         let mut out = Vec::new();
         for s in view.admin.iter().flat_map(|a| &a.servers) {
             let mut push = |row: CredRow, l: CredLine| {
@@ -213,6 +230,7 @@ impl CredentialsUi {
                         CredLine {
                             text: t.name.clone(),
                             note: token_created_text(t.created),
+                            asking: is_asking(&asking, &s.server, &CredRow::Token(t.id)),
                             ..line(CredKind::Token)
                         },
                     );
@@ -239,11 +257,18 @@ impl CredentialsUi {
                         CredLine {
                             text: session_title(x.id),
                             note: session_expires_text(x.expires),
+                            asking: is_asking(&asking, &s.server, &CredRow::Session(x.id)),
                             ..line(CredKind::Session)
                         },
                     );
                 }
             }
+        }
+        // a question about a line that is gone is over
+        if let Some(a) = &self.asking
+            && !out.iter().any(|(r, _)| r == a)
+        {
+            self.asking = None;
         }
         out
     }
@@ -297,16 +322,30 @@ impl CredentialsUi {
                 server,
                 user: user.clone(),
             }),
-            (CredRow::Token(id), CredAct::Remove) => Some(Ev::AdminTokenRevoked {
-                server,
-                user: chosen()?,
-                id: *id,
-            }),
-            (CredRow::Session(id), CredAct::Remove) => Some(Ev::AdminSessionEnded {
-                server,
-                user: chosen()?,
-                id: *id,
-            }),
+            (CredRow::Token(_) | CredRow::Session(_), CredAct::Remove) => {
+                self.asking = Some(target.clone());
+                None
+            }
+            (CredRow::Token(_) | CredRow::Session(_), CredAct::Keep) => {
+                self.asking = None;
+                None
+            }
+            (CredRow::Token(id), CredAct::Confirm) => {
+                self.asking = None;
+                Some(Ev::AdminTokenRevoked {
+                    server,
+                    user: chosen()?,
+                    id: *id,
+                })
+            }
+            (CredRow::Session(id), CredAct::Confirm) => {
+                self.asking = None;
+                Some(Ev::AdminSessionEnded {
+                    server,
+                    user: chosen()?,
+                    id: *id,
+                })
+            }
             (CredRow::Link, CredAct::Dismiss) => Some(Ev::AdminSignInLinkDismissed { server }),
             _ => None,
         }

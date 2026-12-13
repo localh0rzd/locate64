@@ -37,6 +37,7 @@ mod settings_certificates;
 mod settings_credentials_rows;
 mod settings_page;
 mod settings_prefs_rows;
+mod settings_prompt;
 mod settings_rows;
 mod settings_sync_rows;
 mod settings_tls;

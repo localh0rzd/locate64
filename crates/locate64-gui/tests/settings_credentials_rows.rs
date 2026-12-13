@@ -240,26 +240,44 @@ fn an_empty_list_says_so_and_loading_and_errors_are_shown() {
 }
 
 #[test]
-fn revoke_and_end_name_the_user_and_the_id() {
+fn revoke_and_end_ask_first_then_name_the_user_and_the_id() {
     let w = listed();
     let mut ui = CredentialsUi::default();
     ui.lines(&w.view());
+    // pressing Revoke only asks
+    assert_eq!(act(&mut ui, &w, CredRow::Token(9), CredAct::Remove), None);
+    let lines = ui.lines(&w.view());
+    assert!(line(&lines, CredRow::Token(9)).asking);
+    assert!(!line(&lines, CredRow::Token(7)).asking);
     assert_eq!(
-        act(&mut ui, &w, CredRow::Token(9), CredAct::Remove),
+        act(&mut ui, &w, CredRow::Token(9), CredAct::Confirm),
         Some(Ev::AdminTokenRevoked {
             server: SRV.into(),
             user: "ann".into(),
             id: 9
         })
     );
+    assert!(!line(&ui.lines(&w.view()), CredRow::Token(9)).asking);
+    assert_eq!(act(&mut ui, &w, CredRow::Session(3), CredAct::Remove), None);
+    assert!(line(&ui.lines(&w.view()), CredRow::Session(3)).asking);
     assert_eq!(
-        act(&mut ui, &w, CredRow::Session(3), CredAct::Remove),
+        act(&mut ui, &w, CredRow::Session(3), CredAct::Confirm),
         Some(Ev::AdminSessionEnded {
             server: SRV.into(),
             user: "ann".into(),
             id: 3
         })
     );
+}
+
+#[test]
+fn keeping_a_token_ends_the_question_and_sends_nothing() {
+    let w = listed();
+    let mut ui = CredentialsUi::default();
+    ui.lines(&w.view());
+    act(&mut ui, &w, CredRow::Token(7), CredAct::Remove);
+    assert_eq!(act(&mut ui, &w, CredRow::Token(7), CredAct::Keep), None);
+    assert!(!line(&ui.lines(&w.view()), CredRow::Token(7)).asking);
 }
 
 #[test]

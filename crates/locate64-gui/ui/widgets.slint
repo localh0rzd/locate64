@@ -56,3 +56,34 @@ export component Panel inherits Rectangle {
     border-color: Pal.border;
     border-radius: 8px;
 }
+
+/// A button of a `Dialog` that also hears Esc while it has the keyboard: Slint hands a key only
+/// to the focused item and its ancestors, so the Dialog's body cannot. Set `dialog-button-role`
+/// where it is used.
+export component DialogButton inherits FocusScope {
+    in property <string> text;
+    in property <bool> primary;
+    callback clicked();
+    callback escaped();
+    // only the inner Button is a stop of Tab; the keys it does not use bubble up to this scope
+    focus-on-tab-navigation: false;
+    forward-focus: button;
+    preferred-width: button.preferred-width;
+    preferred-height: button.preferred-height;
+    min-width: button.min-width;
+    min-height: button.min-height;
+    key-pressed(event) => {
+        if event.text == Key.Escape {
+            root.escaped();
+            return accept;
+        }
+        reject
+    }
+    button := Button {
+        text: root.text;
+        primary: root.primary;
+        width: parent.width;
+        height: parent.height;
+        clicked => { root.clicked(); }
+    }
+}

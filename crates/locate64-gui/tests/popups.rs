@@ -1884,7 +1884,6 @@ mod settings_minimum {
                 text: text.clone(),
                 note: text.clone(),
                 error: text.clone(),
-                prompt: text.clone(),
                 choices: choices.clone(),
                 custom_id_shown: true,
                 enabled: true,
@@ -1910,7 +1909,6 @@ mod settings_minimum {
                 note: text.clone(),
                 reason: text.clone(),
                 error: text.clone(),
-                prompt: text.clone(),
                 show_disable: true,
                 show_delete: true,
                 can_disable: true,
@@ -2058,18 +2056,11 @@ mod settings_minimum {
             mount: text.clone(),
             limit: SharedString::from("100"),
         }]));
-        ui.set_pending_removal(text.clone());
-        ui.set_revoke_error(text.clone());
-        ui.set_certificate_pending(true);
-        ui.set_certificate_text(text.clone());
-        ui.set_certificate_fingerprint(text.clone());
         ui.set_guest_offer(text.clone());
         ui.set_token_note(text.clone());
         ui.set_sign_in_error(text.clone());
         ui.set_sso_waiting_text(text.clone());
-        ui.set_sync_deletion_prompt(text.clone());
-        ui.set_history_error(text.clone());
-        ui.set_clear_prompt(text);
+        ui.set_history_error(text);
     }
 
     #[test]
@@ -2100,14 +2091,12 @@ mod settings_minimum {
     }
 
     /// Many Server categories and each banner at the minimum size: the category column scrolls
-    /// instead of growing the window's minimum, and the page still fits.
+    /// instead of growing the window's minimum, and the page still fits. (Questions are dialogs
+    /// now, not banners; the one banner left is the external config error.)
     #[test]
     fn many_categories_and_a_banner_do_not_grow_the_minimum_or_overflow() {
-        let banners: [fn(&SettingsWindow); 3] = [
-            |ui| ui.set_close_pending(true),
-            |ui| ui.set_database_removal_prompt(SharedString::from(LONG)),
-            |ui| ui.set_stop_prompt(SharedString::from(LONG)),
-        ];
+        let banners: [fn(&SettingsWindow); 1] =
+            [|ui| ui.set_external_error(SharedString::from(LONG))];
         for banner in banners {
             let ui = settings_window();
             fill(&ui);
@@ -2139,13 +2128,11 @@ mod settings_minimum {
         }
     }
 
-    /// The one-line rows must not hold the window above the narrow threshold, or the user
-    /// could never shrink it far enough for the two-line rows to switch on.
+    /// The rows must not hold the window wide: the user can shrink it well below 750 px.
     #[test]
-    fn the_wide_layout_does_not_keep_the_window_above_the_narrow_threshold() {
+    fn the_rows_do_not_keep_the_window_wide() {
         let ui = settings_window();
         fill(&ui);
-        ui.set_narrow(false);
         slint::platform::update_timers_and_animations();
         assert!(
             ui.get_smallest_width() < 750.0,
@@ -2154,21 +2141,45 @@ mod settings_minimum {
         );
     }
 
-    /// The rows with three or more buttons (the removal banner, a Server's and a Database's
-    /// tool rows) switch to their two-line form when the window is narrow; at the minimum width
-    /// the page, with those rows in that form, still fits.
+    /// While a question's dialog is up a click on the Settings window brings the dialog forward
+    /// (it may be behind) and reaches nothing under it; with no dialog it does neither.
     #[test]
-    fn rows_with_several_buttons_take_two_lines_at_the_minimum_width() {
+    fn a_click_on_the_blocked_settings_window_raises_the_dialog() {
+        let ui = settings_window();
+        ui.window().set_size(PhysicalSize::new(960, 680));
+        let raised = Rc::new(RefCell::new(0));
+        let sink = raised.clone();
+        ui.on_prompt_raise(move || *sink.borrow_mut() += 1);
+        let click_at = |x: f32, y: f32| {
+            let position = LogicalPosition::new(x, y);
+            ui.window()
+                .dispatch_event(WindowEvent::PointerMoved { position });
+            ui.window().dispatch_event(WindowEvent::PointerPressed {
+                position,
+                button: slint::platform::PointerEventButton::Left,
+            });
+            ui.window().dispatch_event(WindowEvent::PointerReleased {
+                position,
+                button: slint::platform::PointerEventButton::Left,
+            });
+        };
+        slint::platform::update_timers_and_animations();
+        click_at(500.0, 300.0);
+        assert_eq!(*raised.borrow(), 0, "no dialog, nothing to raise");
+        ui.set_prompt_open(true);
+        slint::platform::update_timers_and_animations();
+        click_at(500.0, 300.0);
+        assert_eq!(*raised.borrow(), 1);
+    }
+
+    /// At the minimum width the page still fits.
+    #[test]
+    fn the_page_fits_at_the_minimum_width() {
         let ui = settings_window();
         fill(&ui);
-        ui.set_database_removal_prompt(SharedString::from(LONG));
         ui.window().set_size(PhysicalSize::new(640, 420));
         slint::platform::update_timers_and_animations();
-        assert!(ui.get_narrow(), "narrow at the minimum width");
         assert!(ui.get_page_content_width() <= ui.get_page_width() + 0.5);
-        ui.window().set_size(PhysicalSize::new(1400, 420));
-        slint::platform::update_timers_and_animations();
-        assert!(!ui.get_narrow(), "not narrow at 1400 px");
     }
 }
 
@@ -2177,6 +2188,220 @@ fn the_main_windows_minimum_comes_from_its_layout_and_is_below_its_default() {
     let ui = main_window();
     assert!(ui.get_smallest_width() > 0.0 && ui.get_smallest_width() < 1200.0);
     assert!(ui.get_smallest_height() > 0.0 && ui.get_smallest_height() < 750.0);
+}
+
+/// The question dialogs: Esc cancels wherever the keyboard is, a dialog shown again starts with
+/// the keyboard on its first field (or the text), and the Settings page's focus return and
+/// modality reach the right controls.
+mod prompt_dialogs {
+    use super::*;
+    use slint::platform::Key;
+    use ui::*;
+
+    fn platform() {
+        match slint::platform::set_platform(Box::new(Headless)) {
+            Ok(()) | Err(slint::platform::SetPlatformError::AlreadySet) => {}
+            Err(e) => panic!("platform: {e}"),
+        }
+    }
+
+    fn key_in(window: &slint::Window, key: impl Into<SharedString>) {
+        let t = key.into();
+        window.dispatch_event(WindowEvent::KeyPressed { text: t.clone() });
+        window.dispatch_event(WindowEvent::KeyReleased { text: t });
+    }
+
+    fn counter() -> Rc<RefCell<u32>> {
+        Rc::new(RefCell::new(0))
+    }
+
+    fn data(with_field: bool) -> PromptData {
+        PromptData {
+            title_text: "Title".into(),
+            text: "Delete it?".into(),
+            action_text: "Delete".into(),
+            alt_text: "Delete more".into(),
+            cancel_text: "Cancel".into(),
+            field1_label: if with_field { "Name".into() } else { "".into() },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn escape_cancels_a_prompt_dialog_with_a_button_focused() {
+        platform();
+        let ui = PromptDialog::new().unwrap();
+        ui.set_data(data(false));
+        ui.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        let cancelled = counter();
+        let sink = cancelled.clone();
+        ui.on_cancel(move || *sink.borrow_mut() += 1);
+        key_in(ui.window(), Key::Tab);
+        key_in(ui.window(), Key::Escape);
+        assert_eq!(*cancelled.borrow(), 1);
+    }
+
+    #[test]
+    fn escape_cancels_a_choice_dialog_with_a_button_focused() {
+        platform();
+        let ui = ChoicePromptDialog::new().unwrap();
+        ui.set_data(data(false));
+        ui.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        let cancelled = counter();
+        let sink = cancelled.clone();
+        ui.on_cancel(move || *sink.borrow_mut() += 1);
+        key_in(ui.window(), Key::Tab);
+        key_in(ui.window(), Key::Tab);
+        key_in(ui.window(), Key::Escape);
+        assert_eq!(*cancelled.borrow(), 1);
+    }
+
+    #[test]
+    fn escape_cancels_a_confirm_window_with_a_button_focused() {
+        platform();
+        let ui = ConfirmWindow::new().unwrap();
+        ui.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        let cancelled = counter();
+        let sink = cancelled.clone();
+        ui.on_cancelled(move || *sink.borrow_mut() += 1);
+        key_in(ui.window(), Key::Tab);
+        key_in(ui.window(), Key::Escape);
+        assert_eq!(*cancelled.borrow(), 1);
+    }
+
+    #[test]
+    fn a_button_of_a_dialog_is_pressed_by_space() {
+        platform();
+        let ui = PromptDialog::new().unwrap();
+        ui.set_data(data(false));
+        ui.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        let confirmed = counter();
+        let sink = confirmed.clone();
+        ui.on_confirmed(move || *sink.borrow_mut() += 1);
+        key_in(ui.window(), Key::Tab);
+        key_in(ui.window(), " ");
+        assert_eq!(*confirmed.borrow(), 1);
+    }
+
+    /// Asked twice, a dialog does not come back with its action button focused.
+    #[test]
+    fn a_dialog_shown_again_starts_without_a_button_focused() {
+        platform();
+        let ui = PromptDialog::new().unwrap();
+        ui.set_data(data(false));
+        ui.set_opened(1);
+        ui.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        let confirmed = counter();
+        let sink = confirmed.clone();
+        ui.on_confirmed(move || *sink.borrow_mut() += 1);
+        key_in(ui.window(), Key::Tab);
+        ui.hide().unwrap();
+        ui.set_data(data(false));
+        ui.set_opened(2);
+        ui.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        key_in(ui.window(), " ");
+        key_in(ui.window(), Key::Return);
+        assert_eq!(*confirmed.borrow(), 0, "the action button had the keyboard");
+    }
+
+    /// A form shown again types into its first field, not into the button last used.
+    #[test]
+    fn a_form_shown_again_takes_typing_in_its_first_field() {
+        platform();
+        let ui = PromptDialog::new().unwrap();
+        ui.set_data(data(true));
+        ui.set_opened(1);
+        ui.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        let edits = Rc::new(RefCell::new(Vec::<String>::new()));
+        let sink = edits.clone();
+        ui.on_field_edited(move |_, t| sink.borrow_mut().push(t.to_string()));
+        key_in(ui.window(), Key::Tab);
+        key_in(ui.window(), Key::Tab);
+        ui.hide().unwrap();
+        ui.set_opened(2);
+        ui.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        key_in(ui.window(), "x");
+        assert_eq!(edits.borrow().last().map(String::as_str), Some("x"));
+    }
+
+    fn user_page() -> SettingsWindow {
+        platform();
+        let ui = SettingsWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(960, 680));
+        ui.show().unwrap();
+        ui.set_user_lines(ModelRc::new(VecModel::from(vec![UserLineData {
+            kind: UserKind::Server,
+            text: "http://x".into(),
+            ..Default::default()
+        }])));
+        slint::platform::update_timers_and_animations();
+        // the rows exist once the window is laid out and drawn
+        draw();
+        slint::platform::update_timers_and_animations();
+        ui
+    }
+
+    /// Draws the window once.
+    fn draw() {
+        use slint::platform::software_renderer::Rgb565Pixel;
+        let window = LAST_WINDOW.with(|w| w.borrow().clone()).unwrap();
+        let mut buf = vec![Rgb565Pixel(0); 960 * 680];
+        window.draw_if_needed(|r| {
+            r.render(&mut buf, 960);
+        });
+    }
+
+    fn presses(ui: &SettingsWindow) -> Rc<RefCell<u32>> {
+        let n = counter();
+        let sink = n.clone();
+        ui.on_user_press(move |_, act| {
+            if act == UserAct::OpenAdd {
+                *sink.borrow_mut() += 1;
+            }
+        });
+        n
+    }
+
+    #[test]
+    fn focus_row_gives_the_keyboard_to_the_button_with_that_key() {
+        let ui = user_page();
+        let n = presses(&ui);
+        ui.invoke_focus_row("users:0".into());
+        slint::platform::update_timers_and_animations();
+        key_in(ui.window(), " ");
+        assert_eq!(*n.borrow(), 1);
+    }
+
+    #[test]
+    fn focus_row_with_another_key_leaves_the_button_alone() {
+        let ui = user_page();
+        let n = presses(&ui);
+        ui.invoke_focus_row("users:7".into());
+        slint::platform::update_timers_and_animations();
+        key_in(ui.window(), " ");
+        assert_eq!(*n.borrow(), 0);
+    }
+
+    #[test]
+    fn keys_do_not_reach_the_page_while_a_question_is_up() {
+        let ui = user_page();
+        let n = presses(&ui);
+        ui.invoke_focus_row("users:0".into());
+        slint::platform::update_timers_and_animations();
+        ui.set_prompt_open(true);
+        slint::platform::update_timers_and_animations();
+        key_in(ui.window(), " ");
+        key_in(ui.window(), Key::Return);
+        assert_eq!(*n.borrow(), 0);
+    }
 }
 
 /// The grip at a Details column's right edge: a drag asks for the width the pointer is at, and the

@@ -65,7 +65,6 @@ fn the_history_limit_shows_what_was_typed_and_why_it_is_refused() {
     let b = block(&w.view());
     assert_eq!(b.history_limit, "100");
     assert_eq!(b.history_error, "");
-    assert_eq!(b.clear_prompt, "");
 
     w.send(Ev::HistoryLimitEdited("5000".into()));
     let b = block(&w.view());
@@ -74,11 +73,7 @@ fn the_history_limit_shows_what_was_typed_and_why_it_is_refused() {
 }
 
 #[test]
-fn clearing_history_asks_first_and_confirms_with_the_model_event() {
-    let mut w = window();
-    w.send(Ev::HistoryClearRequested);
-    let b = block(&w.view());
-    assert_eq!(b.clear_prompt, "Delete every Query in History?");
+fn the_answer_to_clearing_history_is_a_model_event() {
     assert_eq!(clear_confirmed_event(true), Ev::HistoryClearConfirmed);
     assert_eq!(clear_confirmed_event(false), Ev::HistoryClearCancelled);
 }

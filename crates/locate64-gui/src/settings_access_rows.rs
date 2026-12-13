@@ -123,6 +123,8 @@ pub struct AccessLine {
     pub denied: bool,
     /// On a Rule line: it is the one in the form.
     pub editing: bool,
+    /// On a Rule line: its deletion is being asked about.
+    pub asking: bool,
     /// On a form line: the form edits a rule (Save) rather than adds one.
     pub saves: bool,
     /// Indent of a preview node.
@@ -146,6 +148,7 @@ fn line(kind: AccessKind) -> AccessLine {
         can_go_up: false,
         denied: false,
         editing: false,
+        asking: false,
         saves: false,
         depth: 0,
     }
@@ -164,8 +167,12 @@ pub enum AccessAct {
     CancelEdit,
     /// A rule's Edit.
     Edit,
-    /// A rule's Delete.
+    /// A rule's Delete: asks first.
     Delete,
+    /// The answer "delete it" to that question.
+    Confirm,
+    /// The answer "keep it".
+    Keep,
     /// Preview.
     Preview,
     /// The folder button of the path field.
@@ -222,6 +229,8 @@ impl Form {
 #[derive(Debug, Default)]
 pub struct AccessUi {
     forms: BTreeMap<String, Form>,
+    /// The rule (Server, id) whose deletion is asked about.
+    asking: Option<(String, i64)>,
 }
 
 fn rule_of(access: &AccessView, id: i64) -> Option<&AccessRuleView> {
@@ -282,6 +291,7 @@ impl AccessUi {
     /// The lines of every administered Server, in display order.
     pub fn lines(&mut self, view: &ViewState) -> Vec<(AccessRef, AccessLine)> {
         self.settle(view);
+        let asking = self.asking.clone();
         let mut out = Vec::new();
         for s in view.admin.iter().flat_map(|a| &a.servers) {
             let a = &s.access;
@@ -380,6 +390,7 @@ impl AccessUi {
                         note: r.note.as_ref().map(message_text).unwrap_or_default(),
                         enabled: !read_only,
                         editing: form.editing == Some(r.id),
+                        asking: asking.as_ref() == Some(&(s.server.clone(), r.id)),
                         ..line(AccessKind::Rule)
                     },
                 );
@@ -509,6 +520,14 @@ impl AccessUi {
                 }
             }
         }
+        // a question about a rule that is gone is over
+        if let Some((server, id)) = &self.asking
+            && !out
+                .iter()
+                .any(|(r, _)| r.server == *server && r.row == AccessRow::Rule(*id))
+        {
+            self.asking = None;
+        }
         out
     }
 
@@ -593,6 +612,17 @@ impl AccessUi {
                 None
             }
             (AccessRow::Rule(id), AccessAct::Delete) => {
+                if !read_only {
+                    self.asking = Some((server, *id));
+                }
+                None
+            }
+            (AccessRow::Rule(_), AccessAct::Keep) => {
+                self.asking = None;
+                None
+            }
+            (AccessRow::Rule(id), AccessAct::Confirm) => {
+                self.asking = None;
                 Some(Ev::AccessRuleRemoved { server, id: *id })
             }
             (AccessRow::PreviewTools, AccessAct::Preview) => Some(Ev::AccessPreviewRequested {

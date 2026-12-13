@@ -57,7 +57,8 @@ pub struct UserLine {
     pub note: String,
     /// Why a control is read-only (the seed file or an environment variable).
     pub reason: String,
-    /// The Server line's last failure or refusal.
+    /// The Server line's last failure or refusal; on a Reset or AddName line, the one the
+    /// form's own submit got (an error from before it was opened is not shown there).
     pub error: String,
     /// On a Server line: its Users are being listed.
     pub busy: bool,
@@ -74,6 +75,8 @@ pub struct UserLine {
     pub can_disable: bool,
     pub can_delete: bool,
     pub can_reset: bool,
+    /// On an AddName line: the add form is open (its dialog is shown).
+    pub open: bool,
 }
 
 fn line(kind: UserKind) -> UserLine {
@@ -91,6 +94,7 @@ fn line(kind: UserKind) -> UserLine {
         can_disable: false,
         can_delete: false,
         can_reset: false,
+        open: false,
     }
 }
 
@@ -113,8 +117,10 @@ pub enum UserAct {
     Keep,
     /// A User's "Reset password".
     OpenReset,
-    /// Close the reset form.
+    /// Close the reset form, or the add form.
     Cancel,
+    /// The Server line's "Add User".
+    OpenAdd,
 }
 
 /// A Server's add form.
@@ -122,6 +128,8 @@ pub enum UserAct {
 struct AddForm {
     name: String,
     password: String,
+    /// The form's dialog is up.
+    open: bool,
     /// The name sent, until it shows in the list or the call is refused.
     submitted: Option<String>,
 }
@@ -142,6 +150,8 @@ pub struct UsersUi {
     add: BTreeMap<String, AddForm>,
     reset: Option<ResetForm>,
     requested: HashSet<String>,
+    /// Per Server, the error it already had when a form was opened: not that form's own.
+    old_error: BTreeMap<String, String>,
 }
 
 fn user_of<'a>(view: &'a ViewState, server: &str, name: &str) -> Option<&'a AdminUserView> {
@@ -217,6 +227,20 @@ impl UsersUi {
         self.settle(view);
         let mut out = Vec::new();
         for s in view.admin.iter().flat_map(|a| &a.servers) {
+            let error = s.error.as_ref().map(message_text).unwrap_or_default();
+            // an error that changed or went away since the form opened is the form's own
+            if self
+                .old_error
+                .get(&s.server)
+                .is_some_and(|old| *old != error)
+            {
+                self.old_error.remove(&s.server);
+            }
+            let form_error = if self.old_error.contains_key(&s.server) {
+                String::new()
+            } else {
+                error.clone()
+            };
             let mut push = |row: UserRow, l: UserLine| {
                 out.push((
                     UserRef {
@@ -230,7 +254,7 @@ impl UsersUi {
                 UserRow::Server,
                 UserLine {
                     text: s.server.clone(),
-                    error: s.error.as_ref().map(message_text).unwrap_or_default(),
+                    error,
                     busy: s.loading,
                     ..line(UserKind::Server)
                 },
@@ -283,20 +307,23 @@ impl UsersUi {
                         UserRow::Reset(u.name.clone()),
                         UserLine {
                             text: reset.typed.clone(),
+                            error: form_error.clone(),
                             ..line(UserKind::Reset)
                         },
                     );
                 }
             }
-            let (name, password) = self
+            let (name, password, open) = self
                 .add
                 .get(&s.server)
-                .map(|f| (f.name.clone(), f.password.clone()))
+                .map(|f| (f.name.clone(), f.password.clone(), f.open))
                 .unwrap_or_default();
             push(
                 UserRow::AddName,
                 UserLine {
                     text: name,
+                    open,
+                    error: form_error,
                     ..line(UserKind::AddName)
                 },
             );
@@ -311,12 +338,38 @@ impl UsersUi {
         out
     }
 
+    /// A form opens: the error the Server shows now is not the form's.
+    fn note_old_error(&mut self, view: &ViewState, server: &str) {
+        let error = server_of(view, server).and_then(|s| s.error.as_ref().map(message_text));
+        match error {
+            Some(error) if !error.is_empty() => {
+                self.old_error.insert(server.to_string(), error);
+            }
+            _ => {
+                self.old_error.remove(server);
+            }
+        }
+    }
+
     /// What the control `act` on the line `target` does; the model event it
     /// stands for, if it sends one.
     pub fn act(&mut self, target: &UserRef, act: UserAct, view: &ViewState) -> Option<Ev> {
         let server = target.server.clone();
+        if act == UserAct::Submit {
+            // whatever the Server says from now on is the form's own
+            self.old_error.remove(&server);
+        }
         match (&target.row, act) {
             (UserRow::Server, UserAct::Refresh) => Some(Ev::AdminUsersRequested { server }),
+            (UserRow::Server, UserAct::OpenAdd) => {
+                self.note_old_error(view, &server);
+                self.add.entry(server).or_default().open = true;
+                None
+            }
+            (UserRow::AddName | UserRow::AddPassword, UserAct::Cancel) => {
+                self.add.remove(&server);
+                None
+            }
             (UserRow::AddName, UserAct::Edited(t)) => {
                 self.add.entry(server).or_default().name = t;
                 None
@@ -350,6 +403,7 @@ impl UsersUi {
             }),
             (UserRow::User(name), UserAct::OpenReset) => {
                 if user_of(view, &server, name).is_some_and(|u| u.can_reset_password) {
+                    self.note_old_error(view, &server);
                     self.reset = Some(ResetForm {
                         server,
                         name: name.clone(),

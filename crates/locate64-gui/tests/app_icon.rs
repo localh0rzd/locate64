@@ -8,11 +8,15 @@ fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// The `Window`s a `.slint` file declares, as `(name, body up to the next top-level item)`.
+/// The `Window`s and `Dialog`s a `.slint` file declares, as `(name, body up to the next top-level item)`.
 fn windows(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for chunk in text.split("\nexport component ").skip(1) {
-        if let Some((name, _)) = chunk.split_once(" inherits Window {") {
+        let head = chunk.split_once(" {").map_or("", |(h, _)| h);
+        if let Some((name, _)) = head
+            .split_once(" inherits Window")
+            .or_else(|| head.split_once(" inherits Dialog"))
+        {
             out.push((name.trim().to_string(), chunk.to_string()));
         }
     }
@@ -32,7 +36,7 @@ fn every_window_sets_the_app_icon() {
             );
         }
     }
-    assert!(seen >= 7, "found only {seen} windows");
+    assert!(seen >= 9, "found only {seen} windows");
 }
 
 #[test]

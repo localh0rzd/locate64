@@ -1,8 +1,8 @@
 import { Pal, Fonts, Spacing, Type } from "pal.slint";
 export { Fonts } from "pal.slint";
-import { KeyHolder, KeyButton, ToggleButton, Panel } from "widgets.slint";
+import { KeyHolder, KeyButton, ToggleButton, Panel, DialogButton } from "widgets.slint";
 import { LineEdit, ListView, Palette, CheckBox, Button, Slider, ScrollView } from "std-widgets.slint";
-export { SettingsWindow, SignInLinkDialog, FolderWizardDialog, CategoryRowData, CrumbData, FolderRowData, PresetData, SettingsLine, LineKind, Preset, ServerRowData, AdminLineData, AdminKind, AdminAct, UserLineData, UserKind, UserAct } from "settings.slint";
+export { SettingsWindow, SignInLinkDialog, PromptDialog, ChoicePromptDialog, PromptData, FolderWizardDialog, CategoryRowData, CrumbData, FolderRowData, PresetData, SettingsLine, LineKind, Preset, ServerRowData, AdminLineData, AdminKind, AdminAct, UserLineData, UserKind, UserAct } from "settings.slint";
 
 export struct SegmentData {
     text: string,
@@ -438,7 +438,9 @@ component SectionHeader inherits Text {
     color: Pal.muted;
 }
 
-export component ConfirmWindow inherits Window {
+// A question with two answers (open a link, stop a long Update): a Dialog, so the
+// buttons follow the platform's order. Cancel, Esc and the title bar's close keep.
+export component ConfirmWindow inherits Dialog {
     icon: @image-url("../../../packaging/linux/locate64.svg");
     title: "locate64";
     background: Pal.bg;
@@ -452,17 +454,22 @@ export component ConfirmWindow inherits Window {
     callback confirmed();
     callback cancelled();
     preferred-width: 320px;
-    VerticalLayout {
-        padding: Spacing.l;
-        spacing: Spacing.m;
-        Text { text: root.question; wrap: word-wrap; }
-        HorizontalLayout {
-            alignment: end;
-            spacing: Spacing.s;
-            Button { text: root.cancel-text; clicked => { root.cancelled(); } }
-            Button { text: root.confirm-text; primary: true; clicked => { root.confirmed(); } }
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.cancelled();
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            padding: Spacing.l;
+            Text { text: root.question; wrap: word-wrap; }
         }
     }
+    DialogButton { text: root.confirm-text; primary: true; dialog-button-role: accept; clicked => { root.confirmed(); } escaped => { root.cancelled(); } }
+    DialogButton { text: root.cancel-text; dialog-button-role: reject; clicked => { root.cancelled(); } escaped => { root.cancelled(); } }
 }
 
 /// Linux first run (no installer): asks, per item, what to set up. Nothing is
