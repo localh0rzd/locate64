@@ -24,7 +24,7 @@
   import Toast from "./components/Toast.svelte";
 
   const base = baseUrl();
-  // Theme, language, view settings and Remap rules are one set for every viewer; History and local Saved searches are the viewer's own (`own`).
+  // Theme, language, view settings, Remap rules and the Details column widths are one set for every viewer; History and local Saved searches are the viewer's own (`own`).
   const local = new LocalState(localStorage, new URL(base).pathname);
   let own = local;
   // The Hit link a Guest followed: back in the address when the Guest is sent to sign in, so that signing in lands on the Hit.
@@ -385,7 +385,7 @@
 {:else if screen === "link-invalid"}
   <LinkInvalid />
 {:else if view && host}
-  <Search {view} {host} {base} {admin} notice={onSettings && settingsView ? null : (notice?.text ?? null)} ondismiss={() => (notice = null)} modal={onSettings && !!settingsView} />
+  <Search {view} {host} {base} {admin} {local} notice={onSettings && settingsView ? null : (notice?.text ?? null)} ondismiss={() => (notice = null)} modal={onSettings && !!settingsView} />
   {#if onSettings && settingsView && settingsHost}
     <Settings
       view={settingsView}

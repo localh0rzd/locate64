@@ -1,3 +1,4 @@
+import { cleanWidths, type DraggedWidths } from "./column-widths";
 import type { Language, RemapRuleText, SavedSearch, StoredPreferences, ViewSettings, Viewer } from "./types";
 
 /** The subset of `Storage` the app uses. */
@@ -27,7 +28,7 @@ export function isSavedSearch(value: unknown): value is SavedSearch {
  * Browser-local state, namespaced by the base path so two Servers on one origin do not mix.
  * The History and the local Saved searches belong to who is looking: the Guest's are kept
  * under their own keys, a signed-in User's under the keys they always had. Theme, language,
- * view settings and Remap rules are one set for both.
+ * view settings, Remap rules and the dragged Details column widths are one set for both.
  */
 export class LocalState {
   constructor(
@@ -74,6 +75,15 @@ export class LocalState {
 
   saveViewSettings(database: string, settings: ViewSettings): void {
     this.write(`view:${database}`, settings);
+  }
+
+  /** The widths the Details columns were dragged to (the host's own presentation, not the model's). */
+  columnWidths(): DraggedWidths {
+    return cleanWidths(this.read<unknown>("column-widths"));
+  }
+
+  saveColumnWidths(widths: DraggedWidths): void {
+    this.write("column-widths", widths);
   }
 
   history(): string[] {

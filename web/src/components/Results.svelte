@@ -1,13 +1,27 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { clamp } from "../lib/clamp";
+  import { draggedWidth, fittedWidths, hasDragged, trackCss } from "../lib/column-widths";
+  import type { DraggedWidths, Layout, WidthKey } from "../lib/column-widths";
   import { formatDate, formatDay, highlight } from "../lib/format";
   import { hitKey, sameHit } from "../lib/ids";
   import { m, page, t } from "../lib/i18n.svelte";
   import { apiUrl, databasePath } from "../lib/base";
+  import type { LocalState } from "../lib/storage";
   import type { Column, ModelEvent, Row, ViewState } from "../lib/types";
 
-  let { view, send, base }: { view: ViewState; send: (e: ModelEvent) => void; base: string } = $props();
+  let {
+    view,
+    send,
+    base,
+    local,
+  }: {
+    view: ViewState;
+    send: (e: ModelEvent) => void;
+    base: string;
+    /** Where the dragged column widths are kept (the browser's storage); without it they last as long as this component. */
+    local?: Pick<LocalState, "columnWidths" | "saveColumnWidths">;
+  } = $props();
 
   // A finger needs taller rows than a mouse pointer (a tablet, a touch laptop).
   const coarse = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
@@ -21,6 +35,9 @@
   let scroller: HTMLDivElement | undefined = $state();
   let viewportH = $state(600);
   let viewportW = $state(800);
+  // The vertical scrollbar's share of the scroller (reserved always in Details, `scrollbar-gutter`): the header has no scrollbar, so its padding grows by this.
+  let scrollerW = $state(0);
+  const gutter = $derived(Math.max(0, scrollerW - viewportW));
   let scrollTop = $state(0);
   let columnMenu = $state(false);
   // The header's own buttons sit at its right end: the columns (header and rows alike) stop before them.
@@ -45,25 +62,62 @@
     return from < 0 ? [] : view.rows.slice(from, lastLine * perRow - view.rows_start);
   });
   const topRow = $derived(Math.floor(scrollTop / lineH) * perRow);
-  const gridColumns = $derived(
-    [
-      // every column may shrink: the header does not scroll sideways with the rows
-      // and all of them give way together, each down to a floor
-      // (in a wide list the dates take their full width first and the name and path share the rest;
-      // in a narrow one the name comes first and the dates give way with the others)
-      "minmax(96px, 4fr)",
-      ...view.columns.slice(1).map((c) =>
-        c === "path"
-          ? "minmax(72px, 5fr)"
-          : c === "size"
-            ? "minmax(64px, 88px)"
-            : c === "modified" || c === "created"
-              ? viewportW >= 900 ? "minmax(88px, 176px)" : "minmax(72px, 1.6fr)"
-              : "minmax(40px, 1fr)",
-      ),
-      ...(view.show_source_column ? ["minmax(40px, 1.7fr)"] : []),
-    ].join(" "),
-  );
+  // The widths the user dragged columns to (the host's own presentation: the model does not know them).
+  let dragged: DraggedWidths = $state(untrack(() => local?.columnWidths() ?? {}));
+  const widthKeys = $derived<WidthKey[]>([...view.columns, ...(view.show_source_column ? (["source"] as const) : [])]);
+  // The row's padding (12px left, the header-tools slot right) and the 12px gaps are not the columns'.
+  const layout = $derived<Layout>({
+    available: viewportW - 12 - (headerToolsWidth + 16) - 12 * (widthKeys.length - 1),
+    keys: widthKeys,
+    dragged,
+    wide: viewportW >= 900,
+  });
+  // Every column may shrink (the header does not scroll sideways with the rows) and all of them give way together,
+  // each down to a floor: in a wide list the dates take their full width first and the name and path share the rest,
+  // in a narrow one the name comes first and the dates give way with the others.
+  const automaticColumns = $derived(trackCss(widthKeys, viewportW >= 900));
+  // Nothing dragged: the automatic tracks as they are. Otherwise every column has a width in pixels, the same for the header and the rows.
+  const gridColumns = $derived(hasDragged(layout) ? fittedWidths(layout).map((w) => `${w}px`).join(" ") : automaticColumns);
+
+  // A drag of a grip: the width of its column when the pointer went down, so nothing jumps when it begins.
+  let drag: { key: WidthKey; pointerId: number; from: number; width: number; moved: boolean; grip: HTMLElement } | null = null;
+  function gripDown(e: PointerEvent, key: WidthKey) {
+    if (e.button !== 0 || drag) return;
+    const grip = e.currentTarget as HTMLElement;
+    drag = { key, pointerId: e.pointerId, from: e.clientX, width: grip.parentElement!.getBoundingClientRect().width, moved: false, grip };
+    grip.setPointerCapture?.(e.pointerId);
+  }
+  function gripMove(e: PointerEvent) {
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    // the button went up where nobody heard of it (another window, a lost capture)
+    if (e.buttons === 0) return endDrag();
+    const width = draggedWidth({ ...layout, key: drag.key, wanted: drag.width + e.clientX - drag.from });
+    if (width === (dragged[drag.key] ?? drag.width)) return;
+    drag.moved = true;
+    dragged = { ...dragged, [drag.key]: width };
+  }
+  /** The end of a drag (the button went up, the browser took the pointer away, or the grip went): the width is kept and remembered. */
+  function endDrag() {
+    if (!drag) return;
+    const { moved, grip, pointerId } = drag;
+    drag = null;
+    if (grip.isConnected) grip.releasePointerCapture?.(pointerId);
+    if (moved) local?.saveColumnWidths(dragged);
+  }
+  function gripEnd(e: PointerEvent) {
+    if (drag && e.pointerId === drag.pointerId) endDrag();
+  }
+  function gripReset(key: WidthKey) {
+    const { [key]: _gone, ...rest } = dragged;
+    dragged = rest;
+    local?.saveColumnWidths(dragged);
+  }
+  // A grip that goes away (another view mode, a column removed) takes its drag with it.
+  $effect(() => {
+    const here = view.view_mode === "details" && untrack(() => drag === null || widthKeys.includes(drag.key));
+    if (!here) untrack(endDrag);
+  });
+  onDestroy(endDrag);
 
   // Reported when it changes; the report itself must not re-run the effect.
   let lastReported = "";
@@ -144,6 +198,10 @@
       },
     };
   }
+  function ariaSort(column: Column): "ascending" | "descending" | undefined {
+    if (typeof view.sort === "string" || view.sort.key !== column) return undefined;
+    return view.sort.direction === "asc" ? "ascending" : "descending";
+  }
   function sortMark(column: Column): string {
     if (typeof view.sort === "string" || view.sort.key !== column) return "";
     return view.sort.direction === "asc" ? " ▲" : " ▼";
@@ -185,6 +243,22 @@
   {#each highlight(text, ranges) as run, i (i)}{#if run.match}<mark>{run.text}</mark>{:else}{run.text}{/if}{/each}
 {/snippet}
 
+<!-- Beside the sorting button, not in it: grabbing the edge must not sort. Pointer only, as the desktop's. -->
+{#snippet grip(key: WidthKey)}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <span
+    class="column-grip"
+    aria-hidden="true"
+    title={t("ui-resize-column", { column: t(`ui-col-${key}`) })}
+    onmousedown={(e) => e.preventDefault()}
+    onpointerdown={(e) => gripDown(e, key)}
+    onpointermove={gripMove}
+    onpointerup={gripEnd}
+    onpointercancel={gripEnd}
+    ondblclick={() => gripReset(key)}
+  ></span>
+{/snippet}
+
 {#snippet globe()}<span class="globe" role="img" aria-label={t("ui-web-link")}>🌐</span>{/snippet}
 
 {#snippet nameCell(row: Row)}
@@ -200,13 +274,21 @@
 
 <div class="results" class:thumbnails={thumbs}>
   {#if view.view_mode === "details"}
-    <div class="details-header row-grid" role="row" style:grid-template-columns={gridColumns} style:padding-right={columnsPadding}>
+    <div class="details-header row-grid" role="row" style:grid-template-columns={gridColumns} style:padding-right="{headerToolsWidth + 16 + gutter}px" style:--gutter="{gutter}px">
       {#each view.columns as column (column)}
-        <button type="button" role="columnheader" class="column-header" onclick={() => send({ ColumnClicked: column })}>
-          {t(`ui-col-${column}`)}{sortMark(column)}
-        </button>
+        <div role="columnheader" class="header-cell" aria-sort={ariaSort(column)}>
+          <button type="button" class="column-header" onclick={() => send({ ColumnClicked: column })}>
+            {t(`ui-col-${column}`)}{sortMark(column)}
+          </button>
+          {@render grip(column)}
+        </div>
       {/each}
-      {#if view.show_source_column}<span role="columnheader" class="column-header">{t("ui-col-source")}</span>{/if}
+      {#if view.show_source_column}
+        <div role="columnheader" class="header-cell">
+          <span class="column-header">{t("ui-col-source")}</span>
+          {@render grip("source")}
+        </div>
+      {/if}
       <span class="header-tools" bind:offsetWidth={headerToolsWidth}>
         <!-- one small button, so the columns keep the width: Ranked order and the optional columns are in its menu -->
         <button type="button" class="small" aria-haspopup="menu" aria-expanded={columnMenu} aria-label={t("ui-add-column")} title={t("ui-add-column")} onclick={() => (columnMenu = !columnMenu)}>⋮</button>
@@ -245,6 +327,8 @@
     bind:this={scroller}
     bind:clientHeight={viewportH}
     bind:clientWidth={viewportW}
+    bind:offsetWidth={scrollerW}
+    class:stable-gutter={view.view_mode === "details"}
     onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}
     onfocus={() => send({ FocusChanged: "Results" })}
   >

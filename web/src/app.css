@@ -120,11 +120,18 @@ input[type="search"], input:not([type]), input[type="password"] { border: 1px so
 .row-grid { display: grid; align-items: center; column-gap: 12px; padding: 0 12px; }
 .details-header { border-bottom: 1px solid var(--line); background: var(--panel); position: relative; }
 .column-header { background: none; border: 0; border-radius: 0; text-align: left; min-height: 32px; padding: 4px 0; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.header-cell { position: relative; min-width: 0; display: flex; }
+.header-cell > .column-header { flex: 1; }
+/* straddles the cell's right edge and the 12px gap after it; the last one stays clear of .header-tools (8px away) */
+.column-grip { position: absolute; top: 0; bottom: 0; right: -7px; width: 10px; cursor: col-resize; touch-action: none; user-select: none; z-index: 1; }
+.column-grip::after { content: ""; position: absolute; top: 25%; bottom: 25%; right: 5px; width: 1px; background: var(--line); }
+.column-grip:hover::after { background: var(--accent); width: 2px; right: 4px; }
 .header-tools .popover { left: auto; right: 0; }
-.header-tools { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); display: flex; gap: 4px; z-index: 5; }
+.header-tools { position: absolute; right: calc(8px + var(--gutter, 0px)); top: 50%; transform: translateY(-50%); display: flex; gap: 4px; z-index: 5; }
 .header-tools > button { width: 28px; padding: 0; font-size: 16px; }
 .list-area { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column; }
 .scroller { flex: 1; overflow: auto; position: relative; }
+.scroller.stable-gutter { scrollbar-gutter: stable; }
 .spacer-box, .scroller .spacer { position: relative; width: 100%; }
 .window { position: absolute; top: 0; left: 0; right: 0; }
 .window.grid { display: grid; }
@@ -329,6 +336,8 @@ mark { background: rgba(250, 204, 21, 0.45); color: inherit; }
 
 /* Touch screens that are not phones (a tablet, a touch laptop): fingers need bigger targets than the mouse. */
 @media (pointer: coarse) {
+  /* a finger: the grip reaches into the header cell (the gap beside it is only 12px), not over most of the sort button */
+  .column-grip { width: 24px; }
   button, select, .chip { min-height: 40px; }
   button.small { min-height: 36px; }
   .menu-title { min-height: 32px; }

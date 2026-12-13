@@ -1,6 +1,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import type { Host } from "../lib/host";
+  import type { LocalState } from "../lib/storage";
   import type { ViewState } from "../lib/types";
   import ActionBar from "./ActionBar.svelte";
   import Chips from "./Chips.svelte";
@@ -24,6 +25,7 @@
     ondismiss,
     modal = false,
     admin = false,
+    local,
   }: {
     view: ViewState;
     host: Pick<Host, "send" | "pressKey" | "loadPreview" | "resolve">;
@@ -34,6 +36,8 @@
     modal?: boolean;
     /** The viewer is the Admin of this Server (Tools has "Add a folder…"). */
     admin?: boolean;
+    /** The browser's storage, where the dragged column widths are kept. */
+    local?: Pick<LocalState, "columnWidths" | "saveColumnWidths">;
   } = $props();
 
   // Busy feedback: a search that lasts BUSY_DELAY_MS dims the Hits and shows a spinner; a fast one shows nothing.
@@ -172,7 +176,7 @@
       {#if view.mode === "StartPanel" && view.start_panel}
         <StartPanel panel={view.start_panel} notice={view.notice} {send} />
       {:else}
-        <Results bind:this={results} {view} {send} {base} />
+        <Results bind:this={results} {view} {send} {base} {local} />
       {/if}
     </main>
     {#if !view.phone && view.preview_open}{@render preview()}{/if}

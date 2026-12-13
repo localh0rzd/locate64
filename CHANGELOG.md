@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Web: the Details columns can be resized by dragging the grip at a header's right edge (mouse, pen or touch), Source and the extra columns included; a double-click on the grip gives the column back its automatic width. Same rules as the desktop: dragged columns keep their width, Name and Path, unless dragged, share what is left, and when the window gets too narrow every column shrinks in proportion. With nothing dragged the layout is the automatic one. The widths are remembered in this browser (`column-widths`, per base path); the width rules are `web/src/lib/column-widths.ts`.
 - Desktop: the Details columns can be resized by dragging the grip at a header's right edge, Source and the extra columns included; a double-click on the grip gives the column back its automatic width. Dragged columns keep their width and Name and Path, unless dragged, share what is left; when the window gets too narrow every column shrinks in proportion. The widths are remembered in `column-widths.json` next to the config file.
 - Web: the Preview of a Hit with a Web link also has "Copy web link" under "Open in browser" (the model's `CopyWebLink` action, as in the row menu).
 - Settings window: the Servers section shows the certificate prompts. Signing in to a self-signed Server shows its SHA-256 fingerprint with "Trust this certificate" and "Cancel"; a pinned Server whose certificate changed shows both fingerprints with "Trust new certificate". The window only maps the model view (`settings_certificates.rs`) and forwards the buttons as model events.

@@ -145,4 +145,18 @@ describe("LocalState", () => {
     expect(guest.history()).toEqual([]);
     expect(user.history()).toEqual(["user query"]);
   });
+
+  it("remembers the dragged column widths per base path, and ignores what cannot be a width", () => {
+    const store = memory();
+    const state = new LocalState(store, "/a/");
+    expect(state.columnWidths()).toEqual({});
+    state.saveColumnWidths({ name: 300, source: 120.5 });
+    expect(new LocalState(store, "/a/").columnWidths()).toEqual({ name: 300, source: 120.5 });
+    expect(new LocalState(store, "/b/").columnWidths()).toEqual({});
+
+    store.map.set("locate64:/a/:column-widths", JSON.stringify({ name: -3, path: "wide", size: 90 }));
+    expect(state.columnWidths()).toEqual({ size: 90 });
+    store.map.set("locate64:/a/:column-widths", "{not json");
+    expect(state.columnWidths()).toEqual({});
+  });
 });

@@ -40,6 +40,7 @@ async function open(contentPermission = true, phone = false, hits: object[] = [H
   const store = new Map<string, string>();
   const requests: { url: string; body?: any }[] = [];
   const timers: (() => void)[] = [];
+  const state = new LocalState({ getItem: (k) => store.get(k) ?? null, setItem: (k, v) => void store.set(k, v), removeItem: (k) => void store.delete(k) }, "/");
   const host: Host = new Host(model, {
     fetch: (async (url: string, init?: RequestInit) => {
       requests.push({ url, body: init?.body ? JSON.parse(init.body as string) : undefined });
@@ -53,7 +54,7 @@ async function open(contentPermission = true, phone = false, hits: object[] = [H
       return new Response("[]", { status: 200 });
     }) as unknown as typeof fetch,
     base: BASE,
-    state: new LocalState({ getItem: (k) => store.get(k) ?? null, setItem: (k, v) => void store.set(k, v), removeItem: (k) => void store.delete(k) }, "/"),
+    state,
     clipboard: { copy: async (text: string) => (written.push(text), true) },
     download: () => {},
     setTimeout: (fn) => (timers.push(fn), timers.length),
@@ -66,7 +67,7 @@ async function open(contentPermission = true, phone = false, hits: object[] = [H
     onSignedOut: () => {},
   });
   host.start({ admin: false, guest: viewer === "guest" });
-  const result = render(Search, { view: host.view(), host, base: BASE, notice: null, ondismiss: () => {} });
+  const result = render(Search, { view: host.view(), host, base: BASE, notice: null, ondismiss: () => {}, local: state });
   rerender = result.rerender as any;
   open_.push(host);
   stops.push(() => (alive = false));
@@ -119,6 +120,22 @@ describe.skipIf(!built)("the search window renders the model's view", () => {
     expect(search.body).toMatchObject({ query: "beach", databases: ["media"], time_zone: "Europe/Berlin" });
     expect(document.querySelector("mark")?.textContent).toBe("Beach");
     expect(screen.getByText("1 Hit")).toBeTruthy();
+  });
+
+  it("keeps the dragged Details column widths in the browser's storage", async () => {
+    const wide = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(800);
+    const { runTimers, store } = await open();
+    await fireEvent.input(screen.getByLabelText("Search files…"), { target: { value: "beach" } });
+    await runTimers();
+    await waitFor(() => screen.getByText("Beach.jpg", { exact: false }));
+    const spy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({ width: 100 } as DOMRect);
+    const grip = document.querySelector<HTMLElement>('.column-grip[title="Resize column Size"]')!;
+    await fireEvent.pointerDown(grip, { pointerId: 1, button: 0, clientX: 0 });
+    await fireEvent.pointerMove(grip, { pointerId: 1, clientX: -20, buttons: 1 });
+    await fireEvent.pointerUp(grip, { pointerId: 1 });
+    spy.mockRestore();
+    wide.mockRestore();
+    expect(JSON.parse(store.get("locate64:/:column-widths")!)).toEqual({ size: 80 });
   });
 
   it("offers Download and the link on a selected Hit, enabled with the content Permission", async () => {
