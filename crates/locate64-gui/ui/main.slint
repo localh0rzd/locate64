@@ -644,6 +644,10 @@ export component MainWindow inherits Window {
     in-out property <length> tiles-width: fs.width;
     /// The grid's scroll position and visible height: the host asks for the thumbnails of the tiles in view.
     in-out property <length> tiles-content-y;
+    /// Where the host wants the Thumbnails grid scrolled to (its `content-y`), applied when
+    /// `tiles-scroll-gen` counts up ("N new above" takes it to the top, a key to the focused tile).
+    in-out property <length> tiles-scroll-target;
+    in-out property <int> tiles-scroll-gen;
     in-out property <length> tiles-visible-height;
     callback tiles-scrolled();
     // Preview pane.
@@ -924,7 +928,8 @@ export component MainWindow inherits Window {
     changed preview-open-shown => { if !root.preview-open-shown { KeyHolder.holder = 0; } }
     changed show-open-config => { if !root.show-open-config { KeyHolder.holder = 0; } }
     changed streaming => { if !root.streaming { KeyHolder.holder = 0; } }
-    property <bool> new-above-shown: root.new-above-text != "";
+    // The grid at its top has nothing above it, whatever the count says for a moment.
+    property <bool> new-above-shown: root.new-above-text != "" && !(root.view-mode == ViewKind.thumbnails && root.tiles-content-y > -1px);
     changed new-above-shown => { if !root.new-above-shown { KeyHolder.holder = 0; } }
     function open-save-popup() { KeyHolder.holder = 0; root.save-name = ""; save-popup.show(); }
     function close-save-popup() { save-popup.close(); }
@@ -1623,6 +1628,8 @@ export component MainWindow inherits Window {
                     // Thumbnails view: a grid of tiles (OS icons from desktop-integration/06, content thumbnails from content-access/14).
                     if root.view-mode == ViewKind.thumbnails && !root.show-message && !root.show-start : ListView {
                         opacity: root.busy ? 0.5 : 1;
+                        property <int> scroll-gen: root.tiles-scroll-gen;
+                        changed scroll-gen => { self.content-y = root.tiles-scroll-target; }
                         // The ListView owns its scroll position; the host only reads it.
                         // (A two-way binding to a root property kept an offset the new rows
                         // no longer reach, after the grid shrank or was recreated.)
@@ -1836,7 +1843,7 @@ export component MainWindow inherits Window {
                         }
                     }
                     // "N new above" pill: jumps to the top.
-                    if root.new-above-text != "" : KeyButton {
+                    if root.new-above-shown : KeyButton {
                         y: Spacing.xs;
                         x: (parent.width - self.width) / 2;
                         z: 10;

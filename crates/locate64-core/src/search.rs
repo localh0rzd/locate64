@@ -3,7 +3,7 @@ use crate::index::{EntryKind, Index, path_order};
 use crate::query::{
     Expr, Modifier, ModifierValue, Query, RegexPattern, ResolvedRange, Term, TermKind,
 };
-use crate::text::{FoldedText, case_fold, nfc};
+use crate::text::{FoldedText, case_fold, case_fold_into, nfc};
 use crate::transform::Transform;
 use crate::zone::QueryZone;
 use std::borrow::Cow;
@@ -638,10 +638,18 @@ fn effective_size(kind: EntryKind, size: u64, folder_size: Option<u64>) -> u64 {
 /// The text a merge compares for `order`, computed once per Hit: the
 /// case-folded name or Published path for `Name` and `Path` sorts, else empty.
 pub(crate) fn hit_fold_key(order: Order, hit: &Hit) -> String {
+    let mut key = String::new();
+    hit_fold_key_into(&mut key, order, hit);
+    key
+}
+
+/// [`hit_fold_key`] in `key`, whose old content goes (a buffer reused for many Hits).
+pub(crate) fn hit_fold_key_into(key: &mut String, order: Order, hit: &Hit) {
+    key.clear();
     match order {
-        Order::By(SortKey::Name, _) => case_fold(hit.name()),
-        Order::By(SortKey::Path, _) => case_fold(hit.published_path()),
-        _ => String::new(),
+        Order::By(SortKey::Name, _) => case_fold_into(key, hit.name()),
+        Order::By(SortKey::Path, _) => case_fold_into(key, hit.published_path()),
+        _ => {}
     }
 }
 

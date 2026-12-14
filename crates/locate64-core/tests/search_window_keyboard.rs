@@ -157,6 +157,57 @@ fn arrows_move_the_selection_and_shift_arrows_extend_it() {
 }
 
 #[test]
+fn page_keys_move_by_the_rows_in_view_and_home_and_end_go_to_the_ends() {
+    let mut w = window();
+    w.send(Ev::ScrollPositionChanged {
+        top_row: 0,
+        visible_rows: 2,
+    });
+    press(&mut w, Key::Down, NONE);
+    let order = names(&w);
+    press(&mut w, Key::PageDown, NONE);
+    assert_eq!(selected(&w), vec![order[2].clone()]);
+    press(&mut w, Key::PageDown, NONE);
+    assert_eq!(
+        selected(&w),
+        vec![order[2].clone()],
+        "stops at the last Hit"
+    );
+    press(&mut w, Key::PageUp, SHIFT);
+    assert_eq!(selected(&w), order[0..=2].to_vec());
+    press(&mut w, Key::End, NONE);
+    assert_eq!(selected(&w), vec![order[2].clone()]);
+    press(&mut w, Key::Home, NONE);
+    assert_eq!(selected(&w), vec![order[0].clone()]);
+    press(&mut w, Key::End, SHIFT);
+    assert_eq!(selected(&w), order);
+}
+
+#[test]
+fn page_keys_with_alt_are_left_to_the_system() {
+    let mut w = window();
+    press(&mut w, Key::Down, NONE);
+    let alt = Modifiers { alt: true, ..NONE };
+    for key in [Key::Home, Key::End, Key::PageUp, Key::PageDown] {
+        assert!(!w.claims_key(key, alt), "{key:?}");
+    }
+    let before = selected(&w);
+    press(&mut w, Key::End, alt);
+    assert_eq!(selected(&w), before);
+}
+
+#[test]
+fn home_and_end_stay_with_the_query_field_while_it_has_the_focus() {
+    let mut w = window();
+    for key in [Key::Home, Key::End, Key::PageUp, Key::PageDown] {
+        assert!(!w.claims_key(key, NONE), "{key:?}");
+        press(&mut w, key, NONE);
+    }
+    assert!(selected(&w).is_empty());
+    assert_eq!(w.view().focus, Focus::Query);
+}
+
+#[test]
 fn the_focused_hit_follows_the_arrows() {
     let mut w = window();
     press(&mut w, Key::Down, NONE);

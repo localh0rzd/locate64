@@ -135,6 +135,24 @@
     if (scroller && view.scroll_top !== topRow) scroller.scrollTop = Math.floor(view.scroll_top / perRow) * lineH;
   });
 
+  // The focus moving to another Hit (a key, or a click on a row that is half in view) brings its
+  // row (its line of tiles in the grid) into view. Only the focused Hit changing does it: neither a render nor a wheel scroll nor the focus
+  // moving between the fields pulls the list back.
+  let lastFocused: string | null = null;
+  $effect(() => {
+    const row = view.focused_row;
+    const id = view.focused_hit ? JSON.stringify(view.focused_hit) : null;
+    untrack(() => {
+      if (id === lastFocused) return;
+      lastFocused = id;
+      if (row == null || !scroller) return;
+      const top = Math.floor(row / perRow) * lineH;
+      const bottom = top + lineH;
+      if (top < scroller.scrollTop) scroller.scrollTop = top;
+      else if (bottom > scroller.scrollTop + viewportH) scroller.scrollTop = Math.max(0, bottom - viewportH);
+    });
+  });
+
   function click(e: MouseEvent, row: Row) {
     if (longPressed) {
       // the lift of a long press is not a tap

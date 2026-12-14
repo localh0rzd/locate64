@@ -23,6 +23,14 @@ function modelKey(key: string): unknown {
       return "Up";
     case "ArrowDown":
       return "Down";
+    case "PageUp":
+      return "PageUp";
+    case "PageDown":
+      return "PageDown";
+    case "Home":
+      return "Home";
+    case "End":
+      return "End";
     case "F10":
       return "F10";
     case "ContextMenu":

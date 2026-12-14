@@ -5,8 +5,7 @@ use locate64_core::search_window::{
     Focus, Key, Modifiers, Platform, SearchWindow, SearchWindowEvent as Ev, Source,
 };
 use locate64_gui::input::{
-    ContextMenuSync, FocusSync, KeyInput, Keyboard, ROW_HEIGHT_PX, ScrollSync, focused_row_index,
-    model_key,
+    ContextMenuSync, FocusSync, KeyInput, Keyboard, ROW_HEIGHT_PX, ScrollSync, model_key,
 };
 use slint::platform::Key as SKey;
 
@@ -47,6 +46,10 @@ mod mapping {
         assert_eq!(key(&text(SKey::Escape)), Some(Key::Escape));
         assert_eq!(key(&text(SKey::UpArrow)), Some(Key::Up));
         assert_eq!(key(&text(SKey::DownArrow)), Some(Key::Down));
+        assert_eq!(key(&text(SKey::PageUp)), Some(Key::PageUp));
+        assert_eq!(key(&text(SKey::PageDown)), Some(Key::PageDown));
+        assert_eq!(key(&text(SKey::Home)), Some(Key::Home));
+        assert_eq!(key(&text(SKey::End)), Some(Key::End));
         assert_eq!(key(&text(SKey::F10)), Some(Key::F10));
         assert_eq!(key(&text(SKey::Menu)), Some(Key::Menu));
     }
@@ -529,12 +532,9 @@ mod scrolling {
 
     #[test]
     fn the_focused_row_is_found_by_hit_identity() {
-        use locate64_core::search_window::{HitKey, SourceId};
         let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
         w.send(Ev::QueryChanged(String::new()));
-        let key = HitKey::new(SourceId::new("home"), "/x");
-        assert_eq!(focused_row_index(&w.view().rows, Some(&key)), None);
-        assert_eq!(focused_row_index(&w.view().rows, None), None);
+        assert_eq!(w.view_window().focused_row, None);
     }
 }
 
@@ -601,4 +601,167 @@ fn the_history_dropdown_is_as_high_as_its_entries_up_to_a_limit() {
     assert_eq!(history_height(0), 0.0);
     assert_eq!(history_height(3), 3.0 * ROW_HEIGHT_PX);
     assert_eq!(history_height(100), HISTORY_MAX_HEIGHT_PX);
+}
+
+mod tile_scroll {
+    use super::*;
+
+    #[test]
+    fn the_grid_tells_the_model_its_first_tile_once_per_change() {
+        let mut s = ScrollSync::default();
+        s.show_tiles(true);
+        let told = s.report_tiles(40, 12);
+        assert!(matches!(
+            told,
+            Some(
+                locate64_core::search_window::SearchWindowEvent::ScrollPositionChanged {
+                    top_row: 40,
+                    visible_rows: 12
+                }
+            )
+        ));
+        assert!(s.report_tiles(40, 12).is_none());
+        assert!(s.report_tiles(44, 12).is_some());
+    }
+
+    #[test]
+    fn the_model_does_not_move_the_grid_but_a_model_that_moved_gets_told_again() {
+        let mut s = ScrollSync::default();
+        s.show_tiles(true);
+        s.report_tiles(40, 12);
+        // a new search put the model's scroll at 0: the grid stays, the model is told where it is
+        assert_eq!(s.follow(0), None);
+        assert!(s.report_tiles(40, 12).is_some());
+        assert_eq!(s.reveal(3), None);
+    }
+
+    #[test]
+    fn the_list_comes_back_and_its_first_report_goes_through_though_the_grid_told_the_same() {
+        let mut s = ScrollSync::default();
+        s.show_tiles(true);
+        s.report_tiles(0, 20);
+        s.show_tiles(false);
+        assert_eq!(s.follow(7), None);
+        assert!(s.report(0.0, 20.0 * ROW_HEIGHT_PX).is_some());
+    }
+
+    #[test]
+    fn the_list_comes_back_where_it_was_left_when_no_search_was_made_meanwhile() {
+        let mut s = ScrollSync::default();
+        s.query_is("a");
+        s.report(5000.0 * ROW_HEIGHT_PX, 20.0 * ROW_HEIGHT_PX);
+        s.follow(5000);
+        s.show_tiles(true);
+        s.query_is("a");
+        // the grid opens at its top and tells the model
+        s.report_tiles(0, 12);
+        assert_eq!(s.follow(0), None);
+        s.show_tiles(false);
+        assert_eq!(s.follow(0), None, "the list is not moved");
+        // its first report is where it was left
+        assert!(
+            s.report(5000.0 * ROW_HEIGHT_PX, 20.0 * ROW_HEIGHT_PX)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_list_that_comes_up_at_its_top_after_the_grid_is_put_back_where_it_was_left() {
+        // the real order: wheel to row 48, Thumbnails, Details; the recreated list's first
+        // report is its top, not where it was left
+        let view = 20.0 * ROW_HEIGHT_PX;
+        let mut s = ScrollSync::default();
+        s.query_is("a");
+        s.report(48.0 * ROW_HEIGHT_PX, view);
+        s.follow(48);
+        s.show_tiles(true);
+        s.report_tiles(0, 12);
+        assert_eq!(s.follow(0), None);
+        s.show_tiles(false);
+        assert_eq!(s.follow(0), None);
+        assert_eq!(s.report(0.0, view), None, "that is not where the list is");
+        assert_eq!(s.take_put_back(), Some(48.0 * ROW_HEIGHT_PX));
+        assert_eq!(s.take_put_back(), None);
+        // put back, it reports where it is now, and the model hears of row 48
+        let event = s.report(48.0 * ROW_HEIGHT_PX, view);
+        assert!(matches!(
+            event,
+            Some(Ev::ScrollPositionChanged { top_row: 48, .. })
+        ));
+        assert_eq!(s.follow(48), None);
+    }
+
+    #[test]
+    fn a_new_search_answering_while_the_grid_shows_takes_the_grid_to_the_top_and_the_list_too() {
+        let view = 20.0 * ROW_HEIGHT_PX;
+        let mut s = ScrollSync::default();
+        s.searches_begun(1);
+        s.report(48.0 * ROW_HEIGHT_PX, view);
+        s.follow(48);
+        // the search was typed in the list; the grid is shown before it answers
+        s.show_tiles(true);
+        s.report_tiles(15, 12);
+        assert!(!s.searches_begun(1), "nothing new");
+        assert!(s.searches_begun(2), "the grid goes to its top");
+        assert!(!s.searches_begun(2));
+        // and the list opens at the top, wherever it was left
+        assert_eq!(s.follow(0), None);
+        s.show_tiles(false);
+        assert_eq!(s.follow(0), Some(0.0));
+    }
+
+    #[test]
+    fn a_new_search_answering_while_the_list_shows_does_not_touch_the_grid() {
+        let mut s = ScrollSync::default();
+        s.searches_begun(1);
+        assert!(!s.searches_begun(2));
+    }
+
+    #[test]
+    fn a_search_made_in_the_grid_opens_the_list_at_the_top_not_where_it_was_left() {
+        let mut s = ScrollSync::default();
+        s.query_is("a");
+        s.report(5000.0 * ROW_HEIGHT_PX, 20.0 * ROW_HEIGHT_PX);
+        s.follow(5000);
+        s.show_tiles(true);
+        s.report_tiles(0, 12);
+        // a new Query: the model is at the top again
+        s.query_is("ab");
+        assert_eq!(s.follow(0), None);
+        s.show_tiles(false);
+        assert_eq!(s.follow(0), Some(0.0));
+        // and the list's first report agrees
+        assert!(s.report(0.0, 20.0 * ROW_HEIGHT_PX).is_some());
+        assert_eq!(s.follow(0), None);
+    }
+}
+
+mod tile_reveal {
+    use locate64_gui::input::reveal_tile_line;
+
+    const LINE: f32 = 160.0;
+
+    #[test]
+    fn a_tile_in_view_does_not_move_the_grid() {
+        assert_eq!(reveal_tile_line(0.0, 480.0, 5, 4, LINE), None);
+        assert_eq!(reveal_tile_line(160.0, 480.0, 4, 4, LINE), None);
+    }
+
+    #[test]
+    fn the_last_tile_brings_its_line_to_the_bottom_of_the_grid() {
+        // 1_000_000 tiles, 4 to a line: the last line is 249_999
+        let last = reveal_tile_line(0.0, 480.0, 999_999, 4, LINE).unwrap();
+        assert_eq!(last, 250_000.0 * LINE - 480.0);
+    }
+
+    #[test]
+    fn a_tile_above_brings_its_line_to_the_top() {
+        assert_eq!(reveal_tile_line(1600.0, 480.0, 8, 4, LINE), Some(320.0));
+        assert_eq!(reveal_tile_line(1600.0, 480.0, 0, 4, LINE), Some(0.0));
+    }
+
+    #[test]
+    fn a_line_partly_in_view_is_brought_in_whole() {
+        assert_eq!(reveal_tile_line(80.0, 480.0, 12, 4, LINE), Some(160.0));
+    }
 }

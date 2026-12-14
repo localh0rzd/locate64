@@ -19,9 +19,10 @@ use locate64_gui::desktop::{
 use locate64_gui::exists::{Checks, ExistenceChecker};
 use locate64_gui::format::message_text;
 use locate64_gui::history::HistoryFile;
+use locate64_gui::inbox::Inbox;
 use locate64_gui::input::{
     ContextMenuSync, FocusSync, KeyInput, Keyboard, MenuChange, ROW_HEIGHT_PX, ScrollSync,
-    focused_row_index, reveal_offset,
+    reveal_offset, reveal_tile_line,
 };
 use locate64_gui::latest::Latest;
 use locate64_gui::live_config::LiveConfig;
@@ -32,6 +33,7 @@ use locate64_gui::preview::{
 use locate64_gui::render::{
     QuerySync, byte_to_char, chip_by_name, chip_toggle_event, click_modifier,
 };
+use locate64_gui::row_window::RowWindow;
 use locate64_gui::secrets::{SecretStore, system_keychain};
 use locate64_gui::server::{HttpTransport, ServerSearcher};
 use locate64_gui::startup_config::{StartupConfig, startup_config};
@@ -143,14 +145,29 @@ fn ask_for_visible_tile_thumbnails(ui: &MainWindow) {
             ui.get_tiles_visible_height(),
             ui.get_thumb_size() as u32,
             ui.get_tile_columns() as usize,
-            rows.len(),
+            rows.total(),
         );
-        tile_jobs(
-            &rows,
-            visible,
+        // Tell the model where the grid is, so that it holds the rows around it.
+        let event = APP.with(|app| {
+            app.borrow_mut().as_mut().and_then(|app| {
+                // a page of the grid is whole rows of tiles
+                let columns = (ui.get_tile_columns() as usize).max(1);
+                let page = (visible.len() / columns).max(1) * columns;
+                app.scroll.report_tiles(visible.start, page)
+            })
+        });
+        let held = rows.within(visible);
+        let jobs = tile_jobs(
+            held,
+            0..held.len(),
             present::tile_thumbs_bucket(),
             &present::tile_thumb_known,
-        )
+        );
+        if let Some(event) = event {
+            // after this render, not inside it
+            let _ = slint::invoke_from_event_loop(move || dispatch(event));
+        }
+        jobs
     } else {
         Vec::new()
     };
@@ -220,6 +237,10 @@ struct Rendered {
 struct Effects {
     focus: Option<Focus>,
     scroll_to: Option<f32>,
+    /// A new search's Hits came in while the grid is shown: it starts at the top.
+    grid_to_top: bool,
+    /// The tile the grid is to show whole (the focused Hit moved while the grid is shown).
+    reveal_tile: Option<usize>,
     menu: MenuChange,
     menu_row: Option<usize>,
     highlight: Option<usize>,
@@ -227,6 +248,12 @@ struct Effects {
     reveal_highlight: Option<usize>,
     /// The History dropdown just opened: it starts at the top.
     history_opened: bool,
+}
+
+/// Moves the Thumbnails grid to `content_y`.
+fn scroll_tiles_to(ui: &MainWindow, content_y: f32) {
+    ui.set_tiles_scroll_target(content_y);
+    ui.set_tiles_scroll_gen(ui.get_tiles_scroll_gen().wrapping_add(1));
 }
 
 /// Applies what the model asked of the window itself: focus, scroll
@@ -237,6 +264,21 @@ fn apply_effects(ui: &MainWindow, fx: Effects) {
     }
     if let Some(offset) = fx.scroll_to {
         ui.set_list_content_y(-offset);
+    }
+    if fx.grid_to_top && ui.get_view_mode() == ViewKind::Thumbnails {
+        scroll_tiles_to(ui, 0.0);
+    }
+    if let Some(tile) = fx.reveal_tile
+        && ui.get_view_mode() == ViewKind::Thumbnails
+        && let Some(offset) = reveal_tile_line(
+            -ui.get_tiles_content_y(),
+            ui.get_tiles_visible_height(),
+            tile,
+            ui.get_tile_columns() as usize,
+            ui.get_tile_row_height(),
+        )
+    {
+        scroll_tiles_to(ui, -offset);
     }
     if fx.history_opened {
         ui.set_history_content_y(0.0);
@@ -784,7 +826,7 @@ fn field_cursor_moved(ui: &MainWindow) {
             app.window.drain_commands().is_empty(),
             "a cursor move emits no commands"
         );
-        app.window.view().chip_notice
+        app.window.view_window().chip_notice
     });
     ui.set_chip_notice(notice.as_ref().map(message_text).unwrap_or_default().into());
 }
@@ -820,6 +862,26 @@ fn dispatch(event: SearchWindowEvent) {
     dispatch_with(event, false);
 }
 
+/// Server events that wait for the UI thread.
+static INBOX: std::sync::LazyLock<Inbox> = std::sync::LazyLock::new(Inbox::default);
+
+/// How long the first Server event that waits holds back the UI thread's look at the `INBOX`,
+/// when the last look was within that time.
+const INBOX_PACE: Duration = Duration::from_millis(60);
+
+thread_local! {
+    /// When the UI thread last looked at the `INBOX`.
+    static LAST_DRAIN: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Dispatches what waits in the `INBOX`. UI thread.
+fn drain_inbox() {
+    LAST_DRAIN.with(|last| last.set(Some(std::time::Instant::now())));
+    for event in INBOX.take() {
+        dispatch(event);
+    }
+}
+
 /// Like `dispatch`, for events the Query field itself reports: the field
 /// already holds the newest text and cursor, so they are not written back.
 fn dispatch_from_field(event: SearchWindowEvent) {
@@ -840,15 +902,24 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
         let mut app = app.borrow_mut();
         let app = app.as_mut().expect("app is initialised");
         app.window.send(event);
-        let mut view = app.window.view();
+        let mut view = app.window.view_window();
         let mut now = Shown::of(&view);
         let chips_changed = now.chips != app.shown.chips;
         let focus_hit_moved = now.focused != app.shown.focused;
         let history_opened = now.keys.history.is_some() && app.shown.keys.history.is_none();
-        let focused_row = focused_row_index(&view.rows, view.focused_hit.as_ref());
-        // The Hits are shared by the list, the grid and later width changes.
-        now.rows = Rc::new(std::mem::take(&mut view.rows));
+        let focused_row = view.focused_row;
+        // The rows held are shared by the list, the grid and later width changes.
+        now.rows = Rc::new(RowWindow::new(
+            view.rows_start,
+            view.row_count,
+            std::mem::take(&mut view.rows),
+        ));
         app.shown = now.clone();
+        // the list or grid that is shown comes up and reports where it is
+        app.scroll
+            .show_tiles(view.view_mode == locate64_core::search_window::ViewMode::Thumbnails);
+        app.scroll.query_is(&view.query);
+        let grid_to_top = app.scroll.searches_begun(view.searches_begun);
         let scroll_to = app.scroll.follow(view.scroll_top).or_else(|| {
             focused_row
                 .filter(|_| focus_hit_moved)
@@ -857,6 +928,8 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
         let effects = Effects {
             focus: app.focus.to_apply(view.focus),
             scroll_to,
+            grid_to_top,
+            reveal_tile: focused_row.filter(|_| focus_hit_moved),
             menu: app.context_menu.apply(view.context_menu_open),
             menu_row: focused_row,
             highlight: view.history_highlight,
@@ -981,7 +1054,25 @@ fn dispatch_with(event: SearchWindowEvent, from_field: bool) {
                         order,
                         time_zone.as_deref(),
                         &mut |event| {
-                            let _ = slint::invoke_from_event_loop(move || dispatch(event));
+                            // batches that wait for the UI thread are one batch when it comes
+                            if INBOX.push(event) {
+                                // Not at once: what arrives in the next moments is shown with
+                                // it, so a fast stream costs the UI thread a few updates a
+                                // second, not one per batch.
+                                let _ = slint::invoke_from_event_loop(|| {
+                                    let wait = locate64_gui::inbox::wait_before_drain(
+                                        LAST_DRAIN.with(|last| last.get()),
+                                        std::time::Instant::now(),
+                                        INBOX_PACE,
+                                    );
+                                    if wait.is_zero() {
+                                        // the first answer after a quiet time is shown at once
+                                        drain_inbox();
+                                    } else {
+                                        slint::Timer::single_shot(wait, drain_inbox);
+                                    }
+                                });
+                            }
                         },
                     );
                 });
@@ -1913,7 +2004,15 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
             });
             ui.on_history_requested(|| dispatch(SearchWindowEvent::HistoryRequested));
             ui.on_stream_cancelled(|| dispatch(SearchWindowEvent::StreamCancelRequested));
-            ui.on_new_above_clicked(|| dispatch(SearchWindowEvent::NewAboveActivated));
+            ui.on_new_above_clicked(|| {
+                dispatch(SearchWindowEvent::NewAboveActivated);
+                // the grid keeps its own scroll position: take it to the top
+                if let Some(ui) = current_ui()
+                    && ui.get_view_mode() == ViewKind::Thumbnails
+                {
+                    scroll_tiles_to(&ui, 0.0);
+                }
+            });
             ui.on_view_switched(|kind| {
                 dispatch(SearchWindowEvent::ViewSwitched(mode_of(kind)));
             });
@@ -2030,6 +2129,15 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                         .scroll
                         .report(offset, viewport)
                 });
+                // a list that came up at its top after a visit to the grid is put back
+                let put_back = APP.with(|app| {
+                    app.borrow_mut()
+                        .as_mut()
+                        .and_then(|app| app.scroll.take_put_back())
+                });
+                if let (Some(px), Some(ui)) = (put_back, current_ui()) {
+                    ui.set_list_content_y(-px);
+                }
                 event.into_iter().for_each(dispatch);
             });
             ui.on_context_dismissed(|| {
@@ -2100,4 +2208,18 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
 fn leave_terminal() {
     #[cfg(windows)]
     locate64_gui::console::detach();
+}
+
+/// Row `at` of the list as the model has it now: asked when a row outside the window held is
+/// to be shown (a scrollbar jump, before the window the scroll reports arrives).
+pub(crate) fn fetch_row(at: usize) -> present::Fetched<'static> {
+    APP.with(|app| match app.try_borrow() {
+        Ok(app) => app
+            .as_ref()
+            .and_then(|app| app.window.row_at(at))
+            .map_or(present::Fetched::Missing, |row| {
+                present::Fetched::Asked(Box::new(row))
+            }),
+        Err(_) => present::Fetched::Busy,
+    })
 }

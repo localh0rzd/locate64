@@ -718,13 +718,20 @@ mod other_popups {
             }
             key(&ui, slint::platform::Key::Escape);
         }
-        assert!(focused, "a sidebar menu button had the keyboard and opened its menu");
+        assert!(
+            focused,
+            "a sidebar menu button had the keyboard and opened its menu"
+        );
         // Its row goes away (a Source removed live), and the results get the keyboard.
         ui.set_sidebar(ModelRc::new(VecModel::from(Vec::new())));
         ui.invoke_focus_area(ui::FocusArea::Results);
         let before = *spaces.borrow();
         key(&ui, slint::platform::Key::Space);
-        assert_eq!(*spaces.borrow(), before + 1, "Space reaches the model again");
+        assert_eq!(
+            *spaces.borrow(),
+            before + 1,
+            "Space reaches the model again"
+        );
     }
 
     #[test]
@@ -758,7 +765,9 @@ mod other_popups {
         };
         with_ctrl(&ui);
         assert!(
-            keys.borrow().iter().any(|(t, ctrl)| *t == enter.as_str() && *ctrl),
+            keys.borrow()
+                .iter()
+                .any(|(t, ctrl)| *t == enter.as_str() && *ctrl),
             "Ctrl+Enter reached the model: {:?}",
             keys.borrow()
         );
@@ -1522,7 +1531,10 @@ mod standard_buttons {
             save_form_opened |= ui.get_editing_save_name();
             key(&ui, Key::Escape);
         }
-        assert!(save_form_opened, "the Save search button was reached and pressed");
+        assert!(
+            save_form_opened,
+            "the Save search button was reached and pressed"
+        );
         let seen = seen.borrow();
         for w in want {
             assert!(seen.iter().any(|s| s == w), "{w} not reached: {seen:?}");
@@ -1583,7 +1595,11 @@ mod standard_buttons {
         ui.invoke_focus_area(ui::FocusArea::Results);
         let before = *enters.borrow();
         key(&ui, Key::Return);
-        assert_eq!(*enters.borrow(), before + 1, "Enter reaches the model again");
+        assert_eq!(
+            *enters.borrow(),
+            before + 1,
+            "Enter reaches the model again"
+        );
     }
 }
 
@@ -1650,8 +1666,14 @@ mod settings_categories {
 
     #[test]
     fn two_server_categories_are_told_apart_by_their_visible_note() {
-        let ab = drawn(&[("Server", "http://aaaa.test"), ("Server", "http://bbbb.test")]);
-        let ba = drawn(&[("Server", "http://bbbb.test"), ("Server", "http://aaaa.test")]);
+        let ab = drawn(&[
+            ("Server", "http://aaaa.test"),
+            ("Server", "http://bbbb.test"),
+        ]);
+        let ba = drawn(&[
+            ("Server", "http://bbbb.test"),
+            ("Server", "http://aaaa.test"),
+        ]);
         let none = drawn(&[("Server", ""), ("Server", "")]);
         assert_ne!(ab, ba, "the notes are drawn");
         assert_ne!(ab, none);
@@ -1659,8 +1681,10 @@ mod settings_categories {
 
     fn key_in(ui: &ui::SettingsWindow, key: Key) {
         let t = SharedString::from(key);
-        ui.window().dispatch_event(WindowEvent::KeyPressed { text: t.clone() });
-        ui.window().dispatch_event(WindowEvent::KeyReleased { text: t });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: t.clone() });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: t });
     }
 }
 
@@ -1785,7 +1809,9 @@ mod vanishing_buttons {
             name: 400.0,
             ..Default::default()
         });
-        ui.set_headers(ModelRc::new(VecModel::from(vec![ui::HeaderData::default()])));
+        ui.set_headers(ModelRc::new(VecModel::from(
+            vec![ui::HeaderData::default()],
+        )));
         slint::platform::update_timers_and_animations();
         let done = Rc::new(RefCell::new(false));
         let (sink, weak) = (done.clone(), ui.as_weak());
@@ -2166,7 +2192,11 @@ mod settings_minimum {
                 ui.get_smallest_height() as u32,
             ));
             slint::platform::update_timers_and_animations();
-            assert!(ui.get_page_height() >= 100.0, "page height {}", ui.get_page_height());
+            assert!(
+                ui.get_page_height() >= 100.0,
+                "page height {}",
+                ui.get_page_height()
+            );
             assert!(
                 ui.get_page_content_width() <= ui.get_page_width() + 0.5,
                 "content {} in a page of {}",
@@ -3931,5 +3961,151 @@ mod column_grips {
         assert_eq!(index, 0);
         assert!((width - 430.0).abs() < 0.5, "asked for {width}");
         assert!(*done.borrow() >= 1, "the release did not end the drag");
+    }
+}
+
+mod result_list_models {
+    use super::*;
+    use locate64_gui::row_window::{ADDED_AT_ONCE, Changes};
+    use slint::{Model, ModelNotify, ModelTracker};
+    use std::cell::Cell;
+    use ui::RowData;
+
+    /// A list of `len` rows that counts how often Slint asks for a row: a widget made for a row
+    /// asks for it.
+    struct Counting {
+        notify: ModelNotify,
+        len: Cell<usize>,
+        asked: Cell<usize>,
+    }
+
+    impl Model for Counting {
+        type Data = RowData;
+        fn row_count(&self) -> usize {
+            self.len.get()
+        }
+        fn row_data(&self, row: usize) -> Option<RowData> {
+            self.asked.set(self.asked.get() + 1);
+            (row < self.len.get()).then(RowData::default)
+        }
+        fn model_tracker(&self) -> &dyn ModelTracker {
+            &self.notify
+        }
+    }
+
+    fn draw_big() {
+        use slint::platform::software_renderer::Rgb565Pixel;
+        let window = LAST_WINDOW.with(|w| w.borrow().clone()).unwrap();
+        let mut buf = vec![Rgb565Pixel(0); 1200 * 750];
+        window.draw_if_needed(|r| {
+            r.render(&mut buf, 1200);
+        });
+    }
+
+    /// The list shown with `len` rows, scrolled to its end, and the model.
+    fn list_at_its_end(len: usize) -> (MainWindow, Rc<Counting>) {
+        let ui = main_window();
+        ui.set_show_start(false);
+        let model = Rc::new(Counting {
+            notify: ModelNotify::default(),
+            len: Cell::new(len),
+            asked: Cell::new(0),
+        });
+        ui.set_rows(ModelRc::from(model.clone()));
+        draw_big();
+        ui.set_list_content_y(-(len as f32 * 22.0));
+        draw_big();
+        (ui, model)
+    }
+
+    /// Rows asked for by drawing after `len` more rows were added at the end, told as `changes`.
+    fn asked_after_adding(more: usize, reset: bool, follows: bool) -> usize {
+        let (_ui, model) = list_at_its_end(5_000);
+        model.asked.set(0);
+        let old = model.len.get();
+        model.len.set(old + more);
+        let changes = Changes {
+            added: old..old + more,
+            ..Changes::default()
+        };
+        if reset {
+            assert!(changes.notify(&model.notify, true));
+        } else {
+            model.notify.row_added(old, more);
+        }
+        if follows {
+            // the view keeps to the end
+            _ui.set_list_content_y(-((old + more) as f32 * 22.0));
+        }
+        draw_big();
+        model.asked.get()
+    }
+
+    #[test]
+    fn many_rows_added_where_the_view_follows_the_end_build_a_widget_each_unless_told_as_a_reset() {
+        let more = 20 * ADDED_AT_ONCE;
+        // the view stays where it was: nothing to build either way
+        assert!(asked_after_adding(more, false, false) < ADDED_AT_ONCE);
+        assert!(asked_after_adding(more, true, false) < ADDED_AT_ONCE);
+        // the view moves with the end: told one by one, a widget for every row added
+        assert!(asked_after_adding(more, false, true) >= more);
+        assert!(asked_after_adding(more, true, true) < ADDED_AT_ONCE);
+    }
+
+    /// The real components, the real order of reports: the list scrolled to row 48, the grid
+    /// shown, the list shown again. `ScrollSync` is fed what the components report, as `main.rs`
+    /// does; the list must be at row 48 again.
+    #[test]
+    fn the_list_is_where_it_was_left_after_a_visit_to_the_grid() {
+        use locate64_gui::input::ScrollSync;
+        use ui::ViewKind;
+        let ui = main_window();
+        ui.set_show_start(false);
+        let model = Rc::new(Counting {
+            notify: ModelNotify::default(),
+            len: Cell::new(2000),
+            asked: Cell::new(0),
+        });
+        ui.set_rows(ModelRc::from(model));
+        let sync = Rc::new(RefCell::new(ScrollSync::default()));
+        let reports = Rc::new(RefCell::new(Vec::<(f32, f32)>::new()));
+        {
+            let reports = reports.clone();
+            ui.on_scrolled(move |offset, visible| reports.borrow_mut().push((offset, visible)));
+        }
+        let take_list_reports = |ui: &MainWindow| {
+            for (offset, visible) in reports.borrow_mut().drain(..) {
+                sync.borrow_mut().report(offset, visible);
+            }
+            let _ = ui;
+        };
+        draw_big();
+        take_list_reports(&ui);
+        ui.set_list_content_y(-(48.0 * 22.0));
+        draw_big();
+        take_list_reports(&ui);
+        // the model's scroll_top is 48 now
+        sync.borrow_mut().follow(48);
+        // Thumbnails
+        sync.borrow_mut().show_tiles(true);
+        ui.set_view_mode(ViewKind::Thumbnails);
+        draw_big();
+        // the grid starts at its top and says so: the model's row is 0
+        sync.borrow_mut().report_tiles(0, 8);
+        sync.borrow_mut().follow(0);
+        // Details again
+        let moved = sync.borrow_mut().show_tiles(false);
+        assert!(moved);
+        ui.set_view_mode(ViewKind::Details);
+        draw_big();
+        take_list_reports(&ui);
+        let told = sync.borrow_mut().follow(0);
+        draw_big();
+        take_list_reports(&ui);
+        let at = -ui.get_list_content_y() / 22.0;
+        assert!(
+            (at - 48.0).abs() < 1.0,
+            "the list is at row {at}, not 48 (the host said {told:?})"
+        );
     }
 }

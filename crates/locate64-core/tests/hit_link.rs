@@ -427,3 +427,24 @@ fn the_link_to_a_hit_is_the_origin_with_open_and_the_encoded_names() {
         assert_eq!(HitLink::parse(&query), Some(link));
     }
 }
+
+#[test]
+fn a_followed_links_hit_that_arrives_in_a_stream_batch_is_counted_as_selected() {
+    // a batch does not change what is selected, but this one settles the link
+    let path = "/srv/a.txt";
+    let (mut w, cmds) = followed(path);
+    let generation = generation_of(&cmds);
+    w.send(Ev::StreamStarted {
+        generation,
+        source: media(),
+    });
+    assert_eq!(w.view().selection.count, 0);
+    let hits = index_of([file(path, 1, 1)]).search(&Query::parse("regex:/").unwrap());
+    w.send(Ev::StreamBatchReceived {
+        generation,
+        source: media(),
+        hits,
+    });
+    assert_eq!(w.view().selection.count, 1);
+    assert_eq!(w.view_window().selection.count, 1);
+}

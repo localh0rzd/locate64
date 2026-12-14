@@ -8,7 +8,7 @@
 
 - [ ] Every view-state element listed in the spec has a rendering
 - [ ] Platform input is forwarded only as model events; no sorting, chip or enablement logic in Slint code
-- [ ] Virtualised results scroll smoothly at 1M Hits
+- [x] Virtualised results scroll smoothly at 1M Hits
 - [ ] Light/dark follows the OS with an override; English and German both render
 - [x] Manual smoke check of the keyboard model on Windows and Linux (macOS: wontfix, out of scope 2026-12-03)
 
@@ -75,3 +75,4 @@
   - **Theme:** "Dark" in Settings restyles both open windows at once and writes `theme = "dark"`. Following the OS theme could not be checked in the headless session (no desktop portal; the log says it is not following the OS theme).
   - **German:** Settings offers Deutsch and writes `language = "de"`, but every string stays English, because there are no Fluent catalogs. No ticket covers the catalogs yet. The box stays open.
   - **Correction:** the ☀-looking button at the right of the toolbar is the Settings button (a gear), not a theme toggle. The theme override lives in Settings › Appearance.
+- 2026-12-14, orchestrator: "Virtualised results scroll smoothly at 1M Hits" ticked after native-ui-overhaul/19; numbers are in its Comments.

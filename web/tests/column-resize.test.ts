@@ -34,10 +34,12 @@ function view(columns: Column[] = ["name", "path", "size", "modified"], source =
     rows_start: 0,
     row_count: rows.length,
     scroll_top: 0,
+    searches_begun: 0,
     new_above: 0,
     notice: null,
     context_menu: [],
     context_menu_open: false,
+    focused_row: null,
     focused_hit: null,
     thumbnail_size: null,
     phone: false,
@@ -293,5 +295,50 @@ describe("resizing the Details columns", () => {
   it("the header cells are named by their text alone and tell the sort order", () => {
     render(Results, { view: { ...view(), sort: { key: "size", direction: "asc" } } as ViewState, send: () => {}, base: "https://h.example/" });
     expect(screen.getByRole("columnheader", { name: "Size ▲" }).getAttribute("aria-sort")).toBe("ascending");
+  });
+});
+
+describe("the focused Hit stays in view", () => {
+  function tall(focused: number | null, scroll_top = 0): ViewState {
+    const rows = Array.from({ length: 100 }, (_, i) => row(`f${i}.txt`));
+    const v = view();
+    return { ...v, rows, row_count: rows.length, scroll_top, focused_row: focused, focused_hit: focused === null ? null : (rows[focused].hit as unknown as ViewState["focused_hit"]) } as ViewState;
+  }
+  const scroller = () => document.querySelector<HTMLElement>(".scroller")!;
+
+  it("a key that moves the focus below the rows in view scrolls the row into view, and only then", async () => {
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(300);
+    const { rerender } = render(Results, { view: tall(0), send: () => {}, base: "https://h.example/" });
+    await tick();
+    scroller().scrollTop = 0;
+    await rerender({ view: tall(50), send: () => {}, base: "https://h.example/" });
+    await tick();
+    // the row ends at (50 + 1) * 30 px; the list is 300 px high
+    expect(scroller().scrollTop).toBe(51 * 30 - 300);
+    // the User scrolls by wheel; a later render with the same focused Hit leaves it where it is
+    scroller().scrollTop = 900;
+    await rerender({ view: tall(50), send: () => {}, base: "https://h.example/" });
+    await tick();
+    expect(scroller().scrollTop).toBe(900);
+  });
+
+  it("a row above the rows in view comes to the top", async () => {
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(300);
+    const { rerender } = render(Results, { view: tall(50, 40), send: () => {}, base: "https://h.example/" });
+    await tick();
+    scroller().scrollTop = 1200;
+    await rerender({ view: tall(3, 40), send: () => {}, base: "https://h.example/" });
+    await tick();
+    expect(scroller().scrollTop).toBe(3 * 30);
+  });
+
+  it("focus moving between the fields, with the same Hit, scrolls nothing", async () => {
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(300);
+    const { rerender } = render(Results, { view: tall(0), send: () => {}, base: "https://h.example/" });
+    await tick();
+    scroller().scrollTop = 600;
+    await rerender({ view: { ...tall(0), focus: "Query" } as unknown as ViewState, send: () => {}, base: "https://h.example/" });
+    await tick();
+    expect(scroller().scrollTop).toBe(600);
   });
 });

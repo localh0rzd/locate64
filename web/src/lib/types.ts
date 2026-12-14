@@ -207,11 +207,14 @@ export interface ViewState {
   selection_status: Message | null;
   streaming: { progress: Message } | null;
   scroll_top: number;
+  searches_begun: number;
   new_above: number;
   actions: ActionItem[];
   context_menu: ActionItem[];
   context_menu_open: boolean;
   focus: "Query" | "Results" | "Panel";
+  /** The row number of `focused_hit` among all the rows, when it is one of them. */
+  focused_row: number | null;
   focused_hit: { source: string; published_path: string } | null;
   view_mode: ViewMode;
   preview_open: boolean;

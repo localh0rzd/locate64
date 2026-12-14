@@ -990,6 +990,13 @@ describe("Host key routing", () => {
     expect(model.events.map((e) => e.KeyPressed.key)).toEqual(["Tab", "Down", "Up", "Enter"]);
   });
 
+  it("names the page and end keys for the model", () => {
+    const model = fakeModel();
+    const t = new Host(model, setup().deps);
+    for (const k of ["PageUp", "PageDown", "Home", "End"]) t.pressKey(key(k));
+    expect(model.events.map((e) => e.KeyPressed.key)).toEqual(["PageUp", "PageDown", "Home", "End"]);
+  });
+
   it("keeps the case of a typed character, which the model types into the Query", () => {
     const model = fakeModel();
     const t = new Host(model, setup().deps);

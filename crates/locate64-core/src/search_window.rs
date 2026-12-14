@@ -13,15 +13,16 @@ use crate::hit::Hit;
 pub use crate::message::{Message, MessageArg};
 use crate::query::{ModifierName, Query, QueryErrorKind};
 use crate::remap::{RemappedPrefix, remap_path};
-use crate::search::{Direction, Order, SortKey, compare_hits, hit_fold_key};
+use crate::search::{Direction, Order, SortKey, compare_hits, hit_fold_key, hit_fold_key_into};
 use crate::server_token::normalise_server_url;
 use crate::update_control::{UpdateAccess, UpdateControl};
 pub use crate::viewer::Viewer;
 use crate::zone::QueryZone;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 pub use crate::remap::RemapRule;
@@ -313,6 +314,14 @@ pub enum Key {
     Up,
     /// Arrow down.
     Down,
+    /// Page Up.
+    PageUp,
+    /// Page Down.
+    PageDown,
+    /// Home.
+    Home,
+    /// End.
+    End,
     /// The F10 key.
     F10,
     /// The Menu (context-menu) key.
@@ -520,11 +529,49 @@ enum Existence {
     Answered(PathState),
 }
 
+/// A selected row: the Source's position and the Hit's index in it.
+type Pick = (u32, u32);
+
+/// The selected Hits: the ones named, and after Select all every Hit the checked Sources held
+/// then (no key per Hit, so a million Hits are selected at once). Where a Source's Hits are replaced
+/// or cleared its share is turned into keys first (`materialize_source`): indexes mean other Hits then.
+#[derive(Default)]
+struct SelectedSet {
+    keys: HashSet<HitKey>,
+    all: Option<AllSelected>,
+}
+
+/// Select all: Hit `i` of the Source at `pos` is selected while `i < lens[pos]`, unless in `except`.
+struct AllSelected {
+    lens: Vec<usize>,
+    except: HashSet<HitKey>,
+}
+
+impl SelectedSet {
+    fn only(key: HitKey) -> SelectedSet {
+        SelectedSet {
+            keys: HashSet::from([key]),
+            all: None,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.keys.is_empty() && self.all.is_none()
+    }
+
+    fn covers(&self, pos: usize, i: usize) -> bool {
+        self.all
+            .as_ref()
+            .is_some_and(|a| a.lens.get(pos).is_some_and(|&n| i < n))
+    }
+}
+
+/// How many named Hits are looked up one by one before the rows are scanned instead.
+const FEW_SELECTED: usize = 256;
+
 /// A row with what the model needs besides what renderers see.
 struct RowData {
     row: Row,
-    /// The Hit is local, or a Remap rule maps it to a local path.
-    reachable: bool,
 }
 
 /// How many screens of rows [`SearchWindow::view_window`] adds on either side of the visible ones.
@@ -533,9 +580,10 @@ pub const VIEW_WINDOW_MARGIN: usize = 2;
 pub const VIEW_WINDOW_MIN_MARGIN: usize = 100;
 
 /// What the display order depends on.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct RowOrderKey {
-    revision: u64,
+    /// Bumped wherever Hits are replaced or removed (not where they are only added).
+    epoch: u64,
     sort: Order,
     /// Each Source's checked state and Hit count.
     sources: Vec<(bool, usize)>,
@@ -546,8 +594,54 @@ struct RowOrderKey {
 struct RowOrder {
     key: RowOrderKey,
     rows: Vec<(u32, u32)>,
-    /// Each shown Hit's row, built when first asked for.
-    positions: std::sync::OnceLock<HashMap<HitKey, usize>>,
+}
+
+/// Where the Hits of each Source are, by the hash of their Published path: what finds a [`HitKey`]'s Hit
+/// without a pass over all of them. It follows the Hits being added and starts again when they change.
+#[derive(Default)]
+struct HitIndex {
+    epoch: u64,
+    /// Per Source position: how many Hits are indexed, and the first Hit of each path hash.
+    sources: Vec<(usize, HashMap<u64, u32>)>,
+}
+
+fn path_hash(path: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// What the window has done for its rows, to see that an event costs what the rows shown cost and
+/// not what all the Hits cost (see [`SearchWindow::work`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Work {
+    /// Rows built (a [`Row`] clones its Hit).
+    pub rows_built: u64,
+    /// Display orders made from all the Hits.
+    pub orders_sorted: u64,
+    /// Display orders made by merging added Hits into the one before.
+    pub orders_merged: u64,
+    /// Hits put through a sort, by either.
+    pub hits_ordered: u64,
+    /// Hits looked at one by one to find a Hit by its path (a shared hash only).
+    pub hits_scanned: u64,
+    /// Rows or named Hits walked to find the selected ones (once per change of the selection).
+    pub picks_walked: u64,
+}
+
+#[derive(Default)]
+struct WorkCounters {
+    rows_built: std::sync::atomic::AtomicU64,
+    orders_sorted: std::sync::atomic::AtomicU64,
+    orders_merged: std::sync::atomic::AtomicU64,
+    hits_ordered: std::sync::atomic::AtomicU64,
+    hits_scanned: std::sync::atomic::AtomicU64,
+    picks_walked: std::sync::atomic::AtomicU64,
+}
+
+fn count(counter: &std::sync::atomic::AtomicU64, by: usize) {
+    counter.fetch_add(by as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Something that happened, reported by the host.
@@ -1893,6 +1987,11 @@ pub struct ViewState {
     /// model moves it while Streaming so the anchor row keeps its screen
     /// position; hosts follow it.
     pub scroll_top: usize,
+    /// Counts the times the Hits shown were replaced by a new search's (a new Query, a Source
+    /// switched off, another order), which start at the top: a host whose view keeps its own
+    /// scroll position takes it to the top when this changes. A refresh in the background does
+    /// not count.
+    pub searches_begun: u64,
     /// Hits a stream inserted above the anchor row: the "↑ N new above" pill
     /// shows while it is not zero.
     pub new_above: u64,
@@ -1907,6 +2006,8 @@ pub struct ViewState {
     pub focus: Focus,
     /// The Hit the arrow keys act from, if it is still shown.
     pub focused_hit: Option<HitKey>,
+    /// Where `focused_hit` is among all the rows (`rows` may not hold it).
+    pub focused_row: Option<usize>,
     /// The results view.
     pub view_mode: ViewMode,
     /// Whether the Preview pane is open (Space in the results).
@@ -2228,7 +2329,11 @@ pub struct SearchWindow {
     platform: Platform,
     /// The platform's time zone as a [`QueryZone`].
     query_zone: QueryZone,
-    selection: HashSet<HitKey>,
+    selection: SelectedSet,
+    /// Bumped by every event that can change the selection or what its actions say.
+    selection_gen: u64,
+    /// What the selection comes to (its summary and Actions) as of `selection_gen`.
+    selection_facts: Mutex<Option<(u64, Selection, Vec<ActionItem>)>>,
     /// The Hit a Shift-click range starts from.
     range_anchor: Option<HitKey>,
     /// What the host said about local paths of selected Hits (native).
@@ -2237,8 +2342,13 @@ pub struct SearchWindow {
     next_check_batch: u64,
     /// Bumped wherever the held Hits change.
     hits_revision: u64,
-    /// The display order, sorted once per change of what it depends on.
+    /// Bumped wherever Hits are replaced or removed; Hits that are only added keep it.
+    order_epoch: u64,
+    /// The display order, sorted once per change of what it depends on; added Hits are merged in.
     row_order: std::sync::Mutex<Option<Arc<RowOrder>>>,
+    /// Finds the Hit of a [`HitKey`].
+    hit_index: std::sync::Mutex<HitIndex>,
+    work: WorkCounters,
     /// Used Queries, most recent first.
     history: Vec<String>,
     /// How many entries `history` keeps.
@@ -2252,6 +2362,7 @@ pub struct SearchWindow {
     history_pause_scheduled: Option<u64>,
     /// Index of the top visible row, as last reported or adjusted.
     scroll_top: usize,
+    searches_begun: u64,
     /// How many rows the host last reported visible.
     visible_rows: usize,
     /// Hits a stream inserted above the anchor row since the last jump to the top.
@@ -2259,6 +2370,9 @@ pub struct SearchWindow {
     focus: Focus,
     /// The last event changed the selection (reset by every `send`).
     selection_touched: bool,
+    /// Hits selected by name arrived in a stream while many were named: their paths are asked
+    /// about, and the selection counted again, when no Source streams any more.
+    existence_owed: bool,
     /// The Hit the arrow keys move from.
     focused_hit: Option<HitKey>,
     /// Hits whose content the Server refused (`ContentRefused`).
@@ -2482,12 +2596,17 @@ impl SearchWindow {
             remap_rules: HashMap::new(),
             platform,
             query_zone,
-            selection: HashSet::new(),
+            selection: SelectedSet::default(),
+            selection_gen: 0,
+            selection_facts: Mutex::new(None),
             range_anchor: None,
             existence: HashMap::new(),
             next_check_batch: 0,
             hits_revision: 0,
+            order_epoch: 0,
             row_order: std::sync::Mutex::new(None),
+            hit_index: std::sync::Mutex::new(HitIndex::default()),
+            work: WorkCounters::default(),
             history: Vec::new(),
             history_limit,
             history_open: false,
@@ -2495,11 +2614,13 @@ impl SearchWindow {
             history_recorded: None,
             history_pause_scheduled: None,
             scroll_top: 0,
+            searches_begun: 0,
             visible_rows: 0,
             new_above: 0,
             // a phone's Query takes the focus only when it is tapped or asked for
             focus: if phone { Focus::Results } else { Focus::Query },
             selection_touched: false,
+            existence_owed: false,
             focused_hit: None,
             content_refused: HashSet::new(),
             context_menu_open: false,
@@ -2569,8 +2690,62 @@ impl SearchWindow {
         let remap_event = matches!(event, E::RemapRulesChanged { .. });
         let revision = self.hits_revision;
         let adopted = self.hits_generation;
+        // Scrolling, a stream's batch and the like cannot change what the selection comes to.
+        let keeps_selection = matches!(
+            event,
+            E::ScrollPositionChanged { .. }
+                | E::StreamBatchReceived { .. }
+                | E::PreviewToggled
+                | E::PreviewWidthChanged(_)
+                | E::FocusChanged(_)
+                | E::ThumbnailSizeChanged(_)
+                | E::ViewSwitched(_)
+                // timers and progress: they change the Hits only through `hits_revision`, seen below
+                | E::DebounceElapsed { .. }
+                | E::ServerPauseElapsed { .. }
+                | E::HistoryPauseElapsed { .. }
+                | E::SearchTimed { .. }
+                | E::UpdateProgressReported { .. }
+                | E::UpdatePhaseReported { .. }
+                | E::SyncProgressChanged { .. }
+                | E::StorageEstimated { .. }
+                | E::ExportSizeReceived { .. }
+                | E::SearchLocallyListOpened
+                | E::SearchLocallyListClosed
+        );
+        let appends_only = matches!(event, E::StreamBatchReceived { .. });
+        // A batch holding a Hit that is selected by name (it was selected before this search
+        // replaced it, or by a link) makes it count again: the selection comes to more.
+        let batch_has_selected = match &event {
+            E::StreamBatchReceived { source, hits, .. } => {
+                !self.selection.keys.is_empty()
+                    && hits.iter().any(|h| {
+                        self.selection
+                            .keys
+                            .contains(&HitKey::new(source.clone(), h.published_path()))
+                    })
+            }
+            _ => false,
+        };
+        // (a large named selection is counted when the stream ends: looking at it costs a pass)
+        let batch_selected = batch_has_selected && self.selection.keys.len() <= FEW_SELECTED;
+        if batch_has_selected && !batch_selected {
+            self.existence_owed = true;
+        }
         self.handle(event);
         self.settle_hit_link();
+        let stream_ended = self.existence_owed && !self.sources.iter().any(|s| s.streaming);
+        if stream_ended {
+            self.existence_owed = false;
+        }
+        if !keeps_selection
+            || stream_ended
+            || self.selection_touched
+            || batch_selected
+            || (self.hits_revision != revision && !appends_only)
+        {
+            self.selection_gen += 1;
+        }
         self.persist_search_locally();
         if self.pending_load.is_some()
             && !answers_load
@@ -2586,13 +2761,13 @@ impl SearchWindow {
         }
         // A key counts as a selection event only if it moved the selection.
         let selection_event = selection_event || self.selection_touched;
-        let mut refresh = selection_event || remap_event;
+        let mut refresh = selection_event || remap_event || batch_selected || stream_ended;
         // Confirmed paths are only good for the search they were found in.
         if self.hits_generation != adopted {
             self.existence.clear();
             refresh = true;
         }
-        if self.hits_revision != revision {
+        if self.hits_revision != revision && !appends_only {
             // Until the search has settled, Hits of Sources that have not
             // answered yet are missing, not gone; unshown keys are inert.
             if self.is_start_panel()
@@ -2814,16 +2989,23 @@ impl SearchWindow {
             SearchWindowEvent::SelectAll => {
                 self.context_menu_open = false;
                 self.selection_touched = true;
-                let order = self.row_order();
-                self.selection = (0..order.rows.len())
-                    .map(|at| self.row_key(&order, at))
-                    .collect();
+                self.selection = SelectedSet {
+                    keys: HashSet::new(),
+                    all: Some(AllSelected {
+                        lens: self
+                            .sources
+                            .iter()
+                            .map(|s| if s.checked { s.hits.len() } else { 0 })
+                            .collect(),
+                        except: HashSet::new(),
+                    }),
+                };
             }
             SearchWindowEvent::ContextMenuRequested { hit } => {
                 if self.row_position(&self.row_order(), &hit).is_none() {
                     return;
                 }
-                if !self.selection.contains(&hit) {
+                if !self.is_selected(&hit) {
                     self.click(hit.clone(), ClickModifier::Plain);
                 }
                 self.focused_hit = Some(hit);
@@ -2833,7 +3015,7 @@ impl SearchWindow {
                 if self.row_position(&self.row_order(), &hit).is_none() {
                     return;
                 }
-                if !self.selection.contains(&hit) {
+                if !self.is_selected(&hit) {
                     self.click(hit.clone(), ClickModifier::Plain);
                 }
                 self.focused_hit = Some(hit);
@@ -2959,8 +3141,9 @@ impl SearchWindow {
                     self.sources[pos].local_in_flight = false;
                 }
                 if self.is_start_panel() {
+                    self.materialize_all_sources();
                     self.sources.iter_mut().for_each(SourceState::clear_result);
-                    self.hits_revision += 1;
+                    self.hits_replaced();
                     self.hits_generation = None;
                 } else {
                     // Previous rows stay until the new search returns.
@@ -3008,6 +3191,10 @@ impl SearchWindow {
                     return;
                 };
                 self.hits_revision += 1;
+                if offset == 0 {
+                    self.materialize_source(pos);
+                    self.new_epoch();
+                }
                 let state = &mut self.sources[pos];
                 state.health = SourceHealth::Reachable;
                 state.narrow.forget();
@@ -3032,7 +3219,8 @@ impl SearchWindow {
                 if self.sources[pos].in_flight_generation != Some(generation) {
                     return;
                 }
-                self.hits_revision += 1;
+                self.materialize_source(pos);
+                self.hits_replaced();
                 let state = &mut self.sources[pos];
                 state.clear_result();
                 state.streaming = true;
@@ -3136,8 +3324,15 @@ impl SearchWindow {
                     let was_checked = self.sources[pos].checked;
                     self.sources[pos].checked = checked;
                     if !checked {
+                        // its selected Hits go with it (as `prune_selection` would take them)
+                        if let Some(all) = &mut self.selection.all
+                            && let Some(n) = all.lens.get_mut(pos)
+                        {
+                            *n = 0;
+                        }
                         self.abandon_search(pos, true);
                         self.scroll_top = 0;
+                        self.searches_begun += 1;
                         self.new_above = 0;
                         self.prune_selection();
                     } else if !was_checked {
@@ -3155,8 +3350,9 @@ impl SearchWindow {
                     state.narrow.forget();
                     state.health = SourceHealth::Unreachable;
                     if state.falls_back_to_synced() {
-                        state.clear_result();
-                        self.hits_revision += 1;
+                        self.materialize_source(pos);
+                        self.sources[pos].clear_result();
+                        self.hits_replaced();
                         self.run_local(pos);
                     }
                 }
@@ -3458,7 +3654,8 @@ impl SearchWindow {
                     && let Some(pos) = self.accept_result(generation, &source)
                 {
                     self.note_hits(!hits.is_empty());
-                    self.hits_revision += 1;
+                    self.materialize_source(pos);
+                    self.hits_replaced();
                     let state = &mut self.sources[pos];
                     state.total = hits.len() as u64;
                     state.hits = hits;
@@ -3488,12 +3685,56 @@ impl SearchWindow {
         std::mem::take(&mut self.commands)
     }
 
-    /// The display order of the checked Sources' Hits. Sorting tens of
-    /// thousands of Hits is slow, so the order is kept until the Hits, the
-    /// Sort or the checked Sources change.
+    /// Hits were replaced or removed: the display order starts again.
+    fn hits_replaced(&mut self) {
+        self.hits_revision += 1;
+        self.new_epoch();
+    }
+
+    /// The Hits' indexes mean other Hits from now on: a Select all (which names Hits by index,
+    /// not by key) does not outlive them.
+    fn new_epoch(&mut self) {
+        self.order_epoch += 1;
+    }
+
+    /// Turns the Source's share of a Select all (its Hits not left out) into keys and takes it out of
+    /// the Select all. Called before the Source's Hits are replaced or cleared: Select all names Hits
+    /// by index, and the indexes mean other Hits then. Costs a key per Hit selected that way.
+    fn materialize_source(&mut self, pos: usize) {
+        let Some(all) = &mut self.selection.all else {
+            return;
+        };
+        let n = all.lens.get(pos).copied().unwrap_or(0);
+        if n == 0 {
+            return;
+        }
+        all.lens[pos] = 0;
+        let state = &self.sources[pos];
+        for hit in state.hits.iter().take(n) {
+            let key = HitKey::new(state.source.id.clone(), hit.published_path());
+            if !all.except.contains(&key) {
+                self.selection.keys.insert(key);
+            }
+        }
+        if all.lens.iter().all(|&n| n == 0) {
+            self.selection.all = None;
+        }
+    }
+
+    fn materialize_all_sources(&mut self) {
+        for pos in 0..self.sources.len() {
+            self.materialize_source(pos);
+        }
+    }
+
+    /// The display order of the checked Sources' Hits. Sorting a million Hits
+    /// is slow, so the order is kept until the Hits are replaced, the Sort or
+    /// the checked Sources change; Hits that were only added (a stream's
+    /// batches, a Server's next page) are sorted among themselves and merged
+    /// into it.
     fn row_order(&self) -> Arc<RowOrder> {
         let key = RowOrderKey {
-            revision: self.hits_revision,
+            epoch: self.order_epoch,
             sort: self.settings.sort,
             sources: self
                 .sources
@@ -3505,7 +3746,39 @@ impl SearchWindow {
         if let Some(order) = cache.as_ref().filter(|o| o.key == key) {
             return order.clone();
         }
-        let sort = self.settings.sort;
+        let order = Arc::new(
+            match cache.as_ref().filter(|o| Self::only_added(&o.key, &key)) {
+                Some(_) => {
+                    let before = cache.take().expect("the order checked");
+                    // In place when nobody else holds the order (the view of the last event
+                    // is gone by now); a copy when one does.
+                    let before = Arc::try_unwrap(before).unwrap_or_else(|held| RowOrder {
+                        key: held.key.clone(),
+                        rows: held.rows.clone(),
+                    });
+                    self.merged_order(before, key)
+                }
+                None => self.sorted_order(key),
+            },
+        );
+        *cache = Some(order.clone());
+        order
+    }
+
+    /// Whether `now` differs from `before` only by Hits added to Sources.
+    fn only_added(before: &RowOrderKey, now: &RowOrderKey) -> bool {
+        before.epoch == now.epoch
+            && before.sort == now.sort
+            && before.sources.len() == now.sources.len()
+            && before
+                .sources
+                .iter()
+                .zip(&now.sources)
+                .all(|((was, was_len), (is, len))| was == is && was_len <= len)
+    }
+
+    /// The Hits of the checked Sources from `skip[pos]` on, with the text they sort by, in order.
+    fn sorted_hits(&self, sort: Order, skip: impl Fn(usize) -> usize) -> Vec<(String, u32, u32)> {
         let mut keyed: Vec<(String, u32, u32)> = self
             .sources
             .iter()
@@ -3516,45 +3789,129 @@ impl SearchWindow {
                     .hits
                     .iter()
                     .enumerate()
+                    .skip(skip(pos))
                     .map(move |(i, hit)| (hit_fold_key(sort, hit), pos as u32, i as u32))
             })
             .collect();
+        count(&self.work.hits_ordered, keyed.len());
         // Stable: equal Hits keep their Source's order, then the order they arrived in.
         keyed.sort_by(|(fa, pa, ia), (fb, pb, ib)| {
             let a = &self.sources[*pa as usize].hits[*ia as usize];
             let b = &self.sources[*pb as usize].hits[*ib as usize];
-            compare_hits(sort, a, fa, b, fb).then(pa.cmp(pb))
+            compare_hits(sort, a, fa, b, fb)
+                .then(pa.cmp(pb))
+                .then(ia.cmp(ib))
         });
-        let order = Arc::new(RowOrder {
-            key,
-            rows: keyed.into_iter().map(|(_, pos, i)| (pos, i)).collect(),
-            positions: std::sync::OnceLock::new(),
-        });
-        *cache = Some(order.clone());
-        order
+        keyed
+    }
+
+    fn sorted_order(&self, key: RowOrderKey) -> RowOrder {
+        count(&self.work.orders_sorted, 1);
+        let rows = self
+            .sorted_hits(key.sort, |_| 0)
+            .into_iter()
+            .map(|(_, pos, i)| (pos, i))
+            .collect();
+        RowOrder { key, rows }
+    }
+
+    /// `before` with the Hits added since: each new Hit goes where a search for its place in
+    /// `before` (by the same comparison as the sort, then Source, then arrival) ends.
+    fn merged_order(&self, mut before: RowOrder, key: RowOrderKey) -> RowOrder {
+        count(&self.work.orders_merged, 1);
+        let sort = key.sort;
+        let added = self.sorted_hits(sort, |pos| before.key.sources[pos].1);
+        // The places the added Hits go to, among the rows before (a search for each one,
+        // beginning where the last one ended; one reused buffer for the text the sort compares).
+        let mut other_fold = String::new();
+        let mut places = Vec::with_capacity(added.len());
+        let mut from = 0;
+        for (fold, pos, i) in &added {
+            let hit = &self.sources[*pos as usize].hits[*i as usize];
+            let at = from
+                + before.rows[from..].partition_point(|&(p, j)| {
+                    let other = &self.sources[p as usize].hits[j as usize];
+                    hit_fold_key_into(&mut other_fold, sort, other);
+                    compare_hits(sort, other, &other_fold, hit, fold)
+                        .then(p.cmp(pos))
+                        .then(j.cmp(i))
+                        .is_lt()
+                });
+            places.push(at);
+            from = at;
+        }
+        // Made room at the end and filled from the back: the rows are moved once, in place,
+        // not copied into a new list of a million rows for every batch.
+        let old_len = before.rows.len();
+        before.rows.resize(old_len + added.len(), (0, 0));
+        let mut end = before.rows.len();
+        let mut copied_to = old_len;
+        for (k, (_, pos, i)) in added.iter().enumerate().rev() {
+            let at = places[k];
+            let moved = copied_to - at;
+            before.rows.copy_within(at..copied_to, end - moved);
+            end -= moved;
+            end -= 1;
+            before.rows[end] = (*pos, *i);
+            copied_to = at;
+        }
+        before.key = key;
+        before
+    }
+
+    /// The Source position and index of the Hit `key` names, if held.
+    fn find_hit(&self, key: &HitKey) -> Option<(usize, usize)> {
+        let pos = self.position_of(&key.source)?;
+        let hits = &self.sources[pos].hits;
+        let mut index = self.hit_index.lock().unwrap_or_else(|e| e.into_inner());
+        if index.epoch != self.order_epoch || index.sources.len() != self.sources.len() {
+            index.epoch = self.order_epoch;
+            index.sources = self.sources.iter().map(|_| (0, HashMap::new())).collect();
+        }
+        let (indexed, by_hash) = &mut index.sources[pos];
+        if *indexed > hits.len() {
+            *indexed = 0;
+            by_hash.clear();
+        }
+        for (i, hit) in hits.iter().enumerate().skip(*indexed) {
+            by_hash
+                .entry(path_hash(hit.published_path()))
+                .or_insert(i as u32);
+        }
+        *indexed = hits.len();
+        // An absent hash is an absent Hit; only a hash the index holds for another path (two
+        // paths sharing a hash) needs the scan.
+        let i = match by_hash.get(&path_hash(&key.published_path)) {
+            None => return None,
+            Some(&i) if hits[i as usize].published_path() == key.published_path => i as usize,
+            Some(_) => {
+                count(&self.work.hits_scanned, hits.len());
+                hits.iter()
+                    .position(|h| h.published_path() == key.published_path)?
+            }
+        };
+        Some((pos, i))
     }
 
     /// Where the Hit `key` is in `order`, if it is shown.
     fn row_position(&self, order: &RowOrder, key: &HitKey) -> Option<usize> {
-        order
-            .positions
-            .get_or_init(|| {
-                order
-                    .rows
-                    .iter()
-                    .enumerate()
-                    .map(|(at, &(pos, i))| {
-                        let state = &self.sources[pos as usize];
-                        let hit = &state.hits[i as usize];
-                        (
-                            HitKey::new(state.source.id.clone(), hit.published_path()),
-                            at,
-                        )
-                    })
-                    .collect()
-            })
-            .get(key)
-            .copied()
+        let (pos, i) = self.find_hit(key)?;
+        if !self.sources[pos].checked {
+            return None;
+        }
+        let sort = order.key.sort;
+        let hit = &self.sources[pos].hits[i];
+        let fold = hit_fold_key(sort, hit);
+        let mut other_fold = String::new();
+        let at = order.rows.partition_point(|&(p, j)| {
+            let other = &self.sources[p as usize].hits[j as usize];
+            hit_fold_key_into(&mut other_fold, sort, other);
+            compare_hits(sort, other, &other_fold, hit, &fold)
+                .then(p.cmp(&(pos as u32)))
+                .then(j.cmp(&(i as u32)))
+                .is_lt()
+        });
+        (order.rows.get(at) == Some(&(pos as u32, i as u32))).then_some(at)
     }
 
     /// The key of the Hit at row `at` of `order`.
@@ -3568,26 +3925,52 @@ impl SearchWindow {
     }
 
     /// The selected rows, in display order.
-    fn selected_row_data(&self, order: &RowOrder) -> Vec<RowData> {
-        if self.selection.is_empty() {
+    fn selected_picks(&self, order: &RowOrder) -> Vec<Pick> {
+        let sel = &self.selection;
+        if sel.is_empty() {
             return Vec::new();
         }
-        let mut at: Vec<usize> = self
-            .selection
+        if sel.all.is_none() && sel.keys.len() <= FEW_SELECTED {
+            count(&self.work.picks_walked, sel.keys.len());
+            let mut at: Vec<usize> = sel
+                .keys
+                .iter()
+                .filter_map(|k| self.row_position(order, k))
+                .collect();
+            at.sort_unstable();
+            return at.into_iter().map(|at| order.rows[at]).collect();
+        }
+        // Many: one pass over the rows against the Hits named, with no key made per row.
+        count(&self.work.picks_walked, order.rows.len());
+        let picks_of = |keys: &HashSet<HitKey>| -> HashSet<Pick> {
+            keys.iter()
+                .filter_map(|k| self.find_hit(k))
+                .map(|(pos, i)| (pos as u32, i as u32))
+                .collect()
+        };
+        let named = picks_of(&sel.keys);
+        let except = sel
+            .all
+            .as_ref()
+            .map(|a| picks_of(&a.except))
+            .unwrap_or_default();
+        order
+            .rows
             .iter()
-            .filter_map(|k| self.row_position(order, k))
-            .collect();
-        at.sort_unstable();
-        at.into_iter()
-            .map(|at| {
-                let (pos, i) = order.rows[at];
-                self.row_data(pos as usize, i as usize)
+            .copied()
+            .filter(|&pick| {
+                if sel.covers(pick.0 as usize, pick.1 as usize) {
+                    !except.contains(&pick)
+                } else {
+                    named.contains(&pick)
+                }
             })
             .collect()
     }
 
     /// The row of Hit `i` of the Source at `pos`.
     fn row_data(&self, pos: usize, i: usize) -> RowData {
+        count(&self.work.rows_built, 1);
         let state = &self.sources[pos];
         let hit = &state.hits[i];
         let (path, prefix) = self.remapped(state, hit);
@@ -3607,7 +3990,6 @@ impl SearchWindow {
             })
             .collect();
         RowData {
-            reachable: state.source.kind == SourceKind::Local || prefix.is_some(),
             row: Row {
                 source: state.source.id.clone(),
                 hit: hit.clone(),
@@ -3618,9 +4000,7 @@ impl SearchWindow {
                 source_name: state.column_name.clone(),
                 has_web_link: hit.web_link().is_some(),
                 content_allowed: self.content_allowed(&state.source, hit),
-                selected: self
-                    .selection
-                    .contains(&HitKey::new(state.source.id.clone(), hit.published_path())),
+                selected: self.is_selected_hit(pos, i),
             },
         }
     }
@@ -3637,37 +4017,60 @@ impl SearchWindow {
         )
     }
 
+    /// The Hit and the Source of a selected row.
+    fn pick(&self, (pos, i): Pick) -> (&SourceState, &Hit) {
+        let state = &self.sources[pos as usize];
+        (state, &state.hits[i as usize])
+    }
+
+    /// The path of a Hit as the host opens it (the Published path where no Remap rule applies),
+    /// and whether the host can reach it.
+    fn pick_path<'a>(&'a self, state: &'a SourceState, hit: &'a Hit) -> (Cow<'a, str>, bool) {
+        let rules = match (&state.source.server, state.source.kind) {
+            (Some(server), SourceKind::Server) => self.remap_rules.get(&server_key(server)),
+            _ => None,
+        };
+        match rules {
+            None => (
+                Cow::Borrowed(hit.published_path()),
+                state.source.kind == SourceKind::Local,
+            ),
+            Some(rules) => {
+                let (path, prefix) = remap_path(rules, hit.published_path());
+                (
+                    Cow::Owned(path),
+                    state.source.kind == SourceKind::Local || prefix.is_some(),
+                )
+            }
+        }
+    }
+
     /// The selected rows' action targets, with whether each is reachable.
     fn selected_targets<'a>(
         &'a self,
-        rows: &'a [RowData],
+        picks: &'a [Pick],
     ) -> impl Iterator<Item = (ActionTarget, bool)> + 'a {
-        Self::selected_rows(rows).map(|d| (self.action_target(d), d.reachable))
-    }
-
-    fn selected_rows(rows: &[RowData]) -> impl Iterator<Item = &RowData> {
-        rows.iter().filter(|d| d.row.selected)
+        picks.iter().map(|&p| {
+            let (state, hit) = self.pick(p);
+            let (path, reachable) = self.pick_path(state, hit);
+            (
+                ActionTarget {
+                    source: state.source.id.clone(),
+                    published_path: hit.published_path().to_string(),
+                    server: state.source.server.clone(),
+                    path: path.into_owned(),
+                },
+                reachable,
+            )
+        })
     }
 
     /// The Web links of the selected Hits that have one, in display order.
-    fn web_links_of(rows: &[RowData]) -> Vec<String> {
-        Self::selected_rows(rows)
-            .filter_map(|d| d.row.hit.web_link().map(str::to_string))
+    fn web_links_of(&self, picks: &[Pick]) -> Vec<String> {
+        picks
+            .iter()
+            .filter_map(|&p| self.pick(p).1.web_link().map(str::to_string))
             .collect()
-    }
-
-    fn source_of(&self, d: &RowData) -> &Source {
-        &self.sources[self.position_of(&d.row.source).expect("known Source")].source
-    }
-
-    fn action_target(&self, d: &RowData) -> ActionTarget {
-        let source = self.source_of(d);
-        ActionTarget {
-            source: d.row.source.clone(),
-            published_path: d.row.hit.published_path().to_string(),
-            server: source.server.clone(),
-            path: d.row.path.clone(),
-        }
     }
 
     /// Opens the Hit the Preview pane shows.
@@ -3682,11 +4085,10 @@ impl SearchWindow {
         let Some((pos, i)) = self.row_position(&order, &focused).map(|at| order.rows[at]) else {
             return;
         };
-        let d = &self.row_data(pos as usize, i as usize);
-        if !d.reachable {
+        let Some((target, true)) = self.selected_targets(&[(pos, i)]).next() else {
             return;
-        }
-        let targets = vec![self.action_target(d)];
+        };
+        let targets = vec![target];
         self.record_history();
         self.commands.push(SearchWindowCommand::Open { targets });
     }
@@ -3754,6 +4156,7 @@ impl SearchWindow {
         if shown {
             self.link_target = None;
             self.select(key, ClickModifier::Plain);
+            self.selection_touched = true;
             if self.platform.phone {
                 if self.sheet != Some(Sheet::Preview) {
                     self.toggle_sheet(Sheet::Preview);
@@ -3799,9 +4202,7 @@ impl SearchWindow {
         self.focused_hit = Some(hit.clone());
         match modifier {
             ClickModifier::Toggle => {
-                if !self.selection.remove(&hit) {
-                    self.selection.insert(hit.clone());
-                }
+                self.toggle_selected(&hit);
                 self.range_anchor = Some(hit);
             }
             ClickModifier::Range => {
@@ -3812,16 +4213,19 @@ impl SearchWindow {
                 match anchor {
                     Some(anchor) => {
                         let (lo, hi) = (anchor.min(clicked), anchor.max(clicked));
-                        self.selection = (lo..=hi).map(|at| self.row_key(&order, at)).collect();
+                        self.selection = SelectedSet {
+                            keys: (lo..=hi).map(|at| self.row_key(&order, at)).collect(),
+                            all: None,
+                        };
                     }
                     None => {
-                        self.selection = HashSet::from([hit.clone()]);
+                        self.selection = SelectedSet::only(hit.clone());
                         self.range_anchor = Some(hit);
                     }
                 }
             }
             ClickModifier::Plain => {
-                self.selection = HashSet::from([hit.clone()]);
+                self.selection = SelectedSet::only(hit.clone());
                 self.range_anchor = Some(hit);
             }
         }
@@ -3834,18 +4238,96 @@ impl SearchWindow {
         if self.selection.is_empty() && self.range_anchor.is_none() {
             return;
         }
-        let order = self.row_order();
-        let shown = |k: &HitKey| self.row_position(&order, k).is_some();
-        let selection: HashSet<HitKey> = self
-            .selection
-            .iter()
-            .filter(|k| shown(k))
-            .cloned()
+        let before = (
+            self.selection.keys.len(),
+            self.selection.all.as_ref().map(|a| a.lens.clone()),
+        );
+        let shown: Vec<bool> = self.sources.iter().map(|s| s.checked).collect();
+        let keys: HashSet<HitKey> = std::mem::take(&mut self.selection.keys)
+            .into_iter()
+            .filter(|k| self.is_shown(k))
             .collect();
-        let anchor_gone = self.range_anchor.as_ref().is_some_and(|a| !shown(a));
-        self.selection = selection;
-        if anchor_gone {
+        self.selection.keys = keys;
+        if let Some(all) = &mut self.selection.all {
+            // a Source that is not shown any more takes its selected Hits with it
+            for (n, shown) in all.lens.iter_mut().zip(&shown) {
+                if !shown {
+                    *n = 0;
+                }
+            }
+        }
+        if self
+            .range_anchor
+            .as_ref()
+            .is_some_and(|a| !self.is_shown(a))
+        {
             self.range_anchor = None;
+        }
+        let after = (
+            self.selection.keys.len(),
+            self.selection.all.as_ref().map(|a| a.lens.clone()),
+        );
+        if before != after {
+            self.selection_gen += 1;
+        }
+    }
+
+    /// Whether the Hit `key` names is in a checked Source (so it has a row).
+    fn is_shown(&self, key: &HitKey) -> bool {
+        self.find_hit(key)
+            .is_some_and(|(pos, _)| self.sources[pos].checked)
+    }
+
+    /// Whether Hit `i` of the Source at `pos` is selected.
+    fn is_selected_hit(&self, pos: usize, i: usize) -> bool {
+        let sel = &self.selection;
+        if sel.is_empty() {
+            return false;
+        }
+        let covered = sel.covers(pos, i);
+        let named = !sel.keys.is_empty() || sel.all.as_ref().is_some_and(|a| !a.except.is_empty());
+        if !named {
+            return covered;
+        }
+        let state = &self.sources[pos];
+        let key = HitKey::new(state.source.id.clone(), state.hits[i].published_path());
+        if covered {
+            !sel.all.as_ref().is_some_and(|a| a.except.contains(&key))
+        } else {
+            sel.keys.contains(&key)
+        }
+    }
+
+    /// Whether the Hit `key` names is selected (a key that names no held Hit only if named).
+    fn is_selected(&self, key: &HitKey) -> bool {
+        match self.find_hit(key) {
+            Some((pos, i)) => self.is_selected_hit(pos, i),
+            None => self.selection.keys.contains(key),
+        }
+    }
+
+    /// A Ctrl+click: selects the Hit if it is not selected, else leaves it out.
+    fn toggle_selected(&mut self, key: &HitKey) {
+        let found = self.find_hit(key);
+        let selected = self.is_selected(key);
+        let covered = found.is_some_and(|(pos, i)| self.selection.covers(pos, i));
+        match (selected, covered) {
+            (true, true) => {
+                if let Some(all) = &mut self.selection.all {
+                    all.except.insert(key.clone());
+                }
+            }
+            (true, false) => {
+                self.selection.keys.remove(key);
+            }
+            (false, true) => {
+                if let Some(all) = &mut self.selection.all {
+                    all.except.remove(key);
+                }
+            }
+            (false, false) => {
+                self.selection.keys.insert(key.clone());
+            }
         }
     }
 
@@ -3869,17 +4351,27 @@ impl SearchWindow {
         if self.platform.web {
             return;
         }
-        let rows = self.selected_row_data(&self.row_order());
-        let selected: Vec<(ActionTarget, bool)> = self.selected_targets(&rows).collect();
-        let paths: HashSet<&str> = selected.iter().map(|(t, _)| t.path.as_str()).collect();
-        self.existence.retain(|p, _| paths.contains(p.as_str()));
+        let order = self.row_order();
+        let picks = self.selected_picks(&order);
+        let selected: Vec<(String, bool)> = picks
+            .iter()
+            .map(|&p| {
+                let (state, hit) = self.pick(p);
+                let (path, reachable) = self.pick_path(state, hit);
+                (path.into_owned(), reachable)
+            })
+            .collect();
+        if !self.existence.is_empty() {
+            let paths: HashSet<&str> = selected.iter().map(|(p, _)| p.as_str()).collect();
+            self.existence.retain(|p, _| paths.contains(p.as_str()));
+        }
         let batch = self.next_check_batch;
         let mut asking = Vec::new();
-        for (target, reachable) in selected {
-            if reachable && !self.existence.contains_key(&target.path) {
+        for (path, reachable) in selected {
+            if reachable && !self.existence.contains_key(&path) {
                 self.existence
-                    .insert(target.path.clone(), Existence::Requested(batch));
-                asking.push(target.path);
+                    .insert(path.clone(), Existence::Requested(batch));
+                asking.push(path);
             }
         }
         if !asking.is_empty() {
@@ -3893,44 +4385,68 @@ impl SearchWindow {
 
     /// Why file actions (and dragging out) cannot run on the selection, if
     /// they cannot: unmapped, missing, unreachable or not yet checked paths.
-    fn file_reason(&self, targets: &[(ActionTarget, bool)]) -> Option<Message> {
-        let reason =
-            |id: &'static str, args: Vec<(&'static str, MessageArg)>| Some(Message { id, args });
-        if let Some((t, _)) = targets.iter().find(|(_, reachable)| !reachable) {
-            return reason(
-                "action-disabled-no-remap",
-                vec![("path", MessageArg::Text(t.published_path.clone()))],
-            );
-        }
-        let state_of = |t: &ActionTarget| match self.existence.get(&t.path) {
-            Some(Existence::Answered(state)) => Some(*state),
-            _ => None,
-        };
-        for (state, id) in [
-            (PathState::Missing, "action-disabled-path-missing"),
-            (PathState::Unreachable, "action-disabled-path-unreachable"),
-        ] {
-            if let Some((t, _)) = targets.iter().find(|(t, _)| state_of(t) == Some(state)) {
-                return reason(id, vec![("path", MessageArg::Text(t.path.clone()))]);
+    /// `targets` are the selected Hits' (published path, path, reachable).
+    fn file_reason<'a>(
+        &self,
+        targets: impl Iterator<Item = (Cow<'a, str>, Cow<'a, str>, bool)>,
+    ) -> Option<Message> {
+        // The first of each kind, one pass: unmapped beats missing beats unreachable beats
+        // not yet checked.
+        let (mut unmapped, mut missing, mut unreachable, mut unchecked) = (None, None, None, false);
+        for (published, path, reachable) in targets {
+            if !reachable {
+                unmapped = Some(published.into_owned());
+                break;
+            }
+            match self.existence.get(&*path) {
+                Some(Existence::Answered(PathState::Exists)) => {}
+                Some(Existence::Answered(PathState::Missing)) => {
+                    missing.get_or_insert_with(|| path.into_owned());
+                }
+                Some(Existence::Answered(PathState::Unreachable)) => {
+                    unreachable.get_or_insert_with(|| path.into_owned());
+                }
+                _ => unchecked = true,
             }
         }
-        if targets
-            .iter()
-            .any(|(t, _)| state_of(t) != Some(PathState::Exists))
-        {
-            return reason("action-checking-path", vec![]);
+        let reason =
+            |id: &'static str, args: Vec<(&'static str, MessageArg)>| Some(Message { id, args });
+        if let Some(published) = unmapped {
+            return reason(
+                "action-disabled-no-remap",
+                vec![("path", MessageArg::Text(published))],
+            );
         }
-        None
+        for (path, id) in [
+            (missing, "action-disabled-path-missing"),
+            (unreachable, "action-disabled-path-unreachable"),
+        ] {
+            if let Some(path) = path {
+                return reason(id, vec![("path", MessageArg::Text(path))]);
+            }
+        }
+        unchecked.then(|| Message {
+            id: "action-checking-path",
+            args: vec![],
+        })
     }
 
-    fn action_items(&self, rows: &[RowData]) -> Vec<ActionItem> {
-        let targets: Vec<(ActionTarget, bool)> = self.selected_targets(rows).collect();
-        if targets.is_empty() {
+    /// `file_reason` for the selected `picks`.
+    fn file_reason_of(&self, picks: &[Pick]) -> Option<Message> {
+        self.file_reason(picks.iter().map(|&p| {
+            let (state, hit) = self.pick(p);
+            let (path, reachable) = self.pick_path(state, hit);
+            (Cow::Borrowed(hit.published_path()), path, reachable)
+        }))
+    }
+
+    fn action_items(&self, picks: &[Pick]) -> Vec<ActionItem> {
+        if picks.is_empty() {
             return Vec::new();
         }
         let disabled =
             |id: &'static str, args: Vec<(&'static str, MessageArg)>| Some(Message { id, args });
-        let file_reason = || self.file_reason(&targets);
+        let file_reason = || self.file_reason_of(picks);
         let kinds: &[Action] = if self.platform.web {
             &[Action::CopyPath, Action::Download, Action::CopyLink]
         } else {
@@ -3944,22 +4460,26 @@ impl SearchWindow {
         };
         let shell_menu =
             (!self.platform.web && self.platform.can_shell_menu).then_some(Action::ExplorerMenu);
-        let selected: Vec<&RowData> = Self::selected_rows(rows).collect();
+        let state_of = |p: &Pick| self.pick(*p).0;
         let copy_hit_link = (!self.platform.web
-            && selected
+            && picks
                 .iter()
-                .all(|d| self.source_of(d).kind == SourceKind::Server))
+                .all(|p| state_of(p).source.kind == SourceKind::Server))
         .then_some(Action::CopyLink);
+        let has_web_link = |p: &Pick| self.pick(*p).1.web_link().is_some();
         let open_web_link =
-            (selected.len() == 1 && selected[0].row.has_web_link).then_some(Action::OpenWebLink);
-        let copy_web_link = selected
+            (picks.len() == 1 && has_web_link(&picks[0])).then_some(Action::OpenWebLink);
+        let copy_web_link = picks
             .iter()
-            .all(|d| d.row.has_web_link)
+            .all(has_web_link)
             .then_some(Action::CopyWebLink);
-        let add_web_link = match selected[..] {
-            [d] if d.row.hit.kind() == crate::EntryKind::Dir => {
-                let source = self.source_of(d);
-                (source.kind == SourceKind::Server && !source.guest).then_some(Action::AddWebLink)
+        let add_web_link = match picks {
+            [p] => {
+                let (state, hit) = self.pick(*p);
+                (hit.kind() == crate::EntryKind::Dir
+                    && state.source.kind == SourceKind::Server
+                    && !state.source.guest)
+                    .then_some(Action::AddWebLink)
             }
             _ => None,
         };
@@ -3982,14 +4502,22 @@ impl SearchWindow {
                     Action::ExplorerMenu => {
                         // Core's same-folder test (by path text) is stricter than the
                         // platform's, which is the real guard (it refuses a subset).
-                        let folder = |t: &ActionTarget| {
-                            let end = t.path.rfind(['/', '\\']).unwrap_or(0);
-                            t.path[..end].to_lowercase()
+                        let folder = |path: &str| {
+                            let end = path.rfind(['/', '\\']).unwrap_or(0);
+                            path[..end].to_string()
                         };
-                        let first = folder(&targets[0].0);
-                        targets
+                        let path_of = |p: &Pick| {
+                            let (state, hit) = self.pick(*p);
+                            self.pick_path(state, hit).0.into_owned()
+                        };
+                        let first = folder(&path_of(&picks[0]));
+                        let first_lower = first.to_lowercase();
+                        picks
                             .iter()
-                            .any(|(t, _)| folder(t) != first)
+                            .any(|p| {
+                                let folder = folder(&path_of(p));
+                                folder != first && folder.to_lowercase() != first_lower
+                            })
                             .then(|| Message {
                                 id: "action-disabled-several-folders",
                                 args: vec![],
@@ -3998,7 +4526,10 @@ impl SearchWindow {
                     }
                     Action::Download
                         if !self.platform.content_permission
-                            || selected.iter().any(|d| !d.row.content_allowed) =>
+                            || picks.iter().any(|p| {
+                                let (state, hit) = self.pick(*p);
+                                !self.content_allowed(&state.source, hit)
+                            }) =>
                     {
                         disabled("action-disabled-no-content-permission", vec![])
                     }
@@ -4017,9 +4548,9 @@ impl SearchWindow {
     /// known to exist; later (`pending_shell_menu`) while they are being
     /// checked; otherwise our own menu, which says why it cannot.
     fn show_shell_menu_or_ours(&mut self) {
-        let rows = self.selected_row_data(&self.row_order());
+        let picks = self.selected_picks(&self.row_order());
         let item = self
-            .action_items(&rows)
+            .action_items(&picks)
             .into_iter()
             .find(|i| i.action == Action::ExplorerMenu);
         let Some(item) = item else {
@@ -4032,7 +4563,7 @@ impl SearchWindow {
             .is_some_and(|r| r.id == "action-checking-path");
         if item.enabled {
             self.context_menu_open = false;
-            let targets = self.selected_targets(&rows).map(|(t, _)| t).collect();
+            let targets = self.selected_targets(&picks).map(|(t, _)| t).collect();
             self.commands.push(SearchWindowCommand::ShellMenu {
                 targets,
                 extended: true,
@@ -4046,8 +4577,8 @@ impl SearchWindow {
     }
 
     /// Whether `action` is in the Action bar and enabled.
-    fn action_enabled(&self, rows: &[RowData], action: Action) -> bool {
-        self.action_items(rows)
+    fn action_enabled(&self, picks: &[Pick], action: Action) -> bool {
+        self.action_items(picks)
             .iter()
             .any(|i| i.action == action && i.enabled)
     }
@@ -4058,21 +4589,20 @@ impl SearchWindow {
         if self.platform.web || !self.platform.can_drag_out {
             return;
         }
-        let rows = self.selected_row_data(&self.row_order());
-        let selected: Vec<(ActionTarget, bool)> = self.selected_targets(&rows).collect();
-        if selected.is_empty() || self.file_reason(&selected).is_some() {
+        let picks = self.selected_picks(&self.row_order());
+        if picks.is_empty() || self.file_reason_of(&picks).is_some() {
             return;
         }
-        let targets = selected.into_iter().map(|(t, _)| t).collect();
+        let targets = self.selected_targets(&picks).map(|(t, _)| t).collect();
         self.commands.push(SearchWindowCommand::DragOut { targets });
     }
 
     fn invoke(&mut self, action: Action) {
-        let rows = self.selected_row_data(&self.row_order());
-        if !self.action_enabled(&rows, action) {
+        let picks = self.selected_picks(&self.row_order());
+        if !self.action_enabled(&picks, action) {
             return;
         }
-        let targets: Vec<ActionTarget> = self.selected_targets(&rows).map(|(t, _)| t).collect();
+        let targets: Vec<ActionTarget> = self.selected_targets(&picks).map(|(t, _)| t).collect();
         if matches!(action, Action::Open | Action::OpenFolder | Action::OpenWith) {
             self.record_history();
         }
@@ -4088,21 +4618,25 @@ impl SearchWindow {
             Action::Download => SearchWindowCommand::Download { targets },
             Action::CopyLink if self.platform.web => SearchWindowCommand::CopyLink { targets },
             Action::CopyLink => SearchWindowCommand::CopyHitLinks {
-                links: Self::selected_rows(&rows)
-                    .map(|d| ServerHitLink {
-                        server: self.source_of(d).server.clone().expect("a Server Hit"),
-                        link: crate::HitLink::new(
-                            self.source_of(d).display_name.clone(),
-                            d.row.hit.published_path(),
-                        ),
+                links: picks
+                    .iter()
+                    .map(|&p| {
+                        let (state, hit) = self.pick(p);
+                        ServerHitLink {
+                            server: state.source.server.clone().expect("a Server Hit"),
+                            link: crate::HitLink::new(
+                                state.source.display_name.clone(),
+                                hit.published_path(),
+                            ),
+                        }
                     })
                     .collect(),
             },
             Action::OpenWebLink => SearchWindowCommand::OpenUrl {
-                url: Self::web_links_of(&rows).remove(0),
+                url: self.web_links_of(&picks).remove(0),
             },
             Action::CopyWebLink => SearchWindowCommand::CopyToClipboard {
-                text: Self::web_links_of(&rows).join("\n"),
+                text: self.web_links_of(&picks).join("\n"),
             },
             Action::AddWebLink => SearchWindowCommand::AddWebLink {
                 server: targets[0].server.clone().expect("a Server folder"),
@@ -4118,9 +4652,55 @@ impl SearchWindow {
         });
     }
 
+    /// The row at `at` among all the rows, as `view().rows[at]` has it: for a host that
+    /// holds only the rows of [`SearchWindow::view_window`] and is asked for another.
+    pub fn row_at(&self, at: usize) -> Option<Row> {
+        let order = self.row_order();
+        let &(pos, i) = order.rows.get(at)?;
+        Some(self.row_data(pos as usize, i as usize).row)
+    }
+
+    /// What the window has done for its rows so far.
+    pub fn work(&self) -> Work {
+        use std::sync::atomic::Ordering::Relaxed;
+        Work {
+            rows_built: self.work.rows_built.load(Relaxed),
+            orders_sorted: self.work.orders_sorted.load(Relaxed),
+            orders_merged: self.work.orders_merged.load(Relaxed),
+            hits_ordered: self.work.hits_ordered.load(Relaxed),
+            hits_scanned: self.work.hits_scanned.load(Relaxed),
+            picks_walked: self.work.picks_walked.load(Relaxed),
+        }
+    }
+
     /// The language in use.
     pub fn language(&self) -> Language {
         self.platform.language
+    }
+
+    /// What the selection comes to: the status bar's count and size, and the Actions. Kept until
+    /// an event that can change them, so a million selected Hits cost nothing per scroll or batch.
+    fn selection_facts(&self, order: &RowOrder) -> (Selection, Vec<ActionItem>) {
+        let mut cache = self
+            .selection_facts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((gen_, selection, actions)) = cache.as_ref()
+            && *gen_ == self.selection_gen
+        {
+            return (selection.clone(), actions.clone());
+        }
+        let picks = self.selected_picks(order);
+        let selection = Selection {
+            count: picks.len() as u64,
+            total_size: picks
+                .iter()
+                .map(|&p| self.pick(p).1.display_size().unwrap_or(0))
+                .sum(),
+        };
+        let actions = self.action_items(&picks);
+        *cache = Some((self.selection_gen, selection.clone(), actions.clone()));
+        (selection, actions)
     }
 
     /// The current view state, with every row.
@@ -4144,15 +4724,7 @@ impl SearchWindow {
         let start = self.is_start_panel();
         let order = self.row_order();
         let rows_len = order.rows.len();
-        let selected = self.selected_row_data(&order);
-        let selection = Selection {
-            count: selected.len() as u64,
-            total_size: selected
-                .iter()
-                .map(|d| d.row.hit.display_size().unwrap_or(0))
-                .sum(),
-        };
-        let actions = self.action_items(&selected);
+        let (selection, actions) = self.selection_facts(&order);
         let scroll_top = self.scroll_top.min(rows_len.saturating_sub(1));
         let window = match margin {
             None => 0..rows_len,
@@ -4207,6 +4779,10 @@ impl SearchWindow {
             })
             .flatten();
         let rows_empty = rows_len == 0;
+        let focused_row = self
+            .focused_hit
+            .as_ref()
+            .and_then(|k| self.row_position(&order, k));
         let streaming = (self.hits_generation == Some(self.generation))
             .then(|| {
                 let streams: Vec<&SourceState> = checked().filter(|s| s.streaming).collect();
@@ -4226,6 +4802,7 @@ impl SearchWindow {
             searching,
             streaming,
             scroll_top,
+            searches_begun: self.searches_begun,
             new_above: self.new_above,
             selection_status: (selection.count > 0).then(|| Message {
                 id: "status-selection",
@@ -4283,10 +4860,8 @@ impl SearchWindow {
             hit_link_gone: self.hit_link_gone,
             context_menu_open: self.context_menu_open,
             focus: self.focus,
-            focused_hit: self
-                .focused_hit
-                .clone()
-                .filter(|k| self.row_position(&order, k).is_some()),
+            focused_hit: focused_row.and(self.focused_hit.clone()),
+            focused_row,
             view_mode: self.shown_view_mode(),
             preview_open: self.preview_shown(),
             preview_width: self.settings.preview_width,
@@ -4329,9 +4904,10 @@ impl SearchWindow {
             return true;
         }
         let held = !self.platform.web || self.platform.content_permission;
-        held && !self
-            .content_refused
-            .contains(&HitKey::new(source.id.clone(), hit.published_path()))
+        held && (self.content_refused.is_empty()
+            || !self
+                .content_refused
+                .contains(&HitKey::new(source.id.clone(), hit.published_path())))
     }
 
     /// Why the Preview of `row` is locked, when it is.
@@ -4529,6 +5105,22 @@ impl SearchWindow {
                 step: if key == Key::Down { 1 } else { -1 },
                 extend: modifiers.shift,
             }),
+            // a page is the rows in view; Home and End go to the first and last Hit. Only with the
+            // results focused: in the Query field they move the caret.
+            Key::PageUp | Key::PageDown | Key::Home | Key::End
+                if results && !command && !modifiers.alt =>
+            {
+                let page = self.visible_rows.max(1).min(isize::MAX as usize) as isize;
+                Some(KeyAction::MoveFocus {
+                    step: match key {
+                        Key::PageUp => -page,
+                        Key::PageDown => page,
+                        Key::Home => isize::MIN,
+                        _ => isize::MAX,
+                    },
+                    extend: modifiers.shift,
+                })
+            }
             Key::Enter if query && !command => Some(KeyAction::SubmitQuery),
             Key::Enter if results && command => Some(KeyAction::Invoke(Action::OpenFolder)),
             Key::Enter if results => Some(KeyAction::Invoke(Action::Open)),
@@ -4603,7 +5195,7 @@ impl SearchWindow {
     }
 
     fn web_link_key_ready(&self, action: Action) -> bool {
-        self.action_enabled(&self.selected_row_data(&self.row_order()), action)
+        self.action_enabled(&self.selected_picks(&self.row_order()), action)
     }
 
     /// A Ctrl+letter/digit shortcut (Cmd on macOS).
@@ -4641,6 +5233,7 @@ impl SearchWindow {
             .and_then(|k| self.row_position(&order, k));
         let target = match current {
             Some(i) => i.saturating_add_signed(step).min(order.rows.len() - 1),
+            None if step == isize::MAX => order.rows.len() - 1,
             None => 0,
         };
         let key = self.row_key(&order, target);
@@ -4826,6 +5419,7 @@ impl SearchWindow {
         }
         self.settings.sort = sort;
         self.scroll_top = 0;
+        self.searches_begun += 1;
         self.new_above = 0;
         if self.is_start_panel() || !self.sources.iter().any(|s| s.needs_search_on_resort()) {
             return;
@@ -5186,6 +5780,16 @@ impl SearchWindow {
         first_if_none: bool,
         mut make: impl FnMut(&SourceId) -> SourceState,
     ) {
+        // Select all's lengths are per position: they follow their Sources
+        let lens_by_id: Vec<(SourceId, usize)> = match &self.selection.all {
+            Some(all) => self
+                .sources
+                .iter()
+                .zip(&all.lens)
+                .map(|(s, &n)| (s.source.id.clone(), n))
+                .collect(),
+            None => Vec::new(),
+        };
         let gone: Vec<usize> = (0..self.sources.len())
             .rev()
             .filter(|&pos| {
@@ -5222,7 +5826,22 @@ impl SearchWindow {
         let mut sources = rest;
         sources.splice(at..at, ordered);
         self.sources = sources;
-        self.hits_revision += 1;
+        if let Some(all) = &mut self.selection.all {
+            all.lens = self
+                .sources
+                .iter()
+                .map(|s| {
+                    lens_by_id
+                        .iter()
+                        .find(|(id, _)| *id == s.source.id)
+                        .map_or(0, |&(_, n)| n)
+                })
+                .collect();
+            if all.lens.iter().all(|&n| n == 0) {
+                self.selection.all = None;
+            }
+        }
+        self.hits_replaced();
         for id in added {
             if let Some(pos) = self.position_of(&id) {
                 // a Database that is back is no longer unavailable
@@ -5288,14 +5907,16 @@ impl SearchWindow {
     fn adopt_generation(&mut self) {
         let generation = self.generation;
         if self.hits_generation != Some(generation) {
-            for source in &mut self.sources {
-                if source.narrow.narrowed_in != Some(generation) {
-                    source.clear_result();
+            for pos in 0..self.sources.len() {
+                if self.sources[pos].narrow.narrowed_in != Some(generation) {
+                    self.materialize_source(pos);
+                    self.sources[pos].clear_result();
                 }
             }
-            self.hits_revision += 1;
+            self.hits_replaced();
             self.hits_generation = Some(generation);
             self.scroll_top = 0;
+            self.searches_begun += 1;
             self.new_above = 0;
         }
     }
@@ -5322,18 +5943,21 @@ impl SearchWindow {
     fn anchor(&self) -> Option<Anchor> {
         let order = self.row_order();
         let visible = self.scroll_top..self.scroll_top + self.visible_rows;
+        // the Hit last clicked if it is selected and shown, else the topmost selected row in view
         let selected = self
             .range_anchor
             .as_ref()
-            .filter(|k| self.selection.contains(k))
+            .filter(|k| self.is_selected(k))
             .and_then(|k| self.row_position(&order, k))
             .filter(|i| visible.contains(i))
             .or_else(|| {
-                self.selection
-                    .iter()
-                    .filter_map(|k| self.row_position(&order, k))
-                    .min()
-                    .filter(|i| visible.contains(i))
+                visible
+                    .clone()
+                    .take_while(|&at| at < order.rows.len())
+                    .find(|&at| {
+                        let (pos, i) = order.rows[at];
+                        self.is_selected_hit(pos as usize, i as usize)
+                    })
             });
         let at =
             selected.or_else(|| (self.scroll_top < order.rows.len()).then_some(self.scroll_top))?;
@@ -5383,8 +6007,9 @@ impl SearchWindow {
         state.refresh_pending = false;
         state.narrow.forget();
         if clear_hits {
-            state.clear_result();
-            self.hits_revision += 1;
+            self.materialize_source(pos);
+            self.sources[pos].clear_result();
+            self.hits_replaced();
         }
     }
 

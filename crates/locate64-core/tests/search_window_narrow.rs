@@ -1028,3 +1028,64 @@ fn our_own_replacement_arriving_with_the_end_of_an_update_is_searched_after_one_
         .count();
     assert_eq!(searches, 1, "{cmds:?}");
 }
+
+#[test]
+fn narrowing_keeps_a_select_all_to_the_hits_that_were_selected() {
+    let index = index_of([
+        dir("/d", 1),
+        file("/d/f-m1.md", 1, 1),
+        file("/d/f-t1.txt", 1, 1),
+        file("/d/f-t2.txt", 1, 1),
+        file("/d/f-t3.txt", 1, 1),
+        file("/d/f-t4.txt", 1, 1),
+    ]);
+    let hits = search(&index, "f-");
+    let by_name = |names: &[&str]| -> Vec<Hit> {
+        hits.iter()
+            .filter(|h| names.contains(&h.name()))
+            .cloned()
+            .collect()
+    };
+    let mut w = server_window();
+    w.send(Ev::QueryChanged("f-".into()));
+    w.send(Ev::EnterPressed);
+    w.drain_commands();
+    w.send(Ev::StreamStarted {
+        generation: 1,
+        source: srv(),
+    });
+    w.send(Ev::StreamBatchReceived {
+        generation: 1,
+        source: srv(),
+        hits: by_name(&["f-m1.md", "f-t1.txt", "f-t2.txt"]),
+    });
+    w.send(Ev::SelectAll);
+    assert_eq!(w.view().selection.count, 3);
+    // more Hits arrive after Select all: they are not selected
+    w.send(Ev::StreamBatchReceived {
+        generation: 1,
+        source: srv(),
+        hits: by_name(&["f-t3.txt", "f-t4.txt"]),
+    });
+    w.send(Ev::StreamTrailerReceived {
+        generation: 1,
+        source: srv(),
+        total: 5,
+        capped: false,
+        complete: true,
+    });
+    w.send(Ev::QueryChanged("f- ext:txt".into()));
+    w.send(Ev::EnterPressed);
+    assert!(!starts_server_search(&w.drain_commands()));
+    assert_eq!(names(&w), ["f-t1.txt", "f-t2.txt", "f-t3.txt", "f-t4.txt"]);
+    let selected: Vec<String> = w
+        .view()
+        .rows
+        .iter()
+        .filter(|r| r.selected)
+        .map(|r| r.hit.name().to_string())
+        .collect();
+    let mut selected = selected;
+    selected.sort();
+    assert_eq!(selected, ["f-t1.txt", "f-t2.txt"]);
+}

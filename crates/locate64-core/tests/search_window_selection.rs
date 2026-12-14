@@ -1735,3 +1735,265 @@ fn several_removed_local_databases_are_named_together_with_their_count() {
             .any(|(k, v)| *k == "count" && matches!(v, MessageArg::Number(2)))
     );
 }
+
+// Select all survives the Hits being replaced (native-ui-overhaul/19): it names Hits by index
+// inside the window, but what the User sees is as at search-window/11, keyed by Hit.
+
+fn selected_count(w: &SearchWindow) -> u64 {
+    w.view().selection.count
+}
+
+/// The local Source's Index changed: it is searched again. The generation of that search.
+fn reindex_home(w: &mut SearchWindow) -> u64 {
+    w.send(Ev::IndexUpdated {
+        source: SourceId::new("home"),
+    });
+    w.drain_commands()
+        .into_iter()
+        .find_map(|c| match c {
+            Cmd::RunLocalSearch {
+                generation, source, ..
+            } if source.as_str() == "home" => Some(generation),
+            _ => None,
+        })
+        .expect("the local Source is searched again")
+}
+
+/// The local Source's answer to its new search, with a Hit more than before when `more`.
+fn answer_again(w: &mut SearchWindow, generation: u64, more: bool) {
+    let mut entries = vec![
+        dir("/data", 1),
+        file("/data/a.txt", 100, 3),
+        file("/data/b.txt", 20, 2),
+        file("/data/c.txt", 3, 1),
+        dir("/data/docs.txt", 1),
+    ];
+    if more {
+        entries.push(file("/data/d.txt", 5, 1));
+    }
+    w.send(Ev::LocalHitsReceived {
+        generation,
+        source: SourceId::new("home"),
+        hits: index_of(entries).search(&Query::parse("txt").unwrap()),
+        capped: false,
+    });
+}
+
+#[test]
+fn select_all_survives_a_source_answering_again() {
+    let mut w = window();
+    w.send(Ev::SelectAll);
+    assert_eq!(selected_count(&w), 8);
+    let generation = reindex_home(&mut w);
+    answer_again(&mut w, generation, false);
+    assert_eq!(selected_count(&w), 8);
+    assert!(w.view().rows.iter().all(|r| r.selected));
+}
+
+#[test]
+fn select_all_survives_an_index_update_of_one_source_and_a_new_hit_is_not_selected() {
+    let mut w = window();
+    w.send(Ev::SelectAll);
+    let generation = reindex_home(&mut w);
+    answer_again(&mut w, generation, true);
+    assert_eq!(w.view().rows.len(), 9);
+    assert_eq!(selected_count(&w), 8);
+    let new = ("home".to_string(), "/data/d.txt".to_string());
+    assert!(!selected_paths(&w).contains(&new));
+}
+
+#[test]
+fn select_all_keeps_one_sources_hits_while_another_sources_stream_starts() {
+    let mut w = window();
+    w.send(Ev::ServerSearchFinished {
+        generation: 1,
+        source: SourceId::new("m@a"),
+    });
+    w.send(Ev::SelectAll);
+    w.send(Ev::IndexUpdated {
+        source: SourceId::new("m@a"),
+    });
+    let generation = w
+        .drain_commands()
+        .into_iter()
+        .find_map(|c| match c {
+            Cmd::StartServerSearch { generation, .. } => Some(generation),
+            _ => None,
+        })
+        .expect("the Server is searched again");
+    w.send(Ev::StreamStarted {
+        generation,
+        source: SourceId::new("m@a"),
+    });
+    assert_eq!(selected_count(&w), 4);
+    assert!(
+        w.view()
+            .rows
+            .iter()
+            .all(|r| r.selected && r.source.as_str() == "home")
+    );
+    // its Hits come again: selected as before
+    w.send(Ev::StreamBatchReceived {
+        generation,
+        source: SourceId::new("m@a"),
+        hits: tree().search(&Query::parse("txt").unwrap()),
+    });
+    assert_eq!(selected_count(&w), 8);
+}
+
+#[test]
+fn select_all_then_unchecking_one_source_leaves_the_other_selected() {
+    let mut w = window();
+    w.send(Ev::SelectAll);
+    w.send(Ev::SourceToggled {
+        source: SourceId::new("m@a"),
+        checked: false,
+    });
+    assert_eq!(selected_count(&w), 4);
+    assert!(w.view().rows.iter().all(|r| r.selected));
+    w.send(Ev::SourceToggled {
+        source: SourceId::new("m@a"),
+        checked: true,
+    });
+    assert_eq!(selected_count(&w), 4);
+}
+
+#[test]
+fn select_all_then_a_refined_query_keeps_the_hits_that_still_match_selected() {
+    let mut w = window();
+    w.send(Ev::SelectAll);
+    w.send(Ev::QueryChanged("a.txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 2 });
+    settle_server(&mut w, 2, "a.txt");
+    answer(&mut w, "home", "a.txt", 2);
+    let v = w.view();
+    assert_eq!(v.rows.len(), 2);
+    assert!(v.rows.iter().all(|r| r.selected));
+    assert_eq!(v.selection.count, 2);
+}
+
+#[test]
+fn a_hit_taken_out_after_select_all_stays_out_when_hits_are_replaced() {
+    let mut w = window();
+    w.send(Ev::SelectAll);
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Toggle);
+    assert_eq!(selected_count(&w), 7);
+    let generation = reindex_home(&mut w);
+    answer_again(&mut w, generation, false);
+    assert_eq!(selected_count(&w), 7);
+    assert!(
+        !selected_paths(&w).contains(&("home".to_string(), "/data/a.txt".to_string())),
+        "the Hit that was taken out is selected again"
+    );
+    // and a later Ctrl+click puts it back
+    click(&mut w, "home", "/data/a.txt", ClickModifier::Toggle);
+    assert_eq!(selected_count(&w), 8);
+}
+
+#[test]
+fn hits_clicked_after_select_all_are_not_the_only_ones_selected_once_hits_are_replaced() {
+    let mut w = window();
+    w.send(Ev::SelectAll);
+    click(&mut w, "m@a", "/data/b.txt", ClickModifier::Toggle);
+    let generation = reindex_home(&mut w);
+    answer_again(&mut w, generation, true);
+    assert_eq!(w.view().rows.len(), 9);
+    assert_eq!(selected_count(&w), 7);
+}
+
+#[test]
+fn a_selected_server_hit_that_arrives_again_in_a_batch_is_counted_and_checked() {
+    let mut w = window_with(native_platform(), vec![RemapRule::new("/data", "/mnt/nas")]);
+    w.send(Ev::ServerSearchFinished {
+        generation: 1,
+        source: SourceId::new("m@a"),
+    });
+    click(&mut w, "m@a", "/data/a.txt", ClickModifier::Plain);
+    w.drain_commands();
+    w.send(Ev::IndexUpdated {
+        source: SourceId::new("m@a"),
+    });
+    let generation = w
+        .drain_commands()
+        .into_iter()
+        .find_map(|c| match c {
+            Cmd::StartServerSearch { generation, .. } => Some(generation),
+            _ => None,
+        })
+        .expect("the Server is searched again");
+    w.send(Ev::StreamStarted {
+        generation,
+        source: SourceId::new("m@a"),
+    });
+    assert_eq!(w.view_window().selection.count, 0);
+    w.drain_commands();
+    w.send(Ev::StreamBatchReceived {
+        generation,
+        source: SourceId::new("m@a"),
+        hits: tree().search(&Query::parse("a.txt").unwrap()),
+    });
+    assert_eq!(w.view_window().selection.count, 1);
+    // its path is asked about, so Open does not stay "checking"
+    assert_eq!(checks(&mut w), [vec!["/mnt/nas/a.txt".to_string()]]);
+}
+
+#[test]
+fn select_all_follows_its_sources_when_one_is_inserted_or_removed_before_them() {
+    use locate64_core::search_window::ListedDatabase;
+    let listed = |names: &[&str]| -> Vec<ListedDatabase> {
+        names
+            .iter()
+            .map(|n| ListedDatabase {
+                id: SourceId::new(*n),
+                display_name: n.to_string(),
+                marked_for_sync: false,
+            })
+            .collect()
+    };
+    let mut w = window();
+    w.send(Ev::SelectAll);
+    assert_eq!(selected_count(&w), 8);
+    // a Database appears before "m@a" in the list: its Hits are still all selected
+    w.send(Ev::ServerDatabasesChanged {
+        server: "a.test".into(),
+        guest: false,
+        databases: listed(&["new", "m@a"]),
+    });
+    let ids: Vec<_> = w
+        .view()
+        .sidebar
+        .rows
+        .iter()
+        .map(|r| r.source.as_str().to_string())
+        .collect();
+    assert_eq!(ids, ["home", "new", "m@a"]);
+    let v = w.view();
+    assert_eq!(v.selection.count, 8);
+    assert!(v.rows.iter().all(|r| r.selected));
+    // and goes again
+    w.send(Ev::ServerDatabasesChanged {
+        server: "a.test".into(),
+        guest: false,
+        databases: listed(&["m@a"]),
+    });
+    let v = w.view();
+    assert_eq!(v.rows.len(), 8);
+    assert_eq!(v.selection.count, 8);
+    assert!(v.rows.iter().all(|r| r.selected));
+}
+
+#[test]
+fn a_new_query_counts_as_a_search_begun_and_a_refresh_in_the_background_does_not() {
+    let mut w = window();
+    let at_first = w.view().searches_begun;
+    // the Index changed: the same search runs again, the Hits shown stay where they are
+    let generation = reindex_home(&mut w);
+    answer_again(&mut w, generation, true);
+    assert_eq!(w.view().searches_begun, at_first, "a refresh");
+    // a new Query replaces the Hits
+    w.send(Ev::QueryChanged("c.txt".into()));
+    w.send(Ev::DebounceElapsed { generation: 2 });
+    settle_server(&mut w, 2, "c.txt");
+    answer(&mut w, "home", "c.txt", 2);
+    assert!(w.view().searches_begun > at_first, "a new Query");
+}

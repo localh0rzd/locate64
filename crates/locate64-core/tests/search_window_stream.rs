@@ -460,3 +460,431 @@ fn the_scroll_position_never_points_past_the_rows() {
     });
     assert_eq!(w.view().scroll_top, 0); // no rows
 }
+
+// A million Hits (native-ui-overhaul/19): the model does work for the rows around the scroll
+// position, not for every Hit, on every event.
+
+/// Hits `f-<n>` for each `n` of `ns`, in `/d`, found with the Query `f-`.
+fn numbered(ns: impl Iterator<Item = u32>) -> Vec<Hit> {
+    let index: Index = index_of(
+        std::iter::once(dir("/d", 1)).chain(ns.map(|n| file(&format!("/d/f-{n:07}"), 1, 1))),
+    );
+    index.search(&Query::parse("f-").unwrap())
+}
+
+/// The `k`-th of 1 000 000 distinct numbers, scattered so that every batch lands all over the order.
+fn scattered(k: u32) -> u32 {
+    (u64::from(k) * 7919 % 1_000_003) as u32
+}
+
+#[test]
+fn a_million_hits_streamed_in_batches_of_a_thousand_cost_each_hit_one_sort_and_a_window_of_rows_per_event()
+ {
+    let (mut w, g) = streaming_window();
+    let mut shown = 0;
+    for b in 0..1000u32 {
+        let hits = numbered((b * 1000..(b + 1) * 1000).map(scattered));
+        w.send(Ev::StreamBatchReceived {
+            generation: g,
+            source: srv(),
+            hits,
+        });
+        let v = w.view_window();
+        assert_eq!(v.row_count, ((b + 1) * 1000) as usize);
+        shown += v.rows.len();
+    }
+    let window = locate64_core::search_window::VIEW_WINDOW_MIN_MARGIN;
+    let work = w.work();
+    // each view built the rows of the window, never more
+    assert!(shown <= 1000 * window, "{shown} rows shown");
+    assert!(
+        work.rows_built <= 1000 * window as u64,
+        "{} rows built",
+        work.rows_built
+    );
+    // the order grew by merging each batch: every Hit went through a sort once
+    assert_eq!(work.hits_ordered, 1_000_000);
+    // and what the view says is the sorted order
+    let v = w.view_window();
+    let names: Vec<&str> = v.rows.iter().map(|r| r.hit.name()).collect();
+    assert_eq!(names[0], "f-0000000");
+    assert!(names.windows(2).all(|p| p[0] < p[1]));
+}
+
+#[test]
+fn events_that_change_neither_the_hits_nor_the_sort_do_not_order_the_rows_again() {
+    let (mut w, g) = streaming_window();
+    w.send(Ev::StreamBatchReceived {
+        generation: g,
+        source: srv(),
+        hits: numbered((0..5000).map(scattered)),
+    });
+    w.view_window();
+    let before = w.work();
+    for top_row in [0, 50, 4000, 10] {
+        w.send(Ev::ScrollPositionChanged {
+            top_row,
+            visible_rows: 30,
+        });
+        w.view_window();
+    }
+    w.send(Ev::PreviewToggled);
+    w.view_window();
+    let after = w.work();
+    assert_eq!(after.hits_ordered, before.hits_ordered);
+    assert_eq!(after.orders_sorted, before.orders_sorted);
+    assert_eq!(after.orders_merged, before.orders_merged);
+}
+
+/// A small deterministic random source (xorshift).
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+/// The Hits of one Source: names from a small set (so that names tie), sizes and times from a
+/// small set (so that those tie too), each Published path once.
+fn tied_hits(dice: &mut Dice, count: usize) -> Vec<Hit> {
+    let entries: Vec<_> = (0..count)
+        .map(|n| {
+            let name = ["a", "B", "b", "c", "É", "é"][dice.below(6)];
+            let path = format!("/d{}/f-{name}-{}", dice.below(4), n % 3);
+            let entry = file(&path, dice.below(4) as u64, dice.below(3) as i64);
+            (path, entry)
+        })
+        .collect::<std::collections::BTreeMap<_, _>>()
+        .into_values()
+        .collect::<Vec<_>>();
+    let index = index_of(entries);
+    index.search(&Query::parse("f-").unwrap())
+}
+
+fn rows_of(w: &SearchWindow) -> Vec<(String, String)> {
+    w.view()
+        .rows
+        .iter()
+        .map(|r| {
+            (
+                r.source.as_str().to_string(),
+                r.hit.published_path().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// A window of a local Source and two Servers with the Sort `clicks` chose and a search started.
+fn mixed_window(clicks: &[Column]) -> SearchWindow {
+    let mut w = SearchWindow::new(
+        vec![
+            Source::local("home"),
+            Source::server("s1", "One", "media"),
+            Source::server("s2", "Two", "media"),
+        ],
+        Platform::default(),
+    );
+    for c in clicks {
+        w.send(Ev::ColumnClicked(*c));
+    }
+    w.send(Ev::QueryChanged("f-".into()));
+    w.send(Ev::EnterPressed);
+    w.drain_commands();
+    for s in ["s1", "s2"] {
+        w.send(Ev::StreamStarted {
+            generation: 1,
+            source: SourceId::new(s),
+        });
+    }
+    w
+}
+
+#[test]
+fn batches_merged_one_by_one_give_the_order_of_sorting_everything_at_once() {
+    let sorts: [&[Column]; 6] = [
+        &[],
+        &[Column::Name],
+        &[Column::Name, Column::Name],
+        &[Column::Path],
+        &[Column::Size, Column::Size],
+        &[Column::Modified],
+    ];
+    let mut dice = Dice(0x9e37_79b9_7f4a_7c15);
+    for seed in 0..60 {
+        let clicks = sorts[seed % sorts.len()];
+        let mut whole = mixed_window(clicks);
+        let mut merged = mixed_window(clicks);
+        let count = 10 + dice.below(30);
+        let local = tied_hits(&mut dice, count);
+        let mut servers: Vec<(&str, Vec<Hit>)> = ["s1", "s2"]
+            .into_iter()
+            .map(|s| {
+                let count = 20 + dice.below(80);
+                (s, tied_hits(&mut dice, count))
+            })
+            .collect();
+        let local_event = Ev::LocalHitsReceived {
+            generation: 1,
+            source: SourceId::new("home"),
+            hits: local,
+            capped: false,
+        };
+        // the same Hits, each Server's in arrival order, in one batch or cut at random
+        for (source, hits) in &servers {
+            whole.send(Ev::StreamBatchReceived {
+                generation: 1,
+                source: SourceId::new(*source),
+                hits: hits.clone(),
+            });
+        }
+        whole.send(local_event.clone());
+        // a local answer arrives in the middle of the batches
+        let mut pending: Vec<Ev> = Vec::new();
+        for (source, hits) in &mut servers {
+            let mut rest = std::mem::take(hits);
+            while !rest.is_empty() {
+                let cut = (1 + dice.below(25)).min(rest.len());
+                let tail = rest.split_off(cut);
+                pending.push(Ev::StreamBatchReceived {
+                    generation: 1,
+                    source: SourceId::new(*source),
+                    hits: std::mem::replace(&mut rest, tail),
+                });
+            }
+        }
+        let local_at = dice.below(pending.len());
+        pending.insert(local_at, local_event);
+        // each Server's batches stay in order; the Servers' interleave at random
+        let (s1, s2): (Vec<_>, Vec<_>) = pending.into_iter().partition(|e| match e {
+            Ev::StreamBatchReceived { source, .. } => source.as_str() == "s1",
+            _ => dice.below(2) == 0,
+        });
+        let (mut s1, mut s2) = (s1.into_iter().peekable(), s2.into_iter().peekable());
+        while s1.peek().is_some() || s2.peek().is_some() {
+            let next = if s2.peek().is_none() || (s1.peek().is_some() && dice.below(2) == 0) {
+                s1.next()
+            } else {
+                s2.next()
+            };
+            merged.send(next.unwrap());
+            // every other event is looked at, as a host does
+            if dice.below(2) == 0 {
+                merged.view_window();
+            }
+        }
+        assert_eq!(
+            rows_of(&merged),
+            rows_of(&whole),
+            "seed {seed}, sort {clicks:?}"
+        );
+        // the Hits are found again by their identity, wherever they sit
+        let rows = merged.view().rows;
+        assert_eq!(merged.row_at(rows.len()), None);
+        for (k, row) in rows.iter().enumerate() {
+            assert_eq!(merged.row_at(k).as_ref(), Some(row), "seed {seed}, row {k}");
+        }
+        for k in [0, rows.len() / 3, rows.len() / 2, rows.len() - 1] {
+            merged.send(Ev::HitClicked {
+                hit: rows[k].key(),
+                modifier: ClickModifier::Plain,
+            });
+            let v = merged.view();
+            assert_eq!(v.focused_row, Some(k), "seed {seed}, row {k}");
+            assert!(v.rows[k].selected);
+            assert_eq!(v.selection.count, 1);
+        }
+    }
+}
+
+fn hit_key(n: u32) -> locate64_core::search_window::HitKey {
+    locate64_core::search_window::HitKey::new(srv(), format!("/d/f-{n:07}"))
+}
+
+#[test]
+fn a_hit_that_is_not_there_is_found_absent_without_looking_at_the_other_hits() {
+    let (mut w, g) = streaming_window();
+    w.send(Ev::StreamBatchReceived {
+        generation: g,
+        source: srv(),
+        hits: numbered((0..20_000).map(scattered)),
+    });
+    w.view_window();
+    w.send(Ev::HitClicked {
+        hit: hit_key(scattered(5)),
+        modifier: ClickModifier::Plain,
+    });
+    let before = w.work();
+    // an absent Hit: clicked, asked for a context menu, selected with Ctrl, and a batch that
+    // makes the window check its selection
+    let absent = hit_key(2_000_000);
+    w.send(Ev::HitClicked {
+        hit: absent.clone(),
+        modifier: ClickModifier::Plain,
+    });
+    w.send(Ev::ContextMenuRequested {
+        hit: absent.clone(),
+    });
+    w.send(Ev::HitClicked {
+        hit: absent,
+        modifier: ClickModifier::Toggle,
+    });
+    w.send(Ev::StreamBatchReceived {
+        generation: g,
+        source: srv(),
+        hits: numbered((20_000..20_100).map(scattered)),
+    });
+    w.view_window();
+    assert_eq!(w.work().hits_scanned, before.hits_scanned);
+}
+
+#[test]
+fn a_million_selected_hits_cost_no_more_per_scroll_or_batch_than_none() {
+    let (mut w, g) = streaming_window();
+    for b in 0..1000u32 {
+        w.send(Ev::StreamBatchReceived {
+            generation: g,
+            source: srv(),
+            hits: numbered((b * 1000..(b + 1) * 1000).map(scattered)),
+        });
+    }
+    w.view_window();
+    w.send(Ev::SelectAll);
+    let v = w.view_window();
+    assert_eq!(v.selection.count, 1_000_000);
+    assert!(v.rows.iter().all(|r| r.selected));
+    // finding the selected Hits is a walk over the rows, made twice for the selection (the path
+    // checks and the summary), not once per event
+    assert_eq!(w.work().picks_walked, 2_000_000);
+    let before = w.work();
+    for (n, top_row) in [0usize, 500_000, 999_000, 10, 2000].into_iter().enumerate() {
+        w.send(Ev::ScrollPositionChanged {
+            top_row,
+            visible_rows: 30,
+        });
+        // a batch after Select all: more Hits, which are not selected
+        let first = 2_000_000 + n as u32 * 1000;
+        w.send(Ev::StreamBatchReceived {
+            generation: g,
+            source: srv(),
+            hits: numbered((first..first + 1000).map(scattered)),
+        });
+        let v = w.view_window();
+        assert_eq!(v.selection.count, 1_000_000);
+        assert_eq!(v.row_count, 1_000_000 + (n + 1) * 1000);
+    }
+    w.send(Ev::PreviewToggled);
+    w.send(Ev::DebounceElapsed { generation: 0 });
+    w.send(Ev::HistoryPauseElapsed { generation: 0 });
+    let v = w.view_window();
+    assert_eq!(v.selection.count, 1_000_000);
+    let after = w.work();
+    assert_eq!(
+        after.picks_walked, before.picks_walked,
+        "walked the picks again"
+    );
+    assert_eq!(after.hits_scanned, before.hits_scanned);
+    assert_eq!(after.orders_sorted, before.orders_sorted);
+    let window = locate64_core::search_window::VIEW_WINDOW_MIN_MARGIN as u64;
+    assert!(after.rows_built - before.rows_built <= 6 * (4 * window));
+    w.send(Ev::SyncProgressChanged {
+        source: srv(),
+        percent: Some(50),
+    });
+    w.view_window();
+    assert_eq!(w.work().picks_walked, before.picks_walked);
+}
+
+#[test]
+fn select_all_survives_the_same_search_streaming_again_and_counts_again_at_its_end() {
+    let (mut w, g) = streaming_window();
+    let all = || numbered((0..2000u32).map(scattered));
+    w.send(Ev::StreamBatchReceived {
+        generation: g,
+        source: srv(),
+        hits: all(),
+    });
+    w.send(Ev::SelectAll);
+    assert_eq!(w.view_window().selection.count, 2000);
+    // the Server's Index changed: the Hits stream again; they are selected by name now
+    w.send(Ev::StreamStarted {
+        generation: g,
+        source: srv(),
+    });
+    assert_eq!(w.view_window().selection.count, 0);
+    w.send(Ev::StreamBatchReceived {
+        generation: g,
+        source: srv(),
+        hits: all(),
+    });
+    w.send(trailer(g, 2000, false, true));
+    let v = w.view_window();
+    assert_eq!(v.selection.count, 2000);
+    assert!(v.rows.iter().all(|r| r.selected));
+}
+
+#[test]
+fn a_large_selection_that_streams_in_again_is_checked_when_the_stream_ends() {
+    use locate64_core::search_window::RemapRule;
+    for cancel in [false, true] {
+        let mut w = SearchWindow::new(
+            vec![Source::server("srv", "Work", "media")],
+            Platform {
+                can_copy_files: true,
+                ..Platform::default()
+            },
+        );
+        w.send(Ev::RemapRulesChanged {
+            server: "Work".into(),
+            rules: vec![RemapRule::new("/d", "/mnt/nas")],
+        });
+        w.send(Ev::QueryChanged("f-".into()));
+        w.send(Ev::EnterPressed);
+        w.drain_commands();
+        let g = 1;
+        w.send(Ev::StreamStarted {
+            generation: g,
+            source: srv(),
+        });
+        let all = || numbered((0..300u32).map(scattered));
+        w.send(Ev::StreamBatchReceived {
+            generation: g,
+            source: srv(),
+            hits: all(),
+        });
+        w.send(Ev::SelectAll);
+        w.view_window();
+        w.drain_commands();
+        // streams again: the 300 Hits are named (more than a few), then arrive again
+        w.send(Ev::StreamStarted {
+            generation: g,
+            source: srv(),
+        });
+        w.send(Ev::StreamBatchReceived {
+            generation: g,
+            source: srv(),
+            hits: all(),
+        });
+        w.view_window();
+        let checked = |w: &mut SearchWindow| -> usize {
+            w.drain_commands()
+                .iter()
+                .map(|c| match c {
+                    Cmd::CheckPathsExist { paths, .. } => paths.len(),
+                    _ => 0,
+                })
+                .sum()
+        };
+        assert_eq!(checked(&mut w), 0, "while it streams the paths wait");
+        if cancel {
+            w.send(Ev::StreamCancelRequested);
+        } else {
+            w.send(trailer(g, 300, false, true));
+        }
+        assert_eq!(w.view_window().selection.count, 300, "cancel: {cancel}");
+        assert_eq!(checked(&mut w), 300, "cancel: {cancel}");
+    }
+}

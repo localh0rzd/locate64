@@ -192,15 +192,18 @@ impl SearchWindow {
             return;
         }
         let mut any_hits = false;
-        for (state, filter) in self.sources.iter_mut().zip(filters) {
+        for (pos, filter) in filters.into_iter().enumerate() {
             let Some(filter) = filter else { continue };
+            // Select all names Hits by index, which the filter shifts
+            self.materialize_source(pos);
+            let state = &mut self.sources[pos];
             state.hits.retain(|h| filter.keeps(h));
             state.total = state.hits.len() as u64;
             state.narrow.held = Some(current.clone());
             state.narrow.narrowed_in = Some(self.generation);
             any_hits |= !state.hits.is_empty();
         }
-        self.hits_revision += 1;
+        self.hits_replaced();
         self.adopt_generation();
         self.note_hits(any_hits);
     }

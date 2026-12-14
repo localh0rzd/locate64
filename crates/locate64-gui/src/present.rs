@@ -23,6 +23,7 @@ use locate64_gui::render::{
     self, ChipCell, HighlightRun, QueryFieldUpdate, action_cells, addable_columns, chip_cells,
     has_sort_reset, header_cells, new_above_text, row_view, status_line,
 };
+use locate64_gui::row_window::RowWindow;
 use locate64_gui::rows::strings;
 use locate64_gui::tile_thumbs::{Answer, TileKey, TileResult, TileStore};
 use locate64_gui::views::{
@@ -30,17 +31,26 @@ use locate64_gui::views::{
     saved_lines, start_cells, tile_cell, tile_columns, tile_row_height,
 };
 use slint::ComponentHandle as _;
-use std::cell::RefCell;
+use slint::Model as _;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// Rows are built on demand from the model's Hits, so the table is virtualised
-/// by the ListView: only visible rows become widgets or `RowData`.
+/// What the window's list shows: the rows around the scroll position that the model sent. Rows
+/// are built on demand from them, so the table is virtualised by the ListView: only visible rows
+/// become widgets or `RowData`. A row outside them (the scrollbar jumped) is asked of the model
+/// at once; the window the next event brings holds it.
 struct RowsModel {
     notify: slint::ModelNotify,
-    rows: Rc<Vec<Row>>,
+    state: RefCell<RowsState>,
+    /// A refresh of rows that could not be asked for is waiting.
+    refresh_waits: Cell<bool>,
+}
+
+struct RowsState {
+    rows: Rc<RowWindow>,
     columns: Vec<Column>,
     /// The keyboard cursor row.
     focused: Option<HitKey>,
@@ -57,43 +67,126 @@ fn runs(runs: Vec<HighlightRun>) -> slint::ModelRc<SegmentData> {
     slint::ModelRc::new(slint::VecModel::from(data))
 }
 
+impl RowsModel {
+    fn new(rows: Rc<RowWindow>, columns: Vec<Column>, focused: Option<HitKey>) -> RowsModel {
+        RowsModel {
+            notify: slint::ModelNotify::default(),
+            state: RefCell::new(RowsState {
+                rows,
+                columns,
+                focused,
+            }),
+            refresh_waits: Cell::new(false),
+        }
+    }
+
+    /// The model now holds `rows`: Slint is told what is different, not that everything is.
+    /// `true` when anything shown changed.
+    fn update(&self, rows: Rc<RowWindow>, columns: Vec<Column>, focused: Option<HitKey>) -> bool {
+        let old = self.state.replace(RowsState {
+            rows: rows.clone(),
+            columns: columns.clone(),
+            focused: focused.clone(),
+        });
+        if old.columns != columns {
+            self.notify.reset();
+            return true;
+        }
+        let changes = old
+            .rows
+            .changes(&rows, old.focused.as_ref(), focused.as_ref());
+        changes.notify(&self.notify, old.rows.held().end >= old.rows.total())
+    }
+
+    /// The rows held read their icons again.
+    fn refresh(&self) {
+        for at in self.state.borrow().rows.held() {
+            self.notify.row_changed(at);
+        }
+    }
+
+    /// A row the model could not be asked for shows blank until now.
+    fn refresh_later(&self) {
+        if !self.refresh_waits.replace(true) {
+            locate64_gui::input::defer_to_next_turn(|| {
+                ROWS_MODEL.with(|m| {
+                    if let Some(m) = m.borrow().as_ref() {
+                        m.refresh_waits.set(false);
+                        m.notify.reset();
+                    }
+                })
+            });
+        }
+    }
+}
+
+/// What asking for a row came to.
+pub enum Fetched<'a> {
+    Held(&'a Row),
+    Asked(Box<Row>),
+    /// There is no such row.
+    Missing,
+    /// The model is in the middle of something and cannot be asked now.
+    Busy,
+}
+
+/// Row `at` of the list: the held one, or the model's.
+fn row_at(rows: &RowWindow, at: usize) -> Fetched<'_> {
+    match rows.get(at) {
+        Some(row) => Fetched::Held(row),
+        None => crate::fetch_row(at),
+    }
+}
+
 impl slint::Model for RowsModel {
     type Data = RowData;
 
     fn row_count(&self) -> usize {
-        self.rows.len()
+        self.state.borrow().rows.total()
     }
 
     fn row_data(&self, i: usize) -> Option<RowData> {
-        let row = self.rows.get(i)?;
-        let focused = self.focused.as_ref() == Some(&row.key());
-        let view = row_view(row, &self.columns);
-        let icon = row_icon(row, ROW_ICON_SIZE);
-        let extras: Vec<slint::SharedString> = view.extras.into_iter().map(Into::into).collect();
-        Some(RowData {
-            name_segments: runs(view.name_segments),
-            path_segments: runs(view.path_segments),
-            size: view.cells.size.into(),
-            modified: view.cells.modified.into(),
-            source: view.cells.source.into(),
-            extras: slint::ModelRc::new(slint::VecModel::from(extras)),
-            path_tooltip: view.path_tooltip.into(),
-            size_tooltip: view.size_tooltip.into(),
-            size_label: view.size_label.into(),
-            folded_name: view.folded_name.unwrap_or_default().into(),
-            has_web_link: view.has_web_link,
-            selected: view.selected,
-            focused,
-            source_id: view.source_id.into(),
-            published_path: view.published_path.into(),
-            has_icon: icon.is_some(),
-            icon: icon.unwrap_or_default(),
-            folder: row.hit.kind() == EntryKind::Dir,
-        })
+        let state = self.state.borrow();
+        match row_at(&state.rows, i) {
+            Fetched::Held(row) => Some(row_data_of(row, &state)),
+            Fetched::Asked(row) => Some(row_data_of(&row, &state)),
+            Fetched::Missing => None,
+            Fetched::Busy => {
+                self.refresh_later();
+                Some(RowData::default())
+            }
+        }
     }
 
     fn model_tracker(&self) -> &dyn slint::ModelTracker {
         &self.notify
+    }
+}
+
+fn row_data_of(row: &Row, state: &RowsState) -> RowData {
+    let focused = state.focused.as_ref() == Some(&row.key());
+    let view = row_view(row, &state.columns);
+    let icon = row_icon(row, ROW_ICON_SIZE);
+    let extras: Vec<slint::SharedString> = view.extras.into_iter().map(Into::into).collect();
+    RowData {
+        name_segments: runs(view.name_segments),
+        path_segments: runs(view.path_segments),
+        size: view.cells.size.into(),
+        modified: view.cells.modified.into(),
+        source: view.cells.source.into(),
+        extras: slint::ModelRc::new(slint::VecModel::from(extras)),
+        path_tooltip: view.path_tooltip.into(),
+        size_tooltip: view.size_tooltip.into(),
+        size_label: view.size_label.into(),
+        folded_name: view.folded_name.unwrap_or_default().into(),
+        has_web_link: view.has_web_link,
+        selected: view.selected,
+        focused,
+        source_id: view.source_id.into(),
+        published_path: view.published_path.into(),
+        has_icon: icon.is_some(),
+        icon: icon.unwrap_or_default(),
+        folder: row.hit.kind() == EntryKind::Dir,
     }
 }
 
@@ -102,17 +195,61 @@ struct TilesModel {
     notify: slint::ModelNotify,
     /// The size the tile icons are looked up at.
     icon_size: u32,
-    rows: Rc<Vec<Row>>,
     columns: usize,
+    state: RefCell<TilesState>,
+    refresh_waits: Cell<bool>,
+}
+
+struct TilesState {
+    rows: Rc<RowWindow>,
     focused: Option<HitKey>,
 }
 
 impl TilesModel {
     /// The tile of `key` has a new thumbnail: its grid row redraws.
     fn tile_changed(&self, key: &TileKey) {
-        let at = self.rows.iter().position(|row| key.matches(row));
+        let at = self.state.borrow().rows.position_of(|row| key.matches(row));
         if let Some(at) = at {
             self.notify.row_changed(at / self.columns.max(1));
+        }
+    }
+
+    /// The model now holds `rows`: Slint is told which grid rows are different.
+    /// `true` when anything shown changed.
+    fn update(&self, rows: Rc<RowWindow>, focused: Option<HitKey>) -> bool {
+        let old = self.state.replace(TilesState {
+            rows: rows.clone(),
+            focused: focused.clone(),
+        });
+        let changes = old
+            .rows
+            .changes(&rows, old.focused.as_ref(), focused.as_ref())
+            .in_grid_rows(self.columns, old.rows.total(), rows.total());
+        changes.notify(&self.notify, old.rows.held().end >= old.rows.total())
+    }
+
+    /// The grid rows held read their icons again.
+    fn refresh(&self) {
+        let held = self.state.borrow().rows.held();
+        let columns = self.columns.max(1);
+        if held.is_empty() {
+            return;
+        }
+        for at in held.start / columns..=(held.end - 1) / columns {
+            self.notify.row_changed(at);
+        }
+    }
+
+    fn refresh_later(&self) {
+        if !self.refresh_waits.replace(true) {
+            locate64_gui::input::defer_to_next_turn(|| {
+                TILES_MODEL.with(|m| {
+                    if let Some(m) = m.borrow().as_ref() {
+                        m.refresh_waits.set(false);
+                        m.notify.reset();
+                    }
+                })
+            });
         }
     }
 }
@@ -121,17 +258,33 @@ impl slint::Model for TilesModel {
     type Data = TileRowData;
 
     fn row_count(&self) -> usize {
-        self.rows.len().div_ceil(self.columns.max(1))
+        self.state
+            .borrow()
+            .rows
+            .total()
+            .div_ceil(self.columns.max(1))
     }
 
     fn row_data(&self, i: usize) -> Option<TileRowData> {
         let columns = self.columns.max(1);
-        let slice = self.rows.get(i * columns..)?;
-        let tiles: Vec<TileData> = slice
-            .iter()
-            .take(columns)
-            .map(|row| {
-                let tile = tile_cell(row, self.focused.as_ref());
+        let state = self.state.borrow();
+        let total = state.rows.total();
+        if i * columns >= total {
+            return None;
+        }
+        let tiles: Vec<TileData> = (i * columns..((i + 1) * columns).min(total))
+            .map(|at| {
+                let fetched = row_at(&state.rows, at);
+                let row = match &fetched {
+                    Fetched::Held(row) => *row,
+                    Fetched::Asked(row) => &**row,
+                    Fetched::Missing => return TileData::default(),
+                    Fetched::Busy => {
+                        self.refresh_later();
+                        return TileData::default();
+                    }
+                };
+                let tile = tile_cell(row, state.focused.as_ref());
                 let icon = row_icon(row, self.icon_size);
                 let thumb = tile_thumb(&TileKey::of(row));
                 TileData {
@@ -258,12 +411,12 @@ pub fn store_tile_thumb(result: TileResult) {
 pub fn refresh_icons() {
     ROWS_MODEL.with(|m| {
         if let Some(m) = m.borrow().as_ref() {
-            m.notify.reset();
+            m.refresh();
         }
     });
     TILES_MODEL.with(|m| {
         if let Some(m) = m.borrow().as_ref() {
-            m.notify.reset();
+            m.refresh();
         }
     });
 }
@@ -311,8 +464,8 @@ fn row_icon(row: &Row, size: u32) -> Option<slint::Image> {
 /// What the last render showed.
 #[derive(Clone, Default)]
 pub struct Shown {
-    /// The Hits shown (set by the app after a render hands them back).
-    pub rows: Rc<Vec<Row>>,
+    /// The Hits held (set by the app after a render hands them back).
+    pub rows: Rc<RowWindow>,
     /// The sidebar's lines, by position.
     pub sidebar: Vec<SidebarLine>,
     /// The Saved searches of the sidebar, by position.
@@ -488,8 +641,9 @@ fn sidebar_data(
     })
 }
 
-/// Shows the grid of the Thumbnails view for the window's current width.
-pub fn set_tiles(ui: &MainWindow, rows: &Rc<Vec<Row>>, focused: Option<HitKey>, size: u32) {
+/// Shows the grid of the Thumbnails view for the window's current width. The grid's model stays
+/// while the columns and the size do, and is told what changed, so that the scroll position stays.
+pub fn set_tiles(ui: &MainWindow, rows: &Rc<RowWindow>, focused: Option<HitKey>, size: u32) {
     // A new size makes the thumbnails again, at the bucket that holds the tile in physical pixels.
     TILE_THUMBS.with(|t| {
         t.borrow_mut()
@@ -499,16 +653,56 @@ pub fn set_tiles(ui: &MainWindow, rows: &Rc<Vec<Row>>, focused: Option<HitKey>, 
     });
     let columns = tile_columns(ui.get_tiles_width(), size);
     ui.set_tile_columns(columns as i32);
+    // Drawn at 0.6 of the tile.
+    let icon_size = icon_size_for(size * 6 / 10);
+    let shown = ui.get_tile_rows();
+    let current = TILES_MODEL.with(|m| m.borrow().clone()).filter(|m| {
+        m.columns == columns
+            && m.icon_size == icon_size
+            && shown
+                .as_any()
+                .downcast_ref::<TilesModel>()
+                .is_some_and(|s| std::ptr::eq(s, Rc::as_ptr(m)))
+    });
+    if let Some(model) = current {
+        if model.update(rows.clone(), focused) {
+            ui.set_row_hint(Default::default());
+        }
+        return;
+    }
     let model = Rc::new(TilesModel {
         notify: slint::ModelNotify::default(),
-        // Drawn at 0.6 of the tile.
-        icon_size: icon_size_for(size * 6 / 10),
-        rows: rows.clone(),
+        icon_size,
         columns,
-        focused,
+        state: RefCell::new(TilesState {
+            rows: rows.clone(),
+            focused,
+        }),
+        refresh_waits: Cell::new(false),
     });
     TILES_MODEL.with(|m| *m.borrow_mut() = Some(model.clone()));
     ui.set_tile_rows(slint::ModelRc::from(model));
+}
+
+/// Shows the rows of the list: the list's model stays, and is told what changed.
+fn set_rows(ui: &MainWindow, rows: Rc<RowWindow>, columns: Vec<Column>, focused: Option<HitKey>) {
+    let shown = ui.get_rows();
+    let current = ROWS_MODEL.with(|m| m.borrow().clone()).filter(|m| {
+        shown
+            .as_any()
+            .downcast_ref::<RowsModel>()
+            .is_some_and(|s| std::ptr::eq(s, Rc::as_ptr(m)))
+    });
+    if let Some(model) = current {
+        if model.update(rows, columns, focused) {
+            // the hint described a row that may be another one now
+            ui.set_row_hint(Default::default());
+        }
+        return;
+    }
+    let model = Rc::new(RowsModel::new(rows, columns, focused));
+    ROWS_MODEL.with(|m| *m.borrow_mut() = Some(model.clone()));
+    ui.set_rows(slint::ModelRc::from(model));
 }
 
 /// `strings`, but in the window's current model when it has one: see `sidebar_data`.
@@ -785,13 +979,6 @@ pub fn render(
     if view.view_mode == ViewMode::Thumbnails {
         set_tiles(ui, &rows, view.focused_hit.clone(), thumb);
     }
-    let model = Rc::new(RowsModel {
-        notify: slint::ModelNotify::default(),
-        rows: rows.clone(),
-        columns: view.columns,
-        focused: view.focused_hit,
-    });
-    ROWS_MODEL.with(|m| *m.borrow_mut() = Some(model.clone()));
-    ui.set_rows(slint::ModelRc::from(model));
+    set_rows(ui, rows, view.columns, view.focused_hit);
     set_column_widths(ui);
 }
