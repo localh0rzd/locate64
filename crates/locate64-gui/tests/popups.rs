@@ -3244,6 +3244,7 @@ mod prompt_dialogs {
 
         #[test]
         fn escape_closes_it_on_every_step_with_or_without_a_field() {
+            platform();
             for (step, password) in [(0, false), (1, false), (2, true), (2, false), (3, false)] {
                 let ui = AddServerDialog::new().unwrap();
                 ui.set_step(step);
@@ -4414,7 +4415,10 @@ mod focus_rule {
         ui.invoke_focus_area(FocusArea::Query);
         draw_last();
         assert_eq!(ui.get_editing_chip(), "ext");
-        assert!(!ui.invoke_chip_editor_focused(), "the Query has the keys, not the editor");
+        assert!(
+            !ui.invoke_chip_editor_focused(),
+            "the Query has the keys, not the editor"
+        );
         ui.invoke_focus_area(FocusArea::Results);
         assert_eq!(ui.get_editing_chip(), "ext");
     }
@@ -4483,7 +4487,9 @@ mod focus_rule {
     /// The model's Autocomplete in the window, as `present::render` and `field_cursor_moved` of
     /// main.rs put it there (they must follow each other).
     fn show(ui: &MainWindow, w: &SearchWindow) {
-        ui.set_suggestions(rows::strings(w.view().suggestions.iter().map(String::as_str)));
+        ui.set_suggestions(rows::strings(
+            w.view().suggestions.iter().map(String::as_str),
+        ));
         draw_last();
     }
 
@@ -4514,7 +4520,10 @@ mod focus_rule {
         assert!(!ui.get_suggestions_shown());
         ui.invoke_focus_area(FocusArea::Query);
         draw_last();
-        assert!(!ui.get_suggestions_shown(), "the focus coming back is not an edit");
+        assert!(
+            !ui.get_suggestions_shown(),
+            "the focus coming back is not an edit"
+        );
         // an edit: the model says so
         type_text(&ui, "z");
         w.send(Ev::QueryChanged("siz".into()));
@@ -4537,11 +4546,16 @@ mod focus_rule {
         w.send(Ev::CursorMoved(2));
         show(&ui, &w);
         assert!(ui.get_suggestions_shown());
-        assert_eq!(w.view().suggestions, ["size:"], "Tab would complete what is listed");
+        assert_eq!(
+            w.view().suggestions,
+            ["size:"],
+            "Tab would complete what is listed"
+        );
     }
 
     #[test]
-    fn a_query_the_program_rewrites_while_the_field_is_unfocused_does_not_bring_autocomplete_back() {
+    fn a_query_the_program_rewrites_while_the_field_is_unfocused_does_not_bring_autocomplete_back()
+    {
         let ui = main_window();
         let mut w = typed(&ui, "si");
         blur(&ui, &mut w);
@@ -4552,7 +4566,10 @@ mod focus_rule {
         ui.invoke_focus_area(FocusArea::Query);
         draw_last();
         assert!(!ui.get_suggestions_shown());
-        assert!(w.view().suggestions.is_empty(), "Tab completes nothing either");
+        assert!(
+            w.view().suggestions.is_empty(),
+            "Tab completes nothing either"
+        );
     }
 
     #[test]

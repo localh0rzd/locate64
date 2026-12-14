@@ -890,7 +890,10 @@ fn an_edit_or_a_caret_move_brings_the_suggestions_back_the_focus_does_not() {
     w.send(Ev::CursorSynced(2));
     assert!(w.view().suggestions.is_empty());
     w.send(Ev::CursorMoved(0));
-    assert!(w.view().suggestions.is_empty(), "nothing to complete at the start");
+    assert!(
+        w.view().suggestions.is_empty(),
+        "nothing to complete at the start"
+    );
     w.send(Ev::CursorMoved(2));
     assert_eq!(w.view().suggestions, ["size:"]);
 

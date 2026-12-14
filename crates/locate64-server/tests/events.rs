@@ -783,7 +783,8 @@ async fn each_kind_of_change_sends_one_config_changed_with_its_part() {
     let db = serde_json::json!({"name": "extra", "roots": [root_json()]});
     let rule = serde_json::json!({"database": "main", "effect": "allow", "permission": "metadata"});
     let link = serde_json::json!({"links": [{"prefix": "/r", "url": "http://x/{path}"}]});
-    let cases: Vec<(M, &str, Option<Value>, u16, &str, Option<&str>)> = vec![
+    type Case<'a> = (M, &'a str, Option<Value>, u16, &'a str, Option<&'a str>);
+    let cases: Vec<Case> = vec![
         (
             M::POST,
             "/api/v1/admin/databases",

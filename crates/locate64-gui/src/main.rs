@@ -839,7 +839,9 @@ fn field_cursor_moved(ui: &MainWindow) {
         (view.chip_notice, view.suggestions)
     });
     let (notice, suggestions) = notice;
-    ui.set_suggestions(locate64_gui::rows::strings(suggestions.iter().map(String::as_str)));
+    ui.set_suggestions(locate64_gui::rows::strings(
+        suggestions.iter().map(String::as_str),
+    ));
     ui.set_chip_notice(notice.as_ref().map(message_text).unwrap_or_default().into());
 }
 

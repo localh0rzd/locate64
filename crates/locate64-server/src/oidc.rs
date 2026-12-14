@@ -428,10 +428,10 @@ impl Oidc {
     /// `redirect_url`, else the Public URL, else the old `external_url`,
     /// else the address the browser used for this request.
     fn redirect_for(&self, app: &AppState, peer: IpAddr, headers: &HeaderMap) -> String {
-        if self.settings.redirect_url.is_some() {
-            if let Some(url) = &self.redirect {
-                return url.to_string();
-            }
+        if self.settings.redirect_url.is_some()
+            && let Some(url) = &self.redirect
+        {
+            return url.to_string();
         }
         match app.store.public_url() {
             Ok(Some(public)) => return format!("{public}{CALLBACK_PATH}"),

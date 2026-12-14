@@ -27,7 +27,9 @@ fn windows(text: &str) -> Vec<(String, String)> {
 fn every_window_sets_the_app_icon() {
     let mut seen = 0;
     for file in ["main.slint", "settings.slint"] {
-        let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("ui").join(file)).unwrap();
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("ui").join(file))
+                .unwrap();
         for (name, body) in windows(&text) {
             seen += 1;
             assert!(
@@ -41,10 +43,21 @@ fn every_window_sets_the_app_icon() {
 
 #[test]
 fn the_app_id_is_the_desktop_files_name_and_wm_class() {
-    let desktop = std::fs::read_to_string(repo().join("packaging/linux/locate64-gui.desktop")).unwrap();
-    let wm_class = desktop.lines().find_map(|l| l.strip_prefix("StartupWMClass=")).unwrap();
+    let desktop =
+        std::fs::read_to_string(repo().join("packaging/linux/locate64-gui.desktop")).unwrap();
+    let wm_class = desktop
+        .lines()
+        .find_map(|l| l.strip_prefix("StartupWMClass="))
+        .unwrap();
     assert_eq!(locate64_gui::app_icon::APP_ID, wm_class);
-    assert!(repo().join(format!("packaging/linux/{}.desktop", locate64_gui::app_icon::APP_ID)).exists());
+    assert!(
+        repo()
+            .join(format!(
+                "packaging/linux/{}.desktop",
+                locate64_gui::app_icon::APP_ID
+            ))
+            .exists()
+    );
 }
 
 #[test]
@@ -52,7 +65,10 @@ fn the_generated_icon_files_exist_in_every_size() {
     let dir = repo().join("packaging/icons");
     let ico = std::fs::read(dir.join("locate64.ico")).unwrap();
     let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
-    let sizes: Vec<u32> = (0..count).map(|i| ico[6 + 16 * i] as u32).map(|w| if w == 0 { 256 } else { w }).collect();
+    let sizes: Vec<u32> = (0..count)
+        .map(|i| ico[6 + 16 * i] as u32)
+        .map(|w| if w == 0 { 256 } else { w })
+        .collect();
     assert_eq!(sizes, [16, 32, 48, 64, 128, 256]);
     for size in sizes {
         let png = std::fs::read(dir.join(format!("locate64-{size}.png"))).unwrap();
@@ -65,7 +81,10 @@ fn the_generated_icon_files_exist_in_every_size() {
 #[test]
 fn the_web_favicon_is_the_same_picture() {
     let svg = std::fs::read(repo().join("packaging/linux/locate64.svg")).unwrap();
-    assert_eq!(std::fs::read(repo().join("web/public/favicon.svg")).unwrap(), svg);
+    assert_eq!(
+        std::fs::read(repo().join("web/public/favicon.svg")).unwrap(),
+        svg
+    );
 }
 
 #[test]
@@ -91,12 +110,20 @@ fn resources(res: &[u8]) -> Vec<(u16, u16, Vec<u8>)> {
     while at < res.len() {
         let (size, header) = (u32_at(res, at) as usize, u32_at(res, at + 4) as usize);
         assert_eq!(at % 4, 0);
-        assert_eq!((u16_at(res, at + 8), u16_at(res, at + 12)), (0xFFFF, 0xFFFF), "numeric type and name");
+        assert_eq!(
+            (u16_at(res, at + 8), u16_at(res, at + 12)),
+            (0xFFFF, 0xFFFF),
+            "numeric type and name"
+        );
         let (kind, name) = (u16_at(res, at + 10), u16_at(res, at + 14));
         if size > 0 {
             out.push((kind, name, res[at + header..at + header + size].to_vec()));
         } else {
-            assert_eq!((header, kind, name), (32, 0, 0), "the first entry is the empty one");
+            assert_eq!(
+                (header, kind, name),
+                (32, 0, 0),
+                "the first entry is the empty one"
+            );
         }
         at += (header + size).div_ceil(4) * 4;
     }
@@ -114,7 +141,10 @@ fn the_windows_resource_carries_the_icons_and_a_group_naming_them() {
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].1, 1, "the lowest group id is the .exe's icon");
     let group = &groups[0].2;
-    assert_eq!((u16_at(group, 0), u16_at(group, 2), u16_at(group, 4)), (0, 1, 6));
+    assert_eq!(
+        (u16_at(group, 0), u16_at(group, 2), u16_at(group, 4)),
+        (0, 1, 6)
+    );
     // each group entry (14 bytes) names an RT_ICON of exactly the stated size
     for i in 0..6 {
         let entry = &group[6 + 14 * i..6 + 14 * (i + 1)];
