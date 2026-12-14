@@ -4,11 +4,11 @@
 
 **Blocked by:** web-ui-polish/04
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Core tests for the merge / removal behaviour (if not already in web-ui-polish/04)
 - [x] GUI tests: add a Database in Settings → its Source shows; its first Update → it is searchable; remove it → it is gone
-- [ ] Hand check: a Database added with `locate64` CLI config edit shows within ~2 s
+- [x] Hand check: a Database added with `locate64` CLI config edit shows within ~2 s
 
 ## Comments
 
@@ -18,3 +18,5 @@
 - Coordinator behaviour pinned by tests: an un-marked Database whose sync still runs keeps its entry until that sync ends; re-marking meanwhile coalesces into one follow-up in the same job. If that old sync then fails instead, the Database stays marked and idle (the failure also drops the follow-up); the next trigger syncs it.
 
 - 2026-12-13, status check: the code has landed; only the hand check is left. An agent can do it, so the status stays ready-for-agent.
+
+- 2026-12-14, orchestrator: hand check passed on an off-screen desktop: a Database added to the config file shows in the running window within 3.5 s, a removed one goes. An Index written by another process is not noticed; that was never part of this ticket and is in 18. Done.

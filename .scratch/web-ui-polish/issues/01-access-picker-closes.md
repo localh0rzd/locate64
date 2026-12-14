@@ -4,7 +4,7 @@
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] A core test: open, close → the next view has no picker
 - [x] Use fills the path and closes the picker (web and desktop)
@@ -15,3 +15,5 @@
 ## Comments
 
 - 2026-12-13, status check: all three boxes are covered by tests. What is left is confirming in a real browser, on a fresh build, that the reported bug is gone. An agent can do it, so the status stays ready-for-agent.
+
+- 2026-12-14, orchestrator: hand check passed in Chromium 1255 on a fresh build: "Browse…" opens the picker, Close closes it, reopening starts at `/` again, "Use this folder" fills the path and closes it. Done.
