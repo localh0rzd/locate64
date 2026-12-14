@@ -1202,6 +1202,7 @@ impl FakeServer {
         self.fetches.lock().unwrap().clear();
     }
 
+    #[cfg(feature = "native")]
     fn peak(&self) -> usize {
         self.peak.load(Ordering::SeqCst)
     }

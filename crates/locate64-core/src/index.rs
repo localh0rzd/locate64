@@ -599,6 +599,8 @@ enum TotalsSource {
 /// The result of loading an Index.
 struct Loaded {
     index: Index,
+    /// Only the native totals cache reads it.
+    #[cfg_attr(not(feature = "native"), expect(dead_code))]
     totals: TotalsSource,
 }
 
@@ -1588,6 +1590,7 @@ pub(crate) fn totals_cache_path(index_path: &std::path::Path) -> std::path::Path
     crate::fsutil::with_suffix(index_path, ".totals")
 }
 
+#[cfg(feature = "native")]
 fn dir_count(kinds: &[EntryKind]) -> usize {
     kinds.iter().filter(|&&k| k == EntryKind::Dir).count()
 }
