@@ -1222,6 +1222,11 @@ pub enum SettingsWindowEvent {
         /// The User.
         user: String,
     },
+    /// Admin: the dialog that shows a User's tokens and sessions was closed.
+    AdminCredentialsClosed {
+        /// The Server's base URL.
+        server: String,
+    },
     /// Admin: the revoke button of a User's API token.
     AdminTokenRevoked {
         /// The Server's base URL.
@@ -3371,6 +3376,11 @@ impl SettingsWindow {
             SettingsWindowEvent::AdminCredentialsRequested { server, user } => {
                 let actions = self.admin.credentials(&server).map(|c| c.select(&user));
                 self.credential_calls(&server, actions.unwrap_or_default());
+            }
+            SettingsWindowEvent::AdminCredentialsClosed { server } => {
+                if let Some(c) = self.admin.credentials(&server) {
+                    c.close();
+                }
             }
             SettingsWindowEvent::AdminTokenRevoked { server, user, id } => {
                 let action = self

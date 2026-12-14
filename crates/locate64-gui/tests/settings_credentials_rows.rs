@@ -6,8 +6,9 @@ use locate64_core::settings_window::{
     ListedUser, Platform, SettingsWindow, SettingsWindowEvent as Ev,
 };
 use locate64_gui::settings_credentials_rows::{
-    CredAct, CredKind, CredLine, CredRef, CredRow, CredentialsUi,
+    CredAct, CredKind, CredLine, CredRef, CredRow, CredentialsUi, nearest_action,
 };
+use locate64_gui::settings_users_rows::{UserAct, UserRef, UserRow, UsersUi};
 
 const SRV: &str = "http://srv.test";
 const DOC: &str = "[servers.\"http://srv.test\"]\nusername = \"admin\"\ntoken_storage = \"file\"\n";
@@ -21,7 +22,7 @@ fn user(name: &str, is_admin: bool) -> ListedUser {
     }
 }
 
-/// admin and ann listed.
+/// admin and ann listed, the Server's page open.
 fn window() -> SettingsWindow {
     let mut w = SettingsWindow::new(
         DOC,
@@ -39,6 +40,7 @@ fn window() -> SettingsWindow {
             user("ann", false),
         ])),
     );
+    w.send(Ev::ServerCategoryChosen { server: SRV.into() });
     w.drain_commands();
     w
 }
@@ -124,42 +126,71 @@ fn there_are_no_lines_without_an_administered_server() {
 }
 
 #[test]
-fn each_user_has_a_tokens_and_sessions_control_and_a_sign_in_link_button() {
+fn no_dialog_and_no_lines_until_a_user_is_chosen() {
     let w = window();
-    let lines = CredentialsUi::default().lines(&w.view());
-    assert_eq!(
-        kinds(&lines),
-        [CredKind::Server, CredKind::User, CredKind::User]
-    );
-    let ann = line(&lines, CredRow::User("ann".into()));
-    assert_eq!(ann.text, "ann");
-    assert!(!ann.selected);
-    assert!(ann.can_link);
-    // the Admin gets no link: the model refuses it
-    assert!(!line(&lines, CredRow::User("admin".into())).can_link);
+    let mut ui = CredentialsUi::default();
+    assert!(ui.lines(&w.view()).is_empty());
+    assert!(ui.dialog(&w.view()).is_none());
 }
 
 #[test]
-fn the_tokens_and_sessions_control_asks_the_model_and_is_the_refresh() {
+fn the_users_menu_item_asks_the_model_and_the_dialog_is_about_that_user() {
     let w = window();
-    let mut ui = CredentialsUi::default();
+    let mut users = UsersUi::default();
+    let ann = UserRef {
+        server: SRV.into(),
+        row: UserRow::User("ann".into()),
+    };
     assert_eq!(
-        act(&mut ui, &w, CredRow::User("ann".into()), CredAct::Open),
+        users.act(&ann, UserAct::OpenCredentials, &w.view()),
         Some(Ev::AdminCredentialsRequested {
             server: SRV.into(),
             user: "ann".into()
         })
     );
     let w = listed();
-    let lines = ui.lines(&w.view());
-    assert!(line(&lines, CredRow::User("ann".into())).selected);
+    let mut ui = CredentialsUi::default();
+    let (at, d) = ui.dialog(&w.view()).expect("a dialog");
+    assert_eq!(at.server, SRV);
+    assert_eq!(d.title, "Sessions and tokens: ann");
+    assert_eq!(d.server, SRV);
+    assert!(!d.busy);
+    assert!(d.can_link);
+    assert_eq!(d.error, "");
+    // the dialog's Refresh asks again
     assert_eq!(
-        act(&mut ui, &w, CredRow::User("ann".into()), CredAct::Open),
+        ui.act(&at, CredAct::Open, &w.view()),
         Some(Ev::AdminCredentialsRequested {
             server: SRV.into(),
             user: "ann".into()
         })
     );
+}
+
+#[test]
+fn the_admins_dialog_offers_no_sign_in_link() {
+    let mut w = window();
+    w.send(Ev::AdminCredentialsRequested {
+        server: SRV.into(),
+        user: "admin".into(),
+    });
+    let (_, d) = CredentialsUi::default().dialog(&w.view()).unwrap();
+    assert_eq!(d.title, "Sessions and tokens: admin");
+    assert!(!d.can_link);
+}
+
+#[test]
+fn closing_the_dialog_tells_the_model_and_the_dialog_is_gone() {
+    let mut w = listed();
+    let mut ui = CredentialsUi::default();
+    let (at, _) = ui.dialog(&w.view()).unwrap();
+    assert_eq!(
+        ui.act(&at, CredAct::Close, &w.view()),
+        Some(Ev::AdminCredentialsClosed { server: SRV.into() })
+    );
+    w.send(Ev::AdminCredentialsClosed { server: SRV.into() });
+    assert!(ui.dialog(&w.view()).is_none());
+    assert!(ui.lines(&w.view()).is_empty());
 }
 
 #[test]
@@ -170,9 +201,6 @@ fn the_chosen_users_tokens_and_sessions_are_listed_with_dates() {
     assert_eq!(
         kinds(&lines),
         [
-            CredKind::Server,
-            CredKind::User,
-            CredKind::User,
             CredKind::Heading,
             CredKind::Token,
             CredKind::Token,
@@ -180,8 +208,6 @@ fn the_chosen_users_tokens_and_sessions_are_listed_with_dates() {
             CredKind::Session
         ]
     );
-    // the chosen User's lists sit under that User's row
-    assert_eq!(lines[2].0.row, CredRow::User("ann".into()));
     let phone = line(&lines, CredRow::Token(7));
     assert_eq!(phone.text, "phone");
     assert_eq!(phone.note, "created 01/15/2027 08:00 AM");
@@ -203,7 +229,7 @@ fn an_empty_list_says_so_and_loading_and_errors_are_shown() {
     });
     let mut ui = CredentialsUi::default();
     let lines = ui.lines(&w.view());
-    assert!(line(&lines, CredRow::User("ann".into())).busy);
+    assert!(ui.dialog(&w.view()).unwrap().1.busy);
     // nothing to say about the lists before they arrive
     assert!(!kinds(&lines).contains(&CredKind::Note));
     creds(
@@ -217,7 +243,7 @@ fn an_empty_list_says_so_and_loading_and_errors_are_shown() {
         Ok(AdminOutcome::Sessions(vec![])),
     );
     let lines = ui.lines(&w.view());
-    assert!(!line(&lines, CredRow::User("ann".into())).busy);
+    assert!(!ui.dialog(&w.view()).unwrap().1.busy);
     let notes: Vec<&str> = lines
         .iter()
         .filter(|(_, l)| l.kind == CredKind::Note)
@@ -232,7 +258,7 @@ fn an_empty_list_says_so_and_loading_and_errors_are_shown() {
     );
     let lines = ui.lines(&w.view());
     assert_eq!(
-        line(&lines, CredRow::Error).error,
+        ui.dialog(&w.view()).unwrap().1.error,
         "The Server could not be reached."
     );
     // an error shows no "none" lines
@@ -281,16 +307,11 @@ fn keeping_a_token_ends_the_question_and_sends_nothing() {
 }
 
 #[test]
-fn the_sign_in_link_button_asks_for_a_link() {
-    let w = window();
+fn the_sign_in_link_button_asks_for_a_link_for_the_dialogs_user() {
+    let w = listed();
     let mut ui = CredentialsUi::default();
     assert_eq!(
-        act(
-            &mut ui,
-            &w,
-            CredRow::User("ann".into()),
-            CredAct::SignInLink
-        ),
+        act(&mut ui, &w, CredRow::Dialog, CredAct::SignInLink),
         Some(Ev::AdminSignInLinkRequested {
             server: SRV.into(),
             user: "ann".into()
@@ -321,10 +342,8 @@ fn a_sign_in_link_opens_a_dialog_with_its_url_and_expiry_until_dismissed() {
     let _pin = locate64_gui::format::pin_date_format("en_US.UTF-8", 0);
     let mut w = with_link();
     let mut ui = CredentialsUi::default();
-    // the link is no row of the Settings page: only the dialog shows it
-    let lines = ui.lines(&w.view());
-    assert_eq!(lines.len(), 3); // the Server and its two Users, nothing else
-    assert_eq!(lines[1].0.row, CredRow::User("admin".into()));
+    // the link is no row of the dialog of tokens and sessions: only its own dialog shows it
+    assert!(ui.lines(&w.view()).is_empty());
     let (at, link) = ui.link_dialog(&w.view()).expect("a dialog");
     assert_eq!(at.server, SRV);
     assert_eq!(link.url, "http://srv.test/sign-in?t=abc");
@@ -395,23 +414,6 @@ fn both_headings_stay_while_refreshing_and_after_a_failed_refresh() {
     let lines = ui.lines(&w.view());
     assert_eq!(headings(&lines), ["API tokens", "Sessions"]);
     assert!(!kinds(&lines).contains(&CredKind::Note));
-}
-
-#[test]
-fn an_error_with_no_user_chosen_is_shown_after_the_server_line() {
-    let mut w = window();
-    w.send(Ev::AdminSignInLinkRequested {
-        server: SRV.into(),
-        user: "ann".into(),
-    });
-    creds(
-        &mut w,
-        CredentialAction::CreateSignInLink { user: "ann".into() },
-        Err(AdminFailure::Unreachable),
-    );
-    let lines = CredentialsUi::default().lines(&w.view());
-    assert_eq!(lines[1].0.row, CredRow::Error);
-    assert_eq!(lines[1].1.error, "The Server could not be reached.");
 }
 
 const SRV2: &str = "http://two.test";
@@ -518,4 +520,63 @@ fn choosing_another_user_closes_the_dialog() {
         user: "bob".into(),
     });
     assert!(ui.link_dialog(&w.view()).is_none());
+}
+
+fn choose(w: &mut SettingsWindow, server: &str, user: &str) {
+    w.send(Ev::AdminCredentialsRequested {
+        server: server.into(),
+        user: user.into(),
+    });
+}
+
+#[test]
+fn a_user_chosen_on_a_server_whose_page_is_not_open_has_no_dialog_and_is_to_be_closed() {
+    let mut w = two_servers();
+    choose(&mut w, SRV, "ann");
+    choose(&mut w, SRV2, "bob");
+    w.send(Ev::ServerCategoryChosen {
+        server: SRV2.into(),
+    });
+    let mut ui = CredentialsUi::default();
+    let (at, d) = ui.dialog(&w.view()).unwrap();
+    assert_eq!(at.server, SRV2);
+    assert_eq!(d.title, "Sessions and tokens: bob");
+    assert!(ui.lines(&w.view()).iter().all(|(r, _)| r.server == SRV2));
+    assert_eq!(ui.unseen(&w.view()), vec![SRV.to_string()]);
+    // another page: neither is in view
+    w.send(Ev::CategoryChosen(
+        locate64_core::settings_window::SettingsCategory::Account,
+    ));
+    assert!(ui.dialog(&w.view()).is_none());
+    assert!(ui.lines(&w.view()).is_empty());
+    assert_eq!(ui.unseen(&w.view()).len(), 2);
+}
+
+#[test]
+fn the_keyboard_goes_to_the_nearest_line_with_a_button_else_to_close() {
+    let mut w = listed();
+    let mut ui = CredentialsUi::default();
+    // Tokens, Token 7, Token 9, Sessions, Session: lines 1, 2 and 4 have a button
+    let lines = ui.lines(&w.view());
+    assert_eq!(nearest_action(&lines, 2), Some(2));
+    assert_eq!(nearest_action(&lines, 3), Some(2));
+    assert_eq!(nearest_action(&lines, 0), Some(1));
+    assert_eq!(nearest_action(&lines, 40), Some(4));
+    // no tokens and no sessions: only headings and notes
+    for (action, outcome) in [
+        (
+            CredentialAction::ListTokens { user: "ann".into() },
+            AdminOutcome::Tokens(vec![]),
+        ),
+        (
+            CredentialAction::ListSessions { user: "ann".into() },
+            AdminOutcome::Sessions(vec![]),
+        ),
+    ] {
+        creds(&mut w, action, Ok(outcome));
+    }
+    let lines = ui.lines(&w.view());
+    assert!(!lines.is_empty());
+    assert_eq!(nearest_action(&lines, 1), None);
+    assert_eq!(nearest_action(&[], 0), None);
 }

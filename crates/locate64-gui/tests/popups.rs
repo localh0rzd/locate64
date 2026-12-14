@@ -1916,7 +1916,7 @@ mod settings_minimum {
             .map(|kind| UserLineData {
                 kind,
                 text: text.clone(),
-                note: text.clone(),
+                is_admin: true,
                 reason: text.clone(),
                 error: text.clone(),
                 show_disable: true,
@@ -1965,28 +1965,6 @@ mod settings_minimum {
                 picker_open: true,
                 database: text.clone(),
                 status: text.clone(),
-                ..Default::default()
-            })
-            .to_vec(),
-        ));
-        use CredKind as C;
-        ui.set_cred_lines(model(
-            [
-                C::Server,
-                C::User,
-                C::Error,
-                C::Heading,
-                C::Note,
-                C::Token,
-                C::Session,
-            ]
-            .map(|kind| CredLineData {
-                kind,
-                text: text.clone(),
-                note: text.clone(),
-                error: text.clone(),
-                can_link: true,
-                open_label: SharedString::from("Open"),
                 ..Default::default()
             })
             .to_vec(),
@@ -3310,13 +3288,217 @@ mod prompt_dialogs {
         }
 
         /// Draws the last window shown, which lays out what its conditions switched on.
-        fn draw_at(width: usize, height: usize) {
+        pub(super) fn draw_at(width: usize, height: usize) {
             use slint::platform::software_renderer::Rgb565Pixel;
             let window = LAST_WINDOW.with(|w| w.borrow().clone()).unwrap();
             let mut buf = vec![Rgb565Pixel(0); width * height];
             window.draw_if_needed(|r| {
                 r.render(&mut buf, width);
             });
+        }
+    }
+
+    /// The "Sessions and tokens" dialog: Esc and Close ask to close it, Revoke / End name their
+    /// line, it is sized to its list up to a maximum, and the list scrolls beyond that.
+    mod sessions {
+        use super::*;
+        use ui::{CredAct, CredKind, CredLineData, SessionsDialog};
+
+        fn lines(tokens: usize) -> ModelRc<CredLineData> {
+            let mut v = vec![CredLineData {
+                kind: CredKind::Heading,
+                text: "API tokens".into(),
+                note: "".into(),
+            }];
+            for i in 0..tokens {
+                v.push(CredLineData {
+                    kind: CredKind::Token,
+                    text: format!("token {i}").into(),
+                    note: "created 01/15/2027 08:00 AM".into(),
+                });
+            }
+            v.push(CredLineData {
+                kind: CredKind::Heading,
+                text: "Sessions".into(),
+                note: "".into(),
+            });
+            v.push(CredLineData {
+                kind: CredKind::Session,
+                text: "Session 3".into(),
+                note: "expires 01/15/2027 08:16 AM".into(),
+            });
+            ModelRc::new(VecModel::from(v))
+        }
+
+        fn dialog(tokens: usize) -> SessionsDialog {
+            platform();
+            let ui = SessionsDialog::new().unwrap();
+            ui.set_heading("Sessions and tokens: ann".into());
+            ui.set_server("http://srv.test".into());
+            ui.set_can_link(true);
+            ui.set_lines(lines(tokens));
+            ui.set_opened(1);
+            ui.show().unwrap();
+            // sized the way the app sizes it: the width first, then the height it needs there
+            locate64_gui::window_fit::fit_to_content(ui.window(), ui.get_wanted_width(), || {
+                settle(&ui);
+                ui.get_wanted_height()
+            });
+            settle(&ui);
+            ui
+        }
+
+        fn settle(_ui: &SessionsDialog) {
+            for _ in 0..2 {
+                slint::platform::update_timers_and_animations();
+                add_server::draw_at(480, 700);
+            }
+        }
+
+        fn presses(ui: &SessionsDialog) -> Rc<RefCell<Vec<(i32, CredAct)>>> {
+            let sent = Rc::new(RefCell::new(Vec::new()));
+            let sink = sent.clone();
+            ui.on_press(move |i, a| sink.borrow_mut().push((i, a)));
+            sent
+        }
+
+        #[test]
+        fn escape_asks_to_close_with_the_keyboard_on_close_and_after_tab() {
+            let ui = dialog(2);
+            let sent = presses(&ui);
+            key_in(ui.window(), Key::Escape);
+            assert_eq!(*sent.borrow(), [(-1, CredAct::Close)]);
+            key_in(ui.window(), Key::Tab);
+            key_in(ui.window(), Key::Escape);
+            assert_eq!(sent.borrow().len(), 2);
+        }
+
+        #[test]
+        fn a_dialog_shown_again_has_the_keyboard_on_close_not_on_a_revoke_button() {
+            let ui = dialog(2);
+            let sent = presses(&ui);
+            // Return on the focused button: Close, whatever the list holds
+            key_in(ui.window(), Key::Return);
+            assert_eq!(*sent.borrow(), [(-1, CredAct::Close)]);
+            ui.set_opened(2);
+            slint::platform::update_timers_and_animations();
+            key_in(ui.window(), Key::Return);
+            assert_eq!(sent.borrow().len(), 2);
+            assert_eq!(sent.borrow()[1], (-1, CredAct::Close));
+        }
+
+        #[test]
+        fn focus_row_reaches_the_revoke_button_of_its_line() {
+            let ui = dialog(2);
+            let sent = presses(&ui);
+            // line 1 is the first token
+            ui.invoke_focus_row("creds:1".into());
+            slint::platform::update_timers_and_animations();
+            key_in(ui.window(), Key::Return);
+            assert_eq!(*sent.borrow(), [(1, CredAct::Remove)]);
+        }
+
+        #[test]
+        fn escape_still_closes_after_the_focused_line_became_a_note() {
+            let ui = dialog(2);
+            let sent = presses(&ui);
+            ui.invoke_focus_row("creds:1".into());
+            slint::platform::update_timers_and_animations();
+            // the token was revoked: its line is now "No API tokens."
+            let note = CredLineData {
+                kind: CredKind::Note,
+                text: "No API tokens.".into(),
+                note: "".into(),
+            };
+            let mut v: Vec<CredLineData> = slint::Model::iter(&ui.get_lines()).collect();
+            v.splice(1..3, [note]);
+            ui.set_lines(ModelRc::new(VecModel::from(v)));
+            settle(&ui);
+            key_in(ui.window(), Key::Escape);
+            assert_eq!(*sent.borrow(), [(-1, CredAct::Close)]);
+        }
+
+        fn link_dialog() -> ui::SignInLinkDialog {
+            platform();
+            let ui = ui::SignInLinkDialog::new().unwrap();
+            ui.set_prompt("Sign-in link for ann".into());
+            ui.set_url("http://srv.test/sign-in?t=0123456789abcdef0123456789abcdef".into());
+            ui.set_note("Expires in 10 minutes. It is shown once.".into());
+            ui.set_opened(1);
+            ui.show().unwrap();
+            locate64_gui::window_fit::fit_to_content(ui.window(), ui.get_wanted_width(), || {
+                for _ in 0..2 {
+                    slint::platform::update_timers_and_animations();
+                    add_server::draw_at(480, 700);
+                }
+                ui.get_wanted_height()
+            });
+            slint::platform::update_timers_and_animations();
+            ui
+        }
+
+        #[test]
+        fn the_sign_in_link_dialog_is_as_tall_as_its_content_with_natural_buttons() {
+            let ui = link_dialog();
+            // title, link (two lines), note, buttons and the copy note: about 200, not 371
+            let h = ui.get_wanted_height();
+            assert!(h > 120.0 && h < 260.0, "{h}");
+        }
+
+        #[test]
+        fn escape_closes_the_sign_in_link_dialog_and_close_has_the_keyboard() {
+            let ui = link_dialog();
+            let n = counter();
+            let sink = n.clone();
+            ui.on_dismiss(move || *sink.borrow_mut() += 1);
+            key_in(ui.window(), Key::Escape);
+            assert_eq!(*n.borrow(), 1);
+            // Return presses the focused button: Close, not Copy
+            key_in(ui.window(), Key::Return);
+            assert_eq!(*n.borrow(), 2);
+        }
+
+        #[test]
+        fn keys_are_swallowed_while_a_question_is_up_over_it() {
+            let ui = dialog(1);
+            let sent = presses(&ui);
+            ui.set_blocked(true);
+            slint::platform::update_timers_and_animations();
+            key_in(ui.window(), Key::Escape);
+            key_in(ui.window(), Key::Return);
+            assert!(sent.borrow().is_empty());
+        }
+
+        #[test]
+        fn it_is_as_tall_as_its_list_up_to_a_maximum_and_never_narrower_than_its_buttons() {
+            let short = dialog(1);
+            let few = short.get_wanted_height();
+            assert!(few > 100.0 && few < short.get_tallest(), "{few}");
+            assert!(short.get_wanted_width() >= short.get_smallest_width());
+            let long = dialog(80);
+            assert_eq!(long.get_wanted_height(), long.get_tallest());
+            // the buttons fit in the narrowest the dialog goes
+            assert!(
+                long.get_smallest_width() <= 480.0,
+                "{}",
+                long.get_smallest_width()
+            );
+        }
+
+        #[test]
+        fn the_admin_has_no_sign_in_link_button() {
+            let ui = dialog(1);
+            let with = ui.get_wanted_width();
+            ui.set_can_link(false);
+            settle(&ui);
+            assert!(ui.get_wanted_width() <= with);
+            // Tab through to every button: none of them is the link
+            let sent = presses(&ui);
+            for _ in 0..6 {
+                key_in(ui.window(), Key::Tab);
+                key_in(ui.window(), Key::Space);
+            }
+            assert!(!sent.borrow().iter().any(|(_, a)| *a == CredAct::SignInLink));
         }
     }
 

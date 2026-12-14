@@ -13,7 +13,8 @@
 //! Which control sends what: choosing a User's "Tokens and sessions" (or
 //! Refresh) `AdminCredentialsRequested`; a token row's revoke button
 //! `AdminTokenRevoked`; a session row's end button `AdminSessionEnded`; the
-//! "Sign-in link" button `AdminSignInLinkRequested`; closing the link's
+//! "Sign-in link" button `AdminSignInLinkRequested`; closing the dialog of a User's tokens and
+//! sessions `AdminCredentialsClosed`; closing the link's
 //! dialog window `AdminSignInLinkDismissed`. After a revoke or end the list is
 //! fetched again.
 //!
@@ -139,6 +140,11 @@ impl CredentialsState {
         }
     }
 
+    /// The User whose dialog is open.
+    pub(super) fn chosen(&self) -> Option<&str> {
+        self.user.as_deref()
+    }
+
     /// Chooses the User (or refreshes): both lists are wanted.
     pub(super) fn select(&mut self, user: &str) -> Vec<CredentialAction> {
         if self.user.as_deref() != Some(user) {
@@ -158,6 +164,17 @@ impl CredentialsState {
                 user: user.to_string(),
             },
         ]
+    }
+
+    /// The User's lists are no longer wanted (their dialog was closed); a link that was made
+    /// stays, it has a window of its own.
+    pub(super) fn close(&mut self) {
+        self.user = None;
+        self.tokens.clear();
+        self.sessions.clear();
+        self.tokens_loading = false;
+        self.sessions_loading = false;
+        self.error = None;
     }
 
     pub(super) fn revoke_token(&mut self, user: &str, id: i64) -> CredentialAction {
@@ -235,7 +252,7 @@ impl CredentialsState {
                         follow.push(CredentialAction::ListTokens { user: user.clone() });
                     }
                 }
-                other => self.error = Some(problem(other)),
+                other => self.failed(user, other),
             },
             CredentialAction::EndSession { user, .. } => match result {
                 Ok(AdminOutcome::Done) => {
@@ -245,7 +262,7 @@ impl CredentialsState {
                         follow.push(CredentialAction::ListSessions { user: user.clone() });
                     }
                 }
-                other => self.error = Some(problem(other)),
+                other => self.failed(user, other),
             },
             CredentialAction::CreateSignInLink { user } => match result {
                 Ok(AdminOutcome::SignInLink { path, url, expires }) => {
@@ -256,10 +273,18 @@ impl CredentialsState {
                         expires,
                     });
                 }
-                other => self.error = Some(problem(other)),
+                other => self.failed(user, other),
             },
         }
         follow
+    }
+
+    /// A call about `user` failed: shown while that User is chosen, or while none is (their
+    /// dialog was closed meanwhile); a failure for another chosen User is not theirs to see.
+    fn failed(&mut self, user: &str, other: Result<AdminOutcome, AdminFailure>) {
+        if self.user.is_none() || self.user.as_deref() == Some(user) {
+            self.error = Some(problem(other));
+        }
     }
 }
 

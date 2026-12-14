@@ -534,18 +534,6 @@ pub fn certificate_changed_text(pinned: &str, presented: &str) -> String {
     )
 }
 
-/// The markers beside a User's name: "Admin", "disabled".
-// TODO(fluent)
-pub fn user_detail(is_admin: bool, disabled: bool) -> String {
-    match (is_admin, disabled) {
-        (true, true) => "Admin, disabled",
-        (true, false) => "Admin",
-        (false, true) => "disabled",
-        (false, false) => "",
-    }
-    .into()
-}
-
 /// The first entry of the Access rules User chooser.
 // TODO(fluent)
 pub const ACCESS_CHOOSE_USER: &str = "Choose a User\u{2026}";
@@ -668,15 +656,10 @@ pub fn user_delete_prompt(name: &str) -> String {
     format!("Delete the User {name}? Their sessions and API tokens end too.")
 }
 
-/// The Admin credentials part's "Tokens and sessions" button of a User, and
-/// its Refresh once that User's lists are shown.
+/// The title of the dialog that lists one User's tokens and sessions.
 // TODO(fluent)
-pub fn credentials_open_label(selected: bool) -> &'static str {
-    if selected {
-        "Refresh"
-    } else {
-        "Tokens and sessions"
-    }
+pub fn credentials_dialog_title(user: &str) -> String {
+    format!("Sessions and tokens: {user}")
 }
 
 /// The heading of a User's API token list.

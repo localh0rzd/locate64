@@ -4,8 +4,12 @@
 
 **Blocked by:** 07
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `tests/settings_users_rows.rs` and the token/session tests pass against the new model
-- [ ] The Admin cannot disable or delete themselves (unchanged rule, still enforced in the menu)
-- [ ] Hand check (headless gnome-shell): screenshots light and dark, default and minimum size of every touched window; nothing clipped or overlapping
+- [x] `tests/settings_users_rows.rs` and the token/session tests pass against the new model
+- [x] The Admin cannot disable or delete themselves (unchanged rule, still enforced in the menu)
+- [x] Hand check (headless gnome-shell): screenshots light and dark, default and minimum size of every touched window; nothing clipped or overlapping
+
+## Comments
+
+- 2026-12-14, orchestrator: built; one review with all its findings fixed (the fixes checked by tests and on screen, not reviewed again). Last sign-in is left out: the Users API does not report it (`UserInfo` has the name, is_admin and disabled). Hand check passed against a running Server, light and dark, default and minimum size: badges, row menus (the Admin has no Disable or Delete), the dialog with no, few and many entries, Revoke by keyboard and mouse, the keyboard after the last token is gone, Esc and the focus back on the row, the sign-in link dialog. Not checked on screen: the dialog closing when another page is opened from the search window (tests cover it). Done.

@@ -4,7 +4,7 @@
 //! password reset). The window decides nothing: what may be disabled, deleted
 //! or reset, and every error, comes from the model's view.
 
-use crate::format::{message_text, user_delete_prompt, user_detail};
+use crate::format::{message_text, user_delete_prompt};
 use crate::settings_admin_rows::server_of;
 use locate64_core::settings_window::{
     AdminCall, AdminUserView, Secret, SettingsWindowEvent as Ev, ViewState,
@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashSet};
 pub enum UserKind {
     /// A Server's title, Refresh and the section's error.
     Server = 0,
-    /// A User: name, markers, switch, Reset password and Delete.
+    /// A User: name, badges and the "⋯" menu.
     User = 1,
     /// "Delete this User?" with its answers.
     DeleteConfirm = 2,
@@ -53,8 +53,8 @@ pub struct UserLine {
     /// The User's name (User line), the Server's URL (Server line), or the
     /// field's content (Reset, AddName, AddPassword); empty on DeleteConfirm.
     pub text: String,
-    /// The markers beside a name.
-    pub note: String,
+    /// On a User line: the User is the Admin (the "Admin" badge).
+    pub is_admin: bool,
     /// Why a control is read-only (the seed file or an environment variable).
     pub reason: String,
     /// The Server line's last failure or refusal; on a Reset or AddName line, the one the
@@ -83,7 +83,7 @@ fn line(kind: UserKind) -> UserLine {
     UserLine {
         kind,
         text: String::new(),
-        note: String::new(),
+        is_admin: false,
         reason: String::new(),
         error: String::new(),
         busy: false,
@@ -121,6 +121,8 @@ pub enum UserAct {
     Cancel,
     /// The Server line's "Add User".
     OpenAdd,
+    /// A User's "Sessions and tokens…": their dialog.
+    OpenCredentials,
 }
 
 /// A Server's add form.
@@ -228,6 +230,10 @@ impl UsersUi {
         let mut out = Vec::new();
         for s in view.admin.iter().flat_map(|a| &a.servers) {
             let error = s.error.as_ref().map(message_text).unwrap_or_default();
+            let credentials_error = match (&s.credentials.user, &s.credentials.error) {
+                (None, Some(e)) => message_text(e),
+                _ => String::new(),
+            };
             // an error that changed or went away since the form opened is the form's own
             if self
                 .old_error
@@ -254,7 +260,12 @@ impl UsersUi {
                 UserRow::Server,
                 UserLine {
                     text: s.server.clone(),
-                    error,
+                    error: if error.is_empty() {
+                        // a Revoke, End or Sign-in link that failed after its dialog was closed
+                        credentials_error
+                    } else {
+                        error
+                    },
                     busy: s.loading,
                     ..line(UserKind::Server)
                 },
@@ -278,7 +289,7 @@ impl UsersUi {
                     UserRow::User(u.name.clone()),
                     UserLine {
                         text: u.name.clone(),
-                        note: user_detail(u.is_admin, u.disabled),
+                        is_admin: u.is_admin,
                         reason: reasons.join(" "),
                         disabled: u.disabled,
                         show_disable: !u.is_admin,
@@ -411,6 +422,12 @@ impl UsersUi {
                     });
                 }
                 None
+            }
+            (UserRow::User(name), UserAct::OpenCredentials) => {
+                Some(Ev::AdminCredentialsRequested {
+                    server,
+                    user: name.clone(),
+                })
             }
             (UserRow::DeleteConfirm(_), UserAct::Confirm) => {
                 Some(Ev::AdminUserDeleteConfirmed { server })

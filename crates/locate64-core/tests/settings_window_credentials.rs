@@ -486,3 +486,104 @@ fn a_late_link_answer_is_still_shown() {
     assert_eq!(link.user, ann());
     assert_eq!(link.url, "http://srv.test/late");
 }
+
+#[test]
+fn closing_the_credentials_forgets_the_user_and_their_lists_but_not_a_link() {
+    let mut w = loaded();
+    choose_ann(&mut w);
+    respond(
+        &mut w,
+        CredentialAction::ListTokens { user: ann() },
+        Ok(AdminOutcome::Tokens(vec![token(1)])),
+    );
+    w.send(Ev::AdminSignInLinkRequested {
+        server: SRV.into(),
+        user: ann(),
+    });
+    respond(
+        &mut w,
+        CredentialAction::CreateSignInLink { user: ann() },
+        Ok(AdminOutcome::SignInLink {
+            url: None,
+            path: "/sign-in?t=abc".into(),
+            expires: 1_800_000_600,
+        }),
+    );
+    w.drain_commands();
+    w.send(Ev::AdminCredentialsClosed { server: SRV.into() });
+    let v = creds(&w);
+    assert_eq!(v.user, None);
+    assert!(v.tokens.is_empty() && v.sessions.is_empty());
+    assert!(!v.loading);
+    assert_eq!(v.error, None);
+    // an answer that comes late is for nobody
+    respond(
+        &mut w,
+        CredentialAction::ListSessions { user: ann() },
+        Ok(AdminOutcome::Sessions(vec![session(7)])),
+    );
+    assert!(creds(&w).sessions.is_empty());
+    // the link was made for a window of its own: it stays until dismissed
+    assert!(v.sign_in_link.is_some());
+    assert!(calls(&mut w).is_empty());
+}
+
+#[test]
+fn a_failure_for_another_user_than_the_chosen_one_is_not_shown() {
+    let mut w = loaded();
+    choose_ann(&mut w);
+    let bob = || "bob".to_string();
+    respond(
+        &mut w,
+        CredentialAction::RevokeToken { user: bob(), id: 1 },
+        Err(AdminFailure::Unreachable),
+    );
+    respond(
+        &mut w,
+        CredentialAction::EndSession { user: bob(), id: 1 },
+        Err(AdminFailure::Unreachable),
+    );
+    respond(
+        &mut w,
+        CredentialAction::CreateSignInLink { user: bob() },
+        Err(AdminFailure::Unreachable),
+    );
+    assert_eq!(creds(&w).error, None);
+}
+
+#[test]
+fn a_failure_after_the_dialog_was_closed_is_kept_for_the_server_line() {
+    let mut w = loaded();
+    choose_ann(&mut w);
+    w.send(Ev::AdminCredentialsClosed { server: SRV.into() });
+    respond(
+        &mut w,
+        CredentialAction::RevokeToken { user: ann(), id: 1 },
+        Err(AdminFailure::Unreachable),
+    );
+    assert!(creds(&w).error.is_some());
+}
+
+#[test]
+fn a_chosen_user_who_is_no_longer_listed_closes_the_credentials() {
+    let mut w = loaded();
+    choose_ann(&mut w);
+    w.send(Ev::AdminResponded {
+        server: SRV.into(),
+        call: AdminAction::ListUsers.call(),
+        result: Ok(AdminOutcome::Users(vec![user("admin", true)])),
+    });
+    assert_eq!(creds(&w).user, None);
+    // still listed: stays chosen
+    let mut w = loaded();
+    choose_ann(&mut w);
+    w.send(Ev::AdminResponded {
+        server: SRV.into(),
+        call: AdminAction::ListUsers.call(),
+        result: Ok(AdminOutcome::Users(vec![
+            user("admin", true),
+            user("ann", false),
+        ])),
+    });
+    assert_eq!(creds(&w).user, Some(ann()));
+}

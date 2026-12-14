@@ -118,13 +118,13 @@ fn users_are_listed_with_their_role_and_state() {
     );
     let admin = line(&lines, UserRow::User("admin".into()));
     assert_eq!(admin.text, "admin");
-    assert!(admin.note.contains("Admin"));
+    assert!(admin.is_admin && !admin.disabled);
     assert!(!admin.can_disable && !admin.can_delete && admin.can_reset);
     let bob = line(&lines, UserRow::User("bob".into()));
-    assert!(bob.note.contains("disabled"), "{}", bob.note);
+    assert!(bob.disabled && !bob.is_admin);
     assert!(bob.disabled && bob.can_disable && bob.can_delete);
     let ann = line(&lines, UserRow::User("ann".into()));
-    assert!(!ann.disabled && !ann.note.contains("disabled"));
+    assert!(!ann.disabled && !ann.is_admin);
     assert!(!ann.can_reset);
     assert!(ann.reason.contains("seed file"), "{}", ann.reason);
 }
@@ -661,5 +661,29 @@ fn a_form_opened_later_does_not_show_an_old_error_but_its_own() {
     assert_eq!(
         line(&lines, UserRow::AddName).error,
         "Give the new User a name."
+    );
+}
+
+#[test]
+fn a_failed_revoke_after_the_dialog_was_closed_shows_at_the_server_line() {
+    use locate64_core::settings_window::CredentialAction;
+    let mut w = window();
+    w.send(Ev::AdminCredentialsRequested {
+        server: SRV.into(),
+        user: "ann".into(),
+    });
+    w.send(Ev::AdminCredentialsClosed { server: SRV.into() });
+    respond(
+        &mut w,
+        AdminAction::Credentials(CredentialAction::RevokeToken {
+            user: "ann".into(),
+            id: 1,
+        }),
+        Err(AdminFailure::NotAllowed),
+    );
+    let lines = UsersUi::default().lines(&w.view());
+    assert_eq!(
+        line(&lines, UserRow::Server).error,
+        "Only the Admin may do this."
     );
 }

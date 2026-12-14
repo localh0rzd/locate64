@@ -1032,6 +1032,14 @@ impl AdminSection {
         match result {
             Ok(AdminOutcome::Users(users)) => {
                 state.users = users;
+                // a User who was deleted meanwhile has no sessions and tokens to manage
+                let gone = state
+                    .credentials
+                    .chosen()
+                    .is_some_and(|u| !state.users.iter().any(|l| l.name == u));
+                if gone {
+                    state.credentials.close();
+                }
                 // the rules of a User selected before the list came
                 if let Some(user) = state.access.user().map(str::to_string) {
                     state.access.set_rules_managed(state.managed(&user).rules);

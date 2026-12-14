@@ -42,6 +42,7 @@ fn window() -> SettingsWindow {
             user("bob", false),
         ])),
     });
+    w.send(Ev::ServerCategoryChosen { server: SRV.into() });
     w.send(Ev::AdminCredentialsRequested {
         server: SRV.into(),
         user: "bob".into(),

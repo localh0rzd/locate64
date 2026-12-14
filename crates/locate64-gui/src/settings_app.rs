@@ -6,8 +6,8 @@ use crate::{
     AdminAct, AdminKind as UiAdminKind, AdminLineData, CategoryRowData, ChoicePromptDialog,
     CredAct as UiCredAct, CredKind as UiCredKind, CredLineData, CrumbData, FolderRowData,
     FolderWizardDialog, HistoryEntryData, LineKind as UiKind, MountLimitData, Preset, PresetData,
-    PromptData, PromptDialog, ServerRowData, SettingsLine, SettingsWindow, SignInLinkDialog,
-    SyncAct as UiSyncAct, SyncKind as UiSyncKind, SyncLineData, UpdateFieldData,
+    PromptData, PromptDialog, ServerRowData, SessionsDialog, SettingsLine, SettingsWindow,
+    SignInLinkDialog, SyncAct as UiSyncAct, SyncKind as UiSyncKind, SyncLineData, UpdateFieldData,
     UserAct as UiUserAct, UserKind as UiUserKind, UserLineData, WebLinkAct as UiWebLinkAct,
     WebLinkKind as UiWebLinkKind, WebLinkLineData,
 };
@@ -33,7 +33,7 @@ use locate64_gui::settings_certificates::{
     changed_notice, confirmed_event, declined_event, trust_new_event,
 };
 use locate64_gui::settings_credentials_rows::{
-    CredAct, CredKind, CredLine, CredRef, CredentialsUi,
+    CredAct, CredDialogData, CredKind, CredLine, CredRef, CredentialsUi, nearest_action,
 };
 use locate64_gui::settings_page as page;
 use locate64_gui::settings_prefs_rows::{
@@ -124,6 +124,18 @@ struct Open {
     cred: CredentialsUi,
     /// The sign-in link's own window, owned by this one.
     link_dialog: SignInLinkDialog,
+    /// One more on each showing of the link's dialog.
+    link_serial: i32,
+    /// The "Sessions and tokens" dialog of one User; it blocks Settings while it is up.
+    cred_dialog: SessionsDialog,
+    cred_open: bool,
+    /// The User whose "more" menu opened it; the keyboard goes back to that row's button.
+    cred_asker: Option<UserRef>,
+    /// One more on each showing.
+    cred_serial: i32,
+    /// Servers whose dialog is to be closed in the model (it could not be shown, or its page is
+    /// not open): told after the borrow of the window.
+    cred_close: Vec<String>,
     /// The dialog of the question or small form that is up.
     prompt_dialog: PromptDialog,
     /// The same with a second action, for a prompt that has one.
@@ -389,7 +401,6 @@ pub fn open(env: &Environment) {
     let user_lines = Rc::new(VecModel::default());
     ui.set_user_lines(user_lines.clone().into());
     let cred_lines = Rc::new(VecModel::default());
-    ui.set_cred_lines(cred_lines.clone().into());
     let sync_lines = Rc::new(VecModel::default());
     ui.set_sync_lines(sync_lines.clone().into());
     let web_link_lines = Rc::new(VecModel::default());
@@ -409,6 +420,11 @@ pub fn open(env: &Environment) {
         Err(e) => return refuse(e.to_string()),
     };
     wire_add_server(&add_server);
+    let cred_dialog = match SessionsDialog::new() {
+        Ok(d) => d,
+        Err(e) => return refuse(e.to_string()),
+    };
+    wire_cred_dialog(&cred_dialog);
     let link_dialog = match SignInLinkDialog::new() {
         Ok(d) => d,
         Err(e) => return refuse(e.to_string()),
@@ -469,7 +485,13 @@ pub fn open(env: &Environment) {
             cred_shown: Vec::new(),
             cred: CredentialsUi::default(),
             link_dialog,
+            link_serial: 0,
             link_shown: None,
+            cred_dialog,
+            cred_open: false,
+            cred_asker: None,
+            cred_serial: 0,
+            cred_close: Vec::new(),
             prompt_dialog,
             choice_dialog,
             prompt_shown: None,
@@ -588,6 +610,7 @@ fn close_window() {
             // a browser sign-in nobody waits for any more
             open.host.cancel_sso_sign_ins();
             let _ = open.link_dialog.hide();
+            let _ = open.cred_dialog.hide();
             let _ = open.prompt_dialog.hide();
             let _ = open.choice_dialog.hide();
             if open.wizard_open {
@@ -692,6 +715,17 @@ fn wire(ui: &SettingsWindow) {
     ui.on_admin_selected(|i, choice| admin_act(i, Act::Chosen(choice.max(0) as usize)));
     ui.on_admin_toggled(|i, value| admin_act(i, Act::Toggled(value)));
     ui.on_user_press(|i, act| {
+        if matches!(act, UiUserAct::OpenCredentials) {
+            // the dialog is about to open: the keyboard comes back to this row's button
+            OPEN.with(|o| {
+                if let Some(open) = o.borrow_mut().as_mut() {
+                    open.cred_asker = usize::try_from(i)
+                        .ok()
+                        .and_then(|i| open.users_shown.get(i))
+                        .map(|(at, _)| at.clone());
+                }
+            });
+        }
         user_act(
             i,
             match act {
@@ -699,6 +733,7 @@ fn wire(ui: &SettingsWindow) {
                 UiUserAct::Delete => UserAct::Delete,
                 UiUserAct::OpenReset => UserAct::OpenReset,
                 UiUserAct::OpenAdd => UserAct::OpenAdd,
+                UiUserAct::OpenCredentials => UserAct::OpenCredentials,
             },
         )
     });
@@ -750,11 +785,6 @@ fn wire(ui: &SettingsWindow) {
         dispatch(Some(Ev::ScheduleSetRequested {
             request: schedule_request(ScheduleMode::Off, ""),
         }));
-    });
-    ui.on_cred_press(|i, act| match act {
-        UiCredAct::Open => cred_act(i, CredAct::Open),
-        UiCredAct::Remove => cred_act(i, CredAct::Remove),
-        UiCredAct::SignInLink => cred_act(i, CredAct::SignInLink),
     });
     ui.on_access_press(|i, act| {
         access_act(
@@ -874,11 +904,43 @@ fn cred_act(index: i32, act: CredAct) {
     let event = OPEN.with(|o| {
         let mut o = o.borrow_mut();
         let open = o.as_mut()?;
-        let target = open.cred_shown.get(usize::try_from(index).ok()?)?.0.clone();
         let view = open.model.view();
+        let target = match usize::try_from(index) {
+            Ok(i) => open.cred_shown.get(i)?.0.clone(),
+            // the dialog itself
+            Err(_) => open.cred.dialog(&view)?.0,
+        };
         open.cred.act(&target, act, &view)
     });
     dispatch(event);
+}
+
+/// The "Sessions and tokens" dialog's buttons; closing it by its title bar is its Close.
+fn wire_cred_dialog(d: &SessionsDialog) {
+    d.on_press(|i, act| {
+        cred_act(
+            i,
+            match act {
+                UiCredAct::Open => CredAct::Open,
+                UiCredAct::Remove => CredAct::Remove,
+                UiCredAct::SignInLink => CredAct::SignInLink,
+                UiCredAct::Close => CredAct::Close,
+            },
+        )
+    });
+    d.on_raise_prompt(raise_prompt);
+    // (the window is being rendered when it says so: it is taken up there)
+    d.on_line_focus_lost(|i| CRED_FOCUS_LOST.with(|c| c.set(usize::try_from(i).ok())));
+    d.window().on_close_requested(|| {
+        cred_act(-1, CredAct::Close);
+        slint::CloseRequestResponse::KeepWindowShown
+    });
+    let weak = d.as_weak();
+    d.on_wanted_height_changed(move || {
+        if let Some(d) = weak.upgrade() {
+            locate64_gui::window_fit::follow_height(d.window(), d.get_wanted_height());
+        }
+    });
 }
 
 /// The platform that copies, kept for the whole run: on X11 the clipboard's
@@ -968,10 +1030,10 @@ pub fn deliver_update_event(event: Ev) {
 /// emits. Must run on the UI thread.
 fn dispatch(event: Option<Ev>) {
     let wrote = matches!(event, Some(Ev::ConfigWritten { .. }));
-    let (close, dialog_failed) = OPEN.with(|o| {
+    let (close, dialog_failed, cred_failed) = OPEN.with(|o| {
         let mut o = o.borrow_mut();
         let Some(open) = o.as_mut() else {
-            return (false, false);
+            return (false, false, Vec::new());
         };
         let mut close = false;
         if let Some(event) = event {
@@ -993,6 +1055,15 @@ fn dispatch(event: Option<Ev>) {
         render(open, &view);
         render_wizard(open, &view);
         render_add_server(open, &view);
+        render_cred_dialog(open, &view);
+        // a User chosen on a page that is no longer open (the search window opened another one):
+        // the model forgets them after the borrow, so their dialog does not come back by itself
+        // or block the dialog of another Server
+        let unseen = open.cred.unseen(&view);
+        if !unseen.is_empty() {
+            open.cred.forget_question();
+        }
+        open.cred_close.extend(unseen);
         render_prompt(open, &view);
         for command in open.model.drain_commands() {
             match command {
@@ -1071,11 +1142,18 @@ fn dispatch(event: Option<Ev>) {
                 }
             }
         }
-        (close, std::mem::take(&mut open.add_server_show_failed))
+        (
+            close,
+            std::mem::take(&mut open.add_server_show_failed),
+            std::mem::take(&mut open.cred_close),
+        )
     });
     if dialog_failed {
         // after the borrow of the window: the model closes the dialog it could not show
         dispatch(Some(Ev::AddServerClosed));
+    }
+    for server in cred_failed {
+        dispatch(Some(Ev::AdminCredentialsClosed { server }));
     }
     if wrote {
         // after the borrow of the window: the callback may dispatch to others
@@ -1221,7 +1299,21 @@ fn render(open: &mut Open, view: &model::ViewState) {
         &open.cred_lines,
         cred_shown.iter().map(|(_, l)| cred_line_data(l)).collect(),
     );
+    if open.cred_shown != cred_shown {
+        // its content changed: the dialog follows the height it wants (not while the user resizes)
+        CRED_RESIZE_PENDING.with(|r| r.set(true));
+    }
     open.cred_shown = cred_shown;
+    if open.cred_open {
+        // a line that had the keyboard may be a note now: Close has it, or the nearest line
+        open.cred_dialog.invoke_check_focus();
+        if let Some(lost) = CRED_FOCUS_LOST.with(|c| c.take())
+            && let Some(near) = nearest_action(&open.cred_shown, lost)
+        {
+            open.cred_dialog
+                .invoke_focus_row(format!("creds:{near}").into());
+        }
+    }
     match open.cred.link_dialog(view) {
         Some((target, l)) => {
             let d = &open.link_dialog;
@@ -1235,7 +1327,18 @@ fn render(open: &mut Open, view: &model::ViewState) {
             d.set_note(l.note.into());
             d.set_copy_note(l.copy_note.into());
             if fresh {
-                let _ = d.show();
+                open.link_serial += 1;
+                d.set_opened(open.link_serial);
+                // at the size of its content (not the one it was last left with), and the
+                // keyboard on its Close
+                if let Err(e) = show_fitted(
+                    d.window(),
+                    d.get_wanted_width(),
+                    || d.get_wanted_height(),
+                    || d.show(),
+                ) {
+                    tracing::error!("cannot show the sign-in link dialog: {e}");
+                }
             }
             open.link_shown = Some(target);
         }
@@ -1405,9 +1508,6 @@ fn sync_line_data(l: &SyncLine) -> SyncLineData {
 fn cred_line_data(l: &CredLine) -> CredLineData {
     CredLineData {
         kind: match l.kind {
-            CredKind::Server => UiCredKind::Server,
-            CredKind::User => UiCredKind::User,
-            CredKind::Error => UiCredKind::Error,
             CredKind::Heading => UiCredKind::Heading,
             CredKind::Note => UiCredKind::Note,
             CredKind::Token => UiCredKind::Token,
@@ -1415,11 +1515,6 @@ fn cred_line_data(l: &CredLine) -> CredLineData {
         },
         text: l.text.clone().into(),
         note: l.note.clone().into(),
-        error: l.error.clone().into(),
-        selected: l.selected,
-        busy: l.busy,
-        can_link: l.can_link,
-        open_label: l.open_label.clone().into(),
     }
 }
 
@@ -1434,7 +1529,7 @@ fn user_line_data(l: &UserLine) -> UserLineData {
             UserKind::AddPassword => UiUserKind::AddPassword,
         },
         text: l.text.clone().into(),
-        note: l.note.clone().into(),
+        is_admin: l.is_admin,
         reason: l.reason.clone().into(),
         error: l.error.clone().into(),
         busy: l.busy,
@@ -1741,7 +1836,7 @@ fn render_add_server(open: &mut Open, view: &model::ViewState) {
             open.add_server_step = None;
             // Settings take input again before the keyboard goes back to the asking row (a
             // question that is still up keeps it blocked)
-            open.ui.set_prompt_open(open.prompt_shown.is_some());
+            open.ui.set_prompt_open(settings_blocked(open));
             focus_window(open.ui.window());
             if let Some(key) = open.add_server_asker.take() {
                 open.ui.invoke_focus_row(key.into());
@@ -1776,23 +1871,19 @@ fn render_add_server(open: &mut Open, view: &model::ViewState) {
         // Settings are blocked behind the dialog
         open.ui.set_prompt_open(true);
         // it opens at the size of its step, not at the one it was last left with
-        locate64_gui::window_fit::fit_to_content(d.window(), d.get_wanted_width(), || {
-            d.get_wanted_height()
-        });
-        match d.show() {
-            Ok(()) => {
-                // the same again, in case showing it took the old size back
-                locate64_gui::window_fit::fit_to_content(d.window(), d.get_wanted_width(), || {
-                    d.get_wanted_height()
-                });
-                focus_window(d.window())
-            }
+        match show_fitted(
+            d.window(),
+            d.get_wanted_width(),
+            || d.get_wanted_height(),
+            || d.show(),
+        ) {
+            Ok(()) => {}
             Err(e) => {
                 tracing::error!("cannot show the Add Server dialog: {e}");
                 // nothing is up: Settings are not blocked, and the model is told after the borrow
                 open.add_server_open = false;
                 open.add_server_step = None;
-                open.ui.set_prompt_open(open.prompt_shown.is_some());
+                open.ui.set_prompt_open(settings_blocked(open));
                 open.add_server_show_failed = true;
             }
         }
@@ -1801,6 +1892,84 @@ fn render_add_server(open: &mut Open, view: &model::ViewState) {
         // dialog says so by `wanted-height-changed`), keeping what the user made of the width.
         open.add_server_step = Some(p.step);
         RESIZE_PENDING.with(|r| r.set(true));
+    }
+}
+
+/// A dialog or question is up over the Settings window: it takes neither pointer nor keys until
+/// they all are gone.
+fn settings_blocked(open: &Open) -> bool {
+    open.prompt_shown.is_some() || open.add_server_open || open.cred_open
+}
+
+/// Shows a dialog at the size of its content, not at the one it was last left with, and gives it
+/// the keyboard: fit, show, fit again (showing may take the old size back).
+fn show_fitted(
+    window: &slint::Window,
+    width: f32,
+    height: impl Fn() -> f32,
+    show: impl FnOnce() -> Result<(), slint::PlatformError>,
+) -> Result<(), slint::PlatformError> {
+    locate64_gui::window_fit::fit_to_content(window, width, &height);
+    show()?;
+    locate64_gui::window_fit::fit_to_content(window, width, &height);
+    focus_window(window);
+    Ok(())
+}
+
+/// Shows the "Sessions and tokens" dialog while the model has a User chosen, and hides it after.
+/// When it goes, the keyboard returns to the "more" button that opened it.
+fn render_cred_dialog(open: &mut Open, view: &model::ViewState) {
+    let d = &open.cred_dialog;
+    let data: Option<CredDialogData> = open.cred.dialog(view).map(|(_, data)| data);
+    let Some(data) = data else {
+        if std::mem::take(&mut open.cred_open) {
+            let _ = d.hide();
+            d.set_blocked(false);
+            d.set_lines(slint::ModelRc::default());
+            open.ui.set_prompt_open(settings_blocked(open));
+            focus_window(open.ui.window());
+            if let Some(at) = open.cred_asker.take() {
+                // by the User, not by the row it was on: the list may have changed meanwhile
+                if let Some(i) = open.users_shown.iter().position(|(r, _)| *r == at) {
+                    open.ui.invoke_focus_row(format!("users:{i}").into());
+                }
+            }
+        }
+        return;
+    };
+    d.set_dark(open.ui.get_dark());
+    d.set_heading(data.title.into());
+    d.set_server(data.server.clone().into());
+    d.set_busy(data.busy);
+    d.set_can_link(data.can_link);
+    if d.get_error().as_str() != data.error {
+        CRED_RESIZE_PENDING.with(|r| r.set(true));
+    }
+    d.set_error(data.error.into());
+    d.set_lines(open.cred_lines.clone().into());
+    if !open.cred_open {
+        open.cred_open = true;
+        CRED_RESIZE_PENDING.with(|r| r.set(false));
+        open.cred_serial += 1;
+        d.set_opened(open.cred_serial);
+        // Settings are blocked behind the dialog
+        open.ui.set_prompt_open(true);
+        // it opens at the size of its content, not at the one it was last left with
+        match show_fitted(
+            d.window(),
+            d.get_wanted_width(),
+            || d.get_wanted_height(),
+            || d.show(),
+        ) {
+            Ok(()) => {}
+            Err(e) => {
+                tracing::error!("cannot show the Sessions and tokens dialog: {e}");
+                // nothing is up: Settings are not blocked, and the model is told after the borrow
+                open.cred_open = false;
+                open.ui.set_prompt_open(settings_blocked(open));
+                open.cred_close.push(data.server);
+            }
+        }
     }
 }
 
@@ -1977,6 +2146,10 @@ fn render_prompt(open: &mut Open, view: &model::ViewState) {
                 locate64_gui::window_fit::fit_to_content(d.window(), d.get_wanted_width(), || {
                     d.get_wanted_height()
                 });
+                // The first fit may have used the one change the window follows (the texts
+                // are measured at the width of a window that was never laid out): the first
+                // layout after showing still says what height the content needs.
+                PROMPT_RESIZE_PENDING.with(|r| r.set(true));
                 shown
             } else {
                 Ok(())
@@ -2008,8 +2181,11 @@ fn render_prompt(open: &mut Open, view: &model::ViewState) {
     }
     // the Settings window is blocked behind a question and behind the Add Server dialog; the
     // dialog is blocked behind a question
-    open.ui.set_prompt_open(up || open.add_server_open);
+    // (`prompt_shown` is not yet what is up now: `up` is)
+    open.ui
+        .set_prompt_open(up || open.add_server_open || open.cred_open);
     open.add_server.set_blocked(up);
+    open.cred_dialog.set_blocked(up);
     if up {
         if asker.is_some() || open.prompt_shown.is_none() {
             open.prompt_asker = asker;
@@ -2034,6 +2210,32 @@ fn give_back_the_keyboard(open: &mut Open, view: &model::ViewState) {
         open.add_server_serial += 1;
         open.add_server.set_opened(open.add_server_serial);
         focus_window(open.add_server.window());
+        return;
+    }
+    // The "Sessions and tokens" dialog is still up (a Revoke or End question came from it): the
+    // keyboard goes back to the button that asked, in that dialog.
+    if open.cred_open {
+        open.prompt_answered = false;
+        let asker = open.prompt_asker.take();
+        focus_window(open.cred_dialog.window());
+        match asker.filter(|a| a.list == "creds") {
+            Some(a) => {
+                // only a line with a button takes it, the nearest one if this one changed
+                if let Some(at) = a.within(open.cred_shown.len())
+                    && let Some(near) = nearest_action(&open.cred_shown, at.line)
+                {
+                    open.cred_dialog
+                        .invoke_focus_row(format!("creds:{near}").into());
+                } else {
+                    open.cred_serial += 1;
+                    open.cred_dialog.set_opened(open.cred_serial);
+                }
+            }
+            None => {
+                open.cred_serial += 1;
+                open.cred_dialog.set_opened(open.cred_serial);
+            }
+        }
         return;
     }
     // Only an answer brings the window forward: a question that ended by itself (the Update it
@@ -2104,8 +2306,13 @@ fn focus_window(window: &slint::Window) {
 }
 
 thread_local! {
+    /// The "Sessions and tokens" dialog says (while it is rendered, so with `OPEN` borrowed) that
+    /// the keyboard was on this line and the line is no longer one with a button.
+    static CRED_FOCUS_LOST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// A question's content changed: its next preferred height is the window's.
     static PROMPT_RESIZE_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The "Sessions and tokens" dialog's content changed: its next wanted height is the window's.
+    static CRED_RESIZE_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The Add Server dialog changed its step: its next preferred height is the window's.
     static RESIZE_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -2120,6 +2327,7 @@ fn raise_prompt() {
             Some(p) if p.alt.is_some() => open.choice_dialog.window(),
             Some(_) => open.prompt_dialog.window(),
             None if open.add_server_open => open.add_server.window(),
+            None if open.cred_open => open.cred_dialog.window(),
             None => return,
         };
         let _ = window.show();

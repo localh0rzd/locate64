@@ -454,7 +454,7 @@ fn the_transform_choices_and_the_delete_question_have_english_text() {
 
 #[test]
 fn user_markers_and_the_delete_question_have_english_text() {
-    use locate64_gui::format::{user_delete_prompt, user_detail};
+    use locate64_gui::format::user_delete_prompt;
     for id in [
         "settings-admin-error-name-empty",
         "settings-admin-error-password-empty",
@@ -469,10 +469,6 @@ fn user_markers_and_the_delete_question_have_english_text() {
             "{id}"
         );
     }
-    assert_eq!(user_detail(true, false), "Admin");
-    assert_eq!(user_detail(false, true), "disabled");
-    assert_eq!(user_detail(true, true), "Admin, disabled");
-    assert_eq!(user_detail(false, false), "");
     assert!(user_delete_prompt("bob").contains("bob"));
 }
 

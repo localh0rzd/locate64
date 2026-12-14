@@ -16,12 +16,13 @@ export enum AdminKind { server, global-header, global-pattern, global-tools, dat
 export enum UserKind { server, user, delete-confirm, reset, add-name, add-password }
 
 // What a button of a Users line asks for.
-export enum UserAct { refresh, delete, open-reset, open-add }
+export enum UserAct { refresh, delete, open-reset, open-add, open-credentials }
 
 export struct UserLineData {
     kind: UserKind,
     text: string,
-    note: string,
+    // the Admin badge
+    is-admin: bool,
     reason: string,
     error: string,
     busy: bool,
@@ -33,12 +34,11 @@ export struct UserLineData {
     can-reset: bool,
 }
 
-// Which controls a line of the Server administration tokens, sessions and
-// sign-in links part has (see settings_credentials_rows.rs).
-export enum CredKind { server, user, error, heading, note, token, session }
+// Which lines the "Sessions and tokens" dialog has (see settings_credentials_rows.rs).
+export enum CredKind { heading, note, token, session }
 
-// What a button of such a line asks for.
-export enum CredAct { open, remove, sign-in-link }
+// What a button of that dialog asks for.
+export enum CredAct { open, remove, sign-in-link, close }
 
 // Which controls a line of a Server's sync options has (see
 // settings_sync_rows.rs).
@@ -85,11 +85,6 @@ export struct CredLineData {
     kind: CredKind,
     text: string,
     note: string,
-    error: string,
-    selected: bool,
-    busy: bool,
-    can-link: bool,
-    open-label: string,
 }
 
 // Which controls a line of the Server administration Access rules part has
@@ -278,6 +273,31 @@ component ListRow inherits Panel {
         padding-bottom: Spacing.s;
         spacing: Spacing.xs;
         @children
+    }
+}
+
+// A small label beside a name (a User's "Admin", "Disabled").
+component Badge inherits VerticalLayout {
+    in property <string> text;
+    in property <bool> warn;
+    // centred on the name beside it, whatever the height of the row
+    alignment: center;
+    min-width: tag.width;
+    tag := Rectangle {
+        height: 20px;
+        width: label.preferred-width + 2 * Spacing.s;
+        border-radius: 4px;
+        background: root.warn ? Pal.panel2 : Pal.accent-weak;
+        border-width: root.warn ? 1px : 0px;
+        border-color: Pal.warn;
+        label := Text {
+            text: root.text;
+            font-size: Type.caption;
+            font-weight: Type.strong-weight;
+            color: root.warn ? Pal.warn : Pal.accent;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
     }
 }
 
@@ -533,25 +553,183 @@ export component SignInLinkDialog inherits Window {
     init => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     changed dark => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     preferred-width: 420px;
+    // Never less than the buttons need; the height is the content's at that width.
+    out property <length> wanted-width: max(root.preferred-width, root.min-width);
+    out property <length> wanted-height: 2 * Spacing.l + content.preferred-height;
+    // One more on each fresh showing: the keyboard goes to Close.
+    in property <int> opened;
     in property <string> prompt;
     in property <string> url;
     in property <string> note;
     in property <string> copy-note;
     callback copy();
     callback dismiss();
-    VerticalLayout {
-        padding: Spacing.l;
-        spacing: Spacing.s;
-        Text { text: root.prompt; font-weight: Type.strong-weight; wrap: word-wrap; }
-        Text { text: root.url; wrap: word-wrap; }
-        Text { text: root.note; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
-        HorizontalLayout {
-            spacing: Spacing.s;
-            Button { text: "Copy"; clicked => { root.copy(); } }
-            Button { text: "Close"; primary: true; clicked => { root.dismiss(); } }
+    changed opened => { close-button.focus(); }
+    FocusScope {
+        init => { close-button.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.dismiss();
+                return accept;
+            }
+            reject
         }
-        // Its own line, always laid out, so Copy and Close never move when it appears.
-        Text { text: root.copy-note; font-size: Type.caption; color: Pal.muted; }
+        content := VerticalLayout {
+            padding: Spacing.l;
+            spacing: Spacing.s;
+            alignment: start;
+            Text { text: root.prompt; font-weight: Type.strong-weight; wrap: word-wrap; }
+            Text { text: root.url; wrap: word-wrap; }
+            Text { text: root.note; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
+            HorizontalLayout {
+                vertical-stretch: 0;
+                spacing: Spacing.s;
+                alignment: start;
+                Button { text: "Copy"; clicked => { root.copy(); } }
+                close-button := Button { text: "Close"; primary: true; clicked => { root.dismiss(); } }
+            }
+            // Its own line, always laid out, so Copy and Close never move when it appears.
+            Text { text: root.copy-note; font-size: Type.caption; color: Pal.muted; min-height: Type.caption * 1.4; }
+        }
+    }
+}
+
+// One User's tokens and sessions, opened from the User's "more" menu: a window that blocks the
+// Settings window while it is up, shown while the model has a User chosen. The lists scroll when they are long.
+export component SessionsDialog inherits Window {
+    icon: @image-url("../../../packaging/linux/locate64.svg");
+    default-font-size: Type.body;
+    title: "Sessions and tokens";
+    background: Pal.window;
+    in property <bool> dark;
+    init => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    changed dark => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    preferred-width: 480px;
+    out property <length> smallest-width: root.min-width;
+    out property <length> smallest-height: root.min-height;
+    // Never less than the buttons need: a window set narrower cuts them off.
+    out property <length> wanted-width: max(root.preferred-width, root.min-width);
+    // The content's height, up to a maximum; the lists scroll beyond it.
+    out property <length> tallest: 560px;
+    out property <length> wanted-height: min(root.tallest, 2 * Spacing.l + header.preferred-height + 2 * Spacing.s + items.preferred-height + footer.preferred-height);
+    callback wanted-height-changed();
+    changed wanted-height => { root.wanted-height-changed(); }
+    // One more on each fresh showing: the keyboard goes to Close.
+    in property <int> opened;
+    in property <string> heading;
+    in property <string> server;
+    in property <bool> busy;
+    in property <bool> can-link;
+    in property <string> error;
+    in property <[CredLineData]> lines;
+    // A question (Revoke, End) is up over this dialog: it takes neither pointer nor keys.
+    in property <bool> blocked;
+    callback raise-prompt();
+    callback press(int, CredAct);
+    // The keyboard goes to the button with this `focus-key` ("creds:3"); see `RowFocus`.
+    public function focus-row(key: string) {
+        RowFocus.key = key;
+        RowFocus.serial += 1;
+    }
+    changed opened => { close-button.focus(); }
+    // The line whose button has the keyboard (-1: none). A button that is destroyed with its line
+    // cannot say it lost the keyboard, so a new list checks whether this line is still one.
+    property <int> focused-line: -1;
+    // The keyboard was on a line that is no longer a token or session: it went to Close (so Esc
+    // still works), and the window may give it to the nearest line instead.
+    callback line-focus-lost(int);
+    // The window calls it after it changed the lines in place.
+    public function check-focus() {
+        if root.focused-line >= 0 {
+            if root.focused-line >= root.lines.length || (root.lines[root.focused-line].kind != CredKind.token && root.lines[root.focused-line].kind != CredKind.session) {
+                close-button.focus();
+                root.line-focus-lost(root.focused-line);
+                root.focused-line = -1;
+            }
+        }
+    }
+    changed lines => { root.check-focus(); }
+    scope := FocusScope {
+        init => { close-button.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.press(-1, CredAct.close);
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            padding: Spacing.l;
+            spacing: Spacing.s;
+            header := VerticalLayout {
+                vertical-stretch: 0;
+                spacing: Spacing.xs;
+                Text { text: root.heading; font-weight: Type.strong-weight; wrap: word-wrap; }
+                Text { text: root.server; font-size: Type.caption; color: Pal.muted; overflow: elide; }
+                // always laid out, so the lists do not move when it fills
+                Text {
+                    text: root.error != "" ? root.error : root.busy ? "Loading\u{2026}" : "";
+                    color: root.error != "" ? Pal.error : Pal.muted;
+                    font-size: root.error != "" ? Type.body : Type.caption;
+                    wrap: word-wrap;
+                    min-height: Type.body * 1.4;
+                }
+            }
+            list := ScrollView {
+                vertical-stretch: 1;
+                min-height: 96px;
+                HorizontalLayout {
+                  items := VerticalLayout {
+                    spacing: Spacing.xs;
+                    for line[i] in root.lines : VerticalLayout {
+                        spacing: Spacing.xs;
+                        padding-top: line.kind == CredKind.heading ? Spacing.s : 0px;
+                        if line.kind == CredKind.heading : Text { text: line.text; font-size: Type.caption; color: Pal.muted; }
+                        if line.kind == CredKind.note : Text { text: line.text; font-size: Type.caption; color: Pal.muted; }
+                        if line.kind == CredKind.token || line.kind == CredKind.session : ListRow {
+                            HorizontalLayout {
+                                spacing: Spacing.s;
+                                Text { text: line.text; vertical-alignment: center; overflow: elide; }
+                                Text { text: line.note; font-size: Type.caption; color: Pal.muted; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                                FocusButton {
+                                    text: line.kind == CredKind.token ? "Revoke" : "End";
+                                    focus-key: "creds:" + i;
+                                    changed has-focus => {
+                                        if self.has-focus { root.focused-line = i; }
+                                        else if root.focused-line == i { root.focused-line = -1; }
+                                    }
+                                    accessible-label: (line.kind == CredKind.token ? "Revoke token " : "End ") + line.text;
+                                    clicked => { root.press(i, CredAct.remove); }
+                                }
+                            }
+                        }
+                    }
+                  }
+                  // a gutter for the scroll bar when the list scrolls, so it is not drawn over the
+                  // rows' right border
+                  Rectangle { width: items.preferred-height > list.visible-height ? 14px : 0px; }
+                }
+            }
+            footer := HorizontalLayout {
+                vertical-stretch: 0;
+                spacing: Spacing.s;
+                Button { text: "Refresh"; enabled: !root.busy; clicked => { root.press(-1, CredAct.open); } }
+                if root.can-link : Button { text: "Sign-in link"; clicked => { root.press(-1, CredAct.sign-in-link); } }
+                Rectangle { horizontal-stretch: 1; }
+                close-button := Button { text: "Close"; primary: true; clicked => { root.press(-1, CredAct.close); } }
+            }
+        }
+    }
+    // While a question is up over the dialog it takes neither pointer nor keyboard input: a click
+    // brings the question forward.
+    if root.blocked : FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => { accept }
+        key-released(event) => { accept }
+        TouchArea {
+            clicked => { root.raise-prompt(); }
+            scroll-event(event) => { accept }
+        }
     }
 }
 
@@ -1179,7 +1357,6 @@ export component SettingsWindow inherits Window {
     in property <[AdminLineData]> admin-lines;
     in property <[UserLineData]> user-lines;
     in property <[AccessLineData]> access-lines;
-    in property <[CredLineData]> cred-lines;
     in property <[SyncLineData]> sync-lines;
     in property <[WebLinkLineData]> web-link-lines;
     // the category list, and which sections the open category shows (settings_page.rs)
@@ -1257,7 +1434,6 @@ export component SettingsWindow inherits Window {
     callback admin-selected(int, int);
     callback user-press(int, UserAct);
     callback user-toggled(int, bool);
-    callback cred-press(int, CredAct);
     callback sync-press(int, SyncAct, bool);
     callback category-chosen(int);
     callback web-link-press(int, WebLinkAct);
@@ -2046,8 +2222,10 @@ export component SettingsWindow inherits Window {
                     if line.kind == UserKind.user : ListRow {
                         HorizontalLayout {
                             spacing: Spacing.s;
-                            Text { text: line.text; font-weight: Type.strong-weight; vertical-alignment: center; }
-                            Text { text: line.note; font-size: Type.caption; color: Pal.muted; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                            Text { text: line.text; font-weight: Type.strong-weight; vertical-alignment: center; overflow: elide; }
+                            if line.is-admin : Badge { text: "Admin"; }
+                            if line.disabled : Badge { text: "Disabled"; warn: true; }
+                            Rectangle { horizontal-stretch: 1; }
                             MoreSlot {
                                 MoreButton {
                                     width: parent.width;
@@ -2065,51 +2243,13 @@ export component SettingsWindow inherits Window {
                                             enabled: line.can-disable;
                                             activated => { root.user-toggled(i, !line.disabled); }
                                         }
+                                        MenuItem { title: "Sessions and tokens\u{2026}"; activated => { root.user-press(i, UserAct.open-credentials); } }
                                         if line.show-delete : MenuItem { title: "Delete\u{2026}"; enabled: line.can-delete; activated => { root.user-press(i, UserAct.delete); } }
                                     }
                                 }
                             }
                         }
                         if line.reason != "" : Text { text: line.reason; font-size: Type.caption; color: Pal.warn; wrap: word-wrap; }
-                    }
-                }
-            }
-            if root.cred-lines.length > 0 : VerticalLayout {
-                spacing: Spacing.s;
-                SectionHeader { text: "Tokens and sessions"; }
-                for line[i] in root.cred-lines : VerticalLayout {
-                    spacing: Spacing.xs;
-                    if line.kind == CredKind.server : Text { text: line.text; font-weight: Type.strong-weight; overflow: elide; }
-                    if line.kind == CredKind.user : ListRow {
-                        HorizontalLayout {
-                            spacing: Spacing.s;
-                            Text { text: line.text; font-weight: Type.strong-weight; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                            if line.busy : Text { text: "Loading\u{2026}"; vertical-alignment: center; font-size: Type.caption; color: Pal.muted; }
-                            Button { text: line.open-label; enabled: !line.busy; clicked => { root.cred-press(i, CredAct.open); } }
-                            if line.can-link : MoreSlot {
-                                MoreButton {
-                                    width: parent.width;
-                                    height: parent.height;
-                                    about: line.text;
-                                    clicked => { cred-menu.show({ x: 0px, y: self.height + Spacing.xs }); }
-                                }
-                                cred-menu := ContextMenuArea {
-                                    enabled: false;
-                                    Menu { MenuItem { title: "Sign-in link"; activated => { root.cred-press(i, CredAct.sign-in-link); } } }
-                                }
-                            }
-                        }
-                    }
-                    if line.kind == CredKind.error : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
-                    if line.kind == CredKind.heading : Text { text: line.text; font-size: Type.caption; color: Pal.muted; }
-                    if line.kind == CredKind.note : Text { text: line.text; font-size: Type.caption; color: Pal.muted; }
-                    if line.kind == CredKind.token || line.kind == CredKind.session : ListRow {
-                        HorizontalLayout {
-                            spacing: Spacing.s;
-                            Text { text: line.text; vertical-alignment: center; overflow: elide; }
-                            Text { text: line.note; font-size: Type.caption; color: Pal.muted; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                            FocusButton { text: line.kind == CredKind.token ? "Revoke" : "End"; focus-key: "creds:" + i; clicked => { root.cred-press(i, CredAct.remove); } }
-                        }
                     }
                 }
             }

@@ -15,6 +15,7 @@
 - [ ] A Database marked "Keep a Synced index" while the window is open gets "Sync now" in its "…" menu at once, and loses it when unmarked; today only after a restart (the mark is read into the Source once, at start, `server.rs` `marked_for_sync`). Test at the model and the host
 - [ ] Settings, General (History limit, thumbnail limits): a field being edited whose value changed in the config file is marked and offers "Use the file's value" / "Keep mine", as the Database fields do (08's spec says "a field"). Today the outside change is silently overwritten by Return
 - [ ] Settings at 640×420: the two buttons of the "Changed in the file to…" row are stretched to the height of the wrapped text; they keep their natural height (below the text when it is narrow). The error strip above the page gets the normal padding to the window's edge
+- [ ] The sign-in link dialog opens with about 60 px of empty space below its buttons (543×252 for a link that wraps once); it opens at its content's height, as the questions do
 
 ## Comments
 

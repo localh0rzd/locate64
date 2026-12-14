@@ -1,5 +1,5 @@
-//! The Admin → tokens, sessions and sign-in links part of the Settings
-//! window as flat lines (one list for every administered Server), and what
+//! The "Sessions and tokens" dialog of one User (opened from the User's "⋯" menu) as flat lines,
+//! the sign-in link's dialog, and what
 //! each control on them does: a model event, or a copy of the sign-in link to
 //! the clipboard. The window decides nothing: which tokens and sessions
 //! exist, whether a link may be made, and every error come from the model's
@@ -8,40 +8,36 @@
 
 use crate::format::{
     CREDENTIALS_COPIED, CREDENTIALS_NO_SESSIONS, CREDENTIALS_NO_TOKENS,
-    CREDENTIALS_SESSIONS_HEADING, CREDENTIALS_TOKENS_HEADING, credentials_open_label, message_text,
-    session_expires_text, session_title, sign_in_link_expiry_text, sign_in_link_title,
-    token_created_text,
+    CREDENTIALS_SESSIONS_HEADING, CREDENTIALS_TOKENS_HEADING, credentials_dialog_title,
+    message_text, session_expires_text, session_title, sign_in_link_expiry_text,
+    sign_in_link_title, token_created_text,
 };
 use crate::settings_admin_rows::server_of;
+use crate::settings_page::server_section_shown;
 use locate64_core::search_window::Message;
-use locate64_core::settings_window::{SettingsWindowEvent as Ev, ViewState};
+use locate64_core::settings_window::{
+    AdminServerView, SettingsSection, SettingsWindowEvent as Ev, ViewState,
+};
 use std::collections::BTreeMap;
 
 /// What a line shows. The numbers are the `kind` the Slint list switches on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CredKind {
-    /// A Server's title.
-    Server = 0,
-    /// A User: name, "Tokens and sessions" (Refresh) and "Sign-in link".
-    User = 1,
-    /// The last failure or refusal.
-    Error = 2,
     /// "API tokens" or "Sessions".
-    Heading = 3,
+    Heading = 0,
     /// "No API tokens." or "No sessions.".
-    Note = 4,
+    Note = 1,
     /// A token with its Revoke button.
-    Token = 5,
+    Token = 2,
     /// A session with its End button.
-    Session = 6,
+    Session = 3,
 }
 
-/// What a line, or the sign-in link's dialog (`Link`), stands for.
+/// What a line, or the dialogs (`Dialog`, `Link`), stands for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CredRow {
-    Server,
-    User(String),
-    Error,
+    /// The dialog of one User's tokens and sessions.
+    Dialog,
     Tokens,
     Sessions,
     NoTokens,
@@ -51,7 +47,7 @@ pub enum CredRow {
     Link,
 }
 
-/// A line (or the dialog) and the Server it belongs to.
+/// A line (or a dialog) and the Server it belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredRef {
     pub server: String,
@@ -62,24 +58,37 @@ pub struct CredRef {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredLine {
     pub kind: CredKind,
-    /// The Server's URL, the User's name, the token's name, "Session 3", a
-    /// heading or note.
+    /// The token's name, "Session 3", a heading or note.
     pub text: String,
     /// A date.
     pub note: String,
-    /// The Error line's text.
-    pub error: String,
-    /// On a User line: their tokens and sessions are the ones shown (the
-    /// control is then the Refresh), and are being listed when `busy`.
-    pub selected: bool,
-    pub busy: bool,
-    /// On a User line: the Sign-in link button is offered (not for the Admin).
-    pub can_link: bool,
-    /// The label of a User line's first button.
-    pub open_label: String,
     /// On a Token or Session line: its Revoke or End was pressed and the
     /// question is up.
     pub asking: bool,
+}
+
+/// What the "Sessions and tokens" dialog shows around its lines.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredDialogData {
+    /// "Sessions and tokens: ann".
+    pub title: String,
+    /// The Server the User is on.
+    pub server: String,
+    /// The lists are being fetched.
+    pub busy: bool,
+    /// The "Sign-in link" button is offered (not for the Admin).
+    pub can_link: bool,
+    /// The last failure or refusal; empty when there is none.
+    pub error: String,
+}
+
+/// The first Server with a User chosen whose Users are on the open page, and that User.
+fn shown(view: &ViewState) -> Option<(&AdminServerView, &String)> {
+    view.admin
+        .iter()
+        .flat_map(|a| &a.servers)
+        .filter(|s| server_section_shown(view, SettingsSection::Admin, &s.server))
+        .find_map(|s| s.credentials.user.as_ref().map(|u| (s, u)))
 }
 
 fn is_asking(asking: &Option<CredRef>, server: &str, row: &CredRow) -> bool {
@@ -93,11 +102,6 @@ fn line(kind: CredKind) -> CredLine {
         kind,
         text: String::new(),
         note: String::new(),
-        error: String::new(),
-        selected: false,
-        busy: false,
-        can_link: false,
-        open_label: String::new(),
         asking: false,
     }
 }
@@ -105,8 +109,10 @@ fn line(kind: CredKind) -> CredLine {
 /// What a control does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CredAct {
-    /// A User's "Tokens and sessions" (or its Refresh).
+    /// The dialog's Refresh.
     Open,
+    /// The dialog was closed.
+    Close,
     /// A token's Revoke, or a session's End: asks first.
     Remove,
     /// The question of a Revoke or End was answered yes.
@@ -148,12 +154,34 @@ pub struct CredentialsUi {
 }
 
 impl CredentialsUi {
-    /// The lines of every administered Server, in display order. The
+    /// The dialog of the first administered Server that has a User chosen and whose Users
+    /// are on the open page, and what it acts on. A User chosen on a Server whose page is
+    /// not open is not shown (see [`Self::unseen`]).
+    pub fn dialog(&self, view: &ViewState) -> Option<(CredRef, CredDialogData)> {
+        let (s, user) = shown(view)?;
+        let c = &s.credentials;
+        let is_admin = s.users.iter().any(|u| u.name == *user && u.is_admin);
+        Some((
+            CredRef {
+                server: s.server.clone(),
+                row: CredRow::Dialog,
+            },
+            CredDialogData {
+                title: credentials_dialog_title(user),
+                server: s.server.clone(),
+                busy: c.loading,
+                can_link: !is_admin,
+                error: c.error.as_ref().map(message_text).unwrap_or_default(),
+            },
+        ))
+    }
+
+    /// The lines of the dialog (see [`Self::dialog`]): both lists of the chosen User. The
     /// sign-in link is not one of them: see [`Self::link_dialog`].
     pub fn lines(&mut self, view: &ViewState) -> Vec<(CredRef, CredLine)> {
         let asking = self.asking.clone();
         let mut out = Vec::new();
-        for s in view.admin.iter().flat_map(|a| &a.servers) {
+        if let Some((s, _)) = shown(view) {
             let mut push = |row: CredRow, l: CredLine| {
                 out.push((
                     CredRef {
@@ -164,104 +192,60 @@ impl CredentialsUi {
                 ))
             };
             let c = &s.credentials;
+            let settled = !c.loading && c.error.is_none();
             push(
-                CredRow::Server,
+                CredRow::Tokens,
                 CredLine {
-                    text: s.server.clone(),
-                    ..line(CredKind::Server)
+                    text: CREDENTIALS_TOKENS_HEADING.into(),
+                    ..line(CredKind::Heading)
                 },
             );
-            if c.user.is_none()
-                && let Some(error) = &c.error
-            {
+            if c.tokens.is_empty() && settled {
                 push(
-                    CredRow::Error,
+                    CredRow::NoTokens,
                     CredLine {
-                        error: message_text(error),
-                        ..line(CredKind::Error)
+                        text: CREDENTIALS_NO_TOKENS.into(),
+                        ..line(CredKind::Note)
                     },
                 );
             }
-            for u in &s.users {
-                let selected = c.user.as_deref() == Some(u.name.as_str());
+            for t in &c.tokens {
                 push(
-                    CredRow::User(u.name.clone()),
+                    CredRow::Token(t.id),
                     CredLine {
-                        text: u.name.clone(),
-                        selected,
-                        busy: selected && c.loading,
-                        can_link: !u.is_admin,
-                        open_label: credentials_open_label(selected).into(),
-                        ..line(CredKind::User)
+                        text: t.name.clone(),
+                        note: token_created_text(t.created),
+                        asking: is_asking(&asking, &s.server, &CredRow::Token(t.id)),
+                        ..line(CredKind::Token)
                     },
                 );
-                if !selected {
-                    continue;
-                }
-                if let Some(error) = &c.error {
-                    push(
-                        CredRow::Error,
-                        CredLine {
-                            error: message_text(error),
-                            ..line(CredKind::Error)
-                        },
-                    );
-                }
-                let settled = !c.loading && c.error.is_none();
+            }
+            push(
+                CredRow::Sessions,
+                CredLine {
+                    text: CREDENTIALS_SESSIONS_HEADING.into(),
+                    ..line(CredKind::Heading)
+                },
+            );
+            if c.sessions.is_empty() && settled {
                 push(
-                    CredRow::Tokens,
+                    CredRow::NoSessions,
                     CredLine {
-                        text: CREDENTIALS_TOKENS_HEADING.into(),
-                        ..line(CredKind::Heading)
+                        text: CREDENTIALS_NO_SESSIONS.into(),
+                        ..line(CredKind::Note)
                     },
                 );
-                if c.tokens.is_empty() && settled {
-                    push(
-                        CredRow::NoTokens,
-                        CredLine {
-                            text: CREDENTIALS_NO_TOKENS.into(),
-                            ..line(CredKind::Note)
-                        },
-                    );
-                }
-                for t in &c.tokens {
-                    push(
-                        CredRow::Token(t.id),
-                        CredLine {
-                            text: t.name.clone(),
-                            note: token_created_text(t.created),
-                            asking: is_asking(&asking, &s.server, &CredRow::Token(t.id)),
-                            ..line(CredKind::Token)
-                        },
-                    );
-                }
+            }
+            for x in &c.sessions {
                 push(
-                    CredRow::Sessions,
+                    CredRow::Session(x.id),
                     CredLine {
-                        text: CREDENTIALS_SESSIONS_HEADING.into(),
-                        ..line(CredKind::Heading)
+                        text: session_title(x.id),
+                        note: session_expires_text(x.expires),
+                        asking: is_asking(&asking, &s.server, &CredRow::Session(x.id)),
+                        ..line(CredKind::Session)
                     },
                 );
-                if c.sessions.is_empty() && settled {
-                    push(
-                        CredRow::NoSessions,
-                        CredLine {
-                            text: CREDENTIALS_NO_SESSIONS.into(),
-                            ..line(CredKind::Note)
-                        },
-                    );
-                }
-                for x in &c.sessions {
-                    push(
-                        CredRow::Session(x.id),
-                        CredLine {
-                            text: session_title(x.id),
-                            note: session_expires_text(x.expires),
-                            asking: is_asking(&asking, &s.server, &CredRow::Session(x.id)),
-                            ..line(CredKind::Session)
-                        },
-                    );
-                }
             }
         }
         // a question about a line that is gone is over
@@ -271,6 +255,24 @@ impl CredentialsUi {
             self.asking = None;
         }
         out
+    }
+
+    /// The Servers with a User chosen whose Users are not on the open page: their dialogs
+    /// cannot be shown, so they are to be closed (the dialog of a Server that is not in view
+    /// must neither come back by itself nor block another's).
+    pub fn unseen(&self, view: &ViewState) -> Vec<String> {
+        view.admin
+            .iter()
+            .flat_map(|a| &a.servers)
+            .filter(|s| s.credentials.user.is_some())
+            .filter(|s| !server_section_shown(view, SettingsSection::Admin, &s.server))
+            .map(|s| s.server.clone())
+            .collect()
+    }
+
+    /// The question of a Revoke or End is over (its dialog is being closed for another reason).
+    pub fn forget_question(&mut self) {
+        self.asking = None;
     }
 
     /// The sign-in link to show in its own dialog window (the first Server's
@@ -314,14 +316,18 @@ impl CredentialsUi {
         let server = target.server.clone();
         let chosen = || server_of(view, &target.server).and_then(|s| s.credentials.user.clone());
         match (&target.row, act) {
-            (CredRow::User(user), CredAct::Open) => Some(Ev::AdminCredentialsRequested {
+            (CredRow::Dialog, CredAct::Open) => Some(Ev::AdminCredentialsRequested {
                 server,
-                user: user.clone(),
+                user: chosen()?,
             }),
-            (CredRow::User(user), CredAct::SignInLink) => Some(Ev::AdminSignInLinkRequested {
+            (CredRow::Dialog, CredAct::SignInLink) => Some(Ev::AdminSignInLinkRequested {
                 server,
-                user: user.clone(),
+                user: chosen()?,
             }),
+            (CredRow::Dialog, CredAct::Close) => {
+                self.asking = None;
+                Some(Ev::AdminCredentialsClosed { server })
+            }
             (CredRow::Token(_) | CredRow::Session(_), CredAct::Remove) => {
                 self.asking = Some(target.clone());
                 None
@@ -377,4 +383,19 @@ impl CredentialsUi {
             },
         );
     }
+}
+
+/// The line with a Revoke or End button nearest to `at` (the one before wins a tie), or `None`
+/// when no line has one: the keyboard then belongs to Close. A heading or a note never takes it.
+pub fn nearest_action(lines: &[(CredRef, CredLine)], at: usize) -> Option<usize> {
+    let has = |i: usize| {
+        lines
+            .get(i)
+            .is_some_and(|(_, l)| matches!(l.kind, CredKind::Token | CredKind::Session))
+    };
+    let at = at.min(lines.len().saturating_sub(1));
+    (0..lines.len())
+        .flat_map(|d| [at.checked_sub(d), Some(at + d)])
+        .flatten()
+        .find(|&i| has(i))
 }
