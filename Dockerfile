@@ -117,6 +117,8 @@ FROM rust:1.100.0-bookworm AS build-gui
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+# The window icon, which ui/*.slint embeds at compile time.
+COPY packaging/linux/locate64.svg ./packaging/linux/locate64.svg
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,id=locate64-target-gnu,target=/src/target \
     cargo build --release --locked -p locate64-gui \
