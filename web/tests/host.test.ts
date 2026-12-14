@@ -484,7 +484,7 @@ describe("Host robustness", () => {
   });
 
   describe("config_changed", () => {
-    function listing(names: string[], guest = false) {
+    function listing(names: string[], guest = false, extra: Partial<HostDeps> = {}, content: (name: string) => boolean = () => true) {
       const listeners = new Map<string, (e: { data: string }) => void>();
       const urls: string[] = [];
       const onServerEvent = vi.fn();
@@ -492,10 +492,11 @@ describe("Host robustness", () => {
         onServerEvent,
         fetch: (async (url: string) => {
           urls.push(url);
-          const body = url.endsWith("api/v1/databases") ? names.map((name) => ({ name, content: true })) : [];
+          const body = url.endsWith("api/v1/databases") ? names.map((name) => ({ name, content: content(name) })) : [];
           return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
         }) as unknown as typeof fetch,
         eventSource: () => ({ addEventListener: (n, l) => void listeners.set(n, l), close: () => {} }),
+        ...extra,
       });
       t.host.start({ admin: false, guest });
       return { t, listeners, urls, onServerEvent };
@@ -517,6 +518,25 @@ describe("Host robustness", () => {
           ],
         },
       });
+    });
+
+    it("tells the model about a Database the window did not open with, and counts its content Permission", async () => {
+      const { t, listeners } = listing(["media", "photos"], false, { databases: ["media"], contentPermission: false }, (name) => name === "photos");
+      await flush();
+      expect(t.model.events).not.toContainEqual({ ContentPermissionChanged: true });
+      listeners.get("config_changed")!({ data: JSON.stringify({ part: "databases", database: "photos" }) });
+      await flush();
+      expect(t.model.events).toContainEqual({
+        ServerDatabasesChanged: {
+          server: serverKey(BASE),
+          guest: false,
+          databases: [
+            { id: "media", display_name: "media" },
+            { id: "photos", display_name: "photos" },
+          ],
+        },
+      });
+      expect(t.model.events).toContainEqual({ ContentPermissionChanged: true });
     });
 
     it("says the list is the Guest's when the window is", async () => {

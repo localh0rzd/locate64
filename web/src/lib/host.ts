@@ -26,7 +26,7 @@ export interface HostDeps {
   clipboard: { copy(text: string): Promise<boolean> };
   /** The `content_permission` the model was built with (default: held); changes are sent to it when the Databases list says so. */
   contentPermission?: boolean;
-  /** The Databases the window has as Sources; a grant elsewhere in the list does not count. Unset: every listed Database. */
+  /** The Databases the window opens with as Sources; a grant elsewhere in the list does not count. Unset: every listed Database. */
   databases?: string[];
   /** The Server's Public URL (`null`: unset), where Hit links point; unset or absent: the browser's address with the base path. */
   publicUrl?(): string | null;
@@ -124,6 +124,8 @@ export class Host extends ModelRunner<ModelCommand> {
   private source: EventSourceLike | null = null;
   private latest: ViewState | null = null;
   private contentPermission: boolean;
+  /** The names of the window's Server Sources; unset: every listed Database. */
+  private databases: string[] | undefined;
   private refreshing = false;
   private refreshAgain = false;
   private announceAgain = false;
@@ -147,6 +149,7 @@ export class Host extends ModelRunner<ModelCommand> {
   ) {
     super(model);
     this.contentPermission = deps.contentPermission ?? true;
+    this.databases = deps.databases;
     this.local = deps.local?.((event) => this.send(event)) ?? null;
   }
 
@@ -429,17 +432,17 @@ export class Host extends ModelRunner<ModelCommand> {
       if (!response.ok) return;
       const list = (await response.json()) as { name?: string; content?: boolean }[];
       if (this.closed || !Array.isArray(list)) return;
-      const own = this.deps.databases;
-      const mine = own ? list.filter((d) => own.includes(d.name ?? "")) : list;
+      const named = list.filter((d): d is { name: string; content?: boolean } => typeof d.name === "string");
       if (announce) {
-        const databases = mine
-          .filter((d): d is { name: string; content?: boolean } => typeof d.name === "string")
-          .map((d) => ({ id: d.name, display_name: d.name }));
+        // the model takes the whole list: from now on these are the window's Sources
+        this.databases = named.map((d) => d.name);
+        const databases = named.map((d) => ({ id: d.name, display_name: d.name }));
         this.send({
           ServerDatabasesChanged: { server: serverKey(this.deps.base), guest: this.opened.guest, databases },
         });
       }
-      const held = contentPermissionOf(mine);
+      const own = this.databases;
+      const held = contentPermissionOf(own ? named.filter((d) => own.includes(d.name)) : named);
       if (held === this.contentPermission) return;
       this.contentPermission = held;
       this.send({ ContentPermissionChanged: held });
