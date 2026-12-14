@@ -126,8 +126,9 @@ locate64 remote search '*.mkv size:>1G'
 locate64 remote sync                 # keep Synced indexes for offline search
 ```
 
-[docs/deployment.md](docs/deployment.md) covers the details: every
-`LOCATE64_*` setting, the seed file, base paths, Traefik/Caddy/nginx examples
+[docs/deployment.md](docs/deployment.md) covers the details: the
+settings and the seed file (every variable is listed in
+[docs/environment.md](docs/environment.md)), base paths, Traefik/Caddy/nginx examples
 (in [examples/](examples/)), trusted proxies and header auth, guest access,
 OIDC, the self-signed certificate, `PUID`/`PGID`, the `-ffmpeg` image variant
 for video thumbnails, and running on bare metal under systemd.
@@ -320,6 +321,7 @@ Server.
 - [docs/design.md](docs/design.md): scope, architecture, Index format, query
   language, Server and clients
 - [docs/deployment.md](docs/deployment.md): running the Server
+- [docs/environment.md](docs/environment.md): every environment variable
 - [docs/adr/](docs/adr/): architecture decisions
 - [docs/benchmarks.md](docs/benchmarks.md): search and Update performance
 

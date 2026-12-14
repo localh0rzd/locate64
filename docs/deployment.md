@@ -6,6 +6,7 @@ a `LOCATE64_*` environment variable, which wins over the same setting in the
 optional seed file (`locate64 serve --config FILE`, TOML; the key is the
 variable's name without the prefix, in lower case, e.g. `trusted_proxies`). An
 empty variable counts as unset.
+[environment.md](environment.md) lists every variable with its default.
 
 The compose files and snippets below are copied from [examples/](../examples/),
 which `scripts/proxy-tests.sh` runs in CI; the systemd unit is
