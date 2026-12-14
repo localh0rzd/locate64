@@ -6,11 +6,25 @@ use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Instant, SystemTime};
 
 /// One local Database: its Source and its open Index.
 type LocalDatabase = (SourceId, Arc<RwLock<Arc<Databases>>>);
+
+/// What a stat of an Index file says about the version in it: when a
+/// replacement (another process, the nightly timer) changes any part, the
+/// Index is read again. `None`: no file.
+type IndexStamp = Option<(u64, Option<SystemTime>, u64)>;
+
+fn stamp_of(data_dir: &Path, database: &str) -> IndexStamp {
+    let meta = std::fs::metadata(locate64_core::index_path(data_dir, database)).ok()?;
+    #[cfg(unix)]
+    let identity = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let identity = 0;
+    Some((meta.len(), meta.modified().ok(), identity))
+}
 
 /// Searches the local Databases of a Config, one Source per Database.
 pub struct LocalSearcher {
@@ -21,6 +35,9 @@ pub struct LocalSearcher {
     /// The Synced indexes of Server Sources, searched when the Server's own
     /// search is not (the model falls back to them while it is unreachable).
     synced: RwLock<HashMap<SourceId, Arc<Databases>>>,
+    /// The Index file each Database was last opened from, for
+    /// [`LocalSearcher::reopen_changed`].
+    stamps: Mutex<HashMap<SourceId, IndexStamp>>,
     /// Newest search counter announced by the model; older searches are stale.
     latest: AtomicU64,
     /// The Query time zone of every search.
@@ -30,10 +47,12 @@ pub struct LocalSearcher {
 impl LocalSearcher {
     /// Opens the stored Index of every Database in `config`.
     pub fn open(data_dir: &Path, config: &Config) -> LocalSearcher {
+        let mut stamps = HashMap::new();
         let databases = config
             .databases()
             .iter()
             .map(|d| {
+                stamps.insert(SourceId::new(d.name()), stamp_of(data_dir, d.name()));
                 (
                     SourceId::new(d.name()),
                     Arc::new(RwLock::new(Arc::new(Databases::open_named(
@@ -47,6 +66,7 @@ impl LocalSearcher {
             data_dir: data_dir.to_path_buf(),
             databases: RwLock::new(databases),
             synced: RwLock::default(),
+            stamps: Mutex::new(stamps),
             latest: AtomicU64::new(0),
             zone: QueryZone::system(),
         }
@@ -89,7 +109,11 @@ impl LocalSearcher {
                 match old.iter().position(|(o, _)| *o == id) {
                     Some(i) => old.remove(i),
                     None => (
-                        id,
+                        {
+                            let stamp = stamp_of(&self.data_dir, name);
+                            self.note_stamp(id.clone(), stamp);
+                            id
+                        },
                         Arc::new(RwLock::new(Arc::new(Databases::open_named(
                             &self.data_dir,
                             [name.as_str()],
@@ -100,9 +124,13 @@ impl LocalSearcher {
             .collect();
     }
 
-    /// Opens the stored Index of `source` again, after an Update replaced it.
-    /// Searches already running keep the one they started with.
-    pub fn reopen(&self, source: &SourceId) {
+    /// Opens the stored Index of `source` again, after an Update replaced it,
+    /// and says whether a new one is held now. Searches already running keep
+    /// the one they started with. An Index that is gone or cannot be read keeps
+    /// the working one; a file that is no Index is not looked at again by
+    /// [`Self::reopen_if_changed`] until it is written again, and a read error
+    /// is tried again at the next look.
+    pub fn reopen(&self, source: &SourceId) -> bool {
         let slot = self
             .databases
             .read()
@@ -110,16 +138,68 @@ impl LocalSearcher {
             .iter()
             .find(|(id, _)| id == source)
             .map(|(id, slot)| (id.clone(), slot.clone()));
-        if let Some((id, slot)) = slot {
-            // An Index that cannot be read keeps the working one.
-            match locate64_core::open_index(&self.data_dir, id.as_str()) {
-                Ok(index) => {
-                    let fresh = Arc::new(Databases::new().with_index(id.as_str(), index));
-                    *slot.write().unwrap_or_else(|e| e.into_inner()) = fresh;
+        let Some((id, slot)) = slot else {
+            return false;
+        };
+        // taken before the open: a replacement during it is seen next time
+        let stamp = stamp_of(&self.data_dir, id.as_str());
+        if stamp.is_none() {
+            // deleted: nothing to open, and nothing to look at again
+            self.note_stamp(id, None);
+            return false;
+        }
+        match locate64_core::open_index(&self.data_dir, id.as_str()) {
+            Ok(index) => {
+                let fresh = Arc::new(Databases::new().with_index(id.as_str(), index));
+                *slot.write().unwrap_or_else(|e| e.into_inner()) = fresh;
+                self.note_stamp(id, stamp);
+                true
+            }
+            Err(e) => {
+                tracing::error!("cannot reopen the Index of {}: {e}", id.as_str());
+                // A file that is read but is no Index stays that until it is written again: the
+                // stamp is remembered so the next look does not open and log it again. A read
+                // error may pass, so it is tried again.
+                if matches!(e, locate64_core::OpenError::Invalid(_)) {
+                    self.note_stamp(id, stamp);
                 }
-                Err(e) => tracing::error!("cannot reopen the Index of {}: {e}", id.as_str()),
+                false
             }
         }
+    }
+
+    fn note_stamp(&self, id: SourceId, stamp: IndexStamp) {
+        self.stamps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, stamp);
+    }
+
+    /// As [`Self::reopen`], unless the Index file is the one `source` was
+    /// opened from already (the look of an earlier tick saw the replacement).
+    pub fn reopen_if_changed(&self, source: &SourceId) -> bool {
+        let known = self
+            .stamps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(source)
+            .cloned();
+        if known.as_ref() == Some(&stamp_of(&self.data_dir, source.as_str())) {
+            return false;
+        }
+        self.reopen(source)
+    }
+
+    /// Opens again each Database whose Index file is not the one it was
+    /// opened from (written by another process: `locate64 update`, the
+    /// nightly timer; or a Database that had none) and returns the ones that
+    /// were opened. One stat per Database, no writes; it may block on a slow
+    /// mount, so call it off the UI thread.
+    pub fn reopen_changed(&self) -> Vec<SourceId> {
+        self.source_ids()
+            .into_iter()
+            .filter(|id| self.reopen_if_changed(id))
+            .collect()
     }
 
     /// The model's Sources, in config order.

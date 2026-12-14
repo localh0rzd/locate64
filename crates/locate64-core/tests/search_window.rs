@@ -2189,8 +2189,50 @@ fn listed(names: &[&str]) -> Vec<locate64_core::search_window::ListedDatabase> {
         .map(|n| locate64_core::search_window::ListedDatabase {
             id: SourceId::new(*n),
             display_name: n.to_string(),
+            marked_for_sync: false,
         })
         .collect()
+}
+
+fn listed_marked(
+    names: &[&str],
+    marked: &[&str],
+) -> Vec<locate64_core::search_window::ListedDatabase> {
+    let mut all = listed(names);
+    for db in &mut all {
+        db.marked_for_sync = marked.contains(&db.display_name.as_str());
+    }
+    all
+}
+
+#[test]
+fn a_database_marked_for_syncing_while_the_window_is_open_offers_sync_now_at_once() {
+    let mut w = mixed();
+    let offers = |w: &SearchWindow| row_of(w, &SourceId::new("srv")).can_sync_now;
+    assert!(!offers(&w));
+    w.send(Ev::ServerDatabasesChanged {
+        server: "Work".into(),
+        guest: false,
+        databases: listed_marked(&["srv"], &["srv"]),
+    });
+    assert!(offers(&w), "marked: Sync now is offered");
+    w.send(Ev::ServerDatabasesChanged {
+        server: "Work".into(),
+        guest: false,
+        databases: listed_marked(&["srv"], &[]),
+    });
+    assert!(!offers(&w), "unmarked: Sync now is gone");
+}
+
+#[test]
+fn a_database_that_joins_marked_offers_sync_now() {
+    let mut w = mixed();
+    w.send(Ev::ServerDatabasesChanged {
+        server: "Work".into(),
+        guest: false,
+        databases: listed_marked(&["srv", "photos"], &["photos"]),
+    });
+    assert!(row_of(&w, &SourceId::new("photos")).can_sync_now);
 }
 
 fn sidebar_ids(w: &SearchWindow) -> Vec<(String, bool)> {

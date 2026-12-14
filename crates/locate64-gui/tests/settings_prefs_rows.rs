@@ -128,3 +128,27 @@ fn the_sso_line_shows_only_while_the_browser_sign_in_is_under_way() {
         "Waiting for the browser\u{2026}"
     );
 }
+
+#[test]
+fn a_limit_the_file_changed_while_it_is_typed_shows_the_files_value() {
+    let mut w = SettingsWindow::new(
+        "[history]\nlimit = 50\n[thumbnails]\nnetwork_limit_mb = 4\n",
+        platform(),
+    )
+    .unwrap();
+    w.send(Ev::HistoryLimitEdited("70".into()));
+    w.send(Ev::ThumbnailNetworkLimitEdited("8".into()));
+    w.send(Ev::ConfigReloaded {
+        text: "[history]\nlimit = 60\n[thumbnails]\nnetwork_limit_mb = 6\n".into(),
+    });
+    let b = block(&w.view());
+    assert_eq!(
+        (b.history_limit.as_str(), b.history_conflict.as_str()),
+        ("70", "60")
+    );
+    let t = b.thumbnails.unwrap();
+    assert_eq!(
+        (t.network_limit.as_str(), t.network_conflict.as_str()),
+        ("8", "6")
+    );
+}

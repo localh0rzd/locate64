@@ -1,6 +1,6 @@
 import { Pal, Fonts, Spacing, Type } from "pal.slint";
 export { Fonts } from "pal.slint";
-import { KeyHolder, KeyButton, ToggleButton, Panel, DialogButton } from "widgets.slint";
+import { KeyHolder, KeyButton, ToggleButton, Panel, DialogButton, MoreButton } from "widgets.slint";
 import { LineEdit, ListView, Palette, CheckBox, Button, Slider, ScrollView } from "std-widgets.slint";
 export { SettingsWindow, AddServerDialog, SignInLinkDialog, SessionsDialog, CredLineData, CredKind, CredAct, PromptDialog, ChoicePromptDialog, PromptData, FolderWizardDialog, CategoryRowData, CrumbData, FolderRowData, PresetData, SettingsLine, LineKind, Preset, ServerRowData, AdminLineData, AdminKind, AdminAct, UserLineData, UserKind, UserAct } from "settings.slint";
 
@@ -409,13 +409,13 @@ component FormPanel inherits Panel {}
 /// A `KeyButton` with only an icon, which `tooltip` also names for assistive technology.
 component IconButton inherits KeyButton {
     colorize-icon: true;
-    accessible-label: root.tooltip;
+    label: root.tooltip;
 }
 
 /// A `ToggleButton` with only an icon.
 component IconToggle inherits ToggleButton {
     colorize-icon: true;
-    accessible-label: root.tooltip;
+    label: root.tooltip;
 }
 
 /// A std CheckBox that follows `value` even after a click flipped it (the click only asks the model);
@@ -567,6 +567,16 @@ export component MainWindow inherits Window {
     preferred-width: 1200px;
     preferred-height: 750px;
     default-font-size: Type.body;
+    // Measured by tests: the Query field's width (it keeps room at the smallest window), and where
+    // the star and gear buttons sit.
+    out property <length> query-field-width: query-box.width;
+    out property <length> star-x: star-button.absolute-position.x;
+    out property <length> star-y: star-button.absolute-position.y;
+    // Set by the Action bar while it is shown (a test hook, see tests/popups.rs).
+    in-out property <length> action-buttons-width;
+    out property <length> gear-x: gear-button.absolute-position.x;
+    out property <length> gear-y: gear-button.absolute-position.y;
+    out property <length> star-box-width: star-button.width;
     // What the layout needs at least: the window cannot be resized below it, and a stored size
     // below it is ignored (window_size.rs).
     out property <length> smallest-width: root.min-width;
@@ -956,7 +966,8 @@ export component MainWindow inherits Window {
             // Custom: the Query field is a TextInput with a search icon and an error border, in one box that the dropdowns anchor to; a LineEdit has neither.
             query-box := Rectangle {
                 horizontal-stretch: 1;
-                min-width: 40px;
+                // The Query must stay readable: the window's minimum grows before the field shrinks.
+                min-width: 160px;
                 height: 36px;
                 border-width: 1px;
                 border-color: root.query-error != "" ? Pal.err : input.has-focus ? Pal.accent : Pal.border;
@@ -1003,6 +1014,7 @@ export component MainWindow inherits Window {
                         }
                     }
                     IconButton {
+                        surface: Pal.bg;
                         icon: @image-url("icons/clock.svg");
                         tooltip: "Search history (Ctrl+H)";
                         enabled: root.can-history;
@@ -1010,8 +1022,10 @@ export component MainWindow inherits Window {
                     }
                     // Save the Query as a Saved search (Ctrl+S saves locally at once).
                     Rectangle {
-                        width: 32px;
-                        IconButton {
+                        // As wide as the button needs: a narrower box squeezes its padding and the icon sits off-centre.
+                        width: star-button.min-width;
+                        star-button := IconButton {
+                            surface: Pal.bg;
                             icon: @image-url("icons/star.svg");
                             width: parent.width;
                             enabled: root.can-save;
@@ -1105,7 +1119,7 @@ export component MainWindow inherits Window {
                 tooltip: "Preview pane";
                 clicked => { root.preview-toggled(); }
             }
-            IconButton {
+            gear-button := IconButton {
                 icon: @image-url("icons/gear.svg");
                 tooltip: "Settings (Ctrl+,)";
                 clicked => { root.open-settings(); }
@@ -1237,10 +1251,10 @@ export component MainWindow inherits Window {
                                     width: 24px;
                                     height: 24px;
                                     // The User menu of this Server.
-                                    KeyButton {
+                                    MoreButton {
                                         width: parent.width;
                                         height: parent.height;
-                                        text: "\u{22ef}";
+                                        label: "More actions";
                                         clicked => { user-popup.show({ x: 0px, y: self.height + Spacing.xs }); }
                                     }
                                     user-popup := ContextMenuArea {
@@ -1261,10 +1275,10 @@ export component MainWindow inherits Window {
                                     y: (parent.height - self.height) / 2;
                                     width: 24px;
                                     height: 24px;
-                                    KeyButton {
+                                    MoreButton {
                                         width: parent.width;
                                         height: parent.height;
-                                        text: "\u{22ef}";
+                                        label: "More actions";
                                         clicked => { all-popup.show({ x: 0px, y: self.height + Spacing.xs }); }
                                     }
                                     all-popup := ContextMenuArea {
@@ -1333,10 +1347,10 @@ export component MainWindow inherits Window {
                                     y: 2px;
                                     width: 24px;
                                     height: 22px;
-                                    KeyButton {
+                                    MoreButton {
                                         width: parent.width;
                                         height: parent.height;
-                                        text: "\u{22ef}";
+                                        label: "More actions";
                                         clicked => { row-popup.show({ x: 0px, y: self.height + Spacing.xs }); }
                                     }
                                     row-popup := ContextMenuArea {
@@ -1404,8 +1418,12 @@ export component MainWindow inherits Window {
             // The results: a header row over the list.
             VerticalLayout {
                 horizontal-stretch: 1;
-                // Keeps some results in view; the Preview pane gives way first.
-                min-width: 180px;
+                // Keeps the results usable (Name 80 + Path 50 + Size, Modified and Source + the gutter, and a few
+                // Hits tall); the Preview pane gives way first.
+                min-width: 460px;
+                // The Action bar takes 48 px when a Hit is selected: the list gives them, so
+                // selecting never makes the window taller.
+                min-height: root.actions.length > 0 ? 112px : 160px;
                 spacing: 0px;
                 if root.view-mode == ViewKind.details && !root.show-start && !root.show-message : Rectangle {
                     height: 29px;
@@ -1867,6 +1885,8 @@ export component MainWindow inherits Window {
                 preferred-width: root.live-preview-width;
                 max-width: root.live-preview-width;
                 min-width: root.preview-min-width;
+                // What it shows wraps and scrolls to the window, never the other way round.
+                min-height: 0px;
                 horizontal-stretch: 0;
                 background: Pal.panel;
                 clip: true;
@@ -1952,18 +1972,44 @@ export component MainWindow inherits Window {
                 padding-top: Spacing.s;
                 padding-bottom: Spacing.s;
                 spacing: Spacing.s;
-                alignment: start;
                 Text {
                     text: root.status-selection;
+                    horizontal-stretch: 0;
                     font-size: Type.body;
                     font-weight: Type.strong-weight;
                     vertical-alignment: center;
+                    overflow: elide;
+                    min-width: 0px;
                 }
-                for a[i] in root.actions : KeyButton {
-                    text: a.label;
-                    enabled: a.enabled;
-                    tooltip: a.tooltip;
-                    clicked => { root.action-invoked(i); }
+                // The buttons that do not fit scroll sideways (the wheel, a drag, or Tab: the
+                // focused one is brought into view); they never widen the window.
+                action-scroll := Flickable {
+                    horizontal-stretch: 1;
+                    preferred-width: 0px;
+                    min-width: 0px;
+                    content-width: max(self.width, action-row.preferred-width);
+                    content-height: self.height;
+                    // Test hook (tests/popups.rs): how much room the buttons have.
+                    changed width => { root.action-buttons-width = self.width; }
+                    init => { root.action-buttons-width = self.width; }
+                    action-row := HorizontalLayout {
+                        spacing: Spacing.s;
+                        alignment: start;
+                        for a[i] in root.actions : KeyButton {
+                            surface: Pal.panel2;
+                            text: a.label;
+                            enabled: a.enabled;
+                            tooltip: a.tooltip;
+                            clicked => { root.action-invoked(i); }
+                            changed has-focus => {
+                                if self.has-focus && self.x < -action-scroll.content-x {
+                                    action-scroll.content-x = -self.x;
+                                } else if self.has-focus && self.x + self.width > action-scroll.width - action-scroll.content-x {
+                                    action-scroll.content-x = action-scroll.width - self.x - self.width;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

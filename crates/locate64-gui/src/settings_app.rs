@@ -12,8 +12,8 @@ use crate::{
     WebLinkKind as UiWebLinkKind, WebLinkLineData,
 };
 use locate64_core::settings_window::{
-    self as model, ExcludePreset, Platform, Secret, SettingsCategory, SettingsSection as Sec,
-    SettingsWindowCommand, SettingsWindowEvent as Ev,
+    self as model, ExcludePreset, FieldId, Platform, Secret, SettingsCategory,
+    SettingsSection as Sec, SettingsWindowCommand, SettingsWindowEvent as Ev,
 };
 use locate64_gui::config_watch::{ConfigPoller, watch_seen};
 use locate64_gui::desktop::{DesktopPlatform, NativePlatform, native_locale};
@@ -56,8 +56,8 @@ use locate64_gui::settings_sync_rows::{
 };
 use locate64_gui::settings_users_rows::{UserAct, UserKind, UserLine, UserRef, UsersUi};
 use locate64_gui::settings_web_links_rows::{
-    WebLinkAct, WebLinkKind, WebLinkLine, WebLinkRef, event as web_link_event,
-    lines as web_link_lines_of,
+    WebLinkAct, WebLinkKind, WebLinkLine, WebLinkRef, empty_note as web_links_note,
+    event as web_link_event, lines as web_link_lines_of,
 };
 use locate64_gui::settings_wizard_page as wizard_page;
 use locate64_gui::update_host::ExeRunner;
@@ -661,6 +661,26 @@ fn wire(ui: &SettingsWindow) {
     ui.on_language_chosen(|i| dispatch(usize::try_from(i).ok().and_then(language_chosen)));
     ui.on_history_limit_edited(|t| dispatch(Some(Ev::HistoryLimitEdited(t.into()))));
     ui.on_history_limit_committed(|| dispatch(Some(Ev::HistoryLimitCommitted)));
+    ui.on_history_limit_use_file(|| {
+        dispatch(Some(Ev::FieldFileValueUsed {
+            field: FieldId::HistoryLimit,
+        }))
+    });
+    ui.on_history_limit_keep_mine(|| {
+        dispatch(Some(Ev::FieldMineKept {
+            field: FieldId::HistoryLimit,
+        }))
+    });
+    ui.on_network_limit_use_file(|| {
+        dispatch(Some(Ev::FieldFileValueUsed {
+            field: FieldId::NetworkLimit,
+        }))
+    });
+    ui.on_network_limit_keep_mine(|| {
+        dispatch(Some(Ev::FieldMineKept {
+            field: FieldId::NetworkLimit,
+        }))
+    });
     ui.on_history_clear(|| dispatch(Some(Ev::HistoryClearRequested)));
     ui.on_slow_link_toggled(|on| dispatch(Some(Ev::ThumbnailSlowLinkToggled(on))));
     ui.on_network_limit_edited(|t| dispatch(Some(Ev::ThumbnailNetworkLimitEdited(t.into()))));
@@ -952,6 +972,12 @@ static CLIPBOARD: std::sync::OnceLock<NativePlatform> = std::sync::OnceLock::new
 fn wire_link_dialog(dialog: &SignInLinkDialog) {
     dialog.on_copy(link_copy);
     dialog.on_dismiss(link_dismiss);
+    let weak = dialog.as_weak();
+    dialog.on_wanted_height_changed(move || {
+        if let Some(d) = weak.upgrade() {
+            locate64_gui::window_fit::follow_height(d.window(), d.get_wanted_height());
+        }
+    });
     dialog.window().on_close_requested(|| {
         link_dismiss();
         slint::CloseRequestResponse::KeepWindowShown
@@ -1276,6 +1302,7 @@ fn render(open: &mut Open, view: &model::ViewState) {
     );
     open.sync_shown = sync_shown;
     open.sync_prompt = deletion_prompt(view);
+    open.ui.set_web_links_note(web_links_note(view).into());
     let web_link_shown = if page::shows(view, Sec::WebLinks) {
         web_link_lines_of(view)
     } else {
@@ -1649,11 +1676,13 @@ fn render_prefs(ui: &SettingsWindow, view: &model::ViewState) {
     ui.set_language_choice(b.language_choice as i32);
     ui.set_history_limit(b.history_limit.into());
     ui.set_history_error(b.history_error.into());
+    ui.set_history_conflict(b.history_conflict.into());
     ui.set_thumbnails_shown(b.thumbnails.is_some() && page::shows(view, Sec::Thumbnails));
     let t = b.thumbnails.unwrap_or_default();
     ui.set_slow_link(t.slow_link);
     ui.set_network_limit(t.network_limit.into());
     ui.set_network_error(t.network_error.into());
+    ui.set_network_conflict(t.network_conflict.into());
     ui.set_mount_error(t.error.into());
     ui.set_mounts(slint::ModelRc::new(VecModel::from(
         t.mounts

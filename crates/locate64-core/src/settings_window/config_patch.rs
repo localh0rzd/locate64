@@ -96,6 +96,31 @@ impl ConfigPatch {
         self.0.append(&mut later.0);
     }
 
+    /// This patch without its change of the key `table.key`: the file's value stays.
+    pub(super) fn without_key(&self, table: &str, key: &str) -> ConfigPatch {
+        let path = [table.to_string(), key.to_string()];
+        let changes = self
+            .0
+            .iter()
+            .filter(|change| match change {
+                Change::Set(p, _) | Change::Remove(p) => p[..] != path[..],
+                _ => true,
+            })
+            .map(|change| match change {
+                // the whole table was made by the write: it goes on without the key
+                Change::Set(p, item) if p.len() == 1 && p[0] == table => {
+                    let mut item = item.clone();
+                    if let Some(t) = item.as_table_like_mut() {
+                        t.remove(key);
+                    }
+                    Change::Set(p.clone(), item)
+                }
+                other => other.clone(),
+            })
+            .collect();
+        ConfigPatch(changes)
+    }
+
     /// Whether the patch changes nothing.
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {

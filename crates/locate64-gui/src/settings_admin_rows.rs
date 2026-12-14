@@ -775,6 +775,7 @@ impl AdminUi {
                 AdminRow::History(name.clone()),
                 AdminLine {
                     text: update_history_title(
+                        &name,
                         (loaded == Some(true) || !db.history.is_empty())
                             .then_some(db.history.len()),
                     ),

@@ -391,13 +391,14 @@ pub fn last_update_text(
     )
 }
 
-/// The summary of a Database's Update history panel.
+/// The summary of the Update history panel of Database `name` (named: a Server
+/// with two Databases has two panels).
 // TODO(fluent)
-pub fn update_history_title(count: Option<usize>) -> String {
+pub fn update_history_title(name: &str, count: Option<usize>) -> String {
     match count {
-        None => "Update history".to_string(),
-        Some(1) => "Update history (1 Update)".to_string(),
-        Some(n) => format!("Update history ({n} Updates)"),
+        None => format!("Update history of {name}"),
+        Some(1) => format!("Update history of {name} (1 Update)"),
+        Some(n) => format!("Update history of {name} ({n} Updates)"),
     }
 }
 

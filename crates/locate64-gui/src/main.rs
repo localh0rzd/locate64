@@ -352,10 +352,11 @@ fn follow_changes(follow: locate64_gui::live_config::Follow) {
         Follow::Nothing => {}
         Follow::Servers(config) => follow_servers(config),
         Follow::Syncs(config) => {
-            // a probe that is still running applies this config as well
-            PROBES.set_latest(config.clone());
             // a first mark under a Server that has no sync coordinator yet
             follow_syncs(&config);
+            // the kept Servers take the marks into their Sources (off the UI
+            // thread, in the order of the probes): "Sync now" follows at once
+            follow_servers(config);
         }
     }
 }
@@ -484,6 +485,14 @@ fn servers_followed(change: locate64_gui::server::ServersChange) {
         if !listed.guest {
             reload_account_searches(&storage, &listed.server, true);
         }
+        dispatch(SearchWindowEvent::ServerDatabasesChanged {
+            server: listed.server,
+            guest: listed.guest,
+            databases: listed.databases,
+        });
+    }
+    // a Database marked or unmarked for syncing: "Sync now" follows at once
+    for listed in change.marked {
         dispatch(SearchWindowEvent::ServerDatabasesChanged {
             server: listed.server,
             guest: listed.guest,
@@ -1269,6 +1278,7 @@ fn start_update_service(
         data_dir.to_path_buf(),
         Box::new(std::time::SystemTime::now),
     );
+    let watched = searcher.clone();
     let links = update_links(servers);
     let for_sink = servers.clone();
     let sink = Box::new(move |news: Vec<Announcement>| {
@@ -1286,7 +1296,7 @@ fn start_update_service(
         // the searcher opens a replaced local Index before the model searches it
         for n in &news {
             if let Some(database) = n.replaced_local_index() {
-                searcher.reopen(&SourceId::new(database));
+                searcher.reopen_if_changed(&SourceId::new(database));
             }
         }
         // A Server's Databases changed, events were missed, or a Server that
@@ -1326,14 +1336,23 @@ fn start_update_service(
             }
         });
     });
-    let service = Arc::new(UpdateService::new(
-        host,
-        Box::new(DesktopNotifier),
-        transport,
-        links,
-        servers.update_targets(),
-        sink,
-    ));
+    let service = Arc::new(
+        UpdateService::new(
+            host,
+            Box::new(DesktopNotifier),
+            transport,
+            links,
+            servers.update_targets(),
+            sink,
+        )
+        .with_local_index_watch(Arc::new(move || {
+            watched
+                .reopen_changed()
+                .into_iter()
+                .map(|id| id.as_str().to_string())
+                .collect()
+        })),
+    );
     install(service.clone());
     service.spawn_watchers();
 }

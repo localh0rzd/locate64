@@ -3269,3 +3269,107 @@ fn a_refusal_of_a_superseded_write_answered_late_does_not_turn_the_view_back() {
     assert!(w.view().config_write_error.is_none());
     assert!(w.view().databases[1].one_filesystem);
 }
+
+#[test]
+fn an_index_deletion_carried_by_a_refused_write_is_still_made() {
+    let mut w = window();
+    let docs = db(&w, "docs");
+    let media = db(&w, "media");
+    w.send(Ev::RemoveDatabaseRequested { database: docs });
+    w.send(Ev::RemoveDatabaseConfirmed {
+        delete_index: false,
+    });
+    let first = w.drain_commands();
+    let [Cmd::WriteConfig { id: one, .. }] = first.as_slice() else {
+        panic!("{first:?}");
+    };
+    let one = *one;
+    w.send(Ev::RemoveDatabaseRequested { database: media });
+    w.send(Ev::RemoveDatabaseConfirmed { delete_index: true });
+    let second = w.drain_commands();
+    let [Cmd::WriteConfig { id: two, text, .. }] = second.as_slice() else {
+        panic!("{second:?}");
+    };
+    let (two, text) = (*two, text.clone());
+    // the file as it was, before either write is answered: one write again
+    w.send(Ev::ConfigReloaded {
+        text: portable_roots(DOC),
+    });
+    let third = w.drain_commands();
+    let [Cmd::WriteConfig { id: three, .. }] = third.as_slice() else {
+        panic!("{third:?}");
+    };
+    let three = *three;
+    w.send(Ev::ConfigWritten { id: one });
+    w.send(Ev::ConfigWritten { id: two });
+    w.drain_commands();
+    w.send(Ev::ConfigWriteRefused {
+        id: three,
+        current: format!("{text}\n# edited outside\n"),
+    });
+    let cmds = w.drain_commands();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Cmd::DeleteIndex { database } if database == "media")),
+        "{cmds:?}"
+    );
+}
+
+/// Two writes in flight, a hand edit of the file replaces both by a third; the first of them
+/// carried the Index of "media" to delete. Returns the window and the ids (first, third).
+fn a_superseded_write_that_owes_an_index() -> (SettingsWindow, u64, u64) {
+    let mut w = window();
+    let media = db(&w, "media");
+    w.send(Ev::RemoveDatabaseRequested { database: media });
+    w.send(Ev::RemoveDatabaseConfirmed { delete_index: true });
+    let first = w.drain_commands();
+    let [Cmd::WriteConfig { id: one, .. }] = first.as_slice() else {
+        panic!("{first:?}");
+    };
+    let one = *one;
+    w.send(Ev::ConfigReloaded {
+        text: format!("{}\n# edited outside\n", portable_roots(DOC)),
+    });
+    let second = w.drain_commands();
+    let [Cmd::WriteConfig { id: two, .. }] = second.as_slice() else {
+        panic!("{second:?}");
+    };
+    (w, one, *two)
+}
+
+#[test]
+fn the_index_a_superseded_write_owed_is_deleted_when_the_write_that_replaced_it_lands() {
+    let (mut w, one, two) = a_superseded_write_that_owes_an_index();
+    w.send(Ev::ConfigWriteRefused {
+        id: one,
+        current: portable_roots(DOC),
+    });
+    w.drain_commands();
+    w.send(Ev::ConfigWritten { id: two });
+    let cmds = w.drain_commands();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Cmd::DeleteIndex { database } if database == "media")),
+        "{cmds:?}"
+    );
+}
+
+#[test]
+fn the_index_a_superseded_write_owed_is_deleted_when_it_is_answered_after_the_one_that_replaced_it()
+{
+    let (mut w, one, two) = a_superseded_write_that_owes_an_index();
+    let landed = {
+        w.send(Ev::ConfigWritten { id: two });
+        w.drain_commands()
+    };
+    w.send(Ev::ConfigWriteRefused {
+        id: one,
+        current: portable_roots(DOC),
+    });
+    let cmds: Vec<Cmd> = landed.into_iter().chain(w.drain_commands()).collect();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Cmd::DeleteIndex { database } if database == "media")),
+        "{cmds:?}"
+    );
+}

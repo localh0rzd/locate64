@@ -235,13 +235,30 @@ component SyncedCheck inherits CheckBox {
 component PageTitle inherits Text {
     font-size: Type.subtitle;
     font-weight: Type.strong-weight;
-    overflow: elide;
+    // wraps at a narrow window: "Account: Your sign-in, API tokens and ..." must be read whole
+    wrap: word-wrap;
 }
 
 // A section header (Body strong).
 component SectionHeader inherits Text {
     font-size: Type.body;
     font-weight: Type.strong-weight;
+}
+
+/// The mark of a field that is being edited and that the file changed too, with its two answers.
+/// The buttons keep their natural height and sit below the text.
+component ConflictRow inherits VerticalLayout {
+    in property <string> message;
+    callback use-file();
+    callback keep-mine();
+    spacing: Spacing.xs;
+    Text { text: root.message; color: Pal.warn; wrap: word-wrap; }
+    HorizontalLayout {
+        spacing: Spacing.s;
+        alignment: start;
+        Button { text: "Use the file's value"; clicked => { root.use-file(); } }
+        Button { text: "Keep mine"; clicked => { root.keep-mine(); } }
+    }
 }
 
 // One setting: its name and a muted description on the left, the control (the children) on the right.
@@ -555,7 +572,15 @@ export component SignInLinkDialog inherits Window {
     preferred-width: 420px;
     // Never less than the buttons need; the height is the content's at that width.
     out property <length> wanted-width: max(root.preferred-width, root.min-width);
-    out property <length> wanted-height: 2 * Spacing.l + content.preferred-height;
+    // Where the last line ends at the width the window has, plus the padding below: a layout's
+    // preferred height counts the wrap at the preferred width, not at the one the window ends up with.
+    out property <length> wanted-height: copy-line.y + copy-line.height + Spacing.l;
+    // Test hook (tests/popups.rs): where the last line ends, whatever the window's height.
+    out property <length> content-bottom: copy-line.y + copy-line.height;
+    // The URL wraps at a "/", so the height at the width the window ends up with is not the one
+    // of the first estimate: the window follows its content's height.
+    callback wanted-height-changed();
+    changed wanted-height => { root.wanted-height-changed(); }
     // One more on each fresh showing: the keyboard goes to Close.
     in property <int> opened;
     in property <string> prompt;
@@ -589,7 +614,7 @@ export component SignInLinkDialog inherits Window {
                 close-button := Button { text: "Close"; primary: true; clicked => { root.dismiss(); } }
             }
             // Its own line, always laid out, so Copy and Close never move when it appears.
-            Text { text: root.copy-note; font-size: Type.caption; color: Pal.muted; min-height: Type.caption * 1.4; }
+            copy-line := Text { text: root.copy-note; font-size: Type.caption; color: Pal.muted; min-height: Type.caption * 1.4; }
         }
     }
 }
@@ -1359,6 +1384,8 @@ export component SettingsWindow inherits Window {
     in property <[AccessLineData]> access-lines;
     in property <[SyncLineData]> sync-lines;
     in property <[WebLinkLineData]> web-link-lines;
+    // what the empty Web links page says (settings_web_links_rows.rs `empty_note`)
+    in property <string> web-links-note;
     // the category list, and which sections the open category shows (settings_page.rs)
     in property <[CategoryRowData]> categories;
     in property <bool> show-databases;
@@ -1389,10 +1416,12 @@ export component SettingsWindow inherits Window {
     in property <int> language-choice;
     in property <string> history-limit;
     in property <string> history-error;
+    in property <string> history-conflict;
     in property <bool> thumbnails-shown;
     in property <bool> slow-link;
     in property <string> network-limit;
     in property <string> network-error;
+    in property <string> network-conflict;
     in property <string> mount-error;
     in property <[MountLimitData]> mounts;
 
@@ -1418,6 +1447,10 @@ export component SettingsWindow inherits Window {
     callback transform-chosen(int, int);
     callback theme-chosen(int);
     callback language-chosen(int);
+    callback history-limit-use-file();
+    callback history-limit-keep-mine();
+    callback network-limit-use-file();
+    callback network-limit-keep-mine();
     callback history-limit-edited(string);
     callback history-limit-committed();
     callback history-clear();
@@ -1477,7 +1510,7 @@ export component SettingsWindow inherits Window {
             ToggleButton {
                 text: c.label;
                 on: c.selected;
-                accessible-description: c.note;
+                description: c.note;
                 clicked => { root.category-chosen(i); }
             }
             if c.note != "" : Text {
@@ -1497,9 +1530,11 @@ export component SettingsWindow inherits Window {
     horizontal-stretch: 1;
     spacing: 0px;
     Rectangle {
-        height: Type.body * 1.4 + Spacing.xs;
+        height: Type.body * 1.4 + Spacing.s + Spacing.xs;
         Text {
             x: Spacing.l;
+            y: Spacing.s;
+            height: Type.body * 1.4;
             width: parent.width - 2 * Spacing.l;
             text: root.external-error != "" ? root.external-error : root.config-error;
             color: Pal.error;
@@ -1726,11 +1761,10 @@ export component SettingsWindow inherits Window {
                                 max-height: Type.body * 1.4;
                                 if line.error != "" : Tooltip { text: @markdown("\{line.error}"); }
                             }
-                            if line.conflicted : HorizontalLayout {
-                                spacing: Spacing.s;
-                                Text { text: line.conflict != "" ? "Changed in the file to: " + line.conflict : "Changed in the file: it has no value now."; color: Pal.warn; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
-                                Button { text: "Use the file's value"; clicked => { root.line-use-file-value(i); } }
-                                Button { text: "Keep mine"; clicked => { root.line-keep-mine(i); } }
+                            if line.conflicted : ConflictRow {
+                                message: line.conflict != "" ? "Changed in the file to: " + line.conflict : "Changed in the file: it has no value now.";
+                                use-file => { root.line-use-file-value(i); }
+                                keep-mine => { root.line-keep-mine(i); }
                             }
                         }
                     }
@@ -1892,6 +1926,12 @@ export component SettingsWindow inherits Window {
                 }
             }
 
+            if root.web-links-note != "" : VerticalLayout {
+                spacing: Spacing.s;
+                SectionHeader { text: "Web links"; }
+                Text { text: root.web-links-note; wrap: word-wrap; color: Pal.muted; }
+            }
+
             if root.web-link-lines.length > 0 : VerticalLayout {
                 spacing: Spacing.s;
                 SectionHeader { text: "Web links"; }
@@ -1910,12 +1950,14 @@ export component SettingsWindow inherits Window {
                             spacing: Spacing.s;
                             if line.editable : SyncedEdit {
                                 horizontal-stretch: 1;
+                                min-width: 60px;
                                 placeholder-text: "/path/prefix";
                                 value: line.prefix;
                                 edited(t) => { root.web-link-prefix-edited(i, t); }
                             }
                             if line.editable : SyncedEdit {
                                 horizontal-stretch: 2;
+                                min-width: 60px;
                                 placeholder-text: "https://files.example/";
                                 value: line.url;
                                 take-focus: line.focus-url;
@@ -1931,8 +1973,8 @@ export component SettingsWindow inherits Window {
                     }
                     if line.kind == WebLinkKind.add-form : HorizontalLayout {
                         spacing: Spacing.s;
-                        add-prefix := SyncedEdit { horizontal-stretch: 1; placeholder-text: "New prefix /path"; value: ""; }
-                        add-url := SyncedEdit { horizontal-stretch: 2; placeholder-text: "New URL https://\u{2026}"; value: ""; }
+                        add-prefix := SyncedEdit { horizontal-stretch: 1; min-width: 60px; placeholder-text: "New prefix /path"; value: ""; }
+                        add-url := SyncedEdit { horizontal-stretch: 2; min-width: 60px; placeholder-text: "New URL https://\u{2026}"; value: ""; }
                         Button {
                             text: "Add";
                             clicked => {
@@ -2430,12 +2472,17 @@ export component SettingsWindow inherits Window {
                         changed has-focus => { if !self.has-focus { root.history-limit-committed(); } }
                     }
                 }
+                if root.history-error != "" : Text { text: root.history-error; color: Pal.error; wrap: word-wrap; }
+                if root.history-conflict != "" : ConflictRow {
+                    message: "Changed in the file to: " + root.history-conflict;
+                    use-file => { root.history-limit-use-file(); }
+                    keep-mine => { root.history-limit-keep-mine(); }
+                }
                 SettingsRow {
                     title: "Clear History";
                     description: "Forget every Query in the History.";
                     FocusButton { text: "Clear History"; focus-key: "history:0"; clicked => { root.history-clear(); } }
                 }
-                if root.history-error != "" : Text { text: root.history-error; color: Pal.error; wrap: word-wrap; }
             }
 
             if root.thumbnails-shown : VerticalLayout {
@@ -2464,6 +2511,11 @@ export component SettingsWindow inherits Window {
                         }
                     }
                     if root.network-error != "" : Text { text: root.network-error; color: Pal.error; wrap: word-wrap; }
+                    if root.network-conflict != "" : ConflictRow {
+                        message: "Changed in the file to: " + root.network-conflict;
+                        use-file => { root.network-limit-use-file(); }
+                        keep-mine => { root.network-limit-keep-mine(); }
+                    }
                     for m in root.mounts : ListRow {
                         HorizontalLayout {
                             spacing: Spacing.s;

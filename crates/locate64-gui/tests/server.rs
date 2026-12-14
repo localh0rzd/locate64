@@ -1692,3 +1692,82 @@ fn a_server_signed_in_again_as_another_user_with_the_same_token_is_connected_aga
     let users: Vec<String> = s.connections().into_iter().map(|c| c.username).collect();
     assert_eq!(users, ["bob"]);
 }
+
+#[test]
+fn marking_a_database_for_syncing_later_marks_its_source_and_says_so() {
+    let fake = FakeServer::default();
+    fake.on(
+        Method::Get,
+        "/api/v1/databases",
+        databases(&["docs", "media"]),
+    );
+    let s = discover_text(&config_with_synced(URL, &["docs"]), &fake);
+    let expect = |docs: bool, media: bool| -> Vec<Source> {
+        [("docs", docs), ("media", media)]
+            .map(|(name, on)| {
+                let source = Source::server(server_source_id(URL, name).as_str(), URL, name);
+                if on { source.marked_for_sync() } else { source }
+            })
+            .to_vec()
+    };
+    assert_eq!(s.sources(), expect(true, false));
+
+    let change = s.apply_config(
+        &Config::parse(&config_with_synced(URL, &["docs", "media"])).unwrap(),
+        &Tokens,
+    );
+    assert_eq!(s.sources(), expect(true, true));
+    assert!(change.listed.is_empty(), "the Server is the same one");
+    assert_eq!(change.marked.len(), 1);
+    assert_eq!(change.marked[0].server, URL);
+    assert_eq!(
+        change.marked[0]
+            .databases
+            .iter()
+            .map(|d| d.marked_for_sync)
+            .collect::<Vec<_>>(),
+        [true, true]
+    );
+
+    // unmarked again, and nothing to say when nothing changed
+    let change = s.apply_config(
+        &Config::parse(&config_with_synced(URL, &["media"])).unwrap(),
+        &Tokens,
+    );
+    assert_eq!(s.sources(), expect(false, true));
+    assert_eq!(change.marked.len(), 1);
+    let again = s.apply_config(
+        &Config::parse(&config_with_synced(URL, &["media"])).unwrap(),
+        &Tokens,
+    );
+    assert!(again.marked.is_empty());
+}
+
+#[test]
+fn a_database_marked_while_the_server_was_down_is_listed_marked_when_it_is_back() {
+    let fake = FakeServer::default();
+    let s = discover_text(&config_with_synced(URL, &[]), &fake);
+    assert!(s.sources().is_empty());
+
+    s.apply_config(
+        &Config::parse(&config_with_synced(URL, &["docs"])).unwrap(),
+        &Tokens,
+    );
+    fake.on(
+        Method::Get,
+        "/api/v1/databases",
+        databases(&["docs", "media"]),
+    );
+    let (_, listed) = s.refresh_databases(URL).expect("the Server answers now");
+    assert_eq!(
+        listed
+            .iter()
+            .map(|d| (d.display_name.as_str(), d.marked_for_sync))
+            .collect::<Vec<_>>(),
+        [("docs", true), ("media", false)]
+    );
+    assert_eq!(
+        s.sources()[0],
+        Source::server(server_source_id(URL, "docs").as_str(), URL, "docs").marked_for_sync()
+    );
+}

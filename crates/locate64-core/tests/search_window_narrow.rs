@@ -925,3 +925,106 @@ fn narrowing_by_a_calendar_date_counts_days_in_the_platforms_time_zone() {
     assert_eq!(narrowed_in(Some("Asia/Tokyo")), ["r-seen_as_15th_in_tokyo"]);
     assert_eq!(narrowed_in(None), ["r-seen_as_16th_in_tokyo"]);
 }
+
+#[test]
+fn a_local_update_that_was_seen_replacing_the_index_does_not_search_again_when_it_finishes() {
+    let finish = |w: &mut SearchWindow| {
+        w.send(Ev::UpdateFinished {
+            source: home(),
+            outcome: locate64_core::search_window::UpdateOutcome::Succeeded,
+            now: std::time::UNIX_EPOCH,
+        });
+        w.drain_commands()
+    };
+    let searching = || {
+        let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+        w.send(Ev::QueryChanged("r-".into()));
+        w.send(Ev::EnterPressed);
+        w.drain_commands();
+        w.send(Ev::LocalHitsReceived {
+            generation: 1,
+            source: home(),
+            hits: search(&fixture(), "r-"),
+            capped: false,
+        });
+        w.drain_commands();
+        w
+    };
+    // the Index was seen replaced while the Update ran: its end has nothing new
+    let mut w = searching();
+    w.send(Ev::UpdateQueued { source: home() });
+    w.send(Ev::IndexUpdated { source: home() });
+    assert!(runs_local_search(&w.drain_commands()));
+    assert!(!runs_local_search(&finish(&mut w)));
+    // the end of an Update that was not seen replacing the Index searches
+    let mut w = searching();
+    w.send(Ev::UpdateQueued { source: home() });
+    assert!(runs_local_search(&finish(&mut w)));
+    // an Index replaced with no Update known is not that Update's
+    let mut w = searching();
+    w.send(Ev::IndexUpdated { source: home() });
+    let generation = w
+        .drain_commands()
+        .iter()
+        .find_map(|c| match c {
+            Cmd::RunLocalSearch { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .unwrap();
+    w.send(Ev::LocalHitsReceived {
+        generation,
+        source: home(),
+        hits: search(&fixture(), "r-"),
+        capped: false,
+    });
+    w.drain_commands();
+    w.send(Ev::UpdateQueued { source: home() });
+    assert!(runs_local_search(&finish(&mut w)));
+}
+
+#[test]
+fn our_own_replacement_arriving_with_the_end_of_an_update_is_searched_after_one_seen_before() {
+    let mut w = SearchWindow::new(vec![Source::local("home")], Platform::default());
+    w.send(Ev::QueryChanged("r-".into()));
+    w.send(Ev::EnterPressed);
+    w.drain_commands();
+    w.send(Ev::LocalHitsReceived {
+        generation: 1,
+        source: home(),
+        hits: search(&fixture(), "r-"),
+        capped: false,
+    });
+    w.drain_commands();
+    w.send(Ev::UpdateQueued { source: home() });
+    // another process replaced the Index while our Update ran
+    w.send(Ev::IndexUpdated { source: home() });
+    let first = w.drain_commands();
+    assert!(runs_local_search(&first));
+    let generation = first
+        .iter()
+        .find_map(|c| match c {
+            Cmd::RunLocalSearch { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .unwrap();
+    w.send(Ev::LocalHitsReceived {
+        generation,
+        source: home(),
+        hits: search(&fixture(), "r-"),
+        capped: false,
+    });
+    w.drain_commands();
+    // one look brings our replacement and the end, the replacement first
+    w.send(Ev::IndexUpdated { source: home() });
+    w.send(Ev::UpdateFinished {
+        source: home(),
+        outcome: locate64_core::search_window::UpdateOutcome::Succeeded,
+        now: std::time::UNIX_EPOCH,
+    });
+    let cmds = w.drain_commands();
+    let searches = cmds
+        .iter()
+        .filter(|c| matches!(c, Cmd::RunLocalSearch { .. }))
+        .count();
+    assert_eq!(searches, 1, "{cmds:?}");
+}

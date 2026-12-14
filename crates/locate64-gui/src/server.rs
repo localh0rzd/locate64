@@ -865,6 +865,9 @@ pub struct ServersChange {
     /// The Servers asked again (new, or signed in with another token), with
     /// their Databases.
     pub listed: Vec<ListedServer>,
+    /// The kept Servers whose Databases' marks for syncing changed in the
+    /// config, with their Databases; the window offers or withdraws "Sync now".
+    pub marked: Vec<ListedServer>,
     /// Which Sources of those are unreachable.
     pub unreachable: Vec<SearchWindowEvent>,
 }
@@ -947,6 +950,22 @@ fn connect(
     Some((conn, sources))
 }
 
+/// The Databases `config` marks for syncing, per Server (none for a guest one).
+fn marks_of(config: &Config) -> HashMap<String, HashSet<String>> {
+    config
+        .servers()
+        .iter()
+        .map(|def| {
+            let marked = if def.guest {
+                HashSet::new()
+            } else {
+                def.synced.iter().map(|d| d.database.clone()).collect()
+            };
+            (normal_url(&def.url), marked)
+        })
+        .collect()
+}
+
 /// Searches the Databases of the configured Servers.
 pub struct ServerSearcher {
     transport: Box<dyn Transport>,
@@ -957,6 +976,10 @@ pub struct ServerSearcher {
     applying: Mutex<()>,
     /// Changes when the Server says its Databases changed.
     sources: RwLock<Vec<ServerSource>>,
+    /// The Databases the config marks for syncing, per Server (by `normal_url`;
+    /// empty for the Guest's): known also for a Server that is down and has no
+    /// Source for them yet.
+    marks: RwLock<HashMap<String, HashSet<String>>>,
     /// The highest cancelled search counter per Source: counters only grow,
     /// so that and every older search is abandoned.
     cancelled: Mutex<HashMap<SourceId, u64>>,
@@ -999,6 +1022,7 @@ impl ServerSearcher {
             conns: RwLock::new(conns),
             applying: Mutex::new(()),
             sources: RwLock::new(sources),
+            marks: RwLock::new(marks_of(config)),
             cancelled: Mutex::new(HashMap::new()),
             running: Mutex::new(HashMap::new()),
         }
@@ -1046,6 +1070,7 @@ impl ServerSearcher {
                     .map(|s| ListedDatabase {
                         id: s.id.clone(),
                         display_name: s.database.clone(),
+                        marked_for_sync: s.synced,
                     })
                     .collect(),
             });
@@ -1079,10 +1104,43 @@ impl ServerSearcher {
             }
         }
         *sources = ordered;
+        // a kept Server follows the config's marks (a Server just asked has them)
+        let mut marked = Vec::new();
+        for def in config.servers() {
+            let Some(conn) = conns
+                .iter()
+                .find(|c| normal_url(&c.url) == normal_url(&def.url))
+            else {
+                continue;
+            };
+            let wanted: &[_] = if def.guest { &[] } else { &def.synced };
+            let mut changed = false;
+            let mut databases = Vec::new();
+            for s in sources.iter_mut().filter(|s| Arc::ptr_eq(&s.conn, conn)) {
+                let now = wanted.iter().any(|d| d.database == s.database);
+                changed |= now != s.synced;
+                s.synced = now;
+                databases.push(ListedDatabase {
+                    id: s.id.clone(),
+                    display_name: s.database.clone(),
+                    marked_for_sync: now,
+                });
+            }
+            let asked_now = listed.iter().any(|l| l.server == normal_url(&def.url));
+            if changed && !asked_now {
+                marked.push(ListedServer {
+                    server: normal_url(&def.url),
+                    guest: conn.is_guest(),
+                    databases,
+                });
+            }
+        }
+        *self.marks.write().unwrap() = marks_of(config);
         *conns_now = conns;
         ServersChange {
             removed,
             listed,
+            marked,
             unreachable,
         }
     }
@@ -1123,11 +1181,13 @@ impl ServerSearcher {
             return None;
         }
         let mut sources = self.sources.write().unwrap();
-        let synced: HashSet<String> = sources
-            .iter()
-            .filter(|s| Arc::ptr_eq(&s.conn, &conn) && s.synced)
-            .map(|s| s.database.clone())
-            .collect();
+        let synced: HashSet<String> = self
+            .marks
+            .read()
+            .unwrap()
+            .get(&normal_url(&conn.url))
+            .cloned()
+            .unwrap_or_default();
         let at = sources
             .iter()
             .position(|s| Arc::ptr_eq(&s.conn, &conn))
@@ -1140,6 +1200,7 @@ impl ServerSearcher {
             listed.push(ListedDatabase {
                 id: id.clone(),
                 display_name: name.clone(),
+                marked_for_sync: synced.contains(&name),
             });
             fresh.push(ServerSource {
                 id,

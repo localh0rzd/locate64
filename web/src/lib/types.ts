@@ -382,7 +382,7 @@ export interface SettingsViewState {
   category_server: string | null;
   remap: { first_match_wins: Message; servers: RemapServerView[] };
   appearance: { theme: Theme; language: Language; language_from_os: boolean; color_scheme: "Light" | "Dark" };
-  history: { limit: number; limit_text: string; limit_error: Message | null; clear_pending: boolean };
+  history: { limit: number; limit_text: string; limit_error: Message | null; limit_conflict: string | null; clear_pending: boolean };
   own_rules: { title: Message; rows: { database: string; path: string; permission: "Metadata" | "Content"; label: Message }[]; loading: boolean; error: Message | null; admin_note: Message; sign_in: boolean } | null;
   own_tokens: { tokens: ListedToken[]; loading: boolean; error: Message | null; revoking: number[] } | null;
   /** The Web links of each Server the viewer is in; `null` for the Guest. */

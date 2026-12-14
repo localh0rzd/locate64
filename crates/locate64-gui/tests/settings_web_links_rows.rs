@@ -8,7 +8,7 @@ use locate64_core::settings_window::{
     WebLinkText, WebLinksFailure,
 };
 use locate64_gui::settings_web_links_rows::{
-    WebLinkAct, WebLinkKind, WebLinkLine, WebLinkRef, event, lines,
+    WebLinkAct, WebLinkKind, WebLinkLine, WebLinkRef, empty_note, event, lines,
 };
 
 const SRV: &str = "http://srv.test";
@@ -333,4 +333,27 @@ fn add_a_web_link_for_me_adds_a_row_to_focus() {
     assert_eq!(row.1.prefix, "/srv/media");
     assert_eq!(row.1.url, "");
     assert!(row.1.focus_url);
+}
+
+#[test]
+fn an_empty_page_says_what_web_links_are_for_and_what_is_missing() {
+    // no Server at all
+    let mut w = SettingsWindow::new("", Platform::default()).unwrap();
+    w.send(Ev::CategoryChosen(SettingsCategory::WebLinks));
+    assert!(shown(&w).is_empty());
+    let note = empty_note(&w.view());
+    assert!(note.contains("Add a Server under Account"), "{note}");
+    assert!(note.contains("Add a Server"), "{note}");
+    // only a guest: there is a Server, but no sign-in
+    let mut w = SettingsWindow::new(
+        "[servers.\"http://srv.test\"]\nguest = true\ntoken_storage = \"file\"\n",
+        Platform::default(),
+    )
+    .unwrap();
+    w.send(Ev::CategoryChosen(SettingsCategory::WebLinks));
+    let note = empty_note(&w.view());
+    assert!(note.contains("sign in"), "{note}");
+    // with lines, or on another page, there is no note
+    assert_eq!(empty_note(&opened(false).view()), "");
+    assert_eq!(empty_note(&window(false).view()), "");
 }

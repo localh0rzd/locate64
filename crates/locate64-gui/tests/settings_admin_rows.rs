@@ -1164,14 +1164,14 @@ fn an_open_update_history_lists_results_and_failures_and_says_when_empty() {
     assert_eq!(h.kind, AdminKind::History);
     assert!(h.history.is_empty());
     assert_eq!(h.note, "Loading\u{2026}");
-    assert_eq!(h.text, "Update history");
+    assert_eq!(h.text, "Update history of notes");
 
     // the first answer is empty: now it is known
     answer_history(&mut ui, &mut w, vec![]);
     let lines = ui.lines(&w.view());
     let h = &lines[find(&lines, AdminRow::History("notes".into()))].1;
     assert_eq!(h.note, "No Updates recorded");
-    assert_eq!(h.text, "Update history (0 Updates)");
+    assert_eq!(h.text, "Update history of notes (0 Updates)");
 
     respond(
         &mut w,
@@ -1204,7 +1204,7 @@ fn an_open_update_history_lists_results_and_failures_and_says_when_empty() {
     );
     let lines = ui.lines(&w.view());
     let h = &lines[find(&lines, AdminRow::History("notes".into()))].1;
-    assert_eq!(h.text, "Update history (2 Updates)");
+    assert_eq!(h.text, "Update history of notes (2 Updates)");
     assert_eq!(h.note, "");
     assert_eq!(h.history.len(), 2);
     assert!(h.history[0].failed);
@@ -1253,7 +1253,7 @@ fn an_open_update_history_lists_results_and_failures_and_says_when_empty() {
     let h = &lines[find(&lines, AdminRow::History("notes".into()))].1;
     assert!(h.history.is_empty());
     assert_eq!(h.note, "");
-    assert_eq!(h.text, "Update history (2 Updates)");
+    assert_eq!(h.text, "Update history of notes (2 Updates)");
 }
 
 /// Answers the history call of `notes` the way the window does: the Admin UI

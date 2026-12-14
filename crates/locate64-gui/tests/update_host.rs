@@ -1400,3 +1400,85 @@ fn a_server_added_after_shutdown_gets_no_watcher() {
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert!(server.signals.lock().unwrap().is_empty());
 }
+
+#[test]
+fn an_index_replaced_by_another_process_reaches_the_window_on_the_next_look() {
+    use locate64_gui::update_host::{Announcement, UpdateService};
+    let f = fixture();
+    let host = UpdateHost::new(
+        Box::new(FakeRunner(f.spawns.clone())),
+        f.runtime.path().to_path_buf(),
+        f.data.path().to_path_buf(),
+        Box::new(|| t(1_000)),
+    );
+    let got: Arc<Mutex<Vec<Vec<Announcement>>>> = Arc::default();
+    let sink = got.clone();
+    let changed: Arc<Mutex<Vec<String>>> = Arc::default();
+    let asked = changed.clone();
+    let s = UpdateService::new(
+        host,
+        Box::new(FakeNotifier::default()),
+        Arc::new(FakeServer::default()),
+        Vec::new(),
+        Default::default(),
+        Box::new(move |news| sink.lock().unwrap().push(news)),
+    )
+    .with_local_index_watch(Arc::new(move || {
+        std::mem::take(&mut *asked.lock().unwrap())
+    }));
+    s.tick();
+    assert!(got.lock().unwrap().is_empty(), "nothing changed, no news");
+    changed.lock().unwrap().push("home".into());
+    s.tick();
+    let got = got.lock().unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        got[0][0].search_events(),
+        [Ev::IndexUpdated {
+            source: SourceId::new("home")
+        }]
+    );
+}
+
+#[test]
+fn an_update_that_ends_in_the_same_look_as_its_index_replacement_announces_the_replacement_first() {
+    use locate64_gui::update_host::{Announcement, UpdateService};
+    let mut f = fixture();
+    assert!(f.host.start("home").is_empty());
+    f.host.poll();
+    let host = f.host;
+    let got: Arc<Mutex<Vec<Vec<Announcement>>>> = Arc::default();
+    let sink = got.clone();
+    let s = UpdateService::new(
+        host,
+        Box::new(FakeNotifier::default()),
+        Arc::new(FakeServer::default()),
+        Vec::new(),
+        Default::default(),
+        Box::new(move |news| sink.lock().unwrap().push(news)),
+    )
+    .with_local_index_watch(Arc::new(|| vec!["home".to_string()]));
+    *f.spawns.lock().unwrap().exits[0].lock().unwrap() = Some(0);
+    s.tick();
+    let got = got.lock().unwrap();
+    assert_eq!(got.len(), 1);
+    let searches: usize = got[0]
+        .iter()
+        .flat_map(|n| n.search_events())
+        .filter(|e| matches!(e, Ev::IndexUpdated { .. }))
+        .count();
+    assert_eq!(searches, 1, "the replacement is searched on once");
+    let at = |f: &dyn Fn(&Announcement) -> bool| got[0].iter().position(f).unwrap();
+    assert!(
+        at(&|n| matches!(n, Announcement::LocalIndexChanged { .. }))
+            < at(&|n| n.replaced_local_index().is_some()),
+        "the replacement comes before the end, so the end can skip its own search"
+    );
+    assert_eq!(
+        got[0]
+            .iter()
+            .filter(|n| n.replaced_local_index().is_some())
+            .count(),
+        1
+    );
+}

@@ -454,6 +454,12 @@ pub enum FieldId {
     TransformId(DatabaseRowId),
     /// The exclusion glob at an index of a Root.
     Exclude(RootRowId, usize),
+    /// The History limit of the General page. It is typed in with
+    /// `HistoryLimitEdited`; only its conflict mark and the answers to it
+    /// (`FieldFileValueUsed`, `FieldMineKept`) go by this id.
+    HistoryLimit,
+    /// The thumbnail size limit for network mounts, as [`Self::HistoryLimit`].
+    NetworkLimit,
 }
 
 /// A set of common exclusion globs a Root can take in one click.
@@ -3280,9 +3286,14 @@ impl SettingsWindow {
                 }
             }
             SettingsWindowEvent::HistoryLimitEdited(text) => {
-                self.preferences.edit_history_limit(text)
+                self.preferences.edit_history_limit(text);
+                self.limit_retyped(FieldId::HistoryLimit);
             }
             SettingsWindowEvent::HistoryLimitCommitted => {
+                // a field in conflict is the user's to decide, not the focus's
+                if self.conflicts.contains(&FieldId::HistoryLimit) {
+                    return;
+                }
                 self.chosen.history_limit = true;
                 if self.preferences.commit_history_limit(&mut self.applied) {
                     self.preferences_changed();
@@ -3303,9 +3314,13 @@ impl SettingsWindow {
                 }
             }
             SettingsWindowEvent::ThumbnailNetworkLimitEdited(text) => {
-                self.preferences.edit_network_limit(text)
+                self.preferences.edit_network_limit(text);
+                self.limit_retyped(FieldId::NetworkLimit);
             }
             SettingsWindowEvent::ThumbnailNetworkLimitCommitted => {
+                if self.conflicts.contains(&FieldId::NetworkLimit) {
+                    return;
+                }
                 if self.preferences.commit_network_limit(&mut self.applied) {
                     self.write_applied();
                 }
@@ -3854,6 +3869,7 @@ impl SettingsWindow {
             }
             SettingsWindowEvent::FieldFileValueUsed { field } => {
                 if self.conflicts.contains(&field) {
+                    self.preferences.drop_limit_text(&field);
                     // the file dropped it while it was typed in: it goes
                     match field {
                         FieldId::ScanPath(root)
@@ -3883,7 +3899,21 @@ impl SettingsWindow {
                 }
             }
             SettingsWindowEvent::FieldMineKept { field } => {
-                if self.conflicts.remove(&field) {
+                if matches!(field, FieldId::HistoryLimit | FieldId::NetworkLimit)
+                    && !self.preferences.typed_limit_valid(&field)
+                {
+                    // text the field does not take cannot be kept: it stays
+                    // with its error, in conflict
+                } else if field == FieldId::HistoryLimit && self.conflicts.remove(&field) {
+                    self.chosen.history_limit = true;
+                    if self.preferences.commit_history_limit(&mut self.applied) {
+                        self.preferences_changed();
+                    }
+                } else if field == FieldId::NetworkLimit && self.conflicts.remove(&field) {
+                    if self.preferences.commit_network_limit(&mut self.applied) {
+                        self.write_applied();
+                    }
+                } else if self.conflicts.remove(&field) {
                     self.take_typing(&field);
                     self.save();
                 }
@@ -4974,6 +5004,8 @@ impl SettingsWindow {
             FieldId::Exclude(id, index) => {
                 root(id).and_then(|r| r.state.exclude.get(*index).cloned())
             }
+            // typed in through their own events
+            FieldId::HistoryLimit | FieldId::NetworkLimit => None,
         }
     }
 
@@ -5027,6 +5059,7 @@ impl SettingsWindow {
                     *g = value;
                 }
             }
+            FieldId::HistoryLimit | FieldId::NetworkLimit => {}
         }
     }
 
@@ -5071,6 +5104,7 @@ impl SettingsWindow {
                 FieldId::ScanPath(r) | FieldId::PublishedPath(r) | FieldId::Exclude(r, _) => {
                     d.roots.iter().any(|x| x.id == *r)
                 }
+                FieldId::HistoryLimit | FieldId::NetworkLimit => false,
             })
     }
 
@@ -5190,9 +5224,19 @@ impl SettingsWindow {
             return;
         }
         let mut doc = doc;
-        let unsaved = std::mem::take(&mut self.unsaved);
+        let mut unsaved = std::mem::take(&mut self.unsaved);
+        // a limit the unsaved edits set and the file changed too is the file's
+        let known = self.disk.clone();
+        let limit_conflicts =
+            self.limits_in_conflict(text, &known, &doc, std::slice::from_ref(&unsaved));
+        for (field, _) in &limit_conflicts {
+            unsaved = self.preferences.without_limit(field, &unsaved);
+        }
         unsaved.apply(&mut doc);
         self.load(doc);
+        for (field, ours) in limit_conflicts {
+            self.put_limit_back(field, ours);
+        }
         self.disk = text.to_string();
         self.echoes.clear();
         // an edit that was refused may be valid with what the file has now
@@ -5212,8 +5256,12 @@ impl SettingsWindow {
     fn rebase(&mut self, current: &str, doc: DocumentMut) {
         let mut patches = Vec::new();
         let mut before = Vec::new();
+        let known = self
+            .pending_writes
+            .first()
+            .map_or_else(|| self.disk.clone(), |w| w.disk_before.clone());
         self.supersede_pending(&mut patches, &mut before);
-        self.rebase_with(current, doc, patches, before, true);
+        self.rebase_with(current, &known, doc, patches, before, true);
     }
 
     /// The writes in flight stay (their answers are stale news) but their
@@ -5232,6 +5280,7 @@ impl SettingsWindow {
     fn rebase_with(
         &mut self,
         current: &str,
+        known: &str,
         doc: DocumentMut,
         mut patches: Vec<ConfigPatch>,
         before: Vec<Snapshot>,
@@ -5259,13 +5308,27 @@ impl SettingsWindow {
                 }
             }
         }
+        // a limit that both we and the file changed, to different values: the
+        // file's stays, ours is back as typed text, in conflict
+        let limit_conflicts = self.limits_in_conflict(current, known, &doc, &patches);
         // our changes go on the file's text first: the sections that follow
-        // the document (Servers, their listings) must see them
-        let mut merged = doc;
+        // the document (Servers, their listings) must see them. A limit in
+        // conflict is taken out of them, so that it is not written over the file's
+        // now or by a later write.
+        for (field, _) in &limit_conflicts {
+            patches = patches
+                .iter()
+                .map(|p| self.preferences.without_limit(field, p))
+                .collect();
+        }
+        let mut merged = doc.clone();
         for patch in &patches {
             patch.apply(&mut merged);
         }
         self.load(merged);
+        for (field, text) in limit_conflicts {
+            self.put_limit_back(field, text);
+        }
         self.disk = current.to_string();
         self.echoes.retain(|e| e != current);
         self.echoes.push(current.to_string());
@@ -5301,12 +5364,41 @@ impl SettingsWindow {
     /// the queue at `at`): its changes go on with the next write, and the text
     /// the host found, if there is one worth reading, is news.
     fn superseded_answered(&mut self, at: usize, answered: PendingWrite, news: Option<&str>) {
-        self.hand_on_patch(at, answered.patch);
+        // the Indexes it owed go with the write that carries its changes
+        if let Some(next) = self.pending_writes.get_mut(at) {
+            for name in answered.delete_indexes {
+                if !next.delete_indexes.contains(&name) {
+                    next.delete_indexes.push(name);
+                }
+            }
+        } else {
+            // none is left to carry them: they are owed all the same
+            self.landed_deletions.extend(answered.delete_indexes);
+        }
+        // a limit that the file changed too is not handed on to be written over it
+        let mut patch = answered.patch;
+        let mut limit_conflicts = Vec::new();
+        if let Some(doc) = news.and_then(|n| n.parse::<DocumentMut>().ok()) {
+            limit_conflicts = self.limits_in_conflict(
+                news.unwrap_or_default(),
+                &answered.disk_before,
+                &doc,
+                std::slice::from_ref(&patch),
+            );
+            for (field, _) in &limit_conflicts {
+                patch = self.preferences.without_limit(field, &patch);
+            }
+        }
+        self.hand_on_patch(at, patch);
         if let Some(current) = news {
             self.config_reloaded(current, true);
         }
+        for (field, ours) in limit_conflicts {
+            self.put_limit_back(field, ours);
+        }
         if self.pending_writes.is_empty() {
             self.close_refused = false;
+            self.flush_landed_deletions();
         }
         self.close_if_written();
     }
@@ -5340,6 +5432,7 @@ impl SettingsWindow {
         // the refused write and the ones before it are answered; the ones
         // after it will be refused too, their changes are carried on
         let gone: Vec<PendingWrite> = self.pending_writes.drain(..=i).collect();
+        let known = gone[0].disk_before.clone();
         // the refused text never was the file's: a file that has it later is
         // a hand edit, not our echo
         if let Some(refused) = gone.last() {
@@ -5347,14 +5440,24 @@ impl SettingsWindow {
         }
         let mut patches = Vec::new();
         let mut before = Vec::new();
+        // the file the writes are rebased on: an Index file whose Database it
+        // still (or again) has is not deleted
+        let has: Vec<String> = read_databases(&doc)
+            .into_iter()
+            .map(|d| d.settings.name)
+            .collect();
         for mut w in gone {
+            // the refused writes are not executed; a deletion they carried is
+            // owed all the same (the rebuilt write carries the removal)
+            self.landed_deletions
+                .extend(w.delete_indexes.drain(..).filter(|n| !has.contains(n)));
             patches.push(std::mem::take(&mut w.patch));
             before.append(&mut w.before_apply);
         }
         self.supersede_pending(&mut patches, &mut before);
         self.refused_in_a_row += 1;
         let again = self.refused_in_a_row <= MAX_REFUSED_WRITES_IN_A_ROW;
-        self.rebase_with(current, doc, patches, before, again);
+        self.rebase_with(current, &known, doc, patches, before, again);
         if self.closing && self.pending_writes.is_empty() && !self.conflicts.is_empty() {
             // a conflict the user has not seen: the window stays open once
             self.close_after_failure();
@@ -5367,6 +5470,7 @@ impl SettingsWindow {
     /// conflict. Rows of Databases that keep their name (or that the file
     /// renamed) keep their identity.
     fn load(&mut self, doc: DocumentMut) {
+        let limits_before = self.preferences.limits(&self.applied);
         let ext = read_databases(&doc);
         let old = std::mem::take(&mut self.databases);
         let matches = match_databases(&old, &ext);
@@ -5402,6 +5506,7 @@ impl SettingsWindow {
         }
         self.forget_fields();
         self.set_applied(doc);
+        self.merge_limits(limits_before);
         // a Server the file brings (or a User it changes) has not been asked
         let unasked: Vec<String> = self
             .server_defs
@@ -5421,6 +5526,109 @@ impl SettingsWindow {
         self.prune_updates();
         let urls: Vec<String> = self.server_defs.iter().map(|s| s.url.clone()).collect();
         self.connections.retain(|(u, _)| urls.contains(u));
+    }
+
+    /// The limits our `patches` change that the file (`current`, `doc`) changed
+    /// too since the text we knew, to another value: with our value as text.
+    fn limits_in_conflict(
+        &self,
+        current: &str,
+        known: &str,
+        doc: &DocumentMut,
+        patches: &[ConfigPatch],
+    ) -> Vec<(FieldId, String)> {
+        let Ok(known_doc) = known.parse::<DocumentMut>() else {
+            return Vec::new();
+        };
+        if known == current {
+            return Vec::new();
+        }
+        let mut ours_doc = doc.clone();
+        for patch in patches {
+            patch.apply(&mut ours_doc);
+        }
+        let base = self.preferences.limits(&known_doc);
+        let file = self.preferences.limits(doc);
+        let ours = self.preferences.limits(&ours_doc);
+        [
+            (FieldId::HistoryLimit, base.0, file.0, ours.0),
+            (FieldId::NetworkLimit, base.1, file.1, ours.1),
+        ]
+        .into_iter()
+        .filter(|(_, base, file, ours)| ours != base && file != base && ours != file)
+        .map(|(field, _, _, ours)| (field, ours.to_string()))
+        .collect()
+    }
+
+    /// The General limits after the file changed: one being typed in that the
+    /// file changed too (to something else) is put in conflict, one typed to
+    /// what the file now has is settled.
+    fn merge_limits(&mut self, before: (u32, u32)) {
+        let now = self.preferences.limits(&self.applied);
+        let fields = [
+            (FieldId::HistoryLimit, before.0, now.0),
+            (FieldId::NetworkLimit, before.1, now.1),
+        ];
+        for (field, was, is) in fields {
+            let typed = self.preferences.typed_limit(&field).map(str::to_string);
+            match typed {
+                None => {
+                    self.conflicts.remove(&field);
+                }
+                Some(t) if t.trim() == is.to_string() => {
+                    self.preferences.drop_limit_text(&field);
+                    self.conflicts.remove(&field);
+                }
+                Some(_) if was != is => {
+                    self.conflicts.insert(field);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// The limit `field` of ours lost to the file's value: our value is typed again in the
+    /// field (unless something newer is typed there) and the field is in conflict, unless what
+    /// is typed is the file's own value.
+    fn put_limit_back(&mut self, field: FieldId, ours: String) {
+        if self.preferences.typed_limit(&field).is_none() {
+            self.preferences.type_limit(&field, ours);
+        }
+        let file = self.preferences.limits(&self.applied);
+        let file = match field {
+            FieldId::HistoryLimit => file.0,
+            _ => file.1,
+        };
+        match self.preferences.typed_limit(&field).map(str::trim) {
+            Some(t) if t != file.to_string() => {
+                self.conflicts.insert(field);
+            }
+            _ => {
+                self.preferences.drop_limit_text(&field);
+                self.conflicts.remove(&field);
+            }
+        }
+    }
+
+    /// A limit field was typed in: typing what the file has settles a conflict.
+    fn limit_retyped(&mut self, field: FieldId) {
+        if !self.conflicts.contains(&field) {
+            return;
+        }
+        let file = self.preferences.limits(&self.applied);
+        let file = if field == FieldId::HistoryLimit {
+            file.0
+        } else {
+            file.1
+        };
+        if self
+            .preferences
+            .typed_limit(&field)
+            .is_some_and(|t| t.trim() == file.to_string())
+        {
+            self.preferences.drop_limit_text(&field);
+            self.conflicts.remove(&field);
+        }
     }
 
     /// The row `old` after the file changed its entry to `ext`.
@@ -7073,8 +7281,24 @@ impl SettingsWindow {
             category_server: open.1,
             categories,
             appearance: self.preferences.appearance_view(&self.applied),
-            history: self.preferences.history_view(&self.applied),
-            thumbnails: self.preferences.thumbnails_view(&self.applied),
+            history: {
+                let mut h = self.preferences.history_view(&self.applied);
+                h.limit_conflict = self
+                    .conflicts
+                    .contains(&FieldId::HistoryLimit)
+                    .then(|| h.limit.to_string());
+                h
+            },
+            thumbnails: self
+                .preferences
+                .thumbnails_view(&self.applied)
+                .map(|mut t| {
+                    t.network_limit_conflict = self
+                        .conflicts
+                        .contains(&FieldId::NetworkLimit)
+                        .then(|| t.network_limit_mb.to_string());
+                    t
+                }),
             admin: self.admin.view(),
             folder_wizard: self
                 .wizard

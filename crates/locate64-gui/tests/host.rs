@@ -386,3 +386,101 @@ fn a_database_removed_while_running_is_gone_and_a_kept_one_keeps_its_index() {
     searcher.set_databases(&[]);
     assert!(searcher.sources().is_empty());
 }
+
+fn hits(searcher: &LocalSearcher, text: &str) -> usize {
+    let mut w = window(searcher);
+    w.send(Ev::QueryChanged(text.into()));
+    settle(&mut w, searcher);
+    w.view().rows.len()
+}
+
+#[test]
+fn an_index_written_by_another_process_is_found_by_a_database_that_had_none() {
+    let s = setup(false);
+    let searcher = LocalSearcher::open(s.data.path(), &s.config);
+    assert_eq!(hits(&searcher, "report"), 0);
+    assert!(searcher.reopen_changed().is_empty(), "nothing written yet");
+
+    update(s.config.database("home").unwrap(), s.data.path()).unwrap();
+
+    assert_eq!(searcher.reopen_changed(), [SourceId::new("home")]);
+    assert_eq!(hits(&searcher, "report"), 1);
+    assert!(searcher.reopen_changed().is_empty(), "seen once, not again");
+}
+
+#[test]
+fn an_index_replaced_by_another_process_is_searched_at_its_new_version() {
+    let s = setup(true);
+    let searcher = LocalSearcher::open(s.data.path(), &s.config);
+    assert_eq!(hits(&searcher, "fresh"), 0);
+    assert!(searcher.reopen_changed().is_empty());
+
+    std::fs::write(s._tree.path().join("fresh.txt"), "x").unwrap();
+    update(s.config.database("home").unwrap(), s.data.path()).unwrap();
+
+    assert_eq!(searcher.reopen_changed(), [SourceId::new("home")]);
+    assert_eq!(hits(&searcher, "fresh"), 1);
+}
+
+#[test]
+fn reopening_after_an_announced_update_counts_as_seen() {
+    let s = setup(true);
+    let searcher = LocalSearcher::open(s.data.path(), &s.config);
+    std::fs::write(s._tree.path().join("fresh.txt"), "x").unwrap();
+    update(s.config.database("home").unwrap(), s.data.path()).unwrap();
+    searcher.reopen(&SourceId::new("home"));
+    assert!(searcher.reopen_changed().is_empty());
+}
+
+#[test]
+fn a_deleted_index_is_not_a_change_to_search_and_a_read_error_is_tried_again() {
+    let s = setup(true);
+    let searcher = LocalSearcher::open(s.data.path(), &s.config);
+    let path = locate64_core::index_path(s.data.path(), "home");
+    let good = std::fs::read(&path).unwrap();
+    // gone: nothing to open, nothing announced, the working Index stays
+    std::fs::remove_file(&path).unwrap();
+    assert!(searcher.reopen_changed().is_empty());
+    assert_eq!(hits(&searcher, "report"), 1);
+    // written badly: not opened, not counted as seen
+    std::fs::write(&path, b"not an index").unwrap();
+    assert!(searcher.reopen_changed().is_empty());
+    // mended: found at the next look
+    std::fs::write(&path, good).unwrap();
+    assert_eq!(searcher.reopen_changed(), [SourceId::new("home")]);
+}
+
+#[test]
+fn an_index_a_look_already_opened_is_not_opened_again_by_the_announced_update() {
+    let s = setup(true);
+    let searcher = LocalSearcher::open(s.data.path(), &s.config);
+    update(s.config.database("home").unwrap(), s.data.path()).unwrap();
+    assert_eq!(searcher.reopen_changed().len(), 1);
+    assert!(!searcher.reopen_if_changed(&SourceId::new("home")));
+    update(s.config.database("home").unwrap(), s.data.path()).unwrap();
+    assert!(searcher.reopen_if_changed(&SourceId::new("home")));
+}
+
+#[test]
+fn an_index_that_cannot_be_parsed_is_not_opened_again_while_it_stays_the_same_file() {
+    let s = setup(true);
+    let searcher = LocalSearcher::open(s.data.path(), &s.config);
+    let path = locate64_core::index_path(s.data.path(), "home");
+    let good = std::fs::read(&path).unwrap();
+    std::fs::write(&path, vec![0u8; good.len()]).unwrap();
+    assert!(searcher.reopen_changed().is_empty(), "broken: not opened");
+    // good bytes under the same stamp (size, time, file): nothing says it changed, so the look
+    // does not read it again; the broken file is not opened and logged at every look
+    let broken_time = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    std::io::Write::write_all(&mut &file, &good).unwrap();
+    file.set_modified(broken_time).unwrap();
+    drop(file);
+    assert!(
+        searcher.reopen_changed().is_empty(),
+        "the same stamp is not tried again"
+    );
+    // a new write is a new stamp
+    std::fs::write(&path, &good).unwrap();
+    assert_eq!(searcher.reopen_changed(), [SourceId::new("home")]);
+}

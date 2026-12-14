@@ -2220,6 +2220,37 @@ mod settings_minimum {
         assert_eq!(*raised.borrow(), 1);
     }
 
+    /// The prefix and URL fields of a Web link shrink with the page: the Remove and Add buttons
+    /// stay inside it (they were cut at the right edge when the fields kept their own minimum).
+    #[test]
+    fn the_web_link_rows_fit_the_page_at_the_minimum_width() {
+        use WebLinkKind as W;
+        let ui = settings_window();
+        ui.set_web_link_lines(model(
+            [W::Server, W::Heading, W::Row, W::AddForm, W::Tools]
+                .map(|kind| WebLinkLineData {
+                    kind,
+                    text: "Files".into(),
+                    prefix: "/data".into(),
+                    url: "https://files.example/".into(),
+                    editable: true,
+                    can_save: true,
+                    ..Default::default()
+                })
+                .to_vec(),
+        ));
+        ui.window().set_size(PhysicalSize::new(640, 420));
+        slint::platform::update_timers_and_animations();
+        draw_last();
+        assert!(ui.get_page_width() > 0.0);
+        assert!(
+            ui.get_page_content_width() <= ui.get_page_width() + 0.5,
+            "the Web links are {} px wide in a page of {} px",
+            ui.get_page_content_width(),
+            ui.get_page_width()
+        );
+    }
+
     /// At the minimum width the page still fits.
     #[test]
     fn the_page_fits_at_the_minimum_width() {
@@ -2231,11 +2262,230 @@ mod settings_minimum {
     }
 }
 
+/// Selecting a Hit shows the Action bar, and opening the Preview shows a long name: neither
+/// raises the window's minimum, so the window never changes size by itself.
+#[test]
+fn selecting_a_hit_or_previewing_it_does_not_change_the_windows_minimum() {
+    let ui = main_window();
+    ui.set_preview_open(true);
+    slint::platform::update_timers_and_animations();
+    drawn_main_window();
+    let (width, height) = (ui.get_smallest_width(), ui.get_smallest_height());
+    ui.set_status_selection("1 of 2,000 selected".into());
+    ui.set_actions(ModelRc::from(Rc::new(VecModel::from(
+        [
+            "Open",
+            "Open folder",
+            "Copy path",
+            "Copy name",
+            "Show in file manager",
+            "Properties",
+            "Open in browser",
+            "Delete",
+        ]
+        .map(action)
+        .to_vec(),
+    ))));
+    slint::platform::update_timers_and_animations();
+    drawn_main_window();
+    assert_eq!(
+        ui.get_smallest_width(),
+        width,
+        "the Action bar is not wider"
+    );
+    assert_eq!(
+        ui.get_smallest_height(),
+        height,
+        "the Action bar is not taller"
+    );
+    ui.set_preview_has_target(true);
+    ui.set_preview_name("a-very-long-file-name-without-any-break-in-it-at-all.tar.gz".into());
+    ui.set_preview_details("1,234,567 bytes, modified yesterday, in a folder far away".into());
+    slint::platform::update_timers_and_animations();
+    drawn_main_window();
+    assert_eq!(ui.get_smallest_width(), width, "the Preview is not wider");
+    assert_eq!(
+        ui.get_smallest_height(),
+        height,
+        "the Preview is not taller"
+    );
+}
+
+/// The Action bar's buttons are drawn and clickable: at the default size and at the smallest.
+#[test]
+fn the_action_bars_buttons_can_be_clicked_at_the_default_and_the_smallest_width() {
+    for width in [1200u32, 700] {
+        let ui = main_window();
+        ui.window().set_size(PhysicalSize::new(width, 750));
+        ui.set_status_selection("1 of 2 selected".into());
+        ui.set_actions(ModelRc::from(Rc::new(VecModel::from(
+            ["Open", "Copy path", "Properties"].map(action).to_vec(),
+        ))));
+        slint::platform::update_timers_and_animations();
+        drawn_main_window();
+        assert!(
+            ui.get_action_buttons_width() >= 100.0,
+            "width {width}: the buttons have {} px",
+            ui.get_action_buttons_width()
+        );
+        let invoked = Rc::new(RefCell::new(Vec::<i32>::new()));
+        let sink = invoked.clone();
+        ui.on_action_invoked(move |i| sink.borrow_mut().push(i));
+        // The bar is somewhere in the bottom of the window: click along its left end.
+        for y in (500..750_i32).step_by(4) {
+            for x in (20..width as i32 - 20).step_by(10) {
+                click(&ui, x as f32, y as f32);
+            }
+        }
+        assert!(
+            invoked.borrow().contains(&0),
+            "width {width}: no click reached the first button: {:?}",
+            invoked.borrow()
+        );
+    }
+}
+
 #[test]
 fn the_main_windows_minimum_comes_from_its_layout_and_is_below_its_default() {
     let ui = main_window();
     assert!(ui.get_smallest_width() > 0.0 && ui.get_smallest_width() < 1200.0);
     assert!(ui.get_smallest_height() > 0.0 && ui.get_smallest_height() < 750.0);
+}
+
+#[test]
+fn at_the_main_windows_minimum_the_query_field_and_the_name_column_stay_usable() {
+    let ui = main_window();
+    ui.window().set_size(PhysicalSize::new(
+        ui.get_smallest_width().ceil() as u32,
+        ui.get_smallest_height().ceil() as u32,
+    ));
+    slint::platform::update_timers_and_animations();
+    assert!(
+        ui.get_query_field_width() >= 160.0,
+        "the Query field is {} px wide",
+        ui.get_query_field_width()
+    );
+    // the widest case: the Source column shown, the Preview pane closed
+    let list = ui.get_list_width() - locate64_gui::render::LIST_GUTTER_PX;
+    let widths = locate64_gui::render::column_widths(list, true, 0);
+    assert!(widths.name >= 80.0, "the Name column is {} px", widths.name);
+    assert!(ui.get_smallest_height() >= 280.0);
+}
+
+#[test]
+fn the_save_search_star_is_drawn_whole_and_centred_in_its_button() {
+    let ui = main_window();
+    ui.set_can_save(true);
+    slint::platform::update_timers_and_animations();
+    slint::platform::update_timers_and_animations();
+    let px = drawn_main_window();
+    let (x, y) = (ui.get_star_x() as i32, ui.get_star_y() as i32);
+    let (w, h) = (ui.get_star_box_width() as i32, 32);
+    // the dark pixels of the icon, inside the button's own outline
+    let (mut left, mut right) = (i32::MAX, i32::MIN);
+    for py in y + 4..y + h - 4 {
+        for pxx in x + 2..x + w - 2 {
+            let (r, g, b) = px[py as usize * 1200 + pxx as usize];
+            if (r as u32 + g as u32 + b as u32) < 450 {
+                left = left.min(pxx - x);
+                right = right.max(pxx - x);
+            }
+        }
+    }
+    assert!(left <= right, "no icon in the button");
+    assert!(
+        right - left >= 11,
+        "the star is cut: {left}..{right} of {w}"
+    );
+    let (before, after) = (left, w - 1 - right);
+    assert!(
+        (before - after).abs() <= 2,
+        "the star sits off-centre: {before} px left of it, {after} right (box {w})"
+    );
+}
+
+/// The brightness (sum of the channels, 765 white) of the pixel on the middle of a button's left
+/// edge (its top edge lies under the Query field's border), in the window drawn over white.
+fn left_edge_brightness(ui: &MainWindow, x: f32, y: f32) -> u32 {
+    use slint::platform::software_renderer::PremultipliedRgbaColor;
+    let window = LAST_WINDOW.with(|w| w.borrow().clone()).unwrap();
+    let white = PremultipliedRgbaColor {
+        red: 255,
+        green: 255,
+        blue: 255,
+        alpha: 255,
+    };
+    let mut buf = vec![white; 1200 * 750];
+    window.draw_if_needed(|r| {
+        r.render(&mut buf, 1200);
+    });
+    let _ = ui;
+    let p = buf[(y as usize + 16) * 1200 + x as usize];
+    p.red as u32 + p.green as u32 + p.blue as u32
+}
+
+/// The window drawn over white: 1200 x 750 pixels as (red, green, blue).
+fn drawn_main_window() -> Vec<(u8, u8, u8)> {
+    use slint::platform::software_renderer::PremultipliedRgbaColor;
+    let window = LAST_WINDOW.with(|w| w.borrow().clone()).unwrap();
+    let white = PremultipliedRgbaColor {
+        red: 255,
+        green: 255,
+        blue: 255,
+        alpha: 255,
+    };
+    let mut buf = vec![white; 1200 * 750];
+    window.draw_if_needed(|r| {
+        r.render(&mut buf, 1200);
+    });
+    buf.iter().map(|p| (p.red, p.green, p.blue)).collect()
+}
+
+/// A disabled button is outlined as faintly as an enabled one, corners included: the four
+/// corners of its box show no mark of the standard style's own (dark) outline, in both themes.
+#[test]
+fn the_corners_of_a_disabled_button_show_no_dark_outline_in_either_theme() {
+    for dark in [false, true] {
+        let ui = main_window();
+        ui.set_dark(dark);
+        ui.set_can_save(false);
+        slint::platform::update_timers_and_animations();
+        slint::platform::update_timers_and_animations();
+        let px = drawn_main_window();
+        let at = |x: i32, y: i32| {
+            let (r, g, b) = px[y as usize * 1200 + x as usize];
+            r as i32 + g as i32 + b as i32
+        };
+        let (x, y) = (ui.get_star_x() as i32, ui.get_star_y() as i32);
+        let (w, h) = (ui.get_star_box_width() as i32, 32);
+        // the surface beside the button, just outside its box
+        let surface = at(x - 4, y + h + 2);
+        for (cx, cy) in [(0, h - 1), (w - 1, h - 1)] {
+            let sign = if cx == 0 { 1 } else { -1 };
+            for dx in 0..3 {
+                for dy in 0..3 {
+                    let v = at(x + cx + sign * dx, y + cy - dy);
+                    assert!(
+                        (v - surface).abs() <= 60,
+                        "dark={dark}: corner pixel ({dx},{dy}) of the box at ({x},{y}) is {v}, the surface {surface}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_disabled_button_has_no_darker_border_than_an_enabled_one_in_the_light_theme() {
+    let ui = main_window();
+    ui.set_can_save(false);
+    slint::platform::update_timers_and_animations();
+    let disabled = left_edge_brightness(&ui, ui.get_star_x(), ui.get_star_y());
+    let enabled = left_edge_brightness(&ui, ui.get_gear_x(), ui.get_gear_y());
+    assert!(
+        disabled + 100 >= enabled,
+        "disabled edge {disabled}, enabled edge {enabled}"
+    );
 }
 
 /// The text fields of the Databases section write when they are left: Return and losing the focus
@@ -3443,6 +3693,67 @@ mod prompt_dialogs {
             // title, link (two lines), note, buttons and the copy note: about 200, not 371
             let h = ui.get_wanted_height();
             assert!(h > 120.0 && h < 260.0, "{h}");
+        }
+
+        /// The real link (a 64-digit token after `/sign-in/`) wraps at a "/": the window is as wide
+        /// as its longest unbreakable part and as tall as the content at that width, no more.
+        #[test]
+        fn the_sign_in_link_dialog_has_no_empty_room_below_its_buttons() {
+            platform();
+            let ui = ui::SignInLinkDialog::new().unwrap();
+            ui.set_prompt("Sign-in link for ann".into());
+            ui.set_url(
+                format!(
+                    "https://localhost:18066/api/v1/sign-in/{}",
+                    "0123456789abcdef".repeat(4)
+                )
+                .into(),
+            );
+            ui.set_note("Expires in 10 minutes. It is shown once.".into());
+            ui.set_opened(1);
+            ui.show().unwrap();
+            locate64_gui::window_fit::fit_to_content(ui.window(), ui.get_wanted_width(), || {
+                for _ in 0..3 {
+                    slint::platform::update_timers_and_animations();
+                    add_server::draw_at(700, 700);
+                }
+                ui.get_wanted_height()
+            });
+            for _ in 0..3 {
+                slint::platform::update_timers_and_animations();
+                add_server::draw_at(700, 700);
+            }
+            let size = ui.window().size();
+            let scale = ui.window().scale_factor();
+            let height = size.height as f32 / scale;
+            let free = height - ui.get_content_bottom();
+            // the padding below the last line, and not a line more
+            assert!(
+                (20.0..=28.0).contains(&free),
+                "the window is {height} px tall, {free} px of it below the content (width {})",
+                size.width
+            );
+        }
+
+        #[test]
+        fn the_sign_in_link_dialog_says_when_the_height_its_content_needs_changes() {
+            let ui = link_dialog();
+            let n = counter();
+            let sink = n.clone();
+            ui.on_wanted_height_changed(move || *sink.borrow_mut() += 1);
+            let before = ui.get_wanted_height();
+            // the window ends up narrower than it was fitted at: the URL wraps once more
+            ui.window().set_size(slint::LogicalSize::new(260.0, 400.0));
+            for _ in 0..2 {
+                slint::platform::update_timers_and_animations();
+                add_server::draw_at(480, 700);
+            }
+            assert!(
+                ui.get_wanted_height() > before,
+                "{before} -> {}",
+                ui.get_wanted_height()
+            );
+            assert!(*n.borrow() > 0, "the window is not told to follow");
         }
 
         #[test]

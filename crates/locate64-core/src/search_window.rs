@@ -190,6 +190,10 @@ pub struct ListedDatabase {
     pub id: SourceId,
     /// The Database's name, as the sidebar shows it.
     pub display_name: String,
+    /// The config marks the Database for syncing (native hosts): its row
+    /// offers "Sync now". Follows the config while the window is open.
+    #[serde(default)]
+    pub marked_for_sync: bool,
 }
 
 /// Platform inputs.
@@ -2005,6 +2009,9 @@ struct SourceState {
     incomplete: bool,
     /// Which Query the held Hits answer, for narrowing.
     narrow: NarrowState,
+    /// The Index was seen replaced while the running Update of this local
+    /// Source had not ended: its end has nothing new to search.
+    index_replaced_in_update: bool,
     /// The last Server search was refused with 429; seconds until it may retry.
     rate_limited: Option<u64>,
     /// The last Server search was refused with 401.
@@ -2043,6 +2050,7 @@ impl SourceState {
             streamed: false,
             incomplete: false,
             narrow: NarrowState::default(),
+            index_replaced_in_update: false,
             rate_limited: None,
             unauthorized: false,
         }
@@ -3319,7 +3327,8 @@ impl SearchWindow {
                     let server = self.sources[pos].source.server.clone();
                     // A Server's new Index version arrives as `IndexUpdated`;
                     // a local Update has no other word that it replaced the Index.
-                    if server.is_none() && outcome == UpdateOutcome::Succeeded {
+                    let seen = std::mem::take(&mut self.sources[pos].index_replaced_in_update);
+                    if server.is_none() && outcome == UpdateOutcome::Succeeded && !seen {
                         self.sources[pos].narrow.forget();
                         self.refresh_source(pos);
                     }
@@ -3370,6 +3379,10 @@ impl SearchWindow {
                 if let Some(pos) = self.position_of(&source) {
                     // Its held Hits are of the old Index version.
                     self.sources[pos].narrow.forget();
+                    if self.sources[pos].source.server.is_none() {
+                        self.sources[pos].index_replaced_in_update =
+                            self.sources[pos].update.is_active();
+                    }
                     // A Source searched from its Synced index is refreshed when
                     // its sync finishes, not before the new Index version is in.
                     if !self.sources[pos].searches_synced_index() {
@@ -5142,6 +5155,7 @@ impl SearchWindow {
                     .unwrap_or_default();
                 let mut source = Source::server(id.as_str(), server, name);
                 source.guest = guest;
+                source.marked_for_sync = databases.iter().any(|d| d.id == *id && d.marked_for_sync);
                 let mut state = SourceState::new(source);
                 if admin && !guest {
                     state.update.set_access(UpdateAccess::ServerAdmin);
@@ -5149,6 +5163,14 @@ impl SearchWindow {
                 state
             },
         );
+        // a Source that stays follows the config's mark
+        for state in &mut self.sources {
+            if state.source.server.as_deref() == Some(server)
+                && let Some(db) = databases.iter().find(|d| d.id == state.source.id)
+            {
+                state.source.marked_for_sync = db.marked_for_sync;
+            }
+        }
     }
 
     /// The Sources that `belongs` picks are now `wanted`, in that order: gone

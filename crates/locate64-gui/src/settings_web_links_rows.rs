@@ -188,6 +188,24 @@ fn list_lines(
     }
 }
 
+/// What the Web links page says when it has no lines (nothing is configured
+/// and no Server is signed in): what the links are for and what is missing.
+/// Empty while there are lines or another page is open.
+pub fn empty_note(view: &ViewState) -> String {
+    // TODO(fluent)
+    const FOR: &str = "Web links let you open a Hit in a browser: each maps a Published path \
+        prefix to the address of a web file server that serves the same files.";
+    if view.category != SettingsCategory::WebLinks || !lines(view).is_empty() {
+        return String::new();
+    }
+    let missing = if view.servers.is_empty() {
+        "No Server is set up. Add a Server under Account, in Servers, to manage its Web links."
+    } else {
+        "No Server is signed in: a guest has no Web links. Account > Servers lists them: sign in to one to manage its Web links."
+    };
+    format!("{FOR} {missing}")
+}
+
 /// The lines of every signed-in Server, in display order; none when the
 /// viewer has no Web links (the Guest).
 pub fn lines(view: &ViewState) -> Vec<(WebLinkRef, WebLinkLine)> {

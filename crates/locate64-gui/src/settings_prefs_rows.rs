@@ -43,6 +43,8 @@ pub struct ThumbnailsBlock {
     /// The default size limit for network mounts, as shown in its field.
     pub network_limit: String,
     pub network_error: String,
+    /// The file's value of the network limit while it is in conflict.
+    pub network_conflict: String,
     /// The per-mount limits as (mount, "N MB").
     pub mounts: Vec<(String, String)>,
     /// Why the last per-mount edit was refused.
@@ -57,6 +59,8 @@ pub struct PrefsBlock {
     /// What the History limit field shows.
     pub history_limit: String,
     pub history_error: String,
+    /// The file's value of the History limit while it is in conflict.
+    pub history_conflict: String,
     /// `None` where the platform has no native thumbnails.
     pub thumbnails: Option<ThumbnailsBlock>,
 }
@@ -82,10 +86,12 @@ pub fn block(view: &ViewState) -> PrefsBlock {
         language_choice,
         history_limit: view.history.limit_text.clone(),
         history_error: text(&view.history.limit_error),
+        history_conflict: view.history.limit_conflict.clone().unwrap_or_default(),
         thumbnails: view.thumbnails.as_ref().map(|t| ThumbnailsBlock {
             slow_link: t.slow_link,
             network_limit: t.network_limit_text.clone(),
             network_error: text(&t.network_limit_error),
+            network_conflict: t.network_limit_conflict.clone().unwrap_or_default(),
             mounts: t
                 .mounts
                 .iter()

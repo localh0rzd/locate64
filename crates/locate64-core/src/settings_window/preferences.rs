@@ -25,6 +25,7 @@
 //!
 //! [`opens_settings`] is the shortcut that opens the Settings window.
 
+use super::config_patch::ConfigPatch;
 use super::{StoredPreferences, set_value};
 use crate::message::Message;
 use crate::search_window::{HISTORY_LIMIT, Key, Language, Modifiers, command_modifier};
@@ -236,6 +237,10 @@ pub struct HistoryView {
     pub limit_text: String,
     /// Why the typed limit was refused (`settings-history-error-limit`).
     pub limit_error: Option<Message>,
+    /// The file's value, while the limit is being typed in and the file
+    /// changed it too: offer `FieldFileValueUsed` and `FieldMineKept`
+    /// (`FieldId::HistoryLimit`).
+    pub limit_conflict: Option<String>,
     /// "Clear History" awaits the user's confirmation.
     pub clear_pending: bool,
 }
@@ -262,6 +267,8 @@ pub struct ThumbnailsView {
     pub network_limit_text: String,
     /// Why the typed limit was refused (`settings-thumbnails-error-limit`).
     pub network_limit_error: Option<Message>,
+    /// As [`HistoryView::limit_conflict`] (`FieldId::NetworkLimit`).
+    pub network_limit_conflict: Option<String>,
     /// The per-mount limits, in mount-path order.
     pub mounts: Vec<MountLimitView>,
     /// Why the last per-mount edit was refused
@@ -408,6 +415,72 @@ impl PreferencesSection {
         true
     }
 
+    /// The History limit and the network limit as the file has them (the
+    /// defaults when it has none).
+    pub fn limits(&self, doc: &DocumentMut) -> (u32, u32) {
+        (
+            read_number(doc, "history", "limit", 0, HISTORY_LIMIT_MAX)
+                .unwrap_or(HISTORY_LIMIT_DEFAULT),
+            network_limit(doc),
+        )
+    }
+
+    /// What is typed in the limit field `field` (`HistoryLimit` or `NetworkLimit`).
+    pub fn typed_limit(&self, field: &super::FieldId) -> Option<&str> {
+        match field {
+            super::FieldId::HistoryLimit => self.limit_text.as_deref(),
+            super::FieldId::NetworkLimit => self.network_text.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Whether the text typed in a limit field is one the field accepts.
+    pub fn typed_limit_valid(&self, field: &super::FieldId) -> bool {
+        match field {
+            super::FieldId::HistoryLimit => self
+                .limit_text
+                .as_deref()
+                .is_some_and(|t| parse_number(t, 0, HISTORY_LIMIT_MAX).is_some()),
+            super::FieldId::NetworkLimit => self
+                .network_text
+                .as_deref()
+                .is_some_and(|t| parse_number(t, 1, THUMBNAIL_LIMIT_MAX_MB).is_some()),
+            _ => false,
+        }
+    }
+
+    /// `patch` without its change of the limit `field`.
+    pub fn without_limit(&self, field: &super::FieldId, patch: &ConfigPatch) -> ConfigPatch {
+        match field {
+            super::FieldId::HistoryLimit => patch.without_key("history", "limit"),
+            super::FieldId::NetworkLimit => patch.without_key("thumbnails", "network_limit_mb"),
+            _ => patch.clone(),
+        }
+    }
+
+    /// The text typed in a limit field is `text` (as typed, with its error).
+    pub fn type_limit(&mut self, field: &super::FieldId, text: String) {
+        match field {
+            super::FieldId::HistoryLimit => self.edit_history_limit(text),
+            super::FieldId::NetworkLimit => self.edit_network_limit(text),
+            _ => {}
+        }
+    }
+
+    pub fn drop_limit_text(&mut self, field: &super::FieldId) {
+        match field {
+            super::FieldId::HistoryLimit => {
+                self.limit_text = None;
+                self.limit_error = None;
+            }
+            super::FieldId::NetworkLimit => {
+                self.network_text = None;
+                self.network_error = None;
+            }
+            _ => {}
+        }
+    }
+
     pub fn clear_requested(&mut self) {
         self.clear_pending = true;
     }
@@ -515,6 +588,7 @@ impl PreferencesSection {
             limit,
             limit_text: self.limit_text.clone().unwrap_or_else(|| limit.to_string()),
             limit_error: self.limit_error.clone(),
+            limit_conflict: None,
             clear_pending: self.clear_pending,
         }
     }
@@ -533,6 +607,7 @@ impl PreferencesSection {
                 .clone()
                 .unwrap_or_else(|| limit.to_string()),
             network_limit_error: self.network_error.clone(),
+            network_limit_conflict: None,
             mounts,
             mount_error: self.mount_error.clone(),
         })

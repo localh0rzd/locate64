@@ -1,6 +1,6 @@
 // Std widgets with the behaviour this app adds to them, shared by its windows.
 import { Button } from "std-widgets.slint";
-import { Pal } from "pal.slint";
+import { Pal, Type } from "pal.slint";
 
 /// The `KeyButton` or `SourceCheck` that holds the keyboard (0 for none): Space and Enter then press it, and
 /// are not the model's (TogglePreview, Open, SubmitQuery). A button destroyed while focused (its
@@ -23,11 +23,62 @@ export global KeyHolder {
 }
 
 /// A std Button that keeps Space and Enter from the model while it has focus: they press it.
-export component KeyButton inherits Button {
+/// A wrapper around the std Button (not a derived one: a Button takes no children) so that a
+/// disabled one can be given the faint outline an enabled one has.
+export component KeyButton inherits Rectangle {
+    in property <string> text <=> button.text;
+    in property <image> icon <=> button.icon;
+    in property <bool> primary <=> button.primary;
+    in property <bool> checkable <=> button.checkable;
+    in property <bool> colorize-icon <=> button.colorize-icon;
+    in property <bool> enabled <=> button.enabled;
+    in-out property <bool> checked <=> button.checked;
+    out property <bool> has-focus <=> button.has-focus;
+    out property <bool> pressed <=> button.pressed;
+    /// The name for assistive technology when it is not `text` (an icon-only button).
+    in property <string> label;
+    in property <string> description;
     /// Shown on hover, after a delay; names the shortcut ("Settings (Ctrl+,)"). Plain text.
     in property <string> tooltip;
+    /// The colour behind the button, which the disabled outline below is painted in.
+    in property <brush> surface: Pal.panel;
+    callback clicked();
     property <int> mine;
+    min-width: button.min-width;
+    min-height: button.min-height;
+    preferred-width: button.preferred-width;
+    preferred-height: button.preferred-height;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    forward-focus: button;
     if root.tooltip != "" : Tooltip { text: @markdown("\{root.tooltip}"); }
+    button := Button {
+        width: parent.width;
+        height: parent.height;
+        accessible-label: root.label != "" ? root.label : root.text;
+        accessible-description: root.description;
+        clicked => { root.clicked(); }
+    }
+    // The Fluent style draws a disabled button's outline darker than an enabled one's in the
+    // light scheme (#00000073 against #0000000F), so a disabled button stood out most. Its
+    // `i-border` is private, so the outline is painted over with the surface and a faint line,
+    // as an enabled button's is.
+    // The ring is 1 px wider all round and 2 px thick, at a larger radius, so it covers what the
+    // curve's antialiasing leaves of the standard outline outside a 4 px radius.
+    if !root.enabled : Rectangle {
+        x: -1px;
+        y: -1px;
+        width: root.width + 2px;
+        height: root.height + 2px;
+        border-radius: 5px;
+        border-width: 2px;
+        border-color: root.surface;
+    }
+    if !root.enabled : Rectangle {
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: Pal.dark ? #ffffff14 : #0000000f;
+    }
     changed has-focus => {
         if self.has-focus { root.mine = KeyHolder.gain(); } else { KeyHolder.lose(root.mine); }
     }
@@ -85,5 +136,49 @@ export component DialogButton inherits FocusScope {
         width: parent.width;
         height: parent.height;
         clicked => { root.clicked(); }
+    }
+}
+
+/// The "⋯" button of a Sources sidebar row. Custom: a std Button has a 32 px minimum and 12 px
+/// side padding, so in the sidebar's 24 px box its glyph sat off-centre and was cut. This one is a
+/// flat box whose glyph is centred, the same in both themes; it takes the keyboard like a
+/// `KeyButton` (Space and Enter press it and are not the model's).
+export component MoreButton inherits Rectangle {
+    /// Names the button for assistive technology.
+    in property <string> label;
+    callback clicked();
+    property <int> mine;
+    border-radius: 4px;
+    background: area.pressed ? Pal.sel : area.has-hover ? Pal.accent-weak : transparent;
+    border-width: scope.has-focus ? 2px : 0px;
+    border-color: Pal.accent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    Text {
+        width: parent.width;
+        height: parent.height;
+        text: "\u{22ef}";
+        color: Pal.text;
+        font-size: Type.body;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    area := TouchArea {
+        clicked => { root.clicked(); }
+    }
+    scope := FocusScope {
+        x: 0;
+        width: 0; // Do not react on clicks
+        changed has-focus => {
+            if self.has-focus { root.mine = KeyHolder.gain(); } else { KeyHolder.lose(root.mine); }
+        }
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
     }
 }

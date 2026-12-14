@@ -673,3 +673,275 @@ fn a_write_that_leaves_the_history_limit_alone_announces_nothing() {
             .any(|c| matches!(c, Cmd::HistoryLimitChanged { .. }))
     );
 }
+
+// --- the file changes a General field while it is being edited ---
+
+fn reloaded(w: &mut SettingsWindow, text: &str) {
+    w.send(Ev::ConfigReloaded { text: text.into() });
+    w.drain_commands();
+}
+
+#[test]
+fn an_outside_change_to_the_history_limit_being_edited_marks_the_field() {
+    let mut w = window("[history]\nlimit = 50\n");
+    w.send(Ev::HistoryLimitEdited("70".into()));
+    reloaded(&mut w, "[history]\nlimit = 60\n");
+    let h = w.view().history;
+    assert_eq!(h.limit_text, "70");
+    assert_eq!(h.limit, 60);
+    assert_eq!(h.limit_conflict.as_deref(), Some("60"));
+    // leaving the field does not overwrite the file's value
+    w.send(Ev::HistoryLimitCommitted);
+    assert!(no_write(&w.drain_commands()));
+    assert_eq!(w.view().history.limit_conflict.as_deref(), Some("60"));
+    assert_eq!(w.view().history.limit_text, "70");
+}
+
+#[test]
+fn the_history_limit_in_conflict_takes_the_files_value_or_keeps_mine() {
+    use locate64_core::settings_window::FieldId;
+    let mut w = window("[history]\nlimit = 50\n");
+    w.send(Ev::HistoryLimitEdited("70".into()));
+    reloaded(&mut w, "[history]\nlimit = 60\n");
+    w.send(Ev::FieldFileValueUsed {
+        field: FieldId::HistoryLimit,
+    });
+    let h = w.view().history;
+    assert_eq!((h.limit_text.as_str(), h.limit_conflict), ("60", None));
+    assert!(no_write(&w.drain_commands()));
+
+    let mut w = window("[history]\nlimit = 50\n");
+    w.send(Ev::HistoryLimitEdited("70".into()));
+    reloaded(&mut w, "[history]\nlimit = 60\n");
+    w.send(Ev::FieldMineKept {
+        field: FieldId::HistoryLimit,
+    });
+    assert_eq!(
+        parsed(&written(&w.drain_commands()))["history"]["limit"].as_integer(),
+        Some(70)
+    );
+    let h = w.view().history;
+    assert_eq!((h.limit, h.limit_conflict), (70, None));
+}
+
+#[test]
+fn a_history_limit_typed_to_what_the_file_now_has_is_no_conflict() {
+    let mut w = window("[history]\nlimit = 50\n");
+    w.send(Ev::HistoryLimitEdited("60".into()));
+    reloaded(&mut w, "[history]\nlimit = 60\n");
+    assert_eq!(w.view().history.limit_conflict, None);
+    // a field that was not being edited just follows the file
+    let mut w = window("[history]\nlimit = 50\n");
+    reloaded(&mut w, "[history]\nlimit = 60\n");
+    let h = w.view().history;
+    assert_eq!((h.limit_text.as_str(), h.limit_conflict), ("60", None));
+    // a file change elsewhere is no conflict
+    let mut w = window("[history]\nlimit = 50\n");
+    w.send(Ev::HistoryLimitEdited("70".into()));
+    reloaded(
+        &mut w,
+        "[history]\nlimit = 50\n[appearance]\ntheme = \"dark\"\n",
+    );
+    assert_eq!(w.view().history.limit_conflict, None);
+}
+
+#[test]
+fn an_outside_change_to_the_network_limit_being_edited_marks_the_field() {
+    use locate64_core::settings_window::FieldId;
+    let mut w = window("[thumbnails]\nnetwork_limit_mb = 4\n");
+    w.send(Ev::ThumbnailNetworkLimitEdited("8".into()));
+    reloaded(&mut w, "[thumbnails]\nnetwork_limit_mb = 6\n");
+    let t = w.view().thumbnails.unwrap();
+    assert_eq!(t.network_limit_text, "8");
+    assert_eq!(t.network_limit_conflict.as_deref(), Some("6"));
+    w.send(Ev::ThumbnailNetworkLimitCommitted);
+    assert!(no_write(&w.drain_commands()));
+    w.send(Ev::FieldMineKept {
+        field: FieldId::NetworkLimit,
+    });
+    assert_eq!(
+        parsed(&written(&w.drain_commands()))["thumbnails"]["network_limit_mb"].as_integer(),
+        Some(8)
+    );
+    assert_eq!(w.view().thumbnails.unwrap().network_limit_conflict, None);
+
+    let mut w = window("[thumbnails]\nnetwork_limit_mb = 4\n");
+    w.send(Ev::ThumbnailNetworkLimitEdited("8".into()));
+    reloaded(&mut w, "[thumbnails]\nnetwork_limit_mb = 6\n");
+    w.send(Ev::FieldFileValueUsed {
+        field: FieldId::NetworkLimit,
+    });
+    let t = w.view().thumbnails.unwrap();
+    assert_eq!(
+        (t.network_limit_text.as_str(), t.network_limit_conflict),
+        ("6", None)
+    );
+}
+
+fn write_id_of(cmds: &[Cmd]) -> u64 {
+    cmds.iter()
+        .find_map(|c| match c {
+            Cmd::WriteConfig { id, .. } => Some(*id),
+            _ => None,
+        })
+        .expect("a WriteConfig command")
+}
+
+#[test]
+fn a_limit_written_while_the_file_changed_it_too_is_refused_in_conflict_not_written_over() {
+    use locate64_core::settings_window::FieldId;
+    // History
+    let mut w = window("[history]\nlimit = 50\n");
+    w.send(Ev::HistoryLimitEdited("70".into()));
+    w.send(Ev::HistoryLimitCommitted);
+    let id = write_id_of(&w.drain_commands());
+    w.send(Ev::ConfigWriteRefused {
+        id,
+        current: "[history]\nlimit = 60\n".into(),
+    });
+    let cmds = w.drain_commands();
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, Cmd::WriteConfig { text, .. } if text.contains("70"))),
+        "{cmds:?}"
+    );
+    let h = w.view().history;
+    assert_eq!(
+        (h.limit, h.limit_text.as_str(), h.limit_conflict.as_deref()),
+        (60, "70", Some("60"))
+    );
+    w.send(Ev::FieldMineKept {
+        field: FieldId::HistoryLimit,
+    });
+    assert_eq!(
+        parsed(&written(&w.drain_commands()))["history"]["limit"].as_integer(),
+        Some(70)
+    );
+
+    // the network limit
+    let mut w = window("[thumbnails]\nnetwork_limit_mb = 4\n");
+    w.send(Ev::ThumbnailNetworkLimitEdited("8".into()));
+    w.send(Ev::ThumbnailNetworkLimitCommitted);
+    let id = write_id_of(&w.drain_commands());
+    w.send(Ev::ConfigWriteRefused {
+        id,
+        current: "[thumbnails]\nnetwork_limit_mb = 6\n".into(),
+    });
+    let cmds = w.drain_commands();
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, Cmd::WriteConfig { text, .. } if text.contains("= 8"))),
+        "{cmds:?}"
+    );
+    let t = w.view().thumbnails.unwrap();
+    assert_eq!(
+        (
+            t.network_limit_text.as_str(),
+            t.network_limit_conflict.as_deref()
+        ),
+        ("8", Some("6"))
+    );
+
+    // a file that changed it to what we wrote is no conflict
+    let mut w = window("[history]\nlimit = 50\n");
+    w.send(Ev::HistoryLimitEdited("70".into()));
+    w.send(Ev::HistoryLimitCommitted);
+    let id = write_id_of(&w.drain_commands());
+    w.send(Ev::ConfigWriteRefused {
+        id,
+        current: "[history]\nlimit = 70\n[appearance]\ntheme = \"dark\"\n".into(),
+    });
+    w.drain_commands();
+    assert_eq!(w.view().history.limit_conflict, None);
+}
+
+#[test]
+fn keeping_mine_with_text_the_field_does_not_take_keeps_the_text_the_error_and_the_conflict() {
+    use locate64_core::settings_window::FieldId;
+    let mut w = window("[history]\nlimit = 50\n");
+    w.send(Ev::HistoryLimitEdited("70".into()));
+    reloaded(&mut w, "[history]\nlimit = 60\n");
+    w.send(Ev::HistoryLimitEdited("abc".into()));
+    w.send(Ev::FieldMineKept {
+        field: FieldId::HistoryLimit,
+    });
+    assert!(no_write(&w.drain_commands()));
+    let h = w.view().history;
+    assert_eq!(h.limit_text, "abc");
+    assert!(h.limit_error.is_some());
+    assert_eq!(h.limit_conflict.as_deref(), Some("60"));
+    assert_eq!(h.limit, 60);
+}
+
+#[test]
+fn a_limit_whose_write_failed_is_not_written_over_a_file_that_changed_it_meanwhile() {
+    let mut w = window("[history]\nlimit = 50\n");
+    w.send(Ev::HistoryLimitEdited("70".into()));
+    w.send(Ev::HistoryLimitCommitted);
+    let id = write_id_of(&w.drain_commands());
+    w.send(Ev::ConfigWriteFailed { id });
+    w.drain_commands();
+    reloaded(&mut w, "[history]\nlimit = 60\n");
+    let cmds = w.drain_commands();
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, Cmd::WriteConfig { text, .. } if text.contains("70"))),
+        "{cmds:?}"
+    );
+    let h = w.view().history;
+    assert_eq!(
+        (h.limit, h.limit_text.as_str(), h.limit_conflict.as_deref()),
+        (60, "70", Some("60"))
+    );
+}
+
+#[test]
+fn a_limit_in_conflict_is_not_kept_for_a_later_write_when_the_window_gives_up_writing() {
+    let mut w = window("[history]\nlimit = 50\n");
+    w.send(Ev::HistoryLimitEdited("70".into()));
+    w.send(Ev::HistoryLimitCommitted);
+    let mut id = write_id_of(&w.drain_commands());
+    // refused again and again for other reasons, until the last one also changes the limit
+    for n in 0..5 {
+        let current = if n == 4 {
+            "[history]\nlimit = 60\n".to_string()
+        } else {
+            format!("[history]\nlimit = 50\n# edit {n}\n")
+        };
+        w.send(Ev::ConfigWriteRefused { id, current });
+        let cmds = w.drain_commands();
+        if n < 4 {
+            id = write_id_of(&cmds);
+        }
+    }
+    // a later edit elsewhere writes the file; the limit of ours is not in it
+    w.send(Ev::ThemeChosen(Theme::Dark));
+    let text = written(&w.drain_commands());
+    assert_eq!(
+        parsed(&text)["history"]["limit"].as_integer(),
+        Some(60),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_limit_typed_after_the_write_is_kept_when_the_write_is_refused_in_conflict() {
+    let mut w = window("[history]\nlimit = 50\n");
+    w.send(Ev::HistoryLimitEdited("70".into()));
+    w.send(Ev::HistoryLimitCommitted);
+    let id = write_id_of(&w.drain_commands());
+    w.send(Ev::HistoryLimitEdited("90".into()));
+    w.send(Ev::ConfigWriteRefused {
+        id,
+        current: "[history]\nlimit = 60\n".into(),
+    });
+    w.drain_commands();
+    let h = w.view().history;
+    assert_eq!(
+        (h.limit_text.as_str(), h.limit_conflict.as_deref()),
+        ("90", Some("60"))
+    );
+}

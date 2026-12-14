@@ -96,6 +96,12 @@ pub enum Announcement {
         server: String,
         database: String,
     },
+    /// A local Database's stored Index is not the one the searcher opened:
+    /// another process wrote it (`locate64 update`, the nightly timer). The
+    /// searcher has opened it again; the Hits are old.
+    LocalIndexChanged {
+        database: String,
+    },
     /// The Server's configuration changed (SSE `config_changed`): `part` is
     /// to be read again, whoever changed it.
     ConfigChanged {
@@ -151,6 +157,11 @@ impl Announcement {
                     source: server_source_id(server, database),
                 }]
             }
+            Announcement::LocalIndexChanged { database } => {
+                vec![SearchWindowEvent::IndexUpdated {
+                    source: SourceId::new(database),
+                }]
+            }
             // The row goes idle; whether it ended well is unknown, and no
             // notification follows because the host announced no end.
             Announcement::Resync {
@@ -202,6 +213,7 @@ impl Announcement {
             Announcement::Update(news) => settings_event(news).into_iter().collect(),
             Announcement::Admin { .. }
             | Announcement::Answered { .. }
+            | Announcement::LocalIndexChanged { .. }
             | Announcement::IndexUpdated { .. } => Vec::new(),
             Announcement::ConfigChanged {
                 server,
@@ -1126,6 +1138,9 @@ pub fn watch_server_events(
 
 // ------------------------------------------------------------ the service
 
+/// Which local Databases had their Index replaced from outside since the last
+/// look (and opened it again): see [`UpdateService::with_local_index_watch`].
+pub type LocalIndexWatch = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 /// Where news goes: the windows' models, on the UI thread.
 pub type NewsSink = Box<dyn Fn(Vec<Announcement>) + Send + Sync>;
 
@@ -1142,6 +1157,9 @@ pub struct UpdateService {
     /// Each Server Source's Server and Database name.
     server_sources: Mutex<HashMap<SourceId, (String, String)>>,
     sink: NewsSink,
+    /// Opens again the local Indexes another process replaced and names
+    /// their Databases; asked at every look, beside the progress directory.
+    local_indexes: Option<LocalIndexWatch>,
     cancel: CancelSignal,
     /// Set when the watcher should poll now, not when its sleep ends.
     wake: Mutex<bool>,
@@ -1184,6 +1202,7 @@ impl UpdateService {
             watching: std::sync::atomic::AtomicBool::new(false),
             server_sources: Mutex::new(server_sources),
             sink,
+            local_indexes: None,
             cancel: CancelSignal::default(),
             wake: Mutex::new(false),
             woken: Condvar::new(),
@@ -1194,6 +1213,13 @@ impl UpdateService {
     /// The same service with the watcher's pauses counted on `clock`.
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> UpdateService {
         self.clock = clock;
+        self
+    }
+
+    /// At every look, `watch` is asked which local Databases had their Index
+    /// replaced from outside; each is announced as `LocalIndexChanged`.
+    pub fn with_local_index_watch(mut self, watch: LocalIndexWatch) -> UpdateService {
+        self.local_indexes = Some(watch);
         self
     }
 
@@ -1225,6 +1251,7 @@ impl UpdateService {
                     Announcement::Admin { .. }
                     | Announcement::Answered { .. }
                     | Announcement::ConfigChanged { .. }
+                    | Announcement::LocalIndexChanged { .. }
                     | Announcement::IndexUpdated { .. } => {}
                 }
             }
@@ -1362,7 +1389,20 @@ impl UpdateService {
             let news = host.poll();
             (news, host.poll_interval())
         };
-        self.deliver_news(news);
+        let mut announced: Vec<Announcement> = Vec::new();
+        if let Some(watch) = &self.local_indexes {
+            // A replaced Index is announced before the news of the same look: when an Update
+            // ends in it, the window searches on the replacement and the end then skips its own
+            // search, so a replacement that came in with the end is never missed.
+            announced.extend(
+                watch()
+                    .into_iter()
+                    .map(|database| Announcement::LocalIndexChanged { database }),
+            );
+        }
+        announced.extend(news.into_iter().map(Announcement::Update));
+        let news = announced;
+        self.deliver(news);
         wait
     }
 
