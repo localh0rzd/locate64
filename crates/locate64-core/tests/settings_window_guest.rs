@@ -9,6 +9,7 @@ use locate64_core::settings_window::{
     GuestAccessAction, ListedRule, ListedUser, ManagedUser, Platform, RuleSpec, Secret, ServerInfo,
     SettingsSection, SettingsWindow, SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev,
 };
+use locate64_core::settings_window::{AddServerStep, AddServerView};
 
 const SRV: &str = "http://srv.test";
 const DOC: &str = "[servers.\"http://srv.test\"]\nusername = \"admin\"\ntoken_storage = \"file\"\n";
@@ -549,7 +550,7 @@ fn offered(w: &mut SettingsWindow, guest_access: bool) {
     w.send(Ev::ServerInfoRequested { url: URL.into() });
     w.send(Ev::ServerInfoReceived {
         url: URL.into(),
-        result: Ok(ServerInfo { guest_access }),
+        result: Ok(ServerInfo::password_only(guest_access)),
     });
     w.drain_commands();
 }
@@ -605,7 +606,7 @@ fn a_late_answer_for_a_url_the_field_no_longer_holds_makes_no_offer() {
     });
     w.send(Ev::ServerInfoReceived {
         url: URL.into(),
-        result: Ok(ServerInfo { guest_access: true }),
+        result: Ok(ServerInfo::password_only(true)),
     });
     assert_eq!(w.view().guest_offer, None);
     // the same text again (what a guest row's "Sign in" sends) keeps the lookup
@@ -614,7 +615,7 @@ fn a_late_answer_for_a_url_the_field_no_longer_holds_makes_no_offer() {
     w.send(Ev::ServerUrlEdited { text: URL.into() });
     w.send(Ev::ServerInfoReceived {
         url: URL.into(),
-        result: Ok(ServerInfo { guest_access: true }),
+        result: Ok(ServerInfo::password_only(true)),
     });
     assert_eq!(w.view().guest_offer.as_deref(), Some(URL));
 }
@@ -625,7 +626,7 @@ fn an_answer_for_another_url_is_ignored() {
     w.send(Ev::ServerInfoRequested { url: URL.into() });
     w.send(Ev::ServerInfoReceived {
         url: "https://other.test".into(),
-        result: Ok(ServerInfo { guest_access: true }),
+        result: Ok(ServerInfo::password_only(true)),
     });
     assert_eq!(w.view().guest_offer, None);
 }
@@ -716,7 +717,7 @@ fn a_self_signed_guest_server_is_pinned_after_the_lookup_is_confirmed() {
     assert!(w.view().pending_certificate.is_none());
     w.send(Ev::ServerInfoReceived {
         url: URL.into(),
-        result: Ok(ServerInfo { guest_access: true }),
+        result: Ok(ServerInfo::password_only(true)),
     });
     assert_eq!(w.view().guest_offer.as_deref(), Some(URL));
 
@@ -794,6 +795,9 @@ fn a_confirmed_fingerprint_is_forgotten_when_the_url_changes() {
         fingerprint: pin.clone(),
     });
     w.drain_commands();
+    w.send(Ev::ServerUrlEdited {
+        text: "https://other.test".into(),
+    });
     w.send(Ev::ServerInfoRequested {
         url: "https://other.test".into(),
     });
@@ -1062,7 +1066,10 @@ fn a_failed_secret_store_after_signing_in_over_a_guest_server_leaves_it_a_guest_
         token: Secret::new("l64_x"),
     });
     w.drain_commands();
-    w.send(Ev::SecretStoreFailed { url: URL.into() });
+    w.send(Ev::SecretStoreFailed {
+        url: URL.into(),
+        token_id: 3,
+    });
     let text = written(&w.drain_commands());
     assert!(
         text.contains("guest = true") && !text.contains("token_id"),
@@ -1104,7 +1111,7 @@ fn a_changed_certificate_clears_the_previous_urls_lookup_and_offer() {
     // the answer of the lookup before is not taken either
     w.send(Ev::ServerInfoReceived {
         url: URL.into(),
-        result: Ok(ServerInfo { guest_access: true }),
+        result: Ok(ServerInfo::password_only(true)),
     });
     assert!(w.view().guest_offer.is_none());
 }
@@ -1173,7 +1180,7 @@ fn confirmed_lookup(w: &mut SettingsWindow, pin: &locate64_core::Fingerprint) {
     });
     w.send(Ev::ServerInfoReceived {
         url: URL.into(),
-        result: Ok(ServerInfo { guest_access: true }),
+        result: Ok(ServerInfo::password_only(true)),
     });
     w.drain_commands();
 }
@@ -1196,7 +1203,12 @@ fn a_certificate_change_ends_a_sign_in_that_used_the_confirmed_lookup_pin() {
         assert!(v.server_sign_in_error.is_some(), "{way:?}");
         // a later success writes nothing
         succeed(&mut w, way);
-        assert!(w.drain_commands().is_empty(), "{way:?}");
+        assert!(
+            w.drain_commands()
+                .iter()
+                .all(|c| matches!(c, Cmd::DiscardToken { .. })),
+            "{way:?}"
+        );
         assert!(w.view().servers.is_empty(), "{way:?}");
     }
 }
@@ -1295,10 +1307,17 @@ fn a_pin_stored_while_the_sign_in_was_out_is_not_replaced_by_its_success() {
         w.drain_commands();
         succeed(&mut w, way);
         // nothing is written or stored; a token the Server issued for the
-        // password or SSO way stays with the Server: the model has no command
-        // to discard it (the GUI host does that itself for a failed
-        // StoreSecret, with SettingsHost::discard_token)
-        assert!(w.drain_commands().is_empty(), "{way:?}");
+        // password or SSO way is revoked, with the pin the sign-in was sent with
+        let expected = match way {
+            Way::Guest => Vec::new(),
+            Way::Password | Way::Sso => vec![Cmd::DiscardToken {
+                url: URL.into(),
+                token_id: 1,
+                token: Secret::new("t"),
+                pin: Some(fp("ab")),
+            }],
+        };
+        assert_eq!(w.drain_commands(), expected, "{way:?}");
         let v = w.view();
         assert!(!v.server_sign_in_pending, "{way:?}");
         assert!(v.server_sign_in_error.is_some(), "{way:?}");
@@ -1351,7 +1370,10 @@ fn a_refused_guest_sign_in_does_not_forget_a_secret_store_still_to_fail() {
     w.drain_commands();
     // a stray Continue as guest for the Server now signed in
     w.send(Ev::GuestSignInSubmitted { url: URL.into() });
-    w.send(Ev::SecretStoreFailed { url: URL.into() });
+    w.send(Ev::SecretStoreFailed {
+        url: URL.into(),
+        token_id: 1,
+    });
     let text = written(&w.drain_commands());
     assert!(text.contains("guest = true"), "{text}");
     assert!(w.view().servers[0].guest);
@@ -1751,19 +1773,15 @@ fn a_guest_sign_in_for_a_signed_in_server_keeps_the_error_of_the_failed_one() {
 }
 
 #[test]
-fn editing_the_url_withdraws_the_offer_at_once() {
+fn editing_the_url_field_does_not_move_the_offer_but_it_is_for_one_url_only() {
     let mut w = native();
     offered(&mut w, true);
-    // the same text, or the same URL spelt differently: the offer stays
+    // the offer belongs to the Server that was asked (Connect), not to the text
     w.send(Ev::ServerUrlEdited {
         text: " https://files.test/ ".into(),
     });
     assert_eq!(w.view().guest_offer.as_deref(), Some(URL));
-    w.send(Ev::ServerUrlEdited {
-        text: "https://files.tes".into(),
-    });
-    assert_eq!(w.view().guest_offer, None);
-    // and "Continue as guest" for the typed text no longer works
+    // "Continue as guest" for another URL does not work
     w.send(Ev::GuestSignInSubmitted {
         url: "https://files.tes".into(),
     });
@@ -1775,14 +1793,13 @@ fn the_same_url_is_not_looked_up_twice() {
     let mut w = native();
     w.send(Ev::ServerInfoRequested { url: URL.into() });
     w.send(Ev::ServerInfoRequested { url: URL.into() });
-    assert_eq!(w.drain_commands().len(), 1, "Return, then the blur");
+    assert_eq!(w.drain_commands().len(), 1, "a second Connect does nothing");
     w.send(Ev::ServerInfoReceived {
         url: URL.into(),
-        result: Ok(ServerInfo { guest_access: true }),
+        result: Ok(ServerInfo::password_only(true)),
     });
-    w.send(Ev::ServerInfoRequested { url: URL.into() });
-    assert!(w.drain_commands().is_empty(), "the offer is shown already");
-    // another URL is asked
+    // Back to step one, another URL is asked
+    w.send(Ev::AddServerBack);
     w.send(Ev::ServerInfoRequested {
         url: "https://other.test".into(),
     });
@@ -1807,10 +1824,663 @@ fn a_server_stored_as_the_guest_is_not_offered_again() {
     w.send(Ev::ServerInfoRequested { url: URL.into() });
     w.send(Ev::ServerInfoReceived {
         url: URL.into(),
-        result: Ok(ServerInfo { guest_access: true }),
+        result: Ok(ServerInfo::password_only(true)),
     });
     assert_eq!(w.view().guest_offer, None);
     w.drain_commands();
     w.send(Ev::GuestSignInSubmitted { url: URL.into() });
     assert!(w.drain_commands().is_empty());
+}
+
+// The Add Server dialog
+
+fn add_view(w: &SettingsWindow) -> AddServerView {
+    w.view().add_server
+}
+
+fn offers(password: bool, sso: bool, guest_access: bool) -> ServerInfo {
+    ServerInfo {
+        guest_access,
+        password,
+        sso,
+    }
+}
+
+fn answered(w: &mut SettingsWindow, info: ServerInfo) {
+    w.send(Ev::ServerInfoReceived {
+        url: URL.into(),
+        result: Ok(info),
+    });
+}
+
+#[test]
+fn the_dialog_opens_at_step_one_and_looks_nothing_up_until_connect() {
+    let mut w = native();
+    assert!(!add_view(&w).open);
+    w.send(Ev::AddServerOpened { url: None });
+    w.send(Ev::ServerUrlEdited { text: URL.into() });
+    // leaving the field is nothing the model hears of: only Connect looks up
+    assert!(w.drain_commands().is_empty());
+    let v = add_view(&w);
+    assert!(v.open);
+    assert_eq!(v.step, AddServerStep::Url);
+    assert_eq!(v.url_text, URL);
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    assert!(matches!(
+        w.drain_commands().as_slice(),
+        [Cmd::LookUpServerInfo { url, pin: None }] if url == URL
+    ));
+    assert_eq!(add_view(&w).step, AddServerStep::Connecting);
+}
+
+#[test]
+fn step_two_shows_exactly_what_the_server_offers() {
+    for password in [false, true] {
+        for sso in [false, true] {
+            for guest in [false, true] {
+                let mut w = native();
+                w.send(Ev::AddServerOpened { url: None });
+                w.send(Ev::ServerInfoRequested { url: URL.into() });
+                answered(&mut w, offers(password, sso, guest));
+                let v = add_view(&w);
+                assert_eq!(v.step, AddServerStep::Offers);
+                assert_eq!(v.url, URL);
+                assert_eq!(
+                    (v.password, v.sso, v.guest),
+                    (password, sso, guest),
+                    "offers {password} {sso} {guest}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_server_that_cannot_be_reached_says_why_and_back_returns_to_the_typed_url() {
+    let mut w = native();
+    w.send(Ev::AddServerOpened { url: None });
+    w.send(Ev::ServerUrlEdited { text: URL.into() });
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    w.send(Ev::ServerInfoReceived {
+        url: URL.into(),
+        result: Err(ConnectionFailure::Unreachable),
+    });
+    let v = add_view(&w);
+    assert_eq!(v.step, AddServerStep::Unreachable);
+    assert_eq!(
+        v.reason.as_ref().map(|m| m.id),
+        Some("settings-servers-error-unreachable")
+    );
+    assert!(!v.password && !v.sso && !v.guest);
+    w.send(Ev::AddServerBack);
+    let v = add_view(&w);
+    assert_eq!(v.step, AddServerStep::Url);
+    assert_eq!(v.url_text, URL);
+    assert!(v.open);
+}
+
+#[test]
+fn a_second_connect_while_one_runs_does_nothing() {
+    let mut w = native();
+    w.send(Ev::AddServerOpened { url: None });
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    w.send(Ev::ServerInfoRequested {
+        url: "https://other.test".into(),
+    });
+    assert_eq!(w.drain_commands().len(), 1);
+    assert_eq!(add_view(&w).url, URL);
+}
+
+#[test]
+fn an_answer_for_a_url_the_user_left_is_ignored() {
+    let mut w = native();
+    w.send(Ev::AddServerOpened { url: None });
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    w.send(Ev::AddServerBack);
+    answered(&mut w, offers(true, true, true));
+    assert_eq!(add_view(&w).step, AddServerStep::Url);
+    // closing leaves nothing either
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    w.send(Ev::AddServerClosed);
+    answered(&mut w, offers(true, true, true));
+    let v = add_view(&w);
+    assert!(!v.open);
+    assert_eq!(v.step, AddServerStep::Url);
+}
+
+#[test]
+fn an_invalid_url_is_reported_at_connect_without_a_lookup() {
+    let mut w = native();
+    w.send(Ev::AddServerOpened { url: None });
+    w.send(Ev::ServerInfoRequested {
+        url: "not a url".into(),
+    });
+    assert!(w.drain_commands().is_empty());
+    assert_eq!(
+        w.view().server_url_error.as_ref().map(|m| m.id),
+        Some("settings-servers-error-invalid-url")
+    );
+    assert_eq!(add_view(&w).step, AddServerStep::Url);
+}
+
+#[test]
+fn sign_in_on_a_guest_row_opens_step_two_for_that_url() {
+    let mut w = native();
+    offered(&mut w, true);
+    w.send(Ev::GuestSignInSubmitted { url: URL.into() });
+    w.send(Ev::GuestSignInSucceeded { url: URL.into() });
+    w.drain_commands();
+    assert!(!add_view(&w).open, "success closes the dialog");
+    w.send(Ev::AddServerOpened {
+        url: Some(URL.into()),
+    });
+    assert!(matches!(
+        w.drain_commands().as_slice(),
+        [Cmd::LookUpServerInfo { url, .. }] if url == URL
+    ));
+    let v = add_view(&w);
+    assert!(v.open);
+    assert_eq!(v.step, AddServerStep::Connecting);
+    answered(&mut w, offers(true, false, true));
+    let v = add_view(&w);
+    assert_eq!(v.step, AddServerStep::Offers);
+    assert!(v.password && !v.sso);
+    assert!(!v.guest, "it is the guest entry already");
+}
+
+#[test]
+fn trusting_the_certificate_goes_on_without_pressing_connect_again() {
+    let pin = fp("ab");
+    let mut w = native();
+    w.send(Ev::AddServerOpened { url: None });
+    untrusted_lookup(&mut w, &pin);
+    assert_eq!(add_view(&w).step, AddServerStep::Connecting);
+    assert!(w.view().pending_certificate.is_some());
+    // a Connect while the question is up does nothing
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    assert!(w.drain_commands().is_empty());
+    w.send(Ev::TrustCertificateConfirmed {
+        url: URL.into(),
+        fingerprint: pin.clone(),
+    });
+    assert!(matches!(
+        w.drain_commands().as_slice(),
+        [Cmd::LookUpServerInfo { pin: Some(p), .. }] if *p == pin
+    ));
+    answered(&mut w, offers(true, false, false));
+    assert_eq!(add_view(&w).step, AddServerStep::Offers);
+}
+
+#[test]
+fn a_password_sign_in_error_stays_in_the_open_dialog_and_success_closes_it() {
+    let mut w = native();
+    w.send(Ev::AddServerOpened { url: None });
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    answered(&mut w, offers(true, false, false));
+    w.send(Ev::SignInSubmitted {
+        url: URL.into(),
+        username: "ann".into(),
+        password: Secret::new("pw"),
+    });
+    w.drain_commands();
+    w.send(Ev::SignInFailed {
+        reason: locate64_core::settings_window::SignInFailure::InvalidCredentials,
+    });
+    assert!(w.view().server_sign_in_error.is_some());
+    let v = add_view(&w);
+    assert!(v.open);
+    assert_eq!(v.step, AddServerStep::Offers);
+    w.send(Ev::SignInSubmitted {
+        url: URL.into(),
+        username: "ann".into(),
+        password: Secret::new("pw"),
+    });
+    w.send(Ev::SignInSucceeded {
+        url: URL.into(),
+        username: "ann".into(),
+        token_id: 7,
+        token: Secret::new("tok"),
+    });
+    assert!(!add_view(&w).open);
+}
+
+#[test]
+fn closing_the_dialog_cancels_a_sso_sign_in_and_forgets_the_errors() {
+    let mut w = native();
+    w.send(Ev::AddServerOpened { url: None });
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    answered(&mut w, offers(false, true, false));
+    w.send(Ev::SsoSignInSubmitted { url: URL.into() });
+    w.drain_commands();
+    assert!(w.view().server_sign_in_sso_pending);
+    w.send(Ev::AddServerClosed);
+    assert!(matches!(
+        w.drain_commands().as_slice(),
+        [Cmd::CancelSsoSignIn { url }] if url == URL
+    ));
+    assert!(!w.view().server_sign_in_sso_pending);
+    assert!(w.view().server_sign_in_error.is_none());
+    assert!(!add_view(&w).open);
+}
+
+#[test]
+fn a_failed_secret_store_brings_the_dialog_back_with_the_reason() {
+    let mut w = native();
+    w.send(Ev::AddServerOpened { url: None });
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    answered(&mut w, offers(true, false, false));
+    w.send(Ev::SignInSubmitted {
+        url: URL.into(),
+        username: "ann".into(),
+        password: Secret::new("pw"),
+    });
+    w.send(Ev::SignInSucceeded {
+        url: URL.into(),
+        username: "ann".into(),
+        token_id: 7,
+        token: Secret::new("tok"),
+    });
+    assert!(!add_view(&w).open);
+    w.send(Ev::SecretStoreFailed {
+        url: URL.into(),
+        token_id: 7,
+    });
+    assert!(add_view(&w).open);
+    assert!(w.view().server_sign_in_error.is_some());
+}
+
+// Review round: a closed dialog ends its sign-in
+
+const URL_B: &str = "https://other.test";
+
+fn submit_password(w: &mut SettingsWindow, url: &str, user: &str) {
+    w.send(Ev::SignInSubmitted {
+        url: url.into(),
+        username: user.into(),
+        password: Secret::new("pw"),
+    });
+}
+
+fn password_sign_in_under_way() -> SettingsWindow {
+    let mut w = native();
+    w.send(Ev::AddServerOpened { url: None });
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    answered(&mut w, offers(true, false, true));
+    submit_password(&mut w, URL, "ann");
+    w.drain_commands();
+    assert!(w.view().server_sign_in_pending);
+    w
+}
+
+fn late_success(w: &mut SettingsWindow, url: &str, user: &str) {
+    w.send(Ev::SignInSucceeded {
+        url: url.into(),
+        username: user.into(),
+        token_id: 7,
+        token: Secret::new("tok"),
+    });
+}
+
+fn late_failure(w: &mut SettingsWindow) {
+    w.send(Ev::SignInFailed {
+        reason: locate64_core::settings_window::SignInFailure::InvalidCredentials,
+    });
+}
+
+#[test]
+fn closing_ends_a_password_sign_in_and_its_late_answers_change_nothing() {
+    let mut w = password_sign_in_under_way();
+    w.send(Ev::AddServerClosed);
+    assert!(matches!(
+        w.drain_commands().as_slice(),
+        [Cmd::CancelSignIn { url }] if url == URL
+    ));
+    assert!(!w.view().server_sign_in_pending);
+    // a late failure shows nothing
+    late_failure(&mut w);
+    assert!(w.view().server_sign_in_error.is_none());
+    // a late success adds no Server, keeps the dialog closed, and the token
+    // it minted is thrown away
+    late_success(&mut w, URL, "ann");
+    assert!(w.view().servers.is_empty());
+    assert!(!add_view(&w).open);
+    assert!(matches!(
+        w.drain_commands().as_slice(),
+        [Cmd::DiscardToken { url, token_id: 7, .. }] if url == URL
+    ));
+}
+
+#[test]
+fn a_dialog_reopened_for_another_server_is_not_touched_by_the_old_sign_in() {
+    let mut w = password_sign_in_under_way();
+    w.send(Ev::AddServerClosed);
+    w.send(Ev::AddServerOpened {
+        url: Some(URL_B.into()),
+    });
+    let cmds = w.drain_commands();
+    assert!(
+        matches!(&cmds[0], Cmd::CancelSignIn { url } if url == URL),
+        "{cmds:?}"
+    );
+    late_failure(&mut w);
+    assert!(w.view().server_sign_in_error.is_none());
+    late_success(&mut w, URL, "ann");
+    assert!(w.view().servers.is_empty());
+    let v = add_view(&w);
+    assert!(v.open);
+    assert_eq!(v.step, AddServerStep::Connecting);
+    assert_eq!(v.url_text, URL_B);
+}
+
+#[test]
+fn opening_without_closing_ends_the_sign_in_too() {
+    let mut w = password_sign_in_under_way();
+    w.send(Ev::AddServerOpened {
+        url: Some(URL_B.into()),
+    });
+    let cmds = w.drain_commands();
+    assert!(
+        matches!(&cmds[0], Cmd::CancelSignIn { url } if url == URL),
+        "{cmds:?}"
+    );
+    assert!(!w.view().server_sign_in_pending);
+}
+
+#[test]
+fn back_ends_the_sign_in_and_a_new_user_for_the_same_url_starts_clean() {
+    let mut w = password_sign_in_under_way();
+    w.send(Ev::AddServerBack);
+    assert!(matches!(
+        w.drain_commands().as_slice(),
+        [Cmd::CancelSignIn { url }] if url == URL
+    ));
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    answered(&mut w, offers(true, false, false));
+    w.drain_commands();
+    submit_password(&mut w, URL, "bob");
+    let cmds = w.drain_commands();
+    assert!(
+        matches!(cmds.as_slice(), [Cmd::SignIn { username, .. }] if username == "bob"),
+        "{cmds:?}"
+    );
+    late_success(&mut w, URL, "bob");
+    let v = w.view();
+    assert_eq!(v.servers.len(), 1);
+    assert_eq!(v.servers[0].username, "bob");
+}
+
+#[test]
+fn a_certificate_question_of_a_closed_sign_in_goes_with_it() {
+    let mut w = password_sign_in_under_way();
+    w.send(Ev::CertificateUntrusted {
+        url: URL.into(),
+        fingerprint: fp("ab"),
+    });
+    assert!(w.view().pending_certificate.is_some());
+    w.send(Ev::AddServerClosed);
+    assert!(w.view().pending_certificate.is_none());
+    // and the lookup of another self-signed Server is not held back by it
+    w.send(Ev::AddServerOpened {
+        url: Some(URL_B.into()),
+    });
+    w.drain_commands();
+    w.send(Ev::CertificateUntrusted {
+        url: URL_B.into(),
+        fingerprint: fp("cd"),
+    });
+    assert_eq!(
+        w.view().pending_certificate.map(|p| p.url),
+        Some(URL_B.to_string())
+    );
+}
+
+#[test]
+fn a_guest_sign_in_that_is_closed_is_cancelled_too() {
+    let mut w = native();
+    w.send(Ev::AddServerOpened { url: None });
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    answered(&mut w, offers(true, false, true));
+    w.send(Ev::GuestSignInSubmitted { url: URL.into() });
+    w.drain_commands();
+    w.send(Ev::AddServerClosed);
+    assert!(matches!(
+        w.drain_commands().as_slice(),
+        [Cmd::CancelSignIn { url }] if url == URL
+    ));
+    w.send(Ev::GuestSignInSucceeded { url: URL.into() });
+    assert!(w.view().servers.is_empty());
+}
+
+// one source of truth for "Continue as guest"
+
+#[test]
+fn continue_as_guest_still_works_after_a_failed_secret_store() {
+    let mut w = native();
+    w.send(Ev::AddServerOpened { url: None });
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    answered(&mut w, offers(true, false, true));
+    submit_password(&mut w, URL, "ann");
+    late_success(&mut w, URL, "ann");
+    w.send(Ev::SecretStoreFailed {
+        url: URL.into(),
+        token_id: 7,
+    });
+    w.drain_commands();
+    let v = add_view(&w);
+    assert!(v.open && v.guest);
+    w.send(Ev::GuestSignInSubmitted { url: URL.into() });
+    assert!(matches!(
+        w.drain_commands().as_slice(),
+        [Cmd::ConnectAsGuest { .. }]
+    ));
+}
+
+#[test]
+fn continue_as_guest_goes_when_the_server_turned_guest_access_off() {
+    let mut w = native();
+    w.send(Ev::AddServerOpened { url: None });
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    answered(&mut w, offers(true, false, true));
+    w.send(Ev::GuestSignInSubmitted { url: URL.into() });
+    w.drain_commands();
+    w.send(Ev::SignInFailed {
+        reason: locate64_core::settings_window::SignInFailure::GuestAccessOff,
+    });
+    let v = add_view(&w);
+    assert!(!v.guest, "the offer is gone from the view ...");
+    assert!(v.password);
+    w.send(Ev::GuestSignInSubmitted { url: URL.into() });
+    assert!(w.drain_commands().is_empty(), "... and from the submit");
+}
+
+// a pinned guest row whose certificate changed
+
+#[test]
+fn signing_in_on_a_pinned_guest_row_whose_certificate_changed_says_so() {
+    let stored = fp("ab");
+    let doc = format!(
+        "[servers.\"{URL}\"]\nguest = true\nusername = \"\"\ntls_fingerprint = \"{stored}\"\n"
+    );
+    let mut w = SettingsWindow::new(&doc, Platform::default()).unwrap();
+    w.send(Ev::AddServerOpened {
+        url: Some(URL.into()),
+    });
+    w.drain_commands();
+    assert_eq!(add_view(&w).step, AddServerStep::Connecting);
+    w.send(Ev::CertificateChanged {
+        url: URL.into(),
+        pinned: stored,
+        presented: fp("cd"),
+    });
+    let v = add_view(&w);
+    assert_eq!(v.step, AddServerStep::Unreachable);
+    assert_eq!(
+        v.reason.map(|m| m.id),
+        Some("settings-servers-error-certificate-changed")
+    );
+}
+
+// a failed secret store and a dialog that has moved on
+
+#[test]
+fn a_failed_secret_store_does_not_hide_behind_a_dialog_for_another_server() {
+    let mut w = native();
+    w.send(Ev::AddServerOpened { url: None });
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    answered(&mut w, offers(true, false, false));
+    submit_password(&mut w, URL, "ann");
+    late_success(&mut w, URL, "ann");
+    w.send(Ev::AddServerOpened {
+        url: Some(URL_B.into()),
+    });
+    w.drain_commands();
+    w.send(Ev::SecretStoreFailed {
+        url: URL.into(),
+        token_id: 7,
+    });
+    let v = add_view(&w);
+    assert_eq!(v.url_text, URL_B, "the dialog stays on the other Server");
+    assert!(w.view().server_sign_in_error.is_none());
+    assert_eq!(
+        w.view().servers_error.map(|m| m.id),
+        Some("settings-servers-error-store-secret")
+    );
+}
+
+#[test]
+fn a_failed_secret_store_comes_back_to_a_dialog_that_is_on_that_server_or_closed() {
+    let mut w = native();
+    w.send(Ev::AddServerOpened { url: None });
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    answered(&mut w, offers(true, true, false));
+    submit_password(&mut w, URL, "ann");
+    late_success(&mut w, URL, "ann");
+    w.send(Ev::SecretStoreFailed {
+        url: URL.into(),
+        token_id: 7,
+    });
+    let v = add_view(&w);
+    assert!(v.open);
+    assert_eq!(
+        (v.step, v.password, v.sso),
+        (AddServerStep::Offers, true, true)
+    );
+    assert_eq!(v.url, URL);
+    assert!(w.view().servers_error.is_none());
+    assert!(w.view().server_sign_in_error.is_some());
+}
+
+// Review round: the error line names its Server, and every unwanted token is revoked
+
+#[test]
+fn a_failed_secret_store_of_an_older_token_does_not_undo_a_newer_entry() {
+    let mut w = native();
+    w.send(Ev::AddServerOpened { url: None });
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    answered(&mut w, offers(true, false, false));
+    submit_password(&mut w, URL, "ann");
+    late_success(&mut w, URL, "ann");
+    w.drain_commands();
+    // the failure of some other token (an earlier sign-in's) is not this one's
+    w.send(Ev::SecretStoreFailed {
+        url: URL.into(),
+        token_id: 99,
+    });
+    assert_eq!(w.view().servers.len(), 1);
+    assert!(w.view().server_sign_in_error.is_none());
+    assert!(w.drain_commands().is_empty());
+    // this one's does
+    w.send(Ev::SecretStoreFailed {
+        url: URL.into(),
+        token_id: 7,
+    });
+    assert!(w.view().servers.is_empty());
+}
+
+#[test]
+fn the_servers_error_of_a_failed_secret_store_names_its_server() {
+    let mut w = native();
+    w.send(Ev::AddServerOpened { url: None });
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    answered(&mut w, offers(true, false, false));
+    submit_password(&mut w, URL, "ann");
+    late_success(&mut w, URL, "ann");
+    w.send(Ev::AddServerOpened {
+        url: Some(URL_B.into()),
+    });
+    w.send(Ev::SecretStoreFailed {
+        url: URL.into(),
+        token_id: 7,
+    });
+    let message = w.view().servers_error.unwrap();
+    assert_eq!(
+        message.args,
+        vec![("url", locate64_core::MessageArg::Text(URL.into()))]
+    );
+}
+
+#[test]
+fn a_sign_in_to_another_server_does_not_take_the_servers_error_back() {
+    let mut w = native();
+    w.send(Ev::AddServerOpened { url: None });
+    w.send(Ev::ServerInfoRequested { url: URL.into() });
+    answered(&mut w, offers(true, false, false));
+    submit_password(&mut w, URL, "ann");
+    late_success(&mut w, URL, "ann");
+    w.send(Ev::AddServerOpened {
+        url: Some(URL_B.into()),
+    });
+    w.send(Ev::SecretStoreFailed {
+        url: URL.into(),
+        token_id: 7,
+    });
+    assert!(w.view().servers_error.is_some());
+    // the dialog signs in to the other Server meanwhile
+    w.send(Ev::ServerInfoRequested { url: URL_B.into() });
+    w.send(Ev::ServerInfoReceived {
+        url: URL_B.into(),
+        result: Ok(offers(true, false, false)),
+    });
+    submit_password(&mut w, URL_B, "bob");
+    late_success(&mut w, URL_B, "bob");
+    assert!(
+        w.view().servers_error.is_some(),
+        "the message is about the other Server"
+    );
+}
+
+#[test]
+fn a_token_for_another_server_than_the_sign_in_under_way_is_discarded() {
+    let mut w = password_sign_in_under_way();
+    late_success(&mut w, URL_B, "bob");
+    assert!(
+        matches!(
+            w.drain_commands().as_slice(),
+            [Cmd::DiscardToken { url, token_id: 7, .. }] if url == URL_B
+        ),
+        "the unwanted token is revoked"
+    );
+    assert!(
+        w.view().server_sign_in_pending,
+        "the sign-in under way goes on"
+    );
+}
+
+#[test]
+fn a_discarded_token_carries_the_pin_its_sign_in_used() {
+    let pin = fp("ab");
+    let mut w = native();
+    confirmed_lookup(&mut w, &pin);
+    submit_password(&mut w, URL, "ann");
+    w.drain_commands();
+    w.send(Ev::AddServerClosed);
+    w.drain_commands();
+    late_success(&mut w, URL, "ann");
+    assert!(
+        matches!(
+            w.drain_commands().as_slice(),
+            [Cmd::DiscardToken { pin: Some(p), .. }] if *p == pin
+        ),
+        "the revoke can reach a self-signed Server"
+    );
 }

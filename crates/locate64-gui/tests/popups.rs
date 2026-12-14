@@ -2066,11 +2066,8 @@ mod settings_minimum {
             mount: text.clone(),
             limit: SharedString::from("100"),
         }]));
-        ui.set_guest_offer(text.clone());
-        ui.set_token_note(text.clone());
-        ui.set_sign_in_error(text.clone());
-        ui.set_sso_waiting_text(text.clone());
-        ui.set_history_error(text);
+        ui.set_history_error(text.clone());
+        ui.set_servers_error(text);
     }
 
     #[test]
@@ -2478,6 +2475,331 @@ mod prompt_dialogs {
         }
     }
 
+    /// Every kind of question, at the sizes a window system may give.
+    fn questions() -> Vec<(&'static str, PromptData)> {
+        let fingerprint = "ab01cd23ef45".repeat(6)[..64].to_string();
+        let long = "The Server at https://files.example.test presents a certificate that locate64 \
+            does not know. Trust it only if the fingerprint below is the one the Server's owner \
+            gave you, and remember the choice is kept with the Server.";
+        let base = PromptData {
+            title_text: "Title".into(),
+            action_text: "Trust Certificate".into(),
+            cancel_text: "Cancel".into(),
+            ..Default::default()
+        };
+        vec![
+            ("short", PromptData { text: "Delete it?".into(), ..base.clone() }),
+            ("long", PromptData { text: long.into(), ..base.clone() }),
+            (
+                "fingerprint",
+                PromptData { text: long.into(), detail: fingerprint.into(), ..base.clone() },
+            ),
+            (
+                "long url",
+                PromptData {
+                    text: "Remove https://a-very-long-server-name.subdomain.example.test/with/a/long/path/that/has/no/spaces/at/all?"
+                        .into(),
+                    ..base.clone()
+                },
+            ),
+            (
+                "field",
+                PromptData {
+                    text: "Name the new user.".into(),
+                    field1_label: "Name".into(),
+                    field2_label: "Password".into(),
+                    error: "That name is taken, and this line is long enough to wrap once more.".into(),
+                    ..base.clone()
+                },
+            ),
+        ]
+    }
+
+    /// Lays the dialog out: what an `if` switched on exists after a draw.
+    fn lay_out(ui: &slint::Window) {
+        use slint::platform::software_renderer::Rgb565Pixel;
+        let size = ui.size();
+        slint::platform::update_timers_and_animations();
+        let window = LAST_WINDOW.with(|w| w.borrow().clone()).unwrap();
+        let mut buf = vec![Rgb565Pixel(0); (size.width * size.height) as usize];
+        for _ in 0..2 {
+            window.draw_if_needed(|r| {
+                r.render(&mut buf, size.width as usize);
+            });
+        }
+    }
+
+    /// The corner pixel of the dialog as drawn now.
+    fn corner(ui: &slint::Window) -> u16 {
+        use slint::platform::software_renderer::Rgb565Pixel;
+        let size = ui.size();
+        slint::platform::update_timers_and_animations();
+        let window = LAST_WINDOW.with(|w| w.borrow().clone()).unwrap();
+        let mut buf = vec![Rgb565Pixel(0); (size.width * size.height) as usize];
+        for _ in 0..2 {
+            window.draw_if_needed(|r| {
+                r.render(&mut buf, size.width as usize);
+            });
+        }
+        buf[(size.width * 2 + 2) as usize].0
+    }
+
+    /// The question with three buttons needs more than the preferred width; it does so on every
+    /// showing, not only the first.
+    #[test]
+    fn a_question_with_three_buttons_is_as_wide_as_its_buttons_every_time_it_is_shown() {
+        platform();
+        let ui = ChoicePromptDialog::new().unwrap();
+        ui.set_data(PromptData {
+            title_text: "Remove Server".into(),
+            text: "Remove it?".into(),
+            action_text: "Remove Server".into(),
+            alt_text: "Remove Server and delete its Index".into(),
+            cancel_text: "Cancel".into(),
+            ..Default::default()
+        });
+        let showing = |ui: &ChoicePromptDialog| {
+            locate64_gui::window_fit::fit_to_content(ui.window(), ui.get_wanted_width(), || {
+                ui.get_wanted_height()
+            });
+            ui.show().unwrap();
+            locate64_gui::window_fit::fit_to_content(ui.window(), ui.get_wanted_width(), || {
+                ui.get_wanted_height()
+            });
+            lay_out(ui.window());
+            ui.window().size()
+        };
+        let first = showing(&ui);
+        let smallest = ui.get_smallest_width();
+        assert!(
+            smallest > 440.0,
+            "the buttons need more than 440: {smallest}"
+        );
+        assert!(
+            first.width as f32 >= smallest,
+            "{first:?} against {smallest}"
+        );
+        ui.hide().unwrap();
+        let second = showing(&ui);
+        assert_eq!(second, first, "the second showing is as wide as the first");
+        assert!(second.width as f32 >= ui.get_smallest_width());
+    }
+
+    /// A question that is up when the theme changes follows it.
+    #[test]
+    fn a_question_that_is_up_follows_a_change_of_the_theme() {
+        platform();
+        let plain = PromptDialog::new().unwrap();
+        plain.set_data(data(false));
+        plain.show().unwrap();
+        plain
+            .window()
+            .set_size(slint::LogicalSize::new(440.0, 200.0));
+        let light = corner(plain.window());
+        plain.set_dark(true);
+        let dark = corner(plain.window());
+        assert_ne!(light, dark, "the plain question stays in the old theme");
+        plain.set_dark(false);
+        assert_eq!(corner(plain.window()), light);
+        let choice = ChoicePromptDialog::new().unwrap();
+        choice.set_data(data(false));
+        choice.show().unwrap();
+        choice
+            .window()
+            .set_size(slint::LogicalSize::new(440.0, 200.0));
+        let light = corner(choice.window());
+        choice.set_dark(true);
+        assert_ne!(
+            light,
+            corner(choice.window()),
+            "the choice question stays in the old theme"
+        );
+    }
+
+    #[test]
+    fn a_question_wants_a_height_that_fits_its_content_and_its_buttons_stay_natural() {
+        platform();
+        for (name, data) in questions() {
+            let ui = PromptDialog::new().unwrap();
+            ui.set_data(data);
+            ui.show().unwrap();
+            for width in [440.0, 560.0] {
+                locate64_gui::window_fit::fit_to_content(ui.window(), width, || {
+                    ui.get_wanted_height()
+                });
+                lay_out(ui.window());
+                let wanted = ui.get_wanted_height();
+                assert!(wanted < 350.0, "{name} at {width}: {wanted}");
+                ui.window().set_size(slint::LogicalSize::new(width, wanted));
+                lay_out(ui.window());
+                let natural = ui.get_button_height();
+                assert!(natural > 0.0 && natural < 50.0, "{name}: {natural}");
+                for taller in [wanted * 2.0, 900.0] {
+                    ui.window().set_size(slint::LogicalSize::new(width, taller));
+                    lay_out(ui.window());
+                    assert_eq!(
+                        ui.get_button_height(),
+                        natural,
+                        "{name} at {width}x{taller}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_fingerprint_without_spaces_does_not_widen_the_window_and_is_shown_whole() {
+        platform();
+        let (_, data) = questions()
+            .into_iter()
+            .find(|(n, _)| *n == "fingerprint")
+            .unwrap();
+        let ui = PromptDialog::new().unwrap();
+        ui.set_data(data.clone());
+        ui.show().unwrap();
+        assert!(
+            ui.get_smallest_width() <= 440.0,
+            "{}",
+            ui.get_smallest_width()
+        );
+        // wrapped, it takes more height than without it
+        locate64_gui::window_fit::fit_to_content(ui.window(), 440.0, || ui.get_wanted_height());
+        lay_out(ui.window());
+        let with = ui.get_wanted_height();
+        ui.set_data(PromptData {
+            detail: "".into(),
+            ..data
+        });
+        lay_out(ui.window());
+        assert!(with > ui.get_wanted_height() + 20.0);
+    }
+
+    #[test]
+    fn a_choice_dialog_fits_its_content_too() {
+        platform();
+        for (name, data) in questions() {
+            let ui = ChoicePromptDialog::new().unwrap();
+            ui.set_data(PromptData {
+                alt_text: "Remove and delete the Index".into(),
+                ..data
+            });
+            ui.show().unwrap();
+            locate64_gui::window_fit::fit_to_content(ui.window(), 440.0, || ui.get_wanted_height());
+            lay_out(ui.window());
+            let wanted = ui.get_wanted_height();
+            assert!(wanted < 350.0, "{name}: {wanted}");
+            ui.window().set_size(slint::LogicalSize::new(440.0, wanted));
+            lay_out(ui.window());
+            let natural = ui.get_button_height();
+            ui.window().set_size(slint::LogicalSize::new(440.0, 900.0));
+            lay_out(ui.window());
+            assert!(
+                natural < 50.0 && ui.get_button_height() == natural,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_other_dialogs_with_wrapped_text_keep_their_buttons_natural_too() {
+        platform();
+        let confirm = ui::ConfirmWindow::new().unwrap();
+        confirm.set_question(
+            "Open https://a-link.example.test/with/a/long/path in the browser? "
+                .repeat(3)
+                .into(),
+        );
+        confirm.show().unwrap();
+        confirm
+            .window()
+            .set_size(slint::LogicalSize::new(320.0, 200.0));
+        lay_out(confirm.window());
+        let natural = confirm.get_button_height();
+        confirm
+            .window()
+            .set_size(slint::LogicalSize::new(320.0, 800.0));
+        lay_out(confirm.window());
+        assert!(natural < 50.0 && confirm.get_button_height() == natural);
+        let first = ui::FirstRunWindow::new().unwrap();
+        first.set_intro("Set up locate64 for this account. ".repeat(4).into());
+        first.set_offer_protocol(true);
+        first.set_protocol_text("Open locate64:// links".into());
+        first.set_offer_schedule(true);
+        first.set_schedule_text("Update the index every night".into());
+        first.show().unwrap();
+        first
+            .window()
+            .set_size(slint::LogicalSize::new(420.0, 300.0));
+        lay_out(first.window());
+        let natural = first.get_button_row_height();
+        first
+            .window()
+            .set_size(slint::LogicalSize::new(420.0, 900.0));
+        lay_out(first.window());
+        assert!(natural < 50.0 && first.get_button_row_height() == natural);
+    }
+
+    /// A window shown again for other content, and left at another size meanwhile, is sized to
+    /// its new content.
+    #[test]
+    fn a_dialog_shown_again_is_sized_to_its_new_content() {
+        platform();
+        let all = questions();
+        let ui = PromptDialog::new().unwrap();
+        ui.set_data(all[2].1.clone());
+        ui.show().unwrap();
+        let told = counter();
+        let sink = told.clone();
+        let weak = ui.as_weak();
+        ui.on_wanted_height_changed(move || {
+            *sink.borrow_mut() += 1;
+            let ui = weak.upgrade().unwrap();
+            locate64_gui::window_fit::follow_height(ui.window(), ui.get_wanted_height());
+        });
+        locate64_gui::window_fit::fit_to_content(ui.window(), 440.0, || ui.get_wanted_height());
+        lay_out(ui.window());
+        let tall = ui.get_wanted_height();
+        // the user (or an X window without a window manager) leaves it huge
+        ui.window().set_size(slint::LogicalSize::new(725.0, 1014.0));
+        ui.hide().unwrap();
+        ui.set_data(all[0].1.clone());
+        locate64_gui::window_fit::fit_to_content(ui.window(), 440.0, || ui.get_wanted_height());
+        ui.show().unwrap();
+        lay_out(ui.window());
+        let size = ui.window().size();
+        assert_eq!(size.width, 440);
+        assert!(
+            (size.height as f32) < tall - 40.0,
+            "{size:?} against {tall}"
+        );
+        assert!(*told.borrow() >= 1, "the window follows the content");
+    }
+
+    /// An Add Server dialog the user enlarged opens at its step's size the next time.
+    #[test]
+    fn the_add_server_dialog_opens_at_the_size_of_its_step_after_being_enlarged() {
+        platform();
+        let ui = AddServerDialog::new().unwrap();
+        ui.set_opened(1);
+        ui.show().unwrap();
+        locate64_gui::window_fit::fit_to_content(ui.window(), ui.get_wanted_width(), || {
+            ui.get_wanted_height()
+        });
+        lay_out(ui.window());
+        let first = ui.window().size();
+        ui.window().set_size(slint::LogicalSize::new(600.0, 500.0));
+        ui.hide().unwrap();
+        locate64_gui::window_fit::fit_to_content(ui.window(), ui.get_wanted_width(), || {
+            ui.get_wanted_height()
+        });
+        ui.show().unwrap();
+        locate64_gui::window_fit::fit_to_content(ui.window(), ui.get_wanted_width(), || {
+            ui.get_wanted_height()
+        });
+        lay_out(ui.window());
+        assert_eq!(ui.window().size(), first);
+    }
+
     #[test]
     fn escape_cancels_a_prompt_dialog_with_a_button_focused() {
         platform();
@@ -2533,7 +2855,8 @@ mod prompt_dialogs {
         let confirmed = counter();
         let sink = confirmed.clone();
         ui.on_confirmed(move || *sink.borrow_mut() += 1);
-        key_in(ui.window(), Key::Tab);
+        // Cancel has the keyboard; the action button is the one before it
+        key_in(ui.window(), Key::Backtab);
         key_in(ui.window(), " ");
         assert_eq!(*confirmed.borrow(), 1);
     }
@@ -2561,6 +2884,42 @@ mod prompt_dialogs {
         assert_eq!(*confirmed.borrow(), 0, "the action button had the keyboard");
     }
 
+    /// A question opens with the keyboard on Cancel: Return or Space keeps, never destroys.
+    #[test]
+    fn a_question_opens_with_cancel_focused_and_return_or_space_presses_it() {
+        platform();
+        for key in [Key::Return.into(), SharedString::from(" ")] {
+            let plain = PromptDialog::new().unwrap();
+            plain.set_data(data(false));
+            plain.set_opened(1);
+            plain.show().unwrap();
+            slint::platform::update_timers_and_animations();
+            let (confirmed, cancelled) = (counter(), counter());
+            let (c, k) = (confirmed.clone(), cancelled.clone());
+            plain.on_confirmed(move || *c.borrow_mut() += 1);
+            plain.on_cancel(move || *k.borrow_mut() += 1);
+            key_in(plain.window(), key.clone());
+            assert_eq!(
+                (*confirmed.borrow(), *cancelled.borrow()),
+                (0, 1),
+                "{key:?}"
+            );
+
+            let choice = ChoicePromptDialog::new().unwrap();
+            choice.set_data(data(false));
+            choice.set_opened(1);
+            choice.show().unwrap();
+            slint::platform::update_timers_and_animations();
+            let (acted, cancelled) = (counter(), counter());
+            let (a, b, k) = (acted.clone(), acted.clone(), cancelled.clone());
+            choice.on_confirmed(move || *a.borrow_mut() += 1);
+            choice.on_alternated(move || *b.borrow_mut() += 1);
+            choice.on_cancel(move || *k.borrow_mut() += 1);
+            key_in(choice.window(), key.clone());
+            assert_eq!((*acted.borrow(), *cancelled.borrow()), (0, 1), "{key:?}");
+        }
+    }
+
     /// A form shown again types into its first field, not into the button last used.
     #[test]
     fn a_form_shown_again_takes_typing_in_its_first_field() {
@@ -2581,6 +2940,384 @@ mod prompt_dialogs {
         slint::platform::update_timers_and_animations();
         key_in(ui.window(), "x");
         assert_eq!(edits.borrow().last().map(String::as_str), Some("x"));
+    }
+
+    /// The Add Server dialog: step one's Return connects, Esc closes, and each step shows
+    /// only what the model says.
+    mod add_server {
+        use super::*;
+
+        fn dialog(step: i32) -> AddServerDialog {
+            platform();
+            let ui = AddServerDialog::new().unwrap();
+            ui.set_step(step);
+            ui.set_opened(1);
+            ui.show().unwrap();
+            slint::platform::update_timers_and_animations();
+            ui
+        }
+
+        #[test]
+        fn return_in_the_url_field_connects_with_what_was_typed() {
+            let ui = dialog(0);
+            ui.set_url_text("http://h.test".into());
+            slint::platform::update_timers_and_animations();
+            let sent = Rc::new(RefCell::new(Vec::<String>::new()));
+            let sink = sent.clone();
+            ui.on_connect(move |u| sink.borrow_mut().push(u.to_string()));
+            key_in(ui.window(), Key::Return);
+            assert_eq!(*sent.borrow(), ["http://h.test"]);
+        }
+
+        #[test]
+        fn typing_in_the_url_field_reports_the_edit_and_looks_nothing_up() {
+            let ui = dialog(0);
+            let edits = Rc::new(RefCell::new(Vec::<String>::new()));
+            let sink = edits.clone();
+            ui.on_url_edited(move |t| sink.borrow_mut().push(t.to_string()));
+            let connects = counter();
+            let sink = connects.clone();
+            ui.on_connect(move |_| *sink.borrow_mut() += 1);
+            key_in(ui.window(), "h");
+            key_in(ui.window(), Key::Tab);
+            assert_eq!(edits.borrow().last().map(String::as_str), Some("h"));
+            assert_eq!(*connects.borrow(), 0, "leaving the field connects nothing");
+        }
+
+        #[test]
+        fn escape_closes_it_on_every_step_with_or_without_a_field() {
+            for (step, password) in [(0, false), (1, false), (2, true), (2, false), (3, false)] {
+                let ui = AddServerDialog::new().unwrap();
+                ui.set_step(step);
+                ui.set_password_offered(password);
+                ui.set_opened(1);
+                ui.show().unwrap();
+                slint::platform::update_timers_and_animations();
+                let closed = counter();
+                let sink = closed.clone();
+                ui.on_cancel(move || *sink.borrow_mut() += 1);
+                key_in(ui.window(), Key::Escape);
+                assert_eq!(*closed.borrow(), 1, "step {step}, password {password}");
+                // also with a button focused
+                key_in(ui.window(), Key::Tab);
+                key_in(ui.window(), Key::Escape);
+                assert_eq!(*closed.borrow(), 2, "step {step} after Tab");
+            }
+        }
+
+        #[test]
+        fn return_in_the_password_field_signs_in_and_empties_it() {
+            let ui = dialog(2);
+            ui.set_password_offered(true);
+            slint::platform::update_timers_and_animations();
+            let sent = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+            let sink = sent.clone();
+            ui.on_sign_in(move |u, p| sink.borrow_mut().push((u.to_string(), p.to_string())));
+            // the user name has the keyboard: type it, Return moves to the password
+            key_in(ui.window(), "a");
+            key_in(ui.window(), "n");
+            key_in(ui.window(), Key::Return);
+            key_in(ui.window(), "p");
+            key_in(ui.window(), "w");
+            key_in(ui.window(), Key::Return);
+            assert_eq!(*sent.borrow(), [("an".to_string(), "pw".to_string())]);
+            // nothing is sent twice: the field was emptied
+            key_in(ui.window(), Key::Return);
+            assert_eq!(sent.borrow().last().unwrap().1, "");
+        }
+
+        #[test]
+        fn return_does_not_sign_in_while_a_sign_in_is_under_way() {
+            let ui = dialog(2);
+            ui.set_password_offered(true);
+            ui.set_signing_in(true);
+            slint::platform::update_timers_and_animations();
+            let sent = counter();
+            let sink = sent.clone();
+            ui.on_sign_in(move |_, _| *sink.borrow_mut() += 1);
+            key_in(ui.window(), Key::Return);
+            key_in(ui.window(), Key::Return);
+            assert_eq!(*sent.borrow(), 0);
+        }
+
+        /// The buttons of a step: nothing is pressable that the step does not show. Pressed by
+        /// Tab to each button and Space, in the order the step lays them out.
+        #[test]
+        fn each_step_has_exactly_its_buttons() {
+            let presses = |ui: &AddServerDialog, tabs: usize| {
+                let log = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+                let sink = log.clone();
+                ui.on_back(move || sink.borrow_mut().push("back"));
+                let sink = log.clone();
+                ui.on_cancel(move || sink.borrow_mut().push("cancel"));
+                let sink = log.clone();
+                ui.on_connect(move |_| sink.borrow_mut().push("connect"));
+                let sink = log.clone();
+                ui.on_sso_start(move || sink.borrow_mut().push("sso"));
+                let sink = log.clone();
+                ui.on_continue_as_guest(move || sink.borrow_mut().push("guest"));
+                for _ in 0..tabs {
+                    key_in(ui.window(), Key::Tab);
+                }
+                key_in(ui.window(), " ");
+                log.borrow().clone()
+            };
+            // step one: the field, Cancel, Connect
+            let ui = dialog(0);
+            assert_eq!(presses(&ui, 2), ["connect"]);
+            // step two with SSO and guest only: SSO, guest, Back, Cancel
+            let ui = dialog(2);
+            ui.set_sso_offered(true);
+            ui.set_guest_offered(true);
+            slint::platform::update_timers_and_animations();
+            assert_eq!(presses(&ui, 1), ["sso"]);
+            let ui = dialog(2);
+            ui.set_sso_offered(true);
+            ui.set_guest_offered(true);
+            slint::platform::update_timers_and_animations();
+            assert_eq!(presses(&ui, 2), ["guest"]);
+            // nothing offered: Back is the first button
+            let ui = dialog(2);
+            assert_eq!(presses(&ui, 1), ["back"]);
+            // cannot be reached: Back, Cancel
+            let ui = dialog(3);
+            ui.set_reason("Server unreachable.".into());
+            assert_eq!(presses(&ui, 1), ["back"]);
+        }
+
+        /// The window's own minimum comes from its layout: the long texts of a step wrap instead
+        /// of widening it, and it opens at least as large as its minimum.
+        #[test]
+        fn long_texts_wrap_and_the_minimum_stays_below_the_default_size() {
+            let long = SharedString::from(
+                "https://a-very-long-host-name.example.org/with/a/long/path/that/goes/on/and/on",
+            );
+            let ui = dialog(0);
+            let width_at_step_one = ui.get_smallest_width();
+            for step in 0..4 {
+                let ui = dialog(step);
+                ui.set_password_offered(true);
+                ui.set_sso_offered(true);
+                ui.set_guest_offered(true);
+                ui.set_server(long.clone());
+                ui.set_reason(long.clone());
+                ui.set_url_error(long.clone());
+                ui.set_sign_in_error(long.clone());
+                ui.set_token_note(long.clone());
+                ui.set_sso_waiting(true);
+                ui.set_waiting_text(long.clone());
+                slint::platform::update_timers_and_animations();
+                assert!(
+                    ui.get_smallest_width() <= 560.0,
+                    "step {step}: {} wide",
+                    ui.get_smallest_width()
+                );
+                assert!(ui.get_smallest_height() > 0.0);
+            }
+            assert!(width_at_step_one <= 560.0);
+        }
+
+        fn type_in(ui: &AddServerDialog, text: &str) {
+            for c in text.chars() {
+                key_in(ui.window(), c.to_string());
+            }
+        }
+
+        #[test]
+        fn what_was_typed_in_the_password_field_is_gone_when_the_step_changes() {
+            let ui = dialog(2);
+            ui.set_password_offered(true);
+            slint::platform::update_timers_and_animations();
+            draw_at(460, 400);
+            type_in(&ui, "x"); // the user name has the keyboard
+            key_in(ui.window(), Key::Tab);
+            type_in(&ui, "secret");
+            assert_eq!(ui.get_password_text(), "secret");
+            // back to the URL step: the field is not on screen any more, the text must not be kept
+            ui.set_step(0);
+            slint::platform::update_timers_and_animations();
+            assert_eq!(ui.get_password_text(), "");
+            draw_at(460, 400);
+            assert_eq!(ui.get_password_text(), "");
+            // and the host empties both, hidden or not, when the dialog closes
+            ui.set_password_text("again".into());
+            ui.set_user_text("ann".into());
+            ui.set_password_text("".into());
+            ui.set_user_text("".into());
+            assert_eq!(
+                (ui.get_password_text(), ui.get_user_text()),
+                ("".into(), "".into())
+            );
+        }
+
+        #[test]
+        fn the_window_wants_the_height_of_its_step() {
+            let ui = dialog(2);
+            ui.window().set_size(slint::LogicalSize::new(460.0, 400.0));
+            ui.set_password_offered(true);
+            ui.set_sso_offered(true);
+            ui.set_guest_offered(true);
+            settle(&ui);
+            let offers = ui.get_wanted_height();
+            ui.set_step(0);
+            settle(&ui);
+            let url = ui.get_wanted_height();
+            assert!(offers > url + 40.0, "{offers} against {url}");
+            ui.set_step(2);
+            settle(&ui);
+            assert_eq!(
+                ui.get_wanted_height(),
+                offers,
+                "and again the offers' height"
+            );
+        }
+
+        #[test]
+        fn the_dialog_says_when_its_wanted_height_changed_after_the_layout() {
+            let ui = dialog(0);
+            ui.window().set_size(slint::LogicalSize::new(460.0, 400.0));
+            settle(&ui);
+            let told = counter();
+            let sink = told.clone();
+            ui.on_wanted_height_changed(move || *sink.borrow_mut() += 1);
+            ui.set_password_offered(true);
+            ui.set_step(2);
+            settle(&ui);
+            assert!(*told.borrow() >= 1);
+        }
+
+        /// Lays the dialog out anew: what an `if` switched on exists after a draw.
+        fn settle(_ui: &AddServerDialog) {
+            for _ in 0..2 {
+                slint::platform::update_timers_and_animations();
+                draw_at(460, 400);
+            }
+        }
+
+        #[test]
+        fn the_buttons_keep_their_height_when_the_window_is_taller_than_the_step() {
+            for step in 0..4 {
+                let ui = dialog(step);
+                ui.set_password_offered(true);
+                ui.set_sso_offered(true);
+                ui.set_guest_offered(true);
+                ui.set_reason("Server unreachable.".into());
+                slint::platform::update_timers_and_animations();
+                draw_at(460, 400);
+                let wanted = ui.get_wanted_height();
+                ui.window().set_size(slint::LogicalSize::new(460.0, wanted));
+                slint::platform::update_timers_and_animations();
+                let natural = ui.get_button_row_height();
+                assert!(natural > 0.0 && natural < 60.0, "step {step}: {natural}");
+                for taller in [wanted * 2.0, wanted * 3.0] {
+                    ui.window().set_size(slint::LogicalSize::new(460.0, taller));
+                    slint::platform::update_timers_and_animations();
+                    draw_at(460, 1200);
+                    assert_eq!(
+                        ui.get_button_row_height(),
+                        natural,
+                        "step {step} at {taller}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn a_question_over_the_dialog_blocks_its_keys() {
+            let ui = dialog(1);
+            let closed = counter();
+            let sink = closed.clone();
+            ui.on_cancel(move || *sink.borrow_mut() += 1);
+            ui.set_blocked(true);
+            slint::platform::update_timers_and_animations();
+            key_in(ui.window(), Key::Escape);
+            assert_eq!(*closed.borrow(), 0);
+            ui.set_blocked(false);
+            slint::platform::update_timers_and_animations();
+            ui.set_opened(2);
+            slint::platform::update_timers_and_animations();
+            key_in(ui.window(), Key::Escape);
+            assert_eq!(
+                *closed.borrow(),
+                1,
+                "the keyboard is back when the question is gone"
+            );
+        }
+
+        #[test]
+        fn a_guest_rows_sign_in_button_asks_for_the_dialog_and_takes_the_keyboard_back() {
+            platform();
+            let ui = SettingsWindow::new().unwrap();
+            ui.window().set_size(PhysicalSize::new(960, 680));
+            ui.show().unwrap();
+            ui.set_show_servers(true);
+            ui.set_servers(ModelRc::new(VecModel::from(vec![ServerRowData {
+                url: "http://s.test".into(),
+                title: "s".into(),
+                guest: true,
+                ..Default::default()
+            }])));
+            slint::platform::update_timers_and_animations();
+            draw_settings();
+            slint::platform::update_timers_and_animations();
+            let asked = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+            let sink = asked.clone();
+            ui.on_add_server(move |key, url| {
+                sink.borrow_mut().push((key.to_string(), url.to_string()))
+            });
+            ui.invoke_focus_row("servers-sign-in:0".into());
+            slint::platform::update_timers_and_animations();
+            key_in(ui.window(), " ");
+            assert_eq!(
+                *asked.borrow(),
+                [("servers-sign-in:0".to_string(), "http://s.test".to_string())]
+            );
+        }
+
+        #[test]
+        fn a_signed_out_rows_sign_in_button_asks_for_the_dialog_too() {
+            platform();
+            let ui = SettingsWindow::new().unwrap();
+            ui.window().set_size(PhysicalSize::new(960, 680));
+            ui.show().unwrap();
+            ui.set_show_servers(true);
+            ui.set_servers(ModelRc::new(VecModel::from(vec![ServerRowData {
+                url: "http://s.test".into(),
+                title: "s".into(),
+                signed_out: true,
+                ..Default::default()
+            }])));
+            slint::platform::update_timers_and_animations();
+            draw_settings();
+            slint::platform::update_timers_and_animations();
+            let asked = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+            let sink = asked.clone();
+            ui.on_add_server(move |key, url| {
+                sink.borrow_mut().push((key.to_string(), url.to_string()))
+            });
+            ui.invoke_focus_row("servers-sign-in:0".into());
+            slint::platform::update_timers_and_animations();
+            key_in(ui.window(), " ");
+            assert_eq!(
+                *asked.borrow(),
+                [("servers-sign-in:0".to_string(), "http://s.test".to_string())]
+            );
+        }
+
+        /// Draws the window once.
+        fn draw_settings() {
+            draw_at(960, 680);
+        }
+
+        /// Draws the last window shown, which lays out what its conditions switched on.
+        fn draw_at(width: usize, height: usize) {
+            use slint::platform::software_renderer::Rgb565Pixel;
+            let window = LAST_WINDOW.with(|w| w.borrow().clone()).unwrap();
+            let mut buf = vec![Rgb565Pixel(0); width * height];
+            window.draw_if_needed(|r| {
+                r.render(&mut buf, width);
+            });
+        }
     }
 
     fn user_page() -> SettingsWindow {

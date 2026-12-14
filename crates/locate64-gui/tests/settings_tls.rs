@@ -481,6 +481,7 @@ fn an_unused_token_is_discarded_over_the_pin_last_used_unless_the_pin_is_gone() 
         };
         host.execute(Cmd::StoreSecret {
             url: world.url.clone(),
+            token_id: *token_id,
             secret: Secret::new(token.expose()),
             storage: TokenStorage::File,
         });

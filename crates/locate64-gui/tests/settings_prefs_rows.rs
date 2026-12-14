@@ -1,5 +1,5 @@
 //! The Appearance, History and thumbnail parts of the Settings window, and the
-//! SSO button of the add-Server form: view state to plain texts, controls to
+//! SSO button of the Add Server dialog: view state to plain texts, controls to
 //! model events.
 
 use locate64_core::search_window::Language;

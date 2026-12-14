@@ -1618,6 +1618,33 @@ fn a_removed_local_database_takes_its_hits_and_selection_and_says_so() {
 }
 
 #[test]
+fn a_database_that_comes_back_takes_the_warning_about_it_away() {
+    let mut w = window();
+    w.send(Ev::LocalDatabasesChanged {
+        databases: Vec::new(),
+    });
+    let m = w.view().source_gone.expect("a status message");
+    assert_eq!(text_arg(&m, "name").as_deref(), Some("home"));
+    // back: the warning goes
+    w.send(Ev::LocalDatabasesChanged {
+        databases: vec!["home".into()],
+    });
+    assert!(w.view().source_gone.is_none());
+    // two gone, one of them back: the warning is about the other
+    w.send(Ev::LocalDatabasesChanged {
+        databases: vec!["extra".into(), "home".into()],
+    });
+    w.send(Ev::LocalDatabasesChanged {
+        databases: Vec::new(),
+    });
+    w.send(Ev::LocalDatabasesChanged {
+        databases: vec!["home".into()],
+    });
+    let m = w.view().source_gone.expect("a status message");
+    assert_eq!(text_arg(&m, "name").as_deref(), Some("extra"));
+}
+
+#[test]
 fn a_new_local_database_joins_checked_and_is_searched_for_the_current_query() {
     let mut w = window();
     w.drain_commands();

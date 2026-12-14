@@ -4,8 +4,12 @@
 
 **Blocked by:** 07
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Core tests: no lookup on focus change; Connect looks up; each combination of offers shows exactly those options
-- [ ] Return in the URL field connects; Return in Password signs in
-- [ ] Hand check (headless gnome-shell): screenshots light and dark, default and minimum size of every touched window; nothing clipped or overlapping
+- [x] Core tests: no lookup on focus change; Connect looks up; each combination of offers shows exactly those options
+- [x] Return in the URL field connects; Return in Password signs in
+- [x] Hand check (headless gnome-shell): screenshots light and dark, default and minimum size of every touched window; nothing clipped or overlapping
+
+## Comments
+
+- 2026-12-14, orchestrator: built; four rounds of fixes (two full reviews, two targeted; the last small round was checked by its tests, the screen and a read of the token-store change). Hand check passed against running Servers, light and dark: URL step, unreachable address, certificate question, wrong password, sign in, guest, Back (the password is gone), sign in from a guest and a signed-out row, sizes after enlarging and reopening, focus back on the asking control. A question without fields opens with Cancel focused. Not checked on screen: SSO against a real provider. Done.

@@ -1063,9 +1063,12 @@ pub fn message_text(message: &Message) -> String {
             "Another Database is already named \"{}\".",
             arg_text(&message.args, "name")
         ),
-        "settings-servers-error-store-secret" => {
-            "The API token could not be stored, so you are not signed in.".into()
-        }
+        "settings-servers-error-store-secret" => match arg_text(&message.args, "url") {
+            url if !url.is_empty() => format!(
+                "The API token for {url} could not be stored, so you are not signed in to it."
+            ),
+            _ => "The API token could not be stored, so you are not signed in.".into(),
+        },
         "settings-error-config-write-failed" => {
             "The config file could not be written. Nothing was saved.".into()
         }
@@ -1304,7 +1307,7 @@ pub fn remove_prompt(url: &str) -> String {
     format!("Remove {url}?")
 }
 
-/// The label of the add-Server form's submit button.
+/// The label of the Add Server dialog's submit button.
 pub fn sign_in_button_text(pending: bool) -> &'static str {
     if pending {
         "Signing in\u{2026}"

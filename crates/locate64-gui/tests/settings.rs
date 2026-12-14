@@ -247,11 +247,13 @@ fn secrets_go_to_the_keychain_or_a_private_file() {
     let f = fixture();
     f.host.execute(Cmd::StoreSecret {
         url: URL.into(),
+        token_id: 1,
         secret: Secret::new("k"),
         storage: TokenStorage::Keychain,
     });
     f.host.execute(Cmd::StoreSecret {
         url: URL.into(),
+        token_id: 2,
         secret: Secret::new("f"),
         storage: TokenStorage::File,
     });
@@ -625,16 +627,55 @@ fn a_failed_secret_store_is_reported_and_the_minted_token_revoked() {
     host.execute(sign_in_cmd());
     let events = host.execute(Cmd::StoreSecret {
         url: URL.into(),
+        token_id: 5,
         secret: Secret::new("l64_new"),
         storage: TokenStorage::Keychain,
     });
-    assert_eq!(events, vec![Ev::SecretStoreFailed { url: URL.into() }]);
+    assert_eq!(
+        events,
+        vec![Ev::SecretStoreFailed {
+            url: URL.into(),
+            token_id: 5
+        }]
+    );
     let last = server.seen().pop().unwrap();
     assert_eq!(
         (last.method, last.url.as_str()),
         (Method::Delete, "http://srv.test/api/v1/tokens/5")
     );
     assert_eq!(last.token, "l64_new");
+}
+
+#[test]
+fn a_failed_secret_store_revokes_the_token_of_its_command_not_the_last_one_minted() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = FakeServer::default();
+    let host = SettingsHost::new(
+        Box::new(server.clone()),
+        Arc::new(SecretStore::new(
+            dir.path().into(),
+            Some(Box::new(BrokenKeychain)),
+        )),
+        dir.path().join("config.toml"),
+    );
+    server.reply(Method::Delete, "/api/v1/tokens/4", 204, Value::Null);
+    // no sign-in ran in this host: the command carries all that is needed
+    let events = host.execute(Cmd::StoreSecret {
+        url: URL.into(),
+        token_id: 4,
+        secret: Secret::new("l64_ann"),
+        storage: TokenStorage::Keychain,
+    });
+    assert_eq!(
+        events,
+        vec![Ev::SecretStoreFailed {
+            url: URL.into(),
+            token_id: 4
+        }]
+    );
+    let last = server.seen().pop().unwrap();
+    assert_eq!(last.url.as_str(), "http://srv.test/api/v1/tokens/4");
+    assert_eq!(last.token, "l64_ann");
 }
 
 #[test]
@@ -2309,10 +2350,43 @@ fn a_server_lookup_reads_guest_access_and_sends_no_credentials() {
         one(f.host.execute(look())),
         Ev::ServerInfoReceived {
             url: URL.into(),
-            result: Ok(ServerInfo { guest_access: true }),
+            result: Ok(ServerInfo::password_only(true)),
         }
     );
     assert!(f.server.seen().iter().all(|r| r.token.is_empty()));
+    // the sign-in methods it lists are what the dialog offers; one that lists none takes a password
+    let o = signed_in_fixture();
+    o.server.reply(
+        Method::Get,
+        "/api/v1/server-info",
+        200,
+        json!({"guest_access": false, "sign_in_methods": ["oidc"]}),
+    );
+    assert_eq!(
+        one(o.host.execute(look())),
+        Ev::ServerInfoReceived {
+            url: URL.into(),
+            result: Ok(ServerInfo {
+                guest_access: false,
+                password: false,
+                sso: true
+            }),
+        }
+    );
+    let o = signed_in_fixture();
+    o.server.reply(
+        Method::Get,
+        "/api/v1/server-info",
+        200,
+        json!({"guest_access": false}),
+    );
+    assert_eq!(
+        one(o.host.execute(look())),
+        Ev::ServerInfoReceived {
+            url: URL.into(),
+            result: Ok(ServerInfo::password_only(false)),
+        }
+    );
     // an older Server, or one that is down, withdraws the offer
     let g = fixture();
     assert_eq!(
@@ -4067,4 +4141,119 @@ fn a_failed_open_folder_does_not_break_the_host() {
         }),
         vec![]
     );
+}
+
+// A password or guest sign-in the user gave up: nothing is answered for it and a token it minted is revoked
+
+fn password_fixture_minting(token_id: i64, token: &str) -> Fixture {
+    let f = fixture();
+    f.server.session("l64_session=abc");
+    f.server.reply(
+        Method::Post,
+        "/api/v1/tokens",
+        201,
+        json!({"id": token_id, "name": "locate64", "token": token}),
+    );
+    f.server
+        .reply(Method::Delete, "/api/v1/session", 204, Value::Null);
+    f.server.reply(
+        Method::Delete,
+        &format!("/api/v1/tokens/{token_id}"),
+        204,
+        Value::Null,
+    );
+    f
+}
+
+#[test]
+fn a_password_sign_in_cancelled_while_the_server_mints_answers_nothing_and_revokes_the_token() {
+    let f = Arc::new(password_fixture_minting(5, "l64_late"));
+    let host = f.clone();
+    *f.server.hook.lock().unwrap() = Some(Box::new(move |request| {
+        if request.url.ends_with("/api/v1/tokens") && request.method == Method::Post {
+            host.host.execute(Cmd::CancelSignIn { url: URL.into() });
+        }
+        None
+    }));
+    assert_eq!(f.host.execute(sign_in_cmd()), Vec::<Ev>::new());
+    let revoked = f
+        .server
+        .seen()
+        .into_iter()
+        .find(|r| r.method == Method::Delete && r.url.contains("/tokens/"))
+        .expect("the orphaned token is revoked");
+    assert_eq!(revoked.url, "http://srv.test/api/v1/tokens/5");
+    assert_eq!(revoked.token, "l64_late");
+}
+
+#[test]
+fn a_guest_connection_cancelled_meanwhile_answers_nothing() {
+    let f = Arc::new(fixture());
+    f.server
+        .reply(Method::Get, "/api/v1/user", 200, json!({"guest": true}));
+    let host = f.clone();
+    *f.server.hook.lock().unwrap() = Some(Box::new(move |_| {
+        host.host.execute(Cmd::CancelSignIn { url: URL.into() });
+        None
+    }));
+    let events = f.host.execute(Cmd::ConnectAsGuest {
+        url: URL.into(),
+        pin: None,
+    });
+    assert_eq!(events, Vec::<Ev>::new());
+}
+
+#[test]
+fn a_token_the_model_gave_up_is_revoked_with_itself() {
+    let f = fixture();
+    f.server
+        .reply(Method::Delete, "/api/v1/tokens/9", 204, Value::Null);
+    let events = f.host.execute(Cmd::DiscardToken {
+        url: URL.into(),
+        token_id: 9,
+        token: Secret::new("l64_x"),
+        pin: None,
+    });
+    assert_eq!(events, Vec::<Ev>::new());
+    let seen = f.server.seen();
+    assert_eq!(seen[0].url, "http://srv.test/api/v1/tokens/9");
+    assert_eq!(seen[0].token, "l64_x");
+}
+
+#[test]
+fn a_cancel_issued_before_the_next_sign_in_cannot_hit_it_however_the_threads_run() {
+    // the window prepares each attempt and runs each cancel in command order; the threads of
+    // the attempts then run in any order
+    let f = password_fixture_minting(5, "l64_ann");
+    let first = f.host.prepare(&sign_in_cmd());
+    f.host
+        .cancel_sign_in(&Cmd::CancelSignIn { url: URL.into() });
+    let second = f.host.prepare(&sign_in_cmd());
+    // the second one runs first, the cancelled one after it
+    let events = f.host.execute_prepared(sign_in_cmd(), second);
+    assert!(
+        matches!(events.as_slice(), [Ev::SignInSucceeded { token_id: 5, .. }]),
+        "{events:?}"
+    );
+    assert_eq!(
+        f.host.execute_prepared(sign_in_cmd(), first),
+        Vec::<Ev>::new(),
+        "the cancelled attempt answers nothing"
+    );
+}
+
+#[test]
+fn a_discarded_token_is_revoked_with_the_pin_the_command_carries() {
+    let f = fixture();
+    f.server
+        .reply(Method::Delete, "/api/v1/tokens/9", 204, Value::Null);
+    let pin = Fingerprint::parse(&"ab".repeat(32)).unwrap();
+    // the host's own pins were never filled (or were cleared)
+    f.host.execute(Cmd::DiscardToken {
+        url: URL.into(),
+        token_id: 9,
+        token: Secret::new("l64_x"),
+        pin: Some(pin.clone()),
+    });
+    assert_eq!(f.server.seen()[0].pin, Some(pin));
 }

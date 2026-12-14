@@ -2,8 +2,8 @@
 //! input as model events and runs the commands on a worker thread.
 
 use crate::{
-    AccessAct as UiAccessAct, AccessKind as UiAccessKind, AccessLineData, AdminAct,
-    AdminKind as UiAdminKind, AdminLineData, CategoryRowData, ChoicePromptDialog,
+    AccessAct as UiAccessAct, AccessKind as UiAccessKind, AccessLineData, AddServerDialog,
+    AdminAct, AdminKind as UiAdminKind, AdminLineData, CategoryRowData, ChoicePromptDialog,
     CredAct as UiCredAct, CredKind as UiCredKind, CredLineData, CrumbData, FolderRowData,
     FolderWizardDialog, HistoryEntryData, LineKind as UiKind, MountLimitData, Preset, PresetData,
     PromptData, PromptDialog, ServerRowData, SettingsLine, SettingsWindow, SignInLinkDialog,
@@ -17,13 +17,17 @@ use locate64_core::settings_window::{
 };
 use locate64_gui::config_watch::{ConfigPoller, watch_seen};
 use locate64_gui::desktop::{DesktopPlatform, NativePlatform, native_locale};
-use locate64_gui::format::{connection_text, message_text, server_title, sign_in_button_text};
+use locate64_gui::format::{connection_text, message_text, server_title};
 use locate64_gui::history::{HistoryFile, clear_history};
 use locate64_gui::rows::{strings, sync_keyed_rows, sync_model, sync_rows};
 use locate64_gui::secrets::SecretStore;
 use locate64_gui::server::HttpTransport;
 use locate64_gui::settings::{NativeFolderDialog, SettingsHost, device_name, read_config_text};
 use locate64_gui::settings_access_rows::{AccessAct, AccessKind, AccessLine, AccessRef, AccessUi};
+use locate64_gui::settings_add_server::{
+    connect_event as add_server_connect_event, open_event as open_add_server_event,
+    page as add_server_page,
+};
 use locate64_gui::settings_admin_rows::{Act, AdminKind, AdminLine, AdminRef, AdminUi};
 use locate64_gui::settings_certificates::{
     changed_notice, confirmed_event, declined_event, trust_new_event,
@@ -34,7 +38,7 @@ use locate64_gui::settings_credentials_rows::{
 use locate64_gui::settings_page as page;
 use locate64_gui::settings_prefs_rows::{
     block as prefs_block, language_chosen, language_labels, sso_cancel_event, sso_start_event,
-    sso_waiting_text, theme_chosen, theme_labels,
+    theme_chosen, theme_labels,
 };
 use locate64_gui::settings_prompt::{
     Answer, Outcome, Prompt, PromptKey, RowFocus, Sources, asked_by, outcome, pick,
@@ -149,6 +153,17 @@ struct Open {
     /// The add-folder wizard's own window, owned by this one.
     wizard: FolderWizardDialog,
     wizard_open: bool,
+    /// The Add Server dialog's own window.
+    add_server: AddServerDialog,
+    add_server_open: bool,
+    /// The `focus-key` of the button that opened it; the keyboard goes back there.
+    add_server_asker: Option<String>,
+    /// One more on each showing.
+    add_server_serial: i32,
+    /// The step the Add Server dialog was last sized for.
+    add_server_step: Option<i32>,
+    /// The Add Server dialog could not be shown: the model is told it is closed.
+    add_server_show_failed: bool,
     /// The installed schedule the controls were last set from.
     schedule_prefilled: Option<model::ScheduleStatus>,
     /// What each line of the Users part stands for.
@@ -389,6 +404,11 @@ pub fn open(env: &Environment) {
         Err(e) => return refuse(e.to_string()),
     };
     wire_wizard(&wizard);
+    let add_server = match AddServerDialog::new() {
+        Ok(d) => d,
+        Err(e) => return refuse(e.to_string()),
+    };
+    wire_add_server(&add_server);
     let link_dialog = match SignInLinkDialog::new() {
         Ok(d) => d,
         Err(e) => return refuse(e.to_string()),
@@ -466,6 +486,12 @@ pub fn open(env: &Environment) {
             categories,
             wizard,
             wizard_open: false,
+            add_server,
+            add_server_open: false,
+            add_server_asker: None,
+            add_server_step: None,
+            add_server_show_failed: false,
+            add_server_serial: 0,
             schedule_prefilled: None,
             users_shown: Vec::new(),
             users: UsersUi::default(),
@@ -568,6 +594,7 @@ fn close_window() {
                 WIZARD_WINDOW.remember(open.wizard.window(), &open.config_dir);
             }
             let _ = open.wizard.hide();
+            let _ = open.add_server.hide();
             SETTINGS_WINDOW.remember(open.ui.window(), &open.config_dir);
             let _ = open.ui.hide();
         }
@@ -626,8 +653,6 @@ fn wire(ui: &SettingsWindow) {
             mount: mount.into(),
         }))
     });
-    ui.on_sso_start(|url| dispatch(Some(sso_start_event(url.into()))));
-    ui.on_sso_cancel(|| dispatch(Some(sso_cancel_event())));
     ui.on_transform_chosen(|i, choice| {
         let event = OPEN.with(|o| {
             let o = o.borrow();
@@ -753,16 +778,29 @@ fn wire(ui: &SettingsWindow) {
     ui.on_open_config(|| dispatch(Some(Ev::OpenConfigFileRequested)));
     ui.on_open_data_dir(|| dispatch(Some(Ev::OpenLocalDataDirRequested)));
     ui.on_prompt_raise(raise_prompt);
-    ui.on_sign_in(|url, username, password| {
-        dispatch(Some(Ev::SignInSubmitted {
-            url: url.into(),
-            username: username.into(),
-            password: Secret::new(password.as_str()),
-        }))
+    ui.on_add_server(|key, url| {
+        OPEN.with(|o| {
+            if let Some(open) = o.borrow_mut().as_mut() {
+                open.add_server_asker = Some(key.to_string());
+            }
+        });
+        dispatch(Some(open_add_server_event(&url)));
+        // the dialog for a signed-out User's Server has the name that User had
+        OPEN.with(|o| {
+            if let Some(open) = o.borrow().as_ref().filter(|o| o.add_server_open) {
+                let name = open
+                    .model
+                    .view()
+                    .servers
+                    .into_iter()
+                    .find(|s| s.url == url.as_str() && !s.signed_in && !s.guest)
+                    .map(|s| s.username);
+                if let Some(name) = name {
+                    open.add_server.set_user_text(name.into());
+                }
+            }
+        });
     });
-    ui.on_lookup_server(|url| dispatch(Some(Ev::ServerInfoRequested { url: url.into() })));
-    ui.on_url_edited(|text| dispatch(Some(Ev::ServerUrlEdited { text: text.into() })));
-    ui.on_continue_as_guest(|url| dispatch(Some(Ev::GuestSignInSubmitted { url: url.into() })));
     ui.on_test_connection(|url| dispatch(Some(Ev::TestConnectionRequested { url: url.into() })));
     ui.on_sign_out(|url| dispatch(Some(Ev::SignOutRequested { url: url.into() })));
     ui.on_remove_server(|url| dispatch(Some(Ev::RemoveServerRequested { url: url.into() })));
@@ -930,10 +968,10 @@ pub fn deliver_update_event(event: Ev) {
 /// emits. Must run on the UI thread.
 fn dispatch(event: Option<Ev>) {
     let wrote = matches!(event, Some(Ev::ConfigWritten { .. }));
-    let close = OPEN.with(|o| {
+    let (close, dialog_failed) = OPEN.with(|o| {
         let mut o = o.borrow_mut();
         let Some(open) = o.as_mut() else {
-            return false;
+            return (false, false);
         };
         let mut close = false;
         if let Some(event) = event {
@@ -954,6 +992,7 @@ fn dispatch(event: Option<Ev>) {
         }
         render(open, &view);
         render_wizard(open, &view);
+        render_add_server(open, &view);
         render_prompt(open, &view);
         for command in open.model.drain_commands() {
             match command {
@@ -973,13 +1012,35 @@ fn dispatch(event: Option<Ev>) {
                         (open.notify)(message);
                     }
                 }
-                // The dialog stays up as long as the user likes, and the browser
-                // sign-in waits for minutes (its cancel must get past it): neither
-                // may hold up the worker's other commands.
-                command @ (SettingsWindowCommand::PickFolder { .. }
-                | SettingsWindowCommand::SsoSignIn { .. }) => {
+                // The dialog stays up as long as the user likes: it may not hold up the
+                // worker's other commands.
+                command @ SettingsWindowCommand::PickFolder { .. } => {
                     let (generation, host) = (open.generation, open.host.clone());
                     std::thread::spawn(move || run(generation, &host, command));
+                }
+                // The sign-ins (the browser one waits for minutes, a password one for a Server
+                // that does not answer) run on threads of their own and are registered here,
+                // in the order of the commands, before their thread starts; their cancels run
+                // here too, as a flag and a lock only: a cancel queued behind the worker (held
+                // up by a dead Server or a keychain prompt) could come after the next
+                // sign-in to the same Server and kill it.
+                command @ (SettingsWindowCommand::SsoSignIn { .. }
+                | SettingsWindowCommand::SignIn { .. }
+                | SettingsWindowCommand::ConnectAsGuest { .. }) => {
+                    let (generation, host) = (open.generation, open.host.clone());
+                    let prepared = host.prepare(&command);
+                    std::thread::spawn(move || {
+                        for event in host.execute_prepared(command, prepared) {
+                            let host = host.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                deliver(generation, &host, event)
+                            });
+                        }
+                    });
+                }
+                command @ (SettingsWindowCommand::CancelSignIn { .. }
+                | SettingsWindowCommand::CancelSsoSignIn { .. }) => {
+                    open.host.cancel_sign_in(&command);
                 }
                 // A Server that does not answer takes up to 15 s to give up, so the
                 // test must not hold up the worker; it may read what an earlier
@@ -991,7 +1052,6 @@ fn dispatch(event: Option<Ev>) {
                 command @ (SettingsWindowCommand::TestConnection { .. }
                 | SettingsWindowCommand::LookUpServerInfo { .. }
                 | SettingsWindowCommand::TestGuestConnection { .. }
-                | SettingsWindowCommand::ConnectAsGuest { .. }
                 // the same for listing a Server's Databases
                 | SettingsWindowCommand::FetchSyncDatabases { .. }
                 // a Server folder may take a while to list
@@ -1011,8 +1071,12 @@ fn dispatch(event: Option<Ev>) {
                 }
             }
         }
-        close
+        (close, std::mem::take(&mut open.add_server_show_failed))
     });
+    if dialog_failed {
+        // after the borrow of the window: the model closes the dialog it could not show
+        dispatch(Some(Ev::AddServerClosed));
+    }
     if wrote {
         // after the borrow of the window: the callback may dispatch to others
         let hook = OPEN.with(|o| o.borrow().as_ref().map(|open| open.config_written.clone()));
@@ -1210,6 +1274,7 @@ fn render(open: &mut Open, view: &model::ViewState) {
                 sign_out_enabled: s.sign_out_enabled,
                 remove_enabled: s.remove_enabled,
                 guest: s.guest,
+                signed_out: !s.guest && !s.signed_in,
                 certificate_changed: changed_notice(s.certificate_changed.as_ref()).into(),
             })
             .collect(),
@@ -1223,13 +1288,8 @@ fn render(open: &mut Open, view: &model::ViewState) {
             .into(),
     );
     ui.set_config_error(text(&view.config_write_error));
-    ui.set_sign_in_enabled(view.sign_in_enabled);
-    ui.set_sign_in_label(sign_in_button_text(view.server_sign_in_pending).into());
-    ui.set_sign_in_error(text(&view.server_sign_in_error));
-    ui.set_guest_offer(view.guest_offer.clone().unwrap_or_default().into());
-    ui.set_url_error(text(&view.server_url_error));
-    ui.set_token_note(text(&view.token_storage_note));
     ui.set_external_error(text(&view.external_config_error));
+    ui.set_servers_error(text(&view.servers_error));
     ui.set_open_config_enabled(view.open_config_enabled);
     ui.set_local_data_dir(
         view.local_data_dir
@@ -1509,7 +1569,6 @@ fn render_prefs(ui: &SettingsWindow, view: &model::ViewState) {
             })
             .collect::<Vec<_>>(),
     )));
-    ui.set_sso_waiting_text(sso_waiting_text(view).into());
 }
 
 fn web_link_line_data(l: &WebLinkLine) -> WebLinkLineData {
@@ -1663,6 +1722,137 @@ fn render_wizard(open: &mut Open, view: &model::ViewState) {
     }
 }
 
+/// Shows the Add Server dialog while the model has it open, and hides it after. When it goes, the
+/// Settings window comes forward and the keyboard returns to the button that opened it. The
+/// dialog is emptied when it goes, so a typed password is not kept.
+fn render_add_server(open: &mut Open, view: &model::ViewState) {
+    let d = &open.add_server;
+    let Some(p) = add_server_page(view) else {
+        if std::mem::take(&mut open.add_server_open) {
+            let _ = d.hide();
+            d.set_step(0);
+            d.set_password_offered(false);
+            d.set_sso_offered(false);
+            d.set_guest_offered(false);
+            // what was typed goes with the dialog, whether or not its fields are still on screen
+            d.set_password_text("".into());
+            d.set_user_text("".into());
+            d.set_blocked(false);
+            open.add_server_step = None;
+            // Settings take input again before the keyboard goes back to the asking row (a
+            // question that is still up keeps it blocked)
+            open.ui.set_prompt_open(open.prompt_shown.is_some());
+            focus_window(open.ui.window());
+            if let Some(key) = open.add_server_asker.take() {
+                open.ui.invoke_focus_row(key.into());
+            }
+        }
+        return;
+    };
+    d.set_dark(open.ui.get_dark());
+    d.set_step(p.step);
+    d.set_url_text(p.url_text.into());
+    d.set_url_error(p.url_error.into());
+    d.set_server(p.server.into());
+    d.set_reason(p.reason.into());
+    d.set_password_offered(p.password);
+    d.set_sso_offered(p.sso);
+    d.set_guest_offered(p.guest);
+    d.set_sign_in_error(p.sign_in_error.into());
+    d.set_token_note(p.token_note.into());
+    d.set_signing_in(p.signing_in);
+    d.set_sso_waiting(p.sso_waiting);
+    d.set_waiting_text(p.waiting_text.into());
+    d.set_sign_in_label(p.sign_in_label.into());
+    if p.step != 2 {
+        d.set_password_text("".into());
+    }
+    if !open.add_server_open {
+        open.add_server_open = true;
+        open.add_server_step = Some(p.step);
+        RESIZE_PENDING.with(|r| r.set(false));
+        open.add_server_serial += 1;
+        d.set_opened(open.add_server_serial);
+        // Settings are blocked behind the dialog
+        open.ui.set_prompt_open(true);
+        // it opens at the size of its step, not at the one it was last left with
+        locate64_gui::window_fit::fit_to_content(d.window(), d.get_wanted_width(), || {
+            d.get_wanted_height()
+        });
+        match d.show() {
+            Ok(()) => {
+                // the same again, in case showing it took the old size back
+                locate64_gui::window_fit::fit_to_content(d.window(), d.get_wanted_width(), || {
+                    d.get_wanted_height()
+                });
+                focus_window(d.window())
+            }
+            Err(e) => {
+                tracing::error!("cannot show the Add Server dialog: {e}");
+                // nothing is up: Settings are not blocked, and the model is told after the borrow
+                open.add_server_open = false;
+                open.add_server_step = None;
+                open.ui.set_prompt_open(open.prompt_shown.is_some());
+                open.add_server_show_failed = true;
+            }
+        }
+    } else if open.add_server_step != Some(p.step) {
+        // A step wants its own height: the window follows it once the step is laid out (the
+        // dialog says so by `wanted-height-changed`), keeping what the user made of the width.
+        open.add_server_step = Some(p.step);
+        RESIZE_PENDING.with(|r| r.set(true));
+    }
+}
+
+/// The dialog's controls are model events; the model decides what each means.
+fn wire_add_server(d: &AddServerDialog) {
+    let send = |e: Ev| dispatch(Some(e));
+    d.on_url_edited(move |text| send(Ev::ServerUrlEdited { text: text.into() }));
+    d.on_connect(move |url| send(add_server_connect_event(url.into())));
+    d.on_back(move || send(Ev::AddServerBack));
+    d.on_cancel(move || send(Ev::AddServerClosed));
+    d.on_raise_prompt(raise_prompt);
+    let weak = d.as_weak();
+    d.on_wanted_height_changed(move || {
+        if !RESIZE_PENDING.with(|r| r.replace(false)) {
+            return;
+        }
+        if let Some(d) = weak.upgrade() {
+            locate64_gui::window_fit::follow_height(d.window(), d.get_wanted_height());
+        }
+    });
+    let weak = d.as_weak();
+    d.on_sign_in(move |username, password| {
+        if let Some(d) = weak.upgrade() {
+            send(Ev::SignInSubmitted {
+                url: d.get_server().into(),
+                username: username.into(),
+                password: Secret::new(password.as_str()),
+            });
+        }
+    });
+    let weak = d.as_weak();
+    d.on_sso_start(move || {
+        if let Some(d) = weak.upgrade() {
+            send(sso_start_event(d.get_server().into()));
+        }
+    });
+    d.on_sso_cancel(move || send(sso_cancel_event()));
+    let weak = d.as_weak();
+    d.on_continue_as_guest(move || {
+        if let Some(d) = weak.upgrade() {
+            send(Ev::GuestSignInSubmitted {
+                url: d.get_server().into(),
+            });
+        }
+    });
+    // The model closes it (and the window with it).
+    d.window().on_close_requested(move || {
+        send(Ev::AddServerClosed);
+        slint::CloseRequestResponse::KeepWindowShown
+    });
+}
+
 /// Every control of the wizard is a model event; the model decides what it means.
 fn wire_wizard(d: &FolderWizardDialog) {
     let send = |e: Ev| dispatch(Some(e));
@@ -1769,10 +1959,25 @@ fn render_prompt(open: &mut Open, view: &model::ViewState) {
             hide_dialog(&$other);
             let d = &$shown;
             d.set_dark(dark);
-            d.set_data($data);
+            let data = $data;
+            // the window follows the height of a changed content, not the one of a width the
+            // user is dragging
+            if fresh || d.get_data() != data {
+                PROMPT_RESIZE_PENDING.with(|r| r.set(true));
+            }
+            d.set_data(data);
             if fresh {
                 d.set_opened($serial);
-                d.show()
+                // every showing starts at the size of its own content, not at the one the user
+                // or the window system left the window of an earlier question with
+                locate64_gui::window_fit::fit_to_content(d.window(), d.get_wanted_width(), || {
+                    d.get_wanted_height()
+                });
+                let shown = d.show();
+                locate64_gui::window_fit::fit_to_content(d.window(), d.get_wanted_width(), || {
+                    d.get_wanted_height()
+                });
+                shown
             } else {
                 Ok(())
             }
@@ -1801,7 +2006,10 @@ fn render_prompt(open: &mut Open, view: &model::ViewState) {
             hide_dialog(&open.choice_dialog);
         }
     }
-    open.ui.set_prompt_open(up);
+    // the Settings window is blocked behind a question and behind the Add Server dialog; the
+    // dialog is blocked behind a question
+    open.ui.set_prompt_open(up || open.add_server_open);
+    open.add_server.set_blocked(up);
     if up {
         if asker.is_some() || open.prompt_shown.is_none() {
             open.prompt_asker = asker;
@@ -1818,6 +2026,16 @@ fn render_prompt(open: &mut Open, view: &model::ViewState) {
 /// The question's dialog is gone: the Settings window comes forward and the
 /// control that asked, or its neighbour when its row is gone, takes the keyboard.
 fn give_back_the_keyboard(open: &mut Open, view: &model::ViewState) {
+    // The Add Server dialog is still up (the certificate question came from it): the keyboard
+    // goes back there, not to the Settings window and its rows.
+    if open.add_server_open {
+        open.prompt_answered = false;
+        open.prompt_asker = None;
+        open.add_server_serial += 1;
+        open.add_server.set_opened(open.add_server_serial);
+        focus_window(open.add_server.window());
+        return;
+    }
     // Only an answer brings the window forward: a question that ended by itself (the Update it
     // asked about finished) must not take the focus from what the user is doing elsewhere.
     if std::mem::take(&mut open.prompt_answered) {
@@ -1885,16 +2103,24 @@ fn focus_window(window: &slint::Window) {
     window.with_winit_window(|w| w.focus_window());
 }
 
+thread_local! {
+    /// A question's content changed: its next preferred height is the window's.
+    static PROMPT_RESIZE_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The Add Server dialog changed its step: its next preferred height is the window's.
+    static RESIZE_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// A click on the blocked Settings window: the dialog comes forward.
 fn raise_prompt() {
     OPEN.with(|o| {
         let o = o.borrow();
         let Some(open) = o.as_ref() else { return };
-        let Some(p) = &open.prompt_shown else { return };
-        let window = if p.alt.is_some() {
-            open.choice_dialog.window()
-        } else {
-            open.prompt_dialog.window()
+        // the question first, else the Add Server dialog the Settings window is blocked behind
+        let window = match &open.prompt_shown {
+            Some(p) if p.alt.is_some() => open.choice_dialog.window(),
+            Some(_) => open.prompt_dialog.window(),
+            None if open.add_server_open => open.add_server.window(),
+            None => return,
         };
         let _ = window.show();
         focus_window(window);
@@ -1946,6 +2172,25 @@ fn wire_prompt_dialogs(plain: &PromptDialog, choice: &ChoicePromptDialog) {
     choice.on_alternated(|| prompt_answer(Answer::Alt));
     choice.on_cancel(|| prompt_answer(Answer::Cancel));
     choice.on_field_edited(prompt_field_edited);
+    // the window follows the height its content has at its width
+    let weak = plain.as_weak();
+    plain.on_wanted_height_changed(move || {
+        if !PROMPT_RESIZE_PENDING.with(|r| r.replace(false)) {
+            return;
+        }
+        if let Some(d) = weak.upgrade() {
+            locate64_gui::window_fit::follow_height(d.window(), d.get_wanted_height());
+        }
+    });
+    let weak = choice.as_weak();
+    choice.on_wanted_height_changed(move || {
+        if !PROMPT_RESIZE_PENDING.with(|r| r.replace(false)) {
+            return;
+        }
+        if let Some(d) = weak.upgrade() {
+            locate64_gui::window_fit::follow_height(d.window(), d.get_wanted_height());
+        }
+    });
     choice.window().on_close_requested(|| {
         prompt_answer(Answer::Cancel);
         slint::CloseRequestResponse::KeepWindowShown

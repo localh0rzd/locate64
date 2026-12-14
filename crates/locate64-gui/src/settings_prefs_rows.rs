@@ -1,6 +1,6 @@
 //! The Appearance, History and thumbnail parts of the Settings window as plain
 //! texts, the controls' choices as model events, and the state of the
-//! add-Server form's "Sign in with SSO" button. No window code: the Slint side
+//! Add Server dialog's "Sign in with SSO" button. No window code: the Slint side
 //! only shows these and forwards what the user does.
 
 use crate::format::message_text;

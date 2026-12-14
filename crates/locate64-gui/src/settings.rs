@@ -40,6 +40,8 @@ thread_local! {
     /// The pin of the command being executed on this thread (see
     /// [`SettingsHost::execute`]): requests that carry none get it.
     static SCOPE_PIN: std::cell::RefCell<Option<Fingerprint>> = const { std::cell::RefCell::new(None) };
+    /// The sign-in `SettingsHost::prepare` registered for the command being executed here.
+    static PREPARED: std::cell::RefCell<Option<CancelSignal>> = const { std::cell::RefCell::new(None) };
     /// The last refused certificate seen on this thread.
     static CERTIFICATE_PROBLEM: std::cell::RefCell<Option<TransportError>> =
         const { std::cell::RefCell::new(None) };
@@ -175,7 +177,6 @@ pub struct SettingsHost {
     /// without a command of its own (`discard_token`).
     pins: Mutex<HashMap<String, Fingerprint>>,
     /// The token and id of the last sign-in, until it is stored.
-    minted: Mutex<Option<Minted>>,
     folder_dialog: Option<Arc<dyn FolderDialog>>,
     platform: Option<Arc<dyn DesktopPlatform + Send + Sync>>,
     /// How long an SSO sign-in waits for the browser.
@@ -184,16 +185,12 @@ pub struct SettingsHost {
     sso_clock: Arc<dyn Clock>,
     /// The SSO sign-in in progress for each Server, to cancel it.
     sso: Mutex<HashMap<String, CancelSignal>>,
+    /// The password or guest sign-in in progress for each Server, to cancel it.
+    attempts: Mutex<HashMap<String, CancelSignal>>,
     /// Looks at Remap targets without hanging on a dead share.
     checker: ExistenceChecker,
     /// Runs `locate64 schedule`; without one the Schedule commands fail.
     scheduler: Option<Arc<dyn ScheduleRunner>>,
-}
-
-struct Minted {
-    url: String,
-    token_id: i64,
-    token: Secret,
 }
 
 impl SettingsHost {
@@ -211,12 +208,12 @@ impl SettingsHost {
             data_dir: None,
             sync_dir: None,
             sync_services: None,
-            minted: Mutex::new(None),
             folder_dialog: None,
             platform: None,
             sso_timeout: SIGN_IN_TIMEOUT,
             sso_clock: Arc::new(SystemClock),
             sso: Mutex::new(HashMap::new()),
+            attempts: Mutex::new(HashMap::new()),
             checker: ExistenceChecker::native(),
             scheduler: None,
         }
@@ -279,8 +276,62 @@ impl SettingsHost {
         self
     }
 
+    /// Registers the sign-in a command starts, so that its cancel can find it: the caller does
+    /// this on the thread that issues the commands, in their order, before it hands the command
+    /// to a thread of its own (`execute_prepared`). A cancel can then never come before the
+    /// registration of the attempt it means, nor hit a later attempt. A newer attempt for the
+    /// same Server cancels the older at once.
+    pub fn prepare(&self, command: &SettingsWindowCommand) -> Option<CancelSignal> {
+        let (registry, url) = match command {
+            SettingsWindowCommand::SignIn { url, .. }
+            | SettingsWindowCommand::ConnectAsGuest { url, .. } => (&self.attempts, url),
+            SettingsWindowCommand::SsoSignIn { url, .. } => (&self.sso, url),
+            _ => return None,
+        };
+        let cancel = CancelSignal::default();
+        if let Some(older) = registry.lock().unwrap().insert(url.clone(), cancel.clone()) {
+            older.cancel();
+        }
+        Some(cancel)
+    }
+
+    /// Gives up the sign-in a `CancelSignIn` or `CancelSsoSignIn` names (a flag and a lock only,
+    /// so the caller may run it on the UI thread, whatever the worker is held up by). Returns
+    /// whether the command was one of those.
+    pub fn cancel_sign_in(&self, command: &SettingsWindowCommand) -> bool {
+        let (registry, url) = match command {
+            SettingsWindowCommand::CancelSignIn { url } => (&self.attempts, url),
+            SettingsWindowCommand::CancelSsoSignIn { url } => (&self.sso, url),
+            _ => return false,
+        };
+        if let Some(cancel) = registry.lock().unwrap().get(url) {
+            cancel.cancel();
+        }
+        true
+    }
+
     /// Runs one command (blocking) and returns the events to feed back.
     pub fn execute(&self, command: SettingsWindowCommand) -> Vec<SettingsWindowEvent> {
+        let prepared = self.prepare(&command);
+        self.execute_prepared(command, prepared)
+    }
+
+    /// `execute` for a command `prepare` registered.
+    pub fn execute_prepared(
+        &self,
+        command: SettingsWindowCommand,
+        prepared: Option<CancelSignal>,
+    ) -> Vec<SettingsWindowEvent> {
+        PREPARED.with(|p| *p.borrow_mut() = prepared);
+        let events = self.execute_with_certificates(command);
+        PREPARED.with(|p| p.borrow_mut().take());
+        events
+    }
+
+    fn execute_with_certificates(
+        &self,
+        command: SettingsWindowCommand,
+    ) -> Vec<SettingsWindowEvent> {
         let Some(target) = pin_of(&command) else {
             return self.run(command);
         };
@@ -349,21 +400,22 @@ impl SettingsHost {
                 token_name,
                 // the pin is applied and certificate refusals are answered by `execute`
                 pin: _,
-            } => vec![self.sign_in(url, &username, &password, &token_name)],
+            } => self.cancellable(&url.clone(), || {
+                vec![self.sign_in(url, &username, &password, &token_name)]
+            }),
             // Certificates as for `SignIn`: `execute` answers them.
             SettingsWindowCommand::SsoSignIn {
                 url,
                 token_name,
                 pin: _,
             } => self.sso_sign_in(url, &token_name),
-            SettingsWindowCommand::CancelSsoSignIn { url } => {
-                if let Some(cancel) = self.sso.lock().unwrap().get(&url) {
-                    cancel.cancel();
-                }
+            command @ SettingsWindowCommand::CancelSsoSignIn { .. } => {
+                self.cancel_sign_in(&command);
                 Vec::new()
             }
             SettingsWindowCommand::StoreSecret {
                 url,
+                token_id,
                 secret,
                 storage,
             } => {
@@ -371,12 +423,9 @@ impl SettingsHost {
                     Ok(()) => Vec::new(),
                     Err(e) => {
                         tracing::error!("storing the API token failed: {e}");
-                        // the token is useless unstored: take it back
-                        let minted = self.minted.lock().unwrap().take();
-                        if let Some(m) = minted.filter(|m| m.url == url) {
-                            self.discard_token(&m.url, m.token_id, &m.token);
-                        }
-                        vec![SettingsWindowEvent::SecretStoreFailed { url }]
+                        // the token is useless unstored: take back exactly this one
+                        self.discard_token(&url, token_id, &secret);
+                        vec![SettingsWindowEvent::SecretStoreFailed { url, token_id }]
                     }
                 }
             }
@@ -399,7 +448,20 @@ impl SettingsHost {
                 vec![SettingsWindowEvent::ServerInfoReceived { url, result }]
             }
             SettingsWindowCommand::ConnectAsGuest { url, pin: _ } => {
-                vec![self.connect_as_guest(url)]
+                self.cancellable(&url.clone(), || vec![self.connect_as_guest(url)])
+            }
+            command @ SettingsWindowCommand::CancelSignIn { .. } => {
+                self.cancel_sign_in(&command);
+                Vec::new()
+            }
+            SettingsWindowCommand::DiscardToken {
+                url,
+                token_id,
+                token,
+                pin,
+            } => {
+                self.revoke_unused(&url, token_id, &token, pin);
+                Vec::new()
             }
             SettingsWindowCommand::TestGuestConnection { url, pin: _ } => {
                 let result = self.test_guest_connection(&url);
@@ -776,10 +838,15 @@ impl SettingsHost {
     /// Revokes a freshly minted token that will not be kept (the Settings
     /// window went away, or it could not be stored), authenticating with it.
     pub fn discard_token(&self, url: &str, token_id: i64, token: &Secret) {
+        let pin = self.pins.lock().unwrap().get(url).cloned();
+        self.revoke_unused(url, token_id, token, pin);
+    }
+
+    fn revoke_unused(&self, url: &str, token_id: i64, token: &Secret, pin: Option<Fingerprint>) {
         let mut request = self
             .request(Method::Delete, url, &format!("/api/v1/tokens/{token_id}"))
             .bearer(token.expose());
-        request.pin = self.pins.lock().unwrap().get(url).cloned();
+        request.pin = pin;
         if self.transport.send(&request).is_err() {
             tracing::error!("could not revoke an unused API token on {url}");
         }
@@ -844,15 +911,18 @@ impl SettingsHost {
     /// A flow that was cancelled, or whose place a newer one took, answers
     /// nothing: the model has moved on, and a token it minted is revoked.
     fn sso_sign_in(&self, url: String, token_name: &str) -> Vec<SettingsWindowEvent> {
+        let cancel = PREPARED
+            .with(|p| p.borrow_mut().take())
+            .expect("an SSO sign-in is registered by `prepare`");
         let Some(platform) = &self.platform else {
+            let mut pending = self.sso.lock().unwrap();
+            if pending.get(&url).is_some_and(|c| c.is_same(&cancel)) {
+                pending.remove(&url);
+            }
             return vec![SettingsWindowEvent::SignInFailed {
                 reason: SignInFailure::SsoUnavailable,
             }];
         };
-        let cancel = CancelSignal::default();
-        if let Some(older) = self.sso.lock().unwrap().insert(url.clone(), cancel.clone()) {
-            older.cancel();
-        }
         let open = |target: &str| platform.open_url(target);
         let result = SsoFlow {
             transport: &*self.transport,
@@ -888,6 +958,46 @@ impl SettingsHost {
         }
     }
 
+    /// Runs a password or guest sign-in as the one of its Server. When the
+    /// user gave it up meanwhile (`CancelSignIn`) or a newer one to the same
+    /// Server took its place, nothing is answered, and a token it minted is
+    /// revoked, as `sso_sign_in` does.
+    fn cancellable(
+        &self,
+        url: &str,
+        run: impl FnOnce() -> Vec<SettingsWindowEvent>,
+    ) -> Vec<SettingsWindowEvent> {
+        let cancel = PREPARED
+            .with(|p| p.borrow_mut().take())
+            .expect("a sign-in is registered by `prepare`");
+        let events = run();
+        let current = {
+            let mut pending = self.attempts.lock().unwrap();
+            let current = pending.get(url).is_some_and(|c| c.is_same(&cancel));
+            if current {
+                pending.remove(url);
+            }
+            current
+        };
+        if current && !cancel.is_cancelled() {
+            return events;
+        }
+        for event in &events {
+            if let SettingsWindowEvent::SignInSucceeded {
+                url,
+                token_id,
+                token,
+                ..
+            } = event
+            {
+                self.discard_token(url, *token_id, token);
+            }
+        }
+        // a certificate question for an attempt nobody waits for is not asked
+        CERTIFICATE_PROBLEM.with(|p| p.borrow_mut().take());
+        Vec::new()
+    }
+
     /// Keeps a freshly minted token until it is stored, and reports the sign-in.
     fn signed_in(
         &self,
@@ -896,11 +1006,6 @@ impl SettingsHost {
         token_id: i64,
         token: &str,
     ) -> SettingsWindowEvent {
-        *self.minted.lock().unwrap() = Some(Minted {
-            url: url.clone(),
-            token_id,
-            token: Secret::new(token),
-        });
         SettingsWindowEvent::SignInSucceeded {
             url,
             username,
@@ -917,7 +1022,17 @@ impl SettingsHost {
             .send(&self.request(Method::Get, url, "/api/v1/server-info"))
             .map_err(|_| ConnectionFailure::Unreachable)?;
         match (reply.status, reply.body["guest_access"].as_bool()) {
-            (200, Some(guest_access)) => Ok(ServerInfo { guest_access }),
+            (200, Some(guest_access)) => {
+                // a Server that does not list its methods takes a password
+                let methods = reply.body["sign_in_methods"].as_array();
+                let has =
+                    |m: &str| methods.is_some_and(|l| l.iter().any(|v| v.as_str() == Some(m)));
+                Ok(ServerInfo {
+                    guest_access,
+                    password: methods.is_none() || has("password"),
+                    sso: has("oidc"),
+                })
+            }
             _ => Err(ConnectionFailure::Unreachable),
         }
     }

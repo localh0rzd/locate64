@@ -32,6 +32,7 @@ mod saved_searches;
 mod server;
 mod settings;
 mod settings_access_rows;
+mod settings_add_server;
 mod settings_admin_rows;
 mod settings_certificates;
 mod settings_credentials_rows;

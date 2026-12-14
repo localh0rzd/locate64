@@ -1,6 +1,6 @@
 import { Pal, Spacing, Type } from "pal.slint";
 import { ToggleButton, Panel, DialogButton } from "widgets.slint";
-import { LineEdit, CheckBox, ComboBox, Button, ScrollView, Palette } from "std-widgets.slint";
+import { LineEdit, CheckBox, ComboBox, Button, ScrollView, Palette, Spinner } from "std-widgets.slint";
 
 // Which controls a line of the Databases section has (see settings_rows.rs).
 export enum LineKind { database-name, scan-path, published-path, exclude, root-tools, database-tools, global-header, global-pattern, global-tools, root-global, update-tools, transform }
@@ -327,10 +327,20 @@ global RowFocus {
 // A button that takes the keyboard when `RowFocus` names its `focus-key`.
 component FocusButton inherits Button {
     in property <string> focus-key;
+    // Another key this button answers to while it is set: a row's button that took over from one
+    // that is gone ("Sign in" of a guest row, after signing in).
+    in property <string> fallback-key;
     property <int> serial: RowFocus.serial;
     changed serial => {
         if root.focus-key != "" && root.focus-key == RowFocus.key { root.focus(); }
+        else if root.fallback-key != "" && root.fallback-key == RowFocus.key { root.focus(); }
     }
+}
+
+// A text field that takes the keyboard whenever `refocus` changes.
+component RefocusEdit inherits LineEdit {
+    in property <int> refocus;
+    changed refocus => { self.focus(); }
 }
 
 // The trigger of a row's "more" menu, filling its `MoreSlot`. The `ContextMenuArea` with the
@@ -506,6 +516,8 @@ export struct ServerRowData {
     remove-enabled: bool,
     // a guest Server (no token): offers "Sign in" instead of "Sign out"
     guest: bool,
+    // signed out (the User was, the Server stays): offers "Sign in" too
+    signed-out: bool,
     // the "certificate changed" warning of a pinned Server; empty: none
     certificate-changed: string,
 }
@@ -569,10 +581,8 @@ component PromptBody inherits FocusScope {
     callback cancel();
     callback field-edited(int, string);
     // One more each time the prompt is shown anew (even with identical data): the focus goes to
-    // the first field, or here when there is none, so Esc is heard.
+    // the first field; a question without one gives it to its Cancel button (the dialogs do).
     in property <int> opened;
-    init => { if root.data.field1-label == "" { self.focus(); } }
-    changed opened => { if root.data.field1-label == "" { self.focus(); } }
     key-pressed(event) => {
         if event.text == Key.Escape {
             root.cancel();
@@ -580,11 +590,15 @@ component PromptBody inherits FocusScope {
         }
         reject
     }
+    // The content keeps its natural height at any window size: the spare room is below it. The
+    // detail (a fingerprint) has no spaces, so it breaks anywhere: it is shown whole and does
+    // not make the window wider than its text.
     VerticalLayout {
         padding: Spacing.l;
         spacing: Spacing.m;
+        alignment: start;
         Text { text: root.data.text; wrap: word-wrap; }
-        if root.data.detail != "" : Text { text: root.data.detail; font-weight: Type.strong-weight; wrap: word-wrap; }
+        if root.data.detail != "" : Text { text: root.data.detail; font-weight: Type.strong-weight; wrap: char-wrap; }
         if root.data.field1-label != "" : HorizontalLayout {
             spacing: Spacing.m;
             Text { text: root.data.field1-label; vertical-alignment: center; min-width: 80px; }
@@ -622,9 +636,22 @@ export component PromptDialog inherits Dialog {
     title: root.data.title-text;
     background: Pal.window;
     in property <bool> dark;
-    init => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    init => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; if root.data.field1-label == "" { cancel-button.focus(); } }
     changed dark => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    // A question has the keyboard on Cancel (never on the action: Return must not destroy
+    // something by accident); a form on its first field (see PromptBody).
+    changed opened => { if root.data.field1-label == "" { cancel-button.focus(); } }
     preferred-width: 440px;
+    // never less than the layout needs: a window set narrower than its buttons cuts them off
+    out property <length> wanted-width: max(root.preferred-width, root.min-width);
+    out property <length> wanted-height: root.preferred-height;
+    out property <length> smallest-width: root.min-width;
+    out property <length> smallest-height: root.min-height;
+    // The height of the buttons: they keep their natural height at any window size.
+    out property <length> button-height: accept-button.height;
+    // The window follows the content's height at its width (which depends on the text).
+    callback wanted-height-changed();
+    changed wanted-height => { root.wanted-height-changed(); }
     in property <PromptData> data;
     // Set by the app to one more on each fresh showing (see PromptBody).
     in property <int> opened;
@@ -632,14 +659,16 @@ export component PromptDialog inherits Dialog {
     callback cancel();
     callback field-edited(int, string);
     PromptBody {
+        // the spare room is the content's, not the buttons'
+        vertical-stretch: 1;
         data: root.data;
         opened: root.opened;
         confirmed => { root.confirmed(); }
         cancel => { root.cancel(); }
         field-edited(i, t) => { root.field-edited(i, t); }
     }
-    DialogButton { text: root.data.action-text; primary: true; dialog-button-role: accept; clicked => { root.confirmed(); } escaped => { root.cancel(); } }
-    DialogButton { text: root.data.cancel-text; dialog-button-role: reject; clicked => { root.cancel(); } escaped => { root.cancel(); } }
+    accept-button := DialogButton { text: root.data.action-text; primary: true; dialog-button-role: accept; clicked => { root.confirmed(); } escaped => { root.cancel(); } }
+    cancel-button := DialogButton { text: root.data.cancel-text; dialog-button-role: reject; clicked => { root.cancel(); } escaped => { root.cancel(); } }
 }
 
 // The same with a second way to act (remove, or remove and delete the Index). A Dialog takes at
@@ -651,9 +680,22 @@ export component ChoicePromptDialog inherits Dialog {
     title: root.data.title-text;
     background: Pal.window;
     in property <bool> dark;
-    init => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    init => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; if root.data.field1-label == "" { cancel-button.focus(); } }
     changed dark => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    // A question has the keyboard on Cancel (never on the action: Return must not destroy
+    // something by accident); a form on its first field (see PromptBody).
+    changed opened => { if root.data.field1-label == "" { cancel-button.focus(); } }
     preferred-width: 440px;
+    // never less than the layout needs: a window set narrower than its buttons cuts them off
+    out property <length> wanted-width: max(root.preferred-width, root.min-width);
+    out property <length> wanted-height: root.preferred-height;
+    out property <length> smallest-width: root.min-width;
+    out property <length> smallest-height: root.min-height;
+    // The height of the buttons: they keep their natural height at any window size.
+    out property <length> button-height: accept-button.height;
+    // The window follows the content's height at its width (which depends on the text).
+    callback wanted-height-changed();
+    changed wanted-height => { root.wanted-height-changed(); }
     in property <PromptData> data;
     // Set by the app to one more on each fresh showing (see PromptBody).
     in property <int> opened;
@@ -662,15 +704,209 @@ export component ChoicePromptDialog inherits Dialog {
     callback cancel();
     callback field-edited(int, string);
     PromptBody {
+        // the spare room is the content's, not the buttons'
+        vertical-stretch: 1;
         data: root.data;
         opened: root.opened;
         confirmed => { root.confirmed(); }
         cancel => { root.cancel(); }
         field-edited(i, t) => { root.field-edited(i, t); }
     }
-    DialogButton { text: root.data.action-text; primary: true; dialog-button-role: accept; clicked => { root.confirmed(); } escaped => { root.cancel(); } }
+    accept-button := DialogButton { text: root.data.action-text; primary: true; dialog-button-role: accept; clicked => { root.confirmed(); } escaped => { root.cancel(); } }
     DialogButton { text: root.data.alt-text; dialog-button-role: action; clicked => { root.alternated(); } escaped => { root.cancel(); } }
-    DialogButton { text: root.data.cancel-text; dialog-button-role: reject; clicked => { root.cancel(); } escaped => { root.cancel(); } }
+    cancel-button := DialogButton { text: root.data.cancel-text; dialog-button-role: reject; clicked => { root.cancel(); } escaped => { root.cancel(); } }
+}
+
+// The Add Server dialog (see settings_add_server.rs): step one asks for the URL, then the
+// Server is asked what it offers (a spinner), and step two shows exactly that or why the Server
+// cannot be reached. The model decides the step; this shows it and sends what the user does.
+// Nothing appears or moves because focus moved: the controls of a step depend on `step` and the
+// offers alone.
+export component AddServerDialog inherits Window {
+    icon: @image-url("../../../packaging/linux/locate64.svg");
+    default-font-size: Type.body;
+    title: "Add Server";
+    background: Pal.window;
+    in property <bool> dark;
+    init => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    changed dark => { Pal.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    preferred-width: 460px;
+    out property <length> smallest-width: root.min-width;
+    out property <length> smallest-height: root.min-height;
+    // What the current step wants: the window is sized to it when the step changes.
+    // never less than the layout needs: a window set narrower than its buttons cuts them off
+    out property <length> wanted-width: max(root.preferred-width, root.min-width);
+    out property <length> wanted-height: root.preferred-height;
+    callback wanted-height-changed();
+    changed wanted-height => { root.wanted-height-changed(); }
+    // The height of the button row: the content keeps its natural height at any window size.
+    out property <length> button-row-height: buttons.height;
+    // 0: the URL, 1: connecting, 2: the offers, 3: the Server cannot be reached
+    in property <int> step;
+    // One more on each fresh showing: the keyboard goes to the first field again.
+    in property <int> opened;
+    // step 0: what the URL field holds; the Server the other steps are about
+    in property <string> url-text;
+    in property <string> url-error;
+    in property <string> server;
+    in property <string> reason;
+    in property <bool> password-offered;
+    in property <bool> sso-offered;
+    in property <bool> guest-offered;
+    in property <string> sign-in-error;
+    in property <string> token-note;
+    // a sign-in is under way: the form is not pressable, `waiting-text` says what is awaited
+    in property <bool> signing-in;
+    in property <string> waiting-text;
+    in property <bool> sso-waiting;
+    in property <string> sign-in-label;
+    // A question (the certificate) is up over this dialog: it takes neither pointer nor keys.
+    in property <bool> blocked;
+    // What the user typed: kept here, not in the fields, so that closing and Back can empty them
+    // while the fields are not on screen.
+    in-out property <string> user-text;
+    in-out property <string> password-text;
+    callback raise-prompt();
+    callback url-edited(string);
+    callback connect(string);
+    callback back();
+    callback cancel();
+    callback sign-in(string, string);
+    callback sso-start();
+    callback sso-cancel();
+    callback continue-as-guest();
+    // the Return key of the user name moves on; the password's signs in
+    property <bool> can-sign-in: !root.signing-in;
+
+    // Without a field to type in, the scope holds the keyboard, so that Esc is heard.
+    changed step => {
+        if root.step != 2 { root.password-text = ""; }
+        if root.step != 0 && !(root.step == 2 && root.password-offered) { scope.focus(); }
+    }
+    changed opened => { if root.step != 0 && !(root.step == 2 && root.password-offered) { scope.focus(); } }
+    scope := FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.cancel();
+                return accept;
+            }
+            reject
+        }
+        page := VerticalLayout {
+            padding: Spacing.l;
+            spacing: Spacing.m;
+            // The content keeps its natural height whatever the window's: the spare room is below it.
+            VerticalLayout {
+            vertical-stretch: 1;
+            alignment: start;
+            spacing: Spacing.m;
+            if root.step == 0 : VerticalLayout {
+                alignment: start;
+                spacing: Spacing.s;
+                Text { text: "Server address"; font-weight: Type.strong-weight; }
+                SyncedEdit {
+                    placeholder-text: "http://server.example";
+                    accessible-label: "Server address";
+                    value: root.url-text;
+                    take-focus: true;
+                    focus-serial: root.opened;
+                    edited(t) => { root.url-edited(t); }
+                    accepted => { root.connect(self.text); }
+                }
+                // always laid out, so Connect does not move when an error appears
+                Text { text: root.url-error; color: Pal.error; wrap: word-wrap; min-height: Type.body * 1.4; }
+            }
+            if root.step == 1 : HorizontalLayout {
+                spacing: Spacing.m;
+                alignment: start;
+                Spinner { indeterminate: true; width: 20px; height: 20px; y: (parent.height - self.height) / 2; }
+                Text { text: "Connecting to " + root.server + "\u{2026}"; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+            }
+            if root.step >= 2 : Text { text: root.server; font-weight: Type.strong-weight; wrap: word-wrap; }
+            if root.step == 3 : Text { text: root.reason; color: Pal.error; wrap: word-wrap; }
+            if root.step == 2 && root.password-offered : VerticalLayout {
+                spacing: Spacing.s;
+                HorizontalLayout {
+                    spacing: Spacing.m;
+                    Text { text: "User name"; vertical-alignment: center; min-width: 80px; }
+                    user-field := RefocusEdit {
+                        accessible-label: "User name";
+                        text <=> root.user-text;
+                        refocus: root.opened;
+                        enabled: root.can-sign-in;
+                        init => { self.focus(); }
+                        accepted => { password-field.focus(); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: Spacing.m;
+                    Text { text: "Password"; vertical-alignment: center; min-width: 80px; }
+                    password-field := LineEdit {
+                        accessible-label: "Password";
+                        input-type: InputType.password;
+                        text <=> root.password-text;
+                        enabled: root.can-sign-in;
+                        accepted => {
+                            if (root.can-sign-in) {
+                                root.sign-in(root.user-text, root.password-text);
+                                root.password-text = "";
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    Button {
+                        text: root.sign-in-label;
+                        primary: true;
+                        enabled: root.can-sign-in;
+                        clicked => {
+                            root.sign-in(root.user-text, root.password-text);
+                            root.password-text = "";
+                        }
+                    }
+                }
+            }
+            if root.step == 2 && root.sso-offered : HorizontalLayout {
+                spacing: Spacing.s;
+                Button { text: "Sign in with SSO"; enabled: root.can-sign-in; clicked => { root.sso-start(); } }
+                if root.sso-waiting : Text { text: root.waiting-text; vertical-alignment: center; font-size: Type.caption; color: Pal.muted; horizontal-stretch: 1; wrap: word-wrap; }
+                if root.sso-waiting : Button { text: "Cancel sign-in"; clicked => { root.sso-cancel(); } }
+            }
+            if root.step == 2 && root.guest-offered : HorizontalLayout {
+                alignment: start;
+                Button { text: "Continue as guest"; enabled: root.can-sign-in; clicked => { root.continue-as-guest(); } }
+            }
+            if root.step == 2 && !root.password-offered && !root.sso-offered && !root.guest-offered : Text {
+                text: "This Server offers no way to sign in.";
+                color: Pal.muted;
+                wrap: word-wrap;
+            }
+            if root.step == 2 && root.token-note != "" : Text { text: root.token-note; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
+            if root.step == 2 && root.sign-in-error != "" : Text { text: root.sign-in-error; color: Pal.error; wrap: word-wrap; }
+            }
+            buttons := HorizontalLayout {
+                vertical-stretch: 0;
+                spacing: Spacing.s;
+                if root.step != 0 : Button { text: "Back"; enabled: !root.signing-in; clicked => { root.password-text = ""; root.back(); } }
+                Rectangle { horizontal-stretch: 1; }
+                Button { text: "Cancel"; clicked => { root.cancel(); } }
+                if root.step == 0 : Button { text: "Connect"; primary: true; clicked => { root.connect(root.url-text); } }
+            }
+        }
+    }
+    // While a question is up over the dialog it takes neither pointer nor keyboard input: a click
+    // brings the question forward.
+    if root.blocked : FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => { accept }
+        key-released(event) => { accept }
+        TouchArea {
+            clicked => { root.raise-prompt(); }
+            scroll-event(event) => { accept }
+        }
+    }
 }
 
 export struct CategoryRowData {
@@ -910,6 +1146,8 @@ export component SettingsWindow inherits Window {
     in property <bool> dark;
     // A question's dialog is up: the window takes no pointer input meanwhile.
     in property <bool> prompt-open;
+    // A failure the Servers section itself shows (about a Server the Add Server dialog is not on).
+    in property <string> servers-error;
     // A click on the blocked window: the dialog comes forward.
     callback prompt-raise();
     // The keyboard goes to the button with this `focus-key` ("users:3"); see `RowFocus`.
@@ -953,14 +1191,7 @@ export component SettingsWindow inherits Window {
     in property <bool> show-history;
     in property <string> form-errors;
     in property <[ServerRowData]> servers;
-    in property <string> sign-in-error;
-    in property <string> url-error;
-    in property <string> token-note;
     in property <string> config-error;
-    in property <bool> sign-in-enabled;
-    in property <string> sign-in-label;
-    // the Server URL the form offers "Continue as guest" for; empty: no offer
-    in property <string> guest-offer;
     in property <string> external-error;
     in property <bool> open-config-enabled;
     // where the Index files are, shown read-only
@@ -987,8 +1218,6 @@ export component SettingsWindow inherits Window {
     in property <string> network-error;
     in property <string> mount-error;
     in property <[MountLimitData]> mounts;
-    // the add-Server form's "Sign in with SSO": the line next to it, empty unless it waits
-    in property <string> sso-waiting-text;
 
     callback line-edited(int, string);
     callback line-committed(int);
@@ -1020,8 +1249,6 @@ export component SettingsWindow inherits Window {
     callback network-limit-committed();
     callback mount-set(string, string);
     callback mount-removed(string);
-    callback sso-start(string);
-    callback sso-cancel();
     callback remove-database(int);
     callback add-database();
     callback admin-press(int, AdminAct, string);
@@ -1045,10 +1272,9 @@ export component SettingsWindow inherits Window {
     callback schedule-remove();
     callback open-config();
     callback open-data-dir();
-    callback sign-in(string, string, string);
-    callback lookup-server(string);
-    callback url-edited(string);
-    callback continue-as-guest(string);
+    // "Add Server\u{2026}" (empty URL) or a guest Server's "Sign in" (its URL): the first argument
+    // is the `focus-key` of the button, where the keyboard returns when the dialog is closed
+    callback add-server(string, string);
     callback test-connection(string);
     callback sign-out(string);
     callback remove-server(string);
@@ -1401,21 +1627,21 @@ export component SettingsWindow inherits Window {
                             if server.status != "" : Text { text: server.status; font-size: Type.caption; color: Pal.muted; wrap: word-wrap; }
                         }
                         // The one visible action: with a changed certificate, trusting it; else for a guest
-                        // Server signing in (the form below takes the URL; signing in replaces the guest entry).
+                        // Server signing in (the Add Server dialog opens at its offers; signing in replaces the
+                        // guest entry).
                         if server.certificate-changed != "" : FocusButton { text: "Trust new certificate"; focus-key: "servers:" + i; clicked => { root.trust-new-certificate(server.url); } }
-                        if server.guest && server.certificate-changed == "" : Button {
+                        if (server.guest || server.signed-out) && server.certificate-changed == "" : FocusButton {
                             text: "Sign in";
-                            clicked => {
-                                url-field.text = server.url;
-                                root.url-edited(server.url);
-                                user-field.focus();
-                            }
+                            focus-key: "servers-sign-in:" + i;
+                            clicked => { root.add-server("servers-sign-in:" + i, server.url); }
                         }
                         MoreSlot {
                             MoreButton {
                                 width: parent.width;
                                 height: parent.height;
                                 focus-key: "servers:" + i;
+                                // a row that is signed in has no "Sign in" button
+                                fallback-key: (server.guest || server.signed-out) && server.certificate-changed == "" ? "" : "servers-sign-in:" + i;
                                 about: server.title;
                                 clicked => { server-menu.show({ x: 0px, y: self.height + Spacing.xs }); }
                             }
@@ -1423,10 +1649,10 @@ export component SettingsWindow inherits Window {
                                 enabled: false;
                                 Menu {
                                     MenuItem { title: "Test"; enabled: server.test-enabled; activated => { root.test-connection(server.url); } }
-                                    if !server.guest : MenuItem { title: "Sign out"; enabled: server.sign-out-enabled; activated => { root.sign-out(server.url); } }
-                                    if server.guest && server.certificate-changed != "" : MenuItem {
+                                    if !server.guest && !server.signed-out : MenuItem { title: "Sign out"; enabled: server.sign-out-enabled; activated => { root.sign-out(server.url); } }
+                                    if (server.guest || server.signed-out) && server.certificate-changed != "" : MenuItem {
                                         title: "Sign in";
-                                        activated => { url-field.text = server.url; root.url-edited(server.url); user-field.focus(); }
+                                        activated => { root.add-server("servers:" + i, server.url); }
                                     }
                                     MenuItem { title: "Remove"; enabled: server.remove-enabled; activated => { root.remove-server(server.url); } }
                                 }
@@ -1438,59 +1664,12 @@ export component SettingsWindow inherits Window {
                         Text { text: server.certificate-changed; color: Pal.error; wrap: word-wrap; }
                     }
                 }
-            // Inside the Servers section, so the guest rows above can fill its fields
-            // and nothing takes a gap on the other pages.
-            VerticalLayout {
-                spacing: Spacing.s;
-
-                SectionHeader { text: "Add a Server"; }
-                // Return in URL / User name moves focus to the next field (it does not
-                // submit); Return in Password signs in, like the button, unless disabled.
-                url-field := LineEdit {
-                    placeholder-text: "http://server.example";
-                    accepted => { user-field.focus(); }
-                    // the model decides what an edit means and whether a lookup is due
-                    edited(text) => { root.url-edited(text); }
-                    // leaving the field (also Return, which moves on) asks the Server what it offers
-                    changed has-focus => { if !self.has-focus { root.lookup-server(self.text); } }
-                }
-                if root.url-error != "" : Text { text: root.url-error; color: Pal.error; }
-                user-field := LineEdit { placeholder-text: "User name"; accepted => { password-field.focus(); } }
-                password-field := LineEdit {
-                    placeholder-text: "Password";
-                    input-type: password;
-                    accepted => {
-                        if (root.sign-in-enabled) {
-                            root.sign-in(url-field.text, user-field.text, password-field.text);
-                            password-field.text = "";
-                        }
-                    }
-                }
-                if root.guest-offer != "" : Button {
-                    text: "Continue as guest";
-                    clicked => { root.continue-as-guest(url-field.text); }
-                }
-                if root.token-note != "" : Text { text: root.token-note; font-size: Type.caption; wrap: word-wrap; }
-                if root.sign-in-error != "" : Text { text: root.sign-in-error; color: Pal.error; wrap: word-wrap; }
-                Button {
-                    text: root.sign-in-label;
-                    enabled: root.sign-in-enabled;
-                    clicked => {
-                        root.sign-in(url-field.text, user-field.text, password-field.text);
-                        password-field.text = "";
-                    }
-                }
+                if root.servers-error != "" : Text { text: root.servers-error; color: Pal.error; wrap: word-wrap; }
+                // The Server's own steps (URL, then what it offers) are a dialog.
                 HorizontalLayout {
-                    spacing: Spacing.s;
-                    Button {
-                        text: "Sign in with SSO";
-                        enabled: root.sign-in-enabled;
-                        clicked => { root.sso-start(url-field.text); }
-                    }
-                    if root.sso-waiting-text != "" : Text { text: root.sso-waiting-text; vertical-alignment: center; font-size: Type.caption; color: Pal.muted; }
-                    if root.sso-waiting-text != "" : Button { text: "Cancel"; clicked => { root.sso-cancel(); } }
+                    alignment: start;
+                    FocusButton { text: "Add Server\u{2026}"; focus-key: "servers-add"; clicked => { root.add-server("servers-add", ""); } }
                 }
-            }
             }
 
             if root.sync-lines.length > 0 : VerticalLayout {

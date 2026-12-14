@@ -39,6 +39,7 @@ pub mod secrets_windows;
 pub mod server;
 pub mod settings;
 pub mod settings_access_rows;
+pub mod settings_add_server;
 pub mod settings_admin_rows;
 pub mod settings_certificates;
 pub mod settings_credentials_rows;
@@ -65,6 +66,7 @@ pub mod view_settings;
 pub mod views;
 #[cfg(windows)]
 mod win32;
+pub mod window_fit;
 pub mod window_placement;
 pub mod window_size;
 #[cfg(unix)]

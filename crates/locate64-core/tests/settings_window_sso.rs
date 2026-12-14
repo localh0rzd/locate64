@@ -88,6 +88,7 @@ fn a_finished_sso_flow_stores_the_token_and_adds_the_server() {
     assert!(
         cmds.contains(&Cmd::StoreSecret {
             url: URL.into(),
+            token_id: 7,
             secret: Secret::new("l64_secret"),
             storage: TokenStorage::Keychain,
         }),
@@ -165,7 +166,12 @@ fn an_answer_after_cancelling_is_ignored() {
     w.send(Ev::SsoSignInCancelled);
     w.drain_commands();
     signed_in(&mut w, URL);
-    assert!(w.drain_commands().is_empty());
+    // nothing is stored; a token it brought is thrown away
+    assert!(
+        w.drain_commands()
+            .iter()
+            .all(|c| matches!(c, Cmd::DiscardToken { .. }))
+    );
     assert!(w.view().servers.is_empty());
 }
 

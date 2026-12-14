@@ -365,6 +365,7 @@ fn successful_sign_in_stores_the_token_in_the_keychain_and_writes_the_server_ent
         cmds[0],
         Cmd::StoreSecret {
             url: URL.into(),
+            token_id: 7,
             secret: Secret::new("l64_secret"),
             storage: TokenStorage::Keychain,
         }
@@ -416,6 +417,7 @@ fn without_a_keychain_the_token_goes_to_the_file_and_the_form_says_so_from_the_s
         cmds[0],
         Cmd::StoreSecret {
             url: URL.into(),
+            token_id: 7,
             secret: Secret::new("l64_secret"),
             storage: TokenStorage::File,
         }
@@ -488,9 +490,14 @@ fn the_url_is_validated_and_normalised_on_submit() {
 #[test]
 fn unexpected_events_are_ignored() {
     let mut w = with_keychain(true);
-    // a result with nothing pending
+    // a result with nothing pending: nothing is stored, and the token it
+    // brings is thrown away
     signed_in(&mut w);
-    assert!(w.drain_commands().is_empty());
+    assert!(
+        w.drain_commands()
+            .iter()
+            .all(|c| matches!(c, Cmd::DiscardToken { .. }))
+    );
     assert!(w.view().servers.is_empty());
     // a second submit while one is pending
     sign_in(&mut w, "first");
@@ -504,7 +511,11 @@ fn unexpected_events_are_ignored() {
         token_id: 1,
         token: Secret::new("t"),
     });
-    assert!(w.drain_commands().is_empty());
+    // nothing is stored, and the token it brings is thrown away
+    assert!(matches!(
+        w.drain_commands().as_slice(),
+        [Cmd::DiscardToken { .. }]
+    ));
     assert!(w.view().server_sign_in_pending);
     // unknown URLs for test and result
     w.send(Ev::TestConnectionRequested {
@@ -1022,7 +1033,10 @@ fn a_failed_secret_store_leaves_a_new_server_out_and_says_so() {
     sign_in(&mut w, "pw");
     signed_in(&mut w);
     w.drain_commands();
-    w.send(Ev::SecretStoreFailed { url: URL.into() });
+    w.send(Ev::SecretStoreFailed {
+        url: URL.into(),
+        token_id: 7,
+    });
     let view = w.view();
     assert!(view.servers.is_empty());
     assert_eq!(
@@ -1039,7 +1053,10 @@ fn a_failed_secret_store_signs_out_a_known_server() {
     sign_in(&mut w, "pw");
     signed_in_with(&mut w, 8, "l64_new");
     w.drain_commands();
-    w.send(Ev::SecretStoreFailed { url: URL.into() });
+    w.send(Ev::SecretStoreFailed {
+        url: URL.into(),
+        token_id: 8,
+    });
     let view = w.view();
     assert_eq!(view.servers.len(), 1);
     assert!(!view.servers[0].signed_in);
@@ -1049,14 +1066,20 @@ fn a_failed_secret_store_signs_out_a_known_server() {
 #[test]
 fn a_secret_store_failure_nobody_waits_for_is_ignored() {
     let mut w = window(DOC);
-    w.send(Ev::SecretStoreFailed { url: URL.into() });
+    w.send(Ev::SecretStoreFailed {
+        url: URL.into(),
+        token_id: 7,
+    });
     assert_eq!(w.view().server_sign_in_error, None);
     assert!(w.drain_commands().is_empty());
     // a later operation makes an old failure stale
     let mut w = connected(true);
     w.send(Ev::SignOutRequested { url: URL.into() });
     w.drain_commands();
-    w.send(Ev::SecretStoreFailed { url: URL.into() });
+    w.send(Ev::SecretStoreFailed {
+        url: URL.into(),
+        token_id: 7,
+    });
     assert_eq!(w.view().server_sign_in_error, None);
     assert!(w.drain_commands().is_empty());
 }

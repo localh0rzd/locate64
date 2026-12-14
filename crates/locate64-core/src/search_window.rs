@@ -2284,6 +2284,8 @@ pub struct SearchWindow {
     preview_start_closed: bool,
     /// The status bar's "Database is no longer available", until the next Query.
     source_gone: Option<Message>,
+    /// The names that message is about: a Database that comes back leaves it.
+    source_gone_names: Vec<String>,
     /// A followed Hit link: the Hit to select and preview once it arrives.
     link_target: Option<HitKey>,
     /// The `hits_revision` the shown rows were last searched for `link_target` at.
@@ -2502,6 +2504,7 @@ impl SearchWindow {
             change_is_not_an_edit: false,
             preview_start_closed: false,
             source_gone: None,
+            source_gone_names: Vec::new(),
             link_target: None,
             link_query: None,
             link_checked_revision: None,
@@ -2935,6 +2938,7 @@ impl SearchWindow {
                 self.parsed = parsed;
                 self.generation += 1;
                 self.source_gone = None;
+                self.source_gone_names.clear();
                 self.content_refused.clear();
                 self.local_started = false;
                 self.server_started = false;
@@ -5173,7 +5177,8 @@ impl SearchWindow {
             self.sources.remove(pos);
         }
         if !names.is_empty() {
-            self.source_gone = Some(source_gone_message(names));
+            self.source_gone_names = names;
+            self.source_gone = Some(source_gone_message(self.source_gone_names.clone()));
         }
         let first = self.sources.iter().position(&belongs);
         let (mut kept, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.sources)
@@ -5198,6 +5203,13 @@ impl SearchWindow {
         self.hits_revision += 1;
         for id in added {
             if let Some(pos) = self.position_of(&id) {
+                // a Database that is back is no longer unavailable
+                let name = self.sources[pos].source.display_name.clone();
+                if self.source_gone_names.contains(&name) {
+                    self.source_gone_names.retain(|n| *n != name);
+                    self.source_gone = (!self.source_gone_names.is_empty())
+                        .then(|| source_gone_message(self.source_gone_names.clone()));
+                }
                 self.start_checked_source(pos);
             }
         }

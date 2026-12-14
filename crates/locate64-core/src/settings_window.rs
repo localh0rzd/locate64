@@ -331,6 +331,66 @@ pub struct ServerInfo {
     /// The Server lets a client with no account search as the Guest
     /// (`guest_access`).
     pub guest_access: bool,
+    /// The Server takes a user name and password (`sign_in_methods` holds
+    /// "password"; a Server that does not say, does).
+    pub password: bool,
+    /// The Server has SSO sign-in (`sign_in_methods` holds "oidc").
+    pub sso: bool,
+}
+
+impl ServerInfo {
+    /// What a Server says that allows a password sign-in and nothing else.
+    pub fn password_only(guest_access: bool) -> Self {
+        ServerInfo {
+            guest_access,
+            password: true,
+            sso: false,
+        }
+    }
+}
+
+/// Where the Add Server dialog is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
+pub enum AddServerStep {
+    /// Step one: the URL and Connect.
+    Url,
+    /// The Server is being asked what it offers (or the user is asked to
+    /// trust its certificate first).
+    Connecting,
+    /// Step two: exactly what the Server offers.
+    Offers,
+    /// Step two: the Server could not be reached (`reason`).
+    Unreachable,
+}
+
+/// The Add Server dialog, as the UI shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
+pub struct AddServerView {
+    /// The dialog is up.
+    pub open: bool,
+    pub step: AddServerStep,
+    /// What the URL field holds (step one).
+    pub url_text: String,
+    /// The Server steps two and "connecting" are about, normalised.
+    pub url: String,
+    /// Step two offers the password form.
+    pub password: bool,
+    /// Step two offers "Sign in with SSO".
+    pub sso: bool,
+    /// Step two offers "Continue as guest".
+    pub guest: bool,
+    /// Why the Server cannot be reached (step `Unreachable`).
+    pub reason: Option<Message>,
+}
+
+/// What a Server's `server-info` offered the Add Server dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AddServerOffers {
+    password: bool,
+    sso: bool,
+    guest: bool,
 }
 
 /// What a successful connection test found out.
@@ -1475,7 +1535,7 @@ pub enum SettingsWindowEvent {
         /// What the Server returned.
         result: Result<AdminOutcome, AdminFailure>,
     },
-    /// The user submitted the add-Server form.
+    /// The user submitted the Add Server dialog.
     SignInSubmitted {
         /// The Server's base URL, as typed.
         url: String,
@@ -1539,13 +1599,27 @@ pub enum SettingsWindowEvent {
         /// The Database's name, as in the offer.
         database: String,
     },
-    /// The add-Server form's URL was entered: the model asks the Server what
-    /// it offers (`LookUpServerInfo`).
+    /// Connect: the model asks the Server what it offers
+    /// (`LookUpServerInfo`). Nothing happens while a lookup is under way.
     ServerInfoRequested {
         /// The Server's base URL, as typed.
         url: String,
     },
-    /// The add-Server form's URL text was edited (every change, not only a
+    /// "Add Server\u{2026}" (`url` is `None`: step one) or "Sign in" on a guest
+    /// Server row (`url` is its URL: step two, the offers are asked at once).
+    /// Whatever an earlier opening left is gone.
+    AddServerOpened {
+        /// The Server to sign in to, when the dialog opens at step two.
+        url: Option<String>,
+    },
+    /// The Add Server dialog was closed (Esc, Cancel, the title bar): an
+    /// answer still to come is ignored, an SSO sign-in under way is
+    /// cancelled.
+    AddServerClosed,
+    /// "Back" on step two (or Cancel while connecting): to step one with
+    /// the URL as it was typed; an answer still to come is ignored.
+    AddServerBack,
+    /// The Add Server dialog's URL text was edited (every change, not only a
     /// finished entry): an offer made for another URL is withdrawn at once.
     ServerUrlEdited {
         /// The URL field's whole text.
@@ -1757,6 +1831,9 @@ pub enum SettingsWindowEvent {
     SecretStoreFailed {
         /// The Server's base URL.
         url: String,
+        /// The id of the token that could not be stored: a failure of an older sign-in
+        /// must not undo the entry of a newer one.
+        token_id: i64,
     },
 }
 
@@ -1857,10 +1934,34 @@ pub enum SettingsWindowCommand {
         /// The Server's base URL.
         url: String,
     },
+    /// The user left the dialog while a `SignIn` or `ConnectAsGuest` to this
+    /// Server was out. Answer nothing for it (the model has moved on), and
+    /// when the Server did issue an API token for it, discard that token.
+    /// A newer `SignIn` or `ConnectAsGuest` to the same Server takes the
+    /// older one's place the same way.
+    CancelSignIn {
+        /// The Server's base URL.
+        url: String,
+    },
+    /// An API token the model has no use for (a sign-in answered after it was
+    /// given up): revoke it, authenticating with it. No answer is expected.
+    DiscardToken {
+        /// The Server's base URL.
+        url: String,
+        /// The token's id.
+        token_id: i64,
+        /// The token's value.
+        token: Secret,
+        /// The certificate the Server is trusted with, if it is pinned.
+        pin: Option<Fingerprint>,
+    },
     /// Store the API token (in the OS keychain or the `0600` token file).
     StoreSecret {
         /// The Server's base URL (the entry's key).
         url: String,
+        /// The id of the token: when it cannot be stored, the host revokes exactly this one
+        /// (with `secret`) and answers `SecretStoreFailed` with the same id.
+        token_id: i64,
         /// The API token.
         secret: Secret,
         /// Where to put it.
@@ -2320,12 +2421,18 @@ pub struct ViewState {
     pub server_sign_in_error: Option<Message>,
     /// What is wrong with the URL of the last submit.
     pub server_url_error: Option<Message>,
-    /// The add-Server form offers "Continue as guest" for this Server URL
+    /// The Add Server dialog offers "Continue as guest" for this Server URL
     /// (its `server-info` said `guest_access`).
     pub guest_offer: Option<String>,
+    /// A failure about a Server that the open dialog is not about (a token
+    /// that could not be stored after the dialog moved on): the Servers
+    /// section shows it.
+    pub servers_error: Option<Message>,
+    /// The Add Server dialog.
+    pub add_server: AddServerView,
     /// A certificate awaits the user's confirmation before it is pinned.
     pub pending_certificate: Option<CertificatePrompt>,
-    /// Shown on the add-Server form when there is no keychain, so tokens go
+    /// Shown on the Add Server dialog when there is no keychain, so tokens go
     /// to a file.
     pub token_storage_note: Option<Message>,
     /// The Server whose removal awaits confirmation.
@@ -2334,7 +2441,7 @@ pub struct ViewState {
     pub server_leaving: Option<String>,
     /// Why that revoke failed; offer "proceed anyway".
     pub server_revoke_error: Option<Message>,
-    /// Whether the add-Server form can be submitted now.
+    /// Whether the Add Server dialog can be submitted now.
     pub sign_in_enabled: bool,
     /// Why the last config write failed.
     pub config_write_error: Option<Message>,
@@ -2591,11 +2698,26 @@ pub struct SettingsWindow {
     /// drops the password with it.
     sign_in: Option<SignIn>,
     sign_in_error: Option<Message>,
+    /// See `ViewState::servers_error`.
+    servers_error: Option<Message>,
+    /// The Server `servers_error` names: only a sign-in to it takes the message back.
+    servers_error_url: Option<String>,
+    /// The certificates sign-ins were sent with that the user gave up, by Server: a token such
+    /// a sign-in minted late is revoked with the same pin.
+    given_up_pins: BTreeMap<String, Fingerprint>,
     url_error: Option<Message>,
     /// The URL a `server-info` lookup is under way for.
     info_lookup: Option<String>,
-    /// The URL whose `server-info` allows the Guest.
-    guest_offer: Option<String>,
+    /// The Add Server dialog is up.
+    add_open: bool,
+    /// What the dialog's URL field holds.
+    add_text: String,
+    /// The Server the dialog's second step is about.
+    add_url: Option<String>,
+    /// What that Server offers, once it said.
+    add_offers: Option<AddServerOffers>,
+    /// Why that Server cannot be reached.
+    add_unreachable: Option<Message>,
     /// The certificate of a Server the lookup found untrusted, while the user
     /// decides and after they confirmed it, until the URL changes or a
     /// sign-in to it succeeds. Never replaces a stored pin.
@@ -2777,6 +2899,8 @@ impl SignIn {
 /// The sign-in whose token the host is storing.
 struct Storing {
     url: String,
+    /// The token being stored.
+    token_id: i64,
     /// The Server was in the config before.
     existed: bool,
     /// ... as a guest Server.
@@ -2886,10 +3010,17 @@ impl SettingsWindow {
             },
             connections: Vec::new(),
             sign_in: None,
+            servers_error: None,
+            servers_error_url: None,
+            given_up_pins: BTreeMap::new(),
             sign_in_error: None,
             url_error: None,
             info_lookup: None,
-            guest_offer: None,
+            add_open: false,
+            add_text: String::new(),
+            add_url: None,
+            add_offers: None,
+            add_unreachable: None,
             info_trust: None,
             changed_certificates: Vec::new(),
             pending_removal: None,
@@ -4111,11 +4242,15 @@ impl SettingsWindow {
                 self.sync.take_deletion(&server, &database);
             }
             SettingsWindowEvent::ServerInfoRequested { url } => self.look_up_server_info(&url),
+            SettingsWindowEvent::AddServerOpened { url } => self.open_add_server(url),
+            SettingsWindowEvent::AddServerClosed => self.close_add_server(),
+            SettingsWindowEvent::AddServerBack => {
+                self.reset_add_server();
+                self.url_error = None;
+            }
             SettingsWindowEvent::ServerUrlEdited { text } => {
                 let url = normalise_server_url(&text);
-                if self.guest_offer != url {
-                    self.guest_offer = None;
-                }
+                self.add_text = text;
                 // an answer for a URL the field no longer holds is stale
                 if self.info_lookup != url {
                     self.info_lookup = None;
@@ -4126,18 +4261,29 @@ impl SettingsWindow {
                     return;
                 }
                 self.info_lookup = None;
-                self.guest_offer = match result {
-                    // a Server stored with a token or as the Guest already has
-                    // nothing to continue as
-                    Ok(info) if info.guest_access && !self.has_account_or_guest(&url) => Some(url),
-                    _ => None,
-                };
+                self.add_url = Some(url.clone());
+                match result {
+                    Ok(info) => {
+                        // a Server stored with a token or as the Guest already
+                        // has nothing to continue as
+                        let guest = info.guest_access && !self.has_account_or_guest(&url);
+                        self.add_offers = Some(AddServerOffers {
+                            password: info.password,
+                            sso: info.sso,
+                            guest,
+                        });
+                    }
+                    Err(_) => {
+                        self.add_unreachable =
+                            Some(Message::plain("settings-servers-error-unreachable"));
+                    }
+                }
             }
             SettingsWindowEvent::GuestSignInSubmitted { url } => {
                 // only for the Server the form offers it for, and never over
                 // an API token
                 let offered = normalise_server_url(&url)
-                    .is_some_and(|u| self.guest_offer.as_deref() == Some(u.as_str()));
+                    .is_some_and(|u| self.guest_offered_for().as_deref() == Some(u.as_str()));
                 if offered {
                     self.begin_sign_in(&url, SignInKind::Guest);
                 }
@@ -4155,8 +4301,10 @@ impl SettingsWindow {
             } => self.sign_in_succeeded(url, &username, token_id, token),
             SettingsWindowEvent::SignInFailed { reason } => {
                 if self.sign_in.as_ref().is_some_and(|s| s.in_flight(&s.url)) {
-                    if reason == SignInFailure::GuestAccessOff {
-                        self.guest_offer = None;
+                    if reason == SignInFailure::GuestAccessOff
+                        && let Some(offers) = &mut self.add_offers
+                    {
+                        offers.guest = false;
                     }
                     self.sign_in = None;
                     self.sign_in_error = Some(sign_in_failure_message(reason));
@@ -4343,7 +4491,9 @@ impl SettingsWindow {
             SettingsWindowEvent::ConfigWriteRefused { id, current } => {
                 self.config_write_refused(id, &current)
             }
-            SettingsWindowEvent::SecretStoreFailed { url } => self.secret_store_failed(&url),
+            SettingsWindowEvent::SecretStoreFailed { url, token_id } => {
+                self.secret_store_failed(&url, token_id)
+            }
         }
     }
 
@@ -5616,7 +5766,6 @@ impl SettingsWindow {
             self.sign_in_error = Some(certificate_changed_message());
             return;
         }
-        self.guest_offer = self.guest_offer.take().filter(|o| *o == url);
         let pin = self.pin_for(&url);
         // a fingerprint confirmed in the lookup is written when this works
         let confirmed = self
@@ -5639,41 +5788,131 @@ impl SettingsWindow {
         });
     }
 
-    /// The add-Server form's URL was entered: ask the Server what it offers.
+    /// Connect: ask the Server what it offers.
     fn look_up_server_info(&mut self, url: &str) {
-        let Some(url) = normalise_server_url(url) else {
-            self.info_lookup = None;
-            self.guest_offer = None;
-            self.info_trust = None;
-            return;
-        };
-        // the same URL again (Return, then the field losing focus): the answer
-        // is awaited or already shown
-        if self.info_lookup.as_ref() == Some(&url) || self.guest_offer.as_ref() == Some(&url) {
+        // a second Connect while one is running (or while the user is asked
+        // about the certificate it met) does nothing
+        if self.lookup_running() {
             return;
         }
-        if self.guest_offer.as_ref().is_some_and(|o| *o != url) {
-            self.guest_offer = None;
+        let Some(url) = normalise_server_url(url) else {
+            self.info_lookup = None;
+            self.info_trust = None;
+            self.url_error = Some(Message::plain("settings-servers-error-invalid-url"));
+            return;
+        };
+        self.url_error = None;
+        self.add_url = Some(url.clone());
+        self.add_offers = None;
+        self.add_unreachable = None;
+        if self.sign_in.is_none() {
+            self.sign_in_error = None;
         }
         if self.info_trust.as_ref().is_some_and(|t| t.url != url) {
             self.info_trust = None;
         }
-        // the prompt for this URL is open: another lookup could only swap
-        // the fingerprint under the user's eyes (and clicking Trust may blur
-        // the URL field and send this very request)
-        if self.info_trust.as_ref().is_some_and(|t| !t.confirmed) {
-            return;
-        }
         if self.changed_certificate(&url).is_some() {
             // the previous URL's answer must not stay
             self.info_lookup = None;
-            self.guest_offer = None;
+            self.add_unreachable = Some(certificate_changed_message());
             return;
         }
         let pin = self.pin_for(&url);
         self.info_lookup = Some(url.clone());
         self.commands
             .push(SettingsWindowCommand::LookUpServerInfo { url, pin });
+    }
+
+    /// A lookup is under way, or waits for the user to trust the certificate
+    /// it met.
+    fn lookup_running(&self) -> bool {
+        self.info_lookup.is_some() || self.info_trust.as_ref().is_some_and(|t| !t.confirmed)
+    }
+
+    /// Forgets the Server the dialog has asked about (and its answer), and
+    /// ends a sign-in to it: its answers are not wanted any more, and its
+    /// certificate question goes with it.
+    fn reset_add_server(&mut self) {
+        self.abandon_sign_in();
+        self.info_lookup = None;
+        self.info_trust = None;
+        self.add_url = None;
+        self.add_offers = None;
+        self.add_unreachable = None;
+        self.sign_in_error = None;
+    }
+
+    /// Ends the sign-in under way without a word to the user. A browser
+    /// sign-in is cancelled, a password or guest one is told to the host to
+    /// drop (and discard the token it minted); the password goes with it.
+    fn abandon_sign_in(&mut self) {
+        let Some(sign_in) = self.sign_in.take() else {
+            return;
+        };
+        if !sign_in.is_in_flight() {
+            return;
+        }
+        let url = sign_in.url;
+        if let Some(pin) = sign_in.pin {
+            self.given_up_pins.insert(url.clone(), pin);
+        }
+        self.commands.push(match sign_in.kind {
+            SignInKind::Sso => SettingsWindowCommand::CancelSsoSignIn { url },
+            SignInKind::Password { .. } | SignInKind::Guest => {
+                SettingsWindowCommand::CancelSignIn { url }
+            }
+        });
+    }
+
+    /// The Server the dialog offers "Continue as guest" for: what its
+    /// `server-info` said, unless it is stored with a token or as the Guest
+    /// by now.
+    fn guest_offered_for(&self) -> Option<String> {
+        let url = self.add_url.as_ref()?;
+        (self.add_offers.is_some_and(|o| o.guest) && !self.has_account_or_guest(url))
+            .then(|| url.clone())
+    }
+
+    fn open_add_server(&mut self, url: Option<String>) {
+        self.reset_add_server();
+        self.url_error = None;
+        self.servers_error = None;
+        self.servers_error_url = None;
+        self.add_open = true;
+        self.add_text = url.clone().unwrap_or_default();
+        if let Some(url) = url {
+            self.look_up_server_info(&url);
+        }
+    }
+
+    fn close_add_server(&mut self) {
+        self.reset_add_server();
+        self.url_error = None;
+        self.add_open = false;
+        self.add_text.clear();
+    }
+
+    fn add_server_view(&self) -> AddServerView {
+        let step = if self.lookup_running() {
+            AddServerStep::Connecting
+        } else if self.add_offers.is_some() {
+            AddServerStep::Offers
+        } else if self.add_unreachable.is_some() {
+            AddServerStep::Unreachable
+        } else {
+            AddServerStep::Url
+        };
+        let offers = self.add_offers;
+        AddServerView {
+            open: self.add_open,
+            step,
+            url_text: self.add_text.clone(),
+            url: self.add_url.clone().unwrap_or_default(),
+            password: offers.is_some_and(|o| o.password),
+            sso: offers.is_some_and(|o| o.sso),
+            guest: self.guest_offered_for().is_some(),
+            reason: self.add_unreachable.clone(),
+        }
     }
 
     /// The certificate to accept for `url`: the stored pin, or the one the
@@ -5722,8 +5961,8 @@ impl SettingsWindow {
             return self.drop_stale_sign_in();
         }
         let confirmed_pin = self.sign_in.take().and_then(|s| s.confirmed);
-        self.guest_offer = None;
         self.info_trust = None;
+        self.add_open = false;
         set_server(&mut self.applied, &url, "", None, TokenStorage::File, true);
         if let Some(pin) = &confirmed_pin {
             set_pin(&mut self.applied, &url, pin);
@@ -5849,7 +6088,10 @@ impl SettingsWindow {
         {
             self.info_trust = None;
             self.info_lookup = None;
-            self.guest_offer = None;
+            if let Some(offers) = &mut self.add_offers {
+                offers.guest = false;
+            }
+            self.add_unreachable = Some(certificate_changed_message());
             self.sign_in_error = Some(certificate_changed_message());
             // a sign-in that went out with that pin is over too
             if self
@@ -5882,6 +6124,11 @@ impl SettingsWindow {
         self.changed_certificates.retain(|(u, _)| *u != url);
         self.changed_certificates
             .push((url.clone(), CertificateChange { pinned, presented }));
+        // the lookup that went out with that pin got this instead of its answer
+        if self.info_lookup.as_deref() == Some(url.as_str()) {
+            self.info_lookup = None;
+            self.add_unreachable = Some(certificate_changed_message());
+        }
         // whatever was in flight to that Server is over
         if self.sign_in.as_ref().is_some_and(|s| s.in_flight(&url)) {
             self.sign_in = None;
@@ -5921,21 +6168,44 @@ impl SettingsWindow {
 
     fn sign_in_succeeded(&mut self, url: String, username: &str, token_id: i64, token: Secret) {
         if !self.sign_in.as_ref().is_some_and(|s| s.in_flight(&url)) {
+            // a sign-in that was given up, or one for another Server: nobody wants the token
+            // this one minted
+            let pin = self
+                .given_up_pins
+                .get(&url)
+                .cloned()
+                .or_else(|| self.pin_for(&url));
+            self.commands.push(SettingsWindowCommand::DiscardToken {
+                url,
+                token_id,
+                token,
+                pin,
+            });
             return;
         }
         if self.pin_replaced_meanwhile(&url) {
-            // The Server issued a token, and the model has no command to
-            // discard it (RevokeToken authenticates with the stored token,
-            // which this one is not): it stays with the Server, in the
-            // user's token list. A host that fails a StoreSecret discards
-            // its token itself (the GUI's SettingsHost::discard_token).
+            // The answer is about another certificate than the one the Server is pinned with
+            // now: nobody wants the token. It is revoked authenticating with itself, with the
+            // pin the sign-in was sent with.
+            let pin = self.sign_in.as_ref().and_then(|s| s.pin.clone());
+            self.commands.push(SettingsWindowCommand::DiscardToken {
+                url,
+                token_id,
+                token,
+                pin,
+            });
             return self.drop_stale_sign_in();
         }
         let confirmed_pin = self.sign_in.take().and_then(|s| s.confirmed);
         self.info_trust = None;
-        self.guest_offer = None;
+        self.add_open = false;
+        if self.servers_error_url.as_deref() == Some(url.as_str()) {
+            self.servers_error = None;
+            self.servers_error_url = None;
+        }
         self.storing = Some(Storing {
             url: url.clone(),
+            token_id,
             existed: self.server(&url).is_some(),
             was_guest: self.guest_server(&url).is_some(),
         });
@@ -5958,6 +6228,7 @@ impl SettingsWindow {
         };
         self.commands.push(SettingsWindowCommand::StoreSecret {
             url: url.clone(),
+            token_id,
             secret: token,
             storage,
         });
@@ -6001,11 +6272,19 @@ impl SettingsWindow {
         }
     }
 
-    fn secret_store_failed(&mut self, url: &str) {
+    fn secret_store_failed(&mut self, url: &str, token_id: i64) {
+        // only the failure of the token being stored counts
+        if !self
+            .storing
+            .as_ref()
+            .is_some_and(|s| s.url == url && s.token_id == token_id)
+        {
+            return;
+        }
         let Some(storing) = self.storing.take() else {
             return;
         };
-        if storing.url != url || self.server(url).is_none() {
+        if self.server(url).is_none() {
             return;
         }
         if storing.was_guest {
@@ -6017,7 +6296,30 @@ impl SettingsWindow {
             remove_server(&mut self.applied, url);
         }
         self.connections.retain(|(u, _)| u != url);
-        self.sign_in_error = Some(Message::plain("settings-servers-error-store-secret"));
+        let reason = Message::plain("settings-servers-error-store-secret");
+        // the dialog that closed on the sign-in comes back with the reason,
+        // unless the user has moved it on to another Server: then the Servers
+        // section says it
+        if !self.add_open || self.add_url.as_deref() == Some(url) {
+            if self.add_url.as_deref() != Some(url) || self.add_offers.is_none() {
+                self.add_url = Some(url.to_string());
+                self.add_offers = Some(AddServerOffers {
+                    password: true,
+                    sso: false,
+                    guest: false,
+                });
+            }
+            self.add_unreachable = None;
+            self.sign_in_error = Some(reason);
+            self.add_open = true;
+        } else {
+            // away from the dialog the message names its Server
+            self.servers_error = Some(Message {
+                id: "settings-servers-error-store-secret",
+                args: vec![("url", MessageArg::Text(url.to_string()))],
+            });
+            self.servers_error_url = Some(url.to_string());
+        }
         self.write_applied();
     }
 
@@ -6701,10 +7003,9 @@ impl SettingsWindow {
                 .is_some_and(|s| s.is_in_flight() && matches!(s.kind, SignInKind::Sso)),
             server_sign_in_error: self.sign_in_error.clone(),
             server_url_error: self.url_error.clone(),
-            guest_offer: self
-                .guest_offer
-                .clone()
-                .filter(|u| !self.has_account_or_guest(u)),
+            guest_offer: self.guest_offered_for(),
+            servers_error: self.servers_error.clone(),
+            add_server: self.add_server_view(),
             pending_certificate: self
                 .sign_in
                 .as_ref()

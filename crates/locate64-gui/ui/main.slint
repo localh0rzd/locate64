@@ -2,7 +2,7 @@ import { Pal, Fonts, Spacing, Type } from "pal.slint";
 export { Fonts } from "pal.slint";
 import { KeyHolder, KeyButton, ToggleButton, Panel, DialogButton } from "widgets.slint";
 import { LineEdit, ListView, Palette, CheckBox, Button, Slider, ScrollView } from "std-widgets.slint";
-export { SettingsWindow, SignInLinkDialog, PromptDialog, ChoicePromptDialog, PromptData, FolderWizardDialog, CategoryRowData, CrumbData, FolderRowData, PresetData, SettingsLine, LineKind, Preset, ServerRowData, AdminLineData, AdminKind, AdminAct, UserLineData, UserKind, UserAct } from "settings.slint";
+export { SettingsWindow, AddServerDialog, SignInLinkDialog, PromptDialog, ChoicePromptDialog, PromptData, FolderWizardDialog, CategoryRowData, CrumbData, FolderRowData, PresetData, SettingsLine, LineKind, Preset, ServerRowData, AdminLineData, AdminKind, AdminAct, UserLineData, UserKind, UserAct } from "settings.slint";
 
 export struct SegmentData {
     text: string,
@@ -454,7 +454,10 @@ export component ConfirmWindow inherits Dialog {
     callback confirmed();
     callback cancelled();
     preferred-width: 320px;
+    out property <length> button-height: confirm-button.height;
     FocusScope {
+        // the spare room is the text's, not the buttons'
+        vertical-stretch: 1;
         init => { self.focus(); }
         key-pressed(event) => {
             if event.text == Key.Escape {
@@ -465,10 +468,11 @@ export component ConfirmWindow inherits Dialog {
         }
         VerticalLayout {
             padding: Spacing.l;
+            alignment: start;
             Text { text: root.question; wrap: word-wrap; }
         }
     }
-    DialogButton { text: root.confirm-text; primary: true; dialog-button-role: accept; clicked => { root.confirmed(); } escaped => { root.cancelled(); } }
+    confirm-button := DialogButton { text: root.confirm-text; primary: true; dialog-button-role: accept; clicked => { root.confirmed(); } escaped => { root.cancelled(); } }
     DialogButton { text: root.cancel-text; dialog-button-role: reject; clicked => { root.cancelled(); } escaped => { root.cancelled(); } }
 }
 
@@ -494,13 +498,16 @@ export component FirstRunWindow inherits Window {
     callback confirmed(bool, bool);
     callback cancelled();
     preferred-width: 420px;
+    out property <length> button-row-height: buttons.height;
     VerticalLayout {
         padding: Spacing.l;
         spacing: Spacing.m;
         Text { text: root.intro; wrap: word-wrap; }
         if root.offer-protocol : CheckBox { text: root.protocol-text; checked <=> root.protocol-checked; }
         if root.offer-schedule : CheckBox { text: root.schedule-text; checked <=> root.schedule-checked; }
-        HorizontalLayout {
+        // the spare room of a taller window is above the buttons, not in them
+        Rectangle { vertical-stretch: 1; }
+        buttons := HorizontalLayout {
             alignment: end;
             spacing: Spacing.s;
             Button { text: root.cancel-text; clicked => { root.cancelled(); } }
