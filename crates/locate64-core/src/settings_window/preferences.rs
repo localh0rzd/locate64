@@ -8,7 +8,7 @@
 //!
 //! Like Remap rules these act at once and are written to the config file
 //! directly (on the web, where there is none, the host stores theme,
-//! language and History limit with `StorePreferences`), not on Apply: a
+//! language and History limit with `StorePreferences`): a
 //! theme or language change must show at once, and the host learns of it
 //! with `ThemeChanged` / `LanguageChanged`. A value that is not valid is not
 //! written; the section keeps what was typed and says why. A hand-written

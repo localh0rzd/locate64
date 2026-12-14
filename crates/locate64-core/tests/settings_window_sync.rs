@@ -627,36 +627,21 @@ fn a_failed_deletion_is_shown_until_the_next_try() {
     assert_eq!(w.view().sync[0].deletion_error, None);
 }
 
-/// The offer to delete `docs` is open, and an edit is pending (the window is
-/// dirty), so the file that comes back is parked: `text` is the file.
-fn offered_while_dirty(text: &str) -> SettingsWindow {
+#[test]
+fn the_mark_may_come_back_under_another_spelling_of_the_url() {
+    let respelled = kept_docs().replace("http://srv.test", "http://SRV.test/");
     let mut w = listed(&kept_docs(), vec![info("docs", None, None, false)]);
     toggle(&mut w, "docs", SyncOption::Keep, false);
     w.drain_commands();
     w.send(Ev::AddDatabase);
-    w.send(Ev::ConfigReloaded { text: text.into() });
-    assert!(w.view().pending_external_change);
-    w
-}
-
-#[test]
-fn a_mark_the_file_has_again_but_a_dirty_window_has_not_loaded_stops_the_deletion() {
-    let mut w = offered_while_dirty(&kept_docs());
+    w.send(Ev::ConfigReloaded { text: respelled });
+    assert_eq!(w.view().pending_sync_index_deletions, []);
     confirm(&mut w, "docs");
-    assert!(w.drain_commands().is_empty());
-    let error = w.view().sync[0].deletion_error.clone().unwrap();
-    assert_eq!(
-        error.id, "settings-servers-sync-delete-failed",
-        "not silent"
-    );
-}
-
-#[test]
-fn the_mark_may_come_back_under_another_spelling_of_the_url() {
-    let respelled = kept_docs().replace("http://srv.test", "http://SRV.test/");
-    let mut w = offered_while_dirty(&respelled);
-    confirm(&mut w, "docs");
-    assert!(w.drain_commands().is_empty());
+    assert!(!w.drain_commands().iter().any(|c| matches!(
+        c,
+        locate64_core::settings_window::SettingsWindowCommand::DeleteSyncedIndex { .. }
+            | locate64_core::settings_window::SettingsWindowCommand::DeleteSyncedIndexes { .. }
+    )));
 }
 
 #[test]

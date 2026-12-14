@@ -53,6 +53,7 @@ mod settings_window_credentials;
 mod settings_window_databases;
 mod settings_window_folder_wizard;
 mod settings_window_guest;
+mod settings_window_model;
 mod settings_window_preferences;
 mod settings_window_protocol;
 mod settings_window_public_url;

@@ -27,10 +27,6 @@ use locate64_core::settings_window::{SettingsWindowEvent as Ev, ViewState};
 /// to [`pick`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromptKey {
-    /// Closing with changes that are not applied.
-    Close,
-    /// The config file changed on disk while there are edits.
-    ExternalChange,
     /// A Server's certificate awaits trust.
     Certificate,
     /// Removing a Server.
@@ -114,9 +110,6 @@ pub struct Sources<'a> {
     pub access: &'a [(AccessRef, AccessLine)],
     pub users: &'a [(UserRef, UserLine)],
     pub creds: &'a [(CredRef, CredLine)],
-    /// The user answered the external change question with Cancel: it stays pending in the model
-    /// and is not asked again until `external_gate` says so.
-    pub postponed: bool,
 }
 
 // TODO(fluent)
@@ -141,28 +134,6 @@ fn ask(key: PromptKey, title: &str, text: String, action: &str) -> Prompt {
 // TODO(fluent)
 pub fn pick(src: &Sources) -> Option<Prompt> {
     let view = src.view;
-    if view.pending_close_confirmation {
-        return Some(Prompt {
-            cancel: "Keep Editing".into(),
-            ..ask(
-                PromptKey::Close,
-                "Unapplied changes",
-                "You have changes that are not applied. Close anyway?".into(),
-                "Discard Changes",
-            )
-        });
-    }
-    if view.pending_external_change && !src.postponed {
-        return Some(Prompt {
-            alt: Some("Keep My Edits".into()),
-            ..ask(
-                PromptKey::ExternalChange,
-                "Config file changed",
-                "The config file was changed outside this window. \"Use the File's Version\" replaces your edits with it. \"Keep My Edits\" keeps them, and the next Apply writes them over the file.".into(),
-                "Use the File's Version",
-            )
-        });
-    }
     if let Some(c) = certificate_prompt(view) {
         return Some(Prompt {
             detail: c.fingerprint,
@@ -360,8 +331,6 @@ pub enum Outcome {
     StopUpdate { stop: bool },
     /// Remove the local Root asked about (or keep it).
     RootRemoval { remove: bool },
-    /// Decide nothing about the changed config file: no event, the question is put off.
-    PostponeExternalChange,
     /// Delete the Synced index offered (or keep it).
     SyncDeletion { delete: bool },
     /// A control of an admin line.
@@ -376,20 +345,10 @@ pub enum Outcome {
 
 /// What pressing `answer` on the prompt `key` does. The destructive or
 /// confirming button acts; Cancel, Esc and the title bar's close keep what
-/// there was (for the external config change, Cancel decides nothing yet).
+/// there was.
 pub fn outcome(key: &PromptKey, answer: Answer) -> Outcome {
     let act = answer == Answer::Action;
     match key {
-        PromptKey::Close => Outcome::Event(if act {
-            Ev::CloseConfirmed
-        } else {
-            Ev::CloseCancelled
-        }),
-        PromptKey::ExternalChange => match answer {
-            Answer::Action => Outcome::Event(Ev::ExternalChangeReload),
-            Answer::Alt => Outcome::Event(Ev::ExternalChangeOverwrite),
-            Answer::Cancel => Outcome::PostponeExternalChange,
-        },
         PromptKey::Certificate => Outcome::Certificate { trust: act },
         PromptKey::ServerRemoval if answer == Answer::Cancel => {
             Outcome::Event(Ev::RemoveServerCancelled)
@@ -531,35 +490,5 @@ pub fn asked_by(key: &PromptKey, src: &Sources) -> Option<RowFocus> {
         }
         PromptKey::Credential(i) => line_of("creds", *i),
         _ => None,
-    }
-}
-
-/// What an event on its way to the model does to a postponed external change question.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Gate {
-    /// The question stays put off.
-    pub postponed: bool,
-    /// The event goes on to the model.
-    pub send: bool,
-}
-
-/// An Apply while the question is put off asks again instead of running (the model would write
-/// the edits over the changed file); a further outside change asks again; once nothing is
-/// pending the question is no longer put off.
-pub fn external_gate(postponed: bool, pending: bool, event: &Ev) -> Gate {
-    let go = |postponed| Gate {
-        postponed,
-        send: true,
-    };
-    if !pending || !postponed {
-        return go(postponed && pending);
-    }
-    match event {
-        Ev::Apply => Gate {
-            postponed: false,
-            send: false,
-        },
-        Ev::ConfigReloaded { .. } => go(false),
-        _ => go(true),
     }
 }

@@ -82,3 +82,15 @@ fn watching_delivers_changes_until_told_to_stop() {
     alive.store(false, Ordering::SeqCst);
     handle.join().unwrap();
 }
+
+#[test]
+fn a_poll_that_finds_the_reported_content_says_the_file_is_steady() {
+    let (_dir, path, mut poller) = setup("a = 1\n");
+    assert_eq!(poller.steady(), None);
+    assert_eq!(poller.poll(), None);
+    assert_eq!(poller.steady(), Some("a = 1\n"));
+    // a different content is not steady until it is reported
+    std::fs::write(&path, "a = 2\n").unwrap();
+    assert_eq!(poller.poll(), None);
+    assert_eq!(poller.steady(), None);
+}

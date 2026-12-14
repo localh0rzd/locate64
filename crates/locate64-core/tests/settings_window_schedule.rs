@@ -225,7 +225,10 @@ fn schedules_do_not_touch_the_config_document() {
     let mut w = window();
     w.send(daily("03:00"));
     w.send(Ev::ScheduleChanged { result: Ok(()) });
-    assert!(!w.view().dirty);
+    assert!(!w.drain_commands().iter().any(|c| matches!(
+        c,
+        locate64_core::settings_window::SettingsWindowCommand::WriteConfig { .. }
+    )));
 }
 
 #[test]
@@ -282,7 +285,10 @@ fn an_unsolicited_status_does_not_end_a_running_install() {
 fn an_unsolicited_change_answer_is_ignored() {
     let mut w = window();
     w.send(Ev::ScheduleChanged { result: Ok(()) });
-    assert!(w.drain_commands().is_empty());
+    assert!(!w.drain_commands().iter().any(|c| matches!(
+        c,
+        locate64_core::settings_window::SettingsWindowCommand::WriteConfig { .. }
+    )));
 }
 
 #[test]

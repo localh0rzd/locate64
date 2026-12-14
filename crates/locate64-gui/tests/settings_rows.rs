@@ -1,7 +1,8 @@
 //! The Databases section as flat lines, and the model events its controls send.
 
 use locate64_core::settings_window::{
-    ExcludePreset, FieldId, Platform, SettingsWindow, SettingsWindowEvent as Ev,
+    ExcludePreset, FieldId, Platform, SettingsWindow, SettingsWindowCommand as Cmd,
+    SettingsWindowEvent as Ev,
 };
 use locate64_gui::settings_rows::{LineKind, lines};
 
@@ -168,14 +169,46 @@ fn a_control_on_the_wrong_line_sends_nothing() {
 }
 
 #[test]
-fn cancel_puts_the_edited_text_back_into_the_lines() {
+fn typing_stays_on_the_line_until_the_field_is_committed_and_then_is_written() {
     let mut w = window();
     let view = w.view();
-    let field = lines(&view)[3].0.edited("/other".into()).unwrap();
-    w.send(field);
+    let (row, _) = lines(&view)[3].clone();
+    w.send(row.edited("/other".into()).unwrap());
     assert_eq!(lines(&w.view())[3].1.text, "/other");
-    w.send(Ev::Cancel);
-    assert_eq!(lines(&w.view())[3].1.text, "/data/docs");
+    assert!(
+        !w.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Cmd::WriteConfig { .. }))
+    );
+    w.send(row.committed().unwrap());
+    assert!(
+        w.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Cmd::WriteConfig { .. }))
+    );
+    // a line without a text field commits nothing
+    assert_eq!(lines(&view)[13].0.committed(), None);
+}
+
+#[test]
+fn a_field_changed_in_the_file_while_edited_carries_the_files_value_and_both_answers() {
+    let mut w = window();
+    let (row, _) = lines(&w.view())[3].clone();
+    w.send(row.edited("/mine".into()).unwrap());
+    w.send(Ev::ConfigReloaded {
+        text: CONFIG.replace("/data/docs", "/theirs"),
+    });
+    let (_, line) = lines(&w.view())[3].clone();
+    assert_eq!(line.text, "/mine");
+    assert_eq!(line.conflict.as_deref(), Some("/theirs"));
+    assert!(row.file_value_used().is_some());
+    assert!(row.mine_kept().is_some());
+    w.send(row.file_value_used().unwrap());
+    let (_, line) = lines(&w.view())[3].clone();
+    assert_eq!(
+        (line.text.as_str(), line.conflict.as_deref()),
+        ("/theirs", None)
+    );
 }
 
 #[test]
@@ -481,7 +514,13 @@ fn the_transform_line_offers_the_choices_and_sends_the_chosen_preset() {
         .find(|(_, l)| l.kind == LineKind::Transform)
         .unwrap();
     assert_eq!(line.choice, 1);
-    assert_eq!(line.note, "A change of Transform needs a full Update.");
+    // the choice is written at once; the notice comes with an Index built
+    // with another Transform (the core tests cover that)
+    assert!(
+        w.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Cmd::WriteConfig { .. }))
+    );
 }
 
 #[test]
@@ -531,4 +570,18 @@ fn the_transform_choices_are_the_ones_the_model_offers() {
         })
     );
     assert_eq!(row.transform_chosen(line, 2), None);
+}
+
+#[test]
+fn a_file_value_that_went_away_is_still_a_conflict() {
+    let mut w = window();
+    // line 4 is the Published path of the first Root
+    let (row, _) = lines(&w.view())[4].clone();
+    w.send(row.edited("/mine".into()).unwrap());
+    w.send(Ev::ConfigReloaded {
+        text: CONFIG.replace("published_path = \"/mnt/docs\"\n", ""),
+    });
+    let (_, line) = lines(&w.view())[4].clone();
+    assert_eq!(line.text, "/mine");
+    assert_eq!(line.conflict.as_deref(), Some(""));
 }

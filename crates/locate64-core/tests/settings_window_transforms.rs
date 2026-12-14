@@ -42,14 +42,32 @@ fn view_of(w: &SettingsWindow, name: &str) -> locate64_core::settings_window::Da
         .unwrap()
 }
 
+/// Types into a field and leaves it.
+fn typed(w: &mut SettingsWindow, field: FieldId, value: &str) {
+    w.send(Ev::FieldEdited {
+        field: field.clone(),
+        value: value.into(),
+    });
+    w.send(Ev::FieldCommitted { field });
+}
+
+/// Types a custom Transform ID and leaves the field.
+fn edit_id(w: &mut SettingsWindow, database: DatabaseRowId, id: &str) {
+    let field = FieldId::TransformId(database);
+    w.send(Ev::FieldEdited {
+        field: field.clone(),
+        value: id.into(),
+    });
+    w.send(Ev::FieldCommitted { field });
+}
+
 fn choose(w: &mut SettingsWindow, name: &str, choice: TransformPreset) {
     let database = db(w, name);
     w.send(Ev::TransformChosen { database, choice });
 }
 
+/// The one write the edits so far made, answered.
 fn apply(w: &mut SettingsWindow) -> String {
-    assert!(w.view().apply_enabled);
-    w.send(Ev::Apply);
     match w.drain_commands().as_slice() {
         [Cmd::WriteConfig { id, text }] => {
             let (id, text) = (*id, text.clone());
@@ -134,10 +152,7 @@ fn a_custom_id_compiled_in_is_accepted_and_written() {
     let mut w = window();
     choose(&mut w, "docs", TransformPreset::Custom);
     let docs = db(&w, "docs");
-    w.send(Ev::FieldEdited {
-        field: FieldId::TransformId(docs),
-        value: "und-t-d0-hwidth".into(),
-    });
+    typed(&mut w, FieldId::TransformId(docs), "und-t-d0-hwidth");
     let view = view_of(&w, "docs");
     assert_eq!(view.transform_error, None);
     let text = apply(&mut w);
@@ -149,28 +164,30 @@ fn an_unknown_custom_id_is_rejected_on_the_transform_field() {
     let mut w = window();
     choose(&mut w, "docs", TransformPreset::Custom);
     let docs = db(&w, "docs");
-    w.send(Ev::FieldEdited {
-        field: FieldId::TransformId(docs),
-        value: "no-such-transform".into(),
-    });
+    edit_id(&mut w, docs, "no-such-transform");
     let view = view_of(&w, "docs");
     assert_eq!(
         view.transform_error.map(|m| m.id),
         Some("settings-error-transform-invalid")
     );
     assert_eq!(view.error, None);
-    assert!(!w.view().apply_enabled);
+    assert_eq!(
+        view.transform_custom_id, "no-such-transform",
+        "kept for another try"
+    );
+    assert!(w.drain_commands().is_empty());
     // an empty custom ID is not a Transform either
-    w.send(Ev::FieldEdited {
-        field: FieldId::TransformId(docs),
-        value: String::new(),
-    });
+    edit_id(&mut w, docs, "");
     assert!(view_of(&w, "docs").transform_error.is_some());
 }
 
 #[test]
 fn an_edited_transform_shows_the_full_update_notice_and_switching_back_removes_it() {
     let mut w = window();
+    w.send(Ev::LastUpdateReported {
+        database: "docs".into(),
+        result: result_with(5, &[], None),
+    });
     assert_eq!(view_of(&w, "docs").transform_notice, None);
     choose(&mut w, "docs", TransformPreset::AccentFolding);
     assert_eq!(
@@ -205,24 +222,20 @@ fn the_notice_follows_the_transform_the_index_was_built_with() {
     // an equivalent custom ID is the same Transform
     choose(&mut w, "media", TransformPreset::Custom);
     let media = db(&w, "media");
-    w.send(Ev::FieldEdited {
-        field: FieldId::TransformId(media),
-        value: ACCENT_ID.into(),
-    });
+    edit_id(&mut w, media, ACCENT_ID);
     let text = apply(&mut w);
     assert!(text.contains(ACCENT_ID));
     assert_eq!(view_of(&w, "media").transform_notice, None);
 }
 
 #[test]
-fn a_failed_apply_does_not_leave_a_stale_notice() {
+fn a_failed_write_does_not_leave_a_stale_notice() {
     let mut w = window();
     w.send(Ev::LastUpdateReported {
         database: "docs".into(),
         result: result_with(5, &[], None),
     });
     choose(&mut w, "docs", TransformPreset::AccentFolding);
-    w.send(Ev::Apply);
     let Cmd::WriteConfig { id, .. } = w.drain_commands().remove(0) else {
         panic!()
     };
@@ -243,7 +256,7 @@ fn going_back_from_a_typed_custom_id_is_not_an_edit() {
         value: "x".into(),
     });
     choose(&mut w, "docs", TransformPreset::None);
-    assert!(!w.view().apply_enabled);
+    assert!(w.drain_commands().is_empty());
     assert!(view_of(&w, "docs").update.row.can_start);
 }
 
@@ -269,10 +282,8 @@ fn update_state_follows_a_rename_and_goes_with_a_removed_database() {
         result: result(4, &[]),
     });
     let docs = db(&w, "docs");
-    w.send(Ev::FieldEdited {
-        field: FieldId::DatabaseName(docs),
-        value: "papers".into(),
-    });
+    typed(&mut w, FieldId::DatabaseName(docs), "papers");
+    apply(&mut w);
     let media = db(&w, "media");
     w.send(Ev::RemoveDatabaseRequested { database: media });
     w.send(Ev::RemoveDatabaseConfirmed {
@@ -283,16 +294,14 @@ fn update_state_follows_a_rename_and_goes_with_a_removed_database() {
     // a new Database of the removed one's name starts clean
     w.send(Ev::AddDatabase);
     let added = w.view().databases.last().unwrap().id;
-    w.send(Ev::FieldEdited {
-        field: FieldId::DatabaseName(added),
-        value: "media".into(),
-    });
+    typed(&mut w, FieldId::DatabaseName(added), "media");
     w.send(Ev::AddRoot { database: added });
     let root = w.view().databases.last().unwrap().roots[0].id;
-    w.send(Ev::FieldEdited {
-        field: FieldId::ScanPath(root),
-        value: crate::common::root("/data/other"),
-    });
+    typed(
+        &mut w,
+        FieldId::ScanPath(root),
+        &crate::common::root("/data/other"),
+    );
     apply(&mut w);
     assert_eq!(view_of(&w, "media").update.last, None);
 }
@@ -303,11 +312,14 @@ fn update_now_emits_a_start_command_only_for_an_applied_unchanged_database() {
     let docs = db(&w, "docs");
     assert!(view_of(&w, "docs").update.row.can_start);
     choose(&mut w, "docs", TransformPreset::AccentFolding);
-    // the Update reads the config file, so unapplied edits must be applied first
+    // the Update reads the config file, so it waits for the write
     assert!(!view_of(&w, "docs").update.row.can_start);
     w.send(Ev::UpdateNowRequested { database: docs });
-    assert_eq!(w.drain_commands(), []);
-    apply(&mut w);
+    let cmds = w.drain_commands();
+    let [Cmd::WriteConfig { id, .. }] = cmds.as_slice() else {
+        panic!("{cmds:?}")
+    };
+    w.send(Ev::ConfigWritten { id: *id });
     assert!(view_of(&w, "docs").update.row.can_start);
     w.send(Ev::UpdateNowRequested { database: docs });
     assert_eq!(
@@ -432,11 +444,7 @@ fn an_update_started_before_a_rename_finishes_under_its_old_name() {
     let docs = db(&w, "docs");
     w.send(Ev::UpdateNowRequested { database: docs });
     w.drain_commands();
-    w.send(Ev::FieldEdited {
-        field: FieldId::DatabaseName(docs),
-        value: "papers".into(),
-    });
-    w.send(Ev::Apply);
+    typed(&mut w, FieldId::DatabaseName(docs), "papers");
     let Cmd::WriteConfig { id, .. } = w.drain_commands().remove(0) else {
         panic!()
     };
@@ -457,7 +465,7 @@ fn an_update_started_before_a_rename_finishes_under_its_old_name() {
 }
 
 #[test]
-fn a_failed_apply_keeps_the_update_state_of_renamed_and_removed_databases() {
+fn a_failed_write_keeps_the_update_state_of_renamed_and_removed_databases() {
     let mut w = window();
     for (name, n) in [("docs", 3), ("media", 4)] {
         w.send(Ev::LastUpdateReported {
@@ -475,16 +483,14 @@ fn a_failed_apply_keeps_the_update_state_of_renamed_and_removed_databases() {
     w.send(Ev::RemoveDatabaseConfirmed {
         delete_index: false,
     });
-    w.send(Ev::Apply);
+    // the rename is still being typed: only the removal is written
     let Cmd::WriteConfig { id, .. } = w.drain_commands().remove(0) else {
         panic!()
     };
     w.send(Ev::ConfigWriteFailed { id });
-    assert_eq!(view_of(&w, "papers").update.last.unwrap().entries, 3);
-    // the removal is still pending; cancelling brings the Database back
-    w.send(Ev::Cancel);
-    assert_eq!(view_of(&w, "docs").update.last.unwrap().entries, 3);
+    // the removed Database is back with what its Index said
     assert_eq!(view_of(&w, "media").update.last.unwrap().entries, 4);
+    assert_eq!(view_of(&w, "papers").update.last.unwrap().entries, 3);
 }
 
 #[test]
@@ -497,16 +503,14 @@ fn a_result_for_an_unknown_database_is_ignored() {
     // a Database of that name added later starts clean
     w.send(Ev::AddDatabase);
     let added = w.view().databases.last().unwrap().id;
-    w.send(Ev::FieldEdited {
-        field: FieldId::DatabaseName(added),
-        value: "ghost".into(),
-    });
+    typed(&mut w, FieldId::DatabaseName(added), "ghost");
     w.send(Ev::AddRoot { database: added });
     let root = w.view().databases.last().unwrap().roots[0].id;
-    w.send(Ev::FieldEdited {
-        field: FieldId::ScanPath(root),
-        value: crate::common::root("/data/ghost"),
-    });
+    typed(
+        &mut w,
+        FieldId::ScanPath(root),
+        &crate::common::root("/data/ghost"),
+    );
     apply(&mut w);
     assert_eq!(view_of(&w, "ghost").update.last, None);
 }
@@ -609,4 +613,34 @@ fn a_failure_notifies_and_a_short_success_does_not() {
             outcome: locate64_core::UpdateOutcome::Failed
         }]
     );
+}
+
+#[test]
+fn an_outside_change_to_a_preset_forgets_the_typed_custom_id_and_its_conflict() {
+    let mut w = window();
+    choose(&mut w, "docs", TransformPreset::Custom);
+    let docs = db(&w, "docs");
+    typed(&mut w, FieldId::TransformId(docs), "und-t-d0-hwidth");
+    let text = apply(&mut w);
+    w.send(Ev::ConfigWritten { id: 0 });
+    w.drain_commands();
+    w.send(Ev::FieldEdited {
+        field: FieldId::TransformId(docs),
+        value: "und-t-d0-fwidth".into(),
+    });
+    // the file now gives docs a preset
+    w.send(Ev::ConfigReloaded {
+        text: text.replace(
+            "transform = \"und-t-d0-hwidth\"",
+            "transform = \"accent-folding\"",
+        ),
+    });
+    let view = view_of(&w, "docs");
+    assert_eq!(view.transform, TransformPreset::AccentFolding);
+    assert_eq!(view.transform_custom_id_conflict, None);
+    // nothing typed is left to write over the file
+    w.send(Ev::FieldCommitted {
+        field: FieldId::TransformId(docs),
+    });
+    assert!(w.drain_commands().is_empty());
 }

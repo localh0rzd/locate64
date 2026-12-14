@@ -2,7 +2,7 @@
 //!
 //! The model never touches the OS: it validates what was typed, emits
 //! [`SettingsWindowCommand`]s and renders the answers. The schedule is not
-//! part of the config document, so it acts at once and not on Apply.
+//! part of the config document, so it acts at once.
 //!
 //! Which control sends what: the schedule controls (mode, time, interval and
 //! their "Set" button) send `ScheduleSetRequested` with `Daily` or

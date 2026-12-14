@@ -87,3 +87,57 @@ mod models {
         assert_eq!(now.row_data(0).unwrap(), "b");
     }
 }
+
+mod keyed {
+    use locate64_gui::rows::sync_keyed_rows;
+    use slint::{Model, VecModel};
+
+    fn rows(keys: &[u32]) -> Vec<(u32, String)> {
+        keys.iter().map(|k| (*k, format!("row {k}"))).collect()
+    }
+
+    fn model(keys: &[u32]) -> (VecModel<String>, Vec<u32>) {
+        let rows = rows(keys);
+        let old = rows.iter().map(|(k, _)| *k).collect();
+        (
+            VecModel::from(rows.into_iter().map(|r| r.1).collect::<Vec<_>>()),
+            old,
+        )
+    }
+
+    fn contents(m: &VecModel<String>) -> Vec<String> {
+        m.iter().collect()
+    }
+
+    #[test]
+    fn a_row_inserted_before_the_others_leaves_them_in_place() {
+        let (m, old) = model(&[1, 2, 3]);
+        let keys = sync_keyed_rows(&m, &old, rows(&[0, 1, 2, 3]));
+        assert_eq!(keys, [0, 1, 2, 3]);
+        assert_eq!(contents(&m), ["row 0", "row 1", "row 2", "row 3"]);
+    }
+
+    #[test]
+    fn a_row_removed_from_the_middle_and_one_changed_follow_by_key() {
+        let (m, old) = model(&[1, 2, 3, 4]);
+        let mut new = rows(&[1, 3, 4]);
+        new[2].1 = "changed".into();
+        let keys = sync_keyed_rows(&m, &old, new);
+        assert_eq!(keys, [1, 3, 4]);
+        assert_eq!(contents(&m), ["row 1", "row 3", "changed"]);
+    }
+
+    #[test]
+    fn rows_that_changed_places_end_up_in_the_new_order() {
+        let (m, old) = model(&[1, 2, 3]);
+        sync_keyed_rows(&m, &old, rows(&[3, 1, 2]));
+        assert_eq!(contents(&m), ["row 3", "row 1", "row 2"]);
+    }
+
+    #[test]
+    fn keys_that_are_not_those_of_the_model_fall_back_to_places() {
+        let (m, _) = model(&[1, 2]);
+        sync_keyed_rows(&m, &[], rows(&[7, 8, 9]));
+        assert_eq!(contents(&m), ["row 7", "row 8", "row 9"]);
+    }
+}

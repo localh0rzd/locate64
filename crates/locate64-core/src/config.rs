@@ -215,6 +215,9 @@ pub enum ConfigError {
         database: String,
         /// The Root's Scan path, when the problem is in a Root.
         root: Option<String>,
+        /// The Root's index in the Database's list, when the problem is in a
+        /// Root (two Roots may share a Scan path).
+        root_index: Option<usize>,
         /// What kind of problem it is.
         code: ConfigProblem,
         problem: String,
@@ -838,6 +841,7 @@ fn validate_database(
     let invalid = |root: Option<&str>, code: ConfigProblem, problem: String| ConfigError::Invalid {
         database: name.clone(),
         root: root.map(str::to_string),
+        root_index: None,
         code,
         problem,
     };
@@ -861,7 +865,26 @@ fn validate_database(
         ));
     }
     let mut roots: Vec<RootDef> = Vec::with_capacity(raw.roots.len());
-    for r in raw.roots {
+    for (index, r) in raw.roots.into_iter().enumerate() {
+        // the problems of this Root say which one it is
+        let invalid = |root: Option<&str>, code: ConfigProblem, problem: String| match invalid(
+            root, code, problem,
+        ) {
+            ConfigError::Invalid {
+                database,
+                root,
+                code,
+                problem,
+                ..
+            } => ConfigError::Invalid {
+                database,
+                root,
+                root_index: Some(index),
+                code,
+                problem,
+            },
+            other => other,
+        };
         if r.scan_path.is_empty() {
             return Err(invalid(
                 None,

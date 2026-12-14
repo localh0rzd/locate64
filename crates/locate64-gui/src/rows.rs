@@ -22,6 +22,51 @@ pub fn sync_rows<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<
     }
 }
 
+/// Like [`sync_rows`], for rows that have an identity: `old` are the keys of the rows the model
+/// holds now (as the last call left them), `rows` the new rows with theirs. A row that stays keeps
+/// its widget, whatever is inserted or removed before it, so a focused text field stays with its
+/// row instead of moving to the row that took its place. Returns the new keys.
+pub fn sync_keyed_rows<K: PartialEq + Clone, T: Clone + PartialEq + 'static>(
+    model: &VecModel<T>,
+    old: &[K],
+    rows: Vec<(K, T)>,
+) -> Vec<K> {
+    // not in step with the model (never synced by key): by place
+    if old.len() != model.row_count() {
+        let keys = rows.iter().map(|(k, _)| k.clone()).collect();
+        sync_rows(model, rows.into_iter().map(|(_, r)| r).collect());
+        return keys;
+    }
+    let mut kept: Vec<K> = old.to_vec();
+    // what is gone, or moved (taken out here and put in again at its new place)
+    let mut after: Option<usize> = None;
+    let mut at = 0;
+    while at < kept.len() {
+        let wanted = rows.iter().position(|(k, _)| *k == kept[at]);
+        match wanted {
+            Some(w) if after.is_none_or(|a| w > a) => {
+                after = Some(w);
+                at += 1;
+            }
+            _ => {
+                kept.remove(at);
+                model.remove(at);
+            }
+        }
+    }
+    for (i, (key, row)) in rows.iter().enumerate() {
+        if kept.get(i) == Some(key) {
+            if model.row_data(i).as_ref() != Some(row) {
+                model.set_row_data(i, row.clone());
+            }
+        } else {
+            kept.insert(i, key.clone());
+            model.insert(i, row.clone());
+        }
+    }
+    rows.into_iter().map(|(k, _)| k).collect()
+}
+
 /// The model to set on a window property for `rows`: the property's current model, updated in
 /// place, when it is one of ours. Setting a new model makes Slint recreate every repeated item,
 /// which kills a popup declared inside one and drops a press that is waiting for its release.

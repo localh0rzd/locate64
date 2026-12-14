@@ -40,6 +40,16 @@ thread_local! {
     static NOW_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// Draws the window the platform made last once, so that its layout is current.
+fn draw_last() {
+    use slint::platform::software_renderer::Rgb565Pixel;
+    let window = LAST_WINDOW.with(|w| w.borrow().clone()).unwrap();
+    let mut buf = vec![Rgb565Pixel(0); 960 * 680];
+    window.draw_if_needed(|r| {
+        r.render(&mut buf, 960);
+    });
+}
+
 /// Moves the window's time and runs the timers that fall due.
 fn advance(ms: u64) {
     NOW_MS.set(NOW_MS.get() + ms);
@@ -2082,6 +2092,69 @@ mod settings_minimum {
         );
     }
 
+    /// A write that failed shows its reason on the page the change was made on, not only
+    /// on Indexed folders, since the window stays open after it.
+    #[test]
+    fn a_failed_write_or_a_changed_file_error_does_not_move_the_page() {
+        let ui = settings_window();
+        ui.set_show_databases(false);
+        ui.window().set_size(PhysicalSize::new(640, 420));
+        slint::platform::update_timers_and_animations();
+        draw_last();
+        let (height, y) = (ui.get_page_content_height(), ui.get_page_y());
+        for long in [false, true] {
+            let text = if long {
+                "could not write ".repeat(100)
+            } else {
+                "could not write".into()
+            };
+            ui.set_config_error(SharedString::from(text.as_str()));
+            ui.set_external_error(SharedString::from(text.as_str()));
+            slint::platform::update_timers_and_animations();
+            draw_last();
+            assert_eq!(
+                ui.get_page_content_height(),
+                height,
+                "the page keeps its size"
+            );
+            assert_eq!(ui.get_page_y(), y, "the page stays where it was");
+        }
+    }
+
+    /// The Transform line keeps the room of its note while the custom ID is shown, and an error
+    /// is one line at any width: neither moves the rows below when it appears.
+    #[test]
+    fn a_note_or_an_error_on_the_transform_line_does_not_move_the_rows_below() {
+        let height = |note: &str, error: &str| {
+            let ui = settings_window();
+            ui.window().set_size(PhysicalSize::new(640, 420));
+            ui.set_show_databases(true);
+            ui.set_lines(model(
+                (0..30)
+                    .map(|_| SettingsLine {
+                        kind: LineKind::Transform,
+                        custom_id_shown: true,
+                        note: SharedString::from(note),
+                        error: SharedString::from(error),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ));
+            slint::platform::update_timers_and_animations();
+            draw_last();
+            slint::platform::update_timers_and_animations();
+            ui.get_page_content_height()
+        };
+        let quiet = height("", "");
+        assert!(quiet > 420.0, "the lines overflow the window: {quiet}");
+        assert_eq!(height("A note.", ""), quiet, "a note");
+        assert_eq!(
+            height("", &"does not match any Transform ".repeat(20)),
+            quiet,
+            "a long error"
+        );
+    }
+
     #[test]
     fn the_minimum_is_the_layouts_but_never_below_640_by_420() {
         let ui = settings_window();
@@ -2188,6 +2261,184 @@ fn the_main_windows_minimum_comes_from_its_layout_and_is_below_its_default() {
     let ui = main_window();
     assert!(ui.get_smallest_width() > 0.0 && ui.get_smallest_width() < 1200.0);
     assert!(ui.get_smallest_height() > 0.0 && ui.get_smallest_height() < 750.0);
+}
+
+/// The text fields of the Databases section write when they are left: Return and losing the focus
+/// commit, and what the model shows back does not disturb the field being typed in.
+mod settings_fields {
+    use super::*;
+    use slint::Model;
+    use slint::platform::Key;
+    use ui::{LineKind, SettingsLine, SettingsWindow};
+
+    struct Page {
+        ui: SettingsWindow,
+        lines: Rc<VecModel<SettingsLine>>,
+        edits: Rc<RefCell<Vec<(i32, String)>>>,
+        commits: Rc<RefCell<Vec<i32>>>,
+    }
+
+    fn line(kind: LineKind, text: &str) -> SettingsLine {
+        SettingsLine {
+            kind,
+            text: text.into(),
+            custom_id_shown: true,
+            ..Default::default()
+        }
+    }
+
+    fn page(rows: Vec<SettingsLine>) -> Page {
+        match slint::platform::set_platform(Box::new(Headless)) {
+            Ok(()) | Err(slint::platform::SetPlatformError::AlreadySet) => {}
+            Err(e) => panic!("platform: {e}"),
+        }
+        let ui = SettingsWindow::new().unwrap();
+        ui.window().set_size(PhysicalSize::new(960, 680));
+        ui.show().unwrap();
+        ui.set_show_databases(true);
+        let lines = Rc::new(VecModel::from(rows));
+        ui.set_lines(ModelRc::from(lines.clone()));
+        let edits = Rc::new(RefCell::new(Vec::new()));
+        let sink = edits.clone();
+        ui.on_line_edited(move |i, t| sink.borrow_mut().push((i, t.to_string())));
+        let commits = Rc::new(RefCell::new(Vec::new()));
+        let sink = commits.clone();
+        ui.on_line_committed(move |i| sink.borrow_mut().push(i));
+        let page = Page {
+            ui,
+            lines,
+            edits,
+            commits,
+        };
+        page.settle();
+        page
+    }
+
+    impl Page {
+        fn settle(&self) {
+            use slint::platform::software_renderer::Rgb565Pixel;
+            slint::platform::update_timers_and_animations();
+            let window = LAST_WINDOW.with(|w| w.borrow().clone()).unwrap();
+            let mut buf = vec![Rgb565Pixel(0); 960 * 680];
+            window.draw_if_needed(|r| {
+                r.render(&mut buf, 960);
+            });
+            slint::platform::update_timers_and_animations();
+        }
+
+        fn key(&self, key: impl Into<SharedString>) {
+            let t = key.into();
+            let w = self.ui.window();
+            w.dispatch_event(WindowEvent::KeyPressed { text: t.clone() });
+            w.dispatch_event(WindowEvent::KeyReleased { text: t });
+            self.settle();
+        }
+
+        /// Tabs until typing a letter reaches a field of the page.
+        fn focus_a_field(&self) {
+            for _ in 0..6 {
+                self.key(Key::Tab);
+                self.key("x");
+                if !self.edits.borrow().is_empty() {
+                    self.key(Key::Backspace);
+                    self.edits.borrow_mut().clear();
+                    return;
+                }
+            }
+            panic!("no field was reached");
+        }
+    }
+
+    const FIELDS: [(LineKind, &str); 5] = [
+        (LineKind::DatabaseName, "docs"),
+        (LineKind::ScanPath, "/data/docs"),
+        (LineKind::PublishedPath, "/pub/docs"),
+        (LineKind::Exclude, "**/.git"),
+        (LineKind::Transform, "und-t"),
+    ];
+
+    #[test]
+    fn return_commits_each_text_field() {
+        for (kind, text) in FIELDS {
+            let p = page(vec![line(kind, text)]);
+            p.focus_a_field();
+            p.key("z");
+            assert!(
+                p.commits.borrow().is_empty(),
+                "{text}: typing is not committing"
+            );
+            p.key(Key::Return);
+            assert_eq!(*p.commits.borrow(), [0], "{text}: Return commits");
+        }
+    }
+
+    #[test]
+    fn leaving_each_text_field_commits_it() {
+        for (kind, text) in FIELDS {
+            let p = page(vec![line(kind, text)]);
+            p.focus_a_field();
+            p.key("z");
+            assert!(p.commits.borrow().is_empty());
+            p.key(Key::Tab);
+            assert_eq!(*p.commits.borrow(), [0], "{text}: losing the focus commits");
+        }
+    }
+
+    #[test]
+    fn the_text_and_cursor_survive_the_model_showing_the_rows_again() {
+        let p = page(vec![line(LineKind::ScanPath, "/data")]);
+        p.focus_a_field();
+        p.key("a");
+        p.key("b");
+        p.key(Key::LeftArrow);
+        // the model answers: the typed text on the line, and a note appears
+        let typed = p.edits.borrow().last().unwrap().1.clone();
+        let mut row = line(LineKind::ScanPath, &typed);
+        row.note = "something".into();
+        p.lines.set_row_data(0, row);
+        p.settle();
+        p.key("X");
+        assert_eq!(p.edits.borrow().last().unwrap().1, "aXb");
+    }
+
+    #[test]
+    fn the_focus_stays_with_its_row_when_rows_come_in_before_it() {
+        use locate64_gui::rows::sync_keyed_rows;
+        let p = page(vec![
+            line(LineKind::ScanPath, "/a"),
+            line(LineKind::ScanPath, "/b"),
+        ]);
+        p.focus_a_field();
+        // find the field that has the focus: type, see which row it edits
+        p.key("q");
+        let (at, _) = p
+            .edits
+            .borrow()
+            .last()
+            .cloned()
+            .expect("a field has the focus");
+        p.edits.borrow_mut().clear();
+        // a row comes in before the focused one (the file changed)
+        let mut old: Vec<u32> = vec![1, 2];
+        let rows = |k: &[u32]| -> Vec<(u32, SettingsLine)> {
+            k.iter()
+                .map(|k| (*k, line(LineKind::ScanPath, &format!("/{k}"))))
+                .collect()
+        };
+        // the rows' texts as typed so far
+        let typed = p.lines.row_data(at as usize).unwrap().text;
+        let mut now = rows(&[0, 1, 2]);
+        now[(at + 1) as usize].1.text = typed.clone();
+        old = sync_keyed_rows(&p.lines, &old, now);
+        assert_eq!(old, [0, 1, 2]);
+        p.settle();
+        p.key("w");
+        assert_eq!(
+            p.edits.borrow().last().map(|e| e.0),
+            Some(at + 1),
+            "the same field still has the focus, now one row down"
+        );
+    }
 }
 
 /// The question dialogs: Esc cancels wherever the keyboard is, a dialog shown again starts with

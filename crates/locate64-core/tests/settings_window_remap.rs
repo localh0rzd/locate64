@@ -367,8 +367,8 @@ fn the_model_and_config_report_the_same_problem_for_a_malformed_rule() {
         assert_eq!((index, message.id), (0, id));
         w.send(add("/a", to));
         assert_eq!(server(&w).error.map(|m| m.id), Some(id));
-        // and Apply is blocked by it, as for any invalid config
-        assert!(!w.view().form_errors.is_empty() || !w.view().apply_enabled);
+        // and the problem is reported on the form
+        assert!(!w.view().form_errors.is_empty());
     }
 }
 

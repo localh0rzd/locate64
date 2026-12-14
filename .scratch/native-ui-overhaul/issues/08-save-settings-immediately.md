@@ -6,7 +6,16 @@
 
 **Status:** ready-for-agent
 
-- [ ] Core tests: a committed edit writes once; an invalid one does not write; an outside change while not editing is shown; an outside change to the field being edited marks it and both choices work
-- [ ] A failed write shows the error and keeps the field's value for another try
-- [ ] Web and desktop: no Apply button; wasm rebuilt
+- [x] Core tests: a committed edit writes once; an invalid one does not write; an outside change while not editing is shown; an outside change to the field being edited marks it and both choices work
+- [x] A failed write shows the error and keeps the field's value for another try
+- [x] Web and desktop: no Apply button; wasm rebuilt
 - [ ] Hand check (headless gnome-shell): screenshots light and dark, default and minimum size of every touched window; nothing clipped or overlapping
+
+## Comments
+
+- 2026-12-14, orchestrator: built; four review rounds. Only the hand check is left, so the status stays ready-for-agent (as for 01 and 03-07).
+- How it works: `FieldEdited` only records typing; `FieldCommitted` (Return, focus loss) and every discrete change go through `save()`. `plan()` judges each field alone and takes refused ones back, so an invalid field never holds back or leaks into another write. `refused_write` is the last check: a config that loads is never replaced by one that doesn't (not reachable through events today, so its handling in a close has no test). Text only typed is never written by an outside reload, an unrelated save or a close while its field is in conflict; "Keep mine" / "Use the file's value" decide.
+- Closing waits for the pending writes (so a confirmed Index deletion is not lost). After a failed write the window stays open once with the error; the next request tries again and closes on either answer; one more closes at once.
+- `tests/settings_window_model.rs` is a seeded random test of the model (40 seeds; `MODEL_SEEDS=n` runs more, `MODEL_SEED=n` one). Run a wide sweep after changing `plan`, `take_back`, `restore` or the merge of outside changes.
+- Known limits: with a Database the file already has invalid, the parser reports only the first problem. An outside edit within the poller's 1 to 2 s gap can still be overwritten: 17.
+- For the hand check: the space reserved under each text field for its error, the elided one-line errors with a tooltip, the error strip above the page, the conflict row, and the cursor and focus while a save happens.

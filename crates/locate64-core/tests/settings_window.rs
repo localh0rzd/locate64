@@ -41,10 +41,19 @@ fn row(w: &SettingsWindow, name: &str) -> DatabaseRowId {
         .id
 }
 
-fn rename(w: &mut SettingsWindow, id: DatabaseRowId, to: &str) {
+/// Types a name into the field, without leaving it.
+fn type_name(w: &mut SettingsWindow, id: DatabaseRowId, to: &str) {
     w.send(Ev::FieldEdited {
         field: FieldId::DatabaseName(id),
         value: to.into(),
+    });
+}
+
+/// Types a name and leaves the field (focus loss or Return).
+fn rename(w: &mut SettingsWindow, id: DatabaseRowId, to: &str) {
+    type_name(w, id, to);
+    w.send(Ev::FieldCommitted {
+        field: FieldId::DatabaseName(id),
     });
 }
 
@@ -60,51 +69,73 @@ fn names(w: &SettingsWindow) -> Vec<String> {
 }
 
 #[test]
-fn applying_a_rename_keeps_comments_order_and_unknown_keys() {
+fn a_committed_rename_is_written_once_keeping_comments_order_and_unknown_keys() {
     let mut w = window(DOC);
     let id = row(&w, "media");
-    rename(&mut w, id, "movies");
-    assert!(w.view().dirty);
-    w.send(Ev::Apply);
+    type_name(&mut w, id, "movies");
+    assert!(w.drain_commands().is_empty(), "typing writes nothing");
+    w.send(Ev::FieldCommitted {
+        field: FieldId::DatabaseName(id),
+    });
     let text = written(&mut w);
 
     let expected = pdoc().replace("databases.media", "databases.movies");
     assert_eq!(text, expected);
     assert!(Config::parse(&text).unwrap().database("movies").is_some());
-    assert!(!w.view().dirty);
+    // leaving the field again changes nothing
+    w.send(Ev::FieldCommitted {
+        field: FieldId::DatabaseName(id),
+    });
+    assert!(w.drain_commands().is_empty());
 }
 
 #[test]
-fn a_duplicate_name_is_a_field_error_and_disables_apply() {
+fn a_duplicate_name_is_a_field_error_and_is_not_written() {
     let mut w = window(DOC);
     let id = row(&w, "media");
     rename(&mut w, id, "docs");
     let view = w.view();
     let media = &view.databases[0];
+    assert_eq!(media.name, "docs", "the typed name stays");
     let error = media.error.as_ref().expect("field error");
     assert_eq!(error.id, "settings-error-duplicate-database-name");
     assert_eq!(error.args, [("name", MessageArg::Text("docs".into()))]);
-    assert!(!view.apply_enabled);
-    w.send(Ev::Apply);
     assert!(w.drain_commands().is_empty());
 }
 
 #[test]
-fn cancel_restores_the_last_applied_names_and_writes_nothing() {
+fn an_invalid_name_does_not_hold_back_a_valid_one_elsewhere() {
     let mut w = window(DOC);
-    let id = row(&w, "media");
-    rename(&mut w, id, "movies");
-    w.send(Ev::Apply);
-    w.drain_commands();
-    let id = row(&w, "movies");
-    rename(&mut w, id, "films");
-    w.send(Ev::Cancel);
-    // the later write carries the renames too: nothing is taken back
-    assert!(names(&w).contains(&"movies".to_string()));
-    assert!(!w.view().dirty);
-    assert_eq!(w.view().config_write_error, None);
-    assert!(!w.view().dirty);
+    let (media, docs) = (row(&w, "media"), row(&w, "docs"));
+    rename(&mut w, media, "bad name");
     assert!(w.drain_commands().is_empty());
+    rename(&mut w, docs, "notes");
+    let text = written(&mut w);
+    assert!(text.contains("[databases.notes]"));
+    assert!(
+        text.contains("[databases.media]"),
+        "the invalid one is not written"
+    );
+    assert!(!text.contains("bad name"));
+    let view = w.view();
+    assert_eq!(view.databases[0].name, "bad name");
+    assert!(view.databases[0].error.is_some());
+    assert!(view.databases[1].error.is_none());
+}
+
+#[test]
+fn text_still_being_typed_is_not_written_by_another_commit() {
+    let mut w = window(DOC);
+    let (media, docs) = (row(&w, "media"), row(&w, "docs"));
+    type_name(&mut w, media, "movies");
+    rename(&mut w, docs, "notes");
+    let text = written(&mut w);
+    assert!(text.contains("[databases.media]") && text.contains("[databases.notes]"));
+    assert_eq!(w.view().databases[0].name, "movies");
+    w.send(Ev::FieldCommitted {
+        field: FieldId::DatabaseName(media),
+    });
+    assert!(written(&mut w).contains("[databases.movies]"));
 }
 
 #[test]
@@ -123,7 +154,7 @@ fn validation_reports_what_the_config_module_reports() {
     };
     assert_eq!(error.id, "settings-error-database-name-invalid");
     assert_eq!(error.args, [("problem", MessageArg::Text(problem))]);
-    assert!(!view.apply_enabled);
+    assert!(w.drain_commands().is_empty());
 }
 
 #[test]
@@ -132,8 +163,6 @@ fn renames_can_swap_names() {
     let (media, docs) = (row(&w, "media"), row(&w, "docs"));
     rename(&mut w, media, "docs");
     rename(&mut w, docs, "media");
-    assert!(w.view().apply_enabled);
-    w.send(Ev::Apply);
     let text = written(&mut w);
     let c = Config::parse(&text).unwrap();
     assert_eq!(
@@ -184,7 +213,6 @@ fn renaming_works_when_databases_is_an_inline_table() {
     let mut w = window(doc);
     let id = row(&w, "media");
     rename(&mut w, id, "movies");
-    w.send(Ev::Apply);
     let text = written(&mut w);
     let config = Config::parse(&text).unwrap();
     assert_eq!(
@@ -759,10 +787,10 @@ fn servers_can_be_added_to_an_inline_servers_table() {
 }
 
 #[test]
-fn signing_in_leaves_unapplied_database_edits_unapplied() {
+fn signing_in_leaves_a_name_still_being_typed_unwritten() {
     let mut w = connected(true);
     let id = row(&w, "media");
-    rename(&mut w, id, "movies");
+    type_name(&mut w, id, "movies");
     sign_in_to(&mut w, "https://other.example", "pw");
     w.drain_commands();
     w.send(Ev::SignInSucceeded {
@@ -774,10 +802,11 @@ fn signing_in_leaves_unapplied_database_edits_unapplied() {
     let text = config_text(&w.drain_commands());
     assert!(text.contains("databases.media") && !text.contains("movies"));
     let view = w.view();
-    assert!(view.dirty);
     assert_eq!(view.databases[0].name, "movies");
 
-    w.send(Ev::Apply);
+    w.send(Ev::FieldCommitted {
+        field: FieldId::DatabaseName(id),
+    });
     let text = config_text(&w.drain_commands());
     assert!(text.contains("databases.movies"));
     assert_eq!(Config::parse(&text).unwrap().servers().len(), 2);
@@ -1043,11 +1072,10 @@ fn write_id(cmds: &[Cmd]) -> u64 {
 }
 
 #[test]
-fn a_failed_apply_shows_an_error_and_keeps_the_edits_unapplied() {
+fn a_failed_write_shows_an_error_and_keeps_the_edit_for_another_try() {
     let mut w = window(DOC);
     let id = row(&w, "media");
     rename(&mut w, id, "movies");
-    w.send(Ev::Apply);
     let write = write_id(&w.drain_commands());
     w.send(Ev::ConfigWriteFailed { id: write });
     let view = w.view();
@@ -1055,15 +1083,18 @@ fn a_failed_apply_shows_an_error_and_keeps_the_edits_unapplied() {
         view.config_write_error.map(|m| m.id),
         Some("settings-error-config-write-failed")
     );
-    assert!(view.dirty && view.apply_enabled, "Apply can be retried");
-    w.send(Ev::Apply);
+    assert_eq!(view.databases[0].name, "movies", "the value stays");
+    // leaving the field again, with the same text, tries again
+    w.send(Ev::FieldCommitted {
+        field: FieldId::DatabaseName(id),
+    });
     let cmds = w.drain_commands();
     assert!(config_text(&cmds).contains("movies"));
     w.send(Ev::ConfigWritten {
         id: write_id(&cmds),
     });
     assert_eq!(w.view().config_write_error, None);
-    assert!(!w.view().apply_enabled);
+    assert_eq!(names(&w), ["movies", "docs"]);
 }
 
 #[test]
@@ -1078,8 +1109,10 @@ fn a_failed_write_after_signing_in_keeps_the_server_and_offers_a_retry() {
         v.servers[0].signed_in,
         "the token is stored, so the Server stays"
     );
-    assert!(v.config_write_error.is_some() && v.apply_enabled);
-    w.send(Ev::Apply);
+    assert!(v.config_write_error.is_some());
+    // the next save carries the Server too
+    let id = row(&w, "media");
+    rename(&mut w, id, "movies");
     let text = config_text(&w.drain_commands());
     assert!(text.contains("token_id = 7"));
 }
@@ -1096,8 +1129,8 @@ fn a_failed_write_after_signing_out_keeps_the_server_signed_out() {
     let write = write_id(&w.drain_commands());
     w.send(Ev::ConfigWriteFailed { id: write });
     assert!(!w.view().servers[0].signed_in);
-    assert!(w.view().apply_enabled);
-    w.send(Ev::Apply);
+    let id = row(&w, "media");
+    rename(&mut w, id, "movies");
     let text = config_text(&w.drain_commands());
     assert!(!text.contains("token_id"));
 }
@@ -1117,7 +1150,8 @@ fn a_failed_write_after_removing_keeps_the_server_removed() {
     let write = write_id(&w.drain_commands());
     w.send(Ev::ConfigWriteFailed { id: write });
     assert!(w.view().servers.is_empty());
-    w.send(Ev::Apply);
+    let id = row(&w, "media");
+    rename(&mut w, id, "movies");
     let text = config_text(&w.drain_commands());
     assert!(Config::parse(&text).unwrap().servers().is_empty());
 }
@@ -1130,17 +1164,17 @@ fn a_failed_write_after_signing_in_again_keeps_the_new_token() {
     let write = write_id(&w.drain_commands());
     w.send(Ev::ConfigWriteFailed { id: write });
     assert!(w.view().servers[0].signed_in);
-    w.send(Ev::Apply);
+    let id = row(&w, "media");
+    rename(&mut w, id, "movies");
     assert!(config_text(&w.drain_commands()).contains("token_id = 8"));
 }
 
 #[test]
 fn only_the_failure_of_the_latest_pending_write_is_acted_on() {
-    // an Apply, then a Server write that includes its renames
+    // a rename, then a Server write that includes it
     let mut w = connected(true);
     let id = row(&w, "media");
     rename(&mut w, id, "movies");
-    w.send(Ev::Apply);
     let first = write_id(&w.drain_commands());
     w.send(Ev::SignOutRequested { url: URL.into() });
     w.send(Ev::TokenRevoked {
@@ -1153,7 +1187,6 @@ fn only_the_failure_of_the_latest_pending_write_is_acted_on() {
     w.send(Ev::ConfigWriteFailed { id: first });
     // the later write carries the renames too: nothing is taken back
     assert!(names(&w).contains(&"movies".to_string()));
-    assert!(!w.view().dirty);
     assert_eq!(w.view().config_write_error, None);
     w.send(Ev::ConfigWritten { id: second });
     assert_eq!(w.view().config_write_error, None);
@@ -1217,46 +1250,24 @@ fn closing_a_clean_window_closes_it_at_once() {
     let mut w = window(DOC);
     w.send(Ev::CloseRequested);
     assert_eq!(w.drain_commands(), [Cmd::CloseWindow]);
-    assert!(!w.view().pending_close_confirmation);
 }
 
 #[test]
-fn closing_with_unapplied_changes_asks_and_confirming_discards() {
+fn closing_writes_what_is_valid_and_drops_what_is_not() {
     let mut w = window(DOC);
-    let id = row(&w, "media");
-    rename(&mut w, id, "movies");
+    let (media, docs) = (row(&w, "media"), row(&w, "docs"));
+    type_name(&mut w, media, "movies");
+    type_name(&mut w, docs, "bad name");
     w.send(Ev::CloseRequested);
-    assert!(w.view().pending_close_confirmation);
-    assert!(w.drain_commands().is_empty());
-
-    w.send(Ev::CloseConfirmed);
+    let cmds = w.drain_commands();
+    assert_eq!(cmds.len(), 1, "{cmds:?}");
+    let text = config_text(&cmds);
+    assert!(text.contains("[databases.movies]") && text.contains("[databases.docs]"));
+    let Cmd::WriteConfig { id, .. } = &cmds[0] else {
+        panic!()
+    };
+    w.send(Ev::ConfigWritten { id: *id });
     assert_eq!(w.drain_commands(), [Cmd::CloseWindow]);
-    let view = w.view();
-    assert!(!view.pending_close_confirmation);
-    assert!(!view.dirty);
-    assert_eq!(names(&w), ["media", "docs"]);
-}
-
-#[test]
-fn the_close_confirmation_can_be_backed_out_of() {
-    let mut w = window(DOC);
-    let id = row(&w, "media");
-    rename(&mut w, id, "movies");
-    w.send(Ev::CloseRequested);
-    w.send(Ev::CloseCancelled);
-    assert!(!w.view().pending_close_confirmation);
-    assert!(w.view().dirty);
-    assert!(w.drain_commands().is_empty());
-}
-
-#[test]
-fn close_answers_without_a_pending_close_are_ignored() {
-    let mut w = window(DOC);
-    let id = row(&w, "media");
-    rename(&mut w, id, "movies");
-    w.send(Ev::CloseConfirmed);
-    assert!(w.drain_commands().is_empty());
-    assert!(w.view().dirty);
 }
 
 #[test]
@@ -1267,19 +1278,16 @@ fn a_reload_while_clean_updates_the_view_silently() {
     w.send(Ev::ConfigReloaded {
         text: pdoc().replace("databases.docs", "databases.notes"),
     });
-    let view = w.view();
-    assert!(!view.pending_external_change);
-    assert!(!view.dirty);
     assert_eq!(names(&w), ["media", "notes"]);
     // a Database that kept its name keeps its row
     assert_eq!(row(&w, "media"), media);
-    assert_ne!(row(&w, "notes"), docs);
+    // renamed outside with the same Roots: the same row
+    assert_eq!(row(&w, "notes"), docs);
     assert!(w.drain_commands().is_empty());
 
-    // the new document is the one later Applies edit
+    // the new document is the one later saves edit
     let id = row(&w, "media");
     rename(&mut w, id, "movies");
-    w.send(Ev::Apply);
     assert!(written(&mut w).contains("[databases.notes]"));
 }
 
@@ -1298,96 +1306,118 @@ fn a_reload_of_what_was_just_written_is_not_an_external_change() {
     let mut w = window(DOC);
     let id = row(&w, "media");
     rename(&mut w, id, "movies");
-    w.send(Ev::Apply);
     let text = written(&mut w);
     let id = row(&w, "docs");
-    rename(&mut w, id, "notes");
+    type_name(&mut w, id, "notes");
     w.send(Ev::ConfigReloaded { text });
-    assert!(!w.view().pending_external_change);
-    assert!(w.view().dirty);
+    assert_eq!(w.view().databases[1].name, "notes", "the typing stays");
+    assert_eq!(w.view().databases[1].name_conflict, None);
 }
 
 #[test]
-fn a_reload_while_dirty_asks_and_reloading_discards_the_edits() {
+fn an_outside_change_leaves_what_is_typed_elsewhere_alone() {
     let mut w = window(DOC);
     let id = row(&w, "media");
-    rename(&mut w, id, "movies");
+    type_name(&mut w, id, "movies");
     w.send(Ev::ConfigReloaded {
         text: edited_on_disk(),
     });
-    assert!(w.view().pending_external_change);
-    assert_eq!(names(&w), ["movies", "docs"]);
-    assert!(w.drain_commands().is_empty());
-
-    w.send(Ev::ExternalChangeReload);
     let view = w.view();
-    assert!(!view.pending_external_change);
-    assert!(!view.dirty);
-    assert_eq!(names(&w), ["media", "docs"]);
-    // the reloaded document is what Apply starts from
-    let id = row(&w, "media");
-    rename(&mut w, id, "movies");
-    w.send(Ev::Apply);
-    assert!(written(&mut w).contains("future_key = \"changed\""));
-}
-
-#[test]
-fn overwriting_keeps_the_edits_and_the_next_apply_writes_them() {
-    let mut w = window(DOC);
-    let id = row(&w, "media");
-    rename(&mut w, id, "movies");
-    w.send(Ev::ConfigReloaded {
-        text: edited_on_disk(),
-    });
-    w.send(Ev::ExternalChangeOverwrite);
-    assert!(!w.view().pending_external_change);
-    assert!(w.view().dirty);
+    assert_eq!(view.databases[0].name, "movies");
+    assert_eq!(view.databases[0].name_conflict, None);
     assert!(w.drain_commands().is_empty());
-    w.send(Ev::Apply);
+    // saving it writes the file's other change too
+    w.send(Ev::FieldCommitted {
+        field: FieldId::DatabaseName(id),
+    });
     let text = written(&mut w);
     assert!(text.contains("[databases.movies]"));
-    assert!(text.contains("future_key = \"kept\""));
+    assert!(text.contains("future_key = \"changed\""));
+}
+
+/// The file renames `media` to `films` while `movies` is typed into its name.
+fn name_in_conflict() -> (SettingsWindow, DatabaseRowId) {
+    let mut w = window(DOC);
+    let id = row(&w, "media");
+    type_name(&mut w, id, "movies");
+    w.send(Ev::ConfigReloaded {
+        text: pdoc().replace("databases.media", "databases.films"),
+    });
+    (w, id)
 }
 
 #[test]
-fn a_newer_external_change_replaces_the_pending_one() {
-    let mut w = window(DOC);
-    let id = row(&w, "media");
-    rename(&mut w, id, "movies");
-    w.send(Ev::ConfigReloaded {
-        text: edited_on_disk(),
+fn an_outside_change_to_the_field_being_edited_marks_it() {
+    let (mut w, id) = name_in_conflict();
+    let view = w.view();
+    assert_eq!(view.databases[0].id, id, "the row stays");
+    assert_eq!(view.databases[0].name, "movies");
+    assert_eq!(view.databases[0].name_conflict.as_deref(), Some("films"));
+    assert_eq!(view.databases[1].name_conflict, None);
+    // leaving the field does not overwrite the file's value
+    w.send(Ev::FieldCommitted {
+        field: FieldId::DatabaseName(id),
     });
-    w.send(Ev::ConfigReloaded {
-        text: pdoc().replace("kept", "newest"),
-    });
-    w.send(Ev::ExternalChangeReload);
-    let id = row(&w, "media");
-    rename(&mut w, id, "movies");
-    w.send(Ev::Apply);
-    assert!(written(&mut w).contains("newest"));
+    assert!(w.drain_commands().is_empty());
+    assert!(w.view().databases[0].name_conflict.is_some());
 }
 
 #[test]
-fn cancelling_applies_a_pending_external_change() {
-    let mut w = window(DOC);
-    let id = row(&w, "media");
-    rename(&mut w, id, "movies");
-    w.send(Ev::ConfigReloaded {
-        text: pdoc().replace("databases.docs", "databases.notes"),
+fn a_conflict_can_be_settled_with_the_files_value() {
+    let (mut w, id) = name_in_conflict();
+    w.send(Ev::FieldFileValueUsed {
+        field: FieldId::DatabaseName(id),
     });
-    w.send(Ev::Cancel);
-    assert!(!w.view().pending_external_change);
-    assert_eq!(names(&w), ["media", "notes"]);
+    let view = w.view();
+    assert_eq!(view.databases[0].name, "films");
+    assert_eq!(view.databases[0].name_conflict, None);
+    assert!(w.drain_commands().is_empty());
 }
 
 #[test]
-fn external_answers_without_a_pending_change_are_ignored() {
+fn a_conflict_can_be_settled_keeping_mine() {
+    let (mut w, id) = name_in_conflict();
+    w.send(Ev::FieldMineKept {
+        field: FieldId::DatabaseName(id),
+    });
+    let text = written(&mut w);
+    assert!(text.contains("[databases.movies]") && !text.contains("films"));
+    let view = w.view();
+    assert_eq!(view.databases[0].name, "movies");
+    assert_eq!(view.databases[0].name_conflict, None);
+}
+
+#[test]
+fn keeping_mine_that_is_invalid_writes_nothing_and_shows_the_error() {
     let mut w = window(DOC);
     let id = row(&w, "media");
-    rename(&mut w, id, "movies");
-    w.send(Ev::ExternalChangeReload);
-    w.send(Ev::ExternalChangeOverwrite);
-    assert_eq!(names(&w), ["movies", "docs"]);
+    type_name(&mut w, id, "bad name");
+    w.send(Ev::ConfigReloaded {
+        text: pdoc().replace("databases.media", "databases.films"),
+    });
+    w.send(Ev::FieldMineKept {
+        field: FieldId::DatabaseName(id),
+    });
+    assert!(w.drain_commands().is_empty());
+    let view = w.view();
+    assert_eq!(view.databases[0].name, "bad name");
+    assert!(view.databases[0].error.is_some());
+}
+
+#[test]
+fn a_database_removed_outside_while_edited_is_dropped_with_its_edit() {
+    let mut w = window(DOC);
+    let id = row(&w, "docs");
+    type_name(&mut w, id, "notes");
+    let without_docs = pdoc().split("[databases.docs]").next().unwrap().to_string();
+    w.send(Ev::ConfigReloaded { text: without_docs });
+    assert_eq!(names(&w), ["media"]);
+    assert!(w.drain_commands().is_empty());
+    // a late commit of the gone field does nothing
+    w.send(Ev::FieldCommitted {
+        field: FieldId::DatabaseName(id),
+    });
+    assert!(w.drain_commands().is_empty());
 }
 
 #[test]
@@ -1401,7 +1431,6 @@ fn a_reload_that_is_not_valid_toml_is_reported_and_changes_nothing() {
         view.external_config_error.as_ref().unwrap().id,
         "settings-error-external-config-invalid"
     );
-    assert!(!view.pending_external_change);
     assert_eq!(names(&w), ["media", "docs"]);
     // a good reload clears the report
     w.send(Ev::ConfigReloaded {
@@ -1446,63 +1475,80 @@ fn without_a_config_path_there_is_nothing_to_open() {
     assert!(w.drain_commands().is_empty());
 }
 
-/// Two Applies in flight; returns the model, text A and text B.
-fn two_applies() -> (SettingsWindow, String, String) {
+/// Two renames written, both still in flight; returns the model, text A and text B.
+fn two_writes() -> (SettingsWindow, String, String) {
     let mut w = window(DOC);
     let id = row(&w, "media");
     rename(&mut w, id, "movies");
-    w.send(Ev::Apply);
     let a = written(&mut w);
     let id = row(&w, "docs");
     rename(&mut w, id, "notes");
-    w.send(Ev::Apply);
     let b = written(&mut w);
     (w, a, b)
 }
 
 #[test]
 fn the_echo_of_an_older_write_in_flight_is_not_an_external_change() {
-    let (mut w, a, _) = two_applies();
+    let (mut w, a, _) = two_writes();
     w.send(Ev::ConfigReloaded { text: a.clone() });
-    assert!(!w.view().pending_external_change);
     assert_eq!(names(&w), ["movies", "notes"]);
 
-    // dirty as well
+    // while something else is typed
     let id = row(&w, "movies");
-    rename(&mut w, id, "films");
+    type_name(&mut w, id, "films");
     w.send(Ev::ConfigReloaded { text: a });
-    assert!(!w.view().pending_external_change);
     assert_eq!(names(&w), ["films", "notes"]);
+    assert_eq!(w.view().databases[0].name_conflict, None);
 }
 
 #[test]
-fn applying_overwrites_a_pending_external_change() {
+fn an_older_write_failing_after_a_newer_one_succeeded_loses_nothing() {
     let mut w = window(DOC);
     let id = row(&w, "media");
     rename(&mut w, id, "movies");
-    w.send(Ev::ConfigReloaded {
-        text: edited_on_disk(),
-    });
-    assert!(w.view().pending_external_change);
-    w.send(Ev::Apply);
-    assert!(!w.view().pending_external_change);
-    assert!(written(&mut w).contains("future_key = \"kept\""));
+    let first = write_id(&w.drain_commands());
+    let id = row(&w, "docs");
+    rename(&mut w, id, "notes");
+    let second = write_id(&w.drain_commands());
+    w.send(Ev::ConfigWritten { id: second });
+    w.send(Ev::ConfigWriteFailed { id: first });
+    assert_eq!(names(&w), ["movies", "notes"]);
+    assert_eq!(w.view().config_write_error, None);
 }
 
 #[test]
-fn closing_for_good_drops_a_pending_external_change_and_report() {
+fn two_writes_failing_keep_both_edits_and_the_next_commit_writes_both() {
     let mut w = window(DOC);
     let id = row(&w, "media");
     rename(&mut w, id, "movies");
-    w.send(Ev::ConfigReloaded {
-        text: edited_on_disk(),
+    let first = write_id(&w.drain_commands());
+    let docs = row(&w, "docs");
+    rename(&mut w, docs, "notes");
+    let second = write_id(&w.drain_commands());
+    w.send(Ev::ConfigWriteFailed { id: first });
+    w.send(Ev::ConfigWriteFailed { id: second });
+    assert_eq!(names(&w), ["movies", "notes"]);
+    assert!(w.view().config_write_error.is_some());
+    w.send(Ev::FieldCommitted {
+        field: FieldId::DatabaseName(docs),
     });
-    w.send(Ev::ConfigReloaded { text: "[x".into() });
-    w.send(Ev::CloseRequested);
-    w.send(Ev::CloseConfirmed);
-    let view = w.view();
-    assert!(!view.pending_external_change);
-    assert_eq!(view.external_config_error, None);
+    let text = written(&mut w);
+    assert!(text.contains("[databases.movies]") && text.contains("[databases.notes]"));
+}
+
+#[test]
+fn the_first_write_failing_and_the_second_succeeding_is_not_an_error() {
+    let mut w = window(DOC);
+    let id = row(&w, "media");
+    rename(&mut w, id, "movies");
+    let first = write_id(&w.drain_commands());
+    let docs = row(&w, "docs");
+    rename(&mut w, docs, "notes");
+    let second = write_id(&w.drain_commands());
+    w.send(Ev::ConfigWriteFailed { id: first });
+    w.send(Ev::ConfigWritten { id: second });
+    assert_eq!(w.view().config_write_error, None);
+    assert_eq!(names(&w), ["movies", "notes"]);
 }
 
 #[test]
@@ -1510,20 +1556,14 @@ fn a_reload_makes_a_failing_write_in_flight_stop_restoring_its_snapshot() {
     let mut w = window(DOC);
     let id = row(&w, "media");
     rename(&mut w, id, "movies");
-    w.send(Ev::Apply);
-    let id = match w.drain_commands().as_slice() {
-        [Cmd::WriteConfig { id, .. }] => *id,
-        other => panic!("{other:?}"),
-    };
+    let id = write_id(&w.drain_commands());
     w.send(Ev::ConfigReloaded {
         text: edited_on_disk(),
     });
     w.send(Ev::ConfigWriteFailed { id });
     // the file's content stays; the old snapshot is not restored
     assert_eq!(names(&w), ["media", "docs"]);
-    w.send(Ev::Apply);
-    let text = written(&mut w);
-    assert!(text.contains("future_key = \"changed\""));
+    assert!(w.drain_commands().is_empty());
 }
 
 #[test]

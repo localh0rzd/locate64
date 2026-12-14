@@ -10,7 +10,7 @@ use locate64_gui::settings_access_rows::{AccessAct, AccessKind, AccessLine, Acce
 use locate64_gui::settings_admin_rows::{Act, AdminKind, AdminLine, AdminRef, AdminRow};
 use locate64_gui::settings_credentials_rows::{CredAct, CredRef, CredRow, CredentialsUi};
 use locate64_gui::settings_prompt::{
-    Answer, Outcome, Prompt, PromptKey, RowFocus, Sources, asked_by, external_gate, outcome, pick,
+    Answer, Outcome, Prompt, PromptKey, RowFocus, Sources, asked_by, outcome, pick,
 };
 use locate64_gui::settings_sync_rows::DeletionPrompt;
 use locate64_gui::settings_users_rows::{UserAct, UserRef, UserRow, UsersUi};
@@ -82,7 +82,6 @@ fn shown(w: &SettingsWindow, users: &mut UsersUi, creds: &mut CredentialsUi) -> 
         access: &[],
         users: &users,
         creds: &creds,
-        postponed: false,
     })
 }
 
@@ -97,7 +96,6 @@ fn bare(view: &ViewState) -> Sources<'_> {
         access: &[],
         users: &[],
         creds: &[],
-        postponed: false,
     }
 }
 
@@ -145,18 +143,6 @@ fn removing_a_database_names_the_database_and_offers_its_index() {
         Some("Remove Database and Delete its Index")
     );
     assert!(p.text.contains("media"));
-}
-
-#[test]
-fn closing_with_unapplied_changes_keeps_editing_on_cancel() {
-    let mut w = window();
-    w.send(Ev::AddDatabase);
-    w.send(Ev::CloseRequested);
-    let (mut u, mut c) = nothing_pending();
-    let p = shown(&w, &mut u, &mut c).unwrap();
-    assert_eq!(p.key, PromptKey::Close);
-    assert_eq!(p.action, "Discard Changes");
-    assert_eq!(p.cancel, "Keep Editing");
 }
 
 #[test]
@@ -244,82 +230,6 @@ fn revoking_a_token_and_ending_a_session_name_their_action() {
     };
     c.act(&session, CredAct::Remove, &w.view());
     assert_eq!(shown(&w, &mut u, &mut c).unwrap().action, "End Session");
-}
-
-fn changed_outside() -> SettingsWindow {
-    let mut w = window();
-    w.send(Ev::AddDatabase);
-    w.send(Ev::ConfigReloaded {
-        text: format!("{DOC}\n# edited elsewhere\n"),
-    });
-    w
-}
-
-#[test]
-fn an_external_change_with_edits_offers_the_files_version_or_my_edits_or_neither() {
-    let w = changed_outside();
-    let p = pick(&bare(&w.view())).unwrap();
-    assert_eq!(p.key, PromptKey::ExternalChange);
-    assert_eq!(p.action, "Use the File's Version");
-    assert_eq!(p.alt.as_deref(), Some("Keep My Edits"));
-    assert_eq!(p.cancel, "Cancel");
-    assert!(p.text.contains("next Apply"));
-}
-
-#[test]
-fn a_postponed_external_change_is_not_asked_while_it_stays_pending() {
-    let w = changed_outside();
-    let view = w.view();
-    assert!(view.pending_external_change);
-    let src = Sources {
-        postponed: true,
-        ..bare(&view)
-    };
-    assert_eq!(pick(&src), None);
-}
-
-#[test]
-fn cancel_decides_nothing_and_the_two_choices_are_reload_and_overwrite() {
-    use PromptKey::ExternalChange as K;
-    assert_eq!(
-        outcome(&K, Answer::Action),
-        Outcome::Event(Ev::ExternalChangeReload)
-    );
-    assert_eq!(
-        outcome(&K, Answer::Alt),
-        Outcome::Event(Ev::ExternalChangeOverwrite)
-    );
-    assert_eq!(outcome(&K, Answer::Cancel), Outcome::PostponeExternalChange);
-}
-
-#[test]
-fn apply_while_postponed_asks_again_and_sends_nothing() {
-    let gate = external_gate(true, true, &Ev::Apply);
-    assert!(!gate.send);
-    assert!(!gate.postponed);
-    // not postponed: Apply goes through
-    assert!(external_gate(false, true, &Ev::Apply).send);
-}
-
-#[test]
-fn a_further_outside_change_asks_again() {
-    let gate = external_gate(true, true, &Ev::ConfigReloaded { text: "x".into() });
-    assert!(gate.send);
-    assert!(!gate.postponed);
-}
-
-#[test]
-fn other_events_keep_it_postponed_until_nothing_is_pending() {
-    let gate = external_gate(true, true, &Ev::AddDatabase);
-    assert_eq!(
-        gate,
-        locate64_gui::settings_prompt::Gate {
-            postponed: true,
-            send: true
-        }
-    );
-    let gate = external_gate(true, false, &Ev::AddDatabase);
-    assert!(!gate.postponed && gate.send);
 }
 
 #[test]
@@ -549,14 +459,6 @@ fn every_key_maps_its_answers_to_the_old_event_or_row_action() {
     use PromptKey as K;
     // The destructive button acts, Cancel keeps.
     assert_eq!(
-        outcome(&K::Close, Answer::Action),
-        Outcome::Event(Ev::CloseConfirmed)
-    );
-    assert_eq!(
-        outcome(&K::Close, Answer::Cancel),
-        Outcome::Event(Ev::CloseCancelled)
-    );
-    assert_eq!(
         outcome(&K::Certificate, Answer::Action),
         Outcome::Certificate { trust: true }
     );
@@ -687,7 +589,6 @@ fn asker(w: &SettingsWindow, users: &mut UsersUi, creds: &mut CredentialsUi) -> 
     let src = Sources {
         users: &users,
         creds: &creds,
-        postponed: false,
         ..bare(&view)
     };
     asked_by(&pick(&src)?.key, &src)
@@ -777,11 +678,7 @@ fn a_credential_question_comes_back_to_its_own_line() {
 
 #[test]
 fn questions_of_no_row_give_the_keyboard_to_nobody_in_particular() {
-    let mut w = window();
-    w.send(Ev::AddDatabase);
-    w.send(Ev::CloseRequested);
     let (mut u, mut c) = nothing_pending();
-    assert_eq!(asker(&w, &mut u, &mut c), None);
     // the History's button is the one control of its question
     let mut w = window();
     w.send(Ev::HistoryClearRequested);

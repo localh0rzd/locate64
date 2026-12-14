@@ -3,7 +3,7 @@
 //!
 //! Natively the rules live in the config file, as `[[servers."<url>".remap]]`
 //! tables with `from` and `to`, and an edit is written at once (as Server
-//! changes are), not on Apply. On the web they live in the browser: an edit
+//! changes are), like every other change. On the web they live in the browser: an edit
 //! emits [`SettingsWindowCommand::StoreRemapRules`] and the config is never
 //! touched; the host answers the section opening with `RemapRulesLoaded`.
 //!

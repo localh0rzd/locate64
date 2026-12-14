@@ -15,11 +15,11 @@ use locate64_core::settings_window::{
     self as model, ExcludePreset, Platform, Secret, SettingsCategory, SettingsSection as Sec,
     SettingsWindowCommand, SettingsWindowEvent as Ev,
 };
-use locate64_gui::config_watch::{ConfigPoller, watch};
+use locate64_gui::config_watch::{ConfigPoller, watch_seen};
 use locate64_gui::desktop::{DesktopPlatform, NativePlatform, native_locale};
 use locate64_gui::format::{connection_text, message_text, server_title, sign_in_button_text};
 use locate64_gui::history::{HistoryFile, clear_history};
-use locate64_gui::rows::{strings, sync_model, sync_rows};
+use locate64_gui::rows::{strings, sync_keyed_rows, sync_model, sync_rows};
 use locate64_gui::secrets::SecretStore;
 use locate64_gui::server::HttpTransport;
 use locate64_gui::settings::{NativeFolderDialog, SettingsHost, device_name, read_config_text};
@@ -37,7 +37,7 @@ use locate64_gui::settings_prefs_rows::{
     sso_waiting_text, theme_chosen, theme_labels,
 };
 use locate64_gui::settings_prompt::{
-    Answer, Outcome, Prompt, PromptKey, RowFocus, Sources, asked_by, external_gate, outcome, pick,
+    Answer, Outcome, Prompt, PromptKey, RowFocus, Sources, asked_by, outcome, pick,
 };
 use locate64_gui::settings_rows::{
     Line, LineKind, RowRef, UpdateBlock, confirmed_stop, lines, stop_step,
@@ -132,8 +132,6 @@ struct Open {
     prompt_asker: Option<RowFocus>,
     /// An answer ended the prompt (rather than the state moving on under it).
     prompt_answered: bool,
-    /// The external config change question was answered with Cancel (see `external_gate`).
-    external_postponed: bool,
     /// One more each time a prompt is shown anew; the dialogs reset their focus on it.
     prompt_serial: i32,
     /// What its buttons act on while it is shown.
@@ -195,11 +193,27 @@ enum Job {
         token_id: i64,
         token: Secret,
     },
+    /// Answers once every job before it is done.
+    Flush { done: Sender<()> },
+}
+
+static WORKER: OnceLock<Sender<Job>> = OnceLock::new();
+
+/// Waits, for at most `limit`, until the config writes and Index deletions the
+/// Settings window queued have run, so leaving the program does not lose them.
+/// A job that takes longer (a Server that does not answer) is not waited for.
+pub fn finish_queued_work(limit: Duration) {
+    let Some(tx) = WORKER.get() else {
+        return;
+    };
+    let (done, wait) = channel();
+    if tx.send(Job::Flush { done }).is_ok() {
+        let _ = wait.recv_timeout(limit);
+    }
 }
 
 /// One worker runs every job in order, so commands never race.
 fn worker() -> &'static Sender<Job> {
-    static WORKER: OnceLock<Sender<Job>> = OnceLock::new();
     WORKER.get_or_init(|| {
         let (tx, rx) = channel::<Job>();
         std::thread::spawn(move || {
@@ -226,6 +240,9 @@ fn worker() -> &'static Sender<Job> {
                         token_id,
                         token,
                     } => host.discard_token(&url, token_id, &token),
+                    Job::Flush { done } => {
+                        let _ = done.send(());
+                    }
                 }
             }
         });
@@ -386,8 +403,8 @@ pub fn open(env: &Environment) {
         Err(e) => return refuse(e.to_string()),
     };
     wire_prompt_dialogs(&prompt_dialog, &choice_dialog);
-    // The model decides whether closing needs a confirmation; it answers with
-    // `CloseWindow`, which hides the window.
+    // The model saves what is valid and answers with `CloseWindow`, which
+    // hides the window.
     ui.window().on_close_requested(|| {
         if OPEN.with(|o| o.borrow().is_some()) {
             dispatch(Some(Ev::CloseRequested));
@@ -439,7 +456,6 @@ pub fn open(env: &Environment) {
             pending_root: None,
             prompt_asker: None,
             prompt_answered: false,
-            external_postponed: false,
             prompt_serial: 0,
             cred_lines,
             sync_lines,
@@ -488,7 +504,7 @@ fn progress_tick(generation: u64) {
 /// Sends `ConfigReloaded` when the config file changes behind the window's back.
 fn watch_config(generation: u64, path: PathBuf, text: String) {
     std::thread::spawn(move || {
-        watch(
+        watch_seen(
             ConfigPoller::new(path, text),
             Duration::from_secs(1),
             move || CURRENT.load(Ordering::SeqCst) == generation,
@@ -504,6 +520,14 @@ fn watch_config(generation: u64, path: PathBuf, text: String) {
                             }
                         });
                         dispatch(Some(Ev::ConfigReloaded { text }));
+                    }
+                });
+            },
+            // the file is as the window knows it: its own older writes are history
+            move |text| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if CURRENT.load(Ordering::SeqCst) == generation {
+                        dispatch(Some(Ev::ConfigObserved { text }));
                     }
                 });
             },
@@ -558,6 +582,9 @@ fn close_window() {
 
 fn wire(ui: &SettingsWindow) {
     ui.on_line_edited(|i, value| line_event(i, |r| r.edited(value.into())));
+    ui.on_line_committed(|i| line_event(i, RowRef::committed));
+    ui.on_line_use_file_value(|i| line_event(i, RowRef::file_value_used));
+    ui.on_line_keep_mine(|i| line_event(i, RowRef::mine_kept));
     ui.on_browse(|i| line_event(i, RowRef::browse));
     ui.on_remove_root(ask_root_removal);
     ui.on_remove_exclude(|i| line_event(i, RowRef::exclude_removed));
@@ -726,8 +753,6 @@ fn wire(ui: &SettingsWindow) {
     ui.on_open_config(|| dispatch(Some(Ev::OpenConfigFileRequested)));
     ui.on_open_data_dir(|| dispatch(Some(Ev::OpenLocalDataDirRequested)));
     ui.on_prompt_raise(raise_prompt);
-    ui.on_apply(|| dispatch(Some(Ev::Apply)));
-    ui.on_cancel(|| dispatch(Some(Ev::Cancel)));
     ui.on_sign_in(|url, username, password| {
         dispatch(Some(Ev::SignInSubmitted {
             url: url.into(),
@@ -912,18 +937,10 @@ fn dispatch(event: Option<Ev>) {
         };
         let mut close = false;
         if let Some(event) = event {
-            let gate = external_gate(
-                open.external_postponed,
-                open.model.view().pending_external_change,
-                &event,
-            );
-            open.external_postponed = gate.postponed;
-            if gate.send {
-                open.admin.observe(&event);
-                open.users.observe(&event);
-                open.access.observe(&event);
-                open.model.send(event);
-            }
+            open.admin.observe(&event);
+            open.users.observe(&event);
+            open.access.observe(&event);
+            open.model.send(event);
         }
         let mut view = open.model.view();
         // the Admin section was shown: ask each administered Server for its Databases
@@ -1019,45 +1036,52 @@ fn render(open: &mut Open, view: &model::ViewState) {
     } else {
         Vec::new()
     };
-    sync_rows(
+    let old_keys: Vec<RowRef> = open.shown.iter().map(|(r, _)| *r).collect();
+    sync_keyed_rows(
         &open.lines,
+        &old_keys,
         shown
             .iter()
-            .map(|(_, l)| {
+            .map(|(r, l)| {
                 let update = update_props(l.update.as_ref());
-                SettingsLine {
-                    kind: match l.kind {
-                        LineKind::DatabaseName => UiKind::DatabaseName,
-                        LineKind::ScanPath => UiKind::ScanPath,
-                        LineKind::PublishedPath => UiKind::PublishedPath,
-                        LineKind::Exclude => UiKind::Exclude,
-                        LineKind::RootTools => UiKind::RootTools,
-                        LineKind::DatabaseTools => UiKind::DatabaseTools,
-                        LineKind::GlobalHeader => UiKind::GlobalHeader,
-                        LineKind::GlobalPattern => UiKind::GlobalPattern,
-                        LineKind::GlobalTools => UiKind::GlobalTools,
-                        LineKind::RootGlobal => UiKind::RootGlobal,
-                        LineKind::UpdateTools => UiKind::UpdateTools,
-                        LineKind::Transform => UiKind::Transform,
+                (
+                    *r,
+                    SettingsLine {
+                        kind: match l.kind {
+                            LineKind::DatabaseName => UiKind::DatabaseName,
+                            LineKind::ScanPath => UiKind::ScanPath,
+                            LineKind::PublishedPath => UiKind::PublishedPath,
+                            LineKind::Exclude => UiKind::Exclude,
+                            LineKind::RootTools => UiKind::RootTools,
+                            LineKind::DatabaseTools => UiKind::DatabaseTools,
+                            LineKind::GlobalHeader => UiKind::GlobalHeader,
+                            LineKind::GlobalPattern => UiKind::GlobalPattern,
+                            LineKind::GlobalTools => UiKind::GlobalTools,
+                            LineKind::RootGlobal => UiKind::RootGlobal,
+                            LineKind::UpdateTools => UiKind::UpdateTools,
+                            LineKind::Transform => UiKind::Transform,
+                        },
+                        text: l.text.clone().into(),
+                        error: l.error.clone().into(),
+                        note: l.note.clone().into(),
+                        conflicted: l.conflict.is_some(),
+                        conflict: l.conflict.clone().unwrap_or_default().into(),
+                        published_is_default: l.published_is_default,
+                        one_filesystem: l.one_filesystem,
+                        global_exclude: l.global_exclude,
+                        update_all_enabled: l.update_all_enabled,
+                        choice: l.choice as i32,
+                        choices: strings(l.choices.iter().map(String::as_str)),
+                        custom_id_shown: l.custom_id_shown,
+                        can_start: update.can_start,
+                        can_stop: update.can_stop,
+                        update_line: update.line,
+                        fields: update.fields,
+                        last: update.last,
+                        last_errors: update.last_errors,
+                        failure: update.failure,
                     },
-                    text: l.text.clone().into(),
-                    error: l.error.clone().into(),
-                    note: l.note.clone().into(),
-                    published_is_default: l.published_is_default,
-                    one_filesystem: l.one_filesystem,
-                    global_exclude: l.global_exclude,
-                    update_all_enabled: l.update_all_enabled,
-                    choice: l.choice as i32,
-                    choices: strings(l.choices.iter().map(String::as_str)),
-                    custom_id_shown: l.custom_id_shown,
-                    can_start: update.can_start,
-                    can_stop: update.can_stop,
-                    update_line: update.line,
-                    fields: update.fields,
-                    last: update.last,
-                    last_errors: update.last_errors,
-                    failure: update.failure,
-                }
+                )
             })
             .collect(),
     );
@@ -1199,7 +1223,6 @@ fn render(open: &mut Open, view: &model::ViewState) {
             .into(),
     );
     ui.set_config_error(text(&view.config_write_error));
-    ui.set_apply_enabled(view.apply_enabled);
     ui.set_sign_in_enabled(view.sign_in_enabled);
     ui.set_sign_in_label(sign_in_button_text(view.server_sign_in_pending).into());
     ui.set_sign_in_error(text(&view.server_sign_in_error));
@@ -1721,9 +1744,6 @@ pub fn open_add_folder(env: &Environment, server: String) {
 /// blocked only while a dialog really is up; when the last one goes the
 /// keyboard goes back to the control that asked.
 fn render_prompt(open: &mut Open, view: &model::ViewState) {
-    if !view.pending_external_change {
-        open.external_postponed = false;
-    }
     let src = Sources {
         view,
         stop: open.pending_stop.as_ref().map(|(_, name)| name.as_str()),
@@ -1733,7 +1753,6 @@ fn render_prompt(open: &mut Open, view: &model::ViewState) {
         access: &open.access_shown,
         users: &open.users_shown,
         creds: &open.cred_shown,
-        postponed: open.external_postponed && view.pending_external_change,
     };
     let prompt = pick(&src);
     let fresh = prompt.as_ref().map(|p| &p.key) != open.prompt_shown.as_ref().map(|p| &p.key);
@@ -1988,9 +2007,6 @@ fn prompt_answer(answer: Answer) {
             dispatch(event);
         }
         Outcome::RootRemoval { remove: false } => keep(&mut |open| open.pending_root = None),
-        Outcome::PostponeExternalChange => {
-            keep(&mut |open| open.external_postponed = true);
-        }
         Outcome::SyncDeletion { delete } => sync_answer(delete),
         Outcome::Admin(i, act) => admin_act(i as i32, act),
         Outcome::Access(i, act) => access_act(i as i32, act),

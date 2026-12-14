@@ -164,6 +164,10 @@ export struct SettingsLine {
     text: string,
     error: string,
     note: string,
+    // The file's value of this field when it changed there while the user was editing it
+    // (empty with `conflicted`: the file has no value now).
+    conflicted: bool,
+    conflict: string,
     // The Transform line: the chooser and whether the custom ID field (text) shows.
     choice: int,
     choices: [string],
@@ -193,8 +197,13 @@ component SyncedEdit inherits LineEdit {
     changed focus-serial => { if self.take-focus { self.focus(); } }
     // Every change of the text, typed or cleared by the field itself.
     callback text-changed(string);
+    // The user is done with the text: Return, or the focus moved elsewhere.
+    callback committed();
+    accepted => { self.committed(); }
+    changed has-focus => { if !self.has-focus { self.committed(); } }
     init => { self.text = self.value; if self.take-focus { self.focus(); } }
-    changed value => { self.text = self.value; }
+    // Never rewrite what is already there: that would reset the cursor of the field being typed in.
+    changed value => { if self.text != self.value { self.text = self.value; } }
     changed text => { self.text-changed(self.text); }
 }
 
@@ -925,6 +934,8 @@ export component SettingsWindow inherits Window {
     out property <length> page-width: page.width;
     out property <length> page-content-width: page.content-width;
     out property <length> page-height: page.height;
+    out property <length> page-content-height: page.content-height;
+    out property <length> page-y: page.y;
 
     in property <[SettingsLine]> lines;
     in property <[AdminLineData]> admin-lines;
@@ -941,7 +952,6 @@ export component SettingsWindow inherits Window {
     in property <bool> show-appearance;
     in property <bool> show-history;
     in property <string> form-errors;
-    in property <bool> apply-enabled;
     in property <[ServerRowData]> servers;
     in property <string> sign-in-error;
     in property <string> url-error;
@@ -981,6 +991,9 @@ export component SettingsWindow inherits Window {
     in property <string> sso-waiting-text;
 
     callback line-edited(int, string);
+    callback line-committed(int);
+    callback line-use-file-value(int);
+    callback line-keep-mine(int);
     callback trust-new-certificate(string);
     callback browse(int);
     callback remove-root(int);
@@ -1032,8 +1045,6 @@ export component SettingsWindow inherits Window {
     callback schedule-remove();
     callback open-config();
     callback open-data-dir();
-    callback apply();
-    callback cancel();
     callback sign-in(string, string, string);
     callback lookup-server(string);
     callback url-edited(string);
@@ -1077,15 +1088,35 @@ export component SettingsWindow inherits Window {
         }
     }
     }
+    // The page and, above it, a line for what went wrong outside any field (the file changed
+    // for the worse, a write failed). Its room is always reserved: the line appearing after a
+    // blur must not move the page.
+    VerticalLayout {
+    horizontal-stretch: 1;
+    spacing: 0px;
+    Rectangle {
+        height: Type.body * 1.4 + Spacing.xs;
+        Text {
+            x: Spacing.l;
+            width: parent.width - 2 * Spacing.l;
+            text: root.external-error != "" ? root.external-error : root.config-error;
+            color: Pal.error;
+            overflow: elide;
+            wrap: no-wrap;
+            vertical-alignment: center;
+            if root.external-error + root.config-error != "" : Tooltip {
+                text: @markdown("\{root.external-error != "" ? root.external-error : root.config-error}");
+            }
+        }
+    }
     page := ScrollView {
-        horizontal-stretch: 1;
+        vertical-stretch: 1;
         horizontal-scrollbar-policy: always-off;
         VerticalLayout {
             padding: Spacing.l;
             spacing: Spacing.l;
             alignment: start;
 
-            if root.external-error != "" : Text { text: root.external-error; color: Pal.error; wrap: word-wrap; }
             // One title: the selected category's label, with what names a Server category.
             VerticalLayout {
                 spacing: 0px;
@@ -1114,6 +1145,7 @@ export component SettingsWindow inherits Window {
                                 SyncedEdit {
                                     value: line.text;
                                     edited(t) => { root.line-edited(i, t); }
+                                    committed => { root.line-committed(i); }
                                 }
                             }
                             if line.kind == LineKind.scan-path : HorizontalLayout {
@@ -1122,6 +1154,7 @@ export component SettingsWindow inherits Window {
                                 SyncedEdit {
                                     value: line.text;
                                     edited(t) => { root.line-edited(i, t); }
+                                    committed => { root.line-committed(i); }
                                 }
                                 Button { text: "Browse\u{2026}"; clicked => { root.browse(i); } }
                                 MoreSlot {
@@ -1148,8 +1181,15 @@ export component SettingsWindow inherits Window {
                                     SyncedEdit {
                                         value: line.text;
                                         edited(t) => { root.line-edited(i, t); }
+                                        committed => { root.line-committed(i); }
                                     }
-                                    if line.published-is-default : Text { text: "(same as Scan path)"; vertical-alignment: center; font-size: Type.caption; }
+                                    // always there, so that the field keeps its width when it is committed
+                                    Text {
+                                        text: "(same as Scan path)";
+                                        vertical-alignment: center;
+                                        font-size: Type.caption;
+                                        opacity: line.published-is-default ? 1 : 0;
+                                    }
                                 }
                                 Text { text: line.note; font-size: Type.caption; wrap: word-wrap; }
                             }
@@ -1178,6 +1218,7 @@ export component SettingsWindow inherits Window {
                                 SyncedEdit {
                                     value: line.text;
                                     edited(t) => { root.line-edited(i, t); }
+                                    committed => { root.line-committed(i); }
                                 }
                                 Button { text: "Remove"; clicked => { root.remove-exclude(i); } }
                             }
@@ -1222,9 +1263,11 @@ export component SettingsWindow inherits Window {
                                         placeholder-text: "Transform ID";
                                         value: line.text;
                                         edited(t) => { root.line-edited(i, t); }
+                                        committed => { root.line-committed(i); }
                                     }
                                 }
-                                if line.note != "" : Text { text: line.note; font-size: Type.caption; color: Pal.warn; wrap: word-wrap; }
+                                // the note appears when the custom ID is left: its room is there before
+                                if line.note != "" || line.custom-id-shown : Text { text: line.note; font-size: Type.caption; color: Pal.warn; wrap: word-wrap; min-height: Type.caption * 1.4; }
                             }
                             if line.kind == LineKind.database-tools : VerticalLayout {
                                 spacing: Spacing.xs;
@@ -1268,19 +1311,30 @@ export component SettingsWindow inherits Window {
                                 start => { root.update-now(i); }
                                 stop => { root.update-stop(i); }
                             }
-                            if line.error != "" && line.kind != LineKind.global-tools : Text { text: line.error; color: Pal.error; wrap: word-wrap; }
+                            // A text field's error row is there (empty) before there is an error: leaving the field
+                            // commits it and shows the error, which must not move the control being pressed.
+                            if (line.error != "" && line.kind != LineKind.global-tools) || line.kind == LineKind.database-name || line.kind == LineKind.scan-path || line.kind == LineKind.published-path || line.kind == LineKind.exclude || (line.kind == LineKind.transform && line.custom-id-shown) : Text {
+                                text: line.error;
+                                color: Pal.error;
+                                // one line whatever the width, so that an error never moves the rows below;
+                                // the full text is the tooltip
+                                overflow: elide;
+                                wrap: no-wrap;
+                                min-height: Type.body * 1.4;
+                                max-height: Type.body * 1.4;
+                                if line.error != "" : Tooltip { text: @markdown("\{line.error}"); }
+                            }
+                            if line.conflicted : HorizontalLayout {
+                                spacing: Spacing.s;
+                                Text { text: line.conflict != "" ? "Changed in the file to: " + line.conflict : "Changed in the file: it has no value now."; color: Pal.warn; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+                                Button { text: "Use the file's value"; clicked => { root.line-use-file-value(i); } }
+                                Button { text: "Keep mine"; clicked => { root.line-keep-mine(i); } }
+                            }
                         }
                     }
                 }
                 Button { text: "Add Database"; clicked => { root.add-database(); } }
                 if root.form-errors != "" : Text { text: root.form-errors; color: Pal.error; wrap: word-wrap; }
-                if root.config-error != "" : Text { text: root.config-error; color: Pal.error; wrap: word-wrap; }
-                HorizontalLayout {
-                    spacing: Spacing.s;
-                    alignment: end;
-                    Button { text: "Cancel"; clicked => { root.cancel(); } }
-                    Button { text: "Apply"; enabled: root.apply-enabled; primary: true; clicked => { root.apply(); } }
-                }
             }
 
             if root.show-schedule : VerticalLayout {
@@ -2116,6 +2170,7 @@ export component SettingsWindow inherits Window {
                 }
             }
         }
+    }
     }
     }
     }

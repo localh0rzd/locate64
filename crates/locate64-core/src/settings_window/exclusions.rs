@@ -1,9 +1,9 @@
 //! The Global exclusions block of the Databases section (ADR-0011).
 //!
 //! The list is the top-level `exclude` array of the config file. Like Remap
-//! rules it acts at once and is written to the config file directly, not on
-//! Apply. A pattern is checked with the core compile function; an invalid one
-//! is not written and the block says why.
+//! rules it acts at once and is written to the config file directly. A
+//! pattern is checked with the core compile function; an invalid one is not
+//! written and the block says why.
 
 use super::set_value;
 use crate::exclude::compile_exclusions;

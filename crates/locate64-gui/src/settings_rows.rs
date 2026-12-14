@@ -67,6 +67,9 @@ pub struct Line {
     pub text: String,
     /// The error under the field; empty when fine.
     pub error: String,
+    /// The file's value of the field, when it changed there while the field was
+    /// being edited (`Some("")`: the file has no value for it now).
+    pub conflict: Option<String>,
     /// Help or warning text.
     pub note: String,
     /// On a Published path line: it still follows the Scan path.
@@ -220,6 +223,7 @@ fn line(kind: LineKind) -> Line {
         kind,
         text: String::new(),
         error: String::new(),
+        conflict: None,
         note: String::new(),
         published_is_default: false,
         one_filesystem: false,
@@ -271,6 +275,7 @@ pub fn lines(view: &ViewState) -> Vec<(RowRef, Line)> {
             Line {
                 text: db.name.clone(),
                 error: text(&db.error),
+                conflict: db.name_conflict.clone(),
                 ..line(LineKind::DatabaseName)
             },
         ));
@@ -280,6 +285,7 @@ pub fn lines(view: &ViewState) -> Vec<(RowRef, Line)> {
                 Line {
                     text: root.scan_path.clone(),
                     error: text(&root.scan_path_error),
+                    conflict: root.scan_path_conflict.clone(),
                     ..line(LineKind::ScanPath)
                 },
             ));
@@ -288,6 +294,7 @@ pub fn lines(view: &ViewState) -> Vec<(RowRef, Line)> {
                 Line {
                     text: root.published_path.clone(),
                     error: text(&root.published_path_error),
+                    conflict: root.published_path_conflict.clone(),
                     note: message_text(&root.published_path_help),
                     published_is_default: root.published_is_default,
                     ..line(LineKind::PublishedPath)
@@ -306,6 +313,7 @@ pub fn lines(view: &ViewState) -> Vec<(RowRef, Line)> {
                     Line {
                         text: glob.glob.clone(),
                         error: text(&glob.error),
+                        conflict: glob.conflict.clone(),
                         ..line(LineKind::Exclude)
                     },
                 ));
@@ -317,6 +325,7 @@ pub fn lines(view: &ViewState) -> Vec<(RowRef, Line)> {
             Line {
                 text: db.transform_custom_id.clone(),
                 error: text(&db.transform_error),
+                conflict: db.transform_custom_id_conflict.clone(),
                 note: text(&db.transform_notice),
                 choice: transform_index(&db.transform_choices, db.transform),
                 presets: db.transform_choices.clone(),
@@ -346,18 +355,48 @@ pub fn lines(view: &ViewState) -> Vec<(RowRef, Line)> {
 }
 
 impl RowRef {
+    /// The model field the text field on this line edits.
+    fn field(self) -> Option<FieldId> {
+        match self {
+            RowRef::DatabaseName(d) => Some(FieldId::DatabaseName(d)),
+            RowRef::ScanPath(r) => Some(FieldId::ScanPath(r)),
+            RowRef::PublishedPath(r) => Some(FieldId::PublishedPath(r)),
+            RowRef::Exclude(r, i) => Some(FieldId::Exclude(r, i)),
+            RowRef::Transform(d) => Some(FieldId::TransformId(d)),
+            _ => None,
+        }
+    }
+
     /// The text of the field on this line was edited.
     pub fn edited(self, value: String) -> Option<Ev> {
-        let field = match self {
-            RowRef::DatabaseName(d) => FieldId::DatabaseName(d),
-            RowRef::ScanPath(r) => FieldId::ScanPath(r),
-            RowRef::PublishedPath(r) => FieldId::PublishedPath(r),
-            RowRef::Exclude(r, i) => FieldId::Exclude(r, i),
-            RowRef::Transform(d) => FieldId::TransformId(d),
-            RowRef::GlobalTools => return Some(Ev::GlobalExcludeTextEdited { text: value }),
-            _ => return None,
-        };
-        Some(Ev::FieldEdited { field, value })
+        if self == RowRef::GlobalTools {
+            return Some(Ev::GlobalExcludeTextEdited { text: value });
+        }
+        Some(Ev::FieldEdited {
+            field: self.field()?,
+            value,
+        })
+    }
+
+    /// The user is done with the field on this line (Return, or the focus left).
+    pub fn committed(self) -> Option<Ev> {
+        Some(Ev::FieldCommitted {
+            field: self.field()?,
+        })
+    }
+
+    /// "Use the file's value" on this line's field.
+    pub fn file_value_used(self) -> Option<Ev> {
+        Some(Ev::FieldFileValueUsed {
+            field: self.field()?,
+        })
+    }
+
+    /// "Keep mine" on this line's field.
+    pub fn mine_kept(self) -> Option<Ev> {
+        Some(Ev::FieldMineKept {
+            field: self.field()?,
+        })
     }
 
     /// Browse for the Root's folder.

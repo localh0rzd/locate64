@@ -1930,7 +1930,7 @@ fn access_outcome(action: &AccessAction, body: &Value) -> Result<AdminOutcome, A
 }
 
 /// The config file's text for the Settings model. A file that is not there is
-/// an empty config; one that cannot be read is an error, so that Apply never
+/// an empty config; one that cannot be read is an error, so that a save never
 /// overwrites what could not be read.
 pub fn read_config_text(path: &std::path::Path) -> Result<String, String> {
     match std::fs::read_to_string(path) {

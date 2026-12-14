@@ -1521,7 +1521,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
             ));
             let config = match startup {
                 StartupConfig::Loaded(config) => config,
-                // First run: an empty config; Apply in Settings creates the file.
+                // First run: an empty config; the first change in Settings creates the file.
                 StartupConfig::Missing => Config::parse("").expect("an empty config is valid"),
                 StartupConfig::Invalid(message) => {
                     show_unloaded(&ui, &paths, secrets, message, true);
@@ -2071,6 +2071,8 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
         locate64_gui::window_size::MAIN_WINDOW.remember(ui.window(), &dir);
         settings_app::remember_sizes();
     }
+    // a Settings write or Index deletion still queued must not be lost
+    settings_app::finish_queued_work(Duration::from_secs(5));
     Ok(std::process::ExitCode::SUCCESS)
 }
 

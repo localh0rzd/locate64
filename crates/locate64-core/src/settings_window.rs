@@ -81,7 +81,7 @@ pub use server_databases::{
     ServerUpdateOutcome, ServerUpdateRecord, ServerUpdateRecordView, ServerUpdateState,
     ServerUpdateTrigger,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::SystemTime;
 use sync_options::SyncSection;
@@ -359,18 +359,27 @@ pub enum ConnectionStatus {
     Failed(ConnectionFailure),
 }
 
-/// Opaque identity of a Database row, stable across edits and Applies.
+/// Opaque identity of a Database row, stable across edits and saves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct DatabaseRowId(u32);
 
-/// Opaque identity of a Root row, stable across edits and Applies.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Opaque identity of a Root row, stable across edits and saves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct RootRowId(u32);
 
-/// A field the user can edit.
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl RootRowId {
+    /// The id of a Root that belongs to no row (the file's own Roots, set
+    /// against the edited ones): counted down from the top, where the ids of
+    /// rows never come.
+    fn unshown(i: usize) -> Self {
+        RootRowId(u32::MAX - i as u32)
+    }
+}
+
+/// A text field the user can edit.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum FieldId {
     /// The name of a Database row.
@@ -500,12 +509,33 @@ pub enum ServerConfigPart {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum SettingsWindowEvent {
-    /// A field was edited to a new value.
+    /// A text field was typed in: it now reads `value`. Nothing is saved
+    /// until [`SettingsWindowEvent::FieldCommitted`]; what is typed stays in
+    /// the field, also when it is not valid.
     FieldEdited {
         /// The field.
         field: FieldId,
         /// Its new value.
         value: String,
+    },
+    /// The user is done with a text field: it lost the focus, or Return was
+    /// pressed. The text is taken and, when valid and different from what the
+    /// config has, written: one `WriteConfig` per commit. A field the file
+    /// changed meanwhile (`FieldConflictView`) is not taken: the user decides.
+    /// Also the retry after a failed write, even though the text did not change.
+    FieldCommitted {
+        /// The field.
+        field: FieldId,
+    },
+    /// "Use the file's value" on a field in conflict: the typed text goes.
+    FieldFileValueUsed {
+        /// The field.
+        field: FieldId,
+    },
+    /// "Keep mine" on a field in conflict: the typed text is committed.
+    FieldMineKept {
+        /// The field.
+        field: FieldId,
     },
     /// Add a Database (named after a free default, without Roots).
     AddDatabase,
@@ -514,9 +544,9 @@ pub enum SettingsWindowEvent {
         /// The Database row.
         database: DatabaseRowId,
     },
-    /// The user confirmed the pending removal. The Database goes with the
-    /// next Apply; its Index file is deleted after the config was written, if
-    /// `delete_index`.
+    /// The user confirmed the pending removal. The Database is removed from the
+    /// config at once; its Index file is deleted after the config was written,
+    /// if `delete_index`.
     RemoveDatabaseConfirmed {
         /// Whether to also delete the Database's Index file.
         delete_index: bool,
@@ -654,7 +684,7 @@ pub enum SettingsWindowEvent {
         result: UpdateResult,
     },
     /// The user set the schedule (also "off"). Schedules are not part of the
-    /// config document: they act at once, not on Apply.
+    /// config document: they act at once.
     ScheduleSetRequested {
         /// What was typed.
         request: ScheduleRequest,
@@ -1443,10 +1473,6 @@ pub enum SettingsWindowEvent {
         /// What the Server returned.
         result: Result<AdminOutcome, AdminFailure>,
     },
-    /// Apply the edits.
-    Apply,
-    /// Discard the edits since the last Apply.
-    Cancel,
     /// The user submitted the add-Server form.
     SignInSubmitted {
         /// The Server's base URL, as typed.
@@ -1458,8 +1484,9 @@ pub enum SettingsWindowEvent {
     },
     /// Servers: the sync options of a signed-in Server are wanted again
     /// (Refresh; the page's first listing is asked on `Opened`, after a
-    /// sign-in and after a reload that brings a signed-in Server). Emits `FetchSyncDatabases`. Ignored for a Server
-    /// without an API token (a guest Server has no User) and for unknown ones.
+    /// sign-in and after a reload that brings a signed-in Server). Emits
+    /// `FetchSyncDatabases`. Ignored for a Server without an API token
+    /// (a guest Server has no User) and for unknown ones.
     SyncOptionsRequested {
         /// The Server's base URL.
         server: String,
@@ -1659,31 +1686,34 @@ pub enum SettingsWindowEvent {
     },
     /// After a failed revoke, sign out / remove anyway.
     ProceedWithoutRevoking,
-    /// The host could not write the config file. A failed Apply is taken back;
-    /// after a failed Server change the model keeps its state and Apply
-    /// retries the write.
+    /// The host could not write the config file. A failed edit is taken back
+    /// as an unsaved edit that the next commit tries again; after a failed
+    /// Server change the model keeps its state and the next commit retries
+    /// the write.
     ConfigWriteFailed {
         /// The `id` of the `WriteConfig` command.
         id: u64,
     },
-    /// The user asked to close the window.
+    /// The user asked to close the window: what is typed and valid is saved,
+    /// what is not valid is dropped, and the window closes.
     CloseRequested,
-    /// The user confirmed closing with unapplied changes: they are discarded.
-    CloseConfirmed,
-    /// The user backed out of the close confirmation.
-    CloseCancelled,
     /// The config file changed on disk (the host watches it); `text` is its
-    /// new content. The host may also report the model's own writes.
+    /// new content. The host may also report the model's own writes (any of
+    /// the recent ones, in any order: they change nothing). The values shown
+    /// follow the file, except text being edited in a field the file changed
+    /// too, which is put in conflict.
     ConfigReloaded {
         /// The file's new content.
         text: String,
     },
-    /// After an external change while dirty: discard the edits and take the
-    /// file's content.
-    ExternalChangeReload,
-    /// After an external change while dirty: keep the edits; the next Apply
-    /// writes them over the file's content.
-    ExternalChangeOverwrite,
+    /// The watcher read the file and found `text`, the content it already
+    /// knew (so it reports no change). When that is what the window wrote
+    /// last and no write is in flight, the older texts of ours are history:
+    /// a hand edit may bring one back.
+    ConfigObserved {
+        /// What the file holds.
+        text: String,
+    },
     /// The user asked to open the config file in their editor.
     OpenConfigFileRequested,
     /// "Open folder" beside the Local data directory was pressed.
@@ -2161,6 +2191,9 @@ pub struct ExcludeView {
     pub glob: String,
     /// What is wrong with it.
     pub error: Option<Message>,
+    /// The file's value, while the glob is being edited and the file changed
+    /// it too: offer `FieldFileValueUsed` and `FieldMineKept`.
+    pub conflict: Option<String>,
 }
 
 /// One Root of a Database.
@@ -2179,6 +2212,11 @@ pub struct RootView {
     pub scan_path_error: Option<Message>,
     /// What is wrong with the Published path.
     pub published_path_error: Option<Message>,
+    /// The file's Scan path, while the one being edited is in conflict with it.
+    pub scan_path_conflict: Option<String>,
+    /// The file's Published path (empty: it follows the Scan path), while the
+    /// one being edited is in conflict with it.
+    pub published_path_conflict: Option<String>,
     /// The exclusion globs in order.
     pub exclude: Vec<ExcludeView>,
     /// "Use global exclusions".
@@ -2209,6 +2247,8 @@ pub struct DatabaseView {
     pub id: DatabaseRowId,
     /// The name as currently edited.
     pub name: String,
+    /// The file's name, while the one being edited is in conflict with it.
+    pub name_conflict: Option<String>,
     /// What is wrong with this Database as a whole (its name, its Roots
     /// missing), if anything.
     pub error: Option<Message>,
@@ -2222,6 +2262,9 @@ pub struct DatabaseView {
     pub transform: TransformPreset,
     /// The custom Transform ID as edited (shown while the choice is `Custom`).
     pub transform_custom_id: String,
+    /// The file's custom Transform ID, while the one being edited is in
+    /// conflict with it.
+    pub transform_custom_id_conflict: Option<String>,
     /// The choices this build offers.
     pub transform_choices: Vec<TransformPreset>,
     /// What is wrong with the Transform.
@@ -2241,10 +2284,6 @@ pub struct ViewState {
     pub databases: Vec<DatabaseView>,
     /// Problems with the document as a whole.
     pub form_errors: Vec<Message>,
-    /// Whether there are edits not yet applied.
-    pub dirty: bool,
-    /// Whether Apply would do something (dirty and valid).
-    pub apply_enabled: bool,
     /// The Database whose removal awaits the user's choice about its Index file.
     pub pending_database_removal: Option<DatabaseRowId>,
     /// Servers in URL order.
@@ -2276,11 +2315,6 @@ pub struct ViewState {
     pub sign_in_enabled: bool,
     /// Why the last config write failed.
     pub config_write_error: Option<Message>,
-    /// Closing with unapplied changes awaits confirmation (discard / keep editing).
-    pub pending_close_confirmation: bool,
-    /// The config file changed on disk while there are unapplied changes:
-    /// offer "reload" (discards the edits) and "overwrite" (keeps them).
-    pub pending_external_change: bool,
     /// The last reload of the config file was not valid TOML and was not taken.
     pub external_config_error: Option<Message>,
     /// Whether "open config file" can be used (the host has a config path).
@@ -2347,6 +2381,24 @@ impl RootState {
             global_exclude: true,
         }
     }
+
+    /// The Published path was typed; emptying the field goes back to
+    /// following the Scan path.
+    fn set_published_text(&mut self, value: String) {
+        self.published_edited = !value.is_empty();
+        self.published_path = if value.is_empty() {
+            canonical_published_path(&self.scan_path)
+        } else {
+            value
+        };
+    }
+
+    /// What the Published field holds in the config: `None` while it follows
+    /// the Scan path.
+    fn published_in_config(&self) -> Option<&str> {
+        self.published_edited
+            .then_some(self.published_path.as_str())
+    }
 }
 
 /// The Database-level fields the user edits. Equality looks at what ends up
@@ -2388,7 +2440,7 @@ impl DbSettings {
     }
 }
 
-/// A Database as in the last applied document.
+/// A Database as in the last written document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DbState {
     settings: DbSettings,
@@ -2408,6 +2460,10 @@ struct RootDraft {
     /// The index of the Root in the applied Database; `None` for new ones.
     applied_index: Option<usize>,
     state: RootState,
+    /// For each glob of `state.exclude`, its index in the applied Root's list
+    /// (`None`: not written yet), so that a refused glob goes back to the
+    /// glob it replaced however the list was changed around it.
+    exclude_at: Vec<Option<usize>>,
 }
 
 #[derive(Clone)]
@@ -2423,6 +2479,40 @@ struct DatabaseDraft {
 }
 
 impl RootDraft {
+    /// A Root as the config has it.
+    fn written(id: RootRowId, index: usize, state: RootState) -> RootDraft {
+        RootDraft {
+            id,
+            applied_index: Some(index),
+            exclude_at: (0..state.exclude.len()).map(Some).collect(),
+            state,
+        }
+    }
+
+    /// A Root that is not written yet.
+    fn added(id: RootRowId, state: RootState) -> RootDraft {
+        RootDraft {
+            id,
+            applied_index: None,
+            exclude_at: vec![None; state.exclude.len()],
+            state,
+        }
+    }
+
+    /// Keeps `exclude_at` as long as the list (globs added at the end).
+    fn globs_appended(&mut self) {
+        self.exclude_at.resize(self.state.exclude.len(), None);
+    }
+
+    fn remove_exclude(&mut self, index: usize) {
+        if index < self.state.exclude.len() {
+            self.state.exclude.remove(index);
+        }
+        if index < self.exclude_at.len() {
+            self.exclude_at.remove(index);
+        }
+    }
+
     /// Sets the Scan path; an unedited Published path follows it.
     fn set_scan_path(&mut self, path: String) {
         if !self.state.published_edited {
@@ -2449,6 +2539,10 @@ impl DatabaseDraft {
         self.removal.is_none()
     }
 }
+
+/// How many of the latest writes' documents are remembered, to tell the file
+/// watcher's report of them from an outside change.
+const ECHOES_KEPT: usize = 8;
 
 /// The settings model.
 pub struct SettingsWindow {
@@ -2489,6 +2583,12 @@ pub struct SettingsWindow {
     storing: Option<Storing>,
     /// Config writes the host has not answered yet, oldest first.
     pending_writes: Vec<PendingWrite>,
+    /// Closing was asked for: the window closes when the writes are answered.
+    closing: bool,
+    /// A write failed while closing: the next close request closes anyway.
+    close_refused: bool,
+    /// Closing now waits for the answers, then closes whatever they are.
+    close_anyway: bool,
     next_write_id: u64,
     write_error: Option<Message>,
     next_row_id: u32,
@@ -2500,11 +2600,17 @@ pub struct SettingsWindow {
     global_add_text: String,
     local_data_dir: Option<PathBuf>,
     config_path: Option<PathBuf>,
-    pending_close: bool,
+    /// What was typed in text fields and is not committed yet.
+    typing: BTreeMap<FieldId, String>,
+    /// The fields of `typing` whose value the file changed too: their
+    /// `databases` state holds the file's value meanwhile. Not committed
+    /// until the user chooses.
+    conflicts: BTreeSet<FieldId>,
+    /// The documents of the latest writes: what the file watcher reports of
+    /// them, in any order, is no outside change.
+    echoes: Vec<String>,
     /// Update state per Database name.
     updates: BTreeMap<DatabaseRowId, UpdateState>,
-    /// The document the file changed to while there were unapplied edits.
-    pending_external_doc: Option<DocumentMut>,
     external_error: Option<Message>,
     schedule: ScheduleSection,
     remap: RemapSection,
@@ -2556,13 +2662,11 @@ impl UpdateState {
     }
 }
 
-/// A `WriteConfig` in flight. An Apply remembers the state before it, to go
-/// back to if it fails; Server changes have side effects that already
-/// happened, so they are never taken back.
+/// A `WriteConfig` in flight. A save of edits remembers the state before it,
+/// to go back to if it fails (the edits stay as unsaved ones); Server changes
+/// have side effects that already happened, so they are never taken back.
 struct PendingWrite {
     id: u64,
-    /// The document written, to recognise its echo from the file watcher.
-    text: String,
     before_apply: Option<Snapshot>,
     /// Index files to delete once the write worked.
     delete_indexes: Vec<String>,
@@ -2669,9 +2773,10 @@ impl SettingsWindow {
             global_add_text: String::new(),
             config_path: platform.config_path,
             local_data_dir: platform.local_data_dir,
-            pending_close: false,
+            typing: BTreeMap::new(),
+            conflicts: BTreeSet::new(),
+            echoes: Vec::new(),
             updates: BTreeMap::new(),
-            pending_external_doc: None,
             external_error: None,
             schedule: ScheduleSection::new(platform.schedule_backend),
             remap: RemapSection::new(platform.remap_in_web_storage),
@@ -2738,6 +2843,9 @@ impl SettingsWindow {
             leaving: None,
             storing: None,
             pending_writes: Vec::new(),
+            closing: false,
+            close_refused: false,
+            close_anyway: false,
             next_write_id: 1,
             write_error: None,
         };
@@ -2768,10 +2876,7 @@ impl SettingsWindow {
 
     /// Feeds one event to the model.
     pub fn send(&mut self, event: SettingsWindowEvent) {
-        let reloads = matches!(
-            event,
-            SettingsWindowEvent::ConfigReloaded { .. } | SettingsWindowEvent::ExternalChangeReload
-        );
+        let reloads = matches!(event, SettingsWindowEvent::ConfigReloaded { .. });
         self.handle(event);
         self.announce_preferences();
         if reloads {
@@ -3541,8 +3646,54 @@ impl SettingsWindow {
             SettingsWindowEvent::RemapTargetChecked { path, state } => {
                 self.remap.target_checked(path, state)
             }
-            SettingsWindowEvent::FieldEdited { field, value } => self.field_edited(field, value),
-            SettingsWindowEvent::AddDatabase => self.add_database(),
+            SettingsWindowEvent::FieldEdited { field, value } => self.field_typed(field, value),
+            SettingsWindowEvent::FieldCommitted { field } => {
+                // a field in conflict is the user's to decide, not the focus's
+                if !self.conflicts.contains(&field) {
+                    self.take_typing(&field);
+                    self.save();
+                }
+            }
+            SettingsWindowEvent::FieldFileValueUsed { field } => {
+                if self.conflicts.contains(&field) {
+                    // the file dropped it while it was typed in: it goes
+                    match field {
+                        FieldId::ScanPath(root)
+                            if self
+                                .root_mut(root)
+                                .is_some_and(|r| r.applied_index.is_none()) =>
+                        {
+                            for d in &mut self.databases {
+                                d.roots.retain(|r| r.id != root);
+                            }
+                        }
+                        FieldId::Exclude(root, k)
+                            if self.root_mut(root).is_some_and(|r| {
+                                r.exclude_at.get(k).is_some_and(Option::is_none)
+                            }) =>
+                        {
+                            if let Some(r) = self.root_mut(root) {
+                                r.remove_exclude(k);
+                            }
+                            self.exclude_removed(root, k);
+                        }
+                        _ => {}
+                    }
+                    self.conflicts.remove(&field);
+                    self.typing.remove(&field);
+                    self.forget_fields();
+                }
+            }
+            SettingsWindowEvent::FieldMineKept { field } => {
+                if self.conflicts.remove(&field) {
+                    self.take_typing(&field);
+                    self.save();
+                }
+            }
+            SettingsWindowEvent::AddDatabase => {
+                self.add_database();
+                self.save();
+            }
             SettingsWindowEvent::RemoveDatabaseRequested { database } => {
                 let Some(d) = self.databases.iter().find(|d| d.id == database && d.live()) else {
                     return;
@@ -3550,8 +3701,9 @@ impl SettingsWindow {
                 if d.applied.is_some() {
                     self.pending_removal_row = Some(database);
                 } else {
-                    // never applied: there is no Index file to ask about
+                    // never written: there is no Index file to ask about
                     self.databases.retain(|d| d.id != database);
+                    self.forget_fields();
                 }
             }
             SettingsWindowEvent::RemoveDatabaseConfirmed { delete_index } => {
@@ -3563,11 +3715,13 @@ impl SettingsWindow {
                     } else {
                         Removal::KeepIndex
                     });
+                    self.save();
                 }
             }
             SettingsWindowEvent::RemoveDatabaseCancelled => self.pending_removal_row = None,
             SettingsWindowEvent::AddRoot { database } => {
                 self.add_root(database, RootState::new(String::new()));
+                self.save();
             }
             SettingsWindowEvent::AddRootByPickingRequested { database } => {
                 if self.databases.iter().any(|d| d.id == database && d.live()) {
@@ -3583,47 +3737,63 @@ impl SettingsWindow {
                     });
                 }
             }
-            SettingsWindowEvent::FolderPicked { target, path } => match target {
-                PickTarget::NewRoot(database) => self.add_root(database, RootState::new(path)),
-                PickTarget::Root(root) => {
-                    if let Some(r) = self.root_mut(root) {
-                        r.set_scan_path(path);
+            SettingsWindowEvent::FolderPicked { target, path } => {
+                match target {
+                    PickTarget::NewRoot(database) => self.add_root(database, RootState::new(path)),
+                    PickTarget::Root(root) => {
+                        // the picked folder replaces what was typed
+                        self.typing.remove(&FieldId::ScanPath(root));
+                        self.conflicts.remove(&FieldId::ScanPath(root));
+                        if let Some(r) = self.root_mut(root) {
+                            r.set_scan_path(path);
+                        }
                     }
                 }
-            },
+                self.save();
+            }
             SettingsWindowEvent::RemoveRoot { root } => {
                 for d in &mut self.databases {
                     d.roots.retain(|r| r.id != root);
                 }
+                self.forget_fields();
+                self.save();
             }
             SettingsWindowEvent::OneFilesystemSet { database, value } => {
                 if let Some(d) = self.database_mut(database) {
                     d.state.one_filesystem = value;
                 }
+                self.save();
             }
             SettingsWindowEvent::ExcludeAdded { root, glob } => {
                 if !glob.trim().is_empty()
                     && let Some(r) = self.root_mut(root)
                 {
                     r.state.exclude.push(glob);
+                    r.globs_appended();
+                    self.save();
                 }
             }
             SettingsWindowEvent::ExcludeRemoved { root, index } => {
                 if let Some(r) = self.root_mut(root)
                     && index < r.state.exclude.len()
                 {
-                    r.state.exclude.remove(index);
+                    r.remove_exclude(index);
+                    self.exclude_removed(root, index);
+                    self.save();
                 }
             }
             SettingsWindowEvent::ExcludePresetAdded { root, preset } => {
                 if let Some(r) = self.root_mut(root) {
                     exclusions::append_missing(&mut r.state.exclude, preset.globs());
+                    r.globs_appended();
                 }
+                self.save();
             }
             SettingsWindowEvent::RootGlobalExcludeSet { root, value } => {
                 if let Some(r) = self.root_mut(root) {
                     r.state.global_exclude = value;
                 }
+                self.save();
             }
             SettingsWindowEvent::GlobalExcludeTextEdited { text } => {
                 // `global_error` is only ever about the pattern that was tried
@@ -3676,6 +3846,12 @@ impl SettingsWindow {
                 if let Some(d) = self.database_mut(database) {
                     d.state.transform = choice;
                 }
+                if choice != TransformPreset::Custom {
+                    // the ID that was being typed has no field any more
+                    self.typing.remove(&FieldId::TransformId(database));
+                    self.conflicts.remove(&FieldId::TransformId(database));
+                }
+                self.save();
             }
             SettingsWindowEvent::UpdateNowRequested { database } => {
                 let Some(d) = self.databases.iter().find(|d| d.id == database) else {
@@ -3766,59 +3942,49 @@ impl SettingsWindow {
             SettingsWindowEvent::ScheduleChanged { result } => {
                 self.commands.extend(self.schedule.changed(result));
             }
-            SettingsWindowEvent::Apply => {
-                let doc = self.edited_document();
-                let problems = self.validate(&doc);
-                if !(self.dirty() || self.write_error.is_some()) || problems.any() {
+            SettingsWindowEvent::CloseRequested => {
+                // asked again while the answer of the retry is awaited: close
+                if self.close_anyway {
+                    self.closing = false;
+                    self.close_anyway = false;
+                    self.commands.push(SettingsWindowCommand::CloseWindow);
                     return;
                 }
-                let before = self.snapshot();
-                let deletes: Vec<String> = self
-                    .databases
-                    .iter()
-                    .filter(|d| d.removal == Some(Removal::DeleteIndex))
-                    .filter_map(|d| d.applied.as_ref().map(|a| a.settings.name.clone()))
+                // what is typed and valid is saved; the rest is dropped with the window
+                let fields: Vec<FieldId> = self
+                    .typing
+                    .keys()
+                    .filter(|f| !self.conflicts.contains(f))
+                    .cloned()
                     .collect();
-                // applying is overwriting whatever changed on disk meanwhile
-                self.pending_external_doc = None;
-                self.push_write(doc.to_string(), Some(before), deletes);
-                self.set_applied(doc);
-                self.finalize_drafts();
-            }
-            SettingsWindowEvent::Cancel => {
-                self.discard_edits();
-                if let Some(doc) = self.pending_external_doc.take() {
-                    self.load(doc);
+                for field in fields {
+                    self.take_typing(&field);
                 }
-            }
-            SettingsWindowEvent::CloseRequested => {
-                if self.dirty() {
-                    self.pending_close = true;
-                } else {
-                    self.commands.push(SettingsWindowCommand::CloseWindow);
+                // a second request after a failed write closes anyway
+                if self.close_refused {
+                    // what was typed since is still tried once; the answers
+                    // come first, so the Index deletions of a write that
+                    // works are not lost, and the window closes on either
+                    self.close_refused = false;
+                    self.close_anyway = true;
+                    self.closing = true;
+                    self.save();
+                    self.close_if_written();
+                    return;
                 }
+                self.closing = true;
+                self.save();
+                self.close_if_written();
             }
-            SettingsWindowEvent::CloseConfirmed => {
-                if std::mem::take(&mut self.pending_close) {
-                    self.discard_edits();
-                    self.pending_external_doc = None;
-                    self.external_error = None;
-                    self.commands.push(SettingsWindowCommand::CloseWindow);
-                }
-            }
-            SettingsWindowEvent::CloseCancelled => self.pending_close = false,
             SettingsWindowEvent::ConfigReloaded { text } => {
                 self.global_error = None;
                 self.config_reloaded(&text)
             }
-            SettingsWindowEvent::ExternalChangeReload => {
-                self.global_error = None;
-                if let Some(doc) = self.pending_external_doc.take() {
-                    self.discard_edits();
-                    self.load(doc);
+            SettingsWindowEvent::ConfigObserved { text } => {
+                if self.pending_writes.is_empty() && text == self.applied.to_string() {
+                    self.echoes.clear();
                 }
             }
-            SettingsWindowEvent::ExternalChangeOverwrite => self.pending_external_doc = None,
             SettingsWindowEvent::OpenConfigFileRequested => {
                 if let Some(path) = self.config_path.clone() {
                     self.commands
@@ -4098,10 +4264,19 @@ impl SettingsWindow {
                     self.commands
                         .push(SettingsWindowCommand::DeleteIndex { database: name });
                 }
-                if self.pending_writes.is_empty() {
-                    self.write_error = None;
+                // edits whose own write failed were not in this one: they
+                // are written again now, and the error stands if that fails
+                if self.pending_writes.is_empty() && self.write_error.take().is_some() {
+                    let plan = self.plan();
+                    if self.edited_document(&plan.written).to_string() != self.applied.to_string() {
+                        self.save();
+                    }
                 }
                 self.prune_updates();
+                if self.pending_writes.is_empty() {
+                    self.close_refused = false;
+                }
+                self.close_if_written();
             }
             SettingsWindowEvent::ConfigWriteFailed { id } => self.config_write_failed(id),
             SettingsWindowEvent::SecretStoreFailed { url } => self.secret_store_failed(&url),
@@ -4353,7 +4528,7 @@ impl SettingsWindow {
     }
 
     /// Keeps the Server's rules: in the browser on the web, otherwise in the
-    /// config file at once (not on Apply; unapplied edits are not written).
+    /// config file at once.
     fn remap_store(&mut self, server: &str, rules: Vec<RemapRuleText>) {
         if self.remap.is_web() {
             let command = self.remap.store_command(server, rules);
@@ -4391,11 +4566,11 @@ impl SettingsWindow {
         self.updates.retain(|id, _| rows.contains(id));
     }
 
-    /// The Update reads the config file, so only a Database that is applied,
+    /// The Update reads the config file, so only a Database that is written,
     /// unedited and has no write in flight can be updated, once at a time.
     fn update_now_enabled(&self, d: &DatabaseDraft) -> bool {
         d.applied.as_ref().is_some_and(|_| {
-            !d.changed()
+            !self.row_edited(d)
                 && self.pending_writes.is_empty()
                 && !self.updates.get(&d.id).is_some_and(UpdateState::running)
         })
@@ -4438,9 +4613,20 @@ impl SettingsWindow {
         let stale = applied
             .zip(update.and_then(|u| u.last.as_ref()))
             .is_some_and(|(a, last)| last.transform_id.as_deref() != a.resolved_transform_id());
+        // what is typed shows over what is committed; a field in conflict
+        // also offers the file's value (what the committed state holds then)
+        let text = |field: FieldId, committed: &str| {
+            self.typing
+                .get(&field)
+                .cloned()
+                .unwrap_or_else(|| committed.to_string())
+        };
+        let conflict =
+            |field: FieldId, file: &str| self.conflicts.contains(&field).then(|| file.to_string());
         DatabaseView {
             id: d.id,
-            name: d.state.name.clone(),
+            name: text(FieldId::DatabaseName(d.id), &d.state.name),
+            name_conflict: conflict(FieldId::DatabaseName(d.id), &d.state.name),
             error: p.database,
             roots: d
                 .roots
@@ -4448,8 +4634,20 @@ impl SettingsWindow {
                 .zip(p.roots)
                 .map(|(r, p)| RootView {
                     id: r.id,
-                    scan_path: r.state.scan_path.clone(),
-                    published_path: r.state.published_path.clone(),
+                    scan_path: text(FieldId::ScanPath(r.id), &r.state.scan_path),
+                    scan_path_conflict: conflict(
+                        FieldId::ScanPath(r.id),
+                        if self.root_held(r) {
+                            ""
+                        } else {
+                            &r.state.scan_path
+                        },
+                    ),
+                    published_path: text(FieldId::PublishedPath(r.id), &r.state.published_path),
+                    published_path_conflict: conflict(
+                        FieldId::PublishedPath(r.id),
+                        r.state.published_in_config().unwrap_or_default(),
+                    ),
                     published_is_default: !r.state.published_edited,
                     published_path_help: Message::plain("settings-databases-published-path-help"),
                     scan_path_error: p.scan,
@@ -4460,9 +4658,14 @@ impl SettingsWindow {
                         .exclude
                         .iter()
                         .zip(p.excludes)
-                        .map(|(g, error)| ExcludeView {
-                            glob: g.clone(),
+                        .enumerate()
+                        .map(|(k, (g, error))| ExcludeView {
+                            glob: text(FieldId::Exclude(r.id, k), g),
                             error,
+                            conflict: conflict(
+                                FieldId::Exclude(r.id, k),
+                                if self.glob_held(r, k) { "" } else { g },
+                            ),
                         })
                         .collect(),
                 })
@@ -4472,14 +4675,18 @@ impl SettingsWindow {
                 "settings-databases-warning-one-filesystem-off",
             )),
             transform: d.state.transform,
-            transform_custom_id: d.state.transform_id.clone(),
+            transform_custom_id: text(FieldId::TransformId(d.id), &d.state.transform_id),
+            transform_custom_id_conflict: conflict(
+                FieldId::TransformId(d.id),
+                &d.state.transform_id,
+            ),
             transform_choices: TRANSFORM_CHOICES.to_vec(),
             transform_error: p.transform,
             transform_notice: (edited || stale)
                 .then_some(Message::plain("settings-databases-transform-needs-update")),
             update: UpdateView {
                 row: UpdateRowView {
-                    // "Update now" also needs an applied, unedited Database
+                    // "Update now" also needs a written, unedited Database
                     can_start: self.update_now_enabled(d)
                         && update.is_none_or(|u| u.control.can_start()),
                     ..update.map(|u| u.control.row_view()).unwrap_or_default()
@@ -4493,29 +4700,11 @@ impl SettingsWindow {
         }
     }
 
-    fn discard_edits(&mut self) {
-        self.pending_removal_row = None;
-        let mut databases = std::mem::take(&mut self.databases);
-        databases.retain(|d| d.applied.is_some());
-        for d in &mut databases {
-            if let Some(a) = d.applied.clone() {
-                d.state = a.settings;
-                d.removal = None;
-                d.roots = self.root_drafts(&a.roots);
-            }
-        }
-        self.databases = databases;
-    }
-
     fn root_drafts(&mut self, states: &[RootState]) -> Vec<RootDraft> {
         states
             .iter()
             .enumerate()
-            .map(|(i, state)| RootDraft {
-                id: self.new_root_id(),
-                applied_index: Some(i),
-                state: state.clone(),
-            })
+            .map(|(i, state)| RootDraft::written(self.new_root_id(), i, state.clone()))
             .collect()
     }
 
@@ -4543,7 +4732,49 @@ impl SettingsWindow {
             .find(|r| r.id == id)
     }
 
-    fn field_edited(&mut self, field: FieldId, value: String) {
+    /// The text `field` has as committed, `None` for a field that is gone.
+    fn field_text(&self, field: &FieldId) -> Option<String> {
+        let live = |row: &DatabaseRowId| self.databases.iter().find(|d| d.id == *row && d.live());
+        let root = |id: &RootRowId| {
+            self.databases
+                .iter()
+                .filter(|d| d.live())
+                .flat_map(|d| d.roots.iter())
+                .find(|r| r.id == *id)
+        };
+        match field {
+            FieldId::DatabaseName(row) => live(row).map(|d| d.state.name.clone()),
+            FieldId::TransformId(row) => live(row).map(|d| d.state.transform_id.clone()),
+            FieldId::ScanPath(id) => root(id).map(|r| r.state.scan_path.clone()),
+            FieldId::PublishedPath(id) => root(id).map(|r| r.state.published_path.clone()),
+            FieldId::Exclude(id, index) => {
+                root(id).and_then(|r| r.state.exclude.get(*index).cloned())
+            }
+        }
+    }
+
+    /// A text field was typed in. Typing back the committed text is no edit.
+    fn field_typed(&mut self, field: FieldId, value: String) {
+        let Some(committed) = self.field_text(&field) else {
+            return;
+        };
+        if value == committed {
+            self.typing.remove(&field);
+            self.conflicts.remove(&field);
+        } else {
+            self.typing.insert(field, value);
+        }
+    }
+
+    /// Moves what was typed in `field` to the edited state (it is written, or
+    /// refused with its error, by the next [`Self::save`]).
+    fn take_typing(&mut self, field: &FieldId) {
+        if let Some(value) = self.typing.remove(field) {
+            self.set_field(field.clone(), value);
+        }
+    }
+
+    fn set_field(&mut self, field: FieldId, value: String) {
         match field {
             FieldId::DatabaseName(row) => {
                 if let Some(d) = self.database_mut(row) {
@@ -4562,13 +4793,7 @@ impl SettingsWindow {
             }
             FieldId::PublishedPath(root) => {
                 if let Some(r) = self.root_mut(root) {
-                    // emptying the field goes back to following the Scan path
-                    r.state.published_edited = !value.is_empty();
-                    r.state.published_path = if value.is_empty() {
-                        canonical_published_path(&r.state.scan_path)
-                    } else {
-                        value
-                    };
+                    r.state.set_published_text(value);
                 }
             }
             FieldId::Exclude(root, index) => {
@@ -4579,6 +4804,50 @@ impl SettingsWindow {
                 }
             }
         }
+    }
+
+    /// Forgets typed text and conflicts of fields that are gone.
+    fn forget_fields(&mut self) {
+        let gone: Vec<FieldId> = self
+            .typing
+            .keys()
+            .filter(|f| self.field_text(f).is_none())
+            .cloned()
+            .collect();
+        for f in gone {
+            self.typing.remove(&f);
+            self.conflicts.remove(&f);
+        }
+    }
+
+    /// The glob at `index` of a Root was removed: the typed text and
+    /// conflicts of the ones behind it move up.
+    fn exclude_removed(&mut self, root: RootRowId, index: usize) {
+        let moved = |f: FieldId| match f {
+            FieldId::Exclude(r, i) if r == root && i == index => None,
+            FieldId::Exclude(r, i) if r == root && i > index => Some(FieldId::Exclude(r, i - 1)),
+            f => Some(f),
+        };
+        self.typing = std::mem::take(&mut self.typing)
+            .into_iter()
+            .filter_map(|(f, v)| Some((moved(f)?, v)))
+            .collect();
+        self.conflicts = std::mem::take(&mut self.conflicts)
+            .into_iter()
+            .filter_map(moved)
+            .collect();
+    }
+
+    /// Whether the row has edits that are not in the config: typed text, or
+    /// changes that were refused or whose write failed.
+    fn row_edited(&self, d: &DatabaseDraft) -> bool {
+        d.changed()
+            || self.typing.keys().any(|f| match f {
+                FieldId::DatabaseName(id) | FieldId::TransformId(id) => *id == d.id,
+                FieldId::ScanPath(r) | FieldId::PublishedPath(r) | FieldId::Exclude(r, _) => {
+                    d.roots.iter().any(|x| x.id == *r)
+                }
+            })
     }
 
     fn add_database(&mut self) {
@@ -4612,24 +4881,32 @@ impl SettingsWindow {
     fn add_root(&mut self, database: DatabaseRowId, state: RootState) {
         let id = self.new_root_id();
         if let Some(d) = self.database_mut(database) {
-            d.roots.push(RootDraft {
-                id,
-                applied_index: None,
-                state,
-            });
+            d.roots.push(RootDraft::added(id, state));
         }
     }
 
-    /// The edits are applied: removed rows go, the rest becomes the applied state.
-    fn finalize_drafts(&mut self) {
-        self.pending_removal_row = None;
+    /// `written` (from [`Self::plan`]) went into the config: removed rows
+    /// go, the rows written become the written state, the rest stays an edit.
+    fn finalize(&mut self, written: &[DatabaseDraft]) {
+        if self
+            .pending_removal_row
+            .is_some_and(|row| self.databases.iter().any(|d| d.id == row && !d.live()))
+        {
+            self.pending_removal_row = None;
+        }
         self.databases.retain(DatabaseDraft::live);
         for d in &mut self.databases {
-            d.applied = Some(d.edited());
-            for (i, r) in d.roots.iter_mut().enumerate() {
-                r.applied_index = Some(i);
+            let Some(w) = written.iter().find(|w| w.id == d.id) else {
+                continue;
+            };
+            d.applied = Some(w.edited());
+            for r in &mut d.roots {
+                let written = w.roots.iter().position(|x| x.id == r.id);
+                r.applied_index = written;
+                r.exclude_at = globs_as_written(r, written.map(|x| &w.roots[x]));
             }
         }
+        self.forget_fields();
     }
 
     /// Drafts for the Databases of `doc`; rows of Databases whose name is in
@@ -4666,30 +4943,64 @@ impl SettingsWindow {
             }
         };
         self.external_error = None;
-        // our own write coming back (any of those in flight), or a touch that
-        // changed nothing
-        let echo =
-            text == self.applied.to_string() || self.pending_writes.iter().any(|w| w.text == text);
-        if echo {
-            self.pending_external_doc = None;
-        } else if self.dirty() {
-            self.pending_external_doc = Some(doc);
-        } else {
-            self.pending_external_doc = None;
+        // our own write coming back (any of the recent ones, in any order),
+        // or a touch that changed nothing
+        let echo = text == self.applied.to_string() || self.echoes.iter().any(|e| e == text);
+        // once nothing is in flight and the newest write has been reported,
+        // older texts of ours are history: a hand edit may bring one back
+        if echo
+            && self.pending_writes.is_empty()
+            && self.echoes.last().is_some_and(|newest| newest == text)
+        {
+            self.echoes.drain(..self.echoes.len() - 1);
+        }
+        if !echo {
             self.load(doc);
+            self.echoes.clear();
+            // an edit that was refused may be valid with what the file has now
+            self.save();
         }
     }
 
-    /// Takes `doc` as the applied document. Rows of Databases that keep their
-    /// name keep their identity.
+    /// Takes `doc` as the written document. Values follow it, except text
+    /// being edited in a field the file changed too: that field is put in
+    /// conflict. Rows of Databases that keep their name (or that the file
+    /// renamed) keep their identity.
     fn load(&mut self, doc: DocumentMut) {
-        let old: Vec<(String, DatabaseRowId)> = self
-            .databases
-            .iter()
-            .filter_map(|d| d.applied.as_ref().map(|a| (a.settings.name.clone(), d.id)))
-            .collect();
-        self.pending_removal_row = None;
-        self.databases = self.drafts_for(&doc, &old);
+        let ext = read_databases(&doc);
+        let old = std::mem::take(&mut self.databases);
+        let matches = match_databases(&old, &ext);
+        let mut taken: Vec<Option<DatabaseDraft>> = old.into_iter().map(Some).collect();
+        let mut rows = Vec::new();
+        for (k, state) in ext.iter().enumerate() {
+            let old_row = matches
+                .iter()
+                .position(|m| *m == Some(k))
+                .and_then(|i| taken[i].take());
+            rows.push(match old_row {
+                Some(row) => self.merged_row(row, state),
+                None => {
+                    let id = self.new_row_id();
+                    DatabaseDraft {
+                        id,
+                        state: state.settings.clone(),
+                        roots: self.root_drafts(&state.roots),
+                        applied: Some(state.clone()),
+                        removal: None,
+                    }
+                }
+            });
+        }
+        // rows that were never written stay as the user's drafts
+        rows.extend(taken.into_iter().flatten().filter(|d| d.applied.is_none()));
+        self.databases = rows;
+        if self
+            .pending_removal_row
+            .is_some_and(|row| !self.databases.iter().any(|d| d.id == row))
+        {
+            self.pending_removal_row = None;
+        }
+        self.forget_fields();
         self.set_applied(doc);
         // a Server the file brings (or a User it changes) has not been asked
         let unasked: Vec<String> = self
@@ -4710,6 +5021,289 @@ impl SettingsWindow {
         self.prune_updates();
         let urls: Vec<String> = self.server_defs.iter().map(|s| s.url.clone()).collect();
         self.connections.retain(|(u, _)| urls.contains(u));
+    }
+
+    /// The row `old` after the file changed its entry to `ext`.
+    fn merged_row(&mut self, old: DatabaseDraft, ext: &DbState) -> DatabaseDraft {
+        let id = old.id;
+        let base = old.applied.clone().unwrap_or_else(|| ext.clone());
+        let mut state = old.state.clone();
+        self.merge_text(
+            FieldId::DatabaseName(id),
+            &base.settings.name,
+            &ext.settings.name,
+            &mut state.name,
+        );
+        merge_flag(
+            base.settings.one_filesystem,
+            ext.settings.one_filesystem,
+            &mut state.one_filesystem,
+        );
+        if state.transform == base.settings.transform
+            || ext.settings.transform != base.settings.transform
+        {
+            state.transform = ext.settings.transform;
+        }
+        self.merge_text(
+            FieldId::TransformId(id),
+            &base.settings.transform_id,
+            &ext.settings.transform_id,
+            &mut state.transform_id,
+        );
+        // the ID field is only there for the Custom choice
+        if state.transform != TransformPreset::Custom {
+            self.typing.remove(&FieldId::TransformId(id));
+            self.conflicts.remove(&FieldId::TransformId(id));
+        }
+        // Roots: the file's order; a Root is the same by its Scan path, or by
+        // its place when both lists lost the same number of paths
+        let base_paths: Vec<&str> = base.roots.iter().map(|r| r.scan_path.as_str()).collect();
+        let ext_paths: Vec<&str> = ext.roots.iter().map(|r| r.scan_path.as_str()).collect();
+        let pairs = match_by(&base_paths, &ext_paths, true);
+        let mut old_roots = old.roots;
+        let mut roots = Vec::new();
+        for (j, er) in ext.roots.iter().enumerate() {
+            let base_index = pairs.iter().position(|p| *p == Some(j));
+            let draft = base_index.and_then(|i| {
+                let at = old_roots.iter().position(|r| r.applied_index == Some(i))?;
+                Some((i, old_roots.remove(at)))
+            });
+            roots.push(match (base_index, draft) {
+                (Some(i), Some((_, rd))) => self.merged_root(rd, &base.roots[i], er, j),
+                // removed by the user, not written yet: stays removed unless
+                // the file changed it
+                (Some(i), None) if *er == base.roots[i] => continue,
+                _ => RootDraft::written(self.new_root_id(), j, er.clone()),
+            });
+        }
+        // the user's new Roots stay; so does one the file dropped (or changed
+        // beyond recognition) while it was being edited, as a Root of ours
+        // that is not written yet; the file dropped the others
+        for mut r in old_roots {
+            let typed = self.typing.keys().any(|f| match f {
+                FieldId::ScanPath(x) | FieldId::PublishedPath(x) | FieldId::Exclude(x, _) => {
+                    *x == r.id
+                }
+                _ => false,
+            });
+            let edited = match r.applied_index {
+                None => true,
+                Some(i) => base.roots.get(i) != Some(&r.state),
+            };
+            if edited {
+                r.applied_index = None;
+                roots.push(r);
+            } else if typed {
+                // only typed in, and the file has no such Root now: it stays
+                // on screen, held back until the user chooses (never written
+                // by a reload)
+                r.applied_index = None;
+                self.conflicts.insert(FieldId::ScanPath(r.id));
+                roots.push(r);
+            }
+        }
+        DatabaseDraft {
+            id,
+            applied: Some(ext.clone()),
+            state,
+            roots,
+            removal: None,
+        }
+    }
+
+    fn merged_root(
+        &mut self,
+        old: RootDraft,
+        base: &RootState,
+        ext: &RootState,
+        index: usize,
+    ) -> RootDraft {
+        let id = old.id;
+        let mut s = old.state.clone();
+        self.merge_text(
+            FieldId::ScanPath(id),
+            &base.scan_path,
+            &ext.scan_path,
+            &mut s.scan_path,
+        );
+        // the Published path: its text, and whether it follows the Scan path
+        let mut published = s.published_in_config().unwrap_or_default().to_string();
+        self.merge_text(
+            FieldId::PublishedPath(id),
+            base.published_in_config().unwrap_or_default(),
+            ext.published_in_config().unwrap_or_default(),
+            &mut published,
+        );
+        s.set_published_text(published);
+        merge_flag(
+            base.global_exclude,
+            ext.global_exclude,
+            &mut s.global_exclude,
+        );
+        let (exclude, exclude_at) = self.merge_excludes(
+            id,
+            &base.exclude,
+            &ext.exclude,
+            &old.state.exclude,
+            &old.exclude_at,
+        );
+        s.exclude = exclude;
+        RootDraft {
+            id,
+            applied_index: Some(index),
+            state: s,
+            exclude_at,
+        }
+    }
+
+    /// One text field: `base` is what the config had, `ext` what it has now,
+    /// `state` what the user has committed.
+    fn merge_text(&mut self, field: FieldId, base: &str, ext: &str, state: &mut String) {
+        let typed = self.typing.get(&field).cloned();
+        let edited = typed.is_some() || state != base;
+        if !edited {
+            *state = ext.to_string();
+            return;
+        }
+        if ext == base {
+            return;
+        }
+        // edited here and changed there
+        let mine = typed.unwrap_or_else(|| state.clone());
+        *state = ext.to_string();
+        if mine == ext {
+            self.typing.remove(&field);
+            self.conflicts.remove(&field);
+        } else {
+            self.typing.insert(field.clone(), mine);
+            self.conflicts.insert(field);
+        }
+    }
+
+    /// The exclusion globs of a Root, merged with the file's new list.
+    /// `state` is our list and `at` where each of its globs was written (an
+    /// index of `base`, the list as written before; `None`: not written yet).
+    /// Returns the merged list with, for each glob, its index in `ext` (the
+    /// file's list now) or `None` when it is ours alone.
+    ///
+    /// The file's list wins, and its globs are paired with `base`'s by value
+    /// (the leftovers by place). A glob of ours that is being typed in, or
+    /// was committed but not written (also one that was refused), stays on
+    /// the file's glob it replaced, in conflict when the file changed that
+    /// glob too. A glob we removed and did not write stays removed. A new glob
+    /// of ours is appended once, unless the file has it already; one the file
+    /// dropped stays as a glob of ours, to be written again with the next
+    /// save.
+    fn merge_excludes(
+        &mut self,
+        root: RootRowId,
+        base: &[String],
+        ext: &[String],
+        state: &[String],
+        at: &[Option<usize>],
+    ) -> (Vec<String>, Vec<Option<usize>>) {
+        if ext == base {
+            return (state.to_vec(), at.to_vec());
+        }
+        let is_ours = |f: &FieldId| matches!(f, FieldId::Exclude(r, _) if *r == root);
+        let typed: BTreeMap<usize, String> = self
+            .typing
+            .iter()
+            .filter_map(|(f, t)| match f {
+                FieldId::Exclude(r, k) if *r == root => Some((*k, t.clone())),
+                _ => None,
+            })
+            .collect();
+        let was_conflict: BTreeSet<usize> = self
+            .conflicts
+            .iter()
+            .filter_map(|f| match f {
+                FieldId::Exclude(r, k) if *r == root => Some(*k),
+                _ => None,
+            })
+            .collect();
+        self.typing.retain(|f, _| !is_ours(f));
+        self.conflicts.retain(|f| !is_ours(f));
+        let base_refs: Vec<&str> = base.iter().map(String::as_str).collect();
+        let ext_refs: Vec<&str> = ext.iter().map(String::as_str).collect();
+        let pairs = match_by(&base_refs, &ext_refs, true);
+        // what we removed and the file still has as it was stays removed
+        let dropped: BTreeSet<usize> = (0..base.len())
+            .filter(|i| !at.contains(&Some(*i)))
+            .filter_map(|i| pairs[i].filter(|j| ext[*j] == base[i]))
+            .collect();
+        let mut out: Vec<(String, Option<usize>)> = (0..ext.len())
+            .filter(|j| !dropped.contains(j))
+            .map(|j| (ext[j].clone(), Some(j)))
+            .collect();
+        let mut typing: Vec<(usize, String)> = Vec::new();
+        let mut conflicts: Vec<usize> = Vec::new();
+        for (k, committed) in state.iter().enumerate() {
+            let origin = at.get(k).copied().flatten();
+            let typed = typed.get(&k);
+            let written = origin.and_then(|i| base.get(i));
+            let mine = typed.is_some() || written != Some(committed);
+            if !mine {
+                continue;
+            }
+            let text = typed.unwrap_or(committed);
+            let Some(i) = origin.filter(|i| *i < base.len()) else {
+                // new, never written: once, unless the file has it
+                if typed.is_none() && out.iter().any(|(g, _)| g == committed) {
+                    continue;
+                }
+                out.push((committed.clone(), None));
+                if let Some(t) = typed {
+                    typing.push((out.len() - 1, t.clone()));
+                    // a glob held back since the file dropped it stays held
+                    if was_conflict.contains(&k) {
+                        conflicts.push(out.len() - 1);
+                    }
+                }
+                continue;
+            };
+            let Some(j) = pairs[i] else {
+                // the file dropped it: a committed glob stays, to be written
+                // again; one only typed stays on screen, held back (the file
+                // has no value now) until the user chooses
+                out.push((committed.clone(), None));
+                if let Some(t) = typed {
+                    typing.push((out.len() - 1, t.clone()));
+                    if written == Some(committed) {
+                        conflicts.push(out.len() - 1);
+                    }
+                }
+                continue;
+            };
+            if ext[j] == *text {
+                continue;
+            }
+            let pos = out
+                .iter()
+                .position(|(_, o)| *o == Some(j))
+                .expect("the file's glob is in the list");
+            let file_changed = ext[j] != base[i];
+            match (typed, file_changed) {
+                (None, false) => out[pos].0 = committed.clone(),
+                (None, true) => {
+                    typing.push((pos, committed.clone()));
+                    conflicts.push(pos);
+                }
+                (Some(t), changed) => {
+                    typing.push((pos, t.clone()));
+                    if changed {
+                        conflicts.push(pos);
+                    }
+                }
+            }
+        }
+        for (pos, t) in typing {
+            self.typing.insert(FieldId::Exclude(root, pos), t);
+        }
+        for pos in conflicts {
+            self.conflicts.insert(FieldId::Exclude(root, pos));
+        }
+        out.into_iter().unzip()
     }
 
     fn begin_sign_in(&mut self, url: &str, kind: SignInKind) {
@@ -5155,22 +5749,49 @@ impl SettingsWindow {
         self.sync.retain(&self.server_defs);
     }
 
-    /// Takes a failed Apply back: the rows' applied state, Root indices and
-    /// pending removals return to what they were, and removed rows come back.
-    /// What the user typed since stays.
+    /// Takes a failed save back: the rows' written state and Root indices
+    /// return to what they were, and removed rows come back. What the user
+    /// edited stays, as edits that the next commit tries again.
     fn restore(&mut self, before: Snapshot) {
-        self.set_applied(before.applied);
-        for (pos, old) in before.databases.into_iter().enumerate() {
+        // only the Databases go back: what was changed elsewhere meanwhile
+        // (a Server, a preference) stays in the document
+        let mut doc = self.applied.clone();
+        match before.applied.get("databases") {
+            Some(item) => {
+                doc.as_table_mut().insert("databases", item.clone());
+            }
+            None => {
+                doc.as_table_mut().remove("databases");
+            }
+        }
+        self.set_applied(doc);
+        // rows made since are not in the restored document at all
+        for d in &mut self.databases {
+            if !before.databases.iter().any(|o| o.id == d.id) {
+                d.applied = None;
+                for r in &mut d.roots {
+                    r.applied_index = None;
+                    r.exclude_at = vec![None; r.state.exclude.len()];
+                }
+            }
+        }
+        for (pos, mut old) in before.databases.into_iter().enumerate() {
+            old.removal = None;
             match self.databases.iter_mut().find(|d| d.id == old.id) {
                 Some(d) => {
                     d.applied = old.applied;
-                    d.removal = old.removal;
+                    let applied = d.applied.clone();
                     for r in &mut d.roots {
                         r.applied_index = old
                             .roots
                             .iter()
                             .find(|o| o.id == r.id)
                             .and_then(|o| o.applied_index);
+                        let base = r.applied_index.and_then(|i| applied.as_ref()?.roots.get(i));
+                        r.exclude_at = match base {
+                            Some(b) => align_globs(&b.exclude, &r.state.exclude),
+                            None => vec![None; r.state.exclude.len()],
+                        };
                     }
                 }
                 None => {
@@ -5189,9 +5810,13 @@ impl SettingsWindow {
     ) {
         let id = self.next_write_id;
         self.next_write_id += 1;
+        // the watcher reports a write after the next one is made, too
+        self.echoes.push(text.clone());
+        if self.echoes.len() > ECHOES_KEPT {
+            self.echoes.remove(0);
+        }
         self.pending_writes.push(PendingWrite {
             id,
-            text: text.clone(),
             before_apply,
             delete_indexes,
             history_limit: history_limit_from_text(&text),
@@ -5200,22 +5825,52 @@ impl SettingsWindow {
             .push(SettingsWindowCommand::WriteConfig { id, text });
     }
 
+    /// Closes the window once it was asked to and no write is in flight (the
+    /// Index deletions of the writes are queued by then).
+    fn close_if_written(&mut self) {
+        if self.closing && self.pending_writes.is_empty() {
+            self.closing = false;
+            self.close_anyway = false;
+            self.commands.push(SettingsWindowCommand::CloseWindow);
+        }
+    }
+
     fn config_write_failed(&mut self, id: u64) {
         let Some(i) = self.pending_writes.iter().position(|w| w.id == id) else {
             return;
         };
         let failed = self.pending_writes.remove(i);
-        // a later write carries this one's state too: it decides
+        // a later write carries this one's state too: it decides, and if it
+        // fails too, everything goes back to before this one
         if i < self.pending_writes.len() {
+            let next = &mut self.pending_writes[i];
             let mut deletes = failed.delete_indexes;
-            deletes.append(&mut self.pending_writes[i].delete_indexes);
-            self.pending_writes[i].delete_indexes = deletes;
+            deletes.append(&mut next.delete_indexes);
+            next.delete_indexes = deletes;
+            if failed.before_apply.is_some() {
+                next.before_apply = failed.before_apply;
+            }
             return;
         }
         if let Some(before) = failed.before_apply {
             self.restore(before);
         }
         self.write_error = Some(Message::plain("settings-error-config-write-failed"));
+        self.close_after_failure();
+    }
+
+    /// A write failed (or was refused) while closing: the window stays open to
+    /// show it; asking again closes anyway.
+    fn close_after_failure(&mut self) {
+        if self.closing {
+            self.closing = false;
+            if self.close_anyway {
+                self.close_anyway = false;
+                self.commands.push(SettingsWindowCommand::CloseWindow);
+            } else {
+                self.close_refused = true;
+            }
+        }
     }
 
     fn start_leaving(&mut self, url: String, kind: LeaveKind) {
@@ -5320,9 +5975,9 @@ impl SettingsWindow {
         }
     }
 
-    /// Writes a sync toggle to the config at once (not on Apply, like the
-    /// Remap rules). Only a Server with an API token has them, and only a
-    /// Database the Server listed or the config marks.
+    /// Writes a sync toggle to the config at once, like the Remap rules. Only a Server with an
+    /// API token has them, and only a Database the Server listed or the config
+    /// marks.
     fn sync_option_toggled(&mut self, url: &str, database: &str, option: SyncOption, on: bool) {
         let Some(server) = self.signed_in_server(url) else {
             return;
@@ -5351,14 +6006,9 @@ impl SettingsWindow {
         self.write_applied();
     }
 
-    /// Whether the config marks `database` of the Server for `username`: the
-    /// applied one, or one that changed on disk and waits for the user's
-    /// answer (the Synced index is wanted by whoever reads that file).
+    /// Whether the config marks `database` of the Server for `username`.
     fn is_marked_for(&self, url: &str, username: &str, database: &str) -> bool {
         sync_options::is_marked(&self.server_defs, url, username, database)
-            || self.pending_external_doc.as_ref().is_some_and(|doc| {
-                sync_options::is_marked(&parse_servers(doc).0, url, username, database)
-            })
     }
 
     /// Asks the Server for its Databases, unless it is not signed in to (a
@@ -5550,7 +6200,46 @@ impl SettingsWindow {
         }
     }
 
-    /// Writes the last applied document (without unapplied edits).
+    /// Saves the edits: what is valid and committed is written (one
+    /// `WriteConfig`, none if that changes nothing), the rest stays as edits.
+    /// After a failed write that nothing else retries, writes again.
+    fn save(&mut self) {
+        let plan = self.plan();
+        let doc = self.edited_document(&plan.written);
+        let removing = self.databases.iter().any(|d| !d.live());
+        let retry = self.write_error.is_some() && self.pending_writes.is_empty();
+        if doc.to_string() == self.applied.to_string() && !retry {
+            if removing {
+                self.finalize(&plan.written);
+            }
+            return;
+        }
+        // never turn a config that loads into one that does not: the edits
+        // stay unsaved and the problem is shown
+        if let Some(problem) = refused_write(&self.applied.to_string(), &doc.to_string()) {
+            self.write_error = Some(config_problem(problem));
+            if self.closing {
+                // like a failed write: what was marked for removal comes back
+                // and the window stays open once to show it
+                self.restore(self.snapshot());
+                self.close_after_failure();
+            }
+            return;
+        }
+        let before = self.snapshot();
+        let deletes: Vec<String> = self
+            .databases
+            .iter()
+            .filter(|d| d.removal == Some(Removal::DeleteIndex))
+            .filter_map(|d| d.applied.as_ref().map(|a| a.settings.name.clone()))
+            .collect();
+        self.push_write(doc.to_string(), Some(before), deletes);
+        self.set_applied(doc);
+        self.finalize(&plan.written);
+    }
+
+    /// Writes the document as it is: what was written before plus the change
+    /// just made to it (not the unsaved edits of the Databases).
     fn write_applied(&mut self) {
         self.set_applied(self.applied.clone());
         self.push_write(self.applied.to_string(), None, Vec::new());
@@ -5600,8 +6289,7 @@ impl SettingsWindow {
     pub fn view(&self) -> ViewState {
         let categories = self.categories();
         let open = self.open_category(&categories);
-        let problems = self.validate(&self.edited_document());
-        let apply_enabled = (self.dirty() || self.write_error.is_some()) && !problems.any();
+        let problems = self.plan().problems;
         let global_exclusions = GlobalExclusionsView {
             patterns: exclusions::read(&self.applied),
             error: self.global_error.clone().or(problems.global.clone()),
@@ -5623,8 +6311,6 @@ impl SettingsWindow {
                 .collect(),
             pending_database_removal: self.pending_removal_row,
             form_errors: problems.form,
-            dirty: self.dirty(),
-            apply_enabled,
             servers: self
                 .servers()
                 .into_iter()
@@ -5689,8 +6375,6 @@ impl SettingsWindow {
                 .map(|_| Message::plain("settings-servers-error-revoke-failed")),
             sign_in_enabled: !self.busy(),
             config_write_error: self.write_error.clone(),
-            pending_close_confirmation: self.pending_close,
-            pending_external_change: self.pending_external_doc.is_some(),
             external_config_error: self.external_error.clone(),
             open_config_enabled: self.config_path.is_some(),
             local_data_dir: self.local_data_dir.clone(),
@@ -5822,22 +6506,12 @@ impl SettingsWindow {
         (open.category, open.server.clone())
     }
 
-    fn dirty(&self) -> bool {
-        self.databases.iter().any(DatabaseDraft::changed)
-    }
-
-    /// The applied document with the edits made. Rows whose edited name is
-    /// shared with another row are left out: they cannot coexist in a TOML
-    /// table, and [`Self::validate`] reports them separately.
-    fn edited_document(&self) -> DocumentMut {
+    /// The config document with `written` (from [`Self::plan`]) as its
+    /// Databases; the rest is as it was written last.
+    fn edited_document(&self, written: &[DatabaseDraft]) -> DocumentMut {
         let mut doc = self.applied.clone();
-        let kept: Vec<&DatabaseDraft> = self
-            .databases
-            .iter()
-            .filter(|d| d.live() && !self.is_duplicate(d))
-            .collect();
         if doc.get("databases").is_none() {
-            if kept.is_empty() {
+            if written.is_empty() {
                 return doc;
             }
             let mut t = Table::new();
@@ -5847,7 +6521,7 @@ impl SettingsWindow {
         let Some(table) = doc.get_mut("databases").and_then(Item::as_table_like_mut) else {
             return doc;
         };
-        // every applied entry comes out, the kept ones go back in row order
+        // every written entry comes out, the kept ones go back in row order
         // (a rename or removal is just a different set of keys)
         let mut items: Vec<(DatabaseRowId, Item)> = Vec::new();
         for d in &self.databases {
@@ -5857,28 +6531,60 @@ impl SettingsWindow {
                 items.push((d.id, item));
             }
         }
-        for d in kept {
-            let mut item = match items.iter().position(|(id, _)| *id == d.id) {
-                Some(i) => items.swap_remove(i).1,
-                None => Item::Table(Table::new()),
+        for d in written {
+            // a name the config already has once is never written twice
+            if table.contains_key(&d.state.name) {
+                continue;
+            }
+            let (mut item, d) = match items.iter().position(|(id, _)| *id == d.id) {
+                Some(i) => (items.swap_remove(i).1, std::borrow::Cow::Borrowed(d)),
+                // an entry the document lacks is written in full, whatever
+                // the row believes was written
+                None => (
+                    Item::Table(Table::new()),
+                    std::borrow::Cow::Owned(DatabaseDraft {
+                        applied: None,
+                        roots: d
+                            .roots
+                            .iter()
+                            .map(|r| RootDraft {
+                                applied_index: None,
+                                exclude_at: vec![None; r.state.exclude.len()],
+                                ..r.clone()
+                            })
+                            .collect(),
+                        ..d.clone()
+                    }),
+                ),
             };
-            update_database(&mut item, d);
+            update_database(&mut item, &d);
             table.insert(&d.state.name, item);
         }
         doc
     }
 
     fn is_duplicate(&self, d: &DatabaseDraft) -> bool {
+        let renamed = d
+            .applied
+            .as_ref()
+            .is_some_and(|a| a.settings.name != d.state.name);
         d.live()
-            && self
-                .databases
-                .iter()
-                .any(|o| o.live() && o.id != d.id && o.state.name == d.state.name)
+            && self.databases.iter().any(|o| {
+                o.id != d.id
+                    && if o.live() {
+                        o.state.name == d.state.name
+                    } else {
+                        // a Database being removed keeps its name until that is written
+                        renamed
+                            && o.applied
+                                .as_ref()
+                                .is_some_and(|a| a.settings.name == d.state.name)
+                    }
+            })
     }
 
-    /// What is wrong with `doc` (from [`Self::edited_document`]).
-    fn validate(&self, doc: &DocumentMut) -> Problems {
-        let mut problems = Problems {
+    fn empty_problems(&self) -> Problems {
+        Problems {
             databases: self
                 .databases
                 .iter()
@@ -5898,31 +6604,86 @@ impl SettingsWindow {
                 .collect(),
             form: Vec::new(),
             global: None,
-        };
-        for (i, d) in self.databases.iter().enumerate() {
+        }
+    }
+
+    /// What a save writes and what is wrong with the rest. Every field is
+    /// judged on its own: a change the config would refuse is taken back in
+    /// the document to write (and stays as an edit with its error), without
+    /// holding up the valid changes beside it. A Database that was never
+    /// written is written only once it is valid as a whole.
+    fn plan(&self) -> Plan {
+        let mut problems = self.empty_problems();
+        // (row index, row as written)
+        let mut written: Vec<(usize, DatabaseDraft)> = Vec::new();
+        for (i, d) in self.databases.iter().enumerate().filter(|(_, d)| d.live()) {
             if self.is_duplicate(d) {
                 problems.databases[i].database = Some(Message {
                     id: "settings-error-duplicate-database-name",
                     args: vec![("name", MessageArg::Text(d.state.name.clone()))],
                 });
             }
+            let mut w = d.clone();
+            self.leave_out_held(&mut w);
+            written.push((i, w));
         }
-        match Config::parse(&doc.to_string()) {
-            Ok(_) => {}
-            Err(ConfigError::Invalid {
-                database,
-                root,
-                code,
-                problem,
-            }) => {
-                if let Some(i) = self
-                    .databases
-                    .iter()
-                    .position(|d| d.live() && d.state.name == database)
-                {
-                    self.map_config_problem(&mut problems.databases[i], i, root, code, problem);
+        // Names cannot be shared, and a name still in the file because its
+        // Database is being removed is taken until that removal is written.
+        // A renamed row goes back to its name, a row never written is left
+        // out; taking a refused row back can bring another clash, so judging
+        // and resolving go round until nothing changes.
+        let held: Vec<&str> = self
+            .databases
+            .iter()
+            .filter(|d| !d.live())
+            .filter_map(|d| d.applied.as_ref().map(|a| a.settings.name.as_str()))
+            .collect();
+        for _ in 0..(4 + 4 * written.len()) {
+            while let Some(k) = name_to_give_up(&written, &held) {
+                let (row, w) = &mut written[k];
+                problems.databases[*row].database = Some(Message {
+                    id: "settings-error-duplicate-database-name",
+                    args: vec![("name", MessageArg::Text(w.state.name.clone()))],
+                });
+                match w.applied.clone() {
+                    Some(a) => w.state.name = a.settings.name,
+                    None => {
+                        written.remove(k);
+                    }
                 }
             }
+            let mut kept = Vec::new();
+            for (i, mut w) in written {
+                let orig = &self.databases[i];
+                if self.check_row(&mut w, orig, &mut problems.databases[i]) {
+                    kept.push((i, w));
+                }
+            }
+            written = kept;
+            if name_to_give_up(&written, &held).is_none() {
+                break;
+            }
+        }
+        // a new glob that a refusal left standing as another one is not
+        // written twice
+        for (_, w) in &mut written {
+            for r in &mut w.roots {
+                let mut x = 0;
+                while x < r.state.exclude.len() {
+                    let repeated = r.exclude_at.get(x).is_some_and(Option::is_none)
+                        && r.state.exclude[..x].contains(&r.state.exclude[x]);
+                    if repeated {
+                        r.remove_exclude(x);
+                    } else {
+                        x += 1;
+                    }
+                }
+            }
+        }
+        let kept: Vec<DatabaseDraft> = written.into_iter().map(|(_, w)| w).collect();
+        // what is wrong with the file outside the Databases is not ours to
+        // fix and does not hold anything back
+        match Config::parse(&self.applied.to_string()) {
             Err(ConfigError::InvalidRemap { code, .. }) => {
                 problems.form.push(problem_message(code))
             }
@@ -5930,84 +6691,517 @@ impl SettingsWindow {
                 problems.global = Some(exclusions::invalid(pattern, message));
             }
             Err(ConfigError::Syntax(msg)) => problems.form.push(config_problem(msg)),
+            Ok(_) | Err(ConfigError::Invalid { .. }) => {}
         }
-        problems
+        Plan {
+            written: kept,
+            problems,
+        }
     }
 
-    /// Puts a Config problem on the field it belongs to.
-    fn map_config_problem(
+    /// Takes out of `w` what a reload held back: a glob or Root that was only
+    /// typed in when the file dropped it waits for "Keep mine" or "Use the
+    /// file's value" and is never written before.
+    fn leave_out_held(&self, w: &mut DatabaseDraft) {
+        w.roots.retain(|r| !self.root_held(r));
+        for r in &mut w.roots {
+            let held: Vec<usize> = (0..r.state.exclude.len())
+                .filter(|k| self.glob_held(r, *k))
+                .collect();
+            for k in held.into_iter().rev() {
+                r.remove_exclude(k);
+            }
+        }
+    }
+
+    fn root_held(&self, r: &RootDraft) -> bool {
+        r.applied_index.is_none() && self.conflicts.contains(&FieldId::ScanPath(r.id))
+    }
+
+    fn glob_held(&self, r: &RootDraft, k: usize) -> bool {
+        r.exclude_at.get(k).is_some_and(Option::is_none)
+            && self.conflicts.contains(&FieldId::Exclude(r.id, k))
+    }
+
+    /// The Database `w` as a document of its own, to be judged alone.
+    fn row_doc(&self, w: &DatabaseDraft) -> DocumentMut {
+        let mut item = w
+            .applied
+            .as_ref()
+            .and_then(|a| {
+                self.applied
+                    .get("databases")
+                    .and_then(Item::as_table_like)?
+                    .get(&a.settings.name)
+            })
+            .cloned()
+            .unwrap_or_else(|| Item::Table(Table::new()));
+        update_database(&mut item, w);
+        let mut table = Table::new();
+        table.insert(&w.state.name, item);
+        let mut doc = DocumentMut::new();
+        doc.as_table_mut().insert("databases", Item::Table(table));
+        doc
+    }
+
+    /// Judges the Database `w`: what the config refuses is recorded in `slot`
+    /// (a row of `orig`) and taken back in `w`, until it passes. Whether `w`
+    /// can be written at all (never when it was not written yet and is not
+    /// valid).
+    fn check_row(
         &self,
+        w: &mut DatabaseDraft,
+        orig: &DatabaseDraft,
         slot: &mut DbProblems,
-        db_index: usize,
-        root: Option<String>,
-        code: ConfigProblem,
-        problem: String,
-    ) {
-        let d = &self.databases[db_index];
-        let root_index = match (&root, &code) {
-            (_, ConfigProblem::EmptyScanPath) => {
-                d.roots.iter().position(|r| r.state.scan_path.is_empty())
+    ) -> bool {
+        // what the file's own version of this Database is refused for already:
+        // an edit that adds nothing to it is not held back by it
+        let already = w.applied.as_ref().and_then(|b| {
+            let mut was = w.clone();
+            was.state = b.settings.clone();
+            was.roots = roots_as_written(b);
+            match Config::parse(&self.row_doc(&was).to_string()) {
+                Err(ConfigError::Invalid {
+                    root_index, code, ..
+                }) => Some((root_index, code)),
+                _ => None,
             }
-            (Some(path), _) => d.roots.iter().position(|r| r.state.scan_path == *path),
-            (None, _) => None,
-        };
-        let message = |id: &'static str| Message {
-            id,
-            args: vec![("problem", MessageArg::Text(problem.clone()))],
-        };
-        match (code, root_index) {
-            (ConfigProblem::DatabaseName, _) => {
-                slot.database = Some(message("settings-error-database-name-invalid"));
+        });
+        // only when the file has a problem of its own can one be left standing
+        let file_owns = already.is_some();
+        // every round takes one thing back; there are only so many things
+        for _ in 0..(8
+            + 4 * w.roots.len()
+            + w.roots.iter().map(|r| r.state.exclude.len()).sum::<usize>())
+        {
+            let doc = self.row_doc(w);
+            let Err(ConfigError::Invalid {
+                root,
+                root_index,
+                code,
+                problem,
+                ..
+            }) = Config::parse(&doc.to_string())
+            else {
+                return true;
+            };
+            // the same problem as the file's own, in the same Root of the file
+            let is_old = already.as_ref().is_some_and(|(at, c)| {
+                *c == code
+                    && *at
+                        == root_index
+                            .and_then(|j| w.roots.get(j))
+                            .and_then(|r| r.applied_index)
+            });
+            let alone = single_field_problem(&code);
+            let (fault, message) = blame(w, w.applied.as_ref(), root, root_index, code, problem);
+            let Some(base) = w.applied.clone() else {
+                record_fault(orig, w, &fault, message, slot);
+                return false;
+            };
+            if is_old {
+                record_fault(orig, w, &fault, message, slot);
+                return true;
             }
-            (ConfigProblem::Transform, _) => {
-                slot.transform = Some(message("settings-error-transform-invalid"));
+            let before = shape(w);
+            let mut back = w.clone();
+            take_back(&mut back, &base, &fault);
+            if file_owns && alone && shape(&back) == before {
+                // taking the field back changes nothing: the problem is the
+                // file's own, shown where it is, and the edits are not held
+                // back by it
+                record_fault(orig, w, &fault, message, slot);
+                return true;
             }
-            (ConfigProblem::NoRoots, _) => slot.database = Some(message("settings-error-no-roots")),
-            (ConfigProblem::EmptyScanPath, Some(j)) => {
-                slot.roots[j].scan = Some(message("settings-error-scan-path-empty"));
+            record_fault(orig, w, &fault, message, slot);
+            take_back(w, &base, &fault);
+            if shape(w) == before && !take_back_first_edit(w, &base) {
+                // nothing is left to take back: the file's own Database is
+                // not valid (not ours to fix), or the row cannot be written
+                return file_owns;
             }
-            (ConfigProblem::RelativeScanPath, Some(j)) => {
-                slot.roots[j].scan = Some(message("settings-error-scan-path-relative"));
-            }
-            (ConfigProblem::EmptyPublishedPath, Some(j)) => {
-                slot.roots[j].published = Some(message("settings-error-published-path-empty"));
-            }
-            (ConfigProblem::RelativePublishedPath, Some(j)) => {
-                slot.roots[j].published = Some(message("settings-error-published-path-relative"));
-            }
-            (ConfigProblem::DuplicatePublishedPath { root: j }, _) if j < slot.roots.len() => {
-                slot.roots[j].published = Some(message("settings-error-published-path-duplicate"));
-            }
-            (ConfigProblem::OverlappingRoots { root: j, other }, _)
-                if j < slot.roots.len() && other < d.roots.len() =>
-            {
-                let other = d.roots[other].state.scan_path.clone();
-                slot.roots[j].scan = Some(Message {
+        }
+        file_owns || Config::parse(&self.row_doc(w).to_string()).is_ok()
+    }
+}
+
+/// Whether a problem is about one field alone (so that it is the file's own
+/// when that field is as written), not a clash between Roots.
+fn single_field_problem(code: &ConfigProblem) -> bool {
+    !matches!(
+        code,
+        ConfigProblem::OverlappingRoots { .. } | ConfigProblem::DuplicatePublishedPath { .. }
+    )
+}
+
+/// The row of `written` that must give up its name: a renamed one whose name
+/// is shared or held by a Database being removed, else a new one whose name is
+/// shared.
+fn name_to_give_up(written: &[(usize, DatabaseDraft)], held: &[&str]) -> Option<usize> {
+    let renamed = |w: &DatabaseDraft| {
+        w.applied
+            .as_ref()
+            .is_some_and(|a| a.settings.name != w.state.name)
+    };
+    let shared = |k: usize| {
+        written
+            .iter()
+            .enumerate()
+            .any(|(o, (_, w))| o != k && w.state.name == written[k].1.state.name)
+    };
+    (0..written.len())
+        .find(|&k| {
+            renamed(&written[k].1)
+                && (shared(k) || held.contains(&written[k].1.state.name.as_str()))
+        })
+        .or_else(|| (0..written.len()).find(|&k| written[k].1.applied.is_none() && shared(k)))
+}
+
+/// The part of a Database a change may reach, to see whether anything changed.
+type Shape = (
+    String,
+    bool,
+    TransformPreset,
+    String,
+    Vec<(RootRowId, Option<usize>, RootState)>,
+);
+
+fn shape(w: &DatabaseDraft) -> Shape {
+    (
+        w.state.name.clone(),
+        w.state.one_filesystem,
+        w.state.transform,
+        w.state.transform_id.clone(),
+        w.roots
+            .iter()
+            .map(|r| (r.id, r.applied_index, r.state.clone()))
+            .collect(),
+    )
+}
+
+/// What a save writes.
+struct Plan {
+    /// The live Databases as they are written.
+    written: Vec<DatabaseDraft>,
+    problems: Problems,
+}
+
+/// The field of a Database that the config refused.
+#[derive(Debug)]
+enum Fault {
+    Name,
+    Transform,
+    NoRoots,
+    /// The Scan path of the Root at this index.
+    Scan(usize),
+    /// The Published path of the Root at this index.
+    Published(usize),
+    /// A glob (by its place) of the Root at this index.
+    Exclude(usize, Option<usize>),
+    /// Something else: the Database as a whole.
+    Other,
+}
+
+/// Puts a Config problem on the field it belongs to.
+fn blame(
+    w: &DatabaseDraft,
+    base: Option<&DbState>,
+    root: Option<String>,
+    at: Option<usize>,
+    code: ConfigProblem,
+    problem: String,
+) -> (Fault, Message) {
+    // the config says which Root (two may share a Scan path)
+    let root_index = at.filter(|j| *j < w.roots.len()).or(match (&root, &code) {
+        (_, ConfigProblem::EmptyScanPath) => {
+            w.roots.iter().position(|r| r.state.scan_path.is_empty())
+        }
+        (Some(path), _) => w.roots.iter().position(|r| r.state.scan_path == *path),
+        (None, _) => None,
+    });
+    let message = |id: &'static str| Message {
+        id,
+        args: vec![("problem", MessageArg::Text(problem.clone()))],
+    };
+    // a clash between two Roots is shown on the one that was changed
+    let unchanged = |j: usize| {
+        base.is_some_and(|b| {
+            w.roots[j].applied_index.and_then(|i| b.roots.get(i)) == Some(&w.roots[j].state)
+        })
+    };
+    match (code, root_index) {
+        (ConfigProblem::DatabaseName, _) => {
+            (Fault::Name, message("settings-error-database-name-invalid"))
+        }
+        (ConfigProblem::Transform, _) => (
+            Fault::Transform,
+            message("settings-error-transform-invalid"),
+        ),
+        (ConfigProblem::NoRoots, _) => (Fault::NoRoots, message("settings-error-no-roots")),
+        (ConfigProblem::EmptyScanPath, Some(j)) => {
+            (Fault::Scan(j), message("settings-error-scan-path-empty"))
+        }
+        (ConfigProblem::RelativeScanPath, Some(j)) => {
+            (Fault::Scan(j), message("settings-error-scan-path-relative"))
+        }
+        (ConfigProblem::EmptyPublishedPath, Some(j)) => (
+            Fault::Published(j),
+            message("settings-error-published-path-empty"),
+        ),
+        (ConfigProblem::RelativePublishedPath, Some(j)) => (
+            Fault::Published(j),
+            message("settings-error-published-path-relative"),
+        ),
+        (ConfigProblem::DuplicatePublishedPath { root: j }, _) if j < w.roots.len() => {
+            let same = |o: &usize| {
+                *o != j
+                    && same_published(
+                        &w.roots[*o].state.published_path,
+                        &w.roots[j].state.published_path,
+                    )
+            };
+            let at = if unchanged(j) {
+                (0..w.roots.len()).find(|o| same(o) && !unchanged(*o))
+            } else {
+                None
+            };
+            (
+                Fault::Published(at.unwrap_or(j)),
+                message("settings-error-published-path-duplicate"),
+            )
+        }
+        (ConfigProblem::OverlappingRoots { root: j, other }, _)
+            if j < w.roots.len() && other < w.roots.len() =>
+        {
+            // the Root shown is the changed one; the other is the one it clashes with
+            let (j, other) = if unchanged(j) && !unchanged(other) {
+                (other, j)
+            } else {
+                (j, other)
+            };
+            let other = w.roots[other].state.scan_path.clone();
+            (
+                Fault::Scan(j),
+                Message {
                     id: "settings-error-roots-overlap",
                     args: vec![
                         ("other", MessageArg::Text(other)),
                         ("problem", MessageArg::Text(problem)),
                     ],
-                });
-            }
-            (ConfigProblem::InvalidExclusion { pattern: glob }, Some(j)) => {
-                let k = d.roots[j].state.exclude.iter().position(|g| *g == glob);
-                let msg = Message {
+                },
+            )
+        }
+        (ConfigProblem::InvalidExclusion { pattern: glob }, Some(j)) => {
+            let k = w.roots[j].state.exclude.iter().position(|g| *g == glob);
+            (
+                Fault::Exclude(j, k),
+                Message {
                     id: "settings-error-glob-invalid",
                     args: vec![
                         ("glob", MessageArg::Text(glob)),
                         ("problem", MessageArg::Text(problem.clone())),
                     ],
-                };
-                match k {
-                    Some(k) => slot.roots[j].excludes[k] = Some(msg),
-                    None => slot.database = Some(msg),
-                }
+                },
+            )
+        }
+        // a Root that cannot be found: show it on the Database
+        _ => (Fault::Other, config_problem(problem)),
+    }
+}
+
+/// Whether the config takes two Published paths to be the same path.
+fn same_published(a: &str, b: &str) -> bool {
+    use crate::index::{normalise, same_published_path};
+    same_published_path(
+        normalise(&canonical_published_path(a)),
+        normalise(&canonical_published_path(b)),
+    )
+}
+
+/// Shows `message` where `fault` of `w` is, on the row `orig` that `slot` is
+/// of (`w` has the same rows, minus the ones taken back).
+fn record_fault(
+    orig: &DatabaseDraft,
+    w: &DatabaseDraft,
+    fault: &Fault,
+    message: Message,
+    slot: &mut DbProblems,
+) {
+    let root_slot = |j: usize| {
+        let id = w.roots.get(j)?.id;
+        orig.roots.iter().position(|r| r.id == id)
+    };
+    match *fault {
+        Fault::Name | Fault::NoRoots | Fault::Other => slot.database = Some(message),
+        Fault::Transform => slot.transform = Some(message),
+        Fault::Scan(j) => match root_slot(j) {
+            Some(j) => slot.roots[j].scan = Some(message),
+            None => slot.database = Some(message),
+        },
+        Fault::Published(j) => match root_slot(j) {
+            Some(j) => slot.roots[j].published = Some(message),
+            None => slot.database = Some(message),
+        },
+        Fault::Exclude(j, k) => {
+            let glob = k.and_then(|k| w.roots[j].state.exclude.get(k));
+            let at = root_slot(j).and_then(|rj| {
+                let k = orig.roots[rj]
+                    .state
+                    .exclude
+                    .iter()
+                    .position(|g| Some(g) == glob)?;
+                Some((rj, k))
+            });
+            match at {
+                Some((rj, k)) => slot.roots[rj].excludes[k] = Some(message),
+                None => slot.database = Some(message),
             }
-            // a Root that cannot be found: show it on the Database
-            _ => slot.database = Some(config_problem(problem)),
         }
     }
+}
+
+/// Where the globs of `draft` are in the Root as written (`written`, the
+/// draft's copy that went into the config): by their origin, and new ones by
+/// their text.
+fn globs_as_written(draft: &RootDraft, written: Option<&RootDraft>) -> Vec<Option<usize>> {
+    let Some(w) = written else {
+        return vec![None; draft.state.exclude.len()];
+    };
+    let mut used = vec![false; w.state.exclude.len()];
+    draft
+        .state
+        .exclude
+        .iter()
+        .zip(&draft.exclude_at)
+        .map(|(glob, origin)| {
+            let at = (0..used.len()).find(|&x| {
+                !used[x]
+                    && match origin {
+                        Some(_) => w.exclude_at[x] == *origin,
+                        None => w.exclude_at[x].is_none() && w.state.exclude[x] == *glob,
+                    }
+            })?;
+            used[at] = true;
+            Some(at)
+        })
+        .collect()
+}
+
+/// For each glob of `list`, the glob of `base` it stands for: the equal one,
+/// else the one at its place between two equal ones when as many are left on
+/// both sides.
+fn align_globs(base: &[String], list: &[String]) -> Vec<Option<usize>> {
+    let b: Vec<&str> = base.iter().map(String::as_str).collect();
+    let l: Vec<&str> = list.iter().map(String::as_str).collect();
+    // anchors: the equal ones, in order (base index per list index)
+    let mut at: Vec<Option<usize>> = vec![None; l.len()];
+    let mut from = 0;
+    for (q, g) in l.iter().enumerate() {
+        if let Some(i) = (from..b.len()).find(|&i| b[i] == *g) {
+            at[q] = Some(i);
+            from = i + 1;
+        }
+    }
+    // the gaps between anchors
+    let mut q = 0;
+    let mut prev = 0;
+    while q <= l.len() {
+        let end = (q..l.len()).find(|&e| at[e].is_some()).unwrap_or(l.len());
+        let next = at.get(end).copied().flatten().unwrap_or(b.len());
+        if end - q == next - prev {
+            for k in 0..end - q {
+                at[q + k] = Some(prev + k);
+            }
+        }
+        match at.get(end).copied().flatten() {
+            Some(i) => prev = i + 1,
+            None => break,
+        }
+        q = end + 1;
+    }
+    at
+}
+
+/// The roots of `base` as drafts that are written already.
+fn roots_as_written(base: &DbState) -> Vec<RootDraft> {
+    base.roots
+        .iter()
+        .enumerate()
+        .map(|(i, state)| RootDraft::written(RootRowId::unshown(i), i, state.clone()))
+        .collect()
+}
+
+/// Takes the refused thing back to what `base` (the Database as written) has.
+fn take_back(w: &mut DatabaseDraft, base: &DbState, fault: &Fault) {
+    match *fault {
+        Fault::Name => w.state.name = base.settings.name.clone(),
+        Fault::Transform => {
+            w.state.transform = base.settings.transform;
+            w.state.transform_id = base.settings.transform_id.clone();
+        }
+        Fault::NoRoots => w.roots = roots_as_written(base),
+        Fault::Other => {
+            w.state = base.settings.clone();
+            w.roots = roots_as_written(base);
+        }
+        Fault::Scan(j) | Fault::Published(j) | Fault::Exclude(j, _) => {
+            let Some(r) = w.roots.get_mut(j) else {
+                return;
+            };
+            let Some(b) = r.applied_index.and_then(|i| base.roots.get(i)) else {
+                // a Root that was never written is not written until it is valid
+                w.roots.remove(j);
+                return;
+            };
+            match *fault {
+                Fault::Scan(_) => r.set_scan_path(b.scan_path.clone()),
+                Fault::Published(_) => {
+                    r.state.published_edited = b.published_edited;
+                    r.state.published_path = b.published_path.clone();
+                }
+                Fault::Exclude(_, k) => match k {
+                    // back to the glob it replaced; one that replaced none is dropped
+                    Some(k) => match r.exclude_at.get(k).copied().flatten() {
+                        Some(at) if at < b.exclude.len() => {
+                            r.state.exclude[k] = b.exclude[at].clone();
+                        }
+                        _ if k < r.state.exclude.len() => r.remove_exclude(k),
+                        _ => {}
+                    },
+                    None => {
+                        r.state.exclude = b.exclude.clone();
+                        r.exclude_at = (0..b.exclude.len()).map(Some).collect();
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The refusal could not be pinned to what was changed (a Root that was left
+/// alone clashes with one that was changed): takes back the first Root that
+/// differs from `base`, else everything. Whether there was anything to take back.
+fn take_back_first_edit(w: &mut DatabaseDraft, base: &DbState) -> bool {
+    for j in 0..w.roots.len() {
+        let r = &mut w.roots[j];
+        match r.applied_index.and_then(|i| base.roots.get(i)) {
+            None => {
+                w.roots.remove(j);
+                return true;
+            }
+            Some(b) if r.state != *b => {
+                r.state = b.clone();
+                r.exclude_at = (0..b.exclude.len()).map(Some).collect();
+                return true;
+            }
+            Some(_) => {}
+        }
+    }
+    let before = shape(w);
+    w.state = base.settings.clone();
+    w.roots = roots_as_written(base);
+    shape(w) != before
 }
 
 struct RootProblems {
@@ -6030,22 +7224,6 @@ struct Problems {
     global: Option<Message>,
 }
 
-impl Problems {
-    fn any(&self) -> bool {
-        !self.form.is_empty()
-            || self.global.is_some()
-            || self.databases.iter().any(|d| {
-                d.database.is_some()
-                    || d.transform.is_some()
-                    || d.roots.iter().any(|r| {
-                        r.scan.is_some()
-                            || r.published.is_some()
-                            || r.excludes.iter().any(Option::is_some)
-                    })
-            })
-    }
-}
-
 fn update_failure_message(f: &UpdateFailure) -> Message {
     match f {
         UpdateFailure::Locked => Message::plain("settings-databases-update-locked"),
@@ -6063,6 +7241,70 @@ fn config_problem(problem: String) -> Message {
         id: "settings-error-config-invalid",
         args: vec![("problem", MessageArg::Text(problem))],
     }
+}
+
+/// A switch the file changed: the file's value, unless the user's differs
+/// from the old file's and the file left it alone.
+fn merge_flag(base: bool, ext: bool, state: &mut bool) {
+    if *state == base || ext != base {
+        *state = ext;
+    }
+}
+
+/// For each of `base`, the index in `ext` of the same item: the equal one,
+/// else (with `by_place`) the leftovers in order, when as many are left on
+/// both sides.
+fn match_by(base: &[&str], ext: &[&str], by_place: bool) -> Vec<Option<usize>> {
+    let mut used = vec![false; ext.len()];
+    let mut pairs: Vec<Option<usize>> = base
+        .iter()
+        .map(|b| {
+            let j = (0..ext.len()).find(|j| !used[*j] && ext[*j] == *b)?;
+            used[j] = true;
+            Some(j)
+        })
+        .collect();
+    let left_base: Vec<usize> = (0..base.len()).filter(|i| pairs[*i].is_none()).collect();
+    let left_ext: Vec<usize> = (0..ext.len()).filter(|j| !used[*j]).collect();
+    if by_place && left_base.len() == left_ext.len() {
+        for (i, j) in left_base.into_iter().zip(left_ext) {
+            pairs[i] = Some(j);
+        }
+    }
+    pairs
+}
+
+/// Why `planned` must not replace `applied`: it does not load while `applied`
+/// does (the Settings window never writes a config it cannot read back).
+pub fn refused_write(applied: &str, planned: &str) -> Option<String> {
+    Config::parse(applied).ok()?;
+    Config::parse(planned).err().map(|e| e.to_string())
+}
+
+/// For each old row, the index of the file's entry for it: by name; a row
+/// the file does not have by name is the one renamed, when an entry has
+/// exactly its Roots.
+fn match_databases(old: &[DatabaseDraft], ext: &[DbState]) -> Vec<Option<usize>> {
+    let mut used = vec![false; ext.len()];
+    let mut pairs: Vec<Option<usize>> = old
+        .iter()
+        .map(|d| {
+            let name = &d.applied.as_ref()?.settings.name;
+            let j = ext.iter().position(|e| e.settings.name == *name)?;
+            used[j] = true;
+            Some(j)
+        })
+        .collect();
+    for (i, d) in old.iter().enumerate() {
+        let Some(a) = d.applied.as_ref().filter(|_| pairs[i].is_none()) else {
+            continue;
+        };
+        if let Some(j) = (0..ext.len()).find(|j| !used[*j] && ext[*j].roots == a.roots) {
+            used[j] = true;
+            pairs[i] = Some(j);
+        }
+    }
+    pairs
 }
 
 /// The Databases of `doc` as the Settings window edits them.

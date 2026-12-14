@@ -1331,7 +1331,7 @@ pub fn stop_prompt(database: &str) -> String {
 /// The question of the Database removal confirmation.
 pub fn database_removal_prompt(name: &str) -> String {
     if name.trim().is_empty() {
-        return "Remove this Database? It is removed from the config when you Apply.".into();
+        return "Remove this Database? It is removed from the config at once.".into();
     }
-    format!("Remove the Database \"{name}\"? It is removed from the config when you Apply.")
+    format!("Remove the Database \"{name}\"? It is removed from the config at once.")
 }
