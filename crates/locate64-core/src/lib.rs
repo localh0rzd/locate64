@@ -87,7 +87,9 @@ pub use export::{
 };
 pub use fingerprint::Fingerprint;
 #[cfg(feature = "native")]
-pub use fsutil::{WriteMode, atomic_write, replace_user_file};
+pub use fsutil::{
+    Replaced, WriteMode, atomic_write, replace_user_file, replace_user_file_if_unchanged,
+};
 pub use hit::{Hit, RankClass};
 pub use hit_json::{HitJson, WireHit};
 pub use hit_link::{FollowedHitLink, HitLink, HitLinkAccess, HitLinkRoute};

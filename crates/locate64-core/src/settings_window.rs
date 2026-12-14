@@ -7,6 +7,7 @@
 
 mod access;
 mod admin;
+mod config_patch;
 mod credentials;
 mod exclusions;
 mod managed;
@@ -46,6 +47,7 @@ pub use admin::{
     PublicUrlView,
 };
 use admin::{AdminSection, problem};
+use config_patch::ConfigPatch;
 pub use credentials::{
     CredentialAction, CredentialsView, ListedSession, ListedToken, SignInLinkView,
 };
@@ -1709,7 +1711,9 @@ pub enum SettingsWindowEvent {
     /// The watcher read the file and found `text`, the content it already
     /// knew (so it reports no change). When that is what the window wrote
     /// last and no write is in flight, the older texts of ours are history:
-    /// a hand edit may bring one back.
+    /// a hand edit may bring one back. When it is something else than the
+    /// window thinks the file has, the file is that, even if it is one of
+    /// the window's older texts: it is taken as a change.
     ConfigObserved {
         /// What the file holds.
         text: String,
@@ -1732,6 +1736,17 @@ pub enum SettingsWindowEvent {
         /// The change asked for did not work.
         failed: bool,
     },
+    /// The host did not write the config file: it no longer held the `base`
+    /// text of the `WriteConfig` (someone else changed it since the command
+    /// was planned), and `current` is what it holds now. The window takes that
+    /// as an outside change, puts its own unsaved and unconfirmed changes on
+    /// top of it and writes again, a few times at most.
+    ConfigWriteRefused {
+        /// The `id` of the `WriteConfig` command.
+        id: u64,
+        /// The file's text now.
+        current: String,
+    },
     /// The host wrote the config file.
     ConfigWritten {
         /// The `id` of the `WriteConfig` command.
@@ -1749,12 +1764,20 @@ pub enum SettingsWindowEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "json", derive(serde::Serialize))]
 pub enum SettingsWindowCommand {
-    /// Write the config file (atomically) with this document.
+    /// Write the config file (atomically) with this document, but only if the
+    /// file still holds `base`, the text this document was planned on. If it
+    /// holds anything else, write nothing and answer `ConfigWriteRefused` with
+    /// its text. A file that does not exist counts as the empty text (so the
+    /// first write of a config has the base `""`).
     WriteConfig {
-        /// Identifies the write in `ConfigWritten` / `ConfigWriteFailed`.
+        /// Identifies the write in `ConfigWritten`, `ConfigWriteFailed` and
+        /// `ConfigWriteRefused`.
         id: u64,
         /// The whole TOML document.
         text: String,
+        /// What the file held when `text` was planned: the file's text as the
+        /// window last knew it, or the text of the write before this one.
+        base: String,
     },
     /// Sign in (`POST /api/v1/session`, which sets a session cookie), then
     /// create an API token named `token_name` (`POST /api/v1/tokens`, which
@@ -2544,6 +2567,11 @@ impl DatabaseDraft {
 /// watcher's report of them from an outside change.
 const ECHOES_KEPT: usize = 8;
 
+/// How many writes in a row the host may refuse (the file keeps changing
+/// under the window) before the window stops writing again by itself and shows
+/// the error; the next change the user commits tries again.
+const MAX_REFUSED_WRITES_IN_A_ROW: u32 = 4;
+
 /// The settings model.
 pub struct SettingsWindow {
     applied: DocumentMut,
@@ -2591,6 +2619,19 @@ pub struct SettingsWindow {
     close_anyway: bool,
     next_write_id: u64,
     write_error: Option<Message>,
+    /// What the file holds once the writes in flight have landed: the text
+    /// last read from it, or the text of the newest write. The base of the
+    /// next write.
+    disk: String,
+    /// Writes in a row that the host refused because the file had changed.
+    refused_in_a_row: u32,
+    /// What writes that ended without landing changed outside the Databases
+    /// (a failed one, one given up on): it goes on top of the next text the
+    /// file is loaded from, until a write lands.
+    unsaved: ConfigPatch,
+    /// Index files of Databases whose removal landed, to delete once no write
+    /// is in flight and no Database has the name.
+    landed_deletions: BTreeSet<String>,
     next_row_id: u32,
     next_root_id: u32,
     pending_removal_row: Option<DatabaseRowId>,
@@ -2667,7 +2708,19 @@ impl UpdateState {
 /// have side effects that already happened, so they are never taken back.
 struct PendingWrite {
     id: u64,
-    before_apply: Option<Snapshot>,
+    /// The text the file holds if this write and the ones carried into it all
+    /// fail: the base of the oldest of them.
+    disk_before: String,
+    /// The text written.
+    text: String,
+    /// What the write changed outside the Databases, to put on a new file.
+    patch: ConfigPatch,
+    /// A newer write was planned on a newer file text and carries all this one
+    /// had: this one's answer settles only its own bookkeeping.
+    superseded: bool,
+    /// The states before this write and the ones carried into it, oldest
+    /// first.
+    before_apply: Vec<Snapshot>,
     /// Index files to delete once the write worked.
     delete_indexes: Vec<String>,
     /// The `[history] limit` of `text`.
@@ -2848,6 +2901,10 @@ impl SettingsWindow {
             close_anyway: false,
             next_write_id: 1,
             write_error: None,
+            disk: config_text.to_string(),
+            refused_in_a_row: 0,
+            unsaved: ConfigPatch::default(),
+            landed_deletions: BTreeSet::new(),
         };
         window.databases = window.drafts_for(&window.applied.clone(), &[]);
         window.set_applied(window.applied.clone());
@@ -3947,6 +4004,7 @@ impl SettingsWindow {
                 if self.close_anyway {
                     self.closing = false;
                     self.close_anyway = false;
+                    self.flush_landed_deletions();
                     self.commands.push(SettingsWindowCommand::CloseWindow);
                     return;
                 }
@@ -3978,11 +4036,17 @@ impl SettingsWindow {
             }
             SettingsWindowEvent::ConfigReloaded { text } => {
                 self.global_error = None;
-                self.config_reloaded(&text)
+                self.config_reloaded(&text, true)
             }
             SettingsWindowEvent::ConfigObserved { text } => {
-                if self.pending_writes.is_empty() && text == self.applied.to_string() {
-                    self.echoes.clear();
+                if self.pending_writes.is_empty() {
+                    if text == self.applied.to_string() {
+                        self.echoes.clear();
+                    } else if text != self.disk {
+                        // the file is not what we think it is, and one of our
+                        // older texts is what it has: a hand edit put it back
+                        self.config_reloaded(&text, false);
+                    }
                 }
             }
             SettingsWindowEvent::OpenConfigFileRequested => {
@@ -4243,6 +4307,7 @@ impl SettingsWindow {
                 };
                 // the answers come in order: older ones are as good as answered
                 let done: Vec<PendingWrite> = self.pending_writes.drain(..=i).collect();
+                self.refused_in_a_row = 0;
                 // the limit is announced only now that the file has it
                 if let Some(limit) = done.last().map(|w| w.history_limit)
                     && limit != self.announced_history_limit
@@ -4251,22 +4316,18 @@ impl SettingsWindow {
                     self.commands
                         .push(SettingsWindowCommand::HistoryLimitChanged { limit });
                 }
-                // a reload may have brought the Database back meanwhile
-                let present: Vec<String> = read_databases(&self.applied)
-                    .into_iter()
-                    .map(|d| d.settings.name)
-                    .collect();
-                for name in done
-                    .into_iter()
-                    .flat_map(|w| w.delete_indexes)
-                    .filter(|n| !present.contains(n))
-                {
-                    self.commands
-                        .push(SettingsWindowCommand::DeleteIndex { database: name });
-                }
+                // the removal landed. Writes still in flight may change what
+                // the file has (a Database of that name): the Index goes
+                // when the last of them is answered, if the name is free
+                self.landed_deletions
+                    .extend(done.into_iter().flat_map(|w| w.delete_indexes));
                 // edits whose own write failed were not in this one: they
                 // are written again now, and the error stands if that fails
-                if self.pending_writes.is_empty() && self.write_error.take().is_some() {
+                self.unsaved = ConfigPatch::default();
+                if self.pending_writes.is_empty() {
+                    // before the next write: it may give a Database the name
+                    self.flush_landed_deletions();
+                    self.write_error = None;
                     let plan = self.plan();
                     if self.edited_document(&plan.written).to_string() != self.applied.to_string() {
                         self.save();
@@ -4279,6 +4340,9 @@ impl SettingsWindow {
                 self.close_if_written();
             }
             SettingsWindowEvent::ConfigWriteFailed { id } => self.config_write_failed(id),
+            SettingsWindowEvent::ConfigWriteRefused { id, current } => {
+                self.config_write_refused(id, &current)
+            }
             SettingsWindowEvent::SecretStoreFailed { url } => self.secret_store_failed(&url),
         }
     }
@@ -4933,7 +4997,8 @@ impl SettingsWindow {
         drafts
     }
 
-    fn config_reloaded(&mut self, text: &str) {
+    /// `echo_ok`: a text of ours that comes back is our own write's echo, not a change.
+    fn config_reloaded(&mut self, text: &str, echo_ok: bool) {
         let doc: DocumentMut = match text.parse() {
             Ok(doc) => doc,
             Err(_) => {
@@ -4945,7 +5010,8 @@ impl SettingsWindow {
         self.external_error = None;
         // our own write coming back (any of the recent ones, in any order),
         // or a touch that changed nothing
-        let echo = text == self.applied.to_string() || self.echoes.iter().any(|e| e == text);
+        let echo =
+            echo_ok && (text == self.applied.to_string() || self.echoes.iter().any(|e| e == text));
         // once nothing is in flight and the newest write has been reported,
         // older texts of ours are history: a hand edit may bring one back
         if echo
@@ -4954,12 +5020,186 @@ impl SettingsWindow {
         {
             self.echoes.drain(..self.echoes.len() - 1);
         }
-        if !echo {
-            self.load(doc);
-            self.echoes.clear();
-            // an edit that was refused may be valid with what the file has now
-            self.save();
+        if echo {
+            return;
         }
+        if !self.pending_writes.is_empty() {
+            // writes in flight were planned on an older text: what they
+            // changed goes on top of the file's, and one write carries it all
+            self.rebase(text, doc);
+            return;
+        }
+        let mut doc = doc;
+        let unsaved = std::mem::take(&mut self.unsaved);
+        unsaved.apply(&mut doc);
+        self.load(doc);
+        self.disk = text.to_string();
+        self.echoes.clear();
+        // an edit that was refused may be valid with what the file has now
+        if !self.save() {
+            self.unsaved = unsaved;
+        }
+    }
+
+    /// `current` is what the file holds and the writes in flight were not
+    /// planned on it (the host refused one, or the watcher found a change that
+    /// came before they landed). It is taken as the file's text, and what the
+    /// window changed and has not seen confirmed goes on top of it: the
+    /// unsaved and unconfirmed Database edits come back as edits and are
+    /// merged like any outside change (a field changed on both sides is
+    /// marked), the other changes of those writes are applied to it again.
+    /// Then one write carries it all, planned on `current`.
+    fn rebase(&mut self, current: &str, doc: DocumentMut) {
+        let mut patches = Vec::new();
+        let mut before = Vec::new();
+        self.supersede_pending(&mut patches, &mut before);
+        self.rebase_with(current, doc, patches, before, true);
+    }
+
+    /// The writes in flight stay (their answers are stale news) but their
+    /// changes are collected: the patches of all of them, the states before
+    /// the ones not yet superseded.
+    fn supersede_pending(&mut self, patches: &mut Vec<ConfigPatch>, before: &mut Vec<Snapshot>) {
+        for w in self.pending_writes.iter_mut() {
+            patches.push(w.patch.clone());
+            if !w.superseded {
+                before.append(&mut w.before_apply);
+                w.superseded = true;
+            }
+        }
+    }
+
+    fn rebase_with(
+        &mut self,
+        current: &str,
+        doc: DocumentMut,
+        mut patches: Vec<ConfigPatch>,
+        before: Vec<Snapshot>,
+        save: bool,
+    ) {
+        patches.insert(0, std::mem::take(&mut self.unsaved));
+        // the oldest sets the written state the file is merged with; the
+        // removals the later writes carried stand (unless the window gives
+        // up: then the removals come back like those of a failed write)
+        let mut before = before.into_iter();
+        if let Some(oldest) = before.next() {
+            self.restore(oldest, save);
+        }
+        for later in before.filter(|_| save) {
+            for (pos, old) in later.databases.into_iter().enumerate() {
+                if old.removal.is_none() {
+                    continue;
+                }
+                match self.databases.iter_mut().find(|d| d.id == old.id) {
+                    Some(d) => d.removal = old.removal,
+                    None => {
+                        let at = pos.min(self.databases.len());
+                        self.databases.insert(at, old);
+                    }
+                }
+            }
+        }
+        // our changes go on the file's text first: the sections that follow
+        // the document (Servers, their listings) must see them
+        let mut merged = doc;
+        for patch in &patches {
+            patch.apply(&mut merged);
+        }
+        self.load(merged);
+        self.disk = current.to_string();
+        self.echoes.retain(|e| e != current);
+        self.echoes.push(current.to_string());
+        if save {
+            // a write that would not load is not made: the changes stay
+            // unsaved, to be put on whatever the file is next
+            if !self.save() {
+                for patch in patches {
+                    self.unsaved.append(patch);
+                }
+            }
+        } else {
+            for patch in patches {
+                self.unsaved.append(patch);
+            }
+            self.refused_in_a_row = 0;
+            self.write_error = Some(Message::plain("settings-error-config-write-failed"));
+            self.close_after_failure();
+        }
+    }
+
+    /// A write that was not executed hands its changes to the next one (the
+    /// later writes were planned on top of it, their own patches do not have
+    /// them).
+    fn hand_on_patch(&mut self, at: usize, mut patch: ConfigPatch) {
+        if let Some(next) = self.pending_writes.get_mut(at) {
+            patch.append(std::mem::take(&mut next.patch));
+            next.patch = patch;
+        }
+    }
+
+    /// The answer to a write that a newer one replaced (it was taken out of
+    /// the queue at `at`): its changes go on with the next write, and the text
+    /// the host found, if there is one worth reading, is news.
+    fn superseded_answered(&mut self, at: usize, answered: PendingWrite, news: Option<&str>) {
+        self.hand_on_patch(at, answered.patch);
+        if let Some(current) = news {
+            self.config_reloaded(current, true);
+        }
+        if self.pending_writes.is_empty() {
+            self.close_refused = false;
+        }
+        self.close_if_written();
+    }
+
+    /// The host did not write: the file is not what the write was planned on.
+    fn config_write_refused(&mut self, id: u64, current: &str) {
+        let Some(i) = self.pending_writes.iter().position(|w| w.id == id) else {
+            // answered already; the text may still be news
+            self.config_reloaded(current, true);
+            return;
+        };
+        if self.pending_writes[i].superseded {
+            // the write that replaced it was planned on a newer text. This
+            // file may be newer still, unless a newer write that has not been
+            // replaced is still to be answered: its answer is the news
+            let answered = self.pending_writes.remove(i);
+            // that text never was the file's
+            self.echoes.retain(|e| *e != answered.text);
+            let decided = self.pending_writes.iter().skip(i).any(|w| !w.superseded);
+            self.superseded_answered(i, answered, (!decided).then_some(current));
+            return;
+        }
+        let Ok(doc) = current.parse::<DocumentMut>() else {
+            // an outside edit left the file unreadable: nothing is merged and
+            // nothing is written over it; the edits stay unsaved with the error
+            self.external_error = Some(Message::plain("settings-error-external-config-invalid"));
+            self.config_write_failed(id);
+            return;
+        };
+        self.external_error = None;
+        // the refused write and the ones before it are answered; the ones
+        // after it will be refused too, their changes are carried on
+        let gone: Vec<PendingWrite> = self.pending_writes.drain(..=i).collect();
+        // the refused text never was the file's: a file that has it later is
+        // a hand edit, not our echo
+        if let Some(refused) = gone.last() {
+            self.echoes.retain(|e| *e != refused.text);
+        }
+        let mut patches = Vec::new();
+        let mut before = Vec::new();
+        for mut w in gone {
+            patches.push(std::mem::take(&mut w.patch));
+            before.append(&mut w.before_apply);
+        }
+        self.supersede_pending(&mut patches, &mut before);
+        self.refused_in_a_row += 1;
+        let again = self.refused_in_a_row <= MAX_REFUSED_WRITES_IN_A_ROW;
+        self.rebase_with(current, doc, patches, before, again);
+        if self.closing && self.pending_writes.is_empty() && !self.conflicts.is_empty() {
+            // a conflict the user has not seen: the window stays open once
+            self.close_after_failure();
+        }
+        self.close_if_written();
     }
 
     /// Takes `doc` as the written document. Values follow it, except text
@@ -5016,7 +5256,7 @@ impl SettingsWindow {
         // of one must not restore an older snapshot; a write error stays
         // (it may be a Server change that still wants its retry)
         for w in &mut self.pending_writes {
-            w.before_apply = None;
+            w.before_apply.clear();
         }
         self.prune_updates();
         let urls: Vec<String> = self.server_defs.iter().map(|s| s.url.clone()).collect();
@@ -5027,6 +5267,21 @@ impl SettingsWindow {
     fn merged_row(&mut self, old: DatabaseDraft, ext: &DbState) -> DatabaseDraft {
         let id = old.id;
         let base = old.applied.clone().unwrap_or_else(|| ext.clone());
+        // a removal the user confirmed and no write has carried yet stands,
+        // unless the file changed the Database meanwhile: a change made by
+        // hand is not lost to a removal of what the user saw
+        if old.removal.is_some() && base != *ext {
+            // what the user edited of a Database they removed is moot: it is
+            // back as the file has it
+            return DatabaseDraft {
+                id,
+                state: ext.settings.clone(),
+                roots: self.root_drafts(&ext.roots),
+                applied: Some(ext.clone()),
+                removal: None,
+            };
+        }
+        let removal = old.removal;
         let mut state = old.state.clone();
         self.merge_text(
             FieldId::DatabaseName(id),
@@ -5107,7 +5362,7 @@ impl SettingsWindow {
             applied: Some(ext.clone()),
             state,
             roots,
-            removal: None,
+            removal,
         }
     }
 
@@ -5205,6 +5460,15 @@ impl SettingsWindow {
         if ext == base {
             return (state.to_vec(), at.to_vec());
         }
+        // the file already holds our list: nothing to merge
+        if ext == state
+            && !self
+                .typing
+                .keys()
+                .any(|f| matches!(f, FieldId::Exclude(r, _) if *r == root))
+        {
+            return (state.to_vec(), (0..ext.len()).map(Some).collect());
+        }
         let is_ours = |f: &FieldId| matches!(f, FieldId::Exclude(r, _) if *r == root);
         let typed: BTreeMap<usize, String> = self
             .typing
@@ -5238,6 +5502,7 @@ impl SettingsWindow {
             .collect();
         let mut typing: Vec<(usize, String)> = Vec::new();
         let mut conflicts: Vec<usize> = Vec::new();
+        let mut gone: BTreeSet<usize> = BTreeSet::new();
         for (k, committed) in state.iter().enumerate() {
             let origin = at.get(k).copied().flatten();
             let typed = typed.get(&k);
@@ -5265,7 +5530,11 @@ impl SettingsWindow {
             let Some(j) = pairs[i] else {
                 // the file dropped it: a committed glob stays, to be written
                 // again; one only typed stays on screen, held back (the file
-                // has no value now) until the user chooses
+                // has no value now) until the user chooses; one the file has
+                // again, as another entry, is not added a second time
+                if typed.is_none() && out.iter().any(|(g, _)| g == committed) {
+                    continue;
+                }
                 out.push((committed.clone(), None));
                 if let Some(t) = typed {
                     typing.push((out.len() - 1, t.clone()));
@@ -5284,6 +5553,11 @@ impl SettingsWindow {
                 .expect("the file's glob is in the list");
             let file_changed = ext[j] != base[i];
             match (typed, file_changed) {
+                // the file has our text as another entry: that one stands, this
+                // one (the file's old glob we only seem to have edited) goes
+                (None, false) if out.iter().any(|(g, _)| g == committed) => {
+                    gone.insert(pos);
+                }
                 (None, false) => out[pos].0 = committed.clone(),
                 (None, true) => {
                     typing.push((pos, committed.clone()));
@@ -5297,12 +5571,23 @@ impl SettingsWindow {
                 }
             }
         }
+        let moved = |pos: usize| (!gone.contains(&pos)).then(|| pos - gone.range(..pos).count());
         for (pos, t) in typing {
-            self.typing.insert(FieldId::Exclude(root, pos), t);
+            if let Some(pos) = moved(pos) {
+                self.typing.insert(FieldId::Exclude(root, pos), t);
+            }
         }
         for pos in conflicts {
-            self.conflicts.insert(FieldId::Exclude(root, pos));
+            if let Some(pos) = moved(pos) {
+                self.conflicts.insert(FieldId::Exclude(root, pos));
+            }
         }
+        let out: Vec<_> = out
+            .into_iter()
+            .enumerate()
+            .filter(|(p, _)| !gone.contains(p))
+            .map(|(_, e)| e)
+            .collect();
         out.into_iter().unzip()
     }
 
@@ -5752,7 +6037,7 @@ impl SettingsWindow {
     /// Takes a failed save back: the rows' written state and Root indices
     /// return to what they were, and removed rows come back. What the user
     /// edited stays, as edits that the next commit tries again.
-    fn restore(&mut self, before: Snapshot) {
+    fn restore(&mut self, before: Snapshot, keep_removals: bool) {
         // only the Databases go back: what was changed elsewhere meanwhile
         // (a Server, a preference) stays in the document
         let mut doc = self.applied.clone();
@@ -5776,7 +6061,9 @@ impl SettingsWindow {
             }
         }
         for (pos, mut old) in before.databases.into_iter().enumerate() {
-            old.removal = None;
+            if !keep_removals {
+                old.removal = None;
+            }
             match self.databases.iter_mut().find(|d| d.id == old.id) {
                 Some(d) => {
                     d.applied = old.applied;
@@ -5808,6 +6095,7 @@ impl SettingsWindow {
         before_apply: Option<Snapshot>,
         delete_indexes: Vec<String>,
     ) {
+        let before_apply: Vec<Snapshot> = before_apply.into_iter().collect();
         let id = self.next_write_id;
         self.next_write_id += 1;
         // the watcher reports a write after the next one is made, too
@@ -5815,19 +6103,53 @@ impl SettingsWindow {
         if self.echoes.len() > ECHOES_KEPT {
             self.echoes.remove(0);
         }
+        let patch = match (
+            self.disk.parse::<DocumentMut>(),
+            text.parse::<DocumentMut>(),
+        ) {
+            (Ok(base), Ok(new)) => ConfigPatch::between(&base, &new),
+            _ => ConfigPatch::default(),
+        };
+        let base = std::mem::replace(&mut self.disk, text.clone());
+        // what this text holds is not owed any more: the text has it all (if
+        // it fails, its own patch is owed in its place)
+        self.unsaved = ConfigPatch::default();
         self.pending_writes.push(PendingWrite {
             id,
+            disk_before: base.clone(),
+            text: text.clone(),
+            patch,
+            superseded: false,
             before_apply,
             delete_indexes,
             history_limit: history_limit_from_text(&text),
         });
         self.commands
-            .push(SettingsWindowCommand::WriteConfig { id, text });
+            .push(SettingsWindowCommand::WriteConfig { id, text, base });
+    }
+
+    /// Deletes the Index files owed to removals that landed, once nothing is
+    /// in flight: a name the file has (or is about to have) again is kept.
+    fn flush_landed_deletions(&mut self) {
+        if !self.pending_writes.is_empty() {
+            return;
+        }
+        let present: Vec<String> = read_databases(&self.applied)
+            .into_iter()
+            .map(|d| d.settings.name)
+            .collect();
+        for name in std::mem::take(&mut self.landed_deletions) {
+            if !present.contains(&name) {
+                self.commands
+                    .push(SettingsWindowCommand::DeleteIndex { database: name });
+            }
+        }
     }
 
     /// Closes the window once it was asked to and no write is in flight (the
     /// Index deletions of the writes are queued by then).
     fn close_if_written(&mut self) {
+        self.flush_landed_deletions();
         if self.closing && self.pending_writes.is_empty() {
             self.closing = false;
             self.close_anyway = false;
@@ -5840,6 +6162,11 @@ impl SettingsWindow {
             return;
         };
         let failed = self.pending_writes.remove(i);
+        if failed.superseded {
+            // the write that replaced it decides
+            self.superseded_answered(i, failed, None);
+            return;
+        }
         // a later write carries this one's state too: it decides, and if it
         // fails too, everything goes back to before this one
         if i < self.pending_writes.len() {
@@ -5847,15 +6174,23 @@ impl SettingsWindow {
             let mut deletes = failed.delete_indexes;
             deletes.append(&mut next.delete_indexes);
             next.delete_indexes = deletes;
-            if failed.before_apply.is_some() {
-                next.before_apply = failed.before_apply;
-            }
+            let mut before = failed.before_apply;
+            before.append(&mut next.before_apply);
+            next.before_apply = before;
+            next.disk_before = failed.disk_before;
+            self.hand_on_patch(i, failed.patch);
             return;
         }
-        if let Some(before) = failed.before_apply {
-            self.restore(before);
+        // the file is as it was before this write
+        self.disk = failed.disk_before;
+        // the oldest state: the later writes were planned on top of it
+        if let Some(before) = failed.before_apply.into_iter().next() {
+            self.restore(before, false);
         }
+        self.unsaved.append(failed.patch);
         self.write_error = Some(Message::plain("settings-error-config-write-failed"));
+        // removals that landed before may be owed their Indexes now
+        self.flush_landed_deletions();
         self.close_after_failure();
     }
 
@@ -5866,6 +6201,7 @@ impl SettingsWindow {
             self.closing = false;
             if self.close_anyway {
                 self.close_anyway = false;
+                self.flush_landed_deletions();
                 self.commands.push(SettingsWindowCommand::CloseWindow);
             } else {
                 self.close_refused = true;
@@ -6203,28 +6539,35 @@ impl SettingsWindow {
     /// Saves the edits: what is valid and committed is written (one
     /// `WriteConfig`, none if that changes nothing), the rest stays as edits.
     /// After a failed write that nothing else retries, writes again.
-    fn save(&mut self) {
+    fn save(&mut self) -> bool {
         let plan = self.plan();
         let doc = self.edited_document(&plan.written);
         let removing = self.databases.iter().any(|d| !d.live());
         let retry = self.write_error.is_some() && self.pending_writes.is_empty();
-        if doc.to_string() == self.applied.to_string() && !retry {
+        // the text as the window would write it: a file in another line
+        // ending, or with a byte order mark, is not changed by this
+        let disk_text = self
+            .disk
+            .parse::<DocumentMut>()
+            .map(|d| d.to_string())
+            .unwrap_or_else(|_| self.disk.clone());
+        if doc.to_string() == disk_text && !retry {
             if removing {
                 self.finalize(&plan.written);
             }
-            return;
+            return true;
         }
         // never turn a config that loads into one that does not: the edits
         // stay unsaved and the problem is shown
-        if let Some(problem) = refused_write(&self.applied.to_string(), &doc.to_string()) {
+        if let Some(problem) = refused_write(&self.disk, &doc.to_string()) {
             self.write_error = Some(config_problem(problem));
             if self.closing {
                 // like a failed write: what was marked for removal comes back
                 // and the window stays open once to show it
-                self.restore(self.snapshot());
+                self.restore(self.snapshot(), false);
                 self.close_after_failure();
             }
-            return;
+            return false;
         }
         let before = self.snapshot();
         let deletes: Vec<String> = self
@@ -6233,16 +6576,33 @@ impl SettingsWindow {
             .filter(|d| d.removal == Some(Removal::DeleteIndex))
             .filter_map(|d| d.applied.as_ref().map(|a| a.settings.name.clone()))
             .collect();
+        // a fresh decision on a removal replaces an older one that landed
+        for d in self.databases.iter().filter(|d| d.removal.is_some()) {
+            if let Some(a) = &d.applied {
+                self.landed_deletions.remove(&a.settings.name);
+                // and one in a write that is not answered yet
+                for w in &mut self.pending_writes {
+                    w.delete_indexes.retain(|n| *n != a.settings.name);
+                }
+            }
+        }
         self.push_write(doc.to_string(), Some(before), deletes);
         self.set_applied(doc);
         self.finalize(&plan.written);
+        true
     }
 
     /// Writes the document as it is: what was written before plus the change
     /// just made to it (not the unsaved edits of the Databases).
     fn write_applied(&mut self) {
         self.set_applied(self.applied.clone());
-        self.push_write(self.applied.to_string(), None, Vec::new());
+        let text = self.applied.to_string();
+        // never turn a config that loads into one that does not
+        if let Some(problem) = refused_write(&self.disk, &text) {
+            self.write_error = Some(config_problem(problem));
+            return;
+        }
+        self.push_write(text, None, Vec::new());
     }
 
     /// Takes the side effects queued since the last call. The Web links

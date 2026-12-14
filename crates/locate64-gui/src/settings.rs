@@ -25,7 +25,7 @@ use locate64_core::settings_window::{
     WebLinkFieldError, WebLinkProblem, WebLinkScope, WebLinkText, WebLinksFailure,
 };
 use locate64_core::{Fingerprint, TokenStorage, valid_database_name};
-use locate64_core::{WriteMode as Mode, replace_user_file};
+use locate64_core::{Replaced, WriteMode as Mode, replace_user_file_if_unchanged};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -320,11 +320,21 @@ impl SettingsHost {
     /// Runs one command without looking at certificates.
     fn run(&self, command: SettingsWindowCommand) -> Vec<SettingsWindowEvent> {
         match command {
-            SettingsWindowCommand::WriteConfig { id, text } => {
-                match replace_user_file(&self.config_path, text.as_bytes(), Mode::KeepExisting) {
-                    Ok(()) => {
+            SettingsWindowCommand::WriteConfig { id, text, base } => {
+                match replace_user_file_if_unchanged(
+                    &self.config_path,
+                    &base,
+                    text.as_bytes(),
+                    Mode::KeepExisting,
+                ) {
+                    Ok(Replaced::Done) => {
                         self.unblock_marked_synced_indexes(&text);
                         vec![SettingsWindowEvent::ConfigWritten { id }]
+                    }
+                    // someone else changed the file since the write was planned:
+                    // the window merges the new text and writes again
+                    Ok(Replaced::Changed(current)) => {
+                        vec![SettingsWindowEvent::ConfigWriteRefused { id, current }]
                     }
                     Err(e) => {
                         tracing::error!("writing the config failed: {e}");
@@ -409,7 +419,11 @@ impl SettingsHost {
                 }]
             }
             SettingsWindowCommand::DeleteIndex { database } => {
-                if let Some(dir) = &self.data_dir {
+                if let Some(dir) = self
+                    .data_dir
+                    .as_ref()
+                    .filter(|_| self.index_is_free(&database))
+                {
                     for file in locate64_core::index_files(dir, &database) {
                         match std::fs::remove_file(&file) {
                             Ok(()) => {}
@@ -1176,6 +1190,20 @@ impl SettingsHost {
             for service in crate::sync_host::services_of(&services, &server.url, &server.username) {
                 service.unblock_marked(&server.synced);
             }
+        }
+    }
+
+    /// Whether the config file, as it is now, has no Database `name`: its
+    /// Index may be deleted. A file that is missing has none; one that exists
+    /// but cannot be read or parsed may have it, so nothing is deleted.
+    fn index_is_free(&self, name: &str) -> bool {
+        let text = match std::fs::read_to_string(&self.config_path) {
+            Ok(text) => text,
+            Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+        };
+        match locate64_core::Config::parse(&text) {
+            Ok(config) => config.databases().iter().all(|d| d.name() != name),
+            Err(_) => false,
         }
     }
 

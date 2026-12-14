@@ -119,6 +119,17 @@ fn toggle(w: &mut SettingsWindow, database: &str, option: SyncOption, on: bool) 
     });
 }
 
+/// Takes the commands and answers every config write as done, so no write is
+/// in flight when the file is reloaded.
+fn settle(w: &mut SettingsWindow) {
+    for c in w.drain_commands() {
+        if let Cmd::WriteConfig { id, .. } = c {
+            w.send(Ev::ConfigWritten { id });
+        }
+    }
+    w.drain_commands();
+}
+
 fn written(w: &mut SettingsWindow) -> String {
     match w.drain_commands().as_slice() {
         [Cmd::WriteConfig { text, .. }] => text.clone(),
@@ -395,7 +406,7 @@ fn turning_keep_on_again_drops_the_offer_to_delete_the_index() {
 fn a_mark_that_came_back_meanwhile_stops_the_deletion() {
     let mut w = listed(&kept_docs(), vec![info("docs", None, None, false)]);
     toggle(&mut w, "docs", SyncOption::Keep, false);
-    w.drain_commands();
+    settle(&mut w);
     // the file is edited by hand: the mark is there again
     w.send(Ev::ConfigReloaded { text: kept_docs() });
     w.drain_commands();
@@ -648,7 +659,7 @@ fn the_mark_may_come_back_under_another_spelling_of_the_url() {
 fn a_mark_that_returns_takes_its_offer_off_the_screen() {
     let mut w = listed(&kept_docs(), vec![info("docs", None, None, false)]);
     toggle(&mut w, "docs", SyncOption::Keep, false);
-    w.drain_commands();
+    settle(&mut w);
     w.send(Ev::ConfigReloaded { text: kept_docs() });
     assert_eq!(w.view().pending_sync_index_deletions, []);
 }
@@ -657,7 +668,7 @@ fn a_mark_that_returns_takes_its_offer_off_the_screen() {
 fn keeping_off_again_after_the_mark_returned_offers_once() {
     let mut w = listed(&kept_docs(), vec![info("docs", None, None, false)]);
     toggle(&mut w, "docs", SyncOption::Keep, false);
-    w.drain_commands();
+    settle(&mut w);
     w.send(Ev::ConfigReloaded { text: kept_docs() });
     w.drain_commands();
     toggle(&mut w, "docs", SyncOption::Keep, false);
@@ -728,4 +739,56 @@ fn a_failed_deletion_is_not_shown_once_a_later_deletion_is_confirmed() {
     });
     confirm(&mut w, "docs");
     assert_eq!(w.view().sync[0].deletion_error, None);
+}
+
+fn written_id(w: &mut SettingsWindow) -> u64 {
+    w.drain_commands()
+        .into_iter()
+        .find_map(|c| match c {
+            Cmd::WriteConfig { id, .. } => Some(id),
+            _ => None,
+        })
+        .expect("a write")
+}
+
+#[test]
+fn a_refused_write_keeps_the_offer_to_delete_the_synced_index() {
+    let mut w = listed(&kept_docs(), vec![info("docs", None, None, false)]);
+    toggle(&mut w, "docs", SyncOption::Keep, false);
+    assert_eq!(w.view().pending_sync_index_deletions.len(), 1);
+    let id = written_id(&mut w);
+    w.send(Ev::ConfigWriteRefused {
+        id,
+        current: format!("outside_key = 1\n{}", kept_docs()),
+    });
+    assert_eq!(w.view().pending_sync_index_deletions.len(), 1);
+}
+
+#[test]
+fn a_refused_write_keeps_the_listing_of_a_server_only_the_write_has() {
+    let mut w = window("");
+    w.send(Ev::Opened);
+    w.drain_commands();
+    sign_in(&mut w, "alice", 7);
+    let commands = w.drain_commands();
+    let request = commands
+        .iter()
+        .find_map(|c| match c {
+            Cmd::FetchSyncDatabases { request, .. } => Some(*request),
+            _ => None,
+        })
+        .expect("fetch");
+    let id = commands
+        .iter()
+        .find_map(|c| match c {
+            Cmd::WriteConfig { id, .. } => Some(*id),
+            _ => None,
+        })
+        .expect("write");
+    report(&mut w, request, vec![info("docs", None, None, false)]);
+    w.send(Ev::ConfigWriteRefused {
+        id,
+        current: "outside_key = 1\n".into(),
+    });
+    assert_eq!(names(&w), ["docs"]);
 }

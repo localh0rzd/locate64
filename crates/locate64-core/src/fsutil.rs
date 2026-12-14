@@ -101,6 +101,15 @@ fn tmp_id() -> String {
 /// sibling temp file, synced, renamed over the target, directory synced.
 /// Replaces `path` (or, if it is a symlink, its target) with `contents`.
 pub fn replace_user_file(path: &Path, contents: &[u8], mode: WriteMode) -> std::io::Result<()> {
+    replace_checked(path, contents, mode, None).map(|_| ())
+}
+
+fn replace_checked(
+    path: &Path,
+    contents: &[u8],
+    mode: WriteMode,
+    base: Option<&str>,
+) -> std::io::Result<Replaced> {
     let target: PathBuf = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let dir = target
         .parent()
@@ -113,11 +122,43 @@ pub fn replace_user_file(path: &Path, contents: &[u8], mode: WriteMode) -> std::
         .map(|n| n.to_string_lossy())
         .unwrap_or_default();
     let tmp = dir.join(format!(".{name}.tmp.{}", tmp_id()));
-    let result = write_and_rename(&tmp, &target, &dir, contents, mode);
-    if result.is_err() {
+    let result = write_and_rename(&tmp, &target, &dir, contents, mode, base);
+    if !matches!(result, Ok(Replaced::Done)) {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// What [`replace_user_file_if_unchanged`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Replaced {
+    /// The file held the expected text and now holds the new one.
+    Done,
+    /// The file held other text: nothing was written, this is its text.
+    Changed(String),
+}
+
+/// Like [`replace_user_file`], but only when the file still holds `base`:
+/// the text the caller planned `contents` on. A file that does not exist
+/// reads as the empty text, so `""` is the base of a first write; a missing
+/// file under a base that is not empty (an editor replacing it in two steps)
+/// is an error of kind `NotFound`, not a text to merge with. When the file
+/// holds anything else nothing is written and its current text is reported
+/// instead. A file that is not valid UTF-8 is an error of kind `InvalidData`:
+/// there is no text to report.
+///
+/// The temporary file is complete (and synced, which is the slow part) before
+/// the file is compared, and the rename follows the comparison at once. They
+/// are still two steps: a process that replaces the file in that tiny window
+/// loses its edit. Closing it needs a lock the other editors would have to
+/// take too; this shrinks the loss from the config poller's 1 to 2 s to that.
+pub fn replace_user_file_if_unchanged(
+    path: &Path,
+    base: &str,
+    contents: &[u8],
+    mode: WriteMode,
+) -> std::io::Result<Replaced> {
+    replace_checked(path, contents, mode, Some(base))
 }
 
 fn write_and_rename(
@@ -126,7 +167,8 @@ fn write_and_rename(
     dir: &Path,
     contents: &[u8],
     mode: WriteMode,
-) -> std::io::Result<()> {
+    base: Option<&str>,
+) -> std::io::Result<Replaced> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -140,10 +182,21 @@ fn write_and_rename(
     file.write_all(contents)?;
     file.sync_all()?;
     drop(file);
+    if let Some(base) = base {
+        let current = match std::fs::read(target) {
+            Ok(bytes) => String::from_utf8(bytes)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && base.is_empty() => String::new(),
+            Err(e) => return Err(e),
+        };
+        if current != base {
+            return Ok(Replaced::Changed(current));
+        }
+    }
     std::fs::rename(tmp, target)?;
     #[cfg(unix)]
     std::fs::File::open(dir)?.sync_all()?;
     #[cfg(not(unix))]
     let _ = dir;
-    Ok(())
+    Ok(Replaced::Done)
 }

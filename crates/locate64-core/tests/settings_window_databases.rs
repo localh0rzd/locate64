@@ -4,7 +4,7 @@ use crate::common::{self, portable_roots};
 use locate64_core::Config;
 use locate64_core::settings_window::{
     DatabaseRowId, ExcludePreset, FieldId, PickTarget, Platform, RootRowId, SettingsWindow,
-    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev,
+    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, Theme,
 };
 
 const DOC: &str = r#"# my locate64 config
@@ -515,7 +515,7 @@ fn removing_a_database_asks_and_deletes_the_index_only_when_chosen() {
     assert_eq!(w.view().databases.len(), 1);
     // the answer to the question writes at once
     let cmds = w.drain_commands();
-    let [Cmd::WriteConfig { id, text }] = cmds.as_slice() else {
+    let [Cmd::WriteConfig { id, text, .. }] = cmds.as_slice() else {
         panic!("expected only the write, got {cmds:?}");
     };
     assert!(Config::parse(text).unwrap().database("media").is_none());
@@ -709,7 +709,7 @@ fn picking_the_same_folder_twice_flags_the_new_root_as_overlapping() {
 }
 
 #[test]
-fn a_reload_that_brings_a_removed_database_back_cancels_its_index_deletion() {
+fn a_reload_while_a_removal_is_pending_keeps_the_removal_and_writes_it_again() {
     let mut w = window();
     let media = db(&w, "media");
     w.send(Ev::RemoveDatabaseRequested { database: media });
@@ -717,12 +717,28 @@ fn a_reload_that_brings_a_removed_database_back_cancels_its_index_deletion() {
     let Cmd::WriteConfig { id, .. } = w.drain_commands().remove(0) else {
         panic!()
     };
+    // the file holds the Database as it was, or changed by hand
+    let theirs = portable_roots(DOC).replace("[databases.docs]", "[databases.docs]\n# by hand");
     w.send(Ev::ConfigReloaded {
-        text: portable_roots(DOC),
+        text: theirs.clone(),
     });
-    assert_eq!(w.view().databases.len(), 2);
-    w.send(Ev::ConfigWritten { id });
+    assert_eq!(w.view().databases.len(), 1, "the confirmed removal stands");
+    let (second, base, text) = one_write(&mut w);
+    assert_eq!(base, theirs);
+    assert!(
+        !text.contains("media") && text.contains("# by hand"),
+        "{text}"
+    );
+    // the first write was refused: the second one removes it and deletes the Index
+    refuse(&mut w, id, &theirs);
     assert!(w.drain_commands().is_empty());
+    w.send(Ev::ConfigWritten { id: second });
+    assert_eq!(
+        w.drain_commands(),
+        [Cmd::DeleteIndex {
+            database: "media".into()
+        }]
+    );
 }
 
 #[test]
@@ -755,7 +771,7 @@ fn global(w: &SettingsWindow) -> Vec<String> {
 fn written_at_once(w: &mut SettingsWindow, ev: Ev) -> String {
     w.send(ev);
     match w.drain_commands().as_slice() {
-        [Cmd::WriteConfig { id, text }] => {
+        [Cmd::WriteConfig { id, text, .. }] => {
             let (id, text) = (*id, text.clone());
             w.send(Ev::ConfigWritten { id });
             text
@@ -1261,7 +1277,7 @@ fn closing_writes_what_is_valid_and_drops_the_rest() {
     // the window stays until the host has written
     let cmds = w.drain_commands();
     assert_eq!(cmds.len(), 1, "{cmds:?}");
-    let Cmd::WriteConfig { id, text } = &cmds[0] else {
+    let Cmd::WriteConfig { id, text, .. } = &cmds[0] else {
         panic!("{cmds:?}")
     };
     assert!(text.contains("[databases.movies]"));
@@ -1429,17 +1445,28 @@ fn removing_a_database_does_not_release_a_refused_rename_in_the_same_write() {
         })
         .unwrap();
     w.send(Ev::ConfigWritten { id });
-    assert!(
-        w.drain_commands()
-            .iter()
-            .any(|c| matches!(c, Cmd::DeleteIndex { database } if database == "docs"))
-    );
-    // the refused text stays as typed and goes in with the next commit
+    let commands = w.drain_commands();
+    // the file is known not to have "docs": its Index goes first, so the
+    // renamed Database does not pick it up, then the rename is written
+    let delete = commands
+        .iter()
+        .position(|c| matches!(c, Cmd::DeleteIndex { database } if database == "docs"))
+        .expect("the Index of the removed docs is deleted");
+    let write = commands
+        .iter()
+        .position(|c| matches!(c, Cmd::WriteConfig { .. }))
+        .expect("the rename is written");
+    assert!(delete < write, "{commands:?}");
+    // the name is free now: the rename is written as soon as the removal landed
     assert_eq!(w.view().databases[0].name, "docs");
-    w.send(Ev::FieldCommitted {
-        field: FieldId::DatabaseName(media),
-    });
-    assert_eq!(database_names(&apply(&mut w)), ["docs"]);
+    let text = commands
+        .iter()
+        .find_map(|c| match c {
+            Cmd::WriteConfig { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("the rename is written after the removal");
+    assert_eq!(database_names(&text), ["docs"]);
 }
 
 #[test]
@@ -1489,7 +1516,7 @@ fn a_hand_edit_that_restores_an_older_text_of_ours_is_an_outside_change() {
             database: media,
             value,
         });
-        let Cmd::WriteConfig { id, text } = w.drain_commands().remove(0) else {
+        let Cmd::WriteConfig { id, text, .. } = w.drain_commands().remove(0) else {
             panic!()
         };
         w.send(Ev::ConfigWritten { id });
@@ -1517,7 +1544,7 @@ fn a_poll_that_finds_the_file_as_we_wrote_it_retires_the_older_texts_of_ours() {
             database: media,
             value,
         });
-        let Cmd::WriteConfig { id, text } = w.drain_commands().remove(0) else {
+        let Cmd::WriteConfig { id, text, .. } = w.drain_commands().remove(0) else {
             panic!()
         };
         w.send(Ev::ConfigWritten { id });
@@ -1529,6 +1556,33 @@ fn a_poll_that_finds_the_file_as_we_wrote_it_retires_the_older_texts_of_ours() {
         text: texts[1].clone(),
     });
     w.send(Ev::ConfigReloaded {
+        text: texts[0].clone(),
+    });
+    assert!(w.view().databases[0].one_filesystem);
+}
+
+#[test]
+fn a_poll_that_finds_the_file_as_one_of_our_older_texts_takes_it_as_a_hand_edit() {
+    let mut w = window();
+    let media = db(&w, "media");
+    let mut texts = Vec::new();
+    for value in [true, false] {
+        w.send(Ev::OneFilesystemSet {
+            database: media,
+            value,
+        });
+        let Cmd::WriteConfig { id, text, .. } = w.drain_commands().remove(0) else {
+            panic!()
+        };
+        w.send(Ev::ConfigWritten { id });
+        texts.push(text);
+    }
+    // a hand edit put the file back to our first text: the report of the
+    // change looks like an echo, the poll that finds it so does not
+    w.send(Ev::ConfigReloaded {
+        text: texts[0].clone(),
+    });
+    w.send(Ev::ConfigObserved {
         text: texts[0].clone(),
     });
     assert!(w.view().databases[0].one_filesystem);
@@ -1547,7 +1601,7 @@ fn an_edit_whose_write_failed_is_not_shown_as_saved_after_another_write_succeeds
     assert!(w.view().config_write_error.is_some());
     // an unrelated write goes through meanwhile
     w.send(Ev::ThemeChosen(Theme::Dark));
-    let Cmd::WriteConfig { id, text } = w.drain_commands().remove(0) else {
+    let Cmd::WriteConfig { id, text, .. } = w.drain_commands().remove(0) else {
         panic!()
     };
     assert!(!text.contains("movies"));
@@ -1722,7 +1776,7 @@ fn the_glob_a_refused_one_replaced_is_still_known_after_earlier_writes() {
     let r = root_id(&w, "g", 0);
     w.send(Ev::ExcludeRemoved { root: r, index: 0 });
     let cmds = w.drain_commands();
-    let [Cmd::WriteConfig { id, text }] = cmds.as_slice() else {
+    let [Cmd::WriteConfig { id, text, .. }] = cmds.as_slice() else {
         panic!("expected one write, got {cmds:?}");
     };
     assert_eq!(globs_written(text), ["b/", "c/"]);
@@ -2082,11 +2136,20 @@ fn a_glob_the_file_inserts_before_ours_does_not_double_a_refused_glob_or_a_faile
     w.send(Ev::ConfigReloaded {
         text: doc.replace("[\"x\"", "[\"n\", \"x\""),
     });
+    // the removal is carried by a new write on the file's text
+    assert_eq!(globs(&w), ["n", "x", "z"]);
+    let Cmd::WriteConfig { id: second, .. } = w.drain_commands().remove(0) else {
+        panic!()
+    };
+    // the first one's failure settles nothing: the second decides
     w.send(Ev::ConfigWriteFailed { id });
+    assert_eq!(globs(&w), ["n", "x", "z"]);
+    w.send(Ev::ConfigWriteFailed { id: second });
+    // the removal stays shown, unsaved, until the next commit tries again
     let g = globs(&w);
-    assert_eq!(g.iter().filter(|g| *g == "y").count(), 1, "{g:?}");
+    assert_eq!(g.iter().filter(|g| *g == "y").count(), 0, "{g:?}");
     assert_eq!(g.iter().filter(|g| *g == "n").count(), 1, "{g:?}");
-    assert_eq!(g.len(), 4, "{g:?}");
+    assert_eq!(g.len(), 3, "{g:?}");
 }
 
 // What a reload must never write: text that is only typed in a field, and the
@@ -2333,7 +2396,7 @@ fn a_failed_removal_is_written_again_with_a_glob_the_file_appended_meanwhile() {
     let mut w = globs_window("[\"x\", \"y\", \"z\"]");
     let r = root_id(&w, "g", 0);
     w.send(Ev::ExcludeRemoved { root: r, index: 1 });
-    let Cmd::WriteConfig { id, text } = w.drain_commands().remove(0) else {
+    let Cmd::WriteConfig { id, text, .. } = w.drain_commands().remove(0) else {
         panic!()
     };
     assert_eq!(globs_written(&text), ["x", "z"]);
@@ -2344,4 +2407,865 @@ fn a_failed_removal_is_written_again_with_a_glob_the_file_appended_meanwhile() {
         ),
     });
     assert_eq!(globs_in_write(&mut w), ["x", "z", "n"]);
+}
+
+// A write carries the text it was planned on and the host refuses it when the
+// file holds something else (native-ui-overhaul/17).
+
+const URL: &str = "http://srv.test";
+
+/// `DOC` with a signed-in Server.
+fn doc_with_server() -> String {
+    format!(
+        "{}\n[servers.\"{URL}\"]\nusername = \"alice\"\ntoken_id = 7\ntoken_storage = \"file\"\n",
+        portable_roots(DOC)
+    )
+}
+
+/// The writes among the commands, as (id, base, text).
+fn writes(w: &mut SettingsWindow) -> Vec<(u64, String, String)> {
+    w.drain_commands()
+        .into_iter()
+        .filter_map(|c| match c {
+            Cmd::WriteConfig { id, text, base } => Some((id, base, text)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn one_write(w: &mut SettingsWindow) -> (u64, String, String) {
+    let mut all = writes(w);
+    assert_eq!(all.len(), 1, "expected one write, got {all:#?}");
+    all.remove(0)
+}
+
+fn refuse(w: &mut SettingsWindow, id: u64, current: &str) {
+    w.send(Ev::ConfigWriteRefused {
+        id,
+        current: current.into(),
+    });
+}
+
+#[test]
+fn a_save_with_no_outside_edit_writes_once_on_the_text_it_was_based_on() {
+    let mut w = window();
+    let r = root_id(&w, "docs", 0);
+    edit(&mut w, FieldId::ScanPath(r), &common::root("/mine"));
+    let (id, base, text) = one_write(&mut w);
+    assert_eq!(base, portable_roots(DOC));
+    assert!(text.contains(&common::root("/mine")));
+    w.send(Ev::ConfigWritten { id });
+    assert!(w.drain_commands().is_empty());
+    assert!(w.view().config_write_error.is_none());
+}
+
+#[test]
+fn an_outside_edit_in_the_gap_survives_a_save_of_another_field() {
+    let mut w = window();
+    let r = root_id(&w, "docs", 0);
+    edit(&mut w, FieldId::ScanPath(r), &common::root("/mine"));
+    let (id, _, _) = one_write(&mut w);
+    // the file was edited by hand (a Database option and a key of its own)
+    // and the watcher has not reported it yet
+    let theirs = format!(
+        "outside_key = 5\n{}",
+        portable_roots(DOC).replace(
+            "[databases.docs]\n",
+            "[databases.docs]\none_filesystem = false\n"
+        )
+    );
+    refuse(&mut w, id, &theirs);
+    let (id2, base, text) = one_write(&mut w);
+    assert_eq!(base, theirs);
+    assert!(text.contains("outside_key = 5"), "{text}");
+    let config = Config::parse(&text).unwrap();
+    assert!(!config.database("docs").unwrap().one_filesystem());
+    assert_eq!(
+        config.database("docs").unwrap().roots()[0]
+            .scan_path()
+            .to_str(),
+        Some(common::root("/mine").as_str())
+    );
+    // what the view shows is the merge, with nothing marked
+    let view = w.view();
+    assert_eq!(view.databases[1].roots[0].scan_path, common::root("/mine"));
+    assert_eq!(view.databases[1].roots[0].scan_path_conflict, None);
+    assert!(!view.databases[1].one_filesystem);
+    w.send(Ev::ConfigWritten { id: id2 });
+    assert!(w.drain_commands().is_empty());
+    assert!(w.view().config_write_error.is_none());
+    // the watcher reports the outside text later: it is known already
+    w.send(Ev::ConfigReloaded { text: theirs });
+    w.send(Ev::ConfigReloaded { text });
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn a_field_changed_on_both_sides_in_the_gap_is_marked_and_not_written() {
+    let mut w = window();
+    let r = root_id(&w, "docs", 0);
+    edit(&mut w, FieldId::ScanPath(r), &common::root("/mine"));
+    let (id, _, _) = one_write(&mut w);
+    let theirs =
+        portable_roots(DOC).replace(&common::root("/home/me/docs"), &common::root("/theirs"));
+    refuse(&mut w, id, &theirs);
+    assert!(
+        writes(&mut w).is_empty(),
+        "the marked field is not written over the file's value"
+    );
+    let root = &w.view().databases[1].roots[0];
+    assert_eq!(root.scan_path, common::root("/mine"));
+    assert_eq!(
+        root.scan_path_conflict.as_deref(),
+        Some(common::root("/theirs").as_str())
+    );
+    w.send(Ev::FieldMineKept {
+        field: FieldId::ScanPath(r),
+    });
+    let (_, base, text) = one_write(&mut w);
+    assert_eq!(base, theirs);
+    assert!(text.contains(&common::root("/mine")) && !text.contains("/theirs"));
+}
+
+#[test]
+fn changes_outside_the_databases_are_put_back_on_the_new_file() {
+    let doc = doc_with_server();
+    let mut w = SettingsWindow::new(&doc, Platform::default()).unwrap();
+    w.send(Ev::ThemeChosen(Theme::Dark));
+    w.send(Ev::GlobalExcludeAdded {
+        pattern: "*.bak".into(),
+    });
+    w.send(Ev::SignOutRequested { url: URL.into() });
+    w.send(Ev::TokenRevoked {
+        url: URL.into(),
+        token_id: 7,
+        result: Ok(()),
+    });
+    let first = writes(&mut w);
+    assert_eq!(first.len(), 3, "{first:#?}");
+    // each write is planned on the text of the one before
+    assert_eq!(first[0].1, doc);
+    assert_eq!(first[1].1, first[0].2);
+    assert_eq!(first[2].1, first[1].2);
+    // someone edited the file before any of them landed
+    let theirs = format!("outside_key = 5\n{doc}");
+    refuse(&mut w, first[0].0, &theirs);
+    let (id, base, text) = one_write(&mut w);
+    assert_eq!(base, theirs);
+    assert!(text.contains("outside_key = 5"), "{text}");
+    assert!(text.contains("theme = \"dark\""), "{text}");
+    assert!(text.contains("*.bak"), "{text}");
+    assert!(!text.contains("token_id"), "signed out: {text}");
+    assert!(text.contains("alice"), "{text}");
+    // the other two come back refused too: nothing more is written
+    refuse(&mut w, first[1].0, &theirs);
+    refuse(&mut w, first[2].0, &theirs);
+    assert!(writes(&mut w).is_empty());
+    w.send(Ev::ConfigWritten { id });
+    assert!(writes(&mut w).is_empty());
+    assert!(w.view().config_write_error.is_none());
+    assert_eq!(w.view().appearance.theme, Theme::Dark);
+}
+
+#[test]
+fn several_own_writes_in_flight_are_not_outside_edits() {
+    let mut w = window();
+    let r = root_id(&w, "docs", 0);
+    edit(&mut w, FieldId::ScanPath(r), &common::root("/one"));
+    edit(&mut w, FieldId::ScanPath(r), &common::root("/two"));
+    let all = writes(&mut w);
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].1, portable_roots(DOC));
+    assert_eq!(all[1].1, all[0].2, "planned on the write before it");
+    // the watcher reports them late and in any order
+    w.send(Ev::ConfigReloaded {
+        text: all[1].2.clone(),
+    });
+    w.send(Ev::ConfigReloaded {
+        text: all[0].2.clone(),
+    });
+    assert!(w.drain_commands().is_empty());
+    assert_eq!(
+        w.view().databases[1].roots[0].scan_path,
+        common::root("/two")
+    );
+    w.send(Ev::ConfigWritten { id: all[0].0 });
+    w.send(Ev::ConfigWritten { id: all[1].0 });
+    assert!(w.drain_commands().is_empty());
+}
+
+#[test]
+fn the_first_save_with_no_config_file_works() {
+    let mut w = SettingsWindow::new("", Platform::default()).unwrap();
+    w.send(Ev::ThemeChosen(Theme::Light));
+    let (id, base, text) = one_write(&mut w);
+    assert_eq!(base, "", "no file yet is the empty text");
+    assert!(text.contains("light"));
+    w.send(Ev::ConfigWritten { id });
+    assert!(w.view().config_write_error.is_none());
+}
+
+#[test]
+fn an_outside_change_loaded_while_a_write_is_pending_does_not_turn_the_value_back() {
+    let mut w = window();
+    let r = root_id(&w, "docs", 0);
+    edit(&mut w, FieldId::ScanPath(r), &common::root("/mine"));
+    let (id, _, _) = one_write(&mut w);
+    // the poller reports an outside edit that was made before the write landed
+    let theirs = format!("outside_key = 5\n{}", portable_roots(DOC));
+    w.send(Ev::ConfigReloaded {
+        text: theirs.clone(),
+    });
+    assert_eq!(
+        w.view().databases[1].roots[0].scan_path,
+        common::root("/mine"),
+        "the shown value stays ours"
+    );
+    let (id2, base, text) = one_write(&mut w);
+    assert_eq!(base, theirs);
+    assert!(text.contains("outside_key = 5") && text.contains(&common::root("/mine")));
+    // the host refuses the first write (the file is the outside text)
+    refuse(&mut w, id, &theirs);
+    assert!(writes(&mut w).is_empty());
+    assert_eq!(
+        w.view().databases[1].roots[0].scan_path,
+        common::root("/mine")
+    );
+    w.send(Ev::ConfigWritten { id: id2 });
+    assert!(writes(&mut w).is_empty());
+}
+
+#[test]
+fn an_outside_change_loaded_while_a_theme_write_is_pending_does_not_turn_it_back() {
+    let mut w = SettingsWindow::new("a = 1\n", Platform::default()).unwrap();
+    w.send(Ev::ThemeChosen(Theme::Dark));
+    let (_, _, _) = one_write(&mut w);
+    w.send(Ev::ConfigReloaded {
+        text: "a = 2\n".into(),
+    });
+    assert_eq!(w.view().appearance.theme, Theme::Dark);
+    let (_, base, text) = one_write(&mut w);
+    assert_eq!(base, "a = 2\n");
+    assert!(text.contains("a = 2") && text.contains("dark"), "{text}");
+}
+
+#[test]
+fn a_file_that_keeps_changing_is_given_up_after_a_few_tries_and_the_edit_stays() {
+    let mut w = window();
+    let r = root_id(&w, "docs", 0);
+    edit(&mut w, FieldId::ScanPath(r), &common::root("/mine"));
+    let (mut id, _, _) = one_write(&mut w);
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        assert!(tries < 20, "the window never gives up");
+        let current = format!("outside_key = {tries}\n{}", portable_roots(DOC));
+        refuse(&mut w, id, &current);
+        match writes(&mut w).as_slice() {
+            [(next, _, _)] => id = *next,
+            [] => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(tries <= 6, "{tries} writes");
+    let view = w.view();
+    assert!(view.config_write_error.is_some());
+    assert_eq!(view.databases[1].roots[0].scan_path, common::root("/mine"));
+    // the next commit tries again, on the file as last seen
+    edit(&mut w, FieldId::ScanPath(r), &common::root("/mine2"));
+    let (_, base, text) = one_write(&mut w);
+    assert!(base.starts_with("outside_key"));
+    assert!(text.contains(&common::root("/mine2")));
+}
+
+#[test]
+fn a_refusal_with_an_unreadable_file_writes_nothing_over_it() {
+    let mut w = window();
+    let r = root_id(&w, "docs", 0);
+    edit(&mut w, FieldId::ScanPath(r), &common::root("/mine"));
+    let (id, _, _) = one_write(&mut w);
+    refuse(&mut w, id, "this is [not toml");
+    assert!(writes(&mut w).is_empty());
+    let view = w.view();
+    assert!(view.external_config_error.is_some());
+    assert_eq!(view.databases[1].roots[0].scan_path, common::root("/mine"));
+}
+
+// ---- review of ticket 17 ----
+
+fn no_index_deleted(w: &mut SettingsWindow) {
+    let cmds = w.drain_commands();
+    assert!(
+        !cmds.iter().any(|c| matches!(c, Cmd::DeleteIndex { .. })),
+        "an Index is deleted: {cmds:?}"
+    );
+}
+
+fn remove_with_index(w: &mut SettingsWindow, name: &str) {
+    let database = db(w, name);
+    w.send(Ev::RemoveDatabaseRequested { database });
+    w.send(Ev::RemoveDatabaseConfirmed { delete_index: true });
+}
+
+fn media_flipped() -> String {
+    portable_roots(DOC).replace("one_filesystem = false", "one_filesystem = true")
+}
+
+fn rename_media(w: &mut SettingsWindow) {
+    let media = db(w, "media");
+    edit(w, FieldId::DatabaseName(media), "films");
+    for (id, _, _) in writes(w) {
+        w.send(Ev::ConfigWritten { id });
+    }
+}
+
+#[test]
+fn a_removal_the_file_undid_by_a_refusal_never_deletes_its_index_later() {
+    let mut w = window();
+    remove_with_index(&mut w, "media");
+    let (id, _, _) = one_write(&mut w);
+    refuse(&mut w, id, &media_flipped());
+    assert!(w.view().databases.iter().any(|d| d.name == "media"));
+    w.drain_commands();
+    rename_media(&mut w);
+    no_index_deleted(&mut w);
+}
+
+#[test]
+fn a_removal_the_file_undid_by_a_reload_never_deletes_its_index_after_the_refusal() {
+    let mut w = window();
+    remove_with_index(&mut w, "media");
+    let (id, _, _) = one_write(&mut w);
+    w.send(Ev::ConfigReloaded {
+        text: media_flipped(),
+    });
+    let all = writes(&mut w);
+    assert!(
+        w.view().databases.iter().any(|d| d.name == "media"),
+        "{all:#?}"
+    );
+    refuse(&mut w, id, &media_flipped());
+    for (id, _, _) in &all {
+        refuse(&mut w, *id, &media_flipped());
+    }
+    w.drain_commands();
+    rename_media(&mut w);
+    no_index_deleted(&mut w);
+}
+
+#[test]
+fn a_removal_the_file_undid_by_a_failed_write_never_deletes_its_index_later() {
+    let mut w = window();
+    remove_with_index(&mut w, "media");
+    let (id, _, _) = one_write(&mut w);
+    w.send(Ev::ConfigReloaded {
+        text: media_flipped(),
+    });
+    let all = writes(&mut w);
+    w.send(Ev::ConfigWriteFailed { id });
+    for (id, _, _) in &all {
+        w.send(Ev::ConfigWriteFailed { id: *id });
+    }
+    w.drain_commands();
+    rename_media(&mut w);
+    no_index_deleted(&mut w);
+}
+
+#[test]
+fn a_failed_earlier_write_does_not_drop_the_removal_a_later_write_carried() {
+    let mut w = window();
+    let docs = db(&w, "docs");
+    edit(&mut w, FieldId::DatabaseName(docs), "papers");
+    let (w1, _, _) = one_write(&mut w);
+    remove_with_index(&mut w, "media");
+    let (w2, _, _) = one_write(&mut w);
+    w.send(Ev::ConfigWriteFailed { id: w1 });
+    refuse(
+        &mut w,
+        w2,
+        &format!("outside_key = 1\n{}", portable_roots(DOC)),
+    );
+    let (_, _, text) = one_write(&mut w);
+    assert!(
+        !text.contains("[databases.media]"),
+        "the removal stands: {text}"
+    );
+}
+
+#[test]
+fn a_choice_outside_the_databases_survives_giving_up_on_an_unreadable_file() {
+    let mut w = window();
+    w.send(Ev::ThemeChosen(Theme::Dark));
+    let (id, _, _) = one_write(&mut w);
+    refuse(&mut w, id, "this is [not toml");
+    assert!(writes(&mut w).is_empty());
+    let repaired = format!("outside_key = 1\n{}", portable_roots(DOC));
+    w.send(Ev::ConfigReloaded { text: repaired });
+    assert_eq!(w.view().appearance.theme, Theme::Dark);
+    let all = writes(&mut w);
+    assert!(
+        all.iter().all(|(_, _, t)| t.contains("theme = \"dark\"")),
+        "{all:#?}"
+    );
+}
+
+#[test]
+fn a_choice_outside_the_databases_survives_a_failed_write_and_a_reload() {
+    let mut w = window();
+    w.send(Ev::ThemeChosen(Theme::Dark));
+    let (id, _, _) = one_write(&mut w);
+    w.send(Ev::ConfigWriteFailed { id });
+    w.send(Ev::ConfigReloaded {
+        text: format!("outside_key = 1\n{}", portable_roots(DOC)),
+    });
+    assert_eq!(w.view().appearance.theme, Theme::Dark);
+    let (_, _, text) = one_write(&mut w);
+    assert!(text.contains("theme = \"dark\""), "{text}");
+}
+
+#[test]
+fn a_choice_outside_the_databases_survives_giving_up_after_many_refusals() {
+    let mut w = window();
+    w.send(Ev::ThemeChosen(Theme::Dark));
+    let (mut id, _, _) = one_write(&mut w);
+    for tries in 1..20 {
+        let current = format!("outside_key = {tries}\n{}", portable_roots(DOC));
+        refuse(&mut w, id, &current);
+        match writes(&mut w).as_slice() {
+            [(next, _, _)] => id = *next,
+            _ => break,
+        }
+    }
+    w.send(Ev::ConfigReloaded {
+        text: format!("outside_key = 99\n{}", portable_roots(DOC)),
+    });
+    assert_eq!(w.view().appearance.theme, Theme::Dark);
+}
+
+#[test]
+fn a_server_added_outside_in_an_inline_table_is_not_overwritten_by_the_retry() {
+    let doc = format!(
+        "servers = {{ \"{URL}\" = {{ username = \"alice\", token_id = 7, token_storage = \"file\" }} }}\n{}",
+        portable_roots(DOC)
+    );
+    let mut w = SettingsWindow::new(&doc, Platform::default()).unwrap();
+    w.send(Ev::SignOutRequested { url: URL.into() });
+    w.send(Ev::TokenRevoked {
+        url: URL.into(),
+        token_id: 7,
+        result: Ok(()),
+    });
+    let (id, _, _) = writes(&mut w).remove(0);
+    let theirs = doc.replace(
+        "token_storage = \"file\" } }",
+        "token_storage = \"file\" }, \"http://other.test\" = { username = \"bob\", token_id = 1, token_storage = \"file\" } }",
+    );
+    refuse(&mut w, id, &theirs);
+    let all = writes(&mut w);
+    let text = &all.last().expect("a retry").2;
+    assert!(text.contains("http://other.test"), "{text}");
+}
+
+#[test]
+fn a_key_added_outside_in_an_inline_table_survives_a_choice_in_it() {
+    let doc = format!(
+        "appearance = {{ theme = \"light\", extra = 5 }}\n{}",
+        portable_roots(DOC)
+    );
+    let mut w = SettingsWindow::new(&doc, Platform::default()).unwrap();
+    w.send(Ev::ThemeChosen(Theme::Dark));
+    let (id, _, _) = one_write(&mut w);
+    refuse(&mut w, id, &doc.replace("extra = 5", "extra = 5, more = 6"));
+    let (_, _, text) = one_write(&mut w);
+    assert!(
+        text.contains("more = 6") && text.contains("extra = 5"),
+        "{text}"
+    );
+    assert!(text.contains("\"dark\""), "{text}");
+}
+
+#[test]
+fn a_rename_to_a_name_the_removal_freed_is_saved_after_the_retry_lands() {
+    let mut w = window();
+    remove_with_index(&mut w, "media");
+    let (w1, _, _) = one_write(&mut w);
+    let docs = db(&w, "docs");
+    edit(&mut w, FieldId::DatabaseName(docs), "media");
+    let second = writes(&mut w);
+    let theirs = format!("outside_key = 1\n{}", portable_roots(DOC));
+    refuse(&mut w, w1, &theirs);
+    for (id, _, _) in &second {
+        refuse(&mut w, *id, &theirs);
+    }
+    let mut all = writes(&mut w);
+    let mut saved = false;
+    for _ in 0..4 {
+        let Some((id, _, text)) = all.pop() else {
+            break;
+        };
+        saved = text.contains("[databases.media]") && !text.contains("[databases.docs]");
+        if saved {
+            break;
+        }
+        w.send(Ev::ConfigWritten { id });
+        all = writes(&mut w);
+    }
+    assert!(saved, "the rename is never written");
+}
+
+#[test]
+fn a_file_with_crlf_or_a_bom_is_not_rewritten_without_a_change() {
+    for doc in [
+        portable_roots(DOC).replace('\n', "\r\n"),
+        format!("\u{feff}{}", portable_roots(DOC)),
+    ] {
+        let Ok(mut w) = SettingsWindow::new(&doc, Platform::default()) else {
+            continue;
+        };
+        let r = root_id(&w, "docs", 0);
+        edit(&mut w, FieldId::ScanPath(r), &common::root("/home/me/docs"));
+        assert!(writes(&mut w).is_empty(), "rewritten: {doc:?}");
+    }
+}
+
+#[test]
+fn giving_up_brings_a_removed_database_back_like_a_failed_write() {
+    let mut w = window();
+    remove_with_index(&mut w, "media");
+    let (mut id, _, _) = one_write(&mut w);
+    for tries in 1..20 {
+        let current = format!("outside_key = {tries}\n{}", portable_roots(DOC));
+        refuse(&mut w, id, &current);
+        match writes(&mut w).as_slice() {
+            [(next, _, _)] => id = *next,
+            _ => break,
+        }
+    }
+    assert!(w.view().config_write_error.is_some());
+    assert!(w.view().databases.iter().any(|d| d.name == "media"));
+}
+
+#[test]
+fn closing_with_a_refusal_that_became_a_conflict_stays_open_once() {
+    let mut w = window();
+    let r = root_id(&w, "docs", 0);
+    edit(&mut w, FieldId::ScanPath(r), &common::root("/mine"));
+    let (id, _, _) = one_write(&mut w);
+    w.send(Ev::CloseRequested);
+    let theirs =
+        portable_roots(DOC).replace(&common::root("/home/me/docs"), &common::root("/theirs"));
+    refuse(&mut w, id, &theirs);
+    let cmds = w.drain_commands();
+    assert!(!cmds.contains(&Cmd::CloseWindow), "{cmds:?}");
+    assert!(w.view().databases[1].roots[0].scan_path_conflict.is_some());
+    w.send(Ev::CloseRequested);
+    let cmds = w.drain_commands();
+    assert!(cmds.contains(&Cmd::CloseWindow), "{cmds:?}");
+}
+
+#[test]
+fn a_removed_server_leaves_the_servers_the_file_has_in_an_empty_inline_table() {
+    let doc = format!("servers = {{}}\n{}", portable_roots(DOC));
+    let mut w = SettingsWindow::new(&doc, Platform::default()).unwrap();
+    w.send(Ev::SignInSubmitted {
+        url: URL.into(),
+        username: "alice".into(),
+        password: locate64_core::settings_window::Secret::new("pw"),
+    });
+    w.send(Ev::SignInSucceeded {
+        url: URL.into(),
+        username: "alice".into(),
+        token_id: 7,
+        token: locate64_core::settings_window::Secret::new("t"),
+    });
+    let first = writes(&mut w);
+    for (id, _, _) in &first {
+        w.send(Ev::ConfigWritten { id: *id });
+    }
+    w.send(Ev::RemoveServerRequested { url: URL.into() });
+    w.send(Ev::RemoveServerConfirmed {
+        delete_synced_indexes: false,
+    });
+    w.send(Ev::TokenRevoked {
+        url: URL.into(),
+        token_id: 7,
+        result: Ok(()),
+    });
+    let (id, _, text) = writes(&mut w).remove(0);
+    let theirs = doc.replace(
+        "servers = {}",
+        "servers = { \"http://other.test\" = { username = \"bob\", token_id = 1, token_storage = \"file\" } }",
+    );
+    refuse(&mut w, id, &theirs);
+    // the file has what the removal wanted: nothing is written over it
+    let all = writes(&mut w);
+    assert!(
+        all.iter().all(|(_, _, t)| t.contains("http://other.test")),
+        "{text}\n---\n{all:?}"
+    );
+}
+
+// ---- second review of ticket 17 ----
+
+fn with_top(extra: &str) -> String {
+    format!("{extra}{}", portable_roots(DOC))
+}
+
+/// Every write among the commands loads, and none deletes an Index.
+fn writes_that_load(w: &mut SettingsWindow) -> Vec<(u64, String, String)> {
+    let cmds = w.drain_commands();
+    assert_writes_load(&cmds);
+    assert!(
+        !cmds.iter().any(|c| matches!(c, Cmd::DeleteIndex { .. })),
+        "an Index is deleted: {cmds:?}"
+    );
+    cmds.into_iter()
+        .filter_map(|c| match c {
+            Cmd::WriteConfig { id, text, base } => Some((id, base, text)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_choice_taken_back_after_a_failed_write_is_not_written_again_by_a_retry() {
+    let doc = format!("[appearance]\ntheme = \"light\"\n{}", portable_roots(DOC));
+    let mut w = SettingsWindow::new(&doc, Platform::default()).unwrap();
+    w.send(Ev::ThemeChosen(Theme::Dark));
+    let (id, _, _) = one_write(&mut w);
+    w.send(Ev::ConfigWriteFailed { id });
+    w.drain_commands();
+    w.send(Ev::ThemeChosen(Theme::Light));
+    let (id2, _, _) = one_write(&mut w);
+    // someone edited the file before the write landed
+    refuse(&mut w, id2, &format!("outside_key = 5\n{doc}"));
+    for (_, _, text) in writes(&mut w) {
+        assert!(!text.contains("dark"), "{text}");
+        assert!(text.contains("outside_key = 5"), "{text}");
+    }
+    assert_eq!(w.view().appearance.theme, Theme::Light);
+}
+
+#[test]
+fn an_exclusion_added_and_taken_back_around_a_failed_write_is_not_written_by_a_retry() {
+    let mut w = window();
+    w.send(Ev::GlobalExcludeAdded {
+        pattern: "*.bak".into(),
+    });
+    let (id, _, _) = one_write(&mut w);
+    w.send(Ev::ConfigWriteFailed { id });
+    w.drain_commands();
+    w.send(Ev::GlobalExcludeRemoved { index: 0 });
+    let (id2, _, _) = one_write(&mut w);
+    refuse(&mut w, id2, &with_top("outside_key = 5\n"));
+    for (_, _, text) in writes(&mut w) {
+        assert!(!text.contains("*.bak"), "{text}");
+    }
+    assert!(global(&w).is_empty());
+}
+
+#[test]
+fn an_exclusion_removed_and_added_back_around_a_failed_write_is_still_there_after_a_retry() {
+    let doc = with_top("exclude = [\"*.bak\"]\n");
+    let mut w = SettingsWindow::new(&doc, Platform::default()).unwrap();
+    w.send(Ev::GlobalExcludeRemoved { index: 0 });
+    let (id, _, _) = one_write(&mut w);
+    w.send(Ev::ConfigWriteFailed { id });
+    w.drain_commands();
+    w.send(Ev::GlobalExcludeAdded {
+        pattern: "*.bak".into(),
+    });
+    let all = writes(&mut w);
+    let id2 = all.last().map(|w| w.0).expect("a write");
+    refuse(&mut w, id2, &format!("outside_key = 5\n{doc}"));
+    for (_, _, text) in writes(&mut w) {
+        assert!(text.contains("*.bak"), "{text}");
+    }
+    assert_eq!(global(&w), ["*.bak"]);
+}
+
+#[test]
+fn a_remap_rule_for_a_server_the_file_dropped_meanwhile_is_not_written_as_a_bare_entry() {
+    let doc = doc_with_server();
+    let mut w = SettingsWindow::new(&doc, Platform::default()).unwrap();
+    w.send(Ev::RemapRuleAdded {
+        server: URL.into(),
+        from: "/mnt/a".into(),
+        to: "/a".into(),
+    });
+    let (id, _, _) = one_write(&mut w);
+    // a hand edit removed the Server
+    refuse(&mut w, id, &with_top("outside_key = 5\n"));
+    let after = writes_that_load(&mut w);
+    for (_, _, text) in &after {
+        assert!(!text.contains("remap"), "{text}");
+    }
+    // a later choice writes a config that loads, without the Server
+    w.send(Ev::ThemeChosen(Theme::Dark));
+    let more = writes_that_load(&mut w);
+    let (_, _, text) = more.last().expect("a write");
+    assert!(text.contains("dark") && !text.contains("servers"), "{text}");
+}
+
+#[test]
+fn the_first_exclusion_added_outside_and_by_us_are_both_kept() {
+    let mut w = window();
+    w.send(Ev::GlobalExcludeAdded {
+        pattern: "ours".into(),
+    });
+    let (id, _, _) = one_write(&mut w);
+    refuse(&mut w, id, &with_top("exclude = [\"theirs\"]\n"));
+    let (_, _, text) = one_write(&mut w);
+    assert!(
+        text.contains("\"theirs\"") && text.contains("\"ours\""),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_last_exclusion_removed_by_us_leaves_what_the_file_added() {
+    let mut w = SettingsWindow::new(&with_top("exclude = [\"a\"]\n"), Platform::default()).unwrap();
+    w.send(Ev::GlobalExcludeRemoved { index: 0 });
+    let (id, _, _) = one_write(&mut w);
+    refuse(&mut w, id, &with_top("exclude = [\"a\", \"theirs\"]\n"));
+    let (_, _, text) = one_write(&mut w);
+    assert!(
+        text.contains("\"theirs\"") && !text.contains("\"a\""),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_first_remap_rule_of_a_server_and_one_added_by_hand_are_both_kept() {
+    let doc = doc_with_server();
+    let mut w = SettingsWindow::new(&doc, Platform::default()).unwrap();
+    w.send(Ev::RemapRuleAdded {
+        server: URL.into(),
+        from: "/mnt/ours".into(),
+        to: "/ours".into(),
+    });
+    let (id, _, _) = one_write(&mut w);
+    let theirs =
+        format!("{doc}\n[[servers.\"{URL}\".remap]]\nfrom = \"/mnt/theirs\"\nto = \"/theirs\"\n");
+    refuse(&mut w, id, &theirs);
+    let (_, _, text) = one_write(&mut w);
+    assert!(
+        text.contains("/mnt/theirs") && text.contains("/mnt/ours"),
+        "{text}"
+    );
+}
+
+// a removal that landed, then the file puts the Database back and the write
+// that carries our other edit fails: the Index stays
+#[test]
+fn an_index_deletion_that_landed_before_a_failure_is_not_done_after_a_later_keep() {
+    let mut w = window();
+    let r = root_id(&w, "docs", 0);
+    edit(&mut w, FieldId::ScanPath(r), &common::root("/mine"));
+    let (a, _, _) = one_write(&mut w);
+    remove_with_index(&mut w, "media");
+    let (b, _, _) = one_write(&mut w);
+    w.send(Ev::ConfigReloaded {
+        text: media_flipped(),
+    });
+    let c = writes_that_load(&mut w);
+    assert_eq!(c.len(), 1, "{c:#?}");
+    w.send(Ev::ConfigWritten { id: b });
+    let _ = a;
+    w.send(Ev::ConfigWriteFailed { id: c[0].0 });
+    no_index_deleted(&mut w);
+    assert!(w.view().databases.iter().any(|d| d.name == "media"));
+    let media = db(&w, "media");
+    w.send(Ev::RemoveDatabaseRequested { database: media });
+    w.send(Ev::RemoveDatabaseConfirmed {
+        delete_index: false,
+    });
+    let d = writes_that_load(&mut w);
+    assert_eq!(d.len(), 1, "{d:#?}");
+    w.send(Ev::ConfigWritten { id: d[0].0 });
+    no_index_deleted(&mut w);
+}
+
+#[test]
+fn an_index_deletion_in_a_write_still_in_flight_is_not_done_after_a_later_keep() {
+    let mut w = window();
+    remove_with_index(&mut w, "media");
+    let (a, _, _) = one_write(&mut w);
+    // the file has the Database again, changed; the answer to the first
+    // write is late
+    w.send(Ev::ConfigReloaded {
+        text: media_flipped(),
+    });
+    let c = writes_that_load(&mut w);
+    assert!(w.view().databases.iter().any(|d| d.name == "media"));
+    let media = db(&w, "media");
+    w.send(Ev::RemoveDatabaseRequested { database: media });
+    w.send(Ev::RemoveDatabaseConfirmed {
+        delete_index: false,
+    });
+    let d = writes_that_load(&mut w);
+    assert_eq!(d.len(), 1, "{d:#?}");
+    w.send(Ev::ConfigWritten { id: a });
+    for (id, _, _) in &c {
+        w.send(Ev::ConfigWritten { id: *id });
+    }
+    w.send(Ev::ConfigWritten { id: d[0].0 });
+    no_index_deleted(&mut w);
+}
+
+#[test]
+fn a_confirmed_index_deletion_is_done_when_the_last_write_fails_and_the_window_closes() {
+    let mut w = window();
+    remove_with_index(&mut w, "media");
+    let (a, _, _) = one_write(&mut w);
+    w.send(Ev::ThemeChosen(Theme::Dark));
+    let (b, _, _) = one_write(&mut w);
+    w.send(Ev::ConfigWritten { id: a });
+    w.send(Ev::CloseRequested);
+    w.send(Ev::ConfigWriteFailed { id: b });
+    let mut cmds = w.drain_commands();
+    w.send(Ev::CloseRequested);
+    cmds.extend(w.drain_commands());
+    let writes_now: Vec<u64> = cmds
+        .iter()
+        .filter_map(|c| match c {
+            Cmd::WriteConfig { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    for id in writes_now {
+        w.send(Ev::ConfigWriteFailed { id });
+    }
+    cmds.extend(w.drain_commands());
+    let delete = cmds
+        .iter()
+        .position(|c| matches!(c, Cmd::DeleteIndex { database } if database == "media"));
+    let close = cmds.iter().position(|c| matches!(c, Cmd::CloseWindow));
+    assert!(delete.is_some(), "{cmds:?}");
+    assert!(close.is_none() || delete < close, "{cmds:?}");
+}
+
+#[test]
+fn a_refusal_of_a_superseded_write_answered_late_does_not_turn_the_view_back() {
+    let mut w = window();
+    let r = root_id(&w, "docs", 0);
+    edit(&mut w, FieldId::ScanPath(r), &common::root("/mine"));
+    let (first, _, _) = one_write(&mut w);
+    // the file changed by hand: the watcher reports it before the answer
+    let y = with_top("outside_key = 5\n");
+    w.send(Ev::ConfigReloaded { text: y.clone() });
+    let (second, base, _) = one_write(&mut w);
+    assert_eq!(base, y);
+    // the late refusal of the first write carries an older text
+    let x = portable_roots(DOC).replace(
+        "[databases.docs]\n",
+        "[databases.docs]\none_filesystem = false\n",
+    );
+    refuse(&mut w, first, &x);
+    assert!(writes(&mut w).is_empty());
+    assert!(w.view().databases[1].one_filesystem, "turned back to X");
+    w.send(Ev::ConfigWritten { id: second });
+    assert!(writes(&mut w).is_empty());
+    assert!(w.view().config_write_error.is_none());
+    assert!(w.view().databases[1].one_filesystem);
 }

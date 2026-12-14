@@ -69,7 +69,7 @@ fn choose(w: &mut SettingsWindow, name: &str, choice: TransformPreset) {
 /// The one write the edits so far made, answered.
 fn apply(w: &mut SettingsWindow) -> String {
     match w.drain_commands().as_slice() {
-        [Cmd::WriteConfig { id, text }] => {
+        [Cmd::WriteConfig { id, text, .. }] => {
             let (id, text) = (*id, text.clone());
             w.send(Ev::ConfigWritten { id });
             text

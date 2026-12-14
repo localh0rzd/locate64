@@ -1441,7 +1441,11 @@ fn a_reload_that_is_not_valid_toml_is_reported_and_changes_nothing() {
 
 #[test]
 fn a_clean_reload_shows_the_servers_of_the_new_document() {
-    let mut w = connected(true);
+    let mut w = with_keychain(true);
+    sign_in(&mut w, "pw");
+    signed_in(&mut w);
+    let id = write_id(&w.drain_commands());
+    w.send(Ev::ConfigWritten { id });
     assert_eq!(w.view().servers.len(), 1);
     w.send(Ev::ConfigReloaded { text: pdoc() });
     assert!(w.view().servers.is_empty());
@@ -1561,8 +1565,12 @@ fn a_reload_makes_a_failing_write_in_flight_stop_restoring_its_snapshot() {
         text: edited_on_disk(),
     });
     w.send(Ev::ConfigWriteFailed { id });
-    // the file's content stays; the old snapshot is not restored
-    assert_eq!(names(&w), ["media", "docs"]);
+    // the file's content is taken and the rename is put back on it, written
+    // again; the old snapshot is not restored
+    assert_eq!(names(&w), ["movies", "docs"]);
+    let second = write_id(&w.drain_commands());
+    w.send(Ev::ConfigWritten { id: second });
+    assert_eq!(names(&w), ["movies", "docs"]);
     assert!(w.drain_commands().is_empty());
 }
 

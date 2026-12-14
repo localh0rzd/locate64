@@ -1,5 +1,7 @@
 #![cfg(feature = "native")]
-use locate64_core::{WriteMode as Mode, replace_user_file};
+use locate64_core::{
+    Replaced, WriteMode as Mode, replace_user_file, replace_user_file_if_unchanged,
+};
 
 fn entries(dir: &std::path::Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir)
@@ -64,4 +66,64 @@ fn writes_through_a_symlink_to_its_target() {
             .is_symlink()
     );
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+}
+
+#[test]
+fn a_write_based_on_the_text_on_disk_replaces_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.toml");
+    std::fs::write(&path, "one").unwrap();
+    let done = replace_user_file_if_unchanged(&path, "one", b"two", Mode::KeepExisting).unwrap();
+    assert_eq!(done, Replaced::Done);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
+    assert_eq!(entries(dir.path()), ["c.toml"]);
+}
+
+#[test]
+fn a_write_based_on_other_text_writes_nothing_and_reports_the_current_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.toml");
+    std::fs::write(&path, "edited by hand").unwrap();
+    let done = replace_user_file_if_unchanged(&path, "one", b"two", Mode::KeepExisting).unwrap();
+    assert_eq!(done, Replaced::Changed("edited by hand".into()));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited by hand");
+    assert_eq!(entries(dir.path()), ["c.toml"]);
+}
+
+#[test]
+fn the_first_write_without_a_file_has_the_empty_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sub").join("c.toml");
+    let done = replace_user_file_if_unchanged(&path, "", b"new", Mode::KeepExisting).unwrap();
+    assert_eq!(done, Replaced::Done);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+}
+
+#[test]
+fn a_file_that_is_gone_under_a_base_that_is_not_empty_is_an_error_not_a_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.toml");
+    let err = replace_user_file_if_unchanged(&path, "one", b"two", Mode::KeepExisting).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    assert!(!path.exists());
+    assert!(entries(dir.path()).is_empty());
+}
+
+#[test]
+fn a_file_that_appeared_since_a_write_based_on_no_file_is_not_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.toml");
+    std::fs::write(&path, "made meanwhile").unwrap();
+    let done = replace_user_file_if_unchanged(&path, "", b"new", Mode::KeepExisting).unwrap();
+    assert_eq!(done, Replaced::Changed("made meanwhile".into()));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "made meanwhile");
+}
+
+#[test]
+fn a_file_that_cannot_be_read_as_text_is_an_error_not_a_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.toml");
+    std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+    assert!(replace_user_file_if_unchanged(&path, "", b"new", Mode::KeepExisting).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0xfe, 0x00]);
 }

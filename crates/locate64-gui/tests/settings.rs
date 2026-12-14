@@ -19,7 +19,7 @@ use locate64_gui::server::{Method, Request, Response, TokenStore, Transport};
 use locate64_gui::settings::{FolderDialog, SettingsHost};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -417,24 +417,81 @@ fn revoking_a_token_treats_not_found_as_done() {
     assert_eq!(revoked(&f), Err(RevokeFailure::ServerError));
 }
 
+/// The config file's text now (empty when there is none).
+fn current_config(f: &Fixture) -> String {
+    std::fs::read_to_string(f.dir.path().join("config.toml")).unwrap_or_default()
+}
+
+/// A `WriteConfig` planned on what the file holds now.
+fn write_over(f: &Fixture, id: u64, text: &str) -> Vec<Ev> {
+    f.host.execute(Cmd::WriteConfig {
+        id,
+        base: current_config(f),
+        text: text.into(),
+    })
+}
+
+#[test]
+fn a_write_planned_on_older_text_is_refused_with_the_files_text() {
+    let f = fixture();
+    let path = f.dir.path().join("config.toml");
+    write_over(&f, 1, "a = 1\n");
+    std::fs::write(&path, "a = 1\nhand = 2\n").unwrap();
+    assert_eq!(
+        f.host.execute(Cmd::WriteConfig {
+            id: 2,
+            base: "a = 1\n".into(),
+            text: "a = 3\n".into(),
+        }),
+        vec![Ev::ConfigWriteRefused {
+            id: 2,
+            current: "a = 1\nhand = 2\n".into()
+        }]
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "a = 1\nhand = 2\n");
+}
+
+#[test]
+fn a_write_planned_on_a_file_that_is_gone_fails_instead_of_being_refused_with_nothing() {
+    let f = fixture();
+    let path = f.dir.path().join("config.toml");
+    write_over(&f, 1, "a = 1\n");
+    // an editor replacing the file in two steps: it is missing for a moment
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(
+        f.host.execute(Cmd::WriteConfig {
+            id: 2,
+            base: "a = 1\n".into(),
+            text: "a = 3\n".into(),
+        }),
+        vec![Ev::ConfigWriteFailed { id: 2 }]
+    );
+    assert!(!path.exists());
+}
+
+#[test]
+fn the_first_write_without_a_config_file_has_the_empty_base() {
+    let f = fixture();
+    assert_eq!(
+        f.host.execute(Cmd::WriteConfig {
+            id: 1,
+            base: String::new(),
+            text: "a = 1\n".into(),
+        }),
+        vec![Ev::ConfigWritten { id: 1 }]
+    );
+    assert_eq!(current_config(&f), "a = 1\n");
+}
+
 #[test]
 fn write_config_replaces_the_config_file_and_acknowledges() {
     let f = fixture();
     assert_eq!(
-        f.host.execute(Cmd::WriteConfig {
-            id: 4,
-            text: "z = 0\n".into()
-        }),
+        write_over(&f, 4, "z = 0\n"),
         vec![Ev::ConfigWritten { id: 4 }]
     );
-    f.host.execute(Cmd::WriteConfig {
-        id: 1,
-        text: "a = 1\n".into(),
-    });
-    f.host.execute(Cmd::WriteConfig {
-        id: 1,
-        text: "b = 2\n".into(),
-    });
+    write_over(&f, 1, "a = 1\n");
+    write_over(&f, 1, "b = 2\n");
     assert_eq!(
         std::fs::read_to_string(f.dir.path().join("config.toml")).unwrap(),
         "b = 2\n"
@@ -539,10 +596,7 @@ fn a_failed_config_write_is_reported_to_the_model() {
     // the config path is a directory, so it cannot be replaced by a file
     std::fs::create_dir(f.dir.path().join("config.toml")).unwrap();
     assert_eq!(
-        f.host.execute(Cmd::WriteConfig {
-            id: 1,
-            text: "a = 1\n".into(),
-        }),
+        write_over(&f, 1, "a = 1\n"),
         vec![Ev::ConfigWriteFailed { id: 1 }]
     );
 }
@@ -618,10 +672,7 @@ fn write_config_keeps_the_files_permissions() {
     let path = f.dir.path().join("config.toml");
     std::fs::write(&path, "a = 1\n").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    f.host.execute(Cmd::WriteConfig {
-        id: 1,
-        text: "b = 2\n".into(),
-    });
+    write_over(&f, 1, "b = 2\n");
     assert_eq!(
         std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
@@ -657,6 +708,65 @@ fn delete_index_removes_the_index_files_of_that_database_only() {
     host.execute(Cmd::DeleteIndex {
         database: "never".into(),
     });
+}
+
+/// A host with Index files of `media` and `docs`, and the config file as
+/// `config` makes it (from the directory the files are in).
+fn indexes_and_config(
+    config: impl FnOnce(&Path) -> String,
+) -> (tempfile::TempDir, PathBuf, SettingsHost) {
+    let Fixture { dir, host, .. } = fixture();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    for name in ["media", "docs"] {
+        for file in locate64_core::index_files(&data, name) {
+            std::fs::write(file, b"x").unwrap();
+        }
+    }
+    std::fs::write(dir.path().join("config.toml"), config(dir.path())).unwrap();
+    let host = host.with_data_dir(data.clone());
+    (dir, data, host)
+}
+
+#[test]
+fn delete_index_keeps_the_index_of_a_database_the_file_has_again() {
+    let (_dir, data, host) = indexes_and_config(|dir| {
+        format!(
+            "[databases.media]\n[[databases.media.roots]]\nscan_path = '{}'\n",
+            dir.display()
+        )
+    });
+    host.execute(Cmd::DeleteIndex {
+        database: "media".into(),
+    });
+    assert!(
+        locate64_core::index_files(&data, "media")
+            .iter()
+            .all(|p| p.exists()),
+        "the Index of a Database the file has was deleted"
+    );
+    host.execute(Cmd::DeleteIndex {
+        database: "docs".into(),
+    });
+    assert!(
+        locate64_core::index_files(&data, "docs")
+            .iter()
+            .all(|p| !p.exists())
+    );
+}
+
+#[test]
+fn delete_index_keeps_every_index_while_the_config_cannot_be_read_as_a_config() {
+    let (_dir, data, host) = indexes_and_config(|_| "[databases.media\nnot toml".into());
+    host.execute(Cmd::DeleteIndex {
+        database: "docs".into(),
+    });
+    assert!(
+        locate64_core::index_files(&data, "docs")
+            .iter()
+            .all(|p| p.exists()),
+        "an Index was deleted though the config could not be read"
+    );
 }
 
 struct FakeDialog(Option<PathBuf>);
@@ -2781,6 +2891,7 @@ fn deleting_a_synced_index_makes_the_running_coordinator_let_go_of_it_first() {
     )
     .with_runner(Arc::new(|_job| {}));
     let services = vec![service.clone()];
+    let config_before = current_config(&f);
     let host = f
         .host
         .with_sync_dir(root)
@@ -2812,7 +2923,11 @@ fn deleting_a_synced_index_makes_the_running_coordinator_let_go_of_it_first() {
     let text = format!(
         "[servers.\"{URL}\"]\nusername = \"ann\"\ntoken_id = 1\ntoken_storage = \"file\"\n\n[servers.\"{URL}\".synced.docs]\n"
     );
-    host.execute(Cmd::WriteConfig { id: 1, text });
+    host.execute(Cmd::WriteConfig {
+        id: 1,
+        base: config_before,
+        text,
+    });
     assert!(service.request_source(&source));
 }
 
@@ -2922,6 +3037,7 @@ fn a_bad_remap_rule_elsewhere_in_the_config_does_not_keep_a_block_up() {
     let root = f.dir.path().join("sync");
     let (service, source) = ann_service(&f, &root);
     let services = vec![service.clone()];
+    let config_before = current_config(&f);
     let host = f
         .host
         .with_sync_dir(root)
@@ -2932,7 +3048,11 @@ fn a_bad_remap_rule_elsewhere_in_the_config_does_not_keep_a_block_up() {
         "{}\n[[servers.\"{URL}\".remap]]\nfrom = \"\"\nto = \"/x\"\n",
         marking_config(URL)
     );
-    host.execute(Cmd::WriteConfig { id: 1, text });
+    host.execute(Cmd::WriteConfig {
+        id: 1,
+        base: config_before,
+        text,
+    });
     assert!(service.request_source(&source), "unblocked");
 }
 
@@ -3419,12 +3539,14 @@ fn deleting_every_synced_index_makes_the_running_coordinator_let_go_first() {
     let source = locate64_core::server_source_id(URL, "docs");
     let services = vec![service.clone()];
     // the config still marks the Database: a Server is removed before its entry is
+    let config_before = current_config(&f);
     let host = f
         .host
         .with_sync_dir(root)
         .with_sync_services(Arc::new(move || services.clone()));
     host.execute(Cmd::WriteConfig {
         id: 1,
+        base: config_before,
         text: marking_config(URL),
     });
     assert!(service.request_source(&source));

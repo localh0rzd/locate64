@@ -3,12 +3,18 @@
 //! a Scan path), writes answered late or failing, outside reloads and closing,
 //! with the invariants that must hold after every step.
 //!
-//! A failure names the seed and prints the steps; `MODEL_SEED=<n>` reruns one, `MODEL_SEEDS=<n>` runs seeds 1 to n.
+//! The host is modelled as the real one is: a write is queued, executed later
+//! (it compares the text it was based on with the file, and refuses when they
+//! differ), and its answer is delivered later again. Outside edits also land
+//! silently, before the window has been told (the poller's gap), so a write
+//! planned on older text meets a file it has not seen.
+//!
+//! A failure names the seed and prints the steps; `MODEL_SEED=<n>` reruns one, `MODEL_SEEDS=<n>` runs seeds 1 to n, `MODEL_OFFSET=<k>` moves them to k+1 to k+n.
 
 use crate::common;
 use locate64_core::settings_window::{
-    ExcludePreset, FieldId, PickTarget, Platform, RootRowId, SettingsWindow,
-    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev,
+    ExcludePreset, FieldId, PickTarget, Platform, RootRowId, Secret, SettingsWindow,
+    SettingsWindowCommand as Cmd, SettingsWindowEvent as Ev, Theme,
 };
 use locate64_core::{Config, TransformPreset};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -77,6 +83,12 @@ fn has_duplicate_globs(doc: &Doc) -> bool {
     })
 }
 
+enum Answer {
+    Written,
+    Failed,
+    Refused(String),
+}
+
 struct Model {
     w: SettingsWindow,
     rng: Rng,
@@ -85,8 +97,21 @@ struct Model {
     /// Every write by its id, and the file as the last answered one left it.
     texts: BTreeMap<u64, String>,
     acked: Option<String>,
-    /// Writes whose answer has not come: id and whether it will succeed.
-    answers: VecDeque<(u64, bool)>,
+    /// Writes the host has not executed yet: id, base, text, whether the
+    /// execution will succeed.
+    queue: VecDeque<(u64, String, String, bool)>,
+    /// Executed writes whose answer has not come.
+    answers: VecDeque<(u64, Answer)>,
+    /// The theme the user chose last, and the global patterns they added.
+    theme: Option<Theme>,
+    global_added: BTreeSet<String>,
+    /// Global patterns the file got from outside, and those the user removed.
+    outside_globals: BTreeSet<String>,
+    globals_removed: BTreeSet<String>,
+    /// Outside keys of the config file outside the Databases.
+    markers: u32,
+    /// The file as far as the window has been told.
+    known: String,
     steps: Vec<String>,
     last_write: String,
     fresh: u32,
@@ -106,6 +131,20 @@ struct Model {
     unobserved: bool,
     /// Index deletions confirmed and not queued yet.
     deletions: BTreeSet<String>,
+    /// The file before an outside edit left it unreadable; it is repaired
+    /// to this (plus a marker) later.
+    broken: Option<String>,
+    /// Names the user typed into a Database name field (a Database may be
+    /// shown under one of them while it waits to be renamed).
+    typed_names: BTreeSet<String>,
+    /// The Servers the window signed in (the token id) or out (`None`), and
+    /// the ones it removed.
+    servers: BTreeMap<String, Option<i64>>,
+    servers_removed: BTreeSet<String>,
+    /// Servers added to the file by hand.
+    outside_servers: BTreeSet<String>,
+    /// The file has `[appearance]` as an inline table with a key of its own.
+    inline_appearance: bool,
 }
 
 impl Model {
@@ -113,6 +152,13 @@ impl Model {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let mut fresh = 0;
         let mut text = String::from("future_key = 1\n");
+        let inline_appearance = rng.chance(30);
+        if inline_appearance {
+            text += "appearance = { theme = \"light\", extra_key = 5 }\n";
+        }
+        if rng.chance(30) {
+            text += "servers = {}\n";
+        }
         for d in 0..1 + rng.below(3) {
             text += &format!("\n[databases.d{d}]\n");
             for _ in 0..1 + rng.below(3) {
@@ -139,14 +185,26 @@ impl Model {
                 }
             }
         }
+        // a file with Windows line endings
+        if rng.chance(25) {
+            text = text.replace('\n', "\r\n");
+        }
         let w = SettingsWindow::new(&text, Platform::default()).unwrap();
+        let text_known = text.clone();
         Model {
             w,
             rng,
             file: text,
             texts: BTreeMap::new(),
             acked: None,
+            queue: VecDeque::new(),
             answers: VecDeque::new(),
+            theme: None,
+            global_added: BTreeSet::new(),
+            outside_globals: BTreeSet::new(),
+            globals_removed: BTreeSet::new(),
+            markers: 0,
+            known: text_known,
             steps: Vec::new(),
             last_write: String::new(),
             fresh,
@@ -158,6 +216,12 @@ impl Model {
             reloading: false,
             unobserved: false,
             deletions: BTreeSet::new(),
+            broken: None,
+            typed_names: BTreeSet::new(),
+            servers: BTreeMap::new(),
+            servers_removed: BTreeSet::new(),
+            outside_servers: BTreeSet::new(),
+            inline_appearance,
         }
     }
 
@@ -172,12 +236,24 @@ impl Model {
             line.truncate(160);
         }
         self.steps.push(line);
-        if let Ev::ConfigWritten { id } = &ev {
-            self.acked = self.texts.get(id).cloned();
+        match &ev {
+            Ev::ConfigWritten { id } => {
+                self.acked = self.texts.get(id).cloned();
+                if let Some(t) = self.texts.get(id) {
+                    self.known = t.clone();
+                }
+            }
+            Ev::ConfigReloaded { text }
+            | Ev::ConfigObserved { text }
+            | Ev::ConfigWriteRefused { current: text, .. } => self.known = text.clone(),
+            _ => {}
         }
         self.reloading = matches!(ev, Ev::ConfigReloaded { .. });
         match &ev {
             Ev::FieldEdited { field, value } => {
+                if matches!(field, FieldId::DatabaseName(_)) {
+                    self.typed_names.insert(value.clone());
+                }
                 self.typed_text.insert(field.clone(), value.clone());
             }
             Ev::FieldCommitted { field }
@@ -224,7 +300,7 @@ impl Model {
     fn after_event(&mut self) {
         for c in self.w.drain_commands() {
             match c {
-                Cmd::WriteConfig { id, text } => {
+                Cmd::WriteConfig { id, text, base } => {
                     let ok = self.rng.chance(85);
                     self.steps.push(format!(
                         "  -> write #{id} ({}, {} Databases) {}",
@@ -238,19 +314,29 @@ impl Model {
                     self.unobserved = true;
                     self.last_write = text.clone();
                     self.texts.insert(id, text.clone());
-                    self.check_write(&text);
-                    if ok {
-                        self.file = text;
-                    }
-                    self.answers.push_back((id, ok));
+                    self.check_emitted(&text);
+                    self.queue.push_back((id, base, text, ok));
                 }
                 Cmd::DeleteIndex { database } => {
                     self.steps.push(format!("  -> delete index {database}"));
-                    // the latest write is what the window believes the file holds
-                    let doc = doc_of(&self.last_write).unwrap_or_default();
+                    // asked for on the answer of the write that removed it, or
+                    // once the file is seen to have lost the Database
+                    let file = doc_of(&self.file)
+                        .or_else(|| self.broken.as_deref().and_then(doc_of))
+                        .unwrap_or_default();
                     assert!(
-                        !doc.contains_key(&database),
+                        !file.contains_key(&database),
                         "the Index of {database} is deleted while the file still has it"
+                    );
+                    let shown = self.w.view().databases.iter().any(|d| {
+                        d.name == database
+                            && d.error.is_none()
+                            && d.name_conflict.is_none()
+                            && !self.typed_names.contains(&database)
+                    });
+                    assert!(
+                        !shown,
+                        "the Index of {database} is deleted while the view shows it again"
                     );
                     self.deletions.remove(&database);
                 }
@@ -259,10 +345,9 @@ impl Model {
         }
     }
 
-    /// Invariants b and c of a write.
-    fn check_write(&mut self, text: &str) {
-        let before = doc_of(&self.file);
-        let Some(before) = before else {
+    /// What a write must be when the window emits it.
+    fn check_emitted(&mut self, text: &str) {
+        let Some(before) = doc_of(&self.file) else {
             return;
         };
         let new = match doc_of(text) {
@@ -283,13 +368,37 @@ impl Model {
                     })
                     .collect()
             };
-            let was = strings(&before);
+            // what the file has, or one of our own writes had before: writes
+            // the host has not run yet are what the window builds on
+            let mut was = strings(&before);
+            for t in self.texts.values() {
+                if let Some(d) = doc_of(t) {
+                    was.extend(strings(&d));
+                }
+            }
             for t in self.typed_text.values() {
                 assert!(
                     !strings(&new).contains(t) || was.contains(t),
                     "a reload wrote the text {t:?}, which is only typed"
                 );
             }
+        }
+    }
+
+    /// Invariants b and c of a write the host replaces the file with: it is
+    /// based on the file as it is, so nothing the file has may be lost.
+    fn check_write(&mut self, text: &str) {
+        let before = doc_of(&self.file);
+        let Some(before) = before else {
+            return;
+        };
+        let new = doc_of(text).expect("a write that does not load");
+        // what was edited outside the Databases stays
+        for line in self.file.lines().filter(|l| l.starts_with("outside_")) {
+            assert!(
+                text.lines().any(|l| l == line),
+                "the outside edit {line:?} was lost by a write"
+            );
         }
         if !has_duplicate_globs(&before) {
             assert!(!has_duplicate_globs(&new), "a glob was written twice");
@@ -336,7 +445,11 @@ impl Model {
         let Some(doc) = doc_of(&self.file) else {
             return;
         };
-        if !self.answers.is_empty() || view.config_write_error.is_some() || !self.typing.is_empty()
+        if !self.answers.is_empty()
+            || self.known != self.file
+            || !self.queue.is_empty()
+            || view.config_write_error.is_some()
+            || !self.typing.is_empty()
         {
             return;
         }
@@ -392,10 +505,47 @@ impl Model {
         }
     }
 
+    /// A glob typed in and not committed follows its text when the file
+    /// inserts or drops globs before it: the field is named by its index, so
+    /// the index is looked up again (a field whose text is nowhere is gone).
+    fn follow_typed_globs(&mut self) {
+        let view = self.w.view();
+        for field in self.typing.clone() {
+            let FieldId::Exclude(root, at) = field else {
+                continue;
+            };
+            let Some(text) = self.typed_text.get(&field).cloned() else {
+                continue;
+            };
+            let globs: Option<Vec<&str>> = view
+                .databases
+                .iter()
+                .flat_map(|d| &d.roots)
+                .find(|r| r.id == root)
+                .map(|r| r.exclude.iter().map(|g| g.glob.as_str()).collect());
+            let Some(globs) = globs else {
+                continue;
+            };
+            if globs.get(at) == Some(&text.as_str()) {
+                continue;
+            }
+            let found: Vec<usize> = (0..globs.len()).filter(|&k| globs[k] == text).collect();
+            let now = FieldId::Exclude(root, found.first().copied().unwrap_or(at));
+            if found.is_empty() || now == field {
+                continue;
+            }
+            self.typing.retain(|f| *f != field);
+            self.typed_text.remove(&field);
+            self.typing.push(now.clone());
+            self.typed_text.insert(now, text);
+        }
+    }
+
     fn step(&mut self) {
+        self.follow_typed_globs();
         let view = self.w.view();
         let nd = view.databases.len();
-        let pick = self.rng.below(25);
+        let pick = self.rng.below(36);
         // the pieces a step may aim at
         let d = (nd > 0).then(|| self.rng.below(nd));
         let dv = d.map(|d| &view.databases[d]);
@@ -532,7 +682,6 @@ impl Model {
                             let delete_index = n == 2;
                             let known =
                                 doc_of(&self.file).is_some_and(|d| d.contains_key(&dv.name));
-                            self.removed_databases.insert(dv.name.clone());
                             for r in &dv.roots {
                                 self.removed_globs
                                     .extend(r.exclude.iter().map(|g| g.glob.clone()));
@@ -541,7 +690,10 @@ impl Model {
                                 !self.typing.contains(&FieldId::DatabaseName(dv.id))
                                     && dv.error.is_none()
                                     && dv.name_conflict.is_none();
-                            if delete_index && known && name_is_the_files {
+                            // a name some row gave up is no longer one Index's owner
+                            let name_was_given_up = self.removed_databases.contains(&dv.name);
+                            self.removed_databases.insert(dv.name.clone());
+                            if delete_index && known && name_is_the_files && !name_was_given_up {
                                 self.deletions.insert(dv.name.clone());
                             } else if !delete_index {
                                 // the second answer is the one that counts
@@ -617,20 +769,162 @@ impl Model {
                     });
                 }
             }
-            19 | 20 => {
-                if let Some((id, ok)) = self.answers.pop_front() {
-                    if ok {
-                        self.send(Ev::ConfigWritten { id });
-                    } else {
-                        self.send(Ev::ConfigWriteFailed { id });
+            19 | 20 => self.deliver_one(),
+            25 | 26 => self.execute_one(),
+            27 => {
+                // an outside edit lands before the window is told
+                if let Some(text) = self.outside_edit() {
+                    self.steps.push("  (silent outside edit)".into());
+                    self.file = text;
+                }
+            }
+            28 => {
+                let theme = if self.rng.chance(50) {
+                    Theme::Dark
+                } else {
+                    Theme::Light
+                };
+                self.theme = Some(theme);
+                self.send(Ev::ThemeChosen(theme));
+            }
+            30 => {
+                // an outside edit leaves the file unreadable
+                if self.broken.is_none() && doc_of(&self.file).is_some() {
+                    self.broken = Some(self.file.clone());
+                    self.file = format!("{}\n[oops this is not toml\n", self.file);
+                    self.steps.push("  (outside edit: unreadable)".into());
+                    if self.rng.chance(50) {
+                        let text = self.file.clone();
+                        self.send(Ev::ConfigReloaded { text });
                     }
                 }
+            }
+            31 => self.repair(),
+            32 => {
+                // sign in to a new Server, or sign out of / remove one
+                let signed: Vec<String> = self
+                    .servers
+                    .iter()
+                    .filter(|(_, t)| t.is_some())
+                    .map(|(u, _)| u.clone())
+                    .collect();
+                match self.rng.below(3) {
+                    0 if !signed.is_empty() => {
+                        let url = signed[self.rng.below(signed.len())].clone();
+                        let token_id = self.servers[&url].unwrap_or(1);
+                        self.send(Ev::SignOutRequested { url: url.clone() });
+                        self.send(Ev::TokenRevoked {
+                            url: url.clone(),
+                            token_id,
+                            result: Ok(()),
+                        });
+                        self.servers.insert(url, None);
+                    }
+                    1 if !self.servers.is_empty() => {
+                        let urls: Vec<String> = self.servers.keys().cloned().collect();
+                        let url = urls[self.rng.below(urls.len())].clone();
+                        self.send(Ev::RemoveServerRequested { url: url.clone() });
+                        self.send(Ev::RemoveServerConfirmed {
+                            delete_synced_indexes: false,
+                        });
+                        self.send(Ev::TokenRevoked {
+                            url: url.clone(),
+                            token_id: self.servers[&url].unwrap_or(1),
+                            result: Ok(()),
+                        });
+                        self.servers.remove(&url);
+                        self.servers_removed.insert(url);
+                    }
+                    _ => {
+                        self.markers += 1;
+                        let url = format!("http://srv{}.test", self.markers);
+                        let token_id = i64::from(self.markers);
+                        self.send(Ev::SignInSubmitted {
+                            url: url.clone(),
+                            username: "alice".into(),
+                            password: Secret::new("pw"),
+                        });
+                        self.send(Ev::SignInSucceeded {
+                            url: url.clone(),
+                            username: "alice".into(),
+                            token_id,
+                            token: Secret::new("t"),
+                        });
+                        self.servers.insert(url, Some(token_id));
+                    }
+                }
+            }
+            33 => {
+                // a Server added by hand
+                if let Ok(mut doc) = self.file.parse::<DocumentMut>() {
+                    self.markers += 1;
+                    let url = format!("http://ext{}.test", self.markers);
+                    let mut t = Table::new();
+                    t.insert("username", value("bob"));
+                    t.insert("token_id", value(1000 + i64::from(self.markers)));
+                    t.insert("token_storage", value("file"));
+                    if doc.get("servers").is_none() {
+                        doc.insert("servers", Item::Table(Table::new()));
+                    }
+                    if let Some(servers) = doc.get_mut("servers").and_then(Item::as_table_like_mut)
+                    {
+                        servers.insert(&url, Item::Table(t));
+                        let text = doc.to_string();
+                        if Config::parse(&text).is_ok() {
+                            self.steps.push("  (outside edit: a Server)".into());
+                            self.outside_servers.insert(url);
+                            self.file = text.clone();
+                            if self.rng.chance(50) {
+                                self.send(Ev::ConfigReloaded { text });
+                            }
+                        }
+                    }
+                }
+            }
+            34 => {
+                // the file gets a global pattern from outside
+                if let Ok(mut doc) = self.file.parse::<DocumentMut>() {
+                    let pattern = self.fresh("**/go");
+                    if doc.get("exclude").is_none() {
+                        doc.insert("exclude", value(Array::new()));
+                    }
+                    if let Some(a) = doc.get_mut("exclude").and_then(Item::as_array_mut) {
+                        a.push(pattern.as_str());
+                        let text = doc.to_string();
+                        if Config::parse(&text).is_ok() {
+                            self.steps.push("  (outside edit: a global pattern)".into());
+                            self.outside_globals.insert(pattern);
+                            self.file = text.clone();
+                            if self.rng.chance(50) {
+                                self.send(Ev::ConfigReloaded { text });
+                            }
+                        }
+                    }
+                }
+            }
+            35 => {
+                // the user removes a global pattern
+                let patterns = view.global_exclusions.patterns.clone();
+                if !patterns.is_empty() {
+                    let index = self.rng.below(patterns.len());
+                    let gone = patterns[index].clone();
+                    self.global_added.remove(&gone);
+                    self.outside_globals.remove(&gone);
+                    self.globals_removed.insert(gone);
+                    self.send(Ev::GlobalExcludeRemoved { index });
+                }
+            }
+            29 => {
+                let pattern = self.fresh("**/gx");
+                self.global_added.insert(pattern.clone());
+                self.send(Ev::GlobalExcludeAdded { pattern });
             }
             21 => {
                 // a text equal to one of our own writes cannot be told from
                 // its echo while answers are pending or before the file was
                 // observed: not tried then
-                let in_doubt = !self.answers.is_empty() || self.unobserved;
+                let in_doubt =
+                    !self.answers.is_empty() || !self.queue.is_empty() || self.unobserved;
                 let own = |m: &Self, t: &str| m.texts.values().any(|w| w == t);
                 if let Some(text) = self.outside_edit().filter(|t| !(in_doubt && own(self, t))) {
                     self.steps.push("  (outside edit)".into());
@@ -643,7 +937,11 @@ impl Model {
                 self.send(Ev::ConfigReloaded { text });
             }
             23 => {
-                if self.answers.is_empty() && self.rng.chance(50) {
+                if self.answers.is_empty()
+                    && self.queue.is_empty()
+                    && self.known == self.file
+                    && self.rng.chance(50)
+                {
                     let text = self.file.clone();
                     self.send(Ev::ConfigObserved { text });
                 } else {
@@ -707,6 +1005,21 @@ impl Model {
         }
     }
 
+    /// The unreadable file is mended by hand (the markers keep it from being
+    /// a text the window has written).
+    fn repair(&mut self) {
+        let Some(good) = self.broken.take() else {
+            return;
+        };
+        self.markers += 1;
+        self.file = format!("outside_{} = {}\n{good}", self.markers, self.markers);
+        self.steps.push("  (outside edit: mended)".into());
+        if self.rng.chance(60) {
+            let text = self.file.clone();
+            self.send(Ev::ConfigReloaded { text });
+        }
+    }
+
     /// Changes the file by hand: one edit that leaves it loadable.
     fn outside_edit(&mut self) -> Option<String> {
         let mut doc: DocumentMut = self.file.parse().ok()?;
@@ -717,11 +1030,17 @@ impl Model {
             .map(|(k, _)| k.to_string())
             .collect();
         let name = names.get(self.rng.below(names.len()))?.clone();
-        let op = self.rng.below(8);
+        let op = self.rng.below(10);
         let fresh = self.fresh("**/o");
         let scan = common::root(&self.fresh("/o"));
         let dbs = doc.get_mut("databases")?.as_table_like_mut()?;
         match op {
+            8 | 9 => {
+                self.markers += 1;
+                let mut text = format!("outside_{} = {}\n", self.markers, self.markers);
+                text += &doc.to_string();
+                return Config::parse(&text).ok().map(|_| text);
+            }
             4 => {
                 let mut text = doc.to_string();
                 text += &format!("\n# touched {fresh}\n");
@@ -800,17 +1119,60 @@ impl Model {
         Config::parse(&text).ok().map(|_| text)
     }
 
+    /// The host runs the oldest queued write: it refuses when the file is not
+    /// the text it was based on, and replaces the file otherwise.
+    fn execute_one(&mut self) {
+        let Some((id, base, text, ok)) = self.queue.pop_front() else {
+            return;
+        };
+        if !ok {
+            self.steps.push(format!("  (host: write #{id} fails)"));
+            self.answers.push_back((id, Answer::Failed));
+        } else if base != self.file {
+            self.steps.push(format!("  (host: write #{id} refused)"));
+            self.answers
+                .push_back((id, Answer::Refused(self.file.clone())));
+        } else {
+            self.steps.push(format!("  (host: write #{id} done)"));
+            self.check_write(&text);
+            self.file = text;
+            self.answers.push_back((id, Answer::Written));
+        }
+    }
+
+    /// The oldest answer reaches the window.
+    fn deliver_one(&mut self) {
+        match self.answers.pop_front() {
+            Some((id, Answer::Written)) => self.send(Ev::ConfigWritten { id }),
+            Some((id, Answer::Failed)) => self.send(Ev::ConfigWriteFailed { id }),
+            Some((id, Answer::Refused(current))) => {
+                self.send(Ev::ConfigWriteRefused { id, current })
+            }
+            None => {}
+        }
+    }
+
+    /// Everything the host and the window still owe each other.
+    fn drain(&mut self) {
+        for _ in 0..200 {
+            if self.queue.is_empty() && self.answers.is_empty() {
+                return;
+            }
+            if self.queue.is_empty() || self.rng.chance(50) && !self.answers.is_empty() {
+                self.deliver_one();
+            } else {
+                self.execute_one();
+            }
+        }
+        panic!("the window keeps writing: {} queued", self.queue.len());
+    }
+
     /// The end of a run: every answer comes, failed writes are retried, and
     /// then the view and the deletions are as they must be.
     fn settle(&mut self) {
+        self.repair();
         for _ in 0..4 {
-            while let Some((id, ok)) = self.answers.pop_front() {
-                if ok {
-                    self.send(Ev::ConfigWritten { id });
-                } else {
-                    self.send(Ev::ConfigWriteFailed { id });
-                }
-            }
+            self.drain();
             if self.w.view().config_write_error.is_none() {
                 break;
             }
@@ -822,15 +1184,16 @@ impl Model {
             }
         }
         // leave every field typed in
+        self.follow_typed_globs();
         for field in std::mem::take(&mut self.typing) {
             self.send(Ev::FieldCommitted { field });
         }
-        while let Some((id, ok)) = self.answers.pop_front() {
-            if ok {
-                self.send(Ev::ConfigWritten { id });
-            } else {
-                self.send(Ev::ConfigWriteFailed { id });
-            }
+        self.drain();
+        if self.known != self.file {
+            // the poller catches up
+            let text = self.file.clone();
+            self.send(Ev::ConfigReloaded { text });
+            self.drain();
         }
         self.check_view();
         if let Some(doc) = doc_of(&self.file) {
@@ -846,6 +1209,74 @@ impl Model {
             .collect();
         self.deletions.retain(|n| !shown.contains(n));
         if self.w.view().config_write_error.is_none() && self.answers.is_empty() {
+            // what was chosen outside the Databases is in the file
+            let doc: DocumentMut = self.file.parse().unwrap();
+            if let Some(theme) = self.theme {
+                let want = if theme == Theme::Dark {
+                    "dark"
+                } else {
+                    "light"
+                };
+                assert_eq!(
+                    doc.get("appearance")
+                        .and_then(|a| a.get("theme"))
+                        .and_then(Item::as_str),
+                    Some(want),
+                    "the chosen theme is not in the file"
+                );
+            }
+            let have: Vec<&str> = doc
+                .get("exclude")
+                .and_then(Item::as_array)
+                .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            for g in &self.global_added {
+                assert!(
+                    have.contains(&g.as_str()),
+                    "the global pattern {g} is not in the file"
+                );
+            }
+            for g in &self.outside_globals {
+                assert!(
+                    have.contains(&g.as_str()),
+                    "the global pattern {g} the file got from outside is not in it"
+                );
+            }
+            for g in &self.globals_removed {
+                assert!(
+                    !have.contains(&g.as_str()),
+                    "the global pattern {g} the user removed is in the file"
+                );
+            }
+            let servers = doc.get("servers").and_then(Item::as_table_like);
+            let entry = |url: &str| servers.and_then(|s| s.get(url));
+            for (url, token) in &self.servers {
+                let have = entry(url)
+                    .and_then(|e| e.get("token_id"))
+                    .and_then(Item::as_integer);
+                assert_eq!(have, *token, "the sign-in state of {url} in the file");
+            }
+            for url in &self.servers_removed {
+                assert!(
+                    entry(url).is_none() || self.servers.contains_key(url),
+                    "the removed Server {url} is in the file"
+                );
+            }
+            for url in &self.outside_servers {
+                assert!(
+                    entry(url).is_some(),
+                    "the Server {url} added by hand is gone"
+                );
+            }
+            if self.inline_appearance {
+                assert_eq!(
+                    doc.get("appearance")
+                        .and_then(|a| a.get("extra_key"))
+                        .and_then(Item::as_integer),
+                    Some(5),
+                    "a key by hand in [appearance] is gone"
+                );
+            }
             assert!(
                 self.deletions.is_empty(),
                 "the removal of {:?} was written but the Index was never deleted",
@@ -905,7 +1336,12 @@ fn random_edits_never_lose_or_corrupt_what_the_user_or_the_file_has() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(SEEDS);
-    for seed in 1..=count {
+    // `MODEL_OFFSET=<n>` runs seeds n+1 to n+count
+    let offset: u64 = std::env::var("MODEL_OFFSET")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    for seed in offset + 1..=offset + count {
         let r = std::panic::catch_unwind(|| run(seed));
         if let Err(e) = r {
             let what = e.downcast_ref::<String>().cloned().unwrap_or_default();

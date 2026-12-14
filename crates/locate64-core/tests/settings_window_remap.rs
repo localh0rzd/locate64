@@ -315,12 +315,19 @@ fn native_asks_the_host_whether_each_target_exists_and_warns_about_missing_ones(
     // an edit asks again, so a Missing answer does not stick
     w.drain_commands();
     w.send(add("/b", "/typo"));
-    let asked: Vec<Cmd> = w
-        .drain_commands()
-        .into_iter()
+    let cmds = w.drain_commands();
+    let asked: Vec<Cmd> = cmds
+        .iter()
         .filter(|c| matches!(c, Cmd::CheckPathExists { .. }))
+        .cloned()
         .collect();
     assert_eq!(asked.len(), 3);
+    for c in &cmds {
+        if let Cmd::WriteConfig { id, .. } = c {
+            w.send(Ev::ConfigWritten { id: *id });
+        }
+    }
+    w.drain_commands();
     assert!(asked.contains(&Cmd::CheckPathExists {
         path: "/typo".into()
     }));
@@ -523,4 +530,71 @@ fn the_web_model_imports_suggested_rules_for_its_own_server_only() {
         server: "http://other".into(),
     });
     assert!(w.drain_commands().is_empty());
+}
+
+// ---- second review of ticket 17 ----
+
+#[test]
+fn a_rule_moved_behind_another_stays_moved_after_a_refused_write() {
+    let mut w = native();
+    w.send(Ev::RemapRuleMoved {
+        server: SRV.into(),
+        index: 1,
+        to_index: 0,
+    });
+    let cmds = w.drain_commands();
+    let Some(Cmd::WriteConfig { id, text, .. }) = cmds
+        .iter()
+        .find(|c| matches!(c, Cmd::WriteConfig { .. }))
+        .cloned()
+    else {
+        panic!("{cmds:?}")
+    };
+    let moved = vec![
+        pair("/mnt/tank", "M:\\tank"),
+        pair("/mnt/tank/media", "/media"),
+    ];
+    assert_eq!(pairs(&w), moved);
+    w.send(Ev::ConfigWriteRefused {
+        id,
+        current: format!("outside_key = 5\n{DOC}"),
+    });
+    let again = written(w.drain_commands());
+    assert!(again.contains("outside_key = 5"), "{again}");
+    assert_eq!(pairs(&w), moved);
+    let reread = SettingsWindow::new(&again, Platform::default()).unwrap();
+    assert_eq!(pairs(&reread), moved, "{again}");
+    let _ = text;
+}
+
+#[test]
+fn a_rule_moved_by_us_keeps_the_rules_the_file_added_in_place() {
+    let mut w = native();
+    w.send(Ev::RemapRuleMoved {
+        server: SRV.into(),
+        index: 1,
+        to_index: 0,
+    });
+    let cmds = w.drain_commands();
+    let Some(Cmd::WriteConfig { id, .. }) = cmds
+        .iter()
+        .find(|c| matches!(c, Cmd::WriteConfig { .. }))
+        .cloned()
+    else {
+        panic!("{cmds:?}")
+    };
+    let theirs = format!(
+        "{DOC}\n[[servers.\"http://srv.test\".remap]]\nfrom = \"/mnt/new\"\nto = \"/new\"\n"
+    );
+    w.send(Ev::ConfigWriteRefused {
+        id,
+        current: theirs,
+    });
+    let again = written(w.drain_commands());
+    let reread = SettingsWindow::new(&again, Platform::default()).unwrap();
+    let got = pairs(&reread);
+    assert_eq!(got.len(), 3, "{again}");
+    let at = |p: &str| got.iter().position(|(f, _)| f == p).unwrap();
+    assert!(at("/mnt/tank") < at("/mnt/tank/media"), "{got:?}");
+    assert!(got.contains(&pair("/mnt/new", "/new")));
 }
