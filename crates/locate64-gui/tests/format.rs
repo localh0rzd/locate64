@@ -554,6 +554,7 @@ fn every_storage_warning_message_has_english_text() {
     for id in [
         "warning-storage-refused",
         "warning-storage-evicted",
+        "warning-storage-damaged",
         "warning-storage-unavailable",
     ] {
         let text = message_text(&Message {

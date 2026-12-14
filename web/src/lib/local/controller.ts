@@ -8,7 +8,10 @@ import type { ModelCommand, ModelEvent, Order } from "../types";
 type Sent = (event: ModelEvent) => void;
 
 /** `StorageProblem` of the model. */
-export type StorageProblem = "Refused" | "Evicted" | "Unavailable";
+export type StorageProblem = "Refused" | "Evicted" | "Damaged" | "Unavailable";
+
+/** The storage problem a restore answer that is not "restored" stands for. */
+const PROBLEM_OF = { evicted: "Evicted", damaged: "Damaged", "newer-build": "Unavailable" } as const;
 
 /** What the page tells the controller about itself. */
 export interface LocalDeps {
@@ -281,6 +284,11 @@ export class LocalSearch {
           if (outcome.kind === "access-withdrawn") this.deps.send({ LastSyncedChanged: { source, age_secs: null } });
           this.deps.send({ SyncFailed: { source } });
           if (outcome.kind === "quota" || outcome.kind === "newer-build") this.storage(source, "Unavailable");
+          // locate64 deleted a stored copy on the way: it is gone for the next visit too.
+          if (outcome.lost) {
+            this.storage(source, PROBLEM_OF[outcome.lost]);
+            this.keep([], [source]);
+          }
           break;
       }
     } catch (e) {
@@ -410,6 +418,12 @@ export class LocalSearch {
         (outcome) => {
           // A person who has turned the toggle on or off since has decided; what the Worker found no longer applies.
           if (this.closed || this.ended || this.dropped.has(id) || this.touched.has(id)) return;
+          if (outcome.status === "evicted" || outcome.status === "damaged") {
+            // Already deleted: the next visit must not expect it, and says what happened to it.
+            this.storage(id, PROBLEM_OF[outcome.status]);
+            this.keep([], [id]);
+            return;
+          }
           if (outcome.status !== "restored") return;
           this.restored(id, outcome.lastSynced);
           void this.keepData(() => [id]);
@@ -437,7 +451,7 @@ export class LocalSearch {
         this.deps.send({ LastSyncedChanged: { source: id, age_secs: null } });
       } else if (expected) {
         forget = result?.status !== "newer-build";
-        this.storage(id, result?.status === "newer-build" ? "Unavailable" : "Evicted");
+        this.storage(id, (result && PROBLEM_OF[result.status as keyof typeof PROBLEM_OF]) || "Evicted");
       }
     }
     if (!restored) {

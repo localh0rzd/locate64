@@ -1380,6 +1380,27 @@ fn eviction_is_a_warning_and_wins_over_a_refusal() {
 }
 
 #[test]
+fn a_damaged_stored_index_that_was_deleted_is_a_warning_of_its_own() {
+    let mut w = synced(false);
+    w.send(Ev::SourceStorageChanged {
+        source: media(),
+        problem: Some(StorageProblem::Damaged),
+    });
+    assert_eq!(
+        w.view().warning.expect("warning").id,
+        "warning-storage-damaged"
+    );
+    w.send(Ev::SourceStorageChanged {
+        source: docs(),
+        problem: Some(StorageProblem::Evicted),
+    });
+    assert_eq!(
+        w.view().warning.expect("warning").id,
+        "warning-storage-evicted"
+    );
+}
+
+#[test]
 fn unavailable_storage_is_a_warning() {
     let mut w = synced(false);
     w.send(Ev::SourceStorageChanged {

@@ -233,6 +233,14 @@ pub fn live_hashes(state_json: &str) -> Result<Vec<String>, JsError> {
     sync::live_hashes_of_state(state_json).ok_or_else(|| JsError::new("damaged state"))
 }
 
+/// The saved state with a new `last_synced` (Unix seconds) and nothing else
+/// changed; throws when it does not parse.
+#[wasm_bindgen(js_name = refreshedState)]
+pub fn refreshed_state(state_json: &str, last_synced: f64) -> Result<String, JsError> {
+    sync::refreshed_state(state_json, last_synced as u64)
+        .ok_or_else(|| JsError::new("damaged state"))
+}
+
 /// Removes the Chunks of `backend` that are not in `live` and were untouched
 /// for `grace_secs`; how many went.
 #[wasm_bindgen(js_name = collectGarbage)]

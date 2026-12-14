@@ -6,6 +6,7 @@ import {
   type DirH,
   type StoreKey,
   databaseDir,
+  hasStateFiles,
   readState,
   removeDatabase,
   slotOf,
@@ -29,6 +30,8 @@ export interface EngineApi {
   exportPath(database: string): string;
   chunkPath(hex: string): string;
   liveHashes(stateJson: string): string[];
+  /** The state with a new `last_synced` and every other byte as it was (the engine keeps 64-bit numbers exact; JavaScript does not). */
+  refreshedState(stateJson: string, lastSynced: number): string;
   collectGarbage(backend: any, live: string[], graceSecs: number): number;
   localHitLimit(): number;
   /** How long an unreferenced Chunk is kept, in seconds (the core's `DEFAULT_GC_GRACE`). */
@@ -94,7 +97,8 @@ export type SyncOutcome =
   | { status: "synced"; lastSynced: number; storedBytes: number }
   | { status: "up-to-date"; lastSynced: number; storedBytes: number }
   | { status: "cancelled" }
-  | { status: "failed"; kind: string; message: { id: string; args?: unknown } | null };
+  /** `lost`: locate64 deleted the stored copy (it was `evicted` or `damaged`) before the sync failed. */
+  | { status: "failed"; kind: string; message: { id: string; args?: unknown } | null; lost?: "evicted" | "damaged" };
 
 export type RestoreOutcome =
   | { status: "none" }
@@ -103,6 +107,8 @@ export type RestoreOutcome =
   | { status: "restored"; lastSynced: number; storedBytes: number }
   /** The browser removed Chunks or the state of a Synced index that was stored. */
   | { status: "evicted" }
+  /** The state or its Chunks did not match: locate64 deleted the copy. */
+  | { status: "damaged" }
   /** A newer build wrote the state; it is left as it is and not loaded. */
   | { status: "newer-build" };
 
@@ -310,14 +316,16 @@ export class SyncService {
   /** Syncs one Database. Progress is 0 to 100, as the engine counts it. */
   async sync(request: SyncRequest, outer: AbortSignal | undefined, onProgress: (percent: number) => void): Promise<SyncOutcome> {
     const run = this.begin(request.key, request.database, outer);
+    const lost: { how?: "evicted" | "damaged" } = {};
+    const withLost = (outcome: SyncOutcome): SyncOutcome => (outcome.status === "failed" && lost.how ? { ...outcome, lost: lost.how } : outcome);
     try {
-      return await this.withDatabase(request.key, request.database, run.controller.signal, () =>
-        this.syncLocked(request, run.controller.signal, onProgress),
+      return withLost(
+        await this.withDatabase(request.key, request.database, run.controller.signal, () => this.syncLocked(request, run.controller.signal, onProgress, lost)),
       );
     } catch (e) {
       if (isAbort(e) || run.controller.signal.aborted) return { status: "cancelled" };
       const err = engineError(e);
-      return { status: "failed", kind: err.kind, message: err.detail };
+      return withLost({ status: "failed", kind: err.kind, message: err.detail });
     } finally {
       this.running.delete(run);
     }
@@ -373,7 +381,7 @@ export class SyncService {
     base: string,
     saved: { text: string },
     signal: AbortSignal,
-  ): Promise<{ status: "restored"; lastSynced: number } | { status: "evicted" } | { status: "newer-build" }> {
+  ): Promise<{ status: "restored"; lastSynced: number } | { status: "evicted" } | { status: "damaged" } | { status: "newer-build" }> {
     const { api, root } = this.deps;
     const slot = slotOf(key, database);
     const head = stateHead(saved.text);
@@ -381,6 +389,7 @@ export class SyncService {
     const backend = await ChunkBackend.open(dir, false);
     try {
       let live: string[] | null = null;
+      let outcome: "evicted" | "damaged" = "damaged";
       try {
         live = api.liveHashes(saved.text);
       } catch {
@@ -395,17 +404,19 @@ export class SyncService {
           this.markLoaded(slot, head, head.last_synced);
           return { status: "restored", lastSynced: head.last_synced };
         }
+        // Chunks the browser took away are its doing; anything else (a state or Chunks that do not match) is damage.
+        if (answer.status === "evicted") outcome = "evicted";
       }
       this.forgetSlot(key, database);
       await backend.close();
       await removeDatabase(root, key, database);
-      return { status: "evicted" };
+      return { status: outcome };
     } finally {
       await backend.close();
     }
   }
 
-  private async syncLocked(request: SyncRequest, signal: AbortSignal, onProgress: (percent: number) => void): Promise<SyncOutcome> {
+  private async syncLocked(request: SyncRequest, signal: AbortSignal, onProgress: (percent: number) => void, lost: { how?: "evicted" | "damaged" }): Promise<SyncOutcome> {
     const { api, root } = this.deps;
     const { key, database } = request;
     const slot = slotOf(key, database);
@@ -424,7 +435,8 @@ export class SyncService {
         if (saved && existing) {
           const loaded = await this.loadStored(existing, key, database, request.base, saved, signal);
           if (loaded.status === "newer-build") return { status: "failed", kind: "newer-build", message: null };
-          if (loaded.status === "evicted") {
+          if (loaded.status === "evicted" || loaded.status === "damaged") {
+            lost.how = loaded.status;
             saved = null;
             head = null;
           }
@@ -477,9 +489,7 @@ export class SyncService {
 
   private touchState(text: string): { text: string; lastSynced: number } {
     const lastSynced = Math.floor(this.deps.now() / 1000);
-    const state = JSON.parse(text) as Record<string, unknown>;
-    state.last_synced = lastSynced;
-    return { text: JSON.stringify(state), lastSynced };
+    return { text: this.deps.api.refreshedState(text, lastSynced), lastSynced };
   }
 
   private async fetchAndSwap(
@@ -635,6 +645,11 @@ export class SyncService {
         if (!dir || !saved) {
           // Chunks without a state are a first sync that never finished: nothing was synced, but the Chunks keep.
           this.forgetSlot(key, database);
+          // State files with none whole: a copy that was written and is damaged, which is deleted.
+          if (dir && (await hasStateFiles(dir))) {
+            await removeDatabase(root, key, database);
+            return { status: "damaged" };
+          }
           return { status: "none" };
         }
         const head = stateHead(saved.text);

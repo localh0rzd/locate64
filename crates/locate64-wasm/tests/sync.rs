@@ -1,7 +1,7 @@
 //! The sync engine of the browser build, tested natively over a memory Chunk
 //! store: the same functions the `#[wasm_bindgen]` wrappers call.
 use locate64_core::{ChunkHash, ChunkStore, IndexBuilder, MemoryChunkStore};
-use locate64_wasm::sync::{Engine, collect_garbage_hex, live_hashes_of_state};
+use locate64_wasm::sync::{Engine, collect_garbage_hex, live_hashes_of_state, refreshed_state};
 use serde_json::{Value, json};
 
 mod common;
@@ -210,6 +210,57 @@ fn a_restore_loads_the_saved_state_from_the_chunks_without_the_network() {
 }
 
 #[test]
+fn a_refreshed_state_changes_only_last_synced_even_with_a_version_above_2_pow_53() {
+    const VERSION: u64 = 3_145_560_900_900_142_112;
+    let server = server(VERSION, &["a.txt", "b.txt"]);
+    let mut engine = Engine::new();
+    let store = std::rc::Rc::new(std::cell::RefCell::new(MemoryChunkStore::new()));
+    let done = sync(&mut engine, "k", &server, Box::new(Shared(store.clone())));
+    let state = done["state"].as_str().unwrap().to_string();
+    assert!(state.contains(&VERSION.to_string()));
+
+    let refreshed = refreshed_state(&state, 7_777).expect("refreshed");
+    assert_eq!(
+        refreshed,
+        state.replace("\"last_synced\":1000", "\"last_synced\":7777")
+    );
+
+    let mut fresh = Engine::new();
+    let restored = parse(
+        fresh
+            .restore(
+                "k",
+                "https://nas.example",
+                "home",
+                &refreshed,
+                &mut Shared(store),
+            )
+            .unwrap(),
+    );
+    assert_eq!(restored["status"], "restored");
+    assert_eq!(restored["last_synced"], 7_777);
+    assert_eq!(restored["index_version"], VERSION);
+}
+
+#[test]
+fn a_refreshed_state_keeps_fields_it_does_not_know() {
+    let server = server(1, &["a.txt"]);
+    let mut engine = Engine::new();
+    let done = sync(&mut engine, "k", &server, Box::new(MemoryChunkStore::new()));
+    let mut state: Value = serde_json::from_str(done["state"].as_str().unwrap()).unwrap();
+    state["from_a_later_build"] = json!({"n": 18_446_744_073_709_551_615u64});
+    let refreshed: Value =
+        serde_json::from_str(&refreshed_state(&state.to_string(), 5).unwrap()).unwrap();
+    assert_eq!(refreshed["from_a_later_build"], state["from_a_later_build"]);
+    assert_eq!(refreshed["last_synced"], 5);
+}
+
+#[test]
+fn a_state_that_does_not_parse_is_not_refreshed() {
+    assert_eq!(refreshed_state("{", 1), None);
+}
+
+#[test]
 fn a_restore_of_chunks_the_browser_evicted_says_evicted() {
     let server = server(3, &["a.txt"]);
     let mut engine = Engine::new();
@@ -233,6 +284,48 @@ fn a_restore_of_chunks_the_browser_evicted_says_evicted() {
     );
     assert_eq!(restored["status"], "evicted");
     assert!(fresh.search("k", "a", "\"ranked\"", 0, None, 5).is_err());
+}
+
+#[test]
+fn a_restore_with_a_chunk_of_bad_bytes_or_a_rounded_version_says_damaged() {
+    const VERSION: u64 = 3_145_560_900_900_142_112;
+    let server = server(VERSION, &["a.txt", "b.txt"]);
+    let mut engine = Engine::new();
+    let store = std::rc::Rc::new(std::cell::RefCell::new(MemoryChunkStore::new()));
+    let done = sync(&mut engine, "k", &server, Box::new(Shared(store.clone())));
+    let state = done["state"].as_str().unwrap().to_string();
+
+    // The same state with the version a JavaScript round trip leaves.
+    let rounded = state.replace(&VERSION.to_string(), "3145560900900142000");
+    assert_ne!(rounded, state);
+    let answer = parse(
+        Engine::new()
+            .restore(
+                "k",
+                "https://nas.example",
+                "home",
+                &rounded,
+                &mut Shared(store.clone()),
+            )
+            .unwrap(),
+    );
+    assert_eq!(answer["status"], "damaged");
+
+    // A Chunk whose bytes are not its own.
+    let victim = store.borrow().list().unwrap()[0];
+    store.borrow_mut().put(victim, b"not it".to_vec()).unwrap();
+    let answer = parse(
+        Engine::new()
+            .restore(
+                "k",
+                "https://nas.example",
+                "home",
+                &state,
+                &mut Shared(store),
+            )
+            .unwrap(),
+    );
+    assert_eq!(answer["status"], "damaged");
 }
 
 #[test]

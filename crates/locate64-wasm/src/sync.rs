@@ -134,9 +134,9 @@ impl Engine {
 
     /// Loads the Synced index a saved state describes from the Chunks in
     /// `store`, without the network. `{"status": "restored", last_synced,
-    /// index_version, etag}`, `"evicted"` (Chunks of the state are missing or
-    /// damaged: the browser removed them), or `"damaged"` (the state itself
-    /// does not parse, or is of a newer format; nothing is loaded).
+    /// index_version, etag}`, `"evicted"` (Chunks of the state are missing: the
+    /// browser removed them), or `"damaged"` (the state itself does not parse,
+    /// is of a newer format, or its Chunks do not match it; nothing is loaded).
     pub fn restore(
         &mut self,
         slot: &str,
@@ -163,9 +163,9 @@ impl Engine {
             .to_string()),
             Ok(_) => {
                 // Chunks went missing or bad while assembling (the store
-                // deleted the bad ones): the same as evicted.
+                // deleted the bad ones).
                 self.slots.remove(slot);
-                Ok(json!({"status": "evicted"}).to_string())
+                Ok(json!({"status": "damaged"}).to_string())
             }
             Err(e @ SyncError::Store(_)) => Err(e.into()),
             Err(_) => {
@@ -300,6 +300,17 @@ fn live_of(list: &ChunkList, folded: FoldedNames) -> Vec<String> {
         .map(|c| c.hash.to_hex())
         .collect();
     live.into_iter().collect()
+}
+
+/// A saved state with a new `last_synced` and everything else as it was (the
+/// 64-bit `index_version` of its Chunk list, and fields this build does not
+/// know, included). `None` when it does not parse.
+pub fn refreshed_state(saved_json: &str, last_synced: u64) -> Option<String> {
+    parse_state(saved_json)?;
+    let mut v: Value = serde_json::from_str(saved_json).ok()?;
+    v.as_object_mut()?
+        .insert("last_synced".into(), json!(last_synced));
+    Some(v.to_string())
 }
 
 /// The Chunks a saved state needs, as hex, for garbage collection. `None`

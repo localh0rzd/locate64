@@ -42,6 +42,7 @@ async function start(): Promise<void> {
       exportPath: wasm.exportPath,
       chunkPath: wasm.chunkPath,
       liveHashes: wasm.liveHashes,
+      refreshedState: wasm.refreshedState,
       collectGarbage: wasm.collectGarbage,
       localHitLimit: wasm.localHitLimit,
       gcGraceSecs: () => wasm.gcGraceSecs(),

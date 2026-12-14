@@ -4,7 +4,7 @@ import { ChunkBackend, nameOf } from "../src/lib/local/opfs";
 import { probeStorage } from "../src/lib/local/probe";
 import { databaseLockName, discardData, userLockName, wipeUserData } from "../src/lib/local/wipe";
 import { SyncService, type SyncRequest } from "../src/lib/local/service";
-import { DomError, anyOpenHandle, fakeApi, fakeServer, newRoot, nodeAt, tree } from "./local-support";
+import { DomError, INDEX_VERSION, anyOpenHandle, fakeApi, fakeServer, newRoot, nodeAt, tree } from "./local-support";
 
 const BASE = "https://nas.example/app/";
 const alice = { server: "https://nas.example/app", user: "alice" };
@@ -98,6 +98,21 @@ describe("syncing into OPFS", () => {
     expect(again).toMatchObject({ status: "up-to-date", lastSynced: 1060 });
     expect(server.requests.filter((r) => r.url.includes("/export")).at(-1)!.headers["If-None-Match"]).toBe('"v1"');
     expect(server.requests.filter((r) => r.url.includes("/chunks/"))).toHaveLength(3);
+  });
+
+  it("a refresh that finds nothing new keeps the saved state as it was but for last_synced, so it restores again and again", async () => {
+    const { service, request, root, server } = setup();
+    await service.sync(request(), undefined, () => {});
+    const stored = () => new TextDecoder().decode((nodeAt(root, tree(root).find((f) => /\/state\.\d+$/.test(f))!) as any).data);
+    const before = stored();
+    expect(before).toContain(`"index_version":${INDEX_VERSION}`);
+    for (const visit of [1, 2, 3]) {
+      // A reload: a new Worker restores what is stored, then the page syncs, and the Server says nothing changed.
+      const tab = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: server.fetch, now: () => 1_000_000 + visit * 60_000, busy: () => {} });
+      expect(await tab.restore({ key: alice, base: BASE, database: "home" })).toMatchObject({ status: "restored" });
+      expect(await tab.sync(request(), undefined, () => {})).toMatchObject({ status: "up-to-date" });
+      expect(stored()).toBe(before.replace('"last_synced":1000', `"last_synced":${1000 + 60 * visit}`));
+    }
   });
 
   it("fetches only the Chunks it lacks for a new version", async () => {
@@ -197,6 +212,39 @@ describe("restoring at start-up", () => {
     expect(await fresh.restore({ key: alice, base: BASE, database: "home" })).toEqual({ status: "evicted" });
     expect(tree(root)).toEqual([]);
     expect(fresh.isLoaded(alice, "home")).toBe(false);
+  });
+
+  it("says damaged, not evicted, when the Chunks are there but the saved state does not match them, and deletes it", async () => {
+    const { service, request, root } = setup();
+    await service.sync(request(), undefined, () => {});
+    const stateFile = nodeAt(root, tree(root).find((f) => /\/state\.\d+$/.test(f))!) as any;
+    stateFile.data = new TextEncoder().encode(new TextDecoder().decode(stateFile.data).replace(INDEX_VERSION, "3145560900900142000"));
+    const fresh = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: fakeServer([]).fetch, now: () => 1, busy: () => {} });
+    expect(await fresh.restore({ key: alice, base: BASE, database: "home" })).toEqual({ status: "damaged" });
+    expect(tree(root)).toEqual([]);
+    expect(fresh.isLoaded(alice, "home")).toBe(false);
+  });
+
+  it("says damaged when state files exist but none is whole, and deletes them", async () => {
+    const { service, request, root } = setup();
+    await service.sync(request(), undefined, () => {});
+    const stateFile = nodeAt(root, tree(root).find((f) => /\/state\.\d+$/.test(f))!) as any;
+    stateFile.data = stateFile.data.slice(0, 10);
+    const fresh = new SyncService({ api: fakeApi(), root: root as never, locks: processLocks(), fetch: fakeServer([]).fetch, now: () => 1, busy: () => {} });
+    expect(await fresh.restore({ key: alice, base: BASE, database: "home" })).toEqual({ status: "damaged" });
+    expect(tree(root)).toEqual([]);
+  });
+
+  it("a sync that deletes a damaged copy another tab replaced, then fails, says the copy is gone", async () => {
+    const { service, request, root, server } = setup();
+    await service.sync(request(), undefined, () => {});
+    const stateFile = nodeAt(root, tree(root).find((f) => /\/state\.\d+$/.test(f))!) as any;
+    // Another tab stored a different (here: damaged) state since this one loaded its own.
+    stateFile.data = new TextEncoder().encode(new TextDecoder().decode(stateFile.data).replace(INDEX_VERSION, "3145560900900142000").replace('\\"v1\\"', '\\"v2\\"'));
+    server.listStatus = 500;
+    const outcome = await service.sync(request(), undefined, () => {});
+    expect(outcome).toMatchObject({ status: "failed", lost: "damaged" });
+    expect(tree(root)).toEqual([]);
   });
 
   it("falls back to the previous state when the newest was cut short", async () => {

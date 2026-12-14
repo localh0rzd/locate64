@@ -172,6 +172,12 @@ export async function storedBytes(root: DirH, key: StoreKey, database: string): 
 
 const STATE_PREFIX = "state.";
 
+/** Whether the directory holds any state file, whole or not. */
+export async function hasStateFiles(dbDir: DirH): Promise<boolean> {
+  for await (const [name] of dbDir.entries()) if (name.startsWith(STATE_PREFIX)) return true;
+  return false;
+}
+
 /**
  * The newest saved state that is whole. A state is written to a new file
  * (`state.<seq>`) and the older ones are removed only afterwards, so a tab

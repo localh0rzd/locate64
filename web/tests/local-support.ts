@@ -157,6 +157,9 @@ export function nodeAt(root: FakeDir, path: string): FakeDir | FakeFile {
 /** The text a fake Chunk has: valid exactly when it is `chunk:<name>`. */
 export const chunkBytes = (name: string) => new TextEncoder().encode(`chunk:${name}`);
 
+/** An `index_version` above 2^53: JavaScript's `JSON.parse` then `stringify` turns it into 3145560900900142000. */
+export const INDEX_VERSION = "3145560900900142112";
+
 const storeError = () => new Error(JSON.stringify({ kind: "store", message: { id: "sync-error-store" } }));
 
 /**
@@ -177,6 +180,8 @@ export function fakeApi(): EngineApi & { sessions: number; searches: string[] } 
       begin(slot: string, _url: string, _db: string, listJson: string, etag: string | null | undefined, _folded: boolean, backend: any): SessionLike {
         api.sessions++;
         const list = (JSON.parse(listJson) as { main: string[] }).main;
+        // Kept as text: the core's state holds the list as the Server sent it, a 64-bit version exact.
+        const listText = listJson;
         const have = (n: string) => backend.has(n);
         const done = { fetched: 0 };
         const rejected = new Map<string, number>();
@@ -211,7 +216,7 @@ export function fakeApi(): EngineApi & { sessions: number; searches: string[] } 
             slots.set(slot, list);
             return JSON.stringify({
               result: "swapped",
-              state: JSON.stringify({ format: 1, etag: etag ?? null, last_synced: now, folded_names: false, chunk_list: { main: list } }),
+              state: `{"format":1,"etag":${JSON.stringify(etag ?? null)},"last_synced":${now},"folded_names":false,"chunk_list":${listText}}`,
             });
           },
         };
@@ -220,9 +225,12 @@ export function fakeApi(): EngineApi & { sessions: number; searches: string[] } 
         const state = JSON.parse(stateJson) as { format: number; chunk_list: { main: string[] }; last_synced: number };
         if (state.format !== real.stateFormat()) return JSON.stringify({ status: "damaged" });
         const list = state.chunk_list.main;
+        // The core checks the list against its Chunks, its version included: a rounded one does not match.
+        if (!stateJson.includes(`"index_version":${INDEX_VERSION}`)) return JSON.stringify({ status: "damaged" });
         for (const n of list) {
           const got = backend.has(n) ? backend.get(n) : null;
-          if (!got || new TextDecoder().decode(got) !== `chunk:${n}`) return JSON.stringify({ status: "evicted" });
+          if (!got) return JSON.stringify({ status: "evicted" });
+          if (new TextDecoder().decode(got) !== `chunk:${n}`) return JSON.stringify({ status: "damaged" });
         }
         slots.set(slot, list);
         return JSON.stringify({ status: "restored", last_synced: state.last_synced });
@@ -247,6 +255,7 @@ export function fakeApi(): EngineApi & { sessions: number; searches: string[] } 
     readChunkReplyKind: (status: number) => real.readChunkReplyKind(status),
     exportPath: (db: string) => `/api/v1/databases/${db}/export`,
     chunkPath: (hex: string) => `/api/v1/chunks/${hex}`,
+    refreshedState: (stateJson: string, lastSynced: number) => stateJson.replace(/"last_synced":\d+/, `"last_synced":${lastSynced}`),
     liveHashes(stateJson: string) {
       return (JSON.parse(stateJson) as { chunk_list: { main: string[] } }).chunk_list.main;
     },
@@ -313,7 +322,7 @@ export function fakeServer(list: string[], user: string | null = "alice"): FakeS
       if (url.includes("/export")) {
         if (server.listStatus !== null) return new Response("", { status: server.listStatus });
         if (headers["If-None-Match"] === server.etag) return new Response(null, { status: 304 });
-        return new Response(JSON.stringify({ main: server.list }), { status: 200, headers: { ETag: server.etag } });
+        return new Response(`{"main":${JSON.stringify(server.list)},"index_version":${INDEX_VERSION}}`, { status: 200, headers: { ETag: server.etag } });
       }
       if (server.chunkStatus !== null) return new Response("", { status: server.chunkStatus });
       const name = url.split("/chunks/")[1]!;

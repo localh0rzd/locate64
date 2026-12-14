@@ -771,6 +771,10 @@ pub fn message_text(message: &Message) -> String {
             "{count} {} the browser deleted the stored index",
             if count == "1" { "Database:" } else { "Databases:" }
         ),
+        "warning-storage-damaged" => format!(
+            "{count} {} the stored index was damaged and locate64 deleted it",
+            if count == "1" { "Database:" } else { "Databases:" }
+        ),
         "warning-storage-unavailable" => format!(
             "{count} {} this browser cannot store an index",
             if count == "1" { "Database:" } else { "Databases:" }

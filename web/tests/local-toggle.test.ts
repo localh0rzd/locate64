@@ -360,6 +360,14 @@ describe("LocalSearch: what is kept for the next visit", () => {
     expect(kept.load()).toEqual(["home"]);
   });
 
+  it("warns Damaged, not Evicted, for an index locate64 found damaged and deleted", async () => {
+    const { local, events, kept } = setup({}, stubClient({ restore: async () => ({ status: "damaged" }) }), ["home"]);
+    await local.restoreKept();
+    expect(events).toContainEqual({ SourceStorageChanged: { source: "home", problem: "Damaged" } });
+    expect(events.some((e) => typeof e === "object" && "SourceStorageChanged" in e && (e as any).SourceStorageChanged.problem === "Evicted")).toBe(false);
+    expect(kept.load()).toEqual([]);
+  });
+
   it("starts nothing when nothing was kept, so a page that never searched locally never starts the Worker", async () => {
     let started = false;
     const { local, events } = setup({}, stubClient({ start: async () => ((started = true), { state: "ready" }), restore: async () => ((started = true), { status: "none" }) }));
@@ -676,6 +684,44 @@ describe("LocalSearch: a restore the Worker never answers", () => {
     await waitUntil(() => events.some((e) => typeof e === "object" && "SearchLocallyRestored" in e));
     expect(events).toContainEqual({ SearchLocallyRestored: { source: "home", age_secs: 1000 } });
     expect(kept.load()).toEqual(["home"]);
+  });
+
+  it("a late answer that the copy was damaged or evicted still warns, and the id is no longer kept", async () => {
+    for (const [status, problem] of [["damaged", "Damaged"], ["evicted", "Evicted"]] as const) {
+      const slow = deferred<unknown>();
+      const t = timed();
+      const { local, events, kept } = setup(t.deps, stubClient({ restore: async () => slow.promise }), ["home"]);
+      const restoring = local.restoreKept();
+      await waitUntil(() => t.timers.length > 0);
+      t.timers[0]();
+      await restoring;
+      slow.resolve({ status });
+      await waitUntil(() => events.some((e) => typeof e === "object" && "SourceStorageChanged" in e));
+      expect(events).toContainEqual({ SourceStorageChanged: { source: "home", problem } });
+      expect(kept.load()).toEqual([]);
+    }
+  });
+
+  it("a late damaged answer is dropped when the person has turned the toggle on meanwhile", async () => {
+    const slow = deferred<unknown>();
+    const t = timed();
+    const { local, events } = setup(t.deps, stubClient({ restore: async () => slow.promise }), ["home"]);
+    const restoring = local.restoreKept();
+    await waitUntil(() => t.timers.length > 0);
+    t.timers[0]();
+    await restoring;
+    local.handle({ PersistSearchLocally: { sources: ["home"] } });
+    slow.resolve({ status: "damaged" });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(events.some((e) => typeof e === "object" && "SourceStorageChanged" in e && (e as any).SourceStorageChanged.problem === "Damaged")).toBe(false);
+  });
+
+  it("a sync that failed after locate64 deleted a damaged copy warns Damaged and no longer expects it", async () => {
+    const { local, events, kept } = setup({}, stubClient({ sync: async () => ({ status: "failed", kind: "network", message: null, lost: "damaged" }) }), ["home"]);
+    await local.sync("home");
+    expect(events).toContainEqual({ SyncFailed: { source: "home" } });
+    expect(events).toContainEqual({ SourceStorageChanged: { source: "home", problem: "Damaged" } });
+    expect(kept.load()).toEqual([]);
   });
 
   it("a late answer is dropped when the person has turned the toggle on meanwhile", async () => {

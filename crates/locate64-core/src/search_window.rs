@@ -898,8 +898,8 @@ pub enum SearchWindowEvent {
         source: SourceId,
     },
     /// The restore of a Source ended without an index to search (none was
-    /// there, the browser removed it, a newer build wrote it, the Worker
-    /// failed): the toggle stays off.
+    /// there, the browser removed it, locate64 found it damaged and deleted
+    /// it, a newer build wrote it, the Worker failed): the toggle stays off.
     SearchLocallyRestoreEnded {
         /// The Source.
         source: SourceId,
@@ -1801,6 +1801,10 @@ pub enum StorageProblem {
     /// The Chunks or the state of a Synced index that was stored are gone
     /// (the browser evicted them, or the user cleared site data).
     Evicted,
+    /// The stored Synced index did not match its Chunks (or its state did not
+    /// parse) and locate64 deleted it. The toggle goes off; the User turns
+    /// "Search locally" on again to fetch it anew.
+    Damaged,
     /// The browser has no usable storage for it (no OPFS: plain http, a
     /// private window), so nothing can be synced.
     Unavailable,
@@ -1812,6 +1816,7 @@ impl StorageProblem {
         match self {
             StorageProblem::Refused => "warning-storage-refused",
             StorageProblem::Evicted => "warning-storage-evicted",
+            StorageProblem::Damaged => "warning-storage-damaged",
             StorageProblem::Unavailable => "warning-storage-unavailable",
         }
     }
@@ -5612,11 +5617,12 @@ impl SearchWindow {
     }
 
     /// The storage warning for the status bar: the most serious problem of
-    /// the checked Sources (eviction, then no storage, then a refusal), with
+    /// the checked Sources (eviction, then damage, then no storage, then a refusal), with
     /// how many Sources have it.
     fn storage_warning(&self) -> Option<Message> {
         let worst = [
             StorageProblem::Evicted,
+            StorageProblem::Damaged,
             StorageProblem::Unavailable,
             StorageProblem::Refused,
         ]
