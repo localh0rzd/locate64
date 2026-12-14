@@ -32,7 +32,16 @@ button[aria-pressed="true"] { background: var(--select); border-color: var(--acc
 button.small { min-height: 24px; padding: 0 8px; font-size: 12px; }
 button.link { background: none; border: 0; color: var(--accent); min-height: 0; padding: 0; text-align: left; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-input[type="search"], input:not([type]), input[type="password"] { border: 1px solid var(--line); border-radius: 6px; min-height: 32px; padding: 5px 10px; background: var(--bg); }
+input[type="search"], input[type="url"], input:not([type]), input[type="password"] { border: 1px solid var(--line); border-radius: 6px; min-height: 32px; padding: 5px 10px; background: var(--bg); }
+/* The focus rule: the browser's own clear button appears with the focus or the pointer, beside our "×"; hide it. */
+input[type="search"]::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; display: none; }
+/* Edge draws its own clear and reveal buttons on focus, in text and password fields: hidden too */
+input::-ms-clear { display: none; }
+input::-ms-reveal { display: none; }
+/* the room of a line that may come after an action stays: no button moves when it does */
+.remap-status, .public-url-status { min-height: 1.6em; }
+.public-url-form { max-width: 480px; display: flex; gap: 6px; align-items: center; }
+.public-url-form input { flex: 1; min-width: 0; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 .spacer { flex: 1; }
 .muted, small { color: var(--muted); }
@@ -65,7 +74,7 @@ input[type="search"], input:not([type]), input[type="password"] { border: 1px so
 .query-bar { display: flex; gap: 6px; }
 .query-field { position: relative; flex: 1; display: flex; align-items: center; }
 .query { width: 100%; font-size: 16px; min-height: 36px; }
-/* the Query ends before the star (and the field's own clear button beyond it) */
+/* the Query's text ends before our × at the field's end (and before the star left of it) */
 .query { padding-right: 40px; }
 .query.has-star { padding-right: 76px; }
 /* the × sits at the end of the field and keeps its slot while the Query is empty */

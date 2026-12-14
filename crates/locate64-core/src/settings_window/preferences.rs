@@ -399,15 +399,19 @@ impl PreferencesSection {
     }
 
     /// Writes the typed limit when it is valid and differs from the applied
-    /// one; an invalid text is dropped (the applied value shows again).
+    /// one. An invalid text stays with its error (the focus rule: a line that
+    /// goes when the focus does moves the buttons below it); it goes when the
+    /// window closes ([`Self::drop_limit_text`]).
     pub fn commit_history_limit(&mut self, doc: &mut DocumentMut) -> bool {
-        let Some(text) = self.limit_text.take() else {
+        let Some(n) = self
+            .limit_text
+            .as_deref()
+            .and_then(|t| parse_number(t, 0, HISTORY_LIMIT_MAX))
+        else {
             return false;
         };
+        self.limit_text = None;
         self.limit_error = None;
-        let Some(n) = parse_number(&text, 0, HISTORY_LIMIT_MAX) else {
-            return false;
-        };
         if read_number(doc, "history", "limit", 0, HISTORY_LIMIT_MAX) == Some(n) {
             return false;
         }
@@ -510,13 +514,15 @@ impl PreferencesSection {
 
     /// As [`Self::commit_history_limit`], for the network size limit.
     pub fn commit_network_limit(&mut self, doc: &mut DocumentMut) -> bool {
-        let Some(text) = self.network_text.take() else {
+        let Some(n) = self
+            .network_text
+            .as_deref()
+            .and_then(|t| parse_number(t, 1, THUMBNAIL_LIMIT_MAX_MB))
+        else {
             return false;
         };
+        self.network_text = None;
         self.network_error = None;
-        let Some(n) = parse_number(&text, 1, THUMBNAIL_LIMIT_MAX_MB) else {
-            return false;
-        };
         if raw_network_limit(doc) == Some(n) {
             return false;
         }

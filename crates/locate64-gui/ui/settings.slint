@@ -249,6 +249,8 @@ component SectionHeader inherits Text {
 /// The buttons keep their natural height and sit below the text.
 component ConflictRow inherits VerticalLayout {
     in property <string> message;
+    /// "Keep mine" commits the typed text: off while the text is one the field refuses.
+    in property <bool> can-keep-mine: true;
     callback use-file();
     callback keep-mine();
     spacing: Spacing.xs;
@@ -257,7 +259,7 @@ component ConflictRow inherits VerticalLayout {
         spacing: Spacing.s;
         alignment: start;
         Button { text: "Use the file's value"; clicked => { root.use-file(); } }
-        Button { text: "Keep mine"; clicked => { root.keep-mine(); } }
+        Button { text: "Keep mine"; enabled: root.can-keep-mine; clicked => { root.keep-mine(); } }
     }
 }
 
@@ -1804,7 +1806,17 @@ export component SettingsWindow inherits Window {
                                     }
                                 }
                                 // the note appears when the custom ID is left: its room is there before
-                                if line.note != "" || line.custom-id-shown : Text { text: line.note; font-size: Type.caption; color: Pal.warn; wrap: word-wrap; min-height: Type.caption * 1.4; }
+                                // one line whatever the width, so that it never moves the rows below; the full text is the tooltip
+                                if line.note != "" || line.custom-id-shown : Text {
+                                    text: line.note;
+                                    font-size: Type.caption;
+                                    color: Pal.warn;
+                                    overflow: elide;
+                                    wrap: no-wrap;
+                                    min-height: Type.caption * 1.4;
+                                    max-height: Type.caption * 1.4;
+                                    if line.note != "" : Tooltip { text: @markdown("\{line.note}"); }
+                                }
                             }
                             if line.kind == LineKind.database-tools : VerticalLayout {
                                 spacing: Spacing.xs;
@@ -2575,6 +2587,7 @@ export component SettingsWindow inherits Window {
                 if root.history-error != "" : Text { text: root.history-error; color: Pal.error; wrap: word-wrap; }
                 if root.history-conflict != "" : ConflictRow {
                     message: "Changed in the file to: " + root.history-conflict;
+                    can-keep-mine: root.history-error == "";
                     use-file => { root.history-limit-use-file(); }
                     keep-mine => { root.history-limit-keep-mine(); }
                 }
@@ -2613,6 +2626,7 @@ export component SettingsWindow inherits Window {
                     if root.network-error != "" : Text { text: root.network-error; color: Pal.error; wrap: word-wrap; }
                     if root.network-conflict != "" : ConflictRow {
                         message: "Changed in the file to: " + root.network-conflict;
+                        can-keep-mine: root.network-error == "";
                         use-file => { root.network-limit-use-file(); }
                         keep-mine => { root.network-limit-keep-mine(); }
                     }

@@ -104,7 +104,7 @@
     }
   }
 
-  /** Sends the edit of a rule's field, then shows what the model holds: a refused edit leaves the typed text in the box otherwise. */
+  /** Sends the edit of a rule's field, then shows what the model holds: a refused edit leaves the typed text in the box otherwise. The error is in its reserved line (the focus rule). */
   async function editRule(input: HTMLInputElement, index: number, field: "from" | "to", value: string) {
     const rule = remap?.rules[index];
     if (!rule) return;
@@ -186,7 +186,8 @@
             <label>{t("ui-settings-remap-to")} <input value={remap.new_to} oninput={(e) => send({ RemapNewRuleEdited: { server, from: remap.new_from, to: e.currentTarget.value } })} /></label>
             <button type="submit">{t("ui-settings-remap-add")}</button>
           </form>
-          {#if remap.error}<p class="query-error" role="alert">{m(remap.error)}</p>{/if}
+          <!-- the room stays whether or not there is a line: an error that comes when a rule field loses the focus moves no button -->
+          <div class="remap-status">{#if remap.error}<p class="query-error" role="alert">{m(remap.error)}</p>{/if}</div>
           <div class="remap-import" role="group" aria-label={t("ui-settings-remap-import")}>
             <button type="button" disabled={!remap.import_enabled} onclick={() => send({ RemapImportRequested: { server } })}>{t("ui-settings-remap-import")}</button>
             {#if remap.import_fetching}<span class="muted" role="status">{t("ui-loading")}</span>{/if}

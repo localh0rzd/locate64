@@ -17,7 +17,7 @@ Neither has the `Skill` tool, so they can't pull in other skills mid-run.
 
 2. **Implement.** Spawn `locate64-implementer` with the ticket path. It builds test-first and leaves changes **uncommitted**, then reports files touched, tests added, the full-suite result and anything it skipped.
 
-3. **Review.** Spawn a fresh `locate64-reviewer` (never the implementer continued) with the ticket path and the review base. It reviews the uncommitted diff on two axes (Standards, Spec) in one pass and reports findings; it edits nothing.
+3. **Review.** Spawn a fresh `locate64-reviewer` (never the implementer continued) with the ticket path and the review base. It reviews the uncommitted diff on two axes (Standards, Spec) in one pass and reports findings; it edits nothing. It also checks the focus rule (see `.claude/agents/locate64-reviewer.md`): nothing appears, disappears, moves or changes because focus moved.
 
 4. **Fix.** Send the findings back to the step-2 implementer with `SendMessage`, so it keeps its context. If the fixes are non-trivial, repeat step 3 with a new reviewer.
 

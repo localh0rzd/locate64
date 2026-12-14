@@ -130,6 +130,18 @@ describe.skipIf(!built)("the settings page renders the model's non-Admin web sec
     expect((screen.getByLabelText("Published path") as HTMLInputElement).value).toBe("media");
   });
 
+  it("keeps the room of the rules' error line, so a line that comes on blur moves no button (the focus rule)", async () => {
+    await open(undefined, undefined, "WebLinks");
+    const room = () => document.querySelectorAll("#remap .remap-status");
+    expect(room()).toHaveLength(1);
+    await fireEvent.input(screen.getByLabelText("Published path"), { target: { value: "media" } });
+    await fireEvent.input(screen.getByLabelText("Target on this machine"), { target: { value: "/mnt/media" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Add rule" }));
+    await screen.findByRole("alert");
+    expect(room()).toHaveLength(1);
+    expect(room()[0]!.querySelector("[role=alert]")).not.toBeNull();
+  });
+
   it("tests a path against the rules", async () => {
     await open(undefined, undefined, "WebLinks");
     await fireEvent.input(screen.getByLabelText("Published path"), { target: { value: "/media" } });

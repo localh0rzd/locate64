@@ -3127,12 +3127,21 @@ impl SettingsWindow {
                 }
             }
             SettingsWindowEvent::SettingsOpened { category } => {
+                // it may reach a window that is open (a category asked for): a limit waiting
+                // for "Use the file's value / Keep mine" stays
                 self.wanted_category = category.map(|c| (c, None));
                 self.pending_wizard = None;
                 self.wizard_dismissed.clear();
                 self.load_own_rules_if_open();
             }
-            SettingsWindowEvent::SettingsClosed => self.wanted_category = None,
+            SettingsWindowEvent::SettingsClosed => {
+                // a valid limit nobody decided on is kept (the focus would have kept it); an
+                // invalid one or one in conflict goes
+                self.handle(SettingsWindowEvent::HistoryLimitCommitted);
+                self.handle(SettingsWindowEvent::ThumbnailNetworkLimitCommitted);
+                self.drop_typed_limits();
+                self.wanted_category = None;
+            }
             SettingsWindowEvent::CategoryChosen(category) => {
                 self.wanted_category = Some((category, None));
                 self.pending_wizard = None;
@@ -4178,6 +4187,16 @@ impl SettingsWindow {
                     self.flush_landed_deletions();
                     self.commands.push(SettingsWindowCommand::CloseWindow);
                     return;
+                }
+                // a valid limit still being typed is saved with the rest (written once, by `save`)
+                if !self.conflicts.contains(&FieldId::HistoryLimit)
+                    && self.preferences.typed_limit_valid(&FieldId::HistoryLimit)
+                {
+                    self.chosen.history_limit = true;
+                    self.preferences.commit_history_limit(&mut self.applied);
+                }
+                if !self.conflicts.contains(&FieldId::NetworkLimit) {
+                    self.preferences.commit_network_limit(&mut self.applied);
                 }
                 // what is typed and valid is saved; the rest is dropped with the window
                 let fields: Vec<FieldId> = self
@@ -5607,6 +5626,15 @@ impl SettingsWindow {
                 self.preferences.drop_limit_text(&field);
                 self.conflicts.remove(&field);
             }
+        }
+    }
+
+    /// The text left in the limit fields (an invalid one stays after the focus
+    /// leaves) goes, with its error and conflict, when Settings closes.
+    fn drop_typed_limits(&mut self) {
+        for field in [FieldId::HistoryLimit, FieldId::NetworkLimit] {
+            self.preferences.drop_limit_text(&field);
+            self.conflicts.remove(&field);
         }
     }
 

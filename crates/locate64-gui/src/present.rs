@@ -936,7 +936,8 @@ pub fn render(
             toggle: c.toggle,
         })
         .collect();
-    ui.set_chips(slint::ModelRc::new(slint::VecModel::from(chips)));
+    // updated in place: a new model would rebuild the chips, and with them an open editor and its text
+    ui.set_chips(locate64_gui::rows::sync_model(&ui.get_chips(), chips));
     if reset_chip_editing {
         ui.set_editing_chip("".into());
     }

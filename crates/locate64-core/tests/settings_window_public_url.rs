@@ -112,6 +112,20 @@ fn setting_it_sends_the_text_and_an_http_address_warns() {
 }
 
 #[test]
+fn saving_is_told_while_a_set_is_under_way_and_not_while_reading() {
+    let mut w = admin();
+    assert!(!view(&w).saving, "reading is not saving");
+    w.send(Ev::AdminPublicUrlSet {
+        server: SRV.into(),
+        url: "https://a.example".into(),
+    });
+    let sent = public_url_requests(&w.drain_commands());
+    assert!(view(&w).saving);
+    answer(&mut w, &sent[0], Ok(state(Some("https://a.example"), false, false)));
+    assert!(!view(&w).saving);
+}
+
+#[test]
 fn what_the_server_refuses_is_said_in_words() {
     for (failure, id) in [
         (

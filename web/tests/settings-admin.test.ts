@@ -746,11 +746,38 @@ describe.skipIf(!built)("the Admin section: Public URL", () => {
     await waitFor(() => expect(field().value).toBe("https://example.com/files"));
     expect(screen.getByRole("region", { name: "Public URL" }).textContent).toContain("Used in links you copy. Leave empty to use the address in your browser.");
     await fireEvent.input(field(), { target: { value: "https://other.test/x/" } });
-    await fireEvent.change(field());
+    await fireEvent.click(screen.getByRole("button", { name: "Set" }));
     await waitFor(() => expect(field().value).toBe("https://other.test/x"));
     const put = requests.find((r) => r.method === "PUT" && r.path === "api/v1/admin/settings/public-url")!;
     expect(put.body).toEqual({ public_url: "https://other.test/x/" });
     expect(put.headers["x-locate64-csrf"]).toBe("1");
+  });
+
+  it("sets it only on the Set button or Return, never because the field lost the focus (the focus rule)", async () => {
+    const state = { url: "https://example.com", locked: false };
+    const { requests } = await openSettings({ admin: true, category: "Server", route: publicUrlServer(state) });
+    await waitFor(() => expect(field().value).toBe("https://example.com"));
+    const puts = () => requests.filter((r) => r.method === "PUT" && r.path === "api/v1/admin/settings/public-url");
+    await fireEvent.input(field(), { target: { value: "https://blur.test" } });
+    await fireEvent.change(field());
+    await fireEvent.blur(field());
+    await settle();
+    expect(puts()).toHaveLength(0);
+    await fireEvent.submit(field().form!); // what Return in the field does in a browser
+    await waitFor(() => expect(puts()).toHaveLength(1));
+    expect(puts()[0]!.body).toEqual({ public_url: "https://blur.test" });
+  });
+
+  it("keeps the room of the status and error line whether or not it has anything to say", async () => {
+    await openSettings({ admin: true, category: "Server", route: publicUrlServer({ url: null, locked: false }) });
+    await waitFor(() => expect(field().disabled).toBe(false));
+    const region = screen.getByRole("region", { name: "Public URL" });
+    expect(region.querySelector(".public-url-status")).not.toBeNull();
+    await fireEvent.input(field(), { target: { value: "ftp://example.com" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Set" }));
+    await within(region).findByRole("alert");
+    expect(region.querySelectorAll(".public-url-status")).toHaveLength(1);
+    expect(region.querySelector(".public-url-status [role=alert]")).not.toBeNull();
   });
 
   it("keeps what is typed when the view is rebuilt for another reason", async () => {
@@ -762,12 +789,53 @@ describe.skipIf(!built)("the Admin section: Public URL", () => {
     expect((within(screen.getByRole("region", { name: "Öffentliche URL" })).getByRole("textbox") as HTMLInputElement).value).toBe("https://typing.test");
   });
 
+  it("sends on every Set, also with the text the Server holds, and the old error goes with the answer", async () => {
+    const state = { url: "https://example.com", locked: false };
+    const { requests } = await openSettings({ admin: true, category: "Server", route: publicUrlServer(state) });
+    await waitFor(() => expect(field().value).toBe("https://example.com"));
+    const puts = () => requests.filter((r) => r.method === "PUT" && r.path === "api/v1/admin/settings/public-url");
+    await fireEvent.input(field(), { target: { value: "ftp://x.test" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Set" }));
+    const region = screen.getByRole("region", { name: "Public URL" });
+    await within(region).findByRole("alert");
+    await fireEvent.input(field(), { target: { value: "https://example.com" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Set" }));
+    await waitFor(() => expect(puts()).toHaveLength(2));
+    await waitFor(() => expect(within(region).queryByRole("alert")).toBeNull());
+  });
+
+  it("disables the field and the button and says Saving in the status line while a Set is under way", async () => {
+    const state = { url: "https://example.com", locked: false };
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const inner = publicUrlServer(state);
+    const route: Route = async (r) => {
+      if (r.method === "PUT" && r.path === "api/v1/admin/settings/public-url") await held;
+      return inner(r);
+    };
+    const { requests } = await openSettings({ admin: true, category: "Server", route });
+    await waitFor(() => expect(field().value).toBe("https://example.com"));
+    const region = screen.getByRole("region", { name: "Public URL" });
+    await fireEvent.input(field(), { target: { value: "https://new.test" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Set" }));
+    await waitFor(() => expect(field().readOnly).toBe(true));
+    expect(field().disabled).toBe(false); // it keeps the focus: Return meanwhile sends nothing
+    await fireEvent.submit(field().form!);
+    expect(requests.filter((r) => r.method === "PUT")).toHaveLength(1);
+    expect((screen.getByRole("button", { name: "Set" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(region.querySelector(".public-url-status")!.textContent).toContain("Saving…");
+    release();
+    await waitFor(() => expect(field().readOnly).toBe(false));
+    expect(region.querySelector(".public-url-status")!.textContent).not.toContain("Saving…");
+    expect(field().value).toBe("https://new.test");
+  });
+
   it("clears it when the field is emptied", async () => {
     const state = { url: "https://example.com", locked: false };
     const { requests } = await openSettings({ admin: true, category: "Server", route: publicUrlServer(state) });
     await waitFor(() => expect(field().value).toBe("https://example.com"));
     await fireEvent.input(field(), { target: { value: "" } });
-    await fireEvent.change(field());
+    await fireEvent.click(screen.getByRole("button", { name: "Set" }));
     await waitFor(() => expect(requests.find((r) => r.method === "PUT")?.body).toEqual({ public_url: null }));
   });
 
@@ -780,7 +848,7 @@ describe.skipIf(!built)("the Admin section: Public URL", () => {
     await openSettings({ admin: true, category: "Server", route: publicUrlServer({ url: null, locked: false }) });
     await waitFor(() => expect(field().disabled).toBe(false));
     await fireEvent.input(field(), { target: { value: "ftp://example.com" } });
-    await fireEvent.change(field());
+    await fireEvent.click(screen.getByRole("button", { name: "Set" }));
     expect((await within(screen.getByRole("region", { name: "Public URL" })).findByRole("alert")).textContent).toBe("The address must start with http:// or https://.");
   });
 

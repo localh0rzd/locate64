@@ -1140,7 +1140,8 @@ pub enum SearchWindowEvent {
     /// The Query field lost the page's focus (a tap elsewhere, the keyboard
     /// dismissed). On a phone the focus then rests in the results instead of
     /// the model still saying Query (which would pull it back and raise the
-    /// keyboard); on a desktop nothing changes.
+    /// keyboard); on a desktop nothing else changes. Autocomplete closes with it and
+    /// stays closed until `QueryChanged` or `CursorMoved`.
     QueryBlurred,
     /// The screen became a phone's, or stopped being one (a rotation, a
     /// resized window): the layout changes and the session carries on. A
@@ -1168,8 +1169,12 @@ pub enum SearchWindowEvent {
     ChipCleared(Chip),
     /// "+ filter" added a chip (Created, Path, Regex, Case or Fold) to the row.
     FilterChipAdded(Chip),
-    /// The cursor in the Query field moved, as a character offset.
+    /// The cursor in the Query field moved, as a character offset. To a place the model did not have,
+    /// it brings back the Autocomplete list closed by `QueryBlurred`.
     CursorMoved(usize),
+    /// The cursor moved without the User moving it (the field took the focus and selected its
+    /// text, the program rewrote the Query): the model follows it; Autocomplete stays as it was.
+    CursorSynced(usize),
     /// How long ago a Source's Synced index was last synced; `None` if it has
     /// none. For a web Server Database whose "search locally" toggle is off it
     /// is ignored (it may report a discarded or cancelled index): the host
@@ -2354,6 +2359,8 @@ pub struct SearchWindow {
     /// How many entries `history` keeps.
     history_limit: usize,
     history_open: bool,
+    /// Autocomplete was closed by the Query losing the focus; an edit or a caret move opens it.
+    suggestions_dismissed: bool,
     /// The History entry the arrow keys are on (see `history_highlight`).
     history_highlight: Option<usize>,
     /// Search counter whose Query was already added to History.
@@ -2610,6 +2617,7 @@ impl SearchWindow {
             history: Vec::new(),
             history_limit,
             history_open: false,
+            suggestions_dismissed: false,
             history_highlight: None,
             history_recorded: None,
             history_pause_scheduled: None,
@@ -2936,6 +2944,9 @@ impl SearchWindow {
             }
             SearchWindowEvent::PanesStartClosed => {}
             SearchWindowEvent::QueryBlurred => {
+                // Autocomplete closes with the focus and stays closed (painted and for Tab)
+                // until the next edit or caret move
+                self.suggestions_dismissed = true;
                 if self.platform.phone && self.focus == Focus::Query {
                     self.focus = Focus::Results;
                 }
@@ -3104,6 +3115,7 @@ impl SearchWindow {
             | SearchWindowEvent::SyncProgressChanged { .. }
             | SearchWindowEvent::SyncFailed { .. }) => self.handle_web(event),
             SearchWindowEvent::QueryChanged(text) => {
+                self.suggestions_dismissed = false;
                 self.forget_hit_link();
                 self.history_open = false;
                 self.context_menu_open = false;
@@ -3442,7 +3454,15 @@ impl SearchWindow {
                     self.added_chips.push(chip);
                 }
             }
+            SearchWindowEvent::CursorSynced(cursor) => {
+                self.cursor = cursor;
+                self.clamp_cursor();
+            }
             SearchWindowEvent::CursorMoved(cursor) => {
+                // a report of the caret where it was (a key coming up) is not a move
+                if cursor != self.cursor {
+                    self.suggestions_dismissed = false;
+                }
                 self.chip_notice = None;
                 self.cursor = cursor;
                 self.clamp_cursor();
@@ -3591,7 +3611,7 @@ impl SearchWindow {
                 let Some((start, _)) = self.completion() else {
                     return;
                 };
-                if !self.suggestions().contains(&text) {
+                if !self.completions().contains(&text) {
                     return;
                 }
                 let chars: Vec<char> = self.typed.chars().collect();
@@ -5273,7 +5293,17 @@ impl SearchWindow {
         (start < cursor).then(|| (start, chars[start..cursor].iter().collect()))
     }
 
+    /// What is offered: nothing while Autocomplete is closed by the Query losing the focus.
     fn suggestions(&self) -> Vec<String> {
+        if self.suggestions_dismissed {
+            return Vec::new();
+        }
+        self.completions()
+    }
+
+    /// What the partial modifier at the cursor can become, offered or not (a tap on a suggestion
+    /// may come after the field lost the focus).
+    fn completions(&self) -> Vec<String> {
         let Some((_, word)) = self.completion() else {
             return Vec::new();
         };

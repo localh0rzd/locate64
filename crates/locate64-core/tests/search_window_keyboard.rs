@@ -867,6 +867,40 @@ fn tab_accepts_the_first_suggestion_in_the_query() {
     assert_eq!(w.view().query, "size:");
 }
 
+// The focus rule (native-ui-overhaul/11): Autocomplete closed because the Query lost the
+// focus stays closed, for what is painted and for Tab alike, until an edit or a caret move.
+#[test]
+fn a_blurred_query_has_no_suggestions_and_tab_does_not_complete_from_a_hidden_list() {
+    let mut w = typing("siz");
+    w.send(Ev::QueryBlurred);
+    assert!(w.view().suggestions.is_empty());
+    assert!(!w.claims_key(Key::Tab, NONE));
+    press(&mut w, Key::Tab, NONE);
+    assert_eq!(w.view().query, "siz");
+}
+
+#[test]
+fn an_edit_or_a_caret_move_brings_the_suggestions_back_the_focus_does_not() {
+    let mut w = typing("si");
+    w.send(Ev::QueryBlurred);
+    w.send(Ev::FocusChanged(Focus::Query));
+    assert!(w.view().suggestions.is_empty(), "the focus coming back");
+    // the caret moved by arriving (Tab selects all), not by the User
+    w.send(Ev::CursorSynced(0));
+    w.send(Ev::CursorSynced(2));
+    assert!(w.view().suggestions.is_empty());
+    w.send(Ev::CursorMoved(0));
+    assert!(w.view().suggestions.is_empty(), "nothing to complete at the start");
+    w.send(Ev::CursorMoved(2));
+    assert_eq!(w.view().suggestions, ["size:"]);
+
+    w.send(Ev::QueryBlurred);
+    assert!(w.view().suggestions.is_empty());
+    w.send(Ev::QueryChanged("si".into()));
+    w.send(Ev::CursorMoved(2));
+    assert_eq!(w.view().suggestions, ["size:"]);
+}
+
 #[test]
 fn tab_without_a_suggestion_is_not_claimed_and_changes_nothing() {
     let mut w = typing("plain");

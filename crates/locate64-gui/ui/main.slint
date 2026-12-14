@@ -244,8 +244,16 @@ component Chip inherits Rectangle {
     callback submitted(string);
     callback cleared();
     callback cancelled();
-    /// The edit ended by Enter or Esc (not by focus moving elsewhere).
+    /// The edit ended by Enter, Esc or a click (never by focus moving elsewhere: the focus rule).
     callback ended();
+    /// The editor was made and took the keyboard (asked for by the click that opened it).
+    callback opened();
+    /// The editor's own focus changed.
+    callback editor-focus(bool);
+    /// What the editor holds: the window keeps it, so a rebuilt chip does not lose it.
+    in-out property <string> draft;
+    /// Take the keyboard when the editor is made: only the click that opens it asks for this.
+    in property <bool> take-focus;
     height: 24px;
     border-radius: 12px;
     border-width: 1px;
@@ -293,13 +301,14 @@ component Chip inherits Rectangle {
             vertical-alignment: center;
         }
         if root.editing : TextInput {
-            text: root.data.value;
+            text <=> root.draft;
             width: 120px;
             font-size: Type.caption;
             color: Pal.text;
             vertical-alignment: center;
             single-line: true;
-            init => { self.focus(); self.select-all(); }
+            init => { if root.take-focus { self.focus(); self.select-all(); root.opened(); } }
+            changed has-focus => { root.editor-focus(self.has-focus); }
             accepted => { root.submitted(self.text); root.ended(); }
             key-pressed(e) => {
                 if e.text == Key.Escape {
@@ -309,7 +318,6 @@ component Chip inherits Rectangle {
                 }
                 return reject;
             }
-            changed has-focus => { if !self.has-focus { root.cancelled(); } }
         }
         if root.data.kind != ChipKind.unset && !root.data.toggle && !root.editing : Rectangle {
             width: 16px;
@@ -626,6 +634,13 @@ export component MainWindow inherits Window {
     in-out property <length> history-content-y;
     in property <string> new-above-text;
     in property <[string]> suggestions;
+    /// Autocomplete is the model's: it empties the list when the Query loses the focus and fills it
+    /// again after an edit or a caret move (the focus rule), so the window only adds the focus.
+    /// A caret change is the User's only while the field has the keyboard and nothing is selected:
+    /// Tab into the field selects all and moves the caret, and the program rewriting the Query moves it
+    /// too; neither brings Autocomplete back.
+    out property <bool> query-caret-is-users: input.has-focus && input.anchor-position-byte-offset == input.cursor-position-byte-offset;
+    out property <bool> suggestions-shown: root.suggestions.length > 0 && input.has-focus;
     in property <bool> history-open;
     in property <[string]> history-entries;
     in property <int> history-highlight: -1;
@@ -850,6 +865,11 @@ export component MainWindow inherits Window {
     pure public function window-focused() -> bool {
         input.has-focus || fs.has-focus || side-fs.has-focus || KeyHolder.holder != 0
     }
+    /// True while the chip editor is open and has the keyboard: its keys are not the model's.
+    /// An editor left open when the focus moved on (Tab, a click, Alt+Tab) does not hold them.
+    pure public function chip-editor-focused() -> bool {
+        root.editing-chip != "" && root.chip-editor-has-focus
+    }
     /// One of the window's focus holders got the keyboard: the host reads the
     /// Servers' Databases again (it ignores moves inside the window by waiting
     /// between reads).
@@ -918,7 +938,14 @@ export component MainWindow inherits Window {
     changed view-mode => { root.sync-checks(); }
     changed sidebar-collapsed => { root.sync-checks(); }
     changed preview-open => { root.sync-checks(); }
-    changed editing-chip => { KeyHolder.holder = 0; }
+    changed editing-chip => {
+        KeyHolder.holder = 0;
+        if root.editing-chip == "" { root.chip-editor-has-focus = false; root.chip-take-focus = false; }
+    }
+    /// The chip editor's text, and whether it has the keyboard (its own focus, reported by the editor).
+    in-out property <string> chip-draft;
+    property <bool> chip-take-focus;
+    property <bool> chip-editor-has-focus;
     // A KeyButton destroyed while focused cannot say so: the Action buttons (fewer of them), the
     // Preview's Open and "Open config file" going away give the keys back to the model.
     // `actions` is updated in place, so its length is tracked.
@@ -1144,10 +1171,21 @@ export component MainWindow inherits Window {
                 for chip in root.chips : Chip {
                     data: chip;
                     editing: root.editing-chip == chip.name;
+                    draft <=> root.chip-draft;
+                    take-focus: root.chip-take-focus;
+                    opened => { root.chip-take-focus = false; root.chip-editor-has-focus = true; }
+                    editor-focus(f) => { root.chip-editor-has-focus = f; }
                     clicked => {
-                        if chip.toggle || chip.kind == ChipKind.custom {
+                        if root.editing-chip == chip.name {
+                            // a click on the chip being edited ends the edit
+                            root.editing-chip = "";
+                            root.chip-edit-ended();
+                        } else if chip.toggle || chip.kind == ChipKind.custom {
+                            if root.editing-chip != "" { root.editing-chip = ""; root.chip-edit-ended(); }
                             root.chip-clicked(chip.name);
                         } else {
+                            root.chip-draft = chip.value;
+                            root.chip-take-focus = true;
                             root.editing-chip = chip.name;
                         }
                     }
@@ -2107,7 +2145,7 @@ export component MainWindow inherits Window {
     // Autocomplete: a floating menu under the Query field (it moves nothing and
     // takes no focus). Tab takes the first, a click takes any.
     // Custom: a floating list that takes no focus (the Query keeps it); no std widget is one.
-    if root.suggestions.length > 0 && input.has-focus : Rectangle {
+    if root.suggestions-shown : Rectangle {
         x: query-box.absolute-position.x;
         y: query-box.absolute-position.y + query-box.height + 2px;
         width: query-box.width;

@@ -221,7 +221,16 @@ fn a_bad_history_limit_shows_an_error_as_typed_and_is_never_written() {
         assert_eq!(h.limit_error.unwrap().id, "settings-history-error-limit");
         w.send(Ev::HistoryLimitCommitted);
         assert!(no_write(&w.drain_commands()), "{bad:?}");
-        // leaving the field puts the applied value back
+        // leaving the field keeps the text and its error: a line that goes when the focus
+        // does moves the buttons below it (the focus rule)
+        let h = w.view().history;
+        assert_eq!(h.limit_text, bad, "{bad:?}");
+        assert_eq!(h.limit_error.unwrap().id, "settings-history-error-limit");
+        // opened again (a category asked for): the text stays, it is still the User's
+        w.send(Ev::SettingsOpened { category: None });
+        assert_eq!(w.view().history.limit_text, bad, "{bad:?}");
+        // the text goes with the window closing
+        w.send(Ev::SettingsClosed);
         let h = w.view().history;
         assert_eq!(h.limit_text, "50");
         assert!(h.limit_error.is_none());
@@ -377,6 +386,13 @@ fn the_network_limit_writes_on_commit_and_rejects_bad_values() {
         );
         w.send(Ev::ThumbnailNetworkLimitCommitted);
         assert!(no_write(&w.drain_commands()), "{bad:?}");
+        // the text and its error stay when the focus leaves (the focus rule)
+        let t = w.view().thumbnails.unwrap();
+        assert_eq!(t.network_limit_text, bad, "{bad:?}");
+        assert!(t.network_limit_error.is_some(), "{bad:?}");
+        w.send(Ev::SettingsOpened { category: None });
+        assert_eq!(w.view().thumbnails.unwrap().network_limit_text, bad);
+        w.send(Ev::SettingsClosed);
         let t = w.view().thumbnails.unwrap();
         assert_eq!(t.network_limit_text, "64");
         assert!(t.network_limit_error.is_none());
@@ -944,4 +960,52 @@ fn a_limit_typed_after_the_write_is_kept_when_the_write_is_refused_in_conflict()
         (h.limit_text.as_str(), h.limit_conflict.as_deref()),
         ("90", Some("60"))
     );
+}
+
+#[test]
+fn closing_settings_commits_a_valid_limit_and_drops_only_the_rest() {
+    let mut w = window("[history]\nlimit = 50\n");
+    w.send(Ev::HistoryLimitEdited("70".into()));
+    w.send(Ev::ThumbnailNetworkLimitEdited("abc".into()));
+    w.drain_commands();
+    w.send(Ev::SettingsClosed);
+    let doc = parsed(&written(&w.drain_commands()));
+    assert_eq!(doc["history"]["limit"].as_integer(), Some(70));
+    assert!(doc.get("thumbnails").is_none());
+    assert_eq!(w.view().history.limit_text, "70");
+    assert_eq!(w.view().thumbnails.unwrap().network_limit_text, "16");
+}
+
+#[test]
+fn a_limit_waiting_for_the_files_value_or_mine_survives_settings_opened_again() {
+    let mut w = window("[history]\nlimit = 50\n");
+    w.send(Ev::HistoryLimitEdited("70".into()));
+    reloaded(&mut w, "[history]\nlimit = 60\n");
+    assert_eq!(w.view().history.limit_conflict.as_deref(), Some("60"));
+    w.send(Ev::SettingsOpened { category: None });
+    let h = w.view().history;
+    assert_eq!(h.limit_text, "70");
+    assert_eq!(h.limit_conflict.as_deref(), Some("60"));
+    // closing decides nothing for a conflict: the text goes, nothing is written
+    w.drain_commands();
+    w.send(Ev::SettingsClosed);
+    assert!(no_write(&w.drain_commands()));
+    assert_eq!(w.view().history.limit_conflict, None);
+}
+
+#[test]
+fn closing_the_window_commits_a_valid_limit_still_being_typed_and_not_an_invalid_one() {
+    let mut w = window("[history]\nlimit = 50\n");
+    w.send(Ev::HistoryLimitEdited("70".into()));
+    w.send(Ev::ThumbnailNetworkLimitEdited("32".into()));
+    w.send(Ev::CloseRequested);
+    let cmds = w.drain_commands();
+    let doc = parsed(&written(&cmds));
+    assert_eq!(doc["history"]["limit"].as_integer(), Some(70));
+    assert_eq!(doc["thumbnails"]["network_limit_mb"].as_integer(), Some(32));
+
+    let mut w = window("[history]\nlimit = 50\n");
+    w.send(Ev::HistoryLimitEdited("abc".into()));
+    w.send(Ev::CloseRequested);
+    assert!(no_write(&w.drain_commands()));
 }

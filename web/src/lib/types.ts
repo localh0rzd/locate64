@@ -789,6 +789,8 @@ export interface PublicUrlView {
   warning: Message | null;
   loaded: boolean;
   loading: boolean;
+  /** A Set is under way: the field and its button wait for the answer. */
+  saving: boolean;
   error: Message | null;
 }
 

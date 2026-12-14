@@ -457,6 +457,9 @@ pub struct PublicUrlView {
     pub loaded: bool,
     /// A call is under way.
     pub loading: bool,
+    /// A Set is under way: the field and its button wait for the answer, which says "Saving…"
+    /// where the status lines are.
+    pub saving: bool,
     /// Why the last call failed (`settings-admin-error-*`).
     pub error: Option<Message>,
 }
@@ -601,6 +604,7 @@ impl PublicUrlState {
                 .then(|| Message::plain("settings-public-url-warning-http")),
             loaded: self.loaded,
             loading: self.loading(),
+            saving: self.set_open,
             error: self.error.clone(),
         }
     }

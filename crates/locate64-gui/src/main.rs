@@ -817,17 +817,29 @@ fn shown<R>(f: impl FnOnce(&Shown) -> R) -> R {
 fn field_cursor_moved(ui: &MainWindow) {
     let text = ui.get_query_text();
     let chars = byte_to_char(text.as_str(), cursor_byte(ui));
+    let users = ui.get_query_caret_is_users();
     let notice = APP.with(|app| {
         let mut app = app.borrow_mut();
         let app = app.as_mut().expect("app is initialised");
-        app.window.send(SearchWindowEvent::CursorMoved(chars));
+        // the User's caret, or one that moved by itself (Tab selecting all, a Query the program
+        // rewrote): only the first brings Autocomplete back
+        app.window.send(if users {
+            SearchWindowEvent::CursorMoved(chars)
+        } else {
+            SearchWindowEvent::CursorSynced(chars)
+        });
         app.query_sync.adopt(text.as_str(), chars);
         debug_assert!(
             app.window.drain_commands().is_empty(),
             "a cursor move emits no commands"
         );
-        app.window.view_window().chip_notice
+        // a caret the User moved reopens Autocomplete in the model: the window shows what it says
+        let view = app.window.view_window();
+        app.shown.keys.suggestions = view.suggestions.clone();
+        (view.chip_notice, view.suggestions)
     });
+    let (notice, suggestions) = notice;
+    ui.set_suggestions(locate64_gui::rows::strings(suggestions.iter().map(String::as_str)));
     ui.set_chip_notice(notice.as_ref().map(message_text).unwrap_or_default().into());
 }
 
@@ -1933,7 +1945,7 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
             ui.on_key_input(move |text, control, shift, alt, meta| {
                 // The chip value editor is a text field of its own.
                 let editing = key_ui.upgrade().is_some_and(|ui| {
-                    !ui.get_editing_chip().is_empty() || ui.get_editing_save_name()
+                    ui.invoke_chip_editor_focused() || ui.get_editing_save_name()
                 });
                 let routed = APP.with(|app| {
                     let mut app = app.borrow_mut();
@@ -1983,6 +1995,8 @@ fn main() -> Result<std::process::ExitCode, slint::PlatformError> {
                 if shown(|s| s.keys.history.is_some()) {
                     dispatch(SearchWindowEvent::HistoryDismissed);
                 }
+                // Autocomplete closes in the model too, so that Tab agrees with what is painted
+                dispatch(SearchWindowEvent::QueryBlurred);
             });
             ui.on_suggestion_chosen(|i| {
                 if let Some(text) = shown(|s| {

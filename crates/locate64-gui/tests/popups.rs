@@ -4362,3 +4362,225 @@ mod result_list_models {
         );
     }
 }
+
+/// The focus rule (native-ui-overhaul/11): nothing appears, disappears or moves because focus
+/// moved. The chip editor and the Query's Autocomplete follow the focus no more.
+mod focus_rule {
+    use super::*;
+    use slint::platform::Key;
+    use ui::{ChipData, ChipKind, FocusArea};
+
+    /// The window at the size `draw_last` has a buffer for.
+    fn main_window() -> MainWindow {
+        let ui = super::main_window();
+        ui.window().set_size(PhysicalSize::new(960, 680));
+        ui
+    }
+
+    fn chip(name: &str, toggle: bool) -> ChipData {
+        ChipData {
+            name: name.into(),
+            text: name.into(),
+            value: SharedString::new(),
+            kind: ChipKind::Unset,
+            toggle,
+        }
+    }
+
+    fn chip_rows() -> Vec<ChipData> {
+        vec![chip("ext", false), chip("fold", true)]
+    }
+
+    /// What `present::render` does with the chips: the model is updated in place (a new model
+    /// would rebuild every chip, and the editor with its text). Must follow `present::render`.
+    fn render_chips(ui: &MainWindow) {
+        ui.set_chips(rows::sync_model(&ui.get_chips(), chip_rows()));
+        draw_last();
+    }
+
+    /// A window with an editable "ext" chip and a toggle chip "fold", the "ext" editor opened by a click.
+    fn editing() -> MainWindow {
+        let ui = main_window();
+        render_chips(&ui);
+        click(&ui, 30.0, 92.0);
+        draw_last();
+        ui
+    }
+
+    #[test]
+    fn a_chip_editor_stays_when_the_focus_moves_elsewhere() {
+        let ui = editing();
+        assert!(ui.invoke_chip_editor_focused());
+        ui.invoke_focus_area(FocusArea::Query);
+        draw_last();
+        assert_eq!(ui.get_editing_chip(), "ext");
+        assert!(!ui.invoke_chip_editor_focused(), "the Query has the keys, not the editor");
+        ui.invoke_focus_area(FocusArea::Results);
+        assert_eq!(ui.get_editing_chip(), "ext");
+    }
+
+    #[test]
+    fn a_chip_editor_stays_when_the_window_loses_the_keyboard() {
+        let ui = editing();
+        ui.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(false));
+        draw_last();
+        assert_eq!(ui.get_editing_chip(), "ext");
+        ui.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        draw_last();
+        assert_eq!(ui.get_editing_chip(), "ext");
+    }
+
+    #[test]
+    fn escape_in_the_chip_editor_closes_it_and_says_so() {
+        let ui = editing();
+        let ended = Rc::new(RefCell::new(0));
+        let e = ended.clone();
+        ui.on_chip_edit_ended(move || *e.borrow_mut() += 1);
+        key(&ui, Key::Escape);
+        assert_eq!(ui.get_editing_chip(), "");
+        assert_eq!(*ended.borrow(), 1);
+    }
+
+    #[test]
+    fn a_click_on_another_chip_ends_the_edit() {
+        let ui = editing();
+        let clicked = Rc::new(RefCell::new(Vec::<String>::new()));
+        let c = clicked.clone();
+        ui.on_chip_clicked(move |n| c.borrow_mut().push(n.to_string()));
+        let ended = Rc::new(RefCell::new(0));
+        let e = ended.clone();
+        ui.on_chip_edit_ended(move || *e.borrow_mut() += 1);
+        // the chip row is at y 92; each try starts with the editor open, which widens the first chip
+        let found = scan(&ui, 0..600, 92..93, (4, 1), |ui, (x, y)| {
+            ui.set_editing_chip("ext".into());
+            draw_last();
+            click(ui, x, y);
+            !clicked.borrow().is_empty()
+        });
+        assert!(found.is_some());
+        assert_eq!(*clicked.borrow(), vec!["fold".to_string()]);
+        assert_eq!(ui.get_editing_chip(), "");
+        assert!(*ended.borrow() >= 1);
+    }
+
+    #[test]
+    fn a_click_on_the_edited_chip_ends_the_edit() {
+        let ui = editing();
+        // the chip's own padding, left of its editor: the first pixels of the row
+        let found = scan(&ui, 0..600, 40..300, (3, 3), |ui, (x, y)| {
+            click(ui, x, y);
+            ui.get_editing_chip().is_empty()
+        });
+        assert!(found.is_some());
+    }
+
+    use locate64_core::search_window::{
+        Platform as SearchPlatform, SearchWindow, SearchWindowEvent as Ev, Source,
+    };
+
+    /// The model's Autocomplete in the window, as `present::render` and `field_cursor_moved` of
+    /// main.rs put it there (they must follow each other).
+    fn show(ui: &MainWindow, w: &SearchWindow) {
+        ui.set_suggestions(rows::strings(w.view().suggestions.iter().map(String::as_str)));
+        draw_last();
+    }
+
+    fn typed(ui: &MainWindow, text: &str) -> SearchWindow {
+        let mut w = SearchWindow::new(vec![Source::local("home")], SearchPlatform::default());
+        ui.invoke_focus_area(FocusArea::Query);
+        type_text(ui, text);
+        w.send(Ev::QueryChanged(text.into()));
+        w.send(Ev::CursorMoved(text.chars().count()));
+        show(ui, &w);
+        w
+    }
+
+    /// The Query loses the keyboard: the window tells the model, which renders.
+    fn blur(ui: &MainWindow, w: &mut SearchWindow) {
+        ui.invoke_focus_area(FocusArea::Results);
+        draw_last();
+        w.send(Ev::QueryBlurred);
+        show(ui, w);
+    }
+
+    #[test]
+    fn autocomplete_closes_when_the_query_loses_the_focus_and_does_not_come_back_with_it() {
+        let ui = main_window();
+        let mut w = typed(&ui, "si");
+        assert!(ui.get_suggestions_shown());
+        blur(&ui, &mut w);
+        assert!(!ui.get_suggestions_shown());
+        ui.invoke_focus_area(FocusArea::Query);
+        draw_last();
+        assert!(!ui.get_suggestions_shown(), "the focus coming back is not an edit");
+        // an edit: the model says so
+        type_text(&ui, "z");
+        w.send(Ev::QueryChanged("siz".into()));
+        w.send(Ev::CursorMoved(3));
+        show(&ui, &w);
+        assert!(ui.get_suggestions_shown(), "an edit shows it again");
+    }
+
+    #[test]
+    fn a_caret_move_shows_autocomplete_again_and_the_model_agrees_with_what_is_shown() {
+        let ui = main_window();
+        let mut w = typed(&ui, "si");
+        blur(&ui, &mut w);
+        ui.invoke_focus_area(FocusArea::Query);
+        draw_last();
+        assert!(!ui.get_suggestions_shown());
+        // Left, then Right: the window tells the model the caret and shows what the model offers
+        w.send(Ev::CursorMoved(1));
+        show(&ui, &w);
+        w.send(Ev::CursorMoved(2));
+        show(&ui, &w);
+        assert!(ui.get_suggestions_shown());
+        assert_eq!(w.view().suggestions, ["size:"], "Tab would complete what is listed");
+    }
+
+    #[test]
+    fn a_query_the_program_rewrites_while_the_field_is_unfocused_does_not_bring_autocomplete_back() {
+        let ui = main_window();
+        let mut w = typed(&ui, "si");
+        blur(&ui, &mut w);
+        // the model puts another Query in the field: its caret moves, not the User's doing
+        ui.set_query_text("si".into());
+        w.send(Ev::CursorSynced(2));
+        show(&ui, &w);
+        ui.invoke_focus_area(FocusArea::Query);
+        draw_last();
+        assert!(!ui.get_suggestions_shown());
+        assert!(w.view().suggestions.is_empty(), "Tab completes nothing either");
+    }
+
+    #[test]
+    fn a_render_between_keystrokes_leaves_the_chip_editor_and_its_text_alone() {
+        let ui = editing();
+        assert_eq!(ui.get_editing_chip(), "ext");
+        type_text(&ui, "md");
+        render_chips(&ui);
+        type_text(&ui, "x");
+        render_chips(&ui);
+        assert_eq!(ui.get_editing_chip(), "ext");
+        assert_eq!(ui.get_chip_draft(), "mdx");
+        assert!(ui.invoke_chip_editor_focused());
+    }
+
+    #[test]
+    fn a_render_does_not_take_the_keyboard_from_the_query_back_into_the_editor() {
+        let ui = editing();
+        type_text(&ui, "md");
+        ui.invoke_focus_area(FocusArea::Query);
+        draw_last();
+        type_text(&ui, "x");
+        render_chips(&ui);
+        type_text(&ui, "y");
+        render_chips(&ui);
+        assert_eq!(ui.get_query_text(), "xy");
+        assert_eq!(ui.get_chip_draft(), "md");
+        assert!(!ui.invoke_chip_editor_focused());
+        assert_eq!(ui.get_editing_chip(), "ext");
+    }
+}

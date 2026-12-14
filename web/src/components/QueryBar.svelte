@@ -36,7 +36,11 @@
   }
 
   function cursor() {
-    if (input) send({ CursorMoved: caretChars(input) });
+    if (!input) return;
+    // a selection (Tab into the field selects all) is not the User placing the caret: Autocomplete,
+    // closed by the blur, stays closed
+    const selecting = input.selectionStart !== input.selectionEnd;
+    send(selecting ? { CursorSynced: caretChars(input) } : { CursorMoved: caretChars(input) });
   }
 
   /** The × empties the Query, as Escape does through the model's `Cancel`; the focus stays in the field. */
