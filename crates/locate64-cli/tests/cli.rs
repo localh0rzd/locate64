@@ -1283,6 +1283,18 @@ fn version_prints_semver_commit_and_target() {
 /// Runs `locate64 serve --insecure-http` (plus `args`) on a free port until
 /// `/healthz` answers, stops it, and returns every line it wrote to stderr.
 fn serve_log(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Vec<String> {
+    // the port is free when it is picked, but another test's Server may take it
+    // before this one binds it: then this one exits, and another port is tried
+    for _ in 0..5 {
+        if let Some(lines) = serve_log_once(dir, args, env) {
+            return lines;
+        }
+    }
+    panic!("the Server exits at the start, whatever the port");
+}
+
+/// `serve_log` on one port; `None` when the Server exited by itself.
+fn serve_log_once(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Option<Vec<String>> {
     use std::io::{Read, Write};
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -1295,7 +1307,13 @@ fn serve_log(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Vec<String> {
     let mut all_env = vec![("LOCATE64_BIND", bind.as_str())];
     all_env.extend_from_slice(env);
     let (mut child, rx) = spawn_serve(dir, &all_args, &all_env);
+    let mut exited = false;
     until("the Server answers /healthz", || {
+        // who answers is this Server only as long as it runs
+        exited = child.try_wait().unwrap().is_some();
+        if exited {
+            return true;
+        }
         let Ok(mut tcp) = std::net::TcpStream::connect(&bind) else {
             return false;
         };
@@ -1303,15 +1321,19 @@ fn serve_log(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Vec<String> {
         let _ = tcp.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
         let mut reply = String::new();
         let _ = tcp.read_to_string(&mut reply);
-        reply.starts_with("HTTP/1.1 200")
+        // a Server that lost the port may still have been starting above
+        reply.starts_with("HTTP/1.1 200") && child.try_wait().unwrap().is_none()
     });
+    if exited {
+        return None;
+    }
     child.kill().unwrap();
     child.wait().unwrap();
     let mut lines = Vec::new();
     while let Ok(line) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
         lines.push(line);
     }
-    lines
+    Some(lines)
 }
 
 fn has_line(lines: &[String], text: &str) -> bool {

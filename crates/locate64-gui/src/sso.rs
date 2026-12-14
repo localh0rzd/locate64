@@ -27,12 +27,13 @@ pub const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a connection to the listener may take to send its request.
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long a connection may take in all to send its request line.
+/// How long a connection may take in all to send its request head.
 const HEAD_DEADLINE: Duration = Duration::from_secs(5);
 /// How many connections are read at once; further ones are dropped.
 const MAX_CONNECTIONS: usize = 64;
-/// The longest request head the listener reads.
-const MAX_HEAD: usize = 8 * 1024;
+/// The longest request head the listener reads. Generous: a browser sends the
+/// cookies of every service that ever ran on this host.
+const MAX_HEAD: usize = 64 * 1024;
 /// How often the wait looks at the clock and the cancel signal.
 const POLL: Duration = Duration::from_millis(20);
 /// The loopback path the Server redirects the browser to.
@@ -288,19 +289,29 @@ fn classify((method, target): &(String, String), state: &str) -> Callback {
     }
 }
 
-/// Reads the request line of a connection: the method and the target.
+/// Reads the head of a request and returns the method and the target. All of
+/// the head: closing a connection with unread bytes resets it, and the browser
+/// shows an error in place of the answer. A client that stops after the request
+/// line is answered all the same.
 fn read_head(mut stream: TcpStream) -> Option<((String, String), TcpStream)> {
     stream.set_nonblocking(false).ok()?;
     let deadline = Instant::now() + HEAD_DEADLINE;
     let mut head = Vec::new();
     let mut chunk = [0u8; 1024];
-    while !head.windows(2).any(|w| w == b"\r\n") && head.len() < MAX_HEAD {
-        let left = deadline.checked_duration_since(Instant::now())?;
-        stream.set_read_timeout(Some(READ_TIMEOUT.min(left))).ok()?;
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < MAX_HEAD {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        // a zero timeout is an error
+        let wait = READ_TIMEOUT.min(left).max(Duration::from_millis(1));
+        stream.set_read_timeout(Some(wait)).ok()?;
         match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return None,
+            Ok(0) | Err(_) => break,
             Ok(n) => head.extend_from_slice(&chunk[..n]),
         }
+    }
+    if !head.windows(2).any(|w| w == b"\r\n") {
+        return None;
     }
     let line = String::from_utf8_lossy(&head);
     let mut words = line.lines().next()?.split(' ');

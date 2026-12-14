@@ -1211,7 +1211,13 @@ mod http_stream {
         let handle = std::thread::spawn(move || {
             let (mut conn, _) = listener.accept().unwrap();
             let mut buf = [0u8; 4096];
-            let _ = conn.read(&mut buf);
+            // the whole head: what is left of it would count as an answer below
+            let mut head = Vec::new();
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = conn.read(&mut buf).unwrap();
+                assert!(n > 0, "closed within the head");
+                head.extend_from_slice(&buf[..n]);
+            }
             conn.write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n\
                   Transfer-Encoding: chunked\r\n\r\n",

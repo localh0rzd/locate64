@@ -297,6 +297,33 @@ fn a_connection_that_says_nothing_does_not_block_the_callback() {
 }
 
 #[test]
+fn a_browser_with_long_headers_gets_the_page_and_not_a_reset_connection() {
+    let (server, _) = server_with(minted);
+    let (page, shown) = std::sync::mpsc::channel();
+    let result = run(&server, TIMEOUT, &CancelSignal::default(), move |o| {
+        let target = o.callback(&format!("code=c&state={}", o.params["state"]));
+        let url = reqwest::Url::parse(&target).unwrap();
+        let mut stream =
+            TcpStream::connect((url.host_str().unwrap(), url.port().unwrap())).unwrap();
+        write!(
+            stream,
+            "GET {}?{} HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\n\r\n",
+            url.path(),
+            url.query().unwrap(),
+            "c".repeat(6000),
+        )
+        .unwrap();
+        let mut text = String::new();
+        let read = stream.read_to_string(&mut text);
+        page.send((read.is_ok(), text)).unwrap();
+    });
+    assert!(result.is_ok());
+    let (whole, text) = shown.recv().unwrap();
+    assert!(whole, "the connection was reset: {text:?}");
+    assert!(text.contains("Return to locate64"), "{text}");
+}
+
+#[test]
 fn without_a_callback_the_flow_times_out_and_closes_the_listener() {
     let (server, seen) = server_with(minted);
     // Nothing ever comes back from the browser: the clock jumps to the timeout.
